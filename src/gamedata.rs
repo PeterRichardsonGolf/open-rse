@@ -108,12 +108,22 @@ fn resolve_in(sources: &[Source], path: &Path) -> Option<PathBuf> {
 pub fn list(dir: impl AsRef<Path>) -> Vec<PathBuf> {
     let dir = dir.as_ref();
     let start = Instant::now();
-    let files = list_in(&install().sources, dir);
+    let files = list_in(&install().sources, dir, true);
     warn_if_slow(start, "listing", dir);
     files
 }
 
-fn list_in(sources: &[Source], dir: &Path) -> Vec<PathBuf> {
+/// Every file in a data folder, from the install and its mods, keeping files that share a name.
+/// Black Ops mods have plans of the same name for different maps. In source order, then by name.
+pub fn list_every(dir: impl AsRef<Path>) -> Vec<PathBuf> {
+    let dir = dir.as_ref();
+    let start = Instant::now();
+    let files = list_in(&install().sources, dir, false);
+    warn_if_slow(start, "listing", dir);
+    files
+}
+
+fn list_in(sources: &[Source], dir: &Path, hide_repeats: bool) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
     for place in places_of(sources, dir).iter().filter_map(|p| resolve_here(p)) {
@@ -121,12 +131,14 @@ fn list_in(sources: &[Source], dir: &Path) -> Vec<PathBuf> {
         let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         entries.sort();
         for path in entries {
-            if seen.insert(path.file_name().map(|n| n.to_string_lossy().to_lowercase())) {
+            if !hide_repeats || seen.insert(path.file_name().map(|n| n.to_string_lossy().to_lowercase())) {
                 files.push(path);
             }
         }
     }
-    files.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    if hide_repeats {
+        files.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    }
     files
 }
 
@@ -372,10 +384,13 @@ mod tests {
     fn a_listing_merges_the_sources_and_the_first_name_wins() {
         let dir = install_with_mods("list");
         let sources = sources_of(&dir);
-        let kits: Vec<String> = list_in(&sources, Path::new("data/kit")).iter()
+        let kits: Vec<String> = list_in(&sources, Path::new("data/kit"), true).iter()
             .map(|p| format!("{}={}", p.file_name().unwrap().to_string_lossy(), std::fs::read_to_string(p).unwrap())).collect();
         assert_eq!(kits, ["a.wpn=game", "B.wpn=rainbow six", "c.wpn=rainbow six"]);
-        assert!(list_in(&sources, Path::new("data/nothing")).is_empty());
+        assert!(list_in(&sources, Path::new("data/nothing"), true).is_empty());
+        let every: Vec<String> = list_in(&sources, Path::new("data/kit"), false).iter()
+            .map(|p| format!("{}={}", p.file_name().unwrap().to_string_lossy(), std::fs::read_to_string(p).unwrap())).collect();
+        assert_eq!(every, ["a.wpn=game", "B.wpn=rainbow six", "c.wpn=rainbow six", "a.wpn=take down", "b.wpn=take down"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -30,8 +30,15 @@ pub fn find_zone_spawn(map_path: &Path, zone: &str, world: &CollisionWorld) -> O
 // Collect the adversarial spawn points (MAP space) from every mission file in
 // data/mission that names this map. The "Number of spawn points" line is
 // followed by that many "x y z" lines. Variants of a mission (_MUL, _MULT)
-// repeat the same points, so duplicates are dropped.
+// repeat the same points, so duplicates are dropped. A map whose missions have
+// none starts where its plans start their teams.
 pub fn find_mission_spawns(map_path: &Path) -> Vec<[f32; 3]> {
+    let points = multiplayer_spawns(map_path);
+    if points.is_empty() { plan_starts(map_path) } else { points }
+}
+
+// The spawn points the missions list, for multiplayer
+fn multiplayer_spawns(map_path: &Path) -> Vec<[f32; 3]> {
     let mut points: Vec<[f32; 3]> = Vec::new();
     for text in missions_of(map_path) {
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
@@ -48,6 +55,54 @@ pub fn find_mission_spawns(map_path: &Path) -> Vec<[f32; 3]> {
         }
     }
     points
+}
+
+// Where the plans for this map start their teams (MAP space), for a map whose missions have no
+// spawn points, such as the training maps. A plan is for the map when one of its missions names
+// it as the default plan, or when the plan's first two lines are the map's file and folder. The
+// missions' own plans come first.
+fn plan_starts(map_path: &Path) -> Vec<[f32; 3]> {
+    let defaults: Vec<String> = missions_of(map_path).iter().filter_map(|t| default_plan(t)).collect();
+    let mut plans: Vec<(bool, String)> = crate::gamedata::list_every("data/plan").into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pln")))
+        .filter_map(|p| {
+            let named = defaults.contains(&p.file_name()?.to_string_lossy().to_lowercase());
+            let text = String::from_utf8_lossy(&crate::gamedata::read(&p).ok()?).into_owned();
+            (named || plan_is_for(&text, map_path)).then_some((!named, text))
+        })
+        .collect();
+    plans.sort_by_key(|(later, _)| *later);
+    let mut points: Vec<[f32; 3]> = Vec::new();
+    for p in plans.iter().flat_map(|(_, text)| plan_start_points(text)) {
+        if !points.contains(&p) {
+            points.push(p);
+        }
+    }
+    points
+}
+
+// The plan a mission starts with ("TM09_mis.pln" // Default Plan), in lower case
+fn default_plan(mission: &str) -> Option<String> {
+    let line = mission.lines().find(|l| l.contains("// Default Plan"))?;
+    let name = line.split('"').nth(1)?.to_lowercase();
+    (!name.is_empty() && name != "none").then_some(name)
+}
+
+// Whether a plan's first two lines are this map's file and folder ("BT08.map", "BT08")
+fn plan_is_for(plan: &str, map_path: &Path) -> bool {
+    let name = |p: Option<&std::ffi::OsStr>| p.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut lines = plan.lines().map(str::trim);
+    let (file, folder) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+    file.eq_ignore_ascii_case(&name(map_path.file_name())) && folder.eq_ignore_ascii_case(&name(map_path.parent().and_then(Path::file_name)))
+}
+
+/// Where each team in a plan starts: the "x y z n" line before each BeginPlan
+pub fn plan_start_points(plan: &str) -> Vec<[f32; 3]> {
+    let lines: Vec<&str> = plan.lines().map(str::trim).collect();
+    lines.iter().enumerate().filter(|(_, l)| **l == "BeginPlan").filter_map(|(i, _)| {
+        let v: Vec<f32> = lines[..i].iter().rev().find(|l| !l.is_empty())?.split_whitespace().map_while(|n| n.parse().ok()).collect();
+        (v.len() >= 3).then(|| [v[0], v[1], v[2]])
+    }).collect()
 }
 
 // The text of every mission file that is for this map, in file name order
@@ -232,6 +287,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_plan_says_where_each_team_starts() {
+        let plan = "BT08.map\nBT08\nBT08.mis\n2\n\"TeamMember0\"\n\n0\n1\n30828.1 32724 37687.4 0\nBeginPlan\nMoveTo 30828.1 32724 37687.4 0\n\
+            MoveTo 31164.5 32724 37559.3 1\nEndPlan\n0\n1\n29688 31952 33387.7 64\n\nBeginPlan\nEndPlan\n";
+        assert_eq!(plan_start_points(plan), [[30828.1, 32724.0, 37687.4], [29688.0, 31952.0, 33387.7]]);
+        assert!(plan_is_for(plan, Path::new("data/map/bt08/bt08.map")));
+        assert!(!plan_is_for(plan, Path::new("data/map/other/bt08.map")));
+        assert_eq!(default_plan("\"sp02.map\"\t// Map Filename\n\"TM09_mis.pln\"\t// Default Plan\n"), Some("tm09_mis.pln".to_string()));
+        assert_eq!(default_plan("\"NONE\"\t// Default Plan\n"), None);
+    }
+
+    #[test]
     fn a_mission_is_for_its_map_in_its_folder() {
         let museum = "\"RM01.map\"\t// Map Filename\n\"RM01\"\t// Map Directory\n\"MSN_NAME_RM01\"\t// Mission Name\n";
         let cqc = "\"rm01.map\"\t// Map Filename\n\"cqc_battlefield\"\t// Map Directory\n";
@@ -287,7 +353,7 @@ mod tests {
     fn every_multiplayer_level_has_bases() {
         let mut levels = 0;
         for (_, _, path) in list_levels() {
-            if find_mission_spawns(&path).is_empty() {
+            if multiplayer_spawns(&path).is_empty() {
                 continue;
             }
             let pairs = find_bases(&path);
