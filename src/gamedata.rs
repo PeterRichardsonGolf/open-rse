@@ -9,23 +9,144 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-// The install the game reads from, if not the current folder
-static ROOT: OnceLock<PathBuf> = OnceLock::new();
+// The install the game reads from, and where its data/ paths are looked for
+struct Install {
+    root: Option<PathBuf>,
+    sources: Vec<Source>,
+}
+
+// A folder laid out like data/, and the folders in it (kit, mission, texture), as named on disk
+struct Source {
+    dir: PathBuf,
+    folders: Vec<std::ffi::OsString>,
+}
+
+static INSTALL: OnceLock<Install> = OnceLock::new();
 
 // The games whose data we read, in the order we prefer them, with their default folder names
 const GAMES: [&str; 2] = ["Rogue Spear", "Rainbow Six Black Ops"];
 
-// A case repair slower than this is worth a warning
+// The mod whose files come first after the game's own: Black Ops keeps Rogue Spear's missions and
+// kits in it
+const FIRST_MOD: &str = "Rainbow Six";
+
+// A lookup slower than this is worth a warning
 const SLOW: Duration = Duration::from_millis(5);
 
-/// The path as it is on disk, matching each part of it in any case. An exact match wins over
-/// one that differs only in case, and among those the first in sorted order.
+/// Reads `data/...` from this install from now on, its mods included. It has to come before any
+/// file is read: after that the current folder has been chosen and this does nothing.
+pub fn set_root(dir: PathBuf) {
+    let sources = sources_of(&dir);
+    let _ = INSTALL.set(Install { root: Some(dir), sources });
+}
+
+/// The install chosen with set_root, if any
+pub fn root() -> Option<&'static Path> {
+    install().root.as_deref()
+}
+
+fn install() -> &'static Install {
+    INSTALL.get_or_init(|| Install { root: None, sources: sources_of(Path::new("")) })
+}
+
+// Where a data/ path can be, in order: the install's data folder, then each mod's folder, the
+// first mod before the rest in name order. A mod's folders are like data's: mods/NAME/kit.
+fn sources_of(root: &Path) -> Vec<Source> {
+    let folders_in = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
+    };
+    let mut mods = resolve_here(&root.join("mods")).map(|d| folders_in(&d)).unwrap_or_default();
+    mods.sort_by_key(|p| {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        (name != FIRST_MOD.to_lowercase(), name)
+    });
+    let data = resolve_here(&root.join("data")).unwrap_or_else(|| root.join("data"));
+    std::iter::once(data).chain(mods).map(|dir| {
+        let folders = folders_in(&dir).iter().filter_map(|p| p.file_name().map(|n| n.to_os_string())).collect();
+        Source { dir, folders }
+    }).collect()
+}
+
+// The rest of a path under data/, if it is one
+fn under_data(path: &Path) -> Option<&Path> {
+    let mut parts = path.components();
+    match parts.next() {
+        Some(Component::Normal(first)) if first.eq_ignore_ascii_case("data") => Some(parts.as_path()),
+        _ => None,
+    }
+}
+
+// Where a path can be: for a data/ path, the same path in each source that has its first folder
+fn places_of(sources: &[Source], path: &Path) -> Vec<PathBuf> {
+    let Some(rest) = under_data(path) else { return vec![path.to_path_buf()] };
+    let mut parts = rest.components();
+    let Some(Component::Normal(first)) = parts.next() else {
+        return sources.iter().map(|s| s.dir.clone()).collect();
+    };
+    sources.iter().filter_map(|s| {
+        let folder = s.folders.iter().find(|f| f.eq_ignore_ascii_case(first))?;
+        Some(s.dir.join(folder).join(parts.as_path()))
+    }).collect()
+}
+
+/// The file as it is on disk. A data/ path is looked for in the install's data folder, then in
+/// its mods. Each part of the path matches in any case. An exact match wins over one that
+/// differs only in case, and among those the first in sorted order.
 pub fn resolve(path: &Path) -> Option<PathBuf> {
-    let path = &rooted(ROOT.get().map(PathBuf::as_path), path);
+    let start = Instant::now();
+    let found = resolve_in(&install().sources, path);
+    warn_if_slow(start, "finding", path);
+    found
+}
+
+fn resolve_in(sources: &[Source], path: &Path) -> Option<PathBuf> {
+    places_of(sources, path).iter().find_map(|p| resolve_here(p))
+}
+
+/// Every file in a data folder, from the install and its mods. A name in an earlier source hides
+/// the same name, in any case, in a later one. Sorted by name, ignoring case.
+pub fn list(dir: impl AsRef<Path>) -> Vec<PathBuf> {
+    let dir = dir.as_ref();
+    let start = Instant::now();
+    let files = list_in(&install().sources, dir);
+    warn_if_slow(start, "listing", dir);
+    files
+}
+
+fn list_in(sources: &[Source], dir: &Path) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    for place in places_of(sources, dir).iter().filter_map(|p| resolve_here(p)) {
+        let Ok(entries) = std::fs::read_dir(&place) else { continue };
+        let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            if seen.insert(path.file_name().map(|n| n.to_string_lossy().to_lowercase())) {
+                files.push(path);
+            }
+        }
+    }
+    files.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    files
+}
+
+fn warn_if_slow(start: Instant, what: &str, path: &Path) {
+    let took = start.elapsed();
+    if took > SLOW {
+        eprintln!("warning: {what} {} took {:.1} ms", path.display(), took.as_secs_f64() * 1000.0);
+    }
+}
+
+/// Whether the folder holds a game's data: its maps and textures
+pub fn is_install(dir: &Path) -> bool {
+    ["data/map", "data/texture"].iter().all(|sub| resolve_here(&dir.join(sub)).is_some_and(|p| p.is_dir()))
+}
+
+// The path as it is on disk, matching each part in any case
+fn resolve_here(path: &Path) -> Option<PathBuf> {
     if path.exists() {
         return Some(path.to_path_buf());
     }
-    let start = Instant::now();
     let mut real = PathBuf::new();
     for part in path.components() {
         let tried = real.join(part);
@@ -34,55 +155,7 @@ pub fn resolve(path: &Path) -> Option<PathBuf> {
         } else {
             let want = part.as_os_str().to_str()?;
             let dir = if real.as_os_str().is_empty() { Path::new(".") } else { real.as_path() };
-            let mut names: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name()).collect();
-            names.sort();
-            let found = names.into_iter().find(|n| n.to_str().is_some_and(|n| n.eq_ignore_ascii_case(want)))?;
-            real.join(found)
-        };
-    }
-    let took = start.elapsed();
-    if took > SLOW {
-        eprintln!("warning: finding {} took {:.1} ms", path.display(), took.as_secs_f64() * 1000.0);
-    }
-    Some(real)
-}
-
-/// Reads `data/...` from this install from now on. Only the first call counts.
-pub fn set_root(dir: PathBuf) {
-    let _ = ROOT.set(dir);
-}
-
-/// The install chosen with set_root, if any
-pub fn root() -> Option<&'static Path> {
-    ROOT.get().map(PathBuf::as_path)
-}
-
-// A path under data/ moves into the install
-fn rooted(root: Option<&Path>, path: &Path) -> PathBuf {
-    match (root, path.components().next()) {
-        (Some(root), Some(Component::Normal(first))) if first.eq_ignore_ascii_case("data") => root.join(path),
-        _ => path.to_path_buf(),
-    }
-}
-
-/// Whether the folder holds a game's data: its maps and textures
-pub fn is_install(dir: &Path) -> bool {
-    ["data/map", "data/texture"].iter().all(|sub| {
-        let path = dir.join(sub);
-        path.is_dir() || resolve_here(&path).is_some_and(|p| p.is_dir())
-    })
-}
-
-// resolve, without moving data/ into the chosen install
-fn resolve_here(path: &Path) -> Option<PathBuf> {
-    let mut real = PathBuf::new();
-    for part in path.components() {
-        let tried = real.join(part);
-        real = if tried.exists() {
-            tried
-        } else {
-            let want = part.as_os_str().to_str()?;
-            let names = std::fs::read_dir(&real).ok()?.flatten().map(|e| e.file_name());
+            let names = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name());
             real.join(names.filter(|n| n.to_str().is_some_and(|n| n.eq_ignore_ascii_case(want))).min()?)
         };
     }
@@ -258,12 +331,52 @@ mod tests {
     }
 
     #[test]
-    fn data_paths_move_into_the_install() {
-        let root = Path::new("/games/rs");
-        assert_eq!(rooted(Some(root), Path::new("data/kit/a.wpn")), root.join("data/kit/a.wpn"));
-        assert_eq!(rooted(Some(root), Path::new("Data/kit")), root.join("Data/kit"));
-        assert_eq!(rooted(Some(root), Path::new("debug/shot.png")), Path::new("debug/shot.png"));
-        assert_eq!(rooted(None, Path::new("data/kit")), Path::new("data/kit"));
+    fn data_paths_are_looked_for_in_each_source() {
+        let source = |dir: &str, folders: &[&str]| Source { dir: PathBuf::from(dir), folders: folders.iter().map(|f| f.into()).collect() };
+        let sources = [source("game/data", &["kit", "map"]), source("game/mods/A", &["KIT"]), source("game/mods/B", &["sound"])];
+        assert_eq!(places_of(&sources, Path::new("data/kit/a.wpn")), [Path::new("game/data/kit/a.wpn"), Path::new("game/mods/A/KIT/a.wpn")]);
+        assert_eq!(places_of(&sources, Path::new("Data/Kit")), [Path::new("game/data/kit"), Path::new("game/mods/A/KIT")]);
+        assert_eq!(places_of(&sources, Path::new("data/map/rm01")), [Path::new("game/data/map/rm01")]);
+        assert_eq!(places_of(&sources, Path::new("data/motion/a.dam")), Vec::<PathBuf>::new());
+        assert_eq!(places_of(&sources, Path::new("debug/shot.png")), [Path::new("debug/shot.png")]);
+    }
+
+    // An install with a few mods, in a new folder
+    fn install_with_mods(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rogue-reborn-mods-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, text) in [("data/kit/a.wpn", "game"), ("Mods/Take Down/kit/a.wpn", "take down"), ("Mods/Take Down/kit/b.wpn", "take down"),
+            ("Mods/Rainbow Six/KIT/B.wpn", "rainbow six"), ("Mods/Rainbow Six/kit/c.wpn", "rainbow six"), ("Mods/Black Thorn/mission/BT01.mis", "black thorn")] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_game_comes_first_then_rainbow_six_then_the_other_mods() {
+        let dir = install_with_mods("order");
+        let names: Vec<String> = sources_of(&dir).iter().map(|s| s.dir.strip_prefix(&dir).unwrap().display().to_string().replace('\\', "/").to_lowercase()).collect();
+        assert_eq!(names, ["data", "mods/rainbow six", "mods/black thorn", "mods/take down"]);
+        let sources = sources_of(&dir);
+        let read = |p: &str| std::fs::read_to_string(resolve_in(&sources, Path::new(p)).unwrap()).unwrap();
+        assert_eq!(read("data/kit/a.wpn"), "game");
+        assert_eq!(read("data/kit/b.wpn"), "rainbow six");
+        assert_eq!(read("data/mission/bt01.mis"), "black thorn");
+        assert_eq!(resolve_in(&sources, Path::new("data/kit/d.wpn")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_listing_merges_the_sources_and_the_first_name_wins() {
+        let dir = install_with_mods("list");
+        let sources = sources_of(&dir);
+        let kits: Vec<String> = list_in(&sources, Path::new("data/kit")).iter()
+            .map(|p| format!("{}={}", p.file_name().unwrap().to_string_lossy(), std::fs::read_to_string(p).unwrap())).collect();
+        assert_eq!(kits, ["a.wpn=game", "B.wpn=rainbow six", "c.wpn=rainbow six"]);
+        assert!(list_in(&sources, Path::new("data/nothing")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

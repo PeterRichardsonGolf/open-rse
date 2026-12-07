@@ -40,7 +40,8 @@ can name it with `--game-dir`, which is then remembered:
 cargo rdev --game-dir "C:\Program Files (x86)\Red Storm Entertainment\Rogue Spear"
 ```
 
-A `data/` folder copied next to `Cargo.toml` is used before anything else.
+A `data/` folder copied next to `Cargo.toml` is used before anything else. Rainbow Six: Black
+Ops installs work too: pass the whole install folder, and its mods are read along with its data.
 [docs/development.md](docs/development.md) lists what each folder is used for and how to pack a
 single level.
 

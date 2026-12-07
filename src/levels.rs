@@ -50,25 +50,27 @@ pub fn find_mission_spawns(map_path: &Path) -> Vec<[f32; 3]> {
     points
 }
 
-// The text of every mission file in data/mission that names this map, in file name order
+// The text of every mission file that is for this map, in file name order
 fn missions_of(map_path: &Path) -> Vec<String> {
-    let Some(map_name) = map_path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-        return Vec::new();
-    };
-    let Ok(dir) = crate::gamedata::read_dir("data/mission") else { return Vec::new() };
-    let mut files: Vec<PathBuf> = dir.flatten().map(|e| e.path())
+    crate::gamedata::list("data/mission").into_iter()
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mis")))
-        .collect();
-    files.sort();
-    files.into_iter().filter_map(|file| {
-        let text = String::from_utf8_lossy(&crate::gamedata::read(&file).ok()?).into_owned();
-        // The first quoted string in the file is the map filename
-        let named = text.lines().map(str::trim).find_map(|l| {
-            let rest = l.strip_prefix('"')?;
-            Some(rest[..rest.find('"')?].to_string())
-        });
-        named.is_some_and(|n| n.eq_ignore_ascii_case(&map_name)).then_some(text)
-    }).collect()
+        .filter_map(|file| {
+            let text = String::from_utf8_lossy(&crate::gamedata::read(&file).ok()?).into_owned();
+            mission_is_for(&text, map_path).then_some(text)
+        })
+        .collect()
+}
+
+/// Whether a mission file is for the level at `map_path`. Its first quoted value is the map's
+/// file. Most also name the map's folder (`"RM01" // Map Directory`), which must match too:
+/// Black Ops has a `rm01.map` of its own in another folder.
+pub fn mission_is_for(text: &str, map_path: &Path) -> bool {
+    let quoted = |l: &str| l.split('"').nth(1).map(str::to_string);
+    let name = |p: Option<&std::ffi::OsStr>| p.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (file, folder) = (name(map_path.file_name()), name(map_path.parent().and_then(Path::file_name)));
+    let named = text.lines().map(str::trim).find(|l| l.starts_with('"')).and_then(quoted);
+    let named_folder = text.lines().find(|l| l.contains("// Map Directory")).and_then(quoted);
+    named.is_some_and(|n| n.eq_ignore_ascii_case(&file)) && named_folder.is_none_or(|d| d.eq_ignore_ascii_case(&folder))
 }
 
 /// A side's base in a multiplayer mission: a box between two corners (map space), and its name
@@ -143,9 +145,7 @@ pub fn game_text(id: &str) -> Option<String> {
 /// A level's mission name as the original shows it ("City Street Large"), from the multiplayer
 /// mission file (`data/mission/*_MUL.mis`) whose map is `map`, the level's file
 pub fn mission_name(map: &str) -> Option<String> {
-    let file = std::path::Path::new(map).file_name()?.to_string_lossy().to_lowercase();
-    crate::gamedata::read_dir("data/mission").ok()?.flatten().find_map(|entry| {
-        let path = entry.path();
+    crate::gamedata::list("data/mission").into_iter().find_map(|path| {
         let stem = path.file_name()?.to_string_lossy().to_lowercase();
         if !stem.ends_with("_mul.mis") {
             return None;
@@ -154,8 +154,8 @@ pub fn mission_name(map: &str) -> Option<String> {
         // the mission's name in the string table.
         let text: String = crate::gamedata::read(&path).ok()?.iter().map(|&b| b as char).collect();
         let quoted: Vec<&str> = text.split('"').skip(1).step_by(2).take(3).collect();
-        let [mis_map, _, name] = quoted.as_slice() else { return None };
-        (mis_map.to_lowercase() == file).then(|| game_text(name)).flatten()
+        let [_, _, name] = quoted.as_slice() else { return None };
+        mission_is_for(&text, Path::new(map)).then(|| game_text(name)).flatten()
     })
 }
 
@@ -178,15 +178,15 @@ pub fn pick_index(n: usize, seed: Option<u64>) -> usize {
 // The name is the file name without .map, whatever its case.
 pub fn list_levels() -> Vec<(String, String, PathBuf)> {
     let mut out = Vec::new();
-    let Ok(dirs) = crate::gamedata::read_dir("data/map") else { return out };
-    for dir in dirs.flatten().filter(|d| d.path().is_dir()) {
-        let Ok(files) = crate::gamedata::read_dir(dir.path()) else { continue };
-        for f in files.flatten() {
-            let path = f.path();
+    // The game's maps and its mods' (Black Thorn's are in mods/Black Thorn/map)
+    for dir in crate::gamedata::list("data/map").into_iter().filter(|d| d.is_dir()) {
+        let Some(dir_name) = dir.file_name() else { continue };
+        let Ok(files) = std::fs::read_dir(&dir) else { continue };
+        for path in files.flatten().map(|f| f.path()) {
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("map")) {
                 let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 // Named under data/, wherever the install is, so a client finds it in its own
-                out.push((dir.file_name().to_string_lossy().into_owned(), name, Path::new("data/map").join(dir.file_name()).join(f.file_name())));
+                out.push((dir_name.to_string_lossy().into_owned(), name, Path::new("data/map").join(dir_name).join(path.file_name().unwrap_or_default())));
             }
         }
     }
@@ -230,6 +230,21 @@ pub fn extract_map_num(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mission_is_for_its_map_in_its_folder() {
+        let museum = "\"RM01.map\"\t// Map Filename\n\"RM01\"\t// Map Directory\n\"MSN_NAME_RM01\"\t// Mission Name\n";
+        let cqc = "\"rm01.map\"\t// Map Filename\n\"cqc_battlefield\"\t// Map Directory\n";
+        let no_folder = "\"RM01.map\"\t// Map Filename\n\"MSN_NAME_RM01\"\n";
+        let rm01 = Path::new("data/map/rm01/rm01.map");
+        let cqc_map = Path::new("data/map/CQC_Battlefield/RM01.MAP");
+        assert!(mission_is_for(museum, rm01));
+        assert!(!mission_is_for(cqc, rm01));
+        assert!(mission_is_for(cqc, cqc_map));
+        assert!(!mission_is_for(museum, cqc_map));
+        assert!(mission_is_for(no_folder, rm01));
+        assert!(!mission_is_for(museum, Path::new("data/map/rm02/rm02.map")));
+    }
 
     #[test]
     fn the_double_killhouse_has_four_pairs_of_bases() {

@@ -351,6 +351,8 @@ impl Default for Setting {
 pub fn setting(difficulty_file: &Path) -> Setting {
     let stem = difficulty_file.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
     let level = ["Easy", "Med", "Hard"].iter().find_map(|d| stem.strip_suffix(d)).unwrap_or(&stem);
+    // Black Ops names them after the whole file: RM01_misMed.mdf
+    let level = level.strip_suffix("_mis").or_else(|| level.strip_suffix("_MIS")).unwrap_or(level);
     let dir = difficulty_file.parent().unwrap_or(Path::new("."));
     let text = crate::util::find_file(dir, level, "mis").and_then(|p| crate::gamedata::read(p).ok())
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
@@ -368,12 +370,13 @@ pub fn setting(difficulty_file: &Path) -> Setting {
     setting
 }
 
-/// The difficulty file of the mission on the level at `map_path` (`RM01.map` is `RM01Med.mdf`),
-/// if there is one
+/// The difficulty file of the mission on the level at `map_path` (`RM01.map` is `RM01Med.mdf`,
+/// or `RM01_misMed.mdf` in Black Ops), if there is one
 pub fn find(map_path: &Path, difficulty: Difficulty) -> Option<PathBuf> {
     let stem = map_path.file_stem()?.to_string_lossy().to_uppercase();
-    let path = Path::new("data/mission").join(format!("{stem}{}.mdf", difficulty.suffix()));
-    crate::gamedata::resolve(&path)
+    let suffix = difficulty.suffix();
+    [format!("{stem}{suffix}.mdf"), format!("{stem}_mis{suffix}.mdf")].iter()
+        .find_map(|name| crate::gamedata::resolve(&Path::new("data/mission").join(name)))
 }
 
 pub fn read(path: &Path) -> Result<Vec<Team>> {
@@ -447,19 +450,16 @@ pub fn parse(text: &str) -> Result<Vec<Team>> {
 
 /// The sky model (`sky_night_rainy.qob`) the mission on the level at `map_path` names, if it has a sky
 pub fn sky(map_path: &Path) -> Option<String> {
-    let want = map_path.file_name()?.to_string_lossy().to_lowercase();
-    for entry in crate::gamedata::read_dir("data/mission").ok()?.flatten() {
-        let path = entry.path();
+    for path in crate::gamedata::list("data/mission") {
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mis")) {
             continue;
         }
         let Ok(text) = crate::gamedata::read_to_string(&path) else { continue };
-        let mut lines = text.lines();
-        let quoted = |l: &str| l.split('"').nth(1).map(str::to_string);
-        let Some(map) = lines.by_ref().find(|l| l.contains("// Map Filename")).and_then(quoted) else { continue };
-        if map.to_lowercase() != want {
+        if !crate::levels::mission_is_for(&text, map_path) {
             continue;
         }
+        let mut lines = text.lines();
+        let quoted = |l: &str| l.split('"').nth(1).map(str::to_string);
         let on = lines.by_ref().find(|l| l.contains("Skybox on?"))?;
         if on.split_whitespace().next() != Some("1") {
             return None;
