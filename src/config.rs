@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::command::{quote, tokenize};
 use crate::console::Console;
 
 const DIR: &str = "rogue-reborn";
@@ -37,11 +38,34 @@ pub struct ConfigFile {
     // False when the file could not be read. Saving on exit would then replace a file that
     // was never loaded.
     autosave: bool,
+    /// The game install to read, kept as a game_dir line. It is read before the console exists.
+    pub game_dir: Option<PathBuf>,
+}
+
+/// The game_dir line of the config at this path, if it has one
+pub fn saved_game_dir(path: &Path) -> Option<PathBuf> {
+    take_game_dir(&String::from_utf8_lossy(&std::fs::read(path).ok()?)).0
+}
+
+// Splits the game_dir line from the lines the console runs
+fn take_game_dir(text: &str) -> (Option<PathBuf>, String) {
+    let mut dir = None;
+    let mut rest = String::new();
+    for line in text.lines() {
+        match tokenize(line).ok().as_deref() {
+            Some([word, value]) if word == "game_dir" => dir = Some(PathBuf::from(value)),
+            _ => {
+                rest.push_str(line);
+                rest.push('\n');
+            }
+        }
+    }
+    (dir, rest)
 }
 
 impl ConfigFile {
     pub fn new(path: Result<PathBuf, String>) -> ConfigFile {
-        ConfigFile { path, saved: String::new(), autosave: true }
+        ConfigFile { path, saved: String::new(), autosave: true, game_dir: None }
     }
 
     // Runs the file's lines in the console. A missing file is no error. Changes made after
@@ -49,7 +73,11 @@ impl ConfigFile {
     pub fn load<T>(&mut self, console: &mut Console<T>, t: &mut T, out: &mut Vec<String>) {
         if let Ok(path) = &self.path {
             match std::fs::read(path) {
-                Ok(bytes) => console.load(t, &String::from_utf8_lossy(&bytes), &path.display().to_string(), out),
+                Ok(bytes) => {
+                    let (dir, text) = take_game_dir(&String::from_utf8_lossy(&bytes));
+                    self.game_dir = dir;
+                    console.load(t, &text, &path.display().to_string(), out);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     out.push(format!("could not read the config {}: {e}. It will not be saved on exit.", path.display()));
@@ -57,13 +85,22 @@ impl ConfigFile {
                 }
             }
         }
-        self.saved = console.config(t);
+        self.saved = self.text(console, t);
+    }
+
+    // What the file says: the console's bindings and settings, and the game_dir line
+    fn text<T>(&self, console: &Console<T>, t: &mut T) -> String {
+        let mut text = console.config(t);
+        if let Some(dir) = &self.game_dir {
+            text.push_str(&format!("game_dir {}\n", quote(&dir.display().to_string())));
+        }
+        text
     }
 
     // Returns whether to save on exit: something changed since the file was loaded or saved,
     // and the file could be read
     pub fn unsaved<T>(&self, console: &Console<T>, t: &mut T) -> bool {
-        self.autosave && console.config(t) != self.saved
+        self.autosave && self.text(console, t) != self.saved
     }
 
     pub fn save<T>(&mut self, console: &Console<T>, t: &mut T, out: &mut Vec<String>) {
@@ -71,7 +108,7 @@ impl ConfigFile {
             Ok(path) => path,
             Err(why) => return out.push(format!("cannot save the config: {why}")),
         };
-        let text = console.config(t);
+        let text = self.text(console, t);
         match write_safely(path, &text, |from, to| std::fs::rename(from, to)) {
             Ok(()) => {
                 out.push(format!("saved the config to {}", path.display()));
@@ -171,6 +208,32 @@ mod tests {
         assert!(out.is_empty(), "{out:?}");
         assert_eq!(d.config(&mut h), c.config(&mut g));
         assert_eq!(h.sensitivity, 0.2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_game_dir_is_saved_and_read_back() {
+        let dir = scratch("game-dir");
+        let path = dir.join("config.cfg");
+        let (mut c, mut g) = console();
+        let mut file = ConfigFile::new(Ok(path.clone()));
+        let mut out = Vec::new();
+        file.load(&mut c, &mut g, &mut out);
+        c.run(&mut g, "sensitivity 0.2", &mut out);
+        let install = PathBuf::from("games/Rogue Spear");
+        file.game_dir = Some(install.clone());
+        assert!(file.unsaved(&c, &mut g));
+        file.save(&c, &mut g, &mut out);
+        assert_eq!(saved_game_dir(&path), Some(install.clone()));
+
+        let (mut d, mut h) = console();
+        let mut out = Vec::new();
+        let mut again = ConfigFile::new(Ok(path));
+        again.load(&mut d, &mut h, &mut out);
+        assert!(out.is_empty(), "the console should not see the game_dir line: {out:?}");
+        assert_eq!(again.game_dir, Some(install));
+        assert_eq!(h.sensitivity, 0.2);
+        assert!(!again.unsaved(&d, &mut h));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

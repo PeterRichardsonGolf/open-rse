@@ -96,6 +96,8 @@ pub struct Args {
     pub anim_fps: Option<f32>,
     /// Frame rate cap (also turns vsync off)
     pub max_fps: Option<f32>,
+    /// The game's install folder, the one with data/ in it
+    pub game_dir: Option<PathBuf>,
     /// Fill the primary monitor, at --resolution or the monitor's own mode
     pub fullscreen: bool,
     /// The window's size, or the screen mode with --fullscreen
@@ -273,6 +275,7 @@ fn parse(words: impl Iterator<Item = String>) -> Args {
             "--no-blink" => args.no_blink = true,
             "--eyes-closed" => args.eyes_closed = true,
             "--anim" => args.anim = it.next(),
+            "--game-dir" => args.game_dir = it.next().map(PathBuf::from),
             "--fullscreen" => args.fullscreen = true,
             "--resolution" => args.resolution = parse_resolution(it.next().as_deref()),
             "--max-fps" => args.max_fps = it.next().and_then(|v| v.parse().ok()).filter(|f: &f32| *f > 0.0),

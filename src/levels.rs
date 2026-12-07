@@ -185,7 +185,8 @@ pub fn list_levels() -> Vec<(String, String, PathBuf)> {
             let path = f.path();
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("map")) {
                 let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                out.push((dir.file_name().to_string_lossy().into_owned(), name, path));
+                // Named under data/, wherever the install is, so a client finds it in its own
+                out.push((dir.file_name().to_string_lossy().into_owned(), name, Path::new("data/map").join(dir.file_name()).join(f.file_name())));
             }
         }
     }

@@ -76,6 +76,29 @@ fn report_load_time(took: std::time::Duration) {
 fn main() {
     let mut args = parse_args();
     let loading = Instant::now();
+    // The player's bindings and settings. A hidden run uses the defaults unless --config gives
+    // it a file, so it cannot change the player's file. The --exec lines come after, and their
+    // changes are saved like any other.
+    let hidden = args.screenshot.is_some() || args.dump;
+    let config_path = match &args.config {
+        Some(path) => Ok(path.clone()),
+        None if hidden => Err("a --screenshot or --dump run uses the defaults unless --config names a file".to_string()),
+        None => config::default_path(),
+    };
+    // The game's data, which the config can name
+    let saved = config_path.as_ref().ok().and_then(|p| config::saved_game_dir(p));
+    let game_dir = args.game_dir.as_ref().map(|d| std::path::absolute(d).unwrap_or_else(|_| d.clone()));
+    match rogue_reborn::gamedata::find_install(game_dir.as_deref(), saved.as_deref()) {
+        Ok(Some(dir)) => {
+            println!("reading the game from {}", dir.display());
+            rogue_reborn::gamedata::set_root(dir);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
     let Some((mut session, world)) = Session::start(&mut args) else { return };
     let level = session.level.clone();
     let level_radius = level_radius(&level);
@@ -93,18 +116,13 @@ fn main() {
     let mut toggles = Toggles::new(&args, level.planning_levels.levels.len());
     let mut console = crate::state::console(&mut toggles);
     let mut prompt = rogue_reborn::prompt::Prompt::default();
-    // The player's bindings and settings. A hidden run uses the defaults unless --config gives
-    // it a file, so it cannot change the player's file. The --exec lines come after, and their
-    // changes are saved like any other.
-    let hidden = args.screenshot.is_some() || args.dump;
-    let path = match &args.config {
-        Some(path) => Ok(path.clone()),
-        None if hidden => Err("a --screenshot or --dump run uses the defaults unless --config names a file".to_string()),
-        None => config::default_path(),
-    };
-    let mut config = ConfigFile::new(path);
+    let mut config = ConfigFile::new(config_path);
     let mut out = Vec::new();
     config.load(&mut console, &mut toggles, &mut out);
+    // --game-dir is remembered for the next time
+    if game_dir.is_some() {
+        config.game_dir = game_dir;
+    }
     for line in out {
         eprintln!("{line}");
         prompt.print(line);

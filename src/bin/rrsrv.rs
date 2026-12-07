@@ -73,13 +73,15 @@ struct Args {
     record: Option<PathBuf>,
     /// Play back a recording instead of serving
     check: Option<PathBuf>,
+    /// The game's install folder, the one with data/ in it
+    game_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Args {
     let mut a = Args {
         port: 27960, demo: false, map: None, level: None, npcs: demo::MAX_NPCS, max_players: 4, seed: 0x5eed,
         model: PathBuf::from("data/character/team_hrt/blue_M_a.CRP"), no_models: false, grenades: 3, duration: None, quiet: false, no_pvp: false, no_lag_compensation: false,
-        snapshot_rate: 60.0, sim_latency: 0.0, sim_jitter: 0.0, sim_loss: 0.0, record: None, check: None, teams: false, base_pair: None, no_friendly_fire: false,
+        snapshot_rate: 60.0, sim_latency: 0.0, sim_jitter: 0.0, sim_loss: 0.0, record: None, check: None, game_dir: None, teams: false, base_pair: None, no_friendly_fire: false,
         rounds: false, round_time: Some(ROUND_TIME), hosted: false, host_wait: None,
     };
     let mut it = std::env::args().skip(1);
@@ -88,6 +90,7 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--port" => a.port = value("--port").parse().unwrap_or_else(|_| usage("--port expects a number")),
             "--demo" => a.demo = true,
+            "--game-dir" => a.game_dir = Some(PathBuf::from(value("--game-dir"))),
             "--map" => a.map = Some(PathBuf::from(value("--map"))),
             "--level" => a.level = Some(value("--level")),
             "--npcs" => a.npcs = value("--npcs").parse().unwrap_or_else(|_| usage("--npcs expects a number")),
@@ -124,7 +127,7 @@ fn usage(problem: &str) -> ! {
     if !problem.is_empty() {
         eprintln!("rrsrv: {problem}");
     }
-    eprintln!("usage: rrsrv [--demo | --level NAME | --map PATH] [--port N] [--max-players N] [--npcs N] [--seed N]");
+    eprintln!("usage: rrsrv [--game-dir DIR] [--demo | --level NAME | --map PATH] [--port N] [--max-players N] [--npcs N] [--seed N]");
     eprintln!("             [--model FILE] [--no-models] [--grenades N] [--duration SECONDS] [--quiet] [--snapshot-rate HZ] [--no-pvp] [--no-lag-compensation]");
     eprintln!("             [--sim-latency MS] [--sim-jitter MS] [--sim-loss PERCENT]   (to make the connection worse)");
     eprintln!("             [--teams [--base-pair N] [--no-friendly-fire]] [--rounds [--round-time SECONDS, 0 for none]] [--record FILE]");
@@ -191,6 +194,14 @@ fn write(rec: Option<ServerRecording>, path: &Path) {
 fn main() {
     let args = parse_args();
     let build = option_env!("GIT_HASH").unwrap_or("unknown");
+    match rogue_reborn::gamedata::find_install(args.game_dir.as_deref(), None) {
+        Ok(Some(dir)) => {
+            println!("reading the game from {}", dir.display());
+            rogue_reborn::gamedata::set_root(dir);
+        }
+        Ok(None) => {}
+        Err(e) => usage(&e),
+    }
     if let Some(path) = &args.check {
         check(path);
     }

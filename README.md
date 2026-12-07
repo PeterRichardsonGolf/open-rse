@@ -33,9 +33,16 @@ In more detail:
 
 ## Game data
 
-The game's data is not included. Copy the `data/` folder from your game install into the
-repository root, next to `Cargo.toml`. [docs/development.md](docs/development.md) lists what
-each folder is used for and how to pack a single level.
+The game's data is not included. The game looks for your install in the usual places, or you
+can name it with `--game-dir`, which is then remembered:
+
+```
+cargo rdev --game-dir "C:\Program Files (x86)\Red Storm Entertainment\Rogue Spear"
+```
+
+A `data/` folder copied next to `Cargo.toml` is used before anything else.
+[docs/development.md](docs/development.md) lists what each folder is used for and how to pack a
+single level.
 
 ## Build
 

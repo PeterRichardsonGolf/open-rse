@@ -123,6 +123,9 @@ impl Session {
             if args.no_friendly_fire {
                 server_args.push("--no-friendly-fire".to_string());
             }
+            if let Some(dir) = rogue_reborn::gamedata::root() {
+                server_args.extend(["--game-dir".to_string(), dir.display().to_string()]);
+            }
             // rrsrv is beside rr
             let exe = std::env::current_exe().map(|e| e.with_file_name(format!("rrsrv{}", std::env::consts::EXE_SUFFIX)));
             match exe.map_err(anyhow::Error::from).and_then(|exe| HostedServer::start(&exe, &server_args, key, STARTUP)) {
