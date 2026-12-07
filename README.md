@@ -34,9 +34,8 @@ In more detail:
 ## Game data
 
 The game's data is not included. Copy the `data/` folder from your game install into the
-repository root, next to `Cargo.toml`. The two maps and two faces in the repository are not
-enough to see anything. [docs/development.md](docs/development.md) lists what each folder is
-used for and how to pack a single level.
+repository root, next to `Cargo.toml`. [docs/development.md](docs/development.md) lists what
+each folder is used for and how to pack a single level.
 
 ## Build
 
@@ -137,3 +136,8 @@ so a change can be compared with the build before it.
 .MAP and .RSB parsing credit to [RSE-file-formats](https://github.com/AlexKimov/RSE-file-formats)
 by Alexander Evdokimov. I adapted his 010 templates to Rust in 2023. As of 2026, frontier
 LLMs can work out all the critical game formats in minutes.
+
+## License
+
+The code is under the [0BSD license](LICENSE). See [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for
+the game and the work this builds on.
