@@ -74,6 +74,7 @@ Without the aliases: `cargo run --bin rr -- --level rm11`.
 | `--level NAME` | pick a level by name |
 | `--difficulty easy\|medium\|hard` | which terrorists the mission places |
 | `--gamma N` | brighten the 3D world (1.6 is a good start) |
+| `--fullscreen`, `--resolution WxH` | fill the screen, window size or screen mode (`1920x1080` or `1920,1080`) |
 | `--realistic-decals` | bullet holes with splinters, sparks and dust |
 | `--no-sound`, `--volume 0.0-1.0` | sound off, master volume |
 

@@ -4,8 +4,8 @@ use glfw::Context;
 use crate::args::Args;
 use crate::opengl::*;
 
-const WIDTH: i32 = 1280;
-const HEIGHT: i32 = 1024;
+const WIDTH: u32 = 1280;
+const HEIGHT: u32 = 1024;
 
 pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64, glfw::WindowEvent)>) {
     // Initialize GLFW. The portal drawing masks the screen with the stencil buffer, so ask
@@ -14,10 +14,27 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
     glfw.window_hint(glfw::WindowHint::StencilBits(Some(8)));
     glfw.window_hint(glfw::WindowHint::DepthBits(Some(24)));
     // A screenshot run draws into a window that never shows, so it doesn't cover the desktop
-    glfw.window_hint(glfw::WindowHint::Visible(args.screenshot.is_none() && !args.dump));
-    let (mut window, events) = glfw
-        .create_window(WIDTH as _, HEIGHT as _, "Wireframe Viewer", glfw::WindowMode::Windowed)
-        .expect("Failed to create GLFW window");
+    let hidden = args.screenshot.is_some() || args.dump;
+    glfw.window_hint(glfw::WindowHint::Visible(!hidden));
+    let title = "Wireframe Viewer";
+    let (mut window, events) = if args.fullscreen && !hidden {
+        glfw.with_primary_monitor(|glfw, monitor| {
+            let Some(monitor) = monitor else {
+                eprintln!("--fullscreen: no monitor found, so the game runs in a window");
+                let [w, h] = args.resolution.unwrap_or([WIDTH, HEIGHT]);
+                return glfw.create_window(w, h, title, glfw::WindowMode::Windowed);
+            };
+            // The monitor's own mode, unless --resolution asks for another
+            let mode = monitor.get_video_mode();
+            let [w, h] = args.resolution.or(mode.map(|m| [m.width, m.height])).unwrap_or([WIDTH, HEIGHT]);
+            glfw.window_hint(glfw::WindowHint::RefreshRate(mode.map(|m| m.refresh_rate)));
+            glfw.create_window(w, h, title, glfw::WindowMode::FullScreen(monitor))
+        })
+    } else {
+        let [w, h] = args.resolution.unwrap_or([WIDTH, HEIGHT]);
+        glfw.create_window(w, h, title, glfw::WindowMode::Windowed)
+    }
+    .expect("Failed to create GLFW window");
     window.make_current();
     {
         let mut stencil_bits = 0;
@@ -39,7 +56,8 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
 
     // OpenGL setup
     unsafe {
-        glViewport(0, 0, WIDTH, HEIGHT);
+        let (w, h) = window.get_framebuffer_size();
+        glViewport(0, 0, w, h);
         glClearColor(0.1, 0.1, 0.1, 1.0);
         glEnable(GL_DEPTH_TEST);
         glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);

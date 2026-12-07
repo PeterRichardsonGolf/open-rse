@@ -96,6 +96,10 @@ pub struct Args {
     pub anim_fps: Option<f32>,
     /// Frame rate cap (also turns vsync off)
     pub max_fps: Option<f32>,
+    /// Fill the primary monitor, at --resolution or the monitor's own mode
+    pub fullscreen: bool,
+    /// The window's size, or the screen mode with --fullscreen
+    pub resolution: Option<[u32; 2]>,
     pub anim_frame: Option<f32>,
     // Mission spawn point to use, counting from 1
     pub spawn: Option<usize>,
@@ -187,6 +191,19 @@ pub fn parse_gamma(value: Option<&str>) -> f32 {
     }
 }
 
+// "1920x1080" or "1920,1080"
+fn parse_resolution(value: Option<&str>) -> Option<[u32; 2]> {
+    let size = value.and_then(|v| {
+        let (w, h) = v.split_once(['x', 'X', ','])?;
+        let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+        (w > 0 && h > 0).then_some([w, h])
+    });
+    if size.is_none() {
+        eprintln!("--resolution expects WxH or W,H, such as 1920x1080, not {}", value.unwrap_or("nothing"));
+    }
+    size
+}
+
 pub fn parse_args() -> Args {
     parse(std::env::args().skip(1))
 }
@@ -256,6 +273,8 @@ fn parse(words: impl Iterator<Item = String>) -> Args {
             "--no-blink" => args.no_blink = true,
             "--eyes-closed" => args.eyes_closed = true,
             "--anim" => args.anim = it.next(),
+            "--fullscreen" => args.fullscreen = true,
+            "--resolution" => args.resolution = parse_resolution(it.next().as_deref()),
             "--max-fps" => args.max_fps = it.next().and_then(|v| v.parse().ok()).filter(|f: &f32| *f > 0.0),
             "--anim-fps" => args.anim_fps = it.next().and_then(|v| v.parse().ok()),
             "--third-person" => args.third_person = true,
@@ -349,6 +368,16 @@ fn parse(words: impl Iterator<Item = String>) -> Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resolution_is_w_by_h() {
+        assert_eq!(parse_resolution(Some("1920x1080")), Some([1920, 1080]));
+        assert_eq!(parse_resolution(Some("800X600")), Some([800, 600]));
+        assert_eq!(parse_resolution(Some("2560,1440")), Some([2560, 1440]));
+        for bad in [None, Some(""), Some("1920"), Some("0x600"), Some("ax600"), Some("800x600x2")] {
+            assert_eq!(parse_resolution(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_bad_gamma_falls_back_to_one() {
