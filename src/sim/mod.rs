@@ -676,7 +676,7 @@ impl Sim {
             characters,
             npcs,
             gunfire: crate::gfcm::read(std::path::Path::new("data/kit/gfcm.txt")).ok(),
-            reaches: std::fs::read_to_string("data/sound/soundvol.txt").map(|t| crate::sound::reaches(&t)).unwrap_or_default(),
+            reaches: crate::gamedata::read_to_string("data/sound/soundvol.txt").map(|t| crate::sound::reaches(&t)).unwrap_or_default(),
             noises: Vec::new(),
             nav: None,
         }

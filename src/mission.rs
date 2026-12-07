@@ -352,7 +352,7 @@ pub fn setting(difficulty_file: &Path) -> Setting {
     let stem = difficulty_file.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
     let level = ["Easy", "Med", "Hard"].iter().find_map(|d| stem.strip_suffix(d)).unwrap_or(&stem);
     let dir = difficulty_file.parent().unwrap_or(Path::new("."));
-    let text = crate::util::find_file(dir, level, "mis").and_then(|p| std::fs::read(p).ok())
+    let text = crate::util::find_file(dir, level, "mis").and_then(|p| crate::gamedata::read(p).ok())
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
     let mut setting = Setting::default();
     if let Some(v) = text.lines().find(|l| l.to_ascii_lowercase().contains("// max los distance")).and_then(|l| l.split("//").next()?.trim().parse().ok()) {
@@ -373,11 +373,11 @@ pub fn setting(difficulty_file: &Path) -> Setting {
 pub fn find(map_path: &Path, difficulty: Difficulty) -> Option<PathBuf> {
     let stem = map_path.file_stem()?.to_string_lossy().to_uppercase();
     let path = Path::new("data/mission").join(format!("{stem}{}.mdf", difficulty.suffix()));
-    path.exists().then_some(path)
+    crate::gamedata::resolve(&path)
 }
 
 pub fn read(path: &Path) -> Result<Vec<Team>> {
-    let bytes = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let bytes = crate::gamedata::read(path).with_context(|| format!("could not read {}", path.display()))?;
     parse(&String::from_utf8_lossy(&bytes)).with_context(|| format!("{}", path.display()))
 }
 
@@ -448,12 +448,12 @@ pub fn parse(text: &str) -> Result<Vec<Team>> {
 /// The sky model (`sky_night_rainy.qob`) the mission on the level at `map_path` names, if it has a sky
 pub fn sky(map_path: &Path) -> Option<String> {
     let want = map_path.file_name()?.to_string_lossy().to_lowercase();
-    for entry in std::fs::read_dir("data/mission").ok()?.flatten() {
+    for entry in crate::gamedata::read_dir("data/mission").ok()?.flatten() {
         let path = entry.path();
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mis")) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = crate::gamedata::read_to_string(&path) else { continue };
         let mut lines = text.lines();
         let quoted = |l: &str| l.split('"').nth(1).map(str::to_string);
         let Some(map) = lines.by_ref().find(|l| l.contains("// Map Filename")).and_then(quoted) else { continue };

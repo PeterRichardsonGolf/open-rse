@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
@@ -77,7 +76,7 @@ pub struct Model {
 
 /// Read a standalone model file
 pub fn read_model(filename: &Path) -> anyhow::Result<Model> {
-    let bytes = std::fs::read(filename).context("could not read model file")?;
+    let bytes = crate::gamedata::read(filename).context("could not read model file")?;
     let mut buf = Cursor::new(bytes);
     let magic = buf.read_cstring().context("model magic")?;
     ensure!(magic == b"BeginModel", "not a model file: '{}'", String::from_utf8_lossy(&magic));
@@ -115,7 +114,7 @@ pub fn object_room(name: &str) -> Option<u32> {
 }
 
 pub fn read(filename: &Path) -> anyhow::Result<Map> {
-    let file = File::open(filename).context("could not open MAP file")?;
+    let file = crate::gamedata::open(filename).context("could not open MAP file")?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf).context("failed to read MAP file")?;

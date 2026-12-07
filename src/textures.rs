@@ -19,7 +19,7 @@ pub fn load_character_texture(dir: &Path, material: &str) -> Option<u32> {
     let want = Path::new(material);
     let stem = want.file_stem()?.to_string_lossy().to_lowercase();
     let is_tga = is_tga(material);
-    let path = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+    let path = rogue_reborn::gamedata::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
         let ext = if is_tga { "tga" } else { "rsb" };
         p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
             && p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == stem)
@@ -86,7 +86,7 @@ pub fn resolve_texture_path(map_num: &str, material_filename: &str) -> Option<Pa
     let parent = rel.parent().unwrap_or(Path::new(""));
     let dirs: Vec<Vec<(String, PathBuf)>> = [Path::new("data").join("map").join(map_num).join(parent), Path::new("data").join("texture").join(parent)]
         .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .filter_map(|dir| rogue_reborn::gamedata::read_dir(dir).ok())
         .map(|entries| entries.flatten().map(|e| (e.file_name().to_string_lossy().to_lowercase(), e.path())).collect())
         .collect();
 

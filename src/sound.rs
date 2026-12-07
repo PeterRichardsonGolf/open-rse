@@ -9,7 +9,6 @@ use rodio::mixer::Mixer;
 use rodio::source::Zero;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source, SpatialPlayer};
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -153,7 +152,7 @@ impl Sound {
                 return None;
             }
         };
-        let volumes = std::fs::read_to_string(dir.join("soundvol.txt")).map(|t| parse_volumes(&t)).unwrap_or_default();
+        let volumes = crate::gamedata::read_to_string(dir.join("soundvol.txt")).map(|t| parse_volumes(&t)).unwrap_or_default();
         // The bus takes the device's own format, so nothing is converted twice
         let (bus, mixed) = rodio::mixer::mixer(device.config().channel_count(), device.config().sample_rate());
         // A mixer with nothing in it ends, which would end the bus: keep a silence playing in it
@@ -284,7 +283,7 @@ fn parse_volumes(text: &str) -> HashMap<String, Volume> {
 
 fn load_wav(path: &Path) -> Option<SamplesBuffer> {
     use rodio::Source;
-    let decoder = rodio::Decoder::try_from(File::open(path).ok()?).ok()?;
+    let decoder = rodio::Decoder::try_from(crate::gamedata::open(path).ok()?).ok()?;
     let (channels, rate) = (decoder.channels(), decoder.sample_rate());
     let samples: Vec<_> = decoder.collect();
     Some(SamplesBuffer::new(channels, rate, samples))

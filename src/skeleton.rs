@@ -68,7 +68,7 @@ fn u32_at(d: &[u8], o: usize) -> Result<u32> {
 }
 
 pub fn read(path: &std::path::Path) -> Result<Skeleton> {
-    let data = std::fs::read(path)
+    let data = crate::gamedata::read(path)
         .with_context(|| format!("could not read {}", path.display()))?;
     parse(&data)
 }

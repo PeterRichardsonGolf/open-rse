@@ -42,7 +42,7 @@ pub struct Definition {
 
 /// Read a level's `.ass` file; `None` if it does not exist
 pub fn read(path: &Path) -> Option<Definition> {
-    Some(parse(&std::fs::read_to_string(path).ok()?))
+    Some(parse(&crate::gamedata::read_to_string(path).ok()?))
 }
 
 pub fn parse(text: &str) -> Definition {

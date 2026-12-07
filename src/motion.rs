@@ -38,7 +38,7 @@ pub struct Motion {
 pub const MOTION_FPS: f32 = 32.55;
 
 pub fn read(path: &Path) -> Result<Motion> {
-    let data = std::fs::read(path)
+    let data = crate::gamedata::read(path)
         .with_context(|| format!("could not read {}", path.display()))?;
     parse(&data)
 }

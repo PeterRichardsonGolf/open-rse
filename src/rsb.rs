@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 
@@ -6,7 +5,7 @@ use anyhow::Context;
 use byteorder::{LE, ReadBytesExt};
 
 pub fn read(filename: &Path) -> anyhow::Result<Rsb> {
-    let file = File::open(filename).context("could not open RSB file")?;
+    let file = crate::gamedata::open(filename).context("could not open RSB file")?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf).context("failed to read RSB file")?;

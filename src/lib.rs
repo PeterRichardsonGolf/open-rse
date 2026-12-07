@@ -27,6 +27,7 @@ pub mod concussion;
 pub mod demo;
 pub mod sim;
 pub mod util;
+pub mod gamedata;
 pub mod recording;
 pub mod bytes;
 pub mod net;

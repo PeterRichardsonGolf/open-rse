@@ -72,7 +72,7 @@ fn words(text: &str) -> Vec<String> {
 }
 
 pub fn read(path: &Path) -> Result<Gunfire> {
-    let bytes = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let bytes = crate::gamedata::read(path).with_context(|| format!("could not read {}", path.display()))?;
     parse(&String::from_utf8_lossy(&bytes)).with_context(|| format!("{}", path.display()))
 }
 

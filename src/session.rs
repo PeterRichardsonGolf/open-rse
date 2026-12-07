@@ -224,7 +224,7 @@ impl Session {
         // built-in room has none, and --flat-light leaves them out.
         let lighting = (!args.flat_light && !args.demo).then(|| {
             let file = map_path.with_extension("dmp");
-            rogue_reborn::lighting::Lighting::new(if file.exists() {
+            rogue_reborn::lighting::Lighting::new(if rogue_reborn::gamedata::resolve(&file).is_some() {
                 dmp::read(&file).unwrap_or_else(|e| {
                     eprintln!("{e:#}");
                     dmp::Dmp::none()

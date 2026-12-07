@@ -10,7 +10,7 @@ use crate::collision::CollisionWorld;
 pub fn find_zone_spawn(map_path: &Path, zone: &str, world: &CollisionWorld) -> Option<[f32; 3]> {
     let stem = map_path.file_stem()?.to_string_lossy().to_uppercase();
     let mission = Path::new("data/mission").join(format!("{stem}_MUL.mis"));
-    let text = std::fs::read_to_string(mission).ok()?;
+    let text = crate::gamedata::read_to_string(mission).ok()?;
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let name = format!("\"ZONE_{stem}_{zone}\"");
     let at = lines.iter().position(|l| l.starts_with(&name))?;
@@ -55,13 +55,13 @@ fn missions_of(map_path: &Path) -> Vec<String> {
     let Some(map_name) = map_path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
         return Vec::new();
     };
-    let Ok(dir) = std::fs::read_dir("data/mission") else { return Vec::new() };
+    let Ok(dir) = crate::gamedata::read_dir("data/mission") else { return Vec::new() };
     let mut files: Vec<PathBuf> = dir.flatten().map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mis")))
         .collect();
     files.sort();
     files.into_iter().filter_map(|file| {
-        let text = String::from_utf8_lossy(&std::fs::read(&file).ok()?).into_owned();
+        let text = String::from_utf8_lossy(&crate::gamedata::read(&file).ok()?).into_owned();
         // The first quoted string in the file is the map filename
         let named = text.lines().map(str::trim).find_map(|l| {
             let rest = l.strip_prefix('"')?;
@@ -130,7 +130,7 @@ pub fn find_bases(map_path: &Path) -> Vec<BasePair> {
 /// The game's text for one of its string IDs (`ZONE_CSL_GROUP_1_DESC` is "Upper Floors"), from
 /// its English string table
 pub fn game_text(id: &str) -> Option<String> {
-    let bytes = std::fs::read("data/text/interface/english/r6_string_table.txt").ok()?;
+    let bytes = crate::gamedata::read("data/text/interface/english/r6_string_table.txt").ok()?;
     // Latin-1, as the game's fonts are
     let text: String = bytes.iter().map(|&b| b as char).collect();
     text.lines().find_map(|line| {
@@ -144,7 +144,7 @@ pub fn game_text(id: &str) -> Option<String> {
 /// mission file (`data/mission/*_MUL.mis`) whose map is `map`, the level's file
 pub fn mission_name(map: &str) -> Option<String> {
     let file = std::path::Path::new(map).file_name()?.to_string_lossy().to_lowercase();
-    std::fs::read_dir("data/mission").ok()?.flatten().find_map(|entry| {
+    crate::gamedata::read_dir("data/mission").ok()?.flatten().find_map(|entry| {
         let path = entry.path();
         let stem = path.file_name()?.to_string_lossy().to_lowercase();
         if !stem.ends_with("_mul.mis") {
@@ -152,7 +152,7 @@ pub fn mission_name(map: &str) -> Option<String> {
         }
         // Latin-1, as the string table is. The first quoted values are the map, its folder and
         // the mission's name in the string table.
-        let text: String = std::fs::read(&path).ok()?.iter().map(|&b| b as char).collect();
+        let text: String = crate::gamedata::read(&path).ok()?.iter().map(|&b| b as char).collect();
         let quoted: Vec<&str> = text.split('"').skip(1).step_by(2).take(3).collect();
         let [mis_map, _, name] = quoted.as_slice() else { return None };
         (mis_map.to_lowercase() == file).then(|| game_text(name)).flatten()
@@ -178,9 +178,9 @@ pub fn pick_index(n: usize, seed: Option<u64>) -> usize {
 // The name is the file name without .map, whatever its case.
 pub fn list_levels() -> Vec<(String, String, PathBuf)> {
     let mut out = Vec::new();
-    let Ok(dirs) = std::fs::read_dir("data/map") else { return out };
+    let Ok(dirs) = crate::gamedata::read_dir("data/map") else { return out };
     for dir in dirs.flatten().filter(|d| d.path().is_dir()) {
-        let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
+        let Ok(files) = crate::gamedata::read_dir(dir.path()) else { continue };
         for f in files.flatten() {
             let path = f.path();
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("map")) {

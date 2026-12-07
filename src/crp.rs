@@ -169,7 +169,7 @@ impl Crp {
 }
 
 pub fn read(path: &Path) -> Result<Crp> {
-    let data = std::fs::read(path)
+    let data = crate::gamedata::read(path)
         .with_context(|| format!("could not read {}", path.display()))?;
     parse(&data)
 }

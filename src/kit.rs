@@ -19,7 +19,7 @@ pub struct Kit {
 }
 
 pub fn read(kit: &Path) -> Result<Kit> {
-    let bytes = std::fs::read(kit).with_context(|| format!("could not read {}", kit.display()))?;
+    let bytes = crate::gamedata::read(kit).with_context(|| format!("could not read {}", kit.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     let (model, weapon) = parse(&text);
     let model = model.and_then(|(dir, name)| crate::util::find_file(&Path::new("data/character").join(dir), &name, "crp"));

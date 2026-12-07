@@ -59,7 +59,7 @@ impl TextureProperties {
 
     pub fn read(path: &Path) -> std::io::Result<Self> {
         // The file is Latin-1 like the rest of the data; the names that matter are ASCII
-        Ok(Self::parse(&String::from_utf8_lossy(&std::fs::read(path)?)))
+        Ok(Self::parse(&String::from_utf8_lossy(&crate::gamedata::read(path)?)))
     }
 
     pub fn parse(text: &str) -> Self {

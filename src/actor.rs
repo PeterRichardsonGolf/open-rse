@@ -59,7 +59,7 @@ impl Actor {
 }
 
 pub fn read(path: &Path) -> Result<Actor> {
-    let bytes = std::fs::read(path)
+    let bytes = crate::gamedata::read(path)
         .with_context(|| format!("could not read {}", path.display()))?;
     let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(parse(&id, &String::from_utf8_lossy(&bytes)))
@@ -132,7 +132,7 @@ pub fn parse(id: &str, text: &str) -> Actor {
 
 /// All actors in a directory, sorted by file name
 pub fn read_all(dir: &Path) -> Vec<Actor> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Ok(entries) = crate::gamedata::read_dir(dir) else { return Vec::new() };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("act")))
         .collect();
@@ -148,7 +148,7 @@ pub fn find_face_textures(dir: &Path, face: &str) -> Option<(PathBuf, Option<Pat
     let blink_stem = format!("{stem}_blink");
     let mut main = None;
     let mut blink = None;
-    for p in std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()) {
+    for p in crate::gamedata::read_dir(dir).ok()?.flatten().map(|e| e.path()) {
         if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rsb")) {
             continue;
         }

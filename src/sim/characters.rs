@@ -139,7 +139,7 @@ fn texture_dir(beside: &Path, texture: &str) -> PathBuf {
     let t = Path::new(texture);
     let stem = t.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
     let ext = if t.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga")) { "tga" } else { "rsb" };
-    let others = std::fs::read_dir("data/character").into_iter().flatten().flatten().map(|e| e.path());
+    let others = crate::gamedata::read_dir("data/character").into_iter().flatten().flatten().map(|e| e.path());
     std::iter::once(beside.to_path_buf()).chain(others)
         .find(|d| find_file(d, &stem, ext).is_some())
         .unwrap_or_else(|| beside.to_path_buf())

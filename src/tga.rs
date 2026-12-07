@@ -13,7 +13,7 @@ pub struct Tga {
 }
 
 pub fn read(path: &Path) -> Result<Tga> {
-    let d = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let d = crate::gamedata::read(path).with_context(|| format!("could not read {}", path.display()))?;
     parse(&d)
 }
 

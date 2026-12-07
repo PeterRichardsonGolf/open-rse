@@ -62,7 +62,7 @@ pub fn read_fdf(text: &str) -> Vec<FontDef> {
 impl Font {
     /// The font named `name` in `dir`'s `fonts.fdf`
     pub fn read(dir: &Path, name: &str) -> Result<Font> {
-        let fdf = std::fs::read(dir.join("fonts.fdf")).with_context(|| format!("no fonts.fdf in {}", dir.display()))?;
+        let fdf = crate::gamedata::read(dir.join("fonts.fdf")).with_context(|| format!("no fonts.fdf in {}", dir.display()))?;
         let defs = read_fdf(&String::from_utf8_lossy(&fdf));
         let Some(def) = defs.iter().find(|d| d.name.eq_ignore_ascii_case(name)) else { bail!("fonts.fdf has no font {name}") };
         if def.first != 32 {
@@ -70,7 +70,7 @@ impl Font {
         }
         // The fdf names a BMP, and the files are RSBs of the same name in any case
         let stem = Path::new(&def.file).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let file = std::fs::read_dir(dir)?.flatten().map(|e| e.path())
+        let file = crate::gamedata::read_dir(dir)?.flatten().map(|e| e.path())
             .find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == stem) && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rsb")))
             .with_context(|| format!("no {stem}.rsb in {}", dir.display()))?;
         let tex = rsb::read(&file)?;

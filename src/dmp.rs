@@ -113,7 +113,7 @@ fn light(buf: &mut Cursor<&[u8]>) -> Result<Option<Light>> {
 }
 
 pub fn read(path: &Path) -> Result<Dmp> {
-    let bytes = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let bytes = crate::gamedata::read(path).with_context(|| format!("could not read {}", path.display()))?;
     parse(&bytes).with_context(|| path.display().to_string())
 }
 

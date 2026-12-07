@@ -61,8 +61,21 @@ fn half_view_tan() -> f32 {
 /// wall flickered with no offset, so the first mode, which has one, is the default.
 pub const SPRITE_MODES: [&str; 3] = ["writes depth, offset toward the camera", "writes depth", "no depth writes"];
 
+// A level that takes longer than this to load is worth a warning
+const SLOW_LOAD: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn report_load_time(took: std::time::Duration) {
+    let secs = took.as_secs_f64();
+    if took > SLOW_LOAD {
+        eprintln!("warning: the level took {secs:.2} s to load");
+    } else {
+        println!("loaded the level in {secs:.2} s");
+    }
+}
+
 fn main() {
     let mut args = parse_args();
+    let loading = Instant::now();
     let Some((mut session, world)) = Session::start(&mut args) else { return };
     let level = session.level.clone();
     let level_radius = level_radius(&level);
@@ -110,6 +123,7 @@ fn main() {
     let player_ejector = assets.weapon_def.as_ref().and_then(casings::Ejector::of);
     let mut out = FrameOutput::new();
     let base_speed = 7.5;
+    report_load_time(loading.elapsed());
 
     while !window.should_close() {
         let mut controls = Controls { console: &mut console, prompt: &mut prompt, config: &mut config, toggles: &mut toggles, pview: &mut pview, pressed: &mut pressed, session: &mut session, window: &mut window };
