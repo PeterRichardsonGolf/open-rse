@@ -36,14 +36,23 @@ pub struct Params {
     /// Feet to top of head and to eye, crouched
     pub crouch_height: f32,
     pub crouch_eye_height: f32,
-    /// Largest ledge that can be walked up without jumping
+    /// Largest ledge that can be walked up without jumping. The original's is 61 (its mover
+    /// refuses a floor at or above the old feet plus 61, and its
+    /// walls only block where they rise more than 61 over the feet); here the body's lowest
+    /// sphere starts this high, which is the same rule for walls, and a floor up to this high
+    /// is stepped onto.
     pub step_up: f32,
-    /// Largest drop that is walked down (stairs) instead of fallen
+    /// Largest drop that is walked down (stairs) instead of fallen. The original has no such
+    /// limit: any drop falls under gravity, and a short one lands within a few ticks. Ours
+    /// snaps a short one so stairs go smoothly.
     pub step_down: f32,
     /// Steepest walkable slope, degrees from horizontal
     pub max_slope_deg: f32,
-    /// Units per second squared
+    /// Units per second squared: the original's 1960 (the fall speed gathers 1960 each second)
     pub gravity: f32,
+    /// Highest ledge the climb (`CollisionWorld::climb_target`) pulls the body up onto, about
+    /// chest height. The original has no climb; this one is ours.
+    pub climb_max: f32,
 }
 
 impl Default for Params {
@@ -54,10 +63,11 @@ impl Default for Params {
             eye_height: 165.0,
             crouch_height: 125.0,
             crouch_eye_height: 110.0,
-            step_up: 45.0,
+            step_up: 61.0,
             step_down: 45.0,
             max_slope_deg: 50.0,
-            gravity: 1800.0,
+            gravity: 1960.0,
+            climb_max: 130.0,
         }
     }
 }
@@ -136,7 +146,6 @@ const DOOR_FIT_EVERY: f32 = 10.0;
 const DOOR_SWEEP_STEPS: usize = 16;
 /// The flag on a group of an object's collision faces (`map::CollisionGroup::flags`) that leaves them
 /// out of the walls: the original's loader skips such a group when it reads a room's walls
-/// (RogueSpear.exe 0x55eeb0)
 const NO_WALLS: u32 = 2;
 /// The flag on a group of collision faces that bullets and grenades go through, whatever their
 /// material: rm05's netting wall in room 202 (its netting cage in room 316, the same texture,
@@ -481,6 +490,17 @@ impl CollisionWorld {
     /// The doors, in the order `set_door_open` takes them
     pub fn doors(&self) -> impl Iterator<Item = &crate::door::Door> {
         self.doors.iter().map(|d| &d.door)
+    }
+
+    /// The door whose leaf a bullet struck at `point`, on the side `normal` faces, as the doors
+    /// stand now: its number as `doors` counts
+    pub fn door_struck(&self, point: V3, normal: V3) -> Option<usize> {
+        const BACK: f32 = 2.0;
+        let from = [point[0] + normal[0] * BACK, point[1] + normal[1] * BACK, point[2] + normal[2] * BACK];
+        let dir = [-normal[0], -normal[1], -normal[2]];
+        self.doors.iter().position(|b| {
+            self.tris[b.range.clone()].iter().any(|t| crate::combat::ray_triangle(from, dir, t.a, t.b, t.c).is_some_and(|d| (d - BACK).abs() <= 0.75))
+        })
     }
 
     /// Body clearance from one door leaf, independent of the active room set.
@@ -889,6 +909,14 @@ impl CollisionWorld {
         self.hit(origin, dir, max_dist, BLASTS)
     }
 
+    /// What stops a shot a player fires, for a shooter that wants to know before it fires: as
+    /// `bullet_hit`, over every face of the level, except unbroken glass, which a bullet breaks
+    /// and goes on through
+    pub fn shot_hit(&self, origin: V3, dir: V3, max_dist: f32) -> Option<RayHit> {
+        let counts = |i: usize, t: &Tri| !self.glass_tris.contains(&i) && self.stops_rays(t);
+        self.nearest_where(origin, dir, max_dist, BULLETS, counts).map(|(dist, t)| self.ray_hit(dist, t, dir))
+    }
+
     /// What a bullet strikes as `bullet_hit` does, but among the faces of `rooms` only (and
     /// those of no room), whichever rooms are solid around the players: for a line between two
     /// places far from them (see `Visibility::rooms_along`)
@@ -984,13 +1012,30 @@ impl CollisionWorld {
         let max_sub = self.params.radius * 0.5;
         let n = ((dist / max_sub).ceil() as usize).max(1);
         for _ in 0..n {
+            let before = p.pos;
             p.pos[0] += d[0] / n as f32;
             p.pos[2] += d[1] / n as f32;
             self.push_out_of_walls(p);
+            // No floor anywhere below: the edge of the level, or a slit under its terrain (rm10's
+            // room 37), where a body would fall for ever. It stops there as at a wall, on its
+            // feet or in the air.
+            if self.bottomless(p.pos) && !self.bottomless(before) {
+                p.pos = before;
+                continue;
+            }
             self.settle_vertical(p, dt / n as f32);
             // Stepping up moves the body spheres, which can reveal new contacts
             self.push_out_of_walls(p);
         }
+    }
+
+    /// Whether there is no walkable floor at all below `feet` (within a step up), here or a
+    /// hair to either side: a seam between two floors' triangles is not a drop
+    fn bottomless(&self, feet: V3) -> bool {
+        const HAIR: f32 = 3.0;
+        let top = feet[1] + self.params.step_up;
+        [[0.0, 0.0], [HAIR, 0.0], [-HAIR, 0.0], [0.0, HAIR], [0.0, -HAIR]].iter()
+            .all(|o| self.ground_at(feet[0] + o[0], feet[2] + o[1], top).is_none())
     }
 
     fn settle_vertical(&self, p: &mut Player, dt: f32) {
@@ -1017,6 +1062,84 @@ impl CollisionWorld {
                 p.vel_y = 0.0;
                 p.on_ground = true;
             }
+        }
+    }
+
+    /// Where a climb from `p` toward `dir` (a unit step across the ground, as `step` takes it)
+    /// would put the feet, if there is a ledge to go up onto.
+    ///
+    /// The ledge is a walkable floor a body's reach ahead (one radius and a half) that is
+    /// above the step-up and no higher than `climb_max`. The body goes up the face, then over to
+    /// stand a radius in from the edge; that has to be clear of walls and of a ceiling too low
+    /// to stand under, with the body raised where it is, halfway, and at the end.
+    pub fn climb_target(&self, p: &Player, dir: [f32; 2]) -> Option<V3> {
+        let prm = &self.params;
+        let norm = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+        if !p.on_ground || norm < 1e-4 || (p.crouched && !self.room_to_stand(p)) {
+            return None;
+        }
+        let (ux, uz) = (dir[0] / norm, dir[1] / norm);
+        let ledge_at = |d: f32| {
+            let (x, z) = (p.pos[0] + ux * d, p.pos[2] + uz * d);
+            self.ground_at(x, z, p.pos[1] + prm.climb_max).filter(|&g| g - p.pos[1] >= prm.step_up).map(|g| [x, g, z])
+        };
+        // The edge: the nearest point ahead where a floor above the step-up begins
+        let mut d = 5.0;
+        let edge = loop {
+            if d > prm.radius * 1.5 {
+                return None;
+            }
+            if let Some(at) = ledge_at(d) {
+                break (d, at[1]);
+            }
+            d += 5.0;
+        };
+        let (edge_d, top) = edge;
+        let fits = |at: V3| {
+            let stand = Player { pos: at, vel_y: 0.0, on_ground: true, crouched: false };
+            self.wall_clearance(&stand) >= -0.5 && self.room_to_stand(&Player { crouched: true, ..stand })
+        };
+        // Raised where it stands: nothing across the way up
+        if !fits([p.pos[0], top, p.pos[2]]) {
+            return None;
+        }
+        [prm.radius, prm.radius * 0.5, 3.0].into_iter().find_map(|inward| {
+            let at = ledge_at(edge_d + inward).filter(|at| (at[1] - top).abs() < prm.step_up * 0.5)?;
+            let half = [(p.pos[0] + at[0]) * 0.5, top, (p.pos[2] + at[2]) * 0.5];
+            (fits(at) && fits(half)).then_some(at)
+        })
+    }
+
+    /// A thin wall across x at `z`, from the ground to `height`, for trying out what a body
+    /// does at an edge. Its face looks toward -z.
+    #[cfg(test)]
+    pub(crate) fn add_wall(&mut self, z: f32, height: f32, half: f32) {
+        let tri = |a, b, c| Tri { a, b, c, n: [0.0, 0.0, -1.0], off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 };
+        let (a, b, c, d) = ([-half, 0.0, z], [half, 0.0, z], [half, height, z], [-half, height, z]);
+        self.add_test_tris(vec![tri(a, b, c), tri(a, c, d)]);
+    }
+
+    /// A ledge: the wall of `add_wall` with a floor on top of it, `depth` units deep.
+    #[cfg(test)]
+    pub(crate) fn add_ledge(&mut self, z: f32, height: f32, half: f32, depth: f32) {
+        self.add_wall(z, height, half);
+        let tri = |a, b, c| Tri { a, b, c, n: [0.0, 1.0, 0.0], off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 };
+        let (a, b, c, d) = ([-half, height, z], [half, height, z], [half, height, z + depth], [-half, height, z + depth]);
+        self.add_test_tris(vec![tri(a, c, b), tri(a, d, c)]);
+    }
+
+    #[cfg(test)]
+    fn add_test_tris(&mut self, tris: Vec<Tri>) {
+        for t in tris {
+            let i = self.tris.len() as u32;
+            let lo = |k: usize| t.a[k].min(t.b[k]).min(t.c[k]);
+            let hi = |k: usize| t.a[k].max(t.b[k]).max(t.c[k]);
+            for r in self.row(lo(2))..=self.row(hi(2)) {
+                for c in self.col(lo(0))..=self.col(hi(0)) {
+                    self.cells[r * self.cols + c].push(i);
+                }
+            }
+            self.tris.push(t);
         }
     }
 
@@ -1772,7 +1895,10 @@ mod tests {
         let mut body = Player::new([32267.0, 33317.0, 34850.0]);
         for _ in 0..240 { world.step(&mut body, [0.0, 0.0], 1.0 / 60.0); }
         let floor = body.pos[1];
-        assert!(world.pane_bounds[pane][1] - floor > world.params.step_up);
+        // The sill is 60 high: a step in the original's rule (under 61), so the body is stepped
+        // out over it once the glass is gone (this was over a step at the old guess of 45)
+        let sill = world.pane_bounds[pane][1] - floor;
+        assert!(sill > 50.0 && sill < world.params.step_up, "sill {sill}");
         world.switch_off("02_glass");
         for _ in 0..120 { world.step(&mut body, [0.0, -10.0], 1.0 / 60.0); }
         assert!(body.pos[2] > 34727.0 + 20.0);
@@ -1797,6 +1923,55 @@ mod tests {
     fn no_floor_far_outside_the_map() {
         let Some(w) = load() else { return };
         assert_eq!(w.ground_at(-1.0e6, -1.0e6, 1.0e6), None);
+    }
+
+    /// Walking off the edge of the level, with no floor anywhere below, stops at the edge as at
+    /// a wall; walking off a ledge onto a floor below still drops onto it
+    #[test]
+    fn a_player_walks_off_a_ledge_but_not_off_the_edge_of_the_level() {
+        let mut w = CollisionWorld::flat_floor(0.0, 1000.0);
+        let mut p = Player::new([0.0, 0.0, 900.0]);
+        for _ in 0..120 {
+            w.step(&mut p, [0.0, 10.0], 1.0 / 60.0);
+        }
+        assert!(p.on_ground && p.pos[1] == 0.0 && p.pos[2] <= 1000.0 + 1.0, "{:?}", p.pos);
+        // A ledge 90 high (more than a step down) over z = -250 .. -50, open at its far edge
+        w.add_ledge(-250.0, 90.0, 300.0, 200.0);
+        let mut p = Player::new([0.0, 90.0, -150.0]);
+        for _ in 0..60 {
+            w.step(&mut p, [0.0, 10.0], 1.0 / 60.0);
+        }
+        assert!(p.on_ground && p.pos[1] == 0.0 && p.pos[2] > -50.0, "{:?}", p.pos);
+    }
+
+    /// A player fell out of rm10: in room 37 the slope's lower floor ends a little short of the
+    /// steep face above it, whose foot is 60 up, inside the height a body steps over. Walking at
+    /// the face from the lower floor took the player into the slit and under the terrain, where
+    /// there is no floor at all, and they fell for ever.
+    #[test]
+    fn on_rm10_the_player_does_not_walk_into_the_slit_under_room_37s_slope() {
+        let path = std::path::Path::new("data/map/rm10/rm10.map");
+        if !path.exists() {
+            return;
+        }
+        let w = CollisionWorld::from_map(&crate::map::read(path).unwrap(), Params::default());
+        let mut fell = Vec::new();
+        for (x, z) in [(37075.0, 34065.0), (37060.0, 34000.0), (37090.0, 33900.0), (37040.0, 33800.0)] {
+            for k in 0..8 {
+                let a = (135.0 + 15.0 * (k as f32 - 3.5)).to_radians();
+                let floor = w.ground_at(x, z, 32600.0).unwrap();
+                let mut p = Player::new([x, floor, z]);
+                let mut low = floor;
+                for _ in 0..240 {
+                    w.step(&mut p, [-a.sin() * 7.5, a.cos() * 7.5], 1.0 / 60.0);
+                    low = low.min(p.pos[1]);
+                }
+                if low < floor - 200.0 {
+                    fell.push(format!("from ({x}, {z}) heading {:.0}: fell to {low:.0}", a.to_degrees()));
+                }
+            }
+        }
+        assert!(fell.is_empty(), "{fell:#?}");
     }
 
     #[test]
@@ -1913,12 +2088,14 @@ mod tests {
     }
 
     #[test]
-    fn walks_off_the_edge_of_the_world_and_keeps_falling() {
+    fn stops_at_the_edge_of_the_world() {
         let Some(w) = load() else { return };
-        // There is a gap in rm11's floor a few hundred units south of the spawn
-        let end = walk(&w, grounded(&w), [0.0, 1.0], 120);
-        assert!(!end.on_ground);
-        assert!(end.pos[1] < 32000.0, "feet at {}", end.pos[1]);
+        // There is a gap in rm11's floor a few hundred units south of the spawn, with no floor
+        // below it: walking at it stops at its edge (it used to fall for ever)
+        let start = grounded(&w);
+        let end = walk(&w, start, [0.0, 1.0], 120);
+        assert!(end.on_ground, "{:?}", end.pos);
+        assert!((end.pos[1] - start.pos[1]).abs() < w.params.step_up, "feet at {}", end.pos[1]);
     }
 
     #[test]
@@ -1928,5 +2105,99 @@ mod tests {
         // mission lists y=32677, which is 10 units above the floor
         let g = w.ground_at(32660.7, 37435.0, 32677.0 + 100.0).expect("floor in courtyard");
         assert!((g - 32667.0).abs() < 1.0, "ground at {g}");
+    }
+
+    /// A floor with a wall across it at z = 60, `height` high, and (with `top`) a floor on it
+    fn step_world(height: f32, top: bool) -> CollisionWorld {
+        let mut w = CollisionWorld::flat_floor(0.0, 500.0);
+        if top { w.add_ledge(60.0, height, 200.0, 300.0) } else { w.add_wall(60.0, height, 200.0) }
+        w
+    }
+
+    fn walk_ahead(w: &CollisionWorld) -> Player {
+        let mut p = Player::new([0.0, 0.0, 0.0]);
+        p.on_ground = true;
+        walk(w, p, [0.0, 1.0], 40)
+    }
+
+    fn standing(z: f32) -> Player {
+        let mut p = Player::new([0.0, 0.0, z]);
+        p.on_ground = true;
+        p
+    }
+
+    #[test]
+    fn a_step_under_the_originals_61_is_walked_up_and_one_over_it_is_not() {
+        let up = walk_ahead(&step_world(58.0, true));
+        assert!(up.pos[2] > 100.0 && (up.pos[1] - 58.0).abs() < 0.01, "stopped at {:?}", up.pos);
+        let stuck = walk_ahead(&step_world(62.0, true));
+        assert!(stuck.pos[2] < 60.0 && stuck.pos[1] == 0.0, "went up to {:?}", stuck.pos);
+    }
+
+    #[test]
+    fn a_wall_at_most_61_high_does_not_block_and_a_62_high_one_does() {
+        let through = walk_ahead(&step_world(61.0, false));
+        assert!(through.pos[2] > 100.0, "held at {:?}", through.pos);
+        let held = walk_ahead(&step_world(62.0, false));
+        assert!(held.pos[2] < 60.0, "went through to {:?}", held.pos);
+    }
+
+    #[test]
+    fn a_fall_gathers_speed_at_the_originals_1960() {
+        let w = CollisionWorld::flat_floor(0.0, 500.0);
+        let mut p = Player::new([0.0, 1000.0, 0.0]);
+        let dt = 1.0 / 60.0;
+        for _ in 0..10 {
+            w.step(&mut p, [0.0, 0.0], dt);
+        }
+        // The speed gathers a tick before the feet move on it: 1 + 2 + ... + 10 ticks of it
+        let fallen = 1960.0 * dt * dt * 55.0;
+        assert!((1000.0 - p.pos[1] - fallen).abs() < 0.01, "feet at {}", p.pos[1]);
+        for _ in 0..60 {
+            w.step(&mut p, [0.0, 0.0], dt);
+        }
+        assert!(p.on_ground && p.pos[1] == 0.0);
+    }
+
+    #[test]
+    fn the_climb_finds_a_ledge_above_a_step_and_within_chest_height() {
+        let w = step_world(90.0, true);
+        let to = w.climb_target(&standing(30.0), [0.0, 1.0]).expect("a 90-high ledge is climbed");
+        assert!((to[1] - 90.0).abs() < 0.01 && to[2] > 60.0 && to[2] < 130.0, "{to:?}");
+        // A step is walked, and a ledge over chest height or a bare wall is not for climbing
+        assert!(step_world(58.0, true).climb_target(&standing(30.0), [0.0, 1.0]).is_none());
+        assert!(step_world(140.0, true).climb_target(&standing(30.0), [0.0, 1.0]).is_none());
+        assert!(step_world(90.0, false).climb_target(&standing(30.0), [0.0, 1.0]).is_none());
+        // Nothing within a body's reach, or facing away from it
+        assert!(w.climb_target(&standing(-80.0), [0.0, 1.0]).is_none());
+        assert!(w.climb_target(&standing(30.0), [0.0, -1.0]).is_none());
+        // Not from the air
+        let mut falling = standing(30.0);
+        falling.on_ground = false;
+        assert!(w.climb_target(&falling, [0.0, 1.0]).is_none());
+    }
+
+    #[test]
+    fn the_climb_is_refused_through_a_wall_above_the_ledge_and_under_a_low_ceiling() {
+        let mut walled = step_world(90.0, true);
+        walled.add_wall(75.0, 300.0, 200.0);
+        assert!(walled.climb_target(&standing(30.0), [0.0, 1.0]).is_none());
+        // A ceiling 150 over the ledge leaves no room to stand up on it
+        let mut low = step_world(90.0, true);
+        let tri = |a, b, c| Tri { a, b, c, n: [0.0, -1.0, 0.0], off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 };
+        let (a, b, c, d) = ([-200.0, 240.0, 60.0], [200.0, 240.0, 60.0], [200.0, 240.0, 360.0], [-200.0, 240.0, 360.0]);
+        low.add_test_tris(vec![tri(a, b, c), tri(a, c, d)]);
+        assert!(low.climb_target(&standing(30.0), [0.0, 1.0]).is_none());
+    }
+
+    #[test]
+    fn the_climb_wants_a_floor_that_can_be_stood_on() {
+        let mut w = CollisionWorld::flat_floor(0.0, 500.0);
+        w.add_wall(60.0, 90.0, 200.0);
+        // A top that slopes up away from the wall at 60 degrees
+        let tri = |a, b, c| Tri { a, b, c, n: [0.0, 0.5, -0.866], off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 };
+        let (a, b, c, d) = ([-200.0, 90.0, 60.0], [200.0, 90.0, 60.0], [200.0, 300.0, 180.0], [-200.0, 300.0, 180.0]);
+        w.add_test_tris(vec![tri(a, b, c), tri(a, c, d)]);
+        assert!(w.climb_target(&standing(30.0), [0.0, 1.0]).is_none());
     }
 }

@@ -1,0 +1,16 @@
+id = "doors"
+feature = "Doors"
+
+# A shotgun round that hits the knob of a shut door swings it open at once, the original's door breaching.
+# The knob is the small metal fitting of the door's model. A hit anywhere else on the leaf, or from another gun,
+# does nothing. Training: door breaching (m00).
+
+[[test]]
+id = "shotgun-breach"
+rev = 1
+title = "A shotgun round at the doorknob breaches the door"
+check = ["Fire at the knob: the door swings wide open", "Fire at the middle of the leaf: it stays shut"]
+level = "demolitions_area"
+mission = "m00_fm_door_breaching"
+free_play = true
+steps = ["terrorists none", "pos 33297,32777,31800 0", "god on", "console arm shotgun", "wait 0.5", "look 33297,32887,31992", "wait 0.5", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 1.5"]

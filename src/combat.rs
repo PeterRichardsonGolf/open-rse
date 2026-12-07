@@ -101,8 +101,8 @@ fn low(stance: Option<Stance>) -> bool {
     matches!(stance, Some(Stance::Kneel | Stance::Cower | Stance::Squat))
 }
 
-/// Name of the motion a character flinches with when a hit wounds it, as the original picks it
-/// (0x5ca760). On its feet, a hit on a limb has that limb's, and any other the one for the side
+/// Name of the motion a character flinches with when a hit wounds it, as the original picks it.
+/// On its feet, a hit on a limb has that limb's, and any other the one for the side
 /// the shot came from. Low, it has the one for the side; sitting, one of its own; in a chair or
 /// slouched, none. (Its `thiu_` motions, which fall to the ground, are for being incapacitated.)
 pub fn hit_reaction(part: BodyPart, from: Facing, how: Posture) -> Option<&'static str> {
@@ -130,7 +130,7 @@ pub fn hit_reaction(part: BodyPart, from: Facing, how: Posture) -> Option<&'stat
     })
 }
 
-/// Name of the motion a character shot dead falls with, as the original picks one (0x5c9940).
+/// Name of the motion a character shot dead falls with, as the original picks one.
 /// Resting in a stance, it falls from it by the side the shot came from. Sitting or low, it
 /// falls by the side too, `roll` varying some. On its feet, a hit on a limb falls with that
 /// limb's, as does one in ten of the others with the one for the part hit and the side; the
@@ -192,7 +192,7 @@ fn fall_motion(part: BodyPart, from: Facing) -> &'static str {
 
 /// Name of the motion a character killed by a blast falls with: thdu_e1 for one in front or on
 /// the left, and thdu_e2, thrown forward, for one behind or on the right. Low, it is the other
-/// way round with thdc_e1 and thdc_e2 (0x5c9940).
+/// way round with thdc_e1 and thdc_e2.
 pub fn blast_death_motion(from: Facing, how: Posture) -> &'static str {
     let near = matches!(from, Facing::Front | Facing::Left);
     match (low(how.stance), near) {
@@ -433,6 +433,18 @@ impl Health {
 }
 
 impl Health {
+    /// Hurt by an explosion that does what `effect` says (see `ecm`): a wound's share, or all
+    /// of their health for incapacitating or killing them. Nothing at all is `Ignored`.
+    pub fn apply_explosion(&mut self, effect: crate::gfcm::Effect, from: Facing, now: f32, how: Posture) -> HitResult {
+        use crate::gfcm::Effect;
+        let damage = match effect {
+            Effect::Nothing => return HitResult::Ignored,
+            Effect::Wounded => self.wound,
+            Effect::Incapacitated | Effect::Dead => self.hp,
+        };
+        self.apply_blast(damage, from, now, how)
+    }
+
     /// Hurt by a blast for `damage` health, thrown `from` the side the blast came
     pub fn apply_blast(&mut self, damage: f32, from: Facing, now: f32, how: Posture) -> HitResult {
         if self.is_dead() {
@@ -474,6 +486,20 @@ mod tests {
         assert_eq!(h.state, NpcState::Dead { motion: "thdu_e2", start: 2.0 });
         assert!(h.is_dead());
         assert_eq!(h.apply_blast(100.0, Facing::Back, 3.0, Posture::default()), HitResult::Ignored);
+    }
+
+    #[test]
+    fn an_explosion_wounds_by_a_share_and_incapacitates_or_kills_outright() {
+        use crate::gfcm::Effect;
+        let mut h = Health::new();
+        assert_eq!(h.apply_explosion(Effect::Nothing, Facing::Front, 1.0, Posture::default()), HitResult::Ignored);
+        assert_eq!(h.hp, 100.0);
+        assert_eq!(h.apply_explosion(Effect::Wounded, Facing::Front, 1.0, Posture::default()), HitResult::Injured);
+        assert_eq!(h.hp, 100.0 - h.wound);
+        assert_eq!(h.apply_explosion(Effect::Incapacitated, Facing::Back, 2.0, Posture::default()), HitResult::Killed);
+        assert!(h.is_dead());
+        let mut h = Health::new();
+        assert_eq!(h.apply_explosion(Effect::Dead, Facing::Back, 2.0, Posture::default()), HitResult::Killed);
     }
 
     #[test]

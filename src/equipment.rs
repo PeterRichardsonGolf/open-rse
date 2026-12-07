@@ -1,0 +1,434 @@
+//! Equipment files (`data/kit/*.eq`): what a kit's items are. Only the grenade-type ones are
+//! read here (the others are kits, charges and sensors).
+//!
+//! A file is one value to a line, `//` starting a comment: the name's key in the text file, the
+//! simulation name, the type, the encumbrance, three bitmaps (inventory, icon, count), the
+//! reticle's name, the model's file and the explosion class. Grenades are the type `Grenade`;
+//! `ex_flash.eq` is `"Flashbang"` with the class `"Flashbang"`, `ex_frag.eq` is `"FragGrenade"`
+//! with the class `"Grenade"`, and `ex_smoke.eq` is `"SmokeGrenade"` with the class `"Grenade"`
+//! too, so by its file a smoke grenade goes off as a frag does.
+
+use std::path::Path;
+use std::rc::Rc;
+
+/// What a grenade does when it goes off
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Blast: kills close in, hurts further out (the explosion class "Grenade")
+    Frag,
+    /// A flash and a bang: blinds and deafens, harms no one (the explosion class "Flashbang")
+    Flashbang,
+}
+
+impl Class {
+    pub fn from_name(name: &str) -> Class {
+        if name.eq_ignore_ascii_case("flashbang") { Class::Flashbang } else { Class::Frag }
+    }
+}
+
+/// A grenade-type item
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrenadeDef {
+    /// The simulation name, as "FragGrenade"
+    pub name: String,
+    /// The model's file in `data/model`, as the item's file names it: "grenade.sob". (A `.qob` of
+    /// the same name is only the flat picture of it.)
+    pub model: String,
+    pub class: Class,
+    /// The item's explosion class, a record of `ecm.txt`: "Grenade" or "Flashbang"
+    pub explosion: String,
+    pub encumbrance: u32,
+}
+
+impl GrenadeDef {
+    /// The frag grenade, for a player whose plan gives them none
+    pub fn frag() -> GrenadeDef {
+        GrenadeDef { name: "FragGrenade".to_string(), model: "grenade.sob".to_string(), class: Class::Frag, explosion: "Grenade".to_string(), encumbrance: 5 }
+    }
+
+    /// The smoke grenade, as `ex_smoke.eq` has it: the class "Grenade", the frag's
+    pub fn smoke() -> GrenadeDef {
+        GrenadeDef { name: "SmokeGrenade".to_string(), model: "rsw_smokegrenade.qob".to_string(), class: Class::Frag, explosion: "Grenade".to_string(), encumbrance: 5 }
+    }
+
+    /// The flashbang, as `ex_flash.eq` has it
+    pub fn flashbang() -> GrenadeDef {
+        GrenadeDef { name: "Flashbang".to_string(), model: "flashbang.sob".to_string(), class: Class::Flashbang, explosion: "Flashbang".to_string(), encumbrance: 5 }
+    }
+
+    /// What a snapshot carries of a grenade in the air: 0 frag, 1 flashbang, 2 smoke
+    pub fn wire_kind(def: Option<&GrenadeDef>) -> u8 {
+        match def {
+            Some(d) if d.is_smoke() => 2,
+            Some(d) if d.class == Class::Flashbang => 1,
+            _ => 0,
+        }
+    }
+
+    /// The grenade a snapshot's kind byte names (anything unknown is the frag)
+    pub fn from_wire_kind(kind: u8) -> GrenadeDef {
+        match kind {
+            1 => GrenadeDef::flashbang(),
+            2 => GrenadeDef::smoke(),
+            _ => GrenadeDef::frag(),
+        }
+    }
+
+    /// The `ecm.txt` record this item goes off as
+    pub fn class_name(&self) -> &str {
+        &self.explosion
+    }
+
+    /// A smoke grenade: by its file it explodes as a frag does (class "Grenade")
+    pub fn is_smoke(&self) -> bool {
+        self.name.eq_ignore_ascii_case("SmokeGrenade")
+    }
+
+    /// The name as the screen shows it: "FRAG GRENADE", "FLASHBANG"
+    pub fn label(&self) -> String {
+        let mut out = String::new();
+        for (i, c) in self.name.chars().enumerate() {
+            if i > 0 && c.is_uppercase() {
+                out.push(' ');
+            }
+            out.push(c.to_ascii_uppercase());
+        }
+        out
+    }
+}
+
+/// The values of a file's lines: quoted or bare, comments gone, blank lines skipped
+fn values(text: &str) -> Vec<String> {
+    text.lines().filter_map(|l| {
+        let l = l.split("//").next().unwrap_or("").trim();
+        if l.is_empty() {
+            return None;
+        }
+        Some(match l.strip_prefix('"') {
+            Some(rest) => rest.split('"').next().unwrap_or("").to_string(),
+            None => l.split_whitespace().next().unwrap_or("").to_string(),
+        })
+    }).collect()
+}
+
+/// The grenade a file describes, or none if its type is not `Grenade`
+pub fn parse(text: &str) -> Option<GrenadeDef> {
+    let v = values(text);
+    if !v.get(2)?.eq_ignore_ascii_case("grenade") {
+        return None;
+    }
+    let model = v.get(8)?;
+    Some(GrenadeDef {
+        name: v.get(1)?.clone(),
+        model: model.clone(),
+        class: Class::from_name(v.get(9)?),
+        explosion: v.get(9)?.clone(),
+        encumbrance: v.get(3)?.parse().ok()?,
+    })
+}
+
+/// What a non-grenade item is, by the file's type and its simulation name
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    /// "HeartbeatSensor": shows the heartbeats of those in range
+    HeartbeatSensor,
+    /// "HeartbeatSensorJammer": hides the carrier's own heartbeat from the enemy's
+    SensorJammer,
+    /// "Demolitions Kit": disarms and plants explosives
+    DemolitionsKit,
+    /// "Electronics Kit": bugs, cameras, security panels and files
+    ElectronicsKit,
+    /// "LockPick Kit": opens a locked door
+    LockpickKit,
+    /// The type `Binocular`: a zoom view
+    Binoculars,
+    /// The type "Remote Charge"
+    Charge(ChargeKind),
+    /// The type `DropItem`: a decoy or a remote sensor put down on the floor
+    Drop,
+}
+
+/// The remote charges, by simulation name
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChargeKind {
+    /// "BreachingCharge": on a door
+    Breaching,
+    /// "C4": on any surface
+    C4,
+    /// "Claymore Mine": on any surface, goes off at those who pass in front of it
+    Claymore,
+    /// "Proximity Mine": on the floor, goes off at those who come near
+    Proximity,
+}
+
+/// An item that is not a grenade, a gun or armor: one of the kit's gadgets (`ex_*.eq`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemDef {
+    /// The text file's key for the name: "ST_EQP_HBSENSOR"
+    pub key: String,
+    /// The simulation name: "HeartbeatSensor"
+    pub name: String,
+    /// The file's type: "Special", "Remote Charge", "DropItem" or "Binocular"
+    pub type_name: String,
+    pub kind: ItemKind,
+    pub encumbrance: u32,
+    /// The inventory bitmap, `ex_hbsensor_inv.rsb`, then the icon bitmap, `act_inv_hb.rsb`
+    pub inventory: String,
+    pub icon: String,
+    pub reticle: String,
+    /// The model of a charge or a dropped item: "breach_charge.qob"
+    pub model: Option<String>,
+    /// The record of `ecm.txt` a charge goes off as: "Breaching Charge"
+    pub explosion: Option<String>,
+    /// The binoculars' zoom multipliers, in the order of zooming in
+    pub zooms: Vec<f32>,
+}
+
+impl ItemDef {
+    /// The name as the screen shows it, from the text file's key (`texts`) or else the
+    /// simulation name, in capitals: "HEARTBEAT SENSOR"
+    pub fn label(&self, texts: &std::collections::HashMap<String, String>) -> String {
+        texts.get(&self.key).filter(|t| !t.is_empty()).map_or_else(|| self.name.clone(), |t| t.clone()).to_ascii_uppercase()
+    }
+}
+
+fn kind_of(type_name: &str, name: &str) -> Option<ItemKind> {
+    let n = name.to_ascii_lowercase();
+    Some(match type_name.to_ascii_lowercase().as_str() {
+        "binocular" => ItemKind::Binoculars,
+        "dropitem" => ItemKind::Drop,
+        "remote charge" => ItemKind::Charge(if n.contains("breach") {
+            ChargeKind::Breaching
+        } else if n.contains("claymore") {
+            ChargeKind::Claymore
+        } else if n.contains("prox") {
+            ChargeKind::Proximity
+        } else {
+            ChargeKind::C4
+        }),
+        "special" => match n.as_str() {
+            "heartbeatsensor" => ItemKind::HeartbeatSensor,
+            "heartbeatsensorjammer" => ItemKind::SensorJammer,
+            "demolitions kit" => ItemKind::DemolitionsKit,
+            "electronics kit" => ItemKind::ElectronicsKit,
+            "lockpick kit" => ItemKind::LockpickKit,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// The gadget a file describes, or none if its type is `Grenade`, armor, a weapon or unknown
+pub fn parse_item(text: &str) -> Option<ItemDef> {
+    let v = values(text);
+    let type_name = v.get(2)?.clone();
+    let kind = kind_of(&type_name, v.get(1)?)?;
+    let get = |i: usize| v.get(i).cloned();
+    // Specials have no count bitmap, so their reticle is a line earlier; binoculars have the
+    // reticle, then how many zooms and the zooms
+    let (reticle, model, explosion, zooms) = match kind {
+        ItemKind::Binoculars => {
+            let n: usize = get(7).and_then(|n| n.parse().ok()).unwrap_or(0);
+            (get(6)?, None, None, (0..n).filter_map(|k| get(8 + k)?.parse().ok()).collect())
+        }
+        ItemKind::HeartbeatSensor | ItemKind::SensorJammer | ItemKind::DemolitionsKit | ItemKind::ElectronicsKit | ItemKind::LockpickKit => (get(6)?, None, None, Vec::new()),
+        ItemKind::Charge(_) | ItemKind::Drop => (get(7)?, get(8), get(9), Vec::new()),
+    };
+    Some(ItemDef {
+        key: v.first()?.clone(),
+        name: v.get(1)?.clone(),
+        type_name,
+        kind,
+        encumbrance: v.get(3)?.parse().ok()?,
+        inventory: get(4)?,
+        icon: get(5)?,
+        reticle,
+        model,
+        explosion,
+        zooms,
+    })
+}
+
+/// A plan's equipment lines with a file listed twice added up, in the plan's order
+fn merged(equipment: &[(String, u32)]) -> Vec<(String, u32)> {
+    let mut merged: Vec<(String, u32)> = Vec::new();
+    for (file, count) in equipment {
+        match merged.iter_mut().find(|(f, _)| f.eq_ignore_ascii_case(file)) {
+            Some(m) => m.1 += count,
+            None => merged.push((file.clone(), *count)),
+        }
+    }
+    merged
+}
+
+/// The gadgets among a kit's equipment (sensors, kits, charges, binoculars, drop items) with how
+/// many of each, in the plan's order. Grenades, armor and files that cannot be read are left out.
+pub fn read_items(dir: &Path, equipment: &[(String, u32)]) -> Vec<(Rc<ItemDef>, u32)> {
+    merged(equipment).iter().filter_map(|(file, count)| {
+        let path = [dir.join(file), dir.join(file.to_ascii_lowercase())].into_iter().find(|p| p.exists())?;
+        let def = parse_item(&String::from_utf8_lossy(&std::fs::read(path).ok()?))?;
+        Some((Rc::new(def), *count))
+    }).collect()
+}
+
+/// The grenade-type items among a kit's equipment (file names with how many of each, as a plan
+/// gives them), in the plan's order. Other items, and files that cannot be read, are left out.
+pub fn read_grenades(dir: &Path, equipment: &[(String, u32)]) -> Vec<(Rc<GrenadeDef>, u32)> {
+    // A plan may list a file twice (`"ex_flash.eq" 3` on two lines): they add up
+    let mut merged: Vec<(String, u32)> = Vec::new();
+    for (file, count) in equipment {
+        match merged.iter_mut().find(|(f, _)| f.eq_ignore_ascii_case(file)) {
+            Some(m) => m.1 += count,
+            None => merged.push((file.clone(), *count)),
+        }
+    }
+    merged.iter().filter_map(|(file, count)| {
+        let path = [dir.join(file), dir.join(file.to_ascii_lowercase())].into_iter().find(|p| p.exists())?;
+        let def = parse(&String::from_utf8_lossy(&std::fs::read(path).ok()?))?;
+        Some((Rc::new(def), *count))
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FLASH: &str = "ST_EQP_FLASHBANG\t// Position of name text in localization file\n\"Flashbang\"\t\t// Simulation name\nGrenade\t\t\t// Type\n5\t\t\t// Encumberance\n\"ex_flash_inv.rsb\"\n\"act_inv_flash.rsb\"\n\"longclip.rsb\"\n\"grenade\"\t\t// Reticule Type Name\n\"flashbang.sob\"\t\t// Model filename\n\"Flashbang\"\t\t// Explosion Class\t\n";
+    const FRAG: &str = "ST_EQP_FRAG_GRENADE\n\"FragGrenade\"\nGrenade\n5\n\"a\"\n\"b\"\n\"c\"\n\"grenade\"\n\"grenade.sob\"\n\"Grenade\"\n";
+    const KIT: &str = "ST_EQP_LOCKPICK_KIT\n\"LockPick Kit\"\nSpecial\n20\n\"a\"\n\"b\"\n\"none\"\n";
+    const CHARGE: &str = "ST_EQP_C4\n\"C4\"\n\"Remote Charge\"\n10\n\"a\"\n\"b\"\n\"c\"\n\"grenade\"\n\"c4.rob\"\n\"C4\"\n";
+
+    const HB: &str = "ST_EQP_HBSENSOR\t\t\t// Position of name text in localization file\n\"HeartbeatSensor\"\t\t// Simulation name\nSpecial\t\t\t\t// Type\n20\n\"ex_hbsensor_inv.rsb\"\n\"act_inv_hb.rsb\"\n\"original cross\"\n";
+    const BINOC: &str = "ST_EQP_BINOCULARS\n\"Binoculars\"\nBinocular\n20\n\"ex_binoculars_inv.rsb\"\n\"act_inv_binoc.rsb\"\n\"binocular\"\n2\t\t// Number zoom multipliers\n// List of zoom multipliers in order of zooming out.\n4.0\n8.0\n\n";
+    const BREACH: &str = "ST_EQP_BREACHING_CHARGE\n\"BreachingCharge\"\n\"Remote Charge\"\n30\n\"ex_breach_inv.rsb\"\n\"act_inv_breach.rsb\"\n\"longclip.rsb\"\n\"grenade\"\n\"breach_charge.qob\"\n\"Breaching Charge\"";
+    const PUCK: &str = "ST_EQP_FALSE_HBPUCK\n\"RemoteFakeHeartbeatPuck\"\n\"DropItem\"\n10\n\"ex_falsehbpuck_inv.rsb\"\n\"act_inv_falsehbpuck.rsb\"\n\"longclip.rsb\"\n\"none\"\n\"hbpuck.sob\"\n";
+
+    #[test]
+    fn a_special_file_has_no_count_bitmap_so_its_reticle_is_the_seventh_value() {
+        let d = parse_item(HB).unwrap();
+        assert_eq!((d.kind, d.name.as_str(), d.encumbrance, d.inventory.as_str(), d.icon.as_str(), d.reticle.as_str()), (ItemKind::HeartbeatSensor, "HeartbeatSensor", 20, "ex_hbsensor_inv.rsb", "act_inv_hb.rsb", "original cross"));
+        assert!(d.model.is_none() && d.explosion.is_none());
+    }
+
+    #[test]
+    fn binoculars_list_their_zooms() {
+        let d = parse_item(BINOC).unwrap();
+        assert_eq!((d.kind, d.reticle.as_str(), d.zooms.clone()), (ItemKind::Binoculars, "binocular", vec![4.0, 8.0]));
+    }
+
+    #[test]
+    fn a_charge_has_a_model_and_an_explosion_class() {
+        let d = parse_item(BREACH).unwrap();
+        assert_eq!(d.kind, ItemKind::Charge(ChargeKind::Breaching));
+        assert_eq!((d.model.as_deref(), d.explosion.as_deref()), (Some("breach_charge.qob"), Some("Breaching Charge")));
+        let p = parse_item(PUCK).unwrap();
+        assert_eq!((p.kind, p.model.as_deref(), p.explosion), (ItemKind::Drop, Some("hbpuck.sob"), None));
+    }
+
+    #[test]
+    fn grenades_armor_and_unknown_specials_are_not_gadgets() {
+        assert!(parse_item(FLASH).is_none() && parse_item(FRAG).is_none());
+        assert!(parse_item("RSS_NONE\n\"\"\nBodyArmor\n180\n").is_none());
+        assert!(parse_item("").is_none());
+    }
+
+    #[test]
+    fn the_data_gadgets_all_read_with_their_kinds() {
+        let dir = Path::new("data/kit");
+        if !dir.join("ex_hbsensor.eq").exists() {
+            return;
+        }
+        let want = [("ex_hbsensor.eq", ItemKind::HeartbeatSensor), ("ex_hbsensorjammer.eq", ItemKind::SensorJammer), ("ex_demokit.eq", ItemKind::DemolitionsKit),
+            ("ex_eleckit.eq", ItemKind::ElectronicsKit), ("ex_lockkit.eq", ItemKind::LockpickKit), ("ex_binoculars.eq", ItemKind::Binoculars),
+            ("ex_breach.eq", ItemKind::Charge(ChargeKind::Breaching)), ("ex_c4.eq", ItemKind::Charge(ChargeKind::C4)),
+            ("ex_claymore.eq", ItemKind::Charge(ChargeKind::Claymore)), ("ex_proximitymine.eq", ItemKind::Charge(ChargeKind::Proximity)),
+            ("ex_falsehbpuck.eq", ItemKind::Drop), ("ex_sahbsensor.eq", ItemKind::Drop)];
+        for (file, kind) in want {
+            let got = read_items(dir, &[(file.to_string(), 1)]);
+            assert_eq!(got.first().map(|(d, _)| d.kind), Some(kind), "{file}");
+        }
+        // Grenades, armor and the dummy magazine file are not gadgets
+        let none = read_items(dir, &[("ex_flash.eq", 3), ("medium_grey.eq", 1), ("ex_primmags.eq", 1)].map(|(f, n)| (f.to_string(), n)));
+        assert!(none.is_empty());
+        let bin = read_items(dir, &[("ex_binoculars.eq".to_string(), 1)]).remove(0).0;
+        assert_eq!(bin.zooms, [4.0, 8.0]);
+    }
+
+    #[test]
+    fn a_kits_gadgets_come_with_their_counts_in_the_plans_order() {
+        let dir = Path::new("data/kit");
+        if !dir.join("ex_hbsensor.eq").exists() {
+            return;
+        }
+        let equipment = [("medium_grey.eq", 1), ("ex_flash.eq", 3), ("ex_breach.eq", 1), ("ex_hbsensor.eq", 1), ("EX_BREACH.EQ", 1)].map(|(f, n)| (f.to_string(), n));
+        let got: Vec<(String, u32)> = read_items(dir, &equipment).into_iter().map(|(d, n)| (d.name.clone(), n)).collect();
+        assert_eq!(got, [("BreachingCharge".to_string(), 2), ("HeartbeatSensor".to_string(), 1)]);
+    }
+
+    #[test]
+    fn a_flashbang_file_reads_as_a_flashbang_with_its_own_model() {
+        let d = parse(FLASH).unwrap();
+        assert_eq!((d.name.as_str(), d.model.as_str(), d.class, d.encumbrance), ("Flashbang", "flashbang.sob", Class::Flashbang, 5));
+        assert_eq!(d.label(), "FLASHBANG");
+        assert_eq!(d, GrenadeDef::flashbang());
+    }
+
+    #[test]
+    fn a_frag_file_reads_as_a_blast_grenade() {
+        let d = parse(FRAG).unwrap();
+        assert_eq!((d.model.as_str(), d.class), ("grenade.sob", Class::Frag));
+        assert_eq!(d.label(), "FRAG GRENADE");
+        assert_eq!(d, GrenadeDef::frag());
+    }
+
+    #[test]
+    fn only_the_grenade_type_is_a_grenade() {
+        assert!(parse(KIT).is_none());
+        assert!(parse(CHARGE).is_none());
+        assert!(parse("").is_none());
+    }
+
+    #[test]
+    fn a_kits_grenades_come_with_their_counts_in_the_plans_order() {
+        let dir = Path::new("data/kit");
+        if !dir.join("ex_flash.eq").exists() {
+            return;
+        }
+        let equipment = [("medium_grey.eq", 1), ("ex_flash.eq", 3), ("ex_hbsensor.eq", 1), ("ex_frag.eq", 2), ("ex_smoke.eq", 1)].map(|(f, n)| (f.to_string(), n));
+        let got: Vec<(String, u32)> = read_grenades(dir, &equipment).into_iter().map(|(d, n)| (d.name.clone(), n)).collect();
+        assert_eq!(got, [("Flashbang".to_string(), 3), ("FragGrenade".to_string(), 2), ("SmokeGrenade".to_string(), 1)]);
+    }
+
+    #[test]
+    fn a_file_listed_twice_counts_both_times() {
+        let dir = Path::new("data/kit");
+        if !dir.join("ex_flash.eq").exists() {
+            return;
+        }
+        let equipment = [("ex_flash.eq".to_string(), 3), ("EX_FLASH.EQ".to_string(), 3)];
+        let got = read_grenades(dir, &equipment);
+        assert_eq!(got.iter().map(|(d, n)| (d.name.as_str(), *n)).collect::<Vec<_>>(), [("Flashbang", 6)]);
+    }
+
+    #[test]
+    fn the_models_of_the_data_grenades_exist() {
+        let dir = Path::new("data/kit");
+        if !dir.join("ex_flash.eq").exists() {
+            return;
+        }
+        for f in ["ex_flash.eq", "ex_frag.eq", "ex_smoke.eq"] {
+            let d = read_grenades(dir, &[(f.to_string(), 1)]).remove(0).0;
+            assert!(Path::new("data/model").join(&d.model).exists(), "{}", d.model);
+        }
+    }
+
+    #[test]
+    fn what_flies_is_named_by_one_byte_and_comes_back_the_same() {
+        for d in [GrenadeDef::frag(), GrenadeDef::flashbang(), GrenadeDef::smoke()] {
+            let back = GrenadeDef::from_wire_kind(GrenadeDef::wire_kind(Some(&d)));
+            assert_eq!((back.name, back.model), (d.name, d.model));
+        }
+        assert_eq!(GrenadeDef::wire_kind(None), 0);
+        assert_eq!(GrenadeDef::from_wire_kind(200).name, "FragGrenade");
+    }
+}

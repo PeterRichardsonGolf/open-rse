@@ -44,6 +44,15 @@ pub struct DebugReport<'a> {
     pub doors: &'a [String],
     /// Each terrorist: where it is, what it knows and does, and whether it sees the player
     pub terrorists: &'a [String],
+    /// Each team of the mission: the step it is at, who is up, its rules
+    pub teams: &'a [String],
+    /// Every actor: id, kind, team and side, what drives it, where, its state, weapon, target, plan step
+    pub roster: &'a [String],
+    /// The round's kills so far, oldest first
+    pub kills: &'a [String],
+    /// What the modern HUD shows beyond its text: the waypoint, the context icon, the caption, the
+    /// messages and the stance
+    pub hud: &'a [String],
     /// The game's latest log lines (shots, hits, doors, what terrorists turn to)
     pub log: &'a [String],
 }
@@ -133,6 +142,26 @@ pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, st
             writeln!(t, "  {line}")?;
         }
     }
+    if !r.teams.is_empty() {
+        writeln!(t, "\nteams:")?;
+        for line in r.teams {
+            writeln!(t, "  {line}")?;
+        }
+    }
+    writeln!(t, "\nroster ({} actors; p = operative by player slot, n = character by number):", r.roster.len())?;
+    for line in r.roster {
+        writeln!(t, "  {line}")?;
+    }
+    writeln!(t, "\nkill feed (this round, {} kills):", r.kills.len())?;
+    for line in r.kills {
+        writeln!(t, "  {line}")?;
+    }
+    if !r.hud.is_empty() {
+        writeln!(t, "\nhud:")?;
+        for line in r.hud {
+            writeln!(t, "  {line}")?;
+        }
+    }
     if !r.log.is_empty() {
         writeln!(t, "\nlatest log:")?;
         for line in r.log {
@@ -140,7 +169,7 @@ pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, st
         }
     }
     writeln!(t, "\nreproduce: {repro}")?;
-    writeln!(t, "git commit: {}", option_env!("GIT_HASH").unwrap_or("unknown"))?;
+    writeln!(t, "build: {}", option_env!("GIT_HASH").unwrap_or("unknown"))?;
     std::fs::write(format!("{stem}.txt"), t)?;
     Ok(stem)
 }

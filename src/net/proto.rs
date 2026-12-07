@@ -23,7 +23,7 @@ use crate::sim::{Cause, Ending, Event, Input, MAX_PLAYERS, RoundStats, Side, Sim
 type V3 = [f32; 3];
 
 /// Bumped whenever the messages change, so that a client and server that disagree notice
-pub const PROTOCOL: u8 = 16;
+pub const PROTOCOL: u8 = 19;
 
 const MAGIC: u16 = 0x5252;
 
@@ -366,6 +366,8 @@ pub struct ThrownSnap {
     pub owner: u8,
     pub pos: V3,
     pub spin: f32,
+    /// 0 frag, 1 flashbang, 2 smoke (`GrenadeDef::wire_kind`)
+    pub kind: u8,
 }
 
 /// The state of the game at one tick
@@ -441,7 +443,7 @@ impl Snapshot {
             culling: sim.culling,
             players,
             npcs: sim.npcs.iter().map(|n| NpcSnap { pos: n.pos, yaw: n.yaw, hp: n.health.hp, state: n.health.state, aiming: n.aiming, walking: n.walking, gait: n.gait, stance: n.stance }).collect(),
-            thrown: sim.thrown.iter().map(|t| ThrownSnap { owner: t.owner as u8, pos: t.grenade.pos, spin: t.grenade.spin }).collect(),
+            thrown: sim.thrown.iter().map(|t| ThrownSnap { owner: t.owner as u8, pos: t.grenade.pos, spin: t.grenade.spin, kind: crate::equipment::GrenadeDef::wire_kind(t.def.as_deref()) }).collect(),
             doors: sim.door_states.iter().map(|s| (s.open, s.opening)).collect(),
             broken: sim.broken_at.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i as u16, t))).collect(),
             round: RoundState::default(),
@@ -534,6 +536,7 @@ impl Snapshot {
             owner: t.owner as usize,
             by: sim.occupant(t.owner as usize),
             side: sim.players.get(t.owner as usize).and_then(|p| p.side),
+            def: (t.kind != 0).then(|| std::rc::Rc::new(crate::equipment::GrenadeDef::from_wire_kind(t.kind))),
         }).collect();
 
         for (i, &(open, opening)) in self.doors.iter().enumerate().take(sim.door_states.len()) {
@@ -543,8 +546,10 @@ impl Snapshot {
             }
             state.open = open;
             state.opening = opening;
+        }
+        for i in 0..sim.doors.len().min(sim.door_states.len()) {
             if let Some(portal) = sim.doors[i].portal {
-                sim.blocked_portals[portal] = state.closed();
+                sim.blocked_portals[portal] = crate::door::portal_shut(&sim.doors, &sim.door_states, portal);
             }
         }
 
@@ -663,6 +668,24 @@ fn write_event(w: &mut Writer, e: &Event) -> bool {
             w.f32(*shake);
             w.f32(*veil);
         }
+        Event::Flash { point, normal, seed } => {
+            w.u8(9);
+            w.v3(*point);
+            w.v3(*normal);
+            w.u64(*seed);
+        }
+        Event::Smoke { point, seed } => {
+            w.u8(11);
+            w.v3(*point);
+            w.u64(*seed);
+        }
+        Event::PlayerFlash { player, seconds, whiteout, point } => {
+            w.u8(10);
+            w.u8(*player as u8);
+            w.f32(*seconds);
+            w.f32(*whiteout);
+            w.v3(*point);
+        }
         Event::Kill { killer, victim, cause, killer_joined, victim_joined, killer_name, victim_name } => {
             w.u8(6);
             w.u8(killer.map_or(255, |k| k as u8));
@@ -699,6 +722,9 @@ fn read_event(r: &mut Reader) -> Result<Event> {
         },
         7 => Event::CharacterShot { npc: r.u16()? as usize, start: r.v3()?, end: r.v3()? },
         8 => Event::Chat { player: r.u8()? as usize, name: r.string()?, text: r.string()?, dead: r.bool()? },
+        9 => Event::Flash { point: r.v3()?, normal: r.v3()?, seed: r.u64()? },
+        10 => Event::PlayerFlash { player: r.u8()? as usize, seconds: r.f32()?, whiteout: r.f32()?, point: r.v3()? },
+        11 => Event::Smoke { point: r.v3()?, seed: r.u64()? },
         t => bail!("no such event as {t}"),
     })
 }
@@ -1075,10 +1101,11 @@ fn write_thrown(w: &mut Writer, t: &ThrownSnap) {
     w.u8(t.owner);
     w.v3(t.pos);
     w.f32(t.spin);
+    w.u8(t.kind);
 }
 
 fn read_thrown(r: &mut Reader) -> Result<ThrownSnap> {
-    Ok(ThrownSnap { owner: r.u8()?, pos: r.v3()?, spin: r.f32()? })
+    Ok(ThrownSnap { owner: r.u8()?, pos: r.v3()?, spin: r.f32()?, kind: r.u8()? })
 }
 
 /// Everything in a snapshot but its events, as it differs from `base` if there is one
@@ -1633,7 +1660,7 @@ mod tests {
                 NpcSnap { pos: [2.0, 0.0, 2.0], yaw: 60.0, hp: 40.0, state: NpcState::Reacting { motion: "thwu_bf", start: 14.5 }, aiming: true, walking: false, gait: crate::sim::characters::Gait::Walk, stance: Some(crate::mission::Stance::SitInChair) },
                 NpcSnap { pos: [3.0, 0.0, 2.0], yaw: 90.0, hp: 0.0, state: NpcState::Dead { motion: "hw_bk_up2", start: 12.0 }, aiming: false, walking: false, gait: crate::sim::characters::Gait::Walk, stance: None },
             ],
-            thrown: vec![ThrownSnap { owner: 1, pos: [5.0; 3], spin: 40.0 }],
+            thrown: vec![ThrownSnap { owner: 1, pos: [5.0; 3], spin: 40.0, kind: 2 }],
             doors: vec![(0.0, false), (0.5, true), (1.0, true)],
             broken: vec![(3, 10.5), (200, 11.0)],
             round: RoundState { phase: Phase::Results, number: 7, ends: Some(20.0), wins: [3, 2], last: Some(Outcome::Won(Side::Gold)) },
@@ -1763,6 +1790,19 @@ mod tests {
         let (bytes, _) = ToClient::Snapshot(next).encode_against(Some(&base));
         // With room left for a busy tick's events
         assert!(bytes.len() < MAX_PACKET - 300, "{} bytes before any events", bytes.len());
+    }
+
+    #[test]
+    fn a_flashbangs_events_survive_the_trip() {
+        let mut snap = snapshot();
+        snap.events = vec![
+            (21, Event::Flash { point: [1.0; 3], normal: [0.0, 1.0, 0.0], seed: 8 }),
+            (22, Event::PlayerFlash { player: 1, seconds: 3.5, whiteout: 3.5, point: [4.0, 5.0, 6.0] }),
+            (23, Event::Smoke { point: [2.0, 3.0, 4.0], seed: 9 }),
+        ];
+        let (bytes, sent) = ToClient::Snapshot(snap.clone()).encode();
+        assert_eq!(sent, 3);
+        assert_eq!(ToClient::decode(&bytes).unwrap(), ToClient::Snapshot(snap));
     }
 
     #[test]
@@ -1911,7 +1951,7 @@ mod tests {
         next.players[0].joined = 9001;
         next.npcs[1].state = NpcState::Dead { motion: "hw_bk_up2", start: 15.0 };
         next.npcs[1].hp = 0.0;
-        next.thrown.push(ThrownSnap { owner: 0, pos: [1.0; 3], spin: 0.0 });
+        next.thrown.push(ThrownSnap { owner: 0, pos: [1.0; 3], spin: 0.0, kind: 0 });
         next.doors[2] = (0.25, false);
         next.broken.push((50, 16.0));
         next.broken.sort_by_key(|b| b.0);

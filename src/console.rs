@@ -6,9 +6,10 @@
 
 use std::fmt::Write;
 
-use crate::binds::{Action, DEFAULT_BINDS, Holds, Input};
+use crate::binds::{Action, DEFAULT_BINDS, Holds, Input, PRESETS};
 use crate::command::{quote, tokenize};
 use crate::cvar::{Cvar, CvarId, Cvars, Value};
+use crate::sim::squad::Command as SquadCommand;
 
 /// A command the game carries out, not the console
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +19,25 @@ pub enum ClientCommand {
     Reload,
     Gun,
     Grenade,
+    FireMode,
+    Arm(crate::sim::arms::Preset),
+    /// The same kit for each of the player's teammates
+    ArmTeam(crate::sim::arms::Preset),
+    /// Grenades from the kit files, for the player or (true) for each of the player's teammates
+    Gear(crate::sim::arms::GearPreset, bool),
+    /// Gadgets from the kit files (see `gadget.rs`), for the player or (true) for each of the
+    /// player's teammates
+    Kit(crate::gadget::KitPreset, bool),
+    /// Take out the next gadget (the inventory's second item), or put it away
+    Item,
+    /// Night vision on or off
+    Night,
+    /// The sniper mode button: a scope's or the binoculars' next zoom step
+    Zoom,
+    /// Set off the charges put down
+    Detonate,
+    /// Lock the door ahead, for the lockpick to open
+    LockDoor,
     Cull,
     View,
     FreeFly,
@@ -26,6 +46,8 @@ pub enum ClientCommand {
     Clip,
     Mark,
     WriteConfig,
+    /// An order to the player's teammates
+    Squad(SquadCommand),
 }
 
 /// What a key does. It is resolved when the key is bound.
@@ -87,10 +109,17 @@ enum Does {
     Bind,
     Unbind,
     BindDefaults,
+    BindPreset,
     BindList,
     CvarList,
     Help,
     Toggle,
+    Squad,
+    Team,
+    GoCode,
+    Arm,
+    Gear,
+    Kit,
     Client(ClientCommand),
 }
 
@@ -114,15 +143,28 @@ const COMMANDS: &[Command] = &[
     local("unbind", "unbind KEY", "remove a key's binding", Does::Unbind),
     local("bindlist", "bindlist", "list the bindings", Does::BindList),
     local("binddefaults", "binddefaults", "restore the built-in bindings and leave the settings alone", Does::BindDefaults),
+    local("bindpreset", "bindpreset [NAME]", "list the binding presets, or restore the built-in bindings and then set a preset's keys over them (the settings are left alone; the bindings are saved as the changes from the built-in ones)", Does::BindPreset),
     local("help", "help [NAME]", "list what there is, or describe one thing", Does::Help),
     local("cvarlist", "cvarlist", "list the settings and their values", Does::CvarList),
     local("toggle", "toggle NAME", "flip a 0/1 setting, or step a choice to the next value", Does::Toggle),
+    local("arm", "arm [team] mp5|shotgun|sniper|pistol|file <weapon>", "give yourself a kit: a primary and a secondary, the first in the hand (file: one weapon file of data/kit, as in arm file pw_m4; arm team ...: give it to each of your teammates instead)", Does::Arm),
+    local("gear", "gear [team] flash|frag|smoke|mixed", "give yourself grenades from the kit files: the first type is taken out by the grenade key, which steps on to the next (gear team ...: give them to each of your teammates instead)", Does::Gear),
+    local("squad", "squad hold|regroup|go|next|smart|fallin|select", "order the teammates: hold or move on, fall in on you, or go to where you look; take over the next living one; or the smart command (what the crosshair is on decides: select a teammate, stack up at a door, go to a floor point, or fall in), fall in, or select the teammate it is on", Does::Squad),
+    local("team", "team hold|follow|roe|speed|flash|frag|breach|snipe|cover|defend|next|prev|status|holdcontrol|snipercontrol|skip", "give your team its orders: hold in place or move on, keep to you or run its plan, cycle its mode (assault, infiltrate, recon, escort) or its speed (blitz, normal, cautious); flashbang or frag the room, breach the door, snipe, cover or defend the point where you look; take over the next or previous team's leader; report what each team is doing; flip hold control or sniper control (the snipers' hold fire / fire at will); or skip the waypoint being gone to", Does::Team),
+    local("gocode", "gocode a|b|c|d", "give go code Alpha, Bravo, Charlie or Delta: the teams that wait for it go on", Does::GoCode),
     client("writeconfig", "save the bindings and saved settings", ClientCommand::WriteConfig),
     client("togglecrouch", "crouch, or stand if crouched", ClientCommand::ToggleCrouch),
     client("use", "use the door or item in front", ClientCommand::Use),
     client("reload", "reload the weapon", ClientCommand::Reload),
-    client("gun", "switch to the gun", ClientCommand::Gun),
-    client("grenade", "switch to the grenade", ClientCommand::Grenade),
+    client("gun", "take out the gun, or with it out, the other gun", ClientCommand::Gun),
+    client("firemode", "set the gun to its next way of firing: single, burst or auto", ClientCommand::FireMode),
+    client("grenade", "take out the grenade, or with one out, the next kind", ClientCommand::Grenade),
+    client("item", "take out the next gadget (sensor, kit, charge, binoculars), or put it away", ClientCommand::Item),
+    client("nightvision", "night vision on or off", ClientCommand::Night),
+    client("zoom", "a scope's or the binoculars' next zoom step", ClientCommand::Zoom),
+    client("detonate", "set off the charges you put down", ClientCommand::Detonate),
+    client("lockdoor", "lock the door ahead (the data has no locks: for the lockpick)", ClientCommand::LockDoor),
+    local("kit", "kit [team] sensor|demo|elec|lock|breach|c4|claymore|mine|binoc|all", "give yourself gadgets from the kit files: the item key takes them out (kit team ...: give them to each of your teammates instead)", Does::Kit),
     client("cull", "turn visibility culling on or off", ClientCommand::Cull),
     client("view", "change the view: third person, or the watch view", ClientCommand::View),
     client("freefly", "switch between playing and free-fly", ClientCommand::FreeFly),
@@ -136,7 +178,26 @@ fn find_command(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name.eq_ignore_ascii_case(name))
 }
 
+/// Whether `text` is a command a key can be bound to, as a bind line writes it: a held action
+/// (`+forward`), a command of the game (`use`, `reload`), or an order (`squad hold`)
+pub fn is_bindable(text: &str) -> bool {
+    match text.split_whitespace().collect::<Vec<_>>()[..] {
+        ["squad", what] => SquadCommand::from_name(what).is_some(),
+        ["team", what] => SquadCommand::of_team(what).is_some_and(|c| !matches!(c, SquadCommand::GoCode(_))),
+        ["gocode", what] => SquadCommand::of_go_code(what).is_some(),
+        ["toggle", _] => true,
+        [one] => Action::from_name(one).is_some() || find_command(one).is_some_and(|c| matches!(c.does, Does::Client(_))),
+        _ => false,
+    }
+}
+
 fn client_name(which: ClientCommand) -> &'static str {
+    if let ClientCommand::Squad(order) = which {
+        return order.line();
+    }
+    if let ClientCommand::Arm(kit) | ClientCommand::ArmTeam(kit) = which {
+        return kit.line();
+    }
     COMMANDS.iter().find(|c| c.does == Does::Client(which)).expect("every client command is in the table").name
 }
 
@@ -147,6 +208,7 @@ enum Line<'a> {
     ShowBind(Input),
     Unbind(Input),
     BindDefaults,
+    BindPreset(Option<&'a str>),
     HelpOn(&'a str),
 }
 
@@ -185,6 +247,13 @@ impl<T> Console<T> {
         &self.binds
     }
 
+    // The keys and buttons bound to a command, as a bind line writes it ("squad hold", "use",
+    // "+forward"), in key order
+    pub fn inputs_for(&self, command: &str) -> Vec<Input> {
+        let want = command.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.binds.iter().filter(|(_, target)| self.target_text(*target).eq_ignore_ascii_case(&want)).map(|(input, _)| input).collect()
+    }
+
     // Installs the default bindings. Register the cvars first, since some bindings use them.
     pub fn install_defaults(&mut self, t: &mut T, out: &mut Vec<String>) {
         self.binds = Bindings::default();
@@ -221,6 +290,24 @@ impl<T> Console<T> {
             }
         }
         text
+    }
+
+    // Every setting's value now, to put them back with `restore`: a test run keeps what a card changes
+    // from reaching the next card, or the player's config file
+    pub fn snapshot(&self, t: &mut T) -> Vec<(CvarId, Value)> {
+        let ids: Vec<CvarId> = self.cvars.iter().filter_map(|c| self.cvars.find(c.name)).collect();
+        ids.into_iter().map(|id| (id, self.cvars.get(id).current(t))).collect()
+    }
+
+    // Puts the settings back as `snapshot` had them. Returns the names of those that had changed.
+    pub fn restore(&self, t: &mut T, saved: &[(CvarId, Value)], out: &mut Vec<String>) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        for &(id, value) in saved {
+            if self.cvars.get(id).current(t) != value && self.cvars.set(id, t, value, out).is_ok() {
+                changed.push(self.cvars.get(id).name);
+            }
+        }
+        changed
     }
 
     // Runs a line typed at the prompt. Its output goes to out.
@@ -311,6 +398,7 @@ impl<T> Console<T> {
     pub fn target_text(&self, target: Target) -> String {
         match target {
             Target::Hold(a) => a.name().to_string(),
+            Target::Client(ClientCommand::Arm(crate::sim::arms::Preset::File(stem))) => format!("arm file {}", stem.as_str()),
             Target::Client(which) => client_name(which).to_string(),
             Target::Toggle(id) => format!("toggle {}", self.cvars.get(id).name),
             Target::Set(id, value) => format!("{} {value}", self.cvars.get(id).name),
@@ -336,6 +424,8 @@ impl<T> Console<T> {
                 (Does::Bind, [_, _, _, ..]) => return Err("too many arguments: put the command in quotes, as in bind K \"toggle r_sky\"".to_string()),
                 (Does::Unbind, [k]) => Line::Unbind(key(k)?),
                 (Does::BindDefaults, []) => Line::BindDefaults,
+                (Does::BindPreset, []) => Line::BindPreset(None),
+                (Does::BindPreset, [name]) => Line::BindPreset(Some(name)),
                 (Does::BindList, []) => Line::Run(Target::BindList),
                 (Does::CvarList, []) => Line::Run(Target::CvarList),
                 (Does::Help, []) => Line::Run(Target::Help),
@@ -346,6 +436,46 @@ impl<T> Console<T> {
                     Line::Run(Target::Toggle(id))
                 }
                 (Does::Client(which), []) => Line::Run(Target::Client(which)),
+                (Does::Arm, [word, name]) if word == "file" => match crate::sim::arms::Stem::new(name) {
+                    Some(stem) => Line::Run(Target::Client(ClientCommand::Arm(crate::sim::arms::Preset::File(stem)))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Arm, [kit]) => match crate::sim::arms::Preset::from_name(kit) {
+                    Some(kit) => Line::Run(Target::Client(ClientCommand::Arm(kit))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Arm, [team, kit]) if team == "team" => match crate::sim::arms::Preset::from_name(kit).filter(|k| !matches!(k, crate::sim::arms::Preset::File(_))) {
+                    Some(kit) => Line::Run(Target::Client(ClientCommand::ArmTeam(kit))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Gear, [kit]) => match crate::sim::arms::GearPreset::from_name(kit) {
+                    Some(kit) => Line::Run(Target::Client(ClientCommand::Gear(kit, false))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Gear, [team, kit]) if team == "team" => match crate::sim::arms::GearPreset::from_name(kit) {
+                    Some(kit) => Line::Run(Target::Client(ClientCommand::Gear(kit, true))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Kit, [kit]) => match crate::gadget::KitPreset::from_name(kit) {
+                    Some(kit) => Line::Run(Target::Client(ClientCommand::Kit(kit, false))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Kit, [team, kit]) if team == "team" => match crate::gadget::KitPreset::from_name(kit) {
+                    Some(kit) => Line::Run(Target::Client(ClientCommand::Kit(kit, true))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Squad, [order]) => match SquadCommand::from_name(order) {
+                    Some(order) => Line::Run(Target::Client(ClientCommand::Squad(order))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Team, [order]) => match SquadCommand::of_team(order).filter(|c| !matches!(c, SquadCommand::GoCode(_))) {
+                    Some(order) => Line::Run(Target::Client(ClientCommand::Squad(order))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::GoCode, [code]) => match SquadCommand::of_go_code(code) {
+                    Some(order) => Line::Run(Target::Client(ClientCommand::Squad(order))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
                 _ => return Err(format!("usage: {}", cmd.usage)),
             });
         }
@@ -394,6 +524,20 @@ impl<T> Console<T> {
                 self.holds.release(input);
             }
             Line::BindDefaults => self.install_defaults(t, out),
+            Line::BindPreset(None) => {
+                out.extend(PRESETS.iter().map(|p| format!("{} - {}", p.name, p.about)));
+            }
+            Line::BindPreset(Some(name)) => {
+                let preset = PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no preset \"{name}\": {}", PRESETS.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")))?;
+                self.install_defaults(t, out);
+                for line in preset.lines {
+                    let tokens = tokenize(line).expect("preset lines are well formed");
+                    if let Err(e) = self.parse(t, &tokens).and_then(|l| self.perform(t, l, out)) {
+                        out.push(format!("preset {line:?}: {e}"));
+                    }
+                }
+                out.push(format!("bindings: {}", preset.name));
+            }
             Line::HelpOn(name) => self.help_on(t, name, out)?,
         }
         Ok(None)
@@ -477,6 +621,23 @@ mod tests {
         c.add_cvar(Cvar::bool(name, "a debug toggle", false, get));
     }
 
+    #[test]
+    fn a_snapshot_puts_every_changed_setting_back() {
+        let (mut c, mut g) = console();
+        let mut out = Vec::new();
+        let saved = c.snapshot(&mut g);
+        let before = c.config(&mut g);
+        c.run(&mut g, "r_textured 1", &mut out);
+        c.run(&mut g, "r_spritemode 2", &mut out);
+        assert!(g.textured && g.spritemode == 2);
+        let changed = c.restore(&mut g, &saved, &mut out);
+        assert!(!g.textured && g.spritemode == 0, "both back as they were");
+        assert_eq!(changed.len(), 2);
+        assert!(c.restore(&mut g, &saved, &mut out).is_empty(), "nothing left to put back");
+        // What the config would save is what it was: nothing from the card
+        assert_eq!(c.config(&mut g), before);
+    }
+
     fn console() -> (Console<Game>, Game) {
         let mut c = Console::default();
         flag(&mut c, "r_textured", |g| &mut g.textured);
@@ -529,8 +690,8 @@ mod tests {
         let (c, _) = console();
         assert_eq!(c.bindings().iter().count(), DEFAULT_BINDS.len());
         assert_eq!(bound(&c, Input::W).as_deref(), Some("+forward"));
-        assert_eq!(bound(&c, Input::K).as_deref(), Some("toggle r_sky"));
-        assert_eq!(bound(&c, Input::F3).as_deref(), Some("restart"));
+        assert_eq!(bound(&c, Input::F10).as_deref(), Some("toggle r_textured"));
+        assert_eq!(bound(&c, Input::F6).as_deref(), Some("restart"));
     }
 
     #[test]
@@ -551,8 +712,8 @@ mod tests {
     fn bind_shows_and_unbind_removes() {
         let (mut c, mut g) = console();
         assert_eq!(say(&mut c, &mut g, "bind w"), "bind W +forward");
-        assert_eq!(say(&mut c, &mut g, "bind K"), "bind K \"toggle r_sky\"");
-        assert_eq!(say(&mut c, &mut g, "bind F9"), "F9 is not bound");
+        assert_eq!(say(&mut c, &mut g, "bind F10"), "bind F10 \"toggle r_textured\"");
+        assert_eq!(say(&mut c, &mut g, "bind F12"), "F12 is not bound");
         assert!(run(&mut c, &mut g, "unbind w").0.is_empty());
         assert_eq!(bound(&c, Input::W), None);
         assert_eq!(say(&mut c, &mut g, "unbind w"), "W is not bound");
@@ -769,25 +930,25 @@ mod tests {
     fn pressing_a_command_runs_it() {
         let (mut c, mut g) = console();
         assert_eq!(press(&mut c, &mut g, Input::R), Some(ClientCommand::Reload));
-        press(&mut c, &mut g, Input::K);
-        assert!(g.sky);
+        press(&mut c, &mut g, Input::F10);
+        assert!(g.textured);
         run(&mut c, &mut g, "bind F8 \"sensitivity 0.15\"");
         press(&mut c, &mut g, Input::F8);
         assert_eq!(g.sensitivity, 0.15);
         let mut out = Vec::new();
-        assert_eq!(c.press(&mut g, Input::F9, &mut out), None);
+        assert_eq!(c.press(&mut g, Input::F12, &mut out), None);
         assert!(out.is_empty());
     }
 
     #[test]
     fn a_key_acts_on_a_fresh_press_only() {
         let (mut c, mut g) = console();
-        press(&mut c, &mut g, Input::K);
-        press(&mut c, &mut g, Input::K);
-        assert!(g.sky);
-        c.release(Input::K);
-        press(&mut c, &mut g, Input::K);
-        assert!(!g.sky);
+        press(&mut c, &mut g, Input::F10);
+        press(&mut c, &mut g, Input::F10);
+        assert!(g.textured);
+        c.release(Input::F10);
+        press(&mut c, &mut g, Input::F10);
+        assert!(!g.textured);
         // W was rebound while held, so the new binding waits for a fresh press
         press(&mut c, &mut g, Input::W);
         run(&mut c, &mut g, "bind W +back");
@@ -843,12 +1004,12 @@ mod tests {
     #[test]
     fn load_applies_bindings_and_values() {
         let (mut c, mut g) = console();
-        let errors = load(&mut c, &mut g, "// my config\nunbind W\nbind UPARROW +forward\nsensitivity 0.3\n\nbind F9 \"toggle r_sky\"\nbinddefaults\nbind X use\n", "config.cfg");
+        let errors = load(&mut c, &mut g, "// my config\nunbind W\nbind UPARROW +forward\nsensitivity 0.3\n\nbind F12 \"toggle r_sky\"\nbinddefaults\nbind X use\n", "config.cfg");
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(g.sensitivity, 0.3);
         assert_eq!(bound(&c, Input::W).as_deref(), Some("+forward"));
         assert_eq!(bound(&c, Input::X).as_deref(), Some("use"));
-        assert_eq!(bound(&c, Input::F9), None);
+        assert_eq!(bound(&c, Input::F12), None);
     }
 
     #[test]
@@ -916,5 +1077,177 @@ mod tests {
         run(&mut d, &mut h, "binddefaults");
         assert!(load(&mut d, &mut h, &lines.join("\n"), "x").is_empty());
         assert_eq!(run(&mut d, &mut h, "bindlist").0, lines);
+    }
+    #[test]
+    fn squad_orders_come_back_as_client_commands_and_can_be_bound() {
+        let (mut c, mut g) = console();
+        for (line, order) in [("squad hold", SquadCommand::Hold), ("SQUAD Regroup", SquadCommand::Regroup), ("squad go", SquadCommand::Go), ("squad next", SquadCommand::Next),
+            ("squad smart", SquadCommand::Smart), ("squad fallin", SquadCommand::FallIn), ("squad select", SquadCommand::Select)] {
+            assert_eq!(run(&mut c, &mut g, line), (vec![], Some(ClientCommand::Squad(order))));
+        }
+        assert_eq!(say(&mut c, &mut g, "squad"), "usage: squad hold|regroup|go|next|smart|fallin|select");
+        assert_eq!(say(&mut c, &mut g, "squad dance"), "usage: squad hold|regroup|go|next|smart|fallin|select");
+        run(&mut c, &mut g, "bind F9 \"squad go\"");
+        assert_eq!(bound(&c, Input::F9).as_deref(), Some("squad go"));
+        assert_eq!(press(&mut c, &mut g, Input::F9), Some(ClientCommand::Squad(SquadCommand::Go)));
+        // It is saved and loaded as the line that was typed
+        let text = c.config(&mut g);
+        assert!(text.contains("bind F9 \"squad go\"\n"), "{text}");
+    }
+
+    #[test]
+    fn team_and_go_code_commands_come_back_as_squad_commands_and_can_be_bound() {
+        let (mut c, mut g) = console();
+        for (line, order) in [("team flash", SquadCommand::TeamFlash), ("team frag", SquadCommand::TeamFrag), ("team breach", SquadCommand::TeamBreach), ("team snipe", SquadCommand::TeamSnipe),
+            ("team cover", SquadCommand::TeamCover), ("team defend", SquadCommand::TeamDefend), ("team hold", SquadCommand::Hold), ("team follow", SquadCommand::TeamFollow),
+            ("team roe", SquadCommand::TeamRoe), ("team speed", SquadCommand::TeamSpeed), ("team next", SquadCommand::TeamNext), ("team prev", SquadCommand::TeamPrev),
+            ("team status", SquadCommand::TeamStatus), ("team holdcontrol", SquadCommand::TeamHoldControl), ("team snipercontrol", SquadCommand::TeamSniperControl), ("gocode a", SquadCommand::GoCode(0)), ("gocode D", SquadCommand::GoCode(3))] {
+            assert_eq!(run(&mut c, &mut g, line), (vec![], Some(ClientCommand::Squad(order))), "{line}");
+        }
+        assert!(say(&mut c, &mut g, "team dance").starts_with("usage: team"));
+        assert!(say(&mut c, &mut g, "team a").starts_with("usage: team"));
+        assert_eq!(say(&mut c, &mut g, "gocode e"), "usage: gocode a|b|c|d");
+        assert!(is_bindable("team flash") && is_bindable("gocode b") && !is_bindable("team dance"));
+    }
+
+    #[test]
+    fn the_smart_command_is_on_the_gestures_of_lb_and_the_forward_mouse_button_and_neither_peeks() {
+        let (mut c, mut g) = console();
+        for (key, order) in [(Input::PadLbTap, SquadCommand::Smart), (Input::PadLbDouble, SquadCommand::FallIn),
+            (Input::Mouse5Tap, SquadCommand::Smart), (Input::Mouse5Double, SquadCommand::FallIn)] {
+            assert_eq!(press(&mut c, &mut g, key), Some(ClientCommand::Squad(order)), "{key:?}");
+            c.release(key);
+        }
+        // A hold is for the command list, which is not here yet; and LB and RB no longer peek
+        for key in [Input::PadLbHold, Input::Mouse5Hold, Input::PadLb, Input::Mouse5] {
+            assert_eq!(bound(&c, key), None, "{key:?}");
+        }
+        // Peeking is the lean toggle, which holds the peek actions
+        assert_eq!(bound(&c, Input::PadLeanL).as_deref(), Some("+peekleft"));
+        assert_eq!(bound(&c, Input::PadLeanR).as_deref(), Some("+peekright"));
+    }
+
+    #[test]
+    fn the_default_keys_and_pad_buttons_give_the_squad_its_orders() {
+        let (mut c, mut g) = console();
+        // As the original's key map has them: F team hold, / follow; X sends the team where the
+        // player looks (not in the original). The pad's d-pad: down holds the team and, held,
+        // falls it in; right skips the waypoint and, held, goes to the next team; left is sniper
+        // control and, held, the previous team; up is the rules of engagement.
+        let orders = [(Input::F, SquadCommand::Hold), (Input::Slash, SquadCommand::TeamFollow), (Input::X, SquadCommand::Go),
+            (Input::PadDDown, SquadCommand::Hold), (Input::PadDDownHold, SquadCommand::FallIn),
+            (Input::PadDRight, SquadCommand::TeamSkip), (Input::PadDRightHold, SquadCommand::TeamNext),
+            (Input::PadDLeft, SquadCommand::TeamSniperControl), (Input::PadDLeftHold, SquadCommand::TeamPrev),
+            (Input::PadDUp, SquadCommand::TeamRoe), (Input::N, SquadCommand::TeamSkip),
+            // Taking over the next living member: Tab, and the pad's lower grips
+            (Input::Tab, SquadCommand::Next), (Input::PadLGrip2, SquadCommand::Next), (Input::PadRGrip2, SquadCommand::Next)];
+        for (key, order) in orders {
+            assert_eq!(press(&mut c, &mut g, key), Some(ClientCommand::Squad(order)), "{key:?}");
+            c.release(key);
+        }
+        // The debug toggles are on F-keys the original's map leaves free
+        assert_eq!(press(&mut c, &mut g, Input::F11), None);
+        assert!(g.collisions);
+    }
+
+    #[test]
+    fn the_default_keys_resolve_to_the_original_keymaps_team_commands() {
+        let (mut c, mut g) = console();
+        let keys = [
+            (Input::PageUp, SquadCommand::TeamPrev), (Input::PageDown, SquadCommand::TeamNext), (Input::F, SquadCommand::Hold),
+            (Input::Z, SquadCommand::TeamRoe), (Input::V, SquadCommand::TeamSpeed), (Input::Num7, SquadCommand::TeamStatus),
+            (Input::J, SquadCommand::GoCode(0)), (Input::K, SquadCommand::GoCode(1)), (Input::L, SquadCommand::GoCode(2)), (Input::M, SquadCommand::GoCode(3)),
+            (Input::Slash, SquadCommand::TeamFollow), (Input::H, SquadCommand::TeamHoldControl), (Input::Y, SquadCommand::TeamSniperControl),
+            (Input::Kp1, SquadCommand::TeamFlash), (Input::Kp2, SquadCommand::TeamFrag), (Input::Kp3, SquadCommand::TeamBreach),
+            (Input::Kp7, SquadCommand::TeamSnipe), (Input::Kp8, SquadCommand::TeamCover), (Input::Kp9, SquadCommand::TeamDefend),
+        ];
+        for (key, order) in keys {
+            assert_eq!(press(&mut c, &mut g, key), Some(ClientCommand::Squad(order)), "{key:?}");
+            c.release(key);
+        }
+        // Regroup is still there: as fall in, and the pad's down button
+        assert_eq!(run(&mut c, &mut g, "squad fallin").1, Some(ClientCommand::Squad(SquadCommand::FallIn)));
+        // No default key is bound twice, so no team key takes another's place
+        let mut seen = std::collections::HashSet::new();
+        for line in crate::binds::DEFAULT_BINDS {
+            if let Some(key) = line.strip_prefix("bind ").and_then(|l| l.split_whitespace().next()) {
+                assert!(seen.insert(key.to_ascii_uppercase()), "{key} is bound twice");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tactical_preset_sets_its_keys_over_the_defaults_and_original_puts_them_back() {
+        let (mut c, mut g) = console();
+        let before = c.bindings().clone();
+        // Listed by name
+        let listed = run(&mut c, &mut g, "bindpreset").0;
+        assert!(listed.iter().any(|l| l.starts_with("original - ")) && listed.iter().any(|l| l.starts_with("tactical - ")), "{listed:?}");
+        let (said, _) = run(&mut c, &mut g, "bindpreset tactical");
+        assert_eq!(said, ["bindings: tactical"], "every line of the preset runs");
+        // What each key of the layout does here
+        for (key, want) in [
+            (Input::W, "+forward"), (Input::A, "+moveleft"), (Input::S, "+back"), (Input::D, "+moveright"), (Input::UpArrow, "+forward"),
+            (Input::Q, "+peekleft"), (Input::E, "+peekright"), (Input::Mouse1, "+attack"), (Input::Mouse2, "+speed"), (Input::LeftShift, "+walk"),
+            (Input::Z, "reload"), (Input::R, "squad hold"), (Input::B, "firemode"), (Input::C, "togglecrouch"), (Input::X, "togglecrouch"),
+            (Input::F, "team roe"), (Input::T, "team snipercontrol"), (Input::N, "team skip"), (Input::Space, "use"),
+            (Input::J, "gocode a"), (Input::K, "gocode b"), (Input::L, "gocode c"), (Input::Num5, "nightvision"),
+            (Input::PageUp, "team next"), (Input::PageDown, "team prev"), (Input::End, "squad next"), (Input::Num7, "squad next"), (Input::Num8, "team status"),
+            // What was on keys the layout uses moved to keys it leaves empty
+            (Input::Insert, "detonate"), (Input::I, "team speed"), (Input::P, "team holdcontrol"), (Input::Kp5, "squad go"),
+        ] {
+            assert_eq!(bound(&c, key).as_deref(), Some(want), "{key:?}");
+        }
+        // Keys the layout gives to what the game has not are quiet
+        for key in [Input::Tab, Input::G, Input::H, Input::Y, Input::V] {
+            assert_eq!(bound(&c, key), None, "{key:?}");
+        }
+        // A preset changes the bindings and is saved as the changes from the built-in ones
+        let text = c.config(&mut g);
+        assert!(text.contains("bind MOUSE2 +speed\n") && text.contains("bind R \"squad hold\"\n") && text.contains("unbind TAB\n"), "{text}");
+        // A key it leaves alone is not in the file; the built-in map comes back whole
+        assert!(!text.contains("bind W "), "{text}");
+        assert_eq!(say(&mut c, &mut g, "bindpreset nothing"), "no preset \"nothing\": original, tactical");
+        assert_eq!(run(&mut c, &mut g, "bindpreset original").0, ["bindings: original"]);
+        assert_eq!(c.bindings().iter().collect::<Vec<_>>(), before.iter().collect::<Vec<_>>());
+        assert!(!c.config(&mut g).contains("bind "));
+        // A preset is not a key's job, and not a config file's
+        assert!(say(&mut c, &mut g, "bind K bindpreset").contains("cannot be bound"));
+    }
+
+    #[test]
+    fn the_built_in_bindings_have_the_waypoint_skip_on_n_and_the_mouses_forward_button_has_the_smart_command() {
+        let (mut c, mut g) = console();
+        assert_eq!(press(&mut c, &mut g, Input::N), Some(ClientCommand::Squad(SquadCommand::TeamSkip)));
+        assert_eq!(bound(&c, Input::Mouse5Tap).as_deref(), Some("squad smart"));
+    }
+
+    #[test]
+    fn the_pads_guns_and_equipment_are_on_y_and_the_right_bumper() {
+        let (mut c, mut g) = console();
+        for (key, want) in [(Input::PadY, ClientCommand::Gun), (Input::PadYHold, ClientCommand::Item), (Input::PadRb, ClientCommand::Grenade), (Input::PadRGrip1, ClientCommand::Grenade), (Input::PadDUpHold, ClientCommand::Night)] {
+            assert_eq!(press(&mut c, &mut g, key), Some(want), "{key:?}");
+            c.release(key);
+        }
+    }
+
+    #[test]
+    fn arm_file_gives_one_weapon_file_of_the_kit_and_a_bind_keeps_its_name() {
+        use crate::sim::arms::{Preset, Stem};
+        let (mut c, mut g) = console();
+        let want = Preset::File(Stem::new("pw_m4").unwrap());
+        assert_eq!(run(&mut c, &mut g, "arm file pw_m4"), (vec![], Some(ClientCommand::Arm(want))));
+        assert_eq!(want.kit()[0].0, "pw_m4.wpn");
+        assert_eq!(want.kit()[1].0, "sw_45.wpn", "a spare sidearm");
+        assert_eq!(Preset::File(Stem::new("sw_9mm").unwrap()).kit()[1].0, "pw_mp5.wpn", "a spare primary");
+        // Not a file name: refused, with the usage, and no command
+        for bad in ["arm file", "arm file ../x", "arm file pw m4", "arm file a_name_much_too_long_to_be_one"] {
+            let (out, client) = run(&mut c, &mut g, bad);
+            assert!(client.is_none() && !out.is_empty(), "{bad}: {out:?}");
+        }
+        // The old presets still work, and a bound line says which weapon
+        assert_eq!(run(&mut c, &mut g, "arm mp5").1, Some(ClientCommand::Arm(Preset::Mp5)));
+        run(&mut c, &mut g, "bind F9 \"arm file pw_ak47\"");
+        assert_eq!(bound(&c, Input::F9).as_deref(), Some("arm file pw_ak47"));
     }
 }

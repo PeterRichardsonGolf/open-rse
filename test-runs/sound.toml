@@ -1,0 +1,134 @@
+id = "sound"
+feature = "Sound world: floors, ambience, music, voices"
+
+# Listen to each scene. A headless run proves the same by log: with RR_SOUND_NULL=1 the game prints a
+# line "sound: FILE vol=.. at=(x,y,z) d=.." for each sound it starts, "sound: music trackNN.ogg (once)"
+# for the music and a "music: ..." line for each choice. Steps are the floor's: the map's .stp file
+# names what each texture is made of, and the step is F_<who><gait><floor>: H operatives, T
+# terrorists, B hostages, G open ground.
+# Music as the original: no CD track in a mission; a short sting (track31-33.wav) once when the
+# player's own operative is incapacitated or killed, and for nothing else (a fight, a contact, a
+# terrorist or a teammate going down play none); the debrief's track once when the mission ends
+# (5 won, 4 lost). The scene's checks read the files the music started (`music`, `no_music`). music_mission plus
+# plays the CD through the mission too, from track 7 or 8 by the map's name (music.txt in the music
+# folder can name one), one track after another.
+# Settings: music (on/off), music_volume (0 to 1, 0.5 to begin with), music_mission (par to begin
+# with, or plus), all saved.
+
+[[test]]
+id = "steps-open-ground"
+rev = 1
+title = "Footsteps on open ground sound like ground"
+check = ["Soft steps, as on grass or earth, not hard concrete", "One step to each stride, not a buzz"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 22494,32067,28395 240", "wait 1", "walk 6 W"]
+
+[[test]]
+id = "steps-indoors"
+rev = 1
+title = "Indoors your steps change with the floor"
+check = ["Through the door the steps ring as on a hard floor", "Going back out, they soften again"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 32307,32067,27322 0", "wait 1", "walk 3 W", "walk 3 S"]
+
+[[test]]
+id = "walk-run-creep"
+rev = 1
+title = "Run is brisker than walk, a creep is quiet"
+check = ["Walking slowly: soft steps", "Running: quicker and louder", "Crouched and moving: the quietest"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1", "walk 4 N", "wait 1", "walk 4 W", "wait 1", "walk 4 CW"]
+
+[[test]]
+id = "team-steps"
+rev = 1
+title = "You hear your team walk behind you"
+check = ["Steps behind you, from the side each walks on", "They fade with distance and do not drown yours"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 22494,32067,28395 240", "team 3", "wait 1", "walk 6 W", "wait 4"]
+
+[[test]]
+id = "gunfire-distance"
+rev = 1
+title = "Their gunfire is as loud as it should be"
+check = ["The team's shots at the terrorist are clear, not dull", "They come from the side they are on"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "god on", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 23793,32067,27645 60 aware", "wait 5"]
+
+[[test]]
+id = "man-down"
+rev = 1
+title = "A teammate falls: someone calls it"
+check = ["If someone falls, a teammate calls man down", "A voice, not a beep"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 22300,32067,28700 240 aware", "terrorist 22350,32067,28750 240 aware", "terrorist 22200,32067,28650 240 aware", "terrorist 22400,32067,28800 240 aware", "wait 15"]
+
+[[test]]
+id = "soundtrack"
+rev = 2
+title = "Plus plays the soundtrack; volume and switch work"
+check = ["A calm track plays under the mission", "music_volume 0.1 is quiet, music 0 stops it", "music 1 brings it back"]
+level = "cl01"
+free_play = true
+steps = ["terrorists none", "console music_mission plus", "wait 8", "console music_volume 0.1", "wait 5", "console music 0", "wait 3", "console music 1", "console music_volume 0.5", "wait 5", "console music_mission par"]
+
+[[test]]
+id = "training-silent"
+rev = 1
+title = "The shooting range plays no music"
+check = ["No music at all, as the original", "Only the range's own sounds"]
+level = "range"
+mission = "m00_fm_shooting_range_1"
+team = 0
+steps = ["console music_mission par", "wait 15"]
+
+[[test]]
+id = "fight-music"
+rev = 2
+title = "A fight plays no music; the end, the debrief's"
+check = ["Silence while he sees you and shoots: no sting for a fight", "He falls: the debrief's track plays once"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "console music_mission par", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console arm mp5", "god on", "wait 1.5", "look 42060,32100,35950", "wait 0.6", "key MOUSE1 down", "wait 3", "key MOUSE1 up", "wait 20"]
+expect = ["music track05"]
+
+[[test]]
+id = "fight-silent"
+rev = 1
+title = "A terrorist who has seen you starts no music"
+check = ["Silence, the terrorist shoots at you and nothing plays", "No sting: it is for you going down, not for a fight"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "console music_mission par", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "god on", "wait 15"]
+expect = ["no_music"]
+
+[[test]]
+id = "player-down-sting"
+rev = 1
+title = "You fall: a short sting plays once"
+check = ["Silence, then you fall: one short sting plays (track 31-33)", "It does not loop and does not play again while you stay down", "A teammate falling plays none"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "console music_mission par", "pos 42060,31967,37460 180", "team 3", "wait 1", "down 2", "wait 3", "down me", "wait 14"]
+expect = ["music track31/track32/track33 after 4 within 8"]
+
+[[test]]
+id = "ambience"
+rev = 1
+title = "The level has its own ambient sounds"
+check = ["Outside: traffic, and now and then birds or a dog", "Indoors the outside gives way to the room's tone"]
+level = "cl01"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "wait 25"]

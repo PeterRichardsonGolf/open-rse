@@ -1,0 +1,165 @@
+id = "missions"
+feature = "Mission rules: objectives, hostages, mission types"
+
+# The campaign's first mission, Steel Wind (cl01), and one of each other kind. Each is played as a
+# game: the mission's own victory conditions decide how it ends, with MISSION COMPLETE or MISSION
+# FAILED and the objectives listed as met or failed. The seed is fixed, so the hostages are where
+# the steps say: the Staff member at the back of the building, the Ambassador upstairs. The
+# extraction zone is at the front. Walking into a hostage's reach takes them along; {key:use}
+# tells them to stay, and again to come.
+
+[[test]]
+id = "steel-wind-objective-line"
+rev = 2
+title = "Steel Wind shows its objective and the hostages"
+check = ["The top left has a small line: RESCUE THE AMBASSADOR", "HOSTAGES 0/2 and the TERRORISTS count show above it"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["god on", "wait 2"]
+expect = ["hostages_total 2"]
+
+[[test]]
+id = "steel-wind-hostage-follows"
+rev = 4
+title = "Walk a hostage to the extraction zone"
+check = ["You start by the Staff member: they follow you", "Walk them to the zone at the front: HOSTAGES 1/2", "Not done yet: the Ambassador is still to rescue too"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+free_play = true
+steps = ["god on", "pos 26740,32767,33919 90", "wait 1"]
+expect = ["hostages_out 1"]
+
+[[test]]
+id = "steel-wind-hostage-stays"
+rev = 2
+title = "Use tells a hostage to stay, and again to come"
+check = ["Staff member 2.5 m ahead: {key:use} tells them to stay", "Walk off and they stay; {key:use} facing them: they come"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+free_play = true
+steps = ["terrorists none", "god on", "hostage 26798,32767,33919", "pos 26548,32767,33919 270", "wait 1"]
+
+[[test]]
+id = "steel-wind-all-terrorists-down"
+rev = 2
+title = "Neutralise the last terrorist: mission complete"
+check = ["One terrorist stands 7 m ahead with his back to you", "Shoot him: the banner says MISSION COMPLETE"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["god on", "last-terrorist 24140,32668,32625 0", "wait 1"]
+expect = ["mission complete"]
+
+[[test]]
+id = "steel-wind-hostage-killed"
+rev = 1
+title = "Kill a hostage: mission failed"
+check = ["Shoot a hostage: MISSION FAILED", "The rescue shows as failed, and why it was lost"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+free_play = true
+expect = ["mission failed"]
+
+[[test]]
+id = "terrorist-hunt-twelve"
+rev = 2
+title = "Terrorist hunt: twelve terrorists, random places"
+check = ["TERRORISTS 12/12 shows", "They stand in other places each seed; down them to win"]
+level = "cl01"
+mission = "cl01_tht"
+terrorists = 12
+team = 0
+seed = 4
+steps = ["god on", "wait 3"]
+expect = ["terrorists_left 12", "no_deaths"]
+
+[[test]]
+id = "terrorist-hunt-thirty"
+rev = 2
+title = "Terrorist hunt: the most, thirty"
+check = ["TERRORISTS 30/30 shows", "They are spread over the level, none beside your start"]
+level = "cl01"
+mission = "cl01_tht"
+terrorists = 30
+team = 0
+seed = 5
+steps = ["god on", "wait 3"]
+expect = ["terrorists_left 30"]
+
+[[test]]
+id = "lone-wolf-extraction"
+rev = 1
+title = "Lone wolf: alone, reach the extraction zone"
+check = ["No teammates with you, and a level of terrorists", "At the extraction zone the banner says MISSION COMPLETE"]
+level = "cl01"
+mission = "cl01_lwf"
+terrorists = 20
+team = 0
+seed = 2
+steps = ["god on", "wait 2", "pos 23360,32662,34875 0", "wait 3"]
+expect = ["mission complete within 8"]
+
+[[test]]
+id = "recon-unseen"
+rev = 1
+title = "Recon: seen or a kill fails the mission"
+check = ["Stay out of sight to do the job and reach the zone", "A terrorist seeing you, or a kill, fails it: AVOID DETECTION"]
+level = "bt02"
+mission = "bt02_rcn"
+team = 3
+free_play = true
+
+[[test]]
+id = "defend-informant"
+rev = 1
+title = "Defend: keep the informant alive"
+check = ["Kill the terrorists, informant alive: MISSION COMPLETE", "If the informant dies it fails"]
+level = "bt08"
+mission = "bt08_def"
+team = 3
+free_play = true
+
+[[test]]
+id = "assault-objects"
+rev = 1
+title = "Assault with objects to plant on and disarm"
+check = ["The objective line says what to do, as PLACE EXPLOSIVES", "Killing every terrorist also completes it"]
+level = "rm13"
+mission = "rm13"
+team = 3
+free_play = true
+
+[[test]]
+id = "training-hostage-shot"
+rev = 1
+title = "Training: shoot the hostage with terrorists left"
+check = ["Fire at the hostage on the second floor: MISSION FAILED", "The failure says the hostage was killed"]
+level = "killhouse_2story"
+mission = "m00_hr_twostory_3"
+team = 0
+seed = 1
+free_play = true
+steps = ["god on", "pos 32400.6,33127,32520 180", "look 32400.6,33280,32298", "wait 0.5", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "wait 1"]
+expect = ["mission failed within 8"]
+
+[[test]]
+id = "training-hostage-after-win"
+rev = 2
+title = "Training: last terrorist down, play ends"
+check = ["Last terrorist falls: MISSION COMPLETE and play stops", "Shots at the hostage after it do nothing; it stays COMPLETE"]
+level = "killhouse_2story"
+mission = "m00_hr_twostory_3"
+team = 0
+seed = 1
+free_play = true
+steps = ["god on", "pos 32400.6,33127,32520 180", "last-terrorist 32400.6,33127,32400 0", "look 32400.6,33280,32298", "wait 0.5", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "wait 1"]
+expect = ["mission complete within 4"]

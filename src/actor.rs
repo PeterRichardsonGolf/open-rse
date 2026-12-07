@@ -45,11 +45,43 @@ pub struct Actor {
     pub hair: Option<String>,
 }
 
+/// Which of a team member's faces a uniform's face patch wears
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceSlot {
+    Hrt,
+    Camo,
+    Desert,
+    Winter,
+}
+
+/// The face a part of a uniform shows, if it is the face patch: the original matches the
+/// part's texture name against `hrt_face` (and `hrt_light_face`), `camo_head`, `des_head` and
+/// `snow_head`, and puts the actor's face for that uniform there
+pub fn face_slot(material: &str) -> Option<FaceSlot> {
+    let name = material.to_ascii_lowercase();
+    [("hrt_face", FaceSlot::Hrt), ("hrt_light_face", FaceSlot::Hrt), ("camo_head", FaceSlot::Camo), ("des_head", FaceSlot::Desert), ("snow_head", FaceSlot::Winter)]
+        .into_iter().find(|(key, _)| name.contains(key)).map(|(_, slot)| slot)
+}
+
 impl Actor {
+    /// The face this team member shows in a uniform's face patch of this kind
+    pub fn face(&self, slot: FaceSlot) -> Option<&str> {
+        match slot {
+            FaceSlot::Hrt => self.hrt_face.as_deref(),
+            FaceSlot::Camo => self.camo_face.as_deref(),
+            FaceSlot::Desert => self.desert_face.as_deref(),
+            FaceSlot::Winter => self.winter_face.as_deref(),
+        }
+    }
+
     /// The texture this actor wears on a part of their model whose own is `material`, if not
-    /// the part's own: the original matches the part's name against `_teyes`, `_heyes` and the
-    /// like (RogueSpear.exe 0x5d3fb0)
+    /// the part's own: their face on a uniform's face patch (see `face_slot`), and a
+    /// terrorist's or hostage's eyes, lips, chest and hair where the part's name has `_teyes`,
+    /// `_heyes` and the like
     pub fn texture_for(&self, material: &str) -> Option<&str> {
+        if let Some(face) = face_slot(material).and_then(|s| self.face(s)) {
+            return Some(face);
+        }
         let name = material.to_ascii_lowercase();
         let slots = [("eyes", &self.eyes), ("lips", &self.lips), ("chest", &self.chest), ("hair", &self.hair)];
         slots.into_iter()
@@ -84,6 +116,7 @@ pub fn parse(id: &str, text: &str) -> Actor {
         hair: None,
     };
 
+    let mut faces = 0;
     for line in text.lines() {
         let Some((value, comment)) = line.split_once("//") else { continue };
         let (value, comment) = (value.trim(), comment.trim().to_ascii_lowercase());
@@ -111,15 +144,18 @@ pub fn parse(id: &str, text: &str) -> Actor {
             if v.len() == 3 {
                 actor.scale = [v[0], v[1], v[2]];
             }
-        } else if comment.contains("face texture") && !unquoted.is_empty() {
-            if comment.starts_with("hrt") {
-                actor.hrt_face = Some(unquoted);
-            } else if comment.starts_with("camo") {
-                actor.camo_face = Some(unquoted);
-            } else if comment.starts_with("desert") {
-                actor.desert_face = Some(unquoted);
-            } else if comment.starts_with("winter") {
-                actor.winter_face = Some(unquoted);
+        } else if comment.contains("face texture") {
+            // The four faces are read in turn, whatever their comments say: the reserves'
+            // third is "Camo heavy", and it is their desert face (the original keeps them side by
+            // side in the actor)
+            faces += 1;
+            let face = (!unquoted.is_empty()).then_some(unquoted);
+            match faces {
+                1 => actor.hrt_face = face,
+                2 => actor.camo_face = face,
+                3 => actor.desert_face = face,
+                4 => actor.winter_face = face,
+                _ => {}
             }
         } else if let Some(slot) = ["eye", "lip", "chest", "hair"].iter().position(|s| comment.starts_with(&format!("{s} texture"))) {
             // none.bmp leaves the model's own
@@ -194,6 +230,33 @@ mod tests {
         assert_eq!(a.texture_for("arab_cat1_tlips.bmp"), None);
         assert_eq!(a.texture_for("arab_cat1_head.bmp"), None);
         assert_eq!(a.texture_for("rus_gen_hhair.bmp"), Some("arab_cat1_thair_2.rsb"));
+    }
+
+    // Each uniform's face patch wears the face its actor has for that uniform; the
+    // balaclava (hrt_light_head) and the arctic hood's face (arctic_medium_face) keep theirs
+    #[test]
+    fn a_team_member_wears_the_face_for_the_uniform() {
+        let text = "\"chavez_hrt_face.bmp\"\t// HRT light face texture\n\
+                    \"chavez_camo_head.bmp\"\t// Camo light face texture\n\
+                    \"chavez_des_head.bmp\"\t// Desert light face texture\n\
+                    \"chavez_snow_head.bmp\"\t// Winter light face texture\n";
+        let a = parse("Chavez", text);
+        assert_eq!(a.texture_for("hrt_face.BMP"), Some("chavez_hrt_face.bmp"));
+        assert_eq!(a.texture_for("camo_head.bmp"), Some("chavez_camo_head.bmp"));
+        assert_eq!(a.texture_for("des_head.BMP"), Some("chavez_des_head.bmp"));
+        assert_eq!(a.texture_for("snow_heaD.BMP"), Some("chavez_snow_head.bmp"));
+        for own in ["hrt_light_head.BMP", "arctic_medium_face.bmp", "grey_armpatch.BMP", "hrt_m_glass.BMP"] {
+            assert_eq!(a.texture_for(own), None, "{own}");
+        }
+        // The reserves' faces go by their place, not their comments
+        let reserve = parse("RsrvAslt", "\"Reserve_hrt_face.bmp\"\t// HRT Light and HRT Medium face texture\n\
+                                         \"Reserve_camo_head.bmp\"\t// Camo light face texture\n\
+                                         \"Reserve_des_head.bmp\"\t// Camo heavy face texture\n\
+                                         \"Reserve_snow_head.bmp\"\t// Winter heavy face texture\n");
+        assert_eq!([reserve.face(FaceSlot::Hrt), reserve.face(FaceSlot::Camo), reserve.face(FaceSlot::Desert), reserve.face(FaceSlot::Winter)],
+                   [Some("Reserve_hrt_face.bmp"), Some("Reserve_camo_head.bmp"), Some("Reserve_des_head.bmp"), Some("Reserve_snow_head.bmp")]);
+        assert_eq!(face_slot("HRT_face.bmp"), Some(FaceSlot::Hrt));
+        assert_eq!(face_slot("hrt_m_torso.bmp"), None);
     }
 
     #[test]

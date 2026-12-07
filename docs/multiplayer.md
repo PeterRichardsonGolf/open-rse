@@ -403,10 +403,9 @@ Each `_MUL` mission has an adversarial section:
 - 1 to 5 base pairs, for the types that start in bases. Each pair has a name, then a Blue base
   and a Gold base. A base is a box between two corners, with a name of its own.
 
-From the exe (the mission reader, 0x569310): there may be 1 to 20 base pairs, and the game
+From the original's mission reader: there may be 1 to 20 base pairs, and the game
 picks one at random when the mission loads. There must be at least as many spawn points as
-players, and they are shuffled. Within a base, a side's players start in turn at eight places
-(0x56c7a0): the two corners given, which are opposite, then the other two corners, then the
+players, and they are shuffled. Within a base, a side's players start in turn at eight places: the two corners given, which are opposite, then the other two corners, then the
 middles of the four edges. So a side's first two start at opposite ends, as remembered. All but
 the first two are at the height of the higher corner. The pair's name in the game's text lists
 the Blue base first ("Top & Back"), and the mission gives it first.
@@ -469,8 +468,8 @@ insertions" picks a pair at random, and the field then reads "Random".
 
 Within a base, players start at fixed places, by some simple rule. In a 2v2, a side's two
 players start at nearly opposite ends of the box. A guess that fits: they are spread evenly
-along the line between the box's two corners, so two players take the two corners. The exe
-should say.
+along the line between the box's two corners, so two players take the two corners. The original's
+mission reader should say.
 
 "Specialty" (Assault, Demolitions, Electronics and others) made a player quicker at their
 specialty's tasks: placing door charges, or bugs. Players kept to Assault. We leave the choice

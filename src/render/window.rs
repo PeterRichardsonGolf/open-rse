@@ -17,21 +17,25 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
     let hidden = args.screenshot.is_some() || args.dump;
     glfw.window_hint(glfw::WindowHint::Visible(!hidden));
     let title = "Wireframe Viewer";
-    let (mut window, events) = if args.fullscreen && !hidden {
+    // RR_FULLSCREEN=1 (the launcher script's switch) works like --fullscreen
+    let fullscreen = args.fullscreen || std::env::var_os("RR_FULLSCREEN").is_some();
+    // --window-size is the older name of --resolution
+    let resolution = args.resolution.or(args.window_size.map(|s| [s.0 as u32, s.1 as u32]));
+    let (mut window, events) = if fullscreen && !hidden {
         glfw.with_primary_monitor(|glfw, monitor| {
             let Some(monitor) = monitor else {
                 eprintln!("--fullscreen: no monitor found, so the game runs in a window");
-                let [w, h] = args.resolution.unwrap_or([WIDTH, HEIGHT]);
+                let [w, h] = resolution.unwrap_or([WIDTH, HEIGHT]);
                 return glfw.create_window(w, h, title, glfw::WindowMode::Windowed);
             };
             // The monitor's own mode, unless --resolution asks for another
             let mode = monitor.get_video_mode();
-            let [w, h] = args.resolution.or(mode.map(|m| [m.width, m.height])).unwrap_or([WIDTH, HEIGHT]);
+            let [w, h] = resolution.or(mode.map(|m| [m.width, m.height])).unwrap_or([WIDTH, HEIGHT]);
             glfw.window_hint(glfw::WindowHint::RefreshRate(mode.map(|m| m.refresh_rate)));
             glfw.create_window(w, h, title, glfw::WindowMode::FullScreen(monitor))
         })
     } else {
-        let [w, h] = args.resolution.unwrap_or([WIDTH, HEIGHT]);
+        let [w, h] = resolution.unwrap_or([WIDTH, HEIGHT]);
         glfw.create_window(w, h, title, glfw::WindowMode::Windowed)
     }
     .expect("Failed to create GLFW window");
@@ -45,6 +49,8 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
     }
     // vsync gives steady pacing; --max-fps replaces it with an explicit cap
     glfw.set_swap_interval(if args.max_fps.is_some() { glfw::SwapInterval::None } else { glfw::SwapInterval::Sync(1) });
+    // Key events then say whether Num Lock is on (the NumPad's 9 and 3 are Page Up and Down when it is off)
+    window.set_store_lock_key_mods(true);
     window.set_key_polling(true);
     window.set_cursor_pos_polling(true);
     window.set_framebuffer_size_polling(true);
@@ -52,6 +58,7 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
     window.set_mouse_button_polling(true);
     window.set_char_polling(true);
     window.set_focus_polling(true);
+    window.set_cursor_enter_polling(true);
     gl::load_with(|s| window.get_proc_address(s) as *const _);
 
     // OpenGL setup

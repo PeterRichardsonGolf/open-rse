@@ -1,6 +1,6 @@
 //! Maps glfw keys and mouse buttons to the console's key names.
 
-use glfw::{Key, MouseButton};
+use glfw::{Key, Modifiers, MouseButton};
 use rogue_reborn::binds::Input;
 
 pub fn key_input(key: Key) -> Option<Input> {
@@ -129,6 +129,22 @@ pub fn key_input(key: Key) -> Option<Input> {
     })
 }
 
+/// The key as the game sees it, given the modifiers held. GLFW names the physical key, so the NumPad's 9 and 3
+/// are Kp9 and Kp3 whether Num Lock is on or off. With Num Lock off they are the keys' Page Up and Page Down
+/// (the way a laptop with no Page keys puts them on the pad), so they act as those. Left alone: with Num Lock
+/// on, or any Control held (GLFW cannot tell the sides; the test-run verdict chords use the NumPad).
+pub fn key_input_mods(key: Key, mods: Modifiers) -> Option<Input> {
+    let input = key_input(key)?;
+    if mods.contains(Modifiers::NumLock) || mods.contains(Modifiers::Control) {
+        return Some(input);
+    }
+    Some(match input {
+        Input::Kp9 => Input::PageUp,
+        Input::Kp3 => Input::PageDown,
+        other => other,
+    })
+}
+
 pub fn button_input(button: MouseButton) -> Input {
     match button {
         MouseButton::Button1 => Input::Mouse1,
@@ -139,5 +155,41 @@ pub fn button_input(button: MouseButton) -> Input {
         MouseButton::Button6 => Input::Mouse6,
         MouseButton::Button7 => Input::Mouse7,
         MouseButton::Button8 => Input::Mouse8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_key_is_page_up_and_down_whatever_num_lock_says() {
+        // A dedicated key, or Fn+Up and Fn+Down: GLFW says PageUp and PageDown
+        for mods in [Modifiers::empty(), Modifiers::NumLock] {
+            assert_eq!(key_input_mods(Key::PageUp, mods), Some(Input::PageUp));
+            assert_eq!(key_input_mods(Key::PageDown, mods), Some(Input::PageDown));
+        }
+    }
+
+    #[test]
+    fn the_numpad_9_and_3_are_the_page_keys_with_num_lock_off() {
+        assert_eq!(key_input_mods(Key::Kp9, Modifiers::empty()), Some(Input::PageUp));
+        assert_eq!(key_input_mods(Key::Kp3, Modifiers::empty()), Some(Input::PageDown));
+        assert_eq!(key_input_mods(Key::Kp9, Modifiers::Shift), Some(Input::PageUp));
+    }
+
+    #[test]
+    fn the_numpad_keeps_its_orders_with_num_lock_on() {
+        assert_eq!(key_input_mods(Key::Kp9, Modifiers::NumLock), Some(Input::Kp9));
+        assert_eq!(key_input_mods(Key::Kp3, Modifiers::NumLock), Some(Input::Kp3));
+        for key in [Key::Kp1, Key::Kp2, Key::Kp7, Key::Kp8, Key::Kp5, Key::Kp4] {
+            assert_eq!(key_input_mods(key, Modifiers::empty()), key_input(key));
+        }
+    }
+
+    #[test]
+    fn the_verdict_chords_keep_the_numpad_with_num_lock_off() {
+        assert_eq!(key_input_mods(Key::Kp9, Modifiers::Control), Some(Input::Kp9));
+        assert_eq!(key_input_mods(Key::Kp7, Modifiers::Control | Modifiers::NumLock), Some(Input::Kp7));
     }
 }

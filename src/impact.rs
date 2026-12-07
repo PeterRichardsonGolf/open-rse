@@ -83,6 +83,123 @@ pub fn key_alpha(rgba: &mut [u8], w: usize, h: usize) {
     }
 }
 
+// ---- The original's bullet holes -----------------------------------
+
+/// How many holes the original keeps: its registry value BulletNumber , 240 in the shipped registry. The holes are a ring: the 241st replaces the 1st
+/// (the index steps as `index = (index + 1) % count`).
+pub const BULLET_NUMBER: usize = 240;
+
+/// How far off the surface the original sets a hole: `pos + 2 * normal` (the
+/// single-hole case)
+pub const ORIGINAL_LIFT: f32 = 2.0;
+
+/// The picture a surface gets from the original's table (the texture is picked from
+/// the material code, from five loaded)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoleArt {
+    /// bullet_hole_simple_1: material codes -1, 0, 1, 4, 10
+    Simple,
+    /// sp_wood_hit_1: code 2
+    Wood,
+    /// sp_metal_hit_1: codes 3, 11, 12
+    Metal,
+    /// bullet_hit_safeglass: codes 17, 18, 21
+    Glass,
+}
+
+impl HoleArt {
+    /// The texture's file stem in data/texture
+    pub fn stem(self) -> &'static str {
+        match self {
+            HoleArt::Simple => "Bullet_hole_simple_1",
+            HoleArt::Wood => "SP_wood_hit_1",
+            HoleArt::Metal => "SP_Metal_hit_1",
+            HoleArt::Glass => "TGAbullet_hit_safeglass",
+        }
+    }
+
+    /// The surface the decal is filed under (the texture's key)
+    pub fn surface(self) -> Surface {
+        match self {
+            HoleArt::Simple => Surface::Concrete,
+            HoleArt::Wood => Surface::Wood,
+            HoleArt::Metal => Surface::Metal,
+            HoleArt::Glass => Surface::Glass,
+        }
+    }
+}
+
+impl Surface {
+    /// The material code the original would see for this surface . Plaster and
+    /// stone are code 0, wood 2, metal 3, glass 0x11 (read). Earth, soft stuff and soot have no code
+    /// known here: assumed to get none, as the table gives no hole to a code it does not list.
+    pub fn original_code(self) -> Option<i32> {
+        match self {
+            Surface::Concrete => Some(0),
+            Surface::Wood => Some(2),
+            Surface::Metal => Some(3),
+            Surface::Glass => Some(0x11),
+            Surface::Earth | Surface::Soft | Surface::Scorch => None,
+        }
+    }
+
+    /// The picture the original sticks on this surface, by its table; None for no hole
+    pub fn original_hole(self) -> Option<HoleArt> {
+        self.original_code().and_then(hole_for_code)
+    }
+}
+
+/// Which hole the original picks for a material code; None for a code with no
+/// picture (no hole)
+pub fn hole_for_code(code: i32) -> Option<HoleArt> {
+    match code {
+        -1 | 0 | 1 | 4 | 10 => Some(HoleArt::Simple),
+        2 => Some(HoleArt::Wood),
+        3 | 0xb | 0xc => Some(HoleArt::Metal),
+        0x11 | 0x12 | 0x15 => Some(HoleArt::Glass),
+        _ => None,
+    }
+}
+
+/// The side of the original's hole, in map units. The model is a square of corners (+-1, +-1),
+/// so 2 units across before whatever scale the node carries; calibrated against
+/// a frame of the original's own bullet holes.
+pub const ORIGINAL_HOLE_SIZE: f32 = 10.0;
+
+/// Scorch marks keep to what the holes' ring leaves of the decal list (ours: the original's
+/// pool is for bullet holes only)
+pub const SCORCH_MAX: usize = 60;
+
+/// Add a bullet hole to the decals: holes keep their own ring of `cap`, the oldest hole replaced
+/// first, whatever scorch marks lie between
+pub fn push_hole_ring(decals: &mut Vec<Decal>, hole: Decal, cap: usize) {
+    decals.push(hole);
+    while decals.iter().filter(|d| d.surface != Surface::Scorch).count() > cap.max(1) {
+        if let Some(i) = decals.iter().position(|d| d.surface != Surface::Scorch) {
+            decals.remove(i);
+        }
+    }
+}
+
+/// Add a scorch mark: past `SCORCH_MAX` the oldest scorch mark goes, never a hole
+pub fn push_scorch(decals: &mut Vec<Decal>, mark: Decal) {
+    decals.push(mark);
+    while decals.iter().filter(|d| d.surface == Surface::Scorch).count() > SCORCH_MAX {
+        if let Some(i) = decals.iter().position(|d| d.surface == Surface::Scorch) {
+            decals.remove(i);
+        }
+    }
+}
+
+/// The original's ring of holes: new ones go in at the end and, past `BULLET_NUMBER`, the
+/// oldest is replaced
+pub fn push_ring<T>(ring: &mut Vec<T>, item: T, cap: usize) {
+    ring.push(item);
+    while ring.len() > cap.max(1) {
+        ring.remove(0);
+    }
+}
+
 // ---- A hole on a wall ----------------------------------------------------------
 
 /// A hole stuck to a surface
@@ -96,9 +213,37 @@ pub struct Decal {
     pub surface: Surface,
     /// Which of the surface's pictures it uses
     pub variant: usize,
+    /// The door it is stuck to, with where it sits in the door's own space (position, normal, up)
+    mount: Option<(usize, [V3; 3])>,
 }
 
 impl Decal {
+    /// The door this hole is in, when it is in one
+    pub fn door(&self) -> Option<usize> {
+        self.mount.map(|(d, _)| d)
+    }
+
+    /// Stick the decal to door number `index`, which is `open` of the way now: it moves with the leaf
+    pub fn on_door(mut self, index: usize, door: &crate::door::Door, open: f32) -> Decal {
+        let at = door.unplace(self.pos, open);
+        let dir = |d: V3| {
+            let p = door.unplace(add(self.pos, d), open);
+            sub(p, at)
+        };
+        self.mount = Some((index, [at, dir(self.normal), dir(self.up)]));
+        self
+    }
+
+    /// Put the decal where its door has it, with the door `open` of the way
+    pub fn follow(&mut self, door: &crate::door::Door, open: f32) {
+        let Some((_, [pos, normal, up])) = self.mount else { return };
+        let o = door.place([0.0; 3], open);
+        let dir = |d: V3| norm(sub(door.place(d, open), o));
+        self.pos = door.place(pos, open);
+        self.normal = dir(normal);
+        self.up = dir(up);
+    }
+
     /// Place a decal where a bullet struck: `normal` faces out of the surface and
     /// `roll` (0..1) turns the picture about it. Wood grain is kept running
     /// up the wall, whatever the roll.
@@ -110,7 +255,20 @@ impl Decal {
         let side = cross(n, up);
         up = add(mul(up, angle.cos()), mul(side, angle.sin()));
         // Sit just off the surface so it is not lost in it
-        Decal { pos: add(pos, mul(n, 0.5)), normal: n, up, size: surface.decal_size(realistic), surface, variant }
+        Decal { pos: add(pos, mul(n, 0.5)), normal: n, up, size: surface.decal_size(realistic), surface, variant, mount: None }
+    }
+
+    /// A hole as the original lays it: `ORIGINAL_LIFT` off the surface, picture upright (no roll:
+    /// the original's rotation is the shortest turn onto the normal), one size
+    pub fn original(pos: V3, normal: V3, art: HoleArt) -> Decal {
+        let n = norm(normal);
+        let mut d = Decal::new(pos, n, art.surface(), false, 0, 0.5);
+        d.pos = add(pos, mul(n, ORIGINAL_LIFT));
+        d.size = ORIGINAL_HOLE_SIZE;
+        // up is world-up projected on the surface (Decal::new with roll 0.5 on a non-wood surface turns it half way round)
+        let world_up = if n[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        d.up = norm(sub(world_up, mul(n, dot(world_up, n))));
+        d
     }
 
     /// The soot a blast leaves on a surface, `size` across
@@ -480,6 +638,8 @@ pub enum PuffKind {
     Smoke,
     /// The shockwave: a ring spreading over the surface (see `Puff::axis`)
     Ring,
+    /// A smoke grenade's cloud (the option `smoke_cloud`): swells at once, holds, thins at the end
+    Cloud,
 }
 
 /// A soft cloud that swells and fades
@@ -498,11 +658,17 @@ pub struct Puff {
 
 impl Puff {
     pub fn alpha(&self) -> f32 {
+        if self.kind == PuffKind::Cloud {
+            return ((self.life - self.age) / CLOUD_THIN).clamp(0.0, 1.0);
+        }
         (1.0 - self.age / self.life).clamp(0.0, 1.0)
     }
 
     /// Current size, growing from the first to the second
     pub fn current_size(&self) -> f32 {
+        if self.kind == PuffKind::Cloud {
+            return self.size.0 + (self.size.1 - self.size.0) * (self.age / crate::grenade::SMOKE_SWELL).clamp(0.0, 1.0);
+        }
         self.size.0 + (self.size.1 - self.size.0) * (self.age / self.life).clamp(0.0, 1.0)
     }
 }
@@ -513,6 +679,11 @@ pub struct Effects {
     pub particles: Vec<Particle>,
     pub puffs: Vec<Puff>,
 }
+
+/// Seconds a smoke cloud takes to thin away at the end of its life
+const CLOUD_THIN: f32 = 4.0;
+/// How many puffs make a smoke cloud
+const CLOUD_PUFFS: usize = 18;
 
 /// How many burning fragments a grenade throws
 pub const FLARES: usize = 1500;
@@ -766,6 +937,29 @@ impl Effects {
         }
     }
 
+    /// A smoke grenade's cloud at `point`: puffs that spread out to fill about `grenade::SMOKE_RADIUS`
+    /// around it and hold for `grenade::SMOKE_SECONDS`
+    pub fn smoke_cloud(&mut self, point: V3, seed: u64) {
+        let mut rng = Rng::new(seed);
+        let r = crate::grenade::SMOKE_RADIUS;
+        for _ in 0..CLOUD_PUFFS {
+            let d = norm([rng.range(-1.0, 1.0), rng.range(-0.5, 0.6), rng.range(-1.0, 1.0)]);
+            // Each puff settles about 2.5 times its first speed away, as the drag takes it
+            let out = rng.range(0.1, 0.55) * r;
+            let across = rng.range(r * 0.9, r * 1.3);
+            self.puffs.push(Puff {
+                kind: PuffKind::Cloud,
+                pos: point,
+                vel: mul(d, out * 2.5),
+                age: 0.0,
+                life: crate::grenade::SMOKE_SECONDS,
+                size: (across * 0.3, across),
+                color: mix([0.78, 0.78, 0.76], [0.9, 0.9, 0.88], rng.next()),
+                axis: None,
+            });
+        }
+    }
+
     pub fn update(&mut self, dt: f32) {
         // A fragment that has run its distance is gone one update after the last it was shown
         self.particles.retain(|p| p.kind != Kind::Flare || p.age < p.life);
@@ -801,6 +995,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_originals_table_picks_the_hole_by_material_code() {
+        assert_eq!(hole_for_code(2), Some(HoleArt::Wood));
+        for c in [3, 0xb, 0xc] {
+            assert_eq!(hole_for_code(c), Some(HoleArt::Metal));
+        }
+        for c in [-1, 0, 1, 4, 10] {
+            assert_eq!(hole_for_code(c), Some(HoleArt::Simple));
+        }
+        for c in [0x11, 0x12, 0x15] {
+            assert_eq!(hole_for_code(c), Some(HoleArt::Glass));
+        }
+        assert_eq!(hole_for_code(5), None);
+        assert_eq!(Surface::Wood.original_hole().unwrap().stem(), "SP_wood_hit_1");
+        assert_eq!(Surface::Metal.original_hole().unwrap().stem(), "SP_Metal_hit_1");
+        assert_eq!(Surface::Concrete.original_hole().unwrap().stem(), "Bullet_hole_simple_1");
+        assert_eq!(Surface::Glass.original_hole().unwrap().surface(), Surface::Glass);
+        // No code in the table, no hole
+        for s in [Surface::Earth, Surface::Soft, Surface::Scorch] {
+            assert_eq!(s.original_hole(), None);
+        }
+    }
+
+    #[test]
+    fn holes_have_their_own_ring_and_scorch_marks_never_push_them_out() {
+        let hole = |z: f32| Decal::original([0.0, 0.0, z], [0.0, 0.0, 1.0], HoleArt::Wood);
+        let mut d = Vec::new();
+        for i in 0..5 {
+            push_hole_ring(&mut d, hole(i as f32), 3);
+            push_scorch(&mut d, Decal::scorch([0.0; 3], [0.0, 0.0, 1.0], 100.0, 0, 0.0));
+        }
+        let holes: Vec<f32> = d.iter().filter(|x| x.surface != Surface::Scorch).map(|x| x.pos[2]).collect();
+        assert_eq!(holes, vec![4.0, 5.0, 6.0]);
+        for _ in 0..100 {
+            push_scorch(&mut d, Decal::scorch([0.0; 3], [0.0, 0.0, 1.0], 100.0, 0, 0.0));
+        }
+        assert_eq!(d.iter().filter(|x| x.surface == Surface::Scorch).count(), SCORCH_MAX);
+        assert_eq!(d.iter().filter(|x| x.surface != Surface::Scorch).count(), 3);
+    }
+
+    #[test]
+    fn a_zero_normal_does_not_make_nan() {
+        let d = Decal::original([1.0, 2.0, 3.0], [0.0; 3], HoleArt::Simple);
+        assert!(d.pos.iter().chain(d.up.iter()).chain(d.normal.iter()).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn an_original_hole_sits_two_units_off_upright_and_unrolled() {
+        let d = Decal::original([10.0, 20.0, 30.0], [0.0, 0.0, 1.0], HoleArt::Wood);
+        assert!((d.pos[2] - 32.0).abs() < 1e-4);
+        assert!(d.up[1] > 0.999, "{:?}", d.up);
+        assert_eq!(d.size, ORIGINAL_HOLE_SIZE);
+        // The same on every surface: no roll from a seed
+        let m = Decal::original([10.0, 20.0, 30.0], [0.0, 0.0, 1.0], HoleArt::Metal);
+        assert_eq!(m.up, d.up);
+    }
+
+    #[test]
+    fn the_ring_replaces_the_oldest_past_its_cap() {
+        let mut ring = Vec::new();
+        for i in 0..(BULLET_NUMBER + 5) {
+            push_ring(&mut ring, i, BULLET_NUMBER);
+        }
+        assert_eq!(ring.len(), BULLET_NUMBER);
+        assert_eq!(ring[0], 5);
+        assert_eq!(*ring.last().unwrap(), BULLET_NUMBER + 4);
+        assert_eq!(BULLET_NUMBER, 240);
+    }
+
+    #[test]
     fn surfaces_come_from_material_names() {
         for (name, want) in [
             ("wood_edge_horiz.bmp", Surface::Wood),
@@ -825,6 +1088,33 @@ mod tests {
         key_alpha(&mut px, 8, 8);
         assert_eq!(px[3], 0);
         assert_eq!(px[mid + 3], 255);
+    }
+
+    #[test]
+    fn a_hole_in_a_door_swings_with_it() {
+        use crate::door::{Door, Motion};
+        // A door hinged at the origin whose leaf runs along local +z, swinging a quarter turn
+        let door = Door {
+            name: "d".into(), model: "d".into(), model_index: 0, origin: [0.0, 0.0, 0.0],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            motion: Motion::Swing { angle: std::f32::consts::FRAC_PI_2 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(),
+            portal: None, rooms: vec![], center_local: [0.0; 3],
+        };
+        // Shot on its face at 80 along, 150 up, with the door shut: facing +x
+        let mut d = Decal::new([0.0, 150.0, 80.0], [1.0, 0.0, 0.0], Surface::Wood, false, 0, 0.5).on_door(2, &door, 0.0);
+        assert_eq!(d.door(), Some(2));
+        let shut = d.pos;
+        d.follow(&door, 0.0);
+        assert!((0..3).all(|k| (d.pos[k] - shut[k]).abs() < 1e-3), "shut it stays: {:?} {shut:?}", d.pos);
+        // Open, the leaf points along x, so the hole is out there, still lying on the leaf's face
+        d.follow(&door, 1.0);
+        assert!((d.pos[0] - 80.0).abs() < 0.6 && (d.pos[1] - 150.0).abs() < 1e-3 && d.pos[2].abs() < 0.6, "{:?}", d.pos);
+        assert!(d.normal[2].abs() > 0.99 && d.normal[0].abs() < 1e-3, "faces along z now: {:?}", d.normal);
+        // And back again
+        d.follow(&door, 0.0);
+        assert!((0..3).all(|k| (d.pos[k] - shut[k]).abs() < 1e-3));
+        // A hole in the wall has no door to follow
+        assert_eq!(Decal::new([0.0; 3], [1.0, 0.0, 0.0], Surface::Concrete, false, 0, 0.5).door(), None);
     }
 
     #[test]

@@ -200,13 +200,16 @@ fn a_server_that_goes_quiet_is_noticed() {
 
 #[test]
 fn a_full_game_of_busy_players_fits_in_the_datagrams() {
-    // FakeLink refuses a datagram over the limit, so this fails if one is ever too big
+    // FakeLink refuses a datagram over the limit, so this fails if one is ever too big. The throws
+    // are 18 ticks apart (they were 7): with the original's 4 s frag fuse, sixteen frags thrown
+    // within two seconds are all in the air long enough to split some snapshots, which the next
+    // test shows reach the clients in parts
     let mut game = Game::new(Conditions::broadband());
     for i in 0..MAX_PLAYERS {
         game.join(move |t| {
             let mut input = Input {
                 forward: (t / 40 + i as u32) % 2 == 0, fire: (t / 25 + i as u32) % 3 == 0,
-                grenade: t % 300 == i as u32 * 7, reload: t % 200 == 199, run: true, ..Input::default()
+                grenade: t % 300 == i as u32 * 18, reload: t % 200 == 199, run: true, ..Input::default()
             };
             input.set_look((t as f32 * (1.0 + i as f32 * 0.2)) % 360.0, 0.0);
             input

@@ -82,6 +82,29 @@ impl Door {
         std::array::from_fn(|i| self.origin[i] + ax[i] * x + ay[i] * y + az[i] * z + shift[i])
     }
 
+    /// The point of the door's own space that `place` puts at `p` in the world with the door
+    /// `open` of the way: what sticks to the leaf is kept there, and moves with it
+    pub fn unplace(&self, p: V3, open: f32) -> V3 {
+        let shift = match self.motion {
+            Motion::Slide { dir, distance } => [dir[0] * distance * open, dir[1] * distance * open, dir[2] * distance * open],
+            Motion::Swing { .. } => [0.0; 3],
+        };
+        let q: V3 = std::array::from_fn(|i| p[i] - self.origin[i] - shift[i]);
+        let along = |a: V3| (q[0] * a[0] + q[1] * a[1] + q[2] * a[2]) / (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).max(1e-9);
+        let [ax, ay, az] = self.axes;
+        let (mut x, mut y, mut z) = (along(ax), along(ay), along(az));
+        if let Motion::Swing { angle } = self.motion {
+            // The turn backwards
+            let (s, c) = (angle * open).sin_cos();
+            if self.hinge() == 0 {
+                (y, z) = (y * c + z * s, -y * s + z * c);
+            } else {
+                (x, z) = (x * c - z * s, x * s + z * c);
+            }
+        }
+        [x, y, z]
+    }
+
     /// The middle of the leaf in the world, with the door `open` this far
     pub fn center(&self, open: f32) -> V3 {
         self.place(self.center_local, open)
@@ -101,7 +124,9 @@ impl Door {
 
 /// Every door in the level
 pub fn doors(level: &Map) -> Vec<Door> {
-    let mut out = Vec::new();
+    let mut out: Vec<Door> = Vec::new();
+    // For each door, the opening its closed leaf stands in, if any
+    let mut openings: Vec<Option<usize>> = Vec::new();
     for d in &level.dynamic_objects.dynamic_objects {
         let DynamicObjectKind::RepeatableTouchplate { animation_type, direction, name2, name3, .. } = &d.kind else { continue };
         let Some(model_index) = level.geometries.objects.iter().position(|o| o.name.eq_ignore_ascii_case(&d.name)) else { continue };
@@ -146,34 +171,137 @@ pub fn doors(level: &Map) -> Vec<Door> {
             center_local: [0.0; 3],
         };
 
-        // The portal in the doorway is the one the closed leaf covers
+        // The portal in the doorway is the one the closed leaf stands in: its middle near the
+        // opening's (a pair of leaves sharing a doorway is matched below)
         door.center_local = leaf_center(level, &door);
         let center = door.center(0.0);
+        let middle = |p: &map::Portal| {
+            let n = p.coordinates.len().max(1) as f32;
+            [
+                p.coordinates.iter().map(|v| v.x).sum::<f32>() / n,
+                p.coordinates.iter().map(|v| v.y).sum::<f32>() / n,
+                p.coordinates.iter().map(|v| v.z).sum::<f32>() / n,
+            ]
+        };
+        let dist = |c: V3| ((c[0] - center[0]).powi(2) + (c[1] - center[1]).powi(2) + (c[2] - center[2]).powi(2)).sqrt();
         let nearest = level.portals.portals.iter().enumerate()
-            .map(|(i, p)| {
-                let n = p.coordinates.len().max(1) as f32;
-                let c = [
-                    p.coordinates.iter().map(|v| v.x).sum::<f32>() / n,
-                    p.coordinates.iter().map(|v| v.y).sum::<f32>() / n,
-                    p.coordinates.iter().map(|v| v.z).sum::<f32>() / n,
-                ];
-                (i, ((c[0] - center[0]).powi(2) + (c[1] - center[1]).powi(2) + (c[2] - center[2]).powi(2)).sqrt())
-            })
+            .map(|(i, p)| (i, dist(middle(p))))
             .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((i, dist)) = nearest {
-            if dist <= PORTAL_MATCH {
-                let p = &level.portals.portals[i];
-                door.portal = Some(i);
-                door.rooms = vec![p.room, p.opposite_room];
-            }
+        if let Some((i, _)) = nearest.filter(|&(_, d)| d <= PORTAL_MATCH) {
+            let p = &level.portals.portals[i];
+            door.portal = Some(i);
+            door.rooms = vec![p.room, p.opposite_room];
         }
         out.push(door);
+        // The doorway whose opening this leaf stands in, when its middle is off the opening's
+        let within = level.portals.portals.iter().enumerate()
+            .filter(|(_, p)| in_opening(&p.coordinates.iter().map(|v| [v.x, v.y, v.z]).collect::<Vec<V3>>(), center))
+            .map(|(i, p)| (i, dist(middle(p))))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+        openings.push(within);
+    }
+    // A pair of leaves that share a doorway (cl01's balcony doors) each fill half of it, their
+    // middles off the opening's: two or more leaves standing in the same opening are in it. A
+    // single leaf in a wide opening is not taken for its door.
+    let unmatched: Vec<Option<usize>> = out.iter().zip(&openings).map(|(d, o)| o.filter(|_| d.portal.is_none())).collect();
+    for k in 0..out.len() {
+        let Some(i) = unmatched[k] else { continue };
+        if unmatched.iter().filter(|&&o| o == Some(i)).count() >= 2 {
+            let p = &level.portals.portals[i];
+            out[k].portal = Some(i);
+            out[k].rooms = vec![p.room, p.opposite_room];
+        }
     }
     out
 }
 
+/// The latch of a door: the box, in the door's own space, round the small fittings of its model
+/// (a knob, a handle), which a shotgun blast breaches the door at. The leaf's big panels are not
+/// it. None for a leaf with no such fitting.
+pub fn knob(level: &Map, door: &Door) -> Option<(V3, V3)> {
+    let object = &level.geometries.objects[door.model_index];
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for od in &object.object_datas {
+        let (mut glo, mut ghi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for &(a, b, c) in &od.faces.face_indices {
+            for i in [a, b, c] {
+                let Some(v) = object.vertices.get(i as usize) else { continue };
+                for (k, x) in [v.x, v.y, v.z].into_iter().enumerate() {
+                    glo[k] = glo[k].min(x);
+                    ghi[k] = ghi[k].max(x);
+                }
+            }
+        }
+        if glo[0] > ghi[0] || (0..3).any(|k| ghi[k] - glo[k] > KNOB_SIZE) {
+            continue;
+        }
+        for k in 0..3 {
+            lo[k] = lo[k].min(glo[k]);
+            hi[k] = hi[k].max(ghi[k]);
+        }
+    }
+    (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
+/// The biggest a fitting's box is across for it to be a knob and not a panel
+const KNOB_SIZE: f32 = 40.0;
+
+/// Where a ray from `from` along `dir` first enters the box `knob` of the door, the door standing
+/// shut: the distance along it. `slack` fattens the box.
+pub fn through_knob(door: &Door, knob: (V3, V3), from: V3, dir: V3, slack: f32) -> Option<f32> {
+    let o = door.unplace(from, 0.0);
+    let tip = door.unplace([from[0] + dir[0], from[1] + dir[1], from[2] + dir[2]], 0.0);
+    let d: V3 = std::array::from_fn(|k| tip[k] - o[k]);
+    let (mut near, mut far) = (0.0f32, f32::INFINITY);
+    for k in 0..3 {
+        let (lo, hi) = (knob.0[k] - slack, knob.1[k] + slack);
+        if d[k].abs() < 1e-6 {
+            if o[k] < lo || o[k] > hi {
+                return None;
+            }
+        } else {
+            let (a, b) = ((lo - o[k]) / d[k], (hi - o[k]) / d[k]);
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+        }
+    }
+    (near <= far).then_some(near)
+}
+
 /// How near a portal's middle must be to the closed leaf's for the door to be in it
 const PORTAL_MATCH: f32 = 40.0;
+
+/// Whether `p` lies in a standing opening (a portal's polygon): within `PORTAL_MATCH` of its
+/// plane, and inside its outline across the plane
+fn in_opening(opening: &[V3], p: V3) -> bool {
+    if opening.len() < 3 {
+        return false;
+    }
+    // The plane's normal (Newell's method), which a doorway has level
+    let mut n = [0.0f32; 3];
+    for (k, a) in opening.iter().enumerate() {
+        let b = opening[(k + 1) % opening.len()];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len < 1e-6 || n[1].abs() / len > 0.3 {
+        return false;
+    }
+    let n = [n[0] / len, n[1] / len, n[2] / len];
+    let a = opening[0];
+    if ((p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1] + (p[2] - a[2]) * n[2]).abs() > PORTAL_MATCH {
+        return false;
+    }
+    // Across the plane: along its width (level, in the plane) and up
+    let across = [-n[2], 0.0, n[0]];
+    let along = |q: V3| q[0] * across[0] + q[2] * across[2];
+    let (lo, hi) = opening.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| (lo.min(along(*q)), hi.max(along(*q))));
+    let (bottom, top) = opening.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| (lo.min(q[1]), hi.max(q[1])));
+    (lo..=hi).contains(&along(p)) && (bottom..=top).contains(&p[1])
+}
 
 /// The middle of the leaf, in the door's own space
 fn leaf_center(level: &Map, door: &Door) -> V3 {
@@ -199,6 +327,99 @@ pub fn leaf_triangles(level: &Map, door: &Door) -> Vec<([V3; 3], usize)> {
         }
     }
     out
+}
+
+/// How far short of the opening the leaves' faces may fall on a side and still count as filling it
+const COVER_SLACK: f32 = 3.0;
+
+/// How far behind (or in front of) the portal's plane the leaf's face may stand and still count
+/// as flush with it
+const FLUSH_SLACK: f32 = 2.0;
+
+/// The smallest share of the opening's area that a face must have to be one of the leaf's faces
+/// and not a handle or a hinge
+const FACE_SHARE: f32 = 0.1;
+
+/// Whether the shut leaves of a doorway cover it for the eye: their big faces, which face along
+/// the opening, fill it from side to side and from floor to top (a pair of leaves together), and
+/// stand in its plane. A leaf set back from the portal's plane, as Black Ops' are (cl01's door
+/// 402 is 9 units behind it, deep in its frame), leaves the doorway's reveals showing on a slant,
+/// and the reveals belong to the room beyond: with that room left out, the sky shows there.
+///
+/// `leaf` is the leaves' triangles and `opening` the corners of the portal. A portal lying flat
+/// is left to the old rule, which counts it as covered.
+pub fn covers(leaf: &[[V3; 3]], opening: &[V3], slack: f32) -> bool {
+    // The opening's normal, by Newell's method
+    let mut n = [0.0f32; 3];
+    for (i, a) in opening.iter().enumerate() {
+        let b = opening[(i + 1) % opening.len()];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    let flat = (n[0] * n[0] + n[2] * n[2]).sqrt();
+    if len < 1e-6 || flat < 0.7 * len {
+        return true;
+    }
+    let normal = [n[0] / len, n[1] / len, n[2] / len];
+    // Along the opening on the horizontal, up, and how far from its plane
+    let along = [n[2] / flat, 0.0, -n[0] / flat];
+    let sideways = |p: &V3| p[0] * along[0] + p[2] * along[2];
+    let up = |p: &V3| p[1];
+    let depth = |p: &V3| (p[0] - opening[0][0]) * normal[0] + (p[1] - opening[0][1]) * normal[1] + (p[2] - opening[0][2]) * normal[2];
+    let extent = |points: &[V3], axis: &dyn Fn(&V3) -> f32| points.iter().map(axis).fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    let (opening_across, opening_up) = (extent(opening, &sideways), extent(opening, &up));
+    let opening_area = (opening_across.1 - opening_across.0) * (opening_up.1 - opening_up.0);
+
+    // The leaf's faces that face along the opening and are a good share of it
+    let mut face_points: Vec<V3> = Vec::new();
+    let mut nearest = f32::MAX;
+    for t in leaf {
+        let (u, v) = ([t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]], [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]]);
+        let c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let area2 = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let facing = (c[0] * normal[0] + c[1] * normal[1] + c[2] * normal[2]).abs();
+        if area2 / 2.0 < FACE_SHARE * opening_area || facing < 0.99 * area2 {
+            continue;
+        }
+        nearest = nearest.min(t.iter().map(|p| depth(p).abs()).sum::<f32>() / 3.0);
+        face_points.extend(t);
+    }
+    if face_points.is_empty() {
+        return false;
+    }
+    let fills = [(&sideways as &dyn Fn(&V3) -> f32, opening_across), (&up, opening_up)].iter().all(|(axis, (lo, hi))| {
+        let (leaf_lo, leaf_hi) = extent(&face_points, axis);
+        leaf_lo <= lo + slack && leaf_hi >= hi - slack
+    });
+    fills && nearest <= FLUSH_SLACK
+}
+
+/// For each portal, whether the doors in it, shut, cover its opening. A portal with no door in
+/// it counts as covered.
+pub fn covered_portals(level: &Map, doors: &[Door]) -> Vec<bool> {
+    let mut leaves: Vec<Vec<[V3; 3]>> = vec![Vec::new(); level.portals.portals.len()];
+    for d in doors {
+        if let Some(p) = d.portal {
+            leaves[p].extend(leaf_triangles(level, d).into_iter().map(|(t, _)| t.map(|v| d.place(v, 0.0))));
+        }
+    }
+    level.portals.portals.iter().zip(leaves).map(|(portal, leaf)| {
+        let opening: Vec<V3> = portal.coordinates.iter().map(|v| [v.x, v.y, v.z]).collect();
+        leaf.is_empty() || covers(&leaf, &opening, COVER_SLACK)
+    }).collect()
+}
+
+/// The portals that shut doors block for drawing: where they cover the opening (see `covers`).
+/// Where a door does not, the room beyond is drawn through it, and the door in front of that.
+pub fn blocked_for_drawing(blocked: &[bool], covered: &[bool]) -> Vec<bool> {
+    blocked.iter().zip(covered).map(|(&b, &c)| b && c).collect()
+}
+
+/// Whether the doorway `portal` is shut: every door in it shut (a pair of leaves shares one)
+pub fn portal_shut(doors: &[Door], states: &[DoorState], portal: usize) -> bool {
+    doors.iter().zip(states).filter(|(d, _)| d.portal == Some(portal)).all(|(_, s)| s.closed())
 }
 
 /// How open a door is, and which way it is going
@@ -242,6 +463,82 @@ mod tests {
         Some(map::read(path).expect("map loads"))
     }
 
+    // A doorway 100 wide and 200 high in the plane z = 50, as a leaf pair covers or misses it
+    fn doorway() -> Vec<V3> {
+        vec![[0.0, 0.0, 50.0], [100.0, 0.0, 50.0], [100.0, 200.0, 50.0], [0.0, 200.0, 50.0]]
+    }
+
+    // A leaf's big face, as two triangles, in the plane z
+    fn leaf(x: (f32, f32), y: (f32, f32), z: f32) -> Vec<[V3; 3]> {
+        let (a, b, c, d) = ([x.0, y.0, z], [x.1, y.0, z], [x.1, y.1, z], [x.0, y.1, z]);
+        vec![[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn a_leaf_covers_a_doorway_only_if_it_fills_it_and_stands_in_it() {
+        assert!(covers(&leaf((0.0, 100.0), (0.0, 200.0), 50.0), &doorway(), 3.0));
+        // A little short at the sides or the top is the frame's gap
+        assert!(covers(&leaf((1.0, 99.0), (0.0, 198.0), 51.0), &doorway(), 3.0));
+        // Narrower, or lower, and the room behind shows round it
+        assert!(!covers(&leaf((10.0, 90.0), (0.0, 200.0), 50.0), &doorway(), 3.0));
+        assert!(!covers(&leaf((0.0, 100.0), (0.0, 185.0), 50.0), &doorway(), 3.0));
+        assert!(!covers(&[], &doorway(), 3.0));
+        // Set back in the doorway, the reveals show beside it, on either side of the plane
+        assert!(!covers(&leaf((0.0, 100.0), (0.0, 200.0), 59.0), &doorway(), 3.0));
+        assert!(!covers(&leaf((0.0, 100.0), (0.0, 200.0), 41.0), &doorway(), 3.0));
+        // A handle is not the leaf: it neither fills the doorway nor sets how far back the leaf is
+        let mut with_handle = leaf((0.0, 100.0), (0.0, 200.0), 50.0);
+        with_handle.extend(leaf((80.0, 90.0), (90.0, 100.0), 40.0));
+        assert!(covers(&with_handle, &doorway(), 3.0));
+        assert!(!covers(&leaf((80.0, 90.0), (90.0, 100.0), 50.0), &doorway(), 3.0));
+        // Two leaves cover it together
+        let mut pair = leaf((0.0, 50.0), (0.0, 200.0), 50.0);
+        pair.extend(leaf((50.0, 100.0), (0.0, 200.0), 50.0));
+        assert!(covers(&pair, &doorway(), 3.0));
+        // A doorway turned about, in the plane x = z, is judged along its own width
+        let turn = |p: &V3| [p[0] * 0.7071, p[1], p[0] * 0.7071];
+        let turned: Vec<V3> = doorway().iter().map(turn).collect();
+        let part = |x: (f32, f32)| -> Vec<[V3; 3]> { leaf(x, (0.0, 200.0), 0.0).iter().map(|t| t.map(|p| turn(&p))).collect() };
+        assert!(covers(&part((0.0, 100.0)), &turned, 3.0));
+        assert!(!covers(&part((0.0, 80.0)), &turned, 3.0));
+        // A portal lying flat is left to the old rule
+        assert!(covers(&[], &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]], 3.0));
+    }
+
+    #[test]
+    fn only_a_covering_door_blocks_for_drawing() {
+        assert_eq!(blocked_for_drawing(&[true, true, false, false], &[true, false, true, false]), [true, false, false, false]);
+    }
+
+    // cl01's door 402_door01 stands 9 units behind its doorway's plane. Shut, room 402 was left out,
+    // and with it the doorway's reveals, so the sky showed beside the leaf.
+    #[test]
+    fn cl01_door_402_stands_back_from_its_doorway_but_rm11_doors_are_flush() {
+        let Some(map) = load("data/map/cl01/cl01.map") else { return };
+        let doors = doors(&map);
+        let covered = covered_portals(&map, &doors);
+        let door = doors.iter().find(|d| d.name == "402_door01").expect("the door");
+        let portal = door.portal.expect("it is in a doorway");
+        assert!(!covered[portal], "the leaf is set back from the doorway");
+        let blocked: Vec<bool> = (0..covered.len()).map(|p| p == portal).collect();
+        assert!(!blocked_for_drawing(&blocked, &covered)[portal]);
+        // From room 401, the shut door's room is left out by the sight rule, and drawn by the
+        // drawing rule
+        let vis = crate::visibility::Visibility::new(&map);
+        let everywhere = |_: [f32; 3]| [0.0, 0.0, 0.0, 1.0];
+        let eye = [25528.0, 33842.0, 33777.0];
+        let beside = |blocked: &[bool]| -> Vec<u32> { vis.plan(&map, 401, &[], eye, blocked, &everywhere).children.iter().map(|c| c.room).collect() };
+        assert!(!beside(&blocked).contains(&402), "sight is stopped by the shut door");
+        assert!(beside(&blocked_for_drawing(&blocked, &covered)).contains(&402), "the room shows round the leaf");
+
+        // On rm11 the doors stand in their doorways' planes, so drawing is as before
+        let Some(map) = load("data/map/rm11/rm11.map") else { return };
+        let doors = super::doors(&map);
+        let covered = covered_portals(&map, &doors);
+        let open: Vec<_> = doors.iter().filter_map(|d| d.portal.filter(|&p| !covered[p]).map(|p| (d.name.as_str(), map.portals.portals[p].name.as_str()))).collect();
+        assert!(open.is_empty(), "doors that leave gaps on rm11: {open:?}");
+    }
+
     #[test]
     fn a_swinging_door_turns_about_its_hinge() {
         let door = Door {
@@ -261,6 +558,24 @@ mod tests {
         let m = door.matrix(1.0);
         let by_matrix = [m[8] * 120.0 + m[12], m[9] * 120.0 + m[13], m[10] * 120.0 + m[14]];
         assert!((by_matrix[0] - end[0]).abs() < 0.01 && (by_matrix[2] - end[2]).abs() < 0.01);
+    }
+
+    #[test]
+    fn unplace_undoes_place_for_every_motion_and_angle() {
+        let swing = |axes| Door {
+            name: "d".into(), model: "d".into(), model_index: 0, origin: [100.0, 5.0, 200.0], axes,
+            motion: Motion::Swing { angle: 1.7 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3],
+        };
+        let upright = swing([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let on_its_side = swing([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]);
+        let slide = Door { motion: Motion::Slide { dir: [0.0, 0.0, 1.0], distance: 90.0 }, ..upright.clone() };
+        for door in [upright, on_its_side, slide] {
+            for open in [0.0, 0.3, 1.0] {
+                let p = [12.0, 34.0, -56.0];
+                let back = door.unplace(door.place(p, open), open);
+                assert!((0..3).all(|k| (back[k] - p[k]).abs() < 1e-3), "{:?} at {open}: {back:?}", door.motion);
+            }
+        }
     }
 
     #[test]
@@ -301,6 +616,54 @@ mod tests {
         }
         // Every other swinging door in the map turns about local Y
         assert!(doors.iter().filter(|d| !d.name.starts_with("04_door")).all(|d| d.hinge() == 1));
+    }
+
+    // cl01's double doors (the embassy's balcony doors, 301_door01 and 301_door02): each leaf is
+    // half the doorway, its middle 60 units from the opening's. Neither was found in its doorway,
+    // so a leaf swung out onto the balcony was drawn with room 301 alone, and room 1 drawn through
+    // the doorway after it wiped it out there, leaving a slab hanging in the sky.
+    #[test]
+    fn both_leaves_of_cl01s_double_doors_are_in_their_doorway() {
+        let Some(map) = load("data/map/cl01/cl01.map") else { return };
+        let doors = doors(&map);
+        let portal_of = |name: &str| {
+            let d = doors.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("no door {name}"));
+            d.portal.map(|p| map.portals.portals[p].name.clone())
+        };
+        for (a, b, portal) in [("301_door01", "301_door02", "pd301_01"), ("110_door01", "110_door02", ""), ("102_door02", "102_door03", "")] {
+            let (pa, pb) = (portal_of(a), portal_of(b));
+            assert!(pa.is_some() && pa == pb, "{a} in {pa:?}, {b} in {pb:?}");
+            assert!(portal.is_empty() || pa.as_deref() == Some(portal), "{a} in {pa:?}");
+        }
+        // The doorway is shut only with both leaves shut
+        let p = doors.iter().find(|d| d.name == "301_door01").and_then(|d| d.portal).unwrap();
+        let pair: Vec<usize> = doors.iter().enumerate().filter(|(_, d)| d.portal == Some(p)).map(|(i, _)| i).collect();
+        assert_eq!(pair.len(), 2);
+        let mut states = vec![DoorState::default(); doors.len()];
+        assert!(portal_shut(&doors, &states, p));
+        states[pair[1]].open = 0.5;
+        assert!(!portal_shut(&doors, &states, p));
+        // A single door's doorway did not change: 402_door01 is still in its own
+        let single = doors.iter().find(|d| d.name == "402_door01").and_then(|d| d.portal).unwrap();
+        assert_eq!(doors.iter().filter(|d| d.portal == Some(single)).count(), 1);
+    }
+
+    // A single leaf standing in a wide opening is not taken for that opening's door: only a pair
+    // of leaves sharing one is
+    #[test]
+    fn a_single_leaf_in_a_wide_opening_keeps_out_of_it() {
+        for (path, name) in [("data/map/k01/k01.map", "260_door"), ("data/map/k01/k01.map", "253_door01"), ("data/map/cl11/cl11.map", "16_doorwd_fncy_brshndl01"), ("data/map/zm02/zm02.map", "21_doorfrontgate")] {
+            let Some(map) = load(path) else { continue };
+            let doors = doors(&map);
+            let door = doors.iter().find(|d| d.name.eq_ignore_ascii_case(name)).unwrap_or_else(|| panic!("no door {name} in {path}"));
+            let Some(p) = door.portal else { continue };
+            let c = &map.portals.portals[p].coordinates;
+            let n = c.len() as f32;
+            let middle = [c.iter().map(|v| v.x).sum::<f32>() / n, c.iter().map(|v| v.y).sum::<f32>() / n, c.iter().map(|v| v.z).sum::<f32>() / n];
+            let at = door.center(0.0);
+            let off = ((middle[0] - at[0]).powi(2) + (middle[1] - at[1]).powi(2) + (middle[2] - at[2]).powi(2)).sqrt();
+            assert!(off <= PORTAL_MATCH, "{name} in {path} is put in {} {off:.0} units off its middle", map.portals.portals[p].name);
+        }
     }
 
     #[test]

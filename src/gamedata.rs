@@ -49,19 +49,30 @@ fn install() -> &'static Install {
     INSTALL.get_or_init(|| Install { root: None, sources: sources_of(Path::new("")) })
 }
 
-// Where a data/ path can be, in order: the install's data folder, then each mod's folder, the
-// first mod before the rest in name order. A mod's folders are like data's: mods/NAME/kit.
+// Where a data/ path can be, in order. With a ModsSettings.txt in the install, the original's
+// order: the listed mods, the last listed first, then the install's data folder. The mods it does
+// not list come after the data folder, the first mod ("Rainbow Six") before the rest in name
+// order. A mod's folders are like data's: mods/NAME/kit.
 fn sources_of(root: &Path) -> Vec<Source> {
     let folders_in = |dir: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
     };
+    let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let mut mods = resolve_here(&root.join("mods")).map(|d| folders_in(&d)).unwrap_or_default();
     mods.sort_by_key(|p| {
-        let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let name = name_of(p);
         (name != FIRST_MOD.to_lowercase(), name)
     });
+    let listed = resolve_here(&root.join(crate::datapath::MODS_SETTINGS)).and_then(|p| std::fs::read(p).ok())
+        .map(|b| crate::datapath::read_mods_settings(&String::from_utf8_lossy(&b))).unwrap_or_default();
+    let mut active: Vec<PathBuf> = Vec::new();
+    for name in listed.iter().rev() {
+        if let Some(i) = mods.iter().position(|p| name_of(p) == name.to_lowercase()) {
+            active.push(mods.remove(i));
+        }
+    }
     let data = resolve_here(&root.join("data")).unwrap_or_else(|| root.join("data"));
-    std::iter::once(data).chain(mods).map(|dir| {
+    active.into_iter().chain(std::iter::once(data)).chain(mods).map(|dir| {
         let folders = folders_in(&dir).iter().filter_map(|p| p.file_name().map(|n| n.to_os_string())).collect();
         Source { dir, folders }
     }).collect()
@@ -358,7 +369,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rogue-reborn-mods-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (file, text) in [("data/kit/a.wpn", "game"), ("Mods/Take Down/kit/a.wpn", "take down"), ("Mods/Take Down/kit/b.wpn", "take down"),
-            ("Mods/Rainbow Six/KIT/B.wpn", "rainbow six"), ("Mods/Rainbow Six/kit/c.wpn", "rainbow six"), ("Mods/Black Thorn/mission/BT01.mis", "black thorn")] {
+            ("Mods/Rainbow Six/KIT/B.wpn", "rainbow six"), ("Mods/Rainbow Six/KIT/c.wpn", "rainbow six"), ("Mods/Black Thorn/mission/BT01.mis", "black thorn")] {
             let path = dir.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
@@ -377,6 +388,21 @@ mod tests {
         assert_eq!(read("data/kit/b.wpn"), "rainbow six");
         assert_eq!(read("data/mission/bt01.mis"), "black thorn");
         assert_eq!(resolve_in(&sources, Path::new("data/kit/d.wpn")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_mods_the_original_lists_come_before_the_game_the_last_listed_first() {
+        let dir = install_with_mods("settings");
+        std::fs::write(dir.join("modssettings.txt"), "// list\n\"\\mods\\Rainbow Six\"\n\"\\mods\\Take Down\"\n\"\\mods\\Gone\"\n").unwrap();
+        let sources = sources_of(&dir);
+        let names: Vec<String> = sources.iter().map(|s| s.dir.strip_prefix(&dir).unwrap().display().to_string().replace('\\', "/").to_lowercase()).collect();
+        assert_eq!(names, ["mods/take down", "mods/rainbow six", "data", "mods/black thorn"]);
+        let read = |p: &str| std::fs::read_to_string(resolve_in(&sources, Path::new(p)).unwrap()).unwrap();
+        assert_eq!(read("data/kit/a.wpn"), "take down");
+        assert_eq!(read("data/kit/b.wpn"), "take down");
+        assert_eq!(read("data/kit/c.wpn"), "rainbow six");
+        assert_eq!(read("data/mission/bt01.mis"), "black thorn");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

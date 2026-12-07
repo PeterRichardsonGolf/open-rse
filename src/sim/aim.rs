@@ -1,9 +1,8 @@
-//! The spread a gun's shots leave in, as the original's reticle has it (RogueSpear.exe
-//! 0x5a9160, 0x5a97d0, 0x5a54e0; docs/terrorist-ai.md). How wide it can be comes from the
+//! The spread a gun's shots leave in, as the original's reticle has it (docs/terrorist-ai.md). How wide it can be comes from the
 //! shooter's skill, the gun, how they move and their stance. Whenever how they move or their
 //! stance changes it opens as wide, and then closes over a time the gun sets. Each shot opens it
 //! further: with the trigger held it stays open between shots and opens by less each time, and
-//! let go it closes again. Turning widens it too (0x59eb30 keeps how fast).
+//! let go it closes again. Turning widens it too.
 
 /// What a gun's file says of how it aims (after its ammunition's name, `data/kit/*.wpn`)
 #[derive(Clone, Copy, Debug)]

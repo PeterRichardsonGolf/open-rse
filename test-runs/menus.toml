@@ -1,0 +1,255 @@
+# The original's menus (the shell), drawn from data/menus.toml (tools/menus_extract.py writes it from
+# the player's own copy of the game). These cards are played hidden, not in a tester's game:
+#   rr --testrun-check menus <id>                       (prints PASS or FAIL per expect line)
+#   rr --testrun-setup menus <id> --screenshot f.png --window-size 1920x1080
+#   add --clip DIR for a frame after each step (the focus moving, step by step)
+# To play the menus yourself: rr with no level. Mouse, arrows/Enter/Esc, or a pad (d-pad or stick,
+# A or CROSS, B or CIRCLE, the bumpers for the options tabs).
+id = "menus"
+feature = "Original menus"
+
+[[test]]
+id = "main-menu"
+rev = 1
+title = "Main menu as the original draws it"
+check = ["Same art, buttons and version line as the retail menu", "CAMPAIGN MODE is lit: it has the focus", "Menu music (CD track 2) plays"]
+shell = "main_menu"
+steps = ["pad up", "wait 1"]
+expect = ["screen main_menu", "focus mmw_single_player"]
+
+[[test]]
+id = "main-menu-pad-focus"
+rev = 1
+title = "The pad walks the main menu's buttons"
+check = ["Each step lights the next button down", "The lit button is the original's highlight colour"]
+shell = "main_menu"
+steps = ["pad down", "wait 0.2", "pad down", "wait 0.2", "pad down", "wait 0.2"]
+expect = ["screen main_menu", "focus mmw_training"]
+
+[[test]]
+id = "main-menu-to-training"
+rev = 1
+title = "A on TRAINING opens the training screen"
+check = ["The training screen shows its skill sets and courses"]
+shell = "main_menu"
+steps = ["pad down", "pad down", "pad down", "pad a", "wait 0.5"]
+expect = ["screen training"]
+
+[[test]]
+id = "custom-mission"
+rev = 1
+title = "Custom mission lists types, levels, difficulty"
+check = ["Terrorist Hunt chosen, its levels listed by name", "The briefing picture of the level in the preview", "The terrorists' stepper shows 20"]
+shell = "custom_mission"
+steps = ["pad right", "pad down", "wait 0.5"]
+expect = ["screen custom_mission", "focus 8"]
+
+[[test]]
+id = "custom-mission-start"
+rev = 1
+title = "START plays the chosen hunt with 21 terrorists"
+check = ["The stepper goes up one", "START asks for the level with 21 terrorists"]
+shell = "custom_mission"
+steps = ["click 535,178", "wait 0.2", "click 540,440", "wait 0.2"]
+expect = ["starts --terrorists 21", "starts --difficulty easy"]
+
+[[test]]
+id = "training"
+rev = 1
+title = "Training lists the skill sets and courses"
+check = ["Four skill sets, Fire and Movement's five courses", "The title and the lists' headers as the retail screen", "The course's briefing picture in the preview"]
+shell = "training"
+steps = ["pad down", "pad up", "wait 0.5"]
+expect = ["screen training", "focus 3"]
+
+[[test]]
+id = "training-start"
+rev = 1
+title = "LOAD TUTORIAL starts the chosen course"
+check = ["Room Clearing's first course starts"]
+shell = "training"
+steps = ["pad down", "click 90,195", "wait 0.2"]
+expect = ["starts --mission m00_rc_double_room_1"]
+
+[[test]]
+id = "options-game"
+rev = 1
+title = "Options opens on its GAME page"
+check = ["Rows, check boxes, slider and dropdowns as the retail page", "The tab column on the left, GAME lit"]
+shell = "options"
+steps = ["pad down", "pad up", "wait 0.5"]
+expect = ["screen options", "focus omw_game"]
+
+[[test]]
+id = "options-sound"
+rev = 1
+title = "The right bumper goes to the SOUND page"
+check = ["Six sound rows with sliders, music rows, the EAX logo"]
+shell = "options"
+steps = ["pad rb", "pad rb", "wait 0.5"]
+expect = ["screen options", "focus omw_sound"]
+
+[[test]]
+id = "options-graphics"
+rev = 1
+title = "The GRAPHICS page and its gamma picture"
+check = ["Resolution and detail dropdowns, gamma slider and picture"]
+shell = "options"
+steps = ["pad rb", "pad rb", "pad rb", "wait 0.5"]
+expect = ["screen options", "focus omw_graphics"]
+
+[[test]]
+id = "options-our-tabs"
+rev = 1
+title = "Our settings on VIEW and GAMEPLAY+ tabs"
+check = ["Two more tabs in the original's tab art below REMAP KEYS", "Rows of check boxes, sliders, dropdowns as the original's"]
+shell = "options"
+steps = ["pad lb", "pad lb", "wait 0.5"]
+expect = ["screen options", "focus view"]
+
+[[test]]
+id = "options-back"
+rev = 1
+title = "The back button closes the options window"
+check = ["Back on the main menu"]
+shell = "main_menu"
+steps = ["pad down", "pad down", "pad down", "pad down", "pad a", "wait 0.2", "pad b", "wait 0.5"]
+expect = ["screen main_menu", "focus mmw_options"]
+
+[[test]]
+id = "credits"
+rev = 1
+title = "Credits show their slides on track 6"
+check = ["The first credits slide, full screen", "CD track 6 plays"]
+shell = "credits"
+steps = ["pad up", "wait 1"]
+expect = ["screen credits"]
+
+# The in-game QUICK MENU (Esc in a mission, or the pad's Menu): played in a game. Its window, its
+# yes/no prompt and the options window it opens come from data/menus.toml as the shell's do.
+
+[[test]]
+id = "quick-menu-pauses"
+rev = 2
+title = "Esc opens the quick menu and the game stands still"
+check = ["The quick menu, small in the middle, nothing lit", "The view all but black under it; the HUD stays", "Esc again: back in the mission"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "console hud_style original", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 2", "key ESCAPE down", "key ESCAPE up", "wait 1"]
+expect = ["menu_shown quick_menu", "paused 1.5", "menu none after 3.5"]
+
+[[test]]
+id = "quick-menu-return"
+rev = 2
+title = "Return to Mission goes back to the mission"
+check = ["The arrows walk the buttons, the lit one highlighted", "Enter on Return to Mission: the game goes on"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 0.5", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "wait 0.5", "key ENTER down", "key ENTER up", "wait 1"]
+expect = ["menu_shown quick_menu", "paused 0.8", "menu none after 2.5"]
+
+[[test]]
+id = "quick-menu-options"
+rev = 2
+title = "Options from the quick menu, with our tabs"
+check = ["The options window opens, our two tabs included", "A change there takes at once (field of view)", "Closing it goes back to the mission"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 0.5", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key ENTER down", "key ENTER up", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 1"]
+expect = ["menu_shown options", "menu none after 3"]
+
+[[test]]
+id = "quick-menu-main-menu"
+rev = 2
+title = "Main Menu asks first; Yes goes to the shell"
+check = ["An Attention window asks to return to the main menu", "Yes: the game ends and the main menu opens"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 0.5", "key DOWNARROW down", "key DOWNARROW up", "key ENTER down", "key ENTER up", "wait 1", "key ENTER down", "key ENTER up", "wait 1"]
+expect = ["menu_shown prompt", "leaves --shell-return main_menu"]
+
+[[test]]
+id = "quick-menu-abort-no"
+rev = 2
+title = "Abort Mission asks; No goes back to the mission"
+check = ["An Attention window asks to abort the mission", "Esc (No): back in the mission, as the original does"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 0.5", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key ENTER down", "key ENTER up", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 1"]
+expect = ["menu_shown prompt", "menu none after 3"]
+
+[[test]]
+id = "quick-menu-exit"
+rev = 1
+title = "Exit Black Ops asks; Yes ends the program"
+check = ["An Attention window asks to exit Black Ops", "Yes: the program ends, no shell"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 0.5", "key UPARROW down", "key UPARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key ENTER down", "key ENTER up", "wait 1", "key ENTER down", "key ENTER up", "wait 1"]
+expect = ["menu_shown prompt", "leaves quit"]
+
+[[test]]
+id = "quick-menu-pad"
+rev = 1
+title = "The pad's Start opens the quick menu"
+check = ["Start (Options on a DualSense) opens it", "The d-pad walks its buttons", "The back button goes back to the mission"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "wait 1", "key PAD_MENU down", "key PAD_MENU up", "wait 1", "key PAD_DDOWN down", "key PAD_DDOWN up", "wait 0.5", "key PAD_B down", "key PAD_B up", "wait 1"]
+expect = ["menu_shown quick_menu", "paused 1", "menu none after 3"]
+
+# The end of a mission as the original's: the game goes on a moment (3 s won, 6 s lost), then the
+# debriefing: the level's picture (won: alone a while, until a key), then the RESULTS window with
+# the outcome, the objectives, the mission's data and each operative's numbers; RETRY, CONTINUE and
+# the selection menu at the bottom. The debrief's music plays with it.
+
+[[test]]
+id = "debrief-won"
+rev = 1
+title = "A won mission: its picture, then the results"
+check = ["A moment after the zone, the debriefing picture", "Enter: the results, Mission Successful", "Continue goes back to the shell"]
+level = "cl01"
+mission = "cl01_lwf"
+terrorists = 20
+team = 0
+seed = 2
+steps = ["god on", "wait 2", "pos 23360,32662,34875 0", "wait 6", "key ENTER down", "key ENTER up", "wait 2", "key RIGHTARROW down", "key RIGHTARROW up", "key RIGHTARROW down", "key RIGHTARROW up", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 1"]
+expect = ["mission complete", "menu_shown results", "music track05", "leaves --shell"]
+
+[[test]]
+id = "debrief-lost"
+rev = 1
+title = "A lost mission: the results at once"
+check = ["The hostage falls; a moment on, the failed picture", "The results say Mission Failed, the rescue failed", "Retry: Retry Action starts the mission again"]
+level = "killhouse_2story"
+mission = "m00_hr_twostory_3"
+team = 0
+seed = 1
+steps = ["god on", "pos 32400.6,33127,32520 180", "look 32400.6,33280,32298", "wait 0.5", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "wait 10"]
+expect = ["mission failed", "menu results after 11", "music track04"]
+
+[[test]]
+id = "debrief-aborted"
+rev = 1
+title = "Abort Mission: the results, aborted"
+check = ["Quick menu, Abort Mission, Yes", "The failed picture and the results: Mission Aborted"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 0.5", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key ENTER down", "key ENTER up", "wait 0.5", "key ENTER down", "key ENTER up", "wait 2"]
+expect = ["menu_shown prompt", "menu results after 2", "music track04"]

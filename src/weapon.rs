@@ -2,14 +2,21 @@
 //!
 //! Text files with one value per line and no field names.
 //! Only the fields worked out so far are read.
-//! The first two integer-only lines give the magazine size and reserve ammunition.
+//! The first two integer-only lines give the magazine size and the rate of fire in rounds a
+//! minute (the sniper rifles and pistols, which only fire singly, have 1).
+//! The line after them has four numbers, each 1 or 0: the first nothing reads, then single
+//! shots, a burst of three and full auto, for which ways it fires (the sounds that follow
+//! agree: a gun has no sound for a mode it cannot fire in).
+//! The six sounds after it are a single shot, a burst of three, full auto, the end of full auto,
+//! a magazine going in, and a spent casing landing on the floor.
 //! The first `.wav` names the sound of a shot.
-//! The sixth sound is a spent casing landing on the floor.
 //! The three lines before the model give the kind of weapon, how it reloads and how it is held.
 //! The first quoted `.qob` names the model file.
 //! The first line of three numbers after it gives the muzzle offset in model space.
 //! The eight lines after the ammunition's name give its spread (see `sim::aim`).
-//! The line after those gives the size of the muzzle flash.
+//! The line after those gives the size of the muzzle flash. Then come how many zooms the sight
+//! has and each one's factor, a flag and a number nothing reads yet, and last the name of the
+//! reticle (`data/kit/reticules.txt`).
 
 use std::path::Path;
 
@@ -17,11 +24,27 @@ use anyhow::{Context, Result};
 
 use crate::sim::aim::Gun;
 
+/// The least zoom factor that counts as a scope
+pub const SCOPE_MIN: f32 = 2.5;
+
 #[derive(Clone, Debug)]
 pub struct Weapon {
+    /// The first line: the key of its name in the string table
     pub id: String,
+    /// The file's name without its extension, when read from a file (the name's fallback)
+    pub file: String,
     pub magazine: u32,
-    pub reserve: u32,
+    /// Rounds a minute with the trigger held. 1 for a gun that only fires singly.
+    pub rate: u32,
+    /// Which ways it fires
+    pub modes: Modes,
+    /// The sounds of a burst of three, of full auto, of its end, and of a magazine going in
+    pub burst_sound: Option<String>,
+    pub auto_sound: Option<String>,
+    pub end_sound: Option<String>,
+    pub mag_sound: Option<String>,
+    /// The name of its reticle, in lowercase
+    pub reticle: String,
     /// Model file name, e.g. `rsw_mp5k.qob`
     pub model: String,
     /// Where bullets leave the weapon, in model space
@@ -34,19 +57,83 @@ pub struct Weapon {
     pub class: String,
     /// How it reloads: "subgun", "shotgun", "pistol" or "bolt action"
     pub reload_class: String,
-    /// How it is held: "pistol", "compact", "subgun", "long arm" or "sniper" (0x5dc7d0)
+    /// How it is held: "pistol", "compact", "subgun", "long arm" or "sniper"
     pub hold: String,
     /// The ammunition it fires, as the gunfire combat model names it (see `gfcm`)
     pub ammo: Option<String>,
     /// How many pellets a shot fires, and how far apart: each goes off the aim by up to
-    /// `pellet_spread` in 100 across and up (0x588c70)
+    /// `pellet_spread` in 100 across and up
     pub pellets: u32,
     pub pellet_spread: f32,
     pub gun: Option<Gun>,
     pub flash_scale: f32,
+    /// The sight's zoom factors, in the order of zooming in (1.25 on an assault rifle's sight, 6.0 on a scope)
+    pub zooms: Vec<f32>,
+}
+
+/// The ways a weapon fires
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modes {
+    pub single: bool,
+    pub burst: bool,
+    pub auto: bool,
+}
+
+/// How the trigger fires a weapon
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Single,
+    Burst,
+    Auto,
+}
+
+impl Modes {
+    /// The mode a weapon starts in: the fastest it has
+    pub fn first(self) -> Mode {
+        if self.auto { Mode::Auto } else if self.burst { Mode::Burst } else { Mode::Single }
+    }
+
+    /// The mode after `now` among those it has, in the order single, burst, auto
+    pub fn next(self, now: Mode) -> Mode {
+        let has = |m: Mode| match m { Mode::Single => self.single, Mode::Burst => self.burst, Mode::Auto => self.auto };
+        let order = [Mode::Single, Mode::Burst, Mode::Auto];
+        let at = order.iter().position(|&m| m == now).unwrap_or(0);
+        (1..=3).map(|k| order[(at + k) % 3]).find(|&m| has(m)).unwrap_or(now)
+    }
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self { Mode::Single => "SINGLE", Mode::Burst => "BURST", Mode::Auto => "AUTO" }
+    }
 }
 
 impl Weapon {
+    /// The zoom steps a scope gives: the sight's factors of at least `SCOPE_MIN` (an assault rifle's 1.25 is
+    /// only its sight picture). Empty for a gun with no scope.
+    pub fn scope_zooms(&self) -> Vec<f32> {
+        self.zooms.iter().copied().filter(|z| *z >= SCOPE_MIN).collect()
+    }
+
+    /// The name the screen shows: the string table's text for its key ("MP5K-PDW"), else its
+    /// file's name ("PW_MP5K"), else the key
+    pub fn display_name(&self) -> String {
+        let named = texts().get(&self.id).filter(|t| !t.is_empty()).cloned();
+        named.unwrap_or_else(|| if self.file.is_empty() { self.id.clone() } else { self.file.to_ascii_uppercase() })
+    }
+
+    /// Which pose the gun is held in when seen from behind
+    pub fn gun_class(&self) -> crate::fov::GunClass {
+        crate::fov::GunClass::of(&self.class, &self.reload_class, &self.hold)
+    }
+
+    /// Seconds between rounds as the file's rate of fire has it. A gun that only fires singly
+    /// has no rate in its file: the guess of `interval` stands for it.
+    pub fn cycle(&self) -> f32 {
+        if self.rate > 1 { 60.0 / self.rate as f32 } else { self.interval() }
+    }
+
     /// Seconds between shots with the trigger held. The file does not say it plainly, so these
     /// are guesses by the kind of weapon: the automatics at 600 rounds a minute.
     pub fn interval(&self) -> f32 {
@@ -60,9 +147,45 @@ impl Weapon {
     }
 }
 
+/// The guns of a kit from `dir`: each file with its spare magazines. A file that cannot be read
+/// is left out, as are guns past a primary and a secondary.
+pub fn read_kit(dir: &Path, kit: &[(String, u32)]) -> Vec<(std::rc::Rc<Weapon>, u32)> {
+    kit.iter().take(2).filter_map(|(file, spare)| {
+        let path = [dir.join(file), dir.join(file.to_ascii_lowercase())].into_iter().find(|p| p.exists())?;
+        match read(&path) {
+            Ok(w) => Some((std::rc::Rc::new(w), *spare)),
+            Err(e) => {
+                eprintln!("{e:#}");
+                None
+            }
+        }
+    }).collect()
+}
+
 pub fn read(path: &Path) -> Result<Weapon> {
     let bytes = crate::gamedata::read(path).with_context(|| format!("could not read {}", path.display()))?;
-    parse(&String::from_utf8_lossy(&bytes)).with_context(|| format!("{}", path.display()))
+    let mut weapon = parse(&String::from_utf8_lossy(&bytes)).with_context(|| format!("{}", path.display()))?;
+    weapon.file = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    Ok(weapon)
+}
+
+/// The string table's texts by ID, read once (empty until the table is found)
+pub fn texts() -> &'static std::collections::HashMap<String, String> {
+    static TEXTS: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
+    static EMPTY: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
+    if let Some(t) = TEXTS.get() {
+        return t;
+    }
+    let Ok(bytes) = crate::gamedata::read("data/text/interface/english/r6_string_table.txt") else { return EMPTY.get_or_init(Default::default) };
+    TEXTS.get_or_init(|| {
+        // Latin-1, as the game's fonts are
+        let text: String = bytes.iter().map(|&b| b as char).collect();
+        text.lines().filter_map(|line| {
+            let (key, rest) = line.trim().split_once(char::is_whitespace)?;
+            let rest = rest.trim().strip_prefix('"')?;
+            Some((key.to_string(), rest[..rest.find('"').unwrap_or(rest.len())].to_string()))
+        }).collect()
+    })
 }
 
 pub fn parse(text: &str) -> Result<Weapon> {
@@ -70,7 +193,13 @@ pub fn parse(text: &str) -> Result<Weapon> {
     let id = lines.first().copied().unwrap_or_default().to_string();
 
     let ints: Vec<u32> = lines.iter().filter_map(|l| l.parse::<u32>().ok()).take(2).collect();
-    let [magazine, reserve] = ints[..] else { anyhow::bail!("magazine and reserve not found") };
+    let [magazine, rate] = ints[..] else { anyhow::bail!("magazine and rate of fire not found") };
+    let rate_at = lines.iter().enumerate().filter(|(_, l)| l.parse::<u32>().is_ok()).nth(1).map(|(i, _)| i);
+    let flags: Vec<u32> = rate_at.and_then(|i| lines.get(i + 1)).map_or_else(Vec::new, |l| l.split_whitespace().filter_map(|n| n.parse().ok()).collect());
+    let modes = match flags[..] {
+        [_, single, burst, auto] => Modes { single: single != 0, burst: burst != 0, auto: auto != 0 },
+        _ => Modes { single: true, ..Modes::default() },
+    };
 
     let model_at = lines.iter().position(|l| {
         l.trim_matches('"').to_ascii_lowercase().ends_with(".qob") && l.starts_with('"')
@@ -81,7 +210,11 @@ pub fn parse(text: &str) -> Result<Weapon> {
     let is_wav = |l: &str| l.to_ascii_lowercase().ends_with(".wav\"");
     let sound_at = lines.iter().position(|l| is_wav(l));
     let sound = sound_at.map(|i| lines[i].trim_matches('"').to_string());
-    let shell_sound = sound_at.and_then(|i| lines.get(i + 5)).filter(|l| is_wav(l)).map(|l| l.trim_matches('"').to_string());
+    let shell_sound = rate_at.and_then(|i| lines.get(i + 7)).filter(|l| is_wav(l)).map(|l| l.trim_matches('"').to_string());
+    // A sound a gun has not reads "NONE"
+    let nth_sound = |k: usize| rate_at.and_then(|i| lines.get(i + 2 + k)).filter(|l| is_wav(l)).map(|l| l.trim_matches('"').to_string());
+    let (burst_sound, auto_sound, end_sound, mag_sound) = (nth_sound(1), nth_sound(2), nth_sound(3), nth_sound(4));
+    let reticle = lines.iter().rev().find(|l| !l.is_empty()).map_or_else(String::new, |l| l.trim_matches('"').to_ascii_lowercase());
 
     let (muzzle_at, muzzle) = lines.iter().enumerate().skip(model_at + 1).find_map(|(i, l)| {
         let v: Vec<f32> = l.split_whitespace().filter_map(|n| n.parse().ok()).collect();
@@ -89,8 +222,8 @@ pub fn parse(text: &str) -> Result<Weapon> {
     }).context("muzzle not found")?;
 
     // After the muzzle, the ammunition's name, then the spread's numbers. A shotgun first has
-    // its pellets' spread and a list of its ammunitions, each with how many pellets it fires
-    // (0x5dabf0), then the name again.
+    // its pellets' spread and a list of its ammunitions, each with how many pellets it fires,
+    // then the name again.
     let ammo_at = (model_at + 1..lines.len().saturating_sub(1))
         .find(|&i| lines[i].starts_with('"') && lines[i + 1].parse::<f32>().is_ok());
     let ammo = ammo_at.and_then(|a| lines[a].split('"').nth(1)).map(str::to_string);
@@ -103,11 +236,15 @@ pub fn parse(text: &str) -> Result<Weapon> {
     });
 
     let flash_scale = ammo_at.and_then(|a| lines.get(a + 9)).and_then(|l| l.parse().ok()).unwrap_or(0.0);
+    let zooms: Vec<f32> = ammo_at.and_then(|a| {
+        let n: usize = lines.get(a + 10)?.parse().ok().filter(|n| *n <= 3)?;
+        (0..n).map(|k| lines.get(a + 11 + k)?.parse().ok()).collect()
+    }).unwrap_or_default();
 
     let shot = (reload_class == "shotgun").then(|| {
         let spread: f32 = lines.get(muzzle_at + 1)?.parse().ok()?;
         let n: usize = lines.get(muzzle_at + 2)?.parse().ok()?;
-        // As many as the ammunition it is loaded with fires, else one (0x5dc500)
+        // As many as the ammunition it is loaded with fires, else one
         let pellets = lines.get(muzzle_at + 3..muzzle_at + 3 + n)?.iter().find_map(|l| {
             let mut parts = l.split('"');
             let name = parts.nth(1)?;
@@ -117,7 +254,7 @@ pub fn parse(text: &str) -> Result<Weapon> {
     }).flatten();
     let (pellets, pellet_spread) = shot.unwrap_or((1, 0.0));
 
-    Ok(Weapon { id, magazine, reserve, model, muzzle, sound, shell_sound, class, reload_class, hold, ammo, gun, pellets, pellet_spread, flash_scale })
+    Ok(Weapon { id, file: String::new(), magazine, rate, modes, burst_sound, auto_sound, end_sound, mag_sound, reticle, model, muzzle, sound, shell_sound, class, reload_class, hold, ammo, gun, pellets, pellet_spread, flash_scale, zooms })
 }
 
 #[cfg(test)]
@@ -132,7 +269,12 @@ mod tests {
         }
         let w = read(p).unwrap();
         assert_eq!(w.id, "ST_EQP_MP5PDW");
-        assert_eq!((w.magazine, w.reserve), (30, 900));
+        assert_eq!(w.file, "pw_mp5k");
+        // Its name from the string table, when the game's text is there
+        if Path::new("data/text/interface/english/r6_string_table.txt").exists() {
+            assert_eq!(w.display_name(), "MP5K-PDW");
+        }
+        assert_eq!((w.magazine, w.rate), (30, 900));
         assert_eq!(w.model, "rsw_mp5k.qob");
         assert_eq!(w.muzzle, [0.0, -43.0, 13.0]);
         assert_eq!(w.sound.as_deref(), Some("C_sb5ks.wav"));
@@ -143,6 +285,110 @@ mod tests {
         // What sim::aim has for it
         let (gun, mp5k) = (w.gun.unwrap(), crate::sim::aim::MP5K);
         assert_eq!((gun.moving, gun.crouched, gun.recoil, gun.close), (mp5k.moving, mp5k.crouched, mp5k.recoil, mp5k.close));
+    }
+
+    #[test]
+    fn a_name_not_in_the_table_falls_back_to_the_file_then_the_key() {
+        let Some(mut w) = file("pw_mp5k.wpn") else { return };
+        (w.id, w.file) = ("ST_EQP_NOT_THERE".to_string(), "pw_odd".to_string());
+        assert_eq!(w.display_name(), "PW_ODD");
+        w.file.clear();
+        assert_eq!(w.display_name(), "ST_EQP_NOT_THERE");
+    }
+
+    fn file(name: &str) -> Option<Weapon> {
+        let p = Path::new("data/kit").join(name);
+        p.exists().then(|| read(&p).unwrap())
+    }
+
+    #[test]
+    fn the_second_number_is_the_rate_of_fire_and_the_four_flags_are_the_modes() {
+        let (mp5, mp5k, m249) = (file("pw_mp5.wpn"), file("pw_mp5k.wpn"), file("pw_m249.wpn"));
+        let (Some(mp5), Some(mp5k), Some(m249)) = (mp5, mp5k, m249) else { return };
+        assert_eq!((mp5.magazine, mp5.rate), (30, 800));
+        assert_eq!((mp5k.magazine, mp5k.rate), (30, 900));
+        assert_eq!((m249.magazine, m249.rate), (200, 850));
+        // Single, burst, auto
+        assert_eq!(mp5.modes, Modes { single: true, burst: true, auto: true });
+        assert_eq!(mp5k.modes, Modes { single: true, burst: false, auto: true });
+        // A gun with only the one sound for full auto has only that mode and no single shots
+        assert_eq!(m249.modes, Modes { single: false, burst: false, auto: true });
+        assert_eq!((m249.sound.as_deref(), m249.auto_sound.as_deref()), (Some("C_mmgn1a.wav"), Some("C_mmgn1a.wav")));
+        // The sounds are in order: single, burst, auto, its end, a magazine, a casing
+        assert_eq!((mp5.sound.as_deref(), mp5.burst_sound.as_deref(), mp5.auto_sound.as_deref()), (Some("C_sbmp5s.wav"), Some("C_sbmp53.wav"), Some("C_sbmp5b.wav")));
+        assert_eq!((mp5.end_sound.as_deref(), mp5.mag_sound.as_deref(), mp5.shell_sound.as_deref()), (Some("C_sbmp5r.wav"), Some("C_SBMAG1.wav"), Some("C_SBMSHL.WAV")));
+        assert_eq!(mp5k.burst_sound, None);
+        // The seconds between rounds follow the rate
+        assert!((mp5.cycle() - 0.075).abs() < 1e-6);
+        assert_eq!(mp5.reticle, "original cross");
+    }
+
+    #[test]
+    fn a_scope_lists_its_zoom_steps_and_an_assault_sight_has_none() {
+        let (Some(psg1), Some(aws), Some(mp5), Some(m4)) = (file("pw_psg1.wpn"), file("pw_aws.wpn"), file("pw_mp5.wpn"), file("pw_m4.wpn")) else { return };
+        assert_eq!((psg1.zooms.clone(), psg1.scope_zooms()), (vec![6.0], vec![6.0]));
+        assert_eq!(aws.scope_zooms(), [3.0, 12.0]);
+        assert_eq!(m4.zooms, [1.25]);
+        assert!(m4.scope_zooms().is_empty() && mp5.scope_zooms().is_empty());
+    }
+
+    #[test]
+    fn the_kinds_of_weapon_have_their_own_reticles_modes_and_numbers() {
+        let (Some(shotgun), Some(sniper), Some(pistol)) = (file("pw_shotgun.wpn"), file("pw_psg1.wpn"), file("sw_45.wpn")) else { return };
+        let single = Modes { single: true, ..Modes::default() };
+        // The M1 Super 90: a pump with seven shells, one shot at a time, and four pellets
+        assert_eq!((shotgun.magazine, shotgun.modes, shotgun.reticle.as_str(), shotgun.pellets), (7, single, "shotgun sight", 4));
+        assert_eq!(shotgun.cycle(), 0.8);
+        // The PSG1: five rounds, single shots, the sniper's reticle, and the steadiest aim standing
+        assert_eq!((sniper.magazine, sniper.rate, sniper.modes, sniper.reticle.as_str()), (5, 1, single, "sniper sight"));
+        assert_eq!(sniper.cycle(), 0.6);
+        let (rifle, pistol_gun) = (file("pw_mp5.wpn").unwrap().gun.unwrap(), pistol.gun.unwrap());
+        assert!(sniper.gun.unwrap().moving[0] < rifle.moving[0] && pistol_gun.moving[0] > rifle.moving[0]);
+        // The .45: twelve rounds, single shots, the pistol's reticle
+        assert_eq!((pistol.magazine, pistol.modes, pistol.reticle.as_str()), (12, single, "pistol sight"));
+        // The recoil bloom is each gun's own number
+        assert_eq!(pistol_gun.recoil, 2.53);
+    }
+
+    #[test]
+    fn every_weapons_reticle_is_one_the_list_has() {
+        let (Ok(dir), Ok(list)) = (std::fs::read_dir("data/kit"), crate::reticle::read(Path::new("data/kit/reticules.txt"))) else { return };
+        for f in dir.flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("wpn"))) {
+            let w = read(&f).unwrap();
+            assert!(w.reticle == "none" || list.iter().any(|r| r.name == w.reticle), "{} has the reticle {:?}", f.display(), w.reticle);
+        }
+    }
+
+    #[test]
+    fn the_modes_step_in_order_among_those_a_gun_has() {
+        let all = Modes { single: true, burst: true, auto: true };
+        assert_eq!((all.first(), all.next(Mode::Auto), all.next(Mode::Single), all.next(Mode::Burst)), (Mode::Auto, Mode::Single, Mode::Burst, Mode::Auto));
+        let two = Modes { single: true, burst: false, auto: true };
+        assert_eq!((two.next(Mode::Auto), two.next(Mode::Single)), (Mode::Single, Mode::Auto));
+        let one = Modes { single: true, ..Modes::default() };
+        assert_eq!((one.first(), one.next(Mode::Single)), (Mode::Single, Mode::Single));
+    }
+
+    #[test]
+    fn a_plans_kit_becomes_the_loadout() {
+        let plan = Path::new("data/plan/BT02_ASL.pln");
+        if !plan.exists() || !Path::new("data/kit/pw_mp5sd.wpn").exists() {
+            return;
+        }
+        let start = crate::plan::read(plan).unwrap().start().unwrap();
+        let guns = read_kit(Path::new("data/kit"), &start.kits[start.place]);
+        assert_eq!(guns.len(), 2);
+        // The plan's six spare magazines of the primary and three of the secondary
+        assert_eq!(guns.iter().map(|(w, spare)| (w.magazine, *spare)).collect::<Vec<_>>(), [(30, 6), (12, 3)]);
+        let level = std::rc::Rc::new(crate::demo::map());
+        let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
+        let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = crate::sim::Sim::new(level, world, config, None, Vec::new());
+        let slot = sim.add_player([0.0, 0.0, -350.0]).unwrap();
+        sim.arm(slot, &guns);
+        let p = &sim.players[slot];
+        assert_eq!((p.ammo, p.reserve, p.arms.held.len()), (30, 180, 2));
+        assert_eq!(p.carried(), [(30, 180), (12, 36)]);
     }
 
     #[test]

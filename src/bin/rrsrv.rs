@@ -286,7 +286,7 @@ fn main() {
         }),
         (None, _) => (Vec::new(), Vec::new()),
     };
-    let (magazine, reserve) = weapon_def.map_or((30, 900), |w| (w.magazine, w.reserve));
+    let (magazine, reserve) = weapon_def.map_or((30, rogue_reborn::sim::PLAYER_RESERVE), |w| (w.magazine, rogue_reborn::sim::PLAYER_RESERVE));
     let setup = Setup {
         map: map_name.clone(),
         model: args.model.display().to_string(),

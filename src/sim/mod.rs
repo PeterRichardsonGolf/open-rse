@@ -8,11 +8,18 @@
 //! run be played again, and lets a server and its clients agree.
 
 pub mod aim;
+pub mod arms;
+pub mod assist;
+pub mod gadgets;
 pub mod characters;
+pub mod hearing;
 pub mod idle;
+pub mod lob;
 pub mod nav;
 pub mod movement;
 pub mod peek;
+pub mod rules;
+pub mod squad;
 pub mod terrorist;
 
 use std::collections::VecDeque;
@@ -23,10 +30,13 @@ use crate::combat::{self, HitResult};
 use crate::door::{Door, DoorState};
 use crate::glass::{self, Pane};
 use crate::grenade::{self, Grenade};
+use crate::weapon::Mode;
 use crate::impact::Surface;
+use crate::ladder::{self, End, Ladder, OnLadder, Phase};
 use crate::map::Map;
 use crate::util::{dist3, mul3, next_rng, unit3};
 use crate::visibility::Visibility;
+use crate::eventlog::{Actor, Target, Trace};
 
 use characters::{Characters, Npc};
 use movement::{Reloading, forward, right};
@@ -45,6 +55,9 @@ pub const PLAYER_HP: f32 = 100.0;
 /// A player's Stamina, out of 100, which says how many wounds they take: the original's
 /// operatives' is mostly 75 to 95
 pub const PLAYER_STAMINA: f32 = 85.0;
+
+/// The rounds a player starts with in reserve when no kit says otherwise
+pub const PLAYER_RESERVE: u32 = 900;
 
 /// The ammunition the players' MP5K fires (pw_mp5k.wpn)
 pub const PLAYER_AMMO: &str = "9mmP(FMJ)";
@@ -156,6 +169,10 @@ pub const FLINCH_SECONDS: f32 = 2.0;
 /// How many ticks of where players have been are kept, to aim at where they were
 const PAST_TICKS: usize = 64;
 
+/// Where a thrown grenade leaves the hand, from the eye: forward, right and up, in units
+const RELEASE_FORWARD: f32 = 40.0;
+const RELEASE_RIGHT: f32 = 22.0;
+const RELEASE_UP: f32 = 2.0;
 /// A grenade throw: from the start of the swing to the end, and how far into it the grenade
 /// leaves the hand (0..1)
 pub const THROW_SECONDS: f32 = 0.85;
@@ -163,16 +180,23 @@ pub const THROW_RELEASE: f32 = 0.35;
 
 /// How far away the door being opened or closed can be
 const DOOR_REACH: f32 = 220.0;
+/// How far a door the player's team would be ordered to act on can be
+pub const ORDER_REACH: f32 = 800.0;
 
 /// The door a use press selects, with eye and look direction in map space.
 pub fn door_target(eye: V3, look: V3, doors: &[Door], states: &[DoorState]) -> Option<usize> {
+    door_target_within(eye, look, doors, states, DOOR_REACH)
+}
+
+/// The door a look selects, within `reach` of the eye
+pub fn door_target_within(eye: V3, look: V3, doors: &[Door], states: &[DoorState], reach: f32) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
     for (i, d) in doors.iter().enumerate() {
         // A press can aim at the doorway or the leaf wherever it has moved.
         for c in [d.center(0.0), d.center(states[i].open)] {
             let to = [c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]];
             let dist = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
-            if dist > DOOR_REACH || dist < 1.0 { continue; }
+            if dist > reach || dist < 1.0 { continue; }
             let facing = (to[0] * look[0] + to[1] * look[1] + to[2] * look[2]) / dist;
             if facing < 0.5 { continue; }
             let score = dist * (2.0 - facing);
@@ -184,6 +208,29 @@ pub fn door_target(eye: V3, look: V3, doors: &[Door], states: &[DoorState]) -> O
 
 /// The most players in a game
 pub const MAX_PLAYERS: usize = 16;
+
+/// How long a climb takes, from the press to standing on the ledge
+pub const CLIMB_SECONDS: f32 = 0.6;
+
+/// A climb up onto a ledge: the feet go from `from` to `to`, up first and then forward, from
+/// time `start`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Climb {
+    pub from: V3,
+    pub to: V3,
+    pub start: f32,
+}
+
+impl Climb {
+    /// Where the feet are `elapsed` seconds in: up the face over the first part and over the
+    /// edge in the last, easing at each end
+    pub fn feet(&self, elapsed: f32) -> V3 {
+        let ease = |t: f32| { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+        let t = elapsed / CLIMB_SECONDS;
+        let (up, over) = (ease(t / 0.7), ease((t - 0.3) / 0.7));
+        [self.from[0] + (self.to[0] - self.from[0]) * over, self.from[1] + (self.to[1] - self.from[1]) * up, self.from[2] + (self.to[2] - self.from[2]) * over]
+    }
+}
 
 /// A grenade throw under way
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,12 +261,13 @@ pub struct Input {
     pub peek_right: bool,
     /// The trigger is held
     pub fire: bool,
-    /// Pressed since the last tick: use (open or close a door), reload, take out the gun,
-    /// take out a grenade
+    /// Pressed since the last tick: use (open or close a door), reload, take out the gun (or,
+    /// with it out, the other gun), take out a grenade, set the gun to its next way of firing
     pub use_key: bool,
     pub reload: bool,
     pub gun: bool,
     pub grenade: bool,
+    pub firemode: bool,
     /// Pressed since the last tick: switch between only the player's room and its neighbors
     /// being solid, and all of the level (the viewer's V key)
     pub toggle_culling: bool,
@@ -236,6 +284,20 @@ fn voice(killed: bool, roll: u32) -> String {
     format!("English/{name}{}.wav", 1 + roll % n)
 }
 
+impl Sim {
+    /// Whether character `i` is one of the mission's hostages
+    fn is_hostage(&self, i: usize) -> bool {
+        self.rules.as_ref().is_some_and(|r| r.roles.get(i) == Some(&rules::Role::Hostage))
+    }
+}
+
+/// What a character cries out when hurt or killed: a terrorist's re_ cries, a hostage's hm_
+/// (data/sound/english has re_inc1-3, re_wnd1-3, hm_inc1-2, hm_wnd1-2)
+fn npc_voice(hostage: bool, killed: bool, roll: u32) -> String {
+    let (who, n) = if hostage { ("hm", 2) } else { ("re", 3) };
+    format!("English/{who}_{}{}.wav", if killed { "inc" } else { "wnd" }, 1 + roll % n)
+}
+
 /// The sound a shot makes where it left, for the player in slot `me` to hear. Their own shots
 /// have none: the firing loop plays those. As the terrorists' shots do, each shot plays once,
 /// so full auto is the shot overlapping itself.
@@ -243,6 +305,23 @@ pub fn shot_sound(event: &Event, me: usize) -> Option<(&'static str, V3)> {
     match *event {
         Event::Shot { player, start, .. } if player != me => Some((PLAYER_SHOT, start)),
         _ => None,
+    }
+}
+
+impl Sim {
+    /// The sound a shot makes where it left, for the player in slot `me` to hear, from the gun its
+    /// shooter fires (`shot_sound` for the default one). Their own shots in full auto have none,
+    /// for the firing loop plays those, and a burst of three plays its own sound with its first.
+    pub fn heard_shot(&self, event: &Event, me: usize) -> Option<(String, V3)> {
+        let Event::Shot { player, start, .. } = *event else { return None };
+        let p = self.players.get(player)?;
+        let Some(w) = p.arms.weapon() else { return (player != me).then(|| (PLAYER_SHOT.to_string(), start)) };
+        let name = match (p.arms.mode(), player == me) {
+            (Some(Mode::Auto), true) => None,
+            (Some(Mode::Burst), true) => (p.arms.burst + 1 == arms::BURST).then(|| w.burst_sound.clone()).flatten(),
+            _ => w.sound.clone(),
+        };
+        name.map(|n| (n, start))
     }
 }
 
@@ -271,7 +350,7 @@ impl Input {
 
     /// The same input a tick later: what is held stays held, and the presses are over
     pub fn held(&self) -> Input {
-        Input { use_key: false, reload: false, gun: false, grenade: false, toggle_culling: false, ..*self }
+        Input { use_key: false, reload: false, gun: false, grenade: false, firemode: false, toggle_culling: false, ..*self }
     }
 
     /// Hands off: nothing pressed or held, looking the same way, crouched or not as before
@@ -332,6 +411,18 @@ pub enum Cause {
     Terrorist,
 }
 
+impl Cause {
+    /// The cause's name in the event log (docs/telemetry.md)
+    pub fn name(self) -> &'static str {
+        match self {
+            Cause::Shot => "Shot",
+            Cause::HeadShot => "HeadShot",
+            Cause::Grenade => "Grenade",
+            Cause::Terrorist => "Terrorist",
+        }
+    }
+}
+
 /// Who fired a bullet: a player, or one of the characters
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shooter {
@@ -356,6 +447,15 @@ pub enum Event {
     Glass { pane: usize, at: V3, dir: V3, seed: u64 },
     /// A grenade went off. `on_surface` is false in mid-air, where there is nothing to scorch.
     Blast { point: V3, normal: V3, surface: Surface, on_surface: bool, seed: u64 },
+    /// A smoke grenade went off and left a cloud (`Sim::smoke_cloud`)
+    Smoke { point: V3, seed: u64 },
+    /// A flashbang went off: a flash and a bang, with no fragments, scorch or debris
+    Flash { point: V3, normal: V3, seed: u64 },
+    /// A flashbang blinded and deafened a player for `seconds`
+    /// `seconds` of ringing ears and a daze; `whiteout` seconds of a white view, only when the
+    /// flash was in sight (looked at, nothing in the way): one behind a wall or behind the player
+    /// only rings (the original lights the flash at its place on the screen)
+    PlayerFlash { player: usize, seconds: f32, whiteout: f32, point: V3 },
     /// What a blast did to a player: how hard it shook them, and how white it made their view
     PlayerBlast { player: usize, shake: f32, veil: f32 },
     /// A player died: who killed them (none if they did it to themselves) and how. Each is named
@@ -424,6 +524,17 @@ pub struct Thrown {
     pub owner: usize,
     pub by: Occupant,
     pub side: Option<Side>,
+    /// What was thrown, when it is not the plain frag grenade (a server's clients draw it so)
+    pub def: Option<Rc<crate::equipment::GrenadeDef>>,
+}
+
+impl Thrown {
+    /// Whether it goes off now: its fuse has run out, except that with the smoke cloud on a smoke
+    /// grenade waits to land and smokes where it lies (for a few seconds at most), not up in the air
+    fn bursts(&self, smoke_cloud: bool) -> bool {
+        let waits = smoke_cloud && self.def.as_ref().is_some_and(|d| d.is_smoke()) && !self.grenade.at_rest && self.grenade.fuse > -grenade::SMOKE_LAND_WAIT;
+        self.grenade.goes_off() && !waits
+    }
 }
 
 /// Whoever has a slot: the slot and their join number, which no one else in it has
@@ -475,6 +586,9 @@ pub struct Participant {
 
 /// One player: their body, weapon, grenades and where they are in the level
 pub struct PlayerState {
+    /// The aim assist's capture, a half-angle in radians around the crosshair (see assist.rs);
+    /// 0 for none. Only a pad player gets it, set by the client.
+    pub assist: f32,
     /// Whether anyone is playing this slot
     pub active: bool,
     /// Join number identifying this occupant. Changes when someone new takes the slot.
@@ -491,10 +605,16 @@ pub struct PlayerState {
     /// How fast the player moved in the last tick, in units per second
     pub moved_speed: f32,
     pub peek: Option<peek::Peek>,
+    /// A climb up onto a ledge under way (see `Sim::climb`)
+    pub climbing: Option<Climb>,
+    /// The ladder the player is on, if any (see `ladder.rs`)
+    pub ladder: Option<OnLadder>,
     /// The spread the gun's shots leave in
     pub aim: aim::Aim,
 
     // Weapon
+    /// The guns they carry (see `arms`). `ammo` and `reserve` count the one in the hand.
+    pub arms: arms::Arms,
     pub ammo: u32,
     pub reserve: u32,
     pub reload_until: Option<f32>,
@@ -521,7 +641,12 @@ pub struct PlayerState {
     // Grenades
     pub equipped_grenade: bool,
     pub grenades_left: u32,
+    /// The kinds of grenade carried, when the kit gives any (see `arms::Gear`)
+    pub gear: arms::Gear,
     pub charge_from: Option<f32>,
+    /// The grenade leaves from the eye rather than the hand: a teammate throwing for a room step,
+    /// as the original's AI throws from its eye
+    pub throw_from_eye: bool,
     pub throw: Option<Throw>,
 
     /// A line for the screen and when it goes away
@@ -558,11 +683,20 @@ pub struct Sim {
     pub time: f32,
     pub rng: u64,
     pub culling: bool,
+    /// Whether a use press with no door in reach pulls the player up onto a ledge ahead of them
+    /// (our own addition: the original has no climb, so off plays as it did)
+    /// Whether a player leaning (peeking) can walk, as newer tactical shooters play (our own
+    /// addition: the original stands a peeking player still, so off plays as it did)
+    pub lean_move: bool,
+    pub climb: bool,
     speed_scale: f32,
     /// Whether players can hurt each other (a server's game: it is off when playing alone)
     pub pvp: bool,
     /// Whether players can hurt their own side (the original's FF, on in competitive play)
     pub friendly_fire: bool,
+    /// Whether the players include the player's own AI teammates, in a game played alone: they
+    /// can be hit by the player's and each other's fire when `friendly_fire` is on, without `pvp`
+    pub coop: bool,
     /// Where each side's players start in a team game, Blue's and Gold's (`levels::Base::starts`)
     pub bases: [Vec<V3>; 2],
     /// The pairs of bases the host can choose `bases` from (`Setup::base_pairs`)
@@ -610,9 +744,21 @@ pub struct Sim {
     pub npcs: Vec<Npc>,
     /// What bullets do (data/kit/gfcm.txt), or without it each part of the body takes so much
     pub gunfire: Option<crate::gfcm::Gunfire>,
+    /// What explosions do (data/kit/ecm.txt), or a model of ours without it
+    pub ecm: crate::ecm::Ecm,
+    /// Whether a smoke grenade leaves a cloud that stops sight (the original has none: off plays as it did)
+    pub smoke_cloud: bool,
+    /// The smoke clouds now in the air
+    pub smoke: Vec<grenade::SmokeCloud>,
+    /// The kit's gadgets: what each player carries, the mission's objects, charges put down (see `gadgets.rs`)
+    pub gadgets: crate::gadget::Gadgets,
 
     pub doors: Vec<Door>,
     pub door_states: Vec<DoorState>,
+    /// Each door's latch, the box a shotgun blast breaches it at (see `door::knob`)
+    pub knobs: Vec<Option<(V3, V3)>>,
+    /// The level's ladders, from its transition lines
+    pub ladders: Vec<Ladder>,
     /// Whether each portal is shut by a closed door, and when one last opened or shut
     pub blocked_portals: Vec<bool>,
     pub doors_moved: f32,
@@ -626,6 +772,20 @@ pub struct Sim {
     /// What was made to be heard this tick besides the sounds it sends: where, and how far it
     /// carries
     noises: Vec<(V3, f32, terrorist::Noise)>,
+    /// The mission's victory conditions and hostages, when a mission is played alone (see `rules`)
+    pub rules: Option<Box<rules::MissionRules>>,
+    /// What the terrorists have done: grenades thrown, objects worked, the alarm
+    pub tally: terrorist::Tally,
+    /// Whether shots, hits and kills are noted in `trace` for the event log (the game sets it;
+    /// a server or a test leaves it off, so nothing piles up that no one takes)
+    pub trace_on: bool,
+    /// The player shots and blasts that hurt another player in the last tick, as (who hurt, who was
+    /// hurt): what the team calls out (not part of the game's state, never sent)
+    pub player_hits: Vec<(usize, usize)>,
+    /// What happened since the client last took it (see `eventlog`)
+    pub trace: Vec<Trace>,
+    /// What the bullet that is hurting a player is, for the kill it may make: weapon, distance, part, effect
+    shot_ctx: Option<(Actor, String, f32, String, Option<String>)>,
 }
 
 impl Sim {
@@ -635,9 +795,12 @@ impl Sim {
         let doors: Vec<Door> = world.doors().cloned().collect();
         let panes = glass::panes(&level);
         let eye_height = world.params().eye_height;
+        let ladders = ladder::from_map(&level, &world);
         Sim {
+            ladders,
             visibility,
             door_states: vec![DoorState::default(); doors.len()],
+            knobs: doors.iter().map(|d| crate::door::knob(&level, d)).collect(),
             blocked_portals: vec![false; level.portals.portals.len()],
             doors_moved: 0.0,
             doors,
@@ -648,9 +811,12 @@ impl Sim {
             time: 0.0,
             rng: config.seed | 1,
             culling: config.culling,
+            climb: true,
+            lean_move: false,
             speed_scale: config.speed_scale,
             pvp: false,
             friendly_fire: true,
+            coop: false,
             bases: [Vec::new(), Vec::new()],
             base_pairs: Vec::new(),
             respawn: true,
@@ -676,9 +842,19 @@ impl Sim {
             characters,
             npcs,
             gunfire: crate::gfcm::read(std::path::Path::new("data/kit/gfcm.txt")).ok(),
+            ecm: crate::ecm::Ecm::load(),
+            smoke_cloud: true,
+            smoke: Vec::new(),
+            gadgets: Default::default(),
             reaches: crate::gamedata::read_to_string("data/sound/soundvol.txt").map(|t| crate::sound::reaches(&t)).unwrap_or_default(),
             noises: Vec::new(),
+            tally: Default::default(),
             nav: None,
+            rules: None,
+            trace_on: false,
+            player_hits: Vec::new(),
+            trace: Vec::new(),
+            shot_ctx: None,
         }
     }
 
@@ -695,7 +871,11 @@ impl Sim {
             controlled: true,
             moved_speed: 0.0,
             peek: None,
+            climbing: None,
+            ladder: None,
             aim: aim::Aim::default(),
+            assist: 0.0,
+            arms: arms::Arms::default(),
             ammo,
             reserve,
             reload_until: None,
@@ -711,7 +891,9 @@ impl Sim {
             hit: None,
             equipped_grenade: false,
             grenades_left: grenades,
+            gear: arms::Gear::default(),
             charge_from: None,
+            throw_from_eye: false,
             throw: None,
             message: (String::new(), 0.0),
             target_hp: None,
@@ -721,6 +903,20 @@ impl Sim {
             body: [[0.0; 3]; 2],
             collision_rooms: None,
             last_render_rooms: Vec::new(),
+        }
+    }
+
+    /// Gives a player the grenades of a kit, each type with its count: the first to be taken out
+    pub fn equip(&mut self, slot: usize, kit: &[(Rc<crate::equipment::GrenadeDef>, u32)]) {
+        if let Some(p) = self.players.get_mut(slot) {
+            p.equip(kit);
+        }
+    }
+
+    /// Gives a player the guns of `kit`, each with its spare magazines: the first in the hand
+    pub fn arm(&mut self, slot: usize, kit: &[(std::rc::Rc<crate::weapon::Weapon>, u32)]) {
+        if let Some(p) = self.players.get_mut(slot) {
+            p.arm(kit);
         }
     }
 
@@ -805,14 +1001,30 @@ impl Sim {
         self.names.iter().find(|(o, _)| *o == who).map_or_else(|| format!("PLAYER {}", who.slot + 1), |(_, n)| n.clone())
     }
 
+    /// A mission played alone: from now on what the operatives here do counts, for its results
+    pub fn count_alone(&mut self) {
+        self.round = (0..self.players.len()).filter(|&i| self.players[i].active)
+            .map(|i| Participant { who: self.occupant(i), side: self.players[i].side, left: false, end: Ending::Alive, stats: RoundStats::default(), killed_by: None })
+            .collect();
+        self.open_round();
+    }
+
+    /// What `slot` has done in the round or mission so far
+    pub fn stats_of(&self, slot: usize) -> RoundStats {
+        let who = self.occupant(slot);
+        self.round.iter().find(|p| p.who == who).map(|p| p.stats).unwrap_or_default()
+    }
+
     /// From now on, what the round's players do counts
     pub fn open_round(&mut self) {
         self.counting = true;
         self.opened = Some(self.time);
+        self.note(Trace::Round { t: self.time, what: "open" });
     }
 
     /// The round is decided: nothing counts any more, and how each player ended is kept
     pub fn close_round(&mut self) {
+        self.note(Trace::Round { t: self.time, what: "close" });
         self.counting = false;
         for i in 0..self.round.len() {
             let who = self.round[i].who;
@@ -849,13 +1061,16 @@ impl Sim {
     /// `mark_start`), no grenades, and every player fresh in their base's places in turn, or at
     /// the spawn points without a side. Scores and sides stay.
     pub fn new_round(&mut self, seed: u64) {
+        self.note(Trace::Round { t: self.time, what: "new" });
         self.rng = seed | 1;
         if let Some((doors, npcs)) = self.start.clone() {
             for (i, d) in doors.into_iter().enumerate() {
                 self.door_states[i] = d;
                 self.world.set_door_open(i, d.open);
+            }
+            for i in 0..self.doors.len() {
                 if let Some(portal) = self.doors[i].portal {
-                    self.blocked_portals[portal] = d.closed();
+                    self.blocked_portals[portal] = crate::door::portal_shut(&self.doors, &self.door_states, portal);
                 }
             }
             self.npcs = npcs;
@@ -867,6 +1082,7 @@ impl Sim {
             }
         }
         self.thrown.clear();
+        self.smoke.clear();
         self.noises.clear();
         self.past.clear();
         self.animators = Default::default();
@@ -911,13 +1127,39 @@ impl Sim {
         self.announce(slot, "WAITING FOR THE NEXT ROUND", 5.0);
     }
 
+    /// Whether a blast thrown by `by` from `side` hurts player `i`. A thrower who is not a player
+    /// (a terrorist) hurts anyone; a player always hurts themselves; alone with teammates only
+    /// friendly fire lets a player's blast hurt them; in a server's game the side rule says.
+    fn blast_hurts(&self, i: usize, by: Occupant, side: Option<Side>) -> bool {
+        if by.slot >= self.players.len() || self.occupant(i) == by {
+            return true;
+        }
+        if !self.pvp {
+            return !self.coop || self.friendly_fire;
+        }
+        self.friendly_fire || side.is_none() || side != self.players[i].side
+    }
+
     /// Whether `by` can hurt `victim`: themselves always, and their own side only with friendly fire
     fn may_hurt(&self, by: usize, victim: usize) -> bool {
+        // Alone with teammates, everyone is Rainbow: only friendly fire lets them hurt each other
+        if !self.pvp && self.coop {
+            return by == victim || self.friendly_fire;
+        }
         let side = |i: usize| self.players.get(i).and_then(|p| p.side);
         by == victim || self.friendly_fire || side(by).is_none() || side(by) != side(victim)
     }
 
     /// Where a player's eyes are
+    /// Strikes a player dead where they stand, as a terrorist's shot from behind would, and says
+    /// what happened: for a test scene that needs a team member to fall
+    pub fn strike_dead(&mut self, slot: usize) -> Vec<Event> {
+        let p = self.players[slot].player.pos;
+        let mut events = Vec::new();
+        self.hurt_player(slot, None, f32::MAX, [p[0], p[1] + 90.0, p[2]], Wound::Shot(combat::BodyPart::Torso, combat::Facing::Back), Cause::Terrorist, &mut events);
+        events
+    }
+
     pub fn eye(&self, slot: usize) -> V3 {
         let p = &self.players[slot];
         self.eye_at(p.player.pos, p.player.crouched, p.peek, p.look.0)
@@ -943,6 +1185,18 @@ impl Sim {
         self.sight_reach(a, b, true)
     }
 
+    /// How far from `a` toward `b` nothing stops a shot a player fires from `a`: every face of
+    /// the level, as `bullet` takes them for a player, but not glass, which the bullet breaks
+    /// and goes on through. For a teammate that wants to know whether a target can be hit.
+    pub fn shot_reach(&self, a: V3, b: V3) -> f32 {
+        let length = dist3(a, b);
+        if length < 1e-3 {
+            return length;
+        }
+        let dir = [(b[0] - a[0]) / length, (b[1] - a[1]) / length, (b[2] - a[2]) / length];
+        self.world.shot_hit(a, dir, length).map_or(length, |h| h.dist)
+    }
+
     pub fn bot_sight_reach(&self, a: V3, b: V3) -> f32 {
         self.sight_reach(a, b, false)
     }
@@ -957,7 +1211,9 @@ impl Sim {
         rooms.extend(self.visibility.player_rooms(&self.level, a, room));
         rooms.extend(self.rooms_crossing(a, b));
         if !glass {
-            return self.world.sight_hit_in(a, dir, length, &rooms).map_or(length, |h| h.dist);
+            let wall = self.world.sight_hit_in(a, dir, length, &rooms).map_or(length, |h| h.dist);
+            // Smoke stops sight, as a wall does
+            return self.smoke_between(a, b).map_or(wall, |s| wall.min(s));
         }
         let wall = self.world.bullet_hit_in(a, dir, length, &rooms).map_or(length, |h| h.dist);
         let glass = self.panes.iter().enumerate()
@@ -1026,6 +1282,20 @@ impl Sim {
                     h.f32(k.frame);
                 }
             }
+            if let Some(c) = p.climbing {
+                h.v3(c.from);
+                h.v3(c.to);
+                h.f32(c.start);
+            }
+            if let Some(l) = p.ladder {
+                h.u32(1 + l.index as u32 + 1024 * l.going_up as u32);
+                h.f32(l.lateral);
+                match l.phase {
+                    Phase::Mount { from, to, start } => { h.u32(1); h.v3(from); h.v3(to); h.f32(start); }
+                    Phase::On { y } => { h.u32(2); h.f32(y); }
+                    Phase::Off { from, to, start, end } => { h.u32(3 + (end == End::Top) as u32); h.v3(from); h.v3(to); h.f32(start); }
+                }
+            }
             for v in [p.aim.angle, p.aim.from, p.aim.to, p.aim.since, p.aim.growth] {
                 h.f32(v);
             }
@@ -1033,6 +1303,12 @@ impl Sim {
             h.u32(p.ammo);
             h.u32(p.reserve);
             h.opt_f32(p.reload_until);
+            if !p.arms.held.is_empty() {
+                h.u32(p.arms.current as u32 + 4 * p.arms.burst as u32 + 64 * p.arms.down as u32);
+                for (h_, (a, r)) in p.arms.held.iter().zip(p.carried()) {
+                    h.u32(a + (r << 12) + ((h_.mode as u32) << 28));
+                }
+            }
             h.f32(p.next_shot);
             h.f32(p.flash_until);
             h.u32(p.kills);
@@ -1047,6 +1323,10 @@ impl Sim {
             }
             h.u32(p.equipped_grenade as u32);
             h.u32(p.grenades_left);
+            h.u32(p.gear.current as u32);
+            for n in p.grenade_counts() {
+                h.u32(n);
+            }
             h.opt_f32(p.charge_from);
             match p.throw {
                 None => h.u32(0),
@@ -1079,6 +1359,7 @@ impl Sim {
             h.f32(g.fuse);
             h.f32(g.spin);
             h.u32(g.at_rest as u32);
+            h.u32(t.def.as_ref().map_or(0, |d| 1 + d.class as u32));
         }
         for n in &self.npcs {
             h.v3(n.pos);
@@ -1158,6 +1439,19 @@ impl Sim {
     /// does nothing.
     pub fn tick(&mut self, inputs: &[Input], dt: f32) -> Vec<Event> {
         let mut ev: Vec<Event> = Vec::new();
+        self.player_hits.clear();
+        // The mission is won or lost: play is over. Nothing moves, fires or counts, so nothing
+        // after it can change the outcome or the score.
+        if self.rules.as_ref().is_some_and(|r| r.ended.is_some()) {
+            // Only the clock runs, for the steps and the banner that wait on it
+            self.time += dt;
+            // No input is read any more, so a trigger held at the end would stay held: the
+            // full-auto sound and the firing pose would run on under the banner
+            for p in &mut self.players {
+                p.gun_trigger = false;
+            }
+            return ev;
+        }
         let none = Input::default();
         let slots: Vec<usize> = (0..self.players.len()).filter(|&i| self.players[i].active).collect();
         // A dead or frozen player does nothing but look where they were looking
@@ -1189,24 +1483,39 @@ impl Sim {
                 self.culling = !self.culling;
             }
             let p = &mut self.players[i];
+            let had_grenade = p.equipped_grenade;
             if input.gun && p.throw.is_none() {
-                // Back to the gun
+                // Back to the gun, or with it out already, to the other one
                 p.equipped_grenade = false;
                 p.charge_from = None;
+                if !had_grenade && controlled {
+                    p.switch_gun(self.time);
+                }
             }
+            if input.firemode && controlled && !p.equipped_grenade {
+                if let Some(mode) = p.cycle_mode() {
+                    self.announce(i, &format!("FIRE MODE: {}", mode.name()), 1.0);
+                }
+            }
+            let p = &mut self.players[i];
             if input.grenade && controlled && p.throw.is_none() && p.reload_until.is_none() {
+                // With one out, the key takes out the next type; else the first they have
+                p.pick_grenade(had_grenade);
+                p.charge_from = None;
                 p.equipped_grenade = true;
                 if p.grenades_left == 0 {
                     self.announce(i, "NO GRENADES", 1.0);
+                } else if let Some(name) = p.grenade_label().filter(|_| p.gear.items.len() > 1) {
+                    self.announce(i, &name, 1.0);
                 }
             }
             let p = &mut self.players[i];
             // Reload: takes time, then fills the magazine from the reserve
-            if input.reload && controlled && !p.equipped_grenade && p.reload_until.is_none() && p.ammo < self.magazine && p.reserve > 0 {
+            if input.reload && controlled && !p.equipped_grenade && p.reload_until.is_none() && p.ammo < p.arms.magazine(self.magazine) && p.reserve > 0 {
                 p.reload_until = Some(self.time + RELOAD_SECONDS);
             }
             // The trigger fires the gun, unless a grenade is out
-            p.gun_trigger = input.fire && !p.equipped_grenade;
+            p.gun_trigger = input.fire && !p.equipped_grenade && p.climbing.is_none() && p.ladder.is_none();
         }
         self.time += dt;
 
@@ -1222,8 +1531,12 @@ impl Sim {
 
         for &i in &slots {
             let input = input_of(i);
-            if input.use_key && input.observer.is_none() {
-                self.use_door(i, forward(input.look().0, input.look().1), &mut ev);
+            if input.use_key && input.observer.is_none() && self.players[i].climbing.is_none() {
+                if self.players[i].ladder.is_some() {
+                    self.use_on_ladder(i);
+                } else if !self.use_hostage(i, forward(input.look().0, input.look().1)) {
+                    self.use_door(i, forward(input.look().0, input.look().1), &mut ev);
+                }
             }
         }
 
@@ -1232,21 +1545,25 @@ impl Sim {
             if s.advance(d, dt) {
                 self.world.set_door_open(i, s.open);
             }
+        }
+        for d in &self.doors {
             if let Some(p) = d.portal {
-                if self.blocked_portals[p] != s.closed() {
+                let shut = crate::door::portal_shut(&self.doors, &self.door_states, p);
+                if self.blocked_portals[p] != shut {
                     self.doors_moved = self.time;
                 }
-                self.blocked_portals[p] = s.closed();
+                self.blocked_portals[p] = shut;
             }
         }
         // Finish a reload
         for &i in &slots {
             let p = &mut self.players[i];
             if p.reload_until.is_some_and(|t| self.time >= t) {
-                let take = (self.magazine - p.ammo).min(p.reserve);
+                let take = (p.arms.magazine(self.magazine) - p.ammo).min(p.reserve);
                 p.ammo += take;
                 p.reserve -= take;
                 p.reload_until = None;
+                self.gadgets.bar_done = Some((i, crate::action_bar::ActionId::Reload, self.time));
             }
         }
         // Injury reactions end and the character goes back to idling
@@ -1267,7 +1584,7 @@ impl Sim {
                 let (forward_cam, right_cam) = (forward(yaw, pitch), right(yaw));
                 self.use_rooms_of(i);
                 self.move_player(i, &input, dt, right_cam);
-                if self.players[i].respawn_at.is_none() {
+                if self.players[i].respawn_at.is_none() && self.players[i].climbing.is_none() && self.players[i].ladder.is_none() {
                     self.throw_grenade(i, &input, forward_cam, right_cam, &mut ev);
                     self.shoot(i, forward_cam, &mut ev);
                 }
@@ -1286,11 +1603,17 @@ impl Sim {
             }
         }
         let mut noises = std::mem::take(&mut self.noises);
+        let door_sounds: Vec<String> = self.doors.iter().flat_map(|d| [d.open_sound.clone(), d.close_sound.clone()]).collect();
         noises.extend(ev.iter().filter_map(|e| match e {
-            Event::Sound { name, at: Some(at), .. } => Some((*at, self.reach_of(name), terrorist::Noise::Sound)),
+            Event::Sound { name, at: Some(at), .. } => {
+                let noise = hearing::classify(name, &door_sounds);
+                Some((*at, hearing::reach(noise, self.reach_of(name)), noise))
+            }
             _ => None,
         }));
         self.terrorists(dt, &noises, &mut ev);
+        self.report_worked_objects(&mut ev);
+        self.rules_tick(dt, &mut ev);
 
         self.apply_union_rooms();
         self.update_grenades(dt, &mut ev);
@@ -1365,11 +1688,30 @@ impl Sim {
         }
     }
 
-    /// Space or Backspace opens or closes the door the player is looking at
+    /// Space or Backspace opens or closes the door the player is looking at. A ladder in reach
+    /// and faced goes first, unless a door is nearer (a ladder, like a door, is what use is for),
+    /// and either goes before the climb onto a ledge.
     fn use_door(&mut self, slot: usize, forward_cam: V3, ev: &mut Vec<Event>) {
         let eye = self.eye(slot);
         let look = [forward_cam[0], forward_cam[1], -forward_cam[2]];
-        match door_target(eye, look, &self.doors, &self.door_states) {
+        let door = door_target(eye, look, &self.doors, &self.door_states);
+        if let Some((index, end, near)) = self.ladder_target(slot) {
+            let feet = self.players[slot].player.pos;
+            let door_near = door.map(|i| {
+                let c = self.doors[i].center(self.door_states[i].open);
+                ((c[0] - feet[0]).powi(2) + (c[2] - feet[2]).powi(2)).sqrt()
+            });
+            if door_near.is_none_or(|d| near <= d) {
+                self.mount(slot, index, end, ev);
+                return;
+            }
+        }
+        match door {
+            // A door that is locked, or blown off, does not work
+            Some(i) if self.door_refused(i).is_some() => {
+                let why = self.door_refused(i).unwrap_or_default();
+                self.announce(slot, why, 1.2);
+            }
             Some(i) => {
                 self.door_states[i].opening = !self.door_states[i].opening;
                 let opening = self.door_states[i].opening;
@@ -1380,12 +1722,227 @@ impl Sim {
                 self.announce(slot, &format!("DOOR {}", if opening { "OPENING" } else { "CLOSING" }), 1.2);
                 ev.push(Event::Log(format!("t={:.2} door {} {}", self.time, self.doors[i].name, if opening { "opening" } else { "closing" })));
             }
+            None if self.start_climb(slot) => {}
             None => self.announce(slot, "NO DOOR IN REACH", 1.0),
         }
     }
 
+    /// What the use key would do for `slot` now, for the HUD's context icon, and whose action it is:
+    /// the use key's own tests in their order (a ladder under them, a hostage in reach, a ladder
+    /// nearer than any door, a door), the player's own; else, when `leads_team` (the player has a
+    /// team with someone up), the door the crosshair is on within the order range, which the team
+    /// would be ordered to act on. `forward_cam` is the look as the use key gets it.
+    pub fn use_action(&self, slot: usize, forward_cam: V3, leads_team: bool) -> Option<(crate::hud_modern::UseAction, crate::hud_modern::Reach)> {
+        use crate::hud_modern::{Reach, UseAction};
+        let p = &self.players[slot];
+        if p.respawn_at.is_some() || p.climbing.is_some() {
+            return None;
+        }
+        if let Some(on) = p.ladder {
+            let Phase::On { y } = on.phase else { return None };
+            let l = &self.ladders[on.index];
+            return (y >= l.top - 0.5 || y <= l.bottom + 0.5).then_some((UseAction::GetOffLadder, Reach::Own));
+        }
+        if let Some((_, care)) = self.hostage_in_reach(slot, forward_cam) {
+            let action = if care == rules::Care::Following(slot) { UseAction::Stay } else { UseAction::TakeAlong };
+            return Some((action, Reach::Own));
+        }
+        let eye = self.eye(slot);
+        let look = [forward_cam[0], forward_cam[1], -forward_cam[2]];
+        let door_action = |i: usize| if self.door_refused(i).is_some() { UseAction::LockedDoor } else if self.door_states[i].opening { UseAction::CloseDoor } else { UseAction::OpenDoor };
+        let door = door_target(eye, look, &self.doors, &self.door_states);
+        if let Some((_, _, near)) = self.ladder_target(slot) {
+            let feet = p.player.pos;
+            let door_near = door.map(|i| {
+                let c = self.doors[i].center(self.door_states[i].open);
+                ((c[0] - feet[0]).powi(2) + (c[2] - feet[2]).powi(2)).sqrt()
+            });
+            if door_near.is_none_or(|d| near <= d) {
+                return Some((UseAction::ClimbLadder, Reach::Own));
+            }
+        }
+        if let Some(i) = door {
+            return Some((door_action(i), Reach::Own));
+        }
+        if leads_team {
+            return door_target_within(eye, look, &self.doors, &self.door_states, ORDER_REACH).map(|i| (door_action(i), Reach::Order));
+        }
+        None
+    }
+
+    /// The ladder a use press from `slot` would mount: the nearest one in reach that the player
+    /// faces, from which end, and how far off. Only a player standing, alive and not already on
+    /// a ladder or a ledge can.
+    pub fn ladder_target(&self, slot: usize) -> Option<(usize, End, f32)> {
+        let p = &self.players[slot];
+        if p.ladder.is_some() || p.climbing.is_some() || p.respawn_at.is_some() || !p.player.on_ground {
+            return None;
+        }
+        let yaw = dequantize(p.look.0).to_radians();
+        let look = [-yaw.sin(), yaw.cos()];
+        self.ladders.iter().enumerate().filter_map(|(i, l)| l.reachable(p.player.pos, look).map(|(e, d)| (i, e, d)))
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+    }
+
+    /// Whether a player other than `me` is on ladder `index` (alive and in the game)
+    pub fn ladder_busy(&self, index: usize, me: usize) -> bool {
+        self.players.iter().enumerate().any(|(i, p)| i != me && p.active && p.respawn_at.is_none() && p.ladder.is_some_and(|l| l.index == index))
+    }
+
+    /// Put a player on ladder `index` from `end`, if no one else is on it
+    fn mount(&mut self, slot: usize, index: usize, end: End, ev: &mut Vec<Event>) {
+        if self.ladder_busy(index, slot) {
+            self.announce(slot, "LADDER IN USE", 1.0);
+            return;
+        }
+        let now = self.time;
+        let l = &self.ladders[index];
+        let p = &mut self.players[slot];
+        let (lateral, _) = l.offsets(p.player.pos);
+        let y = match end {
+            End::Bottom => p.player.pos[1].clamp(l.bottom, l.top),
+            End::Top => l.top - ladder::TOP_ENTRY,
+        };
+        let to = l.stand(y, lateral);
+        p.ladder = Some(OnLadder { index, phase: Phase::Mount { from: p.player.pos, to, start: now }, lateral, going_up: end == End::Bottom });
+        p.peek = None;
+        p.player.crouched = false;
+        p.throw = None;
+        p.charge_from = None;
+        ev.push(Event::Log(format!("t={:.2} ladder {} mounted from the {}", now, l.name, if end == End::Top { "top" } else { "foot" })));
+        self.announce(slot, "LADDER", 1.0);
+    }
+
+    /// A use press on a ladder lets go, but only at either end
+    fn use_on_ladder(&mut self, slot: usize) {
+        let Some(on) = self.players[slot].ladder else { return };
+        let Phase::On { y } = on.phase else { return };
+        let l = &self.ladders[on.index];
+        let end = if y >= l.top - 0.5 { End::Top } else if y <= l.bottom + 0.5 { End::Bottom } else { return };
+        self.step_off(slot, end);
+    }
+
+    /// Begin stepping a player off a ladder onto the floor at `end`: to the spot beyond the lip or
+    /// in front of the foot, nearer the ladder where that spot is not clear
+    fn step_off(&mut self, slot: usize, end: End) {
+        let Some(on) = self.players[slot].ladder else { return };
+        let l = &self.ladders[on.index];
+        let from = self.players[slot].player.pos;
+        let mut to = None;
+        for scale in [1.0, 1.4, 0.7, 0.4] {
+            let mut spot = l.exit(end, on.lateral);
+            let (cx, cz) = (l.mid[0] + l.along[0] * on.lateral, l.mid[2] + l.along[1] * on.lateral);
+            spot[0] = cx + (spot[0] - cx) * scale;
+            spot[2] = cz + (spot[2] - cz) * scale;
+            let near = if end == End::Top { l.top } else { l.bottom };
+            let Some(floor) = self.world.ground_at(spot[0], spot[2], near + self.world.params().step_up) else { continue };
+            spot[1] = floor;
+            if self.world.wall_clearance(&Player::new(spot)) >= -0.5 {
+                to = Some(spot);
+                break;
+            }
+        }
+        // With nowhere clear, the plain spot (the walls give way as the body moves on)
+        let to = to.unwrap_or_else(|| l.exit(end, on.lateral));
+        self.players[slot].ladder = Some(OnLadder { phase: Phase::Off { from, to, start: self.time, end }, going_up: end == End::Top, ..on });
+    }
+
+    /// Carry a player on a ladder: onto it, up or down by the keys, and off it. Whether the
+    /// body is on one (it is then moved by this and by nothing else).
+    fn ladder_on(&mut self, slot: usize, input: &Input, dt: f32) -> bool {
+        let now = self.time;
+        let Some(on) = self.players[slot].ladder else { return false };
+        if self.players[slot].respawn_at.is_some() {
+            self.players[slot].ladder = None;
+            return false;
+        }
+        let (top, bottom) = (self.ladders[on.index].top, self.ladders[on.index].bottom);
+        let stand = |y: f32, l: &Ladder| l.stand(y, on.lateral);
+        let mut speed = 0.0;
+        let pos = match on.phase {
+            Phase::Mount { from, to, start } => {
+                let elapsed = now - start;
+                if elapsed >= ladder::MOUNT_SECONDS {
+                    self.players[slot].ladder = Some(OnLadder { phase: Phase::On { y: to[1] }, ..on });
+                    to
+                } else {
+                    ladder::glide(from, to, elapsed, ladder::MOUNT_SECONDS)
+                }
+            }
+            Phase::On { y } => {
+                let dir = input.forward as i32 - input.back as i32;
+                let ny = (y + dir as f32 * ladder::SPEED * dt).clamp(bottom, top);
+                speed = (ny - y).abs() / dt.max(1e-4);
+                let going_up = if dir != 0 { dir > 0 } else { on.going_up };
+                self.players[slot].ladder = Some(OnLadder { phase: Phase::On { y: ny }, going_up, ..on });
+                if dir > 0 && ny >= top {
+                    self.step_off(slot, End::Top);
+                } else if dir < 0 && ny <= bottom {
+                    self.step_off(slot, End::Bottom);
+                }
+                stand(ny, &self.ladders[on.index])
+            }
+            Phase::Off { from, to, start, .. } => {
+                let elapsed = now - start;
+                if elapsed >= ladder::DISMOUNT_SECONDS {
+                    self.players[slot].ladder = None;
+                    to
+                } else {
+                    ladder::glide(from, to, elapsed, ladder::DISMOUNT_SECONDS)
+                }
+            }
+        };
+        let p = &mut self.players[slot];
+        p.player.pos = pos;
+        p.player.vel_y = 0.0;
+        p.player.on_ground = true;
+        p.moved_speed = speed;
+        true
+    }
+
+    /// Pull a player up onto the ledge they face, if there is one to climb (`climb_target`),
+    /// and the climb is on. It is what a use press does when no door is in reach.
+    fn start_climb(&mut self, slot: usize) -> bool {
+        let p = &self.players[slot];
+        if !self.climb || p.climbing.is_some() || p.respawn_at.is_some() {
+            return false;
+        }
+        let yaw = dequantize(p.look.0).to_radians();
+        let Some(to) = self.world.climb_target(&p.player, [-yaw.sin(), yaw.cos()]) else { return false };
+        let p = &mut self.players[slot];
+        p.climbing = Some(Climb { from: p.player.pos, to, start: self.time });
+        p.peek = None;
+        true
+    }
+
+    /// Carry a player on up a climb under way. It is over when the feet are on the ledge, and
+    /// it ends at once if they die. Whether the body is still in the climb.
+    fn climb_on(&mut self, slot: usize) -> bool {
+        let now = self.time;
+        let p = &mut self.players[slot];
+        let Some(c) = p.climbing else { return false };
+        if p.respawn_at.is_some() {
+            p.climbing = None;
+            return false;
+        }
+        let elapsed = now - c.start;
+        let done = elapsed >= CLIMB_SECONDS;
+        p.player.pos = if done { c.to } else { c.feet(elapsed) };
+        p.player.vel_y = 0.0;
+        p.player.on_ground = true;
+        p.moved_speed = 0.0;
+        if done {
+            p.climbing = None;
+            self.gadgets.bar_done = Some((slot, crate::action_bar::ActionId::Climb, now));
+        }
+        true
+    }
+
     /// Walk the player, at speeds that come from the animations so the feet do not slide
     fn move_player(&mut self, slot: usize, input: &Input, dt: f32, right_cam: V3) {
+        if self.climb_on(slot) || self.ladder_on(slot, input, dt) {
+            return;
+        }
         // Crouching is at once; standing up waits for the room to
         let body = &mut self.players[slot].player;
         if input.crouch {
@@ -1401,25 +1958,28 @@ impl Sim {
         let (body, side) = (self.players[slot].player, right(input.look().0));
         let world = &self.world;
         let clearance = |by: f32| world.wall_clearance(&Player { pos: [body.pos[0] + side[0] * by, body.pos[1], body.pos[2] - side[2] * by], ..body });
+        let lean_move = self.lean_move;
         let peek = &mut self.players[slot].peek;
-        // Holding a peek key stands the player still. Let go, a direction moves them at once,
+        // Holding a peek key stands the player still (with lean_move, they walk on, leaning). Let go, a direction moves them at once,
         // and the lean plays back the faster.
         let leaning = input.peek_left || input.peek_right;
         let off = !leaning && (input.forward || input.left || input.back || input.right);
         let dt_peek = if off { dt * peek::HURRY } else { dt };
         *peek = peek::Peek::step(*peek, input.peek_left && alive, input.peek_right && alive, crouched, dt_peek, clearance);
-        let still = peek.is_some() && !off;
+        let still = peek.is_some() && !off && !lean_move;
+        // Leaning, a player walks: no running
+        let run = input.run && !(lean_move && peek.is_some());
 
         let yaw_rad = input.look().0.to_radians();
         let fwd_flat = [-yaw_rad.sin(), 0.0, -yaw_rad.cos()];
-        let (w, a, s_, d, run) = (input.forward && !still, input.left && !still, input.back && !still, input.right && !still, input.run);
+        let (w, a, s_, d) = (input.forward && !still, input.left && !still, input.back && !still, input.right && !still);
         // The spread follows the motion the keys play: running forward, or else at a shuffle
         // (the walk is the original's slow walk), as it does for a diagonal
         let pace = if w && run && !s_ { aim::Pace::Run } else if w || a || s_ || d { aim::Pace::Shuffle } else { aim::Pace::Stopped };
         let p = &mut self.players[slot];
         let trigger = input.fire && !p.equipped_grenade;
         let wounded = p.hp < PLAYER_HP;
-        p.aim.step(&aim::MP5K, aim::PLAYER_SKILL, pace, crouched, wounded, trigger, input.yaw, dt);
+        p.aim.step(&p.arms.gun(), aim::PLAYER_SKILL, pace, crouched, wounded, trigger, input.yaw, dt);
         let scale = self.speed_scale;
         let fwd_speed = scale * if w == s_ { 0.0 }
             else if w { speed(if run { movement::Movement::Run } else { movement::Movement::Walk }) }
@@ -1456,6 +2016,10 @@ impl Sim {
                     p.charge_from.get_or_insert(now);
                 } else if let Some(from) = p.charge_from.take() {
                     let charge = ((now - from) / grenade::CHARGE_SECONDS).clamp(0.0, 1.0);
+                    if charge >= 1.0 {
+                        self.gadgets.bar_done = Some((slot, crate::action_bar::ActionId::of_grenade(&self.players[slot].gear.def().name), now));
+                    }
+                    let p = &mut self.players[slot];
                     p.throw = Some(Throw { start: now, charge, thrown: false });
                 } else if input.fire && p.grenades_left == 0 && now >= p.message.1 {
                     self.announce(slot, "NO GRENADES", 0.8);
@@ -1466,22 +2030,27 @@ impl Sim {
                 if !th.thrown && progress >= THROW_RELEASE {
                     th.thrown = true;
                     self.players[slot].grenades_left -= 1;
+                    let def = self.players[slot].grenade_label().map(|_| self.players[slot].gear.def());
                     let eye = self.eye(slot);
                     let f = forward_cam;
                     // Thrown a little upward, as a lob
                     let aim = unit3([f[0], f[1] + 0.14, -f[2]]);
                     let side = [right_cam[0], right_cam[1], -right_cam[2]];
-                    let want = [eye[0] + aim[0] * 28.0 + side[0] * 10.0, eye[1] + aim[1] * 28.0 - 12.0, eye[2] + aim[2] * 28.0 + side[2] * 10.0];
+                    // Where the fist is at the release in the gloved hand's throw: out in front and to the right of the
+                    // middle at about eye height
+                    let want = [eye[0] + aim[0] * RELEASE_FORWARD + side[0] * RELEASE_RIGHT, eye[1] + aim[1] * RELEASE_FORWARD + RELEASE_UP, eye[2] + aim[2] * RELEASE_FORWARD + side[2] * RELEASE_RIGHT];
                     // Not through a wall that is right in front of the player
                     let to = unit3([want[0] - eye[0], want[1] - eye[1], want[2] - eye[2]]);
                     let reach = dist3(eye, want);
                     let from = match self.world.grenade_hit(eye, to, reach + grenade::RADIUS).map(|h| h.dist) {
+                        _ if self.players[slot].throw_from_eye => eye,
                         Some(d) => { let d = (d - grenade::RADIUS - 1.0).max(0.0); [eye[0] + to[0] * d, eye[1] + to[1] * d, eye[2] + to[2] * d] }
                         None => want,
                     };
                     let (by, side) = (self.occupant(slot), self.players[slot].side);
-                    self.thrown.push(Thrown { grenade: Grenade::thrown(from, aim, th.charge, [0.0; 3]), owner: slot, by, side });
-                    ev.push(Event::Log(format!("t={now:.2} threw a grenade at {:.0}% power", th.charge * 100.0)));
+                    let fuse = grenade::fuse_of(def.as_deref());
+                    self.thrown.push(Thrown { grenade: Grenade::thrown(from, aim, th.charge, [0.0; 3]).with_fuse(fuse), owner: slot, by, side, def });
+                    ev.push(Event::Log(format!("t={now:.2} threw a grenade at {:.0}% power, {}", th.charge * 100.0, self.players[slot].gear.def().label().to_lowercase())));
                 }
                 self.players[slot].throw = Some(th);
                 finished = progress >= 1.0;
@@ -1490,35 +2059,83 @@ impl Sim {
         if finished {
             self.players[slot].throw = None;
             if self.players[slot].grenades_left == 0 {
-                self.players[slot].equipped_grenade = false;
-                self.announce(slot, "OUT OF GRENADES", 1.2);
+                // Another type, if they carry one with any left
+                if !self.players[slot].pick_grenade(true) || self.players[slot].grenades_left == 0 {
+                    self.players[slot].equipped_grenade = false;
+                    self.announce(slot, "OUT OF GRENADES", 1.2);
+                } else if let Some(name) = self.players[slot].grenade_label() {
+                    self.announce(slot, &name, 1.2);
+                }
             }
         }
     }
 
     /// Shooting: a ray from the eye along the view, stopped by walls
+    /// Sets a player's aim assist capture (radians; 0 for none)
+    pub fn set_assist(&mut self, slot: usize, capture: f32) {
+        if let Some(p) = self.players.get_mut(slot) {
+            p.assist = capture;
+        }
+    }
+
     fn shoot(&mut self, slot: usize, forward_cam: V3, ev: &mut Vec<Event>) {
-        let gun_trigger = self.players[slot].gun_trigger;
-        if gun_trigger && self.players[slot].reload_until.is_none() && self.players[slot].ammo == 0 && self.players[slot].reserve > 0 {
-            self.players[slot].reload_until = Some(self.time + RELOAD_SECONDS);
-        }
-        let p = &self.players[slot];
-        if !(gun_trigger && p.reload_until.is_none() && p.ammo > 0 && self.time >= p.next_shot) {
-            return;
-        }
         let now = self.time;
         let p = &mut self.players[slot];
+        let trigger = p.gun_trigger;
+        // Single shots and bursts want the trigger let go and pulled again
+        let fresh = trigger && !p.arms.down;
+        p.arms.down = trigger;
+        if trigger && p.reload_until.is_none() && p.ammo == 0 && p.reserve > 0 {
+            p.reload_until = Some(now + RELOAD_SECONDS);
+        }
+        let mode = p.arms.mode().unwrap_or(Mode::Auto);
+        if mode == Mode::Burst && fresh && p.arms.burst == 0 && now >= p.next_shot {
+            p.arms.burst = arms::BURST;
+        }
+        let wants = match mode {
+            Mode::Auto => trigger,
+            Mode::Single => fresh,
+            Mode::Burst => p.arms.burst > 0,
+        };
+        if !(wants && p.reload_until.is_none() && p.ammo > 0 && now >= p.next_shot) {
+            if p.ammo == 0 || p.reload_until.is_some() {
+                p.arms.burst = 0;
+            }
+            return;
+        }
         p.ammo -= 1;
-        p.next_shot = now + 60.0 / 800.0; // the MP5K fires about 800 rounds a minute
+        let cycle = p.arms.cycle();
+        p.next_shot = now + cycle; // the MP5K fires about 800 rounds a minute
+        if p.arms.burst > 0 {
+            p.arms.burst -= 1;
+            if p.arms.burst == 0 {
+                p.next_shot += arms::BURST_PAUSE;
+            }
+        }
         p.flash_until = now + 0.05;
-        let noise = (p.player.pos, self.reach_of(PLAYER_SHOT), terrorist::Noise::Sound);
+        let (pellets, spread) = p.arms.weapon().map_or((1, 0.0), |w| (w.pellets.max(1), w.pellet_spread));
+        let heard = p.arms.weapon().and_then(|w| w.sound.clone()).unwrap_or_else(|| PLAYER_SHOT.to_string());
+        let noise = (p.player.pos, self.reach_of(&heard), terrorist::Noise::Sound);
         self.noises.push(noise);
         let who = self.occupant(slot);
         self.count(who, |p| p.stats.fired += 1);
 
         let eye = self.eye(slot);
         let f = forward_cam;
-        let aimed = [f[0], f[1], -f[2]]; // camera space to MAP space
+        let mut aimed = [f[0], f[1], -f[2]]; // camera space to MAP space
+        // The aim assist: a living terrorist's chest near the crosshair, in clear sight, takes
+        // the shot, before the spread
+        let capture = self.players[slot].assist;
+        if capture > 0.0 {
+            let chests: Vec<V3> = self.npcs.iter()
+                .filter(|n| n.mind.is_some() && !n.health.is_dead())
+                .map(|n| [n.pos[0], n.floor + if terrorist::kneels(n.stance) { assist::CHEST_KNEELING } else { assist::CHEST }, n.pos[2]])
+                .collect();
+            let clear = |c: V3| self.bot_sight_reach(eye, c) >= dist3(eye, c) - 1.0;
+            if let Some(c) = assist::pick(eye, aimed, &chests, capture, clear) {
+                aimed = unit3([c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]]);
+            }
+        }
         // Somewhere within the spread, which the shot then opens
         let mut u = [0.0; 3];
         for v in &mut u {
@@ -1533,7 +2150,19 @@ impl Sim {
                 .filter_map(|i| self.seen_then(i, back).map(|s| (i, s.feet, s.crouched))).collect();
             self.fired.as_mut().unwrap().push(Fired { shooter: slot, eye, dir, bodies, seq: 0, back });
         }
-        self.bullet(eye, dir, Shooter::Player(slot), ev);
+        // A shotgun fires its pellets round the shot
+        for k in 0..pellets {
+            let way = if pellets > 1 {
+                let mut u = [0.0; 2];
+                for v in &mut u {
+                    *v = (next_rng(&mut self.rng) >> 40) as f32 / (1u64 << 24) as f32;
+                }
+                terrorist::pellet(dir, k, spread, u)
+            } else {
+                dir
+            };
+            self.bullet(eye, way, Shooter::Player(slot), ev);
+        }
     }
 
     /// The nearest of `bodies` (slot, feet, crouched) that a shot from `eye` along the unit
@@ -1547,6 +2176,68 @@ impl Sim {
             .filter(|&(_, t)| t <= wall)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
+    }
+
+    /// Notes `what` for the event log, when the game keeps one
+    fn note(&mut self, what: Trace) {
+        if self.trace_on {
+            self.trace.push(what);
+        }
+    }
+
+    /// Who fired, as the event log names them
+    fn actor_of(by: Shooter) -> Actor {
+        match by {
+            Shooter::Player(s) => Actor::Player(s),
+            Shooter::Character(i) => Actor::Npc(i),
+        }
+    }
+
+    /// What `by` fires, as the event log names it: a player's weapon file, a character's weapon
+    fn weapon_name(&self, by: Shooter) -> String {
+        match by {
+            Shooter::Player(s) => self.players.get(s).and_then(|p| p.arms.weapon()).map_or_else(|| "default".to_string(), |w| if w.file.is_empty() { w.id.clone() } else { w.file.clone() }),
+            Shooter::Character(i) => self.npcs.get(i).and_then(|n| n.weapon).and_then(|w| self.characters.as_ref()?.weapons.get(w)).map_or_else(|| "unarmed".to_string(), |w| w.0.trim_end_matches(".wpn").to_string()),
+        }
+    }
+
+    /// A bullet is fired: what it met, in order
+    fn note_shot(&mut self, by: Shooter, eye: V3, dir: V3, hits: Vec<Target>) {
+        if self.trace_on {
+            let weapon = self.weapon_name(by);
+            let hits = if hits.is_empty() { vec![Target::Miss] } else { hits };
+            self.trace.push(Trace::Shot { t: self.time, shooter: Sim::actor_of(by), from: eye, dir, weapon, hits });
+        }
+    }
+
+    /// A bullet struck character `i`: what a player's or a character's shot did
+    fn note_bullet_on_npc(&mut self, by: Shooter, i: usize, hit: &combat::Hit, effect: Option<String>, result: HitResult) {
+        if !self.trace_on {
+            return;
+        }
+        let weapon = self.weapon_name(by);
+        let cause = match by {
+            Shooter::Character(_) => "Terrorist",
+            Shooter::Player(_) if hit.part == combat::BodyPart::Head => "HeadShot",
+            Shooter::Player(_) => "Shot",
+        };
+        self.note_npc_hit(Some(Sim::actor_of(by)), cause, weapon, i, hit.distance, format!("{:?}", hit.part), effect, result);
+    }
+
+    /// Character `i` was struck: a hit, and a kill if it killed
+    fn note_npc_hit(&mut self, shooter: Option<Actor>, cause: &str, weapon: String, i: usize, dist: f32, part: String, effect: Option<String>, result: HitResult) {
+        if !self.trace_on {
+            return;
+        }
+        let t = self.time;
+        let hp = self.npcs[i].health.hp;
+        let victim = Actor::Npc(i);
+        if let Some(shooter) = shooter {
+            self.trace.push(Trace::Hit { t, shooter, victim, weapon: weapon.clone(), dist, part: part.clone(), effect: effect.clone(), result: format!("{result:?}"), hp });
+        }
+        if matches!(result, HitResult::Killed) {
+            self.trace.push(Trace::Kill { t, killer: shooter, victim, weapon, dist, part, effect, cause: cause.to_string() });
+        }
     }
 
     /// A bullet from `eye` along the unit vector `dir`, and what it strikes: a player, a
@@ -1585,7 +2276,10 @@ impl Sim {
         let reaches = |rooms: &[u32], d: f32| {
             let mut walls: Vec<u32> = crossed.iter().chain(rooms).copied().collect();
             walls.extend(self.rooms_crossing(eye, [0, 1, 2].map(|k| eye[k] + dir[k] * d)));
-            rooms.iter().any(|r| crossed.contains(r)) && flown.is_none_or(|w| w >= d - 1.0)
+            // A character's bullet stops at every face a player's does, not just those of the
+            // rooms it flew through
+            let walled = matches!(by, Shooter::Character(_)) && self.shot_reach(eye, [0, 1, 2].map(|k| eye[k] + dir[k] * d)) < d - 1.0;
+            !walled && rooms.iter().any(|r| crossed.contains(r)) && flown.is_none_or(|w| w >= d - 1.0)
                 && self.world.bullet_hit_in(eye, dir, d, &walls).is_none_or(|h| h.dist >= d - 1.0)
         };
 
@@ -1608,6 +2302,8 @@ impl Sim {
         let hit_player = self.player_hit(by, eye, dir)
             .filter(|&(v, d, _)| reaches(&self.rooms_at(self.players[v].player.pos, self.players[v].current_room), d));
 
+        // What the bullet met, for the event log
+        let mut seen: Vec<Target> = Vec::new();
         // Glass in the way breaks and lets the bullet through
         loop {
             let glass_hit = self.panes.iter().enumerate()
@@ -1624,6 +2320,9 @@ impl Sim {
             next_rng(&mut self.rng);
             let at = [eye[0] + dir[0] * gd, eye[1] + dir[1] * gd, eye[2] + dir[2] * gd];
             ev.push(Event::Glass { pane: gi, at, dir, seed: self.rng });
+            if self.trace_on {
+                seen.push(Target::Glass { pane: self.panes[gi].name.clone(), at });
+            }
             ev.push(Event::Log(format!("t={now:.2} shot broke glass {}", self.panes[gi].name)));
             ev.push(Event::Sound { name: "C_GBRKMD.WAV".to_string(), at: Some(self.panes[gi].center()), gain: 1.0 });
             wall = near_wall(self);
@@ -1634,7 +2333,7 @@ impl Sim {
         let hit_player = hit_player.filter(|h| wall.is_none_or(|w| h.1 <= w) && best.as_ref().is_none_or(|(_, b)| h.1 < b.distance));
         // What it does to a person it struck `dist` away, rolled
         let ammo = match by {
-            Shooter::Player(_) => Some(PLAYER_AMMO.to_string()),
+            Shooter::Player(s) => Some(self.players[s].arms.weapon().and_then(|w| w.ammo.clone()).unwrap_or_else(|| PLAYER_AMMO.to_string())),
             Shooter::Character(i) => self.npcs[i].weapon.and_then(|w| self.characters.as_ref()?.weapons.get(w)?.1.ammo.clone()),
         };
         let shot = |end: V3, hit_character: bool| match by {
@@ -1655,8 +2354,22 @@ impl Sim {
             self.count(struck, |p| p.stats.taken += 1);
             let effect = self.bullet_effect(ammo.as_deref(), part, dist);
             let hp = self.players[victim].hp;
+            let effect_name = effect.as_ref().map(|e| format!("{e:?}"));
             let amount = combat::bullet_damage(effect, part, hp, PLAYER_HP / crate::gfcm::wounds_to_fall(PLAYER_STAMINA) as f32);
+            let shooter = Sim::actor_of(by);
+            let weapon = if self.trace_on { self.weapon_name(by) } else { String::new() };
+            if self.trace_on {
+                self.shot_ctx = Some((shooter, weapon.clone(), dist, format!("{part:?}"), effect_name.clone()));
+            }
             self.hurt_player(victim, attacker, amount, point, Wound::Shot(part, from), cause, ev);
+            self.shot_ctx = None;
+            if self.trace_on {
+                let result = if self.players[victim].respawn_at.is_some() { "Killed" } else { "Injured" };
+                let hp = self.players[victim].hp;
+                self.trace.push(Trace::Hit { t: now, shooter, victim: Actor::Player(victim), weapon, dist, part: format!("{part:?}"), effect: effect_name, result: result.to_string(), hp });
+                seen.push(Target::Actor { who: Actor::Player(victim), part: format!("{part:?}"), dist });
+                self.note_shot(by, eye, dir, std::mem::take(&mut seen));
+            }
             ev.push(shot(point, true));
             return;
         }
@@ -1666,16 +2379,29 @@ impl Sim {
                 next_rng(&mut self.rng);
                 let how = self.npcs[i].posture();
                 let result = self.npcs[i].health.apply_hit(&hit, effect, now, (self.rng >> 33) as u32, how);
+                self.npcs[i].felled_by_enemy |= matches!(result, HitResult::Killed);
+                if matches!(result, HitResult::Killed) {
+                    self.lay_down(i);
+                }
+                if self.trace_on {
+                    self.note_bullet_on_npc(by, i, &hit, effect.as_ref().map(|e| format!("{e:?}")), result);
+                    seen.push(Target::Actor { who: Actor::Npc(i), part: format!("{:?}", hit.part), dist: hit.distance });
+                    self.note_shot(by, eye, dir, std::mem::take(&mut seen));
+                }
                 ev.push(Event::Log(format!("t={now:.2} character {shooter}'s shot hit character {i}: {:?} from the {:?}, {:?}, hp now {}", hit.part, hit.facing, result, self.npcs[i].health.hp)));
                 ev.push(Event::Sound { name: "C_BHTHT.WAV".to_string(), at: Some(hit.point), gain: 1.0 });
-                let name = voice(matches!(result, HitResult::Killed), (self.rng >> 40) as u32);
+                let name = npc_voice(self.is_hostage(i), matches!(result, HitResult::Killed), (self.rng >> 40) as u32);
                 ev.push(Event::Sound { name, at: Some(self.npcs[i].pos), gain: 1.0 });
                 ev.push(shot(hit.point, true));
                 return;
             }
         }
         let Shooter::Player(slot) = by else {
-            self.strike_level(eye, dir, wall, Some(&crossed), ev);
+            let struck = self.strike_level(eye, dir, wall, Some(&crossed), ev);
+            if self.trace_on {
+                seen.extend(struck);
+                self.note_shot(by, eye, dir, std::mem::take(&mut seen));
+            }
             let d = wall.unwrap_or(5000.0);
             ev.push(shot([eye[0] + dir[0] * d, eye[1] + dir[1] * d, eye[2] + dir[2] * d], false));
             return;
@@ -1695,6 +2421,14 @@ impl Sim {
                 next_rng(&mut self.rng);
                 let how = self.npcs[i].posture();
                 let result = self.npcs[i].health.apply_hit(&hit, effect, now, (self.rng >> 33) as u32, how);
+                if matches!(result, HitResult::Killed) {
+                    self.lay_down(i);
+                }
+                if self.trace_on {
+                    self.note_bullet_on_npc(by, i, &hit, effect.as_ref().map(|e| format!("{e:?}")), result);
+                    seen.push(Target::Actor { who: Actor::Npc(i), part: format!("{:?}", hit.part), dist: hit.distance });
+                    self.note_shot(by, eye, dir, std::mem::take(&mut seen));
+                }
                 self.players[slot].target_hp = Some(self.npcs[i].health.hp);
                 ev.push(Event::Log(format!("t={now:.2} shot hit character {i}: {:?} from the {:?}, {:?}, hp now {}", hit.part, hit.facing, result, self.npcs[i].health.hp)));
                 let who = self.occupant(slot);
@@ -1710,16 +2444,47 @@ impl Sim {
                 self.announce(slot, &text, 1.2);
                 ev.push(Event::Sound { name: "C_BHTHT.WAV".to_string(), at: Some(hit.point), gain: 1.0 });
                 // Voices: a grunt when hurt, a cry when killed
-                let name = voice(matches!(result, HitResult::Killed), (self.rng >> 40) as u32);
+                let name = npc_voice(self.is_hostage(i), matches!(result, HitResult::Killed), (self.rng >> 40) as u32);
                 ev.push(Event::Sound { name, at: Some(self.npcs[i].pos), gain: 1.0 });
                 ev.push(Event::Shot { player: slot, start, end: hit.point, hit_character: true });
             }
             _ => {
-                self.strike_level(eye, dir, wall, None, ev);
+                self.breach_door(slot, eye, dir, wall, ev);
+                let struck = self.strike_level(eye, dir, wall, None, ev);
+                if self.trace_on {
+                    seen.extend(struck);
+                    self.note_shot(by, eye, dir, std::mem::take(&mut seen));
+                }
                 let d = wall.unwrap_or(5000.0);
                 ev.push(shot([eye[0] + dir[0] * d, eye[1] + dir[1] * d, eye[2] + dir[2] * d], false));
             }
         }
+    }
+
+    /// A shotgun round that strikes a shut door's latch breaches it: the door swings wide open
+    /// on the spot, whoever fired and whatever held it shut. A hit anywhere else on the door, or
+    /// from another kind of gun, does nothing to it.
+    fn breach_door(&mut self, slot: usize, eye: V3, dir: V3, wall: Option<f32>, ev: &mut Vec<Event>) {
+        const SLACK: f32 = 1.0;
+        let Some(wall) = wall else { return };
+        if self.players[slot].arms.weapon().is_none_or(|w| w.reload_class != "shotgun") {
+            return;
+        }
+        let hit = (0..self.doors.len())
+            .filter(|&i| self.door_states[i].closed() && !self.gadgets.blown.contains(&i))
+            .filter_map(|i| Some((i, crate::door::through_knob(&self.doors[i], self.knobs.get(i).copied().flatten()?, eye, dir, SLACK)?)))
+            .filter(|&(_, t)| t <= wall + SLACK)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((i, _)) = hit else { return };
+        self.gadgets.locked.retain(|d| *d != i);
+        let s = &mut self.door_states[i];
+        (s.open, s.opening) = (1.0, true);
+        self.world.set_door_open(i, 1.0);
+        let sound = self.doors[i].open_sound.clone();
+        if !sound.eq_ignore_ascii_case("none") {
+            ev.push(Event::Sound { name: sound, at: Some(self.doors[i].center(1.0)), gain: 1.0 });
+        }
+        ev.push(Event::Log(format!("t={:.2} shotgun breached door {}", self.time, self.doors[i].name)));
     }
 
     /// What a bullet of `ammo` does to the part of a person it struck `dist` away, rolled: none
@@ -1739,6 +2504,18 @@ impl Sim {
     /// one whose walls have to stop sight and bullets
     fn rooms_at(&self, feet: V3, hint: Option<usize>) -> Vec<u32> {
         self.visibility.rooms_holding(&self.level, [feet[0], feet[1] + 50.0, feet[2]], hint)
+    }
+
+    /// The rooms whose volumes hold a person standing at `feet`
+    pub fn rooms_of(&self, feet: V3) -> Vec<u32> {
+        self.rooms_at(feet, None)
+    }
+
+    /// Character `i`, just killed, falls clear of the walls (see `characters::lay_down`)
+    fn lay_down(&mut self, i: usize) {
+        if let (Some(chars), Some(npc)) = (&self.characters, self.npcs.get_mut(i)) {
+            characters::lay_down(chars, &self.world, npc);
+        }
     }
 
     /// The rooms whose volumes the segment from `a` to `b` passes through
@@ -1770,7 +2547,7 @@ impl Sim {
 
     /// A bullet striking the level, if `wall` says it does: among the faces of `rooms` if
     /// given, else what is solid around the players
-    fn strike_level(&mut self, eye: V3, dir: V3, wall: Option<f32>, rooms: Option<&[u32]>, ev: &mut Vec<Event>) {
+    fn strike_level(&mut self, eye: V3, dir: V3, wall: Option<f32>, rooms: Option<&[u32]>, ev: &mut Vec<Event>) -> Option<Target> {
         let hit = match rooms {
             Some(rooms) => self.world.bullet_hit_in(eye, dir, 20000.0, rooms),
             None => self.world.bullet_hit(eye, dir, 20000.0),
@@ -1780,14 +2557,18 @@ impl Sim {
             let surface = self.surface_of(hit.material);
             let material = hit.material.and_then(|m| self.level.materials.materials.get(m)).map_or("?", |m| m.filename.as_str()).to_string();
             next_rng(&mut self.rng);
+            let struck = self.trace_on.then(|| Target::Wall { at: point, material: material.clone(), surface: format!("{surface:?}"), dist: hit.dist });
             ev.push(Event::BulletHit { point, normal: hit.normal, dir, surface, material, dist: hit.dist, seed: self.rng });
+            return struck;
         }
+        None
     }
 
     /// Grenades in the air: they bounce off the level and go off when the fuse runs out
     fn update_grenades(&mut self, dt: f32, ev: &mut Vec<Event>) {
         let now = self.time;
-        let mut blasts: Vec<(V3, Occupant, Option<Side>)> = Vec::new();
+        let mut blasts: Vec<(V3, Occupant, Option<Side>, crate::equipment::Class, String, bool)> = Vec::new();
+        self.smoke.retain(|c| now - c.born < grenade::SMOKE_SECONDS);
         let mut thrown = std::mem::take(&mut self.thrown);
         for t in thrown.iter_mut() {
             let g = &mut t.grenade;
@@ -1822,22 +2603,235 @@ impl Sim {
                 };
                 ev.push(Event::Sound { name: name.to_string(), at: Some(b.point), gain: (b.speed / 500.0).clamp(0.25, 1.0) });
             }
-            if g.goes_off() {
-                blasts.push((g.pos, t.by, t.side));
+            if t.bursts(self.smoke_cloud) {
+                let record = t.def.as_ref().map_or("Grenade".to_string(), |d| d.class_name().to_string());
+                blasts.push((t.grenade.pos, t.by, t.side, t.def.as_ref().map_or(crate::equipment::Class::Frag, |d| d.class), record, t.def.as_ref().is_some_and(|d| d.is_smoke())));
             }
         }
-        thrown.retain(|t| !t.grenade.goes_off());
+        let cloud = self.smoke_cloud;
+        thrown.retain(|t| !t.bursts(cloud));
         self.thrown = thrown;
-        for (c, by, side) in blasts {
-            self.blast(c, by, side, ev);
+        for (c, by, side, class, record, smoke) in blasts {
+            // A smoke grenade's class in its file is the frag's: it goes off as one does, unless
+            // the cloud is wanted
+            match class {
+                _ if smoke && self.smoke_cloud => self.smoke_burst(c, ev),
+                crate::equipment::Class::Frag => self.blast(c, by, side, &record, ev),
+                crate::equipment::Class::Flashbang => self.flashbang(c, by, side, &record, ev),
+            }
         }
     }
 
-    /// A grenade thrown by `owner` goes off at `c`
-    fn blast(&mut self, c: V3, by: Occupant, side: Option<Side>, ev: &mut Vec<Event>) {
-        // The thrower may have left, and someone else taken the slot
+    /// A smoke grenade goes off at `c` with the cloud option on: it harms no one, and leaves a
+    /// cloud that sight does not go through for some seconds (our addition: the original has none)
+    fn smoke_burst(&mut self, c: V3, ev: &mut Vec<Event>) {
+        let now = self.time;
+        next_rng(&mut self.rng);
+        ev.push(Event::Smoke { point: c, seed: self.rng });
+        ev.push(Event::Log(format!("t={now:.2} smoke went off at ({:.0}, {:.0}, {:.0}), a cloud for {:.0}s", c[0], c[1], c[2], grenade::SMOKE_SECONDS)));
+        // Its middle is lifted a little off the floor it lies on, so that it fills the height of a person
+        self.smoke.push(grenade::SmokeCloud { pos: [c[0], c[1] + grenade::SMOKE_LIFT, c[2]], born: now });
+    }
+
+    /// How far from `a` toward `b` sight goes before smoke stops it, if it does
+    pub fn smoke_between(&self, a: V3, b: V3) -> Option<f32> {
+        if self.smoke.is_empty() {
+            return None;
+        }
+        grenade::smoke_reach(&self.smoke, self.time, a, b)
+    }
+
+    /// Where character `i` stands, for a blast: by its model if the game has them, else by where
+    /// it was put
+    fn npc_placement(&self, i: usize) -> combat::Placement {
+        let n = &self.npcs[i];
+        match &self.characters {
+            Some(chars) => chars.placement(n),
+            None => combat::Placement { pos: [n.pos[0], n.floor, n.pos[2]], yaw_deg: n.yaw, scale: n.scale },
+        }
+    }
+
+    /// A roll of a hundred-sided die, 1 to 100
+    fn d100(&mut self) -> u32 {
+        1 + (next_rng(&mut self.rng) >> 33) as u32 % 100
+    }
+
+    /// What an explosion of the class `record` at `c` does to the characters and players it
+    /// reaches (see `ecm`): each is tried at three points, at the distance of each in meters,
+    /// where nothing solid is between it and the blast, and each point rolls for itself. Nobody
+    /// is spared, the one who threw it and their side included. Returns what the players got of
+    /// the stun chart, as (player, stun state).
+    fn explosion_damage(&mut self, c: V3, by: Occupant, side: Option<Side>, record: &str, ev: &mut Vec<Event>) -> Vec<(usize, crate::ecm::Stun)> {
+        use crate::ecm::Stun;
+        let Some(zone) = self.ecm.explosion(record).map(|e| e.zone.clone()) else { return Vec::new() };
+        let reach = zone.kill_range.max(zone.stun_range) * grenade::UNITS_PER_METER;
         let owner = by.slot;
         let theirs = self.present(by);
+        let now = self.time;
+
+        // Characters
+        for i in 0..self.npcs.len() {
+            if self.npcs[i].health.is_dead() {
+                continue;
+            }
+            let place = self.npc_placement(i);
+            let mut stun = Stun::Nothing;
+            let mut told = false;
+            for up in grenade::SAMPLES {
+                let at = [place.pos[0], place.pos[1] + up, place.pos[2]];
+                let d = dist3(c, at);
+                if d >= reach || !grenade::clear_between(&self.world, c, at) {
+                    continue;
+                }
+                let roll = self.d100();
+                let o = self.ecm.evaluate(&zone, d / grenade::UNITS_PER_METER, None, roll);
+                stun = stun.max(o.stun);
+                if o.health == crate::gfcm::Effect::Nothing {
+                    continue;
+                }
+                let from = place.facing_of_shot(unit3([at[0] - c[0], at[1] - c[1], at[2] - c[2]]));
+                let how = self.npcs[i].posture();
+                let result = self.npcs[i].health.apply_explosion(o.health, from, now, how);
+                if matches!(result, HitResult::Killed) {
+                    // A terrorist's blast (no operative's slot) is the enemy's kill, as its bullet is
+                    self.npcs[i].felled_by_enemy |= by.slot == usize::MAX;
+                    self.lay_down(i);
+                }
+                if theirs {
+                    self.players[owner].target_hp = Some(self.npcs[i].health.hp);
+                }
+                if self.trace_on {
+                    let who = (by.slot != usize::MAX).then_some(Actor::Player(owner));
+                    self.note_npc_hit(who, "Grenade", record.to_string(), i, d, "blast".to_string(), Some(format!("{:?}", o.health)), result);
+                }
+                ev.push(Event::Log(format!("t={now:.2} {record} hit character {i} at {:.0} units, {up:.0} up: {:?} ({result:?}), roll {roll}, hp now {}", d, o.health, self.npcs[i].health.hp)));
+                told = true;
+                if matches!(result, HitResult::Killed) {
+                    self.count(by, |p| p.stats.kills += 1);
+                    if theirs {
+                        self.players[owner].kills += 1;
+                        self.announce(owner, "GRENADE KILL", 1.2);
+                    }
+                    break;
+                }
+            }
+            if told {
+                let name = npc_voice(self.is_hostage(i), self.npcs[i].health.is_dead(), (self.rng >> 40) as u32);
+                ev.push(Event::Sound { name, at: Some(self.npcs[i].pos), gain: 1.0 });
+            }
+            if stun != Stun::Nothing && !self.npcs[i].health.is_dead() {
+                let seconds = grenade::stun_seconds(grenade::flash_of(stun));
+                if let Some(m) = self.npcs[i].mind.as_mut() {
+                    m.stunned_until = m.stunned_until.max(now + seconds);
+                    ev.push(Event::Log(format!("t={now:.2} {record} left character {i} {stun:?} for {seconds:.1}s")));
+                }
+            }
+        }
+
+        // Players are hurt as characters are. In a server's team game the friendly fire rule
+        // says whom: the thrower is always hurt by their own, anyone else, the newcomer in the
+        // thrower's slot included, by the rule for the side they threw from.
+        let mut stunned = Vec::new();
+        for i in 0..self.players.len() {
+            let hurts = self.blast_hurts(i, by, side);
+            if !self.players[i].active || self.players[i].respawn_at.is_some() || !hurts {
+                continue;
+            }
+            let feet = self.players[i].player.pos;
+            let mut stun = Stun::Nothing;
+            let mut amount = 0.0f32;
+            let mut struck: Option<V3> = None;
+            for up in grenade::SAMPLES {
+                let at = [feet[0], feet[1] + up, feet[2]];
+                let d = dist3(c, at);
+                if d >= reach || !grenade::clear_between(&self.world, c, at) {
+                    continue;
+                }
+                let roll = self.d100();
+                let o = self.ecm.evaluate(&zone, d / grenade::UNITS_PER_METER, None, roll);
+                stun = stun.max(o.stun);
+                amount += match o.health {
+                    crate::gfcm::Effect::Nothing => 0.0,
+                    crate::gfcm::Effect::Wounded => PLAYER_HP / crate::gfcm::wounds_to_fall(PLAYER_STAMINA) as f32,
+                    crate::gfcm::Effect::Incapacitated | crate::gfcm::Effect::Dead => PLAYER_HP,
+                };
+                if o.health != crate::gfcm::Effect::Nothing {
+                    struck = struck.or(Some(at));
+                }
+            }
+            if let Some(at) = struck {
+                let from = self.placement(i).facing_of_shot(unit3([at[0] - c[0], at[1] - c[1], at[2] - c[2]]));
+                self.hurt_player(i, Some(by), amount.min(PLAYER_HP), at, Wound::Blast(from), Cause::Grenade, ev);
+            }
+            if stun != Stun::Nothing {
+                stunned.push((i, stun));
+            }
+        }
+        stunned
+    }
+
+    /// A flashbang thrown by `by` goes off at `c`. What its blast does within a metre is the
+    /// model's (`record`); its flash takes hold of whoever is within the stunned range: the
+    /// strong level of whoever looks at it from within the dazed range with nothing in the way,
+    /// the weak level of the rest. Players are blinded and deafened for as long as the level
+    /// says; terrorists stunned (see `Mind::stunned_until`).
+    fn flashbang(&mut self, c: V3, by: Occupant, side: Option<Side>, record: &str, ev: &mut Vec<Event>) {
+        let now = self.time;
+        let mut near: Option<(f32, V3)> = None;
+        for d in [[0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+            if let Some(h) = self.world.raycast_hit(c, d, 80.0) {
+                if near.is_none_or(|n| h.dist < n.0) {
+                    near = Some((h.dist, h.normal));
+                }
+            }
+        }
+        next_rng(&mut self.rng);
+        ev.push(Event::Flash { point: c, normal: near.map_or([0.0, 1.0, 0.0], |n| n.1), seed: self.rng });
+        ev.push(Event::Sound { name: "C_GRFLSH.WAV".to_string(), at: Some(c), gain: 1.0 });
+        ev.push(Event::Log(format!("t={now:.2} flashbang went off at ({:.0}, {:.0}, {:.0}), thrown by player {}", c[0], c[1], c[2], by.slot)));
+        // Its blast: harm within a metre, and the stun chart's say for terrorists. (The blast's
+        // stun on a player is left out: their flash is the level below, which takes the view into account.)
+        self.explosion_damage(c, by, side, record, ev);
+        let Some(zone) = self.ecm.explosion(record).map(|e| e.zone.clone()) else { return };
+        let meters = |a: V3, b: V3| dist3(a, b) / grenade::UNITS_PER_METER;
+        for i in 0..self.npcs.len() {
+            if self.npcs[i].health.is_dead() || self.npcs[i].mind.is_none() {
+                continue;
+            }
+            let feet = self.characters.as_ref().map_or([self.npcs[i].pos[0], self.npcs[i].floor, self.npcs[i].pos[2]], |c| c.placement(&self.npcs[i]).pos);
+            let head = [feet[0], feet[1] + 160.0, feet[2]];
+            let chest = [feet[0], feet[1] + 100.0, feet[2]];
+            let clear = grenade::clear_between(&self.world, c, head) || grenade::clear_between(&self.world, c, chest);
+            let toward = grenade::looks_toward(self.npcs[i].yaw, chest, c);
+            let level = crate::ecm::flash(&zone, meters(c, head), toward, clear);
+            let seconds = grenade::stun_seconds(level);
+            if seconds <= 0.0 {
+                continue;
+            }
+            if let Some(m) = self.npcs[i].mind.as_mut() {
+                m.stunned_until = m.stunned_until.max(now + seconds);
+            }
+            ev.push(Event::Log(format!("t={now:.2} flashbang stunned character {i} for {seconds:.1}s at {:.0} units ({level:?})", dist3(c, head))));
+        }
+        for i in 0..self.players.len() {
+            if !self.players[i].active || !self.players[i].controlled || self.players[i].respawn_at.is_some() {
+                continue;
+            }
+            let eye = self.eye(i);
+            let clear = grenade::clear_between(&self.world, c, eye);
+            let toward = grenade::looks_toward(dequantize(self.players[i].look.0), eye, c);
+            let level = crate::ecm::flash(&zone, meters(c, eye), toward, clear);
+            if level == crate::ecm::Flash::None {
+                continue;
+            }
+            ev.push(Event::Log(format!("t={now:.2} flashbang flashed player {i} at {:.0} units ({level:?})", dist3(c, eye))));
+            let seconds = grenade::blind_seconds(level);
+            ev.push(Event::PlayerFlash { player: i, seconds, whiteout: if toward && clear { seconds } else { 0.0 }, point: c });
+        }
+    }
+
+    /// A grenade thrown by `by` goes off at `c`: its blast is the model's (`record`)
+    fn blast(&mut self, c: V3, by: Occupant, side: Option<Side>, record: &str, ev: &mut Vec<Event>) {
         let now = self.time;
         // The surface it went off against, the nearest of the six directions
         let mut near: Option<(f32, V3, V3, Option<usize>)> = None;
@@ -1857,57 +2851,8 @@ impl Sim {
         ev.push(Event::Log(format!("t={now:.2} grenade went off at ({:.0}, {:.0}, {:.0}) on {surface:?}", c[0], c[1], c[2])));
         ev.push(Event::Sound { name: "C_GRFRAG.WAV".to_string(), at: Some(c), gain: 1.0 });
 
-        // Characters: killed close in, hurt further out, and shielded by walls
-        for i in 0..self.npcs.len() {
-            if self.npcs[i].health.is_dead() {
-                continue;
-            }
-            let Some(chars) = &self.characters else { break };
-            let place = chars.placement(&self.npcs[i]);
-            let chest = [place.pos[0], place.pos[1] + 100.0, place.pos[2]];
-            let head = [place.pos[0], place.pos[1] + 160.0, place.pos[2]];
-            let strength = grenade::blast_strength(dist3(c, chest));
-            if strength < 0.02 || !(grenade::clear_between(&self.world, c, chest) || grenade::clear_between(&self.world, c, head)) {
-                continue;
-            }
-            let from = place.facing_of_shot(unit3([chest[0] - c[0], chest[1] - c[1], chest[2] - c[2]]));
-            let how = self.npcs[i].posture();
-            let result = self.npcs[i].health.apply_blast(100.0 * strength, from, now, how);
-            if theirs {
-                self.players[owner].target_hp = Some(self.npcs[i].health.hp);
-            }
-            ev.push(Event::Log(format!("t={now:.2} grenade hit character {i} at {:.0} units: {result:?}, hp now {}", dist3(c, chest), self.npcs[i].health.hp)));
-            if matches!(result, HitResult::Killed) {
-                self.count(by, |p| p.stats.kills += 1);
-                if theirs {
-                    self.players[owner].kills += 1;
-                    self.announce(owner, "GRENADE KILL", 1.2);
-                }
-            }
-            let name = voice(matches!(result, HitResult::Killed), (self.rng >> 40) as u32);
-            ev.push(Event::Sound { name, at: Some(self.npcs[i].pos), gain: 1.0 });
-        }
-
-        // Players are hurt as characters are, if they can be
-        if self.pvp {
-            for i in 0..self.players.len() {
-                // The thrower is always hurt by their own. Anyone else, the newcomer in their
-                // slot included, by the friendly fire rule for the side they threw from.
-                let hurts = self.occupant(i) == by || self.friendly_fire || side.is_none() || side != self.players[i].side;
-                if !self.players[i].active || self.players[i].respawn_at.is_some() || !hurts {
-                    continue;
-                }
-                let feet = self.players[i].player.pos;
-                let chest = [feet[0], feet[1] + 100.0, feet[2]];
-                let head = [feet[0], feet[1] + 160.0, feet[2]];
-                let strength = grenade::blast_strength(dist3(c, chest));
-                if strength < 0.02 || !(grenade::clear_between(&self.world, c, chest) || grenade::clear_between(&self.world, c, head)) {
-                    continue;
-                }
-                let from = self.placement(i).facing_of_shot(unit3([chest[0] - c[0], chest[1] - c[1], chest[2] - c[2]]));
-                self.hurt_player(i, Some(by), PLAYER_HP * strength, chest, Wound::Blast(from), Cause::Grenade, ev);
-            }
-        }
+        // Characters and players: killed close in, hurt further out, shielded by walls
+        let stunned = self.explosion_damage(c, by, side, record, ev);
 
         // Glass in reach breaks, the nearest panes first
         let mut panes_near: Vec<(usize, f32)> = self.panes.iter().enumerate()
@@ -1932,7 +2877,8 @@ impl Sim {
             }
         }
 
-        // The players: shaken and dazzled more the nearer, and less behind a wall
+        // The players: shaken and dazzled more the nearer, and less behind a wall, and more
+        // still where the blast's stun chart left them stunned or dazed
         for i in 0..self.players.len() {
             if !self.players[i].active || !self.players[i].controlled {
                 continue;
@@ -1940,8 +2886,13 @@ impl Sim {
             let eye = self.eye(i);
             let d = dist3(c, eye);
             let open = grenade::clear_between(&self.world, c, eye);
-            let shake = grenade::shake(d, open);
-            let veil = if open { ((900.0 - d) / 900.0).clamp(0.0, 1.0) } else { 0.0 };
+            let mut shake = grenade::shake(d, open);
+            let mut veil = if open { ((900.0 - d) / 900.0).clamp(0.0, 1.0) } else { 0.0 };
+            match stunned.iter().find(|(p, _)| *p == i).map(|(_, s)| *s) {
+                Some(crate::ecm::Stun::Stunned) => (shake, veil) = (shake.max(0.4), veil.max(0.3)),
+                Some(crate::ecm::Stun::Dazed | crate::ecm::Stun::Wounded) => (shake, veil) = (shake.max(0.8), veil.max(0.6)),
+                _ => {}
+            }
             ev.push(Event::PlayerBlast { player: i, shake, veil });
         }
     }
@@ -1952,7 +2903,7 @@ impl Sim {
         // Players hurt each other only when the game says they can; characters always can, and
         // see players where they are, with no looking back
         let (shooter, back) = match by {
-            Shooter::Player(_) if !self.pvp => return None,
+            Shooter::Player(_) if !self.pvp && !self.coop => return None,
             Shooter::Player(s) => (Some(s), self.rewind.get(s).copied().unwrap_or(0.0)),
             Shooter::Character(_) => (None, 0.0),
         };
@@ -2053,6 +3004,10 @@ impl Sim {
         if !self.god {
             p.hp = (p.hp - amount).max(0.0);
         }
+        if let (Some(a), true) = (theirs, amount > 0.0) {
+            self.player_hits.push((a, victim));
+        }
+        let p = &mut self.players[victim];
         let killed = p.hp <= 0.0;
         let hp = p.hp;
         let pos = p.player.pos;
@@ -2095,6 +3050,14 @@ impl Sim {
         p.reload_until = None;
         p.gun_trigger = false;
         match attacker {
+            // Alone with teammates a team kill is no kill: no credit, no kill banner, a status line
+            Some(_) if self.coop && !self.pvp && theirs.is_some() => {
+                let name = self.name_of(struck);
+                if let Some(slot) = theirs {
+                    self.announce(slot, &format!("Friendly fire: {name} down"), 2.5);
+                }
+                self.announce(victim, "Friendly fire", RESPAWN_SECONDS);
+            }
             Some(a) => {
                 self.count(a, |p| p.stats.kills += 1);
                 self.count(struck, |p| p.killed_by = Some(a));
@@ -2114,6 +3077,18 @@ impl Sim {
             None => self.announce(victim, "YOU KILLED YOURSELF", RESPAWN_SECONDS),
         }
         ev.push(Event::Log(format!("t={now:.2} player {victim} died")));
+        if self.trace_on {
+            let ctx = self.shot_ctx.clone();
+            let killer = attacker.map(|a| Actor::Player(a.slot)).or_else(|| ctx.as_ref().map(|c| c.0).filter(|c| matches!(c, Actor::Npc(_))));
+            let (weapon, dist, part, effect) = match ctx {
+                Some((_, w, d, p, e)) => (w, d, p, e),
+                None => {
+                    let d = theirs.map_or(0.0, |a| dist3(self.players[a].player.pos, pos));
+                    ("grenade".to_string(), d, "blast".to_string(), None)
+                }
+            };
+            self.trace.push(Trace::Kill { t: now, killer, victim: Actor::Player(victim), weapon, dist, part, effect, cause: cause.name().to_string() });
+        }
         ev.push(Event::Kill {
             killer: attacker.map(|a| a.slot),
             victim,
@@ -2145,9 +3120,17 @@ impl Sim {
         }).map_or(here, |b| b.0);
         let (kills, deaths) = (self.players[slot].kills, self.players[slot].deaths);
         let (look, side, joined) = (self.players[slot].look, self.players[slot].side, self.players[slot].joined);
+        let kit = self.players[slot].kit();
+        let gear = self.players[slot].grenade_kit();
         self.players[slot] = self.new_player(spawn);
         let p = &mut self.players[slot];
         (p.kills, p.deaths, p.look, p.side, p.joined) = (kills, deaths, look, side, joined);
+        if !kit.is_empty() {
+            p.arm(&kit);
+        }
+        if !gear.is_empty() {
+            p.equip(&gear);
+        }
     }
 
     /// Work out which rooms a player is in and which are solid to them. The view is the
@@ -2335,6 +3318,179 @@ mod tests {
         assert_eq!((p.ammo, p.reserve, p.reload_until), (30, 70, None));
     }
 
+    /// A weapon's file as the MP5's is, with the magazine, the rate of fire, the ways it fires, the
+    /// class it is read with and its recoil (the seventh of the spread's numbers)
+    fn wpn(magazine: u32, rate: u32, modes: &str, class: &str, recoil: f32) -> Rc<crate::weapon::Weapon> {
+        let text = format!("ST_EQP_TEST\n\"inv.rsb\"\n\"act.rsb\"\n{magazine}\n{rate}\n{modes}\n\"s.wav\"\n\"3.wav\"\n\"b.wav\"\n\"r.wav\"\n\"m.wav\"\n\"sh.wav\"\n\"{class}\"\n\"subgun\"\n\"{class}\"\n\"rsw_test.qob\"\n0.00\t-55.00\t11.00\n\"9mmP(FMJ)\"\n1.90\n2.41\n6.04\n8.62\n14.83\n0.75\n{recoil}\n1.37\n0.18\n1\n1.25\n0\n23\n\"original cross\"\n");
+        Rc::new(crate::weapon::parse(&text).unwrap())
+    }
+
+    /// A sim of the demo room whose player carries `kit`, each gun with its spare magazines
+    fn armed(kit: &[(Rc<crate::weapon::Weapon>, u32)]) -> Sim {
+        let mut sim = demo();
+        sim.arm(0, kit);
+        sim
+    }
+
+    fn shots(events: &[Event]) -> usize {
+        events.iter().filter(|e| matches!(e, Event::Shot { .. })).count()
+    }
+
+    #[test]
+    fn a_gun_fires_at_the_rate_its_file_gives() {
+        let fired = |rate| {
+            let mut sim = armed(&[(wpn(100, rate, "1\t1\t1\t1", "subgun", 2.5), 2)]);
+            shots(&run(&mut sim, &Input { fire: true, ..holding() }, 1.0))
+        };
+        // About 600 and 300 rounds a minute
+        let (fast, slow) = (fired(600), fired(300));
+        assert!((8..=10).contains(&fast) && (4..=5).contains(&slow), "{fast} {slow}");
+    }
+
+    #[test]
+    fn a_magazine_is_the_guns_and_the_reload_fills_it_from_the_spare_magazines() {
+        let mut sim = armed(&[(wpn(12, 600, "1\t1\t0\t0", "pistol", 2.5), 3)]);
+        let p = &sim.players[0];
+        assert_eq!((p.ammo, p.reserve), (12, 36));
+        sim.players[0].ammo = 5;
+        sim.tick(&[Input { reload: true, ..holding() }], TICK);
+        run(&mut sim, &holding(), RELOAD_SECONDS + 0.2);
+        let p = &sim.players[0];
+        assert_eq!((p.ammo, p.reserve), (12, 29));
+    }
+
+    #[test]
+    fn single_shots_need_the_trigger_let_go_between() {
+        let mut sim = armed(&[(wpn(30, 600, "1\t1\t0\t0", "pistol", 2.5), 2)]);
+        // Held down for a second: the one round
+        assert_eq!(shots(&run(&mut sim, &Input { fire: true, ..holding() }, 1.0)), 1);
+        // Let go and pulled again, as many times as the gun's pace allows
+        let mut fired = 0;
+        for _ in 0..3 {
+            run(&mut sim, &holding(), 0.3);
+            fired += shots(&run(&mut sim, &Input { fire: true, ..holding() }, 0.1));
+        }
+        assert_eq!(fired, 3);
+    }
+
+    #[test]
+    fn a_burst_is_three_rounds_a_pull_however_long_the_trigger_is_held() {
+        let mut sim = armed(&[(wpn(30, 600, "1\t0\t1\t0", "subgun", 2.5), 2)]);
+        assert_eq!(sim.players[0].arms.mode(), Some(crate::weapon::Mode::Burst));
+        assert_eq!(shots(&run(&mut sim, &Input { fire: true, ..holding() }, 2.0)), 3);
+        // A short pull still gives the whole burst
+        run(&mut sim, &holding(), 0.5);
+        let mut fired = shots(&sim.tick(&[Input { fire: true, ..holding() }], TICK));
+        fired += shots(&run(&mut sim, &holding(), 1.0));
+        assert_eq!(fired, 3);
+        assert_eq!(sim.players[0].ammo, 24);
+    }
+
+    #[test]
+    fn the_fire_mode_steps_through_the_modes_the_gun_has() {
+        use crate::weapon::Mode;
+        let mut sim = armed(&[(wpn(30, 800, "1\t1\t1\t1", "subgun", 2.5), 2)]);
+        let mut seen = vec![sim.players[0].arms.mode().unwrap()];
+        for _ in 0..3 {
+            sim.tick(&[Input { firemode: true, ..holding() }], TICK);
+            seen.push(sim.players[0].arms.mode().unwrap());
+        }
+        assert_eq!(seen, [Mode::Auto, Mode::Single, Mode::Burst, Mode::Auto]);
+        assert_eq!(sim.players[0].message.0, "FIRE MODE: AUTO");
+        // One without a burst skips it, and one with a single way stays
+        let mut sim = armed(&[(wpn(30, 800, "1\t1\t0\t1", "subgun", 2.5), 2)]);
+        sim.tick(&[Input { firemode: true, ..holding() }], TICK);
+        assert_eq!(sim.players[0].arms.mode(), Some(Mode::Single));
+        sim.tick(&[Input { firemode: true, ..holding() }], TICK);
+        assert_eq!(sim.players[0].arms.mode(), Some(Mode::Auto));
+        let mut sim = armed(&[(wpn(5, 1, "1\t1\t0\t0", "sniper", 3.0), 2)]);
+        sim.tick(&[Input { firemode: true, ..holding() }], TICK);
+        assert_eq!(sim.players[0].arms.mode(), Some(Mode::Single));
+    }
+
+    #[test]
+    fn the_gun_key_takes_out_the_other_gun_with_each_ones_rounds_kept() {
+        let rifle = wpn(30, 800, "1\t1\t1\t1", "subgun", 2.5);
+        let pistol = wpn(12, 1, "1\t1\t0\t0", "pistol", 2.7);
+        let mut sim = armed(&[(rifle, 6), (pistol, 3)]);
+        run(&mut sim, &Input { fire: true, ..holding() }, 0.2);
+        let left = sim.players[0].ammo;
+        assert!(left < 30);
+        sim.tick(&[Input { gun: true, ..holding() }], TICK);
+        let p = &sim.players[0];
+        assert_eq!((p.arms.current, p.ammo, p.reserve), (1, 12, 36));
+        // It cannot fire before it is drawn
+        assert_eq!(shots(&run(&mut sim, &Input { fire: true, ..holding() }, 0.3)), 0);
+        run(&mut sim, &holding(), 0.5);
+        sim.tick(&[Input { gun: true, ..holding() }], TICK);
+        let p = &sim.players[0];
+        assert_eq!((p.arms.current, p.ammo, p.reserve), (0, left, 180));
+        // With a grenade out, the key goes back to the gun in the hand, not to the other
+        sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+        sim.tick(&[Input { gun: true, ..holding() }], TICK);
+        assert_eq!((sim.players[0].equipped_grenade, sim.players[0].arms.current), (false, 0));
+        // With one gun, nothing changes
+        let mut sim = armed(&[(wpn(30, 800, "1\t1\t1\t1", "subgun", 2.5), 6)]);
+        sim.tick(&[Input { gun: true, ..holding() }], TICK);
+        assert_eq!(sim.players[0].arms.current, 0);
+    }
+
+    #[test]
+    fn the_recoil_bloom_is_the_guns_own() {
+        let bloom = |recoil: f32| {
+            let mut sim = armed(&[(wpn(30, 600, "1\t1\t1\t1", "subgun", recoil), 2)]);
+            run(&mut sim, &holding(), 1.0);
+            let before = sim.players[0].aim.angle;
+            sim.tick(&[Input { fire: true, ..holding() }], TICK);
+            sim.players[0].aim.angle / before
+        };
+        let (small, large) = (bloom(1.5), bloom(3.0));
+        assert!((small - 1.5).abs() < 0.2 && (large - 3.0).abs() < 0.2, "{small} {large}");
+    }
+
+    #[test]
+    fn a_shotgun_fires_its_pellets_with_each_shot() {
+        let text = "ST_EQP_SHOT\n\"i.rsb\"\n\"a.rsb\"\n7\n1\n1\t1\t0\t0\n\"s.wav\"\n\"NONE\"\n\"NONE\"\n\"r.wav\"\n\"m.wav\"\n\"NONE\"\n\"long arm\"\n\"shotgun\"\n\"long arm\"\n\"rsw_shotgun.qob\"\n0.00\t-76.00\t11.00\n1.00\n1\n\"12ga. 00 Buckshot\" 4\n\"12ga. 00 Buckshot\"\n2.33\n2.96\n7.38\n10.53\n18.09\n0.80\n2.89\n1.57\n0.33\n1\n1.25\n0\n31\n\"shotgun sight\"\n";
+        let gun = Rc::new(crate::weapon::parse(text).unwrap());
+        assert_eq!((gun.rate, gun.reticle.as_str(), gun.pellets), (1, "shotgun sight", 4));
+        let mut sim = armed(&[(gun, 3)]);
+        let events = sim.tick(&[Input { fire: true, ..holding() }], TICK);
+        assert_eq!((shots(&events), sim.players[0].ammo), (4, 6));
+        // And it does not fire again for the pump
+        assert_eq!(shots(&run(&mut sim, &Input { fire: true, ..holding() }, 0.5)), 0);
+    }
+
+    #[test]
+    fn a_player_who_comes_back_carries_the_kit_again() {
+        let mut sim = armed(&[(wpn(30, 800, "1\t1\t1\t1", "subgun", 2.5), 6), (wpn(12, 1, "1\t1\t0\t0", "pistol", 2.7), 3)]);
+        sim.spawns = vec![[0.0, 0.0, -300.0]];
+        sim.players[0].ammo = 3;
+        sim.respawn(0);
+        let p = &sim.players[0];
+        assert_eq!((p.arms.held.len(), p.arms.current, p.ammo, p.reserve), (2, 0, 30, 180));
+    }
+
+    #[test]
+    fn what_a_kit_changes_is_in_the_checksum() {
+        let a = armed(&[(wpn(30, 800, "1\t1\t1\t1", "subgun", 2.5), 6)]);
+        let mut b = armed(&[(wpn(30, 800, "1\t1\t1\t1", "subgun", 2.5), 6)]);
+        assert_eq!(a.checksum(), b.checksum());
+        b.tick(&[Input { firemode: true, ..holding() }], TICK);
+        let mut c = armed(&[(wpn(30, 800, "1\t1\t1\t1", "subgun", 2.5), 6)]);
+        c.tick(&[holding()], TICK);
+        assert_ne!(b.checksum(), c.checksum());
+    }
+
+    #[test]
+    fn a_fire_mode_press_goes_through_the_wire_format_and_is_one_press() {
+        let input = Input { firemode: true, fire: true, ..holding() };
+        let mut w = crate::bytes::Writer::new();
+        w.input(&input, &mut crate::bytes::Before::default());
+        let mut r = crate::bytes::Reader::new(&w.0);
+        assert_eq!(r.input(&mut crate::bytes::Before::default()).unwrap(), input);
+        assert!(!input.held().firemode);
+    }
+
     #[test]
     fn a_thrown_grenade_goes_off_once_when_its_fuse_runs_out() {
         let mut sim = demo();
@@ -2358,8 +3514,9 @@ mod tests {
         }
         for killed in [false, true] {
             for roll in 0..60 {
-                let name = voice(killed, roll);
-                assert!(dir.join(&name).exists(), "no such sound as {name}");
+                for name in [voice(killed, roll), npc_voice(false, killed, roll), npc_voice(true, killed, roll)] {
+                    assert!(crate::util::find_path(dir, &name).is_some(), "no such sound as {name}");
+                }
             }
         }
     }
@@ -2415,6 +3572,272 @@ mod tests {
         let p = &sim.players[0];
         assert!(p.player.pos[2] > 300.0 && p.player.pos[2] < 500.0, "{:?}", p.player.pos);
         assert!(p.moved_speed < 1.0, "still moving at {}", p.moved_speed);
+    }
+
+    /// A demo sim with a 90-high ledge across the player's way, who has walked up to it
+    fn at_a_ledge() -> Sim {
+        let mut sim = demo();
+        sim.world.add_ledge(-250.0, 90.0, 200.0, 200.0);
+        run(&mut sim, &Input { forward: true, ..holding() }, 1.0);
+        let p = &sim.players[0];
+        assert!(p.player.pos[2] > -290.0 && p.player.pos[2] < -250.0 && p.player.pos[1] == 0.0, "{:?}", p.player.pos);
+        sim
+    }
+
+    #[test]
+    fn the_use_key_with_no_door_in_reach_climbs_onto_a_ledge_ahead() {
+        let mut sim = at_a_ledge();
+        let feet = sim.players[0].player.pos;
+        // Walking on gets nowhere
+        run(&mut sim, &Input { forward: true, ..holding() }, 1.0);
+        assert!(sim.players[0].player.pos[1] == 0.0);
+        // Pressing use pulls the player up over about 0.6 s, and they cannot shoot meanwhile
+        sim.tick(&[Input { use_key: true, ..holding() }], TICK);
+        assert!(sim.players[0].climbing.is_some());
+        let ammo = sim.players[0].ammo;
+        run(&mut sim, &Input { fire: true, ..holding() }, 0.3);
+        assert!(sim.players[0].player.pos[1] > 10.0 && sim.players[0].player.pos[1] < 90.0, "{:?}", sim.players[0].player.pos);
+        assert_eq!(sim.players[0].ammo, ammo);
+        run(&mut sim, &holding(), 0.5);
+        let p = &sim.players[0];
+        assert!(p.climbing.is_none() && p.player.on_ground, "{:?}", p.player);
+        assert!((p.player.pos[1] - 90.0).abs() < 0.01 && p.player.pos[2] > -250.0 && p.player.pos[2] - feet[2] < 120.0, "{:?}", p.player.pos);
+    }
+
+    #[test]
+    fn the_climb_can_be_switched_off() {
+        let mut sim = at_a_ledge();
+        sim.climb = false;
+        run(&mut sim, &Input { use_key: true, ..holding() }, 1.0);
+        assert!(sim.players[0].climbing.is_none() && sim.players[0].player.pos[1] == 0.0);
+    }
+
+    /// A demo sim with a 300-high roof 200 deep behind a wall across the way at z -250, and a
+    /// ladder up the wall (its line along the top at z -250, the roof on the +z side), the
+    /// player in front of its foot facing it
+    fn at_a_ladder() -> Sim {
+        let mut sim = demo();
+        sim.world.add_ledge(-250.0, 300.0, 200.0, 200.0);
+        let l = Ladder::resolve("shermantransition01_2.5ladder", [31.0, 300.0, -250.0], [-31.0, 300.0, -250.0], |x, z, y| sim.world.ground_at(x, z, y)).expect("the ladder is found");
+        sim.ladders.push(l);
+        sim.players[0].player.pos = [0.0, 0.0, -340.0];
+        sim.tick(&[holding()], TICK);
+        sim
+    }
+
+    fn press_use(sim: &mut Sim, slot: usize) {
+        let mut inputs = vec![holding(); sim.players.len()];
+        inputs[slot].use_key = true;
+        sim.tick(&inputs, TICK);
+    }
+
+    #[test]
+    fn use_at_the_foot_of_a_ladder_climbs_it_at_the_originals_pace_and_steps_off_onto_the_roof() {
+        let mut sim = at_a_ladder();
+        press_use(&mut sim, 0);
+        assert!(sim.players[0].ladder.is_some());
+        // Onto it takes half a second, then forward climbs at the pace of the climb motion
+        run(&mut sim, &holding(), 0.6);
+        let y0 = sim.players[0].player.pos[1];
+        run(&mut sim, &Input { forward: true, ..holding() }, 2.0);
+        let (p, y1) = (&sim.players[0], sim.players[0].player.pos[1]);
+        assert!(p.ladder.is_some() && (y1 - y0 - 2.0 * ladder::SPEED).abs() < 2.0, "went {} in 2 s, on {:?}", y1 - y0, p.ladder);
+        // It hangs on the ladder's face, 24 off the line, and cannot be moved off it sideways
+        assert!((p.player.pos[2] - (-250.0 - ladder::STAND)).abs() < 0.01 && p.player.pos[0].abs() < 12.0, "{:?}", p.player.pos);
+        run(&mut sim, &Input { forward: true, left: true, ..holding() }, 1.0);
+        assert!(sim.players[0].player.pos[0].abs() < 12.0);
+        // On to the top: it steps off onto the roof
+        let up = Input { forward: true, ..holding() };
+        let mut ticks = 0;
+        while sim.players[0].ladder.is_some() && ticks < 600 {
+            sim.tick(&[up], TICK);
+            ticks += 1;
+        }
+        // 300 up at the climb pace, less the three seconds gone, and the step off
+        let left = ticks as f32 * TICK;
+        assert!((left - (300.0 / ladder::SPEED - 3.0 + ladder::DISMOUNT_SECONDS)).abs() < 0.3, "{left} s left");
+        let p = &sim.players[0];
+        assert!(p.ladder.is_none() && p.player.on_ground, "{:?}", p.ladder);
+        assert!((p.player.pos[1] - 300.0).abs() < 0.5 && p.player.pos[2] > -250.0, "{:?}", p.player.pos);
+        // Walking on goes along the roof
+        run(&mut sim, &Input { forward: true, ..holding() }, 0.2);
+        assert!(sim.players[0].player.pos[2] > -200.0 && sim.players[0].player.pos[1] == 300.0, "{:?}", sim.players[0].player.pos);
+    }
+
+    #[test]
+    fn use_at_the_top_mounts_facing_down_and_back_climbs_down_to_the_ground() {
+        let mut sim = at_a_ladder();
+        sim.players[0].player.pos = [0.0, 300.0, -150.0];
+        let mut face = holding();
+        face.set_look(180.0, 0.0);
+        run(&mut sim, &face, 0.1);
+        let mut press = face;
+        press.use_key = true;
+        sim.tick(&[press], TICK);
+        assert!(sim.players[0].ladder.is_some());
+        run(&mut sim, &face, 0.6);
+        // Below the lip, on the ladder
+        assert!((sim.players[0].player.pos[1] - (300.0 - ladder::TOP_ENTRY)).abs() < 0.5, "{:?}", sim.players[0].player.pos);
+        let mut ticks = 0;
+        while sim.players[0].ladder.is_some() && ticks < 900 {
+            sim.tick(&[Input { back: true, ..face }], TICK);
+            ticks += 1;
+        }
+        let p = &sim.players[0];
+        assert!(p.ladder.is_none() && (p.player.pos[1]).abs() < 0.5 && p.player.pos[2] < -280.0, "{:?} {:?}", p.player.pos, p.ladder);
+    }
+
+    #[test]
+    fn on_a_ladder_the_player_can_look_round_but_not_fire_throw_crouch_or_peek() {
+        let mut sim = at_a_ladder();
+        press_use(&mut sim, 0);
+        run(&mut sim, &holding(), 0.6);
+        let ammo = sim.players[0].ammo;
+        let mut busy = Input { forward: true, fire: true, crouch: true, peek_left: true, ..holding() };
+        busy.set_look(90.0, 10.0);
+        run(&mut sim, &busy, 1.0);
+        let p = &sim.players[0];
+        assert_eq!(p.ammo, ammo, "no rounds fired");
+        assert!(!p.player.crouched && p.peek.is_none());
+        assert_eq!(p.look.0, quantize(90.0), "looking round");
+        // Pressing a grenade and then the trigger throws nothing
+        sim.tick(&[Input { grenade: true, ..busy }], TICK);
+        let grenades = sim.players[0].grenades_left;
+        run(&mut sim, &busy, 1.0);
+        assert!(sim.players[0].throw.is_none() && sim.players[0].grenades_left == grenades);
+    }
+
+    /// The yaw (degrees) that faces a ladder from its foot, and the standing place there
+    fn facing_the_foot(l: &Ladder) -> (f32, V3) {
+        ((l.out[0].atan2(-l.out[1])).to_degrees(), l.exit(End::Bottom, 0.0))
+    }
+
+    /// cl01 with a player at the foot of its ground ladder, facing it, and the ladder's index; or
+    /// None without the game data
+    fn cl01_at_the_foot() -> Option<(Sim, usize)> {
+        let path = std::path::Path::new("data/map/cl01/cl01.map");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return None;
+        }
+        let level = Rc::new(crate::map::read(path).expect("cl01 loads"));
+        let world = CollisionWorld::from_map(&level, Params::default());
+        let config = Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(level, world, config, None, Vec::new());
+        let index = sim.ladders.iter().position(|l| l.name.ends_with("_2.5ladder")).expect("cl01's ground ladder");
+        let (yaw, foot) = facing_the_foot(&sim.ladders[index]);
+        let floor = sim.world.ground_at(foot[0], foot[2], foot[1] + 61.0).expect("floor at the foot");
+        sim.add_player([foot[0], floor, foot[2]]);
+        let mut face = holding();
+        face.set_look(yaw, 0.0);
+        for _ in 0..30 {
+            sim.tick(&[face], TICK);
+        }
+        Some((sim, index))
+    }
+
+    #[test]
+    fn on_cl01_the_player_climbs_the_ladder_up_the_main_building_and_back_down() {
+        let Some((mut sim, index)) = cl01_at_the_foot() else { return };
+        let (yaw, _) = facing_the_foot(&sim.ladders[index]);
+        let (top, bottom) = (sim.ladders[index].top, sim.ladders[index].bottom);
+        assert_eq!(sim.ladder_target(0).map(|t| (t.0, t.1)), Some((index, End::Bottom)), "{:?}", sim.players[0].player);
+        let mut face = holding();
+        face.set_look(yaw, 0.0);
+        let mut press = face;
+        press.use_key = true;
+        sim.tick(&[press], TICK);
+        assert!(sim.players[0].ladder.is_some());
+        // Up to the roof of the second floor, a little under 14 seconds at the climb pace
+        let up = Input { forward: true, ..face };
+        let mut seconds = 0.0;
+        while sim.players[0].ladder.is_some() && seconds < 25.0 {
+            sim.tick(&[up], TICK);
+            seconds += TICK;
+        }
+        let expect = (top - bottom) / ladder::SPEED;
+        assert!((seconds - expect).abs() < 2.0, "{seconds} s up, expected {expect}");
+        let on_roof = sim.players[0].player.pos;
+        assert!((on_roof[1] - top).abs() < 5.0 && sim.players[0].player.on_ground, "{on_roof:?}");
+        // Stand and press use facing the drop: back down
+        let mut turned = holding();
+        turned.set_look(yaw + 180.0, 0.0);
+        run(&mut sim, &turned, 0.3);
+        let mut press = turned;
+        press.use_key = true;
+        sim.tick(&[press], TICK);
+        assert!(sim.players[0].ladder.is_some(), "mounting from the top at {:?}", sim.players[0].player);
+        let down = Input { back: true, ..turned };
+        let mut seconds = 0.0;
+        while sim.players[0].ladder.is_some() && seconds < 25.0 {
+            sim.tick(&[down], TICK);
+            seconds += TICK;
+        }
+        let p = &sim.players[0];
+        assert!(p.ladder.is_none() && (p.player.pos[1] - bottom).abs() < 5.0, "{:?}", p.player);
+    }
+
+    #[test]
+    fn use_lets_go_only_at_the_ends_and_a_second_player_cannot_share_the_ladder() {
+        let mut sim = at_a_ladder();
+        press_use(&mut sim, 0);
+        run(&mut sim, &holding(), 0.6);
+        run(&mut sim, &Input { forward: true, ..holding() }, 1.0);
+        // Half way up, use does nothing
+        press_use(&mut sim, 0);
+        assert!(sim.players[0].ladder.is_some());
+        // Another player at the foot cannot get on while the first is on
+        let other = sim.add_player([0.0, 0.0, -340.0]).unwrap();
+        sim.tick(&vec![holding(); 2], TICK);
+        press_use(&mut sim, other);
+        assert!(sim.players[other].ladder.is_none(), "shared a ladder");
+        assert_eq!(sim.players[other].message.0, "LADDER IN USE");
+        let mut sim = at_a_ladder();
+        press_use(&mut sim, 0);
+        run(&mut sim, &holding(), 0.6);
+        assert!(matches!(sim.players[0].ladder.map(|l| l.phase), Some(Phase::On { y }) if y == 0.0));
+        press_use(&mut sim, 0);
+        assert!(matches!(sim.players[0].ladder.map(|l| l.phase), Some(Phase::Off { end: End::Bottom, .. })));
+        run(&mut sim, &holding(), 0.7);
+        assert!(sim.players[0].ladder.is_none() && sim.players[0].player.pos[2] < -280.0, "{:?}", sim.players[0].player.pos);
+    }
+
+    #[test]
+    fn a_player_who_dies_on_a_ladder_leaves_it_free() {
+        let mut sim = at_a_ladder();
+        press_use(&mut sim, 0);
+        run(&mut sim, &Input { forward: true, ..holding() }, 1.5);
+        sim.players[0].respawn_at = Some(sim.time + 1.0);
+        sim.tick(&[holding()], TICK);
+        assert!(sim.players[0].ladder.is_none());
+        let other = sim.add_player([0.0, 0.0, -340.0]).unwrap();
+        sim.tick(&vec![holding(); 2], TICK);
+        press_use(&mut sim, other);
+        assert!(sim.players[other].ladder.is_some());
+    }
+
+    #[test]
+    fn a_ladder_in_reach_wins_over_a_ledge_climb_and_the_ledge_still_climbs_without_one() {
+        let mut sim = at_a_ledge();
+        press_use(&mut sim, 0);
+        assert!(sim.players[0].climbing.is_some() && sim.players[0].ladder.is_none());
+        let mut sim = at_a_ladder();
+        sim.world.add_ledge(-100.0, 90.0, 200.0, 40.0);
+        press_use(&mut sim, 0);
+        assert!(sim.players[0].ladder.is_some() && sim.players[0].climbing.is_none());
+    }
+
+    #[test]
+    fn the_ladder_is_part_of_the_checksum() {
+        let mut a = at_a_ladder();
+        let mut b = at_a_ladder();
+        assert_eq!(a.checksum(), b.checksum());
+        press_use(&mut a, 0);
+        press_use(&mut b, 0);
+        assert_eq!(a.checksum(), b.checksum());
+        run(&mut a, &Input { forward: true, ..holding() }, 1.0);
+        run(&mut b, &Input { forward: true, ..holding() }, 1.1);
+        assert_ne!(a.checksum(), b.checksum());
     }
 
     /// Everything a replay would have to reproduce, to the bit
@@ -2589,6 +4012,25 @@ mod tests {
         assert_ne!(sim.players[0].player.pos, feet, "held by the lean");
         run(&mut sim, &walk, 0.3);
         assert!(sim.players[0].peek.is_none());
+    }
+
+    // With lean_move on (our addition, as newer tactical shooters play), a player leaning can
+    // walk: the lean stays, and running is held back to a walk
+    #[test]
+    fn with_lean_move_a_player_walks_while_leaning() {
+        let mut sim = demo();
+        sim.lean_move = true;
+        let feet = sim.players[0].player.pos;
+        run(&mut sim, &Input { peek_left: true, ..holding() }, 1.0);
+        let leaned = sim.eye(0)[0] - sim.eye_at(sim.players[0].player.pos, false, None, sim.players[0].look.0)[0];
+        assert!(leaned < -50.0, "leaned {leaned}");
+        run(&mut sim, &Input { peek_left: true, forward: true, run: true, ..holding() }, 0.5);
+        let now = sim.players[0].player.pos;
+        let gone = (now[0] - feet[0]).hypot(now[2] - feet[2]);
+        assert!(gone > 20.0, "walked {gone} while leaning");
+        assert!(sim.players[0].peek.is_some(), "the lean stays while walking");
+        let walk = movement::pace(movement::Movement::Walk, false, 0, 0) * 0.5;
+        assert!(gone <= walk + 1.0, "{gone} is more than a walk ({walk}) in half a second");
     }
 
     #[test]
@@ -2882,7 +4324,7 @@ mod tests {
     fn a_grenade_hurts_the_players_it_reaches_and_credits_the_thrower() {
         let mut sim = duel();
         let by = sim.occupant(0);
-        sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None });
+        sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: None });
         let events = sim.tick(&[holding(), holding()], TICK);
         assert!(events.iter().any(|e| matches!(e, Event::Blast { .. })));
         assert_eq!(sim.players[1].hp, 0.0);
@@ -2965,12 +4407,118 @@ mod tests {
         assert_eq!((stats(&sim, 0).hits, stats(&sim, 1).taken), (1, 1));
     }
 
+    /// A duel played alone with a teammate: no pvp, the second player is the first's teammate
+    fn teammates() -> Sim {
+        let mut sim = duel();
+        sim.pvp = false;
+        sim.coop = true;
+        sim
+    }
+
+    #[test]
+    fn the_players_bullet_kills_a_teammate_with_friendly_fire_and_passes_through_without() {
+        let mut sim = teammates();
+        sim.friendly_fire = false;
+        shoot_once(&mut sim, 0.0);
+        assert_eq!(sim.players[1].hp, PLAYER_HP, "friendly fire off: the bullet passes");
+        sim.friendly_fire = true;
+        shoot_once(&mut sim, 0.0);
+        assert!(sim.players[1].hp <= 0.0 && sim.players[1].respawn_at.is_some(), "a head shot kills the teammate");
+        assert_eq!(sim.players[1].deaths, 1, "and it is a death for the team");
+        // Alone, with no teammates, a bullet still harms no one
+        let mut sim = duel();
+        sim.pvp = false;
+        shoot_once(&mut sim, 0.0);
+        assert_eq!(sim.players[1].hp, PLAYER_HP);
+    }
+
+    #[test]
+    fn a_teammates_bullet_hits_another_teammate_in_its_line_of_fire() {
+        let mut sim = teammates();
+        let mut ev = Vec::new();
+        let eye = sim.eye(1);
+        sim.bullet(eye, [0.0, 0.0, -1.0], Shooter::Player(1), &mut ev);
+        assert!(sim.players[0].hp < PLAYER_HP, "hp {}", sim.players[0].hp);
+    }
+
+    #[test]
+    fn a_frag_hurts_teammates_with_friendly_fire_and_spares_them_without() {
+        for friendly_fire in [true, false] {
+            let mut sim = teammates();
+            sim.friendly_fire = friendly_fire;
+            let by = sim.occupant(0);
+            sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: None });
+            sim.tick(&[holding(), holding()], TICK);
+            assert_eq!(sim.players[1].hp < PLAYER_HP, friendly_fire, "friendly fire {friendly_fire}: hp {}", sim.players[1].hp);
+            assert!(sim.players[0].hp < PLAYER_HP, "the thrower is hurt by their own either way");
+        }
+    }
+
+    #[test]
+    fn a_terrorists_grenade_hurts_teammates_whatever_friendly_fire_says() {
+        for friendly_fire in [true, false] {
+            let mut sim = teammates();
+            sim.friendly_fire = friendly_fire;
+            let by = Occupant { slot: usize::MAX, joined: 0 };
+            sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: None });
+            sim.tick(&[holding(), holding()], TICK);
+            assert!(sim.players[1].hp < PLAYER_HP, "friendly fire {friendly_fire}: a terrorist's frag, hp {}", sim.players[1].hp);
+        }
+    }
+
+    #[test]
+    fn a_terrorists_flashbang_blast_hurts_teammates_whatever_friendly_fire_says() {
+        if !std::path::Path::new("data/kit/gfcm.txt").exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
+        let mut sim = teammates();
+        sim.friendly_fire = false;
+        let by = Occupant { slot: usize::MAX, joined: 0 };
+        let at = sim.players[1].player.pos;
+        let def = Some(Rc::new(crate::equipment::GrenadeDef::flashbang()));
+        sim.thrown.push(Thrown { grenade: Grenade { pos: [at[0], at[1] + 40.0, at[2]], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: def.clone() });
+        let mut sim_ff = teammates();
+        let owner = sim_ff.occupant(0);
+        sim_ff.thrown.push(Thrown { grenade: Grenade { pos: [at[0], at[1] + 40.0, at[2]], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by: owner, side: None, def });
+        sim.tick(&[holding(), holding()], TICK);
+        sim_ff.tick(&[holding(), holding()], TICK);
+        assert!(sim.players[1].hp < PLAYER_HP, "the blast hurts: {}", sim.players[1].hp);
+        // As it would with friendly fire on, a terrorist's blast is not spared them
+        assert_eq!(sim.players[1].hp, sim_ff.players[1].hp, "{} against {}", sim.players[1].hp, sim_ff.players[1].hp);
+    }
+
+    #[test]
+    fn a_teamkill_gives_no_kill_credit_and_says_who_went_down() {
+        let mut sim = teammates();
+        counting(&mut sim);
+        shoot_once(&mut sim, 0.0);
+        assert!(sim.players[1].respawn_at.is_some());
+        assert_eq!(sim.players[0].kills, 0, "no kill on the shooter's count");
+        assert_eq!(stats(&sim, 0).kills, 0, "none in the debrief");
+        assert!(sim.round[1].killed_by.is_none());
+        let (text, _) = &sim.players[0].message;
+        assert!(text.starts_with("Friendly fire: ") && text.ends_with(" down"), "{text}");
+    }
+
+    #[test]
+    fn a_frag_teamkill_is_no_grenade_kill() {
+        let mut sim = teammates();
+        counting(&mut sim);
+        let by = sim.occupant(0);
+        sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: None });
+        sim.tick(&[holding(), holding()], TICK);
+        assert!(sim.players[1].respawn_at.is_some());
+        assert_eq!((sim.players[0].kills, stats(&sim, 0).kills), (0, 0));
+        assert!(!sim.players[0].message.0.contains("GRENADE KILL"), "{}", sim.players[0].message.0);
+    }
+
     #[test]
     fn a_grenade_counts_its_kills_but_no_rounds_and_not_the_thrower_killing_themselves() {
         let mut sim = duel();
         counting(&mut sim);
         let by = sim.occupant(0);
-        sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None });
+        sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: None });
         sim.tick(&[holding(), holding()], TICK);
         assert_eq!(stats(&sim, 0), RoundStats { kills: 1, ..RoundStats::default() });
         assert_eq!(stats(&sim, 1), RoundStats::default());
@@ -2979,6 +4527,64 @@ mod tests {
 
     /// The thrower in slot 0 of a duel throws, leaves, and a newcomer on `side` takes the slot
     /// where the grenade will go off. Player 1 is on Gold.
+    #[test]
+    fn noting_shots_changes_nothing_in_the_game() {
+        let run = |trace: bool| -> Vec<u64> {
+            let mut sim = duel();
+            sim.trace_on = trace;
+            counting(&mut sim);
+            let mut sums = Vec::new();
+            for pitch in [8.0, -14.6, 0.0, 8.0] {
+                sim.tick(&[aim(pitch), holding()], TICK);
+                sums.push(sim.checksum());
+                for _ in 0..10 {
+                    sim.tick(&[holding(), holding()], TICK);
+                    sums.push(sim.checksum());
+                }
+            }
+            sim.new_round(7);
+            assert_eq!(sim.trace_on, trace, "a new round keeps the setting");
+            sums.push(sim.checksum());
+            sums
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn the_cause_names_are_the_documented_ones() {
+        let names: Vec<&str> = [Cause::Shot, Cause::HeadShot, Cause::Grenade, Cause::Terrorist].into_iter().map(Cause::name).collect();
+        assert_eq!(names, ["Shot", "HeadShot", "Grenade", "Terrorist"]);
+    }
+
+    #[test]
+    fn the_trace_notes_every_shot_hit_and_kill_only_when_the_game_keeps_one() {
+        let mut sim = duel();
+        shoot_once(&mut sim, 8.0);
+        assert!(sim.trace.is_empty(), "nothing piles up when no one takes it");
+        sim.trace_on = true;
+        counting(&mut sim);
+        shoot_once(&mut sim, 8.0);
+        shoot_once(&mut sim, -14.6);
+        shoot_once(&mut sim, 0.0);
+        let shots: Vec<&Trace> = sim.trace.iter().filter(|t| matches!(t, Trace::Shot { .. })).collect();
+        assert_eq!(shots.len(), 3, "{:?}", sim.trace);
+        // Over their head: it met the level or nothing, not a person
+        let Trace::Shot { shooter, hits, .. } = shots[0] else { unreachable!() };
+        assert_eq!(*shooter, Actor::Player(0));
+        assert!(matches!(hits.last(), Some(Target::Wall { .. } | Target::Miss)), "{hits:?}");
+        // In the chest: a hit that hurt, a shot that says who it struck
+        let Trace::Shot { hits, from, dir, .. } = shots[1] else { unreachable!() };
+        assert!(matches!(hits.last(), Some(Target::Actor { who: Actor::Player(1), .. })), "{hits:?}");
+        assert!(from.iter().all(|c| c.is_finite()) && (dir.iter().map(|c| c * c).sum::<f32>() - 1.0).abs() < 1e-3);
+        let hit = sim.trace.iter().find_map(|t| match t { Trace::Hit { victim: Actor::Player(1), result, .. } if result == "Injured" => Some(t), _ => None });
+        assert!(hit.is_some(), "{:?}", sim.trace);
+        // In the head: the kill says who, with what, and where
+        let kill = sim.trace.iter().find_map(|t| match t { Trace::Kill { killer, victim, part, cause, .. } => Some((*killer, *victim, part.clone(), cause.clone())), _ => None });
+        assert_eq!(kill, Some((Some(Actor::Player(0)), Actor::Player(1), "Head".to_string(), "HeadShot".to_string())), "{:?}", sim.trace);
+        sim.close_round();
+        assert!(matches!(sim.trace.last(), Some(Trace::Round { what: "close", .. })));
+    }
+
     fn thrower_gone(friendly_fire: bool, side: Side) -> (Sim, Occupant) {
         let mut sim = duel();
         sim.friendly_fire = friendly_fire;
@@ -2986,7 +4592,7 @@ mod tests {
         counting(&mut sim);
         let by = sim.occupant(0);
         sim.names = vec![(by, "Thrower".to_string()), (sim.occupant(1), "Target".to_string())];
-        sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: Some(Side::Blue) });
+        sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: Some(Side::Blue), def: None });
         sim.remove_player(0);
         assert_eq!(sim.add_player([0.0, 0.0, -100.0]), Some(0));
         sim.players[0].side = Some(side);
@@ -2999,7 +4605,7 @@ mod tests {
         let checksums: Vec<u64> = [None, Some(Side::Blue), Some(Side::Gold)].into_iter().map(|side| {
             let mut sim = duel();
             let by = sim.occupant(0);
-            sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 1.0, spin: 0.0, at_rest: true }, owner: 0, by, side });
+            sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 100.0, -90.0], vel: [0.0; 3], fuse: 1.0, spin: 0.0, at_rest: true }, owner: 0, by, side, def: None });
             sim.checksum()
         }).collect();
         assert_ne!(checksums[0], checksums[1]);
@@ -3103,5 +4709,271 @@ mod tests {
             }
             sim.remove_player(slot);
         }
+    }
+
+    fn kit_of(items: &[(crate::equipment::GrenadeDef, u32)]) -> Vec<(Rc<crate::equipment::GrenadeDef>, u32)> {
+        items.iter().map(|(d, n)| (Rc::new(d.clone()), *n)).collect()
+    }
+
+    fn mixed() -> Sim {
+        use crate::equipment::GrenadeDef;
+        let mut sim = demo();
+        sim.equip(0, &kit_of(&[(GrenadeDef::flashbang(), 2), (GrenadeDef::frag(), 1)]));
+        sim
+    }
+
+    fn the_one_out(sim: &Sim) -> (String, u32) {
+        (sim.players[0].gear.def().name.clone(), sim.players[0].grenades_left)
+    }
+
+    #[test]
+    fn the_grenade_key_takes_out_the_kits_first_grenade_and_again_steps_to_the_next_type() {
+        let mut sim = mixed();
+        assert!(!sim.players[0].equipped_grenade);
+        sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+        assert!(sim.players[0].equipped_grenade);
+        assert_eq!(the_one_out(&sim), ("Flashbang".to_string(), 2));
+        sim.tick(&[holding()], TICK);
+        sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+        assert_eq!(the_one_out(&sim), ("FragGrenade".to_string(), 1));
+        // Round again, and each type keeps its own count
+        sim.tick(&[holding()], TICK);
+        sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+        assert_eq!(the_one_out(&sim), ("Flashbang".to_string(), 2));
+        assert_eq!(sim.players[0].grenade_counts(), [2, 1]);
+        // Putting it away and taking one out again starts from the first
+        sim.tick(&[holding()], TICK);
+        sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+        sim.tick(&[holding()], TICK);
+        sim.tick(&[Input { gun: true, ..holding() }], TICK);
+        assert!(!sim.players[0].equipped_grenade);
+        sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+        assert_eq!(the_one_out(&sim).0, "Flashbang");
+    }
+
+    // A report: "smoke grenades are popping in the air and not smoking when dropped": with the cloud
+    // on, a smoke grenade whose fuse has run out waits to land, and smokes where it lies
+    #[test]
+    fn a_smoke_grenade_with_the_cloud_on_lands_before_it_smokes() {
+        let mut sim = demo();
+        sim.smoke_cloud = true;
+        let by = sim.occupant(0);
+        let smoke = Rc::new(crate::equipment::GrenadeDef::smoke());
+        sim.thrown.push(Thrown { grenade: Grenade { pos: [0.0, 300.0, 0.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: false }, owner: 0, by, side: None, def: Some(smoke) });
+        // Falling: nothing yet, no blast either
+        let events = sim.tick(&[holding()], TICK);
+        assert!(sim.smoke.is_empty() && !events.iter().any(|e| matches!(e, Event::Smoke { .. } | Event::Blast { .. })));
+        assert_eq!(sim.thrown.len(), 1);
+        let events = run(&mut sim, &holding(), 3.0);
+        assert!(events.iter().any(|e| matches!(e, Event::Smoke { .. })));
+        assert!(!events.iter().any(|e| matches!(e, Event::Blast { .. })));
+        assert!(sim.thrown.is_empty());
+        // Where it lay: the cloud's middle is its lift above the floor, not up in the air
+        assert_eq!(sim.smoke.len(), 1);
+        assert!(sim.smoke[0].pos[1] < grenade::SMOKE_LIFT + 20.0, "{:?}", sim.smoke[0].pos);
+    }
+
+    // A report: "frag grenades are acting like stuns" (the grenade-and-back card): cycling from the
+    // flashbang to the frag must throw a frag, which blasts and does not flash
+    #[test]
+    fn the_frag_the_key_cycles_to_goes_off_as_a_frag_and_not_as_a_flash() {
+        let mut sim = mixed();
+        sim.players[0].look = (0, 0);
+        sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+        sim.tick(&[holding()], TICK);
+        sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+        assert_eq!(the_one_out(&sim).0, "FragGrenade");
+        let mut events = sim.tick(&[Input { fire: true, ..holding() }], TICK);
+        events.extend(run(&mut sim, &Input { fire: true, ..holding() }, 0.5));
+        events.extend(run(&mut sim, &holding(), 5.0));
+        let count = |f: fn(&Event) -> bool| events.iter().filter(|e| f(e)).count();
+        assert_eq!((count(|e| matches!(e, Event::Blast { .. })), count(|e| matches!(e, Event::Flash { .. }))), (1, 0));
+    }
+
+    /// How many of 60 games, each with a seed of its own, a frag `meters` from player 0 kills them,
+    /// and the most health it left a survivor short of (the game's explosion chart, or none)
+    fn frag_on_player(meters: f32, god: bool) -> Option<(usize, f32)> {
+        let ecm = crate::ecm::read(std::path::Path::new("data/kit/ecm.txt")).ok()?;
+        let (mut dead, mut worst) = (0, 0.0f32);
+        for seed in 0..60u64 {
+            let mut sim = demo();
+            sim.ecm = ecm.clone();
+            sim.god = god;
+            sim.respawn = false;
+            sim.rng = seed * 7919 + 1;
+            let feet = sim.players[0].player.pos;
+            let by = sim.occupant(0);
+            sim.thrown.push(Thrown { grenade: Grenade { pos: [feet[0], feet[1] + 100.0, feet[2] + meters * 100.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: Some(Rc::new(crate::equipment::GrenadeDef::frag())) });
+            sim.tick(&[holding()], TICK);
+            if sim.players[0].respawn_at.is_some() {
+                dead += 1;
+            } else {
+                worst = worst.max(PLAYER_HP - sim.players[0].hp);
+            }
+        }
+        Some((dead, worst))
+    }
+
+    // The original's chart (kit/ecm.txt, Grenade record, no armour): each of a person's three sample
+    // points rolls for itself, and an incapacitated or dead result ends a player. Per sample at 0.5 m
+    // 93% are one or the other, at 2 m 85%, at 4 m 50%, at 8 m none (only a 5% wound, 20 health).
+    #[test]
+    fn a_frag_hurts_the_player_by_the_charts_odds_at_half_two_four_and_eight_meters() {
+        let Some(half) = frag_on_player(0.5, false) else { eprintln!("SKIPPED: no game data"); return };
+        let (two, four, eight) = (frag_on_player(2.0, false).unwrap(), frag_on_player(4.0, false).unwrap(), frag_on_player(8.0, false).unwrap());
+        assert!(half.0 >= 58 && two.0 >= 56, "{half:?} {two:?}");
+        assert!((40..=58).contains(&four.0), "{four:?}");
+        // Eight meters: wounds at most (three samples of 20), never a death
+        assert!(eight.0 == 0 && eight.1 <= 60.0, "{eight:?}");
+    }
+
+    #[test]
+    fn a_god_is_not_hurt_by_a_frag_at_any_range() {
+        let Some((dead, worst)) = frag_on_player(0.5, true) else { return };
+        assert_eq!((dead, worst), (0, 0.0));
+    }
+
+    #[test]
+    fn a_player_with_one_kind_stays_with_it_when_the_key_is_pressed_again() {
+        use crate::equipment::GrenadeDef;
+        let mut sim = demo();
+        sim.equip(0, &kit_of(&[(GrenadeDef::flashbang(), 3)]));
+        for _ in 0..2 {
+            sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+            sim.tick(&[holding()], TICK);
+        }
+        assert_eq!((the_one_out(&sim), sim.players[0].equipped_grenade), (("Flashbang".to_string(), 3), true));
+    }
+
+    #[test]
+    fn a_player_with_no_kit_has_the_frag_grenades_the_loadout_counts() {
+        let mut sim = demo();
+        sim.tick(&[Input { grenade: true, ..holding() }], TICK);
+        assert_eq!((the_one_out(&sim), sim.players[0].grenade_label()), (("FragGrenade".to_string(), 3), None));
+        assert_eq!(sim.players[0].gear.class(), crate::equipment::Class::Frag);
+    }
+
+    #[test]
+    fn a_thrown_flashbang_flashes_and_harms_no_one_and_the_count_is_its_own() {
+        let mut sim = mixed();
+        sim.players[0].look = (0, 0);
+        let mut events = sim.tick(&[Input { grenade: true, fire: true, ..holding() }], TICK);
+        events.extend(run(&mut sim, &Input { fire: true, ..holding() }, 0.5));
+        events.extend(run(&mut sim, &holding(), 5.0));
+        let count = |f: fn(&Event) -> bool| events.iter().filter(|e| f(e)).count();
+        assert_eq!(count(|e| matches!(e, Event::Flash { .. })), 1);
+        assert_eq!(count(|e| matches!(e, Event::Blast { .. })), 0);
+        assert_eq!(count(|e| matches!(e, Event::PlayerBlast { .. })), 0);
+        assert_eq!(sim.players[0].grenade_counts(), [1, 1]);
+        assert_eq!(sim.players[0].hp, PLAYER_HP);
+        assert!(sim.thrown.is_empty());
+    }
+
+    #[test]
+    fn a_flashbang_blinds_a_player_who_looks_at_it_twice_as_long_as_one_who_does_not_and_far_off_not_at_all() {
+        use crate::equipment::GrenadeDef;
+        let secs = |at: V3| -> Option<(f32, f32)> {
+            let mut sim = demo();
+            sim.players[0].look = (0, 0);
+            let by = sim.occupant(0);
+            let def = Some(Rc::new(GrenadeDef::flashbang()));
+            sim.thrown.push(Thrown { grenade: Grenade { pos: at, vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def });
+            let events = sim.tick(&[holding()], TICK);
+            assert!(events.iter().any(|e| matches!(e, Event::Flash { .. })));
+            events.iter().find_map(|e| match e { Event::PlayerFlash { seconds, whiteout, .. } => Some((*seconds, *whiteout)), _ => None })
+        };
+        // The player, at z -350, faces +z: one went off 4.5 m ahead, one 2.5 m behind, one 8 m ahead
+        // (past the dazed range) and one 15.5 m ahead (past the stunned range)
+        let (ahead, behind, middle, past) = (secs([0.0, 100.0, 100.0]), secs([0.0, 100.0, -600.0]), secs([0.0, 100.0, 450.0]), secs([0.0, 100.0, 1200.0]));
+        let weak = grenade::BLIND_SECONDS * grenade::WEAK_SHARE;
+        assert_eq!(ahead, Some((grenade::BLIND_SECONDS, grenade::BLIND_SECONDS)));
+        // Behind the player it only rings: no white view
+        assert_eq!(behind, Some((weak, 0.0)));
+        assert_eq!(middle, Some((weak, weak)));
+        assert_eq!(past, None);
+    }
+
+    #[test]
+    fn a_dead_players_grenades_come_back_with_them_each_kind_full() {
+        let mut sim = mixed();
+        sim.players[0].grenades_left = 0;
+        sim.players[0].gear.items[0].left = 0;
+        let gear = sim.players[0].grenade_kit();
+        assert_eq!(gear.iter().map(|g| g.1).collect::<Vec<_>>(), [2, 1]);
+        sim.respawn(0);
+        assert_eq!(sim.players[0].grenade_counts(), [2, 1]);
+    }
+
+    /// The training level's door-breaching room, with a player in it carrying `gun`; None
+    /// without the game's data
+    fn breaching_room(gun: Rc<crate::weapon::Weapon>) -> Option<Sim> {
+        if !std::path::Path::new("data/mission").is_dir() {
+            return None;
+        }
+        let file = crate::mission::named("m00_fm_door_breaching", crate::mission::Difficulty::Medium).expect("the training mission");
+        let level = Rc::new(crate::map::read(&crate::mission::map_of(&file).expect("its level")).expect("it reads"));
+        let world = CollisionWorld::from_map(&level, Params::default());
+        let config = Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(level, world, config, None, Vec::new());
+        sim.god = true;
+        sim.add_player([33000.0, 32777.0, 31800.0]);
+        sim.arm(0, &[(gun, 3)]);
+        Some(sim)
+    }
+
+    fn pump_shotgun() -> Rc<crate::weapon::Weapon> {
+        let text = "ST_EQP_SHOT\n\"i.rsb\"\n\"a.rsb\"\n7\n1\n1\t1\t0\t0\n\"s.wav\"\n\"NONE\"\n\"NONE\"\n\"r.wav\"\n\"m.wav\"\n\"NONE\"\n\"long arm\"\n\"shotgun\"\n\"long arm\"\n\"rsw_shotgun.qob\"\n0.00\t-76.00\t11.00\n1.00\n1\n\"12ga. 00 Buckshot\" 4\n\"12ga. 00 Buckshot\"\n2.33\n2.96\n7.38\n10.53\n18.09\n0.80\n2.89\n1.57\n0.33\n1\n1.25\n0\n31\n\"shotgun sight\"\n";
+        Rc::new(crate::weapon::parse(text).unwrap())
+    }
+
+    const BREACH_DOOR: &str = "03_doorknobwooden02";
+
+    fn knob_middle(sim: &Sim) -> V3 {
+        let i = sim.doors.iter().position(|d| d.name == BREACH_DOOR).expect("the door");
+        let (lo, hi) = sim.knobs[i].expect("it has a knob");
+        [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]
+    }
+
+    /// Fire one round from 150 units off the face of the door, at the point `at` of the leaf's
+    /// own space; the door's number and the sim after
+    fn fire_at_door(gun: Rc<crate::weapon::Weapon>, at: V3) -> Option<(usize, Sim)> {
+        let mut sim = breaching_room(gun)?;
+        let i = sim.doors.iter().position(|d| d.name == BREACH_DOOR)?;
+        let target = sim.doors[i].place(at, 0.0);
+        // The leaf is thin along its own x
+        let normal = sim.doors[i].axes[0];
+        let eye = [target[0] - normal[0] * 150.0, target[1], target[2] - normal[2] * 150.0];
+        let dir = unit3([target[0] - eye[0], 0.0, target[2] - eye[2]]);
+        let mut ev = Vec::new();
+        sim.bullet(eye, dir, Shooter::Player(0), &mut ev);
+        Some((i, sim))
+    }
+
+    #[test]
+    fn a_shotgun_round_at_the_latch_of_a_training_door_swings_it_open() {
+        let Some(sim) = breaching_room(pump_shotgun()) else { return };
+        let (i, sim) = fire_at_door(pump_shotgun(), knob_middle(&sim)).unwrap();
+        assert_eq!((sim.door_states[i].open, sim.door_states[i].opening), (1.0, true));
+    }
+
+    #[test]
+    fn a_shot_anywhere_else_on_the_door_or_by_another_gun_leaves_it_shut() {
+        let Some(sim) = breaching_room(pump_shotgun()) else { return };
+        let knob = knob_middle(&sim);
+        // High on the leaf, low, and by the hinge
+        for at in [[0.0, 200.0, knob[2]], [0.0, 30.0, knob[2]], [0.0, knob[1], 20.0]] {
+            let (i, sim) = fire_at_door(pump_shotgun(), at).unwrap();
+            assert_eq!(sim.door_states[i].open, 0.0, "shot at {at:?}");
+        }
+        // A subgun at the latch does nothing
+        let (i, sim) = fire_at_door(wpn(30, 600, "1\t1\t1\t1", "subgun", 2.5), knob).unwrap();
+        assert_eq!(sim.door_states[i].open, 0.0);
+    }
+
+    #[test]
+    fn a_breached_door_is_in_the_checksum() {
+        let Some(shut) = breaching_room(pump_shotgun()) else { return };
+        let (_, open) = fire_at_door(pump_shotgun(), knob_middle(&shut)).unwrap();
+        assert_ne!(shut.checksum(), open.checksum());
     }
 }

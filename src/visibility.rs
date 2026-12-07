@@ -205,7 +205,7 @@ impl Visibility {
     /// The rooms a straight line from `a`, in one of the rooms `from`, passes through to reach
     /// `b`, in one of the rooms `to`: from room to room through the portals it crosses (not those
     /// `blocked` by a closed door), as the original's sight follows a line out through its room's
-    /// portals (RogueSpear.exe 0x5639c0). None when it never gets there: a wall is in the way.
+    /// portals. None when it never gets there: a wall is in the way.
     pub fn rooms_along(&self, from: &[u32], to: &[u32], a: [f32; 3], b: [f32; 3], blocked: &[bool]) -> Option<Vec<u32>> {
         let mut seen: Vec<u32> = from.to_vec();
         let mut at = 0;

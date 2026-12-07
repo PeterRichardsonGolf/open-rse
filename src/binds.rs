@@ -46,9 +46,35 @@ inputs! {
     Mouse1 => "MOUSE1", Mouse2 => "MOUSE2", Mouse3 => "MOUSE3", Mouse4 => "MOUSE4",
     Mouse5 => "MOUSE5", Mouse6 => "MOUSE6", Mouse7 => "MOUSE7", Mouse8 => "MOUSE8",
     WheelUp => "MWHEELUP", WheelDown => "MWHEELDOWN",
+    // A Steam Controller's buttons (see pad.rs), by their printed labels. The left stick pushed
+    // past a threshold is a key per direction.
+    PadA => "PAD_A", PadB => "PAD_B", PadX => "PAD_X", PadY => "PAD_Y",
+    PadView => "PAD_VIEW", PadMenu => "PAD_MENU", PadLb => "PAD_LB", PadRb => "PAD_RB",
+    PadL3 => "PAD_L3", PadR3 => "PAD_R3",
+    PadDUp => "PAD_DUP", PadDDown => "PAD_DDOWN", PadDLeft => "PAD_DLEFT", PadDRight => "PAD_DRIGHT",
+    PadLGrip1 => "PAD_LGRIP1", PadRGrip1 => "PAD_RGRIP1", PadLGrip2 => "PAD_LGRIP2", PadRGrip2 => "PAD_RGRIP2",
+    PadLt => "PAD_LT", PadRt => "PAD_RT", PadLPad => "PAD_LPAD", PadRPad => "PAD_RPAD", PadMisc => "PAD_MISC",
+    PadLUp => "PAD_LUP", PadLDown => "PAD_LDOWN", PadLLeft => "PAD_LLEFT", PadLRight => "PAD_LRIGHT",
+    // Held by the pad as toggles: a stick click while aiming leans that way until the next one
+    PadLeanL => "PAD_LEANL", PadLeanR => "PAD_LEANR",
+    // X held for half a second: the mapper presses it in place of PAD_X, which then waits to
+    // see a tap (see pad.rs)
+    PadXHold => "PAD_XHOLD",
+    // The same for Y and for each d-pad button: the plain input is its tap, these its hold
+    PadYHold => "PAD_YHOLD",
+    PadDUpHold => "PAD_DUPHOLD", PadDDownHold => "PAD_DDOWNHOLD", PadDLeftHold => "PAD_DLEFTHOLD", PadDRightHold => "PAD_DRIGHTHOLD",
+    // What a tap, a double tap and a hold of the pad's left shoulder button and of the mouse's
+    // forward side button are, once the gesture has been told from the press (see gesture.rs)
+    PadLbTap => "PAD_LBTAP", PadLbDouble => "PAD_LBDOUBLE", PadLbHold => "PAD_LBHOLD",
+    Mouse5Tap => "MOUSE5TAP", Mouse5Double => "MOUSE5DOUBLE", Mouse5Hold => "MOUSE5HOLD",
 }
 
 impl Input {
+    /// A pad's button (or a gesture of one), not a key or the mouse
+    pub fn is_pad(self) -> bool {
+        self.name().starts_with("PAD_")
+    }
+
     pub fn from_name(name: &str) -> Option<Input> {
         Input::ALL.iter().copied().find(|i| i.name().eq_ignore_ascii_case(name))
     }
@@ -114,6 +140,9 @@ impl Action {
 
 /// The default bindings, as console lines
 pub const DEFAULT_BINDS: &[&str] = &[
+    // As the Black Ops key map has them (its keymap.kmp), for every action the game
+    // has here: moving, peeking, running, crouching, use, fire, aim, reload, the weapons and the
+    // team's orders
     "bind W +forward",
     "bind S +back",
     "bind A +moveleft",
@@ -123,28 +152,156 @@ pub const DEFAULT_BINDS: &[&str] = &[
     "bind MOUSE1 +attack",
     "bind MOUSE2 +walk",
     "bind LEFTSHIFT +speed",
-    "bind LEFTCTRL togglecrouch",
+    "bind C togglecrouch",
     "bind SPACE use",
     "bind BACKSPACE use",
     "bind R reload",
+    "bind B firemode",
     "bind 1 gun",
+    "bind 2 gun",
     "bind 3 grenade",
-    "bind V cull",
-    "bind F view",
-    "bind T \"toggle r_textured\"",
-    "bind K \"toggle r_sky\"",
-    "bind L \"toggle cl_lagmeter\"",
-    "bind P \"toggle r_portals\"",
-    "bind H \"toggle r_spritemode\"",
-    "bind G \"toggle r_rooms\"",
-    "bind C \"toggle r_collisions\"",
-    "bind B \"toggle r_hitboxes\"",
-    "bind N \"toggle r_blink\"",
-    "bind F1 freefly",
+    // The inventory's second item (a gadget: sensor, kit, charge, binoculars), and night vision (the
+    // original's Toggle Night Vision); a tap of the aim button is the original's Toggle Sniper Mode
+    "bind 4 item",
+    "bind 5 nightvision",
+    "bind G detonate",
+    "bind F1 view",
+    "bind F \"squad hold\"",
+    // The team's commands, on the keys of the original's map: Page Up and Page Down change the team,
+    // F holds it (above), Z and V change its mode and speed, 7 asks for its status, J K L M give the
+    // go codes, / toggles follow, H and Y are hold control and sniper control, and the NumPad's
+    // 1 2 3 7 8 9 are the room orders, which go where the player looks. Regroup is the pad's down
+    // button, and `squad fallin` anywhere.
+    "bind PAGEUP \"team prev\"",
+    "bind PAGEDOWN \"team next\"",
+    "bind Z \"team roe\"",
+    "bind V \"team speed\"",
+    "bind 7 \"team status\"",
+    "bind J \"gocode a\"",
+    "bind K \"gocode b\"",
+    "bind L \"gocode c\"",
+    "bind M \"gocode d\"",
+    "bind SLASH \"team follow\"",
+    "bind H \"team holdcontrol\"",
+    "bind Y \"team snipercontrol\"",
+    "bind KP1 \"team flash\"",
+    "bind KP2 \"team frag\"",
+    "bind KP3 \"team breach\"",
+    "bind KP7 \"team snipe\"",
+    "bind KP8 \"team cover\"",
+    "bind KP9 \"team defend\"",
+    // Skip to the next waypoint (the original's Skip Destination, on N, which our map leaves free)
+    "bind N \"team skip\"",
+    // Not in the original: send the team to where the player looks
+    "bind X \"squad go\"",
+    // Not in the original, whose map has the team keys (Page Up, Page Down) for stage 2: take over the next
+    // living member of the team
+    "bind TAB \"squad next\"",
+    // Development, on keys the game's own map leaves free
     "bind F2 dump",
-    "bind F3 restart",
-    "bind F4 clip",
-    "bind M mark",
+    "bind F5 freefly",
+    "bind F6 restart",
+    "bind F7 clip",
+    "bind F8 mark",
+    "bind F9 cull",
+    "bind F10 \"toggle r_textured\"",
+    "bind F11 \"toggle r_collisions\"",
+    // A Steam Controller: the left stick moves; the right stick, right trackpad and gyro look
+    "bind PAD_LUP +forward",
+    "bind PAD_LDOWN +back",
+    "bind PAD_LLEFT +moveleft",
+    "bind PAD_LRIGHT +moveright",
+    "bind PAD_RT +attack",
+    "bind PAD_LT +walk",
+    "bind PAD_L3 +speed",
+    // LB is the smart command: a tap, or on a teammate a select; a double tap falls the team in; a
+    // hold is the command list's (see gesture.rs). Peeking is the lean toggle, LT + a stick click.
+    "bind PAD_LBTAP \"squad smart\"",
+    "bind PAD_LBDOUBLE \"squad fallin\"",
+    "bind PAD_A use",
+    "bind PAD_B togglecrouch",
+    "bind PAD_X reload",
+    "bind PAD_XHOLD firemode",
+    // Guns and equipment: Y takes out the gun, or with it out the other gun; held, it takes out
+    // the next gadget (a second hold puts it away); RB takes out the grenade, or the next kind
+    "bind PAD_Y gun",
+    "bind PAD_YHOLD item",
+    "bind PAD_RB grenade",
+    "bind PAD_RGRIP1 grenade",
+    "bind PAD_VIEW view",
+    // The d-pad, one job for a tap and another for a hold. Up: the team's rules of engagement,
+    // and night vision. Down: team hold, and fall in (where a map would be). Left: sniper control,
+    // and the previous team. Right: skip the waypoint, and the next team.
+    "bind PAD_DUP \"team roe\"",
+    "bind PAD_DUPHOLD nightvision",
+    "bind PAD_DDOWN \"squad hold\"",
+    "bind PAD_DDOWNHOLD \"squad fallin\"",
+    "bind PAD_DLEFT \"team snipercontrol\"",
+    "bind PAD_DLEFTHOLD \"team prev\"",
+    "bind PAD_DRIGHT \"team skip\"",
+    "bind PAD_DRIGHTHOLD \"team next\"",
+    // The lower grips take over the next living teammate
+    "bind PAD_LGRIP2 \"squad next\"",
+    "bind PAD_RGRIP2 \"squad next\"",
+    // The mouse's forward side button has the same gestures as LB
+    "bind MOUSE5TAP \"squad smart\"",
+    "bind MOUSE5DOUBLE \"squad fallin\"",
+    "bind PAD_LEANL +peekleft",
+    "bind PAD_LEANR +peekright",
+];
+
+/// A set of keys and mouse buttons that is set over the built-in bindings, by `bindpreset NAME`
+pub struct Preset {
+    pub name: &'static str,
+    pub about: &'static str,
+    /// Console lines, run after the built-in bindings are put back
+    pub lines: &'static [&'static str],
+}
+
+/// The presets. The built-in bindings are the original's own key map and stay the default; a preset
+/// only moves keys.
+pub const PRESETS: &[Preset] = &[
+    Preset { name: "original", about: "the built-in bindings: the original's key map", lines: &[] },
+    Preset { name: "tactical", about: "the keys and mouse buttons of an earlier squad shooter's default layout: WASD, the arrow's run, right mouse runs and Shift aims, R holds the team, Z reloads, F cycles the rules of engagement, T is sniper control, N skips the waypoint, Page Up and Page Down the next and previous team", lines: TACTICAL },
+];
+
+/// What each key does there, for each action the layout has that this game has too; the keys the
+/// layout has for what this game has not (the map, voice chat, posture steps past crouching, the
+/// door wheel) are left to what they were or freed, and what was on a key the layout uses is moved
+/// to one it leaves empty
+const TACTICAL: &[&str] = &[
+    // Moving: the arrow key is forward as well
+    "bind UPARROW +forward",
+    // Right mouse is run, and Shift (the layout's zoom) is aim
+    "bind MOUSE2 +speed",
+    "bind LEFTSHIFT +walk",
+    // Reload is Z, and R holds the team, as the layout's toggle team hold
+    "bind Z reload",
+    "bind R \"squad hold\"",
+    // F is the rules of engagement, T sniper control; Page Up is the next team, Page Down the previous
+    "bind F \"team roe\"",
+    "bind T \"team snipercontrol\"",
+    "bind PAGEUP \"team next\"",
+    "bind PAGEDOWN \"team prev\"",
+    // The layout's 7 picks an operative to play and 8 is the team status; End is the next member
+    "bind 7 \"squad next\"",
+    "bind 8 \"team status\"",
+    "bind END \"squad next\"",
+    // The layout steps the posture down on X; this game has crouch and stand
+    "bind X togglecrouch",
+    // N skips the waypoint (also on N in the built-in bindings)
+    "bind N \"team skip\"",
+    // Keys the layout gives to what this game has not (the game stats, the map, voice chat and
+    // messages, all teams hold) go quiet, and what was on them moves to keys the layout leaves empty
+    "unbind TAB",
+    "unbind G",
+    "unbind H",
+    "unbind Y",
+    "unbind V",
+    "bind INSERT detonate",
+    "bind I \"team speed\"",
+    "bind P \"team holdcontrol\"",
+    "bind KP5 \"squad go\"",
 ];
 
 /// Which actions are held. Each key holds at most one action, and scripts hold actions

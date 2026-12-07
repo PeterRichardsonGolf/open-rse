@@ -1,7 +1,8 @@
 //! Drawing the level: the view, the rooms the portals show, and their objects.
 
 use std::collections::HashMap;
-use rogue_reborn::{casings, map, sim};
+use rogue_reborn::{casings, door, map, sim};
+use rogue_reborn::fov::vertical_fov;
 use rogue_reborn::net::watch::{BEHIND, Pose, RISE, behind};
 use rogue_reborn::visibility::{PlanNode, RectRoom};
 use crate::args::Args;
@@ -13,7 +14,6 @@ use crate::session::Session;
 use crate::state::Toggles;
 use crate::textures::ensure_texture;
 use crate::view::PlayerView;
-use crate::VIEW_HIGH;
 
 // What the world pass reads besides the toggles and the view
 pub struct WorldPass<'a> {
@@ -42,6 +42,11 @@ pub struct WorldDrawn {
 }
 
 impl WorldDrawn {
+    /// Whether a thing held by these rooms shows: one of them is drawn, or culling is off
+    pub fn shows_in(&self, rooms: &[u32]) -> bool {
+        self.visible_rooms.is_empty() || rooms.iter().any(|r| self.visible_rooms.contains(r))
+    }
+
     /// Whether something at `feet` (in map space) shows: the level overlaps itself, and on rm05 a
     /// character on the plane's upper deck pokes out of the top of the hull. It shows only when
     /// a room it is in is drawn. With no rooms drawn (culling off) everyone shows.
@@ -159,9 +164,10 @@ impl ObjectDraw<'_> {
                                 continue;
                             }
 
-                            // Each face corner's light, baked at load; soft sprites and lamps are not lit
-                            let shades = session.baked.as_ref().filter(|_| toggles.textured && !toggles.room_debug && blend.is_none() && !level_draw.glowing.get(mat_index).copied().unwrap_or(false))
-                                .map(|b| &b.colors[object_index][od_index]);
+                            // Each face corner's light, baked at load; soft sprites and lamps are not lit, nor is anything in
+                            // night vision (the picture is the textures alone, then turned green)
+                            let shades = session.baked.as_ref().filter(|_| toggles.textured && !toggles.room_debug && blend.is_none() && !toggles.night && !level_draw.glowing.get(mat_index).copied().unwrap_or(false))
+                                .map(|b| match door { Some(d) => &b.doors[d][od_index], None => &b.colors[object_index][od_index] });
                             if shades.is_none() && toggles.textured && !toggles.room_debug {
                                 glColor3f(1.0, 1.0, 1.0);
                             }
@@ -229,6 +235,23 @@ impl ObjectDraw<'_> {
     }
 }
 
+/// Turns the mission's linear fog on or off for what is drawn next. It is on only with the `r_fog`
+/// setting and a mission that has fog, and never in night vision.
+pub fn set_fog(level_draw: &LevelDraw, toggles: &Toggles, on: bool) {
+    unsafe {
+        match level_draw.renderer.as_ref().and_then(|r| r.fog).filter(|_| on && toggles.fog && toggles.textured && !toggles.night) {
+            Some((color, start, end)) => {
+                glFogi(GL_FOG_MODE, GL_LINEAR_FOG as i32);
+                glFogf(GL_FOG_START, start);
+                glFogf(GL_FOG_END, end);
+                glFogfv(GL_FOG_COLOR, [color[0], color[1], color[2], 1.0].as_ptr());
+                glEnable(GL_FOG);
+            }
+            None => glDisable(GL_FOG),
+        }
+    }
+}
+
 /// Clears the frame, sets the view, and draws the level through the portals the player sees
 pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, textures: &mut HashMap<String, Option<u32>>) -> WorldDrawn {
     let WorldPass { args, level, sim, session, level_draw, me, game_time, aspect, z_near, z_far, watch_pose, camera_feet, current_rooms } = pass;
@@ -238,12 +261,14 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
     let plan_empty: bool;
     unsafe {
         glClearStencil(1);
+        let [r, g, b] = level_draw.renderer.as_ref().map_or([0.0; 3], |r| r.background);
+        glClearColor(r, g, b, 1.0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
         // The HUD leaves the depth test off
         glEnable(GL_DEPTH_TEST);
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
-        glu_perspective(VIEW_HIGH, aspect, z_near, z_far);
+        glu_perspective(vertical_fov(toggles.world_fov(pview.aim)), aspect, z_near, z_far);
 
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
@@ -256,7 +281,9 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
             glRotatef(2.5 * s * (t * 39.0 + 3.0).sin(), 1.0, 0.0, 0.0);
         }
         // Third person: pull the view back behind and above the player's eyes
-        let view = if toggles.first_person && toggles.third_person && watch_pose.is_none() {
+        let view = if let Some([x, y, z, yaw, pitch]) = args.view_fixed {
+            Camera { position: [x, y, -z], yaw, pitch }
+        } else if toggles.first_person && toggles.third_person && watch_pose.is_none() {
             // Orbited round the player to see them from the side, if asked, and kept out
             // of the walls as the camera behind a watched player is
             let eye = [pview.camera.position[0], pview.camera.position[1], -pview.camera.position[2]];
@@ -274,6 +301,7 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
         if let (true, true, Some(sky)) = (toggles.textured, toggles.sky, &level_draw.sky) {
             sky.draw(&world_view);
         }
+        set_fog(level_draw, toggles, true);
 
         // What the portals show from here: the rooms the player is in, and each room
         // seen through the previous one's portals (see visibility::plan)
@@ -295,13 +323,17 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
             glGetFloatv(GL_MODELVIEW_MATRIX, modelview.as_mut_ptr());
             glGetFloatv(GL_PROJECTION_MATRIX, projection.as_mut_ptr());
             let clip = |v: [f32; 3]| mul_mat4(&projection, mul_mat4(&modelview, [v[0], v[1], v[2], 1.0]));
+            // Sight and the characters keep every shut door as a wall. Drawing does so only where the
+            // door fills its doorway and stands in its plane: a door set back leaves the doorway's
+            // reveals showing beside it, and they are the room beyond's.
+            let blocked = door::blocked_for_drawing(&sim.blocked_portals, &level_draw.portal_covered);
             if args.portal_paths {
-                plan = cull_rooms.iter().map(|&r| sim.visibility.plan(level, r, &cull_body, cam_eye, &sim.blocked_portals, &clip)).collect();
+                plan = cull_rooms.iter().map(|&r| sim.visibility.plan(level, r, &cull_body, cam_eye, &blocked, &clip)).collect();
             } else {
-                rect_plan = sim.visibility.rect_plan(level, &cull_rooms, &cull_body, cam_eye, &sim.blocked_portals, &clip);
+                rect_plan = sim.visibility.rect_plan(level, &cull_rooms, &cull_body, cam_eye, &blocked, &clip);
                 // The player's rooms and the doorways they stand in are still cut where
                 // they overlap
-                plan = cull_rooms.iter().map(|&r| sim.visibility.touched_plan(level, r, &cull_body, cam_eye, &sim.blocked_portals)).collect();
+                plan = cull_rooms.iter().map(|&r| sim.visibility.touched_plan(level, r, &cull_body, cam_eye, &blocked)).collect();
             }
         }
         let mut rooms: Vec<u32> = rect_plan.iter().map(|rr| rr.room).collect();

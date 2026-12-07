@@ -21,7 +21,8 @@ fn rm06_seed_99_does_not_repeat_the_intact_window_route() {
     let reports = crate::net::lab::navigation::compare(std::path::Path::new("data/map/rm06/rm06.map"), 75.0, 99, false).unwrap();
     let report = reports.iter().find(|r| r.behavior == crate::net::bot::Behavior::Navigate).unwrap();
     assert!(report.blocked < 8.0, "blocked={:.2}, patches={:.1}, rooms={:.1}", report.blocked, report.patches, report.rooms);
-    assert!(report.patches > 43.5, "patches={:.1}, rooms={:.1}", report.patches, report.rooms);
+    // With the original's step-up of 61 (it was 45) the places link in fewer patches: 42 here
+    assert!(report.patches > 40.0, "patches={:.1}, rooms={:.1}", report.patches, report.rooms);
 }
 
 #[test]
@@ -138,7 +139,10 @@ fn a_bot_recovers_its_rm11_stair_attachment_without_a_long_stall() {
 }
 
 #[test]
-fn a_recovery_probe_can_land_off_the_rm11_ledge_before_reattaching() {
+fn a_46_high_rm11_ledge_is_a_step_that_is_attached_and_walked_off() {
+    // The floor here is 46 above the one below. That was a ledge to drop from at the old step of
+    // 45; at the original's 61 it is a step, so the grid reaches it and walking off it is no fall
+    // to recover from.
     let path = "data/map/rm11/rm11.map";
     if !std::path::Path::new(path).exists() { return; }
     let mut sim = build_sim(&crate::net::proto::Setup { map: path.to_string(), ..demo_setup() }).unwrap();
@@ -152,20 +156,11 @@ fn a_recovery_probe_can_land_off_the_rm11_ledge_before_reattaching() {
     assert!(flat(sim.players[0].player.pos, from) < 1.0);
     assert_eq!(sim.players[0].player.pos[1], from[1]);
     let map = Navigation::for_map(&sim, path, None);
-    assert!(!map.grid.attached(&sim.world, from, &rooms));
-    let mut bot = Bot::new(Skill::normal(), 8);
-    let mut landed = false;
-    for _ in 0..180 {
-        let input = bot.think(&sim, Some(&map), 0, &Frame::default(), RoundState::default());
-        sim.tick(&[input], TICK);
-        let p = sim.players[0].player;
-        assert!(from[1] - p.pos[1] <= 90.0);
-        if p.on_ground && from[1] - p.pos[1] >= 40.0 && map.grid.attached(&sim.world, p.pos, &sim.standing_rooms(p.pos, None).0) {
-            landed = true;
-            break;
-        }
-    }
-    assert!(landed, "at={:?}, {}", sim.players[0].player.pos, bot.trace());
+    assert!(map.grid.attached(&sim.world, from, &rooms));
+    // Walking off toward the lower floor lands on it
+    let mut body = sim.players[0].player;
+    for _ in 0..90 { sim.world.step(&mut body, [0.0, 4.0], TICK); }
+    assert!(body.on_ground && (body.pos[1] - 32667.0).abs() < 1.0, "at {:?}", body.pos);
 }
 
 #[test]
@@ -668,7 +663,8 @@ fn doorway_rises_are_bounded() {
 }
 
 #[test]
-fn a_real_drop_is_walked_down_and_cannot_be_climbed_directly_back() {
+fn a_drop_of_60_is_walked_down_and_back_up_as_the_original_steps_61() {
+    // This was a drop that could not be climbed back at the old step of 45
     let map = "data/map/rm04/rm04.map";
     if !std::path::Path::new(map).exists() { return; }
     let mut sim = build_sim(&crate::net::proto::Setup { map: map.to_string(), ..demo_setup() }).unwrap();
@@ -676,11 +672,11 @@ fn a_real_drop_is_walked_down_and_cannot_be_climbed_directly_back() {
     let nav = Navigation::for_map(&sim, map, None);
     let (a, b) = ([35980.0, 33527.0, 28980.0], [35900.0, 33467.0, 29060.0]);
     assert!(nav.grid.transitions().any(|(from, to, _)| from == a && to == b));
-    assert!(!nav.grid.transitions().any(|(from, to, _)| from == b && to == a));
+    assert!(nav.grid.transitions().any(|(from, to, _)| from == b && to == a));
     let down = walk_direct(&mut sim, a, b).expect("a valid start above the drop");
     assert!(flat(down, b) < 12.0 && (down[1] - b[1]).abs() < 8.0, "{down:?}");
     let back = walk_direct(&mut sim, b, a).expect("a valid start below the drop");
-    assert!(back[1] < a[1] - 45.0, "climbed back to {back:?}");
+    assert!(flat(back, a) < 12.0 && (back[1] - a[1]).abs() < 8.0, "{back:?}");
 }
 
 #[test]

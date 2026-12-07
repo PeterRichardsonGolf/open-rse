@@ -3,8 +3,8 @@
 //!
 //!   Material cha_rail_01.bmp   colorkey 184 160 104   gunpass   grenadepass   End
 //!
-//! with `//` comments. RogueSpear.exe reads it at 0x6723b0; a texture listed twice keeps its
-//! first entry, as the original's lookup (0x672bb0) finds that one first.
+//! with `//` comments. The original reads it the same way; a texture listed twice keeps its
+//! first entry, as the original's lookup finds that one first.
 
 use std::collections::HashMap;
 use std::path::Path;

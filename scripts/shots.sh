@@ -22,7 +22,7 @@ g   --map data/map/rm05/rm05.map --pos 36348.9,32232.0,-36341.3 --yaw -106.3 --p
 h   --map data/map/rm11/rm11.map --pos 29467.9,32932.0,-39542.9 --yaw 312.8 --pitch -5.0 --rooms
 # One round, the frame after it: the gun in view and its flash (its casing is not drawn in
 # first person)
-i   --demo --viewmodel --walk 62 --hold B
+i   --demo --walk 62 --hold B
 # One round from the third-person view, five frames after it: a casing in the air
 j   --demo --third-person --walk 66 --hold B
 # The portal outlines and the collision shapes on one view

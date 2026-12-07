@@ -9,6 +9,15 @@ use rogue_reborn::impact::Surface;
 pub struct Args {
     /// A level by name, such as rm11 or citystreet_large, found under data/map
     pub level: Option<String>,
+    /// A mission by name, such as m00_hr_office_1 (a training scenario) or cl01_hrc: its level,
+    /// terrorists and hostages, and its plan's start
+    pub mission: Option<String>,
+    /// Start in the original's menus (the shell): what rr does without a level, a mission or a server
+    pub shell: bool,
+    /// Started from the shell: the screen and choices to go back to when the game ends
+    pub from_shell: Option<String>,
+    /// The shell starts on this screen with these choices (what --from-shell carried back)
+    pub shell_return: Option<String>,
     pub list_levels: bool,
     /// Join the server at this address (host:port) instead of playing alone
     pub connect: Option<String>,
@@ -39,8 +48,15 @@ pub struct Args {
     /// Characters standing in the demo room (0 to 8, default 8), or the most a level places
     /// at its spawn points. Not counting you. Mission terrorists are not capped.
     pub npcs: Option<usize>,
+    /// How many teammates play with you in a mission playing alone (three by default on a level
+    /// with a mission, none elsewhere; 0 for none)
+    pub team: Option<usize>,
+    /// How many terrorists a Terrorist Hunt or Lone Wolf mission places (up to 30; 20 without it)
+    pub terrorists: Option<usize>,
     pub map: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
+    /// The window's size in pixels, such as 1920x1080 (1280x1024 without it), for screenshots of other shapes
+    pub window_size: Option<(i32, i32)>,
     pub pos: Option<[f32; 3]>,
     pub yaw: Option<f32>,
     pub pitch: Option<f32>,
@@ -49,8 +65,9 @@ pub struct Args {
     pub portals: bool,
     /// Draw everything at full brightness, as before the level's light files were read
     pub flat_light: bool,
-    /// Brightens the 3D world: each color is raised to 1/gamma (1 changes nothing)
-    pub gamma: f32,
+    /// The original's gamma for the 3D world (its ActionGammaValue; below 1 darkens, as its slider
+    /// does). Without it the `gamma` setting decides, and that starts at 0.9.
+    pub gamma: Option<f32>,
     /// Color each room's geometry and report the rooms the player is in
     pub rooms: bool,
     /// Write the F2 debug dump on the first frame and exit
@@ -114,6 +131,7 @@ pub struct Args {
     // Moves the weapon in the hand, in the weapon model's axes (x right, -y forward, z up)
     pub weapon_offset: Option<[f32; 3]>,
     /// Draw the weapon in front of the camera in first person (the original game had no such view)
+    #[cfg(feature = "viewmodel")]
     pub viewmodel: bool,
     /// Start with the lag meter shown (L toggles it while connected)
     pub lag_meter: bool,
@@ -121,10 +139,16 @@ pub struct Args {
     pub realistic_decals: bool,
     /// Treat every wall as this surface (wood, metal, concrete, earth, soft), to preview bullet holes
     pub decal_surface: Option<Surface>,
-    /// Where the held weapon sits in the view, in gun lengths: right, up, forward
+    /// How far the held weapon is moved from its class's place, in view units: right, up, forward
+    #[cfg(feature = "viewmodel")]
     pub viewmodel_offset: Option<[f32; 3]>,
     pub view_orbit: f32,
     pub view_dist: Option<f32>,
+    /// A fixed camera for pictures: x, y, z in map space, then yaw and pitch (--view-fixed)
+    pub view_fixed: Option<[f32; 5]>,
+    /// A picture of every moment due in a span of game time, for frame sequences: the folder, the
+    /// seconds between pictures, and from when to when (--frames DIR EVERY FROM TO)
+    pub frames: Option<(PathBuf, f32, f32, f32)>,
     pub hold: Option<String>,
     // Hold W for this many frames and print the position trace
     pub walk: Option<u32>,
@@ -136,6 +160,34 @@ pub struct Args {
     pub exec: Vec<String>,
     // The config file to load and save in place of the usual one (--config)
     pub config: Option<PathBuf>,
+    /// Play the test lists (--testrun): empty for the lists with tests not done, `lint` to check
+    /// them, or a list file or folder
+    pub testrun: Option<String>,
+    /// Where a test run goes on after a restart, which a restart adds itself (see testrun::queue_word)
+    pub testrun_at: Option<String>,
+    /// Stage one test's scene without a window on screen, to see that it stages what its card
+    /// says (--testrun-setup LIST TEST, with --screenshot or --dump)
+    pub testrun_setup: Option<(String, String)>,
+    /// With --testrun-setup: play the scene through without anyone looking, measure its expect
+    /// lines, and end with the result as the exit status (--testrun-check LIST TEST)
+    pub testrun_check: bool,
+    /// Play the recording of a test scene again, without a window on screen (--testrun-replay FILE
+    /// or a mark's folder, with --screenshot or --dump)
+    pub testrun_replay: Option<PathBuf>,
+    /// Write a scene fixed as a regression test (--testrun regress LIST TEST)
+    pub testrun_regress: Option<(String, String)>,
+    /// Print what --testrun-setup and --testrun-check find as one line of JSON
+    pub json: bool,
+    /// With --testrun-check: save a picture every --clip-every seconds of game time over the whole
+    /// scene into this folder, with a contact sheet (--clip DIR)
+    pub clip_dir: Option<PathBuf>,
+    pub clip_every: Option<f32>,
+    /// Write what the teammates and terrorists do to events.jsonl
+    pub telemetry: bool,
+    /// Keep no events file (a game writes one by default; a hidden run only with --telemetry)
+    pub no_telemetry: bool,
+    /// Leave out the level's own terrorists, as a test scene asks
+    pub no_terrorists: bool,
     // Positions of the --exec, --keys and --type words. A restart drops them so they run only
     // once.
     pub once: Vec<usize>,
@@ -145,15 +197,30 @@ pub struct Args {
 struct Words<I> {
     words: I,
     taken: usize,
+    // A word looked at and put back
+    back: Option<String>,
 }
 
 impl<I: Iterator<Item = String>> Iterator for Words<I> {
     type Item = String;
 
     fn next(&mut self) -> Option<String> {
-        let word = self.words.next();
+        let word = self.back.take().or_else(|| self.words.next());
         self.taken += usize::from(word.is_some());
         word
+    }
+}
+
+impl<I: Iterator<Item = String>> Words<I> {
+    // The next word, unless it is an option
+    fn unless_option(&mut self) -> Option<String> {
+        let word = self.next()?;
+        if word.starts_with("--") {
+            self.taken -= 1;
+            self.back = Some(word);
+            return None;
+        }
+        Some(word)
     }
 }
 
@@ -183,15 +250,51 @@ pub fn parse_keys(text: &str) -> Vec<(Input, u32, Option<u32>)> {
     }).collect()
 }
 
-pub fn parse_gamma(value: Option<&str>) -> f32 {
-    match value.and_then(|v| v.parse::<f32>().ok()).filter(|g| g.is_finite() && *g > 0.0) {
-        Some(g) => g,
-        None => {
-            eprintln!("--gamma expects a number above 0, not {}; using 1.0", value.unwrap_or("nothing"));
-            1.0
+impl Args {
+    /// The player's config file: --config's, else the usual one. A hidden run (--screenshot or --dump)
+    /// has none unless --config names one, so it cannot change the player's file.
+    pub fn config_path(&self) -> Result<PathBuf, String> {
+        match &self.config {
+            Some(path) => Ok(path.clone()),
+            None if self.screenshot.is_some() || self.dump => Err("a --screenshot or --dump run uses the defaults unless --config names a file".to_string()),
+            None => rogue_reborn::config::default_path(),
         }
     }
+
+    /// The gamma the level is lit and its textures are made with: --gamma's, else the `gamma` setting
+    /// saved in the config file, else the original's 0.9
+    pub fn gamma_to_use(&self) -> f32 {
+        self.gamma
+            .or_else(|| rogue_reborn::config::saved_value(&self.config_path(), "gamma")?.parse().ok().filter(|g: &f32| g.is_finite() && *g > 0.0))
+            .unwrap_or(rogue_reborn::lighting::DEFAULT_GAMMA)
+    }
 }
+
+pub fn parse_gamma(value: Option<&str>) -> Option<f32> {
+    let gamma = value.and_then(|v| v.parse::<f32>().ok()).filter(|g| g.is_finite() && *g > 0.0);
+    if gamma.is_none() {
+        eprintln!("--gamma expects a number above 0, not {}; using the gamma setting", value.unwrap_or("nothing"));
+    }
+    gamma
+}
+
+/// What `rr --help` prints: the ways to start, not every option
+const USAGE: &str = "usage: rr [options]
+  (no level)            open the original's menus
+  --level NAME          play a level (rm05, cl11, ...)
+  --mission NAME        play a mission file (BT02_THT, m00_...)
+  --difficulty D        easy, medium or hard
+  --terrorists N        how many terrorists in a hunt or lone wolf
+  --map PATH            load a map file directly
+  --host / --connect A  network play
+  --screenshot FILE     render hidden, save a picture, quit
+  --dump                print the level's state, quit
+  --testrun [LIST]      the test-run cards
+  --list-levels         list the levels
+  --config PATH         use this config file
+  --game-dir DIR        the game's install folder
+  --fullscreen          fill the primary monitor
+  --resolution WxH      the window or screen mode size";
 
 // "1920x1080" or "1920,1080"
 fn parse_resolution(value: Option<&str>) -> Option<[u32; 2]> {
@@ -210,13 +313,17 @@ pub fn parse_args() -> Args {
     parse(std::env::args().skip(1))
 }
 
-fn parse(words: impl Iterator<Item = String>) -> Args {
-    let mut args = Args { gamma: 1.0, first_person: true, textured: true, ..Args::default() };
-    let mut it = Words { words, taken: 0 };
+pub fn parse(words: impl Iterator<Item = String>) -> Args {
+    let mut args = Args { first_person: true, textured: true, ..Args::default() };
+    let mut it = Words { words, taken: 0, back: None };
     while let Some(a) = it.next() {
         match a.as_str() {
             "--map" => args.map = it.next().map(PathBuf::from),
             "--level" => args.level = it.next(),
+            "--mission" => args.mission = it.next(),
+            "--shell" => args.shell = true,
+            "--from-shell" => args.from_shell = it.next(),
+            "--shell-return" => args.shell_return = it.next(),
             "--list-levels" => args.list_levels = true,
             "--connect" => args.connect = it.next(),
             "--side" => args.side = it.next().and_then(|s| rogue_reborn::sim::Side::named(&s)),
@@ -237,8 +344,58 @@ fn parse(words: impl Iterator<Item = String>) -> Args {
                 // The player is always the first of the demo room's spawn points
                 args.spawn = Some(1);
             }
+            "--testrun" => {
+                let source = it.unless_option().unwrap_or_default();
+                if source == "regress" {
+                    match (it.unless_option(), it.unless_option()) {
+                        (Some(list), Some(test)) => args.testrun_regress = Some((list, test)),
+                        _ => {
+                            eprintln!("--testrun regress expects a list and a test");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                args.testrun = Some(source);
+            }
+            "--testrun-at" => args.testrun_at = it.next(),
+            "--testrun-setup" => match (it.next(), it.next()) {
+                (Some(list), Some(test)) => args.testrun_setup = Some((list, test)),
+                _ => {
+                    eprintln!("--testrun-setup expects a list and a test");
+                    std::process::exit(2);
+                }
+            },
+            "--testrun-check" => match (it.next(), it.next()) {
+                (Some(list), Some(test)) => {
+                    args.testrun_setup = Some((list, test));
+                    args.testrun_check = true;
+                }
+                _ => {
+                    eprintln!("--testrun-check expects a list and a test");
+                    std::process::exit(2);
+                }
+            },
+            "--testrun-replay" => match it.next() {
+                Some(path) => args.testrun_replay = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("--testrun-replay expects a recording or a mark's folder");
+                    std::process::exit(2);
+                }
+            },
+            "--json" => args.json = true,
+            "--clip" => args.clip_dir = it.next().map(PathBuf::from),
+            "--clip-every" => args.clip_every = it.next().and_then(|v| v.parse().ok()).filter(|s: &f32| s.is_finite() && *s > 0.0),
+            "--telemetry" => args.telemetry = true,
+            "--no-telemetry" => args.no_telemetry = true,
             "--npcs" => args.npcs = it.next().and_then(|v| v.parse().ok()),
+            "--team" => args.team = it.next().and_then(|v| v.parse().ok()),
+            "--terrorists" => args.terrorists = it.next().and_then(|v| v.parse().ok()),
             "--screenshot" => args.screenshot = it.next().map(PathBuf::from),
+            "--window-size" => {
+                let size = it.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).filter(|&(w, h)| w > 0 && h > 0);
+                if size.is_none() { eprintln!("--window-size expects WIDTHxHEIGHT, such as 1920x1080"); }
+                args.window_size = size;
+            }
             "--pos" => {
                 let v: Vec<f32> = it.next().unwrap_or_default()
                     .split(',').filter_map(|n| n.parse().ok()).collect();
@@ -283,6 +440,22 @@ fn parse(words: impl Iterator<Item = String>) -> Args {
             "--third-person" => args.third_person = true,
             "--view-orbit" => args.view_orbit = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             "--view-dist" => args.view_dist = it.next().and_then(|v| v.parse().ok()),
+            "--view-fixed" => {
+                let v: Vec<f32> = it.next().unwrap_or_default().split(',').filter_map(|n| n.parse().ok()).collect();
+                match <[f32; 5]>::try_from(v) {
+                    Ok(v) => args.view_fixed = Some(v),
+                    Err(_) => eprintln!("--view-fixed expects x,y,z,yaw,pitch"),
+                }
+            }
+            "--frames" => {
+                let (dir, every, from, to) = (it.next(), it.next(), it.next(), it.next());
+                let num = |v: Option<String>| v.and_then(|v| v.parse::<f32>().ok());
+                match (dir, num(every), num(from), num(to)) {
+                    (Some(d), Some(e), Some(f), Some(t)) if e > 0.0 => args.frames = Some((PathBuf::from(d), e, f, t)),
+                    _ => eprintln!("--frames expects DIR EVERY FROM TO (seconds of game time)"),
+                }
+            }
+            #[cfg(feature = "viewmodel")]
             "--viewmodel" => args.viewmodel = true,
             "--lag-meter" => args.lag_meter = true,
             "--realistic-decals" => args.realistic_decals = true,
@@ -299,9 +472,10 @@ fn parse(words: impl Iterator<Item = String>) -> Args {
                     }
                 };
             }
+            #[cfg(feature = "viewmodel")]
             "--viewmodel-offset" => {
                 let v: Vec<f32> = it.next().unwrap_or_default().split(',').filter_map(|n| n.parse().ok()).collect();
-                if v.len() == 3 { args.viewmodel_offset = Some([v[0], v[1], v[2]]); } else { eprintln!("--viewmodel-offset expects right,up,forward"); }
+                if v.len() == 3 { args.viewmodel_offset = Some([v[0], v[1], v[2]]); } else { eprintln!("--viewmodel-offset expects right,up,forward (view units)"); }
             }
             "--weapon-offset" => {
                 let v: Vec<f32> = it.next().unwrap_or_default().split(',').filter_map(|n| n.parse().ok()).collect();
@@ -358,6 +532,11 @@ fn parse(words: impl Iterator<Item = String>) -> Args {
                 }
                 args.once.extend(at..it.taken);
             }
+            // Without a level rr opens the menus in a window, so asking for help must not get there
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
             other => eprintln!("ignoring unknown argument: {other}"),
         }
     }
@@ -383,12 +562,12 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_gamma_falls_back_to_one() {
+    fn a_bad_gamma_is_left_to_the_setting() {
         for bad in [None, Some("0"), Some("-1"), Some("NaN"), Some("inf"), Some("abc")] {
-            assert_eq!(parse_gamma(bad), 1.0, "{bad:?}");
+            assert_eq!(parse_gamma(bad), None, "{bad:?}");
         }
-        assert_eq!(parse_gamma(Some("1.6")), 1.6);
-        assert_eq!(parse_gamma(Some("5")), 5.0);
+        assert_eq!(parse_gamma(Some("1.6")), Some(1.6));
+        assert_eq!(parse_gamma(Some("5")), Some(5.0));
     }
 
     #[test]
@@ -396,6 +575,32 @@ mod tests {
         assert_eq!(parse_keys("W:0-60,mouse1:10-20,MWHEELUP:5"), [(Input::W, 0, Some(60)), (Input::Mouse1, 10, Some(20)), (Input::WheelUp, 5, None)]);
         assert_eq!(parse_keys("NOSUCH:1,W:x,W,W:60-10,W:3"), [(Input::W, 3, None)]);
         assert!(parse_keys("").is_empty());
+    }
+
+    #[test]
+    fn the_test_run_options() {
+        let parse_words = |words: &[&str]| parse(words.iter().map(|w| w.to_string()));
+        assert_eq!(parse_words(&["--testrun"]).testrun.as_deref(), Some(""));
+        assert_eq!(parse_words(&["--testrun", "--god"]).testrun.as_deref(), Some(""));
+        assert!(parse_words(&["--testrun", "--god"]).god);
+        assert_eq!(parse_words(&["--testrun", "lint"]).testrun.as_deref(), Some("lint"));
+        assert_eq!(parse_words(&["--testrun", "test-runs/a.toml", "--god"]).testrun.as_deref(), Some("test-runs/a.toml"));
+        let a = parse_words(&["--testrun-setup", "ai-teammates", "follow-corridor", "--screenshot", "x.png", "--telemetry"]);
+        assert_eq!(a.testrun_setup, Some(("ai-teammates".to_string(), "follow-corridor".to_string())));
+        assert!(a.telemetry && a.screenshot.is_some());
+        assert_eq!(parse_words(&["--testrun-at", "a/b@1"]).testrun_at.as_deref(), Some("a/b@1"));
+        let a = parse_words(&["--testrun", "x.toml", "--testrun-check", "regress", "a-b", "--json"]);
+        assert_eq!((a.testrun.as_deref(), a.testrun_setup, a.testrun_check, a.json), (Some("x.toml"), Some(("regress".to_string(), "a-b".to_string())), true, true));
+        let a = parse_words(&["--testrun-setup", "a", "b", "--testrun-check", "a", "b", "--clip", "out/clip", "--clip-every", "0.25"]);
+        assert_eq!((a.clip_dir.as_deref(), a.clip_every), (Some(std::path::Path::new("out/clip")), Some(0.25)));
+        assert_eq!(parse_words(&["--clip-every", "0"]).clip_every, None);
+        let a = parse_words(&["--testrun", "regress", "ai-teammates", "hold-position", "--god"]);
+        assert_eq!((a.testrun_regress, a.god), (Some(("ai-teammates".to_string(), "hold-position".to_string())), true));
+        let a = parse_words(&["--testrun-replay", "marks/0001-a-b", "--screenshot", "x.png"]);
+        assert_eq!(a.testrun_replay, Some(PathBuf::from("marks/0001-a-b")));
+        // The word put back is counted where it is, for the words that act once
+        let a = parse_words(&["--testrun", "--exec", "restart"]);
+        assert_eq!((a.exec, a.once), (vec!["restart".to_string()], vec![1, 2]));
     }
 
     #[test]

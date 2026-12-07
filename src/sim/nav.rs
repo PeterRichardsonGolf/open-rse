@@ -7,6 +7,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::collision::{CollisionWorld, Player};
+use crate::ladder::{self, End, Ladder};
 use crate::map::Map;
 use crate::visibility::Visibility;
 
@@ -17,8 +18,8 @@ type V3 = [f32; 3];
 
 /// How far apart the places are, across the floor
 const CELL: f32 = 40.0;
-/// The most a step goes up or down from one place to the next
-const STEP: f32 = 45.0;
+/// The most a step goes up or down from one place to the next: the original's step-up, 61
+const STEP: f32 = 61.0;
 /// The most places a level has, in case one spreads out of hand
 const MAX_PLACES: usize = 600_000;
 /// How often along a straight leg a body is made sure to fit
@@ -27,6 +28,20 @@ const ATTACH_CANDIDATES: usize = 8;
 /// How much further a way may go to keep from opening a door (a guess: about as far as a
 /// terrorist walks while a door opens)
 const SHUT_DOOR: f32 = 400.0;
+
+/// What a way's leg across a ladder carries where a doorway's portal would go: the high bit,
+/// the ladder's index and whether it goes up
+pub const LADDER_TAG: u32 = 0x8000_0000;
+
+/// The ladder and the direction (up if true) a leg's tag means, or none for a portal
+pub fn ladder_of(tag: u32) -> Option<(usize, bool)> {
+    (tag & LADDER_TAG != 0 && tag != u32::MAX).then(|| (((tag & !LADDER_TAG) >> 1) as usize, tag & 1 == 1))
+}
+
+/// A walk's length that a unit of climb costs: the ratio of the walk's pace to the climb's
+const LADDER_COST: f32 = 300.0 / ladder::SPEED;
+/// What getting on and off a ladder costs besides the climb
+const LADDER_MOUNT: f32 = 150.0;
 
 struct Place {
     at: V3,
@@ -82,6 +97,14 @@ impl Grid {
     /// spreading out from place to place: so the sea round a ship, and floors no one can reach,
     /// have none
     pub fn new(world: &CollisionWorld, map: &Map, visibility: &Visibility, seeds: &[(V3, Vec<u32>)]) -> Grid {
+        Grid::with_ladders(world, map, visibility, seeds, &[])
+    }
+
+    /// As `new`, with the ways up and down `ladders` too: a place beside a ladder's foot joins
+    /// the place beside its top, each way, so that a way over a ladder is found. The edge
+    /// carries a tag (`ladder_of`) where a doorway's portal would be, and the way stops at both
+    /// ends.
+    pub fn with_ladders(world: &CollisionWorld, map: &Map, visibility: &Visibility, seeds: &[(V3, Vec<u32>)], ladders: &[Ladder]) -> Grid {
         let mut grid = Grid { places: Vec::new(), links: Vec::new(), edges: Vec::new(), room_sets: Vec::new(), columns: HashMap::new(), group: Vec::new(), pane_edges: HashMap::new() };
         let mut index: HashMap<(u32, i32, i32, i32), u32> = HashMap::new();
         let mut room_sets = HashMap::new();
@@ -172,15 +195,36 @@ impl Grid {
                     }
                 }
             }
+            // Up or down a ladder, from a place at its foot or beside its top to the place at the
+            // other end. The way's cost is the time the climb takes, as a walk's length.
+            for (k, l) in ladders.iter().enumerate() {
+                let (foot, land) = (l.exit(End::Bottom, 0.0), l.exit(End::Top, 0.0));
+                for (this, other, up) in [(foot, land, true), (land, foot, false)] {
+                    let (_, off) = l.offsets(at);
+                    let on_its_side = if up { off > 10.0 } else { off < -10.0 };
+                    let near = ((at[0] - this[0]).powi(2) + (at[2] - this[2]).powi(2)).sqrt() <= 1.5 * CELL && (at[1] - this[1]).abs() <= STEP;
+                    if !(on_its_side && near) {
+                        continue;
+                    }
+                    let (cx, cz) = column(other[0], other[2]);
+                    let target = world.floor_rooms(other).into_iter().find_map(|r| {
+                        (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (cx + dx, cz + dz))).find_map(|c| place(&mut grid, r, c, other[1], STEP))
+                    });
+                    if let Some(j) = target {
+                        next.push((j, Some(LADDER_TAG | ((k as u32) << 1) | up as u32), Vec::new()));
+                    }
+                }
+            }
             let begin = grid.edges.len() as u32;
             for (j, door, extra) in next {
                 let to = grid.places[j as usize].at;
-                let mut panes = world.panes_on_leg(at, to);
+                let by_ladder = door.is_some_and(|d| ladder_of(d).is_some());
+                let mut panes = if by_ladder { Vec::new() } else { world.panes_on_leg(at, to) };
                 panes.extend(extra);
                 panes.sort_unstable();
                 panes.dedup();
                 if !panes.is_empty() { grid.pane_edges.insert((i, j), panes); }
-                let d = dist(at, to);
+                let d = if by_ladder { (to[1] - at[1]).abs() * LADDER_COST + LADDER_MOUNT } else { dist(at, to) };
                 grid.edges.push(Edge { node: j, cost: d, door: door.unwrap_or(u32::MAX) });
                 todo.push(j);
             }
@@ -675,6 +719,10 @@ mod tests {
 
     #[test]
     fn breaking_glass_does_not_change_the_structural_graph_or_open_a_high_sill() {
+        if !std::path::Path::new("data/map/m00/citystreet_large.map").exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
         let path = "data/map/m00/citystreet_large.map";
         let setup = crate::net::proto::Setup { map: path.to_string(), ..crate::net::lab::demo_setup() };
         let mut sim = crate::net::setup::build_sim(&setup).unwrap();

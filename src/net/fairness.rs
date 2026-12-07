@@ -78,6 +78,10 @@ fn a_fight_on_the_lan_is_fair_and_smooth() {
 
 #[test]
 fn players_far_away_are_judged_as_they_saw_and_told_soon() {
+    if !std::path::Path::new("data/kit/gfcm.txt").exists() {
+        eprintln!("SKIPPED: no game data");
+        return;
+    }
     let f = fight(8, 2, internet(0.10), 45.0);
     assert!(f.remote.shots > 20, "{f:?}");
     assert!(f.lan.agreement() >= AGREE_LAN, "on the LAN {}", f.lan.agreement());
@@ -91,6 +95,10 @@ fn players_far_away_are_judged_as_they_saw_and_told_soon() {
 
 #[test]
 fn a_full_game_fits_a_home_connection() {
+    if !std::path::Path::new("data/kit/gfcm.txt").exists() {
+        eprintln!("SKIPPED: no game data");
+        return;
+    }
     let f = fight(14, 2, internet(0.10), 30.0);
     assert!(f.upload <= UPLOAD_16, "{} bytes a second up", f.upload);
     let down = f.meters.iter().map(|(_, m)| m.bytes_in).fold(0.0, f32::max);

@@ -269,6 +269,59 @@ impl Bot {
         self.target
     }
 
+    /// A bot used only to aim and fire for a teammate who walks by other rules: it never
+    /// throws a grenade, and `shoot_at` is how it is used.
+    pub fn gunner(skill: Skill, seed: u64) -> Bot {
+        let mut bot = Bot::new(skill, seed);
+        bot.next_grenade = f32::INFINITY;
+        bot
+    }
+
+    /// Where it looks now (degrees of yaw and pitch)
+    pub fn facing(&self) -> (f32, f32) {
+        (self.yaw, self.pitch)
+    }
+
+    /// Look this way at once
+    pub fn face_now(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = yaw.rem_euclid(360.0);
+        self.pitch = pitch;
+    }
+
+    /// Turn toward a look for one tick, at most `rate` degrees a second
+    pub fn turn(&mut self, yaw: f32, pitch: f32, rate: f32) {
+        self.turn_toward(yaw, pitch, rate);
+    }
+
+    /// Its own clock moves on one tick: `think` does this itself, and a caller that does not
+    /// use `think` must
+    pub fn advance(&mut self) {
+        self.time += TICK;
+    }
+
+    /// Aim at `aim`, where whoever is called `target` stands, and fire in bursts as `think`
+    /// does at an opponent it sees: it turns at a limited rate, its aim drifts off and
+    /// settles, and it waits out its reaction time. The input that comes back has only the
+    /// look and the trigger: where to stand is the caller's.
+    pub fn shoot_at(&mut self, sim: &Sim, me: usize, target: usize, aim: V3) -> Input {
+        let eye = sim.eye(me);
+        let dist = length(sub(aim, eye));
+        let mut asked = Input { run: true, ..Input::default() };
+        self.fight(sim, me, eye, target, dist, aim, &mut asked);
+        Input { fire: asked.fire, ..Input::default() }
+    }
+
+    /// Stop fighting whoever it was fighting
+    pub fn stand_down(&mut self) {
+        self.target = None;
+        self.last_seen = None;
+    }
+
+    /// Reload if the magazine is empty, or low with no one to fight
+    pub fn top_up(&mut self, sim: &Sim, me: usize, input: &mut Input) {
+        self.reload(sim, me, input);
+    }
+
     /// Use the fixed historical bot workload for the network fairness experiment.
     pub fn fairness_baseline(skill: Skill, seed: u64) -> Self {
         let mut bot = Self::new(skill, seed);
@@ -729,32 +782,32 @@ fn ground_ahead(sim: &Sim, feet: V3, yaw: f32, drop: f32) -> bool {
     sim.world.raycast(above, [0.0, -1.0, 0.0], WAIST + drop).is_some()
 }
 
-fn sub(a: V3, b: V3) -> V3 {
+pub(crate) fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn length(a: V3) -> f32 {
+pub(crate) fn length(a: V3) -> f32 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
 }
 
 /// The look (`Input::set_look`) that faces along a direction in map space: a shot goes along
 /// (-sin yaw cos pitch, sin pitch, cos yaw cos pitch)
-fn yaw_of(d: V3) -> f32 {
+pub(crate) fn yaw_of(d: V3) -> f32 {
     (-d[0]).atan2(d[2]).to_degrees().rem_euclid(360.0)
 }
 
-fn pitch_of(d: V3) -> f32 {
+pub(crate) fn pitch_of(d: V3) -> f32 {
     (d[1] / length(d).max(1e-6)).clamp(-1.0, 1.0).asin().to_degrees()
 }
 
 /// The direction along the ground a look of this yaw faces
-fn horizontal(yaw: f32) -> V3 {
+pub(crate) fn horizontal(yaw: f32) -> V3 {
     let y = yaw.to_radians();
     [-y.sin(), 0.0, y.cos()]
 }
 
 /// The turn from one yaw to another, the short way round (-180 to 180)
-fn angle_between(from: f32, to: f32) -> f32 {
+pub(crate) fn angle_between(from: f32, to: f32) -> f32 {
     (to - from + 180.0).rem_euclid(360.0) - 180.0
 }
 

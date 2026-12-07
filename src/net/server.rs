@@ -171,6 +171,7 @@ impl Remote {
                         input.reload |= skipped.reload;
                         input.gun |= skipped.gun;
                         input.grenade |= skipped.grenade;
+                        input.firemode |= skipped.firemode;
                         input.toggle_culling |= skipped.toggle_culling;
                     }
                 }

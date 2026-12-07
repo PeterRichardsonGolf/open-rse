@@ -24,6 +24,8 @@ pub struct Cvar<T> {
     pub kind: Kind<T>,
     // Runs after the value changes. It can return a line to show.
     pub hook: Option<fn(&mut T) -> Option<String>>,
+    /// The names of an int's values, in order, which the console accepts in place of the number
+    pub choices: &'static [&'static str],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,19 +51,24 @@ impl fmt::Display for Value {
 
 impl<T> Cvar<T> {
     pub fn bool(name: &'static str, description: &'static str, default: bool, get: fn(&mut T) -> &mut bool) -> Self {
-        Cvar { name, description, archived: false, kind: Kind::Bool { get, default }, hook: None }
+        Cvar { name, description, archived: false, kind: Kind::Bool { get, default }, hook: None, choices: &[] }
     }
 
     pub fn int(name: &'static str, description: &'static str, default: usize, count: fn(&T) -> usize, get: fn(&mut T) -> &mut usize) -> Self {
-        Cvar { name, description, archived: false, kind: Kind::Int { get, count, default }, hook: None }
+        Cvar { name, description, archived: false, kind: Kind::Int { get, count, default }, hook: None, choices: &[] }
     }
 
     pub fn float(name: &'static str, description: &'static str, default: f32, range: (f32, f32), min_open: bool, get: fn(&mut T) -> &mut f32) -> Self {
-        Cvar { name, description, archived: false, kind: Kind::Float { get, min: range.0, max: range.1, min_open, default }, hook: None }
+        Cvar { name, description, archived: false, kind: Kind::Float { get, min: range.0, max: range.1, min_open, default }, hook: None, choices: &[] }
     }
 
     pub fn archived(mut self) -> Self {
         self.archived = true;
+        self
+    }
+
+    pub fn choices(mut self, names: &'static [&'static str]) -> Self {
+        self.choices = names;
         self
     }
 
@@ -166,7 +173,7 @@ impl<T> Cvars<T> {
             .map(Value::Bool),
             // An int's range can depend on the map, so set checks it. A key bound on one map
             // then still works on another.
-            Kind::Int { .. } => text.parse::<usize>().ok().map(Value::Int),
+            Kind::Int { .. } => text.parse::<usize>().ok().or_else(|| c.choices.iter().position(|n| n.eq_ignore_ascii_case(text))).map(Value::Int),
             Kind::Float { .. } => text.parse::<f32>().ok().map(Value::Float).filter(|v| fits(&c.kind, t, *v)),
         };
         value.ok_or_else(|| c.refuse(t, text))

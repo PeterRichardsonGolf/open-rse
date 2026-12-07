@@ -1,0 +1,22 @@
+# False positives of tools/check_public.sh, one a line: `path:pattern  # reason`.
+# The path is exact; the pattern is a literal piece of the offending line. A line with no reason
+# is ignored. Denylist entries and game assets can never be allowed here.
+# A public push may also carry a ref named as `ref:refs/heads/NAME  # reason`.
+
+# Loopback and bind-any addresses are the networking code's own constants, not anyone's network
+docs/multiplayer.md:127.0.0.1  # loopback address (the machine itself) in a connect example or test
+scripts/mp.sh:127.0.0.1  # loopback address (the machine itself) in a connect example or test
+scripts/net-test.sh:127.0.0.1  # loopback address (the machine itself) in a connect example or test
+scripts/team-test.sh:127.0.0.1  # loopback address (the machine itself) in a connect example or test
+src/bin/rrbot.rs:127.0.0.1  # loopback address (the machine itself) in a connect example or test
+src/net/link.rs:127.0.0.1  # loopback address (the machine itself) in a connect example or test
+src/session.rs:127.0.0.1  # loopback address (the machine itself) in a connect example or test
+tests/host.rs:127.0.0.1  # loopback address (the machine itself) in a connect example or test
+src/bin/rrbot.rs:0.0.0.0  # bind-any address for a local UDP socket
+src/bin/rrsrv.rs:0.0.0.0  # bind-any address for a local UDP socket
+src/net/link.rs:0.0.0.0  # bind-any address for a local UDP socket
+src/session.rs:0.0.0.0  # bind-any address for a local UDP socket
+tests/host.rs:0.0.0.0  # bind-any address for a local UDP socket
+scripts/team-test.sh:--host your  # prose: the --host flag followed by an English word
+scripts/team-test.sh:--host needs  # prose: the --host flag followed by an English word
+src/bin/rrlab.rs:hits(&f.lan)  # a struct field named lan, not a host name

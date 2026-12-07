@@ -18,7 +18,8 @@
 //!   characters). Chunks are 47 or 79 bytes apart, in a header not worked out,
 //!   so they are found by the tag and the path.
 //! - A chunk, from the end of its path: a 0x72-byte material header (its
-//!   first `u32` is 3, or 4 for the blended `.tga` materials), then `u32 V`
+//!   first `u32` is 3, or 4 for a blended material: the goggles' lenses and
+//!   every `.tga`, drawn with their texture's alpha), then `u32 V`
 //!   (the part's vertex count), `V` RGBA colors of four `f32`, `u32 1`, `V`
 //!   UV pairs of `f32`; the same three again (the same UVs in every file);
 //!   `V` unit normals of three `f32`; `u32 T`, `T` face planes (normal and
@@ -53,6 +54,9 @@ pub struct Part {
     /// to `triangles`. Per corner like the UVs: where a part meets another at a
     /// crease, each side has its own.
     pub corner_normals: Vec<[[f32; 3]; 3]>,
+    /// Drawn see-through with its texture's alpha, as the material header says (its first
+    /// `u32` is 4). The goggles' lenses are such a part, under a `.BMP` name as often as a `.tga`.
+    pub blend: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -253,10 +257,13 @@ pub fn parse(d: &[u8]) -> Result<Crp> {
 
 /// The bytes between a chunk's texture path and its vertex count
 const CHUNK_HEADER: usize = 0x72;
+/// The first `u32` of a blended material's header (an opaque one's is 3)
+const BLENDED: u32 = 4;
 
 /// Read a material chunk from `at`, just past its texture path (see the layout above).
 /// `vertex_count` is the model's, which the triangles index.
 fn read_chunk(d: &[u8], at: usize, material: String, vertex_count: usize) -> Result<Part> {
+    let blend = u32_at(d, at)? == BLENDED;
     let mut o = at + CHUNK_HEADER;
     let v = u32_at(d, o)? as usize;
     ensure!((1..20000).contains(&v), "implausible part vertex count {v}");
@@ -295,7 +302,7 @@ fn read_chunk(d: &[u8], at: usize, material: String, vertex_count: usize) -> Res
         corner_uvs.push(l.map(|i| uvs[i]));
         corner_normals.push(l.map(|i| normals[i]));
     }
-    Ok(Part { material, triangles, corner_uvs, corner_normals })
+    Ok(Part { material, triangles, corner_uvs, corner_normals, blend })
 }
 
 /// A length-prefixed, NUL-terminated printable ASCII string at `o`
@@ -407,6 +414,21 @@ mod tests {
             }
         }
         assert!(out as f32 > 0.9 * corners as f32, "{out} of {corners} corners face out");
+    }
+
+    // The grey uniform's goggles are `hrt_m_glass.BMP`, a .BMP name, yet blended: their
+    // material header says so (4), and their texture has the alpha that makes the lens clear
+    #[test]
+    fn the_goggles_lens_is_the_one_blended_part() {
+        let p = Path::new("data/character/team_hrt/grey_M_a.CRP");
+        if !p.exists() {
+            eprintln!("skipping: {} not found", p.display());
+            return;
+        }
+        let c = read(p).expect("CRP parses");
+        let blended: Vec<&str> = c.parts.iter().filter(|p| p.blend).map(|p| p.material.as_str()).collect();
+        assert_eq!(blended, ["hrt_m_glass.BMP"]);
+        assert!(c.parts.iter().any(|p| p.material.eq_ignore_ascii_case("hrt_face.bmp") && !p.blend));
     }
 
     #[test]

@@ -117,7 +117,7 @@ mod tests {
         sim.npcs[0].pos[0] += 500.0;
         sim.add_player([0.0; 3]);
         let by = sim.occupant(0);
-        sim.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade::thrown([0.0; 3], [0.0, 1.0, 0.0], 0.5, [0.0; 3]), owner: 0, by, side: None });
+        sim.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade::thrown([0.0; 3], [0.0, 1.0, 0.0], 0.5, [0.0; 3]), owner: 0, by, side: None, def: None });
 
         sim.new_round(5);
         assert!(sim.broken_at.iter().all(Option::is_none));
@@ -133,5 +133,30 @@ mod tests {
         crate::net::proto::Snapshot::capture(&sim, 10, 0, 0).apply(&mut client, 0);
         assert!(client.broken_at[0].is_none());
         assert!(to_pane(&client).is_some_and(|d| (d - 20.0).abs() < 1.0), "the client's pane is not back");
+    }
+
+    #[test]
+    fn a_clients_copy_of_a_thrown_flashbang_and_smoke_grenade_is_not_a_frag() {
+        let map = "data/map/rm19/rm19.map";
+        let Some(mission) = crate::mission::find(Path::new(map), crate::mission::Difficulty::Medium) else { return };
+        let setup = Setup {
+            map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(),
+            magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0, seed: 99, culling: true, pvp: true,
+            friendly_fire: true, respawn: false, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
+        };
+        let mut server = build_sim(&setup).unwrap();
+        server.add_player([0.0; 3]);
+        let by = server.occupant(0);
+        for def in [None, Some(crate::equipment::GrenadeDef::flashbang()), Some(crate::equipment::GrenadeDef::smoke())] {
+            server.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade::thrown([0.0; 3], [0.0, 1.0, 0.0], 0.5, [0.0; 3]), owner: 0, by, side: None, def: def.map(std::rc::Rc::new) });
+        }
+        let mut client = build_sim(&setup).unwrap();
+        client.add_player([0.0; 3]);
+        let snap = crate::net::proto::Snapshot::capture(&server, 10, 0, 0);
+        snap.apply(&mut client, 0);
+        let models: Vec<String> = client.thrown.iter().map(|t| t.def.as_ref().map_or("grenade.sob".to_string(), |d| d.model.clone())).collect();
+        assert_eq!(models, ["grenade.sob", "flashbang.sob", "rsw_smokegrenade.qob"]);
+        // ...and what a frame of the snapshot says it is, for drawing
+        assert_eq!(snap.thrown.iter().map(|t| t.kind).collect::<Vec<_>>(), [0, 1, 2]);
     }
 }

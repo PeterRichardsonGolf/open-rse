@@ -116,7 +116,7 @@ fn a_kill_is_named_as_it_was_though_the_watcher_missed_the_killer_and_the_slot_h
     let sim = &mut game.server.sim;
     let by = sim.occupant(t);
     let at = sim.players[v].player.pos;
-    sim.thrown.push(Thrown { grenade: crate::grenade::Grenade { pos: [at[0], at[1] + 100.0, at[2]], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: t, by, side: Some(Side::Blue) });
+    sim.thrown.push(Thrown { grenade: crate::grenade::Grenade { pos: [at[0], at[1] + 100.0, at[2]], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: t, by, side: Some(Side::Blue), def: None });
     game.run(0.2);
     leave(&mut game, thrower);
     game.run(0.2);

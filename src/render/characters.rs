@@ -2,7 +2,7 @@
 //! the dead, and the grenades in the air.
 
 use std::collections::HashMap;
-use rogue_reborn::{blastlight, body, casings, combat, crp, map, motion, sim};
+use rogue_reborn::{blastlight, body, equipment, casings, combat, crp, map, motion, sim};
 use rogue_reborn::lighting::CharacterLight;
 use rogue_reborn::net::animation::Doing;
 use rogue_reborn::net::client::{Frame, Seen};
@@ -13,6 +13,7 @@ use crate::args::Args;
 use crate::opengl::*;
 use crate::player::{BodyKey, BodyState};
 use crate::render::assets::{Assets, Uniform};
+use crate::render::shadows::{Lamp, Shadows};
 use crate::render::draw::{CharacterArrays, FlashSpot, WeaponDraw, draw_character, draw_weapon};
 use crate::render::world::WorldDrawn;
 use crate::scene::{NPC_OWNERS, Scene};
@@ -25,12 +26,14 @@ use crate::view::PlayerView;
 pub struct FrameOutput {
     pub flash_spots: Vec<FlashSpot>,
     pub casing_spots: Vec<(usize, casings::Ejector, [f32; 16])>,
+    /// What the frame drew, for the test run's behaviour checks
+    pub drawn: rogue_reborn::drawn::Drawn,
     flash_rng: u64,
 }
 
 impl FrameOutput {
     pub fn new() -> FrameOutput {
-        FrameOutput { flash_spots: Vec::new(), casing_spots: Vec::new(), flash_rng: 0x9E37_79B9_7F4A_7C15u64 }
+        FrameOutput { flash_spots: Vec::new(), casing_spots: Vec::new(), drawn: Default::default(), flash_rng: 0x9E37_79B9_7F4A_7C15u64 }
     }
 
     pub fn flash_roll(&mut self) -> f32 {
@@ -66,6 +69,17 @@ struct Stage<'a> {
     pass: &'a CharacterPass<'a>,
     blast_lights: &'a [blastlight::BlastLight],
     casing_pending: &'a HashMap<usize, u32>,
+    shadows: &'a Shadows,
+}
+
+// The keys of the characters' lights: a player's is its slot, and the rest start here, so that no
+// two characters share a fade
+const NPC_LIGHTS: u32 = 1000;
+const CORPSE_LIGHTS: u32 = 2000;
+const GHOST_LIGHTS: u32 = 3000;
+
+fn owner_key(slot: usize) -> u32 {
+    GHOST_LIGHTS + slot as u32
 }
 
 // What one posed body is doing, as `Stage::draw_body` draws it
@@ -106,6 +120,7 @@ fn room_light(lighting: &rogue_reborn::lighting::Lighting, level: &map::Map, vis
 
 /// The light on a character standing at `feet`: its room is found just above the floor, and
 /// the light is weighed at the chest
+#[cfg_attr(not(feature = "viewmodel"), allow(dead_code))]
 pub fn standing_light(lighting: &rogue_reborn::lighting::Lighting, level: &map::Map, visibility: &rogue_reborn::visibility::Visibility, feet: [f32; 3]) -> CharacterLight {
     room_light(lighting, level, visibility, [feet[0], feet[1] + 10.0, feet[2]], [feet[0], feet[1] + 100.0, feet[2]])
 }
@@ -119,12 +134,67 @@ fn dress<'a>(side: Option<sim::Side>, sides: &'a [Option<Uniform>], model: &'a c
     }
 }
 
+/// The plan's uniform the player in `slot` wears, as drawn: its body's index, model, corners,
+/// textures and rig. None for a player the plan does not dress.
+fn worn<'a>(chars: &'a Characters, assets: &'a Assets, slot: usize) -> Option<(usize, &'a crp::Crp, &'a CharacterArrays, &'a [Option<u32>], &'a Rig)> {
+    let &b = chars.worn.get(&slot)?;
+    let body = chars.bodies.get(b)?;
+    let (arrays, textures) = assets.body_draws.get(b)?;
+    Some((b, &body.model, arrays, textures.as_slice(), body.rig.as_ref()?))
+}
+
+/// A pose of the players' skeleton `players` made again on another one, `own`, a uniform's of
+/// another build: the same rotations, the hips raised or lowered by the difference of their
+/// heights so the feet stay on the floor. The pose comes back twice: in `own`'s order of bones,
+/// for its skin, and in `players`' order, for what holds the gun and casts the shadow.
+fn pose_on(own: &rogue_reborn::skeleton::Skeleton, players: &rogue_reborn::skeleton::Skeleton, root_y: f32, rotations: &[[f32; 4]]) -> (Vec<rogue_reborn::skeleton::Transform>, Vec<rogue_reborn::skeleton::Transform>) {
+    let hips = |s: &rogue_reborn::skeleton::Skeleton| s.bones.iter().find(|b| b.parent.is_none()).map_or(0.0, |b| b.bind_pos[1]);
+    let posed = own.pose([0.0, root_y + hips(own) - hips(players), 0.0], rotations);
+    let fallback = players.pose([0.0, root_y, 0.0], rotations);
+    let mapped = players.bones.iter().enumerate()
+        .map(|(i, b)| own.bones.iter().position(|o| o.name == b.name).map_or(fallback[i], |o| posed[o]))
+        .collect();
+    (posed, mapped)
+}
+
+/// The face and build of the player in `slot`: the plan's actor for them, or else one of the
+/// actors dealt out in turn
+fn look_of(assets: &Assets, slot: usize) -> ((Option<u32>, Option<u32>), [f32; 3]) {
+    match assets.player_looks.get(&slot) {
+        Some(l) => (l.face, l.scale),
+        None => {
+            let n = assets.actors.len().max(1);
+            (assets.face_textures.get(slot % n).copied().unwrap_or((None, None)), assets.actors.get(slot % n).map_or([1.0; 3], |a| a.scale))
+        }
+    }
+}
+
 /// The flinch a living player's latest wound plays at `now`, while it lasts
 fn flinch_at<'a>(chars: &'a Characters, p: &sim::PlayerState, now: f32) -> Option<(&'a motion::Motion, f32, f32)> {
     let hit = p.hit.filter(|_| p.respawn_at.is_none())?;
     let m = chars.motions.get(hit.motion)?;
     let frame = (now - hit.start) * 30.0;
     (0.0..m.frames as f32).contains(&frame).then_some((m, frame, hit.start))
+}
+
+/// The least light a grenade in the air is drawn in
+const FLIGHT_LIGHT_MIN: f32 = 0.85;
+
+/// The climbing cycle a player on a ladder plays, as a whole-body motion: `cl_up` or `cl_dn`
+/// at the frame that matches how high the feet are (the original's cycle travels
+/// `ladder::UNITS_PER_FRAME` a frame), so the hands and feet go as far as the body does
+fn climb_at<'a>(chars: &'a Characters, p: &sim::PlayerState, now: f32) -> Option<(&'a motion::Motion, f32, f32)> {
+    let on = p.ladder.filter(|on| rogue_reborn::ladder::climbing_pose(on.phase, now))?;
+    let m = chars.motions.get(if on.going_up { "cl_up" } else { "cl_dn" })?;
+    let frame = rogue_reborn::ladder::climb_frame(p.player.pos[1], on.going_up, m.frames.max(1) as f32);
+    Some((m, frame, if on.going_up { 0.0 } else { 1.0 }))
+}
+
+/// The yaw (as the body is drawn: the look's, negated) of a body on a ladder: turned toward the
+/// ladder's face as it mounts, whichever way it looks, and back as it steps off
+fn ladder_yaw(sim: &sim::Sim, p: &sim::PlayerState, yaw_deg: f32, now: f32) -> f32 {
+    let Some((on, l)) = p.ladder.and_then(|on| sim.ladders.get(on.index).map(|l| (on, l))) else { return yaw_deg };
+    rogue_reborn::ladder::blend_yaw(yaw_deg, -rogue_reborn::ladder::face_yaw(l.out), rogue_reborn::ladder::engaged(on.phase, now))
 }
 
 // A flashing gun lights its shooter. With no falloff only the direction matters, so the
@@ -145,6 +215,10 @@ impl Stage<'_> {
 
     // The light of a blast on a character standing at `feet`: nothing when there is none
     fn glow_on(&self, feet: [f32; 3]) -> [f32; 3] {
+        // Night vision draws everything fullbright: no light is added or taken
+        if self.pass.toggles.night {
+            return [0.0; 3];
+        }
         let sim = self.pass.sim;
         let mut sum = [0.0f32; 3];
         let chest = [feet[0], feet[1] + 100.0, feet[2]];
@@ -164,8 +238,46 @@ impl Stage<'_> {
 
     // The level's light on a character standing at `feet`, turned `yaw` and scaled, in its own
     // space: its room's ambient light and strongest lights. None with --flat-light.
-    fn lit_at(&self, feet: [f32; 3], yaw: f32, scale: [f32; 3]) -> Option<CharacterLight> {
-        Some(standing_light(self.pass.session.lighting.as_ref()?, self.pass.level, &self.pass.sim.visibility, feet).local(feet, yaw, scale))
+    fn lit_at(&self, key: u32, feet: [f32; 3], yaw: f32, scale: [f32; 3]) -> Option<CharacterLight> {
+        self.lit_from(key, feet, feet, yaw, scale)
+    }
+
+    // The light of the room at `room_at`, on a character at `feet`: a climber takes the room at the
+    // ladder's foot all the way up, as the rooms of a ladder up a wall overlap and the light would
+    // jump at each change of room
+    fn lit_from(&self, key: u32, room_at: [f32; 3], feet: [f32; 3], yaw: f32, scale: [f32; 3]) -> Option<CharacterLight> {
+        // Night vision is fullbright: no room light on anyone in it, so none darkens them
+        if self.pass.toggles.night {
+            return None;
+        }
+        let lighting = self.pass.session.lighting.as_ref()?;
+        let room = self.pass.level.rooms.locate([room_at[0], room_at[1] + 10.0, room_at[2]], None).and_then(|i| self.pass.sim.visibility.number_of(i));
+        Some(lighting.character_keyed(key, room, [feet[0], feet[1] + 100.0, feet[2]]).local(feet, yaw, scale))
+    }
+
+    // The foot shadow under the character `key`, whose skeleton is posed as `pose` (in its own
+    // space), standing at `feet`, turned `yaw` and scaled. It is drawn in the level's space, so
+    // outside the character's own matrix, and from the character's first light. It is the
+    // `character_shadows` setting's.
+    fn shadow(&self, key: u32, skeleton: &rogue_reborn::skeleton::Skeleton, pose: &[rogue_reborn::skeleton::Transform], feet: [f32; 3], yaw: f32, scale: [f32; 3], lit: Option<&CharacterLight>) {
+        let CharacterPass { toggles, sim, step_dt, .. } = *self.pass;
+        if !toggles.character_shadows || !toggles.textured || toggles.night {
+            return;
+        }
+        let bone = |name: &str| skeleton.bones.iter().position(|b| b.name == name).and_then(|i| pose.get(i)).map(|t| t.pos);
+        let (Some(left), Some(right), Some(upper)) = (bone("LeftFoot"), bone("RightFoot"), bone("Chest")) else { return };
+        let (s, c) = yaw.to_radians().sin_cos();
+        // glRotatef(yaw, 0, 1, 0) after glScalef: x' = x c + z s, z' = -x s + z c
+        let world = |p: [f32; 3]| {
+            let p = [p[0] * scale[0], p[1] * scale[1], p[2] * scale[2]];
+            [feet[0] + p[0] * c + p[2] * s, feet[1] + p[1], feet[2] - p[0] * s + p[2] * c]
+        };
+        let on_floor = |p: [f32; 3]| {
+            let w = world(p);
+            [w[0], sim.world.ground_at(w[0], w[2], feet[1] + 60.0).unwrap_or(feet[1]), w[2]]
+        };
+        let lamp = lit.and_then(|l| l.first_light).map(|(position, range)| Lamp { position, range });
+        self.shadows.draw(key, [on_floor(left), on_floor(right)], world(upper), lamp, step_dt);
     }
 
     fn note_flash(&self, wd: &WeaponDraw, out: &mut FrameOutput) {
@@ -199,9 +311,11 @@ impl Stage<'_> {
                     }
                     None => spot,
                 };
+                out.drawn.candidate(sim, self.pass.me, NPC_LIGHTS + i as u32, [spot.pos[0], spot.floor, spot.pos[2]]);
                 if !self.shown([spot.pos[0], spot.floor, spot.pos[2]]) {
                     continue;
                 }
+                out.drawn.character(NPC_LIGHTS + i as u32);
                 let idle = args.anim_frame.unwrap_or_else(|| game_time * args.anim_fps.unwrap_or(30.0) + spot.stagger * 9.0);
                 let (model, arrays, textures) = match spot.body.and_then(|b| chars.bodies.get(b).zip(assets.body_draws.get(b))) {
                     Some((b, (arrays, textures))) => (&b.model, arrays, textures.as_slice()),
@@ -227,7 +341,7 @@ impl Stage<'_> {
                 });
                 let held = spot.weapon.and_then(|w| assets.held_draws.get(w)).and_then(Option::as_ref);
                 let glowing = npc_flash.get(i).copied().unwrap_or(false) && held.is_some_and(|w| w.flash_scale > 0.0) && !spot.health.is_dead();
-                let lit = flashing(self.lit_at([spot.pos[0], y, spot.pos[2]], spot.yaw, spot.scale), glowing);
+                let lit = flashing(self.lit_at(NPC_LIGHTS + i as u32, [spot.pos[0], y, spot.pos[2]], spot.yaw, spot.scale), glowing && toggles.dynamic_blast_light);
                 draw_character(model, arrays, verts, &turns, textures, face, toggles.textured, self.glow_on([spot.pos[0], y, spot.pos[2]]), lit.as_ref());
                 // Their weapon in the right hand, as the players hold theirs, or on the
                 // floor once they have dropped it dying
@@ -254,6 +368,10 @@ impl Stage<'_> {
                     glPopMatrix();
                 }
                 glPopMatrix();
+                // The dead have no shadow
+                if let (Some(bones), Some(rig), false) = (&bones, chars.body(spot).1, spot.health.is_dead()) {
+                    self.shadow(NPC_LIGHTS + i as u32, &rig.skeleton, bones, [spot.pos[0], y, spot.pos[2]], spot.yaw, spot.scale, lit.as_ref());
+                }
             }
             glColor4f(1.0, 1.0, 1.0, 1.0);
         }
@@ -262,8 +380,14 @@ impl Stage<'_> {
     // How a posed body is drawn, for the other players and for the player's own
     // `body` is what the drawing remembers of this body from frame to frame.
     fn draw_body(&self, chars: &Characters, d: BodyDraw, body: &mut BodyState, out: &mut FrameOutput) -> bool {
-        let CharacterPass { assets, toggles, game_time, player_ejector, .. } = *self.pass;
+        let CharacterPass { assets, toggles, game_time, player_ejector, sim, .. } = *self.pass;
         let BodyDraw { side, movement, frame, feet, yaw_deg, scale, face, hand, grenade, flash, owner, reloading, firing, crouched, limp, hip_turn, flinch, peek } = d;
+        out.drawn.character(owner_key(owner));
+        // Each player's gun ejects its own casings
+        let player_ejector = match sim.players.get(owner).filter(|_| owner < crate::scene::NPC_OWNERS).and_then(|p| p.arms.weapon()).and_then(|w| assets.carried.get(&w.model)) {
+            Some(c) => c.ejector.as_ref(),
+            None => player_ejector,
+        };
         let Some(Rig { skeleton: skel, skin }) = &chars.rig else { return false };
         let moving = assets.player_motions.moving(movement, peek, flinch.is_some());
         // Crouching down or standing up plays in place, at its own pace; moving cuts it short
@@ -287,10 +411,20 @@ impl Stage<'_> {
         let ease = if raising { 0.0 } else { motion::CROSSFADE_SECONDS };
         let key = BodyKey { movement, reload: reloading.map(|r| r.empty), aiming, crouched, changing: changing.is_some(), flinch: flinch.map(|f| f.2.to_bits()), shuffle: shuffle.filter(|_| shuffling).map(|s| s.2.to_bits()), peek: peeking };
         body.fade.apply(key, game_time, ease, &mut root, &mut rots);
-        let pose = skel.pose([0.0, root[1], 0.0], &rots);
-        let (model, arrays, textures, worn) = dress(side, &assets.side_dress, &chars.model, &assets.character_arrays, &assets.part_textures, Some(skin));
-        let verts = worn.unwrap_or(skin).apply(&pose);
-        let turns = worn.unwrap_or(skin).turns(&pose);
+        let (model, arrays, textures, worn_skin, own_pose, pose) = match worn(chars, assets, owner) {
+            // The plan's uniform, posed on its own skeleton
+            Some((_, model, arrays, textures, rig)) => {
+                let (own, mapped) = pose_on(&rig.skeleton, skel, root[1], &rots);
+                (model, arrays, textures, Some(&rig.skin), Some(own), mapped)
+            }
+            None => {
+                let (model, arrays, textures, worn) = dress(side, &assets.side_dress, &chars.model, &assets.character_arrays, &assets.part_textures, Some(skin));
+                (model, arrays, textures, worn, None, skel.pose([0.0, root[1], 0.0], &rots))
+            }
+        };
+        let skin_pose = own_pose.as_ref().unwrap_or(&pose);
+        let verts = worn_skin.unwrap_or(skin).apply(skin_pose);
+        let turns = worn_skin.unwrap_or(skin).turns(skin_pose);
         unsafe {
             glPushMatrix();
             glTranslatef(feet[0], feet[1], feet[2]);
@@ -298,7 +432,10 @@ impl Stage<'_> {
             glRotatef(yaw_deg, 0.0, 1.0, 0.0);
             glScalef(scale[0], scale[1], scale[2]);
             let glowing = flash && hand.and_then(Option::as_ref).is_some_and(|w| w.flash_scale > 0.0);
-            let lit = flashing(self.lit_at(feet, yaw_deg, scale), glowing);
+            let room_at = sim.players.get(owner).filter(|_| owner < crate::scene::NPC_OWNERS).and_then(|p| p.ladder).and_then(|on| sim.ladders.get(on.index)).map_or(feet, |l| l.stand(l.bottom, 0.0));
+            let lit = flashing(self.lit_from(owner as u32, room_at, feet, yaw_deg, scale), glowing && toggles.dynamic_blast_light);
+            // The yaw it is drawn at, read from the matrix after every adjustment of it
+            out.drawn.body_matrix(owner, &crate::render::seen::current_modelview());
             draw_character(model, arrays, &verts, &turns, textures, face, toggles.textured, self.glow_on(feet), lit.as_ref());
             // What bullets hit (B): the players' model posed alike, whatever the uniform,
             // outlined over it
@@ -339,6 +476,7 @@ impl Stage<'_> {
             }
             glPopMatrix();
             glColor4f(1.0, 1.0, 1.0, 1.0);
+            self.shadow(owner as u32, skel, &pose, feet, yaw_deg, scale, lit.as_ref());
         }
         true
     }
@@ -354,10 +492,17 @@ impl Stage<'_> {
             let view_time = view.map_or(game_time, |v| v.time);
             // Not the one watched, through whose eyes the view is
             for &Seen { slot, feet: pos, look, dead, crouched, peek, .. } in others.iter().filter(|s| s.slot != me && Some(s.slot) != watched_body) {
-                let visible = self.shown(pos);
+                out.drawn.candidate(sim, me, owner_key(slot), pos);
                 let p = &sim.players[slot];
+                // A body on a ladder spans rooms that overlap outdoors (cl01's ladder is held by room 1 at its foot
+                // and by 107 up the middle, and only 1 is drawn): it shows if any room it or the ladder's ends touch does
+                let visible = match p.ladder.and_then(|on| sim.ladders.get(on.index)) {
+                    Some(l) => self.pass.drawn.shows_in(&l.climber_rooms(&sim.visibility, self.pass.level, pos)),
+                    None => self.shown(pos),
+                };
                 let yaw = sim::dequantize(look.0);
-                let face = (!assets.actors.is_empty()).then(|| assets.face_textures[slot % assets.actors.len()].0).flatten();
+                let (faces, scale) = look_of(assets, slot);
+                let face = faces.0;
                 if dead.is_none() {
                     let doing = Doing {
                         throwing: p.throw.map(|t| (game_time - t.start) / sim::THROW_SECONDS),
@@ -371,14 +516,17 @@ impl Stage<'_> {
                     let limp = p.leg_wounds > 0;
                     let frames = |m: Movement| assets.player_motions.get(m, doing.crouched, limp).map_or(1, |m| m.frames.max(1)) as f32;
                     let (movement, frame) = remote_anim.update(slot, pos, yaw, step_dt, doing, frames, args.speed_scale.unwrap_or(1.0), args.anim_scale.unwrap_or(1.0));
-                    let scale = assets.actors.get(slot % assets.actors.len().max(1)).map_or([1.0; 3], |a| a.scale);
-                    let hand = if p.equipped_grenade { p.throw.is_none_or(|t| !t.thrown).then_some(&assets.grenade_draw) } else { Some(&assets.weapon_draw) };
-                    let flash = player_flash[slot];
+                    let climb = climb_at(chars, p, game_time);
+                    // The climbing motion is the whole body's: never the legs of a run under it
+                    let movement = if climb.is_some() { Movement::Idle } else { movement };
+                    // On a ladder both hands are on it: the gun is stowed
+                    let hand = if climb.is_some() { None } else if p.equipped_grenade { p.throw.is_none_or(|t| !t.thrown).then(|| assets.grenade_in_hand(p)) } else { Some(assets.draw_in_hand(p)) };
+                    let flash = player_flash[slot] && climb.is_none();
                     // Hidden, the animation still follows them
-                    let flinch = flinch_at(chars, p, view_time);
+                    let flinch = climb.or_else(|| flinch_at(chars, p, view_time));
                     let hip_turn = remote_anim.hip_turn(slot, yaw);
                     let body = BodyDraw {
-                        side: p.side, movement, frame, feet: pos, yaw_deg: -yaw, scale, face, hand, grenade: p.equipped_grenade, flash, owner: slot,
+                        side: p.side, movement, frame, feet: pos, yaw_deg: ladder_yaw(sim, p, -yaw, game_time), scale, face, hand, grenade: p.equipped_grenade, flash, owner: slot,
                         reloading: doing.reloading, firing: doing.firing, crouched: doing.crouched, limp, hip_turn, flinch, peek,
                     };
                     if !visible || self.draw_body(chars, body, bodies.entry(slot).or_default(), out) {
@@ -393,6 +541,7 @@ impl Stage<'_> {
                 if !visible {
                     continue;
                 }
+                out.drawn.character(owner_key(slot));
                 // Without the player animations: a character, idling where they are
                 let ghost = Npc {
                     health: combat::Health::new(),
@@ -404,13 +553,17 @@ impl Stage<'_> {
                     ..Npc::default()
                 };
                 let idle = game_time * 30.0 + ghost.stagger * 9.0;
-                let (model, arrays, textures, skin) = dress(p.side, &assets.side_dress, &chars.model, &assets.character_arrays, &assets.part_textures, chars.rig.as_ref().map(|r| &r.skin));
+                let ghost = Npc { body: worn(chars, assets, slot).map(|w| w.0), ..ghost };
+                let (model, arrays, textures, skin) = match worn(chars, assets, slot) {
+                    Some((_, model, arrays, textures, rig)) => (model, arrays, textures, Some(&rig.skin)),
+                    None => dress(p.side, &assets.side_dress, &chars.model, &assets.character_arrays, &assets.part_textures, chars.rig.as_ref().map(|r| &r.skin)),
+                };
                 let (posed, turns) = chars.bones(&ghost, view_time, idle).zip(skin).map(|(b, s)| (s.apply(&b), s.turns(&b))).unwrap_or_default();
                 let verts: &[[f32; 3]] = if posed.is_empty() { &model.vertices } else { &posed };
                 glPushMatrix();
                 glTranslatef(ghost.pos[0], ghost.pos[1], ghost.pos[2]);
                 glRotatef(ghost.yaw, 0.0, 1.0, 0.0);
-                let lit = self.lit_at(ghost.pos, ghost.yaw, ghost.scale);
+                let lit = self.lit_at(owner_key(slot), ghost.pos, ghost.yaw, ghost.scale);
                 draw_character(model, arrays, verts, &turns, textures, face, toggles.textured, self.glow_on(ghost.pos), lit.as_ref());
                 glPopMatrix();
             }
@@ -424,17 +577,20 @@ impl Stage<'_> {
         let (true, true, Some(chars)) = (toggles.first_person, toggles.third_person, &sim.characters) else { return };
         let clock = if timing.fixed_step { game_time as f32 } else { timing.start_time.elapsed().as_secs_f32() };
         let blinking = args.eyes_closed || (toggles.blink_enabled && clock % 4.0 < 0.15);
-        let face = (!assets.actors.is_empty()).then(|| assets.face_textures[0]).and_then(|(main, blink)| {
-            if blinking { blink.or(main) } else { main }
-        });
-        let scale = assets.actors.first().map_or([1.0; 3], |a| a.scale);
+        // The plan's operative's own face and build, else the first actor's
+        let ((main, blink), scale) = match assets.player_looks.get(&me) {
+            Some(l) => (l.face, l.scale),
+            None => (assets.face_textures.first().copied().unwrap_or((None, None)), assets.actors.first().map_or([1.0; 3], |a| a.scale)),
+        };
+        let face = if blinking { blink.or(main) } else { main };
         let mine = &sim.players[me];
-        let hand = if mine.equipped_grenade { mine.throw.is_none_or(|t| !t.thrown).then_some(&assets.grenade_draw) } else { Some(&assets.weapon_draw) };
-        let flash = player_flash[me];
+        let climb = climb_at(chars, mine, game_time);
+        let hand = if climb.is_some() { None } else if mine.equipped_grenade { mine.throw.is_none_or(|t| !t.thrown).then(|| assets.grenade_in_hand(mine)) } else { Some(assets.draw_in_hand(mine)) };
+        let flash = player_flash[me] && climb.is_none();
         if mine.respawn_at.is_none() {
-            let flinch = flinch_at(chars, mine, game_time);
+            let flinch = climb.or_else(|| flinch_at(chars, mine, game_time));
             let body = BodyDraw {
-                side: mine.side, movement: pview.movement, frame: pview.player_frame, feet: draw_feet, yaw_deg: -pview.camera.yaw, scale, face, hand,
+                side: mine.side, movement: if climb.is_some() { Movement::Idle } else { pview.movement }, frame: pview.player_frame, feet: draw_feet, yaw_deg: ladder_yaw(sim, mine, -pview.camera.yaw, game_time), scale, face, hand,
                 grenade: mine.equipped_grenade, flash, owner: me, reloading: mine.reloading(game_time), firing: sim.firing(me), crouched: mine.player.crouched,
                 limp: mine.leg_wounds > 0, hip_turn: pview.player_hip_turn, flinch, peek: mine.peek,
             };
@@ -475,16 +631,21 @@ impl Stage<'_> {
                 if (slot == me && !(toggles.first_person && toggles.third_person)) || now < *start || !self.shown(body.pos) {
                     continue;
                 }
-                let face = (!assets.actors.is_empty()).then(|| assets.face_textures[slot % assets.actors.len()].0).flatten();
+                let face = look_of(assets, slot).0.0;
                 let side = sim.players.get(slot).and_then(|p| p.side);
-                let (model, arrays, textures, skin) = dress(side, &assets.side_dress, &chars.model, &assets.character_arrays, &assets.part_textures, chars.rig.as_ref().map(|r| &r.skin));
-                let (posed, turns) = chars.bones(body, now, 0.0).zip(skin).map(|(b, s)| (s.apply(&b), s.turns(&b))).unwrap_or_default();
+                let (model, arrays, textures, skin) = match worn(chars, assets, slot) {
+                    Some((_, model, arrays, textures, rig)) => (model, arrays, textures, Some(&rig.skin)),
+                    None => dress(side, &assets.side_dress, &chars.model, &assets.character_arrays, &assets.part_textures, chars.rig.as_ref().map(|r| &r.skin)),
+                };
+                // Fallen in the plan's uniform, on its own skeleton
+                let dressed = worn(chars, assets, slot).map(|w| Npc { body: Some(w.0), ..body.clone() });
+                let (posed, turns) = chars.bones(dressed.as_ref().unwrap_or(body), now, 0.0).zip(skin).map(|(b, s)| (s.apply(&b), s.turns(&b))).unwrap_or_default();
                 let verts: &[[f32; 3]] = if posed.is_empty() { &model.vertices } else { &posed };
                 glPushMatrix();
                 glTranslatef(body.pos[0], body.pos[1], body.pos[2]);
                 glRotatef(body.yaw, 0.0, 1.0, 0.0);
                 glScalef(body.scale[0], body.scale[1], body.scale[2]);
-                let lit = self.lit_at(body.pos, body.yaw, body.scale);
+                let lit = self.lit_at(CORPSE_LIGHTS + slot as u32, body.pos, body.yaw, body.scale);
                 draw_character(model, arrays, verts, &turns, textures, face, toggles.textured, self.glow_on(body.pos), lit.as_ref());
                 glPopMatrix();
             }
@@ -493,21 +654,29 @@ impl Stage<'_> {
     }
 
     // Grenades in the air
-    fn draw_grenades(&self) {
+    fn draw_grenades(&self, out: &mut FrameOutput) {
         let CharacterPass { assets, sim, session, level, toggles, frame: view, .. } = *self.pass;
-        let Some(gd) = &assets.grenade_draw else { return };
-        let flying: Vec<([f32; 3], f32)> = match view {
-            Some(v) => v.grenades.iter().map(|&(_, pos, spin)| (pos, spin)).collect(),
-            None => sim.thrown.iter().map(|t| (t.grenade.pos, t.grenade.spin)).collect(),
+        let frag = equipment::GrenadeDef::frag().model;
+        let flying: Vec<([f32; 3], f32, String)> = match view {
+            // What kind it is, where this game's own sim has the same grenade in the air (a game with a
+            // team draws from a frame of its own sim, and so lists them in the same order)
+            Some(v) => v.grenades.iter().map(|&(_, pos, spin, kind)| (pos, spin, equipment::GrenadeDef::from_wire_kind(kind).model)).collect(),
+            None => sim.thrown.iter().map(|t| (t.grenade.pos, t.grenade.spin, t.def.as_ref().map_or(frag.clone(), |d| d.model.clone()))).collect(),
         };
         unsafe {
-            for (pos, spin) in flying {
+            for (pos, spin, model) in flying {
+                let Some(gd) = assets.grenade_model(&model) else { continue };
+                out.drawn.grenade(pos);
                 glPushMatrix();
                 glTranslatef(pos[0], pos[1], pos[2]);
                 glRotatef(spin, 1.0, 0.3, 0.0);
                 // Model space (forward -Y, up +Z) turned so its length runs the way it spins
+                // A night level's light on a grenade in the air is nearly black: it is kept at least
+                // that bright, so that it can be followed
+                let light = session.lighting.as_ref().filter(|_| !toggles.night).map_or([1.0; 3], |l| room_light(l, level, &sim.visibility, pos, pos).tint).map(|c| c.max(FLIGHT_LIGHT_MIN));
+                // Grenades in the world are always the game's own models: addon models are for the first
+                // person view only
                 glTranslatef(-gd.center[0], -gd.center[1], -gd.center[2]);
-                let light = session.lighting.as_ref().map_or([1.0; 3], |l| room_light(l, level, &sim.visibility, pos, pos).tint);
                 draw_weapon(gd, toggles.textured, light);
                 glPopMatrix();
             }
@@ -519,11 +688,15 @@ impl Stage<'_> {
 /// Draws the characters, the dead and the grenades in the air, noting into `out` where the
 /// muzzle flashes and the casings' guns are
 pub fn draw_characters(pass: &CharacterPass, pview: &PlayerView, scene: &mut Scene, out: &mut FrameOutput) {
-    let Scene { blast_lights, casing_pending, bodies, remote_anim, corpses, .. } = scene;
-    let stage = Stage { pass, blast_lights, casing_pending };
+    let Scene { blast_lights, casing_pending, bodies, remote_anim, corpses, shadows, .. } = scene;
+    shadows.begin_frame();
+    out.drawn.begin(Some(crate::render::seen::current_view()));
+    // Without dynamic_blast_light a blast lights nothing: the original's flashes are sprites
+    let blast_lights: &[blastlight::BlastLight] = if pass.toggles.dynamic_blast_light { blast_lights } else { &[] };
+    let stage = Stage { pass, blast_lights, casing_pending, shadows };
     stage.draw_npcs(out);
     stage.draw_others(remote_anim, bodies, out);
     stage.draw_own(pview, bodies, out);
     stage.draw_corpses(corpses);
-    stage.draw_grenades();
+    stage.draw_grenades(out);
 }

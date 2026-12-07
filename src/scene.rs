@@ -12,6 +12,8 @@ pub const NPC_OWNERS: usize = 1000;
 #[derive(Default)]
 pub struct Scene {
     pub decals: Vec<impact::Decal>,
+    // The pools of blood under the corpses
+    pub pools: rogue_reborn::blood::Pools,
     pub effects: impact::Effects,
     pub blast_lights: Vec<blastlight::BlastLight>,
     // The shards of broken glass fall for a moment afterwards
@@ -27,4 +29,9 @@ pub struct Scene {
     // The bodies of players who died, by slot: when the fall began, and the body falling where
     // they died. It stays after they come back somewhere else.
     pub corpses: HashMap<usize, (f32, Npc)>,
+    // The first-person arms, when the viewmodel_arms setting is on
+    #[cfg(feature = "viewmodel")]
+    pub arms: crate::render::arms::ArmsRender,
+    // The characters' foot shadows (see render/shadows.rs)
+    pub shadows: crate::render::shadows::Shadows,
 }

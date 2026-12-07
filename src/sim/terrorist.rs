@@ -7,14 +7,16 @@
 use std::rc::Rc;
 
 use crate::mission::{Alertness, Condition, Plan, Reaction, Roe, Speed, Stance, Step};
+use crate::plan::Grenade;
+use crate::sim::hearing::{self, LOUD, kind};
 use crate::sim::characters::Gait;
 use crate::sim::aim::{Aim, Gun, Pace};
 
 type V3 = [f32; 3];
 
-/// The normal view angle, the full width (RogueSpear.exe 0x8169f8, set at run time: a guess)
+/// The normal view angle, the full width
 pub const NORMAL_VIEW: f32 = 90.0;
-/// Within this they see a player whichever way they face (0x8169a0, set at run time: a guess)
+/// Within this they see a player whichever way they face
 pub const CLOSE: f32 = 200.0;
 /// Degrees a second they turn toward a target (not read yet: a guess), and faster when they
 /// were already alert
@@ -22,12 +24,12 @@ pub const TURN_RATE: f32 = 180.0;
 pub const ALERT_TURN_RATE: f32 = 270.0;
 /// How long a terrorist standing, squatting or kneeling takes to raise its weapon before it can
 /// fire, easing from waiting into aiming. The original plays this by a blend whose length it
-/// sets at run time (RogueSpear.exe 0x816b14): a guess, to be timed against it.
+/// sets at run time: a guess, to be timed against it.
 pub const RAISE_SECONDS: f32 = 0.5;
 /// The original's motions for standing up with the rifle from leaning and from slouching
 pub const RAISE_MOTIONS: [&str; 2] = ["rmt_llup", "rmt_slup"];
 
-/// Which way the `k`th pellet of a shot along `dir` goes (0x588c70): off it by up to `spread`
+/// Which way the `k`th pellet of a shot along `dir` goes: off it by up to `spread`
 /// in 100 across and up, `u` (each 0 to 1) saying how far, in each quarter round it in turn so
 /// that the pellets spread all round
 pub fn pellet(dir: V3, k: u32, spread: f32, u: [f32; 2]) -> V3 {
@@ -51,8 +53,8 @@ pub struct Arms {
 }
 
 /// The arms a terrorist's weapon gives it, as the original's tables have them for terrorists:
-/// the hold by how the weapon is held (0x5c7f70), firing by its kind (0x5c84c0), and the
-/// reload by how it reloads (0x5c87d0)
+/// the hold by how the weapon is held, firing by its kind, and the
+/// reload by how it reloads
 pub fn arms(w: &crate::weapon::Weapon) -> Arms {
     let hold = match w.hold.as_str() {
         "pistol" | "compact" => ["rwru_p1", "rwrc_p1"],
@@ -83,8 +85,6 @@ pub const HEARD_SECONDS: f32 = 10.0;
 pub const WALK_SPEED: f32 = 244.0;
 pub const RUN_SPEED: f32 = 466.0;
 pub const CREEP_SPEED: f32 = 166.0;
-/// A sound that carries this far is gunfire or a blast, not footsteps or a door
-const LOUD: f32 = 5000.0;
 
 /// A noise a terrorist may hear: footsteps, which do not carry through walls, or any other
 /// sound
@@ -92,9 +92,13 @@ const LOUD: f32 = 5000.0;
 pub enum Noise {
     Footstep,
     Sound,
+    /// A door opening or shutting: heard only along the rooms, as far as `hearing::DOOR_REACH`
+    Door,
+    /// A grenade going off
+    Blast,
 }
 
-/// How sure a terrorist is of a threat, as the mission's triggers grade it (0x61e8d0): the
+/// How sure a terrorist is of a threat, as the mission's triggers grade it: the
 /// worst of the threats it knows of
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Threat {
@@ -110,7 +114,7 @@ pub enum Threat {
     Deadly,
 }
 
-/// A threat a terrorist knows of, and when it last noticed it (the original keeps five, 0x61e680)
+/// A threat a terrorist knows of, and when it last noticed it (the original keeps five)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Known {
     pub sign: Sign,
@@ -132,13 +136,13 @@ pub enum Sign {
 
 /// The most threats a terrorist keeps track of
 const KNOWN: usize = 5;
-/// Heard nearer than this, a threat is Immediate, else Distant (0x61e8d0)
+/// Heard nearer than this, a threat is Immediate, else Distant
 const NEAR_THREAT: f32 = 2000.0;
-/// Seconds a quiet threat is remembered, and any other (0x61ee60; 15 for whatever its method
-/// +0x10 picks out, hostages perhaps)
+/// Seconds a quiet threat is remembered, and any other (15 for a few kinds,
+/// hostages perhaps)
 const FORGET_QUIET: f32 = 5.0;
 const FORGET_THREAT: f32 = 40.0;
-/// Seconds of nothing new after which a suspicious terrorist is bored again (0x61e4b0)
+/// Seconds of nothing new after which a suspicious terrorist is bored again
 const CALM_SECONDS: f32 = 30.0;
 
 /// What a team's members are sure of, which its trigger plans go by: which threat levels and
@@ -147,6 +151,10 @@ const CALM_SECONDS: f32 = 30.0;
 pub struct TeamState {
     pub threats: [bool; 5],
     pub awareness: [bool; 3],
+    /// The kinds of sound any of them has heard (`hearing::kind`), alarms included
+    pub sounds: u8,
+    /// Seconds since the game began, which `Trigger Time` counts
+    pub time: f32,
 }
 
 /// A team's orders from its mission: its plan, the plans it turns to when set off, and the
@@ -156,6 +164,24 @@ pub struct Orders {
     pub plan: Plan,
     pub reactions: Vec<Reaction>,
     pub zones: std::collections::HashMap<u32, Vec<u32>>,
+    /// The mission's objective objects, which `ManipulateObject` works
+    pub objects: std::collections::HashMap<String, crate::mission::Objective>,
+    /// The throws its team has taken on, by the plan (the trigger plan it turned to, if one) and
+    /// the step: one of the team throws each, the rest go on
+    pub claimed: std::cell::RefCell<std::collections::HashSet<(Option<usize>, usize)>>,
+}
+
+/// What the terrorists have done that the rest of the game may want to know of
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tally {
+    /// Grenades they have thrown
+    pub grenades: u32,
+    /// The objects they have worked (`ManipulateObject`): its name, who, and when
+    pub objects: Vec<(String, usize, f32)>,
+    /// How many of those the rules have been told of (see `report_worked_objects`)
+    pub reported: usize,
+    /// Whether a radio call has set off the alarm (`Trigger Sound Alarm`)
+    pub alarm: bool,
 }
 
 /// Seconds a terrorist patrolling its zones stays in each room it comes to (a guess)
@@ -169,14 +195,16 @@ pub enum Place {
     Room(u32),
     /// Where the character it hunts is
     Hunt,
+    /// Stand guard where it is this many seconds, then go on
+    Guard(f32),
 }
 
-/// How far apart a team taking cover stands (0x60a5a0)
+/// How far apart a team taking cover stands
 const COVER_SPACING: f32 = 150.0;
 /// Seconds a hunter that got where its prey is waits before it looks for the way again
 const HUNT_PAUSE: f32 = 1.0;
 
-/// Where the `k`th of a team takes cover at `at`, watching `watch` (0x60a5a0): the first at
+/// Where the `k`th of a team takes cover at `at`, watching `watch`: the first at
 /// `at`, and the others in a wedge behind it, 150 units back and aside for each two, on
 /// alternate sides
 pub fn cover_spot(watch: V3, at: V3, k: usize) -> V3 {
@@ -189,7 +217,7 @@ pub fn cover_spot(watch: V3, at: V3, k: usize) -> V3 {
 }
 
 /// Which way, in degrees, the `k`th of a team of `n` faces taking cover at `at`, watching
-/// `watch` (0x60a5a0): toward it, fanned out by a share of a half turn
+/// `watch`: toward it, fanned out by a share of a half turn
 pub fn cover_yaw(watch: V3, at: V3, k: usize, n: usize) -> f32 {
     let toward = (watch[0] - at[0]).atan2(watch[2] - at[2]).to_degrees();
     let a = 180.0 / (n + 1) as f32;
@@ -205,10 +233,22 @@ pub fn cover_yaw(watch: V3, at: V3, k: usize, n: usize) -> f32 {
     };
     toward + turn
 }
+/// How near a post (to defend, to throw from, an object to work) it counts as being at
+const POST_NEAR: f32 = 150.0;
+/// How near a throw's target an enemy it knows of must be for it to throw at once, seconds it waits
+/// at its post for one before it throws anyway, and seconds it takes to wind up a throw (all ours:
+/// the data has the steps, in an order, and no conditions)
+const THROW_AREA: f32 = 800.0;
+const THROW_WAIT: f32 = 4.0;
+const THROW_WINDUP: f32 = 1.0;
+/// Seconds a terrorist speaks on its radio before the others hear the alarm (a guess)
+const RADIO_SECONDS: f32 = 2.5;
+/// How far from its target a throw may go off for the terrorist to throw it
+const THROW_MISS: f32 = 600.0;
 /// How near a point on its way it must come before it heads for the next
 const ARRIVE: f32 = 30.0;
-/// The highest step up it takes walking, from one tick to the next
-const STEP: f32 = 60.0;
+/// The highest step up it takes walking, from one tick to the next: the original's 61, as the players'
+const STEP: f32 = 61.0;
 
 /// How far a terrorist hears a player's footsteps at a pace: half as far as the original's
 /// sounds carry for an operative with light gear on a hard floor (soundvol.txt's F_TWLEQ and
@@ -241,7 +281,7 @@ const PUSH_SPEED: f32 = 150.0;
 /// Seconds they keep to a target they no longer see
 pub const FORGET: f32 = 5.0;
 /// How near where they face a player must be for them to take aim, in degrees either side:
-/// a fifth of the view (0x5a83e0)
+/// a fifth of the view
 pub const AIM_CONE: f32 = 0.2 * NORMAL_VIEW;
 
 /// What a terrorist knows and holds, which only the game's own copy keeps
@@ -313,14 +353,48 @@ pub struct Mind {
     pub sidearm: Option<(usize, Gun, u32, u32)>,
     /// With nothing left to fire, what it does
     pub spent: Option<Spent>,
-    /// Which of its team it is, whether it is where its plan has it take cover, whether it
-    /// may fire on hostages, and the character it is firing on
+    /// Which of its team it is, whether it is where its plan has it hold (cover, or a post to
+    /// defend or snipe from: it stays), whether it may fire on hostages, and the character it
+    /// is firing on
     pub member: usize,
     pub covering: bool,
     pub engage_hostages: bool,
     pub prey: Option<usize>,
     /// Since when someone has stood in its way
     pub blocked_since: Option<f32>,
+    /// Blinded and deafened by a flashbang until then, and the stance it had before it crouched
+    /// against the glare
+    pub stunned_until: f32,
+    pub stun_stance: Option<Option<Stance>>,
+    /// The frag grenades and flashbangs it carries (its kit's `ex_frag.eq`, `ex_flash.eq`), and
+    /// whether it has a radio
+    pub frags: u32,
+    pub flashes: u32,
+    pub radio: bool,
+    /// The step whose post it has got to (the place a throw is from, an object it works)
+    pub ready_step: Option<usize>,
+    /// How many times it has set out for that post and not got there (held up on the way): the
+    /// third time it does the job where it stands
+    pub tries: u8,
+    /// What it is in the middle of at its post, and since when it has waited there for what
+    /// its step is for
+    pub doing: Option<Doing>,
+    pub wait_since: Option<f32>,
+    /// The kinds of sound it has heard (`hearing::kind`)
+    pub sounds: u8,
+    /// Where it last saw a player, which it goes to when it loses them and its ROE is to close in
+    pub last_seen: Option<V3>,
+}
+
+/// What a terrorist does for a step, at its post
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Doing {
+    /// Winding up a throw, to let go of the grenade at `release`
+    Throw { release: f32 },
+    /// Working an object until `until`
+    Work { until: f32 },
+    /// Speaking on its radio until `until`
+    Radio { until: f32 },
 }
 
 /// What a terrorist with nothing left to fire does
@@ -342,7 +416,8 @@ impl Mind {
             awareness: 0, aware_at: 0.0, start: alertness,
             step: 0, loop_at: None, errand: None, speed: None, zones: Vec::new(), pause_until: 0.0, gun,
             ammo: magazine, magazines: magazines.saturating_sub(1), magazine, reload_until: None, reload_for: super::RELOAD_SECONDS, next_shot: 0.0,
-            sidearm: None, spent: None, blocked_since: None, member: 0, covering: false, engage_hostages: false, prey: None,
+            sidearm: None, spent: None, blocked_since: None, member: 0, covering: false, engage_hostages: false, prey: None, stunned_until: 0.0, stun_stance: None,
+            frags: 0, flashes: 0, radio: false, ready_step: None, tries: 0, doing: None, wait_since: None, sounds: 0, last_seen: None,
         }
     }
 
@@ -359,6 +434,12 @@ impl Mind {
         self
     }
 
+    /// Done with the step it was at: on to the next
+    pub fn finish_step(&mut self) {
+        self.step += 1;
+        (self.ready_step, self.doing, self.wait_since, self.tries) = (None, None, None, 0);
+    }
+
     /// The plan it follows now: the trigger plan it last turned to, or its first
     pub fn plan(&self) -> &Plan {
         self.active.and_then(|k| self.orders.reactions.get(k)).map_or(&self.orders.plan, |r| &r.plan)
@@ -367,7 +448,7 @@ impl Mind {
     /// Turn to the first trigger plan set off that has not gone off yet, by its priority, given
     /// what its `team` is sure of and whether a threat is known to be in a zone. Which, if one.
     /// A threat or awareness condition holds while one of the team is at just that level, as
-    /// in the original (0x5f8e80): a team that goes straight to Deadly skips Immediate.
+    /// in the original: a team that goes straight to Deadly skips Immediate.
     pub fn react(&mut self, team: TeamState, in_zone: impl Fn(u32) -> bool) -> Option<usize> {
         let holds = |c: &Condition| match c {
             Condition::GloballySuspicious => team.awareness[1],
@@ -376,8 +457,8 @@ impl Mind {
             Condition::DistantThreat => team.threats[Threat::Distant as usize],
             Condition::ImmediateThreat => team.threats[Threat::Immediate as usize],
             Condition::DeadlyThreat => team.threats[Threat::Deadly as usize],
-            // No alarms yet
-            Condition::Sound(kind) => kind.eq_ignore_ascii_case("Combat") && self.heard_gunfire,
+            Condition::Sound(word) => team.sounds & kind::named(word) != 0,
+            Condition::Time(t) => team.time >= *t,
             Condition::ThreatInZone(zone) => in_zone(*zone),
         };
         let k = (0..self.orders.reactions.len())
@@ -394,6 +475,7 @@ impl Mind {
         }
         // A new plan, from its first step
         (self.step, self.loop_at, self.speed, self.covering, self.prey) = (0, None, None, false, None);
+        (self.ready_step, self.doing, self.wait_since, self.tries) = (None, None, None, 0);
         if self.errand.take().is_some() {
             self.path.clear();
         }
@@ -401,7 +483,7 @@ impl Mind {
     }
 
     /// Note a threat, or that one it knows of is still there: the same sign within 50 units
-    /// of where it was (0x61e680). With no room for it, the oldest is forgotten.
+    /// of where it was. With no room for it, the oldest is forgotten.
     pub fn know(&mut self, sign: Sign, who: Option<usize>, at: V3, now: f32) {
         let near = |k: &Known| k.sign == sign && k.who == who && super::dist3(k.at, at) < 50.0;
         if let Some(k) = self.known.iter_mut().find(|k| near(k)) {
@@ -415,7 +497,7 @@ impl Mind {
         self.known.push(Known { sign, who, at, since: now });
     }
 
-    /// Forget the threats it has not noticed for long, and those that are `gone` (0x61ee60)
+    /// Forget the threats it has not noticed for long, and those that are `gone`
     pub fn forget(&mut self, now: f32, gone: impl Fn(usize) -> bool) {
         self.known.retain(|k| {
             let keep = if k.sign == Sign::Quiet { FORGET_QUIET } else { FORGET_THREAT };
@@ -423,7 +505,7 @@ impl Mind {
         });
     }
 
-    /// How sure it is of a threat, standing at `feet` (0x61e8d0)
+    /// How sure it is of a threat, standing at `feet`
     pub fn rate(&self, feet: V3, now: f32) -> Threat {
         self.known.iter().map(|k| match k.sign {
             Sign::Seen if k.since >= now => Threat::Deadly,
@@ -434,7 +516,7 @@ impl Mind {
         }).max().unwrap_or_default()
     }
 
-    /// Become as aware as `level`, if more so, and as alert (0x61e530, 0x612fd0): never below
+    /// Become as aware as `level`, if more so, and as alert: never below
     /// the alertness its mission gave it, and never less than alert once it is
     pub fn aware(&mut self, level: u8, now: f32) {
         let floor = self.start as u8;
@@ -448,7 +530,6 @@ impl Mind {
     }
 
     /// Suspicious, with nothing new for a while, it is bored again, though still suspicious
-    /// (0x61e4b0)
     pub fn calm(&mut self, now: f32) {
         if self.awareness == 1 && now - self.aware_at > CALM_SECONDS && (self.start as u8) < 1 {
             self.aware(0, now);
@@ -481,9 +562,17 @@ impl Mind {
                     None => {}
                 },
                 Step::Speed(v) => self.speed = Some(*v),
-                Step::Guard => return None,
+                Step::Guard(seconds) => return Some(Place::Guard(*seconds)),
                 // Once there, it stays
                 Step::Cover { watch, at } => return (!self.covering).then(|| Place::At(cover_spot(*watch, *at, self.member))),
+                Step::Defend(at) | Step::Snipe { at, .. } => return (!self.covering).then_some(Place::At(*at)),
+                // To the post, then it does what the step says there: see `Sim::terrorists`
+                Step::Throw { from, .. } => return from.filter(|_| self.ready_step != Some(self.step)).map(Place::At),
+                Step::Manipulate(name) => {
+                    let object = self.orders.objects.get(&name.to_lowercase());
+                    return object.filter(|_| self.ready_step != Some(self.step)).map(|o| Place::At(o.at));
+                }
+                Step::UseRadio => return None,
                 Step::Hunt(_) => return Some(Place::Hunt),
                 Step::EngageHostages(on) => self.engage_hostages = *on,
             }
@@ -497,6 +586,8 @@ impl Mind {
             (Some(v), _) if v < 350.0 => (Gait::Creep, v),
             (Some(v), _) if v < 650.0 => (Gait::Walk, v),
             (Some(v), _) => (Gait::Run, v),
+            // Cautious creeps, at a plan's pace (`ROE Cautious`, 690 plans)
+            (None, Speed::Normal) if self.plan().roe == Roe::Cautious => (Gait::Creep, CREEP_SPEED),
             (None, Speed::Normal) => (Gait::Walk, WALK_SPEED),
             (None, Speed::Blitz) => (Gait::Run, RUN_SPEED),
         }
@@ -506,6 +597,11 @@ impl Mind {
     /// a walk or (Blitz) a run; Cautious creeps; Defend stays put
     pub fn goes_to_see(&self) -> Option<Gait> {
         let plan = self.plan();
+        // On its way to defend or snipe from a post it keeps its mind on that, and in the middle of
+        // a throw or a job it finishes
+        if self.doing.is_some() || matches!(plan.route.get(self.step), Some(Step::Defend(_) | Step::Snipe { .. })) {
+            return None;
+        }
         match (plan.roe, plan.speed) {
             (Roe::Investigate | Roe::Advance, Speed::Blitz) => Some(Gait::Run),
             (Roe::Investigate | Roe::Advance, Speed::Normal) => Some(Gait::Walk),
@@ -515,7 +611,7 @@ impl Mind {
     }
 
     /// How wide they see as alert as they are: the cone's half-angle, in radians, and how far
-    /// (0x5aea40): a bored terrorist sees a narrower cone, but further
+    ///: a bored terrorist sees a narrower cone, but further
     pub fn view(&self) -> (f32, f32) {
         let k = match self.alertness {
             Alertness::Bored => 0.6,
@@ -540,7 +636,7 @@ impl Mind {
         along >= half.cos() && dist <= range * visible
     }
 
-    /// Whether they pull the trigger now, `dist` from the target (0x601610): when the spread
+    /// Whether they pull the trigger now, `dist` from the target: when the spread
     /// there is at most `15 - 7s` units across, `s` their Self-control, or it has nearly closed,
     /// and never over 180. Not before the spread has opened at all.
     pub fn would_fire(&self, dist: f32) -> bool {
@@ -555,9 +651,9 @@ impl Mind {
     }
 
     /// Swing their aim toward `want`, a unit vector from the eye, `dt` on, their body facing
-    /// along `facing` (0x5a83e0). The aim starts where the body faces and swings only while the
+    /// along `facing`. The aim starts where the body faces and swings only while the
     /// target is within `AIM_CONE` of it, ever faster: up to `(1.3 - s) * 10 pi` radians a second,
-    /// `s` their Assault skill, over half the gun's close time (0x5a9160). Whether it is on them.
+    /// `s` their Assault skill, over half the gun's close time. Whether it is on them.
     pub fn swing_aim(&mut self, facing: V3, want: V3, dt: f32) -> bool {
         let dir = *self.aim_dir.get_or_insert(facing);
         let dot = |a: V3, b: V3| (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
@@ -615,6 +711,8 @@ impl super::Sim {
             let t = teams.entry(m.team).or_default();
             t.threats[m.threat as usize] = true;
             t.awareness[m.awareness.min(2) as usize] = true;
+            t.sounds |= m.sounds | if self.tally.alarm { kind::ALARM } else { 0 };
+            t.time = now;
         }
         // Where threats are known to be
         let mut threat_rooms: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -633,6 +731,8 @@ impl super::Sim {
             }
         }
         let mut searches = SEARCHES_PER_TICK;
+        // Whether a radio call set off the alarm this tick
+        let mut alarm = false;
         // How aware each makes its team, which it passes on when the tick is done
         let mut spread: Vec<(usize, u8)> = Vec::new();
         for i in 0..self.npcs.len() {
@@ -642,6 +742,28 @@ impl super::Sim {
                 self.npcs[i].aiming = false;
                 continue;
             }
+            // Blinded and deafened by a flashbang: it sees and hears nothing, cannot aim or fire,
+            // and crouches where it is until it recovers, then is wholly alert. (The original
+            // only widens a stunned shooter's spread; the rest is ours.)
+            if now < mind.stunned_until {
+                let npc = &mut self.npcs[i];
+                if mind.stun_stance.is_none() {
+                    mind.stun_stance = Some(npc.stance);
+                }
+                npc.stance = Some(Stance::Cower);
+                npc.aiming = false;
+                npc.walking = false;
+                (mind.target, mind.aim_dir, mind.seek, mind.heard, mind.swing) = (None, None, None, None, 0.0);
+                mind.path.clear();
+                npc.mind = Some(mind);
+                continue;
+            }
+            if let Some(before) = mind.stun_stance.take() {
+                self.npcs[i].stance = before;
+                mind.aware(2, now);
+                spread.push((mind.team, 2));
+            }
+            let npc = &self.npcs[i];
             let kneel = kneels(npc.stance);
             let eye = [npc.pos[0], npc.floor + if kneel { kneel_eye } else { stand_eye }, npc.pos[2]];
             let rooms = self.rooms_at([npc.pos[0], npc.floor, npc.pos[2]], None);
@@ -649,26 +771,20 @@ impl super::Sim {
             // The nearest noise it hears: in reach, and through walls only half as far, faintly.
             // Not its own.
             let hears = noises.iter().zip(&noise_rooms).filter_map(|(&(at, reach, noise), rooms_there)| {
-                let d = super::dist3(eye, at);
-                let across = ((at[0] - eye[0]).powi(2) + (at[2] - eye[2]).powi(2)).sqrt();
-                if across <= 60.0 || d > reach {
-                    return None;
-                }
-                let muffled = noise == Noise::Sound && d <= reach * MUFFLED;
-                // A quiet sound means as much heard faintly or not
-                let clear = !(muffled && reach < LOUD) && self.line_clear(eye, &rooms, at, rooms_there);
-                (clear || muffled).then_some((at, d, reach, noise, !clear))
+                let c = self.carried(noise, at, reach, rooms_there, eye, &rooms)?;
+                Some((at, c.far, reach, noise, c.faint))
             }).min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((at, _, reach, noise, faint)) = hears {
                 mind.heard = Some((at, now));
                 let loud = reach >= LOUD;
-                // What it makes of it: footsteps (0x6143e0), gunfire or a blast (0x6142f0), or a
-                // quiet sound, as a door is (0x614640)
+                // What it makes of it: footsteps, gunfire or a blast, or a
+                // quiet sound, as a door is
                 let (aware, sign) = match noise {
                     Noise::Footstep => (1, Sign::Heard),
-                    Noise::Sound if loud => (if faint { 1 } else { 2 }, Sign::Heard),
-                    Noise::Sound => (1, Sign::Quiet),
+                    Noise::Sound | Noise::Blast if loud => (if faint { 1 } else { 2 }, Sign::Heard),
+                    Noise::Sound | Noise::Blast | Noise::Door => (1, Sign::Quiet),
                 };
+                mind.sounds |= hearing::bit(noise, reach);
                 mind.aware(aware, now);
                 spread.push((mind.team, aware));
                 mind.know(sign, None, at, now);
@@ -732,7 +848,7 @@ impl super::Sim {
                 let feet = p.player.pos;
                 let height = self.world.params().body_height(p.player.crouched);
                 let at = |up: f32| [feet[0], feet[1] + up * height, feet[2]];
-                // Its head if it shoots well, else the middle of its body (0x5a93e0)
+                // Its head if it shoots well, else the middle of its body
                 let (head, body) = (at(0.94), at(0.65));
                 let aim_at = if mind.skill > 0.74 { head } else { body };
                 let visible = if p.player.crouched { 0.7 } else { 1.0 } * if p.aim.pace == Pace::Stopped { 1.0 } else { 1.2 };
@@ -740,16 +856,17 @@ impl super::Sim {
                 // The one it is after it keeps sight of whichever way it faces, out to a glimpse
                 let looks = if mind.target == Some(slot) { dist <= CLOSE.max(range * visible * 1.75) } else { mind.could_see(eye, npc.yaw, body, visible) };
                 // Only the rooms around the players are solid, so the line goes room to room
-                let clear = |to: V3| self.line_clear(eye, &rooms, to, &player_rooms[slot]);
+                // and a wall a player's bullet stops at, whichever room it is of, hides them too
+                let clear = |to: V3| self.line_clear(eye, &rooms, to, &player_rooms[slot]) && self.shot_reach(eye, to) >= super::dist3(eye, to) - 1.0
+                    && self.smoke_between(eye, to).is_none();
                 if looks && (clear(body) || clear(head)) {
                     sees.push((slot, aim_at, dist));
                 } else if !looks && mind.awareness < 2 && !glimpsed && mind.could_see(eye, npc.yaw, body, visible * 1.75) {
                     // Out to 1.75 times as far it glimpses them, which makes it suspicious
-                    // (0x6142d0)
                     glimpsed = clear(body) || clear(head);
                 }
             }
-            // A dead terrorist it sees makes it aware (0x614240)
+            // A dead terrorist it sees makes it aware
             let body_seen = mind.awareness < 2 && self.npcs.iter().enumerate().any(|(k, o)| {
                 let body = [o.pos[0], o.floor + 20.0, o.pos[2]];
                 k != i && o.mind.is_some() && o.health.is_dead() && mind.could_see(eye, npc.yaw, body, 1.0)
@@ -769,7 +886,7 @@ impl super::Sim {
                 mind.target = None;
             }
             // Who its plan has it hunt, where they are, and whether it sees them to fire on,
-            // which it does before anything else (0x603000)
+            // which it does before anything else
             let hunt_step = mind.step;
             let hunted = match mind.plan().route.get(mind.step) {
                 Some(Step::Hunt(name)) => self.npcs.iter().position(|o| o.name == *name && !o.health.is_dead())
@@ -798,8 +915,7 @@ impl super::Sim {
             };
             match seen {
                 Some((slot, _, _)) => {
-                    // It stops where it is to fight. Seeing them makes it and its team aware
-                    // (0x614260).
+                    // It stops where it is to fight. Seeing them makes it and its team aware.
                     mind.path.clear();
                     mind.know(Sign::Seen, Some(slot), self.players[slot].player.pos, now);
                     if mind.target != Some(slot) {
@@ -811,6 +927,7 @@ impl super::Sim {
                         mind.quick = mind.alertness == Alertness::Alert;
                     }
                     mind.target = Some(slot);
+                    mind.last_seen = Some(self.players[slot].player.pos);
                     mind.seen_at = now;
                     mind.aware(2, now);
                     spread.push((mind.team, 2));
@@ -818,6 +935,11 @@ impl super::Sim {
                 None => {
                     let gone = mind.target.is_some_and(|t| self.players.get(t).is_none_or(|p| !p.active || p.respawn_at.is_some()));
                     if gone || now - mind.seen_at > FORGET {
+                        // Closing in on a threat, it goes to where it last saw them (`ROE Advance`)
+                        if let (false, true, Some(at), Roe::Advance, Some(gait)) = (gone, mind.target.is_some(), mind.last_seen, mind.plan().roe, mind.goes_to_see()) {
+                            mind.seek = Some((at, gait));
+                            mind.asked = Some((at, now));
+                        }
                         mind.target = None;
                         mind.aim_dir = None;
                         mind.swing = 0.0;
@@ -876,25 +998,51 @@ impl super::Sim {
             // With nothing else to do, it takes its plan's way, a step at a time
             if mind.target.is_none() && listening.is_none() && mind.path.is_empty() && mind.spent.is_none() && now >= mind.pause_until && searches > 0 {
                 if mind.errand.take() == Some(mind.step) {
-                    match mind.plan().route.get(mind.step) {
+                    let here = [npc.pos[0], npc.floor, npc.pos[2]];
+                    let near = |at: V3| super::dist3(here, at) < POST_NEAR;
+                    // Held up three times on the way to a post, it makes do where it stands
+                    let held = |tries: u8| tries >= 3;
+                    match mind.plan().route.get(mind.step).cloned() {
                         // Patrolling zones, it stays a while in each room, and goes on to another
                         Some(Step::PatrolZones) => mind.pause_until = now + ZONE_PAUSE,
                         // At cover it stays; hunting, it looks again in a while
                         Some(Step::Cover { .. }) => mind.covering = true,
                         Some(Step::Hunt(_)) => mind.pause_until = now + HUNT_PAUSE,
+                        // At a post to defend or snipe from it stays; a fight that stopped it on its
+                        // way leaves it to look for the way again
+                        Some(Step::Defend(at) | Step::Snipe { at, .. }) => {
+                            mind.tries += 1;
+                            mind.covering = near(at) || held(mind.tries);
+                        }
+                        // At the post a throw is from, or at the object it works, it does that
+                        Some(Step::Throw { from: Some(at), .. }) => {
+                            mind.tries += 1;
+                            mind.ready_step = (near(at) || held(mind.tries)).then_some(mind.step);
+                        }
+                        Some(Step::Manipulate(name)) => {
+                            mind.tries += 1;
+                            let at = mind.orders.objects.get(&name.to_lowercase()).map(|o| o.at);
+                            mind.ready_step = (at.is_none_or(near) || held(mind.tries)).then_some(mind.step);
+                        }
                         _ => mind.step += 1,
                     }
                 }
                 let pick = super::next_rng(&mut self.rng);
                 let place = if now >= mind.pause_until { mind.next_place(pick) } else { None };
+                // A guard stands the seconds its step says, then goes on
+                if let Some(Place::Guard(seconds)) = place {
+                    mind.pause_until = now + seconds;
+                    mind.step += 1;
+                }
                 // Who it hunts, as found for this step: else it looks next tick
                 let hunted = hunted.filter(|_| mind.step == hunt_step);
                 let to = place.and_then(|p| match p {
                     Place::At(at) => Some(at),
                     Place::Room(room) => self.visibility.center(room),
                     Place::Hunt => hunted.map(|(_, at)| at),
+                    Place::Guard(_) => None,
                 });
-                // Who it hunts is dead: on to the next step (0x603000)
+                // Who it hunts is dead: on to the next step
                 if place == Some(Place::Hunt) && mind.step == hunt_step && hunted.is_none() {
                     mind.step += 1;
                 }
@@ -913,7 +1061,9 @@ impl super::Sim {
                         // No way there: on to the next step, or another room in a while. With no
                         // way to its cover it takes cover where it is.
                         None if matches!(place, Some(Place::Room(_) | Place::Hunt)) => mind.pause_until = now + ASK_AGAIN,
-                        None if matches!(mind.plan().route.get(mind.step), Some(Step::Cover { .. })) => mind.covering = true,
+                        None if matches!(mind.plan().route.get(mind.step), Some(Step::Cover { .. } | Step::Defend(_) | Step::Snipe { .. })) => mind.covering = true,
+                        // No way to its post or its object: it does the job where it stands
+                        None if matches!(mind.plan().route.get(mind.step), Some(Step::Throw { .. } | Step::Manipulate(_))) => mind.ready_step = Some(mind.step),
                         None => mind.step += 1,
                     }
                 }
@@ -935,7 +1085,6 @@ impl super::Sim {
                 let (dx, dz) = (next[0] - npc.pos[0], next[2] - npc.pos[2]);
                 let left = (dx * dx + dz * dz).sqrt();
                 // A door on the way it opens, and waits for, as the original's OpenDoor step does
-                // (0x5fed60)
                 let door = doorway.and_then(|p| self.doors.iter().position(|d| d.portal == Some(p as usize)));
                 if let Some(k) = door.filter(|&k| self.door_states[k].open < 1.0) {
                     at_door = true;
@@ -989,9 +1138,101 @@ impl super::Sim {
             } else if let (None, Some(Step::Cover { watch, at })) = (seen, mind.plan().route.get(mind.step).filter(|_| mind.covering)) {
                 // In cover, it faces what it watches
                 npc.yaw = turn_toward(npc.yaw, cover_yaw(*watch, *at, mind.member, team_size), TURN_RATE * dt);
+            } else if let (None, Some(Step::Snipe { watch, at })) = (seen, mind.plan().route.get(mind.step).filter(|_| mind.covering)) {
+                // At its post a sniper faces the place it watches
+                npc.yaw = turn_toward(npc.yaw, (watch[0] - at[0]).atan2(watch[2] - at[2]).to_degrees(), TURN_RATE * dt);
             }
             npc.walking = seen.is_none() && !mind.path.is_empty() && !at_door;
             npc.gait = mind.gait;
+            // What its step has it do at its post: throw a grenade, work an object, use its radio
+            if mind.spent.is_none() && mind.path.is_empty() && mind.errand.is_none() {
+                let hand = [npc.pos[0], npc.floor + stand_eye - 15.0, npc.pos[2]];
+                let key = (mind.active, mind.step);
+                let bearing = |to: V3| (to[0] - npc.pos[0]).atan2(to[2] - npc.pos[2]).to_degrees();
+                match (mind.plan().route.get(mind.step).cloned(), mind.doing) {
+                    (Some(Step::Throw { grenade, target, from }), doing) if from.is_none() || mind.ready_step == Some(mind.step) => {
+                        let have = if grenade == Grenade::Flashbang { mind.flashes } else { mind.frags };
+                        match doing {
+                            None if have == 0 || mind.orders.claimed.borrow().contains(&key) => {
+                                // It carries none, or another of its team throws this one
+                                ev.push(super::Event::Log(format!("t={now:.2} character {i} leaves the {grenade:?} to its team: {}", if have == 0 { "it has none" } else { "another throws it" })));
+                                mind.finish_step();
+                            }
+                            None => {
+                                // At its post it throws when a player is in the target's area (the plans
+                                // aim at where the defenders are) or it knows of an enemy there, or it is
+                                // alert, else after a wait
+                                let since = *mind.wait_since.get_or_insert(now);
+                                let enemy = mind.known.iter().any(|k| super::dist3(k.at, target) < THROW_AREA)
+                                    || self.players.iter().any(|p| p.active && p.controlled && p.respawn_at.is_none() && super::dist3(p.player.pos, target) < THROW_AREA);
+                                if enemy || mind.awareness >= 2 || now - since >= THROW_WAIT {
+                                    mind.orders.claimed.borrow_mut().insert(key);
+                                    mind.doing = Some(Doing::Throw { release: now + THROW_WINDUP });
+                                    ev.push(super::Event::Log(format!("t={now:.2} character {i} winds up a {grenade:?} for ({:.0}, {:.0}, {:.0})", target[0], target[1], target[2])));
+                                }
+                            }
+                            Some(Doing::Throw { release }) => {
+                                npc.yaw = turn_toward(npc.yaw, bearing(target), TURN_RATE * dt);
+                                if now >= release {
+                                    let fuse = if grenade == Grenade::Flashbang { crate::grenade::FLASH_FUSE } else { crate::grenade::FRAG_FUSE };
+                                    match super::lob::solve(&self.world, hand, target, fuse).filter(|l| l.miss < THROW_MISS) {
+                                        Some(l) => {
+                                            let def = (grenade == Grenade::Flashbang).then(|| Rc::new(crate::equipment::GrenadeDef::flashbang()));
+                                            let by = super::Occupant { slot: usize::MAX, joined: 0 };
+                                            self.thrown.push(super::Thrown { grenade: crate::grenade::Grenade::thrown(l.from, l.dir, l.charge, [0.0; 3]).with_fuse(fuse), owner: 0, by, side: None, def });
+                                            if grenade == Grenade::Flashbang { mind.flashes -= 1 } else { mind.frags -= 1 }
+                                            self.tally.grenades += 1;
+                                            ev.push(super::Event::Log(format!("t={now:.2} character {i} throws a {grenade:?} at ({:.0}, {:.0}, {:.0}) at {:.0}% power, to go off {:.0} from it, from ({:.0}, {:.0}, {:.0}) standing at ({:.0}, {:.0}, {:.0}), aimed {:.0} up",
+                                                target[0], target[1], target[2], l.charge * 100.0, l.miss, l.from[0], l.from[1], l.from[2], npc.pos[0], npc.floor, npc.pos[2], l.dir[1].asin().to_degrees())));
+                                        }
+                                        None => ev.push(super::Event::Log(format!("t={now:.2} character {i} cannot get a {grenade:?} to ({:.0}, {:.0}, {:.0})", target[0], target[1], target[2]))),
+                                    }
+                                    mind.finish_step();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (Some(Step::Manipulate(name)), doing) => {
+                        let object = mind.orders.objects.get(&name.to_lowercase()).cloned();
+                        if object.is_none() || mind.ready_step == Some(mind.step) {
+                            if let Some(o) = &object {
+                                npc.yaw = turn_toward(npc.yaw, bearing(o.at), TURN_RATE * dt);
+                            }
+                            match doing {
+                                None => {
+                                    let seconds = object.as_ref().map_or(4.0, |o| o.seconds);
+                                    mind.doing = Some(Doing::Work { until: now + seconds });
+                                    ev.push(super::Event::Log(format!("t={now:.2} character {i} works \"{name}\" for {seconds:.0}s")));
+                                }
+                                Some(Doing::Work { until }) if now >= until => {
+                                    self.tally.objects.push((name.clone(), i, now));
+                                    ev.push(super::Event::Log(format!("t={now:.2} character {i} has worked \"{name}\"")));
+                                    mind.finish_step();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    (Some(Step::UseRadio), doing) => match doing {
+                        None if mind.radio => {
+                            mind.doing = Some(Doing::Radio { until: now + RADIO_SECONDS });
+                            ev.push(super::Event::Log(format!("t={now:.2} character {i} calls on its radio")));
+                        }
+                        None => mind.finish_step(),
+                        Some(Doing::Radio { until }) if now >= until => {
+                            if !self.tally.alarm {
+                                self.tally.alarm = true;
+                                alarm = true;
+                                ev.push(super::Event::Log(format!("t={now:.2} character {i}'s call sets off the alarm")));
+                            }
+                            mind.finish_step();
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
             // Turn toward the target, swing the aim onto them, and fire when the spread lets it
             let mut fire = None;
             if let Some((to, dist)) = prey.map(|p| (p.1, p.2)).or(seen.map(|s| (s.1, s.2))) {
@@ -1059,10 +1300,16 @@ impl super::Sim {
         for (team, level) in spread {
             self.make_aware(team, level);
         }
+        // An alarm wakes every terrorist in the level
+        if alarm {
+            for m in self.npcs.iter_mut().filter(|n| !n.health.is_dead()).filter_map(|n| n.mind.as_mut()) {
+                m.aware(2, now);
+            }
+        }
         self.keep_apart(dt);
     }
 
-    /// Makes a team as aware as `level`, as one of it passes on what it knows (0x61e530)
+    /// Makes a team as aware as `level`, as one of it passes on what it knows
     pub fn make_aware(&mut self, team: usize, level: u8) {
         let now = self.time;
         for m in self.npcs.iter_mut().filter(|n| !n.health.is_dead()).filter_map(|n| n.mind.as_mut()).filter(|m| m.team == team) {
@@ -1173,6 +1420,9 @@ impl super::Sim {
             }
             if let Some(spent) = m.spent {
                 t += &format!(", nothing left to fire ({spent:?})");
+            }
+            if now < m.stunned_until {
+                t += &format!(", STUNNED by a flashbang for {:.1}s more", m.stunned_until - now);
             }
             if let Some((at, when)) = m.heard {
                 t += &format!("\n    heard something at ({:.0}, {:.0}, {:.0}) {:.1}s ago", at[0], at[1], at[2], now - when);
@@ -1385,6 +1635,40 @@ mod tests {
         sim
     }
 
+    // A pad player's shot a little wide of a terrorist goes toward his chest with the aim assist
+    // on, and stays wide with it off or with a circle too small to reach him. (Hitting him needs
+    // his model, which the demo room has not; the shot's line says where it went.)
+    #[test]
+    fn the_aim_assist_bends_a_near_miss_onto_the_chest() {
+        let off_chest = |assist: f32| -> f32 {
+            let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+            sim.god = true;
+            sim.set_assist(0, assist);
+            let eye = sim.eye(0);
+            let chest = [0.0, crate::sim::assist::CHEST, 300.0];
+            let d = [chest[0] - eye[0], chest[1] - eye[1], chest[2] - eye[2]];
+            let mut input = crate::sim::Input::default();
+            input.set_look(crate::net::bot::yaw_of(d) + 3.0, crate::net::bot::pitch_of(d));
+            // Standing still a moment closes the spread
+            for _ in 0..(0.5 / crate::sim::TICK) as usize {
+                sim.tick(&[input], crate::sim::TICK);
+            }
+            input.fire = true;
+            let shot = sim.tick(&[input], crate::sim::TICK).into_iter().find_map(|e| match e {
+                crate::sim::Event::Shot { start, end, .. } => Some((start, end)),
+                _ => None,
+            });
+            let (start, end) = shot.expect("the gun fired");
+            let s = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+            let cos = (s[0] * d[0] + s[1] * d[1] + s[2] * d[2]) / (crate::util::dist3(start, end) * crate::util::dist3(eye, chest));
+            cos.clamp(-1.0, 1.0).acos().to_degrees()
+        };
+        let (none, high, low) = (off_chest(0.0), off_chest(crate::sim::assist::capture(3.0, 1.0)), off_chest(crate::sim::assist::capture(1.0, 1.0)));
+        assert!(none > 2.0, "unassisted the shot goes wide: {none} degrees");
+        assert!(high < 1.0, "assisted it goes to the chest: {high} degrees");
+        assert!(low > 2.0, "3 degrees is outside the low setting's circle: {low} degrees");
+    }
+
     /// Ticks for `seconds` with the player standing still, and when each shot at them was fired
     fn wait(sim: &mut crate::sim::Sim, seconds: f32) -> Vec<f32> {
         let still = crate::sim::Input { run: true, ..Default::default() };
@@ -1466,7 +1750,7 @@ mod tests {
         for _ in 0..30 {
             sim.tick(&[moving(true)], crate::sim::TICK);
         }
-        // Footsteps make it suspicious, and ready (0x6143e0)
+        // Footsteps make it suspicious, and ready
         let m = sim.npcs[0].mind.as_ref().unwrap();
         assert!(m.heard.is_some());
         assert_eq!((m.alertness, m.awareness, m.threat), (Alertness::Ready, 1, Threat::Immediate));
@@ -1477,6 +1761,10 @@ mod tests {
 
     #[test]
     fn a_terrorist_hears_a_shot_and_turns_toward_it() {
+        if !std::path::Path::new("data/kit/gfcm.txt").exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
         let mut sim = standoff([0.0, 0.0, 300.0], 0.0);
         let mut fire = crate::sim::Input { run: true, fire: true, ..Default::default() };
         fire.set_look(180.0, 0.0);
@@ -1708,7 +1996,7 @@ mod tests {
         assert!(sim.npcs[0].walking && !sim.npcs[0].aiming);
         // A guard goes to its spot, and stays
         let mut sim = standoff([0.0, 0.0, 300.0], 0.0);
-        let plan = Plan { route: vec![Step::Move([200.0, 0.0, 300.0]), Step::Guard, Step::Move([-200.0, 0.0, 300.0])], ..Plan::default() };
+        let plan = Plan { route: vec![Step::Move([200.0, 0.0, 300.0]), Step::Guard(10000.0), Step::Move([-200.0, 0.0, 300.0])], ..Plan::default() };
         let mind = sim.npcs[0].mind.take().unwrap().with_orders(0, Rc::new(Orders { plan, ..Orders::default() }));
         sim.npcs[0].mind = Some(mind);
         wait(&mut sim, 3.0);
@@ -1723,7 +2011,7 @@ mod tests {
             name: format!("search {zone}"), priority, only, when: vec![Condition::ThreatInZone(zone)],
             plan: Plan { roe: Roe::Investigate, speed: Speed::Blitz, route: vec![Step::ClearZones, Step::AddZone(zone), Step::PatrolZones], ..Plan::default() },
         };
-        let orders = Orders { plan, reactions: vec![search(0, true, 9), search(0, false, 1)], zones };
+        let orders = Orders { plan, reactions: vec![search(0, true, 9), search(0, false, 1)], zones, ..Orders::default() };
         let mut m = mind(Alertness::Bored).with_orders(0, Rc::new(orders));
         let rooms: std::collections::HashSet<u32> = (0..20).filter_map(|pick| match m.next_place(pick) {
             Some(Place::Room(r)) => Some(r),
@@ -1970,7 +2258,7 @@ mod tests {
                         let c = sim.world.wall_clearance_in(&crate::collision::Player::new(foot), r);
                         assert!(door.is_some() || c > -3.0, "#{i}: {a:?} -> {b:?} into room {r}'s wall by {:.0} at {foot:?}", -c);
                         // Nothing to walk through overhead, as a table's top
-                        let over = sim.world.floors_in(r, foot[0], foot[2]).into_iter().find(|&f| f > foot[1] + 45.0 && f < foot[1] + head);
+                        let over = sim.world.floors_in(r, foot[0], foot[2]).into_iter().find(|&f| f > foot[1] + 61.0 && f < foot[1] + head);
                         assert!(over.is_none(), "#{i}: {a:?} -> {b:?} under a top of room {r} at {over:?} at {foot:?}");
                     }
                 }
@@ -2116,6 +2404,201 @@ mod tests {
         assert!(((n.pos[0] - p[0]).powi(2) + (n.pos[2] - p[2]).powi(2)).sqrt() > 700.0, "{:?}", n.pos);
     }
 
+    fn flash_at(sim: &mut crate::sim::Sim, at: V3) {
+        let by = sim.occupant(0);
+        let def = Some(Rc::new(crate::equipment::GrenadeDef::flashbang()));
+        sim.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade { pos: at, vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def });
+    }
+
+    #[test]
+    fn a_flashbang_stuns_a_terrorist_without_hurting_it_and_it_fights_on_when_it_recovers() {
+        let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+        sim.god = true;
+        let hp = sim.npcs[0].health.hp;
+        flash_at(&mut sim, [0.0, 100.0, 200.0]);
+        let first = wait(&mut sim, 0.1);
+        let until = sim.npcs[0].mind.as_ref().unwrap().stunned_until;
+        assert!(until > sim.time + 3.0, "{until} at {}", sim.time);
+        assert_eq!(sim.npcs[0].health.hp, hp);
+        assert!(first.is_empty());
+        // Blind and crouched, it fires nothing for as long as it is stunned
+        let left = until - sim.time - 0.3;
+        let during = wait(&mut sim, left);
+        assert!(during.is_empty(), "{during:?}");
+        assert_eq!((sim.npcs[0].stance, sim.npcs[0].aiming), (Some(Stance::Cower), false));
+        assert_eq!(sim.npcs[0].health.hp, hp);
+        // Stunned is the cowering rest and not a fall: it is no more hit or dead than it was
+        assert!(matches!(sim.npcs[0].health.state, crate::combat::NpcState::Idle), "{:?}", sim.npcs[0].health.state);
+        // Then it is on its feet, aware, and shooting
+        let after = wait(&mut sim, 6.0);
+        assert_eq!(sim.npcs[0].stance, Some(Stance::Stand));
+        assert!(!after.is_empty());
+        assert_eq!(sim.npcs[0].health.hp, hp);
+    }
+
+    #[test]
+    fn a_flashbang_out_of_reach_stuns_no_one() {
+        let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+        flash_at(&mut sim, [0.0, 100.0, -1500.0]);
+        wait(&mut sim, 0.1);
+        assert_eq!(sim.npcs[0].mind.as_ref().unwrap().stunned_until, 0.0);
+    }
+
+    fn grenade_at(sim: &mut crate::sim::Sim, at: V3, def: crate::equipment::GrenadeDef) {
+        let by = sim.occupant(0);
+        sim.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade { pos: at, vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: Some(Rc::new(def)) });
+    }
+
+    /// The game's explosion chart, or the test does not run
+    fn game_ecm() -> Option<crate::ecm::Ecm> {
+        match crate::ecm::read(std::path::Path::new("data/kit/ecm.txt")) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                eprintln!("SKIPPED: no game data for the explosion chart: {e}");
+                None
+            }
+        }
+    }
+
+    /// How many of 60 terrorists, each in a game of its own seed, a frag at `at` kills, and how
+    /// many it leaves alive but hurt
+    fn frag_results(ecm: &crate::ecm::Ecm, at: V3) -> (usize, usize) {
+        let (mut dead, mut hurt) = (0, 0);
+        for seed in 0..60 {
+            let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+            sim.ecm = ecm.clone();
+            sim.god = true;
+            sim.rng = seed * 7919 + 1;
+            grenade_at(&mut sim, at, crate::equipment::GrenadeDef::frag());
+            wait(&mut sim, 0.1);
+            if sim.npcs[0].health.is_dead() {
+                dead += 1;
+            } else if sim.npcs[0].health.hp < 100.0 {
+                hurt += 1;
+            }
+        }
+        (dead, hurt)
+    }
+
+    #[test]
+    fn a_frag_rolls_the_models_outcome_for_each_terrorist_by_how_near_it_goes_off() {
+        let Some(ecm) = game_ecm() else { return };
+        // Right beside him it kills nearly every time (each of its three rolls: 6 in 10 dead
+        // at half a metre, and the abdomen and head are as near); 5 m off, a kill is rare
+        let near = frag_results(&ecm, [0.0, 100.0, 250.0]);
+        let far = frag_results(&ecm, [0.0, 100.0, -200.0]);
+        assert!(near.0 >= 50, "{near:?}");
+        assert!(far.0 <= 20 && far.0 + far.1 >= 20, "{far:?}");
+        assert!(far.0 < near.0);
+    }
+
+    #[test]
+    fn a_wall_between_the_blast_and_a_terrorist_spares_him_and_the_floor_is_one() {
+        let Some(ecm) = game_ecm() else { return };
+        // Under the floor, 1.5 m below his feet, the same blast does nothing; above it, kills
+        assert_eq!(frag_results(&ecm, [0.0, -150.0, 300.0]), (0, 0));
+        assert!(frag_results(&ecm, [0.0, 100.0, 300.0]).0 > 50);
+    }
+
+    #[test]
+    fn a_frag_leaves_a_terrorist_that_survives_it_stunned() {
+        let Some(ecm) = game_ecm() else { return };
+        let (mut lived, mut stunned) = (0, 0);
+        for seed in 0..40 {
+            let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+            sim.ecm = ecm.clone();
+            sim.god = true;
+            sim.rng = seed * 104729 + 1;
+            // 4 m off: the stun chart (within the blast's killing reach) stuns whoever lives
+            grenade_at(&mut sim, [0.0, 100.0, -100.0], crate::equipment::GrenadeDef::frag());
+            wait(&mut sim, 0.1);
+            if !sim.npcs[0].health.is_dead() {
+                lived += 1;
+                stunned += (sim.npcs[0].mind.as_ref().unwrap().stunned_until > sim.time) as usize;
+            }
+        }
+        assert!(lived >= 3 && stunned == lived, "{stunned} of {lived}");
+    }
+
+    #[test]
+    fn a_terrorists_blast_that_kills_is_the_enemys_kill_and_an_operatives_is_not() {
+        let Some(ecm) = game_ecm() else { return };
+        for (terrorist, expect) in [(true, true), (false, false)] {
+            let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+            sim.ecm = ecm.clone();
+            sim.god = true;
+            let by = if terrorist { crate::sim::Occupant { slot: usize::MAX, joined: 0 } } else { sim.occupant(0) };
+            sim.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade { pos: [0.0, 100.0, 300.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: Some(Rc::new(crate::equipment::GrenadeDef::frag())) });
+            wait(&mut sim, 0.1);
+            assert!(sim.npcs[0].health.is_dead(), "a frag on it kills");
+            assert_eq!(sim.npcs[0].felled_by_enemy, expect, "terrorist's blast {terrorist}");
+        }
+    }
+
+    #[test]
+    fn a_flashbang_stuns_a_terrorist_that_looks_at_it_for_the_strong_time() {
+        let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+        sim.god = true;
+        flash_at(&mut sim, [0.0, 100.0, 100.0]);
+        wait(&mut sim, 0.05);
+        let left = sim.npcs[0].mind.as_ref().unwrap().stunned_until - sim.time;
+        assert!(left > crate::grenade::STUN_SECONDS - 0.2 && left <= crate::grenade::STUN_SECONDS, "{left}");
+    }
+
+    // The smoke grenade's class in its file is the frag's, so with the cloud off it goes off as a
+    // frag does: the blast, and no cloud
+    #[test]
+    fn smoke_with_the_cloud_off_goes_off_as_a_frag_does() {
+        let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+        sim.god = true;
+        sim.smoke_cloud = false;
+        grenade_at(&mut sim, [0.0, 100.0, 250.0], crate::equipment::GrenadeDef::smoke());
+        let events = sim.tick(&[crate::sim::Input { run: true, ..Default::default() }], crate::sim::TICK);
+        assert!(events.iter().any(|e| matches!(e, crate::sim::Event::Blast { .. })));
+        assert!(!events.iter().any(|e| matches!(e, crate::sim::Event::Smoke { .. })));
+        assert!(sim.smoke.is_empty());
+    }
+
+    #[test]
+    fn smoke_with_the_cloud_on_harms_no_one_and_blocks_sight_through_it() {
+        let hp = |sim: &crate::sim::Sim| sim.npcs[0].health.hp;
+        let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+        sim.god = true;
+        // The cloud is on by default
+        assert!(sim.smoke_cloud);
+        // Between the two, a metre from the terrorist
+        grenade_at(&mut sim, [0.0, 100.0, 200.0], crate::equipment::GrenadeDef::smoke());
+        let events = sim.tick(&[crate::sim::Input { run: true, ..Default::default() }], crate::sim::TICK);
+        assert!(events.iter().any(|e| matches!(e, crate::sim::Event::Smoke { .. })));
+        assert!(!events.iter().any(|e| matches!(e, crate::sim::Event::Blast { .. } | crate::sim::Event::Flash { .. })));
+        assert_eq!((hp(&sim), sim.smoke.len()), (100.0, 1));
+        // The cloud has swelled in a couple of seconds, and the line between their eyes is cut
+        wait(&mut sim, crate::grenade::SMOKE_SWELL + 0.2);
+        let (eye, theirs) = (sim.eye(0), [0.0, 160.0, 300.0]);
+        assert!(sim.bot_sight_reach(eye, theirs) < crate::sim::dist3(eye, theirs) - 30.0);
+        assert!(sim.smoke_between(eye, theirs).is_some());
+        assert_eq!(hp(&sim), 100.0);
+        // It thins away, and sight is clear again
+        wait(&mut sim, crate::grenade::SMOKE_SECONDS);
+        assert!(sim.smoke.is_empty());
+        assert!(sim.bot_sight_reach(eye, theirs) >= crate::sim::dist3(eye, theirs) - 1.0);
+    }
+
+    #[test]
+    fn a_terrorist_shoots_a_player_across_a_room_but_not_through_smoke() {
+        let shots = |cloud: bool| {
+            let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+            sim.god = true;
+            sim.smoke_cloud = cloud;
+            if cloud {
+                grenade_at(&mut sim, [0.0, 100.0, -25.0], crate::equipment::GrenadeDef::smoke());
+            }
+            wait(&mut sim, 12.0).len()
+        };
+        assert!(shots(false) > 0);
+        assert_eq!(shots(true), 0);
+    }
+
     #[test]
     fn turning_takes_the_short_way_round() {
         assert_eq!(turn_toward(350.0, 10.0, 5.0), 355.0);
@@ -2123,9 +2606,311 @@ mod tests {
         assert_eq!(turn_toward(10.0, 12.0, 5.0), 12.0);
         assert!(facing(359.0, 2.0) && !facing(0.0, 90.0));
     }
+
+    // ---- the plan steps beyond walking: guards, posts, grenades, objects, the radio ----
+
+    /// A terrorist at `at` with these steps for a plan and ROE, three frags, a flashbang and a
+    /// radio, and the objects the mission has (name, place, seconds)
+    fn with_plan(at: V3, route: Vec<Step>, roe: Roe, objects: &[(&str, V3, f32)]) -> crate::sim::Sim {
+        let mut sim = standoff(at, 0.0);
+        let objects = objects.iter().map(|(n, at, seconds)| (n.to_lowercase(), crate::mission::Objective { kind: "Switch".into(), at: *at, seconds: *seconds })).collect();
+        let orders = Orders { plan: Plan { roe, route, ..Plan::default() }, objects, ..Orders::default() };
+        let mut mind = sim.npcs[0].mind.take().unwrap().with_orders(0, Rc::new(orders));
+        (mind.frags, mind.flashes, mind.radio) = (3, 1, true);
+        sim.npcs[0].mind = Some(mind);
+        sim
+    }
+
+    fn at(sim: &crate::sim::Sim) -> V3 {
+        let n = &sim.npcs[0];
+        [n.pos[0], n.floor, n.pos[2]]
+    }
+
+    #[test]
+    fn a_guard_stands_its_seconds_and_then_goes_on() {
+        let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::Guard(2.0), Step::Move([300.0, 0.0, 300.0])], Roe::Defend, &[]);
+        away(&mut sim, 1.5);
+        assert!(at(&sim)[0].abs() < 1.0, "left its post after {:?}", at(&sim));
+        away(&mut sim, 4.0);
+        assert!((at(&sim)[0] - 300.0).abs() <= 31.0, "{:?}", at(&sim));
+    }
+
+    #[test]
+    fn a_defender_goes_to_its_post_and_holds_it_where_a_guard_goes_to_see() {
+        // ROE Advance goes to see a shot; a Defend step holds its post
+        let noise = ([-400.0, 50.0, 300.0], 10000.0, Noise::Sound);
+        let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::Defend([200.0, 0.0, 300.0])], Roe::Advance, &[]);
+        away(&mut sim, 3.0);
+        let post = at(&sim);
+        assert!(crate::sim::dist3(post, [200.0, 0.0, 300.0]) <= 31.0 && sim.npcs[0].mind.as_ref().unwrap().covering, "{post:?}");
+        sim.noises.push(noise);
+        away(&mut sim, 4.0);
+        assert!(crate::sim::dist3(at(&sim), post) < 1.0 && !sim.npcs[0].walking, "left its post: {:?}", at(&sim));
+        assert!(sim.npcs[0].mind.as_ref().unwrap().awareness >= 1, "it still heard it");
+        let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::Guard(10000.0)], Roe::Advance, &[]);
+        sim.noises.push(noise);
+        away(&mut sim, 4.0);
+        assert!(at(&sim)[0] < -100.0, "a guard on Advance goes to see: {:?}", at(&sim));
+    }
+
+    #[test]
+    fn a_sniper_goes_to_its_post_and_faces_the_place_it_watches() {
+        let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::Snipe { watch: [200.0, 0.0, -400.0], at: [200.0, 0.0, 300.0] }], Roe::Advance, &[]);
+        away(&mut sim, 4.0);
+        let n = &sim.npcs[0];
+        assert!(crate::sim::dist3(at(&sim), [200.0, 0.0, 300.0]) <= 31.0 && !n.walking, "{:?}", at(&sim));
+        assert!(facing(n.yaw, 180.0), "faces {}", n.yaw);
+    }
+
+    const POST: V3 = [0.0, 0.0, 250.0];
+    const TARGET: V3 = [0.0, 0.0, -250.0];
+
+    fn thrower(grenade: Grenade) -> crate::sim::Sim {
+        with_plan(POST, vec![Step::Throw { grenade, target: TARGET, from: Some(POST) }, Step::Move([300.0, 0.0, 250.0])], Roe::Advance, &[])
+    }
+
+    #[test]
+    fn a_thrower_waits_at_its_post_then_throws_and_goes_on() {
+        let mut sim = thrower(Grenade::FragGrenade);
+        away(&mut sim, 3.0);
+        assert_eq!((sim.tally.grenades, sim.thrown.len()), (0, 0), "threw with nothing to throw at");
+        let log = away(&mut sim, 3.0);
+        assert_eq!(sim.tally.grenades, 1, "{log:?}");
+        assert!(log.iter().any(|l| l.contains("winds up")) && log.iter().any(|l| l.contains("throws a FragGrenade")), "{log:?}");
+        let m = sim.npcs[0].mind.as_ref().unwrap();
+        assert_eq!((m.frags, m.flashes, m.step), (2, 1, 1), "one frag spent, and on to the next step");
+        // On to its next step before the blast, which would hurt it too
+        away(&mut sim, 1.5);
+        assert!((at(&sim)[0] - 300.0).abs() <= 31.0, "{:?}", at(&sim));
+    }
+
+    #[test]
+    fn a_thrower_that_knows_of_an_enemy_near_the_target_throws_at_once() {
+        let mut sim = thrower(Grenade::FragGrenade);
+        sim.npcs[0].mind.as_mut().unwrap().known.push(Known { sign: Sign::Heard, who: None, at: [100.0, 0.0, -200.0], since: 0.0 });
+        let mut log = away(&mut sim, 2.5);
+        assert_eq!(sim.tally.grenades, 1, "{log:?}");
+        // It goes off near its target, its frag fuse (4 s) on
+        log.extend(away(&mut sim, 3.5));
+        let blast = log.iter().find_map(|l| l.split("grenade went off at (").nth(1)).expect("it went off");
+        let v: Vec<f32> = blast.split(')').next().unwrap().split(',').map(|n| n.trim().parse().unwrap()).collect();
+        assert!(crate::sim::dist3([v[0], v[1], v[2]], TARGET) < 600.0, "{v:?}");
+    }
+
+    #[test]
+    fn a_flashbang_step_throws_a_flashbang_and_a_terrorist_without_one_leaves_it() {
+        let mut sim = thrower(Grenade::Flashbang);
+        sim.npcs[0].mind.as_mut().unwrap().known.push(Known { sign: Sign::Heard, who: None, at: TARGET, since: 0.0 });
+        away(&mut sim, 2.5);
+        assert!(sim.thrown.first().is_some_and(|t| t.def.as_ref().is_some_and(|d| matches!(d.class, crate::equipment::Class::Flashbang))));
+        assert_eq!(sim.npcs[0].mind.as_ref().unwrap().flashes, 0);
+        // None carried: the step is left to the team, and nothing is thrown
+        let mut sim = thrower(Grenade::FragGrenade);
+        sim.npcs[0].mind.as_mut().unwrap().frags = 0;
+        let log = away(&mut sim, 1.0);
+        assert_eq!((sim.tally.grenades, sim.npcs[0].mind.as_ref().unwrap().step), (0, 1));
+        assert!(log.iter().any(|l| l.contains("it has none")), "{log:?}");
+    }
+
+    #[test]
+    fn one_of_a_team_throws_each_step() {
+        let mut sim = thrower(Grenade::FragGrenade);
+        // A teammate has taken the throw on
+        sim.npcs[0].mind.as_ref().unwrap().orders.claimed.borrow_mut().insert((None, 0));
+        let log = away(&mut sim, 1.0);
+        assert_eq!((sim.tally.grenades, sim.npcs[0].mind.as_ref().unwrap().step), (0, 1), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("another throws it")), "{log:?}");
+    }
+
+    #[test]
+    fn a_grenade_into_a_room_is_thrown_from_where_the_terrorist_stands() {
+        let mut sim = with_plan(POST, vec![Step::Throw { grenade: Grenade::FragGrenade, target: TARGET, from: None }], Roe::Advance, &[]);
+        sim.npcs[0].mind.as_mut().unwrap().awareness = 2;
+        away(&mut sim, 2.5);
+        assert_eq!(sim.tally.grenades, 1);
+        assert!(at(&sim)[2] > 200.0, "it threw from where it stood: {:?}", at(&sim));
+    }
+
+    #[test]
+    fn a_terrorist_works_the_mission_object_its_step_names_for_the_time_its_file_says() {
+        let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::Manipulate("Switch".into()), Step::Move([-200.0, 0.0, 300.0])], Roe::Defend, &[("switch", [200.0, 0.0, 300.0], 2.0)]);
+        away(&mut sim, 1.5);
+        assert!(sim.tally.objects.is_empty(), "walking to it, then working it for 2 s");
+        let log = away(&mut sim, 2.0);
+        assert_eq!(sim.tally.objects.iter().map(|o| (o.0.as_str(), o.1)).collect::<Vec<_>>(), [("Switch", 0)], "{log:?}");
+        assert!(sim.tally.objects[0].2 >= 2.0);
+        away(&mut sim, 5.0);
+        assert!(at(&sim)[0] < -150.0, "on to its next step: {:?}", at(&sim));
+    }
+
+    #[test]
+    fn cl10s_guard_working_the_switch_sets_off_the_linked_bomb_and_loses_the_mission() {
+        use crate::objectives::{Outcome, VicCond};
+        let Ok(text) = std::fs::read("data/mission/VicCond_CL10_HRC.txt") else { return };
+        let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::Manipulate("switch".into())], Roe::Defend, &[("switch", [200.0, 0.0, 300.0], 2.0)]);
+        let mut switch = crate::gadget::MissionObject { action: "Switch".into(), name: "switch".into(), model: "rigswitch.mso".into(), pos: [200.0, 0.0, 300.0], linked: vec!["bomb".into()], done: false, minimum: None };
+        switch.linked = vec!["bomb".into()];
+        let bomb = crate::gadget::MissionObject { action: "[None]".into(), name: "bomb".into(), model: "50galdrum_bomb.mso".into(), pos: [260.0, 0.0, 300.0], linked: vec![], done: false, minimum: None };
+        sim.gadgets.objects = vec![switch, bomb];
+        sim.start_rules(crate::sim::rules::MissionRules::new(crate::mission::Kind::HostageRescue, VicCond::parse(&String::from_utf8_lossy(&text)), vec![], None));
+        away(&mut sim, 1.0);
+        assert_eq!(sim.rules.as_ref().unwrap().tracker.outcome, Outcome::Going);
+        away(&mut sim, 5.0);
+        assert!(sim.gadgets.objects.iter().all(|o| o.done), "the switch and its bomb are done");
+        assert!(matches!(sim.rules.as_ref().unwrap().tracker.outcome, Outcome::Failed(_)), "{:?}", sim.rules.as_ref().unwrap().tracker.outcome);
+    }
+
+    #[test]
+    fn a_radio_call_sets_off_the_alarm_for_every_team_but_only_from_a_terrorist_with_a_radio() {
+        let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::UseRadio, Step::UseRadio], Roe::Defend, &[]);
+        away(&mut sim, 1.0);
+        assert!(!sim.tally.alarm, "a call takes a moment");
+        let log = away(&mut sim, 3.0);
+        assert!(sim.tally.alarm && sim.npcs[0].mind.as_ref().unwrap().awareness == 2, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.contains("sets off the alarm")).count(), 1, "the second call adds nothing");
+        // With no radio there is no call
+        let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::UseRadio], Roe::Defend, &[]);
+        sim.npcs[0].mind.as_mut().unwrap().radio = false;
+        away(&mut sim, 4.0);
+        assert!(!sim.tally.alarm);
+        // Another team's plan for an alarm goes off
+        let mut m = mind(Alertness::Bored).with_orders(1, Rc::new(Orders {
+            reactions: vec![Reaction { name: "Alarm".into(), priority: 0, only: false, when: vec![Condition::Sound("Alarm".into())], plan: Plan { roe: Roe::Advance, ..Plan::default() } }],
+            ..Orders::default()
+        }));
+        assert_eq!(m.react(TeamState::default(), |_| false), None);
+        assert_eq!(m.react(TeamState { sounds: kind::ALARM, ..Default::default() }, |_| false), Some(0));
+    }
+
+    #[test]
+    fn trigger_plans_go_off_by_time_and_by_each_kind_of_sound_heard() {
+        let on = |when: Condition| Reaction { name: "r".into(), priority: 0, only: false, when: vec![when], plan: Plan::default() };
+        let fires = |when: Condition, team: TeamState| {
+            let mut m = mind(Alertness::Bored).with_orders(0, Rc::new(Orders { reactions: vec![on(when)], ..Orders::default() }));
+            m.react(team, |_| false).is_some()
+        };
+        let time = |t| TeamState { time: t, ..Default::default() };
+        assert!(!fires(Condition::Time(120.0), time(119.0)) && fires(Condition::Time(120.0), time(120.5)) && fires(Condition::Time(0.0), time(0.0)));
+        let heard = |bits| TeamState { sounds: bits, ..Default::default() };
+        for (word, bit, other) in [("Gunfire", kind::GUNFIRE, kind::DOOR), ("Door", kind::DOOR, kind::FOOTSTEP), ("Explosion", kind::EXPLOSION, kind::GUNFIRE),
+                                   ("Footstep", kind::FOOTSTEP, kind::ALARM), ("Alarm", kind::ALARM, kind::DOOR)] {
+            assert!(fires(Condition::Sound(word.into()), heard(bit)), "{word}");
+            assert!(!fires(Condition::Sound(word.into()), heard(other)), "{word} by {other}");
+        }
+        // Combat is gunfire, a blast or a bullet striking
+        assert!([kind::GUNFIRE, kind::EXPLOSION, kind::BULLET_HIT].iter().all(|&b| fires(Condition::Sound("Combat".into()), heard(b))));
+    }
+
+    #[test]
+    fn a_cautious_plan_creeps_and_a_blitz_runs() {
+        let gait = |roe, speed| mind(Alertness::Bored).with_orders(0, Rc::new(Orders { plan: Plan { roe, speed, ..Plan::default() }, ..Orders::default() })).plan_gait();
+        assert_eq!(gait(Roe::Cautious, Speed::Normal), (Gait::Creep, CREEP_SPEED));
+        assert_eq!(gait(Roe::Advance, Speed::Normal), (Gait::Walk, WALK_SPEED));
+        assert_eq!(gait(Roe::Advance, Speed::Blitz), (Gait::Run, RUN_SPEED));
+    }
+
+    #[test]
+    fn a_terrorist_closing_in_goes_to_where_it_last_saw_a_player_and_a_defender_does_not() {
+        let go = |roe| {
+            let mut sim = with_plan([0.0, 0.0, 300.0], vec![], roe, &[]);
+            let m = sim.npcs[0].mind.as_mut().unwrap();
+            (m.target, m.seen_at, m.last_seen) = (Some(0), -10.0, Some([300.0, 0.0, 300.0]));
+            away(&mut sim, 3.0);
+            at(&sim)[0]
+        };
+        assert!(go(Roe::Advance) > 100.0);
+        assert!(go(Roe::Defend).abs() < 1.0);
+    }
+
+    // A door is heard along the rooms to its reach; a gun with a silencer only as far as its own, and
+    // only as a stir; one without wakes the terrorist wholly
+    #[test]
+    fn doors_and_silenced_guns_are_heard_less_far_and_less_surely_than_gunfire() {
+        let hear = |noise: (V3, f32, Noise)| {
+            let mut sim = standoff([-450.0, 0.0, 0.0], 0.0);
+            sim.npcs[0].mind.as_mut().unwrap().awareness = 0;
+            sim.noises.push(noise);
+            away(&mut sim, 0.1);
+            let m = sim.npcs[0].mind.as_ref().unwrap();
+            (m.heard.is_some(), m.awareness, m.sounds)
+        };
+        let at = [450.0, 50.0, 0.0];
+        assert_eq!(hear((at, 800.0, Noise::Sound)).0, false, "a silenced gun 900 units off, reach 800");
+        assert_eq!(hear((at, 917.0, Noise::Sound)), (true, 1, 0), "reach 917: a stir, no gunfire");
+        assert_eq!(hear((at, 10000.0, Noise::Sound)), (true, 2, kind::GUNFIRE), "an unsuppressed one wakes it");
+        assert_eq!(hear((at, 1200.0, Noise::Door)), (true, 1, kind::DOOR));
+        assert_eq!(hear((at, 800.0, Noise::Door)).0, false);
+        assert_eq!(hear((at, 15000.0, Noise::Blast)), (true, 2, kind::EXPLOSION));
+    }
+
+    // Black Ops' BT02 defend mission sends its wave's grenadier to a post to throw at the defended
+    // room: it waits there, and throws as soon as a player is in that room
+    #[test]
+    fn a_real_missions_grenadier_throws_when_a_player_comes_into_the_area() {
+        let (map, mission) = ("data/map/bt02/bt02.map", "data/mission/BT02_DEFMed.mdf");
+        let model = "data/character/team_hrt/blue_M_a.CRP";
+        if ![map, mission, model].iter().all(|p| std::path::Path::new(p).exists()) {
+            return;
+        }
+        let setup = crate::net::proto::Setup { map: map.into(), mission: Some(mission.into()), model: model.into(), ..crate::net::lab::demo_setup() };
+        let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+        let (i, step, target) = sim.npcs.iter().enumerate().find_map(|(i, n)| {
+            let m = n.mind.as_ref()?;
+            let k = m.orders.plan.route.iter().position(|s| matches!(s, Step::Throw { grenade: Grenade::FragGrenade, from: Some(_), .. }))?;
+            let Step::Throw { target, .. } = m.orders.plan.route[k] else { return None };
+            (m.frags > 0).then_some((i, k, target))
+        }).expect("a terrorist with a frag to throw from a post");
+        // Its plan starts with a long guard: skip to the throw
+        sim.npcs[i].mind.as_mut().unwrap().step = step;
+        sim.add_player([target[0] + 30000.0, target[1], target[2]]).unwrap();
+        // Flying free over the room it is aimed at: no one it sees, until control returns there
+        let free = crate::sim::Input { observer: Some([target[0], target[1] + 170.0, target[2] + 60.0]), ..Default::default() };
+        let mut log = Vec::new();
+        let tick = |sim: &mut crate::sim::Sim, input: crate::sim::Input, log: &mut Vec<String>| {
+            log.extend(sim.tick(&[input], crate::sim::TICK).into_iter().filter_map(|e| if let crate::sim::Event::Log(l) = e { Some(l) } else { None }));
+        };
+        // It walks to its post and waits there
+        let mut ticks = 0;
+        while sim.npcs[i].mind.as_ref().unwrap().ready_step != Some(step) && ticks < 60 * 30 {
+            tick(&mut sim, free, &mut log);
+            ticks += 1;
+        }
+        assert_eq!(sim.npcs[i].mind.as_ref().unwrap().ready_step, Some(step), "never got to its post: {log:?}");
+        for _ in 0..(2.0 / crate::sim::TICK) as usize {
+            tick(&mut sim, free, &mut log);
+        }
+        assert_eq!(sim.tally.grenades, 0, "threw with no one to throw at: {log:?}");
+        // A player comes into the room it is aimed at: it throws, within its wind-up
+        let still = crate::sim::Input::default();
+        for _ in 0..(1.6 / crate::sim::TICK) as usize {
+            tick(&mut sim, still, &mut log);
+        }
+        assert_eq!(sim.tally.grenades, 1, "{log:?}");
+        // The grenade goes off near where it was aimed
+        sim.god = true;
+        for _ in 0..(3.5 / crate::sim::TICK) as usize {
+            tick(&mut sim, free, &mut log);
+        }
+        let blast = log.iter().find_map(|l| l.split("grenade went off at (").nth(1)).unwrap_or_else(|| panic!("it never went off: {log:?}"));
+        let v: Vec<f32> = blast.split(')').next().unwrap().split(',').map(|n| n.trim().parse().unwrap()).collect();
+        let miss = crate::sim::dist3([v[0], v[1], v[2]], target);
+        println!("{}", log.iter().filter(|l| l.contains("throws") || l.contains("winds") || l.contains("went off")).cloned().collect::<Vec<_>>().join("\n"));
+        assert!(miss < 700.0, "went off {miss:.0} from its target: {v:?}");
+    }
+
+    #[test]
+    fn the_games_silenced_weapons_are_quieter_in_its_data_than_the_unsuppressed() {
+        let Ok(text) = std::fs::read_to_string("data/sound/soundvol.txt") else { return };
+        let reaches = crate::sound::reaches(&text);
+        let reach = |wpn: &str| {
+            let w = crate::weapon::read(&std::path::Path::new("data/kit").join(wpn)).ok()?;
+            reaches.get(&w.sound?.to_ascii_lowercase()).copied()
+        };
+        let of = |names: [&'static str; 3]| names.into_iter().filter_map(|w| Some((w, reach(w)?))).collect::<Vec<_>>();
+        let quiet = of(["tw_9mmsd.wpn", "sw_9mmsd.wpn", "pw_mp5sd.wpn"]);
+        let loud = of(["tw_ak47.wpn", "tw_9mm.wpn", "sw_9mm.wpn"]);
+        assert!(quiet.iter().all(|(_, r)| *r < 1100.0), "{quiet:?}");
+        assert!(loud.iter().all(|(_, r)| *r >= 5000.0), "{loud:?}");
+        assert!(!quiet.is_empty() && !loud.is_empty());
+    }
 }
-
-
-
-
-

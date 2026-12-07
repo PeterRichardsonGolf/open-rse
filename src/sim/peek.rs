@@ -1,11 +1,10 @@
 //! Peeking round a corner, as the original does it. A peek plays one of the soldier's peek
-//! motions up to the frame it holds at for as long as the key is down (RogueSpear.exe
-//! 0x5cb6a0), and the eye goes where the head goes, to the side and up or down
-//! (0x5a9ba0, 0x5d67c0). Letting go plays the rest of the motion, which leans back; let go
+//! motions up to the frame it holds at for as long as the key is down and the eye goes where the head goes, to the side and up or down.
+//! Letting go plays the rest of the motion, which leans back; let go
 //! before the hold and it leans back from as far as it got, and pressed again while leaning
 //! back it leans out again from there. Peeking stands the player still.
 //! The lean stops short where a wall is in the way: the original moves the body's cylinder to
-//! the side as far as the head goes, and pauses the motion where that meets a wall (0x5d6670).
+//! the side as far as the head goes, and pauses the motion where that meets a wall.
 
 /// The motions play at this many frames a second
 const FPS: f32 = 30.0;
@@ -32,8 +31,8 @@ const STANDING_RIGHT: Motion = Motion {
     hold: 25.0,
     keys: &[[0.0, 0.0], [1.7, -0.2], [12.6, -0.8], [33.8, -9.0], [44.8, -17.3], [48.8, -21.1], [50.0, -22.2], [45.8, -18.2], [30.7, -6.1], [12.3, -0.1], [4.8, 0.1], [3.0, -0.1]],
 };
-/// tmac_plf, held at frame 27. The original holds it there or, for some characters (its
-/// method at +0x50, unread), plays tac_plf, the same motion, and holds it at 19.
+/// tmac_plf, held at frame 27. The original holds it there or, for some characters (a
+/// per-character setting), plays tac_plf, the same motion, and holds it at 19.
 const CROUCHED_LEFT: Motion = Motion {
     frames: 52.0,
     hold: 27.0,
@@ -114,6 +113,22 @@ impl Peek {
                     p.frame = next;
                 }
             }
+            // A player walking while leaning (`Sim::lean_move`, which the original does not
+            // allow) brings the leaned head up to walls it was clear of: it comes in, back along
+            // the motion, until the body moved that far is clear, or it is upright. Leaning away
+            // from a wall the body stands against is the lean helping, and stays.
+            let upright = clearance(0.0);
+            let into = |frame: f32| {
+                let c = clearance(m.moved(frame)[0]);
+                c < 0.0 && c < upright
+            };
+            if into(p.frame) {
+                let mut frame = p.frame.min(m.hold);
+                while frame > 0.0 && into(frame) {
+                    frame = (frame - 1.0).max(0.0);
+                }
+                p.frame = frame;
+            }
             return Some(p);
         }
         if !p.returning {
@@ -182,6 +197,22 @@ mod tests {
             p = Peek::step(p, false, true, false, DT, |side: f32| -5.0 + side);
         }
         assert_eq!(p.expect("peeking").frame, STANDING_RIGHT.hold);
+    }
+
+    /// Walking while leaning (lean_move), the leaned head came to a wall the lean had been clear
+    /// of, and went on into it: a player's eye passed through the wall beside a doorway on cl01,
+    /// where the sky showed. Held out, a lean comes in as far as a wall that is now beside it says.
+    #[test]
+    fn a_held_lean_that_comes_to_a_wall_comes_back_in_from_it() {
+        let out = hold(None, true, false, 2.0).expect("peeking");
+        assert!(out.eye()[0] < -50.0);
+        // Walked up beside a wall 20 units to the left of the body
+        let wall = |side: f32| 20.0 + side;
+        let p = Peek::step(Some(out), true, false, false, DT, wall).expect("still peeking");
+        assert!(wall(p.eye()[0]) >= 0.0, "the head is {} units into the wall", -wall(p.eye()[0]));
+        assert!(!p.returning);
+        // Past the wall, it leans out again
+        assert_eq!(hold(Some(p), true, false, 1.0).expect("peeking").frame, STANDING_LEFT.hold);
     }
 
     #[test]

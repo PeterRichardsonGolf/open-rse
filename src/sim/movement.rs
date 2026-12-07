@@ -79,7 +79,7 @@ pub fn animation_pace(m: Movement, crouched: bool, limp: bool) -> f32 {
     }
 }
 
-/// The original stretches every animation by 5% for each wound, up to 40% (0x5c78c0)
+/// The original stretches every animation by 5% for each wound, up to 40%
 pub fn wound_slowdown(wounds: u8) -> f32 {
     1.0 / (1.0 + 0.05 * wounds as f32).min(1.4)
 }

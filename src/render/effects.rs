@@ -65,7 +65,7 @@ pub fn draw_blast_lights(lights: &mut Vec<blastlight::BlastLight>, assets: &Asse
 }
 
 /// Bullet holes on the walls, then the debris thrown from them
-pub fn draw_marks(scene: &mut Scene, assets: &Assets, textured: bool, camera: &Camera, step_dt: f32) {
+pub fn draw_marks(scene: &mut Scene, assets: &Assets, textured: bool, camera: &Camera, step_dt: f32, game_time: f32, blood: bool) {
     scene.effects.update(step_dt);
     unsafe {
         if textured && !scene.decals.is_empty() {
@@ -91,6 +91,31 @@ pub fn draw_marks(scene: &mut Scene, assets: &Assets, textured: bool, camera: &C
             glDisable(GL_POLYGON_OFFSET_FILL);
             glDisable(GL_BLEND);
         }
+        // The pools of blood lie on the floor under the corpses, under the holes' blend
+        if let (true, Some(tex), false) = (textured, assets.pool_tex, scene.pools.shown(blood).is_empty()) {
+            glEnable(GL_TEXTURE_2D);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(-2.0, -2.0);
+            glDepthMask(0);
+            glColor4f(1.0, 1.0, 1.0, 1.0);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            for pool in scene.pools.shown(blood) {
+                if pool.half_side(game_time) <= 0.0 {
+                    continue;
+                }
+                glBegin(GL_QUADS);
+                for (c, uv) in rogue_reborn::blood::Pools::corners(pool, game_time, 0.4).iter().zip([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]) {
+                    glTexCoord2f(uv[0], uv[1]);
+                    glVertex3f(c[0], c[1], c[2]);
+                }
+                glEnd();
+            }
+            glDepthMask(1);
+            glDisable(GL_POLYGON_OFFSET_FILL);
+            glDisable(GL_BLEND);
+        }
         if !scene.effects.particles.is_empty() || !scene.effects.puffs.is_empty() {
             let right = listener_of(camera).right;
             glEnable(GL_BLEND);
@@ -103,6 +128,7 @@ pub fn draw_marks(scene: &mut Scene, assets: &Assets, textured: bool, camera: &C
                     impact::PuffKind::Glare => (assets.glare_tex, true, 1.0),
                     impact::PuffKind::Smoke => (assets.smoke_tex, false, 0.6),
                     impact::PuffKind::Ring => (assets.ring_tex, false, 0.9),
+                    impact::PuffKind::Cloud => (assets.cloud_smoke_tex.or(assets.smoke_tex), false, 0.55),
                 };
                 let Some(id) = tex else { continue };
                 glEnable(GL_TEXTURE_2D);
@@ -256,7 +282,7 @@ pub fn draw_casings(pass: CasingPass, scene: &mut Scene, audio: &mut Audio, out:
         let weapon = if landing.owner >= crate::scene::NPC_OWNERS {
             sim.npcs.get(landing.owner - crate::scene::NPC_OWNERS).and_then(|n| n.weapon).and_then(|w| sim.characters.as_ref()?.weapons.get(w)).map(|(_, w)| w)
         } else {
-            assets.weapon_def.as_ref()
+            sim.players.get(landing.owner).and_then(|p| p.arms.weapon()).or(assets.weapon_def.as_ref())
         };
         let last = audio.shell_sound_at.entry(landing.owner).or_insert(f32::NEG_INFINITY);
         if let (Some(name), Some(snd)) = (weapon.and_then(|w| w.shell_sound.as_deref()), audio.sound.as_mut()) {

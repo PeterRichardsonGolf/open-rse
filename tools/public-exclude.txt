@@ -1,0 +1,8 @@
+# Paths a public push must never carry: the unfinished first-person rig (arms and gun view
+# models). One path a line; a trailing / is a folder. Read by check_public.py and public-strip.py.
+src/viewarms.rs
+src/viewhand.rs
+src/render/arms.rs
+src/render/view_model.rs
+tools/arms/
+test-runs/arms.toml

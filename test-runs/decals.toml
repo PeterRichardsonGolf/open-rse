@@ -1,0 +1,35 @@
+id = "decals"
+feature = "Bullet holes and blood"
+seed = 5
+
+[[test]]
+id = "holes-wood-wall-glass"
+rev = 1
+title = "Bullet holes: wood, plaster, glass"
+check = ["Each surface takes its own hole picture", "Holes sit flat on the surface, upright"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30734 0", "console arm mp5", "god on", "wait 1", "look 32489,32867,30884", "wait 0.5", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 1.2", "look 32489,32867,30084", "wait 0.5", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 1.2", "look 32889,32867,30484", "wait 0.5", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 1.2", "look 32489,32867,30884", "wait 2"]
+
+[[test]]
+id = "blood-pool"
+rev = 1
+title = "A pool of blood lies under a corpse"
+check = ["Shoot the terrorist: a red pool lies by the body", "Turning blood off in options removes it"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm mp5", "god on", "wait 1", "look 32489,32807,30814", "wait 0.6", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 14"]
+
+[[test]]
+id = "holes-metal"
+rev = 1
+title = "Bullet holes: metal wall"
+check = ["Metal takes its own hole picture", "The hole sits flat on the wall, upright"]
+level = "cr03"
+steps = ["terrorists none", "pos 39642,32777,30390 135", "console arm mp5", "god on", "wait 1", "look 39925,32837,30107", "wait 0.5", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 2"]
+
+[[test]]
+id = "blood-pool-off"
+rev = 1
+title = "Blood off: no pool under a corpse"
+check = ["Shoot the terrorist: no red pool appears", "Blood is off here, as in the options window"]
+level = "cl11"
+steps = ["terrorists none", "console blood 0", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm mp5", "god on", "wait 1", "look 32489,32807,30814", "wait 0.6", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 14"]

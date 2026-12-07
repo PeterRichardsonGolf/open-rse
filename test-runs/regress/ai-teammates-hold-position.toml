@@ -1,0 +1,32 @@
+# A regression test, written by rr --testrun regress from ai-teammates/hold-position. It is played without anyone
+# looking by `rr --testrun FILE --testrun-check regress ai-teammates-hold-position`, and by the tests with the game's data.
+id = "regress"
+feature = "Regression tests"
+
+[[test]]
+id = "ai-teammates-hold-position"
+rev = 1
+title = "Hold, then walk away"
+check = [
+  "You see Team holds, and they stay where they stand",
+  "{key:squad hold} again: they move out to you"
+]
+level = "rm05"
+difficulty = "medium"
+team = 3
+seed = 16347501490085138412
+steps = [
+  "terrorists none",
+  "pos 42060,31967,37460 180",
+  "team 3",
+  "wait 1",
+  "order hold",
+  "wait 1.5",
+  "walk 4 W"
+]
+expect = [
+  "order hold",
+  "caption team holds within 3",
+  "team_still after 4",
+  "no_stuck"
+]

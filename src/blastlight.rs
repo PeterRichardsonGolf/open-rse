@@ -21,6 +21,10 @@ fn norm(a: V3) -> Option<V3> {
 pub const RADIUS: f32 = 1000.0;
 /// Seconds until it is out: about as long as the fragments are in flight
 pub const DURATION: f32 = 0.08;
+/// A flashbang's light stays on this long, seconds (the original's flash object lights its
+/// surroundings: its range and time were not read, so this is set from a picture of a lit
+/// room seen from outside): a guess
+pub const FLASH_DURATION: f32 = 1.0;
 /// How many lights are kept at once
 pub const MOST: usize = 4;
 /// How much of the light a character takes, next to a wall: a body is lit less than plaster
@@ -42,6 +46,9 @@ pub struct Lit {
 
 #[derive(Clone, Debug)]
 pub struct BlastLight {
+    /// How long it lasts, and whether it stays white (a flashbang's) and does not go orange
+    pub duration: f32,
+    pub white: bool,
     pub pos: V3,
     pub age: f32,
     pub lit: Vec<Lit>,
@@ -51,6 +58,16 @@ impl BlastLight {
     /// A light at `pos` over the triangles `near` it. `blocked(from, to)` says whether something
     /// solid stands between two points.
     pub fn new(pos: V3, near: &[[V3; 3]], blocked: &dyn Fn(V3, V3) -> bool) -> BlastLight {
+        BlastLight::over(pos, near, blocked)
+    }
+
+    /// The light of a flashbang: white, and on for `FLASH_DURATION`, long enough to light a room
+    /// for someone looking in from outside it
+    pub fn flash(pos: V3, near: &[[V3; 3]], blocked: &dyn Fn(V3, V3) -> bool) -> BlastLight {
+        BlastLight { duration: FLASH_DURATION, white: true, ..BlastLight::over(pos, near, blocked) }
+    }
+
+    fn over(pos: V3, near: &[[V3; 3]], blocked: &dyn Fn(V3, V3) -> bool) -> BlastLight {
         let mut lit = Vec::new();
         for t in near {
             let Some(n) = norm(cross(sub(t[1], t[0]), sub(t[2], t[0]))) else { continue };
@@ -88,7 +105,7 @@ impl BlastLight {
             let strength = t.map(|c| (0.4 + 0.6 * dot(n, norm(sub(pos, c)).unwrap_or(n)).max(0.0)) * near_ness);
             lit.push(Lit { corners: *t, uv, strength });
         }
-        BlastLight { pos, age: 0.0, lit }
+        BlastLight { duration: DURATION, white: false, pos, age: 0.0, lit }
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -109,7 +126,7 @@ impl BlastLight {
     }
 
     pub fn done(&self) -> bool {
-        self.age >= DURATION
+        self.age >= self.duration
     }
 
     /// How bright it is now: a hard flash that drops away fast and is out with the fragments
@@ -117,12 +134,15 @@ impl BlastLight {
         if self.done() {
             return 0.0;
         }
-        let left = 1.0 - self.age / DURATION;
+        let left = 1.0 - self.age / self.duration;
         1.5 * left * left
     }
 
     /// The color of the light: white at first, then a hot orange
     pub fn color(&self) -> V3 {
+        if self.white {
+            return [1.0, 1.0, 1.0];
+        }
         let t = (self.age / DURATION).clamp(0.0, 1.0);
         [1.0, 0.93 - 0.38 * t, 0.78 - 0.58 * t]
     }
@@ -190,6 +210,19 @@ mod tests {
         let mut out = light.clone();
         out.update(DURATION);
         assert_eq!(out.glow_at([200.0, 100.0, 0.0], &|_, _| false), [0.0; 3]);
+    }
+
+    #[test]
+    fn a_flashbangs_light_is_white_and_stays_on_long_after_a_blasts() {
+        let mut flash = BlastLight::flash([0.0, 100.0, 0.0], &[FLOOR], &|_, _| false);
+        let mut blast = BlastLight::new([0.0, 100.0, 0.0], &[FLOOR], &|_, _| false);
+        flash.update(DURATION * 2.0);
+        blast.update(DURATION * 2.0);
+        assert!(!flash.done() && blast.done());
+        assert_eq!(flash.color(), [1.0, 1.0, 1.0]);
+        assert!(flash.intensity() > 1.0, "{}", flash.intensity());
+        flash.update(FLASH_DURATION);
+        assert!(flash.done());
     }
 
     #[test]

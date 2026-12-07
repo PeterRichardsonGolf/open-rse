@@ -13,18 +13,10 @@ pub fn is_tga(material: &str) -> bool {
 }
 
 // Load the texture for a material name such as "art_h_torso.bmp" from a
-// character directory: the .rsb of the same name, or for .tga materials the
-// .tga itself. File names differ in case from the references.
+// character directory (`characters::texture_file` says which file that is)
 pub fn load_character_texture(dir: &Path, material: &str) -> Option<u32> {
-    let want = Path::new(material);
-    let stem = want.file_stem()?.to_string_lossy().to_lowercase();
-    let is_tga = is_tga(material);
-    let path = rogue_reborn::gamedata::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-        let ext = if is_tga { "tga" } else { "rsb" };
-        p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
-            && p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == stem)
-    })?;
-    if is_tga {
+    let path = rogue_reborn::sim::characters::texture_file(dir, material)?;
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga")) {
         let t = tga::read(&path).ok()?;
         upload_world_rgba_to_gl(t.width, t.height, &t.rgba)
     } else {
@@ -69,8 +61,15 @@ fn properties() -> &'static cxp::TextureProperties {
 // Find an on-disk RSB path by searching map-local and shared texture dirs,
 // converting MAP's .bmp references to .RSB/.rsb.
 pub fn resolve_texture_path(map_num: &str, material_filename: &str) -> Option<PathBuf> {
-    // Preserve any subdirectories from the material filename (e.g., "faces/foo.bmp")
-    let rel = Path::new(material_filename);
+    resolve_texture_in(Path::new("data"), map_num, material_filename)
+}
+
+// The same, under a data folder `root`
+fn resolve_texture_in(root: &Path, map_num: &str, material_filename: &str) -> Option<PathBuf> {
+    // Preserve any subdirectories from the material filename (e.g., "faces/foo.bmp"). The
+    // MAP separates them with "\", which is not a separator here.
+    let material_filename = material_filename.replace('\\', "/");
+    let rel = Path::new(&material_filename);
 
     // Texture name without extension (MAP refers to .bmp)
     let stem = rel.file_stem()?.to_string_lossy().into_owned();
@@ -82,9 +81,16 @@ pub fn resolve_texture_path(map_num: &str, material_filename: &str) -> Option<Pa
     // "<name>.rsb" (the only one), which the original draws: for other
     // materials the "TGA" file is looked for only once the plain one is not found.
     let (plain, tga) = (format!("{stem}.rsb").to_lowercase(), format!("tga{stem}.rsb").to_lowercase());
-    let rounds = if is_tga(material_filename) { vec![vec![plain, tga]] } else { vec![vec![plain], vec![tga]] };
+    let rounds = if is_tga(&material_filename) { vec![vec![plain, tga]] } else { vec![vec![plain], vec![tga]] };
+    // A folder that is not in the data (CL08's "3dsmax2.5\maps\", from the artist's machine)
+    // is dropped: the texture is then looked for by its name alone
     let parent = rel.parent().unwrap_or(Path::new(""));
-    let dirs: Vec<Vec<(String, PathBuf)>> = [Path::new("data").join("map").join(map_num).join(parent), Path::new("data").join("texture").join(parent)]
+    let (map_dir, texture_dir) = (root.join("map").join(map_num), root.join("texture"));
+    let mut search = vec![map_dir.join(parent), texture_dir.join(parent)];
+    if parent != Path::new("") {
+        search.extend([map_dir, texture_dir]);
+    }
+    let dirs: Vec<Vec<(String, PathBuf)>> = search
         .iter()
         .filter_map(|dir| rogue_reborn::gamedata::read_dir(dir).ok())
         .map(|entries| entries.flatten().map(|e| (e.file_name().to_string_lossy().to_lowercase(), e.path())).collect())
@@ -124,5 +130,23 @@ mod tests {
         }
         let path = resolve_texture_path("rm12", "rail_metal_opera_01.bmp").expect("the railing's texture");
         assert!(path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("TGArail_metal_opera_01.rsb")), "{path:?}");
+    }
+
+    // CL08's ceiling lights are named "3dsmax2.5\maps\08_cielinglight_off.bmp", a folder on the
+    // artist's machine; the texture is in the map's own folder
+    #[test]
+    fn a_material_in_a_folder_that_is_not_there_is_found_by_its_name() {
+        let root = std::env::temp_dir().join(format!("rr-texture-path-{}", std::process::id()));
+        let map = root.join("map").join("CL08");
+        std::fs::create_dir_all(&map).unwrap();
+        std::fs::create_dir_all(root.join("texture").join("faces")).unwrap();
+        std::fs::write(map.join("08_cielinglight_off.rsb"), b"").unwrap();
+        std::fs::write(root.join("texture").join("faces").join("Face_1.RSB"), b"").unwrap();
+        let found = resolve_texture_in(&root, "CL08", "3dsmax2.5\\maps\\08_cielinglight_off.bmp");
+        assert_eq!(found, Some(map.join("08_cielinglight_off.rsb")));
+        // A folder that is there is still used
+        let found = resolve_texture_in(&root, "CL08", "faces\\face_1.bmp");
+        assert_eq!(found, Some(root.join("texture").join("faces").join("Face_1.RSB")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

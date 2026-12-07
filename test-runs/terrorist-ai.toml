@@ -1,0 +1,85 @@
+id = "terrorist-ai"
+feature = "Terrorists by the data"
+
+# The terrorists' plan steps from the mission files (grenades, posts to defend and snipe from, objects,
+# the radio) and what they hear. The first two scenes are on rm05, in the drainage ditch (see
+# grenades.toml): you at 42060,31967,37460 facing down it (yaw 180), a terrorist 15 m ahead with his
+# back to you (yaw 180). The rest are the missions' own terrorists on their levels, played free: the
+# card says what to look for. `expect` lines are measured while the scene plays (see README.md).
+
+[[test]]
+id = "shot-wakes-a-guard"
+rev = 1
+title = "A shot behind a guard wakes him"
+check = ["He has his back to you and does not see you", "You fire up into the air: he turns, gun up"]
+level = "rm05"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 180 idle", "console arm mp5", "god on", "wait 1", "look 42060,34500,37000", "wait 0.6", "key MOUSE1 down", "wait 0.4", "key MOUSE1 up", "wait 3"]
+expect = ["terrorists_aware 1 within 5"]
+
+[[test]]
+id = "footsteps-behind-a-guard"
+rev = 1
+title = "Running up behind a guard is heard"
+check = ["Run at him from 15 m: he hears you at about 5 m", "He turns round before you reach him"]
+level = "rm05"
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 180 idle", "god on", "wait 0.5", "walk 7 W"]
+expect = ["terrorists_aware 1 within 10"]
+
+[[test]]
+id = "grenadier-runs-and-throws"
+rev = 3
+title = "A shut-in guard holds his frag"
+check = ["You stand where the frag is aimed: the guard comes", "Shut in, he cannot throw: none flies up and over"]
+level = "cr02"
+difficulty = "medium"
+team = 0
+steps = ["pos 23683,32977,30341 0", "god on", "wait 45"]
+
+[[test]]
+id = "grenadier-clear-line"
+rev = 2
+title = "A guard with a clear line throws a frag"
+check = ["A guard throws a frag at where you stand", "It lands by you and goes off (god on keeps you alive)"]
+level = "cr01"
+mission = "cr01_def"
+difficulty = "medium"
+team = 0
+steps = ["pos 30512.2,32417,29431.4 -139", "god on", "look 31230.8,32523.2,28600.5", "wait 20"]
+expect = ["grenades_thrown 1 within 15"]
+
+[[test]]
+id = "defenders-hold-their-posts"
+rev = 1
+title = "Defenders walk to a post and hold it"
+check = ["At the start they run to points across the level", "At a post they stand and face out, and stay"]
+level = "cl13"
+difficulty = "medium"
+free_play = true
+
+[[test]]
+id = "snipers-hold-their-posts"
+rev = 1
+title = "Snipers stand on a post and watch a place"
+check = ["They go to the spot, stand, and face the place to watch", "They fire on you in sight, and stay put otherwise"]
+level = "bt09"
+difficulty = "medium"
+free_play = true
+
+[[test]]
+id = "radio-call-sets-off-the-alarm"
+rev = 1
+title = "A guard with a radio calls for help"
+check = ["Be seen by the guards: one speaks into a radio", "The other guards come at the alarm"]
+level = "rm01"
+difficulty = "medium"
+free_play = true
+
+[[test]]
+id = "terrorist-works-an-object"
+rev = 1
+title = "A terrorist goes to a switch and works it"
+check = ["Be seen: a guard goes to a panel or a switch", "He stands at it a few seconds, then goes on"]
+level = "bt06"
+difficulty = "medium"
+free_play = true

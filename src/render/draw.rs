@@ -15,28 +15,35 @@ pub struct WeaponDraw {
     pub muzzle: [f32; 3],
     /// Middle of the model's bounding box, and its longest side
     pub center: [f32; 3],
+    #[cfg_attr(not(feature = "viewmodel"), allow(dead_code))]
     pub length: f32,
     /// Zero means no muzzle flash
     pub flash_scale: f32,
+    /// The faces of the model's other materials, each with its own texture (a grenade's body, its top
+    /// and its lever): `verts` and `texture` are the main material's alone then
+    pub others: Vec<(Option<u32>, Vec<[f32; 3]>, Vec<[f32; 2]>)>,
 }
 
 /// `light` is the color the level's light gives the gun
 pub fn draw_weapon(wd: &WeaponDraw, textured: bool, light: [f32; 3]) {
+    let parts = std::iter::once((wd.texture, &wd.verts, &wd.uvs)).chain(wd.others.iter().map(|(t, v, u)| (*t, v, u)));
     unsafe {
-        if let (true, Some(tex)) = (textured, wd.texture) {
-            glEnable(GL_TEXTURE_2D);
-            glBindTexture(GL_TEXTURE_2D, tex);
-            glColor4f(light[0], light[1], light[2], 1.0);
-        } else {
-            glDisable(GL_TEXTURE_2D);
-            glColor4f(0.7, 0.7, 0.75, 1.0);
+        for (texture, verts, uvs) in parts {
+            if let (true, Some(tex)) = (textured, texture) {
+                glEnable(GL_TEXTURE_2D);
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glColor4f(light[0], light[1], light[2], 1.0);
+            } else {
+                glDisable(GL_TEXTURE_2D);
+                glColor4f(0.7, 0.7, 0.75, 1.0);
+            }
+            glBegin(GL_TRIANGLES);
+            for (v, uv) in verts.iter().zip(uvs) {
+                glTexCoord2f(uv[0], uv[1]);
+                glVertex3f(v[0], v[1], v[2]);
+            }
+            glEnd();
         }
-        glBegin(GL_TRIANGLES);
-        for (v, uv) in wd.verts.iter().zip(&wd.uvs) {
-            glTexCoord2f(uv[0], uv[1]);
-            glVertex3f(v[0], v[1], v[2]);
-        }
-        glEnd();
     }
 }
 
@@ -190,11 +197,11 @@ pub fn draw_character(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]]
     // Opaque parts first, then the see-through ones (.tga materials) blended over them
     for alpha_pass in [false, true] {
     for (pi, part) in c.parts.iter().enumerate() {
-        // See-through surfaces, like a visor or goggles
-        let has_alpha = is_tga(&part.material);
+        // See-through surfaces, like a visor or goggles: those the material header blends
+        let has_alpha = part.blend || is_tga(&part.material);
         if has_alpha != alpha_pass { continue; }
-        // The HRT placeholder face is replaced by the team member's own
-        let is_face = part.material.eq_ignore_ascii_case("hrt_face.bmp");
+        // The face patch shows the team member's own face (or, blinking, its eyes shut)
+        let is_face = face.is_some() && rogue_reborn::actor::face_slot(&part.material).is_some();
         let tex = if is_face { face } else { None }
             .or(part_textures.get(pi).copied().flatten());
         if has_alpha && textured { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
@@ -236,8 +243,8 @@ pub fn draw_character(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]]
         glEnable(GL_TEXTURE_2D);
         glColor4f(glow[0], glow[1], glow[2], 1.0);
         for (pi, part) in c.parts.iter().enumerate() {
-            if is_tga(&part.material) { continue; }
-            let is_face = part.material.eq_ignore_ascii_case("hrt_face.bmp");
+            if part.blend || is_tga(&part.material) { continue; }
+            let is_face = face.is_some() && rogue_reborn::actor::face_slot(&part.material).is_some();
             let tex = if is_face { face } else { None }.or(part_textures.get(pi).copied().flatten());
             let Some(id) = tex else { continue };
             glBindTexture(GL_TEXTURE_2D, id);

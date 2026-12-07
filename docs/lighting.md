@@ -36,6 +36,7 @@ Every shipped file parses to exactly its length with this layout.
 ## The ambient light
 
 - With no file the ambient is grey 0.5 and there are no lights.
+- The ambient is multiplied by 0.87 (`AMBIENT_SCALE`), measured on cl01's garden against the original's own screenshot: the same hedge and brick textures come out at 0.36 of full brightness there, where the file's 0.42 gave 0.42.
 - If r, g and b are all under 0.15 the brightest is scaled up to 0.15. If all three are near zero the ambient is grey 0.15.
 
 ## The level
@@ -62,4 +63,4 @@ Each corner of the posed model takes its triangle's normal. A directional light 
 
 ## Gamma
 
-The original runs the colors through a gamma table, which is the identity until the mission sets a gamma. We leave the colors as baked unless `--gamma` is given. Then each finished light color and each world texture is raised to 1/gamma. The HUD and menus are left alone.
+The original runs the colors through a gamma table, which is the identity until the mission sets a gamma. We leave the colors as baked unless `--gamma` is given. Do not pass `--gamma 1.6` to match the original: at 1.6 the cl01 garden's sky is 1.6 times brighter than the original's, at 1.0 it is within 10%. Then each finished light color and each world texture is raised to 1/gamma. The HUD and menus are left alone.

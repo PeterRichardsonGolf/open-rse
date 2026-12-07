@@ -1,0 +1,35 @@
+id = "looks"
+feature = "Operatives, terrorists and hostages as the original dresses them"
+
+# Each operative wears the uniform the mission's plan gives them (its most detailed model) with
+# their own actor's face on its face patch; the goggles' lenses are clear, so the face shows
+# behind them. Terrorists and hostages wear their kit's model with their actor's eyes, lips and
+# hair. The retail picture to hold them against is the original's close-up of an operator (rm05's
+# hunt, grey medium uniform). Press the third person key to see your own operative.
+
+[[test]]
+id = "rm05-team-uniform"
+rev = 1
+title = "The team wears the plan's grey uniform"
+check = ["Grey uniform, black helmet and vest, as in the original", "A face shows behind clear goggles", "Each operative has his own face"]
+level = "rm05"
+mission = "rm05_tht"
+plan_teams = true
+steps = ["terrorists none", "wait 1", "member 1 20461,32067,28560", "look 20461,32217,28560", "wait 1"]
+
+[[test]]
+id = "cl01-team-faces"
+rev = 1
+title = "Every team of the first mission in its uniform"
+check = ["Turn round: all eight operatives in grey", "Each with his own face behind the goggles"]
+level = "cl01"
+plan_teams = true
+steps = ["terrorists none", "wait 2"]
+
+[[test]]
+id = "rm05-terrorist-hostage"
+rev = 1
+title = "A terrorist and a hostage close up"
+check = ["The terrorist wears his kit's clothes and face", "The hostage has a face, eyes and hair", "Walk round them to see their faces"]
+level = "rm05"
+steps = ["terrorists none", "pos 20461,32067,28394 0", "terrorist 20411,32067,28620 180 idle", "hostage 20531,32067,28620", "wait 1", "look 20471,32217,28620"]

@@ -1,9 +1,15 @@
+#[cfg(feature = "viewmodel")]
+pub mod arms;
 pub mod assets;
 pub mod characters;
 pub mod draw;
 pub mod effects;
+pub mod gadgets;
 pub mod level;
+pub mod seen;
+pub mod shadows;
 pub mod sky;
+#[cfg(feature = "viewmodel")]
 pub mod view_model;
 pub mod window;
 pub mod world;

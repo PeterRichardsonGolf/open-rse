@@ -107,11 +107,16 @@ pub fn plan_start_points(plan: &str) -> Vec<[f32; 3]> {
 
 // The text of every mission file that is for this map, in file name order
 fn missions_of(map_path: &Path) -> Vec<String> {
+    mission_files_of(map_path).into_iter().map(|(_, text)| text).collect()
+}
+
+/// Every mission file that is for this map, with its text, in file name order
+pub fn mission_files_of(map_path: &Path) -> Vec<(PathBuf, String)> {
     crate::gamedata::list("data/mission").into_iter()
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mis")))
         .filter_map(|file| {
             let text = String::from_utf8_lossy(&crate::gamedata::read(&file).ok()?).into_owned();
-            mission_is_for(&text, map_path).then_some(text)
+            mission_is_for(&text, map_path).then_some((file, text))
         })
         .collect()
 }
@@ -137,7 +142,7 @@ pub struct Base {
 }
 
 impl Base {
-    /// Where a side's players start, in turn (0x56c7a0): the two corners given, which are
+    /// Where a side's players start, in turn: the two corners given, which are
     /// opposite, then the other two, then the middles of the four edges. All but the first two
     /// are at the height of the higher corner. Feet go on the floor below.
     pub fn starts(&self) -> [[f32; 3]; 8] {
@@ -157,7 +162,7 @@ pub struct BasePair {
 }
 
 // The base pairs of the level's multiplayer mission (`_MUL.mis`), as the original reads them
-// (0x569310): after "Number of base pairs", each pair is its quoted name, then for each side two
+//: after "Number of base pairs", each pair is its quoted name, then for each side two
 // corners and the base's quoted name. The game picks one at random, or the host names one.
 pub fn find_bases(map_path: &Path) -> Vec<BasePair> {
     for text in missions_of(map_path) {
@@ -232,19 +237,47 @@ pub fn pick_index(n: usize, seed: Option<u64>) -> usize {
 // Every level under data/map as (directory, name, path), sorted by directory then name.
 // The name is the file name without .map, whatever its case.
 pub fn list_levels() -> Vec<(String, String, PathBuf)> {
-    let mut out = Vec::new();
-    // The game's maps and its mods' (Black Thorn's are in mods/Black Thorn/map)
-    for dir in crate::gamedata::list("data/map").into_iter().filter(|d| d.is_dir()) {
+    // The game's maps and its mods' (Black Thorn's are in mods/Black Thorn/map). Each is named
+    // under data/, wherever the install is, so a client finds it in its own.
+    let dirs = crate::gamedata::list("data/map").into_iter().filter(|d| d.is_dir()).collect();
+    levels_in(dirs, Some(Path::new("data/map")))
+}
+
+// The same, for the map folder `maps`
+#[cfg(test)]
+fn list_levels_in(maps: &Path) -> Vec<(String, String, PathBuf)> {
+    let dirs = std::fs::read_dir(maps).into_iter().flatten().flatten().map(|d| d.path()).filter(|d| d.is_dir()).collect();
+    levels_in(dirs, None)
+}
+
+// The levels in these level folders, each named under `named_under` if given. Data copied from a
+// case-insensitive filesystem may have links giving a map more names ("cl08/cl08.map" for
+// "CL08/CL08.map"): each file is listed once, under the path with the fewest links.
+fn levels_in(dirs: Vec<PathBuf>, named_under: Option<&Path>) -> Vec<(String, String, PathBuf)> {
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let mut by_file: std::collections::HashMap<PathBuf, (usize, (String, String, PathBuf))> = Default::default();
+    for dir in dirs {
         let Some(dir_name) = dir.file_name() else { continue };
         let Ok(files) = std::fs::read_dir(&dir) else { continue };
-        for path in files.flatten().map(|f| f.path()) {
+        for f in files.flatten() {
+            let path = f.path();
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("map")) {
                 let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                // Named under data/, wherever the install is, so a client finds it in its own
-                out.push((dir_name.to_string_lossy().into_owned(), name, Path::new("data/map").join(dir_name).join(path.file_name().unwrap_or_default())));
+                let links = is_link(&dir) as usize + is_link(&path) as usize;
+                let named = match named_under {
+                    Some(under) => under.join(dir_name).join(f.file_name()),
+                    None => path.clone(),
+                };
+                let level = (dir_name.to_string_lossy().into_owned(), name, named);
+                let file = std::fs::canonicalize(&path).unwrap_or(path);
+                match by_file.get(&file) {
+                    Some((fewest, kept)) if (*fewest, &kept.2) <= (links, &level.2) => {}
+                    _ => { by_file.insert(file, (links, level)); }
+                }
             }
         }
     }
+    let mut out: Vec<_> = by_file.into_values().map(|(_, level)| level).collect();
     out.sort_by(|a, b| (a.0.to_lowercase(), a.1.to_lowercase()).cmp(&(b.0.to_lowercase(), b.1.to_lowercase())));
     out
 }
@@ -252,7 +285,15 @@ pub fn list_levels() -> Vec<(String, String, PathBuf)> {
 // Find a level by name, ignoring case; "rm11" and "rm11/rm11" both work. The error
 // says what was available.
 pub fn find_level(name: &str) -> Result<PathBuf, String> {
-    let levels = list_levels();
+    pick_level(list_levels(), name)
+}
+
+#[cfg(test)]
+fn find_level_in(maps: &Path, name: &str) -> Result<PathBuf, String> {
+    pick_level(list_levels_in(maps), name)
+}
+
+fn pick_level(levels: Vec<(String, String, PathBuf)>, name: &str) -> Result<PathBuf, String> {
     let want = name.trim().trim_end_matches(".map").to_lowercase().replace('\\', "/");
     let found: Vec<&(String, String, PathBuf)> = levels.iter()
         .filter(|(dir, n, _)| want == n.to_lowercase() || want == format!("{}/{}", dir.to_lowercase(), n.to_lowercase()))
@@ -285,6 +326,31 @@ pub fn extract_map_num(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The Black Ops data copied to Linux has links giving each map its name in other cases
+    // ("cl08" for "CL08", "cl08.map" for "CL08.map"); a level is still found by its name
+    #[cfg(unix)]
+    #[test]
+    fn a_map_linked_under_other_cases_is_one_level() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("rr-levels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let map = root.join("map");
+        std::fs::create_dir_all(map.join("CL08")).unwrap();
+        std::fs::write(map.join("CL08").join("CL08.map"), b"").unwrap();
+        symlink("CL08.map", map.join("CL08").join("cl08.map")).unwrap();
+        symlink("CL08", map.join("cl08")).unwrap();
+        // Two maps of the same name that are different files are still two levels
+        for dir in ["a", "b"] {
+            std::fs::create_dir_all(map.join(dir)).unwrap();
+            std::fs::write(map.join(dir).join("twin.map"), b"").unwrap();
+        }
+        let levels = list_levels_in(&map);
+        assert_eq!(levels.iter().filter(|l| l.1.eq_ignore_ascii_case("cl08")).count(), 1, "{levels:?}");
+        assert_eq!(find_level_in(&map, "cl08"), Ok(map.join("CL08").join("CL08.map")));
+        assert!(find_level_in(&map, "twin").is_err_and(|e| e.contains("matches several")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_plan_says_where_each_team_starts() {
@@ -351,6 +417,10 @@ mod tests {
 
     #[test]
     fn every_multiplayer_level_has_bases() {
+        if !std::path::Path::new("data/map").exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
         let mut levels = 0;
         for (_, _, path) in list_levels() {
             if multiplayer_spawns(&path).is_empty() {

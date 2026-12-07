@@ -30,6 +30,19 @@ fn path_for(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Result<Pat
     Ok(base.join(DIR).join(FILE))
 }
 
+/// What the config file at `path` sets `name` to, read before the console exists: the level is lit
+/// as it loads, which is before the config is run. The last line for the name wins.
+pub fn saved_value(path: &Result<PathBuf, String>, name: &str) -> Option<String> {
+    value_in(&String::from_utf8_lossy(&std::fs::read(path.as_ref().ok()?).ok()?), name)
+}
+
+fn value_in(text: &str, name: &str) -> Option<String> {
+    text.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next()? == name).then(|| words.next().map(|v| v.trim_matches('"').to_string())).flatten()
+    }).last()
+}
+
 pub struct ConfigFile {
     // Why there is no path, if there is none
     path: Result<PathBuf, String>,
@@ -163,6 +176,15 @@ mod tests {
         assert_eq!(path(false, &[("XDG_CONFIG_HOME", ""), ("HOME", &home)]), under(&Path::new(&home).join(".config")));
         assert!(path(true, &[]).is_err());
         assert!(path(false, &[("HOME", "relative")]).is_err());
+    }
+
+    #[test]
+    fn a_value_is_read_from_the_config_text() {
+        let text = "bind R use\ngamma 0.8\nsensitivity \"0.2\"\ngamma \"1.1\"\n";
+        assert_eq!(value_in(text, "gamma").as_deref(), Some("1.1"));
+        assert_eq!(value_in(text, "sensitivity").as_deref(), Some("0.2"));
+        assert_eq!(value_in(text, "fov"), None);
+        assert_eq!(value_in("gammas 3\n", "gamma"), None);
     }
 
     struct Game {

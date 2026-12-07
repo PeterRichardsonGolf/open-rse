@@ -1,0 +1,117 @@
+id = "grenades"
+feature = "Grenades by the kit"
+
+# Every scene is staged on rm05, in the drainage ditch (see ai-teammates.toml): you at 42060,31967,37460
+# facing down it (yaw 180, toward lower z), a terrorist 15 m ahead facing you (yaw 0), where a 3/4-power throw lands. The `gear`
+# console command gives grenades by the kit files: flash (3 flashbangs), frag (3), smoke (2) or mixed
+# (3 flashbangs then 2 frags). Key 3 takes a grenade out, and again steps to the next kind. Hold the left
+# mouse button to wind up, let go to throw: the fuse is 3 seconds. With no plan and no `gear`, key 3
+# takes out frag grenades (the original's grenade model, not the smoke canister it once showed).
+# Blasts follow the game's explosion chart (kit/ecm.txt): a roll per sample point, so a frag by a terrorist
+# mostly kills but not always. The `smoke_cloud` console setting (on by default) gives smoke a cloud; `smoke_cloud 0` makes it go off as a frag.
+
+[[test]]
+id = "cycle-types"
+rev = 2
+title = "{key:grenade} again steps to the next kind"
+check = ["Flashbang (FLASHBANG: 3), then {key:grenade}: frag (2)", "Throw one: that kind's count drops, the other keeps its own"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear mixed", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.6", "key 3 down", "wait 0.1", "key 3 up", "wait 1"]
+
+[[test]]
+id = "flashbang-terrorist"
+rev = 3
+team = 0
+title = "A flashbang stuns a terrorist, he lives"
+check = ["The flashbang goes off by him: a flash and a bang", "He crouches blind 4 s (it is behind him), then fights"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console gear flash", "god on", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.8", "key MOUSE1 up", "wait 4"]
+
+[[test]]
+id = "flashbang-blinds-you"
+rev = 3
+title = "A flashbang ahead: dark, with a blue afterimage"
+check = ["It goes off a few metres ahead: the view goes dark", "Soft blue blobs where it was, fading to yellow"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 8"]
+
+[[test]]
+id = "flashbang-behind-you"
+rev = 1
+title = "A flashbang you are not looking at: a short wash"
+check = ["You turn away before it goes off: a brief pale wash", "No dark and no blue afterimage; the ringing stays"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 1.2", "look 42060,31967,40000", "wait 5"]
+
+[[test]]
+id = "frag-terrorist"
+rev = 4
+team = 0
+title = "A frag grenade by a terrorist: the data's odds"
+check = ["It goes off by him: he is mostly killed outright", "GRENADE KILL shows; a survivor is hurt and stunned"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console gear frag", "god on", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.8", "key MOUSE1 up", "wait 4"]
+expect = ["terrorists_down 1 within 8", "grenade_visible 8 within 8", "drawn_every_frame"]
+
+[[test]]
+id = "throw-count"
+rev = 2
+title = "Throwing a flashbang uses one up"
+check = ["Throw one: the screen then says FLASHBANG: 2", "The flash goes off about 3 seconds after the throw"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 1.5"]
+expect = ["grenade_visible 5 within 6"]
+
+[[test]]
+id = "grenade-and-back"
+rev = 2
+title = "{key:gun} stows it, {key:grenade} brings it back"
+check = ["{key:gun}: the gun and AMMO are back, drawn up from low", "{key:grenade} again takes out the first kind, FLASHBANG: 3"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear mixed", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.6", "key 3 down", "wait 0.1", "key 3 up", "wait 0.6", "key 1 down", "wait 0.1", "key 1 up", "wait 0.8", "key 3 down", "wait 0.1", "key 3 up", "wait 1"]
+
+[[test]]
+id = "smoke-cloud"
+rev = 3
+team = 0
+title = "Smoke leaves a cloud"
+check = ["A short throw: a grey cloud about 6 m across, 30 s", "It harms no one; the terrorist behind it cannot see you"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console gear smoke", "god on", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 7"]
+expect = ["grenade_visible 5 within 6", "smoke_cloud within 10"]
+
+[[test]]
+id = "flash-just-thrown"
+rev = 1
+title = "Just after the flashbang is thrown"
+check = ["The hand has swung forward and is empty", "The arm lowers, and the next grenade is drawn up"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 1", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 0.4"]
+
+[[test]]
+id = "frag-just-thrown"
+rev = 1
+title = "Just after the frag grenade is thrown"
+check = ["The hand has swung forward and is empty", "The arm lowers, and the next grenade is drawn up"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear frag", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 1", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 0.4"]
+

@@ -19,7 +19,7 @@ pub struct UiGl {
 }
 
 /// A font's cells as a texture: white, as opaque as each pixel covers
-fn upload_font(font: &Font) -> Option<u32> {
+pub fn upload_font(font: &Font) -> Option<u32> {
     if font.is_dots() {
         return None;
     }
@@ -33,7 +33,11 @@ impl UiGl {
         let mut art = HashMap::new();
         for a in Art::ALL {
             let (file, _) = a.file();
-            match rsb::read(&bitmaps.join(file)) {
+            // The names differ in case from the files (Black Ops has "mp_team.rsb" for "mp_team.RSB")
+            let path = Path::new(file);
+            let dir = bitmaps.join(path.parent().unwrap_or(Path::new("")));
+            let found = path.file_name().and_then(|n| rogue_reborn::util::find_named(&dir, &n.to_string_lossy()));
+            match rsb::read(&found.unwrap_or_else(|| bitmaps.join(file))) {
                 Ok(tex) => {
                     if let Some(id) = upload_rgba_to_gl(tex.width, tex.height, &tex.to_rgba8_keyed(Art::KEY)) {
                         art.insert(a, (id, [tex.width, tex.height]));

@@ -25,6 +25,15 @@ pub struct PlayerView {
     // A blast leaves the player shaken (the view), dazzled (a white veil) and deafened (muffled sound)
     pub shake: f32,
     pub veil: f32,
+    // ...and a flashbang looked at darkens the view for `flash` seconds, which began `flash_age` ago
+    pub flash: f32,
+    pub flash_age: f32,
+    // ...and a flash not looked at only washes the view for a moment: seconds since
+    pub wash_age: f32,
+    // ...and where a blast went off that is yet to be placed on the screen (one looked at), then
+    // the afterimage it leaves (see flash.rs)
+    pub flash_blast: Option<[f32; 3]>,
+    pub afterimage: Option<rogue_reborn::flash::Afterimage>,
     pub deaf: f32,
     // ...and what they hear is dull: how much, and seconds since it began (see `sound::stunned_after`)
     pub stun: (f32, f32),
@@ -43,6 +52,8 @@ pub struct PlayerView {
     pub watch_mode: bool,
     pub camera_on: Option<usize>,
     pub camera_room: Option<usize>,
+    // How far the player has come to aiming, 0 to 1 (see fov.rs): +walk held brings it up
+    pub aim: f32,
     pub watch_eye: Option<(Option<usize>, f32)>,
 }
 
@@ -59,6 +70,11 @@ impl PlayerView {
             was_free: false,
             shake: 0.0,
             veil: 0.0,
+            flash: 0.0,
+            flash_age: 0.0,
+            wash_age: f32::MAX,
+            flash_blast: None,
+            afterimage: None,
             deaf: 0.0,
             stun: (0.0, f32::MAX),
             concussion: Concussion::default(),
@@ -71,8 +87,27 @@ impl PlayerView {
             watch_mode: false,
             camera_on: None,
             camera_room: None,
+            aim: 0.0,
             watch_eye: None,
         }
+    }
+}
+
+impl PlayerView {
+    // The player takes over the operative in `to`: the view looks where
+    // they look, from where they stand, in their stance, and what the old one's animation and
+    // aim were is let go
+    pub fn follow(&mut self, sim: &sim::Sim, to: usize) {
+        let p = &sim.players[to];
+        (self.camera.yaw, self.camera.pitch) = sim::Input { yaw: p.look.0, pitch: p.look.1, ..sim::Input::default() }.look();
+        self.prev_feet = p.player.pos;
+        self.crouch_wanted = p.player.crouched;
+        self.movement = Movement::Idle;
+        self.player_frame = 0.0;
+        self.player_hip_turn = 0.0;
+        self.aim = 0.0;
+        self.alive_look = None;
+        self.killed_by = None;
     }
 }
 
@@ -189,10 +224,77 @@ impl PlayerView {
         Watched { watch_pose, watched_body, camera_feet }
     }
 
+    /// How white the view is: a blast's veil
+    pub fn whiteout(&self) -> f32 {
+        self.veil
+    }
+
+    /// How dark the view is after a flashbang looked at (0 to 1)
+    pub fn flash_dark(&self) -> f32 {
+        rogue_reborn::flash::dark(self.flash, self.flash_age)
+    }
+
+    /// How white the view is from a flashbang that was not looked at (0 to 1)
+    pub fn flash_wash(&self) -> f32 {
+        rogue_reborn::flash::wash(self.wash_age)
+    }
+
+    /// A flashbang goes off in the player's face: `whiteout` seconds of dark if it was looked at
+    /// (0 if not), and where it was. Whatever is already running is kept if it lasts longer, the
+    /// dark, the wash and the afterimage alike: a weak or second flash does not start the old
+    /// one over.
+    pub fn flashed(&mut self, whiteout: f32, point: [f32; 3]) {
+        if whiteout > 0.0 {
+            // Seen: the dark, and the afterimage, belong to whichever flash ends later
+            if whiteout > (self.flash - self.flash_age).max(0.0) {
+                self.flash = whiteout;
+                self.flash_age = 0.0;
+                self.flash_blast = Some(point);
+            }
+        } else {
+            // Not looked at: a short wash, which ends later than any wash it finds running
+            self.wash_age = 0.0;
+        }
+    }
+
+    /// Puts a blast waiting to be placed on the screen there, as the view the world is drawn from
+    /// looks now (the camera: eased eye height and peeking included). Every flash that gets this
+    /// far was looked at; the original's 5 s afterimage (a flash not "near") has no condition we
+    /// traced, so the 30 s one is always used.
+    pub fn place_flash(&mut self, half_tan_y: f32, aspect: f32) {
+        use rogue_reborn::flash::Afterimage;
+        if let Some(blast) = self.flash_blast.take() {
+            let eye = [self.camera.position[0], self.camera.position[1], -self.camera.position[2]];
+            let view = rogue_reborn::hud_layout::view_vector(eye, self.camera.yaw, self.camera.pitch, blast);
+            // One that cannot be placed on the screen leaves the afterimage already there alone
+            if let Some(a) = Afterimage::project(view, half_tan_y, aspect, true) {
+                self.afterimage = Some(a);
+            }
+        }
+    }
+
+    /// Forgets what a flashbang left on the view (the player died, or is watching another's)
+    pub fn clear_flash(&mut self) {
+        self.flash = 0.0;
+        self.wash_age = f32::MAX;
+        self.flash_blast = None;
+        self.afterimage = None;
+    }
+
     pub fn fade_blast(&mut self, audio: &mut Audio, step_dt: f32) {
         // A blast leaves the view shaken and whited out, and the sound muffled, for a while
         self.shake = (self.shake - 9.0 * step_dt).max(0.0);
         self.veil = (self.veil - 5.0 * step_dt).max(0.0);
+        self.flash_age += step_dt;
+        if self.flash_age >= self.flash {
+            self.flash = 0.0;
+        }
+        self.wash_age += step_dt;
+        if let Some(a) = self.afterimage.as_mut() {
+            if !a.update(step_dt) {
+                self.afterimage = None;
+            }
+        }
         self.deaf = (self.deaf - 0.2 * step_dt).max(0.0);
         self.concussion.update(step_dt);
         if let Some(snd) = audio.sound.as_mut() {
@@ -200,5 +302,70 @@ impl PlayerView {
             self.stun.1 += step_dt;
             snd.set_muffle(sound::stunned_after(self.stun.0, self.stun.1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> PlayerView {
+        let mut v = PlayerView::new(Camera::new(), 170.0, [0.0; 3]);
+        // Looking along the map's +z from the origin: the camera's z is flipped
+        v.camera.position = [0.0, 170.0, 0.0];
+        v.camera.yaw = 180.0;
+        v.camera.pitch = 0.0;
+        v
+    }
+
+    #[test]
+    fn a_blast_ahead_is_placed_once_from_the_camera_and_forgotten_when_the_view_is_not_the_players() {
+        let mut v = view();
+        v.flash_blast = Some([0.0, 170.0, -500.0]);
+        v.place_flash(0.75, 4.0 / 3.0);
+        let a = v.afterimage.expect("in front of the camera");
+        assert!((a.at[0] - 0.5).abs() < 1e-3 && (a.at[1] - 0.5).abs() < 1e-3, "{a:?}");
+        assert!(v.flash_blast.is_none());
+        v.flash = 6.0;
+        v.wash_age = 0.0;
+        v.clear_flash();
+        assert!(v.afterimage.is_none() && v.flash_dark() == 0.0 && v.flash_wash() == 0.0);
+        // Behind the camera it leaves none
+        v.flash_blast = Some([0.0, 170.0, 500.0]);
+        v.place_flash(0.75, 4.0 / 3.0);
+        assert!(v.afterimage.is_none());
+    }
+
+    #[test]
+    fn a_second_flash_never_shortens_what_the_first_left() {
+        let left = |v: &PlayerView| v.flash - v.flash_age;
+        let ahead = [0.0, 170.0, -500.0];
+        // Strong, then weak: the strong one's dark runs on
+        let mut v = view();
+        v.flashed(6.0, ahead);
+        v.flash_age += 2.0;
+        v.flashed(1.0, ahead);
+        assert!((left(&v) - 4.0).abs() < 1e-4, "{}", left(&v));
+        // ...and one that was not looked at at all
+        v.flashed(0.0, ahead);
+        assert!((left(&v) - 4.0).abs() < 1e-4);
+        // Weak, then strong: the strong one takes over
+        let mut v = view();
+        v.flashed(1.0, ahead);
+        v.flash_age += 0.5;
+        v.flashed(6.0, ahead);
+        assert!((left(&v) - 6.0).abs() < 1e-4);
+        // A weak flash leaves no blast of its own to replace the strong one's afterimage
+        let mut v = view();
+        v.flashed(6.0, ahead);
+        v.place_flash(0.75, 4.0 / 3.0);
+        let first = v.afterimage.unwrap();
+        v.flashed(1.0, [500.0, 170.0, 0.0]);
+        assert!(v.flash_blast.is_none());
+        // A strong one off the screen leaves the first one's afterimage
+        v.flash_age += 6.0;
+        v.flashed(6.0, [0.0, 170.0, 500.0]);
+        v.place_flash(0.75, 4.0 / 3.0);
+        assert_eq!(v.afterimage, Some(first));
     }
 }

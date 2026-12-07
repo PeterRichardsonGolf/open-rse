@@ -42,6 +42,14 @@ pub const GL_BLEND: u32 = 0x0BE2;
 pub const GL_CULL_FACE: u32 = 0x0B44;
 pub const GL_DEPTH_TEST: u32 = 0x0B71;
 pub const GL_POLYGON_OFFSET_FILL: u32 = 0x8037;
+
+// Fog
+pub const GL_FOG: u32 = 0x0B60;
+pub const GL_FOG_MODE: u32 = 0x0B65;
+pub const GL_FOG_START: u32 = 0x0B63;
+pub const GL_FOG_END: u32 = 0x0B64;
+pub const GL_FOG_COLOR: u32 = 0x0B66;
+pub const GL_LINEAR_FOG: u32 = 0x2601;
 pub const GL_SCISSOR_TEST: u32 = 0x0C11;
 pub const GL_STENCIL_TEST: u32 = 0x0B90;
 pub const GL_CLIP_PLANE0: u32 = 0x3000;
@@ -72,6 +80,7 @@ pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 pub const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 pub const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 pub const GL_LINEAR: u32 = 0x2601;
+pub const GL_NEAREST: u32 = 0x2600;
 pub const GL_CLAMP_TO_EDGE: u32 = 0x812F;
 pub const GL_REPEAT: u32 = 0x2901;
 pub const GL_RGB: u32 = 0x1907;
@@ -90,6 +99,9 @@ pub const GL_STENCIL_BITS: u32 = 0x0D57;
 unsafe extern "C" {
     pub fn glViewport(x: i32, y: i32, width: i32, height: i32);
     pub fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+    pub fn glFogi(pname: u32, param: i32);
+    pub fn glFogf(pname: u32, param: f32);
+    pub fn glFogfv(pname: u32, params: *const f32);
     pub fn glEnable(cap: u32);
     pub fn glClipPlane(plane: u32, equation: *const f64);
     pub fn glScissor(x: i32, y: i32, width: i32, height: i32);
@@ -131,6 +143,7 @@ unsafe extern "C" {
     pub fn glTexCoord2f(s: f32, t: f32);
     pub fn glTexParameteri(target: u32, pname: u32, param: i32);
     pub fn glGenTextures(n: i32, textures: *mut u32);
+    pub fn glDeleteTextures(n: i32, textures: *const u32);
     pub fn glBindTexture(target: u32, texture: u32);
     pub fn glTexImage2D(
         target: u32,
@@ -230,6 +243,7 @@ pub fn ortho_2d(left: f32, right: f32, bottom: f32, top: f32) {
 static WORLD_GAMMA: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
 
 /// Set once at startup: the brightening `upload_world_*` give to textures. Without it they change nothing.
+#[allow(dead_code)]
 pub fn set_world_gamma(gamma: f32) {
     if gamma != 1.0 {
         let _ = WORLD_GAMMA.set(rogue_reborn::lighting::gamma_table(gamma));

@@ -1,4 +1,4 @@
-use rogue_reborn::{blastlight, casings, glass, impact, lobby, sim, sound};
+use rogue_reborn::{blastlight, casings, glass, grenade, impact, lobby, sim, sound, voice};
 use rogue_reborn::impact::Surface;
 use rogue_reborn::net::watch::Pose;
 use rogue_reborn::util::unit3;
@@ -11,6 +11,18 @@ use crate::scene::{NPC_OWNERS, Scene};
 use crate::view::PlayerView;
 
 const MAX_DECALS: usize = 300;
+
+/// Stick a hole on the level (or on the door it is in) and keep the ring: the original holds
+/// `BULLET_NUMBER` holes and replaces the oldest
+fn stick_hole(scene: &mut Scene, sim: &sim::Sim, mut decal: impact::Decal, point: [f32; 3], normal: [f32; 3], cap: usize) {
+    // A hole in a door goes where the door goes
+    if let Some(i) = sim.world.door_struck(point, normal) {
+        if let (Some(door), Some(state)) = (sim.doors.get(i), sim.door_states.get(i)) {
+            decal = decal.on_door(i, door, state.open);
+        }
+    }
+    impact::push_hole_ring(&mut scene.decals, decal, cap);
+}
 /// How many of the latest log lines a debug dump shows
 const RECENT_LOG: usize = 60;
 
@@ -19,6 +31,8 @@ pub struct EventPass<'a> {
     pub args: &'a Args,
     pub assets: &'a Assets,
     pub me: usize,
+    /// The slots of the player's team, the player's among them; empty when there is no team
+    pub team: &'a [usize],
     pub game_time: f32,
     pub watch_pose: Option<Pose>,
     pub player_ejector: Option<&'a casings::Ejector>,
@@ -26,7 +40,7 @@ pub struct EventPass<'a> {
 
 pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Sim, audio: &mut Audio, pview: &mut PlayerView,
                      overlay: &mut Overlay, scene: &mut Scene) {
-    let EventPass { args, assets, me, game_time, watch_pose, player_ejector } = pass;
+    let EventPass { args, assets, me, team, game_time, watch_pose, player_ejector } = pass;
     for event in events {
         match event {
             sim::Event::Sound { name, at, gain } => {
@@ -53,12 +67,22 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
                 if player_ejector.is_some() && !overlay.gate.showing() {
                     *scene.casing_pending.entry(player).or_default() += 1;
                 }
-                if let (Some((name, at)), Some(snd)) = (sim::shot_sound(&event, me), audio.sound.as_mut()) {
-                    snd.play_at(name, at, listener_of(&pview.camera), 1.0);
+                if let (Some((name, at)), Some(snd)) = (sim.heard_shot(&event, me), audio.sound.as_mut()) {
+                    // The player's own gun plays as the full-auto loop does, unpanned: the mixer's
+                    // pan would make a single shot or a burst quieter than the loop
+                    if player == me {
+                        snd.play(&name, 1.0);
+                    } else {
+                        snd.play_at(&name, at, listener_of(&pview.camera), 1.0);
+                    }
                 }
             }
             // A character fired: its muzzle flashes, here as on the server
             sim::Event::CharacterShot { npc, .. } => {
+                // A terrorist who opens fire shouts, if he has not lately
+                if let Some((true, at)) = sim.npcs.get(npc).map(|n| (n.mind.is_some(), n.pos)) {
+                    audio.bark(npc, voice::Bark::Alert, at, listener_of(&pview.camera), game_time);
+                }
                 if let Some(n) = sim.npcs.get_mut(npc) {
                     n.last_shot = game_time;
                     if n.weapon.and_then(|w| assets.held_ejectors.get(w)).is_some_and(Option::is_some) && !overlay.gate.showing() {
@@ -74,18 +98,18 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
                     sparked = scene.effects.impact(surface, point, normal, dir, seed);
                 }
                 println!("t={game_time:.2} shot hit {surface:?} ({material}) at {dist:.0} units{}", if sparked { ", sparks" } else { "" });
-                if surface != Surface::Glass {
-                    let (art, variant) = if args.realistic_decals {
-                        (surface, (seed >> 33) as usize % HOLE_VARIANTS)
-                    } else {
-                        (if surface == Surface::Wood { Surface::Wood } else { Surface::Concrete }, 0)
-                    };
-                    if assets.hole_tex.contains_key(&(art, variant)) {
+                if args.realistic_decals {
+                    if surface != Surface::Glass && assets.hole_tex.contains_key(&(surface, (seed >> 33) as usize % HOLE_VARIANTS)) {
+                        let variant = (seed >> 33) as usize % HOLE_VARIANTS;
                         let roll = ((seed >> 20) & 0xFFFF) as f32 / 65536.0;
-                        scene.decals.push(impact::Decal::new(point, normal, art, args.realistic_decals, variant, roll));
-                        if scene.decals.len() > MAX_DECALS {
-                            scene.decals.remove(0);
-                        }
+                        let decal = impact::Decal::new(point, normal, surface, true, variant, roll);
+                        stick_hole(scene, sim, decal, point, normal, MAX_DECALS);
+                    }
+                } else {
+                    // The original's table: wood, metal, glass and plain holes
+                    let art = surface.original_hole();
+                    if let Some(art) = art.filter(|a| assets.hole_tex.contains_key(&(a.surface(), 0))) {
+                        stick_hole(scene, sim, impact::Decal::original(point, normal, art), point, normal, impact::BULLET_NUMBER);
                     }
                 }
                 if let Some(snd) = audio.sound.as_mut() {
@@ -100,6 +124,9 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
                 }
             }
             sim::Event::Glass { pane, at, dir, seed } => {
+                // The holes in the pane go with it
+                let panes = &sim.panes[pane];
+                scene.decals.retain(|d| d.surface != Surface::Glass || panes.raycast([d.pos[0] + d.normal[0] * 5.0, d.pos[1] + d.normal[1] * 5.0, d.pos[2] + d.normal[2] * 5.0], [-d.normal[0], -d.normal[1], -d.normal[2]]).is_none_or(|t| t > 10.0));
                 scene.fractures.push(glass::shatter(&sim.panes[pane], at, dir, seed));
             }
             sim::Event::Blast { point, normal, surface, on_surface, seed } => {
@@ -120,12 +147,44 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
                 }
                 if on_surface && surface != Surface::Glass {
                     let roll = ((seed >> 20) & 0xFFFF) as f32 / 65536.0;
-                    scene.decals.push(impact::Decal::scorch(point, normal, 100.0 + (seed >> 50) as f32 % 40.0, (seed >> 33) as usize % SCORCH_VARIANTS, roll));
-                    if scene.decals.len() > MAX_DECALS {
-                        scene.decals.remove(0);
+                    impact::push_scorch(&mut scene.decals, impact::Decal::scorch(point, normal, 100.0 + (seed >> 50) as f32 % 40.0, (seed >> 33) as usize % SCORCH_VARIANTS, roll));
+                }
+            }
+            // A smoke grenade's cloud (the `smoke_cloud` option): puffs, no light
+            sim::Event::Smoke { point, seed } => {
+                scene.effects.smoke_cloud(point, seed);
+            }
+            // A flash and a bang: the light, and nothing else of a blast
+            sim::Event::Flash { point, normal, .. } => {
+                let reach = sim.world.local_raycaster(point, 1500.0);
+                let n = unit3(normal);
+                let lift = reach(point, n, 60.0).map_or(60.0, |hit| hit * 0.5);
+                let at = [point[0] + n[0] * lift, point[1] + n[1] * lift, point[2] + n[2] * lift];
+                let blocked = |from: [f32; 3], to: [f32; 3]| {
+                    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+                    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    dist > 4.0 && reach(from, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 4.0).is_some()
+                };
+                scene.blast_lights.push(blastlight::BlastLight::flash(at, &sim.world.solid_tris_near(at, blastlight::RADIUS), &blocked));
+                if scene.blast_lights.len() > blastlight::MOST {
+                    scene.blast_lights.remove(0);
+                }
+            }
+            // Blinded and deafened, for as long as it says. Not while watching.
+            sim::Event::PlayerFlash { player, seconds, whiteout, point } if player == me && watch_pose.is_none() => {
+                // Looked at, it leaves the dark and an afterimage where it was; otherwise a short wash.
+                // What is already running stays if it lasts longer.
+                pview.flashed(whiteout, point);
+                let s = (seconds / grenade::BLIND_SECONDS).min(1.0);
+                pview.deaf = pview.deaf.max(s);
+                if let Some(snd) = audio.sound.as_mut() {
+                    snd.ringing(seconds, s);
+                    if s >= sound::stunned_after(pview.stun.0, pview.stun.1) {
+                        pview.stun = (s, 0.0);
                     }
                 }
             }
+            sim::Event::PlayerFlash { .. } => {}
             // Not while watching: the view and the ears are elsewhere
             sim::Event::PlayerBlast { player, shake: s, veil: v } if player == me && watch_pose.is_none() => {
                 pview.shake = pview.shake.max(s);
@@ -154,7 +213,10 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
             sim::Event::PlayerBlast { .. } => {}
             // Named as they were when it happened, whoever has their slots now
             sim::Event::Kill { killer, victim, cause, killer_name, victim_name, .. } => {
+                // A team kill alone with the team is no kill: it is said as friendly fire
+                let teamkill = killer.is_some_and(|k| k != victim && team.contains(&k)) && team.contains(&victim);
                 let text = match (killer, cause) {
+                    _ if teamkill => format!("Friendly fire: {victim_name} down"),
                     (Some(_), sim::Cause::HeadShot) => format!("{killer_name} HEAD SHOT {victim_name}"),
                     (Some(_), sim::Cause::Shot) => format!("{killer_name} SHOT {victim_name}"),
                     (Some(_), sim::Cause::Grenade) => format!("{killer_name} BLEW UP {victim_name}"),
@@ -168,6 +230,10 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
                 }
                 if victim == me {
                     pview.killed_by = Some(killer);
+                }
+                // A teammate falls: another says so
+                if team.contains(&victim) {
+                    audio.say(voice::Line::ManDown, rogue_reborn::actor::Sex::Male, victim as u32);
                 }
             }
             // Said in the lobby or the round: in the chat, and in the feed for a while

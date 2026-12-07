@@ -1,5 +1,5 @@
 //! The gunfire combat model (`data/kit/gfcm.txt`): what a bullet does to whoever it hits, as the
-//! original works it out (RogueSpear.exe 0x5833e0, read by 0x5822c0). Each kind of ammunition
+//! original works it out. Each kind of ammunition
 //! leaves the muzzle with so much kill energy, which falls off with the distance flown. The
 //! energy that reaches the target picks a row of the kill chart, and a roll out of 100 picks, for
 //! the part of the body hit, what it does: nothing, a wound, or incapacitating or killing them.
@@ -51,7 +51,7 @@ pub struct Gunfire {
 }
 
 /// The chart's words, with quoted ones ("no effect") kept whole and comments left out
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.split("//").next().unwrap_or("");
@@ -88,7 +88,7 @@ pub fn parse(text: &str) -> Result<Gunfire> {
     if next()? != "BeginList" {
         bail!("no list of ammunition");
     }
-    // Each kind: its name, whether suppressed, a special effect, then (0x5822c0) a number not
+    // Each kind: its name, whether suppressed, a special effect, then a number not
     // read here, the kill and stun energy, the ranges they reach, and how they fall off
     let mut ammo = Vec::new();
     loop {
@@ -204,7 +204,7 @@ impl Gunfire {
 }
 
 /// How many wounds a person takes before they are incapacitated, by their Stamina out of 100
-/// (0x5ae470): one more than 1 up to 30, 2 up to 60, 3 up to 80, 4 up to 90 and 5 above
+///: one more than 1 up to 30, 2 up to 60, 3 up to 80, 4 up to 90 and 5 above
 pub fn wounds_to_fall(stamina: f32) -> u32 {
     1 + match stamina {
         s if s <= 30.0 => 1,

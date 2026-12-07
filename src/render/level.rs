@@ -1,11 +1,13 @@
 //! Tables about the level's objects, built once for drawing it.
 
 use std::collections::HashMap;
-use rogue_reborn::{coplanar, map, mission, sim};
+use rogue_reborn::{coplanar, door, map, mission, sim};
 use crate::render::sky::SkyDraw;
 use crate::textures;
 
 pub struct LevelDraw {
+    // The mission's fog and clear colour
+    pub renderer: Option<mission::Renderer>,
     // Faces lying over others in the same plane (a door frame on its wall) get drawn on top
     pub coplanar_layers: Vec<coplanar::Layers>,
     // Which objects are glass panes, drawn in place
@@ -19,6 +21,9 @@ pub struct LevelDraw {
     pub door_leaf: Vec<bool>,
     pub doors_by_room: HashMap<u32, Vec<usize>>,
     pub all_doors: Vec<usize>,
+    // Whether a shut door in each portal covers its opening (see door::covers). Drawing stops at a
+    // shut door only where it does.
+    pub portal_covered: Vec<bool>,
     pub sky: Option<SkyDraw>,
 }
 
@@ -50,7 +55,9 @@ impl LevelDraw {
             }
         }
         let all_doors = (0..sim.doors.len()).collect();
+        let portal_covered = door::covered_portals(level, &sim.doors);
         let sky = if demo { None } else { mission::sky(map_path).and_then(|name| SkyDraw::load(&name)) };
-        LevelDraw { sky, coplanar_layers, pane_objects, sprite_blends, glowing, all_objects, door_leaf, doors_by_room, all_doors }
+        let renderer = if demo { None } else { mission::renderer(map_path) };
+        LevelDraw { renderer, sky, coplanar_layers, pane_objects, sprite_blends, glowing, all_objects, door_leaf, doors_by_room, all_doors, portal_covered }
     }
 }

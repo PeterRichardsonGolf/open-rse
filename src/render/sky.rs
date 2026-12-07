@@ -84,6 +84,9 @@ impl SkyDraw {
             glPushMatrix();
             glLoadIdentity();
             glMultMatrixf(m.as_ptr());
+            // As the original's sky: unfogged (its state block sets the fog mode to none), with no
+            // depth test or depth writes
+            glDisable(GL_FOG);
             glDisable(GL_DEPTH_TEST);
             glDepthMask(0);
             glDisable(GL_CULL_FACE);

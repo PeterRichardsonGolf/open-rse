@@ -1,8 +1,8 @@
 //! How a character waits in its stance until something happens, as the original's terrorists
-//! do (RogueSpear.exe 0x5ceb20). Each stance rests in a short loop. Now and then the character
+//! do. Each stance rests in a short loop. Now and then the character
 //! fidgets, picked by chance from the stance's own, and then rests in the pose the fidget ends
-//! in (that fidget's `r` motion, 0x5d1280) until the next. The wait is counted while resting
-//! (0x5c6c18), here at the 30 a second the motions play at.
+//! in (that fidget's `r` motion) until the next. The wait is counted while resting,
+//! here at the 30 a second the motions play at.
 //!
 //! What a character is doing is worked out afresh from when it started and its seed, so every
 //! copy of the game poses it the same without being told.
@@ -10,7 +10,7 @@
 use crate::mission::Stance;
 
 /// One of a stance's fidgets, the rest it ends in, and the chance of it and those before it
-/// (the original's tables at 0x76db18..0x76db8c)
+/// (the original's tables)
 struct Fidget {
     motion: &'static str,
     rest: &'static str,
@@ -40,7 +40,7 @@ const SQUAT: &[Fidget] = &[fidget("tic_1", "tic_1r", 0.33), fidget("tic_2", "tic
 const KNEEL: &[Fidget] = &[fidget("hik_1", "hik_1r", 0.33), fidget("hik_2", "hik_2r", 0.66), fidget("hik_3", "hik_3r", 2.0)];
 const SLOUCH: &[Fidget] = &[fidget("tis_1", "tis_1r", 2.0)];
 
-// Between 120 and 400 counts, and then 120 more (0x5cfc92), or 95 to 300 and 95 more (0x5d11d6)
+// Between 120 and 400 counts, and then 120 more, or 95 to 300 and 95 more
 const LONG_WAIT: (u32, u32) = (240, 520);
 const SHORT_WAIT: (u32, u32) = (190, 395);
 

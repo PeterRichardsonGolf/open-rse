@@ -1,0 +1,57 @@
+id = "qa"
+feature = "QA standard scene"
+
+# Cards for QA agents (PLAN-qa.md): view models, hands, thrown grenades and smoke on a bright,
+# evenly lit daytime spot, where they read against the background and show what a dark level hides.
+# The spot is bt10's plaza steps in daylight: you at 29510,32467,30807 facing the steps (yaw 270,
+# toward +x, which rise away from you). Play one with
+#   rr --testrun-check qa LIST-ID --clip DIR
+# and judge the clip's frames and sheet.png, not one still. The ladder card is on cl01, which is
+# where the nearest ladder is (bt10 has none); it is a behaviour check of the climb, not a look.
+
+[[test]]
+id = "frag-hurts-you"
+rev = 2
+title = "QA: a frag at your own feet kills you"
+check = ["Thrown at your feet it goes off: the screen shakes", "You die at once: the blast is more than your health"]
+level = "bt10"
+team = 0
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 29510,32467,30807 270", "console gear frag", "look 29640,32467,30807", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 1", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 6"]
+expect = ["player_hurt_by_frag within 9"]
+
+[[test]]
+id = "smoke-cloud"
+rev = 1
+title = "QA: a smoke grenade, its flight and its cloud"
+check = ["The canister shows in flight; a grey cloud grows", "The cloud stays for the 30 s the data gives"]
+level = "bt10"
+team = 0
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 29510,32467,30807 270", "console smoke_cloud 1", "console gear smoke", "god on", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 1", "key MOUSE1 down", "wait 0.3", "key MOUSE1 up", "wait 7"]
+expect = ["grenade_visible 5 within 6", "smoke_cloud within 10"]
+
+[[test]]
+id = "ladder-climb-team"
+rev = 2
+title = "QA: you and a teammate climb, facing the ladder"
+check = ["You climb, then look back down at the ladder's top", "The teammate climbs it facing the rungs, then steps off"]
+level = "cl01"
+team = 1
+steps = ["terrorists none", "pos 24407,32668,33845 180", "team 1", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14.3 W", "look 24407,33200,33795", "wait 25"]
+expect = ["facing_ladder 30"]
+
+[[test]]
+id = "mission-complete-kill"
+rev = 1
+title = "QA: shoot the one terrorist, mission complete"
+check = ["The terrorist is in view 7 m ahead and goes down", "The banner says MISSION COMPLETE"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["god on", "last-terrorist 24140,32668,32625 0", "wait 1", "look 24140,32760,32625", "wait 0.3", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 3"]
+expect = ["terrorists_down 1 within 8", "mission complete within 10", "drawn_every_frame"]
+

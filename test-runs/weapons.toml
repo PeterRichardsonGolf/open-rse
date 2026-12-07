@@ -1,0 +1,97 @@
+id = "weapons"
+feature = "Weapons and reticles"
+
+# Every scene is staged on rm05, in the drainage ditch (see ai-teammates.toml). The `arm` console
+# command gives a kit without a plan: mp5 (MP5 and .45), shotgun (M1 Super 90 and 9mm), sniper
+# (PSG1 and .45), pistol (.45 and MP5, the pistol in the hand). B steps the fire mode, 1 and 2 take
+# out the other gun, the left mouse button fires.
+
+[[test]]
+id = "reticle-mp5"
+rev = 1
+title = "MP5 reticle: the original cross"
+check = ["Red cross: four short arms round a small ring", "Hold fire: the arms open, and close again after"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console arm mp5", "wait 1"]
+
+[[test]]
+id = "reticle-shotgun"
+rev = 1
+title = "Shotgun reticle: a split ring, longer arms"
+check = ["A wider ring with a gap at top and bottom", "Arms are longer than the MP5's"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console arm shotgun", "wait 1"]
+
+[[test]]
+id = "reticle-sniper"
+rev = 1
+title = "Sniper reticle: the scope ring"
+check = ["A big ring with a cross inside it, arms outside", "Standing still the arms sit on the ring"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console arm sniper", "wait 1"]
+
+[[test]]
+id = "reticle-pistol"
+rev = 2
+title = "Pistol reticle: four corner brackets"
+check = ["Corner brackets round the middle, with short arms", "Pistol spread is wide moving and tight standing", "No pistol model is drawn; the HUD names it"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console arm pistol", "wait 1"]
+
+[[test]]
+id = "fire-modes"
+rev = 2
+title = "{key:firemode} steps single, burst and auto"
+check = ["{key:firemode} shows FIRE MODE and AMMO shows the mode", "Single fires 1 round a pull, burst 3, auto keeps going"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console arm mp5", "wait 0.5", "key B down", "wait 0.1", "key B up", "wait 0.4", "key MOUSE1 down", "wait 1", "key MOUSE1 up"]
+
+[[test]]
+id = "fire-mode-pad"
+rev = 2
+title = "Pad: {key:firemode} for the fire mode, tap to reload"
+check = ["{key:reload}: the gun reloads", "{key:firemode} (half a second): the fire mode changes"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console arm mp5", "wait 1"]
+
+[[test]]
+id = "switch-guns"
+rev = 2
+title = "1 and 2 switch between the primary and secondary"
+check = ["The .45 comes out: HUD names it, AMMO 12/36", "Switching back gives the MP5: AMMO 30/180"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console arm mp5", "wait 0.5", "key MOUSE1 down", "wait 0.3", "key MOUSE1 up", "wait 0.5"]
+
+[[test]]
+id = "recoil-bloom"
+rev = 1
+title = "Recoil on full auto opens the reticle"
+check = ["Holding fire opens the arms wider and wider", "Let go and they close again over a second"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console arm mp5", "wait 0.5", "key MOUSE1 down", "wait 1.5", "key MOUSE1 up", "wait 1"]
+
+[[test]]
+id = "plan-kit"
+rev = 2
+title = "A plan's own guns for you and the team"
+check = ["HUD names your gun: MP5SD5, not MP5K", "Your two plan mates carry MP5SD5 too"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "team 3", "wait 1"]
+
+[[test]]
+id = "spread-by-pace"
+rev = 2
+title = "The reticle opens when you move, closes crouched"
+check = ["Walking and running open the arms, running most", "Crouched and still, they sit tightest"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console arm mp5", "wait 1", "walk 2 WN", "walk 2 W", "walk 2 WC"]

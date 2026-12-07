@@ -1,0 +1,202 @@
+id = "ai-teammates"
+feature = "AI teammates"
+
+# Every scene is staged on rm05. Positions are in map space (the F2 dump's feet), yaw as in the
+# dump. The drainage ditch at x 42060 (y 31967) is 290 units wide and runs the length of the
+# level along z: yaw 180 faces down it toward lower z, yaw 0 back.
+#
+# A card names a key as {key:command}, filled from the player's bindings (and the pad's labels).
+# `expect` lines are measured while the scene plays (see test-runs/README.md): the card shows OK or
+# NO beside each, and the results keep them beside the tester's verdict.
+
+[[test]]
+id = "follow-corridor"
+rev = 1
+title = "Team follows you down a narrow ditch"
+check = ["They come along behind you in single file", "Nobody is left behind or stuck in a wall"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "walk 8 W"]
+expect = ["no_stuck", "no_gaps", "team_within 600 after 8"]
+
+[[test]]
+id = "follow-stairs"
+rev = 1
+title = "Team follows you up the stairs and down again"
+check = ["They climb behind you and keep their gaps", "Going back down, nobody stalls on the steps"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 28180,32307,42900 180", "team 3", "wait 1", "walk 5 W", "look 28180,32307,42900", "walk 6 W"]
+expect = ["no_stuck", "team_within 700 after 10"]
+
+[[test]]
+id = "follow-doorway"
+rev = 1
+title = "Team follows you through a closed door"
+check = ["You open the door, they go through it after you", "Nobody gets stuck on the frame"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 32307,32067,27322 0", "team 3", "wait 1", "walk 0.8 W", "key SPACE down", "wait 0.1", "key SPACE up", "wait 1.5", "walk 5 W"]
+expect = ["no_stuck", "no_gaps"]
+
+[[test]]
+id = "crouch-together"
+rev = 1
+title = "Team crouches when you crouch"
+check = ["When you crouch, they crouch too", "They stand up and follow when you do"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "walk 1.5 W", "walk 6 C"]
+expect = ["team_crouched after 6", "no_stuck"]
+
+[[test]]
+id = "hold-position"
+rev = 2
+title = "Hold, then walk away"
+check = ["You see Team holds, and they stay where they stand", "{key:squad hold} again: they move out to you"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "order hold", "wait 1.5", "walk 4 W"]
+expect = ["order hold", "caption team holds within 3", "team_still after 4", "no_stuck"]
+
+[[test]]
+id = "regroup-from-afar"
+rev = 1
+title = "Regroup them from across the level"
+check = ["You see Fall in, and they run to you from the far rooms", "They open doors on the way and fall in behind you"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 23340,32067,27700 150", "team 3", "member 1 21925,32148,28945", "member 2 21750,32147,28463", "member 3 21256,32067,28562", "wait 1", "order regroup", "wait 3"]
+expect = ["caption fall in within 4", "team_within 500 after 20", "no_deaths"]
+
+[[test]]
+id = "go-to-point"
+rev = 1
+title = "Send them to a point across the open ground"
+check = ["You see Moving out, and the first one walks to the spot", "It holds there, and the others follow it"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 22494,32067,28395 240", "team 3", "wait 1", "look 23793,32067,27645", "order go", "wait 1.5"]
+expect = ["order go within 3", "caption moving out within 3", "no_stuck"]
+
+[[test]]
+id = "go-nowhere"
+rev = 1
+title = "Send them where there is no floor"
+check = ["You see Can't go there, and no one moves", "They go on following you as before"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 22494,32067,28395 240", "team 3", "wait 1", "look 22800,35000,27500", "order go", "wait 1.5"]
+expect = ["caption can't go there within 3", "no_stuck"]
+
+[[test]]
+id = "terrorist-ahead"
+rev = 1
+title = "One terrorist ahead on open ground"
+check = ["They spread out and fire at it", "The terrorist goes down, and no one stands in your line"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "god on", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 23793,32067,27645 60 aware", "wait 0.5"]
+expect = ["terrorists_down 1 within 15", "no_deaths"]
+
+[[test]]
+id = "terrorist-behind"
+rev = 1
+title = "A terrorist comes up behind the team"
+check = ["The last one turns round and fires at it", "The others keep covering the front"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "god on", "pos 42060,31967,37460 180", "team 3", "wait 1", "terrorist 42060,31967,39900 180 aware", "wait 0.5"]
+expect = ["terrorists_down 1 within 15", "no_deaths"]
+
+[[test]]
+id = "line-of-fire"
+rev = 1
+title = "You stand in their line of fire"
+check = ["With you in the way they hold their fire", "They step aside to shoot, and never hit you"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "god on", "pos 42060,31967,37460 180", "team 3", "wait 1", "terrorist 42060,31967,35260 0 aware", "wait 0.5"]
+expect = ["terrorists_down 1 within 15", "no_deaths"]
+
+[[test]]
+id = "stuck-member"
+rev = 1
+title = "One of them starts shut away behind a wall"
+check = ["It cannot reach you, and after a while it is put back", "It comes back beside the team, out of your sight"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 24125,32067,28498 240", "team 3", "member 3 23425,32067,28098", "wait 1", "walk 14 W"]
+expect = ["members_alive 3", "team_within 600 after 12"]
+
+[[test]]
+id = "member-dies"
+rev = 1
+title = "One of them is killed"
+check = ["The ones behind close up on the gap", "They go on following you, with no one waiting for the dead"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "walk 2 W", "down 2", "walk 5 W"]
+expect = ["members_alive 2 after 3", "team_within 600 after 7"]
+
+[[test]]
+id = "take-over-on-death"
+rev = 1
+title = "You fall, and the next one takes over"
+check = ["A caption names who you are now, and the view moves", "The mission goes on, and the rest fall in behind"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "down me", "wait 1.5", "walk 5 W"]
+expect = ["no_stuck"]
+
+[[test]]
+id = "switch-by-tab"
+rev = 1
+title = "{key:squad next} takes over the next team member"
+check = ["{key:squad next} shows a caption and you are the next one", "{key:squad next} again goes round the team, and you left stand by"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "key TAB down", "wait 0.1", "key TAB up", "wait 1.5", "key TAB down", "wait 0.1", "key TAB up", "wait 1.5"]
+expect = ["no_stuck"]
+
+[[test]]
+id = "teammates-dont-shoot-doors"
+rev = 1
+title = "Teammates do not shoot walls and doors"
+check = ["They stay put and do not fire at the terrorist inside", "No rounds go into the building's walls"]
+level = "cl01"
+team = 3
+steps = ["terrorists none", "god on", "pos 23960.7,32667.7,34245.4 120", "team 3", "wait 1", "terrorist 25646,33677,33314 280 idle", "wait 6"]
+expect = ["team_still after 2", "no_deaths"]
+
+[[test]]
+id = "opfor-cant-shoot-through-walls"
+rev = 1
+title = "A terrorist cannot shoot you through a wall"
+check = ["The terrorist beyond the wall does not hurt you", "Rounds hit the wall, never you"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "pos 37417,33109,35695 315", "wait 1", "terrorist 37717,33107,35995 135 aware", "wait 5"]
+expect = ["no_deaths"]
+
+[[test]]
+id = "friendly-fire"
+rev = 2
+title = "Your bullets kill a teammate in front of you"
+check = ["The teammate falls and stays down: Friendly fire, no kill", "Two of the team are still up"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 3
+steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 0.5", "console friendly_fire 1", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 6"]
+expect = ["members_alive 2 after 1", "members_alive 2 after 6"]
+
+[[test]]
+id = "friendly-fire-off"
+rev = 2
+title = "With friendly fire off bullets pass through"
+check = ["The teammate stands unhurt as you fire past them", "All three of the team are up"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 3
+steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 0.5", "console friendly_fire 0", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 2", "console friendly_fire 1"]
+expect = ["members_alive 3 after 1"]

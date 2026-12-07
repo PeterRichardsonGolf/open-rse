@@ -84,6 +84,7 @@ pub struct Navigation {
     patch_ids: BTreeMap<(u32, i32, i32, i32), usize>,
     pub built_ms: f64,
     seeds: Vec<V3>,
+    climbs: bool,
 }
 
 fn key(room: u32, at: V3) -> (u32, i32, i32, i32) {
@@ -92,16 +93,31 @@ fn key(room: u32, at: V3) -> (u32, i32, i32, i32) {
 
 impl Navigation {
     pub fn for_map(sim: &Sim, map: &str, start: Option<V3>) -> Self {
+        Self::build(sim, map, start.as_slice(), false)
+    }
+
+    /// As `for_map`, with ladders: the squad climbs them (see `Navigator::ladder`), and the
+    /// bots, which cannot, are left without them
+    pub fn for_squad(sim: &Sim, map: &str, start: Option<V3>) -> Self {
+        Self::build(sim, map, start.as_slice(), true)
+    }
+
+    /// As `for_squad`, with a grid reaching every one of `starts`: where each team of a plan begins
+    pub fn for_squad_from(sim: &Sim, map: &str, starts: &[V3]) -> Self {
+        Self::build(sim, map, starts, true)
+    }
+
+    fn build(sim: &Sim, map: &str, start: &[V3], climbs: bool) -> Self {
         let began = Instant::now();
         let starts = if map == "demo" { crate::demo::player_spawns(crate::sim::MAX_PLAYERS) }
             else { crate::levels::find_mission_spawns(std::path::Path::new(map)) };
         let seeds = starts.into_iter().chain(sim.bases.iter().flatten().copied())
             .chain(sim.base_pairs.iter().flatten().flatten().copied());
         let mut seeds: Vec<_> = seeds.filter_map(|p| sim.world.ground_at(p[0], p[2], p[1] + sim.world.params().step_up).map(|y| [p[0], y, p[2]])).collect();
-        seeds.extend(start);
+        seeds.extend(start.iter().copied());
         seeds.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
         seeds.dedup();
-        let mut map = Self::from_seeds(sim, seeds, began);
+        let mut map = Self::from_seeds(sim, seeds, began, climbs);
         map.map_id = map.id;
         map
     }
@@ -110,7 +126,7 @@ impl Navigation {
         let began = Instant::now();
         let mut seeds = self.seeds.clone();
         seeds.push(start);
-        let next = Self::from_seeds(sim, seeds, began);
+        let next = Self::from_seeds(sim, seeds, began, self.climbs);
         self.adopt(next);
         self.built_ms = began.elapsed().as_secs_f64() * 1000.0;
     }
@@ -145,12 +161,12 @@ impl Navigation {
         (!self.grid.attached(&sim.world, p.player.pos, &sim.standing_rooms(p.player.pos, None).0)).then_some(p.player.pos)
     }
 
-    fn from_seeds(sim: &Sim, seeds: Vec<V3>, began: Instant) -> Self {
+    fn from_seeds(sim: &Sim, seeds: Vec<V3>, began: Instant, climbs: bool) -> Self {
         let starts: Vec<_> = seeds.iter().copied().map(|p| {
                 let rooms = sim.standing_rooms(p, None).0;
                 (p, rooms)
             }).collect();
-        let grid = Grid::new(&sim.world, &sim.level, &sim.visibility, &starts);
+        let grid = Grid::with_ladders(&sim.world, &sim.level, &sim.visibility, &starts, if climbs { &sim.ladders } else { &[] });
         let mut by_patch = BTreeMap::new();
         for (node, at, room) in grid.points() {
             let k = key(room, at);
@@ -162,7 +178,7 @@ impl Navigation {
         }
         let patch_ids = by_patch.keys().copied().enumerate().map(|(i, k)| (k, i)).collect();
         let patches = by_patch.into_values().map(|p| p.0).collect();
-        Self { searches: search::Pool::new(), id: NEXT_GRID.fetch_add(1, Ordering::Relaxed), map_id: 0, extensions: 0, grid, patches, patch_ids, seeds, built_ms: began.elapsed().as_secs_f64() * 1000.0 }
+        Self { searches: search::Pool::new(), id: NEXT_GRID.fetch_add(1, Ordering::Relaxed), map_id: 0, extensions: 0, grid, patches, patch_ids, seeds, built_ms: began.elapsed().as_secs_f64() * 1000.0, climbs }
     }
 
     pub fn patch_at(&self, sim: &Sim, feet: V3) -> Option<usize> {
@@ -317,6 +333,10 @@ pub struct Navigator {
     /// Time spent standing still for a search to finish.
     pub waiting_seconds: f32,
     failed_door: Vec<Option<(usize, f32)>>,
+    /// What the way asks at a ladder this tick (see `LadderMove`), for the owner to do with keys
+    pub ladder: Option<LadderMove>,
+    /// Since when it has waited for a ladder someone else is on
+    ladder_wait: Option<f32>,
 }
 
 impl Navigator {
@@ -334,7 +354,7 @@ impl Navigator {
             next_search: 0.0, door: None, door_wait: None, pressed: -DOOR_PRESS, pursuit: None, yielding: None,
             door_attempts: Vec::new(), avoided_doors: Vec::new(), relaxed_doors: false, recover_until: None,
             yielded_until: 0.0, reason: Reason::Starting, fallback: false, sight: skill.sight, field: skill.field,
-            replans: 0, blocked_seconds: 0.0, max_search_ms: 0.0, waiting_seconds: 0.0, failed_door: vec![None; n] }
+            replans: 0, blocked_seconds: 0.0, max_search_ms: 0.0, waiting_seconds: 0.0, failed_door: vec![None; n], ladder: None, ladder_wait: None }
     }
 
     pub fn sync(&mut self, map: &Navigation) {
@@ -367,6 +387,8 @@ impl Navigator {
         self.relaxed_doors = false;
         self.pursuit = None;
         self.reason = Reason::Combat;
+        self.ladder = None;
+        self.ladder_wait = None;
         self.fallback = false;
         self.retries = 0;
         self.replan_at = None;
@@ -568,6 +590,7 @@ impl Navigator {
         self.sync(map);
         let feet = sim.players[me].player.pos;
         self.observe_failed_doors(sim, me, now);
+        self.ladder = None;
         let next = self.path.iter().find(|(p, _)| flat(feet, *p) >= ARRIVE || (feet[1] - p[1]).abs() >= ARRIVE_Y).map_or(feet, |p| p.0);
         if self.passed_door(sim, feet, next) {
             let k = self.door_wait.take().unwrap().door;
@@ -641,6 +664,9 @@ impl Navigator {
         }
         self.look_ahead(map, sim, feet, now, preference);
         let &(next, portal) = self.path.front()?;
+        if let Some((index, up)) = portal.and_then(crate::sim::nav::ladder_of) {
+            return self.at_ladder(sim, me, feet, next, (index, up), now);
+        }
         let distance = flat(feet, next);
         if distance + PROGRESS < self.progress.1 { self.progress = (now, distance); }
         // A grid point can lie inside a door leaf before the path crosses its portal.
@@ -734,6 +760,64 @@ impl Navigator {
         Some(Steering { toward: Some(next), look: next, use_door: None })
     }
 }
+
+impl Navigator {
+    /// The next leg of the way crosses ladder `ladder` (its index and whether it goes up), to
+    /// `next` at the other end. Over it is done when the feet are at that height and off the
+    /// ladder. Until then the way goes to the end of the ladder it starts from, and then asks
+    /// its owner to face the ladder and press use (`ladder`), unless someone else is on it: it
+    /// waits then, but only up to `LADDER_WAIT`, so that no one waits for a ladder that has
+    /// nobody on it (a watchdog, as the one on a stuck member).
+    fn at_ladder(&mut self, sim: &Sim, me: usize, feet: V3, next: V3, ladder: (usize, bool), now: f32) -> Option<Steering> {
+        let (index, up) = ladder;
+        let Some(l) = sim.ladders.get(index) else {
+            self.abandon(sim, now);
+            return None;
+        };
+        if sim.players[me].ladder.is_none() && (feet[1] - next[1]).abs() < ARRIVE_Y {
+            self.path.pop_front();
+            self.ladder_wait = None;
+            self.progress = (now, f32::INFINITY);
+            return Some(Steering { toward: None, look: next, use_door: None });
+        }
+        let stand = l.exit(if up { crate::ladder::End::Bottom } else { crate::ladder::End::Top }, 0.0);
+        let look = [l.mid[0], feet[1] + sim.world.params().eye_height, l.mid[2]];
+        let distance = flat(feet, stand);
+        if distance > LADDER_ARRIVE {
+            if distance + PROGRESS < self.progress.1 { self.progress = (now, distance); }
+            if now - self.progress.0 >= 3.0 * STALLED {
+                self.abandon(sim, now);
+                return None;
+            }
+            self.reason = Reason::Exploring;
+            return Some(Steering { toward: Some(stand), look: stand, use_door: None });
+        }
+        let busy = if sim.ladder_busy(index, me) {
+            let since = *self.ladder_wait.get_or_insert(now);
+            now - since < LADDER_WAIT
+        } else {
+            self.ladder_wait = None;
+            false
+        };
+        self.ladder = Some(LadderMove::Mount { index, up, busy });
+        // Waiting is not being stuck
+        self.progress = (now, f32::INFINITY);
+        Some(Steering { toward: None, look, use_door: None })
+    }
+}
+
+/// What a navigator's way asks of its owner at a ladder
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LadderMove {
+    /// Standing at the end of ladder `index` that the way climbs from (the foot to go up): face
+    /// it and press use, unless `busy` (another is on it)
+    Mount { index: usize, up: bool, busy: bool },
+}
+
+/// How close to the place where a ladder is mounted a member goes before it presses use
+const LADDER_ARRIVE: f32 = 30.0;
+/// How long a member waits for a ladder someone else is on before it tries anyway
+pub const LADDER_WAIT: f32 = 20.0;
 
 pub fn flat(a: V3, b: V3) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()

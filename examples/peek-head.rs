@@ -1,6 +1,6 @@
 // Where the head goes through the peek motions: peek-head [--keys] [motion...]
 //
-// The original's eye follows the head sideways while peeking (RogueSpear.exe 0x5d67c0), so
+// The original's eye follows the head sideways while peeking, so
 // this poses the soldier skeleton through each motion and prints, every frame, the head's
 // offset from the body (x sideways, y up, z forward) and from where it starts. With --keys,
 // only how far it has moved right and up at each stored key, as sim::peek keeps them.

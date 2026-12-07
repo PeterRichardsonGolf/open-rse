@@ -1,0 +1,110 @@
+id = "smart-commands"
+feature = "Smart team commands"
+
+# Every scene is staged on rm05, with the player's feet and yaw as the F2 dump has them. A tap is the
+# smart command: LB on the pad, or the forward side button of the mouse. It fires a moment after the
+# button is let go, from where you looked when you pressed it. A double tap falls the team in at once.
+# Holding does nothing yet. Tapping a teammate selects him (a tag shows over his head) and again
+# lets him go.
+
+[[test]]
+id = "tap-floor-moves"
+rev = 1
+title = "Tap on the floor sends the team there"
+check = ["You see Team: Move, and the first one runs to that spot", "The others follow him in single file and stop behind"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "look 42060,31967,36300", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 3"]
+
+[[test]]
+id = "tap-door-stacks"
+rev = 1
+title = "Tap on a door stacks the team up at it"
+check = ["You see Team: Stack Up", "They line up on your side of the door, facing it, and wait"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 32307,32067,27322 0", "team 3", "wait 1", "look 32307,32180,28200", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 3"]
+
+[[test]]
+id = "tap-nothing-falls-in"
+rev = 1
+title = "Tap at your feet falls the team in"
+check = ["You see Fall In, and the team comes back to you", "They gather behind you from where you sent them"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "order go", "wait 3", "look 42060,31000,37460", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 3"]
+
+[[test]]
+id = "double-tap-falls-in"
+rev = 1
+title = "Double tap falls the team in at once"
+check = ["Two quick taps show Fall In without any move first", "The team comes back to you"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "order hold", "wait 1", "look 42060,31967,36300", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 0.1", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 3"]
+
+[[test]]
+id = "tap-teammate-tags"
+rev = 3
+title = "Tap on a teammate tags him, and again lets him go"
+check = ["A tag <1> and his name over him; no one moves", "Tapping him again takes the tag off"]
+level = "rm05"
+team = 3
+card = "bottom-right"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "member 1 42060,31967,37160", "order hold", "wait 1", "look 42060,32087,37160", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 1.5"]
+
+[[test]]
+id = "hold-does-nothing"
+rev = 1
+title = "Holding the button does nothing yet"
+check = ["A long press shows no order and sends no one anywhere", "It is not taken for a tap when you let go"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "look 42060,31967,36300", "key MOUSE5 down", "wait 1", "key MOUSE5 up", "wait 1"]
+
+[[test]]
+id = "tap-teammate-twice"
+rev = 1
+title = "A second tap takes the teammate's tag off"
+check = ["The first tap tags him, the second says Deselected", "Nobody moves either time"]
+level = "rm05"
+team = 3
+card = "bottom-right"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "member 1 42060,31967,37160", "order hold", "wait 1", "look 42060,32087,37160", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 1", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 1"]
+
+[[test]]
+id = "tap-wall-moves"
+rev = 1
+title = "Tap on a wall sends the team to the floor by it"
+check = ["You see Team: Move, and one goes to the foot of the wall", "He does not try to walk into the wall"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "look 41700,32100,36600", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 3"]
+
+[[test]]
+id = "stack-then-fall-in"
+rev = 1
+title = "After a stack up, a double tap brings them back"
+check = ["They stack up at the door first", "Two quick taps show Fall In and they come back to you"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 32307,32067,27322 0", "team 3", "wait 1", "look 32307,32180,28200", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 3", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 0.1", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 3"]
+
+[[test]]
+id = "no-team-refused"
+rev = 1
+title = "With the team down, a tap says No team"
+check = ["You see No team, and nothing else happens", "No one is sent anywhere"]
+level = "rm05"
+team = 3
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "down 1", "down 2", "down 3", "wait 1", "look 42060,31967,36300", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 1.5"]
+
+[[test]]
+id = "pad-lb-same"
+rev = 1
+title = "LB on the pad does the same as the side button"
+check = ["Tap LB on the floor: Team: Move. Double tap LB: Fall In", "Tap LB on a teammate: tag. Hold LB: nothing yet"]
+level = "rm05"
+team = 3
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1"]

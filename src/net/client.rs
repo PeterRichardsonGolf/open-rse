@@ -33,8 +33,9 @@ pub struct Seen {
     pub joined: u32,
 }
 
-/// A grenade in the air: who threw it, where it is and how far it has turned
-pub type Flying = (u8, V3, f32);
+/// A grenade in the air: who threw it, where it is, how far it has turned and its kind
+/// (`GrenadeDef::wire_kind`)
+pub type Flying = (u8, V3, f32, u8);
 
 /// What moves in the game, as it was in a snapshot or as it is shown: the other players, the
 /// characters (position and facing in degrees) and the grenades
@@ -422,7 +423,7 @@ impl Client {
                 slot: p.slot as usize, feet: p.pos, look: p.look, dead: p.respawn_at, crouched: p.crouched, peek: p.peek, joined: p.joined,
             }).collect(),
             npcs: snap.npcs.iter().map(|n| (n.pos, n.yaw)).collect(),
-            grenades: snap.thrown.iter().map(|t| (t.owner, t.pos, t.spin)).collect(),
+            grenades: snap.thrown.iter().map(|t| (t.owner, t.pos, t.spin, t.kind)).collect(),
         }));
         while self.history.len() > HISTORY {
             self.history.pop_front();
@@ -539,12 +540,12 @@ fn blend(history: &VecDeque<(u32, Frame)>, t: f64) -> Frame {
     // A grenade is the same one in both if it is the same thrower's first, second, and so on
     let nth = |list: &[Flying], owner: u8, n: usize| list.iter().filter(|g| g.0 == owner).nth(n).copied();
     let mut counted = [0usize; 256];
-    let grenades = b.grenades.iter().map(|&(owner, pos, spin)| {
+    let grenades = b.grenades.iter().map(|&(owner, pos, spin, kind)| {
         let n = counted[owner as usize];
         counted[owner as usize] += 1;
         match nth(&a.grenades, owner, n) {
-            Some((_, from, from_spin)) => (owner, lerp(from, pos), from_spin + (spin - from_spin) * f),
-            None => (owner, pos, spin),
+            Some((_, from, from_spin, _)) => (owner, lerp(from, pos), from_spin + (spin - from_spin) * f, kind),
+            None => (owner, pos, spin, kind),
         }
     }).collect();
     Frame { time: a.time + (b.time - a.time) * f, players, npcs, grenades }
@@ -574,7 +575,7 @@ mod tests {
             time: t as f32 * TICK,
             players: vec![seen(1, [x, 0.0, 0.0], yaw, None)],
             npcs: vec![([x, 0.0, 0.0], yaw as f32)],
-            grenades: vec![(2, [x, 1.0, 0.0], x * 10.0)],
+            grenades: vec![(2, [x, 1.0, 0.0], x * 10.0, 1)],
         })).collect()
     }
 
@@ -638,11 +639,11 @@ mod tests {
         let h = history(&[(10, 0.0, 0), (12, 2.0, 100)]);
         let f = blend(&h, 11.0);
         assert_eq!(f.npcs[0], ([1.0, 0.0, 0.0], 50.0));
-        assert_eq!(f.grenades[0], (2, [1.0, 1.0, 0.0], 10.0));
+        assert_eq!(f.grenades[0], (2, [1.0, 1.0, 0.0], 10.0, 1));
         // A grenade with nothing earlier to match is where it is; one that has gone is not drawn
         let mut h = h;
-        h[1].1.grenades.push((2, [9.0; 3], 0.0));
-        assert_eq!(blend(&h, 11.0).grenades[1], (2, [9.0; 3], 0.0));
+        h[1].1.grenades.push((2, [9.0; 3], 0.0, 2));
+        assert_eq!(blend(&h, 11.0).grenades[1], (2, [9.0; 3], 0.0, 2));
         h[1].1.grenades.clear();
         assert!(blend(&h, 11.0).grenades.is_empty());
     }

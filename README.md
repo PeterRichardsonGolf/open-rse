@@ -33,7 +33,7 @@ In more detail:
 
 ## Game data
 
-The game's data is not included. The game looks for your install in the usual places, or you
+The game's data is not included: no maps, textures, models, sounds, menus or executables are in this repository, and a check (`tools/check_public.sh`, installed as a pre-push hook by `tools/install-hooks.sh`) refuses any tree that holds game files. The menus are read from your own copy of the game's program file by `tools/menus_extract.py`, which writes `data/menus.toml` locally; its output is never committed. The game looks for your install in the usual places, or you
 can name it with `--game-dir`, which is then remembered:
 
 ```
@@ -145,6 +145,11 @@ so a change can be compared with the build before it.
 .MAP and .RSB parsing credit to [RSE-file-formats](https://github.com/AlexKimov/RSE-file-formats)
 by Alexander Evdokimov. I adapted his 010 templates to Rust in 2023. As of 2026, frontier
 LLMs can work out all the critical game formats in minutes.
+
+The modern HUD's stance figures (`assets/hud/`, shapes unchanged, drawn in the text colour):
+
+- Person icon by Delapouite, https://game-icons.net, CC BY 3.0
+- Kneeling icon by Delapouite, https://game-icons.net, CC BY 3.0
 
 ## License
 

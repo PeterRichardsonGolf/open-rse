@@ -80,9 +80,96 @@ pub fn read_model(filename: &Path) -> anyhow::Result<Model> {
     let mut buf = Cursor::new(bytes);
     let magic = buf.read_cstring().context("model magic")?;
     ensure!(magic == b"BeginModel", "not a model file: '{}'", String::from_utf8_lossy(&magic));
+    let from = buf.position();
+    // The `.sob` files (grenades, sensors) keep their colors as whole numbers and their geometry
+    // in another layout, so those are read their own way
+    if filename.extension().is_some_and(|e| e.eq_ignore_ascii_case("sob")) {
+        buf.set_position(from);
+        return read_sob(&mut buf).context("solid object model");
+    }
     let materials = Materials::read(&mut buf).context("Materials List")?;
     let geometries = Geometries::read_in_model(&mut buf).context("Geometry List")?;
     Ok(Model { materials, geometries })
+}
+
+/// A `.sob` after its `BeginModel`: materials whose colors are three numbers each, and objects
+/// with a list of vertices, a list of their normals, uvs and colors, the faces (a corner's vertex
+/// and its entry in that list, the face's normal and its material) and meshes this reads past.
+fn read_sob(buf: &mut Cursor<Vec<u8>>) -> Result<Model> {
+    let (id, _) = section_header(buf).context("material list header")?;
+    let n = buf.read_u32::<LE>().context("material count")?;
+    let mut materials = Vec::new();
+    for i in 0..n {
+        let (id, name) = section_header(buf).with_context(|| format!("material {i} header"))?;
+        let filename = buf.read_cstring().context("texture filename")?;
+        let (opacity, emissive_strength) = (buf.read_f32::<LE>()?, buf.read_f32::<LE>()?);
+        let address_mode = match buf.read_u32::<LE>()? {
+            0 => TextureAddressMode::Opaque,
+            1 => TextureAddressMode::Wrap,
+            _ => TextureAddressMode::Clamp,
+        };
+        let color = |buf: &mut Cursor<Vec<u8>>| -> Result<Color4f> {
+            let (r, g, b) = (buf.read_u32::<LE>()?, buf.read_u32::<LE>()?, buf.read_u32::<LE>()?);
+            Ok(Color4f { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 })
+        };
+        let (ambient, diffuse, specular) = (color(buf)?, color(buf)?, color(buf)?);
+        let specular_level = buf.read_f32::<LE>()?;
+        let two_sided = buf.read_bool()?;
+        materials.push(Material { id, filename: latin1_to_utf8(&filename), name, opacity, emissive_strength, address_mode, ambient, diffuse, specular, specular_level, two_sided });
+    }
+    let materials = Materials { id, materials };
+
+    let (id, _) = section_header(buf).context("geometry list header")?;
+    let n = buf.read_u32::<LE>().context("object count")?;
+    let mut objects = Vec::new();
+    for _ in 0..n {
+        let start = buf.position() as usize;
+        let size = buf.get_ref().get(start..start + 4).context("object size")?.try_into().map(u32::from_le_bytes).unwrap_or(0) as usize;
+        let (oid, name) = section_header(buf).context("object header")?;
+        let n = buf.read_u32::<LE>().context("vertex count")?;
+        let mut vertices = Vec::new();
+        for _ in 0..n {
+            vertices.push(Vertex::read(buf)?);
+        }
+        let n = buf.read_u32::<LE>().context("vertex data count")?;
+        let mut uv_coords = Vec::new();
+        let mut normals = Vec::new();
+        for _ in 0..n {
+            let (x, y, z) = buf.read_f32_xyz()?;
+            let (u, v) = buf.read_f32_xy()?;
+            let _unknown = buf.read_f32::<LE>()?;
+            buf.set_position(buf.position() + 12);
+            normals.push(NormalCoord { x, y, z });
+            uv_coords.push(UvCoord { u, v });
+        }
+        let n = buf.read_u32::<LE>().context("face count")?;
+        let mut by_material: std::collections::BTreeMap<u32, Faces> = std::collections::BTreeMap::new();
+        for _ in 0..n {
+            let mut idx = [0u32; 6];
+            for v in &mut idx {
+                *v = buf.read_u32::<LE>()?;
+            }
+            let (nx, ny, nz) = buf.read_f32_xyz()?;
+            let _unknown = buf.read_u32::<LE>()?;
+            let material = buf.read_i32::<LE>()?.max(0) as u32;
+            let f = by_material.entry(material).or_insert_with(|| Faces { normals: Vec::new(), face_indices: Vec::new(), texture_indices: Vec::new() });
+            f.normals.push(FaceNormal { x: nx, y: ny, z: nz, distance_origin_to_face: 0.0 });
+            f.face_indices.push((idx[0] as u16, idx[1] as u16, idx[2] as u16));
+            f.texture_indices.push((idx[3] as u16, idx[4] as u16, idx[5] as u16));
+        }
+        let object_datas = by_material.into_iter().map(|(material, faces)| ObjectData {
+            material,
+            faces,
+            texture_vertices: TextureVertices { normals: normals.clone(), uv_coords: uv_coords.clone(), face_colors: Vec::new() },
+        }).collect();
+        // The meshes after the faces are not needed
+        buf.set_position((start + 4 + size) as u64);
+        objects.push(Object {
+            id: oid, object_id: oid, object_name: name.clone(), name, vertices, object_datas,
+            collisions: Collisions { vertices: Vec::new(), faces: Vec::new() }, tags: Vec::new(), collision_groups: Vec::new(),
+        });
+    }
+    Ok(Model { materials, geometries: Geometries { id, objects } })
 }
 
 // TODO replace or remove
@@ -2061,5 +2148,31 @@ mod model_tests {
             eprintln!("  {b}");
         }
         assert!(bad.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sob_tests {
+    use super::*;
+
+    #[test]
+    fn the_solid_object_models_of_the_grenades_read_with_their_materials_and_faces() {
+        for (file, tex) in [("grenade.sob", "grenade"), ("flashbang.sob", "flashbang")] {
+            let path = Path::new("data/model").join(file);
+            if !path.exists() {
+                continue;
+            }
+            let m = read_model(&path).unwrap();
+            assert!(m.materials.materials.iter().any(|x| x.filename.to_ascii_lowercase().contains(tex)), "{:?}", m.materials.materials.iter().map(|x| &x.filename).collect::<Vec<_>>());
+            let faces: usize = m.geometries.objects.iter().flat_map(|o| &o.object_datas).map(|d| d.faces.face_indices.len()).sum();
+            assert!(faces > 20, "{file}: {faces} faces");
+            // Every face's corners are in range
+            for o in &m.geometries.objects {
+                for d in &o.object_datas {
+                    assert!(d.faces.face_indices.iter().all(|f| (f.0 as usize) < o.vertices.len() && (f.1 as usize) < o.vertices.len() && (f.2 as usize) < o.vertices.len()));
+                    assert!(d.faces.texture_indices.iter().all(|f| (f.0 as usize) < d.texture_vertices.uv_coords.len()));
+                }
+            }
+        }
     }
 }

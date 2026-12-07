@@ -16,14 +16,24 @@ pub struct Kit {
     pub weapon: Option<(String, u32)>,
     /// The secondary, when the primary is in their hands, and its magazines
     pub sidearm: Option<(String, u32)>,
+    /// The frag grenades (`"ex_frag.eq" 3`) and flashbangs (`"ex_flash.eq"`) they carry
+    pub frags: u32,
+    pub flashbangs: u32,
 }
 
 pub fn read(kit: &Path) -> Result<Kit> {
     let bytes = crate::gamedata::read(kit).with_context(|| format!("could not read {}", kit.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     let (model, weapon) = parse(&text);
-    let model = model.and_then(|(dir, name)| crate::util::find_file(&Path::new("data/character").join(dir), &name, "crp"));
-    Ok(Kit { model, weapon, sidearm: sidearm(&text) })
+    let model = model.and_then(|(dir, name)| crate::util::find_model(Path::new("data/character"), &dir, &name));
+    Ok(Kit { model, weapon, sidearm: sidearm(&text), frags: gadget(&text, "ex_frag.eq"), flashbangs: gadget(&text, "ex_flash.eq") })
+}
+
+/// How many of a gadget the kit carries (`"ex_frag.eq" 3`), none when it does not list it
+pub fn gadget(text: &str, file: &str) -> u32 {
+    // Some kits run the next kit's header on the count's line (`"ex_frag.eq" 3"TERRORIST"`)
+    words(text).iter().filter(|l| l.len() >= 2 && l[0].eq_ignore_ascii_case(file))
+        .filter_map(|l| l[1].chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok()).sum()
 }
 
 /// The model's directory and the name of its first model, and the weapon in hand
@@ -63,6 +73,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_kit_counts_its_grenades() {
+        let kit = "\"TERRORIST\"\n\"Primary\" \"tw_ak47.wpn\" 5\n1\n\"TR_ARM1.eq\" 1\n\"ex_frag.eq\" 3\n\"ex_flash.eq\" 2\n";
+        assert_eq!((gadget(kit, "ex_frag.eq"), gadget(kit, "ex_flash.eq"), gadget(kit, "ex_smoke.eq")), (3, 2, 0));
+        // Some kits run the next kit's header on to the line
+        assert_eq!(gadget("\"ex_frag.eq\" 3\"TERRORIST\"\n\"TER_x\"\n", "ex_frag.eq"), 3);
+    }
+
+    #[test]
     fn reads_the_model_after_the_weapons() {
         let kit = "\"TERRORIST\"\n\"TER_arab_cat1\"\n\"NONE\"\n\"NONE\"\n\"Primary\" \"tw_ak47.wpn\" 5\n\
             \"Secondary\" \"sw_de357.wpn\" 5\n\"TER_arabturk\"\n3\n\"arab_cat1_a\"\n\"arab_cat1_b\"\n\"arab_cat1_c\"\n1\n\"TR_ARM1.eq\" 1\n";
@@ -96,7 +114,7 @@ mod tests {
             assert!(crate::util::find_file(model.parent().unwrap(), &stem, "skl").is_some(), "{} has no skeleton", model.display());
             if let Some((w, _)) = k.weapon {
                 let w = crate::weapon::read(&Path::new("data/kit").join(&w)).unwrap_or_else(|e| panic!("{kit}: {e:#}"));
-                assert!(Path::new("data/model").join(&w.model).exists(), "{kit}: no {}", w.model);
+                assert!(crate::util::find_path(Path::new("data/model"), &w.model).is_some(), "{kit}: no {}", w.model);
             }
         }
     }

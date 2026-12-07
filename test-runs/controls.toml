@@ -1,0 +1,59 @@
+id = "controls"
+feature = "Controls: the waypoint skip, the pad's guns and equipment"
+
+# The waypoint's dot is the next point of the team's plan, as the player has walked it (the team keeps to the
+# player) or as the team runs it. {key:team skip} (N; the pad's d-pad right) gives up the point being gone to, and the
+# order bar says NEXT WAYPOINT. The pad's Y takes out the gun (the other gun with one out); held, it takes out the next
+# gadget; RB takes out the grenade. The scenes press the pad's inputs by name (PAD_YHOLD is Y held for half a second).
+
+[[test]]
+id = "skip-waypoint-follow"
+rev = 1
+title = "Skip to the next waypoint"
+check = ["{key:team skip}: NEXT WAYPOINT, the dot moves on", "Again: on to the point after"]
+level = "cl01"
+plan_teams = true
+steps = ["terrorists none", "wait 2", "key N down", "key N up", "wait 1", "key N down", "key N up", "wait 1"]
+expect = ["waypoint 2 within 2", "waypoint 3 after 2 within 4", "waypoint 4 after 3 within 8", "caption waypoint skipped within 6"]
+
+[[test]]
+id = "skip-waypoint-plan"
+rev = 1
+title = "Skip the point a running team goes to"
+check = ["{key:team follow}: the team runs its plan", "{key:team skip}: it gives up its point, and the dot moves on"]
+level = "cl01"
+plan_teams = true
+steps = ["terrorists none", "wait 1", "key SLASH down", "key SLASH up", "wait 3", "key N down", "key N up", "wait 2"]
+expect = ["waypoint 2 within 10", "caption waypoint skipped within 10"]
+
+[[test]]
+id = "embassy-points-count-as-reached"
+rev = 1
+title = "The embassy's upper floor points are reached"
+check = ["You stand on the floor at a point the plan sets high", "The dot goes on past it to the next points"]
+level = "bt02"
+mission = "bt02_asl"
+plan_teams = true
+steps = ["terrorists none", "god on", "wait 1", "pos 34566,32765,33966 0", "wait 2"]
+expect = ["waypoint 11 after 1 within 5"]
+
+[[test]]
+id = "pad-gun-and-grenade"
+rev = 1
+title = "The pad swaps guns and takes out a grenade"
+check = ["{key:gun} swaps to the other gun, RB takes out the grenade", "The gun button again puts the grenade away"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear frag", "console kit sensor", "wait 1", "key PAD_Y down", "key PAD_Y up", "wait 1", "key PAD_RB down", "key PAD_RB up", "wait 1", "key PAD_Y down", "key PAD_Y up", "wait 1"]
+expect = ["hand gun2 within 3", "hand grenade within 5", "hand gun1 within 8"]
+
+[[test]]
+id = "pad-gadget-on-y-hold"
+rev = 1
+title = "Held, the pad's gun button takes out a gadget"
+check = ["Held, the gun button takes out the heartbeat sensor", "Held again, it is put away; a tap is the gun"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console kit sensor", "wait 1", "key PAD_YHOLD down", "key PAD_YHOLD up", "wait 1", "key PAD_YHOLD down", "key PAD_YHOLD up", "wait 1"]
+expect = ["hand gadget within 3", "hand gun1 within 6"]

@@ -240,7 +240,7 @@ typedef struct {
     float height;
 } map_room_floor;
 
-// The original's room reader (0x0055e760) reads these in this order
+// The original's room reader reads these in this order
 typedef struct {
     map_section section; // with no size
     // How a flashbang in the room affects those in it. In an enclosed room it gets them

@@ -1,0 +1,110 @@
+id = "gadgets"
+feature = "Kit gadgets and vision"
+
+# The kit's items besides guns and grenades, from data/kit/ex_*.eq. The `kit` console command hands them out (a plan
+# gives them in play): sensor, demo, elec, lock, breach, c4, claymore, mine, binoc, or all. Key 4 takes out the next
+# gadget (the original's second inventory item) and again steps on, after the last the gun is back; key 3 is still
+# the grenades. With a gadget out, the left mouse button works it: a kit is held for its time (a bar fills), a charge
+# is put down, and G sets the charges off. Key 5 is night vision. A short tap of the right mouse button (the aim
+# button) steps a scoped gun's zoom, a hold aims as before. Times, ranges and the locks are ours: the data has none.
+
+[[test]]
+id = "sensor-blips"
+rev = 1
+title = "The heartbeat sensor shows who is near"
+check = ["{key:item}: a round panel at the right, two red blips", "One ahead (12 m) and one behind (14 m); the 29 m one is out"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,36260 0 idle", "terrorist 42060,31967,38900 180 idle", "terrorist 42060,31967,34600 0 idle", "god on", "console kit sensor", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 1"]
+
+[[test]]
+id = "item-key-steps-on"
+rev = 1
+title = "{key:item} steps through the gadgets"
+check = ["First the heartbeat sensor, then the demolitions kit", "The weapon panel shows the item name and its picture"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console kit all", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key 4 down", "wait 0.1", "key 4 up", "wait 1"]
+
+[[test]]
+id = "grenade-key-unchanged"
+rev = 1
+title = "{key:grenade} still takes out the grenades"
+check = ["With a gadget out, {key:grenade} takes out a grenade", "The panel says FRAG GRENADE and the sensor panel is gone"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console kit sensor", "console gear frag", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key 3 down", "wait 0.1", "key 3 up", "wait 1"]
+
+[[test]]
+id = "demolitions-disarm"
+rev = 1
+title = "Hold fire with the demolitions kit to work a bomb"
+check = ["Orange cubes mark what the kit can work on", "Holding fire fills a bar, DISARMING, then BOMB DISARMED"]
+level = "rm10"
+free_play = true
+steps = ["terrorists none", "pos 33270,33200,30250 0", "god on", "console kit demo", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key MOUSE1 down", "wait 6.5", "key MOUSE1 up", "wait 0.4"]
+
+[[test]]
+id = "electronics-bug"
+rev = 1
+title = "Hold fire with the electronics kit to bug a phone"
+check = ["The phone is marked; holding fire fills the bar in 3 s", "BUG PLANTED, and the marker turns green"]
+level = "rm06"
+free_play = true
+steps = ["terrorists none", "pos 34700,32800,31055 270", "god on", "console kit elec", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key MOUSE1 down", "wait 3.3", "key MOUSE1 up", "wait 0.4"]
+
+[[test]]
+id = "lockpick-door"
+rev = 1
+title = "The lockpick opens a locked door"
+check = ["The door is locked ({key:use} says DOOR LOCKED), 4 s", "After LOCK PICKED, {key:use} opens it"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 32307,32067,27920 180", "god on", "console kit lock", "wait 0.5", "console lockdoor", "wait 0.3", "key SPACE down", "wait 0.1", "key SPACE up", "wait 1.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key MOUSE1 down", "wait 4.5", "key MOUSE1 up", "wait 0.5", "key SPACE down", "wait 0.1", "key SPACE up", "wait 1.5"]
+
+[[test]]
+id = "breach-door"
+rev = 1
+title = "A breaching charge blows a door open"
+check = ["Hold fire: PLACING CHARGE, a red box on the door", "{key:detonate} (back off first): a blast, the door gone open"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 32307,32067,27920 180", "god on", "console kit breach", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 0.5", "pos 32307,32067,28030 180", "wait 0.5", "console detonate", "wait 2"]
+
+[[test]]
+id = "claymore-mine"
+rev = 1
+title = "A claymore goes off at a terrorist in front"
+check = ["Hold fire to put it down; it faces away from you", "A terrorist within 5 m in front of it sets it off"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "god on", "console kit claymore", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "look 42060,31967,37340", "wait 0.3", "key MOUSE1 down", "wait 1.8", "key MOUSE1 up", "wait 0.3", "look 42060,32100,36000", "terrorist 42060,31967,36950 0 idle", "wait 2"]
+
+[[test]]
+id = "night-vision"
+rev = 2
+title = "{key:nightvision} turns night vision on"
+check = ["The view goes green and bright, with no grain", "Pressing it again brings the normal picture back"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 0.5", "key 5 down", "wait 0.1", "key 5 up", "wait 1"]
+
+[[test]]
+id = "binoculars"
+rev = 2
+title = "The binoculars zoom the view 4 times"
+check = ["{key:item}: a round view, 4 times closer, with a cross", "A tap of the aim button goes to 8 times, then back to 4"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,34600 0 idle", "god on", "console kit binoc", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 1", "key MOUSE2 down", "wait 0.05", "key MOUSE2 up", "wait 1"]
+
+[[test]]
+id = "sniper-scope"
+rev = 2
+title = "A tap of the aim button zooms the scope"
+check = ["The PSG1: a tap of the aim button gives the scope, 6 times", "A second tap takes it away; holding still aims"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,34600 0 idle", "god on", "console arm sniper", "wait 0.5", "key MOUSE2 down", "wait 0.05", "key MOUSE2 up", "wait 1"]

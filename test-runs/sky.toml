@@ -1,0 +1,28 @@
+id = "sky"
+feature = "Mission skies"
+
+# The levels' skies as their missions name them. rm05 (the 747) was drawn with no sky: its
+# multiplayer mission files word the skybox lines differently, and the search for the level's
+# sky stopped at the first of them. Hold it against the original's own lighting on rm05.
+
+[[test]]
+id = "rm05-sunset"
+rev = 1
+title = "rm05: an orange sunset sky over the hills"
+check = ["Orange and pink clouds, dark trees on the skyline", "No black sky anywhere you look"]
+level = "rm05"
+team = 0
+free_play = true
+steps = ["terrorists none", "wait 1"]
+expect = ["no_deaths"]
+
+[[test]]
+id = "cl01-sky-same"
+rev = 1
+title = "cl01: the foggy Venice sky as before"
+check = ["A grey-green foggy sky over the garden", "The far buildings fade into the fog"]
+level = "cl01"
+team = 0
+free_play = true
+steps = ["terrorists none", "pos 24407,32650,34300 0", "wait 1"]
+expect = ["no_deaths"]

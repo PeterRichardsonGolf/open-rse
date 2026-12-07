@@ -121,13 +121,18 @@ impl Ambience {
         self.next_spot.clear();
     }
 
+    /// How loud loop `i` should be with the player in `rooms`: the loudest of its rooms
+    pub fn loop_target(&self, i: usize, rooms: &[&str]) -> f32 {
+        self.def.loops[i].rooms.iter()
+            .filter(|(r, _)| rooms.contains(&r.as_str()))
+            .map(|&(_, v)| v)
+            .fold(0.0f32, f32::max)
+    }
+
     /// Advance by `dt` seconds with the player in the rooms named `rooms`
     pub fn update(&mut self, snd: &mut Sound, rooms: &[&str], listener: Listener, now: f32, dt: f32) {
         for i in 0..self.def.loops.len() {
-            let target = self.def.loops[i].rooms.iter()
-                .filter(|(r, _)| rooms.contains(&r.as_str()))
-                .map(|&(_, v)| v)
-                .fold(0.0f32, f32::max);
+            let target = self.loop_target(i, rooms);
             let current = self.playing.get(&i).map_or(0.0, |p| p.1);
             let step = dt / FADE_SECONDS;
             let gain = if target > current { (current + step).min(target) } else { (current - step).max(target) };
@@ -181,9 +186,63 @@ impl Ambience {
     }
 }
 
+/// The rooms whose sounds play. Rooms overlap (the exterior's volume holds the inside of
+/// buildings), so every room around the feet would let the outdoor loop through indoors. The
+/// rooms whose floor is under the feet (where drawing starts) say it best, as a roof or a ladder
+/// is outdoors whatever volume holds the feet; failing those, the room the player is in; failing
+/// that, the rooms around the feet.
+pub fn listener_rooms<'a>(floor: Vec<&'a str>, current: Option<&'a str>, around_feet: Vec<&'a str>) -> Vec<&'a str> {
+    if !floor.is_empty() {
+        return floor;
+    }
+    match current {
+        Some(room) => vec![room],
+        None => around_feet,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_players_room_plays_when_volumes_overlap() {
+        let def = parse("AMBIENT_LOOPS\r\n  l_out.wav\r\n    1 80\r\n  l_in.wav\r\n    109 60\r\nend\r\n");
+        let amb = Ambience::new(def);
+        let rooms = listener_rooms(Vec::new(), Some("109"), vec!["1", "109"]);
+        assert_eq!(listener_rooms(vec!["1"], Some("109"), vec!["1", "109"]), vec!["1"], "the floor under the feet wins");
+        assert_eq!(rooms, vec!["109"]);
+        assert_eq!(amb.loop_target(0, &rooms), 0.0, "the outdoor loop stays off indoors");
+        assert!((amb.loop_target(1, &rooms) - 0.6).abs() < 1e-6);
+        let unresolved = listener_rooms(Vec::new(), None, vec!["1", "109"]);
+        assert!(amb.loop_target(0, &unresolved) > 0.0);
+    }
+
+    // On cl01 at a spot (feet 25414, 32767, 32423), rooms 1 and 109 both hold the
+    // feet; the player is in 109, so loops of room 1 alone stay off.
+    #[test]
+    fn cl01_indoors_spot_plays_room_109_not_the_exterior() {
+        let (map, ass) = (std::path::Path::new("data/map/cl01/cl01.map"), std::path::Path::new("data/map/cl01/cl01.ass"));
+        if !map.exists() || !ass.exists() {
+            eprintln!("skipping: cl01 data not found");
+            return;
+        }
+        let level = crate::map::read(map).expect("cl01 loads");
+        let feet = [25414.1, 32767.0, 32423.5];
+        let around: Vec<&str> = level.rooms.rooms.iter().filter(|r| r.contains(feet, 50.0)).map(|r| r.section_name.as_str()).collect();
+        assert!(around.contains(&"1") && around.contains(&"109"), "{around:?}");
+        let i = level.rooms.locate([feet[0], feet[1] + 10.0, feet[2]], None).expect("a room");
+        let current = level.rooms.rooms[i].section_name.as_str();
+        assert_eq!(current, "109");
+        let amb = Ambience::new(read(ass).expect("cl01 ambience"));
+        let rooms = listener_rooms(Vec::new(), Some(current), around);
+        for l in 0..amb.def.loops.len() {
+            let has = |r: &str| amb.def.loops[l].rooms.iter().any(|(n, _)| n == r);
+            if has("1") && !has("109") {
+                assert_eq!(amb.loop_target(l, &rooms), 0.0, "loop {}", amb.def.loops[l].file);
+            }
+        }
+    }
 
     #[test]
     fn silence_clears_spot_timers() {

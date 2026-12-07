@@ -514,6 +514,10 @@ mod tests {
 
     #[test]
     fn citystreet_windows_are_placed_where_their_objects_are() {
+        if !std::path::Path::new("data/map/m00/citystreet_large.map").exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
         let panes = citystreet();
         assert_eq!(panes.len(), 7);
         let w = window();
@@ -528,6 +532,10 @@ mod tests {
 
     #[test]
     fn the_rectangle_is_the_panes_size() {
+        if !std::path::Path::new("data/map/m00/citystreet_large.map").exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
         let r = window().rect();
         let (a, b) = (r.width.min(r.height), r.width.max(r.height));
         assert!((a - 100.0).abs() < 0.1 && (b - 200.0).abs() < 0.1, "{a} x {b}");
@@ -536,6 +544,10 @@ mod tests {
 
     #[test]
     fn the_pieces_add_up_to_the_pane() {
+        if !std::path::Path::new("data/map/m00/citystreet_large.map").exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
         let pane = window();
         let r = pane.rect();
         let normal = norm(cross(r.u, r.v));
@@ -563,6 +575,10 @@ mod tests {
 
     #[test]
     fn pieces_fall_and_lie_on_the_floor_then_fade() {
+        if !std::path::Path::new("data/map/m00/citystreet_large.map").exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
         let pane = window();
         let floor = pane.center()[1] - 150.0;
         let ground = move |_: f32, _: f32, _: f32| Some(floor);

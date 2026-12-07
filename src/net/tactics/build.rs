@@ -35,7 +35,7 @@ impl Builder {
             // Sim owns an Rc<Map>. Construct and drop that context entirely on this thread.
             let sim = build_sim(&setup).map_err(|e| format!("{e:#}"))?;
             Ok(match seeds {
-                Some(seeds) => Navigation::from_seeds(&sim, seeds, Instant::now()),
+                Some(seeds) => Navigation::from_seeds(&sim, seeds, Instant::now(), false),
                 None => Navigation::for_map(&sim, &setup.map, None),
             })
         }).map_err(|e| e.to_string())?;
@@ -121,7 +121,7 @@ mod tests {
         let setup = demo_setup();
         let mut sim = build_sim(&setup).unwrap();
         sim.add_player([0.0; 3]);
-        let mut grid = Navigation::from_seeds(&sim, Vec::new(), Instant::now());
+        let mut grid = Navigation::from_seeds(&sim, Vec::new(), Instant::now(), false);
         grid.map_id = grid.id;
         let id = grid.id;
         let mut nav = Some(grid);

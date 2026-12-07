@@ -1,17 +1,32 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "src/buildid.rs"]
+mod buildid;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // The commit being built, which debug dumps record
+    // The build's ID, which results, debug dumps and live.json record: see src/buildid.rs
+    println!("cargo:rerun-if-env-changed=RR_BUILD_ID");
     // HEAD itself only changes on a checkout; each commit appends to its log
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/logs/HEAD");
-    if let Some(hash) = Command::new("git").args(["rev-parse", "--short", "HEAD"]).output().ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    {
-        println!("cargo:rustc-env=GIT_HASH={hash}");
+    // Without RR_BUILD_ID the ID hashes the tree's changes, so it follows the source
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    let git = |args: &[&str]| Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    let head = git(&["rev-parse", "--short", "HEAD"]).map(|o| String::from_utf8_lossy(&o).trim().to_string());
+    let mut changes = git(&["diff", "HEAD"]).unwrap_or_default();
+    // New files count, whether or not they were added with intent
+    for file in git(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().split(|b| *b == b'\n').filter(|f| !f.is_empty()) {
+        changes.extend_from_slice(file);
+        if let Ok(text) = std::fs::read(String::from_utf8_lossy(file).as_ref()) {
+            changes.extend_from_slice(&text);
+        }
+    }
+    let env = std::env::var("RR_BUILD_ID").ok();
+    if let Some(id) = buildid::choose(env.as_deref(), head.as_deref(), &changes) {
+        println!("cargo:rustc-env=GIT_HASH={id}");
     }
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();

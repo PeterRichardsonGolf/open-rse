@@ -57,8 +57,8 @@ Observed by playing it (see the memory note too):
 | rm11 courtyard, deep in room 6 | spire hidden, back when turning left | the rectangle of a portal that wraps behind the camera is view-dependent; not replicated |
 | rm05, third person | the camera snaps into the cabin as the player enters | the original keeps the camera in the player's room |
 
-Added 2026-10-14, from photos of the original (`debug/original-engine-rm11-stairs-*.png`) and
-the user's dumps:
+Added 2026-10-14, from photos of the original and
+dumps:
 
 | Where | The original | Tells us |
 |---|---|---|
@@ -259,7 +259,7 @@ behind: stray specks on rm11's cornice over 119's doorway (gone), the inside of 
 rim, a door frame's edge. The golden logs are unchanged. Door leaves are turned by their
 door's matrix, and none of those mirrors (no door on any level), so they cull correctly.
 
-With `--no-cull`, culling fixes: rm05's frame through the belly (from the user's dump) and the
+With `--no-cull`, culling fixes: rm05's frame through the belly (from a dump) and the
 hull through the cabin; most of the upper deck's wall poking out by the side door (a sliver,
 a line and a speck are left); rm11's hall stairs inside 119 (view 11) and wall in 120's
 doorway (view 10); the courtyard snow through the cellar, from inside it. It does not fix
