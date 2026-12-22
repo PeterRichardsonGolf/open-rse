@@ -1,9 +1,10 @@
 # Open-RSE
 
 **The open classic tactical shooter engine.** Open-RSE runs *Tom Clancy's Rainbow Six: Rogue Spear* and the
-*Black Ops* mod on modern systems, from your own copy of the game. It is written in Rust.
+*Black Ops* mod on modern systems, from your own copy of the game. Also planned, is the ability to play other classic Redstorm tiles in the engine. 
+It is written in Rust.
 
-It is a fork of **[rogue-reborn by cwvh](https://github.com/cwvh/rogue-reborn)**, who built the engine this stands on.
+It is a fork of **[rogue-reborn by cwvh](https://github.com/cwvh/rogue-reborn)**, who built the original engine our project stands on.
 Huge credit to them. The project is now called Open-RSE; the repository still has its old name, `rogue-reborn`.
 
 ![a firefight in a hotel hallway, in third person](screenshots/firefight.webp)
