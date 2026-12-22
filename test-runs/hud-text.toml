@@ -1,0 +1,65 @@
+id = "hud-text"
+feature = "Modern HUD text: the mission box and the messages"
+
+# The modern HUD's text (hud_style modern, boxes on): the mission's lines in their own box under the
+# operator box, and every message said once, at the top centre, in the boxes' type.
+
+[[test]]
+id = "mission-block"
+rev = 3
+title = "Terrorist hunt: the mission lines in their box"
+check = ["A box under the operator box, as wide as it", "Labels on its left edge, values on its right edge", "The objective under them, inside the box"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/events.rs", "src/hud_layout.rs"]
+level = "cl01"
+mission = "cl01_tht"
+terrorists = 20
+team = 0
+seed = 4
+card = "bottom-right"
+steps = ["god on", "wait 2"]
+
+[[test]]
+id = "friendly-fire-message"
+rev = 1
+title = "Friendly fire: the message shows once"
+check = ["Friendly fire: ... down shows once, at the top", "It is the size of the other HUD words", "No big yellow line under the mission box"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/events.rs", "src/hud_layout.rs"]
+level = "cl01"
+mission = "cl01_tht"
+terrorists = 20
+team = 3
+hurt = true
+seed = 4
+card = "bottom-right"
+steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 3", "console friendly_fire 1", "console sp_feed 1", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 0.6"]
+expect = ["members_alive 2 after 1"]
+
+[[test]]
+id = "friendly-fire-message-goes"
+rev = 1
+title = "Friendly fire: the message fades after a moment"
+check = ["The line shows at the top centre", "It stays about six seconds, then fades", "Nothing else says it"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/events.rs", "src/hud_layout.rs"]
+level = "cl01"
+mission = "cl01_tht"
+terrorists = 20
+team = 3
+hurt = true
+seed = 4
+card = "bottom-right"
+steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 3", "console friendly_fire 1", "console sp_feed 1", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 6.6"]
+expect = ["members_alive 2 after 1"]
+
+[[test]]
+id = "man-down-message"
+rev = 1
+title = "A teammate is shot: the man-down message"
+check = ["The fall is said once, at the top centre", "The size of the other HUD words", "No big line under the mission box"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/events.rs", "src/hud_layout.rs"]
+level = "cl01"
+mission = "cl01_tht"
+terrorists = 20
+team = 3
+seed = 4
+card = "bottom-right"
+steps = ["console sp_feed 1", "wait 1", "down 1", "wait 0.6"]

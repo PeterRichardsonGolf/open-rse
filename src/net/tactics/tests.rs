@@ -240,7 +240,7 @@ fn test_door(origin: V3) -> crate::door::Door {
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         motion: crate::door::Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 100.0 },
         seconds: 0.5, open_sound: "none".to_string(), close_sound: "none".to_string(),
-        portal: None, rooms: Vec::new(), center_local: [0.0; 3],
+        portal: None, rooms: Vec::new(), center_local: [0.0; 3], thin_axis: 2, ray_body: crate::door::RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
     }
 }
 
@@ -249,7 +249,7 @@ fn door_wait_ends_after_a_passage_without_a_long_walk_away() {
     let mut sim = build_sim(&demo_setup()).unwrap();
     sim.add_player([0.0, 0.0, 60.0]);
     sim.doors.push(test_door([0.0, 100.0, 0.0]));
-    sim.door_states.push(crate::door::DoorState { open: 1.0, opening: true });
+    sim.door_states.push(crate::door::DoorState { open: 1.0, opening: true, ..Default::default() });
     let map = Navigation::for_map(&sim, "demo", None);
     let mut nav = Navigator::new(&map);
     nav.wait_for_door(0, [0.0, 0.0, -60.0], 0.0);
@@ -360,7 +360,7 @@ fn a_nearer_open_door_wins_a_press_aimed_at_a_farther_closed_door() {
     let mut sim = build_sim(&demo_setup()).unwrap();
     sim.add_player([0.0; 3]);
     sim.doors = vec![test_door([20.0, sim.eye(0)[1], 50.0]), test_door([0.0, sim.eye(0)[1], 135.0])];
-    sim.door_states = vec![crate::door::DoorState { open: 1.0, opening: true }, crate::door::DoorState::default()];
+    sim.door_states = vec![crate::door::DoorState { open: 1.0, opening: true, ..Default::default() }, crate::door::DoorState::default()];
     let mut input = Input { use_key: true, ..Input::default() };
     input.set_look(0.0, 0.0);
     assert_eq!(crate::sim::door_target(sim.eye(0), [0.0, 0.0, 1.0], &sim.doors, &sim.door_states), Some(0));
@@ -1004,4 +1004,127 @@ fn reaching_a_patch_boundary_does_not_repeat_the_finished_path() {
         sim.tick(&[input], TICK);
     }
     assert!(bot.navigation.as_ref().unwrap().visited.iter().filter(|v| v.is_some()).count() > 10, "{}", bot.trace());
+}
+
+// A team's search bars the doors it will not open: a way under way is given up only when it
+// crosses a newly barred portal, and a climb is never cut
+#[test]
+fn a_newly_barred_portal_gives_up_only_a_way_that_crosses_it_and_never_a_climb() {
+    let sim = build_sim(&crate::net::proto::Setup { map: "demo".into(), ..demo_setup() }).unwrap();
+    let nav = Navigation::for_map(&sim, "demo", None);
+    let way = |portal: u32| -> VecDeque<(V3, Option<u32>)> { VecDeque::from([([0.0; 3], None), ([10.0, 0.0, 0.0], Some(portal))]) };
+    let shut = |p: usize| (0..6).map(|k| k == p).collect::<Vec<bool>>();
+    // A way across portal 3: a door that shuts far from it (portal 5) leaves it alone, 3 itself ends it
+    let mut n = Navigator::new(&nav);
+    n.path = way(3);
+    n.bar(&shut(5));
+    assert_eq!(n.path.len(), 2, "a far door shut");
+    assert_eq!(n.barred, shut(5));
+    n.bar(&{
+        let mut b = shut(5);
+        b[3] = true;
+        b
+    });
+    assert!(n.path.is_empty(), "the way crosses the newly shut door");
+    // A member on a ladder keeps the climb, and the new list
+    let mut n = Navigator::new(&nav);
+    n.path = way(3);
+    n.ladder = Some(LadderMove::Mount { index: 0, up: true, busy: false });
+    n.bar(&shut(3));
+    assert!(n.ladder.is_some() && n.path.len() == 2);
+    assert_eq!(n.barred, shut(3));
+    // A portal that was barred before is not new
+    let mut n = Navigator::new(&nav);
+    n.bar(&shut(3));
+    n.path = way(3);
+    n.bar(&shut(3));
+    assert_eq!(n.path.len(), 2);
+}
+
+#[test]
+fn navigator_walks_onto_touchplate_and_waits_without_pressing_use_on_auto_door() {
+    let mut sim = build_sim(&demo_setup()).unwrap();
+    sim.auto_doors = true;
+    sim.world = crate::collision::CollisionWorld::floor_with_moving_door(
+        0.0, 1000.0, &[], ([-60.0, 0.0, 195.0], [60.0, 200.0, 205.0]),
+        crate::door::Motion::Slide { dir: [0.0, 1.0, 0.0], distance: 125.0 },
+    );
+    sim.add_player([0.0, 0.0, 40.0]);
+    let mut d = test_door([0.0, 100.0, 200.0]);
+    d.auto = true;
+    d.seconds = 2.5;
+    sim.doors = vec![d];
+    sim.door_states = vec![crate::door::DoorState::default()];
+    let map = Navigation::for_map(&sim, "demo", None);
+    let mut nav = Navigator::new(&map);
+    nav.path.push_back(([0.0, 0.0, 350.0], None));
+
+    // Closed auto door within DOOR_REACH (160 < 200) and NOT yet opening:
+    // navigator must keep walking forward toward the touchplate and must NOT press USE
+    let step = nav.steer(&map, &sim, 0, &Frame::default(), 0.5, 42, None).expect("keeps walking");
+    assert!(step.toward.is_some(), "must walk onto touchplate rather than stopping at DOOR_REACH");
+    assert_eq!(step.use_door, None, "must never press USE on an automatic door");
+
+    // Once on the touchplate and the plate has started opening the door:
+    // navigator stops in place to wait, does NOT press USE, and refreshes door_wait across a 2.5s slide
+    sim.players[0].player.pos = [0.0, 0.0, 130.0];
+    sim.door_states[0].opening = true;
+    sim.door_states[0].open = 0.2;
+    let wait1 = nav.steer(&map, &sim, 0, &Frame::default(), 1.0, 42, None).expect("waits while opening");
+    assert_eq!(wait1.toward, None);
+    assert_eq!(wait1.use_door, None);
+    assert_eq!(nav.reason, Reason::OpeningDoor);
+    // Even across 7.5s (past DOOR_WAIT = 6.0), door_wait is refreshed every tick so it never abandons
+    for step_i in 1..=14 {
+        let t = 1.0 + step_i as f32 * 0.5;
+        let wait = nav.steer(&map, &sim, 0, &Frame::default(), t, 42, None).expect("still waiting cleanly");
+        assert_eq!(wait.toward, None);
+        assert_eq!(wait.use_door, None);
+    }
+}
+
+#[test]
+fn a_bot_walks_through_a_cl16_automatic_doorway_without_pressing_use() {
+    let map = "data/map/cl16/cl16.map";
+    if !std::path::Path::new(map).exists() { return; }
+    let mut sim = build_sim(&crate::net::proto::Setup { map: map.to_string(), ..demo_setup() }).unwrap();
+    assert!(sim.auto_doors);
+    let centre = |p: &crate::door::Touchplate| -> V3 {
+        let mid = [0, 1, 2].map(|k| (p.min[k] + p.max[k]) * 0.5);
+        [0, 1, 2].map(|c| p.origin[c] + (0..3).map(|k| p.axes[k][c] * mid[k]).sum::<f32>())
+    };
+    // The first doorway with a plate each side of it, on level ground
+    let mut found = None;
+    'pairs: for (a, pa) in sim.touchplates.iter().enumerate() {
+        for pb in &sim.touchplates[a + 1..] {
+            if pa.doors.is_empty() || pa.doors != pb.doors { continue; }
+            let (ca, cb) = (centre(pa), centre(pb));
+            let gap = flat(ca, cb);
+            if gap < 20.0 || gap > 400.0 || (ca[1] - cb[1]).abs() > 5.0 { continue; }
+            let dir = [(cb[0] - ca[0]) / gap, (cb[2] - ca[2]) / gap];
+            let at = |c: V3, along: f32| [c[0] + dir[0] * along, c[2] + dir[1] * along];
+            let (s, e) = (at(ca, -250.0), at(cb, 250.0));
+            let (Some(sy), Some(ey)) = (sim.world.ground_at(s[0], s[1], ca[1] + 60.0), sim.world.ground_at(e[0], e[1], cb[1] + 60.0)) else { continue };
+            if (sy - ca[1]).abs() > 40.0 || (ey - cb[1]).abs() > 40.0 { continue; }
+            found = Some((pa.doors.clone(), [s[0], sy, s[1]], [e[0], ey, e[1]]));
+            break 'pairs;
+        }
+    }
+    let (leaves, from, to) = found.expect("a cl16 doorway with a plate each side");
+    sim.add_player(from);
+    sim.tick(&[Input::default()], TICK);
+    let grid = Navigation::for_map(&sim, map, None);
+    let mut bot = Bot::new(Skill::normal(), 42);
+    bot.think(&sim, Some(&grid), 0, &Frame::default(), RoundState::default());
+    assert!(bot.navigation.as_mut().unwrap().route(&grid, &sim, from, to, 0.0));
+    let (mut presses, mut opened, mut reached) = (0, false, false);
+    for _ in 0..1800 {
+        let input = bot.think(&sim, Some(&grid), 0, &Frame::default(), RoundState::default());
+        presses += usize::from(input.use_key);
+        sim.tick(&[input], TICK);
+        opened |= leaves.iter().all(|&k| sim.door_states[k].opening && sim.door_states[k].open > 0.0);
+        let at = sim.players[0].player.pos;
+        if flat(at, to) < 60.0 && (at[1] - to[1]).abs() < 45.0 { reached = true; break; }
+    }
+    assert!(reached && opened && presses == 0, "at={:?}, to={to:?}, opened={opened}, presses={presses}, {}", sim.players[0].player.pos, bot.trace());
 }

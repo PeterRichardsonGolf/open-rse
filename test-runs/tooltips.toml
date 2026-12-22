@@ -1,0 +1,88 @@
+# The menus' pop-up tips: the original's on its own buttons and options, ours on the rows of our
+# options tabs, for the mouse and for a pad or the keys. These cards are played hidden:
+#   rr --testrun-check tooltips <id>
+#   rr --testrun-setup tooltips <id> --screenshot f.png --window-size 1920x1080 --clip DIR
+# (--clip writes a frame after each step: the tip before its delay, shown, and gone)
+id = "tooltips"
+feature = "Menu tips"
+
+[[test]]
+id = "mouse-main-menu"
+rev = 1
+title = "A tip under the arrow on TRAINING"
+check = ["Nothing for half a second, then PRACTICE TRAINING MISSION", "A boxed line just past the arrow's lower right", "Yellow text, dark box, a thin light border"]
+shell = "main_menu"
+steps = ["wait 1.2", "point 450,330", "wait 0.3", "wait 0.4"]
+expect = ["screen main_menu", "tooltip practice training mission"]
+
+[[test]]
+id = "mouse-tip-goes"
+rev = 1
+title = "The tip goes five seconds after it came"
+check = ["The tip shows, then goes while the arrow stays put"]
+shell = "main_menu"
+steps = ["wait 1.2", "point 450,330", "wait 0.3", "wait 0.4", "wait 5"]
+expect = ["screen main_menu", "tooltip_shown practice training mission", "tooltip none"]
+
+[[test]]
+id = "mouse-tip-again"
+rev = 1
+title = "Off TRAINING and back on: the tip again"
+check = ["The tip shows, goes, and the arrow leaves TRAINING", "Back on it, the tip shows again after half a second"]
+shell = "main_menu"
+steps = ["wait 1.2", "point 450,330", "wait 0.7", "wait 4.6", "point 300,200", "wait 0.3", "point 450,330", "wait 0.3", "wait 0.4"]
+expect = ["screen main_menu", "tooltip_shown practice training mission", "tooltip practice training mission"]
+
+[[test]]
+id = "mouse-original-option"
+rev = 1
+title = "The original's tip on SHOW TOOLTIPS"
+check = ["TOGGLE SHOW TOOLTIPS ON/OFF beside the arrow"]
+shell = "options"
+steps = ["pad rb", "pad rb", "pad rb", "wait 0.3", "point 186,251", "wait 0.3", "wait 0.4"]
+expect = ["screen options", "tooltip toggle show tooltips"]
+
+[[test]]
+id = "tips-off"
+rev = 1
+title = "SHOW TOOLTIPS off: the tip goes and stays gone"
+check = ["The tip shows on TRAINING, then tips are turned off", "It goes at once and no tip comes back"]
+shell = "main_menu"
+steps = ["wait 1.2", "point 450,330", "wait 0.7", "console show_tooltips 0", "wait 1"]
+expect = ["screen main_menu", "tooltip_shown practice training mission", "tooltip none"]
+
+[[test]]
+id = "mouse-our-row"
+rev = 1
+title = "Our row's tip: AIM BRINGS WEAPON TO CENTRE"
+check = ["The arrow on the row's box, its tip just past the arrow", "It says what aiming does with the setting on and off"]
+shell = "options"
+steps = ["pad lb", "pad lb", "pad lb", "wait 0.3", "point 186,111", "wait 0.3", "wait 0.4"]
+expect = ["screen options", "tooltip aiming raises the gun"]
+
+[[test]]
+id = "pad-aim-row"
+rev = 1
+title = "The pad shows what AIM BRINGS WEAPON does"
+check = ["The focus on AIM BRINGS WEAPON TO CENTRE", "Half a second on, its tip below the box, not over the row", "It says aiming raises the gun to the middle of the view"]
+shell = "options"
+steps = ["pad lb", "pad lb", "pad lb", "pad right", "pad up", "pad up", "pad up", "pad up", "pad up", "wait 0.3", "wait 0.4"]
+expect = ["screen options", "focus aim brings weapon to centre", "tooltip aiming raises the gun"]
+
+[[test]]
+id = "pad-dropdown-row"
+rev = 1
+title = "A dropdown's tip for the pad, below its row"
+check = ["The focus on LANGUAGE's box", "Its tip below the row, the row and box uncovered"]
+shell = "options"
+steps = ["pad lb", "pad lb", "pad right", "pad right", "pad up", "wait 0.3", "wait 0.4"]
+expect = ["screen options", "focus language", "tooltip which language's fonts"]
+
+[[test]]
+id = "pad-dropdown-open"
+rev = 1
+title = "No tip over a dropdown's open list"
+check = ["LANGUAGE's list is open", "No tip covers the list or the row"]
+shell = "options"
+steps = ["pad lb", "pad lb", "pad right", "pad right", "pad up", "wait 0.7", "pad a", "wait 1"]
+expect = ["screen options", "focus language", "tooltip_shown which language's fonts", "tooltip none"]

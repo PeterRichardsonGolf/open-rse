@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::collision::CollisionWorld;
 use crate::net::client::Frame;
+use crate::plan::Start;
 use crate::sim::nav::Grid;
 #[cfg(test)]
 use crate::sim::nav::PathError;
@@ -17,7 +19,7 @@ pub use build::Builder;
 
 type V3 = [f32; 3];
 const PATCH: f32 = 800.0;
-const FLOOR: f32 = 180.0;
+pub const FLOOR: f32 = 180.0;
 // A door's open leaf can occupy a grid point. Pass within the body's radius instead of
 // requiring the body's center to touch that point.
 const ARRIVE: f32 = 24.0;
@@ -69,7 +71,7 @@ const YIELD_AGAIN: f32 = 2.0;
 pub struct Patch {
     pub at: V3,
     pub room: u32,
-    node: u32,
+    pub node: u32,
 }
 
 static NEXT_GRID: AtomicU64 = AtomicU64::new(1);
@@ -105,6 +107,50 @@ impl Navigation {
     /// As `for_squad`, with a grid reaching every one of `starts`: where each team of a plan begins
     pub fn for_squad_from(sim: &Sim, map: &str, starts: &[V3]) -> Self {
         Self::build(sim, map, starts, true)
+    }
+
+    /// The squad's grid for a mission played alone: as `for_squad_from`, reaching the player's
+    /// `feet` and, when `plan` has several teams, each team's insertion point (`squad_starts`).
+    /// The game and `rrlab --tactical-bake` both build it here, so the maps the bake keeps are
+    /// the ones play asks for (the cache's key holds the grid).
+    pub fn for_squad_alone(sim: &Sim, map: &str, feet: V3, plan: Option<&Start>) -> Self {
+        Self::for_squad_from(sim, map, &Self::squad_starts(&sim.world, feet, plan))
+    }
+
+    /// The points `for_squad_alone` reaches: `feet`, then, when `plan` has several teams, each
+    /// team's insertion point on the floor below it
+    pub fn squad_starts(world: &CollisionWorld, feet: V3, plan: Option<&Start>) -> Vec<V3> {
+        let mut starts = vec![feet];
+        for t in plan.filter(|s| s.several_teams()).iter().flat_map(|s| &s.teams) {
+            starts.push(world.ground_at(t.at[0], t.at[2], t.at[1] + 100.0).map_or(t.at, |y| [t.at[0], y, t.at[2]]));
+        }
+        starts
+    }
+
+    /// The player's place in `plan`'s line on the floor below it: where a mission played alone
+    /// starts them, when there is a floor there. `room_of` is the room a spot of the line is in
+    /// (`sim::room_with_floor`): a spot in another room than the start's is passed over.
+    pub fn insertion_floor(world: &CollisionWorld, plan: &Start, room_of: impl Fn(V3) -> Option<u32>) -> Option<V3> {
+        let p = plan.own_spot(room_of);
+        world.ground_at(p[0], p[2], p[1] + crate::sim::START_REACH).map(|y| [p[0], y, p[2]])
+    }
+
+    /// Where the player's feet are when a mission is played alone and no place was asked for, as
+    /// the game starts it: at `insertion_floor` when the plan has one, else at mission spawn
+    /// `pick` of `spawns` on the floor below it; the camera then stands at eye height over that,
+    /// and the feet are taken back down from the camera. With it, whether the plan's place was
+    /// used (only then do the plan's teams start the grid). None with neither.
+    pub fn alone_feet(world: &CollisionWorld, plan: Option<&Start>, spawns: &[V3], pick: usize, room_of: impl Fn(V3) -> Option<u32>) -> Option<(V3, bool)> {
+        let planned = plan.and_then(|s| Self::insertion_floor(world, s, room_of));
+        let (at, from_plan) = match planned {
+            Some(at) => (at, true),
+            None => {
+                let p = *spawns.get(pick)?;
+                ([p[0], world.ground_at(p[0], p[2], p[1] + 100.0).unwrap_or(p[1]), p[2]], false)
+            }
+        };
+        let eye = world.params().eye_height;
+        Some(([at[0], (at[1] + eye) - eye, at[2]], from_plan))
     }
 
     fn build(sim: &Sim, map: &str, start: &[V3], climbs: bool) -> Self {
@@ -166,7 +212,7 @@ impl Navigation {
                 let rooms = sim.standing_rooms(p, None).0;
                 (p, rooms)
             }).collect();
-        let grid = Grid::with_ladders(&sim.world, &sim.level, &sim.visibility, &starts, if climbs { &sim.ladders } else { &[] });
+        let grid = Grid::with_ladders(&sim.world, &sim.level, &sim.visibility, &starts, if climbs { &sim.ladders } else { &[] }, climbs, sim.sht.as_ref().filter(|_| climbs));
         let mut by_patch = BTreeMap::new();
         for (node, at, room) in grid.points() {
             let k = key(room, at);
@@ -183,6 +229,14 @@ impl Navigation {
 
     pub fn patch_at(&self, sim: &Sim, feet: V3) -> Option<usize> {
         self.patches_at(sim, feet).next()
+    }
+
+    /// The patch that holds grid place `node`
+    pub fn patch_of_node(&self, node: u32) -> Option<usize> {
+        if node as usize >= self.grid.len() {
+            return None;
+        }
+        self.patch_ids.get(&key(self.grid.room_of(node), self.grid.at(node))).copied()
     }
 
     pub fn patches_at(&self, sim: &Sim, feet: V3) -> impl Iterator<Item = usize> + '_ {
@@ -337,9 +391,45 @@ pub struct Navigator {
     pub ladder: Option<LadderMove>,
     /// Since when it has waited for a ladder someone else is on
     ladder_wait: Option<f32>,
+    /// Doorway portals its ways never cross, by portal index (a team's search bars the doors it will
+    /// not open); empty bars none
+    barred: Vec<bool>,
+    /// Whether its ways never climb a ladder (a team's search is not sent over ladders yet)
+    no_ladders: bool,
 }
 
 impl Navigator {
+    /// Whether the way it is following crosses doorway portal `portal`
+    pub fn crosses(&self, portal: u32) -> bool {
+        self.path.iter().any(|(_, door)| *door == Some(portal))
+    }
+
+    /// Never climb a ladder from now on (or climb again). A way that climbs one is given up, unless
+    /// the owner is on a ladder or waiting for one: that climb is not cut.
+    pub fn forbid_ladders(&mut self, forbid: bool) {
+        if self.no_ladders == forbid {
+            return;
+        }
+        self.no_ladders = forbid;
+        if forbid && self.ladder.is_none() && self.ladder_wait.is_none() && self.climbs() {
+            self.interrupt();
+        } else if forbid && (self.pending.is_some() || self.ahead.is_some()) {
+            self.pending = None;
+            self.ahead = None;
+        }
+    }
+
+    /// Whether the way it is following climbs a ladder
+    pub fn climbs(&self) -> bool {
+        self.path.iter().any(|(_, door)| door.and_then(crate::sim::nav::ladder_of).is_some())
+    }
+
+    /// The door it has come to and is waiting at (a leaf it came within reach of that stands shut on
+    /// its way), if any
+    pub fn door_waiting(&self) -> Option<usize> {
+        self.door_wait.as_ref().map(|w| w.door)
+    }
+
     pub fn next_point(&self) -> Option<V3> { self.path.front().map(|p| p.0) }
 
     pub fn recovery_finished(&self, now: f32) -> bool {
@@ -354,7 +444,7 @@ impl Navigator {
             next_search: 0.0, door: None, door_wait: None, pressed: -DOOR_PRESS, pursuit: None, yielding: None,
             door_attempts: Vec::new(), avoided_doors: Vec::new(), relaxed_doors: false, recover_until: None,
             yielded_until: 0.0, reason: Reason::Starting, fallback: false, sight: skill.sight, field: skill.field,
-            replans: 0, blocked_seconds: 0.0, max_search_ms: 0.0, waiting_seconds: 0.0, failed_door: vec![None; n], ladder: None, ladder_wait: None }
+            replans: 0, blocked_seconds: 0.0, max_search_ms: 0.0, waiting_seconds: 0.0, failed_door: vec![None; n], ladder: None, ladder_wait: None, barred: Vec::new(), no_ladders: false }
     }
 
     pub fn sync(&mut self, map: &Navigation) {
@@ -395,6 +485,33 @@ impl Navigator {
     }
 
     pub fn cancel_search(&mut self) { self.pending = None; }
+
+    /// Never cross the doorway portals in `barred` (by portal index) from now on; none if empty.
+    /// Only a way that crosses a newly barred portal is given up (a way being looked for is
+    /// looked for again), and never one that is a climb: the new list serves the next plan.
+    pub fn bar(&mut self, barred: &[bool]) {
+        if self.barred == barred {
+            return;
+        }
+        let newly: Vec<u32> = barred.iter().enumerate().filter(|&(p, &b)| b && !self.barred.get(p).copied().unwrap_or(false)).map(|(p, _)| p as u32).collect();
+        self.barred = barred.to_vec();
+        if newly.is_empty() || self.ladder.is_some() || self.ladder_wait.is_some() {
+            return;
+        }
+        if self.path.iter().any(|(_, door)| door.is_some_and(|d| newly.contains(&d))) {
+            self.interrupt();
+        } else if self.pending.is_some() || self.ahead.is_some() {
+            self.pending = None;
+            self.ahead = None;
+        }
+    }
+
+    /// Keep the door-wait timer alive while actively picking a locked door
+    pub fn keep_door_wait(&mut self, now: f32) {
+        if let Some(w) = self.door_wait.as_mut() {
+            w.since = now;
+        }
+    }
 
     pub fn press_door(&mut self, k: usize, now: f32) -> bool {
         if now - self.pressed < DOOR_PRESS { return false; }
@@ -688,36 +805,47 @@ impl Navigator {
         if let Some(k) = door {
             let at = sim.doors[k].center(0.0);
             if flat(feet, at) < DOOR_REACH {
-                self.door = Some((k, now));
-                self.wait_for_door(k, feet, now);
-                if !sim.world.door_sweep_clear(&sim.players[me].player, k) {
-                    let away = (feet[0] - at[0]).atan2(feet[2] - at[2]);
-                    for distance in [DOOR_RETREAT, DOOR_RETREAT * 2.0, DOOR_RETREAT_MAX] {
-                        for angle in [0.0f32, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0] {
-                            let yaw = away + angle.to_radians();
-                            let mut body = sim.players[me].player;
-                            let mut safe = true;
-                            let first = DOOR_RETREAT.max(distance - DOOR_RETREAT + DOOR_RETREAT_STEP);
-                            for step_index in 1..=(distance / DOOR_RETREAT_STEP) as usize {
-                                let step = DOOR_RETREAT_STEP;
-                                sim.world.step(&mut body, [yaw.sin() * step, yaw.cos() * step], crate::sim::TICK);
-                                safe &= body.on_ground && (body.pos[1] - feet[1]).abs() <= sim.world.params().step_up;
-                                if !safe { break; }
-                                if step_index as f32 * step >= first && flat(body.pos, feet) > sim.world.params().radius
-                                    && flat(body.pos, at) < DOOR_REACH && sim.world.door_sweep_clear(&body, k) {
-                                    self.reason = Reason::SteppingClear;
-                                    return Some(Steering { toward: Some(body.pos), look: body.pos, use_door: None });
+                if sim.auto_doors && sim.doors[k].auto {
+                    if sim.door_states[k].opening {
+                        self.door = Some((k, now));
+                        self.wait_for_door(k, feet, now);
+                        self.keep_door_wait(now);
+                        self.reason = Reason::OpeningDoor;
+                        self.progress = (now, f32::INFINITY);
+                        return Some(Steering { toward: None, look: at, use_door: None });
+                    }
+                } else {
+                    self.door = Some((k, now));
+                    self.wait_for_door(k, feet, now);
+                    if !sim.world.door_sweep_clear(&sim.players[me].player, k) {
+                        let away = (feet[0] - at[0]).atan2(feet[2] - at[2]);
+                        for distance in [DOOR_RETREAT, DOOR_RETREAT * 2.0, DOOR_RETREAT_MAX] {
+                            for angle in [0.0f32, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0] {
+                                let yaw = away + angle.to_radians();
+                                let mut body = sim.players[me].player;
+                                let mut safe = true;
+                                let first = DOOR_RETREAT.max(distance - DOOR_RETREAT + DOOR_RETREAT_STEP);
+                                for step_index in 1..=(distance / DOOR_RETREAT_STEP) as usize {
+                                    let step = DOOR_RETREAT_STEP;
+                                    sim.world.step(&mut body, [yaw.sin() * step, yaw.cos() * step], crate::sim::TICK);
+                                    safe &= body.on_ground && (body.pos[1] - feet[1]).abs() <= sim.world.params().step_up;
+                                    if !safe { break; }
+                                    if step_index as f32 * step >= first && flat(body.pos, feet) > sim.world.params().radius
+                                        && flat(body.pos, at) < DOOR_REACH && sim.world.door_sweep_clear(&body, k) {
+                                        self.reason = Reason::SteppingClear;
+                                        return Some(Steering { toward: Some(body.pos), look: body.pos, use_door: None });
+                                    }
                                 }
                             }
                         }
+                        self.abandon(sim, now);
+                        self.reason = Reason::SwingBlocked;
+                        return None;
                     }
-                    self.abandon(sim, now);
-                    self.reason = Reason::SwingBlocked;
-                    return None;
+                    self.reason = Reason::OpeningDoor;
+                    self.progress = (now, f32::INFINITY);
+                    return Some(Steering { toward: None, look: at, use_door: (!sim.door_states[k].opening).then_some(k) });
                 }
-                self.reason = Reason::OpeningDoor;
-                self.progress = (now, f32::INFINITY);
-                return Some(Steering { toward: None, look: at, use_door: (!sim.door_states[k].opening).then_some(k) });
             }
         } else if portal.is_some() && distance < ARRIVE && (feet[1] - next[1]).abs() < ARRIVE_Y {
             self.path.pop_front();
@@ -780,7 +908,7 @@ impl Navigator {
             self.progress = (now, f32::INFINITY);
             return Some(Steering { toward: None, look: next, use_door: None });
         }
-        let stand = l.exit(if up { crate::ladder::End::Bottom } else { crate::ladder::End::Top }, 0.0);
+        let stand = l.mount_spot(if up { crate::ladder::End::Bottom } else { crate::ladder::End::Top });
         let look = [l.mid[0], feet[1] + sim.world.params().eye_height, l.mid[2]];
         let distance = flat(feet, stand);
         if distance > LADDER_ARRIVE {

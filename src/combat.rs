@@ -18,10 +18,18 @@ fn cross(a: V3, b: V3) -> V3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many triangles the rays of this thread have been tested against (for a test of how much work a measure takes)
+    pub static RAY_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Möller-Trumbore ray/triangle test. `dir` need not be a unit vector; the
 /// result is the ray parameter `t` (in units of `dir`). Triangles are hit
 /// from either side.
 pub fn ray_triangle(origin: V3, dir: V3, a: V3, b: V3, c: V3) -> Option<f32> {
+    #[cfg(test)]
+    RAY_TESTS.with(|n| n.set(n.get() + 1));
     let e1 = sub(b, a);
     let e2 = sub(c, a);
     let p = cross(dir, e2);
@@ -67,6 +75,48 @@ pub fn body_part(bone: &str) -> BodyPart {
         _ => BodyPart::Abdomen,
     }
 }
+
+/// The code the original gives the place a body was hit, 1 to 18: 1 the pelvis, 2 the chest,
+/// 3 and 4 the head and neck, then the arm, leg and hand or foot segments (left arm 6 to 8, right
+/// arm 10 to 12, left leg 13 to 15, right leg 16 to 18). Which of its codes a collision box gets
+/// is not settled: the chest is always 2 here (5 and 9 are the same group), the head 3, the neck 4.
+pub fn zone_of(bone: &str, part: BodyPart) -> u8 {
+    match (bone, part) {
+        (_, BodyPart::Abdomen) => 1,
+        (_, BodyPart::Torso) => 2,
+        ("Head", _) => 3,
+        ("Neck", _) => 4,
+        ("LeftUpArm", _) => 6,
+        ("LeftLowArm", _) => 7,
+        ("LeftHand", _) => 8,
+        ("RightUpArm", _) => 10,
+        ("RightLowArm", _) => 11,
+        ("RightHand", _) => 12,
+        ("LeftUpLeg", _) => 13,
+        ("LeftLowLeg", _) => 14,
+        ("LeftFoot", _) => 15,
+        ("RightUpLeg", _) => 16,
+        ("RightLowLeg", _) => 17,
+        ("RightFoot", _) => 18,
+        _ => 0,
+    }
+}
+
+/// The zone of a hit known only by the part of the body it struck (a player's body has no
+/// collision boxes of its own to name a bone): the pelvis, the chest and the head. Which of the
+/// limb zones (6 to 18) a limb hit on a player counts as is not settled: a limb is left with no zone
+/// (0), so no pool is laid for it. The original does lay pools for limb wounds.
+pub fn zone_of_part(part: BodyPart) -> u8 {
+    match part {
+        BodyPart::Abdomen => 1,
+        BodyPart::Torso => 2,
+        BodyPart::Head => 3,
+        _ => 0,
+    }
+}
+
+/// The zone a blast kills in: 2, as in the original
+pub const BLAST_ZONE: u8 = 2;
 
 /// Health lost for a hit on a body part (a character has 100)
 pub fn damage(part: BodyPart) -> f32 {
@@ -136,6 +186,16 @@ pub fn hit_reaction(part: BodyPart, from: Facing, how: Posture) -> Option<&'stat
 /// limb's, as does one in ten of the others with the one for the part hit and the side; the
 /// rest go by the side the shot came from, each side with two motions to vary between by `roll`.
 pub fn death_motion(part: BodyPart, from: Facing, roll: u32, how: Posture) -> &'static str {
+    death_motion_of(part, from, roll, how, true)
+}
+
+/// `death_motion` for one put down whole by a plan's own wound (`KillSelf`): the zone plays no part, and no fall of
+/// the incapacitated (thiu_) is taken, whatever the draw
+pub fn plan_death_motion(from: Facing, roll: u32, how: Posture) -> &'static str {
+    death_motion_of(BodyPart::Torso, from, roll, how, false)
+}
+
+fn death_motion_of(part: BodyPart, from: Facing, roll: u32, how: Posture, incapacitated_falls: bool) -> &'static str {
     use BodyPart::*;
     let near = matches!(from, Facing::Front | Facing::Left);
     if how.resting {
@@ -159,7 +219,7 @@ pub fn death_motion(part: BodyPart, from: Facing, roll: u32, how: Posture) -> &'
             Facing::Right => "hw_rt_cr2",
         };
     }
-    if matches!(part, LeftArm | RightArm | LeftLeg | RightLeg) || roll % 10 == 0 {
+    if incapacitated_falls && (matches!(part, LeftArm | RightArm | LeftLeg | RightLeg) || roll % 10 == 0) {
         return fall_motion(part, from);
     }
     // The hw_ motions are the likelier: 3 in 5 from in front or behind, 4 in 5 from a side
@@ -256,9 +316,10 @@ impl Placement {
         let ahead = dot(a, f);
         // Model +X is the character's right
         let right = [f[2], 0.0, -f[0]];
-        if ahead > 0.7 {
+        // In front within 45 degrees either way, behind beyond 135, else from a side
+        if ahead >= std::f32::consts::FRAC_1_SQRT_2 {
             Facing::Front
-        } else if ahead < -0.7 {
+        } else if ahead < -std::f32::consts::FRAC_1_SQRT_2 {
             Facing::Back
         } else if dot(a, right) > 0.0 {
             Facing::Right
@@ -275,6 +336,8 @@ pub struct Hit {
     pub part: BodyPart,
     pub facing: Facing,
     pub point: V3,
+    /// Where on the body, as `zone_of` numbers it
+    pub zone: u8,
 }
 
 /// Cast a shot against a posed character. `verts` are its model-space vertex
@@ -304,7 +367,102 @@ pub fn raycast_character(
         }
     }
     let (distance, tri) = best?;
-    let t = crp.parts.iter().flat_map(|p| &p.triangles).nth(tri)?;
+    let t = *crp.parts.iter().flat_map(|p| &p.triangles).nth(tri)?;
+    hit_on(crp, skeleton, skin, verts, place, origin, dir, o, d, distance, t)
+}
+
+/// How far a triangle's height range is widened when the triangles a level shot can reach are
+/// listed, in model units: far more than the rounding of a ray test
+const LEVEL_PAD: f32 = 0.5;
+/// The height of each band of the list, in model units
+const LEVEL_BAND: f32 = 4.0;
+
+/// A posed character's triangles by height, so that a shot that stays level (as the ones that
+/// measure a body do) tests only the triangles at its height, not every one. Made once for a pose.
+pub struct LevelShots {
+    /// The triangles in the order `raycast_character` tests them
+    tris: Vec<[u32; 3]>,
+    low: f32,
+    /// For each band of height, the numbers of the triangles whose height reaches it, in order
+    bands: Vec<Vec<u32>>,
+}
+
+impl LevelShots {
+    pub fn new(crp: &Crp, verts: &[V3]) -> LevelShots {
+        let tris: Vec<[u32; 3]> = crp.parts.iter().flat_map(|p| p.triangles.iter().copied()).collect();
+        let span = |t: &[u32; 3]| {
+            let ys = [verts[t[0] as usize][1], verts[t[1] as usize][1], verts[t[2] as usize][1]];
+            (ys[0].min(ys[1]).min(ys[2]) - LEVEL_PAD, ys[0].max(ys[1]).max(ys[2]) + LEVEL_PAD)
+        };
+        let low = tris.iter().map(|t| span(t).0).fold(f32::MAX, f32::min);
+        let high = tris.iter().map(|t| span(t).1).fold(f32::MIN, f32::max);
+        let count = if tris.is_empty() { 0 } else { ((high - low) / LEVEL_BAND).floor() as usize + 1 };
+        let mut bands = vec![Vec::new(); count];
+        for (k, t) in tris.iter().enumerate() {
+            let (lo, hi) = span(t);
+            let first = ((lo - low) / LEVEL_BAND).floor().max(0.0) as usize;
+            let last = (((hi - low) / LEVEL_BAND).floor() as usize).min(count - 1);
+            for band in &mut bands[first..=last] {
+                band.push(k as u32);
+            }
+        }
+        LevelShots { tris, low, bands }
+    }
+
+    /// The triangles a shot level at model height `y` can strike, in `raycast_character`'s order
+    fn at(&self, y: f32) -> &[u32] {
+        let band = (y - self.low) / LEVEL_BAND;
+        if band < 0.0 {
+            return &[];
+        }
+        self.bands.get(band.floor() as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many triangles the character has
+    pub fn len(&self) -> usize {
+        self.tris.len()
+    }
+
+    /// How many triangles a shot level at model height `y` tests
+    pub fn tested_at(&self, y: f32) -> usize {
+        self.at(y).len()
+    }
+}
+
+/// `raycast_character` with the triangles listed by height (`LevelShots`): the same hit for the
+/// same shot. A shot that does not stay level in the model's space goes through every triangle.
+pub fn raycast_character_level(
+    shots: &LevelShots,
+    crp: &Crp,
+    skeleton: &Skeleton,
+    skin: &Skin,
+    verts: &[V3],
+    place: &Placement,
+    origin: V3,
+    dir: V3,
+) -> Option<Hit> {
+    let o = place.to_local(origin);
+    let d = place.dir_to_local(dir);
+    if d[1] != 0.0 {
+        return raycast_character(crp, skeleton, skin, verts, place, origin, dir);
+    }
+    let mut best: Option<(f32, u32)> = None;
+    for &k in shots.at(o[1]) {
+        let t = shots.tris[k as usize];
+        let (a, b, c) = (verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]);
+        if let Some(dist) = ray_triangle(o, d, a, b, c) {
+            if best.map_or(true, |(bd, _)| dist < bd) {
+                best = Some((dist, k));
+            }
+        }
+    }
+    let (distance, k) = best?;
+    hit_on(crp, skeleton, skin, verts, place, origin, dir, o, d, distance, shots.tris[k as usize])
+}
+
+/// The hit of a shot (from `origin` along `dir`, `o` and `d` in the model's space) on triangle `t`, `distance` away
+fn hit_on(crp: &Crp, skeleton: &Skeleton, skin: &Skin, verts: &[V3], place: &Placement, origin: V3, dir: V3, o: V3, d: V3, distance: f32, t: [u32; 3]) -> Option<Hit> {
+    let t = &t;
     let bone = skeleton.bones.get(*skin.bone.get(t[0] as usize)?)?;
     let mut part = body_part(&bone.name);
 
@@ -325,6 +483,7 @@ pub fn raycast_character(
     Some(Hit {
         distance,
         part,
+        zone: zone_of(&bone.name, part),
         facing: place.facing_of_shot(dir),
         point: [origin[0] + dir[0] * distance, origin[1] + dir[1] * distance, origin[2] + dir[2] * distance],
     })
@@ -379,10 +538,16 @@ pub enum HitResult {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Health {
+    /// 100 whole, less a share for each wound (see `wound`), 0 down
     pub hp: f32,
     pub state: NpcState,
-    /// How much of `hp` a wound takes: all of it in as many wounds as they take before falling
-    pub wound: f32,
+    /// The zone of the hit that killed it (see `zone_of`), 0 while it lives
+    pub zone: u8,
+    /// How many wounds put them down (see `gfcm::wound_limit`)
+    pub limit: u8,
+    /// The wounds taken, and of them the ones to a leg
+    pub wounds: u8,
+    pub leg_wounds: u8,
 }
 
 /// How much health a bullet takes for what it does (see `gfcm`): a wound's share, all of it for
@@ -390,6 +555,8 @@ pub struct Health {
 pub fn bullet_damage(effect: Option<crate::gfcm::Effect>, part: BodyPart, hp: f32, wound: f32) -> f32 {
     use crate::gfcm::Effect;
     match effect {
+        // Ours, kept from before the chart was read: when the game's chart or the ammunition
+        // is not there
         None => damage(part),
         Some(Effect::Nothing) => 0.0,
         Some(Effect::Wounded) => wound,
@@ -397,31 +564,77 @@ pub fn bullet_damage(effect: Option<crate::gfcm::Effect>, part: BodyPart, hp: f3
     }
 }
 
+/// What a hit does to someone as the original keeps count: whether it put them down
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    Nothing,
+    Wound,
+    Down,
+}
+
 impl Health {
+    /// Whole, as someone without an actor file who is not an operative. Their Stamina of 50 is
+    /// ours: with no actor file there is none to read.
     pub fn new() -> Self {
-        Self::with_stamina(50.0)
+        Self::with_limit(crate::gfcm::wound_limit(50, false))
     }
 
-    /// Whole, taking as many wounds as `stamina` (out of 100) lets them
-    pub fn with_stamina(stamina: f32) -> Self {
-        Self { hp: 100.0, state: NpcState::Idle, wound: 100.0 / crate::gfcm::wounds_to_fall(stamina) as f32 }
+    /// Whole, put down by `limit` wounds
+    pub fn with_limit(limit: u32) -> Self {
+        Self { hp: 100.0, state: NpcState::Idle, zone: 0, limit: limit.clamp(1, 255) as u8, wounds: 0, leg_wounds: 0 }
+    }
+
+    /// The share of their health a wound takes: all of it in as many wounds as put them down
+    pub fn wound(&self) -> f32 {
+        100.0 / self.limit.max(1) as f32
     }
 
     pub fn is_dead(&self) -> bool {
         matches!(self.state, NpcState::Dead { .. })
     }
 
-    /// Apply a hit at time `now` (seconds) that does what `effect` says (see `bullet_damage`).
-    /// `roll` picks between variants.
+    /// The original's rule for a result of the chart: a wound adds to the wounds (and the leg
+    /// wounds, for one to a leg), and puts them down once there are as many as their limit, 3 to
+    /// the legs, or 10 in all; being incapacitated or killed puts them down at once
+    fn take(&mut self, effect: crate::gfcm::Effect, leg: bool) -> Taken {
+        use crate::gfcm::{Effect, LEG_WOUNDS_TO_FALL, MOST_WOUNDS};
+        match effect {
+            Effect::Nothing => Taken::Nothing,
+            Effect::Incapacitated | Effect::Dead => Taken::Down,
+            Effect::Wounded => {
+                self.wounds = self.wounds.saturating_add(1);
+                if leg {
+                    self.leg_wounds = self.leg_wounds.saturating_add(1);
+                }
+                let (wounds, legs) = (u32::from(self.wounds), u32::from(self.leg_wounds));
+                if wounds >= MOST_WOUNDS || wounds >= u32::from(self.limit) || legs >= LEG_WOUNDS_TO_FALL {
+                    Taken::Down
+                } else {
+                    self.hp = 100.0 - self.wound() * wounds as f32;
+                    Taken::Wound
+                }
+            }
+        }
+    }
+
+    /// Apply a hit at time `now` (seconds) that does what `effect` says (see `take`), or without
+    /// the game's chart takes health by the part struck (see `bullet_damage`). `roll` picks
+    /// between variants.
     pub fn apply_hit(&mut self, hit: &Hit, effect: Option<crate::gfcm::Effect>, now: f32, roll: u32, how: Posture) -> HitResult {
         if self.is_dead() {
             return HitResult::Ignored;
         }
-        self.hp -= bullet_damage(effect, hit.part, self.hp, self.wound);
-        // The last of a run of wounds leaves a little over for rounding
-        if self.hp <= 0.01 {
+        let down = match effect {
+            Some(effect) => self.take(effect, matches!(hit.part, BodyPart::LeftLeg | BodyPart::RightLeg)) == Taken::Down,
+            None => {
+                self.hp -= damage(hit.part);
+                self.hp <= 0.01
+            }
+        };
+        if down {
             self.hp = 0.0;
             self.state = NpcState::Dead { motion: death_motion(hit.part, hit.facing, roll, how), start: now };
+            self.zone = hit.zone;
             HitResult::Killed
         } else {
             if let Some(motion) = hit_reaction(hit.part, hit.facing, how) {
@@ -433,14 +646,17 @@ impl Health {
 }
 
 impl Health {
-    /// Hurt by an explosion that does what `effect` says (see `ecm`): a wound's share, or all
-    /// of their health for incapacitating or killing them. Nothing at all is `Ignored`.
+    /// Hurt by an explosion that does what `effect` says (see `ecm`), counted as a bullet's is
+    /// (see `take`), the blast striking the chest. Nothing at all is `Ignored`.
     pub fn apply_explosion(&mut self, effect: crate::gfcm::Effect, from: Facing, now: f32, how: Posture) -> HitResult {
-        use crate::gfcm::Effect;
-        let damage = match effect {
-            Effect::Nothing => return HitResult::Ignored,
-            Effect::Wounded => self.wound,
-            Effect::Incapacitated | Effect::Dead => self.hp,
+        if self.is_dead() {
+            return HitResult::Ignored;
+        }
+        let damage = match self.take(effect, false) {
+            Taken::Nothing => return HitResult::Ignored,
+            // `take` has taken the wound's share already
+            Taken::Wound => 0.0,
+            Taken::Down => self.hp.max(1.0),
         };
         self.apply_blast(damage, from, now, how)
     }
@@ -454,6 +670,7 @@ impl Health {
         if self.hp <= 0.0 {
             self.hp = 0.0;
             self.state = NpcState::Dead { motion: blast_death_motion(from, how), start: now };
+            self.zone = BLAST_ZONE;
             HitResult::Killed
         } else {
             if let Some(motion) = hit_reaction(BodyPart::Torso, from, how) {
@@ -474,7 +691,79 @@ mod tests {
     use std::path::Path;
 
     fn hit(part: BodyPart) -> Hit {
-        Hit { distance: 1.0, part, facing: Facing::Front, point: [0.0; 3] }
+        Hit { distance: 1.0, part, facing: Facing::Front, point: [0.0; 3], zone: zone_of("", part) }
+    }
+
+    #[test]
+    fn a_hit_zone_is_the_originals_code_for_the_bone() {
+        assert_eq!(zone_of("Hips", BodyPart::Abdomen), 1);
+        assert_eq!(zone_of("Chest", BodyPart::Torso), 2);
+        assert_eq!(zone_of("LeftCollar", BodyPart::Torso), 2);
+        assert_eq!((zone_of("Head", BodyPart::Head), zone_of("Neck", BodyPart::Head)), (3, 4));
+        assert_eq!([zone_of("LeftUpArm", BodyPart::LeftArm), zone_of("LeftLowArm", BodyPart::LeftArm), zone_of("LeftHand", BodyPart::LeftArm)], [6, 7, 8]);
+        assert_eq!([zone_of("RightUpArm", BodyPart::RightArm), zone_of("RightLowArm", BodyPart::RightArm), zone_of("RightHand", BodyPart::RightArm)], [10, 11, 12]);
+        assert_eq!([zone_of("LeftUpLeg", BodyPart::LeftLeg), zone_of("LeftLowLeg", BodyPart::LeftLeg), zone_of("LeftFoot", BodyPart::LeftLeg)], [13, 14, 15]);
+        assert_eq!([zone_of("RightUpLeg", BodyPart::RightLeg), zone_of("RightLowLeg", BodyPart::RightLeg), zone_of("RightFoot", BodyPart::RightLeg)], [16, 17, 18]);
+    }
+
+    #[test]
+    fn the_killing_hits_zone_is_kept_and_a_blast_kills_in_zone_2() {
+        let mut h = Health::new();
+        let mut shot = hit(BodyPart::Head);
+        shot.zone = 3;
+        assert_eq!(h.apply_hit(&shot, None, 1.0, 0, Posture::default()), HitResult::Killed);
+        assert_eq!(h.zone, 3);
+        let mut h = Health::new();
+        assert_eq!(h.apply_blast(500.0, Facing::Front, 1.0, Posture::default()), HitResult::Killed);
+        assert_eq!(h.zone, BLAST_ZONE);
+        // A wound that does not kill leaves none
+        let mut h = Health::new();
+        let mut arm = hit(BodyPart::LeftArm);
+        arm.zone = 7;
+        h.apply_hit(&arm, Some(crate::gfcm::Effect::Wounded), 1.0, 0, Posture::default());
+        assert_eq!(h.zone, 0);
+    }
+
+    #[test]
+    fn wounds_put_someone_down_at_their_limit_or_three_to_the_legs() {
+        use crate::gfcm::Effect;
+        let wound = |h: &mut Health, part| h.apply_hit(&hit(part), Some(Effect::Wounded), 1.0, 0, Posture::default());
+        // Put down by one wound: an arm is enough
+        let mut h = Health::with_limit(1);
+        assert_eq!(wound(&mut h, BodyPart::RightArm), HitResult::Killed);
+        // By two: the first leaves half, the second puts them down
+        let mut h = Health::with_limit(2);
+        assert_eq!(wound(&mut h, BodyPart::LeftArm), HitResult::Injured);
+        assert_eq!((h.hp, h.wounds), (50.0, 1));
+        assert_eq!(wound(&mut h, BodyPart::Abdomen), HitResult::Killed);
+        // Nothing takes nothing
+        let mut h = Health::with_limit(2);
+        assert_eq!(h.apply_hit(&hit(BodyPart::Torso), Some(Effect::Nothing), 1.0, 0, Posture::default()), HitResult::Injured);
+        assert_eq!((h.hp, h.wounds), (100.0, 0));
+        // A hardy one falls to the third wound in the legs
+        let mut h = Health::with_limit(6);
+        assert_eq!(wound(&mut h, BodyPart::LeftLeg), HitResult::Injured);
+        assert_eq!(wound(&mut h, BodyPart::RightArm), HitResult::Injured);
+        assert_eq!(wound(&mut h, BodyPart::RightLeg), HitResult::Injured);
+        assert_eq!(wound(&mut h, BodyPart::LeftLeg), HitResult::Killed);
+        assert_eq!((h.wounds, h.leg_wounds), (4, 3));
+        // Incapacitated, whatever the wounds
+        let mut h = Health::with_limit(6);
+        assert_eq!(h.apply_hit(&hit(BodyPart::Abdomen), Some(Effect::Incapacitated), 1.0, 0, Posture::default()), HitResult::Killed);
+        // Without the chart, ours by the part
+        let mut h = Health::with_limit(6);
+        assert_eq!(h.apply_hit(&hit(BodyPart::LeftArm), None, 1.0, 0, Posture::default()), HitResult::Injured);
+        assert_eq!(h.hp, 100.0 - damage(BodyPart::LeftArm));
+    }
+
+    #[test]
+    fn an_explosions_wound_counts_with_the_bullets() {
+        use crate::gfcm::Effect;
+        let mut h = Health::with_limit(2);
+        assert_eq!(h.apply_hit(&hit(BodyPart::LeftArm), Some(Effect::Wounded), 1.0, 0, Posture::default()), HitResult::Injured);
+        h.state = NpcState::Idle;
+        assert_eq!(h.apply_explosion(Effect::Wounded, Facing::Front, 2.0, Posture::default()), HitResult::Killed);
+        assert_eq!(h.zone, BLAST_ZONE);
     }
 
     #[test]
@@ -495,7 +784,7 @@ mod tests {
         assert_eq!(h.apply_explosion(Effect::Nothing, Facing::Front, 1.0, Posture::default()), HitResult::Ignored);
         assert_eq!(h.hp, 100.0);
         assert_eq!(h.apply_explosion(Effect::Wounded, Facing::Front, 1.0, Posture::default()), HitResult::Injured);
-        assert_eq!(h.hp, 100.0 - h.wound);
+        assert_eq!(h.hp, 100.0 - h.wound());
         assert_eq!(h.apply_explosion(Effect::Incapacitated, Facing::Back, 2.0, Posture::default()), HitResult::Killed);
         assert!(h.is_dead());
         let mut h = Health::new();
@@ -747,5 +1036,19 @@ mod tests {
         assert_eq!(leg.part, BodyPart::RightLeg);
         // Way above the head
         assert!(aim(400.0).is_none());
+    }
+
+    // A man put down whole by a plan's wound falls by his posture and side with no fall of the incapacitated, whatever the draw
+    #[test]
+    fn a_plan_wound_never_falls_as_the_incapacitated_do() {
+        let up = Posture { stance: None, resting: false };
+        for from in [Facing::Front, Facing::Left, Facing::Back, Facing::Right] {
+            for roll in 0..300 {
+                assert!(!plan_death_motion(from, roll, up).starts_with("thiu_"), "{from:?} {roll}");
+            }
+        }
+        assert_eq!(plan_death_motion(Facing::Front, 0, up), "hw_fr_up2_g");
+        assert_eq!(plan_death_motion(Facing::Front, 30, up), "thdu_1");
+        assert_eq!(plan_death_motion(Facing::Back, 30, up), "thdu_3");
     }
 }

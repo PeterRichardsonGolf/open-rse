@@ -32,6 +32,7 @@ fn a_hidden_run_without_the_flag_writes_no_events_file() {
     let out = Command::new(env!("CARGO_BIN_EXE_rr"))
         .args(["--testrun-check", "qa", "mission-complete-kill"])
         .env("XDG_DATA_HOME", scratch.path())
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
         .env("RR_SOUND_NULL", "1")
         .output()
         .expect("rr starts");
@@ -60,6 +61,7 @@ fn a_played_scene_leaves_its_shots_hits_kills_roster_and_end_in_events_jsonl() {
     let out = Command::new(env!("CARGO_BIN_EXE_rr"))
         .args(["--testrun-check", "qa", "mission-complete-kill", "--telemetry"])
         .env("XDG_DATA_HOME", scratch.path())
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
         .env("RR_SOUND_NULL", "1")
         .output()
         .expect("rr starts");

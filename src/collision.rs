@@ -46,12 +46,14 @@ pub struct Params {
     /// limit: any drop falls under gravity, and a short one lands within a few ticks. Ours
     /// snaps a short one so stairs go smoothly.
     pub step_down: f32,
-    /// Steepest walkable slope, degrees from horizontal
+    /// Steepest walkable slope, degrees from horizontal, where the original's slope rule is off
+    /// (`CollisionWorld::set_original_slopes`)
     pub max_slope_deg: f32,
     /// Units per second squared: the original's 1960 (the fall speed gathers 1960 each second)
     pub gravity: f32,
-    /// Highest ledge the climb (`CollisionWorld::climb_target`) pulls the body up onto, about
-    /// chest height. The original has no climb; this one is ours.
+    /// Highest ledge the old climb (`CollisionWorld::climb_target`) pulls the body up onto, about
+    /// chest height. Only recordings before version 52 play it; later games climb as the
+    /// original's rule (`CollisionWorld::ledge_ahead`).
     pub climb_max: f32,
 }
 
@@ -142,20 +144,93 @@ struct Tri {
 
 /// Marks faces that are solid whichever rooms are active
 const NO_ROOM: u32 = u32::MAX;
+/// The least the unit normal of a level's face points up for the game to take the face as a floor
+pub const FLOOR_NORMAL_Y: f32 = 0.7754;
+/// With `CollisionWorld::original_slopes`: a face that is no floor is a wall where its unit normal
+/// points up (or down) by less than this, as the original's level loader sorts a room's faces
+pub const WALL_NORMAL_Y: f32 = 0.7954;
+/// The flag on a group of collision faces (`map::CollisionGroup::flags`) whose faces are floors
+/// however steep, and so never walls: the ground outdoors, with the original's slope rule
+pub(crate) const ANY_SLOPE_FLOOR: u32 = 0x40;
+/// The least a face of an `ANY_SLOPE_FLOOR` group must point up or down to be a floor at all
+const ANY_SLOPE_LEAST_NY: f32 = 0.0001;
 const DOOR_FIT_EVERY: f32 = 10.0;
 const DOOR_SWEEP_STEPS: usize = 16;
 /// The flag on a group of an object's collision faces (`map::CollisionGroup::flags`) that leaves them
 /// out of the walls: the original's loader skips such a group when it reads a room's walls
-const NO_WALLS: u32 = 2;
+pub(crate) const NO_WALLS: u32 = 2;
 /// The flag on a group of collision faces that bullets and grenades go through, whatever their
 /// material: rm05's netting wall in room 202 (its netting cage in room 316, the same texture,
 /// stops shots), and rm15's camouflage net, whose texture lets only bullets through
-const SHOT_THROUGH: u32 = 8;
+pub(crate) const SHOT_THROUGH: u32 = 8;
 /// Where a collision face (`map::Tag`) names its group of drawn faces, for one that is not
 /// drawn: then its corners are the object's collision vertices and its plane a collision plane
 const NOT_DRAWN: u16 = u16::MAX;
 /// How close two floors' heights must be to count as the same floor
 const SAME_FLOOR: f32 = 0.5;
+
+/// A face a body's cylinder cuts (`CollisionWorld::body_overlap`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overlap {
+    /// Index into the MAP's materials, if the face has one
+    pub material: Option<usize>,
+    /// The room whose geometry it is
+    pub room: Option<u32>,
+    /// The least distance from the body's axis to the face, within the body's height
+    pub gap: f32,
+    /// The face's room is left out of the solid set in force now (see `set_solid_rooms`): a body
+    /// moving now walks through it
+    pub culled: bool,
+}
+
+/// `body_overlap` leaves out faces this near level (floors, ceilings, steps' treads): a setting of this dev check, no game rule
+const OVERLAP_STEEP: f32 = 0.7;
+
+/// The part of triangle `t` between heights `lo` and `hi`, as a polygon (empty if none)
+fn clip_to_band(t: [V3; 3], lo: f32, hi: f32) -> Vec<V3> {
+    let mut poly: Vec<V3> = t.to_vec();
+    for (keep_above, h) in [(true, lo), (false, hi)] {
+        let inside = |p: &V3| if keep_above { p[1] >= h } else { p[1] <= h };
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for k in 0..poly.len() {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            if inside(&a) {
+                out.push(a);
+            }
+            if inside(&a) != inside(&b) {
+                let f = (h - a[1]) / (b[1] - a[1]);
+                out.push(add(a, scale(sub(b, a), f)));
+            }
+        }
+        poly = out;
+        if poly.is_empty() {
+            break;
+        }
+    }
+    poly
+}
+
+/// The least distance on the ground plane (x, z) from `p` to the polygon `poly` seen from above:
+/// 0 when `p` lies inside its outline
+fn flat_distance_to_polygon(p: V3, poly: &[V3]) -> f32 {
+    let seg = |a: V3, b: V3| {
+        let (dx, dz) = (b[0] - a[0], b[2] - a[2]);
+        let l = dx * dx + dz * dz;
+        let f = if l > 0.0 { (((p[0] - a[0]) * dx + (p[2] - a[2]) * dz) / l).clamp(0.0, 1.0) } else { 0.0 };
+        ((a[0] + dx * f - p[0]).powi(2) + (a[2] + dz * f - p[2]).powi(2)).sqrt()
+    };
+    let n = poly.len();
+    let mut d = f32::INFINITY;
+    let mut crossings = 0;
+    for k in 0..n {
+        let (a, b) = (poly[k], poly[(k + 1) % n]);
+        d = d.min(seg(a, b));
+        if (a[2] > p[2]) != (b[2] > p[2]) && p[0] < a[0] + (p[2] - a[2]) / (b[2] - a[2]) * (b[0] - a[0]) {
+            crossings += 1;
+        }
+    }
+    if n >= 3 && crossings % 2 == 1 { 0.0 } else { d }
+}
 
 /// Where a ray struck the level
 #[derive(Clone, Copy, Debug)]
@@ -167,6 +242,20 @@ pub struct RayHit {
     pub material: Option<usize>,
     /// The room whose geometry was hit
     pub room: Option<u32>,
+    /// The door whose leaf was hit, as `doors` counts them
+    pub door: Option<usize>,
+    /// The unbroken pane of glass that was hit, as the level lists them (`glass::panes`)
+    pub pane: Option<usize>,
+}
+
+/// What `CollisionWorld::set_solid_rooms` last did: the rooms it made solid, how many faces there were then, and
+/// the faces of each room. A face is hidden or not by its own room's entry alone, so going from one set of rooms
+/// to another only the faces of the rooms in either need looking at again.
+#[derive(Default)]
+struct SolidState {
+    rooms: Option<Vec<SolidRoom>>,
+    tris: usize,
+    by_room: std::collections::HashMap<u32, Vec<u32>>,
 }
 
 pub struct CollisionWorld {
@@ -191,6 +280,43 @@ pub struct CollisionWorld {
     passes: Vec<u8>,
     /// Where the door leaves are in `tris`, all together at the end
     door_tris: std::ops::Range<usize>,
+    /// By index into `tris`: the faces of a collision group flagged `ANY_SLOPE_FLOOR` (a face
+    /// past its end has no such group)
+    any_slope: Vec<bool>,
+    /// Floors and walls are sorted by the original's slope rule (`set_original_slopes`): a floor is
+    /// a face whose normal points up at least `FLOOR_NORMAL_Y`, or any face (not standing on edge)
+    /// of an `ANY_SLOPE_FLOOR` group, and a wall is any other face steeper than `WALL_NORMAL_Y`. Off,
+    /// a floor is any face no steeper than `Params::max_slope_deg` and a wall any other, as
+    /// recordings before the rule were made.
+    original_slopes: bool,
+    /// The least a face's normal points up to be a floor with the original's slope rule off: that
+    /// of `Params::max_slope_deg`
+    walkable: f32,
+    /// Where each of the level's faces in `tris` comes from: its object and either its group of
+    /// drawn faces and its place there, or `NOT_DRAWN` and its collision face (`map::Tag`). The
+    /// faces of no object (glass, door leaves) come after these and have none.
+    sources: Vec<(u32, u16, u32)>,
+    /// The faces (by their place in `tris`) of a room's own object that the level's `.sht` does not
+    /// list among the room's floors (`set_listed_floors`)
+    unlisted: Vec<bool>,
+    /// Whether the faces in `unlisted` are no floors (`set_floor_list`)
+    floor_list: bool,
+    /// Whether a body on a floor stays on it at its edge (`set_edge_hold`)
+    edge_hold: bool,
+    /// What `set_solid_rooms` last made solid, and how it knows which faces to look at again
+    solid: SolidState,
+    /// Whether a face left out of the solid rooms (`hidden`) holds no body up either (`set_floors_follow_rooms`)
+    floors_follow_rooms: bool,
+}
+
+/// How much farther than the nearest face found a face's box must be for the face to be left out of a clearance, units
+/// (far more than the rounding of the sums, which at the level's coordinates is a few hundredths)
+const CLEARANCE_MARGIN: f32 = 1.0;
+
+#[cfg(test)]
+thread_local! {
+    /// How many faces a clearance has measured on this thread (for a test of how much work it does)
+    pub static CLOSEST_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Faces bullets go through
@@ -209,6 +335,27 @@ struct DoorBody {
     local: Vec<[V3; 3]>,
     /// Where they are in `tris`
     range: std::ops::Range<usize>,
+    bounds: [f32; 6],
+}
+
+/// What a door's leaf moving through a ball does to it (`CollisionWorld::leaf_push`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeafPush {
+    /// Where the ball is put
+    pub pos: V3,
+    /// The unit direction from the leaf to the ball there
+    pub normal: V3,
+    /// How far the point of the leaf it is against moved over the whole motion
+    pub motion: V3,
+}
+
+/// How much nearer than its radius a leaf must come to a ball to push it
+const PUSH_SLACK: f32 = 0.5;
+
+/// A door's leaf posed at a fixed pose, and its bounds (`CollisionWorld::pose_leaf`)
+#[derive(Clone, Debug)]
+pub struct PosedLeaf {
+    tris: Vec<Tri>,
     bounds: [f32; 6],
 }
 
@@ -245,13 +392,27 @@ fn triangle_bounds<'a>(tris: impl Iterator<Item = &'a Tri>) -> [f32; 6] {
     bounds
 }
 
-/// One triangle of a door leaf, with the door `open` this far
+/// The six sides of the box with corners `lo` and `hi`, two triangles each
+fn box_faces(lo: V3, hi: V3) -> Vec<[V3; 3]> {
+    let corner = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+    let mut out = Vec::new();
+    for q in [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]] {
+        for (a, b, c) in [(q[0], q[1], q[2]), (q[0], q[2], q[3])] {
+            out.push([corner(a), corner(b), corner(c)]);
+        }
+    }
+    out
+}
+
+/// One triangle of a door leaf, with the door `open` this far. A leaf with no body for rays (its
+/// record's 3D collision type is "none") stops the body but no ray.
 fn placed_tri(door: &crate::door::Door, p: [V3; 3], open: f32, material: usize) -> Tri {
     let (a, b, c) = (door.place(p[0], open), door.place(p[1], open), door.place(p[2], open));
     let g = cross(sub(b, a), sub(c, a));
     let l = len(g);
     let n = if l > 1e-6 { scale(g, 1.0 / l) } else { [0.0, 1.0, 0.0] };
-    Tri { a, b, c, n, off: false, hidden: false, material, room: NO_ROOM, wall: true, ray: true, passes: 0 }
+    let ray = door.ray_body != crate::door::RayBody::None;
+    Tri { a, b, c, n, off: false, hidden: false, material, room: NO_ROOM, wall: true, ray, passes: 0 }
 }
 
 /// The corners of a face from an object's vertices, if the indices are in range
@@ -311,6 +472,31 @@ pub struct SolidRoom {
 /// doorway by a wall's thickness must not take the neighbor's jambs with it.
 pub const HOLE_MARGIN: f32 = 50.0;
 
+/// Whether the face `t` is left out of what stops bodies and rays, when `rooms` are the solid ones (None: all of them)
+fn hidden_by(t: &Tri, rooms: Option<&[SolidRoom]>) -> bool {
+    let side = |planes: &[[f32; 4]], c: V3| planes.iter().map(|p| p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3] >= 0.0).collect::<Vec<bool>>();
+    let beyond = |p: &[f32; 4], c: V3| p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3];
+    match rooms {
+        None => false,
+        Some(_) if t.room == NO_ROOM => false,
+        Some(rooms) => {
+            let middle = scale(add(add(t.a, t.b), t.c), 1.0 / 3.0);
+            // A room listed more than once counts wherever any entry has it
+            !rooms.iter().filter(|r| r.room == t.room).any(|r| {
+                let counts = |c: &Cut| {
+                    let past = !side(&[c.plane], middle)[0];
+                    let inside = c.within.is_none_or(|w| middle[0] >= w[0] && middle[0] <= w[2] && middle[2] >= w[1] && middle[2] <= w[3]);
+                    !(past && inside)
+                };
+                // A wall's few big triangles reach well outside a hole, so any part in it
+                // takes the triangle out
+                let in_hole = r.holes.iter().any(|h| reaches_into(t, h)) && r.keep.iter().all(|p| beyond(p, middle) > HOLE_MARGIN);
+                (r.keep.is_empty() || side(&r.keep, middle).iter().any(|&ok| ok)) && r.cut.iter().all(counts) && !in_hole
+            })
+        }
+    }
+}
+
 /// Part of a room that does not count: what is on the far side of `plane` (a, b, c, d with
 /// a*x + b*y + c*z + d >= 0 where it does count) and inside `within`. Without `within` it
 /// is everything on the far side. The limit matters in a big room, such as a courtyard,
@@ -331,12 +517,14 @@ impl SolidRoom {
 impl CollisionWorld {
     pub fn from_map(level: &map::Map, params: Params) -> Self {
         let mut tris = Vec::new();
+        let mut any_slope = Vec::new();
+        let mut sources = Vec::new();
         let glass = crate::glass::panes(level);
-        let glass_names: Vec<&str> = glass.iter().map(|g| g.name.as_str()).collect();
+        let glass_objects: Vec<usize> = glass.iter().map(|g| g.object).collect();
         let doors = crate::door::doors(level);
         let door_models: Vec<usize> = doors.iter().map(|d| d.model_index).collect();
         let room_numbers: Vec<u32> = level.rooms.rooms.iter().filter_map(|r| r.section_name.parse().ok()).collect();
-        let properties = crate::cxp::TextureProperties::load();
+        let properties = crate::cxp::TextureProperties::load_or_warn();
         let passes = level.materials.materials.iter().map(|m| {
             let p = properties.of_material(&m.filename);
             let bullets = if p.is_some_and(|p| p.gun_pass) { BULLETS | BLASTS } else { 0 };
@@ -345,27 +533,31 @@ impl CollisionWorld {
         for (object_index, object) in level.geometries.objects.iter().enumerate() {
             // Glass panes and door leaves are stored in their own space; they are added
             // placed, below
-            if glass_names.contains(&object.name.as_str()) || door_models.contains(&object_index) {
+            if glass_objects.contains(&object_index) || door_models.contains(&object_index) {
                 continue;
             }
             let room = map::object_room(&object.name).filter(|n| room_numbers.contains(n)).unwrap_or(NO_ROOM);
             let flags = drawn_face_flags(object);
             for (g, od) in object.object_datas.iter().enumerate() {
-                let n = od.faces.face_indices.len().min(od.faces.normals.len());
-                for i in 0..n {
-                    let (i0, i1, i2) = od.faces.face_indices[i];
+                // Every face: one whose normal is missing takes it from its corners. What a face
+                // refers to that is not there is reported when the level is read (`Map::problems`);
+                // a face with a corner missing has no shape and is left out.
+                for (i, &(i0, i1, i2)) in od.faces.face_indices.iter().enumerate() {
                     let Some([a, b, c]) = corners(&object.vertices, [i0, i1, i2]) else { continue };
-                    let fnorm = &od.faces.normals[i];
-                    let Some(n) = unit_normal([fnorm.x, fnorm.y, fnorm.z], a, b, c) else { continue };
+                    let fnorm = od.faces.normals.get(i).map_or([0.0; 3], |f| [f.x, f.y, f.z]);
+                    let Some(n) = unit_normal(fnorm, a, b, c) else { continue };
                     let wall = flags[g][i] & NO_WALLS == 0;
                     let passes = if flags[g][i] & SHOT_THROUGH != 0 { BULLETS | GRENADES | BLASTS } else { 0 };
+                    any_slope.resize(tris.len(), false);
+                    any_slope.push(flags[g][i] & ANY_SLOPE_FLOOR != 0);
                     tris.push(Tri { a, b, c, n, off: false, hidden: false, material: od.material as usize, room, wall, ray: true, passes });
+                    sources.push((object_index as u32, g as u16, i as u32));
                 }
             }
             // The collision faces that are never drawn: boxes round tree trunks, posts, and walls
             // where what is drawn lets the body through
             for group in object.collision_groups.iter().filter(|g| g.flags & NO_WALLS == 0) {
-                for tag in group.indices.iter().filter_map(|&i| object.tags.get(i as usize)) {
+                for (k, tag) in group.indices.iter().filter_map(|&i| object.tags.get(i as usize).map(|t| (i, t))) {
                     if tag.coord2.2 != NOT_DRAWN {
                         continue;
                     }
@@ -373,7 +565,10 @@ impl CollisionWorld {
                     let Some([a, b, c]) = corners(&object.collisions.vertices, [i0, i1, i2]) else { continue };
                     let plane = object.collisions.faces.get(tag.face_index_1 as usize).map_or([0.0; 3], |p| [p.x, p.y, p.z]);
                     let Some(n) = unit_normal(plane, a, b, c) else { continue };
+                    any_slope.resize(tris.len(), false);
+                    any_slope.push(group.flags & ANY_SLOPE_FLOOR != 0);
                     tris.push(Tri { a, b, c, n, off: false, hidden: false, material: usize::MAX, room, wall: true, ray: false, passes: 0 });
+                    sources.push((object_index as u32, NOT_DRAWN, k as u32));
                 }
             }
         }
@@ -443,6 +638,15 @@ impl CollisionWorld {
             doors: bodies,
             passes,
             door_tris,
+            any_slope,
+            original_slopes: false,
+            walkable: params.max_slope_deg.to_radians().cos(),
+            sources,
+            unlisted: Vec::new(),
+            floor_list: false,
+            edge_hold: false,
+            solid: SolidState::default(),
+            floors_follow_rooms: false,
         };
 
         for ti in 0..world.tris.len() {
@@ -480,12 +684,136 @@ impl CollisionWorld {
             tri(corner(-half, -half), corner(half, half), corner(-half, half)),
         ];
         let cell = 2.0 * half;
-        let mut world = Self { tris, groups: Vec::new(), glass_tris: 0..0, pane_bounds: Vec::new(), pane_cells: std::collections::HashMap::new(), min_x: -half, min_z: -half, cell, cols: 1, rows: 1, cells: vec![vec![0, 1]], params: Params::default(), doors: Vec::new(), passes: Vec::new(), door_tris: 0..0 };
+        let mut world = Self { tris, groups: Vec::new(), glass_tris: 0..0, pane_bounds: Vec::new(), pane_cells: std::collections::HashMap::new(), min_x: -half, min_z: -half, cell, cols: 1, rows: 1, cells: vec![vec![0, 1]], params: Params::default(), doors: Vec::new(), passes: Vec::new(), door_tris: 0..0, any_slope: Vec::new(), original_slopes: false, walkable: Params::default().max_slope_deg.to_radians().cos(), sources: Vec::new(), unlisted: Vec::new(), floor_list: false, edge_hold: false, solid: SolidState::default(), floors_follow_rooms: false };
         world.cells[0] = vec![0, 1];
         world
     }
 
+    /// The floor `flat_floor` makes with boxes standing on it, each given by two opposite corners;
+    /// every face of a box stops bodies and rays: a small world for trying out what walls do
+    pub fn floor_with_boxes(y: f32, half: f32, boxes: &[(V3, V3)]) -> Self {
+        let in_no_room: Vec<(V3, V3, Option<u32>)> = boxes.iter().map(|&(lo, hi)| (lo, hi, None)).collect();
+        Self::floor_with_room_boxes(y, half, &in_no_room)
+    }
+
+    /// As `floor_with_boxes`, each box's faces those of a room, when it names one (which
+    /// `set_active_rooms` can leave out)
+    pub fn floor_with_room_boxes(y: f32, half: f32, boxes: &[(V3, V3, Option<u32>)]) -> Self {
+        let mut world = Self::flat_floor(y, half);
+        for &(lo, hi, room) in boxes {
+            let room = room.unwrap_or(NO_ROOM);
+            for [a, b, c] in box_faces(lo, hi) {
+                let n = cross(sub(b, a), sub(c, a));
+                let n = scale(n, 1.0 / len(n).max(1e-6));
+                world.tris.push(Tri { a, b, c, n, off: false, hidden: false, material: usize::MAX, room, wall: true, ray: true, passes: 0 });
+            }
+        }
+        world.cells[0] = (0..world.tris.len() as u32).collect();
+        world
+    }
+
+    /// As `floor_with_boxes`, and panes of glass, each a flat quad (its corners in turn) with its
+    /// name, solid until it is switched off: the panes in the order a level lists them
+    pub fn floor_with_panes(y: f32, half: f32, boxes: &[(V3, V3)], panes: &[(&str, [V3; 4])]) -> Self {
+        let mut world = Self::floor_with_boxes(y, half, boxes);
+        let first = world.tris.len();
+        for (name, q) in panes {
+            let start = world.tris.len();
+            for (a, b, c) in [(q[0], q[1], q[2]), (q[0], q[2], q[3])] {
+                let n = cross(sub(b, a), sub(c, a));
+                let n = scale(n, 1.0 / len(n).max(1e-6));
+                world.tris.push(Tri { a, b, c, n, off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 });
+            }
+            world.groups.push((name.to_string(), start..world.tris.len()));
+            world.pane_bounds.push(triangle_bounds(world.tris[start..].iter()));
+        }
+        world.glass_tris = first..world.tris.len();
+        world.pane_cells.insert(0, (0..panes.len() as u32).collect());
+        world.cells[0] = (0..world.tris.len() as u32).collect();
+        world
+    }
+
+    /// As `floor_with_boxes`, and a shut door (door 0) whose leaf is the box `leaf`, of the
+    /// hardest kind to shoot through, and solid to rays
+    pub fn floor_with_door(y: f32, half: f32, boxes: &[(V3, V3)], leaf: (V3, V3)) -> Self {
+        Self::floor_with_moving_door(y, half, boxes, leaf, crate::door::Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 100.0 })
+    }
+
+    /// As `floor_with_door`, the leaf (thin across its local z) opening by `motion` in a second
+    pub fn floor_with_moving_door(y: f32, half: f32, boxes: &[(V3, V3)], leaf: (V3, V3), motion: crate::door::Motion) -> Self {
+        let mut world = Self::floor_with_boxes(y, half, boxes);
+        let mid = [0, 1, 2].map(|k| (leaf.0[k] + leaf.1[k]) / 2.0);
+        let door = crate::door::Door {
+            name: "door".to_string(), model: "leaf".to_string(), model_index: 0, origin: [0.0; 3],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], motion,
+            seconds: 1.0, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: Vec::new(), center_local: mid,
+            thin_axis: 2, ray_body: crate::door::RayBody::Box, resistance: crate::door::resistance("SolidThickMetal"), attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+        };
+        let first = world.tris.len();
+        let local = box_faces(leaf.0, leaf.1);
+        for p in &local {
+            world.tris.push(placed_tri(&door, *p, 0.0, usize::MAX));
+        }
+        let bounds = triangle_bounds(world.tris[first..].iter());
+        world.doors.push(DoorBody { range: first..world.tris.len(), local, door, bounds });
+        world.door_tris = first..world.tris.len();
+        world.cells[0] = (0..world.tris.len() as u32).collect();
+        world
+    }
+
     pub fn params(&self) -> &Params { &self.params }
+
+    /// Feeds `put` what a body's walk over the level is a function of, for a cache's key: the
+    /// body's params; every face but the door leaves (corners, normal, room, material, whether
+    /// it is a wall, what passes through it, whether it is switched off, as a broken pane is);
+    /// what passes each material; and each door's leaf in its own space, placed shut and fully
+    /// open, with which of its faces are switched off. Not how the doors stand now, nor what
+    /// only rays or the drawing read.
+    pub fn digest(&self, put: &mut dyn FnMut(&[u8])) {
+        put(format!("{:?}", self.params).as_bytes());
+        let face = |put: &mut dyn FnMut(&[u8]), t: &Tri| {
+            for v in t.a.iter().chain(&t.b).chain(&t.c).chain(&t.n) {
+                put(&v.to_bits().to_le_bytes());
+            }
+            put(&t.room.to_le_bytes());
+            put(&(t.material as u64).to_le_bytes());
+            put(&[t.off as u8, t.wall as u8, t.passes]);
+        };
+        put(&(self.tris.len() as u64).to_le_bytes());
+        for (i, t) in self.tris.iter().enumerate() {
+            if !self.door_tris.contains(&i) {
+                face(put, t);
+            }
+        }
+        put(&self.passes);
+        // Only with the rule on, so a key made before it stays the same
+        if self.original_slopes {
+            put(b"original slopes");
+            put(&self.any_slope.iter().map(|&b| b as u8).collect::<Vec<u8>>());
+        }
+        // Which faces are no floors, only while the list counts, so that a world without it keys
+        // the same as before
+        if self.floor_list {
+            put(b"listed floors");
+            for (i, &u) in self.unlisted.iter().enumerate() {
+                if u {
+                    put(&(i as u64).to_le_bytes());
+                }
+            }
+        }
+        put(&(self.doors.len() as u64).to_le_bytes());
+        for d in &self.doors {
+            put(&(d.local.len() as u64).to_le_bytes());
+            for (p, i) in d.local.iter().zip(d.range.clone()) {
+                for open in [0.0, 1.0] {
+                    for v in p.iter().flat_map(|&c| d.door.place(c, open)) {
+                        put(&v.to_bits().to_le_bytes());
+                    }
+                }
+                put(&[self.tris[i].off as u8]);
+            }
+        }
+    }
 
     /// The doors, in the order `set_door_open` takes them
     pub fn doors(&self) -> impl Iterator<Item = &crate::door::Door> {
@@ -519,9 +847,45 @@ impl CollisionWorld {
 
     /// Whether the closed leaf obstructs a standing body's next walking leg.
     pub fn closed_door_blocks(&self, from: V3, to: V3, index: usize) -> bool {
-        let Some(door) = self.doors.get(index) else { return false };
-        let tris: Vec<_> = door.local.iter().zip(door.range.clone()).filter(|(_, i)| !self.tris[*i].off)
-            .map(|(&p, _)| placed_tri(&door.door, p, 0.0, usize::MAX)).collect();
+        let Some(tris) = self.leaf_posed(index, 0.0) else { return false };
+        self.leaf_on_leg(&tris, from, to)
+    }
+
+    /// Whether door `index`'s leaf, posed `open` (0 closed to 1 open) whatever it stands at now,
+    /// is on the leg of a standing body walking from `from` to `to`: as `door_path_clear` judges
+    /// the leaf as it stands, the leg's bounds first
+    pub fn leaf_blocks(&self, from: V3, to: V3, index: usize, open: f32) -> bool {
+        self.pose_leaf(index, open).is_some_and(|leaf| self.posed_leaf_blocks(&leaf, from, to))
+    }
+
+    /// Door `index`'s leaf posed `open` (0 closed to 1 open) whatever it stands at now, with its
+    /// bounds: to test many legs against one pose (`posed_leaf_blocks`)
+    pub fn pose_leaf(&self, index: usize, open: f32) -> Option<PosedLeaf> {
+        let tris = self.leaf_posed(index, open)?;
+        let bounds = triangle_bounds(tris.iter());
+        Some(PosedLeaf { tris, bounds })
+    }
+
+    /// Whether `leaf` is on the leg of a standing body walking from `from` to `to`, as
+    /// `leaf_blocks` judges it: the leg's bounds first
+    pub fn posed_leaf_blocks(&self, leaf: &PosedLeaf, from: V3, to: V3) -> bool {
+        let b = leaf.bounds;
+        let radius = self.params.radius;
+        if from[0].max(to[0]) + radius < b[0] || from[0].min(to[0]) - radius > b[3]
+            || from[2].max(to[2]) + radius < b[2] || from[2].min(to[2]) - radius > b[5]
+            || from[1].max(to[1]) + self.params.height < b[1] || from[1].min(to[1]) > b[4] { return false; }
+        self.leaf_on_leg(&leaf.tris, from, to)
+    }
+
+    /// Door `index`'s unbroken leaf faces, posed `open`
+    fn leaf_posed(&self, index: usize, open: f32) -> Option<Vec<Tri>> {
+        let door = self.doors.get(index)?;
+        Some(door.local.iter().zip(door.range.clone()).filter(|(_, i)| !self.tris[*i].off)
+            .map(|(&p, _)| placed_tri(&door.door, p, open, usize::MAX)).collect())
+    }
+
+    /// Whether a standing body walking from `from` to `to` comes nearer `tris` than its radius
+    fn leaf_on_leg(&self, tris: &[Tri], from: V3, to: V3) -> bool {
         let steps = (len(sub(to, from)) / DOOR_FIT_EVERY).ceil().max(1.0) as usize;
         (0..=steps).any(|i| {
             let feet = [0, 1, 2].map(|k| from[k] + (to[k] - from[k]) * i as f32 / steps as f32);
@@ -552,7 +916,14 @@ impl CollisionWorld {
             let end = body.door.place(*p, target);
             for k in 0..3 { bounds[k] = bounds[k].min(end[k]); bounds[k + 3] = bounds[k + 3].max(end[k]); }
         }
-        if open != target && let crate::door::Motion::Swing { angle } = body.door.motion {
+        let turning = match body.door.motion {
+            crate::door::Motion::Swing { angle } => Some(angle),
+            crate::door::Motion::Spin { amount, .. } => Some(amount),
+            // Round and round: any part of a turn may be gone through
+            crate::door::Motion::Loop { .. } => Some(std::f32::consts::TAU / (target - open).abs().max(f32::EPSILON)),
+            crate::door::Motion::Slide { .. } => None,
+        };
+        if open != target && let Some(angle) = turning {
             let radius = body.local.iter().flatten().map(|p| len(*p)).fold(0.0, f32::max);
             let turn = (angle*(target-open)).abs().min(std::f32::consts::TAU);
             let margin = radius*(1.0-(turn*0.5).cos());
@@ -564,6 +935,158 @@ impl CollisionWorld {
     pub fn freeze_leaf(&self, index: usize, open: f32, target: f32) -> Option<LeafSnapshot> {
         Some(LeafSnapshot { bounds: self.door_sweep(index,open,target)?,
             triangles: (open==target).then(|| self.tris[self.doors[index].range.clone()].to_vec()) })
+    }
+
+    /// How far `at` is from door `index`'s unbroken leaf as it stands now
+    pub fn leaf_distance(&self, index: usize, at: V3) -> f32 {
+        let Some(body) = self.doors.get(index) else { return f32::INFINITY };
+        body.range.clone().filter(|&i| !self.tris[i].off).map(|i| len(sub(at, closest_on_triangle(at, &self.tris[i])))).fold(f32::INFINITY, f32::min)
+    }
+
+    /// Whether a man standing at `feet` (a vertical cylinder of `radius` and `height` above his feet)
+    /// touches door `index`'s leaf, the box of all its vertices, as it stands at `open`: the 2D test
+    /// as the door's own update does. Not at all above or below it (touching counts); then each
+    /// edge, along each of the box's axes that has a flat extent, is tried: his centre must be on
+    /// the edge's outer side, or on its line, within `radius` of it, and its foot on the line must
+    /// lie within the edge, or within half a radius beyond either end and within `radius` of that
+    /// end. A centre inside the box's flat outline touches no edge from outside and does not count.
+    pub fn leaf_touches_cylinder(&self, index: usize, open: f32, feet: V3, radius: f32, height: f32) -> bool {
+        let Some(body) = self.doors.get(index) else { return false };
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in body.local.iter().flatten() {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        if lo[0] > hi[0] {
+            return false;
+        }
+        // The eight corners, by which of the box's axes are at their top
+        let corner = |bits: usize| body.door.place([0, 1, 2].map(|k| if bits >> k & 1 == 1 { hi[k] } else { lo[k] }), open);
+        let corners: Vec<V3> = (0..8).map(corner).collect();
+        let (low, high) = corners.iter().fold((f32::MAX, f32::MIN), |(l, h), c| (l.min(c[1]), h.max(c[1])));
+        if high < feet[1] || feet[1] + height < low {
+            return false;
+        }
+        let middle = [0, 1, 2].map(|k| corners.iter().map(|c| c[k]).sum::<f32>() / 8.0);
+        let me = [feet[0], feet[2]];
+        for axis in 0..3 {
+            let (a, b) = (corners[7], corners[7 ^ (1 << axis)]);
+            let along = [a[0] - b[0], a[2] - b[2]];
+            if along[0].abs() < FLAT_EXTENT && along[1].abs() < FLAT_EXTENT {
+                continue;
+            }
+            let length = (along[0] * along[0] + along[1] * along[1]).sqrt();
+            let normal = [-along[1] / length, along[0] / length];
+            // The four edges along this axis, by the other two axes' corners
+            let others: Vec<usize> = (0..3).filter(|&k| k != axis).collect();
+            for (n, pick) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+                let bits = (pick & 1) << others[0] | (pick >> 1 & 1) << others[1];
+                let (start, end) = (corners[bits], corners[bits | 1 << axis]);
+                let (a2, b2) = ([start[0], start[2]], [end[0], end[2]]);
+                // Pointing away from the box's middle (a centre on the line flips for the last two edges)
+                let away = normal[0] * (middle[0] - a2[0]) + normal[1] * (middle[2] - a2[1]);
+                let flip = if n < 2 { away > 0.0 } else { away >= 0.0 };
+                let nrm = if flip { [-normal[0], -normal[1]] } else { normal };
+                let s = (me[0] - a2[0]) * nrm[0] + (me[1] - a2[1]) * nrm[1];
+                if !(s > -radius && s < radius && s >= 0.0) {
+                    continue;
+                }
+                let foot = [me[0] - s * nrm[0], me[1] - s * nrm[1]];
+                let c = if nrm[0].abs() > nrm[1].abs() { 1 } else { 0 };
+                let (lo_end, hi_end) = if a2[c] <= b2[c] { (a2, b2) } else { (b2, a2) };
+                let t = foot[c];
+                let near = |end: [f32; 2]| (me[0] - end[0]).powi(2) + (me[1] - end[1]).powi(2) <= radius * radius;
+                if (t >= lo_end[c] && t < hi_end[c])
+                    || (t >= lo_end[c] - radius / 2.0 && t < lo_end[c] && near(lo_end))
+                    || (t > hi_end[c] && t <= hi_end[c] + radius / 2.0 && near(hi_end))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// What door `index`'s leaf, moving from `from` to `to` open (0 shut to 1 open), does to a ball
+    /// of `radius` at `centre` (a grenade): None if it never comes nearer it than its radius on the
+    /// way. Otherwise, from the step before they met the ball goes on with the leaf as if stuck to
+    /// it, as far as the level and the other doors' leaves let it; where they stop it short (a
+    /// grenade under a door coming down onto the floor), it is squeezed out of the leaf's way across
+    /// the leaf's face, to the side it is on. The leaf is moved in steps of half the radius at most,
+    /// so it cannot pass over the ball between two of them; only a leaf coming nearer pushes, not
+    /// one moving past the ball along its face.
+    pub fn leaf_push(&self, index: usize, from: f32, to: f32, centre: V3, radius: f32) -> Option<LeafPush> {
+        let body = self.doors.get(index)?;
+        if from == to {
+            return None;
+        }
+        // Where the leaf goes, round the ball
+        let b = self.door_sweep(index, to, from)?;
+        if (0..3).any(|k| centre[k] < b[k] - radius || centre[k] > b[k + 3] + radius) {
+            return None;
+        }
+        let door = &body.door;
+        let live: Vec<[V3; 3]> = body.local.iter().zip(body.range.clone()).filter(|(_, i)| !self.tris[*i].off).map(|(p, _)| *p).collect();
+        let nearest = |open: f32, at: V3| live.iter().map(|&p| {
+            let t = placed_tri(door, p, open, usize::MAX);
+            let q = closest_on_triangle(at, &t);
+            (len(sub(at, q)), q)
+        }).min_by(|a, b| a.0.total_cmp(&b.0));
+        let travel = live.iter().flatten().map(|&p| len(sub(door.place(p, to), door.place(p, from)))).fold(0.0, f32::max);
+        let steps = ((travel / (radius * 0.5)).ceil() as usize).clamp(1, 256);
+        let open_at = |k: usize| from + (to - from) * k as f32 / steps as f32;
+        let mut before = nearest(from, centre)?.0;
+        let mut met = None;
+        for k in 1..=steps {
+            let d = nearest(open_at(k), centre)?.0;
+            if d < radius - PUSH_SLACK && d < before - 1e-3 {
+                met = Some(k);
+                break;
+            }
+            before = d;
+        }
+        let met = met?;
+        let stuck = door.unplace(centre, open_at(met - 1));
+        let carried = door.place(stuck, to);
+        let motion = sub(carried, door.place(stuck, from));
+        // What else stops a grenade: everything but this leaf
+        let others = |i: usize, t: &Tri| !body.range.contains(&i) && self.stops_rays(t);
+        let reach = |at: V3, way: V3| -> V3 {
+            let far = len(way);
+            if far < 1e-4 {
+                return at;
+            }
+            let dir = scale(way, 1.0 / far);
+            match self.nearest_where(at, dir, far + radius, GRENADES, others) {
+                Some((d, _)) if d - radius < far => add(at, scale(dir, (d - radius).max(0.0))),
+                _ => add(at, way),
+            }
+        };
+        let mut pos = reach(centre, sub(carried, centre));
+        let (d, q) = nearest(to, pos)?;
+        if d < radius - PUSH_SLACK {
+            if len(sub(pos, carried)) > 1e-3 {
+                // Held short of where the leaf took it: out across the leaf's face, to its side
+                let axis = match door.motion {
+                    crate::door::Motion::Slide { .. } | crate::door::Motion::Spin { .. } | crate::door::Motion::Loop { .. } => door.thin_axis,
+                    crate::door::Motion::Swing { .. } => 1 - door.hinge(),
+                };
+                let mut unit = [0.0; 3];
+                unit[axis] = 1.0;
+                let face = sub(door.place(unit, to), door.place([0.0; 3], to));
+                let face = scale(face, 1.0 / len(face).max(1e-6));
+                let side = if dot(sub(pos, door.center(to)), face) >= 0.0 { face } else { scale(face, -1.0) };
+                let out = live.iter().flatten().map(|&p| dot(sub(door.place(p, to), pos), side)).fold(0.0, f32::max) + radius;
+                pos = reach(pos, scale(side, out));
+            } else if d > 1e-4 {
+                pos = add(q, scale(sub(pos, q), radius / d));
+            }
+        }
+        let (d, q) = nearest(to, pos)?;
+        let normal = if d > 1e-4 { scale(sub(pos, q), 1.0 / d) } else if len(motion) > 1e-4 { scale(motion, 1.0 / len(motion)) } else { [0.0, 1.0, 0.0] };
+        Some(LeafPush { pos, normal, motion })
     }
 
     /// Panes touched by a standing body anywhere along this leg, even if already broken.
@@ -666,6 +1189,12 @@ impl CollisionWorld {
         out
     }
 
+    /// With this on, a face left out of the solid rooms is no floor either: a body walking by itself stands only on
+    /// the floors of its own rooms. Off by default; the sim turns it on around a body's own move.
+    pub fn set_floors_follow_rooms(&mut self, on: bool) {
+        self.floors_follow_rooms = on;
+    }
+
     /// Make only the faces of these rooms solid (everything else, such as the glass,
     /// stays solid), or all of them with None. The level overlaps itself: the outside
     /// of a plane sits inside its cabin, so only the rooms around the player may count.
@@ -676,29 +1205,79 @@ impl CollisionWorld {
 
     /// Like `set_active_rooms`, but a room can be solid in part only (see `SolidRoom`)
     pub fn set_solid_rooms(&mut self, rooms: Option<&[SolidRoom]>) {
-        let side = |planes: &[[f32; 4]], c: V3| planes.iter().map(|p| p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3] >= 0.0).collect::<Vec<bool>>();
-        let beyond = |p: &[f32; 4], c: V3| p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3];
-        for t in &mut self.tris {
-            t.hidden = match rooms {
-                None => false,
-                Some(_) if t.room == NO_ROOM => false,
-                Some(rooms) => {
-                    let middle = scale(add(add(t.a, t.b), t.c), 1.0 / 3.0);
-                    // A room listed more than once counts wherever any entry has it
-                    !rooms.iter().filter(|r| r.room == t.room).any(|r| {
-                        let counts = |c: &Cut| {
-                            let past = !side(&[c.plane], middle)[0];
-                            let inside = c.within.is_none_or(|w| middle[0] >= w[0] && middle[0] <= w[2] && middle[2] >= w[1] && middle[2] <= w[3]);
-                            !(past && inside)
-                        };
-                        // A wall's few big triangles reach well outside a hole, so any part in it
-                        // takes the triangle out
-                        let in_hole = r.holes.iter().any(|h| reaches_into(t, h)) && r.keep.iter().all(|p| beyond(p, middle) > HOLE_MARGIN);
-                        (r.keep.is_empty() || side(&r.keep, middle).iter().any(|&ok| ok)) && r.cut.iter().all(counts) && !in_hole
-                    })
+        let before = std::mem::replace(&mut self.solid.rooms, rooms.map(<[SolidRoom]>::to_vec));
+        // From one set of rooms to another, and no face added since: only the rooms in either set change
+        if let (Some(before), Some(rooms), true) = (before.as_deref(), rooms, self.solid.tris == self.tris.len()) {
+            let mut touched: Vec<u32> = before.iter().chain(rooms).map(|r| r.room).collect();
+            touched.sort_unstable();
+            touched.dedup();
+            for room in touched {
+                for &ti in self.solid.by_room.get(&room).map(Vec::as_slice).unwrap_or_default() {
+                    let t = &mut self.tris[ti as usize];
+                    t.hidden = hidden_by(t, Some(rooms));
                 }
-            };
+            }
+            return;
         }
+        self.solid.by_room.clear();
+        for (ti, t) in self.tris.iter_mut().enumerate() {
+            t.hidden = hidden_by(t, rooms);
+            self.solid.by_room.entry(t.room).or_default().push(ti as u32);
+        }
+        self.solid.tris = self.tris.len();
+    }
+
+    /// Takes from the level's `.sht` which faces of each room's own object (the one named as the
+    /// room) are the room's floors. The original stands a body only on a room's listed floors: the
+    /// other faces of the object that face up, its "static..." groups among them, hold no one up,
+    /// such as cl04's sheet under the whole exterior just below its grass, which spans the cellar
+    /// stairs, and the ground outside the play area, where a body is stopped at the edge of the
+    /// listed floor. A room the file does not have, and every other object (furniture, doors,
+    /// glass), keep all their faces that face up as floors. Nothing changes until `set_floor_list`
+    /// turns the rule on.
+    pub fn set_listed_floors(&mut self, level: &map::Map, sht: &crate::sht::Sht) {
+        self.unlisted = vec![false; self.tris.len()];
+        for room in &sht.rooms {
+            let Some(index) = level.geometries.objects.iter().position(|o| o.name == room.name) else { continue };
+            let object = &level.geometries.objects[index];
+            // The listed collision faces, and the drawn faces they stand for
+            let tags: std::collections::HashSet<u32> = room.floor_tris.iter().map(|f| f.face as u32).collect();
+            let drawn: std::collections::HashSet<(u16, u32)> = tags.iter().filter_map(|&k| object.tags.get(k as usize))
+                .filter(|t| t.coord2.2 != NOT_DRAWN).map(|t| (t.coord2.2, t.face_index_1 as u32)).collect();
+            for (ti, &(o, g, i)) in self.sources.iter().enumerate() {
+                if o != index as u32 {
+                    continue;
+                }
+                let listed = if g == NOT_DRAWN { tags.contains(&i) } else { drawn.contains(&(g, i)) };
+                self.unlisted[ti] = !listed;
+            }
+        }
+    }
+
+    /// Whether only the listed floors of the rooms' own objects hold a body up (`set_listed_floors`)
+    pub fn set_floor_list(&mut self, on: bool) {
+        self.floor_list = on;
+    }
+
+    /// Whether a body that stands stays on its floor at the edge: a step that ends over the seam
+    /// allowance, a hair off the floor, no longer lets it fall for ever (`recording::Rules::floor_bound`)
+    pub fn set_edge_hold(&mut self, on: bool) {
+        self.edge_hold = on;
+    }
+
+    /// Whether there is no floor at all below `feet`, here or a hair to either side
+    pub fn no_floor_below(&self, feet: V3) -> bool {
+        self.bottomless(feet)
+    }
+
+    /// Whether only the listed floors hold a body up (`set_floor_list`)
+    pub fn floor_list(&self) -> bool {
+        self.floor_list
+    }
+
+    /// Whether the face at `ti` in `tris` may hold a body up, as far as the floor list says
+    fn listed_floor(&self, ti: usize) -> bool {
+        !(self.floor_list && self.unlisted.get(ti).copied().unwrap_or(false))
     }
 
     /// The room whose floor is under `feet`: the first face below that faces up, whatever
@@ -722,7 +1301,7 @@ impl CollisionWorld {
                 for &ti in &self.cells[r * self.cols + c] {
                     let ti = ti as usize;
                     let t = &self.tris[ti];
-                    if t.off || t.n[1] <= 0.0 {
+                    if t.off || t.n[1] <= 0.0 || !self.listed_floor(ti) {
                         continue;
                     }
                     if let Some(d) = crate::combat::ray_triangle(origin, [0.0, -1.0, 0.0], t.a, t.b, t.c) {
@@ -758,13 +1337,13 @@ impl CollisionWorld {
     /// The nearest face within `max_dist` along the unit vector `dir` from `origin`, solid from
     /// both sides, leaving out those that let `through` pass (`BULLETS`, `GRENADES`, `BLASTS`,
     /// or 0). With `body` it is the walls instead of the faces that stop rays.
-    fn nearest(&self, origin: V3, dir: V3, max_dist: f32, through: u8, body: bool) -> Option<(f32, &Tri)> {
+    fn nearest(&self, origin: V3, dir: V3, max_dist: f32, through: u8, body: bool) -> Option<(f32, usize)> {
         self.nearest_where(origin, dir, max_dist, through, |_, t| if body { self.stops_body(t) } else { self.stops_rays(t) })
     }
 
-    /// As `nearest`, over the faces `counts` lets in
-    fn nearest_where(&self, origin: V3, dir: V3, max_dist: f32, through: u8, counts: impl Fn(usize, &Tri) -> bool) -> Option<(f32, &Tri)> {
-        let mut stops: Vec<(f32, &Tri)> = Vec::new();
+    /// As `nearest`, over the faces `counts` lets in: how far, and which face (into `tris`)
+    fn nearest_where(&self, origin: V3, dir: V3, max_dist: f32, through: u8, counts: impl Fn(usize, &Tri) -> bool) -> Option<(f32, usize)> {
+        let mut stops: Vec<(f32, usize, &Tri)> = Vec::new();
         let mut passed: Vec<(f32, &Tri)> = Vec::new();
         for i in self.tris_along(origin, dir, max_dist) {
             let (i, t) = (i as usize, &self.tris[i as usize]);
@@ -773,15 +1352,15 @@ impl CollisionWorld {
             }
             let Some(d) = crate::combat::ray_triangle(origin, dir, t.a, t.b, t.c).filter(|&d| d <= max_dist) else { continue };
             let passes = if self.door_tris.contains(&i) { self.door_passes(i) } else { t.passes | self.passes.get(t.material).copied().unwrap_or(0) };
-            if passes & through != 0 { passed.push((d, t)) } else { stops.push((d, t)) }
+            if passes & through != 0 { passed.push((d, t)) } else { stops.push((d, i, t)) }
         }
         // The exterior repeats faces of the rooms inside it without their flags (rm15's room 507
         // has room 504's camouflage net, triangulated in part another way). The original meets
         // only the room a shot is in, but here every room around the player counts, so a face
         // lets through what another room's face of the same material, where the shot crosses
         // both, does. A different surface laid over one (the rail on rm06's railing) still stops it.
-        let copy = |(d, t): &(f32, &Tri)| passed.iter().any(|(e, p)| (d - e).abs() < 1.0 && p.material == t.material && p.room != t.room);
-        stops.into_iter().filter(|h| !copy(h)).min_by(|a, b| a.0.total_cmp(&b.0))
+        let copy = |(d, _, t): &(f32, usize, &Tri)| passed.iter().any(|(e, p)| (d - e).abs() < 1.0 && p.material == t.material && p.room != t.room);
+        stops.into_iter().filter(|h| !copy(h)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(d, i, _)| (d, i))
     }
 
     /// The triangles in the grid cells the ray from `origin` along `dir` crosses within
@@ -848,15 +1427,43 @@ impl CollisionWorld {
         self.nearest(origin, dir, max_dist, 0, false).map(|(d, _)| d)
     }
 
+    /// Like `raycast_hit`, against the level's own faces only: doors and panes do not count
+    pub fn level_raycast(&self, origin: [f32; 3], dir: [f32; 3], max_dist: f32) -> Option<RayHit> {
+        self.nearest_where(origin, dir, max_dist, 0, |i, t| self.stops_rays(t) && !self.door_tris.contains(&i) && !self.glass_tris.contains(&i))
+            .map(|(d, i)| self.ray_hit(d, i, dir))
+    }
+
     /// Like `raycast`, against the walls instead: for feeling the way, where a tree is no wall
     /// and an unseen post is
     pub fn body_raycast(&self, origin: [f32; 3], dir: [f32; 3], max_dist: f32) -> Option<f32> {
         self.nearest(origin, dir, max_dist, 0, true).map(|(d, _)| d)
     }
 
+    /// Whether a standing body of the given radius can sweep straight to a room sector.
+    pub(crate) fn clear_body_sweep(&self, from: V3, to: V3, radius: f32) -> bool {
+        let params = Params { radius, ..self.params };
+        let min_x = from[0].min(to[0]) - radius;
+        let max_x = from[0].max(to[0]) + radius;
+        let min_z = from[2].min(to[2]) - radius;
+        let max_z = from[2].max(to[2]) + radius;
+        (self.row(min_z)..=self.row(max_z)).all(|row| {
+            (self.col(min_x)..=self.col(max_x)).all(|col| {
+                self.cells[row * self.cols + col].iter().all(|&i| {
+                    let t = &self.tris[i as usize];
+                    !self.stops_body(t) || swept_body_distance(&params, from, to, t) >= radius
+                })
+            })
+        })
+    }
+
     /// The solid triangles in the grid cells within `radius` of `center` (a square, so some
     /// are farther than that), each once
     pub fn solid_tris_near(&self, center: V3, radius: f32) -> Vec<[V3; 3]> {
+        self.solid_near(center, radius).into_iter().map(|i| &self.tris[i]).map(|t| [t.a, t.b, t.c]).collect()
+    }
+
+    /// The indices of the solid triangles in the grid cells within `radius` of `center`, each once
+    fn solid_near(&self, center: V3, radius: f32) -> Vec<usize> {
         let mut near: Vec<usize> = Vec::new();
         for r in self.row(center[2] - radius)..=self.row(center[2] + radius) {
             for c in self.col(center[0] - radius)..=self.col(center[0] + radius) {
@@ -865,7 +1472,41 @@ impl CollisionWorld {
         }
         near.sort_unstable();
         near.dedup();
-        near.into_iter().map(|i| &self.tris[i]).filter(|t| self.stops_rays(t)).map(|t| [t.a, t.b, t.c]).collect()
+        near.retain(|&i| self.stops_rays(&self.tris[i]));
+        near
+    }
+
+    /// The faces a body's walls are made of (every room's, whether or not the solid set in force
+    /// leaves the room out), floors and ceilings left out, that cut a body's upright cylinder of
+    /// `radius` from step height (`Params::step_up`) above `feet` to `height` above them: what a
+    /// body standing in a prop or a wall cuts. A dev check: nothing in the game reads it. Each
+    /// face once, with the least flat distance from the body's axis to its part within that height.
+    pub fn body_overlap(&self, feet: V3, height: f32, radius: f32) -> Vec<Overlap> {
+        let (lo, hi) = (feet[1] + self.params.step_up, feet[1] + height);
+        let mut near: Vec<usize> = Vec::new();
+        for r in self.row(feet[2] - radius)..=self.row(feet[2] + radius) {
+            for c in self.col(feet[0] - radius)..=self.col(feet[0] + radius) {
+                near.extend(self.cells[r * self.cols + c].iter().map(|&i| i as usize));
+            }
+        }
+        near.sort_unstable();
+        near.dedup();
+        let mut out = Vec::new();
+        for i in near {
+            let t = &self.tris[i];
+            if !t.wall || t.off || t.n[1].abs() >= OVERLAP_STEEP {
+                continue;
+            }
+            let part = clip_to_band([t.a, t.b, t.c], lo, hi);
+            if part.is_empty() {
+                continue;
+            }
+            let gap = flat_distance_to_polygon(feet, &part);
+            if gap < radius {
+                out.push(Overlap { material: (t.material != usize::MAX).then_some(t.material), room: (t.room != NO_ROOM).then_some(t.room), gap, culled: t.hidden });
+            }
+        }
+        out
     }
 
     /// A ray caster for many rays near one spot: only the solid triangles within `radius` of
@@ -897,10 +1538,20 @@ impl CollisionWorld {
         self.hit(origin, dir, max_dist, GRENADES)
     }
 
-    /// What goes through the leaf whose triangle is `tris[i]`: a blast through a swinging door
+    /// What goes through the leaf whose triangle is `tris[i]`: a blast through a swinging door,
+    /// and for a door whose leaf is a polygon body to rays (its 3D collision type), what the face's
+    /// texture lets through. A box leaf lets through nothing its texture says (BT02's paper
+    /// doors are `gunpass`, but a box: bullets go through them only by `door::pierces`).
+    /// No polygon leaf in the game's levels has a face that lets bullets or grenades through
+    /// (`door::tests::door_census`), so the polygon rule changes nothing there yet; which body the
+    /// original gives a polygon door is not settled, and a doorway such a face opened would still
+    /// be shut to rays (`Sim::ray_portals` opens only those of leaves with no body for rays).
     fn door_passes(&self, i: usize) -> u8 {
-        let door = self.doors.iter().find(|d| d.range.contains(&i));
-        if door.is_some_and(|d| matches!(d.door.motion, crate::door::Motion::Swing { .. })) { BLASTS } else { 0 }
+        let Some(door) = self.doors.iter().find(|d| d.range.contains(&i)) else { return 0 };
+        let blast = if matches!(door.door.motion, crate::door::Motion::Swing { .. }) { BLASTS } else { 0 };
+        let t = &self.tris[i];
+        let texture = if door.door.ray_body == crate::door::RayBody::Polygon { t.passes | self.passes.get(t.material).copied().unwrap_or(0) } else { 0 };
+        blast | texture
     }
 
     /// What stops a blast on its way out: as `raycast_hit`, through the faces bullets pass and
@@ -914,7 +1565,40 @@ impl CollisionWorld {
     /// and goes on through
     pub fn shot_hit(&self, origin: V3, dir: V3, max_dist: f32) -> Option<RayHit> {
         let counts = |i: usize, t: &Tri| !self.glass_tris.contains(&i) && self.stops_rays(t);
+        self.nearest_where(origin, dir, max_dist, BULLETS, counts).map(|(dist, i)| self.ray_hit(dist, i, dir))
+    }
+
+    /// What stops a straight line from `origin` along `dir` within `max_dist`: the faces that stop
+    /// rays as the game takes them now (the rooms that count around the players, the doors as they
+    /// stand), but not glass, nor the faces bullets pass (a chain fence). For a check made apart
+    /// from the game's own sight and shot tests (the scorer's line of sight, see `score`).
+    pub fn line_hit(&self, origin: V3, dir: V3, max_dist: f32) -> Option<RayHit> {
+        let counts = |i: usize, t: &Tri| !self.glass_tris.contains(&i) && self.stops_rays(t);
         self.nearest_where(origin, dir, max_dist, BULLETS, counts).map(|(dist, t)| self.ray_hit(dist, t, dir))
+    }
+
+    /// As `line_hit`, past the leaves of the doors `pierced` (as `doors` counts them): for a bullet's
+    /// path, which went through those doors (`door::pierces`); every other leaf still counts
+    pub fn line_hit_past(&self, origin: V3, dir: V3, max_dist: f32, pierced: &[usize]) -> Option<RayHit> {
+        let skipped: Vec<std::ops::Range<usize>> = pierced.iter().filter_map(|&d| self.doors.get(d)).map(|b| b.range.clone()).collect();
+        let counts = |i: usize, t: &Tri| !self.glass_tris.contains(&i) && !skipped.iter().any(|r| r.contains(&i)) && self.stops_rays(t);
+        self.nearest_where(origin, dir, max_dist, BULLETS, counts).map(|(dist, t)| self.ray_hit(dist, t, dir))
+    }
+
+    /// The faces a bullet from `origin` along `dir` goes through within `max_dist` (those bullets
+    /// pass, such as a chain fence), nearest first: how far along, and the material. Glass and door
+    /// leaves are not among them. For the record of a shot.
+    pub fn passes_along(&self, origin: V3, dir: V3, max_dist: f32) -> Vec<(f32, usize)> {
+        let mut out: Vec<(f32, usize)> = self.tris_along(origin, dir, max_dist).into_iter()
+            .map(|i| (i as usize, &self.tris[i as usize]))
+            .filter(|(i, t)| t.ray && !t.off && !self.glass_tris.contains(i) && !self.door_tris.contains(i))
+            .filter(|(_, t)| (t.passes | self.passes.get(t.material).copied().unwrap_or(0)) & BULLETS != 0)
+            .filter_map(|(_, t)| crate::combat::ray_triangle(origin, dir, t.a, t.b, t.c).filter(|&d| d <= max_dist).map(|d| (d, t.material)))
+            .collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // A face listed twice (both its sides) is one
+        out.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0 && a.1 == b.1);
+        out
     }
 
     /// What a bullet strikes as `bullet_hit` does, but among the faces of `rooms` only (and
@@ -922,23 +1606,62 @@ impl CollisionWorld {
     /// places far from them (see `Visibility::rooms_along`)
     pub fn bullet_hit_in(&self, origin: V3, dir: V3, max_dist: f32, rooms: &[u32]) -> Option<RayHit> {
         let counts = |_: usize, t: &Tri| t.ray && !t.off && (t.room == NO_ROOM || rooms.contains(&t.room));
-        self.nearest_where(origin, dir, max_dist, BULLETS, counts).map(|(dist, t)| self.ray_hit(dist, t, dir))
+        self.nearest_where(origin, dir, max_dist, BULLETS, counts).map(|(dist, i)| self.ray_hit(dist, i, dir))
+    }
+
+    /// What stops a sound's ray: the faces of `rooms` and of no room, from both sides, leaving
+    /// out those a sound passes: the faces bullets pass and the faces grenades pass. (The faces
+    /// the sound ray's other pass bits stand for are not known, so they stop it.)
+    pub fn sound_hit_in(&self, origin: V3, dir: V3, max_dist: f32, rooms: &[u32]) -> Option<RayHit> {
+        let counts = |_: usize, t: &Tri| t.ray && !t.off && (t.room == NO_ROOM || rooms.contains(&t.room));
+        self.nearest_where(origin, dir, max_dist, BULLETS | GRENADES, counts).map(|(dist, i)| self.ray_hit(dist, i, dir))
+    }
+
+    /// How far the nearest face of `room` is, from either side, of the faces that stop rays
+    pub fn room_hit(&self, origin: V3, dir: V3, max_dist: f32, room: u32) -> Option<f32> {
+        self.nearest_where(origin, dir, max_dist, 0, |_, t| t.ray && !t.off && t.room == room).map(|(d, _)| d)
+    }
+
+    /// How far the nearest face is that belongs to no room, of those that stop rays
+    pub fn roomless_hit(&self, origin: V3, dir: V3, max_dist: f32) -> Option<f32> {
+        self.room_hit(origin, dir, max_dist, NO_ROOM)
+    }
+
+    /// What a ray meets as cover: as `bullet_hit_in`, leaving out door leaves and glass, which
+    /// open and break, so they are never cover
+    pub fn cover_hit_in(&self, origin: V3, dir: V3, max_dist: f32, rooms: &[u32]) -> Option<RayHit> {
+        let counts = |i: usize, t: &Tri| !self.glass_tris.contains(&i) && !self.door_tris.contains(&i)
+            && t.ray && !t.off && (t.room == NO_ROOM || rooms.contains(&t.room));
+        self.nearest_where(origin, dir, max_dist, BULLETS, counts).map(|(dist, i)| self.ray_hit(dist, i, dir))
     }
 
     /// Bot sight passes through glass and respects the room and surface rules for bullets.
     pub fn sight_hit_in(&self, origin: V3, dir: V3, max_dist: f32, rooms: &[u32]) -> Option<RayHit> {
         let counts = |i: usize, t: &Tri| !self.glass_tris.contains(&i) && t.ray && !t.off && (t.room == NO_ROOM || rooms.contains(&t.room));
-        self.nearest_where(origin, dir, max_dist, BULLETS, counts).map(|(dist, t)| self.ray_hit(dist, t, dir))
+        self.nearest_where(origin, dir, max_dist, BULLETS, counts).map(|(dist, i)| self.ray_hit(dist, i, dir))
     }
 
     fn hit(&self, origin: V3, dir: V3, max_dist: f32, through: u8) -> Option<RayHit> {
-        self.nearest(origin, dir, max_dist, through, false).map(|(dist, t)| self.ray_hit(dist, t, dir))
+        self.nearest(origin, dir, max_dist, through, false).map(|(dist, i)| self.ray_hit(dist, i, dir))
     }
 
-    fn ray_hit(&self, dist: f32, t: &Tri, dir: V3) -> RayHit {
+    fn ray_hit(&self, dist: f32, i: usize, dir: V3) -> RayHit {
+        let t = &self.tris[i];
         // The file's normals are not reliable about which side is front
         let n = if dot(t.n, dir) > 0.0 { scale(t.n, -1.0) } else { t.n };
-        RayHit { dist, normal: n, material: (t.material != usize::MAX).then_some(t.material), room: (t.room != NO_ROOM).then_some(t.room) }
+        let door = if self.door_tris.contains(&i) { self.doors.iter().position(|d| d.range.contains(&i)) } else { None };
+        let pane = if self.glass_tris.contains(&i) { self.groups.iter().position(|(_, r)| r.contains(&i)) } else { None };
+        RayHit { dist, normal: n, material: (t.material != usize::MAX).then_some(t.material), room: (t.room != NO_ROOM).then_some(t.room), door, pane }
+    }
+
+    /// Whether door `index`'s leaf stops rays: as its 3D collision type says, or not at all while
+    /// a bullet that went through it flies on (the bullet must not strike the same leaf again)
+    pub fn set_door_ray(&mut self, index: usize, on: bool) {
+        let Some(body) = self.doors.get(index) else { return };
+        let ray = on && body.door.ray_body != crate::door::RayBody::None;
+        for t in &mut self.tris[body.range.clone()] {
+            t.ray = ray;
+        }
     }
 
     pub fn triangle_count(&self) -> usize { self.tris.len() }
@@ -973,8 +1696,33 @@ impl CollisionWorld {
         (((z - self.min_z) / self.cell).floor().max(0.0) as usize).min(self.rows - 1)
     }
 
-    fn walkable_ny(&self) -> f32 {
-        self.params.max_slope_deg.to_radians().cos()
+    /// Sorts floors and walls by the original's slope rule, or not (see `original_slopes`)
+    pub fn set_original_slopes(&mut self, on: bool) {
+        self.original_slopes = on;
+    }
+
+    /// Whether floors and walls are sorted by the original's slope rule
+    pub fn original_slopes(&self) -> bool {
+        self.original_slopes
+    }
+
+    /// Whether face `i` (`t`) is a floor, which holds a body up, by the slope rule in force
+    fn floor_face(&self, i: usize, t: &Tri) -> bool {
+        if self.original_slopes {
+            t.n[1] >= FLOOR_NORMAL_Y || (self.any_slope.get(i).copied().unwrap_or(false) && t.n[1].abs() >= ANY_SLOPE_LEAST_NY)
+        } else {
+            t.n[1] >= self.walkable
+        }
+    }
+
+    /// Whether face `i` (`t`) is steep enough to be a wall, which stops a body from the side (if
+    /// it is one of the walls at all: `stops_body`), by the slope rule in force
+    fn wall_face(&self, i: usize, t: &Tri) -> bool {
+        if self.original_slopes {
+            !self.floor_face(i, t) && t.n[1].abs() < WALL_NORMAL_Y
+        } else {
+            t.n[1].abs() < self.walkable
+        }
     }
 
     /// Height of the highest walkable surface at (x, z) that is at or below
@@ -983,7 +1731,6 @@ impl CollisionWorld {
         if x < self.min_x - self.cell || z < self.min_z - self.cell {
             return None;
         }
-        let ny_min = self.walkable_ny();
         let mut best: Option<f32> = None;
         for &ti in &self.cells[self.row(z) * self.cols + self.col(x)] {
             let t = &self.tris[ti as usize];
@@ -991,8 +1738,9 @@ impl CollisionWorld {
             // ceilings, where a stray surface traps or blocks the player, but a floor under
             // the feet is never in the way, and a big hall is often several rooms with no
             // portal between them, so the room next door has to be walkable before the
-            // player is deep inside it.
-            if t.off || t.n[1] < ny_min {
+            // player is deep inside it. With the floor list on, a room's own faces are floors
+            // only where the level lists them (`set_listed_floors`).
+            if t.off || !self.floor_face(ti as usize, t) || !self.listed_floor(ti as usize) || (self.floors_follow_rooms && t.hidden) {
                 continue;
             }
             if let Some(y) = height_on_triangle(t, x, z) {
@@ -1007,15 +1755,20 @@ impl CollisionWorld {
     /// Advance the player by a desired horizontal displacement `(dx, dz)` over
     /// `dt` seconds: walls first (sliding), then gravity and ground snapping.
     pub fn step(&self, p: &mut Player, d: [f32; 2], dt: f32) {
+        self.step_body(p, d, dt, self.params.radius)
+    }
+
+    /// As `step`, for a body `radius` across the floor from its middle
+    pub fn step_body(&self, p: &mut Player, d: [f32; 2], dt: f32, radius: f32) {
         // Substep so fast movement cannot jump through a wall
         let dist = (d[0] * d[0] + d[1] * d[1]).sqrt();
-        let max_sub = self.params.radius * 0.5;
+        let max_sub = radius * 0.5;
         let n = ((dist / max_sub).ceil() as usize).max(1);
         for _ in 0..n {
             let before = p.pos;
             p.pos[0] += d[0] / n as f32;
             p.pos[2] += d[1] / n as f32;
-            self.push_out_of_walls(p);
+            self.push_out_of_walls(p, radius);
             // No floor anywhere below: the edge of the level, or a slit under its terrain (rm10's
             // room 37), where a body would fall for ever. It stops there as at a wall, on its
             // feet or in the air.
@@ -1025,7 +1778,32 @@ impl CollisionWorld {
             }
             self.settle_vertical(p, dt / n as f32);
             // Stepping up moves the body spheres, which can reveal new contacts
-            self.push_out_of_walls(p);
+            self.push_out_of_walls(p, radius);
+        }
+    }
+
+    /// As `step_body`, with the floor found by `floor` and not among the faces: given what it carries (`state`), where the
+    /// body was and where a substep's walls put it, the floor there and what it then carries, or None where it has none. A
+    /// substep with no floor, or to a floor a step or more above where it was, is refused: the body stays where it was. A
+    /// floor found takes the body's feet to it.
+    pub fn step_body_floored<S: Copy>(&self, p: &mut Player, d: [f32; 2], radius: f32, state: &mut S, floor: impl Fn(S, V3, V3) -> Option<(S, f32)>) {
+        let dist = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        let n = ((dist / (radius * 0.5)).ceil() as usize).max(1);
+        for _ in 0..n {
+            let before = p.pos;
+            p.pos[0] += d[0] / n as f32;
+            p.pos[2] += d[1] / n as f32;
+            self.push_out_of_walls(p, radius);
+            match floor(*state, before, p.pos) {
+                Some((next, y)) if y < before[1] + self.params.step_up => {
+                    *state = next;
+                    p.pos[1] = y;
+                    p.vel_y = 0.0;
+                    p.on_ground = true;
+                    self.push_out_of_walls(p, radius);
+                }
+                _ => p.pos = before,
+            }
         }
     }
 
@@ -1043,6 +1821,11 @@ impl CollisionWorld {
         let ground = self.ground_at(p.pos[0], p.pos[2], p.pos[1] + prm.step_up);
 
         if p.on_ground {
+            // A hair off the floor's edge, over the seam allowance, the body stays standing
+            if ground.is_none() && self.edge_hold && !self.bottomless(p.pos) {
+                p.vel_y = 0.0;
+                return;
+            }
             if let Some(g) = ground {
                 // Walk up steps, or down them if the drop is small enough
                 if p.pos[1] - g <= prm.step_down {
@@ -1110,6 +1893,51 @@ impl CollisionWorld {
         })
     }
 
+    /// The original's ledge finder: the floor two radii ahead of `feet` along the unit step
+    /// `facing`, looked for from 175 above the feet downward (the highest floor below that), and
+    /// how high it is over the feet. A floor counts from a step (61) up to under 175 over the
+    /// feet, and only when a body of `radius` and the body's height can sweep from over the feet to
+    /// over that floor at the floor's height without a wall in the way (`mover_push` at four
+    /// points along the line). Any floor will do: it need not be a wall's top. Returns the floor's
+    /// height and `h`.
+    ///
+    /// `drop` is how far below the feet the height is measured from (`ledge::DROP`, or 0 for a
+    /// recording before version 58): the probe starts 175 over that point, and `h` is the floor's
+    /// height over it.
+    pub fn ledge_ahead(&self, feet: V3, facing: [f32; 2], radius: f32, drop: f32) -> Option<(f32, f32)> {
+        let norm = facing[0].hypot(facing[1]);
+        if norm < 1e-4 {
+            return None;
+        }
+        let (ux, uz) = (facing[0] / norm, facing[1] / norm);
+        let (x, z) = (feet[0] + ux * 2.0 * radius, feet[2] + uz * 2.0 * radius);
+        let base = feet[1] - drop;
+        let floor = self.ground_at(x, z, base + crate::ledge::MOST)?;
+        let h = floor - base;
+        if !(crate::ledge::LEAST..crate::ledge::MOST).contains(&h) {
+            return None;
+        }
+        let from = [feet[0], floor, feet[2]];
+        let clear = (1..=4).all(|k| {
+            let t = k as f32 / 4.0;
+            self.mover_push(from, [feet[0] + (x - feet[0]) * t, floor, feet[2] + (z - feet[2]) * t], radius, self.params.height).is_none()
+        });
+        clear.then_some((floor, h))
+    }
+
+    /// Move a body across the floor by `d` with the walls' say only: its feet stay at their
+    /// height, and its sides are pushed out of the walls as `step_body` does, in the same short
+    /// substeps. For a climb, which sets the height itself.
+    pub fn move_flat(&self, p: &mut Player, d: [f32; 2]) {
+        let radius = self.params.radius;
+        let n = (((d[0] * d[0] + d[1] * d[1]).sqrt() / (radius * 0.5)).ceil() as usize).max(1);
+        for _ in 0..n {
+            p.pos[0] += d[0] / n as f32;
+            p.pos[2] += d[1] / n as f32;
+            self.push_out_of_walls(p, radius);
+        }
+    }
+
     /// A thin wall across x at `z`, from the ground to `height`, for trying out what a body
     /// does at an edge. Its face looks toward -z.
     #[cfg(test)]
@@ -1117,6 +1945,22 @@ impl CollisionWorld {
         let tri = |a, b, c| Tri { a, b, c, n: [0.0, 0.0, -1.0], off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 };
         let (a, b, c, d) = ([-half, 0.0, z], [half, 0.0, z], [half, height, z], [-half, height, z]);
         self.add_test_tris(vec![tri(a, b, c), tri(a, c, d)]);
+    }
+
+    /// A wall like `add_wall`'s, a face of `room`: it stops only where that room is solid
+    #[cfg(test)]
+    pub(crate) fn add_room_wall(&mut self, room: u32, z: f32, height: f32, half: f32) {
+        let tri = |a, b, c| Tri { a, b, c, n: [0.0, 0.0, -1.0], off: false, hidden: false, material: usize::MAX, room, wall: true, ray: true, passes: 0 };
+        let (a, b, c, d) = ([-half, 0.0, z], [half, 0.0, z], [half, height, z], [-half, height, z]);
+        self.add_test_tris(vec![tri(a, b, c), tri(a, c, d)]);
+    }
+
+    /// A floor at height `y` over x from -500 to 500 and z from `z0` to `z1`, a face of `room`
+    #[cfg(test)]
+    pub(crate) fn add_room_floor(&mut self, room: u32, y: f32, z0: f32, z1: f32) {
+        let tri = |a, b, c| Tri { a, b, c, n: [0.0, 1.0, 0.0], off: false, hidden: false, material: usize::MAX, room, wall: true, ray: true, passes: 0 };
+        let (a, b, c, d) = ([-500.0, y, z0], [500.0, y, z0], [500.0, y, z1], [-500.0, y, z1]);
+        self.add_test_tris(vec![tri(a, c, b), tri(a, d, c)]);
     }
 
     /// A ledge: the wall of `add_wall` with a floor on top of it, `depth` units deep.
@@ -1165,19 +2009,18 @@ impl CollisionWorld {
 
     /// Depenetrate the body (a stack of spheres) from wall-like triangles,
     /// moving only horizontally.
-    fn push_out_of_walls(&self, p: &mut Player) {
+    fn push_out_of_walls(&self, p: &mut Player, radius: f32) {
         let prm = &self.params;
-        let ny_floor = self.walkable_ny();
         // Spheres start above step height so ledges the player can climb are
         // not treated as walls
-        let lo = prm.step_up + prm.radius;
-        let hi = (prm.body_height(p.crouched) - prm.radius).max(lo);
+        let lo = prm.step_up + radius;
+        let hi = (prm.body_height(p.crouched) - radius).max(lo);
         let count = 3;
 
         let mut near: Vec<u32> = Vec::new();
         for _ in 0..8 {
             near.clear();
-            let reach = prm.radius;
+            let reach = radius;
             let (c0, c1) = (self.col(p.pos[0] - reach), self.col(p.pos[0] + reach));
             let (r0, r1) = (self.row(p.pos[2] - reach), self.row(p.pos[2] + reach));
             for r in r0..=r1 {
@@ -1193,7 +2036,7 @@ impl CollisionWorld {
                 let h = lo + (hi - lo) * (k as f32 / (count - 1) as f32);
                 for &ti in &near {
                     let t = &self.tris[ti as usize];
-                    if !self.stops_body(t) || t.n[1].abs() >= ny_floor {
+                    if !self.stops_body(t) || !self.wall_face(ti as usize, t) {
                         continue;
                     }
                     // Recomputed per triangle: earlier pushes move the body
@@ -1201,7 +2044,7 @@ impl CollisionWorld {
                     let q = closest_on_triangle(center, t);
                     let away = sub(center, q);
                     let dist = len(away);
-                    if dist >= prm.radius {
+                    if dist >= radius {
                         continue;
                     }
                     // Horizontal push away from the contact
@@ -1216,7 +2059,7 @@ impl CollisionWorld {
                             continue;
                         }
                     }
-                    let depth = prm.radius - dist;
+                    let depth = radius - dist;
                     p.pos[0] += hx / hl * depth;
                     p.pos[2] += hz / hl * depth;
                     moved = true;
@@ -1230,8 +2073,7 @@ impl CollisionWorld {
 
     /// Returns unique room IDs containing walkable floor triangles.
     pub fn rooms_with_floors(&self) -> Vec<u32> {
-        let ny = self.walkable_ny();
-        let mut rooms: Vec<u32> = self.tris.iter().filter(|t| t.room != NO_ROOM && t.n[1] >= ny).map(|t| t.room).collect();
+        let mut rooms: Vec<u32> = self.tris.iter().enumerate().filter(|&(i, t)| t.room != NO_ROOM && self.floor_face(i, t) && self.listed_floor(i)).map(|(_, t)| t.room).collect();
         rooms.sort();
         rooms.dedup();
         rooms
@@ -1239,8 +2081,7 @@ impl CollisionWorld {
 
     /// The extent of a room's floors across the ground: min x, min z, max x, max z
     pub fn floor_bounds(&self, room: u32) -> Option<[f32; 4]> {
-        let ny = self.walkable_ny();
-        self.tris.iter().filter(|t| t.room == room && t.n[1] >= ny).flat_map(|t| [t.a, t.b, t.c]).fold(None, |b, p| {
+        self.tris.iter().enumerate().filter(|&(i, t)| t.room == room && self.floor_face(i, t) && self.listed_floor(i)).flat_map(|(_, t)| [t.a, t.b, t.c]).fold(None, |b, p| {
             let [x0, z0, x1, z1] = b.unwrap_or([p[0], p[2], p[0], p[2]]);
             Some([x0.min(p[0]), z0.min(p[2]), x1.max(p[0]), z1.max(p[2])])
         })
@@ -1248,11 +2089,10 @@ impl CollisionWorld {
 
     /// The heights of a room's floors at (x, z), whatever rooms are solid around the players
     pub fn floors_in(&self, room: u32, x: f32, z: f32) -> Vec<f32> {
-        let ny = self.walkable_ny();
         let mut ys: Vec<f32> = self.cells[self.row(z) * self.cols + self.col(x)].iter()
-            .map(|&ti| &self.tris[ti as usize])
-            .filter(|t| t.room == room && !t.off && t.n[1] >= ny)
-            .filter_map(|t| height_on_triangle(t, x, z))
+            .map(|&ti| (ti as usize, &self.tris[ti as usize]))
+            .filter(|&(i, t)| t.room == room && !t.off && self.floor_face(i, t) && self.listed_floor(i))
+            .filter_map(|(_, t)| height_on_triangle(t, x, z))
             .collect();
         ys.sort_by(f32::total_cmp);
         ys.dedup_by(|a, b| (*a - *b).abs() < 1.0);
@@ -1271,23 +2111,47 @@ impl CollisionWorld {
     }
 
     fn clearance_in(&self, p: &Player, room: u32, glass: bool) -> f32 {
+        self.clearance_by(p, room, glass, true)
+    }
+
+    /// `structural_clearance_in` measuring every face (for a test to hold the other to)
+    #[cfg(test)]
+    pub fn structural_clearance_in_every_face(&self, p: &Player, room: u32) -> f32 {
+        self.clearance_by(p, room, false, false)
+    }
+
+    /// `clearance_in`, leaving out the faces that cannot come nearer than the nearest found so far (`prune`), or
+    /// measuring every one
+    fn clearance_by(&self, p: &Player, room: u32, glass: bool, prune: bool) -> f32 {
         let prm = &self.params;
-        let ny_floor = self.walkable_ny();
         let lo = prm.step_up + prm.radius;
         let hi = (prm.body_height(p.crouched) - prm.radius).max(lo);
         let reach = prm.radius * 2.0;
         let (c0, c1) = (self.col(p.pos[0] - reach), self.col(p.pos[0] + reach));
         let (r0, r1) = (self.row(p.pos[2] - reach), self.row(p.pos[2] + reach));
         let mut worst = f32::INFINITY;
+        // The three centres lie on one upright line: a face whose box is farther from that line than the nearest found
+        // (by more than any rounding) has none of them nearer
+        let (low, high) = (p.pos[1] + lo, p.pos[1] + lo + (hi - lo));
         for r in r0..=r1 {
             for c in c0..=c1 {
                 for &ti in &self.cells[r * self.cols + c] {
                     let t = &self.tris[ti as usize];
-                    if !t.wall || t.off || (t.room != room && t.room != NO_ROOM) || self.door_tris.contains(&(ti as usize)) || (!glass && self.glass_tris.contains(&(ti as usize))) || t.n[1].abs() >= ny_floor {
+                    if !t.wall || t.off || (t.room != room && t.room != NO_ROOM) || self.door_tris.contains(&(ti as usize)) || (!glass && self.glass_tris.contains(&(ti as usize))) || !self.wall_face(ti as usize, t) {
                         continue;
+                    }
+                    if prune && worst.is_finite() {
+                        let gap = |at: f32, from: f32, to: f32| (from - at).max(at - to).max(0.0);
+                        let (dx, dz) = (gap(p.pos[0], t.a[0].min(t.b[0]).min(t.c[0]), t.a[0].max(t.b[0]).max(t.c[0])), gap(p.pos[2], t.a[2].min(t.b[2]).min(t.c[2]), t.a[2].max(t.b[2]).max(t.c[2])));
+                        let dy = (t.a[1].min(t.b[1]).min(t.c[1]) - high).max(low - t.a[1].max(t.b[1]).max(t.c[1])).max(0.0);
+                        if (dx * dx + dy * dy + dz * dz).sqrt() - prm.radius > worst + CLEARANCE_MARGIN {
+                            continue;
+                        }
                     }
                     for k in 0..3 {
                         let center = [p.pos[0], p.pos[1] + lo + (hi - lo) * (k as f32 / 2.0), p.pos[2]];
+                        #[cfg(test)]
+                        CLOSEST_TESTS.with(|n| n.set(n.get() + 1));
                         worst = worst.min(len(sub(center, closest_on_triangle(center, t))) - prm.radius);
                     }
                 }
@@ -1296,11 +2160,90 @@ impl CollisionWorld {
         worst
     }
 
+    /// The original's walking test for a move of a person from `from` to `to` (feet): each wall
+    /// the end point comes within `radius` of, across the floor, pushes it out to the radius and a
+    /// half unit more on the side the wall faces, one wall after another. A wall counts only from
+    /// the side it faces, with the start on that side, where the end point lies along it, and
+    /// where it rises more than a step (61) over the feet and starts below `height` over them.
+    /// Only the end point is tested, not the way there. After a push the walls are looked at once
+    /// more: if the pushed point is still within reach of one, it goes back to `from`. None when
+    /// no wall touches the end point; else where it ends.
+    pub fn mover_push(&self, from: V3, to: V3, radius: f32, height: f32) -> Option<V3> {
+        let step = self.params.step_up;
+        // The wall as a line across the floor: a point on it, its normal and its run along it
+        let strip = |i: usize| -> Option<([f32; 2], [f32; 2], f32, f32, f32, f32)> {
+            let t = &self.tris[i];
+            if !self.stops_body(t) || !self.wall_face(i, t) {
+                return None;
+            }
+            let flat = t.n[0].hypot(t.n[2]);
+            if flat < 1e-4 {
+                return None;
+            }
+            let n = [t.n[0] / flat, t.n[2] / flat];
+            let along = [-n[1], n[0]];
+            let a = [t.a[0], t.a[2]];
+            let s = |p: V3| (p[0] - a[0]) * along[0] + (p[2] - a[1]) * along[1];
+            let (s0, s1) = [t.a, t.b, t.c].iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &p| (lo.min(s(p)), hi.max(s(p))));
+            let (bottom, top) = (t.a[1].min(t.b[1]).min(t.c[1]), t.a[1].max(t.b[1]).max(t.c[1]));
+            Some((a, n, s0, s1, bottom, top))
+        };
+        let near: Vec<u32> = {
+            let reach = radius * 2.0;
+            let mut v = Vec::new();
+            for r in self.row(to[2] - reach)..=self.row(to[2] + reach) {
+                for c in self.col(to[0] - reach)..=self.col(to[0] + reach) {
+                    v.extend_from_slice(&self.cells[r * self.cols + c]);
+                }
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        // Whether the wall stops an end point `p`, and how far `p` is from its line
+        let stops = |w: &([f32; 2], [f32; 2], f32, f32, f32, f32), p: V3| -> Option<f32> {
+            let (a, n, s0, s1, bottom, top) = *w;
+            if !(bottom < p[1] + height && top > p[1] + step) {
+                return None;
+            }
+            let d = |q: V3| (q[0] - a[0]) * n[0] + (q[2] - a[1]) * n[1];
+            let (dp, df) = (d(p), d(from));
+            if !(dp > -radius && dp < radius) || df < 0.0 {
+                return None;
+            }
+            // Along the wall, or within half the radius past an end and the radius of that end
+            let s = (p[0] - a[0]) * -n[1] + (p[2] - a[1]) * n[0];
+            let end = |e: f32| {
+                let at = [a[0] + -n[1] * e, a[1] + n[0] * e];
+                (p[0] - at[0]).hypot(p[2] - at[1]) < radius
+            };
+            let on = (s >= s0 && s <= s1) || (s < s0 && s0 - s <= radius / 2.0 && end(s0)) || (s > s1 && s - s1 <= radius / 2.0 && end(s1));
+            on.then_some(dp)
+        };
+        let walls: Vec<_> = near.iter().filter_map(|&ti| strip(ti as usize)).collect();
+        let mut end = to;
+        let mut hit = false;
+        for w in &walls {
+            if let Some(d) = stops(w, end) {
+                let push = radius - d + 0.5;
+                end[0] += w.1[0] * push;
+                end[2] += w.1[1] * push;
+                hit = true;
+            }
+        }
+        if !hit {
+            return None;
+        }
+        if end != from && walls.iter().any(|w| stops(w, end).is_some()) {
+            end = from;
+        }
+        Some(end)
+    }
+
     /// Minimum clearance between the body's spheres and triangles that stop the body and are too
     /// steep to walk on. Negative values indicate penetration.
     pub fn wall_clearance(&self, p: &Player) -> f32 {
         let prm = &self.params;
-        let ny_floor = self.walkable_ny();
         let lo = prm.step_up + prm.radius;
         let hi = (prm.body_height(p.crouched) - prm.radius).max(lo);
         let mut worst = f32::INFINITY;
@@ -1314,7 +2257,7 @@ impl CollisionWorld {
                 for c in c0..=c1 {
                     for &ti in &self.cells[r * self.cols + c] {
                         let t = &self.tris[ti as usize];
-                        if !self.stops_body(t) || t.n[1].abs() >= ny_floor {
+                        if !self.stops_body(t) || !self.wall_face(ti as usize, t) {
                             continue;
                         }
                         let d = len(sub(center, closest_on_triangle(center, t))) - prm.radius;
@@ -1463,12 +2406,220 @@ fn segment_distance(a: V3, b: V3, c: V3, d: V3) -> f32 {
     len(sub(add(w, scale(u, s)), scale(v, t)))
 }
 
+/// The least flat length of a box axis for it to count as one of its sides
+const FLAT_EXTENT: f32 = 0.0001;
+
 #[cfg(test)]
 mod tests {
+
+    /// A wall across x = `x`, 1000 wide, as two faces of `room` letting through what `passes` says
+    fn sound_wall(x: f32, room: u32, passes: u8) -> Vec<Tri> {
+        let tri = |a, b, c| Tri { a, b, c, n: [-1.0, 0.0, 0.0], off: false, hidden: false, material: usize::MAX, room, wall: true, ray: true, passes };
+        let (a, b, c, d) = ([x, -500.0, -500.0], [x, 500.0, -500.0], [x, 500.0, 500.0], [x, -500.0, 500.0]);
+        vec![tri(a, b, c), tri(a, c, d)]
+    }
+
+    fn sound_world(walls: Vec<Tri>) -> CollisionWorld {
+        let mut w = CollisionWorld::flat_floor(-10000.0, 2000.0);
+        w.add_test_tris(walls);
+        w
+    }
+
+    #[test]
+    fn changing_what_is_solid_gives_what_making_it_solid_from_the_whole_level_gives() {
+        let build = || {
+            let mut w = sound_world(Vec::new());
+            for (x, room) in [(100.0, 1), (200.0, 2), (300.0, 3), (400.0, 2), (500.0, NO_ROOM), (150.0, 4), (350.0, 4)] {
+                w.add_test_tris(sound_wall(x, room, 0));
+            }
+            w
+        };
+        // A room in part: the faces on the side of a plane (x > 250 here) only: of room 2's, the one at 400
+        let part = SolidRoom { room: 2, keep: vec![[1.0, 0.0, 0.0, -250.0]], cut: Vec::new(), holes: Vec::new() };
+        // A room with a cut: the faces past a plane (x > 250) do not count within a floor box (x 0 to 1000, z -300 to 300)
+        let cut = SolidRoom { room: 4, keep: Vec::new(), cut: vec![Cut { plane: [-1.0, 0.0, 0.0, 250.0], within: Some([0.0, -300.0, 1000.0, 300.0]) }], holes: Vec::new() };
+        // A room with a hole round x = 150 (its keep plane is that side of x = 0, with the hole farther in than the margin)
+        let hole = SolidRoom { room: 4, keep: vec![[1.0, 0.0, 0.0, 0.0]], cut: Vec::new(), holes: vec![[140.0, -600.0, -600.0, 160.0, 600.0, 600.0]] };
+        let steps: Vec<Option<Vec<SolidRoom>>> = vec![
+            Some(vec![SolidRoom::whole(1)]),
+            Some(vec![SolidRoom::whole(2), SolidRoom::whole(1)]),
+            Some(vec![part.clone()]),
+            Some(vec![SolidRoom::whole(3), part.clone()]),
+            Some(vec![cut.clone()]),
+            Some(vec![hole.clone()]),
+            None,
+            Some(vec![SolidRoom::whole(3)]),
+            Some(Vec::new()),
+        ];
+        let of_room = |w: &CollisionWorld, room: u32, x: f32| w.tris.iter().filter(|t| t.room == room && t.a[0] == x).map(|t| t.hidden).collect::<Vec<_>>();
+        let hidden_of = |w: &CollisionWorld| -> Vec<bool> { w.tris.iter().map(|t| t.hidden).collect() };
+        let mut stepped = build();
+        let mut toggled = 0;
+        let mut last = hidden_of(&stepped);
+        for rooms in &steps {
+            stepped.set_solid_rooms(rooms.as_deref());
+            let mut fresh = build();
+            fresh.set_solid_rooms(rooms.as_deref());
+            assert_eq!(hidden_of(&stepped), hidden_of(&fresh), "{rooms:?}");
+            toggled += hidden_of(&stepped).iter().zip(&last).filter(|(a, b)| a != b).count();
+            last = hidden_of(&stepped);
+        }
+        assert!(toggled > 0);
+        // The cut hides room 4's face at 350 and the hole its face at 150, the one thing each does
+        let mut w = build();
+        w.set_solid_rooms(Some(&[cut.clone()]));
+        assert_eq!((of_room(&w, 4, 150.0), of_room(&w, 4, 350.0)), (vec![false, false], vec![true, true]));
+        w.set_solid_rooms(Some(&[hole.clone()]));
+        assert_eq!((of_room(&w, 4, 150.0), of_room(&w, 4, 350.0)), (vec![true, true], vec![false, false]));
+        // The partial room hides its face at 200 and keeps the one at 400 (faces are two triangles each, room 2's from the 7th)
+        let mut w = build();
+        w.set_solid_rooms(Some(&[part]));
+        assert_eq!((of_room(&w, 2, 200.0), of_room(&w, 2, 400.0)), (vec![true, true], vec![false, false]));
+        // A face added after: looked at too
+        stepped.add_test_tris(sound_wall(600.0, 2, 0));
+        stepped.set_solid_rooms(Some(&[SolidRoom::whole(3)]));
+        assert!(stepped.tris.last().unwrap().hidden);
+        // And with the same rooms again: `set_solid_rooms` itself looks at faces added since, so what asks for the same set (as
+        // `Sim::swap_rooms` does not) has to call it again after adding faces
+        stepped.add_test_tris(sound_wall(700.0, 2, 0));
+        assert!(!stepped.tris.last().unwrap().hidden);
+        stepped.set_solid_rooms(Some(&[SolidRoom::whole(3)]));
+        assert!(stepped.tris.last().unwrap().hidden);
+    }
+
+    #[test]
+    fn a_sound_ray_stops_at_a_wall_of_its_rooms_and_goes_through_the_faces_bullets_and_grenades_pass() {
+        let ray = |w: &CollisionWorld, rooms: &[u32]| w.sound_hit_in([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 800.0, rooms).map(|h| h.dist);
+        let wall = sound_world(sound_wall(300.0, 1, 0));
+        assert_eq!(ray(&wall, &[1]).map(|d| d.round()), Some(300.0), "a plain wall of the listener's room stops it");
+        assert_eq!(ray(&sound_world(sound_wall(300.0, 1, BULLETS)), &[1]), None, "a gunpass face does not");
+        assert_eq!(ray(&sound_world(sound_wall(300.0, 1, GRENADES)), &[1]), None, "a grenadepass face does not");
+        assert_eq!(ray(&sound_world(sound_wall(300.0, 1, BLASTS)), &[1]).map(|d| d.round()), Some(300.0), "a face only a blast passes still does");
+    }
+
+    #[test]
+    fn a_sound_ray_meets_a_room_only_that_it_walked_into() {
+        let ray = |w: &CollisionWorld, rooms: &[u32]| w.sound_hit_in([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 800.0, rooms).map(|h| h.dist);
+        let other = sound_world(sound_wall(300.0, 2, 0));
+        assert_eq!(ray(&other, &[1]), None, "a wall of a room the ray never entered");
+        assert_eq!(ray(&other, &[1, 2]).map(|d| d.round()), Some(300.0), "the ray walked into it through a portal");
+        // What belongs to no room is met whatever the rooms (a prop: which ones the original skips is not known)
+        assert_eq!(ray(&sound_world(sound_wall(300.0, NO_ROOM, 0)), &[1]).map(|d| d.round()), Some(300.0));
+    }
     use super::*;
     use std::path::Path;
 
     const RM11: &str = "data/map/rm11/rm11.map";
+
+    /// A floor with one wall across it at x = 100, facing -x, `top` high, 1000 long
+    fn walled(top: f32) -> CollisionWorld {
+        let mut world = CollisionWorld::flat_floor(0.0, 1000.0);
+        let tri = |a, b, c| Tri { a, b, c, n: [-1.0, 0.0, 0.0], off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 };
+        world.tris.push(tri([100.0, 0.0, -500.0], [100.0, top, -500.0], [100.0, top, 500.0]));
+        world.tris.push(tri([100.0, 0.0, -500.0], [100.0, top, 500.0], [100.0, 0.0, 500.0]));
+        world.cells[0] = vec![0, 1, 2, 3];
+        world
+    }
+
+    #[test]
+    fn the_mover_pushes_an_end_point_within_reach_of_a_wall_out_to_it() {
+        let world = walled(300.0);
+        // Into the wall's reach: out to the radius and a half unit from it, the way the move came
+        let to = world.mover_push([0.0, 0.0, 0.0], [80.0, 0.0, 20.0], 36.25, 158.0).unwrap();
+        assert!((to[0] - (100.0 - 36.75)).abs() < 1e-3 && (to[2] - 20.0).abs() < 1e-3, "{to:?}");
+        // Clear of it: no hit
+        assert_eq!(world.mover_push([0.0, 0.0, 0.0], [60.0, 0.0, 0.0], 36.25, 158.0), None);
+        // Only the end point counts: one gone right through is not stopped, nor one that starts behind
+        assert_eq!(world.mover_push([0.0, 0.0, 0.0], [140.0, 0.0, 0.0], 36.25, 158.0), None);
+        assert_eq!(world.mover_push([120.0, 0.0, 0.0], [90.0, 0.0, 0.0], 36.25, 158.0), None);
+        // Starting within reach is allowed; an end point still within it is pushed out even going away
+        let to = world.mover_push([90.0, 0.0, 0.0], [80.0, 0.0, 0.0], 36.25, 158.0).unwrap();
+        assert!((to[0] - 63.25).abs() < 1e-3, "{to:?}");
+        // A wall no more than 61 over the feet is stepped over, and one above the height is passed under
+        assert_eq!(walled(61.0).mover_push([0.0, 0.0, 0.0], [80.0, 0.0, 0.0], 36.25, 158.0), None);
+        assert_eq!(world.mover_push([0.0, -400.0, 0.0], [80.0, -400.0, 0.0], 36.25, 158.0), None);
+    }
+
+    // The original's slope rule: a face of the ground's collision groups is a floor however steep,
+    // and so no wall; any other face is a floor where its normal points up 0.7754 or more and else a
+    // wall where it is steeper than 0.7954. Ours had a floor to 50 degrees and a wall past it.
+    #[test]
+    fn the_original_slopes_make_the_grounds_steep_faces_floors_and_other_steep_faces_walls() {
+        let mut world = CollisionWorld::flat_floor(0.0, 1000.0);
+        // A face rising `rise` a unit toward -z, 100 deep, from z = 0
+        let slope = |x: f32, rise: f32| {
+            let l = (1.0 + rise * rise).sqrt();
+            Tri { a: [x - 50.0, 0.0, 0.0], b: [x + 50.0, 0.0, 0.0], c: [x, 100.0 * rise, -100.0], n: [0.0, 1.0 / l, rise / l], off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 }
+        };
+        let steep = 55f32.to_radians().tan();
+        let first = world.tris.len();
+        // 45 degrees, not the ground's; 55 degrees, the ground's; a normal of 0.78, not the ground's
+        world.add_test_tris(vec![slope(100.0, 1.0), slope(300.0, steep), slope(500.0, 0.8023)]);
+        world.any_slope.resize(world.tris.len(), false);
+        world.any_slope[first + 1] = true;
+        let kinds = |w: &CollisionWorld| (first..first + 3).map(|i| (w.floor_face(i, &w.tris[i]), w.wall_face(i, &w.tris[i]))).collect::<Vec<_>>();
+        let ground = |w: &CollisionWorld, x: f32| w.ground_at(x, -50.0, 500.0).unwrap();
+        // Walking up the ground's 55 degrees from the flat floor in front of it
+        let climb = |w: &CollisionWorld| {
+            let mut p = Player { pos: [300.0, 0.0, 30.0], vel_y: 0.0, on_ground: true, crouched: false };
+            for _ in 0..15 {
+                w.step(&mut p, [0.0, -5.0], 1.0 / 60.0);
+            }
+            p.pos
+        };
+        assert!(!world.original_slopes());
+        assert_eq!(kinds(&world), [(true, false), (false, true), (true, false)]);
+        assert!((ground(&world, 100.0) - 50.0).abs() < 0.01 && ground(&world, 300.0) == 0.0);
+        assert_eq!(climb(&world)[1], 0.0, "climbed a wall");
+        world.set_original_slopes(true);
+        assert_eq!(kinds(&world), [(false, true), (true, false), (true, false)]);
+        assert!(ground(&world, 100.0) == 0.0 && (ground(&world, 300.0) - 50.0 * steep).abs() < 0.01);
+        assert!((ground(&world, 500.0) - 50.0 * 0.8023).abs() < 0.01);
+        let up = climb(&world);
+        assert!(up[2] < -30.0 && (up[1] - -up[2] * steep).abs() < 1.0, "stopped at {up:?}");
+    }
+
+    // rm13's snow slope beside a rock: walking down it from the hill, the player came into a hollow
+    // whose lower side (a face of the ground, 55 degrees) was a wall to our slope rule and no floor, and
+    // could not leave it downhill (the owner's runs, 2026-12-11). The ground's faces are floors however
+    // steep by the original's: the walk goes on down the hill, and every way downhill from the hollow
+    // leads out.
+    #[test]
+    fn the_rm13_hollow_beside_the_rock_is_walked_out_of_on_the_original_slopes() {
+        let path = "data/map/rm13/rm13.map";
+        if !Path::new(path).exists() { return; }
+        let mut sim = crate::net::setup::build_sim(&crate::net::proto::Setup { map: path.to_string(), ..crate::net::lab::demo_setup() }).unwrap();
+        let hollow = [33742.0, 33990.8, 28562.0];
+        sim.add_player(hollow);
+        // Walks from `from` toward `yaw` for `seconds`, and ends where
+        let walk = |sim: &mut crate::sim::Sim, from: V3, yaw: f32, seconds: f32| {
+            let y = sim.world.ground_at(from[0], from[2], from[1] + 61.0).unwrap();
+            sim.players[0].player = Player { pos: [from[0], y, from[2]], vel_y: 0.0, on_ground: true, crouched: false };
+            let input = crate::sim::Input { yaw: crate::sim::quantize(yaw), forward: true, ..Default::default() };
+            for _ in 0..(seconds / crate::sim::TICK) as usize {
+                sim.tick(&[input], crate::sim::TICK);
+            }
+            sim.players[0].player.pos
+        };
+        let flat = |a: V3, b: V3| (a[0] - b[0]).hypot(a[2] - b[2]);
+        // The way down the hill the owner came, on toward the foot of the slope
+        let hill = [34194.0, 34601.0, 27775.0];
+        let downhill = [0.0, 22.5, 45.0, 67.5];
+        assert!(!sim.world.original_slopes());
+        let end = walk(&mut sim, hill, 22.5, 8.0);
+        assert!(flat(end, hollow) < 100.0 && end[1] > 33950.0, "ours: came down to {end:?}, not into the hollow");
+        for yaw in downhill {
+            let end = walk(&mut sim, hollow, yaw, 3.0);
+            assert!(flat(end, hollow) < 20.0, "ours: left the hollow toward {yaw} to {end:?}");
+        }
+        sim.set_original_slopes(true);
+        let end = walk(&mut sim, hill, 22.5, 8.0);
+        assert!(end[2] > 29300.0 && end[1] < 33700.0, "came down only to {end:?}");
+        for yaw in downhill {
+            let end = walk(&mut sim, hollow, yaw, 3.0);
+            assert!(flat(end, hollow) > 500.0 && end[1] < hollow[1] - 100.0, "kept in the hollow toward {yaw}: {end:?}");
+        }
+    }
 
     #[test]
     fn body_distance_adds_heights_in_the_original_order() {
@@ -1481,6 +2632,22 @@ mod tests {
         let hi = (params.height - params.radius).max(lo);
         let expected = (0..3).map(|k| 180.5 - (feet[1] + lo + (hi - lo) * k as f32 / 2.0)).fold(f32::INFINITY, f32::min);
         assert_eq!(body_distance(&params, feet, false, &t).to_bits(), expected.to_bits());
+    }
+
+    // A face whose normal is missing is still a wall, its normal taken from its corners
+    #[test]
+    fn a_face_without_its_normal_still_collides() {
+        let path = Path::new("data/map/m00/citystreet_large.map");
+        if !path.exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
+        let level = map::read(path).unwrap();
+        let mut short = level.clone();
+        let faces = short.geometries.objects.iter_mut().flat_map(|o| o.object_datas.iter_mut()).map(|d| &mut d.faces).max_by_key(|f| f.normals.len()).unwrap();
+        faces.normals.truncate(2);
+        let count = |l: &map::Map| CollisionWorld::from_map(l, Params::default()).triangle_count();
+        assert_eq!(count(&short), count(&level));
     }
 
     #[test]
@@ -1616,6 +2783,125 @@ mod tests {
         assert_eq!(w.floor_rooms([29901.1, 33087.0, 40031.7]), vec![121], "a tread under 119's ceiling");
         assert_eq!(w.floor_rooms([29840.9, 33127.0, 39965.3]), vec![121], "a tread level with 119's ceiling");
         assert_eq!(w.floor_rooms([29700.0, 32767.0, 39700.0]), vec![119], "119's own floor");
+    }
+
+    // cl04's exterior (room 25) has a face that looks up at y 32582, under the whole house and over
+    // its cellar stairs (room 26), which the level does not list among the exterior's floors. With
+    // the list, the stairs under it are the floor there, and the listed grass outside still is.
+    #[test]
+    fn on_cl04_the_sheet_under_the_exterior_is_no_floor_with_the_floor_list() {
+        let path = Path::new("data/map/cl04/cl04.map");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let level = map::read(path).expect("cl04 loads");
+        let sht = crate::sht::read_with_planes(path, &level).expect("cl04's .sht");
+        let mut w = CollisionWorld::from_map(&level, Params::default());
+        w.set_listed_floors(&level, &sht);
+        // Over a step 125 under the landing
+        let (x, z) = (31785.0, 34339.0);
+        assert_eq!(w.ground_at(x, z, 32640.0), Some(32582.0), "every face that looks up a floor");
+        assert_eq!(w.floor_rooms([x, 32597.0, z]), vec![25]);
+        w.set_floor_list(true);
+        assert_eq!(w.ground_at(x, z, 32640.0), Some(32457.0));
+        assert_eq!(w.floor_rooms([x, 32467.0, z]), vec![26]);
+        assert_eq!(w.ground_at(31535.0, z, 32700.0), Some(32667.0), "the grass");
+        // Without the file's list nothing changes
+        let mut plain = CollisionWorld::from_map(&level, Params::default());
+        plain.set_floor_list(true);
+        assert_eq!(plain.ground_at(x, z, 32640.0), Some(32582.0));
+    }
+
+    /// A level, its world with the floor list read from its `.sht`, or None without the game data
+    fn listed_world(name: &str) -> Option<(map::Map, CollisionWorld)> {
+        let path = std::path::PathBuf::from(format!("data/map/{name}/{name}.map"));
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return None;
+        }
+        let level = map::read(&path).expect("the level loads");
+        let sht = crate::sht::read_with_planes(&path, &level).expect("its .sht");
+        let mut w = CollisionWorld::from_map(&level, Params::default());
+        w.set_listed_floors(&level, &sht);
+        Some((level, w))
+    }
+
+    // cl16's walkway in room 20 has an edge at x 21299.73 with nothing below it. A body walked along it
+    // at x 21299.6, a hair over, stood on no floor under the point, and fell for ever (the owner's
+    // watched man, 2026-12-14). With the edge held it keeps standing, as the original's refused
+    // move leaves it.
+    fn walk_the_cl16_edge(hold: bool) -> (f32, [f32; 3]) {
+        let (_, mut w) = listed_world("cl16").expect("cl16");
+        w.set_original_slopes(true);
+        w.set_floor_list(true);
+        w.set_edge_hold(hold);
+        let mut p = Player::new([21299.6, 32266.412, 32324.0]);
+        p.on_ground = true;
+        let mut lowest = f32::MAX;
+        for _ in 0..150 {
+            w.step(&mut p, [0.0, 7.0], 1.0 / 30.0);
+            lowest = lowest.min(p.pos[1]);
+        }
+        (lowest, p.pos)
+    }
+
+    #[test]
+    fn on_cl16_a_body_a_hair_off_the_walkways_edge_falls_without_the_hold() {
+        if !std::path::Path::new("data/map/cl16/cl16.map").exists() {
+            return;
+        }
+        let (lowest, _) = walk_the_cl16_edge(false);
+        assert!(lowest < 31000.0, "stayed at {lowest}");
+    }
+
+    #[test]
+    fn on_cl16_a_body_walking_the_walkways_edge_stays_on_it() {
+        if !std::path::Path::new("data/map/cl16/cl16.map").exists() {
+            return;
+        }
+        let (lowest, at) = walk_the_cl16_edge(true);
+        assert!(lowest > 32260.0, "fell to {lowest}");
+        assert!(at[2] > 33000.0, "stopped at {at:?}");
+    }
+
+    // sp02's snow south of its listed floors (room 100, below z 24000) is ground the level does not
+    // list: walking off the listed floor's edge onto it, a body is stopped at the edge, as the
+    // original refuses a move onto no listed floor; with every face a floor it walks on
+    #[test]
+    fn with_the_floor_list_a_body_walking_off_the_listed_floor_is_stopped_at_its_edge() {
+        let Some((_, mut w)) = listed_world("sp02") else { return };
+        let walk = |w: &CollisionWorld| {
+            let mut p = Player::new([32230.0, 33256.117, 24010.0]);
+            p.on_ground = true;
+            for _ in 0..120 {
+                w.step(&mut p, [0.0, -5.0], 1.0 / 60.0);
+            }
+            p.pos
+        };
+        let before = walk(&w);
+        assert!(before[2] < 23500.0, "walked on over the snow to {before:?}");
+        w.set_floor_list(true);
+        assert!(w.ground_at(32230.0, 23900.0, 33256.0 + 61.0).is_none(), "a floor under the snow");
+        let after = walk(&w);
+        assert!(after[2] > 23980.0 && after[2] <= 24010.0, "stopped at the edge, not at {after:?}");
+    }
+
+    // cl05's water (room 110, 05_water1) is no floor the level lists; its listed bottom is 70 under
+    // it. With the floor list on a body stands on the bottom.
+    #[test]
+    fn with_the_floor_list_water_over_a_listed_bottom_is_no_floor() {
+        let Some((level, mut w)) = listed_world("cl05") else { return };
+        let (x, z, top) = (28540.0, 35700.0, 32837.0 + 61.0);
+        let surface = w.ground_at(x, z, top).expect("the water");
+        let hit = w.raycast_hit([x, surface + 30.0, z], [0.0, -1.0, 0.0], 60.0).expect("the water's face");
+        assert_eq!(hit.material.and_then(|m| level.materials.materials.get(m)).map(|m| m.filename.as_str()), Some("05_water1.bmp"));
+        let room = hit.room.expect("the water's room");
+        assert!(w.floors_in(room, x, z).iter().any(|&y| (y - surface).abs() < 1.0));
+        w.set_floor_list(true);
+        let bottom = w.ground_at(x, z, top).expect("the bottom");
+        assert!(bottom < surface - 60.0 && bottom > surface - 80.0, "the bottom at {bottom}, the water at {surface}");
+        assert!(!w.floors_in(room, x, z).iter().any(|&y| (y - surface).abs() < 1.0), "the water still a floor of room {room}");
     }
 
     // rm02's deck is in two rooms with no portal between them, the deck (100) and the ship's
@@ -1876,7 +3162,10 @@ mod tests {
 
     #[test]
     fn glass_stops_bullets_until_it_breaks() {
-        let level = map::read(Path::new("data/map/m00/citystreet_large.map")).unwrap();
+        let Ok(level) = map::read(Path::new("data/map/m00/citystreet_large.map")) else {
+            eprintln!("SKIPPED: no data/map/m00/citystreet_large.map");
+            return;
+        };
         let mut w = CollisionWorld::from_map(&level, Params::default());
         let shoot = |w: &CollisionWorld| w.raycast([32267.0, 33467.0, 34850.0], [0.0, 0.0, -1.0], 2000.0);
         // The glass is 123 units ahead, and the player is stopped by it too
@@ -1889,7 +3178,10 @@ mod tests {
 
     #[test]
     fn a_broken_high_window_still_has_a_sill() {
-        let level = map::read(Path::new("data/map/m00/citystreet_large.map")).unwrap();
+        let Ok(level) = map::read(Path::new("data/map/m00/citystreet_large.map")) else {
+            eprintln!("SKIPPED: no data/map/m00/citystreet_large.map");
+            return;
+        };
         let mut world = CollisionWorld::from_map(&level, Params::default());
         let pane = world.groups.iter().position(|(name, _)| name == "02_glass").unwrap();
         let mut body = Player::new([32267.0, 33317.0, 34850.0]);
@@ -2200,4 +3492,215 @@ mod tests {
         w.add_test_tris(vec![tri(a, b, c), tri(a, c, d)]);
         assert!(w.climb_target(&standing(30.0), [0.0, 1.0]).is_none());
     }
+
+    #[test]
+    fn the_ledge_finder_takes_a_floor_two_radii_ahead_within_reach_and_a_clear_sweep() {
+        // A floor 72.5 ahead (two radii of 36.25), 157.5 over the feet
+        let w = step_world(157.5, true);
+        let (floor, h) = w.ledge_ahead([0.0, 0.0, 0.0], [0.0, 1.0], 36.25, 0.0).expect("a ledge");
+        assert_eq!((floor, h), (157.5, 157.5));
+        // Any floor will do, not only the top of a wall: a floor with no wall under it, 100 high
+        let mut free = CollisionWorld::flat_floor(0.0, 500.0);
+        let tri = |a, b, c| Tri { a, b, c, n: [0.0, 1.0, 0.0], off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 };
+        let (a, b, c, d) = ([-200.0, 100.0, 50.0], [200.0, 100.0, 50.0], [200.0, 100.0, 300.0], [-200.0, 100.0, 300.0]);
+        free.add_test_tris(vec![tri(a, c, b), tri(a, d, c)]);
+        assert_eq!(free.ledge_ahead([0.0, 0.0, 0.0], [0.0, 1.0], 36.25, 0.0).map(|l| l.1), Some(100.0));
+        // The floor is looked for at the spot ahead only: from the side, or facing away, it is not there
+        assert!(w.ledge_ahead([0.0, 0.0, 0.0], [0.0, -1.0], 36.25, 0.0).is_none());
+        assert!(w.ledge_ahead([0.0, 0.0, -200.0], [0.0, 1.0], 36.25, 0.0).is_none(), "the spot ahead is on the low floor");
+        // A wall across the sweep at the ledge's height: refused
+        let mut blocked = step_world(157.5, true);
+        blocked.add_wall(40.0, 400.0, 200.0);
+        assert!(blocked.ledge_ahead([0.0, 0.0, 0.0], [0.0, 1.0], 36.25, 0.0).is_none());
+        // A wall no more than a step over the ledge does not stop the sweep
+        let mut low = step_world(157.5, true);
+        low.add_wall(40.0, 157.5 + 60.0, 200.0);
+        assert!(low.ledge_ahead([0.0, 0.0, 0.0], [0.0, 1.0], 36.25, 0.0).is_some());
+    }
+
+    #[test]
+    fn the_ledge_finder_takes_from_a_step_to_under_175_over_the_feet() {
+        let at = |h: f32| step_world(h, true).ledge_ahead([0.0, 0.0, 0.0], [0.0, 1.0], 36.25, 0.0).map(|l| l.1);
+        assert_eq!(at(60.9), None);
+        // 61 is found and then no band has it: nothing starts (`ledge::Band`)
+        assert_eq!(at(61.0), Some(61.0));
+        assert_eq!(crate::ledge::Band::of(61.0, false), None);
+        assert_eq!(at(174.9), Some(174.9));
+        assert_eq!(at(175.0), None);
+        assert_eq!(at(180.0), None);
+    }
+
+    #[test]
+    fn the_ledge_is_measured_from_ten_below_the_feet() {
+        let at = |floor: f32| step_world(floor, true).ledge_ahead([0.0, 0.0, 0.0], [0.0, 1.0], 36.25, 10.0).map(|l| l.1);
+        // 51 over the feet is 61 over the point, a knee-high ledge; 50 is not
+        assert_eq!(at(50.9), None);
+        assert_eq!(at(51.0), Some(61.0));
+        // The Mint dock: 120 over the feet is 130 over the point
+        assert_eq!(at(120.0), Some(130.0));
+        // 165 over the feet is 175 over the point: out of reach
+        assert_eq!(at(164.9).map(|h| h > 174.8), Some(true));
+        assert_eq!(at(165.0), None);
+    }
+
+    /// A level's world and the number of its door `name`, as `doors` counts them; None without
+    /// the game's data
+    fn door_in(map: &str, name: &str) -> Option<(map::Map, CollisionWorld, usize)> {
+        let path = Path::new(map);
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return None;
+        }
+        let level = map::read(path).expect("the level loads");
+        let world = CollisionWorld::from_map(&level, Params::default());
+        let i = world.doors().position(|d| d.name == name).unwrap_or_else(|| panic!("{map}: no door {name}"));
+        Some((level, world, i))
+    }
+
+    /// What a bullet strikes first on a ray at the middle of door `i`'s shut leaf from `back` off
+    /// its face: from the side where it strikes the leaf, if either does
+    fn at_leaf(world: &CollisionWorld, i: usize, back: f32) -> Option<RayHit> {
+        let d = world.doors().nth(i).unwrap().clone();
+        let (c, n) = (d.center(0.0), d.normal());
+        let mut first = None;
+        for side in [1.0, -1.0] {
+            let eye = [c[0] - n[0] * back * side, c[1], c[2] - n[2] * back * side];
+            let dir = [n[0] * side, n[1] * side, n[2] * side];
+            let hit = world.bullet_hit(eye, dir, 2.0 * back);
+            if hit.is_some_and(|h| h.door == Some(i)) {
+                return hit;
+            }
+            first.get_or_insert(hit);
+        }
+        first.flatten()
+    }
+
+    // One door of each penetration type in the game's levels (the first of each in the census,
+    // door::tests::door_census): each is struck as a door, and has its type's resistance
+    #[test]
+    fn a_door_of_each_penetration_type_is_struck_with_its_resistance() {
+        let doors = [
+            ("data/map/bt07/BT07.map", "101_dooroak02", 0.0),
+            ("data/map/Cl03/cl03.map", "601_door1", 800.0),
+            ("data/map/Cl02/cl02.map", "112_doormain01", 325.0),
+            ("data/map/BT02/bt02.map", "102_door02", 400.0),
+            ("data/map/BT02/bt02.map", "105_door02", 300.0),
+            ("data/map/CL08/cl08.map", "02_door2", 1000.0),
+            ("data/map/cl04/cl04.map", "03_door01", 500.0),
+            ("data/map/ZM02/zm02.map", "01_doorfront", 400.0),
+        ];
+        for (map, name, resistance) in doors {
+            let Some((_, world, i)) = door_in(map, name) else { continue };
+            assert_eq!(world.doors().nth(i).unwrap().resistance, resistance, "{map} {name}");
+            let hit = at_leaf(&world, i, 60.0);
+            assert_eq!(hit.and_then(|h| h.door), Some(i), "{map} {name}: {hit:?}");
+        }
+        // solidThinMetal: BT03's glass door, which has no body for rays (below)
+        if let Some((_, world, i)) = door_in("data/map/BT03/BT03.map", "408_doorglass1") {
+            assert_eq!(world.doors().nth(i).unwrap().resistance, 700.0);
+        }
+    }
+
+    // BT03's glass doors are "none" to rays: bullets and sight go through them shut, while the
+    // body is still stopped
+    #[test]
+    fn a_door_with_no_ray_body_lets_bullets_and_sight_through() {
+        let Some((_, world, i)) = door_in("data/map/BT03/BT03.map", "408_doorglass1") else { return };
+        let d = world.doors().nth(i).unwrap().clone();
+        assert_eq!(d.ray_body, crate::door::RayBody::None);
+        let hit = at_leaf(&world, i, 60.0);
+        assert_ne!(hit.and_then(|h| h.door), Some(i), "{hit:?}");
+        let (c, n) = (d.center(0.0), d.normal());
+        let eye = [c[0] - n[0] * 60.0, c[1], c[2] - n[2] * 60.0];
+        assert!(world.sight_hit_in(eye, n, 120.0, &d.rooms).is_none_or(|h| h.door != Some(i)));
+        let feet = [c[0], c[1] - 60.0, c[2]];
+        assert!(world.door_clearance(&Player::new(feet), i) < 0.0, "the leaf still stops the body");
+    }
+
+    // BT02's paper doors are boxes to rays: their texture's gunpass plays no part
+    #[test]
+    fn a_box_door_ignores_its_textures_gunpass() {
+        let Some((level, world, i)) = door_in("data/map/BT02/bt02.map", "415_door04") else { return };
+        let hit = at_leaf(&world, i, 60.0).expect("the leaf");
+        assert_eq!(hit.door, Some(i));
+        let material = hit.material.expect("its material");
+        assert!(level.materials.materials[material].filename.eq_ignore_ascii_case("sp10f_door_pagode.tga"), "{}", level.materials.materials[material].filename);
+        assert_ne!(world.passes[material] & BULLETS, 0, "the texture is gunpass");
+    }
+
+    // A polygon door's faces let through what their texture does: made gunpass, the leaf passes
+    // bullets, which a box door would stop
+    #[test]
+    fn a_polygon_door_lets_through_what_its_texture_does() {
+        let Some((_, mut world, i)) = door_in("data/map/cl04/cl04.map", "03_door01") else { return };
+        assert_eq!(world.doors[i].door.ray_body, crate::door::RayBody::Polygon);
+        let range = world.doors[i].range.clone();
+        let texture = world.passes.get(world.tris[range.start].material).copied().unwrap_or(0);
+        assert_eq!(world.door_passes(range.start) & BULLETS, texture & BULLETS);
+        for t in &mut world.tris[range.clone()] {
+            t.passes = BULLETS;
+        }
+        assert_ne!(at_leaf(&world, i, 60.0).and_then(|h| h.door), Some(i));
+        world.doors[i].door.ray_body = crate::door::RayBody::Box;
+        assert_eq!(at_leaf(&world, i, 60.0).and_then(|h| h.door), Some(i));
+    }
+
+    // While a bullet flies on from a leaf it went through, the leaf does not stop it again
+    #[test]
+    fn a_leaf_switched_off_for_rays_lets_them_through_and_back_on_stops_them() {
+        let Some((_, mut world, i)) = door_in("data/map/BT02/bt02.map", "415_door04") else { return };
+        world.set_door_ray(i, false);
+        assert_ne!(at_leaf(&world, i, 60.0).and_then(|h| h.door), Some(i));
+        world.set_door_ray(i, true);
+        assert_eq!(at_leaf(&world, i, 60.0).and_then(|h| h.door), Some(i));
+    }
+
+    // A body whose cylinder a box cuts (a terrorist left inside a crate) is named with the faces
+    // it overlaps; one that stands clear, beside a wall or on a floor, overlaps nothing
+    #[test]
+    fn a_body_inside_a_box_overlaps_its_faces_and_a_clear_one_none() {
+        let world = CollisionWorld::floor_with_boxes(0.0, 2000.0, &[([-150.0, 0.0, -150.0], [150.0, 120.0, 150.0])]);
+        let (radius, height) = (25.0, 180.0);
+        // 2 units inside the box's front face
+        let inside = world.body_overlap([0.0, 0.0, 148.0], height, radius);
+        assert!(!inside.is_empty(), "a body 2 units inside the face overlaps it");
+        assert!(inside.iter().all(|f| f.gap < radius), "{inside:?}");
+        // Standing on the floor, far from the box
+        assert!(world.body_overlap([800.0, 0.0, 800.0], height, radius).is_empty());
+        // Beside the box, its side 2 units beyond the body's radius
+        assert!(world.body_overlap([0.0, 0.0, 150.0 + radius + 2.0], height, radius).is_empty());
+    }
+
+    // A crate in a room the current solid set leaves out still counts: its faces are named and
+    // marked culled, the way the walk-through happens (review C1)
+    #[test]
+    fn a_body_inside_a_crate_of_a_culled_room_is_still_found_and_marked_culled() {
+        let mut world = CollisionWorld::floor_with_room_boxes(0.0, 2000.0, &[([-150.0, 0.0, -150.0], [150.0, 120.0, 150.0], Some(42))]);
+        world.set_active_rooms(Some(&[1]));
+        let faces = world.body_overlap([0.0, 0.0, 148.0], 180.0, 30.0);
+        assert!(!faces.is_empty());
+        assert!(faces.iter().all(|f| f.culled && f.room == Some(42)), "{faces:?}");
+        world.set_active_rooms(None);
+        assert!(world.body_overlap([0.0, 0.0, 148.0], 180.0, 30.0).iter().all(|f| !f.culled));
+    }
+
+    // The body is a cylinder from step height to its top: a thin face cutting it between two
+    // heights is found, a face above the head or a riser a body steps over is not (review I1)
+    #[test]
+    fn the_body_cylinder_is_tested_exactly_between_step_height_and_its_top() {
+        let tri = |a, b, c| Tri { a, b, c, n: [1.0, 0.0, 0.0], off: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 };
+        let band = |x: f32, y0: f32, y1: f32| vec![tri([x, y0, -50.0], [x, y0, 50.0], [x, y1, 50.0]), tri([x, y0, -50.0], [x, y1, 50.0], [x, y1, -50.0])];
+        let mut thin = CollisionWorld::flat_floor(0.0, 2000.0);
+        thin.add_test_tris(band(29.9, 64.0, 66.0));
+        assert_eq!(thin.body_overlap([0.0; 3], 180.0, 30.0).len(), 2, "a thin band at 29.9 cuts a body of radius 30");
+        let mut above = CollisionWorld::flat_floor(0.0, 2000.0);
+        above.add_test_tris(band(0.0, 200.0, 220.0));
+        assert!(above.body_overlap([0.0; 3], 180.0, 30.0).is_empty(), "a face above the head is not in the body");
+        let mut riser = CollisionWorld::flat_floor(0.0, 2000.0);
+        riser.add_wall(10.0, 50.0, 100.0);
+        assert!(riser.body_overlap([0.0; 3], 180.0, 30.0).is_empty(), "a riser lower than a step is stepped over");
+    }
 }
+
+
+

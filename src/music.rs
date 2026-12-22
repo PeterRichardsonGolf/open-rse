@@ -35,6 +35,8 @@ pub const MENU_TRACK: u32 = 2;
 pub const WON_TRACK: u32 = 5;
 /// The debrief's track when the mission is lost, played once
 pub const LOST_TRACK: u32 = 4;
+/// The debrief's track when the mission is won and nobody is incapacitated or dead
+pub const WON_CLEAN_TRACK: u32 = 3;
 /// The tracks of planning and the loading screen, one of them over and over
 pub const PLANNING_TRACKS: [u32; 6] = [9, 10, 11, 12, 13, 14];
 /// The two tracks the original keeps for its game (it plays one to try the music setting)
@@ -56,7 +58,7 @@ pub enum MissionMusic {
 }
 
 /// The names of the `music_mission` setting's values, in order
-pub const MISSION_MUSIC_NAMES: [&str; 2] = ["par", "plus"];
+pub const MISSION_MUSIC_NAMES: [&str; 2] = ["original", "soundtrack"];
 
 impl MissionMusic {
     pub fn from_index(i: usize) -> MissionMusic {
@@ -67,7 +69,10 @@ impl MissionMusic {
 /// How a mission ended, for the music of its debrief
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
+    /// Won, with someone incapacitated or dead
     Won,
+    /// Won with nobody incapacitated or dead
+    WonClean,
     Lost,
 }
 
@@ -75,6 +80,7 @@ pub enum End {
 pub fn end_track(end: End) -> u32 {
     match end {
         End::Won => WON_TRACK,
+        End::WonClean => WON_CLEAN_TRACK,
         End::Lost => LOST_TRACK,
     }
 }
@@ -94,11 +100,11 @@ fn track_name(file: &str) -> Option<(u32, bool)> {
 /// The tracks in a folder, by number; where a number is both an OGG and a WAV the OGG is the one
 pub fn scan(dir: &Path) -> Vec<Track> {
     let mut found: HashMap<u32, (bool, PathBuf)> = HashMap::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    for e in rd.flatten() {
-        let Some((number, ogg)) = track_name(&e.file_name().to_string_lossy()) else { continue };
+    // The first folder of the search path to have a track number keeps it, but an OGG beats a WAV
+    for path in crate::gamedata::files(dir) {
+        let Some((number, ogg)) = path.file_name().and_then(|n| track_name(&n.to_string_lossy())) else { continue };
         if found.get(&number).is_none_or(|(had_ogg, _)| ogg && !had_ogg) {
-            found.insert(number, (ogg, e.path()));
+            found.insert(number, (ogg, path));
         }
     }
     let mut tracks: Vec<Track> = found.into_iter().map(|(number, (_, path))| Track { number, path }).collect();
@@ -111,9 +117,15 @@ pub const CD_FOLDERS: [&str; 2] = ["music", "data/music"];
 /// The folder of the action music
 pub const ACTION_FOLDER: &str = "data/sound/music";
 
+// A folder under the game's root. The engine's own (the current folder) gives the bare name, so a
+// data/ folder is read through the search path with the mods' folders in it
+fn under(root: &Path, folder: &str) -> PathBuf {
+    if root.as_os_str().is_empty() || root == Path::new(".") { PathBuf::from(folder) } else { root.join(folder) }
+}
+
 /// The first of `CD_FOLDERS` (under `root`) that has any tracks, and its tracks
 pub fn find_cd(root: &Path) -> Option<(PathBuf, Vec<Track>)> {
-    CD_FOLDERS.iter().map(|f| root.join(f)).find_map(|dir| {
+    CD_FOLDERS.iter().map(|f| under(root, f)).find_map(|dir| {
         let tracks = scan(&dir);
         (!tracks.is_empty()).then_some((dir, tracks))
     })
@@ -121,7 +133,14 @@ pub fn find_cd(root: &Path) -> Option<(PathBuf, Vec<Track>)> {
 
 /// The action music there is under `root`: the `ACTION_TRACKS` of `ACTION_FOLDER`
 pub fn find_action(root: &Path) -> Vec<Track> {
-    scan(&root.join(ACTION_FOLDER)).into_iter().filter(|t| ACTION_TRACKS.contains(&t.number)).collect()
+    find_action_in(root, &crate::exe_tables::current())
+}
+
+/// `find_action` with the program's tables given
+pub fn find_action_in(root: &Path, exe: &crate::exe_tables::ExeTables) -> Vec<Track> {
+    // The engine's own folder (the current one) is the search path's data/; another is read as it is
+    let wanted = exe.action_tracks();
+    scan(&under(root, ACTION_FOLDER)).into_iter().filter(|t| wanted.contains(&t.number)).collect()
 }
 
 /// The map's name from its path: `data/map/cl01/cl01.map` is `cl01`
@@ -205,7 +224,8 @@ impl Action {
         if self.spent || self.at.is_some_and(|at| now - at < ACTION_GAP) {
             return None;
         }
-        let pool: Vec<&Track> = tracks.iter().filter(|t| ACTION_TRACKS.contains(&t.number)).collect();
+        let wanted = crate::exe_tables::current().action_tracks();
+        let pool: Vec<&Track> = tracks.iter().filter(|t| wanted.contains(&t.number)).collect();
         let fresh: Vec<&Track> = pool.iter().copied().filter(|t| Some(t.number) != self.last).collect();
         let pool = if fresh.is_empty() { pool } else { fresh };
         if pool.is_empty() {
@@ -252,7 +272,12 @@ mod tests {
         assert_eq!(MissionMusic::from_index(0), MissionMusic::Par);
         assert_eq!(MissionMusic::from_index(1), MissionMusic::Plus);
         assert_eq!(MissionMusic::from_index(7), MissionMusic::Par);
-        assert_eq!(MISSION_MUSIC_NAMES[0], "par");
+        assert_eq!(MISSION_MUSIC_NAMES, ["original", "soundtrack"]);
+    }
+
+    #[test]
+    fn a_win_with_nobody_down_plays_track_three() {
+        assert_eq!((end_track(End::WonClean), end_track(End::Won), end_track(End::Lost)), (3, 5, 4));
     }
 
     #[test]
@@ -469,7 +494,20 @@ mod tests {
             eprintln!("SKIPPED: no {ACTION_FOLDER}");
             return;
         }
-        let found = find_action(Path::new("."));
+        let found = find_action_in(Path::new("."), &crate::exe_tables::ExeTables::none_for(true));
         assert_eq!(found.iter().map(|t| t.number).collect::<Vec<_>>(), ACTION_TRACKS.to_vec());
+    }
+
+    #[test]
+    fn the_programs_own_sting_range_picks_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(ACTION_FOLDER);
+        std::fs::create_dir_all(&folder).unwrap();
+        for n in [31, 40, 41, 42] {
+            std::fs::write(folder.join(format!("track{n}.wav")), b"").unwrap();
+        }
+        let t = crate::exe_tables::ExeTables::parse("[music]\nsting = [40, 41]\n").unwrap();
+        let found: Vec<u32> = find_action_in(dir.path(), &t).iter().map(|t| t.number).collect();
+        assert_eq!(found, vec![40, 41]);
     }
 }

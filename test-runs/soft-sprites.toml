@@ -1,0 +1,35 @@
+id = "soft-sprites"
+feature = "Flares and light sprites under the level's light"
+
+# The level's light is baked into every surface, and the soft sprites (blended by their texture's
+# alpha: shadows, stains, water, flares and light beams with no glow of their own) now take it too,
+# where they were drawn at full brightness before. The flares below have no glow in their level's
+# file, so they are dimmed by the light around them. Hold each against the same view in the
+# retail game: a flare that is much dimmer than retail is the thing to report.
+
+[[test]]
+id = "ew03-chandelier-flares"
+rev = 1
+title = "Chandelier flares in the hall"
+check = ["The flares round the chandeliers as bright as retail", "No dark box or square round a flare"]
+covers = ["src/blastlight.rs", "src/render/effects.rs", "src/lighting.rs", "src/textures.rs"]
+level = "ew03"
+steps = ["terrorists none", "pos 31490,32767,33150 0", "wait 0.5", "look 31477,33045,33437", "wait 1"]
+
+[[test]]
+id = "ew03-candle-flares"
+rev = 1
+title = "Candle flares on the chandeliers by the stairs"
+check = ["The candle flares as bright as retail", "No dark box or square round a flare"]
+covers = ["src/blastlight.rs", "src/render/effects.rs", "src/lighting.rs", "src/textures.rs"]
+level = "ew03"
+steps = ["terrorists none", "pos 30700,33167,32867 270", "wait 0.5", "look 30917,33300,33102", "wait 1"]
+
+[[test]]
+id = "t01-range-lights"
+rev = 1
+title = "The lights over the range targets"
+check = ["The lights over the targets as bright as retail", "No dark box or square round a light"]
+covers = ["src/blastlight.rs", "src/render/effects.rs", "src/lighting.rs", "src/textures.rs"]
+level = "t01"
+steps = ["terrorists none", "pos 33400,32767,33350 270", "wait 0.5", "look 34400,32900,33350", "wait 1"]

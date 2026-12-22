@@ -52,13 +52,17 @@ Every line is one JSON object with `"event"`. Those with a time have `"t"`.
 ### `shot`: every bullet fired (a shotgun's pellets each)
 
 `from` is the eye the bullet left, `dir` a unit vector. `hits` is what it met, in order of flight: a pane
-of glass it broke and went through (`glass`), then the end of it: the level (`wall`, with the material file
+of glass it broke and went through (`glass`), a door's leaf it went through (`door`, with the door's name, the
+leaf's material and the energy it kept, `left`), then the end of it: the level (`wall`, with the material file
 and the surface the effects use), a person (`actor`, with the body part), or nothing in range (`miss`, the only entry).
+Every `dist` is from `from`, through any doors; only the last entry is where the bullet stopped. A shot through a
+door also lists that doorway in its line's `passed`, shut (`open` 0.00).
 
 ```json
 {"t":1.40,"event":"shot","shooter":"p0","from":[24140,32833,31925],"dir":[-0.002,-0.103,0.995],"weapon":"pw_mp10sd","hits":[{"kind":"actor","id":"n2","part":"Abdomen","dist":694}]}
 {"t":1.88,"event":"shot","shooter":"p0","from":[24140,32833,31925],"dir":[0.003,0.002,1.000],"weapon":"pw_mp10sd","hits":[{"kind":"wall","at":[24154,32843,36087],"material":"brickwall2.bmp","surface":"Concrete","dist":4162}]}
 {"t":4.10,"event":"shot","shooter":"n4","from":[...],"dir":[...],"weapon":"tw_uzi","hits":[{"kind":"glass","pane":"glass_12","at":[...]},{"kind":"wall","at":[...],"material":"brickwall2.bmp","surface":"Concrete","dist":850}]}
+{"t":1.60,"event":"shot","shooter":"p0","from":[35482,32884,32889],"dir":[1.000,0.000,0.000],"weapon":"pw_m4","hits":[{"kind":"door","name":"415_door04","at":[35626,32884,32889],"material":"sp10f_door_pagode.tga","left":340,"dist":144},{"kind":"actor","id":"n0","part":"Torso","dist":220}]}
 ```
 
 ### `hit`: a bullet (or a blast) struck a person
@@ -80,6 +84,28 @@ and the surface the effects use), a person (`actor`, with the body part), or not
 {"t":1.65,"event":"kill","killer":"p0","victim":"n2","weapon":"pw_mp10sd","distance":697,"part":"Abdomen","effect":"Incapacitated","cause":"Shot"}
 ```
 
+### The line a bullet was fired along (`shot`, `hit`, `kill`)
+
+A bullet's `shot`, and the `hit` and `kill` it makes, end with the line it was fired along and how its
+shooter came to fire it, so that "how did he see me" can be answered from the record. A blast's `hit` and
+`kill` have none of these. They are worked out only when the record is kept (none with `--no-telemetry`).
+
+| field | what |
+| --- | --- |
+| `eye` | the shooter's eye, where the bullet left (a `shot`'s `from`) |
+| `aimed_at` | whom a terrorist was after: its target (`p` id) or the hostage it hunts (`n` id); null for an operative, or a terrorist with none |
+| `chest` | the chest of `aimed_at` (a `shot`), or of the victim (a `hit`, a `kill`); null when there is none |
+| `alertness`, `awareness` | a terrorist's alertness (`Bored`, `Ready`, `Alert`) and awareness (0 to 2); null for an operative |
+| `knows` | how a terrorist had `aimed_at`: `seen` or `glimpsed`, what its own sight test said of them that tick; else, from what it knows of them, `remembered` (seen or shot at before) or `heard`. That last mapping is ours, for the record, not the original's. Null for an operative. A terrorist fires only on one it sees, so a shot says `seen` |
+| `sight` | with `sight_test` `ai`: a terrorist's own sight test of `aimed_at` that tick, carried over, not made again (its view cone and range, then the line to the chest or the head, with each one's rooms): `clear`, `blocked` (in view, but a face, a door leaf, smoke or for a bullet unbroken glass is in the way), or `out of view`. A hit or a kill on someone else (one standing in the line) still gives the test of `aimed_at`. With `sight_test` `chest`: for a player's bullet, which no sight test fires, the record tests the line from `eye` to the victim's chest the terrorists' way, without cone or range: `clear`, `blocked` or `smoke`. Null when neither ran |
+| `sight_test` | whose test `sight` is: `ai` or `chest` (above) |
+| `passed` | what the bullet went through before it stopped, nearest first: a face bullets pass (`{"kind":"face","material":...,"dist":...}`, a chain fence or foliage) or the doorway of a door (`{"kind":"door","name":...,"open":0..1,"dist":...}`, 1 open). A door is listed whenever the line crosses its doorway before the bullet stopped, a shut one too (`open` 0.00): listed is not passed through; what stopped the bullet is in `hits`. Panes it broke are in `hits` |
+| `end` | where it stopped: the face or the body it struck; null when it met nothing |
+
+```json
+{"t":463.50,"event":"shot","shooter":"n16","from":[32663,32835,31294],"dir":[0.992,-0.005,0.125],"weapon":"tw_ak47","hits":[{"kind":"actor","id":"p1","part":"Torso","dist":4577}],"eye":[32663,32835,31294],"aimed_at":"p1","chest":[37227,32784,31847],"alertness":"Alert","awareness":2,"knows":"seen","sight":"clear","sight_test":"ai","passed":[{"kind":"door","name":"11_doorGate02","open":1.00,"dist":4054}],"end":[37204,32812,31866]}
+```
+
 ### `roster`: every actor, once a second of game time
 
 ```json
@@ -90,7 +116,7 @@ A row of a living actor:
 
 ```json
 {"id":"n4","kind":"terrorist","team":4,"side":"enemy","ai":"plan","state":"alive","pos":[26940,32767,32991],"room":102,"hp":100,
- "plan":"main","step":"4:Move","order":"hold","stance":"stand","weapon":"tw_uzi","ammo":[32,96],"target":null,"alertness":"Bored","awareness":0}
+ "plan":"main","step":"4:Move","order":"hold","stance":"stand","weapon":"tw_uzi","ammo":[32,96],"target":null,"alertness":"Bored","awareness":0,"mode":"defend"}
 {"id":"p2","kind":"operative","team":0,"side":"friend","ai":"squad","state":"alive","pos":[24036,32668,31865],"room":0,"hp":100,
  "plan":"team 0","step":"hold","order":"hold Waiting","stance":"stand","weapon":"pw_mp10sd","ammo":[30,150],"target":"n5","alertness":null,"awareness":null}
 ```
@@ -112,6 +138,7 @@ A dead actor's row is short: `id`, `kind`, `team`, `side`, `ai`, `state:"dead"`,
 | `weapon`, `ammo` | the weapon file's name; `[rounds in the magazine, rounds in reserve]` |
 | `target` | the actor it is fighting or following: a teammate's terrorist, a terrorist's player (or the hostage it fires on), a following hostage's operative |
 | `alertness`, `awareness` | a terrorist's: `Bored`/`Ready`/`Alert`, and 0 none, 1 suspicious, 2 aware |
+| `mode` | a terrorist's ROE mode, by its word: `investigate`, `defend`, `advance`, `terroristescort` (a hunt's terrorist: its team's drawn `defend` or `investigate`). Only on a living terrorist's row, last |
 
 ### The AI events
 
@@ -122,6 +149,22 @@ These were there before and are still written: `member_death`, `first_contact`, 
   `why` is `death` (the player fell and the next living operative took over) or `switch` (the player
   chose to); `team` is the team the player is on afterwards. A switch to another team has `from` and `to`
   in different teams (the roster says which).
+- `contact`, only with the console setting `tactical_maps` on: a change in a team's record of what its
+  members sensed. `{"t":..,"event":"contact","team":1,"what":"new","contact":3,"npc":"n4","by":"p2","how":"seen","at":[..]}`.
+  `what` is `new` (a contact first sensed, or sensed again after it was lost), `lost` (unsensed for half a
+  second), `shot_at` (`by` was shot at from `at`'s direction), `man_down` (`by` fell at `at`) or `forgot`
+  (too old, or pushed out by a newer one; `at` where it was last). `npc` is the terrorist only for a
+  contact a member saw (one heard or shot from is never named), `by` the operative, `how` `seen`, `heard`
+  or `shot_from` for `new`; the rest are `null` where they do not apply. `at` is a floor point: a seen
+  terrorist's feet; a sound at the middle of the 4 m (400-unit) square it came from, on the floor under the
+  sound (only a hint: the square's middle may be in another room or a wall; the record keeps the room);
+  a shot at the floor under where the line back toward it meets a wall. A team hears only sounds no
+  operative made (no operative's shot, door, grenade, broken pane or a cry their bullet caused).
+- `behaviour`, only with the console setting `rainbow_ai elite`: an elite operative's legs changed what
+  they do. `{"t":..,"event":"behaviour","slot":"p2","what":"take_cover"}`. `what` is `follow` (his place in
+  the file, or the team's order), `entry` (a room entry), `take_cover`, `evade` (out of a line of fire or
+  away from a grenade) or `cover_mate` (covering a teammate who is down or crossing). His gun is not in it:
+  it fights over whatever his legs do.
 - `round`: `{"t":..,"event":"round","what":"new"}`, a round restarted (`new`), opened to count (`open`), or
   decided (`close`). A game played alone has none.
 - `mission_end`: `{"t":..,"event":"mission_end","outcome":"complete","seconds":1,"terrorists_left":0,"hostages_out":0,"hostages_dead":0,"failure":null}`;
@@ -150,7 +193,7 @@ we know for what drives an actor, so the roster says `ai`.
 | hostage | an npc without a mind, role `Hostage` (`Care` says what it is doing) | `kind":"hostage"`, `ai":"hostage"` |
 | team (a plan's team number) | `Squad` (the player's team, and `others`), `Mind::team` | `team` |
 | plan, plan step | `TeamState::plan` / `Running` (operatives); `Mind::plan()` / `Mind::step` (terrorists) | `plan`, `step` |
-| ROE (mode, speed) | `TeamState::mode`, `speed`; the plan's `roe` | not in the roster; the `teams` lines of live.json |
+| ROE (mode, speed) | `TeamState::mode`, `speed`; the plan's `roe`; a terrorist's `Mind::roe` | a terrorist's `mode`; the operatives' in the `teams` lines of live.json |
 | alertness | `Mind::alertness` | `alertness` |
 | awareness (0 to 2) | `Mind::awareness` | `awareness` |
 | TargetActor / FollowActor | `Mind::target`, `prey`; `Member::target()`; a hostage's `Care::Following` | `target` |

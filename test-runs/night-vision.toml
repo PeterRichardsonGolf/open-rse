@@ -1,42 +1,56 @@
 # Night vision as the original draws it: the 3D view only, in the green channel alone, drawn fullbright
 # (no baked light) and with no distance fog, so the textures show to the far wall. No grain, no dark
-# corners. Key 5 turns it on and off. Its fade time is the original's, which its options set and
-# we could not read, so it comes on at once. The characters, the dead and the grenades in the air are drawn fullbright too (no room light, no shadows). The sky is still as without it.
+# corners. Key 5 turns it on and off, and it fades in and out over 1 s in a straight line (the
+# original's). What the fade does to the sky is not known. The characters, the dead and the grenades in the air are drawn fullbright too (no room light, no shadows). The sky is still as without it.
 id = "night-vision"
 feature = "Night vision"
 
 [[test]]
 id = "far-wall"
-rev = 1
+rev = 2
 title = "Night vision: the mansion's far wall"
 check = ["Only green: bright plaster, dark ivy, every texture sharp", "No fog and no speckle; the far hill still has detail"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/lighting.rs", "src/overlay.rs"]
 level = "cl11"
 steps = ["terrorists none", "pos 34257,32800,32502 135", "god on", "wait 1", "key 5 down", "wait 0.1", "key 5 up", "wait 1"]
 expect = ["no_stuck"]
 
 [[test]]
 id = "lamp-close"
-rev = 1
+rev = 2
 title = "Night vision: a lamp up close"
 check = ["The lamp, table and door are green and sharp", "The lamp shade glows brighter than the wall"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/lighting.rs", "src/overlay.rs"]
 level = "cl11"
 steps = ["terrorists none", "pos 32489,32777,30734 90", "god on", "wait 1", "key 5 down", "wait 0.1", "key 5 up", "wait 1"]
 expect = ["no_stuck"]
 
 [[test]]
 id = "toggle-off"
-rev = 1
+rev = 2
 title = "Night vision goes off again"
-check = ["The second press brings back the normal picture", "The night's own dark light, no green"]
+check = ["The second press fades the green out over 1 s", "The night's own dark light comes back, no green"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/lighting.rs", "src/overlay.rs"]
 level = "cl11"
 steps = ["terrorists none", "pos 34257,32800,32502 135", "god on", "wait 1", "key 5 down", "wait 0.1", "key 5 up", "wait 0.6", "key 5 down", "wait 0.1", "key 5 up", "wait 1"]
 expect = ["no_stuck"]
 
 [[test]]
 id = "terrorist-in-view"
-rev = 1
+rev = 2
 title = "Night vision: a terrorist stands in view"
 check = ["The terrorist is as bright and green as the walls, not black", "His gun and uniform show their texture"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/lighting.rs", "src/overlay.rs"]
 level = "cl11"
 steps = ["terrorists none", "pos 34257,32800,32502 135", "terrorist 33974,32800,32219 315 idle", "god on", "wait 1", "key 5 down", "wait 0.1", "key 5 up", "wait 1"]
+expect = ["no_stuck"]
+
+[[test]]
+id = "fade-in-out"
+rev = 1
+title = "Night vision fades in and out over 1 s"
+check = ["After the press the picture goes green over 1 s", "A second press fades it out as slowly"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/lighting.rs", "src/overlay.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 34257,32800,32502 135", "god on", "wait 1", "key 5 down", "wait 0.1", "key 5 up", "wait 2", "key 5 down", "wait 0.1", "key 5 up", "wait 2"]
 expect = ["no_stuck"]

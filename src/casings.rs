@@ -1,6 +1,7 @@
 //! Spent casings thrown out of a gun as it fires. They fall and bounce on the level.
 //!
-//! The original draws no casings. It only has a shell sound per weapon.
+//! The original draws no casings. It only has a shell sound per weapon. Drawing them is our
+//! setting `casings` (off to begin with), with the game's own shell model.
 //! Each client makes its own casings from the shots it is told of.
 //! They are for looks only. They are not sent and not kept in the sim.
 //! A map unit is about a centimeter.
@@ -16,9 +17,6 @@ pub type Mat4 = [f32; 16];
 pub const GRAVITY: f32 = 980.0;
 /// How far the center stays from a surface
 const RADIUS: f32 = 0.6;
-/// Half the thickness: the center's height over the floor at rest
-const REST_HEIGHT: f32 = 0.5;
-pub const WIDTH: f32 = 1.0;
 const BOUNCINESS: f32 = 0.35;
 const GRIP: f32 = 0.7;
 const SETTLES_BELOW: f32 = 40.0;
@@ -110,6 +108,8 @@ pub struct Casing {
     /// Degrees per second
     spin: f32,
     pub length: f32,
+    /// The middle's height over the floor at rest: half the model's thickness at this size
+    rest: f32,
     pub owner: usize,
     bounces: u32,
     landed: bool,
@@ -119,6 +119,11 @@ pub struct Casing {
 }
 
 impl Casing {
+    /// The middle's height over the floor once it lies still
+    pub fn rest(&self) -> f32 {
+        self.rest
+    }
+
     pub fn is_resting(&self) -> bool {
         self.resting
     }
@@ -158,7 +163,7 @@ impl Casing {
             self.spin = 0.0;
             if len(self.vel) < 8.0 {
                 self.vel = [0.0; 3];
-                self.pos = sub(self.pos, mul(normal, RADIUS - REST_HEIGHT));
+                self.pos = sub(self.pos, mul(normal, RADIUS - self.rest));
                 self.resting = true;
                 self.since = 0.0;
             }
@@ -169,31 +174,78 @@ impl Casing {
         }
     }
 
-    pub fn faces(&self) -> [([V3; 4], V3); 6] {
-        let axes = self.axes();
-        let s = self.scale();
-        let half = [WIDTH / 2.0 * s, WIDTH / 2.0 * s, self.length / 2.0 * s];
-        let mut faces = [([[0.0; 3]; 4], [0.0; 3]); 6];
-        for (i, face) in faces.iter_mut().enumerate() {
-            let (k, sign) = (i / 2, if i % 2 == 0 { 1.0 } else { -1.0 });
-            let (u, v) = ((k + 1) % 3, (k + 2) % 3);
-            let normal = mul(axes[k], sign);
-            let center = add(self.pos, mul(normal, half[k]));
-            let corner = |a: f32, b: f32| add(center, add(mul(axes[u], a * half[u]), mul(axes[v], b * half[v])));
-            *face = ([corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)], normal);
-        }
-        faces
+    /// Takes the game's shell model to map space: its long side along the casing's length, its
+    /// middle at the casing's place, and its size so the long side is the casing's length (ours:
+    /// a pistol's casing is shorter than a rifle's), shrunk with the fade.
+    pub fn model_matrix(&self, shape: &ShellShape) -> Mat4 {
+        let [across, _, along] = self.axes();
+        let up = self.axes()[1];
+        let s = self.length * self.scale() / shape.length;
+        // The model's x goes across, its y (the long side) along, its z up
+        let cols = [mul(across, s), mul(along, s), mul(up, s)];
+        let c = shape.center;
+        let t = sub(self.pos, add(add(mul(cols[0], c[0]), mul(cols[1], c[1])), mul(cols[2], c[2])));
+        [
+            cols[0][0], cols[0][1], cols[0][2], 0.0,
+            cols[1][0], cols[1][1], cols[1][2], 0.0,
+            cols[2][0], cols[2][1], cols[2][2], 0.0,
+            t[0], t[1], t[2], 1.0,
+        ]
     }
+}
+
+/// The game's casing model, in data/model: the original has it and draws no casing with it that
+/// we know of, so it is ours to use for the casings setting
+pub const SHELL_MODEL: &str = "shell.qob";
+
+/// How big the game's shell model is, in its own units
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellShape {
+    /// The middle of the model's box
+    pub center: V3,
+    /// The long side (the model's y)
+    pub length: f32,
+    /// The larger of the other two sides
+    pub width: f32,
+    /// The model's z side, which points up as it lies
+    pub thickness: f32,
+}
+
+impl ShellShape {
+    /// Measured from the model's vertices; none when it has no geometry
+    pub fn of(model: &crate::map::Model) -> Option<ShellShape> {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for v in model.geometries.objects.iter().flat_map(|o| &o.vertices) {
+            for (a, x) in [v.x, v.y, v.z].into_iter().enumerate() {
+                lo[a] = lo[a].min(x);
+                hi[a] = hi[a].max(x);
+            }
+        }
+        if lo[1] > hi[1] || hi[1] - lo[1] <= 0.0 {
+            return None;
+        }
+        Some(ShellShape { center: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0], length: hi[1] - lo[1], width: (hi[0] - lo[0]).max(hi[2] - lo[2]), thickness: hi[2] - lo[2] })
+    }
+}
+
+/// The shape of the game's shell model, read from the loaded game data (mods over data/)
+pub fn load_shape() -> Option<ShellShape> {
+    let model = crate::map::read_model(&std::path::Path::new("data/model").join(SHELL_MODEL)).ok()?;
+    ShellShape::of(&model)
 }
 
 pub struct Casings {
     list: Vec<Casing>,
     rng: u64,
+    rest_per_length: f32,
 }
 
 impl Default for Casings {
     fn default() -> Self {
-        Casings { list: Vec::new(), rng: 0x9E37_79B9_7F4A_7C15 }
+        // How thick the game's model lies, per unit of its length: half of that is the middle's height
+        // over the floor at rest. Without the model, the old box's ratio.
+        let rest_per_length = load_shape().map_or(0.25, |s| s.thickness / s.length / 2.0);
+        Casings { list: Vec::new(), rng: 0x9E37_79B9_7F4A_7C15, rest_per_length }
     }
 }
 
@@ -246,7 +298,7 @@ impl Casings {
         if self.list.len() >= MOST {
             self.list.remove(0);
         }
-        self.list.push(Casing { pos, vel, yaw, pitch, spin: turns, length: ejector.length, owner, bounces: 0, landed: false, resting: false, since: 0.0 });
+        self.list.push(Casing { pos, vel, yaw, pitch, spin: turns, length: ejector.length, rest: ejector.length * self.rest_per_length, owner, bounces: 0, landed: false, resting: false, since: 0.0 });
     }
 
     pub fn update(&mut self, dt: f32, world: &CollisionWorld) -> Vec<Landing> {
@@ -367,7 +419,7 @@ mod tests {
         assert_eq!(landings.len(), 1);
         let casing = c.iter().next().unwrap();
         assert!(casing.is_resting(), "{:?}", casing.pos);
-        assert!((casing.pos[1] - REST_HEIGHT).abs() < 0.2, "{:?}", casing.pos);
+        assert!((casing.pos[1] - casing.rest()).abs() < 0.2, "{:?}", casing.pos);
         assert!(casing.pos[0] < -20.0, "{:?}", casing.pos);
         assert_eq!(landings[0].owner, 0);
         assert!(landings[0].at[1].abs() < 1.0, "{:?}", landings[0].at);
@@ -435,27 +487,62 @@ mod tests {
     }
 
     #[test]
+    fn casing_uses_shell_qob() {
+        assert_eq!(SHELL_MODEL, "shell.qob");
+        // The tests that need the game's files skip without them
+        let Some(shape) = load_shape() else { return };
+        // The shape is measured from the game's own model: a prism 8 long and under 3 across
+        assert!((shape.length - 8.0).abs() < 0.01, "{shape:?}");
+        assert!(shape.width > 2.0 && shape.width < 3.0, "{shape:?}");
+        // The matrix puts the model's two ends the casing's length apart, about its middle
+        let c = fired(1);
+        let casing = c.iter().next().unwrap();
+        let m = casing.model_matrix(&shape);
+        let end = |s: f32| apply(&m, [shape.center[0], shape.center[1] + s * shape.length / 2.0, shape.center[2]]);
+        let (a, b) = (end(-1.0), end(1.0));
+        assert!((len(sub(a, b)) - casing.length).abs() < 1e-3, "{a:?} {b:?}");
+        let mid = mul(add(a, b), 0.5);
+        assert!(len(sub(mid, casing.pos)) < 1e-3, "{mid:?} {:?}", casing.pos);
+    }
+
+    #[test]
     fn a_resting_casing_lies_flat() {
+        let Some(shape) = load_shape() else { return };
         let world = CollisionWorld::flat_floor(0.0, 5000.0);
         let mut c = fired(1);
         run(&mut c, &world, 3.0);
         let casing = c.iter().next().unwrap();
-        for (corners, _) in casing.faces() {
-            for p in corners {
-                assert!(p[1] > -0.05 && p[1] < 1.05, "{p:?}");
+        let m = casing.model_matrix(&shape);
+        // The model's box lies on the floor: its lowest corners touch it, none is under it, and
+        // its top is the model's thickness (at this size) over it
+        let (mut low, mut high) = (f32::MAX, f32::MIN);
+        for y in [-1.0, 1.0] {
+            for x in [-1.0, 1.0] {
+                for z in [-1.0, 1.0] {
+                    let p = apply(&m, [shape.center[0] + x * shape.width / 2.0, shape.center[1] + y * shape.length / 2.0, shape.center[2] + z * shape.thickness / 2.0]);
+                    low = low.min(p[1]);
+                    high = high.max(p[1]);
+                }
             }
         }
+        assert!(low.abs() < 0.03, "lowest corner {low}");
+        assert!((high - 2.0 * casing.rest()).abs() < 0.03, "top {high}, rest {}", casing.rest());
+        assert!((casing.pos[1] - casing.rest()).abs() < 0.03, "{:?}", casing.pos);
     }
 
     #[test]
-    fn faces_make_a_closed_box_with_outward_normals() {
-        let c = fired(1);
-        let casing = c.iter().next().unwrap();
-        for (corners, normal) in casing.faces() {
-            let middle = mul(add(add(corners[0], corners[1]), add(corners[2], corners[3])), 0.25);
-            assert!(dot(sub(middle, casing.pos), normal) > 0.0);
-            assert!((len(normal) - 1.0).abs() < 1e-4);
+    fn the_model_matrix_shrinks_with_the_fade() {
+        let shape = ShellShape { center: [0.0; 3], length: 8.0, width: 2.0, thickness: 2.0 };
+        let world = CollisionWorld::flat_floor(0.0, 5000.0);
+        let mut c = fired(1);
+        while !c.iter().next().unwrap().is_resting() {
+            c.update(1.0 / 60.0, &world);
         }
+        run(&mut c, &world, REST_SECONDS + 0.5);
+        let casing = c.iter().next().unwrap();
+        let m = casing.model_matrix(&shape);
+        let span = len(sub(apply(&m, [0.0, 4.0, 0.0]), apply(&m, [0.0, -4.0, 0.0])));
+        assert!(span < casing.length && span > 0.0, "{span}");
     }
 
     #[test]

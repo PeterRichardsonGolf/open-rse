@@ -6,6 +6,11 @@ use super::*;
 pub struct Blockers {
     panes: Vec<bool>,
     leaves: Vec<FrozenLeaf>,
+    /// Doorway portals no way may cross, by portal index. Empty bars none; a portal past its end
+    /// is not barred. Ours: a team's search bars the doors it will not open.
+    barred: Vec<bool>,
+    /// Whether no way may climb a ladder link. Ours: a team's search is not sent over ladders yet.
+    no_ladders: bool,
 }
 
 /// A door leaf as a search saw it when it started.
@@ -51,7 +56,21 @@ impl Blockers {
                         .map(|leaf| FrozenLeaf { door: s.door, opening: s.opening, leaf })
                 })
                 .collect(),
+            barred: Vec::new(),
+            no_ladders: false,
         }
+    }
+
+    /// These blockers with ladder links closed to every way, or not
+    pub fn forbid_ladders(mut self, forbid: bool) -> Self {
+        self.no_ladders = forbid;
+        self
+    }
+
+    /// These blockers with the doorway portals in `barred` (by portal index) closed to every way
+    pub fn bar(mut self, barred: Vec<bool>) -> Self {
+        self.barred = barred;
+        self
     }
 
     pub fn changed(&self, other: &Self) -> bool {
@@ -212,6 +231,14 @@ impl Flood {
                     continue;
                 }
                 let door = (e.door != u32::MAX).then_some(e.door);
+                // A barred doorway is never crossed. A ladder's tag, which has its top bit set,
+                // is past any portal's index.
+                if !blockers.barred.is_empty() && door.is_some_and(|p| blockers.barred.get(p as usize).copied().unwrap_or(false)) {
+                    continue;
+                }
+                if blockers.no_ladders && door.is_some_and(|p| ladder_of(p).is_some()) {
+                    continue;
+                }
                 let c = here
                     + e.cost
                     + if door.is_some_and(|p| shut.get(p as usize).copied().unwrap_or(false)) {
@@ -291,7 +318,7 @@ impl Fit {
             let n = (dist(p, q) / if self.body { FIT_EVERY } else { CELL * 0.5 }).ceil() as usize;
             if self.sample >= n {
                 if self.body || !self.with_body {
-                    return Some(true);
+                    return Some(grid.floor_under_leg(world, p, q));
                 }
                 self.body = true;
                 self.sample = 1;
@@ -368,6 +395,64 @@ mod tests {
         assert_eq!(sliced.paths.cost.iter().map(|v|v.to_bits()).collect::<Vec<_>>(),reference.paths.cost.iter().map(|v|v.to_bits()).collect::<Vec<_>>());
         assert_eq!(sliced.paths.came,reference.paths.came);
     }
+    /// Three places in a line, the first two joined through doorway portal 3 and the last two by
+    /// no door
+    fn a_line_of_three() -> Grid {
+        Grid::from_parts(
+            &[([0.0, 0.0, 0.0], 1), ([100.0, 0.0, 0.0], 2), ([200.0, 0.0, 0.0], 2)],
+            &[(0, 1, Some(3)), (1, 0, Some(3)), (1, 2, None), (2, 1, None)],
+        )
+    }
+
+    fn flooded(grid: &Grid, sim: &crate::sim::Sim, blockers: &Blockers) -> Flood {
+        let mut flood = Flood::new();
+        flood.reset(0, None);
+        while !flood.step(grid, &sim.world, blockers, &[], &mut 7) {}
+        flood
+    }
+
+    #[test]
+    fn a_barred_portal_is_never_crossed() {
+        let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        let grid = a_line_of_three();
+        let open = flooded(&grid, &sim, &Blockers::capture(&sim.world, 0, &[]));
+        assert_eq!(open.paths.cost, vec![0.0, 100.0, 200.0]);
+        // Barring portal 3 cuts the line after its first place, and only that portal
+        let shut = flooded(&grid, &sim, &Blockers::capture(&sim.world, 0, &[]).bar(vec![false, false, false, true]));
+        assert_eq!(shut.paths.cost[0], 0.0);
+        assert!(shut.paths.cost[1].is_infinite() && shut.paths.cost[2].is_infinite());
+        let other = flooded(&grid, &sim, &Blockers::capture(&sim.world, 0, &[]).bar(vec![true, true, true, false]));
+        assert_eq!(other.paths.cost, open.paths.cost);
+        // A list that stops short of the portal bars nothing
+        let short = flooded(&grid, &sim, &Blockers::capture(&sim.world, 0, &[]).bar(vec![true]));
+        assert_eq!(short.paths.cost, open.paths.cost);
+    }
+
+    #[test]
+    fn an_empty_barred_list_floods_exactly_as_before() {
+        for path in ["demo", "data/map/rm06/rm06.map"] {
+            if path != "demo" && !std::path::Path::new(path).exists() { continue; }
+            let sim = crate::net::setup::build_sim(&crate::net::proto::Setup { map: path.into(), ..crate::net::lab::demo_setup() }).unwrap();
+            let nav = crate::net::tactics::Navigation::for_map(&sim, path, None);
+            let grid = &nav.grid;
+            let feet = grid.places[0].at;
+            let rooms = sim.standing_rooms(feet, None).0;
+            let blockers = Blockers::capture(&sim.world, sim.panes.len(), &[]);
+            let start = blockers.attach(grid, &sim.world, feet, &rooms).unwrap();
+            let reference = grid.routes(&sim.world, feet, &rooms, &[]).unwrap();
+            let none = vec![false; sim.level.portals.portals.len()];
+            for barred in [Vec::new(), none] {
+                let mut flood = Flood::new();
+                flood.reset(start, None);
+                let held = Blockers::capture(&sim.world, sim.panes.len(), &[]).bar(barred);
+                while !flood.step(grid, &sim.world, &held, &[], &mut 4093) {}
+                let bits = |v: &[f32]| v.iter().map(|c| c.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&flood.paths.cost), bits(&reference.cost), "{path}");
+                assert_eq!(flood.paths.came, reference.came, "{path}");
+            }
+        }
+    }
+
     #[test]
     fn sliced_flood_preserves_cost_bits_parents_and_portals() {
         for path in ["demo", "data/map/rm06/rm06.map"] {

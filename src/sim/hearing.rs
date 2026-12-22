@@ -4,8 +4,14 @@
 //! 500 to 1500). A sound reaches a terrorist along the level's rooms: straight when nothing is
 //! between, else bent through the open doorways between the rooms, as far as the sound carries
 //! (a shut door is a wall). Through a wall it is heard faintly, at half the reach (a guess).
+//!
+//! By the original's rules (`Sim::original_hearing`) a sound is a `Heard` instead: its kinds are
+//! set by what made it, it carries along the portal chain only (`ear_hears`), and each listener
+//! takes it by the first of its kinds (`heard`).
 
+use super::original_ai::SlotType;
 use super::terrorist::{MUFFLED, Noise};
+use crate::propagation::{heard_through, spread, Graph};
 
 type V3 = [f32; 3];
 
@@ -76,6 +82,118 @@ pub fn bit(noise: Noise, reach: f32) -> u8 {
     }
 }
 
+/// The original's kinds of sound, in the order its trigger words name them: what made a sound
+/// sets them, and the first one set says how a listener takes it (`heard`). The bit of a kind in a
+/// set of kinds is its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Environment,
+    Alarm,
+    BulletHit,
+    Combat,
+    Door,
+    Explosion,
+    Footstep,
+    Gunfire,
+    Speech,
+    /// A fall's landing, taken as Combat
+    Landing,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 10] = [Kind::Environment, Kind::Alarm, Kind::BulletHit, Kind::Combat, Kind::Door, Kind::Explosion, Kind::Footstep, Kind::Gunfire, Kind::Speech, Kind::Landing];
+
+    /// Its bit in a set of kinds
+    pub const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+
+    /// The first kind of a set, which the listener goes by
+    pub fn first(kinds: u16) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| kinds & k.bit() != 0)
+    }
+
+    /// The bit a trigger plan's `Sound <kind>` word asks for: the kind it names alone (`Combat` is
+    /// only Combat: weapon handling, a grenade's bounce); a fall's landing is named by no word
+    pub fn named(word: &str) -> u16 {
+        Kind::ALL[..9].iter().find(|k| format!("{k:?}").eq_ignore_ascii_case(word)).map_or(0, |k| k.bit())
+    }
+}
+
+/// Whose a sound is: the kind of character that made it, or the world's (a grenade's)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Operative,
+    Terrorist,
+    Hostage,
+    World,
+}
+
+/// A sound as the original's ears take it: where it is, the range it is heard over (its line in
+/// `soundvol.txt`, or the one its maker gives it), its kinds, whose it is, and the character that
+/// made it, whose own ears leave it out
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Heard {
+    pub at: V3,
+    pub min: f32,
+    pub max: f32,
+    pub kinds: u16,
+    pub side: Side,
+    pub by: Option<usize>,
+}
+
+/// The range of a gunshot whose sound has no line in `soundvol.txt`: the original's
+pub const GUN_RANGE: (f32, f32) = (1000.0, 10000.0);
+/// The range a door's noise has before the door sound's own line: the original's
+pub const DOOR_RANGE: (f32, f32) = (300.0, 1000.0);
+/// The range of a voice with no line: the original's speech range
+pub const SPEECH_RANGE: (f32, f32) = (300.0, 3000.0);
+/// The range any other sound with no line keeps: the original's default for a sound's source
+pub const SOURCE_RANGE: (f32, f32) = (500.0, 2000.0);
+/// The near range of a step: the original's
+pub const STEP_NEAR: f32 = 300.0;
+/// Within this of a listener, gunfire and an explosion are a threat of level 3, else 2 (the
+/// original's); from another room the distance counts twice
+pub const NEAR_LOUD: f32 = 1500.0;
+/// The same for a bullet's impact, weapon handling and a grenade's bounce
+pub const NEAR_HIT: f32 = 750.0;
+
+/// What a listener of `listener`'s side makes of a sound of `kind` (the first of its kinds), by
+/// the original's table: none, or how aware it makes the listener's team (1 or 2) and the threat
+/// slot it writes, if one (its type and level). `enemy` says the sound is of the side the
+/// listener hears as an enemy's; `d2` is the squared distance to it, counted four times when
+/// `other_room`. A sound heard only `faint` (through a wall, by `Rules::hear_through_walls`)
+/// makes it less aware and is a lesser threat, as the original's own faint column has it.
+pub fn heard(kind: Kind, listener: Side, enemy: bool, d2: f32, other_room: bool, faint: bool) -> Option<(u8, Option<(SlotType, u8)>)> {
+    let d2 = if other_room { 4.0 * d2 } else { d2 };
+    let within = |r: f32| d2 < r * r;
+    let alert = if faint { 1 } else { 2 };
+    let operative = listener == Side::Operative;
+    match kind {
+        Kind::Environment | Kind::Speech => None,
+        // No maker of an alarm is known in the original; ours is the radio call's (`Tally::alarm`)
+        Kind::Alarm => Some((2, None)),
+        Kind::BulletHit => Some((alert, Some((SlotType::Hint, if !faint && within(NEAR_HIT) { 3 } else { 2 })))),
+        Kind::Combat | Kind::Landing if operative => None,
+        Kind::Combat | Kind::Landing => Some((alert, Some((SlotType::Heard, if within(NEAR_HIT) { 3 } else { 2 })))),
+        Kind::Door if !enemy => None,
+        Kind::Door => Some((1, Some((SlotType::Heard, 1)))),
+        Kind::Explosion if operative => None,
+        Kind::Explosion => Some((alert, Some((SlotType::Heard, if within(NEAR_LOUD) { 3 } else { 2 })))),
+        Kind::Footstep if !enemy => None,
+        Kind::Footstep => Some((1, Some((SlotType::Heard, if faint { 1 } else { 2 })))),
+        Kind::Gunfire => Some((alert, enemy.then_some((SlotType::Heard, if within(NEAR_LOUD) { 3 } else { 2 })))),
+    }
+}
+
+/// Whether a sound `h` in room `h_room` reaches an ear at `ear` in room `ear_room`: along the
+/// rooms from its own, through the portals (see `propagation::spread`). Within what is left of its
+/// range it is heard clearly; it never goes through a wall.
+pub fn ear_hears(graph: &Graph, closed: &dyn Fn(usize) -> bool, h: &Heard, h_room: u32, ear: V3, ear_room: u32) -> bool {
+    let sources = spread(graph, h.at, h_room, h.min, h.max, 1.0, closed);
+    heard_through(&sources, ear, ear_room).is_some()
+}
+
 /// How a noise got to a listener
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Carried {
@@ -114,6 +232,146 @@ impl super::Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kinds_a_trigger_names_are_the_original_kinds_and_combat_is_combat_alone() {
+        assert_eq!(Kind::named("Gunfire"), Kind::Gunfire.bit());
+        assert_eq!(Kind::named("combat"), Kind::Combat.bit());
+        assert_eq!(Kind::named("BulletHit"), 1 << 2);
+        assert_eq!(Kind::named("Speech"), 1 << 8);
+        assert_eq!((Kind::named("Landing"), Kind::named("Nothing")), (0, 0));
+        // The first kind set is the one a listener goes by: the player's reload is the world's own
+        assert_eq!(Kind::first(Kind::Environment.bit() | Kind::Combat.bit() | Kind::Footstep.bit()), Some(Kind::Environment));
+        assert_eq!(Kind::first(Kind::Landing.bit()), Some(Kind::Landing));
+        assert_eq!(Kind::first(0), None);
+    }
+
+    #[test]
+    fn the_table_gives_each_kind_its_alert_and_slot() {
+        use Side::*;
+        let t = |kind, listener, enemy, d: f32, other_room| heard(kind, listener, enemy, d * d, other_room, false);
+        // Gunfire: every hearer is alerted; only an enemy's is a threat, 3 within 1500, from another
+        // room counted twice as far: the measured 535 units across rooms is 3, 800 across is 2
+        assert_eq!(t(Kind::Gunfire, Terrorist, false, 500.0, false), Some((2, None)));
+        assert_eq!(t(Kind::Gunfire, Terrorist, true, 1400.0, false), Some((2, Some((SlotType::Heard, 3)))));
+        assert_eq!(t(Kind::Gunfire, Terrorist, true, 1600.0, false), Some((2, Some((SlotType::Heard, 2)))));
+        assert_eq!(t(Kind::Gunfire, Terrorist, true, 535.0, true), Some((2, Some((SlotType::Heard, 3)))));
+        assert_eq!(t(Kind::Gunfire, Terrorist, true, 800.0, true), Some((2, Some((SlotType::Heard, 2)))));
+        // A bullet's impact: everyone, a hint, 3 within 750
+        assert_eq!(t(Kind::BulletHit, Terrorist, false, 700.0, false), Some((2, Some((SlotType::Hint, 3)))));
+        assert_eq!(t(Kind::BulletHit, Operative, false, 800.0, false), Some((2, Some((SlotType::Hint, 2)))));
+        // Weapon handling and a landing: not operatives, any side, 3 within 750
+        assert_eq!(t(Kind::Combat, Terrorist, false, 700.0, false), Some((2, Some((SlotType::Heard, 3)))));
+        assert_eq!(t(Kind::Landing, Terrorist, false, 400.0, true), Some((2, Some((SlotType::Heard, 2)))));
+        assert_eq!(t(Kind::Combat, Operative, true, 100.0, false), None);
+        // A door and a step: the enemy's only, 1 and 2
+        assert_eq!(t(Kind::Door, Terrorist, true, 100.0, false), Some((1, Some((SlotType::Heard, 1)))));
+        assert_eq!(t(Kind::Door, Terrorist, false, 100.0, false), None);
+        assert_eq!(t(Kind::Footstep, Terrorist, true, 100.0, false), Some((1, Some((SlotType::Heard, 2)))));
+        assert_eq!(t(Kind::Footstep, Hostage, false, 100.0, false), None);
+        // A blast: not operatives, 3 within 1500
+        assert_eq!(t(Kind::Explosion, Terrorist, false, 1400.0, false), Some((2, Some((SlotType::Heard, 3)))));
+        assert_eq!(t(Kind::Explosion, Operative, true, 100.0, false), None);
+        // The world's own noise and speech: nobody
+        assert_eq!((t(Kind::Environment, Terrorist, true, 1.0, false), t(Kind::Speech, Terrorist, true, 1.0, false)), (None, None));
+        // Faint (through a wall, our setting): less aware, a lesser step and impact
+        assert_eq!(heard(Kind::Gunfire, Terrorist, true, 100.0, false, true), Some((1, Some((SlotType::Heard, 3)))));
+        assert_eq!(heard(Kind::BulletHit, Terrorist, true, 100.0, false, true), Some((1, Some((SlotType::Hint, 2)))));
+        assert_eq!(heard(Kind::Footstep, Terrorist, true, 100.0, false, true), Some((1, Some((SlotType::Heard, 1)))));
+    }
+
+    #[test]
+    fn a_door_carries_its_soundvol_line_and_without_one_300_to_1000() {
+        let mut sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        sim.original_hearing = true;
+        sim.ranges.insert("e_dwodop.wav".to_string(), (300.0, 600.0));
+        sim.emit_door("E_DWODOP.WAV", [1.0, 2.0, 3.0], crate::sim::SoundBy::Player(0));
+        sim.emit_door("C_NOLINE.WAV", [1.0, 2.0, 3.0], crate::sim::SoundBy::Npc(0));
+        sim.emit_door("none", [1.0, 2.0, 3.0], crate::sim::SoundBy::Player(0));
+        let got: Vec<(f32, f32, u16, Side, Option<usize>)> = sim.heard.iter().map(|h| (h.min, h.max, h.kinds, h.side, h.by)).collect();
+        assert_eq!(got, [(300.0, 600.0, Kind::Door.bit(), Side::Operative, None), (300.0, 1000.0, Kind::Door.bit(), Side::Terrorist, Some(0))]);
+        // Nothing without the rule
+        sim.heard.clear();
+        sim.original_hearing = false;
+        sim.emit_door("E_DWODOP.WAV", [1.0, 2.0, 3.0], crate::sim::SoundBy::Player(0));
+        assert!(sim.heard.is_empty());
+    }
+
+    /// Rooms 1 to 6 in a row along x, a doorway of 100 by 200 between room n and n + 1 at
+    /// x = n * 1000, named `names`
+    fn row(names: &[&str]) -> Graph {
+        Graph::new(names.iter().enumerate().map(|(i, n)| {
+            let x = (i as f32 + 1.0) * 1000.0;
+            crate::propagation::Portal::new(n, [i as u32 + 1, i as u32 + 2], vec![[x, 0.0, -50.0], [x, 0.0, 50.0], [x, 200.0, 50.0], [x, 200.0, -50.0]])
+        }).collect())
+    }
+
+    fn shot(at: V3, max: f32) -> Heard {
+        Heard { at, min: 300.0, max, kinds: Kind::Gunfire.bit(), side: Side::Operative, by: None }
+    }
+
+    #[test]
+    fn a_shut_door_keeps_two_thirds_of_what_is_left() {
+        let g = row(&["pd1_2"]);
+        // 100 to the doorway, so 1900 of 2000 is left past it, or 1273 through it shut
+        let h = shot([900.0, 100.0, 0.0], 2000.0);
+        let (open, shut) = (|_: usize| false, |_: usize| true);
+        let at = |d: f32| [1000.0 + d, 100.0, 0.0];
+        assert!(ear_hears(&g, &open, &h, 1, at(1800.0), 2));
+        assert!(ear_hears(&g, &shut, &h, 1, at(1250.0), 2));
+        assert!(!ear_hears(&g, &shut, &h, 1, at(1300.0), 2));
+        // An always-open doorway (an `o` in its name) is open even with a door said to be shut
+        assert!(ear_hears(&row(&["pdo1_2"]), &shut, &h, 1, at(1800.0), 2));
+    }
+
+    #[test]
+    fn a_far_shot_with_no_way_round_is_heard_through_the_last_doorway_it_reached() {
+        // Room 6 is five doorways off, past the four a sound is followed through
+        let g = row(&["p", "p", "p", "p", "p"]);
+        let ear = [5500.0, 100.0, 0.0];
+        // A gunshot carries over 5100: heard there all the same, within its first range
+        assert!(ear_hears(&g, &|_| false, &shot([900.0, 100.0, 0.0], 10_000.0), 1, ear, 6));
+        // A sound that carries no further than 5100 is not
+        assert!(!ear_hears(&g, &|_| false, &shot([900.0, 100.0, 0.0], 5_000.0), 1, ear, 6));
+        // Nor is the gunshot beyond its first range
+        assert!(!ear_hears(&g, &|_| false, &shot([900.0, 100.0, 0.0], 4_500.0), 1, ear, 6));
+    }
+
+    // A loud sound in a room next door that no doorway leads to is not heard by the original's
+    // rules, though ours hear it faintly through the wall
+    #[test]
+    fn no_sound_goes_through_a_wall_only_along_the_rooms() {
+        if !std::path::Path::new("data/map/rm06/rm06.map").exists() {
+            return;
+        }
+        let setup = crate::net::proto::Setup { map: "data/map/rm06/rm06.map".to_string(), ..crate::net::lab::demo_setup() };
+        let sim = crate::net::setup::build_sim(&setup).unwrap();
+        let graph = Graph::of_map(&sim.level);
+        let open = |_: usize| false;
+        let numbers: Vec<u32> = (0..sim.level.rooms.rooms.len()).filter_map(|i| sim.visibility.number_of(i)).collect();
+        let (mut walls, mut along) = (0, 0);
+        for &a in &numbers {
+            for &b in &numbers {
+                let (Some(ear), Some(at)) = (sim.visibility.center(a), sim.visibility.center(b)) else { continue };
+                let d = super::super::dist3(ear, at);
+                if a == b || !(200.0..2000.0).contains(&d) {
+                    continue;
+                }
+                let h = shot(at, 2.0 * d);
+                let reached = spread(&graph, at, b, h.min, h.max, 1.0, &open).iter().any(|s| s.room == a);
+                let hears = ear_hears(&graph, &open, &h, b, ear, a);
+                if reached {
+                    along += hears as usize;
+                    continue;
+                }
+                // No way along the rooms within its range: not heard, where ours hears it through the wall
+                assert!(!hears, "rooms {b} to {a}, {d} apart");
+                let ours = sim.carried(Noise::Sound, at, h.max, &[b], ear, &[a]);
+                walls += ours.is_some_and(|c| c.faint) as usize;
+            }
+        }
+        assert!(walls > 0 && along > 0, "{walls} through walls, {along} along the rooms");
+    }
 
     #[test]
     fn the_kinds_a_trigger_names_are_the_bits_the_terrorists_set() {

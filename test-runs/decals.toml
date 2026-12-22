@@ -4,32 +4,175 @@ seed = 5
 
 [[test]]
 id = "holes-wood-wall-glass"
-rev = 1
+rev = 3
 title = "Bullet holes: wood, plaster, glass"
-check = ["Each surface takes its own hole picture", "Holes sit flat on the surface, upright"]
+check = ["Each bullet leaves one hole, 8 units across", "Each hole sits where its bullet struck"]
+covers = ["src/impact.rs", "src/render/effects.rs", "src/textures.rs"]
 level = "cl11"
 steps = ["terrorists none", "pos 32489,32777,30734 0", "console arm mp5", "god on", "wait 1", "look 32489,32867,30884", "wait 0.5", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 1.2", "look 32489,32867,30084", "wait 0.5", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 1.2", "look 32889,32867,30484", "wait 0.5", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 1.2", "look 32489,32867,30884", "wait 2"]
 
 [[test]]
 id = "blood-pool"
-rev = 1
+rev = 2
 title = "A pool of blood lies under a corpse"
-check = ["Shoot the terrorist: a red pool lies by the body", "Turning blood off in options removes it"]
+check = ["Shoot the terrorist: a pool lies by where he was hit", "Turning blood off in options removes it"]
+covers = ["src/blood.rs", "src/render/effects.rs", "src/impact.rs"]
 level = "cl11"
 steps = ["terrorists none", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm mp5", "god on", "wait 1", "look 32489,32807,30814", "wait 0.6", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 14"]
 
 [[test]]
 id = "holes-metal"
-rev = 1
+rev = 3
 title = "Bullet holes: metal wall"
-check = ["Metal takes its own hole picture", "The hole sits flat on the wall, upright"]
+check = ["Metal takes its own hole picture, one per bullet", "Each hole sits flat on the wall"]
+covers = ["src/impact.rs", "src/render/effects.rs", "src/textures.rs"]
 level = "cr03"
 steps = ["terrorists none", "pos 39642,32777,30390 135", "console arm mp5", "god on", "wait 1", "look 39925,32837,30107", "wait 0.5", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 2"]
 
 [[test]]
 id = "blood-pool-off"
-rev = 1
+rev = 2
 title = "Blood off: no pool under a corpse"
-check = ["Shoot the terrorist: no red pool appears", "Blood is off here, as in the options window"]
+check = ["Shoot the terrorist: no pool, drops or stain", "Blood is off here, as in the options window"]
+covers = ["src/blood.rs", "src/render/effects.rs", "src/impact.rs"]
 level = "cl11"
 steps = ["terrorists none", "console blood 0", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm mp5", "god on", "wait 1", "look 32489,32807,30814", "wait 0.6", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 14"]
+
+[[test]]
+id = "blood-spray-wound"
+rev = 3
+title = "A hit leaves a wound on the body"
+check = ["A dark red wound, 20 across, shows on his chest", "It stays on him as he falls", "No red stain on the wall behind"]
+covers = ["src/wound.rs", "src/blood.rs", "src/render/characters.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm mp5", "god on", "wait 1", "look 32483,32905,30814", "wait 0.6", "key MOUSE1 down", "wait 0.15", "key MOUSE1 up", "wait 3"]
+
+[[test]]
+id = "blood-spray-off"
+rev = 3
+title = "Blood off: a hit leaves no wound"
+check = ["The hit leaves no wound on him", "The holes of the bullets that miss are still there"]
+covers = ["src/wound.rs", "src/blood.rs", "src/render/characters.rs"]
+level = "cl11"
+steps = ["terrorists none", "console blood 0", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm mp5", "god on", "wait 1", "look 32483,32905,30814", "wait 0.6", "key MOUSE1 down", "wait 0.15", "key MOUSE1 up", "wait 3"]
+
+[[test]]
+id = "body-wounds"
+rev = 1
+title = "A wound stays on him as he falls and lies dead"
+check = ["The first hit, low on him, leaves a wound by his hip", "Shot in the head, he falls on his back: it stays on him"]
+covers = ["src/wound.rs", "src/blood.rs", "src/render/characters.rs"]
+level = "cl11"
+team = 0
+steps = ["terrorists none", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm pistol", "god on", "wait 1", "look 32497,32830,30814", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 1.5", "look 32489,32945,30814", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 4", "pos 32300,32777,30640 0", "look 32489,32785,30860", "wait 2"]
+
+[[test]]
+id = "body-wounds-light"
+rev = 1
+title = "Wounds on a white coat, standing and lying"
+check = ["Each hit leaves a round dark red wound where it struck", "Lying dead, the wounds still show on him"]
+covers = ["src/wound.rs", "src/blood.rs", "src/render/characters.rs"]
+level = "cl08"
+team = 0
+steps = ["terrorists none", "god on", "pos 45413,33537,25885 0", "terrorist 45413,33537,26135 180 idle", "console arm pistol", "wait 1", "look 45405,33650,26135", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 1.5", "look 45421,33665,26135", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 1.5", "look 45413,33705,26135", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 4", "pos 45413,33537,26000 0", "look 45413,33545,26190", "wait 2"]
+
+[[test]]
+id = "blood-wall-stain-extra"
+rev = 1
+title = "Extra debris on: a hit stains the wall behind"
+check = ["With extra debris on, a red stain marks the wall behind", "His wound shows as without it"]
+covers = ["src/blood.rs", "src/impact.rs", "src/render/effects.rs", "src/wound.rs"]
+level = "cl11"
+steps = ["terrorists none", "console fx_extras 1", "pos 32489,32777,30550 180", "terrorist 32489,32777,30250 0 idle", "console arm sniper", "god on", "wait 1", "look 32495,32905,30250", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "pos 32380,32777,30420 200", "look 32489,32870,30215", "wait 2"]
+
+[[test]]
+id = "blood-pool-head"
+rev = 2
+title = "A head shot: the pool by the head"
+check = ["One shot to the head: a pool by his head", "About 60 across: two pools, laid almost on each other"]
+covers = ["src/blood.rs", "src/render/effects.rs", "src/impact.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm sniper", "god on", "wait 1", "look 32489,32945,30814", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 0.8", "wait 10", "pos 32470,32777,30760 0", "look 32440,32777,30870", "wait 2"]
+
+[[test]]
+id = "blood-pool-chest"
+rev = 2
+title = "A chest shot: two pools by the chest"
+check = ["One shot to the chest: pools by his chest", "Two of about 50, further apart than the head's two"]
+covers = ["src/blood.rs", "src/render/effects.rs", "src/impact.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm sniper", "god on", "wait 1", "look 32483,32905,30814", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 0.8", "wait 10", "pos 32489,32777,30700 0", "look 32489,32777,30900", "wait 2"]
+
+[[test]]
+id = "blood-pool-legs"
+rev = 2
+title = "A leg shot: one small pool by the leg"
+check = ["Shoot the terrorist in the legs: one pool lies by his leg", "Smaller than a chest pool"]
+covers = ["src/blood.rs", "src/render/effects.rs", "src/impact.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30484 0", "terrorist 32489,32777,30814 180 idle", "console arm mp5", "god on", "wait 1", "look 32489,32812,30814", "wait 0.6", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 0.8", "wait 10", "pos 32489,32777,30700 0", "look 32489,32777,30900", "wait 2"]
+
+[[test]]
+id = "holes-closeup-wood"
+rev = 2
+title = "Bullet holes up close: wood"
+check = ["Up close: wood holes, one per bullet, 8 across", "Each the game's own picture for that surface"]
+covers = ["src/impact.rs", "src/render/effects.rs", "src/textures.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30734 0", "console arm mp5", "god on", "wait 1", "look 32489,32867,30884", "wait 0.5", "key MOUSE1 down", "wait 0.3", "key MOUSE1 up", "wait 1", "pos 32489,32777,30805 0", "look 32489,32867,30884", "wait 1.5"]
+
+[[test]]
+id = "holes-closeup-plaster"
+rev = 2
+title = "Bullet holes up close: plaster"
+check = ["Up close: plaster holes, one per bullet, 8 across", "Each the game's own picture for that surface"]
+covers = ["src/impact.rs", "src/render/effects.rs", "src/textures.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30734 0", "console arm mp5", "god on", "wait 1", "look 32489,32867,30084", "wait 0.5", "key MOUSE1 down", "wait 0.3", "key MOUSE1 up", "wait 1", "pos 32489,32777,30330 180", "look 32489,32867,30084", "wait 1.5"]
+
+[[test]]
+id = "holes-closeup-glass"
+rev = 2
+title = "Bullet holes up close: glass"
+check = ["Up close: glass holes, one per bullet, 8 across", "Each the game's own picture for that surface"]
+covers = ["src/impact.rs", "src/render/effects.rs", "src/textures.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30734 0", "console arm mp5", "god on", "wait 1", "look 32889,32867,30484", "wait 0.5", "key MOUSE1 down", "wait 0.3", "key MOUSE1 up", "wait 1", "pos 32669,32777,30621 120", "look 32889,32867,30484", "wait 1.5"]
+
+[[test]]
+id = "holes-closeup-floor"
+rev = 2
+title = "Bullet holes up close: a concrete floor"
+check = ["Up close: concrete holes, one per bullet, 8 across", "Each the game's own picture for that surface"]
+covers = ["src/impact.rs", "src/render/effects.rs", "src/textures.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30484 0", "console arm mp5", "god on", "wait 1", "look 32489,32769,30650", "wait 0.5", "key MOUSE1 down", "wait 0.3", "key MOUSE1 up", "wait 1", "pos 32489,32777,30580 0", "look 32489,32769,30650", "wait 1.5"]
+
+[[test]]
+id = "holes-closeup-metal"
+rev = 2
+title = "Bullet holes up close: metal"
+check = ["Up close: metal holes, one per bullet, 8 across", "Each the game's own picture for that surface"]
+covers = ["src/impact.rs", "src/render/effects.rs", "src/textures.rs"]
+level = "cr03"
+steps = ["terrorists none", "pos 39642,32777,30390 135", "console arm mp5", "god on", "wait 1", "look 39925,32837,30107", "wait 0.5", "key MOUSE1 down", "wait 0.3", "key MOUSE1 up", "wait 1", "pos 39755,32777,30277 135", "look 39925,32837,30107", "wait 1.5"]
+
+[[test]]
+id = "blood-spray-closeup"
+rev = 3
+title = "Up close: a wound on him, none on the wall"
+check = ["A dark red wound, 20 across, on his chest", "No stain on the wall behind him"]
+covers = ["src/wound.rs", "src/blood.rs", "src/render/characters.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 32489,32777,30550 180", "terrorist 32489,32777,30250 0 idle", "console arm sniper", "god on", "wait 1", "look 32495,32905,30250", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "pos 32380,32777,30420 200", "look 32489,32870,30215", "wait 2"]
+
+[[test]]
+id = "blood-spray-closeup-off"
+rev = 3
+title = "Up close, blood off: no wound"
+check = ["No wound on him", "No stain on the wall, no pool"]
+covers = ["src/wound.rs", "src/blood.rs", "src/render/characters.rs"]
+level = "cl11"
+steps = ["terrorists none", "console blood 0", "pos 32489,32777,30550 180", "terrorist 32489,32777,30250 0 idle", "console arm sniper", "god on", "wait 1", "look 32495,32905,30250", "wait 0.6", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "pos 32380,32777,30420 200", "look 32489,32870,30215", "wait 2"]
+
+

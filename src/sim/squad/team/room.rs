@@ -3,6 +3,8 @@
 //! will land, and the sectors of a room clear. Pure: the world comes in as closures, so each rule
 //! is tested on its own.
 
+pub use crate::sim::tactical::doorway::{Doorway, Side};
+
 type V3 = [f32; 3];
 
 /// How far a room step's point may be from the doorway it means (350 units)
@@ -74,56 +76,6 @@ fn flat_unit(v: V3) -> Option<V3> {
 
 fn dist(a: V3, b: V3) -> f32 {
     dot(sub(a, b), sub(a, b)).sqrt()
-}
-
-/// A doorway: its middle on the floor, the unit along the wall, the unit out of it toward the
-/// team's side, and how wide it is
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Doorway {
-    pub centre: V3,
-    pub along: V3,
-    pub normal: V3,
-    pub width: f32,
-}
-
-impl Doorway {
-    /// A doorway from its middle, a direction along it and its width; the normal is the
-    /// horizontal at a right angle to `along`, either way (see `toward`)
-    pub fn new(centre: V3, along: V3, width: f32) -> Option<Doorway> {
-        let along = flat_unit(along)?;
-        Some(Doorway { centre, along, normal: [along[2], 0.0, -along[0]], width: width.max(1.0) })
-    }
-
-    /// The same doorway with its normal turned toward `side`: the side the team stands on
-    pub fn toward(mut self, side: V3) -> Doorway {
-        if dot(sub(side, self.centre), self.normal) < 0.0 {
-            self.normal = mul(self.normal, -1.0);
-        }
-        self
-    }
-
-    /// How far `p` is past the doorway into the room (the side away from the team); negative on
-    /// the team's side
-    pub fn depth(&self, p: V3) -> f32 {
-        -dot(sub(p, self.centre), self.normal)
-    }
-
-    /// How far along the doorway `p` is from its middle
-    pub fn across(&self, p: V3) -> f32 {
-        dot(sub(p, self.centre), self.along)
-    }
-
-    /// A point inside the room, `depth` past the doorway's middle
-    pub fn inside(&self, depth: f32) -> V3 {
-        add(self.centre, mul(self.normal, -depth))
-    }
-}
-
-/// Which side of the doorway a stack spot is on: along `-along` or `+along`
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Minus,
-    Plus,
 }
 
 /// The spots of the stack for a team of `count` (file order), with `opener` and `thrower` its

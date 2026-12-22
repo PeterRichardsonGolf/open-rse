@@ -5,23 +5,25 @@ feature = "Kit gadgets and vision"
 # gives them in play): sensor, demo, elec, lock, breach, c4, claymore, mine, binoc, or all. Key 4 takes out the next
 # gadget (the original's second inventory item) and again steps on, after the last the gun is back; key 3 is still
 # the grenades. With a gadget out, the left mouse button works it: a kit is held for its time (a bar fills), a charge
-# is put down, and G sets the charges off. Key 5 is night vision. A short tap of the right mouse button (the aim
-# button) steps a scoped gun's zoom, a hold aims as before. Times, ranges and the locks are ours: the data has none.
+# is put down, and the detonate command sets the charges off. Key 5 is night vision. A short tap of the right mouse
+# button (the aim button) steps a scoped gun's zoom, a hold aims as before. Times, ranges and the locks are ours: the data has none.
 
 [[test]]
 id = "sensor-blips"
-rev = 1
+rev = 2
 title = "The heartbeat sensor shows who is near"
 check = ["{key:item}: a round panel at the right, two red blips", "One ahead (12 m) and one behind (14 m); the 29 m one is out"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
 level = "rm05"
 free_play = true
-steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,36260 0 idle", "terrorist 42060,31967,38900 180 idle", "terrorist 42060,31967,34600 0 idle", "god on", "console kit sensor", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 1"]
+steps = ["terrorists none", "console hud_style modern", "pos 42060,31967,37460 180", "terrorist 42060,31967,36260 0 idle", "terrorist 42060,31967,38900 180 idle", "terrorist 42060,31967,34600 0 idle", "god on", "console kit sensor", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 1"]
 
 [[test]]
 id = "item-key-steps-on"
 rev = 1
 title = "{key:item} steps through the gadgets"
 check = ["First the heartbeat sensor, then the demolitions kit", "The weapon panel shows the item name and its picture"]
+covers = ["src/gadget.rs", "src/binds.rs", "src/equipment.rs", "src/hud_modern.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
@@ -32,6 +34,7 @@ id = "grenade-key-unchanged"
 rev = 1
 title = "{key:grenade} still takes out the grenades"
 check = ["With a gadget out, {key:grenade} takes out a grenade", "The panel says FRAG GRENADE and the sensor panel is gone"]
+covers = ["src/gadget.rs", "src/binds.rs", "src/grenade.rs", "src/hud_modern.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
@@ -39,9 +42,10 @@ steps = ["terrorists none", "pos 42060,31967,37460 180", "console kit sensor", "
 
 [[test]]
 id = "demolitions-disarm"
-rev = 1
+rev = 3
 title = "Hold fire with the demolitions kit to work a bomb"
-check = ["Orange cubes mark what the kit can work on", "Holding fire fills a bar, DISARMING, then BOMB DISARMED"]
+check = ["The bomb's C4 sits inside the PC case; a cube marks it", "Holding fire fills a bar, DISARMING, then BOMB DISARMED"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
 level = "rm10"
 free_play = true
 steps = ["terrorists none", "pos 33270,33200,30250 0", "god on", "console kit demo", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key MOUSE1 down", "wait 6.5", "key MOUSE1 up", "wait 0.4"]
@@ -51,6 +55,7 @@ id = "electronics-bug"
 rev = 1
 title = "Hold fire with the electronics kit to bug a phone"
 check = ["The phone is marked; holding fire fills the bar in 3 s", "BUG PLANTED, and the marker turns green"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
 level = "rm06"
 free_play = true
 steps = ["terrorists none", "pos 34700,32800,31055 270", "god on", "console kit elec", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key MOUSE1 down", "wait 3.3", "key MOUSE1 up", "wait 0.4"]
@@ -60,24 +65,27 @@ id = "lockpick-door"
 rev = 1
 title = "The lockpick opens a locked door"
 check = ["The door is locked ({key:use} says DOOR LOCKED), 4 s", "After LOCK PICKED, {key:use} opens it"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
 level = "rm05"
 free_play = true
 steps = ["terrorists none", "pos 32307,32067,27920 180", "god on", "console kit lock", "wait 0.5", "console lockdoor", "wait 0.3", "key SPACE down", "wait 0.1", "key SPACE up", "wait 1.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key MOUSE1 down", "wait 4.5", "key MOUSE1 up", "wait 0.5", "key SPACE down", "wait 0.1", "key SPACE up", "wait 1.5"]
 
 [[test]]
 id = "breach-door"
-rev = 1
+rev = 2
 title = "A breaching charge blows a door open"
-check = ["Hold fire: PLACING CHARGE, a red box on the door", "{key:detonate} (back off first): a blast, the door gone open"]
+check = ["Hold fire: PLACING CHARGE, the charge's model on the door", "{key:detonate} (back off first): a blast, the door gone open"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
 level = "rm05"
 free_play = true
 steps = ["terrorists none", "pos 32307,32067,27920 180", "god on", "console kit breach", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 0.5", "pos 32307,32067,28030 180", "wait 0.5", "console detonate", "wait 2"]
 
 [[test]]
 id = "claymore-mine"
-rev = 1
+rev = 2
 title = "A claymore goes off at a terrorist in front"
-check = ["Hold fire to put it down; it faces away from you", "A terrorist within 5 m in front of it sets it off"]
+check = ["Hold fire to put it down: the claymore's own model", "A terrorist within 5 m in front of it sets it off"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
 level = "rm05"
 free_play = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "god on", "console kit claymore", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "look 42060,31967,37340", "wait 0.3", "key MOUSE1 down", "wait 1.8", "key MOUSE1 up", "wait 0.3", "look 42060,32100,36000", "terrorist 42060,31967,36950 0 idle", "wait 2"]
@@ -87,6 +95,7 @@ id = "night-vision"
 rev = 2
 title = "{key:nightvision} turns night vision on"
 check = ["The view goes green and bright, with no grain", "Pressing it again brings the normal picture back"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/lighting.rs"]
 level = "rm05"
 free_play = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 0.5", "key 5 down", "wait 0.1", "key 5 up", "wait 1"]
@@ -96,6 +105,7 @@ id = "binoculars"
 rev = 2
 title = "The binoculars zoom the view 4 times"
 check = ["{key:item}: a round view, 4 times closer, with a cross", "A tap of the aim button goes to 8 times, then back to 4"]
+covers = ["src/reticle.rs", "src/fov.rs", "src/render/gadgets.rs", "src/overlay.rs", "src/sim/gadgets.rs"]
 level = "rm05"
 free_play = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,34600 0 idle", "god on", "console kit binoc", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 1", "key MOUSE2 down", "wait 0.05", "key MOUSE2 up", "wait 1"]
@@ -105,6 +115,97 @@ id = "sniper-scope"
 rev = 2
 title = "A tap of the aim button zooms the scope"
 check = ["The PSG1: a tap of the aim button gives the scope, 6 times", "A second tap takes it away; holding still aims"]
+covers = ["src/reticle.rs", "src/fov.rs", "src/render/gadgets.rs", "src/overlay.rs", "src/sim/gadgets.rs"]
 level = "rm05"
 free_play = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,34600 0 idle", "god on", "console arm sniper", "wait 0.5", "key MOUSE2 down", "wait 0.05", "key MOUSE2 up", "wait 1"]
+
+[[test]]
+id = "sniper-hold-zoom"
+rev = 1
+title = "Hold to zoom: the scope lasts while held"
+check = ["The PSG1 is zoomed 6 times while the aim button is held", "A second after letting go: normal view, no scope"]
+covers = ["src/reticle.rs", "src/fov.rs", "src/render/gadgets.rs", "src/overlay.rs", "src/sim/gadgets.rs"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,34600 0 idle", "god on", "console arm sniper", "console zoom_hold 1", "wait 0.5", "key MOUSE2 down", "wait 1", "key MOUSE2 up", "wait 1"]
+
+[[test]]
+id = "proximity-mine"
+rev = 2
+title = "A proximity mine put down on the floor"
+check = ["Hold fire at the floor: the mine's own model lies there", "Its own textures, not one flat colour, with any reticle set", "A terrorist who walks near it sets it off"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs", "src/textures.rs"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "god on", "console kit mine", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "look 42060,31800,37300", "wait 0.3", "key MOUSE1 down", "wait 1.8", "key MOUSE1 up", "wait 0.5", "look 42060,31900,37200", "wait 1"]
+
+[[test]]
+id = "landmine-object"
+rev = 1
+title = "The minefield's mines are the game's models"
+check = ["A landmine on the ground ahead: its own model", "Not a box: a round mine, from the mission's own file"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
+level = "rm13"
+free_play = true
+steps = ["terrorists none", "pos 31562,32906,32191 180", "god on", "wait 0.5", "look 31562,32906,31991", "wait 1"]
+
+[[test]]
+id = "breach-charge-placed"
+rev = 2
+title = "A breaching charge put on a door"
+check = ["Hold fire: the charge's own model, flat on the door", "Its own texture: the cord and frame, the black cut away", "Step back: it stays there, facing you"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 32307,32067,27920 180", "god on", "console kit breach", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 0.5", "pos 32307,32067,28030 180", "wait 1"]
+
+[[test]]
+id = "claymore-placed"
+rev = 2
+title = "A claymore put down, before anyone comes"
+check = ["Hold fire: the claymore's own model on the ground ahead", "Its own textures, not one flat colour, with any reticle set", "It stands where it was put, facing away from you"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "god on", "console kit claymore", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "look 42060,31967,37340", "wait 0.3", "key MOUSE1 down", "wait 1.8", "key MOUSE1 up", "wait 0.3", "look 42060,31990,37340", "wait 1"]
+
+[[test]]
+id = "bomb-object-east"
+rev = 2
+title = "The rm10 desk's objects are the game's models"
+check = ["The keyboard on the desk: the mission's object model", "The keyboard's own texture (its keys), with any reticle set", "The bomb's C4 sits inside the PC case, out of sight"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
+level = "rm10"
+free_play = true
+steps = ["terrorists none", "pos 33430,33200,30323 90", "god on", "wait 0.5", "look 33271,33257,30324", "wait 1"]
+
+[[test]]
+id = "c4-on-wall"
+rev = 2
+title = "C4 put on a wall lies flat against it"
+check = ["Hold fire at the wall: the C4 block's own model", "Its own textures, not one flat colour, with any reticle set", "Flat on the wall, not standing out of it"]
+covers = ["src/gadget.rs", "src/sim/gadgets.rs", "src/render/gadgets.rs", "src/equipment.rs"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "pos 32307,32067,27920 180", "god on", "console kit c4", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 0.4", "look 32160,32160,27700", "wait 0.3", "key MOUSE1 down", "wait 1.8", "key MOUSE1 up", "wait 0.5", "look 32160,32160,27700", "wait 1"]
+
+[[test]]
+id = "sensor-panel-off"
+rev = 1
+title = "The round sensor screen turned off"
+check = ["Modern HUD, sensor out, sensor_panel off: no round panel", "Same scene as sensor-blips, which shows it on auto"]
+covers = ["src/render/gadgets.rs", "src/hud_modern.rs", "src/state.rs"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "console hud_style modern", "console sensor_panel off", "pos 42060,31967,37460 180", "terrorist 42060,31967,36260 0 idle", "terrorist 42060,31967,38900 180 idle", "god on", "console kit sensor", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 1"]
+
+[[test]]
+id = "sensor-panel-on-original"
+rev = 1
+title = "The round sensor screen on with the original HUD"
+check = ["Original HUD, sensor out, sensor_panel on: the round panel", "The map also marks what the sensor finds within 10 m"]
+covers = ["src/render/gadgets.rs", "src/hud_modern.rs", "src/state.rs"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "console hud_style original", "console sensor_panel on", "pos 42060,31967,37460 180", "terrorist 42060,31967,36260 0 idle", "terrorist 42060,31967,38900 180 idle", "god on", "console kit sensor", "wait 0.5", "key 4 down", "wait 0.1", "key 4 up", "wait 1"]

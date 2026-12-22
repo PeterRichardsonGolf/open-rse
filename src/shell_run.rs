@@ -37,7 +37,7 @@ pub fn wanted(args: &Args) -> bool {
 /// The shell card a hidden test run asks for, if it asks for one
 pub fn card(args: &Args) -> Option<(String, Test)> {
     let (list, test) = args.testrun_setup.as_ref()?;
-    let source = args.testrun.as_deref().filter(|s| !s.is_empty() && *s != "lint" && *s != "regress");
+    let source = args.testrun.as_deref().filter(|s| !s.is_empty() && !["lint", "regress", "order"].contains(s));
     let lists = testrun::load_lists(source).ok()?;
     let t = lists.iter().find(|l| l.id == *list)?.test(test)?.clone();
     t.shell.is_some().then(|| (list.clone(), t))
@@ -51,22 +51,41 @@ pub enum Ended {
 }
 
 /// What the shell does with a key, a pad button or the mouse's buttons (the quick menu's too)
+/// Whether a key's event is it going down (pressed, or held and repeating) or being let go
+pub fn key_down(action: Action) -> bool {
+    action != Action::Release
+}
+
 pub fn route(shell: &mut Shell, input: Input, down: bool) {
+    // The PLAN page's map keys come first, as the original's key map has them
+    if shell.plan_map_key(input, down) {
+        return;
+    }
     if !down {
-        if input == Input::Mouse1 {
-            shell.release();
-        }
+        shell.key_up(input);
         return;
     }
     match input {
         Input::Mouse1 => shell.press(),
+        // The planning map's right click: pick a waypoint, or aim a SNIPE or COVER one; the pad's X
+        // does it at the middle of the map's view
+        Input::Mouse2 => {
+            shell.right_click();
+        }
+        Input::PadX => {
+            shell.plan_map_aim(None);
+        }
         Input::UpArrow | Input::PadDUp | Input::PadLUp => shell.nav(Dir::Up),
         Input::DownArrow | Input::PadDDown | Input::PadLDown => shell.nav(Dir::Down),
         Input::LeftArrow | Input::PadDLeft | Input::PadLLeft => shell.nav(Dir::Left),
         Input::RightArrow | Input::PadDRight | Input::PadLRight => shell.nav(Dir::Right),
         // Return is a prompt's YES whatever has the focus (its handler); elsewhere a confirm
         Input::Enter | Input::KpEnter => shell.enter(),
+        // In the campaign's name box a space is a letter of the name
+        Input::Space if shell.camp_typing() => {}
         Input::Space | Input::PadA => shell.confirm(),
+        // In the plan files' window Backspace takes a letter off the name
+        Input::Backspace if shell.typing() => shell.backspace(),
         Input::Escape | Input::Backspace | Input::PadB => shell.back(),
         // The pad's Menu (Start) closes the quick menu as it opened it
         Input::PadMenu if shell.quick_menu_open() => shell.back(),
@@ -89,6 +108,13 @@ pub fn cvars_of(console: &rogue_reborn::console::Console<Toggles>, toggles: &mut
                 let n = count(toggles);
                 let choices = if c.choices.len() == n { c.choices.iter().map(|s| s.to_string()).collect() } else { (0..n).map(|k| k.to_string()).collect() };
                 Cvar::Int { value: i, choices }
+            }
+            // A name is shown as a choice from the list (or as its own `choices` show it), and set
+            // by its name
+            (CvarKind::Name { names, .. }, Value::Name(n)) => {
+                let list = names();
+                let shown = if c.choices.len() == list.len() { c.choices } else { list };
+                Cvar::Name { value: list.iter().position(|x| *x == n).unwrap_or(0), choices: shown.iter().map(|s| s.to_string()).collect(), names: list.iter().map(|s| s.to_string()).collect() }
             }
             _ => continue,
         };
@@ -121,23 +147,16 @@ fn kept(words: Vec<String>) -> Vec<String> {
     out
 }
 
-fn spawn(words: &[String]) {
-    match std::env::current_exe() {
-        Ok(exe) => {
-            if let Err(e) = std::process::Command::new(exe).args(words).spawn() {
-                eprintln!("could not start rr {}: {e}", words.join(" "));
-            }
-        }
-        Err(e) => eprintln!("cannot find rr to start again: {e}"),
-    }
+pub fn os_words(words: &[String]) -> Vec<std::ffi::OsString> {
+    words.iter().map(Into::into).collect()
 }
 
-/// The game started from the shell has ended: the shell again, where it was
-pub fn return_to_shell(args: &Args) {
+/// The game started from the shell has ended: the shell's words, to start it again where it was
+pub fn return_to_shell(args: &Args) -> Option<Vec<String>> {
     if args.from_shell.is_none() || args.screenshot.is_some() || args.dump {
-        return;
+        return None;
     }
-    spawn(&shell_words(args, None));
+    Some(shell_words(args, None))
 }
 
 /// The words that start the shell again after a game: on `state` (a screen, `main_menu`) or,
@@ -154,17 +173,70 @@ pub fn shell_words(args: &Args, state: Option<&str>) -> Vec<String> {
     words
 }
 
-/// The quick menu's MAIN MENU or ABORT MISSION: the shell again (`state`: the screen to show)
-pub fn back_to_shell(args: &Args, state: Option<&str>) {
-    if args.screenshot.is_some() || args.dump {
-        return;
+/// Where RETRY PLAN goes back to: the mission's planning, entered as from the mission list (which
+/// page it opens on and whether the plan just played is kept are not known yet); none for a game
+/// not started with a mission and a plan
+pub fn retry_plan_state(args: &Args) -> Option<String> {
+    // A campaign mission's planning reloads the mission's save, so the roster is as it was at the mission's start
+    if let Some(plan) = args.from_shell.as_deref().and_then(campaign_plan_state) {
+        return Some(plan);
     }
-    spawn(&shell_words(args, state));
+    let (mission, _) = (args.mission.as_ref()?, args.plan.as_ref()?);
+    let difficulty = format!("{:?}", args.difficulty).to_lowercase();
+    Some(format!("planning_briefing:{mission}:{difficulty}"))
+}
+
+/// The planning of the campaign mission a game was started from (`campaign:at:PACK:FOLDER:MISSION`)
+fn campaign_plan_state(from_shell: &str) -> Option<String> {
+    let parts: Vec<&str> = from_shell.split(':').collect();
+    match parts[..] {
+        ["campaign", "at", pack, folder, mission] => Some(format!("campaign:plan:{pack}:{folder}:{mission}")),
+        _ => None,
+    }
+}
+
+/// Whether the program ends with the game instead of starting the shell again: always for EXIT, and
+/// with `--exit-after` at every end but RETRY PLAN to a planning (`retry_state`) that there is
+pub fn ends_program(exit_after: bool, leaving: Option<&rogue_reborn::shell::Effect>, retry_state: Option<&str>) -> bool {
+    use rogue_reborn::shell::Effect;
+    match leaving {
+        Some(Effect::Quit) => true,
+        Some(Effect::RetryPlan) => exit_after && retry_state.is_none(),
+        _ => exit_after,
+    }
+}
+
+/// The words of the shell to start in the ended game's place, if any: the game's way out (`leaving`)
+/// and the results' CONTINUE screen (`next_state`) decide, as `ends_program` says
+pub fn shell_after(args: &Args, leaving: Option<&rogue_reborn::shell::Effect>, next_state: Option<&str>) -> Option<Vec<String>> {
+    use rogue_reborn::shell::Effect;
+    let retry_state = retry_plan_state(args);
+    if ends_program(args.exit_after, leaving, retry_state.as_deref()) {
+        return None;
+    }
+    match leaving {
+        Some(Effect::Quit) => None,
+        Some(Effect::MainMenu) => back_to_shell(args, Some("main_menu")),
+        Some(Effect::Continue) => back_to_shell(args, next_state),
+        // RETRY PLAN: the mission's planning again
+        Some(Effect::RetryPlan) => back_to_shell(args, retry_state.as_deref()),
+        _ => return_to_shell(args),
+    }
+}
+
+/// The quick menu's MAIN MENU or ABORT MISSION: the shell's words (`state`: the screen to show)
+pub fn back_to_shell(args: &Args, state: Option<&str>) -> Option<Vec<String>> {
+    if args.screenshot.is_some() || args.dump {
+        return None;
+    }
+    Some(shell_words(args, state))
 }
 
 struct Sounds {
     sound: Option<rogue_reborn::sound::Sound>,
     playing: Option<rodio::Player>,
+    /// The briefing's voice while it speaks
+    voice: Option<rodio::Player>,
     tracks: Vec<music::Track>,
     /// Where the interface sounds are found: a mod's over data/'s
     dp: rogue_reborn::datapath::DataPath,
@@ -172,31 +244,49 @@ struct Sounds {
 
 impl Sounds {
     fn new(args: &Args, dp: &rogue_reborn::datapath::DataPath) -> Sounds {
-        // soundvol.txt from the data path too; the sounds themselves are found one by one
-        let dir = dp.find("sound/soundvol.txt").and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| dp.root.join("data/sound"));
-        let mut sound = if args.no_sound { None } else { rogue_reborn::sound::Sound::open(dir) };
+        // The volumes from the data path too; the sounds themselves are found one by one
+        let mut sound = if args.no_sound { None } else { rogue_reborn::sound::Sound::open_on(dp) };
         if let Some(s) = sound.as_mut() {
             s.master = args.volume.unwrap_or(1.0).clamp(0.0, 1.0);
         }
         // The CD's tracks are beside data/, in the game folder
         let tracks = music::find_cd(&dp.root).map(|(_, t)| t).unwrap_or_default();
-        Sounds { sound, playing: None, tracks, dp: dp.clone() }
+        Sounds { sound, playing: None, voice: None, tracks, dp: dp.clone() }
+    }
+
+    /// The track playing follows the menu music volume at once
+    fn set_music_volume(&self, toggles: &Toggles) {
+        if let (Some(p), Some(snd)) = (self.playing.as_ref(), self.sound.as_ref()) {
+            p.set_volume(snd.master.clamp(0.0, 1.0) * toggles.menu_music_volume.clamp(0.0, 1.0));
+        }
     }
 
     fn effect(&mut self, e: &Effect, toggles: &Toggles) {
+        if let Effect::Voice(_) = e {
+            self.voice = None;
+        }
         let Some(snd) = self.sound.as_mut() else { return };
+        snd.levels = toggles.sound_levels;
         match e {
             Effect::Sound(name) => match self.dp.find(&format!("sound/{name}")) {
                 Some(path) => snd.play_path(&path, 1.0),
-                None => snd.play(name, 1.0),
+                None => snd.play_as(rogue_reborn::sound::Class::Interface, name, 1.0),
             },
+            // The voice at the master volume (the original's voice volume is not known)
+            Effect::Voice(Some(name)) => {
+                if let Some(path) = rogue_reborn::langpath::find_with(&format!("sound/{name}"), |r| self.dp.find(r)) {
+                    self.voice = snd.play_music(&path, snd.master.clamp(0.0, 1.0), false);
+                }
+            }
             Effect::Music { track, looped } => {
                 self.playing = None;
-                if !toggles.music {
+                // The CD tracks are on or off, with no volume of the original's: ACTION MUSIC's box and
+                // MENU MUSIC's gate them, MASTER does not scale them, and our menu music volume does
+                if !(toggles.music && toggles.menu_music) {
                     return;
                 }
                 match self.tracks.iter().find(|t| t.number == *track) {
-                    Some(t) => self.playing = snd.play_music(&t.path, music::volume(toggles.music_volume, snd.master), *looped),
+                    Some(t) => self.playing = snd.play_music(&t.path, snd.master.clamp(0.0, 1.0) * toggles.menu_music_volume.clamp(0.0, 1.0), *looped),
                     None => eprintln!("shell: no CD track {track} in the music folder"),
                 }
             }
@@ -207,27 +297,38 @@ impl Sounds {
 
 /// Runs the shell until it quits or starts a game; a shell card's run, when `card` is given
 pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
-    let mut shell = match Shell::open(rogue_reborn::gamedata::root().unwrap_or(Path::new("."))) {
+    let mut shell = match Shell::open(&rogue_reborn::gamedata::root_or_here()) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("no shell: {e}");
-            if card.is_some() {
+            if let Some((list, t)) = &card {
                 eprintln!("the shell card could not be set up: {e}");
+                // A check whose scene cannot be had is held (3), as a game card's is
+                if args.testrun_check {
+                    println!("check {list}/{}: HELD the shell could not be opened: {e}", t.id);
+                    std::process::exit(3);
+                }
                 std::process::exit(1);
             }
             return Ended::NoShell;
         }
     };
-    if !shell.assets.dp.mods.is_empty() {
-        println!("shell: active mods, newest first: {}", shell.assets.dp.mods.iter().rev().cloned().collect::<Vec<_>>().join(", "));
+    // The custom mission's wins, whose medals its level list shows
+    if let Some(p) = rogue_reborn::shell::rewards::path() {
+        shell.rewards = rogue_reborn::shell::rewards::Rewards::load(&p);
+    }
+    if shell.assets.dp.roots.len() > 1 {
+        let names: Vec<String> = shell.assets.dp.roots.iter().map(|r| r.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())).collect();
+        println!("shell: searched, first first: {}", names.join(", "));
     }
     // A check plays without a window on screen
     if args.testrun_check && args.screenshot.is_none() && !args.dump {
         args.screenshot = Some(std::env::temp_dir().join(format!("rr-shell-check-{}.png", std::process::id())));
     }
     let hidden = args.screenshot.is_some() || args.dump;
+    shell.proof_mode = hidden;
     let (mut glfw, mut window, events) = crate::render::window::open(args);
-    window.set_title("Rogue Reborn");
+    window.set_title("Open-RSE");
     // The shell draws its own arrow over the menus, as the original does; the system's is hidden
     window.set_cursor_mode(CursorMode::Hidden);
     shell.cursor = true;
@@ -242,12 +343,17 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
     // hidden run reads them only when RR_WINE_PREFIX names a prefix, so that it shows the same
     // wherever it runs and never the player's own
     if !hidden || std::env::var_os("RR_WINE_PREFIX").is_some() {
-        if let Some(prefix) = rogue_reborn::winreg::prefix_for(rogue_reborn::gamedata::root().unwrap_or(Path::new("."))) {
-            shell.registry = rogue_reborn::winreg::game_settings(&prefix);
+        let root = rogue_reborn::gamedata::root_or_here();
+        if let Some(prefix) = rogue_reborn::winreg::prefix_for(&root) {
+            shell.registry = rogue_reborn::winreg::game_settings(&root, &prefix);
             println!("shell: {} of the original's settings read from the game's prefix", shell.registry.len());
         }
     }
+    // The startup language and settings are in: what the shell read is current
+    shell.mark_files_read();
     if let Some(state) = &args.shell_return {
+        // The launcher's CREDITS with its return to the launcher: their end ends the program
+        shell.credits_end_quits = args.exit_after && state == "credits";
         shell.restore(state);
     }
     if let Some((_, t)) = &card {
@@ -260,6 +366,8 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
     let mut sounds = Sounds::new(args, &shell.assets.dp);
     let mut pad = if hidden { crate::pad_input::PadInput::default() } else { crate::pad_input::PadInput::on_menus() };
     let mut gl = ShellGl::new(&shell);
+    // The shell's files read again (a mod switched): the art and the sounds' places go with them
+    let mut reloaded = shell.reloaded;
     let mut last = Instant::now();
     let mut started: Vec<String> = Vec::new();
     let mut quit = false;
@@ -268,12 +376,14 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
     let mut step_at = 0usize;
     let mut wait_frames = 0u32;
     let mut frame_no = 0u32;
+    let mut dump_wanted = false;
     let mut done_at: Option<u32> = None;
     let clip = args.clip_dir.clone().filter(|_| card.is_some());
     if let Some(dir) = &clip {
         let _ = std::fs::create_dir_all(dir);
     }
     let mut start: Option<Vec<String>> = None;
+    let mut tips: Vec<String> = Vec::new();
     while !window.should_close() {
         let dt = if hidden { 1.0 / 60.0 } else { last.elapsed().as_secs_f32().min(0.1) };
         last = Instant::now();
@@ -282,11 +392,19 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
         let fit = Fit::of([fw, fh]);
         for (_, ev) in glfw::flush_messages(&events) {
             match ev {
+                // Alt+Enter switches fullscreen and goes no further
+                WindowEvent::Key(key, _, action, mods) if crate::render::window::is_fullscreen_toggle(key, mods) => {
+                    if action == Action::Press {
+                        crate::render::window::toggle_fullscreen(&mut glfw, &mut window);
+                    }
+                }
                 WindowEvent::Key(key, _, action, mods) => {
                     if let Some(i) = crate::keys::key_input_mods(key, mods) {
-                        if action != Action::Release {
-                            route(&mut shell, i, true);
+                        // The dump key (F2) works in the menus as in a game
+                        if dump_pressed(console.bindings(), i, action == Action::Press) {
+                            dump_wanted = true;
                         }
+                        route(&mut shell, i, key_down(action));
                     }
                 }
                 WindowEvent::MouseButton(b, action, _) => route(&mut shell, crate::keys::button_input(b), action == Action::Press),
@@ -295,11 +413,16 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                     shell.pointer_moved(fit.grid_point([x, y], [ww, wh], [fw, fh]));
                 }
                 WindowEvent::Scroll(_, y) => shell.wheel(y as f32),
+                WindowEvent::Char(ch) => shell.typed(ch),
                 _ => {}
             }
         }
         for o in pad.poll(false) {
             if let PadOut::Key(i, down) = o {
+                // Whatever pad button marks in a game marks in the menus too
+                if dump_pressed(console.bindings(), i, down) {
+                    dump_wanted = true;
+                }
                 route(&mut shell, i, down);
             }
         }
@@ -319,6 +442,7 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                     shell.press();
                     shell.release();
                 }
+                Step::Point(at) => shell.pointer_moved(*at),
                 Step::Console(line) => {
                     let mut out = Vec::new();
                     console.run(&mut toggles, line, &mut out);
@@ -328,15 +452,34 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
             }
         }
         shell.tick(dt);
+        // The tips a card has seen, for its tooltip_shown lines
+        if let Some((tip, _)) = shell.tooltip().filter(|_| card.is_some()) {
+            let tip = tip.to_ascii_lowercase();
+            if !tips.contains(&tip) {
+                tips.push(tip);
+            }
+        }
+        // A sound asked for twice in one frame plays once (two at once only sound louder)
+        let mut sounded: Vec<String> = Vec::new();
         for e in shell.take_effects() {
             match &e {
+                Effect::Sound(name) if sounded.contains(name) => {}
+                Effect::Sound(name) => {
+                    sounded.push(name.clone());
+                    sounds.effect(&e, &toggles);
+                }
+                Effect::Voice(_) => sounds.effect(&e, &toggles),
                 Effect::Cvar(line) => {
                     let mut out = Vec::new();
                     console.run(&mut toggles, line, &mut out);
                     out.iter().for_each(|l| println!("{l}"));
                     // The music follows its switch at once
-                    if line.starts_with("music ") && !toggles.music {
+                    if (line.starts_with("menu_music ") || line.starts_with("music ")) && !(toggles.music && toggles.menu_music) {
                         sounds.playing = None;
+                    }
+                    // And its volume
+                    if line.starts_with("menu_music_volume ") {
+                        sounds.set_music_volume(&toggles);
                     }
                 }
                 Effect::Start(words) => {
@@ -353,7 +496,26 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                 other => sounds.effect(other, &toggles),
             }
         }
+        shell.follow_game_files();
+        if shell.reloaded != reloaded {
+            reloaded = shell.reloaded;
+            gl.release();
+            gl = ShellGl::new(&shell);
+            sounds.dp = shell.assets.dp.clone();
+        }
         gl.draw(&shell, &shell.draw(), [fw, fh]);
+        if std::mem::take(&mut dump_wanted) {
+            let rgb = crate::opengl::read_framebuffer(fw, fh);
+            let settings = crate::settinglog::setting_lines(&crate::settinglog::settings(&console, &mut toggles));
+            match write_shell_dump(&shell, &settings, &rgb, fw as u32, fh as u32) {
+                Ok(stem) => {
+                    let line = crate::debug::dump_saved_line(&stem);
+                    println!("{line}");
+                    shell.show_debug_notice(line, crate::debug::DUMP_SAID);
+                }
+                Err(e) => eprintln!("could not write the dump: {e}"),
+            }
+        }
         if let Some(dir) = &clip {
             if stepped || frame_no == 0 {
                 let rgb = crate::opengl::read_framebuffer(fw, fh);
@@ -389,21 +551,79 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
         out.iter().for_each(|l| println!("{l}"));
     }
     if let Some((list, t)) = &card {
-        finish_card(list, t, &shell, &started, args);
+        finish_card(list, t, &shell, &started, &tips, args);
     }
     if let Some(words) = start {
         let mut all = kept_words();
         all.extend(["--from-shell".to_string(), shell.return_state()]);
-        all.extend(words);
+        all.extend(words.clone());
         drop(sounds);
+        let game = hand_off(&mut glfw, &mut window, &mut gl, &shell, &words, &all, args.exit_after);
         drop(window);
-        spawn(&all);
+        // Started by the launcher, the program ends with the game, with its exit code
+        if let Some(code) = game {
+            std::process::exit(code);
+        }
     }
     Ended::Done
 }
 
+/// The game starts: the shell's own window shows the loading screen and stays up while the game
+/// starts, until the game's window has the screen up too (it writes the marker file named in its
+/// environment), so the display never goes back to the desktop between the two. `words` is the
+/// start line the shell gave, `all` the game's whole command line.
+/// With `exit_after` the shell then waits for the game to end, its window hidden, and gives the game's exit code.
+fn hand_off(glfw: &mut glfw::Glfw, window: &mut glfw::PWindow, gl: &mut ShellGl, shell: &Shell, words: &[String], all: &[String], exit_after: bool) -> Option<i32> {
+    use rogue_reborn::loading;
+    let (fw, fh) = window.get_framebuffer_size();
+    let (mission, difficulty) = loading::mission_in(words);
+    crate::loading_gl::draw(gl, crate::shell_gl::ArtSource::of(shell), mission.as_deref(), difficulty, [fw, fh]);
+    window.swap_buffers();
+    glfw.poll_events();
+    let marker = loading::handoff_file(std::process::id());
+    let _ = std::fs::remove_file(&marker);
+    let child = rogue_reborn::relaunch::again_with(&os_words(all), "the game", &[(loading::HANDOFF_ENV, marker.clone().into_os_string())]);
+    let Some(mut child) = child else {
+        let _ = std::fs::remove_file(&marker);
+        gl.release();
+        return exit_after.then_some(-1);
+    };
+    let waited = Instant::now();
+    while !loading::handoff_over(marker.exists(), child.try_wait().ok().flatten().is_some(), waited.elapsed()) {
+        glfw.poll_events();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_file(&marker);
+    gl.release();
+    if exit_after {
+        window.hide();
+        glfw.poll_events();
+    }
+    wait_for_game(&mut child, exit_after)
+}
+
+/// With `exit_after` (a launcher started this program and waits for it), the game `child` is waited for: its exit code,
+/// so the program ends only when the game does; otherwise None at once
+fn wait_for_game(child: &mut std::process::Child, exit_after: bool) -> Option<i32> {
+    if !exit_after {
+        return None;
+    }
+    // A game killed by a signal, or one that could not be waited for, is a failed one
+    Some(child.wait().ok().and_then(|s| s.code()).unwrap_or(-1))
+}
+
+/// The campaign pack a game started from the shell plays in (`from_shell`: the state it was started from)
+pub fn game_pack(from_shell: Option<&str>) -> Option<String> {
+    // `campaign:at:PACK:FOLDER[:MISSION]`: a campaign mission, or a practice of one
+    let mut parts = from_shell?.split(':');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(rogue_reborn::shell::campaign_ui::SCREEN), Some("at"), Some(pack)) if !pack.is_empty() => Some(pack.to_string()),
+        _ => None,
+    }
+}
+
 /// A shell card's verdict: each expect line, PASS or FAIL, as a game's check prints them
-fn finish_card(list: &str, t: &Test, shell: &Shell, started: &[String], args: &Args) {
+fn finish_card(list: &str, t: &Test, shell: &Shell, started: &[String], tips: &[String], args: &Args) {
     let mut ok = true;
     let mut lines = Vec::new();
     for e in &t.expect {
@@ -411,6 +631,9 @@ fn finish_card(list: &str, t: &Test, shell: &Shell, started: &[String], args: &A
             Kind::Screen(s) => shell.active() == s,
             Kind::Focus(f) => shell.focus_name().is_some_and(|n| n.to_ascii_lowercase() == *f),
             Kind::Starts(words) => has_args(started, words),
+            Kind::Tooltip(w) if w == "none" => shell.tooltip().is_none(),
+            Kind::Tooltip(w) => shell.tooltip().is_some_and(|(t, _)| t.to_ascii_lowercase().contains(w.as_str())),
+            Kind::TooltipShown(w) => tips.iter().any(|t| t.contains(w.as_str())),
             _ => false,
         };
         ok &= pass;
@@ -428,8 +651,205 @@ fn finish_card(list: &str, t: &Test, shell: &Shell, started: &[String], args: &A
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_shell_uses_the_game_dump_binding_for_keyboard_and_pad() {
+        use rogue_reborn::pad::{Btn, Mapper, MapperCfg, PadState};
+
+        let mut toggles = Toggles::new(&Args::default(), 0);
+        let mut console = crate::state::console(&mut toggles);
+        assert!(dump_pressed(console.bindings(), Input::F2, true));
+        assert!(!dump_pressed(console.bindings(), Input::F2, false));
+        assert!(!dump_pressed(console.bindings(), Input::PadMisc, true));
+        console.run(&mut toggles, "bind PAD_MISC dump", &mut Vec::new());
+
+        let mut mapper = Mapper::new(MapperCfg { timed: false, ..MapperCfg::default() });
+        let pressed = PadState { buttons: Btn::Misc.bit(), ..PadState::default() };
+        for (state, expected) in [(pressed, true), (PadState::default(), false)] {
+            let dump = mapper.update(&state, 0.0, false).iter().any(|out| {
+                matches!(*out, PadOut::Key(input, down) if dump_pressed(console.bindings(), input, down))
+            });
+            assert_eq!(dump, expected);
+        }
+    }
+
+    // A launcher game's RETRY PLAN goes to the shell's planning in the game's place: the launcher's
+    // wait on the game goes on while the shell runs, and ends with the last game's own end
+    #[test]
+    fn a_launcher_games_retry_plan_starts_the_shell_in_its_place() {
+        use rogue_reborn::shell::Effect;
+        let launcher = crate::args::parse(["--mission", "RM06_THT", "--difficulty", "medium", "--plan", "/p/squad.pln", "--exit-after"].iter().map(|w| w.to_string()));
+        let words = shell_after(&launcher, Some(&Effect::RetryPlan), None).expect("RETRY PLAN plans the mission again");
+        assert!(words.ends_with(&["--shell-return".to_string(), "planning_briefing:RM06_THT:medium".to_string()]), "{words:?}");
+        // With --exit-after every other end ends the program, and EXIT always does
+        assert_eq!(shell_after(&launcher, Some(&Effect::MainMenu), None), None);
+        assert_eq!(shell_after(&launcher, None, None), None);
+        let shell = crate::args::parse(["--from-shell", "custom_mission:2:1:0:20", "--mission", "BT02_THT"].iter().map(|w| w.to_string()));
+        assert_eq!(shell_after(&shell, Some(&Effect::Quit), None), None);
+        assert!(shell_after(&shell, Some(&Effect::MainMenu), None).is_some_and(|w| w.ends_with(&["--shell-return".to_string(), "main_menu".to_string()])));
+        assert!(shell_after(&shell, None, None).is_some_and(|w| w.ends_with(&["--shell-return".to_string(), "custom_mission:2:1:0:20".to_string()])));
+        // A picture or a dump starts no shell
+        let picture = crate::args::parse(["--from-shell", "x", "--screenshot", "s.png"].iter().map(|w| w.to_string()));
+        assert_eq!(shell_after(&picture, Some(&Effect::MainMenu), None), None);
+    }
+
+    /// The stage `shell_return_child` plays, the folder it marks
+    const STAGE: &str = "RR_TEST_SHELL_RETURN_STAGE";
+    const FOLDER: &str = "RR_TEST_SHELL_RETURN_FOLDER";
+
+    // The wait the launcher has on its game: a RETRY PLAN to the shell ends it only when the process
+    // that took the game's place ends, on Unix the same process
+    #[test]
+    fn a_shell_return_keeps_the_process_the_launcher_waits_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shell_run::tests::shell_return_child", "--test-threads=1", "--nocapture"])
+            .env(STAGE, "game")
+            .env(FOLDER, dir.path())
+            .spawn()
+            .unwrap();
+        let pid = game.id();
+        let status = game.wait().unwrap();
+        assert_eq!(status.code(), Some(5), "the wait ends with the shell's own end");
+        let said = std::fs::read_to_string(dir.path().join("shell")).expect("the shell ran before the wait ended");
+        let (its_pid, words) = said.split_once(' ').unwrap();
+        assert!(words.ends_with("--shell-return planning_briefing:RM06_THT:medium"), "{words}");
+        if cfg!(unix) {
+            assert_eq!(its_pid, pid.to_string(), "the same process");
+        }
+    }
+
+    // The game the test above starts: its RETRY PLAN takes it to the shell the way main does, by
+    // `shell_after` and `relaunch::replace_with` (the shell's words carried to the second stage,
+    // which stands for the shell). Run alone (no stage), it does nothing
+    #[test]
+    fn shell_return_child() {
+        let Some(stage) = std::env::var_os(STAGE) else { return };
+        let folder = std::path::PathBuf::from(std::env::var_os(FOLDER).unwrap());
+        if stage == "game" {
+            let launcher = crate::args::parse(["--mission", "RM06_THT", "--difficulty", "medium", "--plan", "/p/squad.pln", "--exit-after"].iter().map(|w| w.to_string()));
+            let shell = shell_after(&launcher, Some(&rogue_reborn::shell::Effect::RetryPlan), None).unwrap();
+            let words: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            rogue_reborn::relaunch::replace_with(&words, "the shell again", &[(STAGE, "shell".into()), ("RR_TEST_SHELL_WORDS", shell.join(" ").into())]);
+        }
+        let words = std::env::var("RR_TEST_SHELL_WORDS").unwrap();
+        std::fs::write(folder.join("shell"), format!("{} {words}", std::process::id())).unwrap();
+        std::process::exit(5);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_shell_started_for_the_launcher_ends_with_its_game() {
+        let mut child = std::process::Command::new("sh").args(["-c", "sleep 0.3; exit 3"]).spawn().unwrap();
+        let at = std::time::Instant::now();
+        assert_eq!(wait_for_game(&mut child, true), Some(3), "the game's own exit code");
+        assert!(at.elapsed() >= std::time::Duration::from_millis(250), "waited for the game to end");
+        let mut child = std::process::Command::new("sh").args(["-c", "sleep 5"]).spawn().unwrap();
+        let at = std::time::Instant::now();
+        assert_eq!(wait_for_game(&mut child, false), None);
+        assert!(at.elapsed() < std::time::Duration::from_secs(2), "without the launcher the shell does not wait");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_game_from_a_campaign_state_plays_in_its_pack() {
+        assert_eq!(game_pack(Some("campaign:at:Rainbow Six:camp0000:CL02.mis")).as_deref(), Some("Rainbow Six"));
+        assert_eq!(game_pack(Some("campaign:at:Take Down:camp0001")).as_deref(), Some("Take Down"), "a practice too");
+        assert_eq!(game_pack(Some("campaign")), None);
+        assert_eq!(game_pack(Some("custom_mission:2:0:0:20")), None);
+        assert_eq!(game_pack(None), None);
+    }
+
+    #[test]
+    fn a_campaign_missions_retry_plan_goes_to_its_planning_and_a_practice_has_none() {
+        let mut a = Args::default();
+        a.from_shell = Some("campaign:at:Rainbow Six:camp0001:CL02.mis".to_string());
+        a.mission = Some("CL02".to_string());
+        assert_eq!(retry_plan_state(&a).as_deref(), Some("campaign:plan:Rainbow Six:camp0001:CL02.mis"));
+        assert_eq!(campaign_plan_state("campaign:at:Rainbow Six:camp0001"), None);
+    }
+
+    #[test]
+    fn a_key_let_go_reaches_the_menus_as_up() {
+        assert_eq!(key_down(Action::Press), true);
+        assert_eq!(key_down(Action::Repeat), true);
+        assert_eq!(key_down(Action::Release), false);
+    }
+
+    #[test]
+    fn the_shell_comes_back_in_the_build_installed_while_the_game_ran() {
+        // The quick menu's MAIN MENU from a game the shell did not start, after a new rr was put
+        // in place of the running one
+        let dir = tempfile::tempdir().unwrap();
+        let rr = dir.path().join("rr");
+        std::fs::write(&rr, b"new build").unwrap();
+        let gone = std::path::PathBuf::from(format!("{} (deleted)", rr.display()));
+        let args = crate::args::parse(["--level", "rm05"].iter().map(|w| w.to_string()));
+        let words = shell_words(&args, Some("main_menu"));
+        assert_eq!(words, ["--shell", "--shell-return", "main_menu"]);
+        let list = rogue_reborn::relaunch::programs(Some(gone), &|p: &std::path::Path| p.is_file());
+        let mut seen = Vec::new();
+        let started = rogue_reborn::relaunch::start(&list, &os_words(&words), &mut |exe, w| {
+            seen.push((exe.to_path_buf(), w.to_vec()));
+            Ok(())
+        });
+        assert_eq!(started, Ok(rr.clone()));
+        assert_eq!(seen, [(rr, os_words(&words))]);
+    }
+
     fn words(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// What the options menu's HANDLING row shows after a start that read `config`
+    fn menu_handling(config: &str) -> String {
+        let mut toggles = Toggles::new(&Args::default(), 0);
+        let mut console = crate::state::console(&mut toggles);
+        let mut out = Vec::new();
+        console.load(&mut toggles, config, "config.cfg", &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        match cvars_of(&console, &mut toggles).remove("handling") {
+            Some(Cvar::Name { value, names, .. }) => names[value].clone(),
+            other => panic!("handling is not a pick: {other:?}"),
+        }
+    }
+
+    /// The config a player's settings all at one of the two presets (every enhancement at its
+    /// original or its enhanced value) would save
+    fn preset_config(enhanced: bool) -> String {
+        let mut toggles = Toggles::new(&Args::default(), 0);
+        let mut console = crate::state::console(&mut toggles);
+        let lines: Vec<String> = console.cvars().iter().filter_map(|c| match c.origin() {
+            rogue_reborn::cvar::Origin::Enhancement { original, enhanced: e } => Some(format!("{} {}", c.name, rogue_reborn::command::quote(if enhanced { e } else { original }))),
+            _ => None,
+        }).collect();
+        for line in lines {
+            console.run(&mut toggles, &line, &mut Vec::new());
+        }
+        console.config(&mut toggles)
+    }
+
+    #[test]
+    fn the_menus_dump_has_the_settings_block() {
+        let shell = Shell::new(rogue_reborn::shell::layout::Menus::parse("[screens.main_menu]\nshell_mode = 2\n").unwrap(), rogue_reborn::datapath::DataPath::plain(&std::env::temp_dir().join("rr-shell-test-no-data")));
+        let mut toggles = Toggles::new(&Args::default(), 0);
+        let console = crate::state::console(&mut toggles);
+        let lines = crate::settinglog::setting_lines(&crate::settinglog::settings(&console, &mut toggles));
+        let text = shell_dump_text(&shell, &lines);
+        assert!(text.contains("\nsettings:\n  "), "{text}");
+        assert!(text.contains("  handling original\n"), "{text}");
+    }
+
+    #[test]
+    fn the_menu_shows_the_handling_the_config_saved_with_each_preset_and_with_none() {
+        // No config: the setting's default; saved modern or original: that
+        assert_eq!(menu_handling(""), "original");
+        assert_eq!(menu_handling("handling modern\n"), "modern");
+        assert_eq!(menu_handling("fov 100\nhandling modern\nhud_scale 0.9\n"), "modern");
+        assert_eq!(menu_handling("handling original\n"), "original");
+        // The enhanced preset saves modern, the original one saves nothing for it
+        assert_eq!(menu_handling(&preset_config(true)), "modern");
+        assert_eq!(menu_handling(&preset_config(false)), "original");
     }
 
     #[test]
@@ -444,6 +864,20 @@ mod tests {
         let a = Args::default();
         assert_eq!(shell_words(&a, Some("main_menu")), words("--shell --shell-return main_menu"));
         assert_eq!(shell_words(&a, None), words("--shell"));
+    }
+
+    #[test]
+    fn exit_after_ends_the_program_at_every_end_but_a_retry_with_a_plan_to_plan() {
+        use rogue_reborn::shell::Effect;
+        let all = [None, Some(Effect::Quit), Some(Effect::MainMenu), Some(Effect::Continue), Some(Effect::Abort), Some(Effect::Retry)];
+        for leaving in &all {
+            assert!(ends_program(true, leaving.as_ref(), None), "{leaving:?}");
+            assert!(ends_program(true, leaving.as_ref(), Some("planning_briefing:x:easy")), "{leaving:?}");
+            assert_eq!(ends_program(false, leaving.as_ref(), None), matches!(leaving, Some(Effect::Quit)), "{leaving:?}");
+        }
+        assert!(!ends_program(true, Some(&Effect::RetryPlan), Some("planning_briefing:x:easy")));
+        assert!(ends_program(true, Some(&Effect::RetryPlan), None));
+        assert!(!ends_program(false, Some(&Effect::RetryPlan), Some("planning_briefing:x:easy")));
     }
 
     #[test]
@@ -469,4 +903,35 @@ mod tests {
         assert!(wanted(&a));
         assert!(!wanted(&Args { testrun: Some(String::new()), ..Args::default() }));
     }
+}
+
+/// Whether this input going down (`down`) is the dump key: the menus take the game's binding, from
+/// the keyboard or a pad alike
+fn dump_pressed(bindings: &rogue_reborn::console::Bindings, input: Input, down: bool) -> bool {
+    down && bindings.get(input) == Some(rogue_reborn::console::Target::Client(rogue_reborn::console::ClientCommand::Dump))
+}
+
+/// A dump of the menus (F2): the frame as `debug/dump-<time>.png`, and beside it what the menus
+/// show: the screen, page and focus, the custom mission's picks, the build and the arguments
+/// What the menus' dump says: the screen, the picks, the build, the arguments and the saved settings
+fn shell_dump_text(shell: &Shell, settings: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut t = String::new();
+    let _ = writeln!(t, "menus: {}", shell.status());
+    let _ = writeln!(t, "screen: {}", shell.screen);
+    let _ = writeln!(t, "custom mission: type {} level {} difficulty {}", shell.cm_type, shell.cm_level, shell.cm_difficulty);
+    let _ = writeln!(t, "credits slide: {}", shell.slide);
+    let _ = writeln!(t, "build: {}", option_env!("GIT_HASH").unwrap_or("unknown"));
+    let _ = writeln!(t, "args: {}", std::env::args().skip(1).collect::<Vec<_>>().join(" "));
+    t.push_str(&crate::settinglog::dump_block(settings));
+    t
+}
+
+fn write_shell_dump(shell: &Shell, settings: &[String], rgb: &[u8], width: u32, height: u32) -> anyhow::Result<String> {
+    std::fs::create_dir_all("debug")?;
+    let stem = format!("debug/dump-{}", crate::debug::stamp());
+    rogue_reborn::png::write_png(Path::new(&format!("{stem}.png")), width, height, rgb)?;
+    let t = shell_dump_text(shell, settings);
+    std::fs::write(format!("{stem}.txt"), t)?;
+    Ok(stem)
 }

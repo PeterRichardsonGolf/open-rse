@@ -46,3 +46,31 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+Fira Sans
+---------
+
+The test run card's face, read at run time from the addon folder addons/testcard/fonts
+(FiraSans-Regular.ttf, FiraSans-Medium.ttf, FiraSans-SemiBold.ttf). It is not in this repository;
+test-runs/README.md says where to get it. Digitized data copyright 2012-2018 The Mozilla
+Foundation, Telefonica S.A., Carrois Corporate GbR and bBox Type GmbH. Licensed under the SIL Open
+Font License, Version 1.1 (https://openfontlicense.org), whose text goes beside the files as
+OFL.txt.
+
+
+Kenney Input Prompts and UI Pack
+--------------------------------
+
+The test run card's pad buttons (Input Prompts 1.5A, addons/testcard/prompts) and its pass, fail
+and pending marks (UI Pack 2.0, addons/testcard/icons), by Kenney (https://kenney.nl). They are
+not in this repository; test-runs/README.md says where to get them. Licensed under Creative
+Commons Zero (CC0 1.0), whose notices go beside the files as License.txt.
+
+
+Kenney Crosshair Pack
+---------------------
+
+The launcher's Kenney crosshairs (assets/crosshairs/kenney-shapes.txt) are the shapes of the
+Crosshair Pack 1.1 by Kenney (https://kenney.nl), generated as polygons from the pack's vector files
+by tools/kenney_shapes.py and committed here. Licensed under Creative Commons Zero (CC0 1.0).

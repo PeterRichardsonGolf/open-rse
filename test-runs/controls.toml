@@ -1,5 +1,6 @@
 id = "controls"
 feature = "Controls: the waypoint skip, the pad's guns and equipment"
+judge = "none"
 
 # The waypoint's dot is the next point of the team's plan, as the player has walked it (the team keeps to the
 # player) or as the team runs it. {key:team skip} (N; the pad's d-pad right) gives up the point being gone to, and the
@@ -11,6 +12,8 @@ id = "skip-waypoint-follow"
 rev = 1
 title = "Skip to the next waypoint"
 check = ["{key:team skip}: NEXT WAYPOINT, the dot moves on", "Again: on to the point after"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/binds.rs", "src/hud_modern.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 2", "key N down", "key N up", "wait 1", "key N down", "key N up", "wait 1"]
@@ -21,6 +24,8 @@ id = "skip-waypoint-plan"
 rev = 1
 title = "Skip the point a running team goes to"
 check = ["{key:team follow}: the team runs its plan", "{key:team skip}: it gives up its point, and the dot moves on"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/binds.rs", "src/hud_modern.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 1", "key SLASH down", "key SLASH up", "wait 3", "key N down", "key N up", "wait 2"]
@@ -31,6 +36,8 @@ id = "embassy-points-count-as-reached"
 rev = 1
 title = "The embassy's upper floor points are reached"
 check = ["You stand on the floor at a point the plan sets high", "The dot goes on past it to the next points"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/plan.rs", "src/sim/nav.rs"]
 level = "bt02"
 mission = "bt02_asl"
 plan_teams = true
@@ -42,6 +49,7 @@ id = "pad-gun-and-grenade"
 rev = 1
 title = "The pad swaps guns and takes out a grenade"
 check = ["{key:gun} swaps to the other gun, RB takes out the grenade", "The gun button again puts the grenade away"]
+covers = ["src/pad_input.rs", "src/binds.rs", "src/input.rs", "src/grenade.rs"]
 level = "rm05"
 free_play = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear frag", "console kit sensor", "wait 1", "key PAD_Y down", "key PAD_Y up", "wait 1", "key PAD_RB down", "key PAD_RB up", "wait 1", "key PAD_Y down", "key PAD_Y up", "wait 1"]
@@ -52,8 +60,21 @@ id = "pad-gadget-on-y-hold"
 rev = 1
 title = "Held, the pad's gun button takes out a gadget"
 check = ["Held, the gun button takes out the heartbeat sensor", "Held again, it is put away; a tap is the gun"]
+covers = ["src/pad_input.rs", "src/binds.rs", "src/input.rs", "src/gadget.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "console kit sensor", "wait 1", "key PAD_YHOLD down", "key PAD_YHOLD up", "wait 1", "key PAD_YHOLD down", "key PAD_YHOLD up", "wait 1"]
 expect = ["hand gadget within 3", "hand gun1 within 6"]
+
+[[test]]
+id = "pad-analog-walk"
+rev = 1
+title = "Pad: the stick's push sets the walk (needs a pad)"
+check = ["Needs a pad: creep by a wall on a light push", "Then push fully: a walk. Run (L3) is as before"]
+covers = ["src/sim/movement.rs", "src/sim/mod.rs", "src/pad/mod.rs", "src/pad/math.rs", "src/frame.rs", "src/input.rs"]
+level = "rm05"
+seed = 1
+free_play = true
+judge = "eyes"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console pad_analog_walk 1", "wait 1"]

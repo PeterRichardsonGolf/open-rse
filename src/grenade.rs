@@ -1,8 +1,8 @@
 //! Thrown grenades: how they fly and bounce, and how far a blast reaches.
 //!
 //! Units are map units, about a centimeter each. What a blast does comes from the game's own
-//! explosion model (`ecm`); the throw, the bounce and the fuse are ours: the original's
-//! executable does not give them.
+//! explosion model (`ecm`); the throw, the bounce and the fuse are ours: the original does not
+//! give them.
 
 use crate::collision::CollisionWorld;
 
@@ -17,6 +17,9 @@ fn len(a: V3) -> f32 { dot(a, a).sqrt() }
 pub const GRAVITY: f32 = 980.0;
 /// Half the grenade's width: how close it gets to a surface before it bounces
 pub const RADIUS: f32 = 5.0;
+/// How far above a thrown grenade's position (the centre of its sphere) the original plays its
+/// blast's sound: the frag and flash detonate adds 5.0 to the position's up axis
+pub const BLAST_SOUND_ABOVE: f32 = 5.0;
 /// Seconds from the pin to the blast, when the kind is not known
 pub const FUSE: f32 = 3.0;
 /// The original's fuses: the throw puts 3.0 for a flashbang and 4.0 for a frag grenade
@@ -59,9 +62,12 @@ pub const UNITS_PER_METER: f32 = 100.0;
 /// Heights above a character's feet at which a blast tries them: the original samples a
 /// character at three points, each a roll of its own (the abdomen, the chest and the head)
 pub const SAMPLES: [f32; 3] = [50.0, 100.0, 160.0];
-/// A flash takes the strong hold on whoever looks within this many degrees of it (half the
-/// field of view of 90)
-pub const VIEW_HALF_ANGLE: f32 = 45.0;
+/// The field of view, in degrees, that a flash judges whoever sees it by: their own view, which is
+/// the game's normal view angle (1.8 radians) unless a scope narrows it. Our sim keeps no one's
+/// zoom, so everyone has the normal view. Within half of it, someone looks at the flash.
+pub fn view_angle() -> f32 {
+    crate::sim::terrorist::NORMAL_VIEW
+}
 
 /// Seconds a player is blinded by the strong level of a flashbang (ours: the original's
 /// durations are drawn from constants whose unit is not known), and a terrorist stunned
@@ -101,16 +107,18 @@ pub fn flash_of(stun: crate::ecm::Stun) -> crate::ecm::Flash {
     }
 }
 
-/// Whether someone at `from` facing `yaw` degrees (0 faces +z, 90 faces +x) looks within
-/// `VIEW_HALF_ANGLE` of the point `to`, flat across the floor
-pub fn looks_toward(yaw: f32, from: V3, to: V3) -> bool {
+/// Whether someone at `from` facing `yaw` degrees (0 faces +z, 90 faces +x: a character's yaw; a
+/// player's look is the other way about, so it is handed in negated), with a field of view `view`
+/// degrees wide, looks within half of it of the point `to`, flat across the floor (whether the
+/// original also counts how far up or down it is, is not known)
+pub fn looks_toward(yaw: f32, view: f32, from: V3, to: V3) -> bool {
     let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
     if dx * dx + dz * dz < 1.0 {
         return true;
     }
     let facing = [yaw.to_radians().sin(), yaw.to_radians().cos()];
     let along = (dx * facing[0] + dz * facing[1]) / (dx * dx + dz * dz).sqrt();
-    along >= VIEW_HALF_ANGLE.to_radians().cos()
+    along >= (view / 2.0).to_radians().cos()
 }
 
 /// A smoke grenade's cloud (the option `smoke_cloud`; the original has none): about 6 m across,
@@ -199,6 +207,8 @@ pub struct Bounce {
     pub speed: f32,
     /// Its velocity just before it struck
     pub incoming: V3,
+    /// The unbroken pane it struck, as the level lists them, when `fly` stopped there to break it
+    pub pane: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -229,14 +239,37 @@ impl Grenade {
         self.fuse <= 0.0
     }
 
+    /// Put at `pos` by a surface that moved into it (a door's leaf), the surface facing it along
+    /// unit `normal` and moving at `surface` units a second: it bounces off it as off the level,
+    /// keeping the same shares of its speed along and across it, relative to the surface, and it
+    /// is no longer at rest
+    pub fn pushed(&mut self, pos: V3, normal: V3, surface: V3) {
+        self.pos = pos;
+        let relative = sub(self.vel, surface);
+        let into = -dot(relative, normal);
+        if into > 0.0 {
+            let along = add(relative, mul(normal, into));
+            self.vel = add(add(mul(along, GRIP), mul(normal, into * BOUNCINESS)), surface);
+        }
+        self.at_rest = false;
+    }
+
     /// Fly for `dt` seconds, bouncing off whatever it meets. Returns each bounce.
     pub fn update(&mut self, dt: f32, world: &CollisionWorld) -> Vec<Bounce> {
         self.fuse -= dt;
-        let mut bounces = Vec::new();
         if self.at_rest {
-            return bounces;
+            return Vec::new();
         }
         self.spin += len(self.vel) * dt * 2.0;
+        self.fly(dt, world, false).0
+    }
+
+    /// Fly for `dt` seconds, bouncing off whatever it meets, as `update` does but with the fuse
+    /// and the spin left alone. With `to_glass` it stops where it first strikes an unbroken pane
+    /// hard enough to bounce off it, there to break it: that strike is the last bounce (its `pane`
+    /// set), and the seconds it has still to fly come with the bounces (0 once it flew them all).
+    pub fn fly(&mut self, dt: f32, world: &CollisionWorld, to_glass: bool) -> (Vec<Bounce>, f32) {
+        let mut bounces = Vec::new();
         let mut left = dt;
         while left > 0.0 {
             // Small steps, so a fast throw cannot pass through a thin wall
@@ -254,14 +287,21 @@ impl Grenade {
                 self.pos = add(self.pos, step);
                 continue;
             };
-            self.pos = add(self.pos, mul(dir, (hit.dist - RADIUS).clamp(0.0, travel)));
+            let from = self.pos;
+            let moved = (hit.dist - RADIUS).clamp(0.0, travel);
+            self.pos = add(self.pos, mul(dir, moved));
             let incoming = self.vel;
             let into = -dot(self.vel, hit.normal);
+            if to_glass && hit.pane.is_some() && into > 60.0 {
+                // Where it struck the pane, and the part of this step it has not flown
+                bounces.push(Bounce { point: add(from, mul(dir, hit.dist)), normal: hit.normal, material: hit.material, speed: into, incoming, pane: hit.pane });
+                return (bounces, left + h * (1.0 - moved / travel));
+            }
             if into > 0.0 {
                 let along = add(self.vel, mul(hit.normal, into));
                 self.vel = add(mul(along, GRIP), mul(hit.normal, into * BOUNCINESS));
                 if into > 60.0 {
-                    bounces.push(Bounce { point: add(self.pos, mul(dir, RADIUS)), normal: hit.normal, material: hit.material, speed: into, incoming });
+                    bounces.push(Bounce { point: add(self.pos, mul(dir, RADIUS)), normal: hit.normal, material: hit.material, speed: into, incoming, pane: None });
                 }
             }
             // Lying on something level: it stays
@@ -271,13 +311,77 @@ impl Grenade {
                 break;
             }
         }
-        bounces
+        (bounces, 0.0)
     }
+}
+
+/// The squared distance from `p` to the nearest point of a doorway's opening, the polygon `poly`
+/// (corners in drawing order, flat): the rooms a flash reaches through a doorway go by it
+pub fn doorway_distance_sq(poly: &[V3], p: V3) -> f32 {
+    let mut best = f32::MAX;
+    for i in 1..poly.len().saturating_sub(1) {
+        let q = nearest_on_triangle(poly[0], poly[i], poly[i + 1], p);
+        let d = sub(p, q);
+        best = best.min(dot(d, d));
+    }
+    if poly.len() < 3 {
+        for &c in poly {
+            let d = sub(p, c);
+            best = best.min(dot(d, d));
+        }
+    }
+    best
+}
+
+/// The point of the triangle `a`, `b`, `c` nearest `p`
+fn nearest_on_triangle(a: V3, b: V3, c: V3, p: V3) -> V3 {
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(p, b);
+    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return add(a, mul(ab, d1 / (d1 - d3)));
+    }
+    let cp = sub(p, c);
+    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return add(a, mul(ac, d2 / (d2 - d6)));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return add(b, mul(sub(c, b), w));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    add(a, add(mul(ab, vb * denom), mul(ac, vc * denom)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_doorways_nearest_point_is_in_its_opening_or_at_its_edge() {
+        // A doorway 100 wide and 200 high in the plane x = 0
+        let door = [[0.0, 0.0, 0.0], [0.0, 0.0, 100.0], [0.0, 200.0, 100.0], [0.0, 200.0, 0.0]];
+        // Level with the opening, 300 off: straight across
+        assert!((doorway_distance_sq(&door, [300.0, 100.0, 50.0]) - 90000.0).abs() < 1e-2);
+        // Off to the side of it: to its edge
+        assert!((doorway_distance_sq(&door, [0.0, 100.0, 400.0]) - 90000.0).abs() < 1e-2);
+        // Beside and past the corner
+        assert!((doorway_distance_sq(&door, [300.0, 100.0, 500.0]) - (90000.0 + 160000.0)).abs() < 1e-1);
+    }
 
     #[test]
     fn the_power_rises_by_the_originals_rate_and_the_speed_follows_its_curve() {
@@ -309,14 +413,19 @@ mod tests {
 
     #[test]
     fn someone_looks_toward_what_is_within_half_the_field_of_view_of_where_they_face() {
+        // The normal view is 1.8 radians across: half of it either side
+        assert!((view_angle().to_radians() - 1.8).abs() < 1e-5);
+        assert!(looks_toward(0.0, view_angle(), [0.0; 3], [-0.77 * 500.0, 0.0, 0.64 * 500.0]), "50 degrees off");
+        assert!(!looks_toward(0.0, view_angle(), [0.0; 3], [-0.83 * 500.0, 0.0, 0.56 * 500.0]), "56 degrees off");
+        // A view 90 wide, for these:
         // Facing +z: a point ahead, a little off, to the side and behind
-        assert!(looks_toward(0.0, [0.0; 3], [0.0, 0.0, 500.0]));
-        assert!(looks_toward(0.0, [0.0; 3], [300.0, 0.0, 400.0]));
-        assert!(!looks_toward(0.0, [0.0; 3], [500.0, 0.0, 100.0]));
-        assert!(!looks_toward(0.0, [0.0; 3], [0.0, 0.0, -500.0]));
+        assert!(looks_toward(0.0, 90.0, [0.0; 3], [0.0, 0.0, 500.0]));
+        assert!(looks_toward(0.0, 90.0, [0.0; 3], [300.0, 0.0, 400.0]));
+        assert!(!looks_toward(0.0, 90.0, [0.0; 3], [500.0, 0.0, 100.0]));
+        assert!(!looks_toward(0.0, 90.0, [0.0; 3], [0.0, 0.0, -500.0]));
         // Facing +x (yaw 90) it is the other way about
-        assert!(looks_toward(90.0, [0.0; 3], [500.0, 0.0, 0.0]));
-        assert!(!looks_toward(90.0, [0.0; 3], [0.0, 0.0, 500.0]));
+        assert!(looks_toward(90.0, 90.0, [0.0; 3], [500.0, 0.0, 0.0]));
+        assert!(!looks_toward(90.0, 90.0, [0.0; 3], [0.0, 0.0, 500.0]));
     }
 
     #[test]

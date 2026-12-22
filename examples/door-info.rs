@@ -18,8 +18,8 @@ fn main() -> Result<()> {
                 println!("    unknown1 {unknown1} unknown2 {unknown2:?} attachments {attachments:?} names {names:?} {name2:?} {name3:?}");
                 println!("    animation {animation_type:?} direction ({:.2},{:.2},{:.2}) distance {distance} velocity {velocity}", direction.x, direction.y, direction.z);
             }
-            DynamicObjectKind::OneTimeTouchplate { collision_type_2d, collision_type_3d, coordinates, attachments } => {
-                println!("#{i} OneTimeTouchplate {:?} section {:?} at ({:.0},{:.0},{:.0}) 2d {collision_type_2d:?} 3d {collision_type_3d:?} attachments {attachments:?} coords {coordinates:?}", d.name, d.section_name, p.x, p.y, p.z);
+            DynamicObjectKind::Touchplate { collision_type_2d, collision_type_3d, coordinates, attachments } => {
+                println!("#{i} Touchplate {:?} section {:?} at ({:.0},{:.0},{:.0}) 2d {collision_type_2d:?} 3d {collision_type_3d:?} attachments {attachments:?} coords {coordinates:?}", d.name, d.section_name, p.x, p.y, p.z);
             }
             _ => {}
         }

@@ -114,9 +114,45 @@ fn literal_key(word: &str) -> bool {
         && Input::from_name(word).is_some()
 }
 
+/// Which pad's printing the card names buttons by
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadLabels {
+    Steam,
+    Xbox,
+    PlayStation,
+}
+
+impl PadLabels {
+    /// `steam`, `xbox` or `playstation`
+    pub fn parse(s: &str) -> Option<PadLabels> {
+        match s {
+            "steam" => Some(PadLabels::Steam),
+            "xbox" => Some(PadLabels::Xbox),
+            "playstation" => Some(PadLabels::PlayStation),
+            _ => None,
+        }
+    }
+}
+
 /// A pad button by the name printed on it: the face buttons of a PlayStation pad are cross,
-/// circle, square and triangle, and its shoulder buttons L1 and R1
-pub fn pad_label(input: Input, playstation: bool) -> String {
+/// circle, square and triangle, and its shoulder buttons L1 and R1.
+///
+/// ours: the Steam labels follow the Xbox face letters (A B X Y) and VIEW / MENU; the grips are
+/// L4 L5 R4 R5 (the upper grip is 4), the trackpads pressed in are LEFT PAD / RIGHT PAD, and the
+/// `...` button is `...`. They are what the pad has printed on it; if one is wrong it is one row.
+pub fn pad_label(input: Input, labels: PadLabels) -> String {
+    if labels == PadLabels::Steam {
+        let own = match input {
+            Input::PadLGrip1 => Some("L4"),
+            Input::PadLGrip2 => Some("L5"),
+            Input::PadRGrip1 => Some("R4"),
+            Input::PadRGrip2 => Some("R5"),
+            _ => None,
+        };
+        if let Some(own) = own {
+            return own.to_string();
+        }
+    }
     let (xbox, ps) = match input {
         Input::PadA => ("A", "CROSS"),
         Input::PadB => ("B", "CIRCLE"),
@@ -151,25 +187,151 @@ pub fn pad_label(input: Input, playstation: bool) -> String {
         Input::PadLbHold => ("HOLD LB", "HOLD L1"),
         Input::PadLeanL => ("L3", "L3"),
         Input::PadLeanR => ("R3", "R3"),
+        Input::PadLPad => ("LEFT PAD", "LEFT PAD"),
+        Input::PadRPad => ("RIGHT PAD", "RIGHT PAD"),
+        Input::PadMisc => ("...", "..."),
         other => return other.name().trim_start_matches("PAD_").replace('_', " "),
     };
-    (if playstation { ps } else { xbox }).to_string()
+    (if labels == PadLabels::PlayStation { ps } else { xbox }).to_string()
 }
 
 /// The name of the key to show for a command bound to `inputs`: the pad's button when a pad is in
-/// use (`pad` is `Some`, true for a PlayStation pad), else the keyboard's key. A pad with the
+/// use (`pad` is `Some`), else the keyboard's key. A pad with the
 /// command on none of its buttons gets the keyboard's key, and a command on no key gets `UNBOUND`.
-pub fn label(inputs: &[Input], pad: Option<bool>) -> String {
+pub fn label(inputs: &[Input], pad: Option<PadLabels>) -> String {
     let is_pad = |i: &&Input| i.is_pad();
     let on_pad = inputs.iter().find(is_pad);
     let on_keys = inputs.iter().find(|i| !is_pad(i));
     match (pad, on_pad, on_keys) {
         (Some(ps), Some(i), _) => pad_label(*i, ps),
         (_, _, Some(i)) => i.name().to_string(),
-        (None, Some(i), None) => pad_label(*i, false),
+        (None, Some(i), None) => pad_label(*i, PadLabels::Xbox),
         (Some(ps), None, None) => inputs.first().map_or_else(|| "UNBOUND".to_string(), |i| pad_label(*i, ps)),
         (None, None, None) => "UNBOUND".to_string(),
     }
+}
+
+/// A pad's button as the card names it, in mixed case: the pad's own printing for its face and
+/// system buttons (the Steam Controller's Menu is printed Options, a DualSense's View is Create),
+/// and the rest in words (`D-pad up`, `Left grip`)
+pub fn pad_name(input: Input, labels: PadLabels) -> String {
+    use PadLabels::*;
+    let own = match (input, labels) {
+        (Input::PadView, PlayStation) => Some("Create"),
+        (Input::PadView, _) => Some("View"),
+        (Input::PadMenu, Xbox) => Some("Menu"),
+        (Input::PadMenu, _) => Some("Options"),
+        _ => None,
+    };
+    match own {
+        Some(name) => name.to_string(),
+        None => sentence_case(&pad_label(input, labels)),
+    }
+}
+
+/// The pad's button whose printed name (`pad_label`) is `name`, if one is
+pub fn pad_input(name: &str, labels: PadLabels) -> Option<Input> {
+    Input::ALL.iter().copied().find(|i| i.is_pad() && pad_label(*i, labels) == name)
+}
+
+/// A key's name as the card shows it, in mixed case (`NumPad 7`, `Right Ctrl`, `Del`); a key that
+/// is one letter or digit, or a function key, keeps its cap's name. A pad's printed name that is
+/// passed in (a pad command with no pad in use) is put in words too.
+pub fn key_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("KP") {
+        let what = match rest {
+            "ENTER" => "Enter",
+            "PLUS" => "+",
+            "MINUS" => "-",
+            "STAR" => "*",
+            "SLASH" => "/",
+            "PERIOD" => ".",
+            "EQUALS" => "=",
+            digit => digit,
+        };
+        return format!("NumPad {what}");
+    }
+    let own = match name {
+        "LEFTCTRL" => "Left Ctrl",
+        "RIGHTCTRL" => "Right Ctrl",
+        "LEFTSHIFT" => "Left Shift",
+        "RIGHTSHIFT" => "Right Shift",
+        "LEFTALT" => "Left Alt",
+        "RIGHTALT" => "Right Alt",
+        "LEFTSUPER" => "Left Super",
+        "RIGHTSUPER" => "Right Super",
+        "UPARROW" => "Up",
+        "DOWNARROW" => "Down",
+        "LEFTARROW" => "Left",
+        "RIGHTARROW" => "Right",
+        "PAGEUP" => "Page Up",
+        "PAGEDOWN" => "Page Down",
+        "DELETE" => "Del",
+        "ESCAPE" => "Esc",
+        "CAPSLOCK" => "Caps Lock",
+        "NUMLOCK" => "Num Lock",
+        "SCROLLLOCK" => "Scroll Lock",
+        "PRINTSCREEN" => "Print Screen",
+        "MWHEELUP" => "Wheel up",
+        "MWHEELDOWN" => "Wheel down",
+        "MINUS" => "-",
+        "EQUALS" => "=",
+        "LEFTBRACKET" => "[",
+        "RIGHTBRACKET" => "]",
+        "BACKSLASH" => "\\",
+        "SEMICOLON" => ";",
+        "APOSTROPHE" => "'",
+        "COMMA" => ",",
+        "PERIOD" => ".",
+        "SLASH" => "/",
+        "GRAVE" => "`",
+        _ => "",
+    };
+    if !own.is_empty() {
+        return own.to_string();
+    }
+    if let Some(n) = name.strip_prefix("MOUSE5") {
+        return format!("Mouse 5 {}", n.to_ascii_lowercase());
+    }
+    if let Some(n) = name.strip_prefix("MOUSE") {
+        return format!("Mouse {n}");
+    }
+    let function_key = name.len() <= 3 && name.starts_with('F') && name[1..].chars().all(|c| c.is_ascii_digit()) && name.len() > 1;
+    if name.chars().count() == 1 || function_key {
+        return name.to_string();
+    }
+    sentence_case(name)
+}
+
+/// Words in capitals as a sentence: the first word capitalised, the rest in small letters, except
+/// a button's own printing (one letter, a shoulder's `LB`, `RT`, or a name with a digit, `L3`)
+fn sentence_case(text: &str) -> String {
+    text.split(' ').enumerate().map(|(n, word)| {
+        if word == "DPAD" {
+            return if n == 0 { "D-pad" } else { "d-pad" }.to_string();
+        }
+        let printed = word.chars().count() <= 1 || ["LB", "RB", "LT", "RT", "..."].contains(&word) || (word.len() <= 3 && word.chars().any(|c| c.is_ascii_digit()));
+        if printed {
+            return word.to_string();
+        }
+        let lower = word.to_ascii_lowercase();
+        if n == 0 {
+            let mut c = lower.chars();
+            c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
+        } else {
+            lower
+        }
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// A line of hints, each button with what it does (`A pass  B fail`): the pad's button names when
+/// a pad is in use, else the keyboard's key names
+pub fn hint(pairs: &[(Input, &str)], pad: Option<PadLabels>) -> String {
+    let one = |(i, what): &(Input, &str)| match pad {
+        Some(p) => format!("{} {what}", pad_label(*i, p)),
+        None => format!("{} {what}", i.name()),
+    };
+    pairs.iter().map(one).collect::<Vec<_>>().join("  ")
 }
 
 #[cfg(test)]
@@ -223,27 +385,82 @@ mod tests {
 
     #[test]
     fn the_pad_has_its_own_labels_and_the_keyboard_its_names() {
-        assert_eq!(pad_label(Input::PadA, false), "A");
-        assert_eq!(pad_label(Input::PadA, true), "CROSS");
-        assert_eq!(pad_label(Input::PadB, true), "CIRCLE");
-        assert_eq!(pad_label(Input::PadDUp, true), "DPAD UP");
-        assert_eq!(pad_label(Input::PadRGrip1, false), "RIGHT GRIP");
+        use PadLabels::*;
+        assert_eq!(pad_label(Input::PadA, Xbox), "A");
+        assert_eq!(pad_label(Input::PadA, PlayStation), "CROSS");
+        assert_eq!(pad_label(Input::PadB, PlayStation), "CIRCLE");
+        assert_eq!(pad_label(Input::PadDUp, PlayStation), "DPAD UP");
+        assert_eq!(pad_label(Input::PadRGrip1, Xbox), "RIGHT GRIP");
         let both = [Input::F, Input::PadDUp];
         assert_eq!(label(&both, None), "F");
-        assert_eq!(label(&both, Some(false)), "DPAD UP");
-        assert_eq!(label(&[Input::Space, Input::Backspace, Input::PadA], Some(true)), "CROSS");
-        assert_eq!(label(&[Input::Space], Some(true)), "SPACE", "a pad with the command on no button gets the key");
+        assert_eq!(label(&both, Some(Xbox)), "DPAD UP");
+        assert_eq!(label(&[Input::Space, Input::Backspace, Input::PadA], Some(PlayStation)), "CROSS");
+        assert_eq!(label(&[Input::Space], Some(PlayStation)), "SPACE", "a pad with the command on no button gets the key");
         assert_eq!(label(&[Input::PadDUp], None), "DPAD UP");
         assert_eq!(label(&[], None), "UNBOUND");
-        assert_eq!(label(&[], Some(true)), "UNBOUND");
+        assert_eq!(label(&[], Some(PlayStation)), "UNBOUND");
+    }
+
+    #[test]
+    fn the_steam_controller_has_its_own_labels() {
+        use PadLabels::*;
+        assert_eq!(pad_label(Input::PadLGrip1, Steam), "L4");
+        assert_eq!(pad_label(Input::PadLGrip2, Steam), "L5");
+        assert_eq!(pad_label(Input::PadRGrip1, Steam), "R4");
+        assert_eq!(pad_label(Input::PadRGrip2, Steam), "R5");
+        assert_eq!(pad_label(Input::PadA, Steam), "A");
+        assert_eq!(pad_label(Input::PadMisc, Steam), "...");
+        assert_eq!(pad_label(Input::PadLPad, Steam), "LEFT PAD");
+        assert_eq!(pad_label(Input::PadRPad, Steam), "RIGHT PAD");
+        assert_eq!(pad_label(Input::PadLGrip1, Xbox), "LEFT GRIP");
+    }
+
+    #[test]
+    fn each_pad_names_its_face_buttons() {
+        use PadLabels::*;
+        let names: Vec<_> = [Steam, Xbox, PlayStation].iter().map(|&p| pad_label(Input::PadA, p)).collect();
+        assert_eq!(names, ["A", "A", "CROSS"]);
+        assert_eq!(PadLabels::parse("steam"), Some(Steam));
+        assert_eq!(PadLabels::parse("xbox"), Some(Xbox));
+        assert_eq!(PadLabels::parse("playstation"), Some(PlayStation));
+        assert_eq!(PadLabels::parse("wii"), None);
+    }
+
+    #[test]
+    fn a_hint_names_the_pads_buttons_or_the_keys() {
+        let pairs = [(Input::PadA, "pass"), (Input::PadB, "fail")];
+        assert_eq!(hint(&pairs, Some(PadLabels::PlayStation)), "CROSS pass  CIRCLE fail");
+        assert_eq!(hint(&pairs, Some(PadLabels::Steam)), "A pass  B fail");
+        assert_eq!(hint(&[(Input::F, "pass"), (Input::G, "fail")], None), "F pass  G fail");
+    }
+
+    #[test]
+    fn the_card_names_keys_and_buttons_in_mixed_case() {
+        use PadLabels::*;
+        assert_eq!([key_name("KP7"), key_name("KPPERIOD"), key_name("RIGHTCTRL"), key_name("DELETE"), key_name("SPACE")], ["NumPad 7", "NumPad .", "Right Ctrl", "Del", "Space"]);
+        assert_eq!([key_name("F"), key_name("4"), key_name("F11"), key_name("MOUSE1"), key_name("UNBOUND"), key_name("DPAD UP")], ["F", "4", "F11", "Mouse 1", "Unbound", "D-pad up"]);
+        assert_eq!([pad_name(Input::PadMenu, Steam), pad_name(Input::PadMenu, Xbox), pad_name(Input::PadMenu, PlayStation)], ["Options", "Menu", "Options"]);
+        assert_eq!([pad_name(Input::PadView, Steam), pad_name(Input::PadView, PlayStation)], ["View", "Create"]);
+        assert_eq!([pad_name(Input::PadA, PlayStation), pad_name(Input::PadA, Steam), pad_name(Input::PadLb, Xbox), pad_name(Input::PadLb, PlayStation)], ["Cross", "A", "LB", "L1"]);
+        assert_eq!([pad_name(Input::PadDUp, Xbox), pad_name(Input::PadXHold, Xbox), pad_name(Input::PadRGrip1, Xbox)], ["D-pad up", "Hold X", "Right grip"]);
+        assert_eq!(pad_input("CROSS", PlayStation), Some(Input::PadA));
+        assert_eq!(pad_input("DPAD UP", Steam), Some(Input::PadDUp));
+        assert_eq!(pad_input("F", Steam), None);
+        // No name is all capitals but a button's own two-letter printing
+        for &i in Input::ALL.iter() {
+            let names = if i.is_pad() { [Steam, Xbox, PlayStation].map(|p| pad_name(i, p)).to_vec() } else { vec![key_name(i.name())] };
+            for n in names {
+                assert!(n.split(' ').all(|w| w.chars().filter(|c| c.is_ascii_alphabetic()).count() <= 2 || w.chars().any(|c| c.is_ascii_lowercase())), "{i:?}: {n}");
+            }
+        }
     }
 
     #[test]
     fn every_pad_label_is_drawn_by_the_cards_font() {
         for &i in Input::ALL.iter().filter(|i| i.is_pad()) {
-            for ps in [false, true] {
+            for ps in [PadLabels::Steam, PadLabels::Xbox, PadLabels::PlayStation] {
                 let l = pad_label(i, ps);
-                assert!(l.chars().all(|c| c.is_ascii_alphanumeric() || c == ' '), "{i:?}: {l}");
+                assert!(l.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '.'), "{i:?}: {l}");
                 assert!(l.len() <= KEY_WIDTH, "{i:?}: {l}");
             }
         }

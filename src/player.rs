@@ -25,8 +25,8 @@ pub struct BodyKey {
 /// A body's ease from one motion into the next
 pub type BodyFade = motion::Crossfade<BodyKey>;
 
-/// How far a body standing in place turns (degrees) before its feet step round. The original
-/// keeps this in a setting the executable does not hold; this is a guess.
+/// How far a body standing in place turns (degrees) before its feet step round. The original's
+/// files do not say; this is a guess.
 pub const SHUFFLE_TURN: f32 = 45.0;
 
 /// What drawing a body remembers from one frame to the next

@@ -62,3 +62,30 @@ stripped, then check the result:
         cargo build --release --no-default-features --features pad
     strip target/release/rr
     tools/check_public.sh --binary target/release/rr
+
+## CI
+
+`.github/workflows/ci.yml` builds on Linux and makes a Windows release build. The same file runs
+in the private repository and in the public fork.
+
+- Triggers: nightly at 09:30 UTC (skipped when the commit is the one the last successful nightly
+  already ran), the Run workflow button, and a push to `master` or `public-export`. A push to any
+  other branch runs it only when a file under `.github/workflows/` changes
+  (`ci-workflow-edit.yml` calls `ci.yml` for that). One run per ref; a newer push cancels the older.
+- Free minutes: standard runners only, no larger runners, no macOS, artifacts kept 7 days. The
+  private repository has 2000 free minutes a month and Windows minutes count double, so never add
+  a trigger on every push there. The account has no payment method: if Actions says "Usage
+  blocked", stop and use the public fork's runs.
+- Linux: `cargo build --all-targets` and `tools/ci-test.sh` with the `pad-static` feature (SDL3
+  built from source, since Ubuntu 24.04 has no SDL3 package). There is no game data and no
+  display on CI: a test that needs `data/` skips with a `SKIPPED` line. The job fails only on
+  failures not listed in `tools/ci-baseline.txt`.
+- Windows: the release build above, for `x86_64-pc-windows-gnu` with `pad-static` (SDL3 is linked
+  in, so no `SDL3.dll`), then `rr.exe --help`. Tests do not run there. The artifact
+  `rr-windows-x64` holds `rogue-reborn-<commit>-windows-x64.zip`: `rr.exe` and any DLL it imports
+  from the MinGW folder. Release assets are named this way (one per platform, OS and architecture in
+  the name), so this zip is what a release would carry. CI publishes no release: those go out only
+  through the owner-approved export. There is no Linux release asset yet (the Linux job does not
+  build a release binary).
+- Before any upload of that exe, download it and run `tools/check_public.sh --binary rr.exe`: the
+  private denylist is not on CI, so the job only checks the binary for the runner's own paths.

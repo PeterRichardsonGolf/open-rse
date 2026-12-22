@@ -1,0 +1,26 @@
+id = "effects-ab"
+feature = "Effects A/B: our settings off and on"
+
+# Pairs of cards, the same scene twice: A with one of our settings off (its default), B with it on, so
+# the two can be looked at one after the other before deciding whether to turn the setting on.
+
+[[test]]
+id = "flash-wash-off"
+rev = 1
+title = "2A: off, a flashbang ahead, then one behind"
+check = ["The first, looked at: white light, then a blue blob", "The second, behind you: no dark, no grey wash"]
+covers = ["src/flash.rs", "src/view.rs", "src/overlay.rs"]
+level = "rm05"
+free_play = true
+steps = ["terrorists none", "console flash_wash 0", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 6", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 1.2", "look 42060,31967,40000", "wait 5"]
+
+[[test]]
+id = "flash-wash-on"
+rev = 1
+title = "2B: on, a flashbang ahead, then one behind"
+check = ["The first, looked at: the view goes dark as well", "The second, behind you: a pale grey wash as well"]
+covers = ["src/flash.rs", "src/view.rs", "src/overlay.rs"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "console flash_wash 1", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 6", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 1.2", "look 42060,31967,40000", "wait 5"]

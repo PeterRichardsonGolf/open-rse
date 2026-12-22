@@ -1,0 +1,38 @@
+id = "clipping"
+feature = "Bodies and walls"
+
+# Bodies, living and dead, against walls and doors. Positions are in map space (the F2 dump's
+# feet), yaw as in the dump (0 faces +z, 90 faces -x).
+
+[[test]]
+id = "cl01-wall-fall"
+rev = 1
+title = "A teammate falls toward the garden wall"
+check = ["By the wall he crumples where he stands", "His head and chest stay out of the wall", "Settings: KEEP BODIES OUT OF WALLS clears arms too"]
+covers = ["src/collision.rs", "src/body.rs", "src/sim/characters.rs"]
+level = "cl01"
+team = 1
+hurt = true
+steps = ["terrorists none", "pos 24010,32668,33000 0", "team 1", "wait 1", "member 1 23890,32668,33108", "pos 23960,32668,33330 180", "wait 0.3", "look 23840,32668,33108", "wait 0.3", "down 1", "wait 4"]
+expect = ["members_alive 0"]
+
+[[test]]
+id = "cl01-double-door-walk"
+rev = 2
+title = "A terrorist comes through the double doors"
+check = ["Fire a shot: he comes to it, both leaves open", "He walks through the doorway, not a leaf", "His body stays out of the frame and walls"]
+covers = ["src/door.rs", "src/collision.rs", "src/sim/terrorist.rs", "src/sim/nav.rs", "src/body.rs"]
+level = "cl01"
+team = 0
+steps = ["terrorists none", "god on", "pos 26920,32767,33030 180", "wait 0.5", "terrorist 26920,32767,32780 0 aware", "wait 1"]
+
+[[test]]
+id = "bt02-shoji-by-the-team"
+rev = 1
+title = "A shoji panel slides by a crouched teammate"
+check = ["The panel slides by the crouched teammate", "Watch whether it slides through him", "Holes shot in the panel move with it"]
+covers = ["src/door.rs", "src/collision.rs", "src/body.rs", "src/impact.rs"]
+level = "bt02"
+mission = "bt02_tht"
+team = 3
+steps = ["terrorists none", "god on", "pos 35516,32764.6,32943 270", "team 3", "wait 1", "member 1 35547,32765,32865", "member 2 35670,32764,32831", "wait 0.5", "look 35626,32874,32932", "wait 0.3", "key SPACE down", "wait 0.1", "key SPACE up", "wait 2", "key SPACE down", "wait 0.1", "key SPACE up", "wait 2"]

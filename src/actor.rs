@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+/// Default actor skill value when a file omits it
+pub const DEFAULT_SKILL: f32 = 50.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sex {
     Male,
@@ -31,6 +34,15 @@ pub struct Actor {
     pub stamina: f32,
     /// Their Self-control, out of 100: how soon they shoot
     pub self_control: f32,
+    /// Their Aggression ("Agression" in the files), Leadership, Sniper, Grenades, Stealth,
+    /// Demolitions and Electronics, out of 100.
+    pub aggression: f32,
+    pub leadership: f32,
+    pub sniper: f32,
+    pub grenades: f32,
+    pub stealth: f32,
+    pub demolitions: f32,
+    pub electronics: f32,
     /// Face texture file names (`.bmp` in the file; the game data has them as
     /// `.rsb` in `data/texture/faces`)
     pub hrt_face: Option<String>,
@@ -43,6 +55,22 @@ pub struct Actor {
     pub lips: Option<String>,
     pub chest: Option<String>,
     pub hair: Option<String>,
+    /// A team member's pictures on the member page (bitmaps by name, no extension): the small face
+    /// of the second line (a strip of three 19 x 19 faces), and the portrait of the fourth line,
+    /// which the leader's row shows
+    pub small_face: Option<String>,
+    pub leader_face: Option<String>,
+    /// A terrorist's file that says `alternatevoice` and then 1 (after its "Is terrorist threat"
+    /// line): it shouts in the second terrorist voice (`voice::TerroristVoice::Second`)
+    pub alternate_voice: bool,
+    /// A hostage's `Is escortable` line (after its `plus` word): 0 for an innocent bystander who
+    /// is never taken along, 1 for a normal hostage; 1 without the line
+    pub escortable: bool,
+    /// A team member's "Radio voice pitch adjustment" line (1000 is normal), which his radio lines
+    /// are played at (`voice::radio_rate`); none when the file has no such line
+    pub radio_pitch: Option<f32>,
+    /// A hostage's `Is terrorist threat` line: whether terrorists may count it an enemy; not set without the line
+    pub terrorist_threat: bool,
 }
 
 /// Which of a team member's faces a uniform's face patch wears
@@ -103,9 +131,16 @@ pub fn parse(id: &str, text: &str) -> Actor {
         name: id.to_string(),
         sex: Sex::Male,
         scale: [1.0; 3],
-        assault: 50.0,
-        stamina: 50.0,
-        self_control: 50.0,
+        assault: DEFAULT_SKILL,
+        stamina: DEFAULT_SKILL,
+        self_control: DEFAULT_SKILL,
+        aggression: DEFAULT_SKILL,
+        leadership: DEFAULT_SKILL,
+        sniper: DEFAULT_SKILL,
+        grenades: DEFAULT_SKILL,
+        stealth: DEFAULT_SKILL,
+        demolitions: DEFAULT_SKILL,
+        electronics: DEFAULT_SKILL,
         hrt_face: None,
         camo_face: None,
         desert_face: None,
@@ -114,7 +149,25 @@ pub fn parse(id: &str, text: &str) -> Actor {
         lips: None,
         chest: None,
         hair: None,
+        small_face: None,
+        leader_face: None,
+        alternate_voice: false,
+        escortable: true,
+        radio_pitch: None,
+        terrorist_threat: false,
     };
+
+    // A bare word line with no comment, its value on the next line
+    let mut words = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    if words.by_ref().any(|l| l.eq_ignore_ascii_case("alternatevoice")) {
+        actor.alternate_voice = words.next().and_then(|v| v.split("//").next()?.trim().parse::<i32>().ok()).is_some_and(|v| v != 0);
+    }
+
+    // The member page's pictures are the second and fourth lines, whatever their comments say
+    let picture = |n: usize| text.lines().nth(n).and_then(|l| l.split('"').nth(1))
+        .filter(|f| f.to_ascii_lowercase().ends_with(".bmp")).map(|f| f[..f.len() - 4].to_string());
+    actor.small_face = picture(1);
+    actor.leader_face = picture(3);
 
     let mut faces = 0;
     for line in text.lines() {
@@ -124,6 +177,15 @@ pub fn parse(id: &str, text: &str) -> Actor {
 
         if comment.starts_with("actor name") {
             actor.name = unquoted;
+        // Most files write "Is terrorist threat", a few "Terrorist Threat"
+        } else if comment.starts_with("is terrorist threat") || comment.starts_with("terrorist threat") {
+            actor.terrorist_threat = value.parse::<i32>().is_ok_and(|v| v != 0);
+        } else if comment.starts_with("is escortable") {
+            if let Ok(v) = value.parse::<i32>() {
+                actor.escortable = v != 0;
+            }
+        } else if comment.starts_with("radio voice pitch") {
+            actor.radio_pitch = value.parse().ok();
         } else if comment.starts_with("sex") {
             actor.sex = if unquoted.eq_ignore_ascii_case("female") { Sex::Female } else { Sex::Male };
         } else if comment.starts_with("assault") {
@@ -137,6 +199,26 @@ pub fn parse(id: &str, text: &str) -> Actor {
         } else if comment.starts_with("stamina") {
             if let Ok(v) = value.parse() {
                 actor.stamina = v;
+            }
+        } else if let Some(stat) = if comment.starts_with("agression") || comment.starts_with("aggression") {
+            Some(&mut actor.aggression)
+        } else if comment.starts_with("leadership") {
+            Some(&mut actor.leadership)
+        } else if comment.starts_with("sniper") {
+            Some(&mut actor.sniper)
+        } else if comment.starts_with("grenades") {
+            Some(&mut actor.grenades)
+        } else if comment.starts_with("stealth") {
+            Some(&mut actor.stealth)
+        } else if comment.starts_with("demolitions") {
+            Some(&mut actor.demolitions)
+        } else if comment.starts_with("electronics") {
+            Some(&mut actor.electronics)
+        } else {
+            None
+        } {
+            if let Ok(v) = value.parse() {
+                *stat = v;
             }
         } else if comment.starts_with("scale") {
             // Team members' are written 1, .97, 1 and the others' 1.00 1.00 1.0
@@ -168,8 +250,13 @@ pub fn parse(id: &str, text: &str) -> Actor {
 
 /// All actors in a directory, sorted by file name
 pub fn read_all(dir: &Path) -> Vec<Actor> {
-    let Ok(entries) = crate::gamedata::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path())
+    read_all_in(crate::gamedata::list(dir))
+}
+
+// The actors among these files. The folder is listed over every layer, so a mod with an actor
+// folder of its own adds to the base actors, a same name in the mod hiding the base's.
+fn read_all_in(entries: Vec<PathBuf>) -> Vec<Actor> {
+    let mut files: Vec<PathBuf> = entries.into_iter()
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("act")))
         .collect();
     files.sort();
@@ -184,7 +271,7 @@ pub fn find_face_textures(dir: &Path, face: &str) -> Option<(PathBuf, Option<Pat
     let blink_stem = format!("{stem}_blink");
     let mut main = None;
     let mut blink = None;
-    for p in crate::gamedata::read_dir(dir).ok()?.flatten().map(|e| e.path()) {
+    for p in crate::gamedata::list(dir) {
         if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rsb")) {
             continue;
         }
@@ -201,6 +288,88 @@ pub fn find_face_textures(dir: &Path, face: &str) -> Option<(PathBuf, Option<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // An .act file in a layer's actor folder, holding this name
+    fn act(root: &Path, file: &str, name: &str) {
+        let path = root.join("actor").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("\"{name}\"\t// Actor Name\n")).unwrap();
+    }
+
+    #[test]
+    fn a_layer_with_its_own_actor_folder_does_not_hide_the_bases() {
+        let (base, top) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        act(base.path(), "Chavez.act", "base Chavez");
+        act(base.path(), "Price.act", "base Price");
+        act(top.path(), "CHAVEZ.ACT", "mod Chavez");
+        act(top.path(), "Extra.act", "mod Extra");
+        let layers = [top.path().to_path_buf(), base.path().to_path_buf()];
+        let mut names: Vec<String> = read_all_in(crate::gamedata::list_from(&layers, "data/actor")).into_iter().map(|a| a.name).collect();
+        names.sort();
+        assert_eq!(names, ["base Price", "mod Chavez", "mod Extra"]);
+    }
+
+    #[test]
+    fn the_member_pages_faces_are_the_second_and_fourth_lines() {
+        let text = "\"Santiago Arnavisca\"\t// Actor Name\r\n\"arnavisf.bmp\"\t// Graphic of team member that appears in Team Window\r\n\
+                    \"arnavism.bmp\"\t// new Team Window\r\n\"arnavisl.bmp\"\t// graphic of team member if a leader in action widget\r\n100\t// Health\r\n";
+        let a = parse("arnavisc", text);
+        assert_eq!((a.small_face.as_deref(), a.leader_face.as_deref()), (Some("arnavisf"), Some("arnavisl")));
+        // A terrorist's file has no pictures there
+        let t = parse("t", "\"Terrorist\"\t// Actor Name\n100\t// Health\n\"MALE\"\t// Sex\n1, 1, 1\t// Scale\n");
+        assert_eq!((t.small_face, t.leader_face), (None, None));
+    }
+
+    #[test]
+    fn a_terrorist_takes_the_second_voice_only_when_its_file_says_so_with_a_1() {
+        let file = |tail: &str| format!("\"John Doe\"\t// Actor Name\n\"MALE\"\t\t// Sex, MALE or FEMALE\n0\t// Is terrorist threat\n{tail}");
+        assert!(parse("t", &file("alternatevoice\r\n1\r\n1200\r\n")).alternate_voice);
+        assert!(!parse("t", &file("alternatevoice\n0\n1200\n")).alternate_voice);
+        assert!(!parse("t", &file("")).alternate_voice);
+    }
+
+    #[test]
+    fn an_operatives_file_gives_his_radio_voice_pitch() {
+        let file = |pitch: &str| format!("\"Ding Chavez\"\t// Actor Name\n82\t// Stealth\r\n{pitch}\"chavez.bmp\"\t// Headshot\r\n");
+        assert_eq!(parse("a", &file("1060\t\t// Radio voice pitch adjustment (1000 = normal)\r\n")).radio_pitch, Some(1060.0));
+        assert_eq!(parse("a", &file("900\t\t// Radio voice pitch adjustment (1000 = normal)\r\n")).radio_pitch, Some(900.0));
+        // No such line (a terrorist's or hostage's file): none, which the radio plays as normal
+        assert_eq!(parse("a", &file("")).radio_pitch, None);
+    }
+
+    #[test]
+    fn a_hostages_file_says_whether_it_can_be_escorted() {
+        let file = |tail: &str| format!("\"John Doe\"\t// Actor Name\n\"MALE\"\t\t// Sex, MALE or FEMALE\n1\t// Is terrorist threat\n{tail}");
+        assert!(!parse("h", &file("plus\r\n0\t// Is escortable (0 for innocent bystanders, 1 for normal hostage)\r\n")).escortable);
+        assert!(parse("h", &file("plus\r\n1\t// Is escortable (0 for innocent bystanders, 1 for normal hostage)\r\n")).escortable);
+        // No such line: escortable
+        assert!(parse("h", &file("")).escortable);
+    }
+
+    #[test]
+    fn a_hostages_file_says_whether_it_is_a_terrorist_threat() {
+        let file = |threat: &str| format!("\"John Doe\"\t// Actor Name\n\"MALE\"\t\t// Sex, MALE or FEMALE\n{threat}plus\r\n1\t// Is escortable (0 for innocent bystanders, 1 for normal hostage)\r\n");
+        assert!(parse("h", &file("1\t// Is terrorist threat\r\n")).terrorist_threat);
+        assert!(!parse("h", &file("0\t// Is terrorist threat\r\n")).terrorist_threat);
+        // No such line: not a threat
+        assert!(!parse("h", &file("")).terrorist_threat);
+        // Some files write the line's comment without "Is"
+        assert!(parse("h", &file("1\t\t// Terrorist Threat\r\n")).terrorist_threat);
+        assert!(!parse("h", &file("0\t\t// Terrorist Threat\r\n")).terrorist_threat);
+    }
+
+    // Of the 358 hostage files shipped, 292 say the hostage is a terrorist threat and 66 that it is not
+    #[test]
+    fn the_shipped_hostage_files_hold_292_threats_of_358() {
+        let Ok(dir) = std::fs::read_dir("data/actor") else {
+            assert!(std::env::var_os("RR_DATA").is_none(), "RR_DATA is set and data/actor is missing");
+            return;
+        };
+        let hostages: Vec<Actor> = dir.filter_map(|e| e.ok()).map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("hst"))).filter_map(|p| read(&p).ok()).collect();
+        let threats = hostages.iter().filter(|a| a.terrorist_threat).count();
+        assert_eq!((threats, hostages.len()), (292, 358));
+    }
 
     #[test]
     fn parses_fields_by_comment() {

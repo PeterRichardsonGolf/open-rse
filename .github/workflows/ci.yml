@@ -1,0 +1,176 @@
+# Build and test on Linux (no game data), and make a Windows release build.
+# See "CI" in docs/publishing.md. Standard runners only; keep it inside the free minutes.
+name: CI
+
+on:
+  # Nightly. Skipped when nothing changed since the last successful nightly.
+  schedule:
+    - cron: "30 9 * * *"
+  workflow_dispatch:
+  # The public fork's export branches. Other branches run only when a workflow file changes:
+  # that is ci-workflow-edit.yml, which calls this file (a push filter cannot say "any branch
+  # for these paths, these branches for any path").
+  push:
+    branches: [master, public-export]
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  gate:
+    name: Changed since the last nightly?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          run=true
+          if [ "$EVENT" = schedule ]; then
+            last=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""' || true)
+            if [ "$last" = "$SHA" ]; then
+              run=false
+              echo "Same commit as the last successful nightly ($SHA): skipped."
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux build and tests
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config \
+            libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxfixes-dev libxext-dev libx11-dev \
+            libgl1-mesa-dev libasound2-dev libudev-dev libxkbcommon-dev \
+            libxss-dev libxtst-dev libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev \
+            libgles2-mesa-dev libdrm-dev libgbm-dev libpulse-dev libdbus-1-dev libpipewire-0.3-dev libibus-1.0-dev
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+      # pad-static builds SDL3 from source (Ubuntu 24.04 has no SDL3 package) and links it in
+      - name: Build everything
+        run: cargo build --all-targets --features pad-static,serde,get-size
+      - name: Tests (no game data, no display)
+        run: tools/ci-test.sh --features pad-static,serde,get-size
+        env:
+          RR_CI_LOG: ${{ runner.temp }}/ci-test.log
+      - name: Test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-test-log
+          path: ${{ runner.temp }}/ci-test.log
+          retention-days: 7
+
+  windows:
+    name: Windows release build
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: MinGW toolchain
+        id: msys
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+      - name: Put MinGW first on the PATH
+        shell: pwsh
+        run: |
+          "$($env:MSYS2_LOCATION)\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        env:
+          MSYS2_LOCATION: ${{ steps.msys.outputs.msys2-location }}
+      - name: Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup default stable
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-gnu-release
+      # As docs/publishing.md says (paths remapped, stripped), with SDL3 built from source and
+      # linked in, so there is no SDL3.dll to ship
+      - name: Release build
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$env:GITHUB_WORKSPACE=."
+          cargo build --release --target x86_64-pc-windows-gnu --no-default-features --features pad-static
+          strip target/x86_64-pc-windows-gnu/release/rr.exe
+          # rrlab draws the launcher's uniform shots: it ships beside rr.exe
+          strip target/x86_64-pc-windows-gnu/release/rrlab.exe
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          target/x86_64-pc-windows-gnu/release/rr.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "rr.exe --help exited with $LASTEXITCODE" }
+      - name: Package
+        shell: msys2 {0}
+        run: |
+          out=dist/rr-windows-x64
+          mkdir -p "$out"
+          exe=target/x86_64-pc-windows-gnu/release/rr.exe
+          lab=target/x86_64-pc-windows-gnu/release/rrlab.exe
+          cp "$exe" "$lab" "$out/"
+          echo "Imported DLLs:"
+          objdump -p "$exe" "$lab" | sed -n 's/^.*DLL Name: //p' | sort -u | tee dlls.txt
+          # Any import that is not a Windows system DLL but sits in the MinGW folder ships with it
+          while read -r dll; do
+            if [ -f "/mingw64/bin/$dll" ]; then
+              echo "bundling $dll"
+              cp "/mingw64/bin/$dll" "$out/"
+            fi
+          done < dlls.txt
+          # The release's paths and the build machine's names must not be in the binary
+          for needle in runneradmin "$(cygpath -m "$GITHUB_WORKSPACE")" "${GITHUB_WORKSPACE//\\//}"; do
+            if strings -a "$exe" "$lab" | grep -q -F "$needle"; then
+              echo "the binary carries the build path: $needle"
+              exit 1
+            fi
+          done
+          ls -l "$out"
+      # Named as a release asset would be: the commit, the OS and the architecture
+      - name: Zip
+        shell: pwsh
+        run: |
+          $name = "rogue-reborn-$($env:GITHUB_SHA.Substring(0, 7))-windows-x64.zip"
+          Compress-Archive -Path dist/rr-windows-x64/* -DestinationPath "dist/$name"
+          Get-Item "dist/$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rr-windows-x64
+          path: dist/*.zip
+          retention-days: 7
+          if-no-files-found: error

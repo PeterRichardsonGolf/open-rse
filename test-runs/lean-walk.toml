@@ -1,0 +1,26 @@
+id = "lean-walk"
+feature = "Walking while leaning"
+
+[[test]]
+id = "lean-walk-forward"
+rev = 1
+title = "Leaning and walking: the legs walk"
+check = ["Third person: the legs walk while you lean and move", "The upper body keeps the lean"]
+covers = ["src/body.rs", "src/render/characters.rs"]
+level = "rm05"
+seed = 1
+free_play = true
+judge = "eyes"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console lean_move 1", "console view", "wait 0.5", "key Q down", "wait 1.2", "key W down", "wait 1.5", "key W up", "key Q up"]
+
+[[test]]
+id = "lean-strafe"
+rev = 3
+title = "Leaning and strafing: the legs step"
+check = ["Third person: the legs step while you lean and strafe", "The upper body keeps the lean"]
+covers = ["src/body.rs", "src/render/characters.rs"]
+level = "rm05"
+seed = 1
+free_play = true
+judge = "eyes"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console lean_move 1", "console view", "wait 0.5", "key Q down", "wait 1.2", "key A down", "wait 1.5", "key A up", "key Q up"]

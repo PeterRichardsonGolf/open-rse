@@ -1,0 +1,113 @@
+id = "testrun"
+feature = "Test runs"
+judge = "eyes"
+
+# Cards for the test run's own features. Each stages rm05 with no team and no terrorists unless it says.
+
+[[test]]
+id = "no-team-unless-asked"
+rev = 1
+title = "Nobody but you is here"
+check = ["No teammate stands near you", "Cards without a team never show one"]
+level = "rm05"
+team = 0
+judge = "eyes"
+covers = ["src/testrun_staged.rs", "src/testrun_client.rs", "src/testrun.rs"]
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1"]
+
+[[test]]
+id = "tags-in-one-step"
+rev = 1
+title = "Fail, then tick tags, then record"
+check = ["Right Ctrl + NumPad 8 opens the tags; tick 2 and 6", "Right Ctrl + NumPad 8 again records the fail", "No second box: the next card comes up"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1"]
+judge = "eyes"
+covers = ["src/testrun.rs", "src/testrun_client.rs"]
+
+[[test]]
+id = "note-then-verdict"
+rev = 1
+title = "A note, then a fail, asks once"
+check = ["Right Ctrl + NumPad 9, type a note, Enter, then fail", "One fail with your note, no second box"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1"]
+judge = "eyes"
+covers = ["src/testrun.rs", "src/testrun_client.rs"]
+
+[[test]]
+id = "pad-verdict"
+rev = 1
+title = "Give a verdict with the pad"
+check = ["View + Menu, then fail opens the tags (the card names it)", "Move the d-pad to a tag, tick it, fail: one fail, that tag", "Pass and skip work; the left face button does nothing"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1"]
+judge = "eyes"
+covers = ["src/testrun.rs", "src/testrun_keys.rs", "src/testrun_client.rs", "src/pad_input.rs"]
+
+[[test]]
+id = "same-level-a"
+rev = 1
+title = "The first of two cards on one level"
+check = ["Pass it: the next card is on this level too"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1"]
+judge = "eyes"
+covers = ["src/testrun_client.rs", "src/testrun_order.rs", "src/session.rs", "src/main.rs"]
+
+[[test]]
+id = "same-level-b"
+rev = 1
+title = "The second card, on the level the first left"
+check = ["The second card comes up without loading", "You stand at another spot, facing another way"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "pos 22494,32067,28395 240", "wait 1"]
+judge = "eyes"
+covers = ["src/testrun_client.rs", "src/testrun_order.rs", "src/session.rs", "src/main.rs"]
+
+[[test]]
+id = "shared-scene"
+rev = 1
+title = "One scene, two checks: the first"
+check = ["Pass it: a second check comes on this scene"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1"]
+judge = "eyes"
+covers = ["src/testrun.rs", "src/testrun_order.rs", "src/testrun_client.rs"]
+
+[[test]]
+id = "shared-scene-2"
+rev = 1
+title = "One scene, two checks: the second"
+check = ["The second check comes up on the same scene"]
+same_scene = "shared-scene"
+judge = "eyes"
+covers = ["src/testrun.rs", "src/testrun_order.rs", "src/testrun_client.rs"]
+
+[[test]]
+id = "picker"
+rev = 1
+title = "Find a card and jump to it"
+check = ["Right Ctrl + NumPad 0, then Tab to Failed", "Enter plays the card you chose"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1"]
+judge = "eyes"
+covers = ["src/testrun.rs", "src/testrun_picker.rs", "src/testrun_client.rs", "src/input.rs"]
+
+[[test]]
+id = "card-reads-easily"
+rev = 1
+title = "The card reads at a glance"
+check = ["Mixed case, easy to read at your distance", "It keeps out of the way of the scene"]
+level = "rm05"
+team = 0
+steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1"]
+judge = "eyes"
+covers = ["src/testrun_card.rs", "src/card_font.rs", "src/testrun.rs", "src/testrun_keys.rs"]

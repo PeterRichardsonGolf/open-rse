@@ -1,0 +1,40 @@
+id = "plans"
+feature = "Plan teams as the original runs them"
+
+# Every scene is staged on the campaign's first mission (cl01) with the plan's own teams: yours
+# (blue, two operatives) and three more, each at its own start. A team starts in single file at its
+# start place: its leader on the place, the next 80 units (about a metre) behind him, and so on in
+# the team's order, all facing the start's heading (along +z, the way you face as the scene begins,
+# for every team of this mission). The team_file lines check that shape: each one behind the point
+# at the file's own places, facing the heading.
+
+[[test]]
+id = "team-starts-in-file"
+rev = 1
+team = 3
+judge = "eyes"
+title = "Each plan team starts in single file"
+check = ["Each team stands in single file at its start", "Everyone faces the same way at the start", "Turn round: your teammate stands just behind you"]
+covers = ["src/plan.rs", "src/session.rs", "src/sim/mod.rs", "src/recording.rs", "src/frame.rs"]
+level = "cl01"
+plan_teams = true
+steps = ["terrorists none", "god on", "wait 0.5"]
+expect = ["team_file 0", "team_file 1", "team_file 2", "team_file 3"]
+
+# The same start with the rule off, as games before it had it: each team side by side at its first
+# place, facing its first move. No one judges it. Side by side is no file, so no team_file line
+# holds here; the check is where you start: side by side with your teammate, 35 units off the
+# point (in file you stand on the point, 24186,32671,30185).
+[[test]]
+id = "team-starts-before"
+rev = 1
+team = 3
+judge = "none"
+title = "With the rule off, teams start side by side"
+check = ["Each team stands side by side at its start, as before"]
+covers = ["src/plan.rs", "src/session.rs"]
+level = "cl01"
+plan_teams = true
+rules_off = ["plan_execution"]
+steps = ["terrorists none", "god on", "wait 0.5"]
+expect = ["player_near 24183,32671,30220 15"]

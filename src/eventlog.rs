@@ -34,7 +34,7 @@ const JOIN_WAIT: Duration = Duration::from_secs(2);
 // The sim's records
 
 /// Who: an operative or a player (`p3`, by slot), or a character (`n7`, by its number in the level)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Actor {
     Player(usize),
     Npc(usize),
@@ -58,21 +58,98 @@ pub enum Target {
     Glass { pane: String, at: V3 },
     /// A person: which part, how far
     Actor { who: Actor, part: String, dist: f32 },
+    /// A door's leaf it went through: the door, where, the leaf's material, the energy it kept, how far
+    Door { name: String, at: V3, material: String, left: f32, dist: f32 },
     /// Nothing within range
     Miss,
+}
+
+/// What a bullet went through on its way, before what stopped it
+#[derive(Clone, Debug, PartialEq)]
+pub enum Passed {
+    /// A face bullets pass (a chain fence, foliage): its material, how far along
+    Face { material: String, dist: f32 },
+    /// A door's doorway (its portal), the door's name and how far open it was (0 shut, 1 open)
+    Door { name: String, open: f32, dist: f32 },
+}
+
+impl Passed {
+    pub fn to_json(&self) -> String {
+        match self {
+            Passed::Face { material, dist } => format!("{{\"kind\":\"face\",\"material\":{},\"dist\":{dist:.0}}}", text(material)),
+            Passed::Door { name, open, dist } => format!("{{\"kind\":\"door\",\"name\":{},\"open\":{open:.2},\"dist\":{dist:.0}}}", text(name)),
+        }
+    }
+}
+
+/// The line a bullet was fired along, and how its shooter came to fire it: to answer "how did he
+/// see me" from the record. Worked out only when the game keeps the record.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Line {
+    /// The shooter's eye, where the bullet left
+    pub eye: V3,
+    /// Whom the shooter was after (a terrorist's target or prey), when it had one
+    pub aimed_at: Option<Actor>,
+    /// The chest of that one (a shot), or of the one struck (a hit, a kill)
+    pub chest: Option<V3>,
+    /// A terrorist's alertness (`Bored`, `Ready`, `Alert`) and awareness (0 to 2)
+    pub alertness: Option<String>,
+    pub awareness: Option<u8>,
+    /// How a terrorist had the one it was after: `seen` (this moment), `glimpsed`, `heard`, `remembered`
+    pub knows: Option<&'static str>,
+    /// The sight test's verdict: `clear`, `blocked`, `out of view` (a terrorist's own test), or
+    /// `smoke` (the record's)
+    pub sight: Option<&'static str>,
+    /// Whose test `sight` is: `ai` (the terrorist's own, of `aimed_at`, that tick) or `chest` (the
+    /// record's, from the eye to the victim's chest, for a player's bullet)
+    pub sight_test: Option<&'static str>,
+    /// What the bullet went through before it stopped, nearest first
+    pub passed: Vec<Passed>,
+    /// Where it stopped: the face or the body it struck (none when it met nothing)
+    pub end: Option<V3>,
+    /// A player's shot: where he pointed (a unit vector, after any aim assist), how wide the spread was when the round
+    /// left, and how far off that the round went, both in degrees. A wide spread and a moving aim read apart.
+    pub aim: Option<V3>,
+    pub spread: Option<f32>,
+    pub off: Option<f32>,
+}
+
+impl Line {
+    /// The fields it adds to a line, each after a comma
+    fn fields(&self) -> String {
+        let opt_v3 = |p: Option<V3>| p.map_or("null".to_string(), v3);
+        format!(",\"eye\":{},\"aimed_at\":{},\"chest\":{},\"alertness\":{},\"awareness\":{},\"knows\":{},\"sight\":{},\"sight_test\":{},\"passed\":[{}],\"end\":{}",
+            v3(self.eye), self.aimed_at.map_or("null".to_string(), |a| text(&a.id())), opt_v3(self.chest), opt_text(&self.alertness),
+            self.awareness.map_or("null".to_string(), |a| a.to_string()), self.knows.map_or("null".to_string(), text), self.sight.map_or("null".to_string(), text),
+            self.sight_test.map_or("null".to_string(), text), self.passed.iter().map(Passed::to_json).collect::<Vec<_>>().join(","), opt_v3(self.end))
+            + &self.aimed()
+    }
+
+    /// A player's aim, spread and how far off, when the line has them (nothing added otherwise, so other lines read as before)
+    fn aimed(&self) -> String {
+        let (Some(a), Some(spread), Some(off)) = (self.aim, self.spread, self.off) else { return String::new() };
+        format!(",\"aim\":[{:.4},{:.4},{:.4}],\"spread\":{spread:.3},\"off\":{off:.3}", a[0], a[1], a[2])
+    }
+}
+
+fn line_fields(line: &Option<Box<Line>>) -> String {
+    line.as_ref().map_or(String::new(), |l| l.fields())
 }
 
 /// Something the sim did that is worth a line
 #[derive(Clone, Debug, PartialEq)]
 pub enum Trace {
     /// A bullet fired, from where, along what, and what it met in order (a pane or two, then a wall or a person)
-    Shot { t: f32, shooter: Actor, from: V3, dir: V3, weapon: String, hits: Vec<Target> },
+    Shot { t: f32, shooter: Actor, from: V3, dir: V3, weapon: String, hits: Vec<Target>, line: Option<Box<Line>> },
     /// A bullet struck a person: `effect` is what the kill chart (gfcm) rolled, `result` what it did to them
-    Hit { t: f32, shooter: Actor, victim: Actor, weapon: String, dist: f32, part: String, effect: Option<String>, result: String, hp: f32 },
+    Hit { t: f32, shooter: Actor, victim: Actor, weapon: String, dist: f32, part: String, effect: Option<String>, result: String, hp: f32, line: Option<Box<Line>> },
     /// A person died. `killer` is none for one who did it to themselves.
-    Kill { t: f32, killer: Option<Actor>, victim: Actor, weapon: String, dist: f32, part: String, effect: Option<String>, cause: String },
+    Kill { t: f32, killer: Option<Actor>, victim: Actor, weapon: String, dist: f32, part: String, effect: Option<String>, cause: String, line: Option<Box<Line>> },
     /// A round began, was opened to count, or was decided
     Round { t: f32, what: &'static str },
+    /// A grenade was thrown, came to rest, or went off (`what`), whose (none for a terrorist's),
+    /// of what kind, where
+    Grenade { t: f32, what: &'static str, by: Option<Actor>, kind: String, at: V3 },
 }
 
 fn text(s: &str) -> String {
@@ -107,6 +184,7 @@ impl Target {
             Target::Wall { at, material, surface, dist } => format!("{{\"kind\":\"wall\",\"at\":{},\"material\":{},\"surface\":{},\"dist\":{dist:.0}}}", v3(*at), text(material), text(surface)),
             Target::Glass { pane, at } => format!("{{\"kind\":\"glass\",\"pane\":{},\"at\":{}}}", text(pane), v3(*at)),
             Target::Actor { who, part, dist } => format!("{{\"kind\":\"actor\",\"id\":{},\"part\":{},\"dist\":{dist:.0}}}", text(&who.id()), text(part)),
+            Target::Door { name, at, material, left, dist } => format!("{{\"kind\":\"door\",\"name\":{},\"at\":{},\"material\":{},\"left\":{left:.0},\"dist\":{dist:.0}}}", text(name), v3(*at), text(material)),
             Target::Miss => "{\"kind\":\"miss\"}".to_string(),
         }
     }
@@ -115,7 +193,7 @@ impl Target {
 impl Trace {
     pub fn time(&self) -> f32 {
         match self {
-            Trace::Shot { t, .. } | Trace::Hit { t, .. } | Trace::Kill { t, .. } | Trace::Round { t, .. } => *t,
+            Trace::Shot { t, .. } | Trace::Hit { t, .. } | Trace::Kill { t, .. } | Trace::Round { t, .. } | Trace::Grenade { t, .. } => *t,
         }
     }
 
@@ -126,28 +204,30 @@ impl Trace {
             Trace::Hit { .. } => "hit",
             Trace::Kill { .. } => "kill",
             Trace::Round { .. } => "round",
+            Trace::Grenade { .. } => "grenade",
         }
     }
 
     /// One line of JSON
     pub fn to_json(&self) -> String {
         match self {
-            Trace::Shot { t, shooter, from, dir, weapon, hits } => format!(
-                "{{\"t\":{t:.2},\"event\":\"shot\",\"shooter\":{},\"from\":{},\"dir\":{},\"weapon\":{},\"hits\":[{}]}}",
-                text(&shooter.id()), v3(*from), dir3(*dir), text(weapon), hits.iter().map(Target::to_json).collect::<Vec<_>>().join(",")),
-            Trace::Hit { t, shooter, victim, weapon, dist, part, effect, result, hp } => format!(
-                "{{\"t\":{t:.2},\"event\":\"hit\",\"shooter\":{},\"victim\":{},\"weapon\":{},\"distance\":{dist:.0},\"part\":{},\"effect\":{},\"result\":{},\"hp\":{hp:.0}}}",
-                text(&shooter.id()), text(&victim.id()), text(weapon), text(part), opt_text(effect), text(result)),
-            Trace::Kill { t, killer, victim, weapon, dist, part, effect, cause } => format!(
-                "{{\"t\":{t:.2},\"event\":\"kill\",\"killer\":{},\"victim\":{},\"weapon\":{},\"distance\":{dist:.0},\"part\":{},\"effect\":{},\"cause\":{}}}",
-                killer.map_or("null".to_string(), |k| text(&k.id())), text(&victim.id()), text(weapon), text(part), opt_text(effect), text(cause)),
+            Trace::Shot { t, shooter, from, dir, weapon, hits, line } => format!(
+                "{{\"t\":{t:.2},\"event\":\"shot\",\"shooter\":{},\"from\":{},\"dir\":{},\"weapon\":{},\"hits\":[{}]{}}}",
+                text(&shooter.id()), v3(*from), dir3(*dir), text(weapon), hits.iter().map(Target::to_json).collect::<Vec<_>>().join(","), line_fields(line)),
+            Trace::Hit { t, shooter, victim, weapon, dist, part, effect, result, hp, line } => format!(
+                "{{\"t\":{t:.2},\"event\":\"hit\",\"shooter\":{},\"victim\":{},\"weapon\":{},\"distance\":{dist:.0},\"part\":{},\"effect\":{},\"result\":{},\"hp\":{hp:.0}{}}}",
+                text(&shooter.id()), text(&victim.id()), text(weapon), text(part), opt_text(effect), text(result), line_fields(line)),
+            Trace::Kill { t, killer, victim, weapon, dist, part, effect, cause, line } => format!(
+                "{{\"t\":{t:.2},\"event\":\"kill\",\"killer\":{},\"victim\":{},\"weapon\":{},\"distance\":{dist:.0},\"part\":{},\"effect\":{},\"cause\":{}{}}}",
+                killer.map_or("null".to_string(), |k| text(&k.id())), text(&victim.id()), text(weapon), text(part), opt_text(effect), text(cause), line_fields(line)),
             Trace::Round { t, what } => format!("{{\"t\":{t:.2},\"event\":\"round\",\"what\":{}}}", text(what)),
+            Trace::Grenade { t, what, by, kind, at } => format!("{{\"t\":{t:.2},\"event\":\"grenade\",\"what\":{},\"by\":{},\"kind\":{},\"at\":{}}}", text(what), by.map_or("null".to_string(), |b| text(&b.id())), text(kind), v3(*at)),
         }
     }
 
     /// A line of the round's kill feed, for the F2 dump, when this is a kill
     pub fn feed_line(&self, name_of: &dyn Fn(Actor) -> String) -> Option<String> {
-        let Trace::Kill { t, killer, victim, weapon, dist, part, effect, cause } = self else { return None };
+        let Trace::Kill { t, killer, victim, weapon, dist, part, effect, cause, .. } = self else { return None };
         let who = killer.map_or_else(|| "(no one)".to_string(), |k| format!("{} ({})", k.id(), name_of(k)));
         Some(format!("{t:7.2}  {who} killed {} ({}) with {weapon} at {dist:.0} units, {part}, {} [{cause}]", victim.id(), name_of(*victim), effect.as_deref().unwrap_or("no chart")))
     }
@@ -384,6 +464,7 @@ mod tests {
         Trace::Shot {
             t: 12.345, shooter: Actor::Npc(4), from: [100.4, 50.0, -20.6], dir: [0.5, 0.0, -0.8660254], weapon: "mp5".into(),
             hits: vec![Target::Glass { pane: "glass_1".into(), at: [1.0, 2.0, 3.0] }, Target::Actor { who: Actor::Player(0), part: "Head".into(), dist: 812.4 }],
+            line: None,
         }
     }
 
@@ -391,19 +472,42 @@ mod tests {
     fn a_shot_says_who_from_where_along_what_and_what_it_met() {
         assert_eq!(shot().to_json(),
             "{\"t\":12.35,\"event\":\"shot\",\"shooter\":\"n4\",\"from\":[100,50,-21],\"dir\":[0.500,0.000,-0.866],\"weapon\":\"mp5\",\"hits\":[{\"kind\":\"glass\",\"pane\":\"glass_1\",\"at\":[1,2,3]},{\"kind\":\"actor\",\"id\":\"p0\",\"part\":\"Head\",\"dist\":812}]}");
-        let wall = Trace::Shot { t: 1.0, shooter: Actor::Player(2), from: [0.0; 3], dir: [0.0, 0.0, 1.0], weapon: "pw \"x\"".into(), hits: vec![Target::Wall { at: [5.0, 6.0, 7.0], material: "brick.bmp".into(), surface: "Concrete".into(), dist: 99.6 }] };
+        let wall = Trace::Shot { t: 1.0, shooter: Actor::Player(2), from: [0.0; 3], dir: [0.0, 0.0, 1.0], weapon: "pw \"x\"".into(), hits: vec![Target::Wall { at: [5.0, 6.0, 7.0], material: "brick.bmp".into(), surface: "Concrete".into(), dist: 99.6 }], line: None };
         assert!(wall.to_json().contains("\"weapon\":\"pw \\\"x\\\"\"") && wall.to_json().contains("{\"kind\":\"wall\",\"at\":[5,6,7],\"material\":\"brick.bmp\",\"surface\":\"Concrete\",\"dist\":100}"));
-        let miss = Trace::Shot { t: 1.0, shooter: Actor::Player(2), from: [0.0; 3], dir: [0.0, 0.0, 1.0], weapon: "w".into(), hits: vec![Target::Miss] };
+        let miss = Trace::Shot { t: 1.0, shooter: Actor::Player(2), from: [0.0; 3], dir: [0.0, 0.0, 1.0], weapon: "w".into(), hits: vec![Target::Miss], line: None };
         assert!(miss.to_json().ends_with("\"hits\":[{\"kind\":\"miss\"}]}"));
+    }
+
+    // How a shooter came to fire: its eye, whom it was after and their chest, how alert it was, how
+    // it had them, the sight line's verdict, and what the bullet went through on its way
+    #[test]
+    fn a_shot_hit_and_kill_carry_the_line_they_were_fired_along() {
+        let line = Line {
+            eye: [100.4, 50.0, -20.6], aimed_at: Some(Actor::Player(4)), chest: Some([900.0, 40.0, -20.0]),
+            alertness: Some("Alert".into()), awareness: Some(2), knows: Some("seen"), sight: Some("clear"), sight_test: Some("ai"),
+            passed: vec![Passed::Door { name: "11_doorGate02".into(), open: 1.0, dist: 401.6 }, Passed::Face { material: "chainlink.bmp".into(), dist: 500.0 }],
+            end: Some([912.0, 41.0, -20.0]),
+            ..Line::default()
+        };
+        let tail = ",\"eye\":[100,50,-21],\"aimed_at\":\"p4\",\"chest\":[900,40,-20],\"alertness\":\"Alert\",\"awareness\":2,\"knows\":\"seen\",\"sight\":\"clear\",\"sight_test\":\"ai\",\"passed\":[{\"kind\":\"door\",\"name\":\"11_doorGate02\",\"open\":1.00,\"dist\":402},{\"kind\":\"face\",\"material\":\"chainlink.bmp\",\"dist\":500}],\"end\":[912,41,-20]}";
+        let Trace::Shot { t, shooter, from, dir, weapon, hits, .. } = shot() else { unreachable!() };
+        let with = Trace::Shot { t, shooter, from, dir, weapon, hits, line: Some(Box::new(line.clone())) };
+        assert_eq!(with.to_json(), shot().to_json().trim_end_matches('}').to_string() + tail);
+        let k = Trace::Kill { t: 3.0, killer: Some(Actor::Npc(2)), victim: Actor::Player(0), weapon: "mp5".into(), dist: 700.0, part: "Torso".into(), effect: None, cause: "Terrorist".into(), line: Some(Box::new(line.clone())) };
+        assert!(k.to_json().ends_with(tail), "{}", k.to_json());
+        // A player has no alertness and no knowledge of a target; those are null
+        let mine = Line { eye: [0.0; 3], ..Line::default() };
+        let h = Trace::Hit { t: 3.0, shooter: Actor::Player(1), victim: Actor::Npc(7), weapon: "pw_m4".into(), dist: 450.0, part: "Head".into(), effect: None, result: "Killed".into(), hp: 0.0, line: Some(Box::new(mine)) };
+        assert!(h.to_json().ends_with(",\"eye\":[0,0,0],\"aimed_at\":null,\"chest\":null,\"alertness\":null,\"awareness\":null,\"knows\":null,\"sight\":null,\"sight_test\":null,\"passed\":[],\"end\":null}"), "{}", h.to_json());
     }
 
     #[test]
     fn a_hit_and_a_kill_say_the_part_the_effect_and_the_distance() {
-        let h = Trace::Hit { t: 3.0, shooter: Actor::Player(1), victim: Actor::Npc(7), weapon: "pw_m4".into(), dist: 450.0, part: "Head".into(), effect: Some("Dead".into()), result: "Killed".into(), hp: 0.0 };
+        let h = Trace::Hit { t: 3.0, shooter: Actor::Player(1), victim: Actor::Npc(7), weapon: "pw_m4".into(), dist: 450.0, part: "Head".into(), effect: Some("Dead".into()), result: "Killed".into(), hp: 0.0, line: None };
         assert_eq!(h.to_json(), "{\"t\":3.00,\"event\":\"hit\",\"shooter\":\"p1\",\"victim\":\"n7\",\"weapon\":\"pw_m4\",\"distance\":450,\"part\":\"Head\",\"effect\":\"Dead\",\"result\":\"Killed\",\"hp\":0}");
-        let k = Trace::Kill { t: 3.0, killer: Some(Actor::Npc(2)), victim: Actor::Player(0), weapon: "mp5".into(), dist: 700.0, part: "Torso".into(), effect: None, cause: "Terrorist".into() };
+        let k = Trace::Kill { t: 3.0, killer: Some(Actor::Npc(2)), victim: Actor::Player(0), weapon: "mp5".into(), dist: 700.0, part: "Torso".into(), effect: None, cause: "Terrorist".into(), line: None };
         assert_eq!(k.to_json(), "{\"t\":3.00,\"event\":\"kill\",\"killer\":\"n2\",\"victim\":\"p0\",\"weapon\":\"mp5\",\"distance\":700,\"part\":\"Torso\",\"effect\":null,\"cause\":\"Terrorist\"}");
-        let own = Trace::Kill { t: 1.0, killer: None, victim: Actor::Player(0), weapon: "grenade".into(), dist: 0.0, part: "blast".into(), effect: None, cause: "Grenade".into() };
+        let own = Trace::Kill { t: 1.0, killer: None, victim: Actor::Player(0), weapon: "grenade".into(), dist: 0.0, part: "blast".into(), effect: None, cause: "Grenade".into(), line: None };
         assert!(own.to_json().contains("\"killer\":null"));
         let line = k.feed_line(&|a| if a == Actor::Player(0) { "Chavez".into() } else { "terrorist".into() }).unwrap();
         assert!(line.contains("n2 (terrorist) killed p0 (Chavez) with mp5 at 700 units, Torso, no chart [Terrorist]"), "{line}");

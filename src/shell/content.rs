@@ -33,6 +33,24 @@ pub const MISSION_TYPES: [(&str, &str, bool); 6] = [
     ("CMW_RECON", "rcn", false),
 ];
 
+pub use crate::exe_tables::MissionType;
+
+/// The custom mission types of the game the engine reads, in the program's list order (a view of
+/// the tables read for the install, as a slice)
+pub struct MissionTypes(std::sync::Arc<crate::exe_tables::ExeTables>);
+
+impl std::ops::Deref for MissionTypes {
+    type Target = [MissionType];
+
+    fn deref(&self) -> &[MissionType] {
+        self.0.mission_types()
+    }
+}
+
+pub fn mission_types() -> MissionTypes {
+    MissionTypes(crate::exe_tables::current())
+}
+
 /// The difficulty list's keys, with the difficulty `rr --difficulty` takes
 pub const DIFFICULTIES: [(&str, &str); 3] = [("CMW_RECRUIT", "easy"), ("CMW_VETERAN", "medium"), ("CMW_ELITE", "hard")];
 
@@ -69,6 +87,10 @@ fn tokens(text: &str) -> Vec<String> {
     out
 }
 
+/// The strings a mission takes in mission.lst: its mission, briefing, intel and splash files, then
+/// five default kit files
+const MISSION_STRINGS: usize = 9;
+
 /// The tutorial groups of a mission.lst: each a list of mission files (`.pln` or `.mis`). The
 /// layout: all missions, the campaign's count and its missions (9 strings each), the tutorials'
 /// count, the groups' count, then each group's count and its missions (9 strings each).
@@ -77,7 +99,7 @@ pub fn tutorial_groups(text: &str) -> Vec<Vec<String>> {
     let num = |i: usize| t.get(i).and_then(|s| s.parse::<usize>().ok());
     let mut at = 1;
     let Some(campaign) = num(at) else { return Vec::new() };
-    at += 1 + campaign * 9;
+    at += 1 + campaign * MISSION_STRINGS;
     // The tutorials' count, then the groups'
     let Some(groups) = num(at + 1) else { return Vec::new() };
     at += 2;
@@ -85,33 +107,66 @@ pub fn tutorial_groups(text: &str) -> Vec<Vec<String>> {
     for _ in 0..groups {
         let Some(n) = num(at) else { break };
         at += 1;
-        let files: Vec<String> = (0..n).filter_map(|k| t.get(at + k * 9).map(|s| s.trim_start_matches('"').to_string())).collect();
-        at += n * 9;
+        let files: Vec<String> = (0..n).filter_map(|k| t.get(at + k * MISSION_STRINGS).map(|s| s.trim_start_matches('"').to_string())).collect();
+        at += n * MISSION_STRINGS;
         out.push(files);
     }
     out
 }
 
-/// The first three quoted values of a mission file: its map, the map's folder, its name key
-pub fn mission_header(text: &str) -> Option<(String, String, String)> {
-    let mut q = text.lines().filter(|l| l.trim_start().starts_with('"')).filter_map(|l| l.split('"').nth(1));
-    Some((q.next()?.to_string(), q.next()?.to_string(), q.next()?.to_string()))
+/// The campaign's missions of a mission.lst: each one's mission file and briefing file, in the
+/// file's order (the layout `tutorial_groups` reads: the count of all, the campaign's count, then
+/// a mission's strings each)
+pub fn campaign_missions(text: &str) -> Vec<(String, String)> {
+    let t = tokens(text);
+    let Some(count) = t.get(1).and_then(|s| s.parse::<usize>().ok()) else { return Vec::new() };
+    let plain = |s: Option<&String>| s.map(|s| s.trim_start_matches('"').to_string()).unwrap_or_default();
+    (0..count).map(|k| (plain(t.get(2 + k * MISSION_STRINGS)), plain(t.get(2 + k * MISSION_STRINGS + 1)))).filter(|(m, _)| !m.is_empty()).collect()
 }
 
-/// The first "mission specific bitmap" of a briefing file, without its extension
+/// Each campaign mission's record of a mission.lst, in the file's order: its mission, briefing, intel and splash files,
+/// then its default kit files (recon, assault, demolitions, electronics, sniper, as the file's header names them)
+pub fn campaign_records(text: &str) -> Vec<Vec<String>> {
+    let t = tokens(text);
+    let Some(count) = t.get(1).and_then(|s| s.parse::<usize>().ok()) else { return Vec::new() };
+    let plain = |i: usize| t.get(i).map(|s| s.trim_start_matches('"').to_string()).unwrap_or_default();
+    (0..count).map(|k| (0..MISSION_STRINGS).map(|i| plain(2 + k * MISSION_STRINGS + i)).collect()).collect()
+}
+
+/// The default kits of each campaign mission of a mission.lst: its mission file and its five kit files (recon, assault,
+/// demolitions, electronics, sniper)
+pub fn default_kits(text: &str) -> Vec<(String, [String; 5])> {
+    campaign_records(text).into_iter().filter_map(|r| {
+        let mut kits: [String; 5] = Default::default();
+        let at = r.len().checked_sub(kits.len()).filter(|at| *at > 0)?;
+        kits.clone_from_slice(&r[at..]);
+        Some((r[0].clone(), kits))
+    }).collect()
+}
+
+/// The text key on the first line of a briefing file: the mission's name
+pub fn briefing_name_key(text: &str) -> Option<String> {
+    text.lines().map(|l| l.split("//").next().unwrap_or("").trim()).find(|l| !l.is_empty()).map(str::to_string)
+}
+
+/// The first three values of a mission file: its map, the map's folder, its name key.
+pub fn mission_header(mut text: &str) -> Option<(String, String, String)> {
+    use super::tables::next_token;
+    Some((next_token(&mut text)?.into(), next_token(&mut text)?.into(), next_token(&mut text)?.into()))
+}
+
+/// The first "mission specific bitmap" of a briefing file, without its extension. The file is read
+/// by position, as the game reads it, not by its comments (which differ between files: "mission
+/// specific bitmaps", "mission-specific pictures"): after the mission's text keys, the first line
+/// that holds only a number is the count of mission pictures, and the next quoted name is the first
 pub fn briefing_picture(text: &str) -> Option<String> {
-    let mut lines = text.lines();
-    while let Some(l) = lines.next() {
-        if l.contains("number of mission specific bitmaps") {
-            let n: usize = l.split_whitespace().next()?.parse().ok()?;
-            if n == 0 {
-                return None;
-            }
-            let pic = lines.find_map(|l| l.split('"').nth(1).map(str::to_string))?;
-            return Some(Path::new(&pic).file_stem()?.to_string_lossy().into_owned());
-        }
+    let mut lines = text.lines().map(|l| l.split("//").next().unwrap_or("").trim()).filter(|l| !l.is_empty());
+    let n: usize = lines.find_map(|l| l.parse().ok())?;
+    if n == 0 {
+        return None;
     }
-    None
+    let pic = lines.find_map(|l| l.split('"').nth(1).map(str::to_string))?;
+    Some(Path::new(&pic).file_stem()?.to_string_lossy().into_owned())
 }
 
 fn read(path: &Path) -> String {
@@ -120,18 +175,55 @@ fn read(path: &Path) -> String {
 
 /// The mission files of the data path's mission folders, by lower-case name (a mod's first)
 fn mission_files(dp: &DataPath) -> BTreeMap<String, PathBuf> {
-    let mut out = BTreeMap::new();
-    for root in &dp.roots {
-        let Some(dir) = crate::util::find_path(root, "mission") else { continue };
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            out.entry(e.file_name().to_string_lossy().to_lowercase()).or_insert(e.path());
-        }
-    }
-    out
+    // The game-data listing over the data path's roots: a name in an earlier root hides it in a later one
+    crate::gamedata::list_from(&dp.roots, "data/mission").into_iter()
+        .filter_map(|p| Some((p.file_name()?.to_string_lossy().to_lowercase(), p)))
+        .collect()
+}
+
+/// Where a file is on the data path: the place of the first root that holds it (a mod before data)
+fn layer(dp: &DataPath, path: &Path) -> usize {
+    dp.roots.iter().position(|root| path.starts_with(root)).unwrap_or(dp.roots.len())
+}
+
+/// The levels sorted by the name shown in any case, one to a name (names that differ only in case are one name).
+/// Where two files show the same name the single-player file stays and the multiplayer copy (`MP_`
+/// in front of its name) goes, not whichever the folder lists first; of the rest, the file from the
+/// root first on the data path stays (each level comes with that place), as every lookup picks it.
+fn one_per_name(mut entries: Vec<(usize, Entry)>) -> Vec<Entry> {
+    let multiplayer = |e: &Entry| e.mission.to_lowercase().starts_with("mp_");
+    entries.sort_by(|(la, a), (lb, b)| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(multiplayer(a).cmp(&multiplayer(b))).then(la.cmp(lb)).then(a.mission.to_lowercase().cmp(&b.mission.to_lowercase())));
+    let mut seen = std::collections::HashSet::new();
+    entries.into_iter().map(|(_, e)| e).filter(|e| seen.insert(e.name.to_lowercase())).collect()
 }
 
 fn picture(dp: &DataPath, stem: &str) -> Option<String> {
     dp.find(&format!("text/briefing/{stem}.brf")).and_then(|p| briefing_picture(&read(&p)))
+}
+
+/// Why a mission file is not in the custom mission's list
+#[derive(Clone, Debug, PartialEq)]
+pub enum Dropped {
+    /// The file has no map, folder and name at its start
+    NoHeader,
+    /// The level the mission names is not in the data (its folder and file)
+    NoLevel(String),
+    /// Another file shows the same name and stays in the list (that file's stem)
+    SameName(String),
+}
+
+/// The entry the custom mission's list gives a mission file, or why it has none: the one rule
+/// `Content::load` lists by, and `Content::dropped` reports by
+fn list_entry(dp: &DataPath, path: &Path, strings: &HashMap<String, String>) -> Result<Entry, Dropped> {
+    let (file, folder, key) = mission_header(&read(path)).ok_or(Dropped::NoHeader)?;
+    let name = strings.get(&key).unwrap_or(&key).trim().to_string();
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    // It must be playable: its level has to be in the data
+    let map = dp.dir(&format!("map/{folder}")).and_then(|dir| crate::util::find_named(&dir, &file));
+    if map.is_none() {
+        return Err(Dropped::NoLevel(format!("{folder}/{file}")));
+    }
+    Ok(Entry { picture: picture(dp, &stem), mission: stem, name })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -143,6 +235,11 @@ pub struct Content {
 
 impl Content {
     pub fn load(dp: &DataPath, strings: &HashMap<String, String>) -> Content {
+        Content::load_with(dp, strings, &crate::exe_tables::for_root(&dp.root))
+    }
+
+    /// `load` with the program's tables given
+    pub fn load_with(dp: &DataPath, strings: &HashMap<String, String>, exe: &crate::exe_tables::ExeTables) -> Content {
         let files = mission_files(dp);
         let named = |stem: &str| -> Option<(String, String)> {
             let path = files.get(&format!("{}.mis", stem.to_lowercase()))?;
@@ -151,34 +248,93 @@ impl Content {
         };
         let lst = dp.find("mission/mission.lst").map(|p| read(&p)).unwrap_or_default();
         let training = tutorial_groups(&lst).into_iter().enumerate().map(|(g, list)| Group {
-            name: TUTORIAL_GROUPS.get(g).map(|k| strings.get(*k).cloned().unwrap_or_else(|| k.to_string())).unwrap_or_default(),
+            name: exe.tutorial_group(g, &TUTORIAL_GROUPS).map(|k| strings.get(&k).cloned().unwrap_or(k)).unwrap_or_default(),
             courses: list.iter().filter_map(|f| {
                 let stem = Path::new(f).file_stem()?.to_string_lossy().into_owned();
                 let (_, name) = named(&stem)?;
                 Some(Entry { picture: picture(dp, &stem), mission: stem, name })
             }).collect(),
         }).collect();
-        let levels = MISSION_TYPES.iter().map(|(_, ext, _)| {
-            let mut out: Vec<Entry> = files.iter().filter(|(n, _)| n.ends_with(&format!(".{ext}"))).filter_map(|(_, path)| {
-                let (_, _, key) = mission_header(&read(path))?;
-                // A mission whose name the string table lacks is left out (the
-                // original lists missions by their names)
-                let name = strings.get(&key)?.trim().to_string();
-                let stem = path.file_stem()?.to_string_lossy().into_owned();
-                // It must be playable: its level has to be in the data
-                crate::mission::map_of(path).is_some().then(|| Entry { picture: picture(dp, &stem), mission: stem, name })
-            }).collect();
-            out.sort_by(|a, b| a.name.cmp(&b.name));
-            out.dedup_by(|a, b| a.name == b.name);
-            out
+        let levels = exe.mission_types().iter().map(|MissionType { ext, .. }| {
+            let out: Vec<(usize, Entry)> = files.iter().filter(|(n, _)| n.ends_with(&format!(".{ext}"))).filter_map(|(_, path)| Some((layer(dp, path), list_entry(dp, path, strings).ok()?))).collect();
+            one_per_name(out)
         }).collect();
         Content { training, levels }
+    }
+
+    /// The mission files of each mission type that the custom mission's list leaves out, with the
+    /// reason (the same rule `load` lists by): (type's place in MISSION_TYPES, mission file, why)
+    pub fn dropped(dp: &DataPath, strings: &HashMap<String, String>) -> Vec<(usize, PathBuf, Dropped)> {
+        let files = mission_files(dp);
+        let mut out = Vec::new();
+        for (t, MissionType { ext, .. }) in crate::exe_tables::for_root(&dp.root).mission_types().iter().enumerate() {
+            let mut kept = Vec::new();
+            for (_, path) in files.iter().filter(|(n, _)| n.ends_with(&format!(".{ext}"))) {
+                match list_entry(dp, path, strings) {
+                    Ok(entry) => kept.push((entry, path.clone())),
+                    Err(why) => out.push((t, path.clone(), why)),
+                }
+            }
+            let entries: Vec<(usize, Entry)> = kept.iter().map(|(e, path)| (layer(dp, path), e.clone())).collect();
+            let listed = one_per_name(entries);
+            for (entry, path) in kept {
+                if !listed.contains(&entry) {
+                    let stays = listed.iter().find(|l| l.name.to_lowercase() == entry.name.to_lowercase()).map(|l| l.mission.clone()).unwrap_or_default();
+                    out.push((t, path, Dropped::SameName(stays)));
+                }
+            }
+        }
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mod_loading_mission_header_reads_a_bare_name_before_the_plan() {
+        let mission = "// Header\n\"range.map\"\n\"M00\"\nMISSION_NAME // Display name\n\"test.pln\"\n";
+        assert_eq!(mission_header(mission).unwrap().2, "MISSION_NAME");
+        let temp = tempfile::tempdir().unwrap();
+        let dp = DataPath::plain(temp.path());
+        let map = dp.roots[0].join("map/M00/range.map");
+        let definition = dp.roots[0].join("mission/test.asl");
+        for path in [&map, &definition] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(map, "").unwrap();
+        std::fs::write(definition, mission).unwrap();
+        let content = Content::load_with(&dp, &HashMap::new(), &crate::exe_tables::ExeTables::none_for(true));
+        assert_eq!(content.levels[0][0].name, "MISSION_NAME");
+    }
+
+    #[test]
+    fn the_campaigns_missions_are_the_lists_campaign_block_in_its_order() {
+        let text = "// h\n3\t// total\n2\t// campaign\n\"a.mis\"\n\"a.brf\"\n\"a.int\"\n\"a.spl\"\n\"k1\"\t\"k2\"\t\"k3\"\t\"k4\"\t\"k5\"\n\"b.mis\"\n\"b.brf\"\n\"b.int\"\n\"b.spl\"\n\"k1\" \"k2\" \"k3\" \"k4\" \"k5\"\n\"tutorial.pln\"\n";
+        assert_eq!(campaign_missions(text), [("a.mis".to_string(), "a.brf".to_string()), ("b.mis".to_string(), "b.brf".to_string())]);
+        assert_eq!(briefing_name_key("//----\n// Briefing\n\nMSN_NAME_CL01\nMSN_LOCATION_CL01\n").as_deref(), Some("MSN_NAME_CL01"));
+    }
+
+    #[test]
+    fn a_campaign_missions_record_is_its_files_then_its_default_kits() {
+        let text = "// h\n3\t// total\n2\t// campaign\n\"a.mis\"\n\"a.brf\"\n\"a.int\"\n\"a.spl\"\n\"k1\"\t\"k2\"\t\"k3\"\t\"k4\"\t\"k5\"\n\"b.mis\"\n\"b.brf\"\n\"b.int\"\n\"b.spl\"\n\"r.kit\" \"a.kit\" \"d.kit\" \"e.kit\" \"s.kit\"\n\"tutorial.pln\"\n";
+        let records = campaign_records(text);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1], ["b.mis", "b.brf", "b.int", "b.spl", "r.kit", "a.kit", "d.kit", "e.kit", "s.kit"], "in the file's order");
+    }
+
+    #[test]
+    fn two_files_with_one_name_list_the_single_player_one() {
+        let entry = |mission: &str, name: &str| (0, Entry { picture: None, mission: mission.to_string(), name: name.to_string() });
+        // The multiplayer copy first in the folder, and first in sorting by file
+        let listed = one_per_name(vec![entry("MP_BT02_THT", "BT02 Hunt"), entry("BT02_THT", "BT02 Hunt"), entry("cl01_tht", "CL01 Embassy"), entry("mp_x_tht", "BT02 Hunt")]);
+        let stems: Vec<&str> = listed.iter().map(|e| e.mission.as_str()).collect();
+        assert_eq!(stems, ["BT02_THT", "cl01_tht"]);
+        // Names that differ all stay, multiplayer ones too
+        let listed = one_per_name(vec![entry("MP_BT02_THT", "BTMP02 Office Building"), entry("BT02_THT", "BT01 Japanese Embassy")]);
+        assert_eq!(listed.len(), 2);
+    }
 
     #[test]
     fn the_tutorial_groups_of_a_mission_list() {
@@ -193,6 +349,58 @@ mod tests {
         let brf = "MSN_NAME\n\n1\t\t\t\t\t// number of mission specific bitmaps\n\"m00_Fire_briefing_video01.bmp\"\t\t\t// mission specific bitmap\n";
         assert_eq!(briefing_picture(brf).as_deref(), Some("m00_Fire_briefing_video01"));
         assert_eq!(briefing_picture("0 // number of mission specific bitmaps\n"), None);
+        // Some files word the count's comment otherwise: the count is read by its place, not its comment
+        let mint = "//----\n// Briefing Data\n//----\n\nMSN_TERRORIST_HUNT\nMSN_LOCATION_CL09\nMSN_DATE_CL09\nMSN_TIME_CL09\n\n3\t\t// number of mission-specific pictures\n\"cl09_briefing_video01.bmp\"\t// mission-specific pictures\n\"cl09_briefing_video02.bmp\"\n";
+        assert_eq!(briefing_picture(mint).as_deref(), Some("cl09_briefing_video01"));
+    }
+
+    // A mod's mission file hides data's of the same name in any case; each folder is found in any case
+    #[test]
+    fn the_mission_files_are_the_mods_over_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, the_mod) = (dir.path().join("data"), dir.path().join("mods").join("New"));
+        for (folder, file, text) in [(data.join("mission"), "BT01.mis", "data"), (data.join("mission"), "rm01.mis", "data"), (the_mod.join("Mission"), "bt01.MIS", "mod")] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(file), text).unwrap();
+        }
+        let dp = DataPath::from_parts(vec![the_mod.clone(), data.clone()], vec!["New".to_string()], dir.path().to_path_buf());
+        let files = mission_files(&dp);
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["bt01.mis", "rm01.mis"]);
+        assert_eq!(files["bt01.mis"], the_mod.join("Mission").join("bt01.MIS"));
+        assert_eq!(files["rm01.mis"], data.join("mission").join("rm01.mis"));
+    }
+
+    // Of two levels that show one name (in any case), the one in the mod that comes first on the
+    // data path stays, as every other lookup picks it, whatever the files' names or their case
+    #[test]
+    fn of_one_name_shown_in_two_layers_the_mods_level_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, the_mod) = (dir.path().join("data"), dir.path().join("mods").join("New"));
+        let mis = |key: &str| format!("\"range.map\"\n\"M00\"\n\"{key}\"\n");
+        for (folder, file, text) in [
+            (data.join("map").join("M00"), "range.map".to_string(), String::new()),
+            // The same file name in another case: the mod's hides data's
+            (data.join("mission"), "BT01.asl".to_string(), mis("Embassy")),
+            (the_mod.join("Mission"), "bt01.ASL".to_string(), mis("EMBASSY")),
+            // Two file names that show one name in another case: data's sorts first by file name
+            (data.join("mission"), "aa02.asl".to_string(), mis("OFFICE")),
+            (the_mod.join("Mission"), "zz02.asl".to_string(), mis("Office")),
+        ] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(file), text).unwrap();
+        }
+        let dp = DataPath::from_parts(vec![the_mod.clone(), data.clone()], vec!["New".to_string()], dir.path().to_path_buf());
+        let content = Content::load_with(&dp, &HashMap::new(), &crate::exe_tables::ExeTables::none_for(true));
+        let listed: Vec<(&str, &str)> = content.levels[0].iter().map(|e| (e.mission.as_str(), e.name.as_str())).collect();
+        assert_eq!(listed, [("bt01", "EMBASSY"), ("zz02", "Office")]);
+        // The data path's order turned round: data's levels stay
+        let dp = DataPath::from_parts(vec![data.clone(), the_mod.clone()], vec![], dir.path().to_path_buf());
+        let content = Content::load_with(&dp, &HashMap::new(), &crate::exe_tables::ExeTables::none_for(true));
+        let listed: Vec<(&str, &str)> = content.levels[0].iter().map(|e| (e.mission.as_str(), e.name.as_str())).collect();
+        assert_eq!(listed, [("BT01", "Embassy"), ("aa02", "OFFICE")]);
+        // The level left out names the one that stays
+        let dropped = Content::dropped(&dp, &HashMap::new());
+        assert!(dropped.iter().any(|(_, p, why)| p.ends_with("zz02.asl") && *why == Dropped::SameName("aa02".into())), "{dropped:?}");
     }
 
     #[test]
@@ -202,7 +410,7 @@ mod tests {
         }
         let dp = DataPath::plain(Path::new("."));
         let tables = super::super::tables::Tables::load(&dp);
-        let c = Content::load(&dp, &tables.strings);
+        let c = Content::load_with(&dp, &tables.strings, &crate::exe_tables::ExeTables::none_for(true));
         let names: Vec<&str> = c.training.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["Fire & Movement", "Room Clearing", "Hostage Rescue", "Open Training"]);
         let fm: Vec<&str> = c.training[0].courses.iter().map(|e| e.name.as_str()).collect();

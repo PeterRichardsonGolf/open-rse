@@ -12,16 +12,19 @@ use rogue_reborn::net::proto::{LobbyCommand, Setup};
 use rogue_reborn::results::{Picked, ResultsView};
 use rogue_reborn::ui::{Canvas, Pointer, Ui};
 use crate::args::Args;
-use rogue_reborn::hud_modern::{Facts, HudStyle, ModernLayout, Place, Reach, Stance, StatusStack, WaypointFacts, sentence_case};
+use rogue_reborn::hud_modern::{Facts, HudStyle, ModernLayout, Place, Reach, Stance, StatusStack, WaypointFacts, ModernParts, modern_parts, says_beside_order, sentence_case};
 use rogue_reborn::plan::Step;
-use rogue_reborn::waypoint::{self, Cursor, Waypoint};
-use crate::hud::{FlashLook, draw_flash_look, draw_hud, draw_debug_text, draw_tags};
-use crate::modern_draw::{ModernArt, draw_modern, draw_modern_dev, draw_modern_tags};
+use rogue_reborn::waypoint::{self, Waypoint};
+use crate::hud::{FlashLook, draw_flash_look, draw_hud, draw_perf_panel, draw_tags};
+use crate::modern_draw::{ModernArt, draw_modern, draw_modern_dev, draw_modern_messages, draw_modern_tags};
 use crate::render::assets::Assets;
 use crate::session::Session;
 use crate::state::{Timing, Toggles};
 use crate::ui_gl::UiGl;
 use crate::view::PlayerView;
+
+/// The crosshair when the head cannot reach the point the view aims at (a setting of the camera we add)
+const BLOCKED_RETICLE: [f32; 3] = [1.0, 0.8, 0.2];
 
 // What is drawn over the world and answers the pointer and the keys: the lobby, the results, the
 // chat, the kill feed and the lines for a debug dump
@@ -30,10 +33,14 @@ pub struct Overlay {
     // While it shows, the keys and mouse are its, and the pointer is free.
     pub ui: Ui,
     pub ui_gl: UiGl,
+    // When the lobby's fonts were read (see `refresh_fonts`)
+    fonts_read: FontsRead,
     // The modern HUD's fonts and pictures
     pub modern: ModernArt,
     pub gate: Gate,
     pub pointer_down: bool,
+    // The input held over from the menus when the game began (see `Handover`)
+    pub handover: crate::input::Handover,
     // The chat, for the whole game, what has been typed for it to say, and the wheel turned
     // over the lobby since the last frame
     pub chat: Chat,
@@ -47,6 +54,8 @@ pub struct Overlay {
     pub recent_log: VecDeque<String>,
     // The latest kills, with when they leave the screen and their color
     pub feed: Vec<(f32, String, [f32; 3])>,
+    /// The original's observer frame (its four corners), drawn over the view while the player watches
+    observer_frame: Option<u32>,
     pub level_name: String,
     pub pair_names: Vec<String>,
     // The mission's name for the results, as the original's mission file has it
@@ -63,17 +72,21 @@ pub struct Overlay {
     pub hostages_lost: std::cell::Cell<u32>,
     pub waypoints: std::cell::RefCell<WaypointState>,
     pub hud_lines: std::cell::RefCell<Vec<String>>,
+    // The original's strip: its art, read when first drawn
+    pub strip: std::cell::RefCell<crate::strip_gl::StripGl>,
+    // The modern HUD's team boxes flash by the strip's own rule, kept from frame to frame
+    pub modern_flashes: std::cell::RefCell<rogue_reborn::strip::Flashes>,
+    // The map windows' walls and the teams' routes, made when first drawn
+    pub map_cache: std::cell::RefCell<crate::map_window::MapCache>,
 }
 
-/// The route of the player's team's plan and the player's place along it
+/// The route of the player's team's plan. The place along it is the plan's own
+/// (`TeamState::current_point`), never kept here: it goes on whichever HUD is drawn.
 #[derive(Default)]
 pub struct WaypointState {
     team: u32,
     plan: Vec<Step>,
     route: Vec<Waypoint>,
-    cursor: Cursor,
-    /// How many of the team's skips (`team.skips`) the cursor has gone on for
-    skips_seen: u32,
     /// The point the HUD showed last, as its number along the route (from 1)
     shown: Option<usize>,
 }
@@ -81,23 +94,50 @@ pub struct WaypointState {
 impl WaypointState {
     /// The route for this team's plan, with each point on the floor the teams walk to for it (see
     /// `waypoint::on_floor`), made again when the plan or the team changes
-    fn sync(&mut self, team: u32, plan: &[Step], skips: u32, world: &rogue_reborn::collision::CollisionWorld) {
+    fn sync(&mut self, team: u32, plan: &[Step], world: &rogue_reborn::collision::CollisionWorld) {
         if self.team != team || self.plan != plan {
             let mut route = waypoint::route(plan);
             waypoint::on_floor(&mut route, |x, z, top| world.ground_at(x, z, top));
-            *self = WaypointState { team, plan: plan.to_vec(), route, cursor: Cursor::default(), skips_seen: skips, shown: None };
+            *self = WaypointState { team, plan: plan.to_vec(), route, shown: None };
         }
     }
 }
 
+// The count of the game's file choices (`gamedata::changes`) something was read at
+struct FontsRead(u64);
+
+impl FontsRead {
+    fn now() -> FontsRead {
+        FontsRead(rogue_reborn::gamedata::changes())
+    }
+
+    // Whether a choice was made since; from then on it is read as now
+    fn moved(&mut self) -> bool {
+        let now = rogue_reborn::gamedata::changes();
+        std::mem::replace(&mut self.0, now) != now
+    }
+}
+
 impl Overlay {
+    /// The lobby's, the results' and the console's fonts again when the language has been set
+    /// since they were read: the config sets the saved language after the overlay is made, and
+    /// the options can change it while the game runs
+    pub fn refresh_fonts(&mut self) {
+        if self.fonts_read.moved() {
+            let fresh = Ui::load();
+            self.ui.text = fresh.text;
+            self.ui.big = fresh.big;
+            self.ui_gl.reload_fonts(&self.ui);
+        }
+    }
+
     /// The waypoint the HUD showed last, as its number along the route (from 1)
     pub fn waypoint_shown(&self) -> Option<usize> {
         self.waypoints.borrow().shown
     }
 
     pub fn new(joined: Option<&Setup>) -> Overlay {
-        let ui = Ui::load(Path::new("data/font"));
+        let ui = Ui::load();
         let ui_gl = UiGl::load(&ui, Path::new("data/bitmap"));
         let level_name = joined.map(|s| Path::new(&s.map).file_stem().map_or(s.map.clone(), |n| n.to_string_lossy().into_owned())).unwrap_or_default();
         let pair_names: Vec<String> = joined.map(|s| s.base_pairs.iter().map(|p| rogue_reborn::levels::game_text(&p.name).unwrap_or_else(|| p.name.clone())).collect()).unwrap_or_default();
@@ -106,9 +146,11 @@ impl Overlay {
         Overlay {
             ui,
             ui_gl,
+            fonts_read: FontsRead::now(),
             modern: ModernArt::load(),
             gate: Gate::default(),
             pointer_down: false,
+            handover: Default::default(),
             chat: Chat::default(),
             picked: Picked::default(),
             typed: Vec::new(),
@@ -117,6 +159,7 @@ impl Overlay {
             menu_pointer: None,
             recent_log: VecDeque::new(),
             feed: Vec::new(),
+            observer_frame: observer_frame(),
             level_name,
             pair_names,
             mission,
@@ -127,6 +170,9 @@ impl Overlay {
             hostages_lost: Default::default(),
             waypoints: Default::default(),
             hud_lines: Default::default(),
+            strip: Default::default(),
+            modern_flashes: Default::default(),
+            map_cache: Default::default(),
         }
     }
 }
@@ -149,45 +195,83 @@ pub struct HudPass<'a> {
     pub w: i32,
     pub h: i32,
     pub fps: f32,
+    /// The last completed window of frame timings, for the panel
+    pub perf: Option<rogue_reborn::perf_panel::Sample>,
     pub render_time: Instant,
     pub watch_pose: Option<Pose>,
     pub current_rooms: &'a [&'a str],
     pub drawn_rooms: &'a [String],
+    /// The 3D view's rectangle in the window (x, y, width, height; y down), and the window coordinates a unit of
+    /// the original's panel is (not framebuffer pixels: the window may have fewer points than the
+    /// framebuffer has pixels)
+    pub view: [i32; 4],
+    pub unit: f32,
+    // The framebuffer the strip is drawn on, and the original's video mode its units come from
+    pub framebuffer: [i32; 2],
+    pub mode: [u32; 2],
+}
+
+/// Whether the operative the player has is down, the dead-operative screen: the original draws no
+/// reticle there, until the player takes the next man over, when it is back at once (owner's observation of the original, 2026-12-12)
+pub fn own_operative_down(sim: &sim::Sim, slot: usize) -> bool {
+    sim.players.get(slot).is_some_and(|p| p.active && (p.respawn_at.is_some() || p.hp <= 0.0))
+}
+
+/// Whether the original's strip is drawn: in its style, alone in a game (a server's has none)
+fn strip_shown(style: HudStyle, on_a_server: bool) -> bool {
+    style == HudStyle::Original && !on_a_server
+}
+
+/// The first lines of the status text: the kills, and what is in hand with its count and how it
+/// fires, which the original's inventory window shows in its place when it is drawn
+fn status_head(p: &sim::PlayerState, inventory_window: bool) -> Vec<String> {
+    let mut status = vec![format!("KILLS: {}", p.kills)];
+    if inventory_window {
+        return status;
+    }
+    status.push(if p.equipped_grenade { format!("{}: {}", p.grenade_label().unwrap_or_else(|| "GRENADES".to_string()), p.grenades_left) }
+        else {
+            // What is in hand, with its count
+            let name = p.arms.weapon().map_or(String::new(), |w| format!("{}  ", w.display_name().to_ascii_uppercase()));
+            if p.reload_until.is_some() { format!("{name}RELOADING") } else { format!("{name}AMMO: {}/{}{}", p.ammo, p.reserve, p.arms.mode().map_or(String::new(), |m| format!(" {}", m.name()))) }
+        });
+    status
+}
+
+/// The words for the connection's state
+fn connection_words(status: &rogue_reborn::net::client::Status) -> &'static str {
+    use rogue_reborn::net::client::Status;
+    match status {
+        Status::Connecting => "Connecting",
+        Status::Connected => "Connected",
+        Status::Refused(_) => "Connection refused",
+        Status::Lost => "Connection lost",
+        Status::SentAway(_) => "Disconnected by server",
+    }
 }
 
 impl Overlay {
     // Returns the milliseconds the frame took to draw so far
     pub fn draw_hud_and_debug(&self, pass: HudPass, toggles: &Toggles, timing: &Timing, pview: &PlayerView, session: &Session) -> f32 {
         let overlay = self;
-        let HudPass { args, assets, level, sim, me, team, squad, style, selected, game_time, w, h, fps, render_time, watch_pose, current_rooms, drawn_rooms } = pass;
+        let HudPass { args, assets, level, sim, me, team, squad, style, selected, game_time, w, h, fps: _, perf, render_time, watch_pose, current_rooms, drawn_rooms, view, unit, framebuffer, mode } = pass;
         // Draw simple debug text overlay (upper-right)
         let render_ms = (render_time.elapsed().as_secs_f64() * 1000.0) as f32;
         let mut layout = HudLayout::new(w as f32, h as f32, toggles.hud_scale);
         // The modern HUD's panels are at the top corners, so the kill feed and the dev readouts
         // start below them
         let modern = ModernLayout::new(w as f32, h as f32, toggles.hud_scale, toggles.hud_max_aspect);
+        // What the dev readout must stand under: the order box, or the small map under it
+        let mut readout_below = if toggles.hud_panels { rogue_reborn::hud_modern::TOP_H } else { let r = modern.rect(rogue_reborn::hud_modern::Panel::Team); r[1] + r[3] };
         if style == HudStyle::Modern {
             layout.feed_drop = modern.clear_of_top() * modern.scale / layout.scale;
         }
-        let level_text = if !level.planning_levels.levels.is_empty() {
-            format!("LEVEL: {}", toggles.planning_level_index)
-        } else {
-            String::from("LEVEL: -")
-        };
-        // Fixed steps with a screenshot show fixed numbers, so the picture repeats
+        // Fixed steps with a screenshot show dashes, so the picture repeats
         let steady = timing.fixed_step && args.screenshot.is_some();
-        let fps_text = format!("FPS: {:.1}", if steady { 0.0 } else { fps });
-        let render_text = format!("RENDER: {:.2} MS", if steady { 0.0 } else { render_ms });
         if toggles.first_person {
-            let mut status = vec![
-                format!("KILLS: {}", sim.players[me].kills),
-                if sim.players[me].equipped_grenade { format!("{}: {}", sim.players[me].grenade_label().unwrap_or_else(|| "GRENADES".to_string()), sim.players[me].grenades_left) }
-                    else {
-                        // What is in hand, with its count
-                        let name = sim.players[me].arms.weapon().map_or(String::new(), |w| format!("{}  ", w.display_name().to_ascii_uppercase()));
-                        if sim.players[me].reload_until.is_some() { format!("{name}RELOADING") } else { format!("{name}AMMO: {}/{}{}", sim.players[me].ammo, sim.players[me].reserve, sim.players[me].arms.mode().map_or(String::new(), |m| format!(" {}", m.name()))) }
-                    },
-            ];
+            // The original's inventory window says what is in hand (alone in a game: a server's has no strip)
+            let strip_shown = strip_shown(style, session.net.is_some());
+            let mut status = status_head(&sim.players[me], strip_shown);
             // The modern HUD has the gun's panel to say what is in hand
             if style == HudStyle::Modern {
                 status.truncate(1);
@@ -218,7 +302,7 @@ impl Overlay {
             // Watching, who it is and how they are, in place of the player's own
             if pview.watch.watching() {
                 status = vec![match pview.watch.target() {
-                    Some(t) => format!("WATCHING {}  HEALTH: {:.0}", session.net.as_ref().map_or_else(|| format!("PLAYER {}", t + 1), |(c, _)| c.name_of(t)), sim.players[t].hp.ceil()),
+                    Some(t) => format!("WATCHING {}  HEALTH: {:.0}", session.net.as_ref().map_or_else(|| sim.name_of(sim.occupant(t)), |(c, _)| c.name_of(t)), sim.players[t].hp.ceil()),
                     None if watch_pose.is_some() => "WATCHING".to_string(),
                     None => "NO ONE TO WATCH".to_string(),
                 }];
@@ -239,42 +323,111 @@ impl Overlay {
             let banner = over.unwrap_or(banner);
             let msg = if game_time < sim.players[me].message.1 { sim.players[me].message.0.as_str() } else { banner.as_str() };
             let marker = game_time < pview.hit_marker_until;
-            let lines: Vec<(String, [f32; 3])> = overlay.feed.iter().map(|(_, text, color)| (text.clone(), *color)).collect();
+            // The modern HUD says the feed's lines at the top centre with the other messages (events.rs)
+            let lines: Vec<(String, [f32; 3])> = if style == HudStyle::Modern { Vec::new() } else { overlay.feed.iter().map(|(_, text, color)| (text.clone(), *color)).collect() };
             let dead = (session.net.is_some() || mission.is_some()) && sim.players[me].respawn_at.is_some();
             let meter = session.net.as_ref().filter(|_| toggles.lag_meter).map(|(client, _)| (&client.meter, session.net_clock.elapsed().as_secs_f64()));
             // The reticle's arms open as wide as the gun's spread, in the world view
             let p = &sim.players[me];
-            let spread = if p.equipped_grenade { 0.0 } else { p.aim.angle.tan() / half_view_tan(toggles.world_fov(pview.aim)) * h as f32 / 2.0 };
-            let name = if p.equipped_grenade { "grenade" } else { p.arms.weapon().or(assets.weapon_def.as_ref()).map_or("original cross", |w| w.reticle.as_str()) };
-            // Watching, none of the player's own: no crosshair, red, whiteout or daze
+            let spread = if p.equipped_grenade { 0.0 } else { p.aim.angle.tan() / half_view_tan(toggles.world_fov(pview.aim)) * view[3] as f32 / 2.0 };
+            // The reticle is the one the item in hand names (the binoculars' range finder, a sensor's
+            // or a kit's own), drawn at the original's size: the same on either HUD
+            let in_hand = sim.gadget_view(me);
+            let name = if p.equipped_grenade { "grenade" } else if let Some(r) = in_hand.reticle.as_deref() { r } else { p.arms.weapon().or(assets.weapon_def.as_ref()).map_or("original cross", |w| w.reticle.as_str()) };
+            // Watching (a teammate dead in a game online), none of the player's own: no crosshair, red,
+            // whiteout or daze
             let own = watch_pose.is_none();
             let (veil, daze) = if own { (pview.whiteout(), pview.concussion.daze()) } else { (0.0, 0.0) };
-            let reticle = assets.reticle_draw(name, spread, layout.scale).filter(|_| own);
+            // The original's observer mode draws the reticle, and it follows the aim of the operative
+            // watched, not the middle of the screen; the player's own third person does the same
+            let observing = squad.as_ref().is_some_and(|s| s.observing());
+            let reticle_shift = if crate::view::reticle_follows_aim(toggles, observing) {
+                crate::view::watched_aim_shift(sim, &pview.camera, toggles, args.view_dist, view, toggles.world_fov(pview.aim))
+            } else {
+                Some([0.0, 0.0])
+            };
+            let mut reticle = assets.reticle_draw(name, spread, layout.scale, in_hand.range).filter(|_| own && reticle_shift.is_some() && !own_operative_down(sim, me));
+            // Over the shoulder, a crosshair whose point the head cannot reach shows red
+            if toggles.cam3p_active && !observing && crate::view::cam3p_blocked() {
+                if let Some(r) = reticle.as_mut() {
+                    r.marker_color = BLOCKED_RETICLE;
+                    r.center_color = BLOCKED_RETICLE;
+                }
+            }
             let drawn_status: &[String] = if style == HudStyle::Modern { &[] } else { &status };
             // The modern HUD never puts a message mid-screen: they stack at the top centre
             let centre_msg = if style == HudStyle::Modern { "" } else { msg };
-            // A flashbang's dark, wash and afterimage: over the scene, under the HUD
+            // A flashbang's afterimage, and (ours, the setting `flash_wash`) its dark and wash: over the
+            // scene, under the HUD
             if own {
                 // Without its picture there is no afterimage, and not a flat rectangle in its place
                 let image = pview.afterimage.filter(|a| a.showing()).zip(assets.blind_spot_tex).map(|(a, tex)| (a.at, a.half, a.color(), tex));
-                draw_flash_look(w, h, &FlashLook { dark: pview.flash_dark(), wash: pview.flash_wash(), image });
+                let (dark, wash) = if toggles.flash_wash { (pview.flash_dark(), pview.flash_wash()) } else { (0.0, 0.0) };
+                draw_flash_look(w, h, view, &FlashLook { white: pview.flash_white(), dark, wash, image });
             }
-            draw_hud(w, h, &layout, drawn_status, centre_msg, marker && own, veil, daze, &lines, dead && own, reticle.as_ref(), meter);
+            draw_hud(w, h, &layout, drawn_status, centre_msg, marker && own, veil, daze, &lines, reticle.as_ref(), meter, style != HudStyle::Modern, view, reticle_shift.unwrap_or_default());
+            // Watching (the original's observer mode): its frame and caption over the view
+            if squad.as_ref().is_some_and(|s| s.observing()) {
+                crate::hud::draw_observer(w, h, view, self.observer_frame, &text_of("AW_OBSERVER"));
+            }
+            // The original's inventory window and team column, along the bottom of the display
+            let strip_line = strip_shown.then(|| {
+                let mut facts = rogue_reborn::strip::StripFacts::gather(sim, me, team, squad, assets.weapon_def.as_ref());
+                facts.page.mode = rogue_reborn::strip::PageMode::from_setting(toggles.action_page);
+                let line = facts.line();
+                // The full map covers the strip; closed, the strip's map windows are drawn over the panel
+                if !toggles.map.is_open() {
+                    overlay.strip.borrow_mut().draw(facts, sim.time, framebuffer, mode);
+                    overlay.draw_maps(toggles, sim, me, squad, session, args.difficulty == rogue_reborn::mission::Difficulty::Hard, framebuffer, Some(crate::shell_gl::Fit::panel(framebuffer, mode)));
+                }
+                line
+            });
             // The player's own timed action: the original's completion bar (or, in the modern style, its box in the
             // bottom centre slot, held a moment full when the action completes)
             let bar_now = sim.action_bar(me).filter(|_| own && !pview.watch.watching());
             let bar_shown = bar_now.or_else(|| sim.action_bar_done(me).filter(|_| own && !pview.watch.watching() && style == HudStyle::Modern));
-            let bar_line = rogue_reborn::action_bar::dump_line(bar_shown.map(|b| (b, if bar_now.is_some() { sim.action_source(me) } else { "done" })), rogue_reborn::weapon::texts());
+            let bar_line = rogue_reborn::action_bar::dump_line(bar_shown.map(|b| (b, if bar_now.is_some() { sim.action_source(me) } else { "done" })), &rogue_reborn::weapon::texts());
             if style != HudStyle::Modern {
                 if let Some(b) = bar_now {
                     let m = rogue_reborn::action_bar::par_scale(h as f32, toggles.hud_scale);
-                    // No panel under the view yet: the view's bottom is the window's
-                    crate::modern_draw::draw_par_bar(w, h, m, &b.id.label(rogue_reborn::weapon::texts()), b.fill, 480.0, &overlay.modern);
+                    crate::modern_draw::draw_par_bar(w, h, m, toggles.hud_scale, &b.id.label(&rogue_reborn::weapon::texts()), b.fill, (view[1] + view[3]) as f32, unit, &overlay.modern);
                 }
-                *overlay.hud_lines.borrow_mut() = vec![bar_line.clone()];
+                // The map's line: the full map open or not, and the scale every window shares
+                let map_line = strip_shown.then(|| format!("map: {}, zoom {:.2}", if toggles.map.is_open() { "full" } else { "strip" }, toggles.map.view.zoom));
+                *overlay.hud_lines.borrow_mut() = std::iter::once(bar_line.clone()).chain(strip_line).chain(map_line).collect();
             }
-            if style == HudStyle::Modern && own && !pview.watch.watching() {
+            // The messages at the top centre: what the game says, a hostage lost, how the mission or the
+            // round stands, and (events.rs) the falls and the chat
+            let messages = {
+                let mut stack = overlay.status.borrow_mut();
+                let said = &sim.players[me].message;
+                // An order's words already show as the caption mid-screen: not twice (any other
+                // message, before or after it, is said)
+                let order = squad.and_then(|s| s.order_message(sim.time));
+                if game_time < said.1 && says_beside_order(&said.0, said.1, order) {
+                    stack.push(&sentence_case(&said.0), said.1, game_time);
+                }
+                let lost = mission.as_ref().and_then(|m| m.hostages).map_or(0, |(_, _, lost)| lost);
+                if lost > overlay.hostages_lost.get() {
+                    stack.push("A hostage has died", game_time + 6.0, game_time);
+                }
+                overlay.hostages_lost.set(lost);
+                let live = if over_text(&banner).is_empty() { String::new() } else { over_text(&banner) };
+                stack.set_live(Some(live));
+                stack.shown(game_time)
+            };
+            let parts = modern_parts(own, pview.watch.watching());
+            if style == HudStyle::Modern && parts == ModernParts::MessagesOnly {
+                // Dead and looking about, or watching another: the messages, so a server's falls and
+                // chat still show
+                draw_modern_messages(w, h, &modern, &messages, &overlay.modern);
+            }
+            if style == HudStyle::Modern && parts == ModernParts::Whole {
                 let mut facts = Facts::gather(sim, me, team, squad, assets.weapon_def.as_ref());
+                // Alone with no team (Lone Wolf), the operator is the plan's; a server's game keeps "You"
+                if let (None, None, Some(name)) = (session.net.as_ref(), squad, sim.given_name(me)) {
+                    facts.operator = name.to_string();
+                }
                 facts.objective = mission.as_ref().filter(|m| !m.failed && !m.complete).and_then(|m| m.objective.clone());
                 facts.panels = toggles.hud_panels;
                 facts.action = bar_shown;
@@ -284,26 +437,9 @@ impl Overlay {
                     3 => Stance::Prone,
                     _ => facts.posture.stance,
                 };
-                // The messages at the top centre: what the game says, a hostage lost, how the mission or the round stands
-                {
-                    let mut stack = overlay.status.borrow_mut();
-                    let said = &sim.players[me].message;
-                    // An order's words already show as the caption mid-screen: not twice
-                    let ordered = squad.is_some_and(|s| s.order_caption(sim.time).is_some());
-                    if game_time < said.1 && !ordered {
-                        stack.push(&sentence_case(&said.0), said.1);
-                    }
-                    let lost = mission.as_ref().and_then(|m| m.hostages).map_or(0, |(_, _, lost)| lost);
-                    if lost > overlay.hostages_lost.get() {
-                        stack.push("A hostage has died", game_time + 6.0);
-                    }
-                    overlay.hostages_lost.set(lost);
-                    let live = if over_text(&banner).is_empty() { String::new() } else { over_text(&banner) };
-                    stack.set_live(Some(live));
-                    facts.status = stack.lines(game_time);
-                }
+                facts.status = messages.clone();
                 // The plan's next point, and its caption while the player is on it; a team order's caption wins
-                let (point, caption, wp_line) = overlay.waypoint_facts(sim, me, squad, pview, toggles, w, h, modern.scale, game_time);
+                let (point, caption, wp_line) = overlay.waypoint_facts(sim, me, squad, pview, toggles, view, modern.scale, game_time);
                 facts.waypoint = point.filter(|_| toggles.hud_waypoints && session.net.is_none());
                 facts.caption = squad.and_then(|s| s.order_caption(sim.time)).map(str::to_string).or(caption.filter(|_| toggles.hud_waypoints));
                 if let Some(wp) = facts.waypoint.as_mut() {
@@ -317,7 +453,16 @@ impl Overlay {
                     let leads = team.iter().any(|&s| s != me && sim.players[s].respawn_at.is_none());
                     facts.context = sim.use_action(me, look, leads);
                 }
-                draw_modern(w, h, &modern, &facts, &rogue_reborn::hud_modern::mission_pairs(&status), &overlay.modern);
+                readout_below = modern_team_box(&modern, &facts)[3];
+                rogue_reborn::hud_modern::flash_blocks(&mut facts.others, &mut overlay.modern_flashes.borrow_mut(), sim.time);
+                draw_modern(w, h, &modern, &facts, &rogue_reborn::hud_modern::mission_rows(&status), &overlay.modern);
+                // The small map (hud_map): top right, under the order box, blended with the boxes
+                if toggles.hud_map && session.net.is_none() && !toggles.map.is_open() {
+                    let rect = modern_map_rect(&modern, &facts, w, h, framebuffer);
+                    readout_below = (rect[1] + rect[3]) / (modern.scale * (framebuffer[1] as f32 / h.max(1) as f32));
+                    let blend = modern_blend(&modern, facts.own_team, framebuffer, w, rect);
+                    overlay.draw_maps_in(toggles, sim, me, squad, session, args.difficulty == rogue_reborn::mission::Difficulty::Hard, framebuffer, Some(rect), Some(blend));
+                }
                 // What the dump says of it
                 let place = match overlay.modern.placed() {
                     Place::Dot { keep_out: true, .. } => "keepout",
@@ -334,14 +479,14 @@ impl Overlay {
                     format!("waypoint: {}", wp_line.replace("{place}", place)),
                     format!("context: {context}"),
                     format!("caption: {}", facts.caption.as_deref().unwrap_or("none")),
-                    format!("status: {}", if facts.status.is_empty() { "none".to_string() } else { facts.status.join(" | ") }),
+                    format!("status: {}", if facts.status.is_empty() { "none".to_string() } else { facts.status.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" | ") }),
                     format!("stance: {}", facts.posture.stance.name()),
                     bar_line.clone(),
                 ];
             }
             // A tag over each selected teammate in sight, where his head is
             if own {
-                let (half_tan, aspect) = (half_view_tan(toggles.world_fov(pview.aim)), w as f32 / h.max(1) as f32);
+                let (half_tan, aspect) = rogue_reborn::viewport::projection(view, toggles.world_fov(pview.aim));
                 let eye = sim.eye(me);
                 let tags: Vec<([f32; 2], String)> = selected.iter().filter_map(|(slot, text)| {
                     let slot = *slot;
@@ -351,7 +496,11 @@ impl Overlay {
                     let to = [head[0] - eye[0], head[1] - eye[1], head[2] - eye[2]];
                     let dist = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
                     let hidden = sim.world.raycast(eye, to.map(|v| v / dist), dist).is_some();
-                    (!hidden && x.abs() < 1.0 && y.abs() < 1.0).then(|| ([(x * 0.5 + 0.5) * w as f32, (y * 0.5 + 0.5) * h as f32], text.clone()))
+                    (!hidden && x.abs() < 1.0 && y.abs() < 1.0).then(|| {
+                        // In the window, from its top; the tags are placed up from its bottom
+                        let [px, py] = rogue_reborn::viewport::ndc_to_window(view, [x, y]);
+                        ([px, h as f32 - py], text.clone())
+                    })
                 }).collect();
                 if style == HudStyle::Modern {
                     draw_modern_tags(w, h, &modern, &tags, &overlay.modern);
@@ -359,69 +508,97 @@ impl Overlay {
                     draw_tags(w, h, &layout, &tags);
                 }
             }
+            // The full map, over the 3D view, the strip/modern HUD and everything on them
+            if crate::map_window::map_drawn(toggles.hud_style, toggles.hud_map, session.net.is_some()) && toggles.map.is_open() {
+                if strip_shown {
+                    overlay.draw_maps(toggles, sim, me, squad, session, args.difficulty == rogue_reborn::mission::Difficulty::Hard, framebuffer, None);
+                } else {
+                    overlay.draw_maps_in(toggles, sim, me, squad, session, args.difficulty == rogue_reborn::mission::Difficulty::Hard, framebuffer, None, None);
+                }
+            }
         }
-        let rooms_text = if sim.culling {
-            format!("ROOM: {} DRAWN: {}", current_rooms.join(" "), drawn_rooms.join(" "))
-        } else {
-            format!("ROOM: {} (CULLING OFF)", current_rooms.join(" "))
-        };
-        let demo_text = match (&session.recorder, &session.playback) {
-            (Some(r), _) => format!("REC {:.0} S", r.ticks() as f32 * sim::TICK),
+        let clock = match (&session.recorder, &session.playback) {
+            (Some(r), _) => Some(("Recording", rogue_reborn::perf_panel::clock_text(r.ticks() as f32 * sim::TICK))),
             (_, Some(p)) => {
                 let (done, all) = p.progress();
-                format!("DEMO {:.0}/{:.0} S", done as f32 * sim::TICK, all as f32 * sim::TICK)
+                Some(("Replay", format!("{} / {}", rogue_reborn::perf_panel::clock_text(done as f32 * sim::TICK), rogue_reborn::perf_panel::clock_text(all as f32 * sim::TICK))))
             }
-            _ => String::new(),
+            _ => None,
         };
-        let net_text = session.net.as_ref().map_or(String::new(), |(c, _)| format!("NET: {:?} {} PLAYERS", c.status, sim.players.iter().filter(|p| p.active).count()).to_uppercase());
-        let mut debug_lines: Vec<&str> = vec![&level_text, &fps_text, &render_text];
-        if !net_text.is_empty() {
-            debug_lines.push(&net_text);
-        }
-        if toggles.room_debug {
-            debug_lines.push(&rooms_text);
-        }
-        if !demo_text.is_empty() {
-            debug_lines.push(&demo_text);
-        }
+        let online = session.net.as_ref().map(|(c, _)| rogue_reborn::perf_panel::online_text(connection_words(&c.status), sim.players.iter().filter(|p| p.active).count()));
+        let rooms = toggles.room_debug.then(|| {
+            rogue_reborn::perf_panel::rooms_text(current_rooms, sim.culling.then(|| drawn_rooms.len()))
+        });
+        let facts = rogue_reborn::perf_panel::Facts { sample: perf, steady, cap: args.max_fps, floor: (!level.planning_levels.levels.is_empty()).then_some(toggles.planning_level_index), online, rooms, clock };
+        let rows = rogue_reborn::perf_panel::rows(&facts);
         // With --cinematic, captured pictures leave it out; the dump's text has it
         if !(args.cinematic && (args.screenshot.is_some() || toggles.dump_requested || toggles.clip.is_some())) {
             if style == HudStyle::Modern {
-                // The modern HUD's readout is its own line in its own type, and only when asked for
+                // The modern HUD's readout is its own panel in its own type, and only when asked for
                 if toggles.hud_dev {
-                    let first = format!("{fps_text}   {render_text}   {level_text}");
-                    let lines: Vec<String> = std::iter::once(first).chain(debug_lines.iter().skip(3).map(|l| l.to_string())).map(|l| l.replace(": ", " ")).collect();
-                    draw_modern_dev(w, h, &modern, &lines, toggles.hud_panels, &overlay.modern);
+                    draw_modern_dev(w, h, &modern, &rows, toggles.hud_panels, readout_below, &overlay.modern);
                 }
             } else {
-                draw_debug_text(w, h, &layout, &debug_lines);
+                draw_perf_panel(w, h, &layout, &rows);
             }
         }
         render_ms
     }
 
+    /// The map windows of the strip's page: the strip's own, placed by the panel's `fit`, or with
+    /// the full map open its windows on the whole framebuffer
+    #[allow(clippy::too_many_arguments)]
+    fn draw_maps(&self, toggles: &Toggles, sim: &sim::Sim, me: usize, squad: Option<&rogue_reborn::sim::squad::Squad>, session: &Session, hard: bool, framebuffer: [i32; 2], fit: Option<crate::shell_gl::Fit>) {
+        let page = rogue_reborn::strip::PageMode::from_setting(toggles.action_page);
+        let teams = crate::map_window::teams_of(sim, me, squad);
+        let windows = toggles.map.windows(page, &teams, fit, [framebuffer[0] as f32, framebuffer[1] as f32]);
+        if windows.is_empty() {
+            return;
+        }
+        let mut cache = self.map_cache.borrow_mut();
+        cache.wires_for(&sim.level, &session.map_path);
+        let routes = cache.routes(sim, squad);
+        let world = crate::map_window::MapWorld { sim, me, squad, wires: &cache.wires, routes: &routes, hard };
+        self.strip.borrow_mut().draw_screen(|t| toggles.map.draws(&windows, &teams, &world, t), framebuffer);
+    }
+
+    /// The member-page map window placed at `small` in framebuffer pixels (modern HUD), or full
+    /// screen when `toggles.map.is_open()`
+    #[allow(clippy::too_many_arguments)]
+    fn draw_maps_in(&self, toggles: &Toggles, sim: &sim::Sim, me: usize, squad: Option<&rogue_reborn::sim::squad::Squad>, session: &Session, hard: bool, framebuffer: [i32; 2], small: Option<[f32; 4]>, blend: Option<rogue_reborn::map_view::Blend>) {
+        let page = rogue_reborn::strip::PageMode::Member;
+        let teams = crate::map_window::teams_of(sim, me, squad);
+        let windows = toggles.map.windows_in(page, &teams, small, [framebuffer[0] as f32, framebuffer[1] as f32]);
+        if windows.is_empty() {
+            return;
+        }
+        let mut cache = self.map_cache.borrow_mut();
+        cache.wires_for(&sim.level, &session.map_path);
+        let routes = cache.routes(sim, squad);
+        let world = crate::map_window::MapWorld { sim, me, squad, wires: &cache.wires, routes: &routes, hard };
+        self.strip.borrow_mut().draw_screen(|t| toggles.map.draws_over(&windows, &teams, &world, t, blend), framebuffer);
+    }
+
     // The waypoint the modern HUD draws, the caption of the point while the player is on it, and the
     // dump's line for it: the player's team's plan as it runs or as the player has walked it
     #[allow(clippy::too_many_arguments)]
-    fn waypoint_facts(&self, sim: &sim::Sim, me: usize, squad: Option<&rogue_reborn::sim::squad::Squad>, pview: &PlayerView, toggles: &Toggles, w: i32, h: i32, scale: f32, now: f32) -> (Option<WaypointFacts>, Option<String>, String) {
+    fn waypoint_facts(&self, sim: &sim::Sim, me: usize, squad: Option<&rogue_reborn::sim::squad::Squad>, pview: &PlayerView, toggles: &Toggles, view_rect: [i32; 4], scale: f32, now: f32) -> (Option<WaypointFacts>, Option<String>, String) {
         let none = "none, none, none, {place}, none".to_string();
         let p = &sim.players[me];
         let Some(squad) = squad.filter(|_| p.respawn_at.is_none() && !pview.watch.watching()) else { return (None, None, none) };
         let mut st = self.waypoints.borrow_mut();
-        st.sync(squad.team.number, &squad.team.plan, squad.team.skips, &sim.world);
-        let feet = p.player.pos;
-        let WaypointState { route, cursor, skips_seen, shown, .. } = &mut *st;
-        cursor.advance(route, feet, sim.time, squad.go_codes());
-        // The player skipped a waypoint (the team's skip command): the cursor goes on for each
-        for _ in *skips_seen..squad.team.skips {
-            cursor.skip(route);
+        st.sync(squad.team.number, &squad.team.plan, &sim.world);
+        // A plan whose only point is its team's own start (a hunt's) has no points to show
+        if squad.start_file.as_ref().is_some_and(|f| waypoint::only_the_start(&st.route, f.at)) {
+            st.shown = None;
+            return (None, None, none);
         }
-        *skips_seen = squad.team.skips;
-        let caption = cursor.caption(route, feet);
-        // Following or held: the player's own place along the route; running the plan: the team's
-        // step, which is the same point, on the floor as the cursor has it
+        let feet = p.player.pos;
+        let WaypointState { route, shown, .. } = &mut *st;
+        // The plan's own place, on the floor as the route has it
         let running = !squad.team.follow;
-        let point = if running { squad.team.current_point().and_then(|c| route.iter().find(|r| r.step == c.step).copied()) } else { route.get(cursor.next).copied() };
+        let point = squad.team.current_point().and_then(|c| route.iter().find(|r| r.step == c.step).copied());
+        let caption = point.as_ref().and_then(|p| waypoint::caption(p, feet));
         *shown = None;
         let Some(point) = point else { return (None, None, none) };
         let total = route.len();
@@ -431,9 +608,8 @@ impl Overlay {
         let eye = sim.eye(me);
         let view = rogue_reborn::hud_layout::view_vector(eye, pview.camera.yaw, pview.camera.pitch, lifted);
         let dist = rogue_reborn::util::dist3(eye, lifted);
-        let half_tan = half_view_tan(toggles.world_fov(pview.aim));
-        let aspect = w as f32 / h.max(1) as f32;
-        let spread_px = if p.equipped_grenade { 0.0 } else { p.aim.angle.tan() / half_tan * h as f32 / 2.0 };
+        let (half_tan, aspect) = rogue_reborn::viewport::projection(view_rect, toggles.world_fov(pview.aim));
+        let spread_px = if p.equipped_grenade { 0.0 } else { p.aim.angle.tan() / half_tan * view_rect[3] as f32 / 2.0 };
         let action = point.action.map(|a| a.text());
         let line = format!("point {}/{} at ({:.0}, {:.0}, {:.0}), {}, {}, {{place}}, {}", index + 1, total, point.at[0], point.at[1], point.at[2], waypoint::distance_text(dist), action.as_deref().unwrap_or("none"), if running { "plan" } else { "follow" });
         let facts = WaypointFacts { view, dist, half_tan, aspect, half_fov: (half_tan * aspect).atan(), action, fades: point.action.is_none(), spread: spread_px / scale, now };
@@ -490,6 +666,18 @@ impl Overlay {
 mod banner_tests {
     use super::*;
 
+    // The lobby's fonts are read again once the language (or anything the game's files depend on)
+    // has been set since they were read: at the start, the saved language comes after them
+    #[test]
+    fn the_lobby_reads_its_fonts_again_after_a_language_is_set() {
+        let mut read = FontsRead::now();
+        assert!(!read.moved());
+        // English again: the files read are the same, but the count of changes moves
+        rogue_reborn::gamedata::set_language(0);
+        assert!(read.moved());
+        assert!(!read.moved());
+    }
+
     // The mission's end says how it went, for the moment before the debriefing comes
     #[test]
     fn the_end_of_a_mission_says_how_it_went_and_names_no_keys() {
@@ -498,7 +686,9 @@ mod banner_tests {
         let won = end_banner(&done).unwrap();
         assert!(won.contains("SUCCESSFUL") || won.contains("EGSW_SUCCESS"), "{won}");
         assert!(!won.contains("RESTART") && !won.contains("QUIT"));
-        assert!(end_banner(&lost).unwrap().contains("FAILED"));
+        // Without the game's text the key stands in for the words
+        let failed = end_banner(&lost).unwrap();
+        assert!(failed.contains("FAILED") || failed.contains("EGSW_FAILURE"), "{failed}");
         assert_eq!(end_banner(&going), None);
     }
 
@@ -569,6 +759,13 @@ thread_local! {
 /// The string table's text for an id, in capitals as the HUD draws, kept after the first time
 fn text_of(id: &str) -> String {
     TEXTS.with(|t| t.borrow_mut().entry(id.to_string()).or_insert_with(|| rogue_reborn::levels::game_text(id).unwrap_or_else(|| id.to_string()).to_ascii_uppercase()).clone())
+}
+
+/// The original's observer frame picture, its key colour clear (none without the file)
+fn observer_frame() -> Option<u32> {
+    let path = rogue_reborn::util::find_named(Path::new("data/bitmap"), "observerframe.rsb")?;
+    let tex = rogue_reborn::rsb::read(&path).inspect_err(|e| eprintln!("{e:#}: watching shows no frame")).ok()?;
+    crate::opengl::upload_rgba_to_gl(tex.width, tex.height, &tex.to_rgba8_keyed(rogue_reborn::ui::Art::KEY))
 }
 
 /// The line shown the moment the mission is over, before the debriefing comes: how it went, in
@@ -721,5 +918,111 @@ mod mission_tests {
             p.respawn_at = Some(1.0 + i as f32);
         }
         assert_eq!(mission_music(&sim, &team, 0, false, false), (true, Some(End::Lost)));
+    }
+}
+
+/// The order box's corners in units, as the modern HUD draws it for `facts`: the coloured box
+/// (grown for the sniper line) with panels, else the bare block's
+pub fn modern_team_box(modern: &ModernLayout, facts: &Facts) -> [f32; 4] {
+    use rogue_reborn::hud_modern::{Panel, PITCH, T2};
+    if facts.panels {
+        let mut b = modern.panel_boxes(0.0, 0.0, false, 0);
+        if facts.snipers_hold {
+            b.add_sniper_row();
+        }
+        b.team
+    } else {
+        let r = modern.rect(Panel::Team);
+        [r[0], r[1], r[0] + r[2], if facts.snipers_hold { T2 + PITCH } else { r[1] + r[3] }]
+    }
+}
+
+/// Where the small map sits on the modern HUD, in framebuffer pixels: top right, directly under the
+/// order box and right-aligned with it; its edges on whole pixels, as the boxes' are
+pub fn modern_map_rect(modern: &ModernLayout, facts: &Facts, w: i32, h: i32, fb: [i32; 2]) -> [f32; 4] {
+    let r = modern.small_map(modern_team_box(modern, facts));
+    let sx = modern.scale * (fb[0] as f32 / w.max(1) as f32);
+    let sy = modern.scale * (fb[1] as f32 / h.max(1) as f32);
+    let [x0, y0, x1, y1] = [r[0] * sx, r[1] * sy, (r[0] + r[2]) * sx, (r[1] + r[3]) * sy].map(f32::round);
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+/// The small map's backing and frame: the modern boxes' own fill colour and see-through alpha, their
+/// thin light line, and their corner rounding where a corner of the map `rect` (framebuffer pixels:
+/// x, y, w, h) stands free of the area the boxes are set in. `w` is the window's width, `fb` the
+/// framebuffer's size.
+pub fn modern_blend(modern: &ModernLayout, team: u32, fb: [i32; 2], w: i32, rect: [f32; 4]) -> rogue_reborn::map_view::Blend {
+    use rogue_reborn::hud_modern::{free_corners, team_fill, BOX_CORNER, PANEL_ALPHA, PANEL_LINE};
+    let [l0, l1, l2, la] = PANEL_LINE;
+    let px = fb[0] as f32 / w.max(1) as f32;
+    let s = modern.scale * px;
+    let area = [modern.left() * s, 0.0, modern.right() * s, fb[1] as f32];
+    let round = (BOX_CORNER * s).round();
+    let free = free_corners([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]], area);
+    rogue_reborn::map_view::Blend {
+        fill: team_fill(team),
+        fill_alpha: PANEL_ALPHA as f32 / 255.0,
+        line: [l0, l1, l2],
+        line_alpha: la as f32 / 255.0,
+        line_px: rogue_reborn::hud_modern::line_weight(s),
+        round: free.map(|f| if f { round } else { 0.0 }),
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    // The original's inventory window says what is in hand: the status text keeps the kills and
+    // the lines the other code adds, and not the gun's line
+    #[test]
+    fn the_modern_style_draws_no_strip() {
+        assert!(!strip_shown(HudStyle::Modern, false));
+        assert!(!strip_shown(HudStyle::Original, true));
+        assert!(strip_shown(HudStyle::Original, false));
+    }
+
+    #[test]
+    fn the_status_text_no_longer_carries_the_weapon_line() {
+        let mut sim = rogue_reborn::net::setup::build_sim(&rogue_reborn::net::lab::demo_setup()).unwrap();
+        sim.add_player(rogue_reborn::demo::player_spawns(1)[0]).unwrap();
+        let p = &sim.players[0];
+        let text = status_head(p, false);
+        assert_eq!(text.len(), 2);
+        assert!(text[0].starts_with("KILLS") && text[1].contains("AMMO"), "{text:?}");
+        assert_eq!(status_head(p, true), vec!["KILLS: 0".to_string()]);
+    }
+
+    #[test]
+    fn the_small_maps_corners_round_by_the_boxes_radius_where_they_stand_free_of_the_window_edge() {
+        use rogue_reborn::hud_modern::{BOX_CORNER, DEFAULT_MAX_ASPECT};
+        for [w, h] in [[1920, 1080], [1280, 720]] {
+            let m = ModernLayout::new(w as f32, h as f32, 1.0, DEFAULT_MAX_ASPECT);
+            // The box's own rounding in pixels, where the stock box's corner is 5.5 units
+            let round = (BOX_CORNER * m.scale).round();
+            let mut sim = rogue_reborn::net::setup::build_sim(&rogue_reborn::net::lab::demo_setup()).unwrap();
+            sim.add_player(rogue_reborn::demo::player_spawns(1)[0]).unwrap();
+            let mut facts = Facts::gather(&sim, 0, &[0], None, None);
+            facts.panels = true;
+            let rect = modern_map_rect(&m, &facts, w, h, [w, h]);
+            let b = modern_blend(&m, 0, [w, h], w, rect);
+            // Under the order box, which runs to the window's right edge: the right corners are on the edge, the left two free
+            assert_eq!(b.round, [round, 0.0, 0.0, round], "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn the_order_box_grows_only_while_snipers_hold_fire() {
+        let m = ModernLayout::new(1920.0, 1080.0, 1.0, rogue_reborn::hud_modern::DEFAULT_MAX_ASPECT);
+        let mut sim = rogue_reborn::net::setup::build_sim(&rogue_reborn::net::lab::demo_setup()).unwrap();
+        sim.add_player(rogue_reborn::demo::player_spawns(1)[0]).unwrap();
+        let mut facts = Facts::gather(&sim, 0, &[0], None, None);
+        facts.panels = true;
+        let plain = m.panel_boxes(0.0, 0.0, false, 0).team;
+        assert_eq!(modern_team_box(&m, &facts), plain, "free fire: no line, no growth");
+        facts.snipers_hold = true;
+        let grown = modern_team_box(&m, &facts);
+        assert_eq!(grown[..3], plain[..3]);
+        assert!(grown[3] > plain[3], "hold fire: one row more");
     }
 }

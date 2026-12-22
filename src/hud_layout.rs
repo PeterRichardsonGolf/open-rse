@@ -12,7 +12,7 @@ const WIDEST: f32 = 16.0 / 9.0;
 
 /// The text's size, in units
 pub const TEXT: f32 = 14.0;
-/// How far the status and the kill feed stand in from the left, and the status from the bottom
+/// How far the status and the kill feed stand in from the left
 pub const MARGIN: f32 = 12.0;
 /// How far the kill feed's first line is below the top
 pub const FEED_TOP: f32 = 24.0;
@@ -57,9 +57,21 @@ impl HudLayout {
         [self.left + x * self.scale, y * self.scale]
     }
 
-    /// Where the status block's first line starts, in units
+    /// Where the status block's first line starts, in units: the top left, and the lines go down
+    /// from it (the mission's counters, the kills, the objective)
     pub fn status(&self) -> [f32; 2] {
-        [MARGIN, MARGIN]
+        [MARGIN, self.units_high() - FEED_TOP - self.feed_drop]
+    }
+
+    /// The foot of the status block's last line, in units, for `lines` lines
+    pub fn status_foot(&self, lines: usize) -> f32 {
+        self.status()[1] - lines.saturating_sub(1) as f32 * TEXT * 1.5
+    }
+
+    /// How far, in units, the kill feed and the lag meter are pushed down to stand under `lines`
+    /// lines of the status block
+    pub fn status_clearance(&self, lines: usize) -> f32 {
+        if lines == 0 { 0.0 } else { lines as f32 * TEXT * 1.5 + TEXT * 0.5 }
     }
 
     /// Where the kill feed's first line starts, in units, when nothing is above it
@@ -115,7 +127,7 @@ mod tests {
         let l = HudLayout::new(640.0, 480.0, 1.0);
         assert_eq!(l.scale, 1.0);
         assert_eq!((l.left, l.units_wide(), l.units_high()), (0.0, 640.0, 480.0));
-        near(l.pixels(l.status()[0], l.status()[1]), [12.0, 12.0]);
+        near(l.pixels(l.status()[0], l.status()[1]), [12.0, 456.0]);
         near(l.pixels(l.feed()[0], l.feed()[1]), [12.0, 456.0]);
         near(l.pixels(l.debug()[0], l.debug()[1]), [630.0, 456.0]);
         near(l.pixels(l.message()[0], l.message()[1]), [320.0, 190.0]);
@@ -125,7 +137,7 @@ mod tests {
     fn at_1080p_the_same_picture_is_scaled_up_whole() {
         let l = HudLayout::new(1920.0, 1080.0, 1.0);
         assert_eq!((l.scale, l.left, l.width), (2.25, 0.0, 1920.0));
-        near(l.pixels(l.status()[0], l.status()[1]), [27.0, 27.0]);
+        near(l.pixels(l.status()[0], l.status()[1]), [27.0, 1026.0]);
         near(l.pixels(l.feed()[0], l.feed()[1]), [27.0, 1026.0]);
         near(l.pixels(l.debug()[0], l.debug()[1]), [1897.5, 1026.0]);
         near(l.pixels(l.message()[0], l.message()[1]), [960.0, 427.5]);
@@ -135,7 +147,7 @@ mod tests {
     fn on_an_ultrawide_the_blocks_stay_in_a_16_by_9_middle() {
         let l = HudLayout::new(3440.0, 1440.0, 1.0);
         assert_eq!((l.scale, l.left, l.width), (3.0, 440.0, 2560.0));
-        near(l.pixels(l.status()[0], l.status()[1]), [476.0, 36.0]);
+        near(l.pixels(l.status()[0], l.status()[1]), [476.0, 1368.0]);
         // The right end of the debug text is the middle's right edge less its margin
         near(l.pixels(l.debug()[0], l.debug()[1]), [440.0 + 2560.0 - 30.0, 1368.0]);
         // The message is at the window's middle
@@ -152,6 +164,25 @@ mod tests {
     }
 
     #[test]
+    fn the_status_block_is_at_the_top_left_and_the_feed_goes_under_it() {
+        let l = HudLayout::new(1920.0, 1080.0, 1.0);
+        assert_eq!(l.status(), l.feed());
+        assert!(l.status_foot(5) < l.status()[1] && l.status_foot(1) == l.status()[1]);
+        assert_eq!(l.status_clearance(0), 0.0);
+        assert!(l.status_clearance(5) > 5.0 * TEXT * 1.5);
+        // At 1280x720 and 1920x1080 the block is the same in units; its foot is clear of the strip
+        // along the bottom (122 units tall), it is inside the window, and a line of 40 characters
+        // ends left of the debug text's corner
+        for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0)] {
+            let l = HudLayout::new(w, h, 1.0);
+            let (x0, top, foot) = (l.status()[0], l.status()[1], l.status_foot(6));
+            assert!(foot - TEXT > 122.0, "{w}: above the strip");
+            assert!(top + TEXT <= l.units_high(), "{w}: inside the window");
+            assert!(x0 + 40.0 * TEXT * 0.6 < l.debug()[0] - 15.0 * TEXT * 0.6, "{w}: left of the debug text");
+        }
+    }
+
+    #[test]
     fn a_taller_window_than_4_by_3_keeps_to_its_edges() {
         let l = HudLayout::new(1280.0, 1024.0, 1.0);
         assert_eq!((l.left, l.width), (0.0, 1280.0));
@@ -161,9 +192,39 @@ mod tests {
     fn the_hud_scale_sizes_the_whole_hud() {
         let l = HudLayout::new(1920.0, 1080.0, 0.75);
         assert_eq!(l.scale, 1.6875);
-        near(l.pixels(l.status()[0], l.status()[1]), [20.25, 20.25]);
+        near(l.pixels(l.status()[0], l.status()[1]), [20.25, 1080.0 - 24.0 * 1.6875]);
         // The message stays centred
         near(l.pixels(l.message()[0], l.message()[1]), [960.0, 540.0 - 50.0 * 1.6875]);
+    }
+
+    #[test]
+    fn every_block_holds_to_its_corner_with_its_margin_at_every_hud_size() {
+        let (lo, hi) = crate::hud_modern::HUD_SIZES;
+        for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1080.0), (3840.0, 2160.0), (1024.0, 768.0), (1280.0, 1024.0)] {
+            let mut last = 0.0;
+            for n in 0..=20 {
+                let size = lo + (hi - lo) * n as f32 / 20.0;
+                let l = HudLayout::new(w, h, size);
+                let s = l.scale;
+                let ctx = format!("{w}x{h} size {size}");
+                // Even steps: the scale is a straight line in the size
+                if n > 0 {
+                    assert!((s - last - h / 480.0 * (hi - lo) / 20.0).abs() < 1e-4, "{ctx}");
+                }
+                last = s;
+                let area_left = (w - w.min(h * 16.0 / 9.0)) / 2.0;
+                let at = |p: [f32; 2]| l.pixels(p[0], p[1]);
+                near(at(l.status()), [area_left + MARGIN * s, h - FEED_TOP * s]);
+                near(at(l.feed()), [area_left + MARGIN * s, h - FEED_TOP * s]);
+                near(at(l.debug()), [area_left + l.width - DEBUG_MARGIN * s, h - (DEBUG_MARGIN + TEXT) * s]);
+                near(at(l.message()), [w / 2.0, h / 2.0 - MESSAGE_BELOW * s]);
+                // The status block (seven lines, 1.5 lines apart) is at the top left, its first
+                // line where the kill feed's would be, and the feed stands under it
+                let foot = l.status_foot(7);
+                assert!(l.status()[1] > l.units_high() * 0.9, "{ctx}");
+                assert!(l.feed()[1] - l.status_clearance(7) < foot, "{ctx}");
+            }
+        }
     }
 
     #[test]

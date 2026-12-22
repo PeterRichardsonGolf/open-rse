@@ -48,7 +48,7 @@ impl Perf {
 
     /// What the card says of a scene that is under its budget
     pub fn card_line(&self, budget: f32) -> String {
-        format!("SLOW: {:.0} FPS, BUDGET {budget:.0}  (WORST {:.0} MS)", self.fps(), self.worst)
+        format!("Slow: {:.0} fps, budget {budget:.0} (worst {:.0} ms)", self.fps(), self.worst)
     }
 }
 
@@ -94,7 +94,7 @@ mod tests {
         assert!(p.under(60.0) && !p.under(30.0));
         assert!(!perf_of(&[17.1]).unwrap().under(60.0), "a frame at the display's rate is in budget");
         assert!(p.summary(60.0).ends_with("budget 60 SLOW") && p.summary(30.0).ends_with("budget 30 ok"));
-        assert!(p.card_line(60.0).starts_with("SLOW: 50 FPS, BUDGET 60"));
+        assert!(p.card_line(60.0).starts_with("Slow: 50 fps, budget 60"));
     }
 
     #[test]

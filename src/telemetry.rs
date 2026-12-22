@@ -38,7 +38,39 @@ pub enum AiEvent {
     LbTap { t: f32, tap_kind: &'static str, picked: &'static str },
     /// A team's step was ordered, carried out, given up or noted: `what` says which ("ordered",
     /// "done", "skipped", "info"; "given" for a go code)
-    Team { t: f32, team: u32, step: String, what: &'static str, detail: String },
+    Team { t: f32, team: u32, step: String, what: &'static str, detail: String, point: [usize; 2], leader: Option<V3> },
+    /// The team's record of what it sensed changed: `what` is "new", "lost", "shot_at",
+    /// "man_down" or "forgot"; `contact` the record's number, `npc` the terrorist only when one
+    /// was seen, `by` the member who sensed it (or was shot at, or fell), `how` "seen", "heard"
+    /// or "shot_from" for a new contact, and `at` where (for "forgot", where it was last)
+    Contact { t: f32, team: u32, what: &'static str, contact: Option<u32>, npc: Option<usize>, by: Option<usize>, how: Option<&'static str>, at: V3 },
+    /// An elite operative's legs changed what they do: "follow", "entry", "take_cover", "evade"
+    /// or "cover_mate" (see `brain::utility::Behaviour`); or "shooter" when he begins to answer a
+    /// shooter he does not see, and the behaviour his legs hold when that ends
+    Behaviour { t: f32, slot: usize, what: &'static str },
+    /// A man passing people (`Sim::human_collision`): `what` is "yield" (`who` steps aside for `whom`) or
+    /// "collision_off" (`who`, stuck against someone, walks through people for a while). Men are "p<slot>" or
+    /// "n<character>".
+    People { t: f32, tick: u32, what: &'static str, who: String, whom: Option<String> },
+    /// A team's file, every `FILE_EVERY` seconds: its point man (the player on his own team, else the first man up),
+    /// the terrorist the team is fighting if any, and each man's distance ahead of the point man along the way the
+    /// point man faces (behind is below 0), his distance from him, and his line of fire to that terrorist:
+    /// "clear", "wall", or "friend p<slot>" (a friend stands across it); none with no terrorist
+    File { t: f32, point: usize, threat: Option<usize>, men: Vec<FileMan> },
+    /// A man came from behind the point man to ahead of him; `why` is what the point man was doing:
+    /// "shooting", "reloading", "stalled" (he had not moved) or "none"
+    PassedPoint { t: f32, point: usize, who: usize, why: &'static str },
+    /// A friend stood across a shot an operative fired: how far along the shot and how far off its line
+    FireLine { t: f32, shooter: usize, blocker: usize, along: f32, off: f32 },
+}
+
+/// One man of a team's file (`AiEvent::File`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileMan {
+    pub slot: usize,
+    pub ahead: f32,
+    pub apart: f32,
+    pub line: Option<&'static str>,
 }
 
 fn text(s: &str) -> String {
@@ -63,7 +95,7 @@ impl AiEvent {
     /// The game time it happened
     pub fn time(&self) -> f32 {
         match self {
-            AiEvent::MemberDeath { t, .. } | AiEvent::FirstContact { t, .. } | AiEvent::MemberStuck { t, .. } | AiEvent::Order { t, .. } | AiEvent::MemberGap { t, .. } | AiEvent::Takeover { t, .. } | AiEvent::LbTap { t, .. } | AiEvent::Team { t, .. } => *t,
+            AiEvent::MemberDeath { t, .. } | AiEvent::FirstContact { t, .. } | AiEvent::MemberStuck { t, .. } | AiEvent::Order { t, .. } | AiEvent::MemberGap { t, .. } | AiEvent::Takeover { t, .. } | AiEvent::LbTap { t, .. } | AiEvent::Team { t, .. } | AiEvent::Contact { t, .. } | AiEvent::Behaviour { t, .. } | AiEvent::People { t, .. } | AiEvent::File { t, .. } | AiEvent::PassedPoint { t, .. } | AiEvent::FireLine { t, .. } => *t,
         }
     }
 
@@ -85,8 +117,31 @@ impl AiEvent {
                 "{{\"t\":{t:.2},\"event\":\"takeover\",\"from\":{from},\"to\":{to},\"why\":{},\"team\":{team}}}", text(why)),
             AiEvent::LbTap { t, tap_kind, picked } => format!(
                 "{{\"t\":{t:.2},\"event\":\"lb_tap\",\"tap_kind\":{},\"picked\":{}}}", text(tap_kind), text(picked)),
-            AiEvent::Team { t, team, step, what, detail } => format!(
-                "{{\"t\":{t:.2},\"event\":\"team_step\",\"team\":{team},\"step\":{},\"what\":{},\"detail\":{}}}", text(step), text(what), text(detail)),
+            AiEvent::Team { t, team, step, what, detail, point, leader } => format!(
+                "{{\"t\":{t:.2},\"event\":\"team_step\",\"team\":{team},\"step\":{},\"what\":{},\"detail\":{},\"point\":[{},{}],\"leader\":{}}}",
+                text(step), text(what), text(detail), point[0], point[1], leader.map_or("null".to_string(), at)),
+            AiEvent::Contact { t, team, what, contact, npc, by, how, at: p } => format!(
+                "{{\"t\":{t:.2},\"event\":\"contact\",\"team\":{team},\"what\":{},\"contact\":{},\"npc\":{},\"by\":{},\"how\":{},\"at\":{}}}",
+                text(what), contact.map_or("null".to_string(), |c| c.to_string()), npc.map_or("null".to_string(), |n| text(&format!("n{n}"))),
+                by.map_or("null".to_string(), |b| text(&format!("p{b}"))), how.map_or("null".to_string(), text), at(*p)),
+            AiEvent::Behaviour { t, slot, what } => format!(
+                "{{\"t\":{t:.2},\"event\":\"behaviour\",\"slot\":{},\"what\":{}}}", text(&format!("p{slot}")), text(what)),
+            AiEvent::People { t, tick, what, who, whom } => format!(
+                "{{\"t\":{t:.2},\"event\":\"people\",\"tick\":{tick},\"what\":{},\"who\":{},\"whom\":{}}}",
+                text(what), text(who), whom.as_deref().map_or("null".to_string(), text)),
+            AiEvent::File { t, point, threat, men } => {
+                let men: Vec<String> = men.iter().map(|m| format!(
+                    "{{\"who\":{},\"ahead\":{:.0},\"apart\":{:.0},\"line\":{}}}",
+                    text(&format!("p{}", m.slot)), m.ahead, m.apart, m.line.map_or("null".to_string(), |l| text(l)))).collect();
+                format!("{{\"t\":{t:.2},\"event\":\"file\",\"point\":{},\"threat\":{},\"men\":[{}]}}",
+                    text(&format!("p{point}")), threat.map_or("null".to_string(), |n| text(&format!("n{n}"))), men.join(","))
+            }
+            AiEvent::PassedPoint { t, point, who, why } => format!(
+                "{{\"t\":{t:.2},\"event\":\"passed_point\",\"point\":{},\"who\":{},\"why\":{}}}",
+                text(&format!("p{point}")), text(&format!("p{who}")), text(why)),
+            AiEvent::FireLine { t, shooter, blocker, along, off } => format!(
+                "{{\"t\":{t:.2},\"event\":\"fire_line\",\"shooter\":{},\"blocker\":{},\"along\":{along:.0},\"off\":{off:.0}}}",
+                text(&format!("p{shooter}")), text(&format!("p{blocker}"))),
         }
     }
 }
@@ -194,6 +249,73 @@ pub struct AiWatch {
     tracks: HashMap<usize, Track>,
     /// The terrorists already met
     met: HashSet<usize>,
+    /// When the next files are written
+    next_file: f32,
+    /// Each follower's side of his point man, for `PassedPoint`
+    passes: PassWatch,
+    /// Each point man's facing at the last look, and where he last moved and when
+    point_yaw: HashMap<usize, f32>,
+    point_moved: HashMap<usize, (V3, f32)>,
+    /// When each operative last fired
+    last_shot: HashMap<usize, f32>,
+    /// When a shooter and a friend across his fire were last written, so a burst writes one line
+    fire_lines: HashMap<(usize, usize), f32>,
+}
+
+/// How often each team's file is written, in seconds (engine: a reading of the file, not a rule)
+pub const FILE_EVERY: f32 = 1.0;
+/// How far off a shot's line a friend's body counts as across it (engine: about a body's radius)
+pub const FIRE_LINE_OFF: f32 = 40.0;
+/// More turn than this (degrees) by the point man between two looks and a follower crossing his front is no pass
+/// (engine: a turn, not a walk past)
+pub const PASS_TURN: f32 = 45.0;
+/// A point man who fired this recently (seconds) counts as shooting (engine: reading of a burst)
+pub const SHOOTING_FOR: f32 = 1.0;
+/// A point man who moved less than `STALL_MOVE` units in `STALL_SECS` seconds counts as stalled (engine: readings)
+pub const STALL_SECS: f32 = 2.0;
+pub const STALL_MOVE: f32 = 20.0;
+/// A shooter and a friend across his fire are written once in this many seconds (engine: one line a burst)
+pub const FIRE_LINE_EVERY: f32 = 1.0;
+
+/// How far `at` is ahead of a man at `point` facing `yaw` degrees (0 along +z, 90 along +x), across the floor;
+/// behind is below 0
+pub fn ahead(point: V3, yaw: f32, at: V3) -> f32 {
+    let (s, c) = yaw.to_radians().sin_cos();
+    (at[0] - point[0]) * s + (at[2] - point[2]) * c
+}
+
+/// Whether a body standing at `feet`, `height` tall, is across the shot from `start` to `end`: how far along the
+/// shot (across the floor) and how far off its line, when the shot passes him within `FIRE_LINE_OFF` between his
+/// feet and his height
+pub fn across_shot(start: V3, end: V3, feet: V3, height: f32) -> Option<(f32, f32)> {
+    let d = [end[0] - start[0], end[2] - start[2]];
+    let len2 = d[0] * d[0] + d[1] * d[1];
+    if len2 < 1e-6 {
+        return None;
+    }
+    let k = ((feet[0] - start[0]) * d[0] + (feet[2] - start[2]) * d[1]) / len2;
+    if k <= 0.0 || k >= 1.0 {
+        return None;
+    }
+    let near = [start[0] + d[0] * k, start[2] + d[1] * k];
+    let off = ((feet[0] - near[0]).powi(2) + (feet[2] - near[1]).powi(2)).sqrt();
+    let y = start[1] + (end[1] - start[1]) * k;
+    (off <= FIRE_LINE_OFF && y >= feet[1] && y <= feet[1] + height).then(|| (k * len2.sqrt(), off))
+}
+
+/// Which side of their point man the followers were on at the last look
+#[derive(Default)]
+pub struct PassWatch {
+    side: HashMap<usize, f32>,
+}
+
+impl PassWatch {
+    /// Follower `slot` is now `ahead` of his point man, who turned `turn` degrees since the last look and is doing
+    /// `why`: the reason when this look finds him passed from behind to ahead
+    pub fn step(&mut self, slot: usize, ahead: f32, turn: f32, why: &'static str) -> Option<&'static str> {
+        let before = self.side.insert(slot, ahead);
+        (before.is_some_and(|b| b < 0.0) && ahead > 0.0 && turn <= PASS_TURN).then_some(why)
+    }
 }
 
 fn dist(a: V3, b: V3) -> f32 {
@@ -277,8 +399,113 @@ impl AiWatch {
                 off_angle: bearing.map_or(0.0, |b| off(facing, b)),
             });
         }
+        self.teams(sim, squad, human, events, &mut out);
         out
     }
+
+    /// The team readings: who stood across whose fire, who passed his point man, and each team's file
+    fn teams(&mut self, sim: &Sim, squad: &Squad, human: usize, events: &[Event], out: &mut Vec<AiEvent>) {
+        let now = sim.time;
+        let up = |s: usize| sim.players.get(s).is_some_and(|p| p.active && p.hp > 0.0);
+        let height = |s: usize| sim.world.params().body_height(sim.players[s].player.crouched);
+        let operatives: Vec<usize> = (0..sim.players.len()).filter(|&s| up(s)).collect();
+        for event in events {
+            let Event::Shot { player, start, end, .. } = event else { continue };
+            let (player, start, end) = (*player, *start, *end);
+            self.last_shot.insert(player, now);
+            for &s in operatives.iter().filter(|&&s| s != player) {
+                let Some((along, off)) = across_shot(start, end, sim.players[s].player.pos, height(s)) else { continue };
+                let last = self.fire_lines.entry((player, s)).or_insert(f32::NEG_INFINITY);
+                if now - *last >= FIRE_LINE_EVERY {
+                    *last = now;
+                    out.push(AiEvent::FireLine { t: now, shooter: player, blocker: s, along, off });
+                }
+            }
+        }
+        // The teams: the player's own (he is its point man while he is up), then the others in their files
+        let teams = teams_of(squad, human, sim.players.len());
+        let write = now >= self.next_file;
+        if write {
+            self.next_file = now + FILE_EVERY;
+        }
+        for (slots, targets) in teams {
+            let Some(point) = slots.iter().copied().find(|&s| up(s)) else { continue };
+            let p = &sim.players[point];
+            let yaw = dequantize(p.look.0);
+            let turn = self.point_yaw.insert(point, yaw).map_or(0.0, |b| off(b, yaw));
+            let moved = self.point_moved.entry(point).or_insert((p.player.pos, now));
+            if dist(moved.0, p.player.pos) >= STALL_MOVE {
+                *moved = (p.player.pos, now);
+            }
+            let why = if p.reload_until.is_some() {
+                "reloading"
+            } else if self.last_shot.get(&point).is_some_and(|&t| now - t <= SHOOTING_FOR) {
+                "shooting"
+            } else if now - moved.1 >= STALL_SECS {
+                "stalled"
+            } else {
+                "none"
+            };
+            for &s in slots.iter().filter(|&&s| s != point && up(s)) {
+                let a = ahead(p.player.pos, yaw, sim.players[s].player.pos);
+                if dist(p.player.pos, sim.players[s].player.pos) <= GAP_AT && let Some(why) = self.passes.step(s, a, turn, why) {
+                    out.push(AiEvent::PassedPoint { t: now, point, who: s, why });
+                }
+            }
+            if !write {
+                continue;
+            }
+            out.push(file_of(sim, point, &slots, &targets));
+        }
+    }
+}
+
+/// The teams of `squad` (the player's own first, with `human` its point man while he is up): each man's slot in
+/// file order, and each AI member's target
+fn teams_of(squad: &Squad, human: usize, players: usize) -> Vec<(Vec<usize>, Vec<Option<usize>>)> {
+    let own: Vec<usize> = (human < players).then_some(human).into_iter().chain(squad.members().iter().map(|m| m.slot)).collect();
+    std::iter::once((own, squad.members().iter().map(|m| m.target()).collect()))
+        .chain(squad.other_teams().iter().map(|o| (o.members().iter().map(|m| m.slot).collect(), o.members().iter().map(|m| m.target()).collect())))
+        .collect()
+}
+
+/// A team's file now (`AiEvent::File`): `point` its point man, `slots` its men, `targets` its AI members' targets
+fn file_of(sim: &Sim, point: usize, slots: &[usize], targets: &[Option<usize>]) -> AiEvent {
+    let up = |s: usize| sim.players.get(s).is_some_and(|p| p.active && p.hp > 0.0);
+    let height = |s: usize| sim.world.params().body_height(sim.players[s].player.crouched);
+    let p = &sim.players[point];
+    let yaw = dequantize(p.look.0);
+    let threat = targets.iter().flatten().copied().find(|&n| sim.npcs.get(n).is_some_and(|n| !n.health.is_dead()));
+    let chest = threat.and_then(|n| sim.chest_of(crate::eventlog::Actor::Npc(n))).map(|c| c.0);
+    let men = slots.iter().copied().filter(|&s| up(s)).map(|s| {
+        let at = sim.players[s].player.pos;
+        let line = chest.map(|c| {
+            let eye = sim.eye(s);
+            if sim.shot_reach(eye, c) < dist(eye, c) - 6.0 {
+                "wall"
+            } else {
+                (0..sim.players.len()).filter(|&f| f != s && up(f)).find(|&f| across_shot(eye, c, sim.players[f].player.pos, height(f)).is_some())
+                    .map_or("clear", friend_name)
+            }
+        });
+        FileMan { slot: s, ahead: ahead(p.player.pos, yaw, at), apart: dist(p.player.pos, at), line }
+    }).collect();
+    AiEvent::File { t: sim.time, point, threat, men }
+}
+
+/// Every team's file now, for a dump (F2, a mark)
+pub fn files(sim: &Sim, squad: &Squad, human: usize) -> Vec<AiEvent> {
+    teams_of(squad, human, sim.players.len()).into_iter().filter_map(|(slots, targets)| {
+        let point = slots.iter().copied().find(|&s| sim.players.get(s).is_some_and(|p| p.active && p.hp > 0.0))?;
+        Some(file_of(sim, point, &slots, &targets))
+    }).collect()
+}
+
+/// "friend p<slot>", kept for the life of the program so a file line can point at it
+fn friend_name(slot: usize) -> &'static str {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| (0..64).map(|k| &*Box::leak(format!("friend p{k}").into_boxed_str())).collect())
+        .get(slot).copied().unwrap_or("friend")
 }
 
 #[cfg(test)]
@@ -299,6 +526,27 @@ mod tests {
         assert!(AiEvent::MemberGap { t: 0.0, slot: 1, distance: 900.0 }.to_json().contains("member_gap"));
         assert_eq!(AiEvent::LbTap { t: 1.0, tap_kind: "double", picked: "floor" }.to_json(), "{\"t\":1.00,\"event\":\"lb_tap\",\"tap_kind\":\"double\",\"picked\":\"floor\"}");
         assert_eq!(AiEvent::Takeover { t: 3.0, from: 0, to: 1, why: "death", team: 2 }.to_json(), "{\"t\":3.00,\"event\":\"takeover\",\"from\":0,\"to\":1,\"why\":\"death\",\"team\":2}");
+        let e = AiEvent::Contact { t: 4.5, team: 1, what: "new", contact: Some(3), npc: Some(4), by: Some(2), how: Some("seen"), at: [1.4, -2.6, 3.0] };
+        assert_eq!(e.to_json(), "{\"t\":4.50,\"event\":\"contact\",\"team\":1,\"what\":\"new\",\"contact\":3,\"npc\":\"n4\",\"by\":\"p2\",\"how\":\"seen\",\"at\":[1,-3,3]}");
+        let e = AiEvent::Contact { t: 5.0, team: 2, what: "man_down", contact: None, npc: None, by: Some(1), how: None, at: [0.0; 3] };
+        assert_eq!(e.to_json(), "{\"t\":5.00,\"event\":\"contact\",\"team\":2,\"what\":\"man_down\",\"contact\":null,\"npc\":null,\"by\":\"p1\",\"how\":null,\"at\":[0,0,0]}");
+        assert_eq!(e.time(), 5.0);
+        let e = AiEvent::Behaviour { t: 6.0, slot: 2, what: "take_cover" };
+        assert_eq!(e.to_json(), "{\"t\":6.00,\"event\":\"behaviour\",\"slot\":\"p2\",\"what\":\"take_cover\"}");
+        assert_eq!(e.time(), 6.0);
+        let e = AiEvent::People { t: 7.5, tick: 750, what: "yield", who: "p2".into(), whom: Some("p0".into()) };
+        assert_eq!(e.to_json(), "{\"t\":7.50,\"event\":\"people\",\"tick\":750,\"what\":\"yield\",\"who\":\"p2\",\"whom\":\"p0\"}");
+        let e = AiEvent::People { t: 8.0, tick: 800, what: "collision_off", who: "n3".into(), whom: None };
+        assert_eq!(e.to_json(), "{\"t\":8.00,\"event\":\"people\",\"tick\":800,\"what\":\"collision_off\",\"who\":\"n3\",\"whom\":null}");
+        assert_eq!(e.time(), 8.0);
+    }
+
+    #[test]
+    fn team_steps_carry_the_point_cursor_and_leader_position() {
+        let event = AiEvent::Team { t: 7.0, team: 1, step: "MoveTo".into(), what: "done", detail: String::new(), point: [3, 9], leader: Some([101.0, 202.0, 303.0]) };
+        let json = event.to_json();
+        assert!(json.contains("\"point\":[3,9]"), "{json}");
+        assert!(json.contains("\"leader\":[101,202,303]"), "{json}");
     }
 
     #[test]
@@ -318,6 +566,91 @@ mod tests {
         assert_eq!(sink.count, 3);
         assert_eq!(sink.recent(2).len(), 1, "only the last thirty seconds are kept");
         assert!(sink.recent(2)[0].contains("\"t\":45.00"));
+    }
+
+    #[test]
+    fn a_man_is_ahead_of_the_point_man_along_the_way_he_faces() {
+        // Facing 0 degrees looks along +z (the bearing is atan2(dx, dz))
+        assert!((ahead([0.0, 0.0, 0.0], 0.0, [0.0, 0.0, 150.0]) - 150.0).abs() < 1e-3);
+        assert!((ahead([0.0, 0.0, 0.0], 0.0, [0.0, 0.0, -80.0]) + 80.0).abs() < 1e-3);
+        // Facing 90 degrees looks along +x
+        assert!((ahead([10.0, 0.0, 0.0], 90.0, [110.0, 50.0, 0.0]) - 100.0).abs() < 1e-3);
+        assert!(ahead([0.0, 0.0, 0.0], 90.0, [0.0, 0.0, 300.0]).abs() < 1e-3, "beside him is neither ahead nor behind");
+    }
+
+    #[test]
+    fn a_friend_standing_across_a_shot_is_in_its_line_of_fire() {
+        let (start, end) = ([0.0, 150.0, 0.0], [0.0, 150.0, 1000.0]);
+        // Feet on the floor at 400 ahead, 20 to the side, body up to 180: in the line
+        let (along, off) = across_shot(start, end, [20.0, 0.0, 400.0], 180.0).expect("in the line");
+        assert!((along - 400.0).abs() < 1e-3 && (off - 20.0).abs() < 1e-3);
+        // Too far to the side
+        assert_eq!(across_shot(start, end, [100.0, 0.0, 400.0], 180.0), None);
+        // Behind the shooter, or past where the shot ended
+        assert_eq!(across_shot(start, end, [0.0, 0.0, -50.0], 180.0), None);
+        assert_eq!(across_shot(start, end, [0.0, 0.0, 1200.0], 180.0), None);
+        // The shot passes over his head
+        assert_eq!(across_shot([0.0, 300.0, 0.0], [0.0, 300.0, 1000.0], [0.0, 0.0, 400.0], 180.0), None);
+    }
+
+    #[test]
+    fn a_follower_who_comes_from_behind_the_point_man_to_ahead_of_him_passed_him() {
+        let mut p = PassWatch::default();
+        // Behind, then ahead: a pass, with the point man's state as its reason
+        assert_eq!(p.step(3, -120.0, 0.0, "none"), None);
+        assert_eq!(p.step(3, 40.0, 5.0, "shooting"), Some("shooting"));
+        // Staying ahead is no new pass; falling back and coming past again is
+        assert_eq!(p.step(3, 90.0, 0.0, "none"), None);
+        assert_eq!(p.step(3, -60.0, 0.0, "none"), None);
+        assert_eq!(p.step(3, 30.0, 0.0, "reloading"), Some("reloading"));
+        // The point man turning round (more than PASS_TURN degrees since the last look) is no pass
+        assert_eq!(p.step(4, -50.0, 0.0, "none"), None);
+        assert_eq!(p.step(4, 50.0, 170.0, "none"), None);
+    }
+
+    #[test]
+    fn the_file_line_names_the_point_man_the_threat_and_each_man() {
+        let e = AiEvent::File { t: 9.0, point: 2, threat: Some(24), men: vec![
+            FileMan { slot: 2, ahead: 0.0, apart: 0.0, line: Some("clear") },
+            FileMan { slot: 4, ahead: 135.6, apart: 140.2, line: Some("friend p2") },
+            FileMan { slot: 6, ahead: -80.0, apart: 90.0, line: None },
+        ] };
+        assert_eq!(e.to_json(), "{\"t\":9.00,\"event\":\"file\",\"point\":\"p2\",\"threat\":\"n24\",\"men\":[{\"who\":\"p2\",\"ahead\":0,\"apart\":0,\"line\":\"clear\"},{\"who\":\"p4\",\"ahead\":136,\"apart\":140,\"line\":\"friend p2\"},{\"who\":\"p6\",\"ahead\":-80,\"apart\":90,\"line\":null}]}");
+        assert_eq!(e.time(), 9.0);
+        let e = AiEvent::PassedPoint { t: 10.0, point: 2, who: 4, why: "shooting" };
+        assert_eq!(e.to_json(), "{\"t\":10.00,\"event\":\"passed_point\",\"point\":\"p2\",\"who\":\"p4\",\"why\":\"shooting\"}");
+        let e = AiEvent::FireLine { t: 11.0, shooter: 2, blocker: 5, along: 61.6, off: 12.2 };
+        assert_eq!(e.to_json(), "{\"t\":11.00,\"event\":\"fire_line\",\"shooter\":\"p2\",\"blocker\":\"p5\",\"along\":62,\"off\":12}");
+    }
+
+    #[test]
+    fn the_game_writes_the_file_a_pass_of_the_point_man_and_a_friend_across_his_fire() {
+        let mut sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        sim.respawn = false;
+        let me = sim.add_player(crate::demo::player_spawns(1)[0]).unwrap();
+        let mut squad = Squad::new(None);
+        let spawns = crate::demo::player_spawns(crate::sim::MAX_PLAYERS);
+        let mate = squad.enlist(&mut sim, me, &spawns, 1)[0];
+        let base = sim.players[me].player.pos;
+        sim.players[me].look.0 = crate::sim::quantize(0.0);
+        sim.players[mate].player.pos = [base[0], base[1], base[2] - 100.0];
+        let mut watch = AiWatch::default();
+        let first = watch.observe(&sim, &squad, me, &[]);
+        let file = first.iter().find_map(|e| match e { AiEvent::File { point, men, .. } => Some((*point, men.clone())), _ => None }).expect("a file line");
+        assert_eq!(file.0, me, "the player is his own team's point man");
+        assert!(file.1.iter().any(|m| m.slot == mate && (m.ahead + 100.0).abs() < 1.0 && m.line.is_none()), "{file:?}");
+        // The mate comes past the player while the player fires through him
+        sim.time += 0.5;
+        sim.players[mate].player.pos = [base[0], base[1], base[2] + 100.0];
+        let eye = sim.eye(me);
+        let shot = Event::Shot { player: me, start: eye, end: [eye[0], eye[1], eye[2] + 500.0], hit_character: false };
+        let next = watch.observe(&sim, &squad, me, &[shot]);
+        assert!(next.contains(&AiEvent::PassedPoint { t: sim.time, point: me, who: mate, why: "shooting" }), "{next:?}");
+        assert!(next.iter().any(|e| matches!(e, AiEvent::FireLine { shooter, blocker, .. } if *shooter == me && *blocker == mate)), "{next:?}");
+        assert!(!next.iter().any(|e| matches!(e, AiEvent::File { .. })), "a file is written once a second");
+        // A dump reads the files now, with the mate ahead of the player
+        let now = files(&sim, &squad, me);
+        assert!(matches!(&now[0], AiEvent::File { point, men, .. } if *point == me && men.iter().any(|m| m.slot == mate && (m.ahead - 100.0).abs() < 1.0)), "{now:?}");
     }
 
     #[test]

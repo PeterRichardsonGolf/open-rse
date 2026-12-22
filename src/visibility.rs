@@ -72,7 +72,11 @@ impl Visibility {
             }
         }
 
-        // An object that covers at least half of the map in both directions is the outdoors
+        // An object that covers at least half of the map in both directions is the outdoors. Our
+        // rule, not the original's (not known): no field of the level says which room surrounds
+        // the others. The rooms' flash setting is not it (on 26 of the 35 levels with such a room,
+        // one is not Open, and 523 Open rooms surround nothing), and weather bounds are on one
+        // level only.
         let extent = |vertices: &[crate::map::Vertex]| {
             vertices.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |e, v| [e[0].min(v.x), e[1].min(v.z), e[2].max(v.x), e[3].max(v.z)])
         };
@@ -198,7 +202,7 @@ impl Visibility {
     /// which way the room lies from the portal wherever the camera or the player is: they can
     /// stand on one side while the floor under them, and so the room drawing starts from,
     /// already belongs to the other.
-    fn side_point(&self, portal: usize, room: u32) -> Option<[f32; 3]> {
+    pub(crate) fn side_point(&self, portal: usize, room: u32) -> Option<[f32; 3]> {
         self.sides.get(portal)?.iter().find(|(r, _)| *r == room).and_then(|(_, p)| *p)
     }
 
@@ -225,6 +229,32 @@ impl Visibility {
         }
         // With no `to`, every room it gets into
         to.is_empty().then_some(seen)
+    }
+
+    /// How far along the unit vector `dir` from `origin`, in `room`, the first face is for a ray that
+    /// meets only the room it is in: it leaves a room through the nearest portal it crosses before
+    /// a face of that room. `face` gives the nearest face of a room from a point, within a distance.
+    pub fn first_face(&self, room: u32, origin: [f32; 3], dir: [f32; 3], max: f32, face: &dyn Fn(u32, [f32; 3], f32) -> Option<f32>) -> Option<f32> {
+        let along = |d: f32| [0, 1, 2].map(|k| origin[k] + dir[k] * d);
+        let (mut room, mut gone, mut last) = (room, 0.0f32, None);
+        // Each turn goes through a portal: no more turns than there are of them
+        for _ in 0..=self.corners.len() {
+            let (from, left) = (along(gone), max - gone);
+            let hit = face(room, from, left);
+            let portal = self.by_room.get(&room).map(Vec::as_slice).unwrap_or_default().iter()
+                .filter(|&&i| last != Some(i))
+                .filter_map(|&i| Some((self.portal_crossing(i, from, along(max))? * left, i)))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            match portal {
+                Some((d, i)) if hit.is_none_or(|h| d <= h) => {
+                    room = self.sides[i].iter().map(|(r, _)| *r).find(|&r| r != room)?;
+                    gone += d;
+                    last = Some(i);
+                }
+                _ => return hit.map(|h| gone + h),
+            }
+        }
+        None
     }
 
     /// A way to walk from `from`, in one of the rooms `start`, to `to`, in one of the rooms
@@ -306,6 +336,40 @@ impl Visibility {
         self.index.contains_key(&number)
     }
 
+    /// The first portal standing upright that a step from `from` to `to` goes through at a body's
+    /// middle, whichever rooms the step is between
+    pub fn portal_crossed(&self, from: [f32; 3], to: [f32; 3]) -> Option<usize> {
+        self.portal_crossed_at(from, to, 80.0)
+    }
+
+    /// As `portal_crossed`, `up` over the feet rather than at a body's middle
+    pub fn portal_crossed_at(&self, from: [f32; 3], to: [f32; 3], up: f32) -> Option<usize> {
+        let (p, q) = ([from[0], from[1] + up, from[2]], [to[0], to[1] + up, to[2]]);
+        (0..self.corners.len()).find(|&i| plane_normal(&self.corners[i]).is_some_and(|n| n[1].abs() <= 0.5) && crosses(&self.corners[i], p, q))
+    }
+
+    /// Every portal standing upright that a step from `from` to `to` goes through `up` over the
+    /// feet, in the order of the level's portals
+    pub fn portals_crossed_at(&self, from: [f32; 3], to: [f32; 3], up: f32) -> Vec<usize> {
+        let (p, q) = ([from[0], from[1] + up, from[2]], [to[0], to[1] + up, to[2]]);
+        (0..self.corners.len()).filter(|&i| plane_normal(&self.corners[i]).is_some_and(|n| n[1].abs() <= 0.5) && crosses(&self.corners[i], p, q)).collect()
+    }
+
+    /// `portals_crossed_at` at each height of `ups`, in one pass over the portals: for each
+    /// height, every portal standing upright the step goes through there, in the level's order
+    pub fn portals_crossed_at_each<const N: usize>(&self, from: [f32; 3], to: [f32; 3], ups: [f32; N]) -> [Vec<usize>; N] {
+        let mut out: [Vec<usize>; N] = std::array::from_fn(|_| Vec::new());
+        for i in 0..self.corners.len() {
+            let Some(n) = plane_normal(&self.corners[i]).filter(|n| n[1].abs() <= 0.5) else { continue };
+            for (k, &up) in ups.iter().enumerate() {
+                if crossing_on(&self.corners[i], n, [from[0], from[1] + up, from[2]], [to[0], to[1] + up, to[2]]).is_some() {
+                    out[k].push(i);
+                }
+            }
+        }
+        out
+    }
+
     /// The doorway, a portal standing upright, between rooms `a` and `b` that a step from `from`
     /// to `to` goes through at a body's middle, if one does
     pub fn doorway(&self, a: u32, b: u32, from: [f32; 3], to: [f32; 3]) -> Option<usize> {
@@ -315,6 +379,15 @@ impl Visibility {
                 && plane_normal(&self.corners[i]).is_some_and(|n| n[1].abs() <= 0.5)
                 && crosses(&self.corners[i], p, q)
         })
+    }
+
+    /// The room beyond the first of room `room`'s portals, of any slant, that the straight line
+    /// from `from` to `to` passes through, if it passes through one
+    pub fn through_portal(&self, room: u32, from: [f32; 3], to: [f32; 3]) -> Option<u32> {
+        self.by_room.get(&room)?.iter().copied()
+            .filter_map(|i| crossing(&self.corners[i], from, to).map(|t| (i, t)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .and_then(|(i, _)| self.sides[i].iter().map(|(r, _)| *r).find(|&r| r != room))
     }
 
     /// A room's doorways (portals standing upright): each portal, the room on its far side,
@@ -332,6 +405,11 @@ impl Visibility {
     /// The middle of a room, by number
     pub fn center(&self, room: u32) -> Option<[f32; 3]> {
         self.centers.get(&room).copied()
+    }
+
+    /// Where the room with this number is in `map.rooms.rooms`
+    pub fn index_of(&self, number: u32) -> Option<usize> {
+        self.index.get(&number).copied()
     }
 
     /// The number of the room at this index in `map.rooms.rooms`
@@ -382,6 +460,47 @@ impl Visibility {
         rooms
     }
 
+    /// Single room for an eye point: start from the man's own `room` and trace from his body
+    /// point (`feet + body_height`) to `eye`. If that segment crosses a doorway of `room`
+    /// (hit inside the opening, 0..=1 along the segment), return the room on the other side of
+    /// the first such doorway in `room`'s portal list; otherwise return `room`.
+    pub fn room_at_eye(&self, room: u32, body: [f32; 3], eye: [f32; 3]) -> u32 {
+        for &i in self.by_room.get(&room).map(Vec::as_slice).unwrap_or_default() {
+            if crossing(&self.corners[i], body, eye).is_some() {
+                if let Some(&(other, _)) = self.sides[i].iter().find(|(r, _)| *r != room) {
+                    return other;
+                }
+            }
+        }
+        room
+    }
+
+    /// The rooms across a doorway of `room` that `p` has gone past: for each portal of `room` not
+    /// `blocked`, the room opposite, when `p` is on that room's side of the portal's plane and in
+    /// that room's volume. One standing just through a doorway, his floor still the room before it,
+    /// is in these too
+    pub fn rooms_past(&self, map: &Map, room: u32, p: [f32; 3], blocked: &[bool]) -> Vec<u32> {
+        let holding: Vec<u32> = map.rooms.containing(p).into_iter().filter_map(|i| self.numbers[i]).collect();
+        let mut out = Vec::new();
+        for &i in self.by_room.get(&room).map(Vec::as_slice).unwrap_or_default() {
+            if blocked.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(&(other, Some(there))) = self.sides[i].iter().find(|(r, _)| *r != room) else { continue };
+            if !holding.contains(&other) || out.contains(&other) {
+                continue;
+            }
+            let (Some(c), Some(n)) = (self.corners[i].first(), plane_normal(&self.corners[i])) else { continue };
+            let side = |q: [f32; 3]| (q[0] - c[0]) * n[0] + (q[1] - c[1]) * n[1] + (q[2] - c[2]) * n[2];
+            let off = side(p);
+            let in_plane = [p[0] - off * n[0], p[1] - off * n[1], p[2] - off * n[2]];
+            if off * side(there) > 0.0 && distance_to_polygon(&self.corners[i], in_plane) <= OPENING_SLACK {
+                out.push(other);
+            }
+        }
+        out
+    }
+
     /// `player_rooms`, and every room whose volume holds `p`: one well inside rm16's grounds
     /// near the wall of a room of the house is in both, and is seen, and seen from, in either
     pub fn rooms_holding(&self, map: &Map, p: [f32; 3], prev: Option<usize>) -> Vec<u32> {
@@ -392,6 +511,19 @@ impl Visibility {
             }
         }
         rooms.sort();
+        rooms
+    }
+
+    /// The rooms whose volumes hold `p`, the outdoors only when nothing else does; none when no volume holds it,
+    /// however near one is
+    pub fn rooms_in_volumes(&self, map: &Map, p: [f32; 3]) -> Vec<u32> {
+        let all: Vec<u32> = map.rooms.containing(p).into_iter().filter_map(|i| self.numbers[i]).collect();
+        let mut rooms: Vec<u32> = all.iter().copied().filter(|n| !self.outdoors.contains(n)).collect();
+        if rooms.is_empty() {
+            rooms = all;
+        }
+        rooms.sort();
+        rooms.dedup();
         rooms
     }
 
@@ -465,7 +597,7 @@ impl Visibility {
         rooms
     }
 
-    /// The drawing before `rect_plan` (`--portal-paths`): what to draw from `start`, a room the
+    /// The drawing before `walk` (`--portal-paths`): what to draw from `start`, a room the
     /// player is in: the room, and for each portal of it that is in view the room beyond, and
     /// so on, once for each path through portals. `clip` takes a map-space point
     /// to clip space (x, y, z, w) for the current view, and `eye` is where the camera is.
@@ -482,73 +614,84 @@ impl Visibility {
     /// through it.
     pub fn plan<'a>(&'a self, map: &Map, start: u32, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool], clip: &dyn Fn([f32; 3]) -> [f32; 4]) -> PlanNode<'a> {
         let mut budget = MAX_NODES;
-        let mut node = PlanNode { room: start, plane: None, polygon: &[], touched: false, cut_in_self: None, cut_in_parent: None, cut_in_self_height: None, cut_in_parent_height: None, children: Vec::new() };
+        let mut node = PlanNode { room: start, plane: None, polygon: &[], touched: false, cut_in_self: None, cut_in_parent: None, cut_in_self_height: None, cut_in_parent_height: None, also: Vec::new(), children: Vec::new() };
         self.grow(map, &mut node, FULL, touch, eye, blocked, clip, &mut vec![start], &mut budget);
         node
     }
 
-    /// Every room seen from the `starts`, each once, nearest first (by portals), with the part
-    /// of the screen it may draw in: the bounding rectangle of all the portals it is seen
-    /// through, each cut to the rectangle of the room in front. A room is drawn whole within
-    /// it, not cut at its portals' planes or masked to their exact openings, and the depth
-    /// test sorts the rooms out. The original engine draws this way: on rm11 it shows the
-    /// hall's wall that stands in 120's doorway, seen from the hall, and so does this.
-    pub fn rect_plan(&self, map: &Map, starts: &[u32], touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool], clip: &dyn Fn([f32; 3]) -> [f32; 4]) -> Vec<RectRoom> {
-        // Each room's rectangle only grows, but it can grow by small steps many times
-        const MAX_STEPS: usize = 10_000;
-        let mut out: Vec<RectRoom> = starts.iter().map(|&room| RectRoom { room, rect: FULL, doorways: Vec::new() }).collect();
-        // What each room can see through: its portals' rectangles cut to the rooms' in front.
-        // The rectangle a room is drawn in is its portals' whole rectangles: on rm08 the shed's
-        // room (201) has no portal into the sky (501), and the crane's tower, seen over the
-        // shed, rose past the sky portals' cut rectangles.
-        let mut reach: Vec<Rect> = vec![FULL; starts.len()];
-        let mut at: HashMap<u32, usize> = starts.iter().enumerate().map(|(i, &s)| (s, i)).collect();
-        let mut queue: std::collections::VecDeque<u32> = starts.iter().copied().collect();
-        let mut steps = 0;
-        while let Some(room) = queue.pop_front() {
-            steps += 1;
-            if steps > MAX_STEPS {
-                break;
-            }
-            let rect = reach[at[&room]];
-            for &i in self.by_room.get(&room).map(Vec::as_slice).unwrap_or_default() {
-                if blocked.get(i).copied().unwrap_or(false) {
-                    continue;
-                }
-                let portal = &map.portals.portals[i];
-                let other = if portal.room == room { portal.opposite_room } else { portal.room };
-                let corners = &self.corners[i];
-                let touched = stands_in(corners, touch);
-                let projected = if touched { Some(rect) } else { project(corners, clip) };
-                let Some((whole, seen)) = projected.and_then(|r| Some((intersect(r, FULL)?, intersect(r, rect)?))) else { continue };
-                let entry = *at.entry(other).or_insert_with(|| {
-                    out.push(RectRoom { room: other, rect: whole, doorways: Vec::new() });
-                    reach.push(seen);
-                    queue.push_back(other);
-                    out.len() - 1
-                });
-                let r = &mut out[entry];
-                if !contains(r.rect, whole) {
-                    r.rect = [r.rect[0].min(whole[0]), r.rect[1].min(whole[1]), r.rect[2].max(whole[2]), r.rect[3].max(whole[3])];
-                }
-                if !contains(reach[entry], seen) {
-                    let s = reach[entry];
-                    reach[entry] = [s[0].min(seen[0]), s[1].min(seen[1]), s[2].max(seen[2]), s[3].max(seen[3])];
-                    queue.push_back(other);
-                }
-                // Only an opening the camera looks into the room through: from the wrong side
-                // (rm08's 203 is L-shaped, and its landing is on 521's side of pt203_521), the
-                // room's things past the portal are behind the camera's own room
-                let into = self.side_point(i, other).zip(portal_plane(corners, eye))
-                    .is_some_and(|(p, plane)| plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] + plane[3] > 0.0);
-                if into && !touched && !starts.contains(&other) && starts.contains(&room) {
-                    if let Some(b) = self.bounds_at(other, room, i).filter(|_| !r.doorways.iter().any(|d| d.0 == i)) {
-                        r.doorways.push((i, b));
-                    }
-                }
-            }
+    /// The room a view starts in when it is behind the head: the room the line from the head, in
+    /// `from`, to the camera reaches, stepping into the room beyond each portal the line crosses
+    /// (nearest first), as the original's ray finds the camera's room. The line is clear of the
+    /// level already (the camera is pulled in to it), so nothing but portals stops it.
+    pub fn room_reached(&self, from: u32, head: [f32; 3], camera: [f32; 3]) -> u32 {
+        let (mut room, mut at) = (from, 0.0f32);
+        let mut used: Vec<usize> = Vec::new();
+        for _ in 0..64 {
+            let next = self.by_room.get(&room).map(Vec::as_slice).unwrap_or_default().iter()
+                .filter(|i| !used.contains(i))
+                .filter_map(|&i| Some((i, self.portal_crossing(i, head, camera).filter(|&t| t >= at)?)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((i, t)) = next else { break };
+            let Some(other) = self.sides[i].iter().map(|(r, _)| *r).find(|&r| r != room) else { break };
+            used.push(i);
+            (room, at) = (other, t);
         }
+        room
+    }
+
+    /// The original's portal walk: from the rooms `starts` (the room the view is in, each whole in
+    /// the full viewport), through every portal the eye looks into, to the rooms beyond, each with
+    /// the screen rectangle it is drawn in and how many portals away it is. The rooms come
+    /// deepest first, the starts last, as the original draws them. `clip` takes a map-space point
+    /// to clip space for the current view, `viewport` is its size in pixels.
+    ///
+    /// For each portal of a room: it is skipped when it is already on the path being walked (no
+    /// other test of rooms reached before, and no depth limit); when the eye is on the far side of
+    /// its plane from the room being left (the eye on the plane, within 0.01, passes); when its
+    /// sphere is wholly outside the view; when it is wholly behind the eye; or when what is left of
+    /// it after the view's four sides cut it is empty. A portal that reaches the eye gives the
+    /// whole viewport, any other the box of its corners grown by 2 pixels and held inside it. The
+    /// box is cut to the rectangle of the room it was reached from (touching counts); the room
+    /// beyond is drawn in the box of every way it was reached, and is walked on from each with the
+    /// cut box. No door or "shut" state is looked at.
+    pub fn walk(&self, starts: &[u32], eye: [f32; 3], clip: &dyn Fn([f32; 3]) -> [f32; 4], viewport: [f32; 2]) -> Vec<RectRoom> {
+        let mut w = Walk {
+            vis: self, eye, clip, viewport, planes: frustum_planes(clip, eye),
+            out: starts.iter().map(|&room| RectRoom { room, rect: FULL, depth: 0 }).collect(),
+            on_path: vec![false; self.corners.len()], seen: vec![None; self.corners.len()], steps: 0,
+        };
+        for &s in starts {
+            w.go(s, FULL, 0);
+        }
+        let mut out = w.out;
+        // Deepest first; equal depths keep the order they were reached in
+        out.sort_by_key(|r| std::cmp::Reverse(r.depth));
         out
+    }
+
+    /// What the camera, in `room`, sees of `other` through the portals between them other than
+    /// `touched` (not shut, not stood in): for each, the planes (a, b, c, d, >= 0 inside) of the
+    /// opening's view from the eye, past the opening. CL02's balcony is a strip of room 1 with
+    /// doorways into room 302 on two sides. A portal whose sides are known is left out when the
+    /// camera is on `other`'s side of it; where they are not known, the camera is taken to be on
+    /// `room`'s side, as `grow` takes it.
+    #[allow(clippy::too_many_arguments)]
+    fn other_doorways(&self, map: &Map, room: u32, other: u32, touched: usize, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool]) -> Vec<Vec<[f32; 4]>> {
+        self.by_room.get(&room).map(Vec::as_slice).unwrap_or_default().iter().filter_map(|&i| {
+            let p = &map.portals.portals[i];
+            let joins = (p.room == room && p.opposite_room == other) || (p.room == other && p.opposite_room == room);
+            if i == touched || !joins || blocked.get(i).copied().unwrap_or(false) || stands_in(&self.corners[i], touch) {
+                return None;
+            }
+            // Positive away from the camera
+            let plane = portal_plane(&self.corners[i], eye)?;
+            if self.side_point(i, other).is_some_and(|b| plane[0] * b[0] + plane[1] * b[1] + plane[2] * b[2] + plane[3] <= 0.0) {
+                return None;
+            }
+            let mut planes = vec![plane];
+            planes.extend(view_through(&self.polygons[i], eye)?);
+            Some(planes)
+        }).collect()
     }
 
     /// A portal's corners in drawing order
@@ -556,40 +699,9 @@ impl Visibility {
         &self.polygons[portal]
     }
 
-    /// The room `start` and the rooms of the doorways the player stands in, as `plan` gives
-    /// them (each cut at the doorway where they overlap), without the rooms seen through other
-    /// portals: those are `rect_plan`'s
-    pub fn touched_plan<'a>(&'a self, map: &Map, start: u32, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool]) -> PlanNode<'a> {
-        let mut node = PlanNode { room: start, plane: None, polygon: &[], touched: false, cut_in_self: None, cut_in_parent: None, cut_in_self_height: None, cut_in_parent_height: None, children: Vec::new() };
-        self.grow_touched(map, &mut node, touch, eye, blocked, &mut vec![start]);
-        node
-    }
-
-    fn grow_touched<'a>(&'a self, map: &Map, node: &mut PlanNode<'a>, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool], path: &mut Vec<u32>) {
-        for &i in self.by_room.get(&node.room).map(Vec::as_slice).unwrap_or_default() {
-            let portal = &map.portals.portals[i];
-            let other = if portal.room == node.room { portal.opposite_room } else { portal.room };
-            let corners = &self.corners[i];
-            if path.contains(&other) || blocked.get(i).copied().unwrap_or(false) || !stands_in(corners, touch) {
-                continue;
-            }
-            let near_side = self.side_point(i, node.room).unwrap_or(eye);
-            let mut child = PlanNode {
-                room: other,
-                plane: portal_plane(corners, near_side),
-                polygon: &self.polygons[i],
-                touched: true,
-                cut_in_self: self.bounds_at(node.room, other, i),
-                cut_in_parent: self.bounds_at(other, node.room, i),
-                cut_in_self_height: self.height(node.room),
-                cut_in_parent_height: self.height(other),
-                children: Vec::new(),
-            };
-            path.push(other);
-            self.grow_touched(map, &mut child, touch, eye, blocked, path);
-            path.pop();
-            node.children.push(child);
-        }
+    /// Where the segment from `a` to `b` goes through a portal's opening, if it does: 0 at `a`, 1 at `b`
+    pub fn portal_crossing(&self, portal: usize, a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+        crossing(self.corners.get(portal)?, a, b)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -625,6 +737,7 @@ impl Visibility {
                 cut_in_parent: if touched { self.bounds_at(other, node.room, i) } else { None },
                 cut_in_self_height: if touched { self.height(node.room) } else { None },
                 cut_in_parent_height: if touched { self.height(other) } else { None },
+                also: if touched { self.other_doorways(map, node.room, other, i, touch, eye, blocked) } else { Vec::new() },
                 children: Vec::new(),
             };
             path.push(other);
@@ -635,16 +748,175 @@ impl Visibility {
     }
 }
 
-/// A room to draw whole, within `rect`
+/// A room to draw whole, within `rect`, `depth` portals from the view's room
 #[derive(Clone, Debug)]
 pub struct RectRoom {
     pub room: u32,
     pub rect: Rect,
-    /// The portals of the player's rooms it is seen through, from its known far side, except
-    /// those the player stands in, each with this room's floor plan there (min x, min z, max x,
-    /// max z; see bounds_at). The original engine hides the player's room inside it, seen
-    /// through the portal: on rm11, 121's stairs inside 119, seen from the hall.
-    pub doorways: Vec<(usize, [f32; 4])>,
+    pub depth: u32,
+}
+
+/// One frame's portal walk (see `Visibility::walk`)
+struct Walk<'a> {
+    vis: &'a Visibility,
+    eye: [f32; 3],
+    clip: &'a dyn Fn([f32; 3]) -> [f32; 4],
+    viewport: [f32; 2],
+    /// The view's six planes (a, b, c, d; positive inside), from `clip`
+    planes: Vec<[f32; 4]>,
+    out: Vec<RectRoom>,
+    /// The portals on the path being walked
+    on_path: Vec<bool>,
+    /// What each portal showed this frame: None not yet looked at, Some(None) not seen
+    seen: Vec<Option<Option<Rect>>>,
+    steps: usize,
+}
+
+/// The most portal visits one walk makes. The original has no limit; this only keeps a level whose
+/// portals loop back on one another from taking the frame.
+const MAX_VISITS: usize = 200_000;
+/// How far the eye may be on the wrong side of a portal's plane and still look through it
+const FACING: f32 = 0.01;
+/// A portal's corner this close to the eye plane (or nearer) reaches the eye
+const REACHES_EYE: f32 = 0.0001;
+/// The pixels a portal's box is grown by on each side
+const GROW_PIXELS: f32 = 2.0;
+
+impl Walk<'_> {
+    fn go(&mut self, room: u32, rect: Rect, depth: u32) {
+        let vis = self.vis;
+        for &i in vis.by_room.get(&room).map(Vec::as_slice).unwrap_or_default() {
+            self.steps += 1;
+            if self.on_path[i] || self.steps > MAX_VISITS || !self.faces_eye(i, room) {
+                continue;
+            }
+            let Some(other) = vis.sides[i].iter().map(|(r, _)| *r).find(|&r| r != room) else { continue };
+            let Some(seen) = self.project(i) else { continue };
+            let Some(rect) = intersect_touching(seen, rect) else { continue };
+            match self.out.iter_mut().find(|r| r.room == other) {
+                // Reached before: only its rectangle grows; its depth stays
+                Some(r) => r.rect = [r.rect[0].min(rect[0]), r.rect[1].min(rect[1]), r.rect[2].max(rect[2]), r.rect[3].max(rect[3])],
+                None => self.out.push(RectRoom { room: other, rect, depth: depth + 1 }),
+            }
+            self.on_path[i] = true;
+            self.go(other, rect, depth + 1);
+            self.on_path[i] = false;
+        }
+    }
+
+    /// Whether the eye is on `room`'s side of portal `i` (on the plane within `FACING` counts)
+    fn faces_eye(&self, i: usize, room: u32) -> bool {
+        let corners = &self.vis.corners[i];
+        let (Some(n), Some(reference)) = (plane_normal(corners), self.vis.side_point(i, room)) else { return true };
+        let c = corners[0];
+        let side = |p: [f32; 3]| (p[0] - c[0]) * n[0] + (p[1] - c[1]) * n[1] + (p[2] - c[2]) * n[2];
+        let (eye, room_side) = (side(self.eye), side(reference));
+        eye.abs() <= FACING || eye * room_side.signum() > 0.0
+    }
+
+    /// The part of the viewport portal `i` shows, once for the frame (None: not seen)
+    fn project(&mut self, i: usize) -> Option<Rect> {
+        if let Some(done) = self.seen[i] {
+            return done;
+        }
+        let r = portal_rect(&self.vis.corners[i], &self.planes, self.clip, self.viewport);
+        self.seen[i] = Some(r);
+        r
+    }
+}
+
+/// The six planes of the view (left, right, bottom, top, near, far; positive inside), from `clip`.
+/// They are found about the eye: a level's camera sits tens of thousands of units from the origin,
+/// and planes taken from the clip of the origin there are off by more than a doorway's size.
+fn frustum_planes(clip: &dyn Fn([f32; 3]) -> [f32; 4], eye: [f32; 3]) -> Vec<[f32; 4]> {
+    const STEP: f32 = 256.0;
+    let o = clip(eye);
+    let at = |k: usize| {
+        let mut p = eye;
+        p[k] += STEP;
+        clip(p)
+    };
+    let (x, y, z) = (at(0), at(1), at(2));
+    // Row r of the matrix about the eye: its coefficients on x, y, z and its value at the eye
+    let row = |r: usize| [(x[r] - o[r]) / STEP, (y[r] - o[r]) / STEP, (z[r] - o[r]) / STEP, o[r]];
+    let (rx, ry, rz, rw) = (row(0), row(1), row(2), row(3));
+    let add = |a: [f32; 4], b: [f32; 4], s: f32| -> [f32; 4] { std::array::from_fn(|k| a[k] + s * b[k]) };
+    [add(rw, rx, 1.0), add(rw, rx, -1.0), add(rw, ry, 1.0), add(rw, ry, -1.0), add(rw, rz, 1.0), add(rw, rz, -1.0)]
+        .into_iter()
+        .filter_map(|p| {
+            let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            // The plane's constant in world space, from its value at the eye (in f64: the eye's
+            // coordinates are large)
+            let d = f64::from(p[3]) - (0..3).map(|k| f64::from(p[k]) * f64::from(eye[k])).sum::<f64>();
+            (len > 1e-6).then(|| [p[0] / len, p[1] / len, p[2] / len, (d / f64::from(len)) as f32])
+        })
+        .collect()
+}
+
+/// The rectangle (NDC) a portal shows in a viewport of `viewport` pixels, as the original finds it:
+/// None when the portal's sphere is wholly outside one of the view's planes, when no corner is in
+/// front of the eye, or when nothing is left of it after the four sides cut it; the whole viewport
+/// when what is left reaches the eye; else the box of what is left, grown by 2 pixels each side
+/// and held inside the viewport.
+pub fn portal_rect(corners: &[[f32; 3]], planes: &[[f32; 4]], clip: &dyn Fn([f32; 3]) -> [f32; 4], viewport: [f32; 2]) -> Option<Rect> {
+    if corners.is_empty() {
+        return None;
+    }
+    // The portal's sphere: the middle of its box, out to its farthest corner
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for c in corners {
+        for k in 0..3 {
+            lo[k] = lo[k].min(c[k]);
+            hi[k] = hi[k].max(c[k]);
+        }
+    }
+    let middle = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
+    let radius = corners.iter().map(|c| ((c[0] - middle[0]).powi(2) + (c[1] - middle[1]).powi(2) + (c[2] - middle[2]).powi(2)).sqrt()).fold(0.0, f32::max);
+    if planes.iter().any(|p| p[0] * middle[0] + p[1] * middle[1] + p[2] * middle[2] + p[3] < -radius) {
+        return None;
+    }
+    let mut poly: Vec<[f32; 4]> = corners.iter().map(|&c| clip(c)).collect();
+    if !poly.iter().any(|p| p[3] >= -REACHES_EYE) {
+        return None;
+    }
+    // Sutherland-Hodgman against the four sides: w + x, w - x, w + y, w - y, all >= 0
+    for (axis, sign) in [(0, 1.0f32), (0, -1.0), (1, 1.0), (1, -1.0)] {
+        let inside = |p: [f32; 4]| p[3] + sign * p[axis];
+        let mut kept: Vec<[f32; 4]> = Vec::new();
+        for k in 0..poly.len() {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            let (da, db) = (inside(a), inside(b));
+            if da >= 0.0 {
+                kept.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                kept.push(std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t));
+            }
+        }
+        poly = kept;
+        if poly.is_empty() {
+            return None;
+        }
+    }
+    if poly.iter().any(|p| p[3] < REACHES_EYE) {
+        return Some(FULL);
+    }
+    let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for p in &poly {
+        let (x, y) = (p[0] / p[3], p[1] / p[3]);
+        r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+    }
+    // 2 pixels each side, in NDC (the viewport is 2 wide)
+    let (gx, gy) = (GROW_PIXELS * 2.0 / viewport[0], GROW_PIXELS * 2.0 / viewport[1]);
+    let r = [(r[0] - gx).max(-1.0), (r[1] - gy).max(-1.0), (r[2] + gx).min(1.0), (r[3] + gy).min(1.0)];
+    (r[0] <= r[2] && r[1] <= r[3]).then_some(r)
+}
+
+/// `a` and `b` where they overlap, touching edges included
+fn intersect_touching(a: Rect, b: Rect) -> Option<Rect> {
+    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    (r[0] <= r[2] && r[1] <= r[3]).then_some(r)
 }
 
 /// A room to draw, and the rooms seen through its portals
@@ -671,6 +943,12 @@ pub struct PlanNode<'a> {
     /// lost its roof over the door into 208 from the doorway).
     pub cut_in_self_height: Option<[f32; 2]>,
     pub cut_in_parent_height: Option<[f32; 2]>,
+    /// For a touched portal: what the camera sees of this room through the other doorways
+    /// between the two rooms, from the room it was reached from, each as planes (a, b, c, d,
+    /// >= 0 inside: past the opening, within its view from the eye). There this room is kept
+    /// whole, as any room seen through a doorway is, though it is on the camera's side of the
+    /// touched portal's plane.
+    pub also: Vec<Vec<[f32; 4]>>,
     pub children: Vec<PlanNode<'a>>,
 }
 
@@ -685,7 +963,7 @@ impl PlanNode<'_> {
 }
 
 /// The unit normal of a portal's plane, from the first three corners that are not in a line
-fn plane_normal(corners: &[[f32; 3]]) -> Option<[f32; 3]> {
+pub(crate) fn plane_normal(corners: &[[f32; 3]]) -> Option<[f32; 3]> {
     let origin = *corners.first()?;
     for w in corners.windows(2).skip(1) {
         let (u, v) = ([w[0][0] - origin[0], w[0][1] - origin[1], w[0][2] - origin[2]], [w[1][0] - origin[0], w[1][1] - origin[1], w[1][2] - origin[2]]);
@@ -824,6 +1102,34 @@ pub fn portal_plane(corners: &[[f32; 3]], eye: [f32; 3]) -> Option<[f32; 4]> {
     Some([n[0] * flip, n[1] * flip, n[2] * flip, d * flip])
 }
 
+/// The planes through the eye and each edge of a convex polygon in drawing order, each positive
+/// on the polygon's side: what is seen through it lies inside all of them. None for a polygon
+/// seen edge-on or with fewer than three corners.
+fn view_through(polygon: &[[f32; 3]], eye: [f32; 3]) -> Option<Vec<[f32; 4]>> {
+    if polygon.len() < 3 {
+        return None;
+    }
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let n = polygon.len() as f32;
+    let middle = polygon.iter().fold([0.0; 3], |m, p| [m[0] + p[0] / n, m[1] + p[1] / n, m[2] + p[2] / n]);
+    let mut planes = Vec::with_capacity(polygon.len());
+    for k in 0..polygon.len() {
+        let (a, b) = (sub(polygon[k], eye), sub(polygon[(k + 1) % polygon.len()], eye));
+        let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let len = dot(c, c).sqrt();
+        if len < 1e-3 {
+            continue;
+        }
+        let mut plane = [c[0] / len, c[1] / len, c[2] / len, -dot(c, eye) / len];
+        if dot([plane[0], plane[1], plane[2]], middle) + plane[3] < 0.0 {
+            plane = plane.map(|v| -v);
+        }
+        planes.push(plane);
+    }
+    (planes.len() >= 3).then_some(planes)
+}
+
 /// The screen rectangle a convex polygon covers, or None when it is entirely behind the
 /// camera. The part in front of the near plane is kept, so a doorway the camera is
 /// standing in still counts.
@@ -859,16 +1165,25 @@ pub fn project(corners: &[[f32; 3]], clip: &dyn Fn([f32; 3]) -> [f32; 4]) -> Opt
 /// stairwell, the feet on the top landing are 30 units above the top of the doorway below.
 /// Whether the segment from `a` to `b` goes through a portal's opening
 fn crosses(corners: &[[f32; 3]], a: [f32; 3], b: [f32; 3]) -> bool {
-    let Some(n) = plane_normal(corners) else { return false };
+    crossing(corners, a, b).is_some()
+}
+
+/// Where the segment from `a` to `b` goes through a portal's opening, if it does: 0 at `a`, 1 at `b`
+fn crossing(corners: &[[f32; 3]], a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+    crossing_on(corners, plane_normal(corners)?, a, b)
+}
+
+/// `crossing`, with the portal's plane normal `n` already found
+fn crossing_on(corners: &[[f32; 3]], n: [f32; 3], a: [f32; 3], b: [f32; 3]) -> Option<f32> {
     let c = corners[0];
     let side = |p: [f32; 3]| (p[0] - c[0]) * n[0] + (p[1] - c[1]) * n[1] + (p[2] - c[2]) * n[2];
     let (sa, sb) = (side(a), side(b));
     if sa * sb > 0.0 || sa == sb {
-        return false;
+        return None;
     }
     let t = sa / (sa - sb);
     let p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-    distance_to_polygon(corners, p) <= 1.0
+    (distance_to_polygon(corners, p) <= 1.0).then_some(t)
 }
 
 fn stands_in(corners: &[[f32; 3]], touch: &[[f32; 3]]) -> bool {
@@ -900,13 +1215,20 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     (r[0] < r[2] && r[1] < r[3]).then_some(r)
 }
 
-fn contains(outer: Rect, inner: Rect) -> bool {
-    outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The rooms whose volumes hold a point, and none for a point no volume holds, however near one is
+    #[test]
+    fn a_point_outside_every_volume_is_in_no_room_though_one_is_near() {
+        let map = crate::demo::map();
+        let vis = Visibility::new(&map);
+        assert_eq!(vis.rooms_in_volumes(&map, [0.0, 10.0, 0.0]), vec![1]);
+        let outside = [crate::demo::WIDTH / 2.0 + 5.0, 10.0, 0.0];
+        assert_eq!(vis.rooms_holding(&map, outside, None), vec![1], "the nearest room, as the player's own rooms read it");
+        assert!(vis.rooms_in_volumes(&map, outside).is_empty());
+    }
 
     // A camera at the origin looking down +z with a 90 degree view: clip = (x, y, z, z)
     fn view(p: [f32; 3]) -> [f32; 4] {
@@ -1113,89 +1435,6 @@ mod tests {
         assert!(rooms.contains(&120) && !rooms.contains(&119), "inside 120: {rooms:?}");
     }
 
-    // Standing in the hall's doorway into 119 on rm11, room 120 past 119 is drawn once, and
-    // not in front of what is already drawn inside the opening of p120_119, which is not one
-    // of the hall's doorways: the hall's wall standing inside 120 shows there, as in the
-    // original engine
-    #[test]
-    fn the_room_past_the_next_doorway_is_left_to_the_depth_test() {
-        let path = std::path::Path::new("data/map/rm11/rm11.map");
-        if !path.exists() {
-            eprintln!("skipping: {} not found", path.display());
-            return;
-        }
-        let map = crate::map::read(path).expect("rm11 loads");
-        let vis = Visibility::new(&map);
-        let far_door = map.portals.portals.iter().position(|p| p.name == "p120_119").expect("the far doorway");
-        let eye = [29467.9, 32932.0, 39542.9];
-        let feet = [eye[0], eye[1] - 165.0, eye[2]];
-        let everywhere = |_: [f32; 3]| [0.0, 0.0, 0.0, 1.0];
-        let blocked = vec![false; map.portals.portals.len()];
-        let plan = vis.rect_plan(&map, &[121], &[feet, eye], eye, &blocked, &everywhere);
-        let room120: Vec<&RectRoom> = plan.iter().filter(|r| r.room == 120).collect();
-        assert_eq!(room120.len(), 1, "each room once");
-        assert!(!room120[0].doorways.iter().any(|d| d.0 == far_door), "{:?}", room120[0].doorways);
-    }
-
-    // From rm11's hall, 77 units from the doorway into 119 (too
-    // far for the doorway cut), the original engine hides the hall's stairs that stand inside
-    // 119, seen through that doorway, but not the hall's wall inside 120, one room further:
-    // 119 is drawn in front inside the doorway's opening, within its floor plan there
-    #[test]
-    fn the_room_past_the_players_doorway_is_drawn_in_front_within_its_floor_plan() {
-        let path = std::path::Path::new("data/map/rm11/rm11.map");
-        if !path.exists() {
-            eprintln!("skipping: {} not found", path.display());
-            return;
-        }
-        let map = crate::map::read(path).expect("rm11 loads");
-        let vis = Visibility::new(&map);
-        let door = map.portals.portals.iter().position(|p| p.name == "pd119_121").expect("the doorway");
-        let eye = [29400.5, 32932.0, 39432.1];
-        let feet = [eye[0], eye[1] - 165.0, eye[2]];
-        let everywhere = |_: [f32; 3]| [0.0, 0.0, 0.0, 1.0];
-        let blocked = vec![false; map.portals.portals.len()];
-        let plan = vis.rect_plan(&map, &[121], &[feet, eye], eye, &blocked, &everywhere);
-        let room119 = plan.iter().find(|r| r.room == 119).expect("119 is seen from the hall");
-        let &(_, b) = room119.doorways.iter().find(|d| d.0 == door).expect("through the hall's doorway");
-        let inside = |x: f32, z: f32| b[0] <= x && x <= b[2] && b[1] <= z && z <= b[3];
-        assert!(inside(29863.0, 40087.0), "the hall's stairs: {b:?}");
-        assert!(!inside(30017.0, 40051.4), "the hall's wall inside 120: {b:?}");
-    }
-
-    // rm08's alleys are open cells, nearly every boundary a portal,
-    // and the old plan ran out of its budget before it reached the alley (203) beside the player
-    // in room 201. And standing on 203's landing, on room 521's side of pt203_521, that portal is
-    // seen from behind: 521 must not be drawn in front inside it.
-    #[test]
-    fn every_room_in_view_is_planned_once() {
-        let path = std::path::Path::new("data/map/rm08/rm08.map");
-        if !path.exists() {
-            eprintln!("skipping: {} not found", path.display());
-            return;
-        }
-        let map = crate::map::read(path).expect("rm08 loads");
-        let vis = Visibility::new(&map);
-        let everywhere = |_: [f32; 3]| [0.0, 0.0, 0.0, 1.0];
-        let blocked = vec![false; map.portals.portals.len()];
-        let body = |eye: [f32; 3]| [[eye[0], eye[1] - 165.0, eye[2]], eye];
-
-        let eye = [34202.9, 32567.0, 29624.9];
-        let plan = vis.rect_plan(&map, &[201], &body(eye), eye, &blocked, &everywhere);
-        let mut rooms: Vec<u32> = plan.iter().map(|r| r.room).collect();
-        assert!(rooms.contains(&203), "the alley beside the player: {rooms:?}");
-        rooms.sort();
-        let all = rooms.len();
-        rooms.dedup();
-        assert_eq!(rooms.len(), all, "each room once");
-
-        let behind = map.portals.portals.iter().position(|p| p.name == "pt203_521" && p.coordinates.iter().all(|v| v.z == 30117.0)).expect("the canal side's portal");
-        let eye = [34352.5, 32567.0, 29911.0];
-        let plan = vis.rect_plan(&map, &[203], &body(eye), eye, &blocked, &everywhere);
-        let room521 = plan.iter().find(|r| r.room == 521).expect("521 is in view");
-        assert!(!room521.doorways.iter().any(|d| d.0 == behind), "{:?}", room521.doorways);
-    }
-
     // The cut a room gets where the player stands in a doorway is limited to where it overlaps
     // the room beyond: rm11's courtyard (room 1) has real ground past the gatehouse
     // doorway's plane, away from room 100.
@@ -1294,10 +1533,165 @@ mod tests {
         }
     }
 
+    // On ep06 a line from room 304 goes through 305 into 220; with every portal shut by a door,
+    // it gets nowhere
+    #[test]
+    fn a_line_does_not_go_through_a_shut_portal() {
+        let path = std::path::Path::new("data/map/ep06/ep06.map");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let map = crate::map::read(path).expect("ep06 loads");
+        let vis = Visibility::new(&map);
+        let (a, b) = ([32560.334, 33277.0, 35527.0], [33671.305, 33475.996, 33841.363]);
+        assert!(vis.rooms_along(&[304], &[220], a, b, &[]).is_some_and(|rooms| rooms.contains(&220)));
+        let blocked = vec![true; map.portals.portals.len()];
+        assert_eq!(vis.rooms_along(&[304], &[220], a, b, &blocked), None);
+    }
+
+    // A chain of rooms along +z, the camera at the origin in room 1 looking down +z with a 90
+    // degree view (clip = (x, y, z, z)) in a 640 x 480 viewport. Portal 0 joins 1 and 2 at z = 10
+    // (x, y within 2), portal 1 joins 2 and 3 at z = 20 (within 1); a room's side point is
+    // 5 units to its side of the plane.
+    fn chain() -> Visibility {
+        let door = |z: f32, h: f32| vec![[-h, -h, z], [h, -h, z], [h, h, z], [-h, h, z]];
+        let corners = vec![door(10.0, 2.0), door(20.0, 1.0)];
+        let sides = vec![
+            [(1, Some([0.0, 0.0, 5.0])), (2, Some([0.0, 0.0, 15.0]))],
+            [(2, Some([0.0, 0.0, 15.0])), (3, Some([0.0, 0.0, 25.0]))],
+        ];
+        let by_room = HashMap::from([(1, vec![0]), (2, vec![0, 1]), (3, vec![1])]);
+        Visibility {
+            by_room, outdoors: HashSet::new(), centers: HashMap::new(), numbers: Vec::new(), index: HashMap::new(),
+            polygons: corners.clone(), corners, sides, footprints: HashMap::new(), objects: HashMap::new(),
+            unowned: Vec::new(), object_rooms: Vec::new(), heights: HashMap::new(),
+        }
+    }
+    const VIEWPORT: [f32; 2] = [640.0, 480.0];
+
+    #[test]
+    fn the_walk_starts_in_one_room_whole_and_draws_it_last() {
+        let vis = chain();
+        let rooms = vis.walk(&[1], [0.0; 3], &view, VIEWPORT);
+        assert_eq!(rooms.iter().map(|r| (r.room, r.depth)).collect::<Vec<_>>(), [(3, 2), (2, 1), (1, 0)], "deepest first, the start last");
+        assert_eq!(rooms[2].rect, FULL, "the start room is never cut at its portals");
+    }
+
+    #[test]
+    fn a_portals_box_is_grown_two_pixels_and_cut_to_the_one_in_front() {
+        let vis = chain();
+        let rooms = vis.walk(&[1], [0.0; 3], &view, VIEWPORT);
+        // Portal 0 spans x, y within 2 / 10 = 0.2 of the half view; 2 pixels is 4 / 640 in NDC
+        let (gx, gy) = (4.0 / 640.0, 4.0 / 480.0);
+        let r2 = rooms.iter().find(|r| r.room == 2).unwrap().rect;
+        for (got, want) in r2.iter().zip([-0.2 - gx, -0.2 - gy, 0.2 + gx, 0.2 + gy]) {
+            assert!((got - want).abs() < 1e-4, "{r2:?}");
+        }
+        // Portal 1 is 1 / 20 = 0.05 wide, within room 2's box
+        let r3 = rooms.iter().find(|r| r.room == 3).unwrap().rect;
+        for (got, want) in r3.iter().zip([-0.05 - gx, -0.05 - gy, 0.05 + gx, 0.05 + gy]) {
+            assert!((got - want).abs() < 1e-4, "{r3:?}");
+        }
+    }
+
+    #[test]
+    fn a_box_touching_the_one_in_front_still_counts() {
+        assert_eq!(intersect_touching([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 2.0, 1.0]), Some([1.0, 0.0, 1.0, 1.0]));
+        assert_eq!(intersect_touching([0.0, 0.0, 1.0, 1.0], [1.5, 0.0, 2.0, 1.0]), None);
+    }
+
+    #[test]
+    fn the_walk_does_not_look_back_through_a_portal_from_the_far_side() {
+        let vis = chain();
+        // The eye on room 2's side of portal 0: from room 1 it is not looked through
+        let rooms = vis.walk(&[1], [0.0, 0.0, 12.0], &|p: [f32; 3]| [p[0], p[1], p[2] - 12.0, p[2] - 12.0], VIEWPORT);
+        assert_eq!(rooms.iter().map(|r| r.room).collect::<Vec<_>>(), [1]);
+        // On the plane (within 0.01) it passes
+        let rooms = vis.walk(&[1], [0.0, 0.0, 9.995], &|p: [f32; 3]| [p[0], p[1], p[2] - 9.995, p[2] - 9.995], VIEWPORT);
+        assert!(rooms.iter().any(|r| r.room == 2));
+    }
+
+    #[test]
+    fn a_portal_behind_the_eye_or_off_to_the_side_is_not_walked() {
+        let vis = chain();
+        let rooms = vis.walk(&[1], [0.0; 3], &|p: [f32; 3]| [p[0], p[1], -p[2], -p[2]], VIEWPORT);
+        assert_eq!(rooms.len(), 1, "looking the other way");
+        let rooms = vis.walk(&[1], [0.0; 3], &|p: [f32; 3]| [p[2], p[1], -p[0], -p[0]], VIEWPORT);
+        assert_eq!(rooms.len(), 1, "looking along x");
+    }
+
+    #[test]
+    fn a_portal_that_reaches_the_eye_shows_the_whole_viewport() {
+        // A doorway in the plane x = 0 that the eye is in, from z = -5 to 5
+        let mut vis = chain();
+        vis.corners[0] = vec![[0.0, -2.0, -5.0], [0.0, 2.0, -5.0], [0.0, 2.0, 5.0], [0.0, -2.0, 5.0]];
+        let rooms = vis.walk(&[1], [0.0; 3], &view, VIEWPORT);
+        assert_eq!(rooms.iter().find(|r| r.room == 2).unwrap().rect, FULL);
+    }
+
+    #[test]
+    fn a_room_reached_twice_is_drawn_in_the_box_of_both_with_its_first_depth() {
+        // A second doorway into room 2, off to the left
+        let mut vis = chain();
+        vis.corners.push(vec![[-8.0, -2.0, 10.0], [-6.0, -2.0, 10.0], [-6.0, 2.0, 10.0], [-8.0, 2.0, 10.0]]);
+        vis.sides.push([(1, Some([-7.0, 0.0, 5.0])), (2, Some([-7.0, 0.0, 15.0]))]);
+        vis.by_room.get_mut(&1).unwrap().push(2);
+        vis.by_room.get_mut(&2).unwrap().push(2);
+        let rooms = vis.walk(&[1], [0.0; 3], &view, VIEWPORT);
+        assert_eq!(rooms.iter().filter(|r| r.room == 2).count(), 1);
+        let r2 = rooms.iter().find(|r| r.room == 2).unwrap();
+        assert_eq!(r2.depth, 1);
+        assert!(r2.rect[0] < -0.5 && r2.rect[2] > 0.19, "both boxes: {:?}", r2.rect);
+    }
+
+    #[test]
+    fn the_view_starts_in_the_room_the_line_to_the_camera_reaches() {
+        let vis = chain();
+        let head = [0.0, 0.0, 0.0];
+        assert_eq!(vis.room_reached(1, head, [0.0, 0.0, 8.0]), 1, "a camera still in the room");
+        assert_eq!(vis.room_reached(1, head, [0.0, 0.0, 12.0]), 2, "through the doorway");
+        assert_eq!(vis.room_reached(1, head, [0.0, 0.0, 22.0]), 3, "through both");
+        assert_eq!(vis.room_reached(1, head, [9.0, 0.0, 12.0]), 1, "a line that misses the opening stays");
+    }
+
+    #[test]
+    fn room_at_eye_returns_one_room_across_first_crossed_doorway_or_own_room() {
+        let vis = chain();
+        let body = [0.0, 0.0, 8.0];
+        // Eye still on room 1's side of the doorway: stays in room 1
+        assert_eq!(vis.room_at_eye(1, body, [0.0, 0.0, 9.5]), 1);
+        // Line from body to eye crosses room 1's doorway into room 2: single room 2
+        assert_eq!(vis.room_at_eye(1, body, [0.0, 0.0, 11.0]), 2);
+        // Line misses the doorway opening (x = 9 outside -2..2): stays in room 1
+        assert_eq!(vis.room_at_eye(1, body, [9.0, 0.0, 12.0]), 1);
+        // Even if eye goes past room 2's portal into room 3, only room 1's own doorways are tested (one hop)
+        assert_eq!(vis.room_at_eye(1, body, [0.0, 0.0, 25.0]), 2);
+    }
+
     #[test]
     fn rectangles_combine() {
         assert_eq!(intersect([0.0, 0.0, 1.0, 1.0], [0.5, 0.5, 2.0, 2.0]), Some([0.5, 0.5, 1.0, 1.0]));
         assert_eq!(intersect([0.0, 0.0, 1.0, 1.0], [2.0, 2.0, 3.0, 3.0]), None);
-        assert!(contains(FULL, [0.0, 0.0, 0.5, 0.5]));
+    }
+}
+
+#[cfg(test)]
+mod far_from_origin {
+    use super::*;
+
+    // A frame of a walk on BT09's roof, far out on the map: the camera's own matrices (column
+    // major) and the doorway 28 units ahead that fills the view. The view's planes must hold there
+    // as they do at the origin, so the doorway is seen and the room past it drawn.
+    #[test]
+    fn a_doorway_just_ahead_is_seen_far_from_the_origin() {
+        let mv = [0.112960316f32, 0.013919401, 0.993502, 0.0, 0.0, 0.9999019, -0.014009066, 0.0, 0.9935995, -0.0015824685, -0.11294924, -0.0, -37778.137, -34313.85, -28444.686, 1.0];
+        let pr = [0.75f32, 0.0, 0.0, 0.0, 0.0, 1.3333334, 0.0, 0.0, 0.0, 0.0, -1.0000206, -1.0, 0.0, 0.0, -8.000083, 0.0];
+        let mul = |m: &[f32; 16], v: [f32; 4]| -> [f32; 4] { std::array::from_fn(|r| m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * v[3]) };
+        let clip = |p: [f32; 3]| mul(&pr, mul(&mv, [p[0], p[1], p[2], 1.0]));
+        let eye = [33004.91f32, 33912.0, 34269.23];
+        let door = [[32977.0f32, 34027.0, 34317.0], [32977.0, 34027.0, 34217.0], [32977.0, 33827.0, 34217.0], [32977.0, 33827.0, 34317.0]];
+        let planes = frustum_planes(&clip, eye);
+        assert!(portal_rect(&door, &planes, &clip, [1280.0, 720.0]).is_some(), "the doorway ahead was lost: {planes:?}");
     }
 }

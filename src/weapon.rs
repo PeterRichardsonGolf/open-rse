@@ -24,9 +24,6 @@ use anyhow::{Context, Result};
 
 use crate::sim::aim::Gun;
 
-/// The least zoom factor that counts as a scope
-pub const SCOPE_MIN: f32 = 2.5;
-
 #[derive(Clone, Debug)]
 pub struct Weapon {
     /// The first line: the key of its name in the string table
@@ -69,11 +66,16 @@ pub struct Weapon {
     pub flash_scale: f32,
     /// The sight's zoom factors, in the order of zooming in (1.25 on an assault rifle's sight, 6.0 on a scope)
     pub zooms: Vec<f32>,
+    /// Fired through a suppressor, which the gunfire chart has its own ammunition for: the
+    /// line after the zoom factors, 1 for a suppressed weapon
+    pub suppressed: bool,
 }
 
 /// The ways a weapon fires
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modes {
+    /// The safety flag of the file's line 6: a gun with none of the four flags has it too, as its only mode
+    pub safety: bool,
     pub single: bool,
     pub burst: bool,
     pub auto: bool,
@@ -86,6 +88,8 @@ pub enum Mode {
     Single,
     Burst,
     Auto,
+    /// The trigger does nothing (`Sim::fire_select`)
+    Safety,
 }
 
 impl Modes {
@@ -96,24 +100,61 @@ impl Modes {
 
     /// The mode after `now` among those it has, in the order single, burst, auto
     pub fn next(self, now: Mode) -> Mode {
-        let has = |m: Mode| match m { Mode::Single => self.single, Mode::Burst => self.burst, Mode::Auto => self.auto };
+        let has = |m: Mode| match m { Mode::Single => self.single, Mode::Burst => self.burst, Mode::Auto => self.auto, Mode::Safety => false };
         let order = [Mode::Single, Mode::Burst, Mode::Auto];
         let at = order.iter().position(|&m| m == now).unwrap_or(0);
         (1..=3).map(|k| order[(at + k) % 3]).find(|&m| has(m)).unwrap_or(now)
+    }
+
+    /// Whether it has `mode`
+    pub fn has(self, mode: Mode) -> bool {
+        match mode { Mode::Safety => self.safety, Mode::Single => self.single, Mode::Burst => self.burst, Mode::Auto => self.auto }
+    }
+
+    /// The fastest mode it has: auto, else burst, else single, else safety (`Sim::fire_select`)
+    pub fn fastest(self) -> Mode {
+        if self.auto { Mode::Auto } else if self.burst { Mode::Burst } else if self.single { Mode::Single } else { Mode::Safety }
+    }
+
+    /// The mode after `now` with the fire mode key (`Sim::fire_select`): safety, single, burst, auto, safety, skipping
+    /// those it lacks. A gun that stands on a mode it lacks (every gun can be set to safety) leaves it for the next it has.
+    pub fn cycle(self, now: Mode) -> Mode {
+        let order = [Mode::Safety, Mode::Single, Mode::Burst, Mode::Auto];
+        let at = order.iter().position(|&m| m == now).unwrap_or(0);
+        (1..=4).map(|k| order[(at + k) % 4]).find(|&m| self.has(m)).unwrap_or(now)
+    }
+
+    /// The mode the men's brains press the key to (`Sim::fire_select`): auto, else burst, else single, never safety; a
+    /// Snipe shooter wants single where the gun has it
+    pub fn brain_wants(self, snipe_shooter: bool) -> Mode {
+        if snipe_shooter && self.single {
+            Mode::Single
+        } else if self.auto {
+            Mode::Auto
+        } else if self.burst {
+            Mode::Burst
+        } else {
+            Mode::Single
+        }
     }
 }
 
 impl Mode {
     pub fn name(self) -> &'static str {
-        match self { Mode::Single => "SINGLE", Mode::Burst => "BURST", Mode::Auto => "AUTO" }
+        match self { Mode::Single => "SINGLE", Mode::Burst => "BURST", Mode::Auto => "AUTO", Mode::Safety => "SAFETY" }
+    }
+
+    /// The same in small letters, for the logs
+    pub fn word(self) -> &'static str {
+        match self { Mode::Single => "single", Mode::Burst => "burst", Mode::Auto => "auto", Mode::Safety => "safety" }
     }
 }
 
 impl Weapon {
-    /// The zoom steps a scope gives: the sight's factors of at least `SCOPE_MIN` (an assault rifle's 1.25 is
-    /// only its sight picture). Empty for a gun with no scope.
+    /// The zoom steps a weapon's file lists, in order (empty when it has none). Every factor is
+    /// a real zoom step, including an assault rifle's 1.25.
     pub fn scope_zooms(&self) -> Vec<f32> {
-        self.zooms.iter().copied().filter(|z| *z >= SCOPE_MIN).collect()
+        self.zooms.clone()
     }
 
     /// The name the screen shows: the string table's text for its key ("MP5K-PDW"), else its
@@ -151,7 +192,7 @@ impl Weapon {
 /// is left out, as are guns past a primary and a secondary.
 pub fn read_kit(dir: &Path, kit: &[(String, u32)]) -> Vec<(std::rc::Rc<Weapon>, u32)> {
     kit.iter().take(2).filter_map(|(file, spare)| {
-        let path = [dir.join(file), dir.join(file.to_ascii_lowercase())].into_iter().find(|p| p.exists())?;
+        let path = crate::gamedata::resolve(&dir.join(file))?;
         match read(&path) {
             Ok(w) => Some((std::rc::Rc::new(w), *spare)),
             Err(e) => {
@@ -169,23 +210,9 @@ pub fn read(path: &Path) -> Result<Weapon> {
     Ok(weapon)
 }
 
-/// The string table's texts by ID, read once (empty until the table is found)
-pub fn texts() -> &'static std::collections::HashMap<String, String> {
-    static TEXTS: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
-    static EMPTY: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
-    if let Some(t) = TEXTS.get() {
-        return t;
-    }
-    let Ok(bytes) = crate::gamedata::read("data/text/interface/english/r6_string_table.txt") else { return EMPTY.get_or_init(Default::default) };
-    TEXTS.get_or_init(|| {
-        // Latin-1, as the game's fonts are
-        let text: String = bytes.iter().map(|&b| b as char).collect();
-        text.lines().filter_map(|line| {
-            let (key, rest) = line.trim().split_once(char::is_whitespace)?;
-            let rest = rest.trim().strip_prefix('"')?;
-            Some((key.to_string(), rest[..rest.find('"').unwrap_or(rest.len())].to_string()))
-        }).collect()
-    })
+/// The selected language's strings for weapon and equipment names.
+pub fn texts() -> std::sync::Arc<std::collections::HashMap<String, String>> {
+    crate::shell::tables::game_strings()
 }
 
 pub fn parse(text: &str) -> Result<Weapon> {
@@ -197,7 +224,8 @@ pub fn parse(text: &str) -> Result<Weapon> {
     let rate_at = lines.iter().enumerate().filter(|(_, l)| l.parse::<u32>().is_ok()).nth(1).map(|(i, _)| i);
     let flags: Vec<u32> = rate_at.and_then(|i| lines.get(i + 1)).map_or_else(Vec::new, |l| l.split_whitespace().filter_map(|n| n.parse().ok()).collect());
     let modes = match flags[..] {
-        [_, single, burst, auto] => Modes { single: single != 0, burst: burst != 0, auto: auto != 0 },
+        // With none of the four flags the gun has its safety only
+        [safety, single, burst, auto] => Modes { safety: safety != 0 || single + burst + auto == 0, single: single != 0, burst: burst != 0, auto: auto != 0 },
         _ => Modes { single: true, ..Modes::default() },
     };
 
@@ -240,6 +268,10 @@ pub fn parse(text: &str) -> Result<Weapon> {
         let n: usize = lines.get(a + 10)?.parse().ok().filter(|n| *n <= 3)?;
         (0..n).map(|k| lines.get(a + 11 + k)?.parse().ok()).collect()
     }).unwrap_or_default();
+    let suppressed = ammo_at.and_then(|a| {
+        let n: usize = lines.get(a + 10)?.parse().ok().filter(|n| *n <= 3)?;
+        lines.get(a + 11 + n)?.parse::<i32>().ok()
+    }).is_some_and(|v| v != 0);
 
     let shot = (reload_class == "shotgun").then(|| {
         let spread: f32 = lines.get(muzzle_at + 1)?.parse().ok()?;
@@ -254,7 +286,7 @@ pub fn parse(text: &str) -> Result<Weapon> {
     }).flatten();
     let (pellets, pellet_spread) = shot.unwrap_or((1, 0.0));
 
-    Ok(Weapon { id, file: String::new(), magazine, rate, modes, burst_sound, auto_sound, end_sound, mag_sound, reticle, model, muzzle, sound, shell_sound, class, reload_class, hold, ammo, gun, pellets, pellet_spread, flash_scale, zooms })
+    Ok(Weapon { id, file: String::new(), magazine, rate, modes, burst_sound, auto_sound, end_sound, mag_sound, reticle, model, muzzle, sound, shell_sound, class, reload_class, hold, ammo, gun, pellets, pellet_spread, flash_scale, zooms, suppressed })
 }
 
 #[cfg(test)]
@@ -285,6 +317,38 @@ mod tests {
         // What sim::aim has for it
         let (gun, mp5k) = (w.gun.unwrap(), crate::sim::aim::MP5K);
         assert_eq!((gun.moving, gun.crouched, gun.recoil, gun.close), (mp5k.moving, mp5k.crouched, mp5k.recoil, mp5k.close));
+        assert!(!w.suppressed);
+    }
+
+    #[test]
+    fn a_suppressed_weapon_says_so_after_its_zoom_factors() {
+        for (file, suppressed) in [("pw_mp5sd", true), ("pw_mp5", false), ("sw_9mmsd", true), ("pw_m4sd", true), ("pw_m16", false)] {
+            let p = std::path::PathBuf::from(format!("data/kit/{file}.wpn"));
+            if !p.exists() {
+                continue;
+            }
+            assert_eq!(read(&p).unwrap().suppressed, suppressed, "{file}");
+        }
+    }
+
+    #[test]
+    fn mod_loading_weapon_names_keep_keys_from_lower_tables() {
+        let temp = tempfile::tempdir().unwrap();
+        let layers = ["mod", "pack", "data"].map(|name| temp.path().join(name));
+        let path = crate::shell::tables::string_path("english");
+        for (folder, table) in layers.iter().zip([
+            "ST_OVERRIDE \"first\"\nST_OVERRIDE \"last\"\nSTRING_TABLE_END\n",
+            "ST_RIFLE \"Rifle\"\nST_OVERRIDE \"pack\"\nSTRING_TABLE_END\n",
+            "ST_BASE \"Base\"\nSTRING_TABLE_END\n",
+        ]) {
+            let path = folder.join(path.strip_prefix("data/").unwrap());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, table).unwrap();
+        }
+        let strings = crate::shell::tables::layered_strings(crate::gamedata::read_every_from(&layers, &path));
+        assert_eq!(strings.get("ST_RIFLE").map(String::as_str), Some("Rifle"));
+        assert_eq!(strings.get("ST_BASE").map(String::as_str), Some("Base"));
+        assert_eq!(strings.get("ST_OVERRIDE").map(String::as_str), Some("last"));
     }
 
     #[test]
@@ -309,10 +373,11 @@ mod tests {
         assert_eq!((mp5k.magazine, mp5k.rate), (30, 900));
         assert_eq!((m249.magazine, m249.rate), (200, 850));
         // Single, burst, auto
-        assert_eq!(mp5.modes, Modes { single: true, burst: true, auto: true });
-        assert_eq!(mp5k.modes, Modes { single: true, burst: false, auto: true });
+        let flags = |w: &Weapon| (w.modes.single, w.modes.burst, w.modes.auto);
+        assert_eq!(flags(&mp5), (true, true, true));
+        assert_eq!(flags(&mp5k), (true, false, true));
         // A gun with only the one sound for full auto has only that mode and no single shots
-        assert_eq!(m249.modes, Modes { single: false, burst: false, auto: true });
+        assert_eq!(flags(&m249), (false, false, true));
         assert_eq!((m249.sound.as_deref(), m249.auto_sound.as_deref()), (Some("C_mmgn1a.wav"), Some("C_mmgn1a.wav")));
         // The sounds are in order: single, burst, auto, its end, a magazine, a casing
         assert_eq!((mp5.sound.as_deref(), mp5.burst_sound.as_deref(), mp5.auto_sound.as_deref()), (Some("C_sbmp5s.wav"), Some("C_sbmp53.wav"), Some("C_sbmp5b.wav")));
@@ -329,23 +394,25 @@ mod tests {
         assert_eq!((psg1.zooms.clone(), psg1.scope_zooms()), (vec![6.0], vec![6.0]));
         assert_eq!(aws.scope_zooms(), [3.0, 12.0]);
         assert_eq!(m4.zooms, [1.25]);
-        assert!(m4.scope_zooms().is_empty() && mp5.scope_zooms().is_empty());
+        assert_eq!(m4.scope_zooms(), [1.25]);
+        assert_eq!(mp5.scope_zooms(), mp5.zooms);
     }
 
     #[test]
     fn the_kinds_of_weapon_have_their_own_reticles_modes_and_numbers() {
         let (Some(shotgun), Some(sniper), Some(pistol)) = (file("pw_shotgun.wpn"), file("pw_psg1.wpn"), file("sw_45.wpn")) else { return };
-        let single = Modes { single: true, ..Modes::default() };
+        let single = (true, false, false);
+        let flags = |w: &Weapon| (w.modes.single, w.modes.burst, w.modes.auto);
         // The M1 Super 90: a pump with seven shells, one shot at a time, and four pellets
-        assert_eq!((shotgun.magazine, shotgun.modes, shotgun.reticle.as_str(), shotgun.pellets), (7, single, "shotgun sight", 4));
+        assert_eq!((shotgun.magazine, flags(&shotgun), shotgun.reticle.as_str(), shotgun.pellets), (7, single, "shotgun sight", 4));
         assert_eq!(shotgun.cycle(), 0.8);
         // The PSG1: five rounds, single shots, the sniper's reticle, and the steadiest aim standing
-        assert_eq!((sniper.magazine, sniper.rate, sniper.modes, sniper.reticle.as_str()), (5, 1, single, "sniper sight"));
+        assert_eq!((sniper.magazine, sniper.rate, flags(&sniper), sniper.reticle.as_str()), (5, 1, single, "sniper sight"));
         assert_eq!(sniper.cycle(), 0.6);
         let (rifle, pistol_gun) = (file("pw_mp5.wpn").unwrap().gun.unwrap(), pistol.gun.unwrap());
         assert!(sniper.gun.unwrap().moving[0] < rifle.moving[0] && pistol_gun.moving[0] > rifle.moving[0]);
         // The .45: twelve rounds, single shots, the pistol's reticle
-        assert_eq!((pistol.magazine, pistol.modes, pistol.reticle.as_str()), (12, single, "pistol sight"));
+        assert_eq!((pistol.magazine, flags(&pistol), pistol.reticle.as_str()), (12, single, "pistol sight"));
         // The recoil bloom is each gun's own number
         assert_eq!(pistol_gun.recoil, 2.53);
     }
@@ -361,12 +428,55 @@ mod tests {
 
     #[test]
     fn the_modes_step_in_order_among_those_a_gun_has() {
-        let all = Modes { single: true, burst: true, auto: true };
+        let all = Modes { safety: true, single: true, burst: true, auto: true };
         assert_eq!((all.first(), all.next(Mode::Auto), all.next(Mode::Single), all.next(Mode::Burst)), (Mode::Auto, Mode::Single, Mode::Burst, Mode::Auto));
-        let two = Modes { single: true, burst: false, auto: true };
+        let two = Modes { safety: true, single: true, burst: false, auto: true };
         assert_eq!((two.next(Mode::Auto), two.next(Mode::Single)), (Mode::Single, Mode::Auto));
         let one = Modes { single: true, ..Modes::default() };
         assert_eq!((one.first(), one.next(Mode::Single)), (Mode::Single, Mode::Single));
+    }
+
+    /// A weapon file with the flags line `flags`
+    fn flagged(flags: &str) -> Weapon {
+        parse(&format!("ST_EQP_TEST\n\"inv.rsb\"\n\"act.rsb\"\n30\n800\n{flags}\n\"s.wav\"\n\"3.wav\"\n\"b.wav\"\n\"r.wav\"\n\"m.wav\"\n\"sh.wav\"\n\"subgun\"\n\"subgun\"\n\"subgun\"\n\"rsw_test.qob\"\n0.00\t-55.00\t11.00\n\"9mmP(FMJ)\"\n1.90\n2.41\n6.04\n8.62\n14.83\n0.75\n2.5\n1.37\n0.18\n1\n1.25\n0\n23\n\"original cross\"\n")).unwrap()
+    }
+
+    #[test]
+    fn the_first_flag_of_the_line_is_the_safety_and_a_gun_with_no_flag_has_it_only() {
+        let all = flagged("1\t1\t1\t1").modes;
+        assert_eq!((all.safety, all.single, all.burst, all.auto), (true, true, true, true));
+        let none = flagged("0\t1\t0\t1").modes;
+        assert_eq!((none.safety, none.single, none.burst, none.auto), (false, true, false, true));
+        let only = flagged("0\t0\t0\t0").modes;
+        assert_eq!((only.safety, only.single, only.burst, only.auto), (true, false, false, false));
+        assert_eq!(only.fastest(), Mode::Safety);
+    }
+
+    #[test]
+    fn the_key_steps_safety_single_burst_auto_and_skips_what_the_gun_lacks() {
+        let all = flagged("1\t1\t1\t1").modes;
+        let seen: Vec<Mode> = std::iter::successors(Some(Mode::Safety), |m| Some(all.cycle(*m))).take(6).collect();
+        assert_eq!(seen, [Mode::Safety, Mode::Single, Mode::Burst, Mode::Auto, Mode::Safety, Mode::Single]);
+        // No burst
+        let two = flagged("1\t1\t0\t1").modes;
+        assert_eq!((two.cycle(Mode::Safety), two.cycle(Mode::Single), two.cycle(Mode::Auto)), (Mode::Single, Mode::Auto, Mode::Safety));
+        // Safety only
+        let only = flagged("0\t0\t0\t0").modes;
+        assert_eq!(only.cycle(Mode::Safety), Mode::Safety);
+        // On a mode it lacks (the option's safety on a gun without the flag), the first press leaves it for good
+        let flagless = flagged("0\t1\t0\t1").modes;
+        assert_eq!((flagless.cycle(Mode::Safety), flagless.cycle(Mode::Single), flagless.cycle(Mode::Auto)), (Mode::Single, Mode::Auto, Mode::Single));
+    }
+
+    #[test]
+    fn the_brain_wants_auto_else_burst_else_single_and_a_snipe_shooter_single() {
+        let m = |f: &str| flagged(f).modes;
+        assert_eq!(m("1\t1\t1\t1").brain_wants(false), Mode::Auto);
+        assert_eq!(m("1\t1\t1\t0").brain_wants(false), Mode::Burst);
+        assert_eq!(m("1\t1\t0\t0").brain_wants(false), Mode::Single);
+        assert_eq!(m("1\t0\t0\t0").brain_wants(false), Mode::Single);
+        assert_eq!(m("1\t1\t1\t1").brain_wants(true), Mode::Single);
+        assert_eq!(m("1\t0\t1\t1").brain_wants(true), Mode::Auto);
     }
 
     #[test]
@@ -375,7 +485,7 @@ mod tests {
         if !plan.exists() || !Path::new("data/kit/pw_mp5sd.wpn").exists() {
             return;
         }
-        let start = crate::plan::read(plan).unwrap().start().unwrap();
+        let start = crate::plan::read(plan).unwrap().start(crate::plan::StartRule::Before).unwrap();
         let guns = read_kit(Path::new("data/kit"), &start.kits[start.place]);
         assert_eq!(guns.len(), 2);
         // The plan's six spare magazines of the primary and three of the secondary

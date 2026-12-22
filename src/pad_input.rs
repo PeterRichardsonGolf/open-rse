@@ -23,7 +23,15 @@ pub struct PadInput {
     #[cfg(feature = "pad")]
     advised: bool,
     mapper: Mapper,
+    // The pad as read by the last `poll`, for a user that wants the stick values themselves
+    state: Option<rogue_reborn::pad::PadState>,
     last: Option<std::time::Instant>,
+    // Whether the open pad's left stick has been read centred once (`pad::settle_stick`)
+    #[cfg(feature = "pad")]
+    settled: bool,
+    // Whether the stick's reading before it was centred has been printed for this pad
+    #[cfg(feature = "pad")]
+    noted: bool,
 }
 
 impl PadInput {
@@ -43,6 +51,11 @@ impl PadInput {
         let mut pad = PadInput::on();
         pad.mapper.cfg.timed = false;
         pad
+    }
+
+    /// Modern handling: the aim blend the stick's slowing is eased in with (none: it is whole at the press)
+    pub fn set_aim_ease(&mut self, blend: Option<f32>) {
+        self.mapper.aim_ease = blend;
     }
 
     /// What the pad did since the last call. `aiming`: +walk is held.
@@ -65,10 +78,24 @@ impl PadInput {
             }
             let Some(reader) = self.reader.as_mut() else { return Vec::new() };
             match reader.poll() {
-                Some(state) => return self.mapper.update(&state, dt, aiming),
+                Some(mut state) => {
+                    let (was, read) = (self.settled, (state.lx, state.ly));
+                    rogue_reborn::pad::settle_stick(&mut state, &mut self.settled, self.mapper.cfg.move_dead_zone);
+                    if !self.settled && !self.noted {
+                        self.noted = true;
+                        eprintln!("[pad] the left stick reads ({:.2}, {:.2}) before it was centred: not taken until it is", read.0, read.1);
+                    }
+                    if !was && self.settled && self.noted {
+                        eprintln!("[pad] the left stick is centred");
+                    }
+                    let out = self.mapper.update(&state, dt, aiming);
+                    self.state = Some(state);
+                    return out;
+                }
                 None => {
                     eprintln!("[pad] the pad is gone");
                     self.reader = None;
+                    self.state = None;
                     return self.mapper.release_all();
                 }
             }
@@ -78,6 +105,21 @@ impl PadInput {
             let _ = (dt, aiming);
             Vec::new()
         }
+    }
+
+    /// The pad as the last `poll` read it; none with no pad open
+    pub fn state(&self) -> Option<&rogue_reborn::pad::PadState> {
+        self.state.as_ref()
+    }
+
+    /// The pad tuning in use
+    pub fn cfg(&self) -> &MapperCfg {
+        &self.mapper.cfg
+    }
+
+    /// How far the left stick is pushed (see `Mapper::walk_push`)
+    pub fn walk_push(&self) -> u8 {
+        self.mapper.walk_push()
     }
 
     /// The player runs: a lean a stick click toggled goes, and the key-ups come back
@@ -91,6 +133,8 @@ impl PadInput {
             Ok(Some(pad)) => {
                 eprintln!("[pad] {} ({}), gyro: {}, trackpads: {}", pad.name, pad.kind.label(), pad.has_gyro, pad.touchpads);
                 self.reader = Some(pad);
+                self.settled = false;
+                self.noted = false;
             }
             Ok(None) => {
                 if !self.advised {
@@ -107,21 +151,27 @@ impl PadInput {
         }
     }
 
-    /// Whether the pad in use names its face buttons as a PlayStation pad does (cross, circle)
-    /// rather than A and B
-    pub fn playstation_labels(&self) -> bool {
+    /// How the pad in use prints its buttons: a Steam Controller (or Steam's virtual pad) has its
+    /// own, a DualSense names its face buttons cross, circle, and any other pad is an Xbox's
+    pub fn labels(&self) -> rogue_reborn::testrun_keys::PadLabels {
+        use rogue_reborn::testrun_keys::PadLabels;
         #[cfg(feature = "pad")]
         {
-            self.reader.as_ref().is_some_and(|r| r.kind == rogue_reborn::pad::detect::Kind::DualSense)
+            use rogue_reborn::pad::detect::Kind;
+            match self.reader.as_ref().map(|r| r.kind) {
+                Some(Kind::DualSense) => PadLabels::PlayStation,
+                Some(k) if k.is_steam_controller() || k == Kind::SteamVirtual => PadLabels::Steam,
+                _ => PadLabels::Xbox,
+            }
         }
         #[cfg(not(feature = "pad"))]
         {
-            false
+            PadLabels::Xbox
         }
     }
 
     /// The keys went to a new owner (the console, the lobby): the pad's held inputs are
-    /// forgotten, so that what it still holds is pressed again for the game
+    /// let go; a button still held counts again only once it is let go and pressed anew
     pub fn let_go(&mut self) {
         self.mapper.release_all();
     }

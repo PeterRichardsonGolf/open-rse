@@ -75,6 +75,17 @@ impl Input {
         self.name().starts_with("PAD_")
     }
 
+    /// A mouse button, the wheel, or a gesture of the forward side button
+    pub fn is_mouse(self) -> bool {
+        use Input::*;
+        matches!(self, Mouse1 | Mouse2 | Mouse3 | Mouse4 | Mouse5 | Mouse6 | Mouse7 | Mouse8 | WheelUp | WheelDown | Mouse5Tap | Mouse5Double | Mouse5Hold)
+    }
+
+    /// The left stick pushed past its threshold one way (a pad's stick read as keys)
+    pub fn is_stick(self) -> bool {
+        matches!(self, Input::PadLUp | Input::PadLDown | Input::PadLLeft | Input::PadLRight)
+    }
+
     pub fn from_name(name: &str) -> Option<Input> {
         Input::ALL.iter().copied().find(|i| i.name().eq_ignore_ascii_case(name))
     }
@@ -164,12 +175,34 @@ pub const DEFAULT_BINDS: &[&str] = &[
     // original's Toggle Night Vision); a tap of the aim button is the original's Toggle Sniper Mode
     "bind 4 item",
     "bind 5 nightvision",
-    "bind G detonate",
+    // The strip's pages: G the teams' maps, U the orders page. Setting off the charges has no key in
+    // the original's map, so it stays a command of ours, on O
+    "bind G \"actionbar maps\"",
+    "bind U \"actionbar orders\"",
+    "bind O detonate",
+    // The map: T shows it on the whole screen, or puts it back (the original's Toggle Map Fullscreen); the
+    // brackets zoom every map window in and out (Map Zoom In, Map Zoom Out); Backslash has each map window
+    // watch the next member of its team (Watch Next Member in Map). On the pad, holding the d-pad down
+    // opens and closes it
+    "bind T map",
+    "bind RIGHTBRACKET \"map zoomin\"",
+    "bind LEFTBRACKET \"map zoomout\"",
+    "bind BACKSLASH \"map watchnext\"",
     "bind F1 view",
+    // The over-the-shoulder camera (the setting cam3p_modern): P swaps the shoulder it sits over, and so does
+    // a click of the pad's right stick
+    "bind P \"toggle cam3p_left\"",
+    // The wheel steps the zoom, as in the shooters that zoom with it: up one step in, down one step out
+    "bind MWHEELUP \"zoom in\"",
+    "bind MWHEELDOWN \"zoom out\"",
+    // The 3D view's size steps (`viewsize bigger`, `viewsize smaller`) are ours and have no key until
+    // the player binds one
     "bind F \"squad hold\"",
     // The team's commands, on the keys of the original's map: Page Up and Page Down change the team,
     // F holds it (above), Z and V change its mode and speed, 7 asks for its status, J K L M give the
-    // go codes, / toggles follow, H and Y are hold control and sniper control, and the NumPad's
+    // go codes, / is the original's observer mode (Toggle Follow Mode in its key map), . is our
+    // team's follow-or-run-plan switch (a key the original leaves free), H and Y are hold control
+    // and sniper control, and the NumPad's
     // 1 2 3 7 8 9 are the room orders, which go where the player looks. Regroup is the pad's down
     // button, and `squad fallin` anywhere.
     "bind PAGEUP \"team prev\"",
@@ -181,15 +214,26 @@ pub const DEFAULT_BINDS: &[&str] = &[
     "bind K \"gocode b\"",
     "bind L \"gocode c\"",
     "bind M \"gocode d\"",
-    "bind SLASH \"team follow\"",
+    "bind SLASH \"team observe\"",
+    "bind PERIOD \"team follow\"",
     "bind H \"team holdcontrol\"",
     "bind Y \"team snipercontrol\"",
     "bind KP1 \"team flash\"",
     "bind KP2 \"team frag\"",
     "bind KP3 \"team breach\"",
     "bind KP7 \"team snipe\"",
+    // Not in the original: a Snipe post taken where the leader stands (the `snipe_anywhere` setting), on the NumPad's minus
+    "bind KPMINUS \"team snipehere\"",
     "bind KP8 \"team cover\"",
     "bind KP9 \"team defend\"",
+    // Not in the original: the team searches (the rooms joined by open doorways) on 4, carefully on
+    // 6, and stops on 0; the NumPad keys the original's map leaves free
+    "bind KP4 \"team search\"",
+    "bind KP6 \"team searchcareful\"",
+    "bind KP0 \"team searchstop\"",
+    // Not in the original: every team searches, sharing the level between them, on the NumPad's plus,
+    // which no binding uses (`team searchstop all` stops them; `team search red` sends one team)
+    "bind KPPLUS \"team search all\"",
     // Skip to the next waypoint (the original's Skip Destination, on N, which our map leaves free)
     "bind N \"team skip\"",
     // Not in the original: send the team to where the player looks
@@ -229,19 +273,23 @@ pub const DEFAULT_BINDS: &[&str] = &[
     "bind PAD_RB grenade",
     "bind PAD_RGRIP1 grenade",
     "bind PAD_VIEW view",
+    "bind PAD_R3 \"toggle cam3p_left\"",
     // The d-pad, one job for a tap and another for a hold. Up: the team's rules of engagement,
-    // and night vision. Down: team hold, and fall in (where a map would be). Left: sniper control,
+    // and night vision. Down: team hold, and the full map (fall in is LB's double tap). Left: sniper control,
     // and the previous team. Right: skip the waypoint, and the next team.
     "bind PAD_DUP \"team roe\"",
     "bind PAD_DUPHOLD nightvision",
     "bind PAD_DDOWN \"squad hold\"",
-    "bind PAD_DDOWNHOLD \"squad fallin\"",
+    "bind PAD_DDOWNHOLD map",
     "bind PAD_DLEFT \"team snipercontrol\"",
     "bind PAD_DLEFTHOLD \"team prev\"",
     "bind PAD_DRIGHT \"team skip\"",
     "bind PAD_DRIGHTHOLD \"team next\"",
     // The lower grips take over the next living teammate
     "bind PAD_LGRIP2 \"squad next\"",
+    // Search, until the command list has a row for it: the upper left grip (it is stopped by a fall
+    // in, LB's double tap, or a hold, the d-pad's down)
+    "bind PAD_LGRIP1 \"team search\"",
     "bind PAD_RGRIP2 \"squad next\"",
     // The mouse's forward side button has the same gestures as LB
     "bind MOUSE5TAP \"squad smart\"",
@@ -262,7 +310,7 @@ pub struct Preset {
 /// only moves keys.
 pub const PRESETS: &[Preset] = &[
     Preset { name: "original", about: "the built-in bindings: the original's key map", lines: &[] },
-    Preset { name: "tactical", about: "the keys and mouse buttons of an earlier squad shooter's default layout: WASD, the arrow's run, right mouse runs and Shift aims, R holds the team, Z reloads, F cycles the rules of engagement, T is sniper control, N skips the waypoint, Page Up and Page Down the next and previous team", lines: TACTICAL },
+    Preset { name: "tactical", about: "the keys and mouse buttons of an earlier squad shooter's default layout: WASD, the arrow's run, right mouse runs and Shift aims, R holds the team, Z reloads, F cycles the rules of engagement, T is sniper control, N skips the waypoint, Page Up and Page Down the next and previous team, 6 the full-screen map", lines: TACTICAL },
 ];
 
 /// What each key does there, for each action the layout has that this game has too; the keys the
@@ -292,7 +340,9 @@ const TACTICAL: &[&str] = &[
     // N skips the waypoint (also on N in the built-in bindings)
     "bind N \"team skip\"",
     // Keys the layout gives to what this game has not (the game stats, the map, voice chat and
-    // messages, all teams hold) go quiet, and what was on them moves to keys the layout leaves empty
+    // messages, all teams hold) go quiet, and what was on them moves to keys the layout leaves empty.
+    // G is the layout's map key, so the strip's maps page has no key here; O still sets off the charges.
+    // T stays sniper control, so the full-screen map moves to 6, which the layout leaves empty
     "unbind TAB",
     "unbind G",
     "unbind H",
@@ -302,6 +352,7 @@ const TACTICAL: &[&str] = &[
     "bind I \"team speed\"",
     "bind P \"team holdcontrol\"",
     "bind KP5 \"squad go\"",
+    "bind 6 map",
 ];
 
 /// Which actions are held. Each key holds at most one action, and scripts hold actions

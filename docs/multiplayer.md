@@ -48,6 +48,9 @@ round when everyone is ready. See [Lobby](#lobby-done) for the lobby.
   (`--base-pair N`, or one the seed picks). `--side blue|gold` on `rr` and `rrbot` asks for a
   side. A player goes to the smaller side if theirs has more.
 - Friendly fire is on, as in competitive play. `--no-friendly-fire` turns it off.
+- Our additions to the original's rules start off: `--climb` (the use key pulls a player onto a
+  ledge), `--lean-move` (walking while leaning) and `--smoke-cloud` (a smoke grenade's cloud)
+  turn each on for everyone.
 - `--rounds` plays in rounds with one life each: Team Survival with `--teams`, last one standing
   without. `--round-time SECONDS` sets the length (3 minutes by default, 0 for no limit).
 - `--name` on `rr` and `rrbot` asks for a name. Without one a player is "PLAYER n".
@@ -569,6 +572,9 @@ results screen (debrief), then the lobby again.
   base's next place, and a respawn, where allowed, is in their own base.
 - **Friendly fire** (`Setup::friendly_fire`, `rrsrv --no-friendly-fire`): on by default. Off,
   neither bullets nor grenades hurt one's own side; one's own grenade still hurts oneself.
+- **Additions** (`Setup::climb`, `lean_move`, `smoke_cloud`; `rrsrv --climb --lean-move
+  --smoke-cloud`): off by default, as the original has none of them. The setup carries them, so
+  every client predicts with the server's rules.
 - **The setup** carries the bases' starting places and each side's uniform, so every client,
   and a recording played back, has them. `rrsrv --teams` starts a team game, from
   `--base-pair N` or a pair the seed picks.
@@ -678,7 +684,8 @@ place, look and stance, and a dead player's input does nothing on the server.
 `rr --host` starts a Team Survival game and joins it as the host. It takes `--level` (or
 `--map` or `--demo`), `--port`, `--round-time`, `--base-pair`, `--seed`, `--no-friendly-fire`
 and `--max-players` (8 unless given), and passes them to an `rrsrv` it starts beside itself
-(`net::host`). `scripts/team-test.sh --host` does the same with seven bots.
+(`net::host`). The host's own `climb`, `lean_move` and `smoke_cloud` settings (its saved config,
+or `--exec` lines) go with them; changed during the game, they apply from the next game it hosts. `scripts/team-test.sh --host` does the same with seven bots.
 
 - **The screen** (`lobby.rs`) shows in the lobby and the countdown, in place of the level. It
   is laid out after the original's session screen, with its fonts and art (`ui`), on a 640 x

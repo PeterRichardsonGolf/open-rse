@@ -251,6 +251,23 @@ fn a_snapshot_too_big_for_a_datagram_reaches_the_clients_in_parts() {
     assert!(seen.iter().all(|&n| n + 5 >= most), "{most} grenades at most, but the clients saw {seen:?}");
 }
 
+/// A server's tape holds the rule flags of the server's own game, not the defaults: a server started with men passing
+/// each other off records it off, and one with it on records it on
+#[test]
+fn a_server_tape_takes_its_rule_flags_from_the_servers_game() {
+    for on in [false, true] {
+        let mut game = Game::with_setup(Conditions::poor(), team_setup());
+        game.server.sim.human_collision = on;
+        game.server.sim.fire_select = !on;
+        game.server.record();
+        let tape = game.server.recording().unwrap();
+        assert_eq!(tape.flags.has(crate::recording::RuleFlags::HUMAN_COLLISION), on);
+        assert_eq!(tape.start().unwrap().human_collision, on);
+        assert_eq!(tape.flags.has(crate::recording::RuleFlags::FIRE_SELECTION), !on);
+        assert_eq!(tape.start().unwrap().fire_select, !on);
+    }
+}
+
 /// A match on a poor connection with players coming and going, recorded by the server and by
 /// one of the players
 fn recorded_match() -> (Game, usize) {
@@ -316,6 +333,11 @@ fn a_player_records_what_they_saw_and_it_plays_back_the_same() {
     assert!(size < 16000.0, "{size:.0} bytes a second");
     assert_eq!(back, rec);
     assert_eq!(back.marks.len(), 1);
+    // One from before the doors' aims were sent holds snapshots this build cannot read: refused
+    let mut older = rec.to_bytes();
+    assert_eq!(&older[..8], b"RRCLNT\0\x0c");
+    older[7] = 8;
+    assert!(ClientRecording::from_bytes(&older).is_err());
     let mut frames = Vec::new();
     let sim = back.replay(|_, frame, _, _| frames.push(frame.clone())).unwrap();
     assert_eq!(sim.checksum(), p.sim.as_ref().unwrap().checksum());
@@ -676,4 +698,230 @@ fn bots_fight_only_the_other_side() {
         .filter_map(|e| match *e { Event::Kill { killer: Some(k), victim, .. } => Some((k, victim)), _ => None }).collect();
     assert!(!kills.is_empty(), "nobody was killed");
     assert!(kills.iter().all(|&(k, v)| side(k) != side(v)), "{kills:?}");
+}
+
+/// A client tape from before a body walked against the walls of its own rooms was checked with the old checksum: it replays with
+/// that rule off, and one written now with it on; each keeps its own format when written again
+#[test]
+fn a_client_tape_of_the_old_format_replays_without_the_body_rooms_rule() {
+    let (game, watcher) = recorded_match();
+    let p = &game.peers[watcher];
+    let rec = p.recorder.as_ref().unwrap().recording(p.sim.as_ref().unwrap());
+    assert_eq!(rec.version, 12);
+    let new = ClientRecording::from_bytes(&rec.to_bytes()).unwrap();
+    assert!(new.replay(|_, _, _, _| {}).unwrap().body_rooms, "a tape made now keeps the rule");
+    // The same tape as the writer of an older format made it: the rule flags (format 11) follow the build
+    let as_format = |magic: u8| {
+        let mut bytes = rec.to_bytes();
+        let at = 8 + 2 + rec.build.len();
+        bytes.drain(at..at + 4);
+        bytes[7] = magic;
+        bytes
+    };
+    let old = ClientRecording::from_bytes(&as_format(9)).unwrap();
+    assert_eq!(old.version, 9);
+    assert_eq!(&old.to_bytes()[..8], b"RRCLNT\0\x09", "written again as the old format");
+    assert!(!old.replay(|_, _, _, _| {}).unwrap().body_rooms, "an old tape replays with the rule off");
+}
+
+/// A client tape holds the rule flags of the client's own game from format 11; one of format 9 or 10 has none, so its game is built
+/// with the fire mode and men passing each other off, as the tapes before them were played
+#[test]
+fn a_client_tape_takes_its_rule_flags_from_the_clients_game_and_formats_9_and_10_have_none() {
+    use crate::recording::RuleFlags;
+    let (game, watcher) = recorded_match();
+    let p = &game.peers[watcher];
+    let live = p.sim.as_ref().unwrap();
+    assert!(live.fire_select && live.human_collision, "the game under test has the rules");
+    let rec = p.recorder.as_ref().unwrap().recording(live);
+    assert_eq!(rec.flags.bits(), RuleFlags::HUMAN_COLLISION | RuleFlags::FIRE_SELECTION | RuleFlags::GUN_HANDLING | RuleFlags::TERRORIST_PACE | RuleFlags::TAP_GROWTH | RuleFlags::BULLET_SIGHT | RuleFlags::SOUND_LAYERS);
+    let back = ClientRecording::from_bytes(&rec.to_bytes()).unwrap();
+    assert_eq!(back.flags, rec.flags);
+    let sim = back.replay(|_, _, _, _| {}).unwrap();
+    assert!(sim.fire_select && sim.human_collision);
+    // A tape with the bit clear replays with the rule off
+    let clear = ClientRecording { flags: RuleFlags::from_bits(RuleFlags::HUMAN_COLLISION).unwrap(), ..rec.clone() };
+    assert!(!ClientRecording::from_bytes(&clear.to_bytes()).unwrap().flags.has(RuleFlags::FIRE_SELECTION));
+    // An old format reads as no flags
+    for magic in [9u8, 10] {
+        let mut bytes = rec.to_bytes();
+        let at = 8 + 2 + rec.build.len();
+        bytes.drain(at..at + 4);
+        bytes[7] = magic;
+        let old = ClientRecording::from_bytes(&bytes).unwrap();
+        assert_eq!((old.version, old.flags.bits()), (magic, 0));
+        let sim = old.replay(|_, _, _, _| {}).unwrap();
+        assert!(!sim.fire_select && !sim.human_collision, "format {magic}");
+    }
+    // A bit this build does not know is refused
+    let mut unknown = rec.to_bytes();
+    let at = 8 + 2 + rec.build.len();
+    unknown[at..at + 4].copy_from_slice(&(3u32 | 1 << 20).to_le_bytes());
+    assert!(ClientRecording::from_bytes(&unknown).is_err());
+}
+
+/// A client tape replays with gun handling by its own bit 3, as a server tape does: the live setup has it on, so a tape of format 9 or 10, which has
+/// no flags, and one of format 11 with the bit clear must have it taken off
+#[test]
+fn a_client_tape_replays_with_gun_handling_only_by_its_bit_review() {
+    use crate::recording::RuleFlags;
+    let (game, watcher) = recorded_match();
+    let p = &game.peers[watcher];
+    let live = p.sim.as_ref().unwrap();
+    assert!(live.gun_handling, "the game under test has the rule");
+    let rec = p.recorder.as_ref().unwrap().recording(live);
+    assert!(rec.flags.has(RuleFlags::GUN_HANDLING));
+    assert!(rec.replay(|_, _, _, _| {}).unwrap().gun_handling);
+    let clear = ClientRecording { flags: RuleFlags::from_bits(RuleFlags::HUMAN_COLLISION | RuleFlags::FIRE_SELECTION).unwrap(), ..rec.clone() };
+    assert!(!clear.replay(|_, _, _, _| {}).unwrap().gun_handling, "format 11 with bit 3 clear");
+    for magic in [9u8, 10] {
+        let mut bytes = rec.to_bytes();
+        let at = 8 + 2 + rec.build.len();
+        bytes.drain(at..at + 4);
+        bytes[7] = magic;
+        let old = ClientRecording::from_bytes(&bytes).unwrap();
+        assert!(!old.replay(|_, _, _, _| {}).unwrap().gun_handling, "format {magic}");
+    }
+}
+
+/// A tape of format 11 made before protocol 33 holds the server's messages stamped 32: a replay reads them (a live client does not)
+#[test]
+fn a_format_11_tape_with_protocol_32_messages_replays_review() {
+    let (game, watcher) = recorded_match();
+    let p = &game.peers[watcher];
+    let mut rec = p.recorder.as_ref().unwrap().recording(p.sim.as_ref().unwrap());
+    assert_eq!(rec.version, 12);
+    let mut stamped = 0;
+    for step in &mut rec.steps {
+        for packet in &mut step.received {
+            if packet.len() > 2 {
+                packet[2] = 32;
+                stamped += 1;
+            }
+        }
+    }
+    assert!(stamped > 0, "the tape holds messages");
+    assert!(rec.replay(|_, _, _, _| {}).is_ok(), "a replay reads the protocol before");
+}
+
+/// A tape of format 10 with a saved lobby call (Ready) holds the call as a packet of the protocol before the fire mode was sent: the
+/// file reads, and a live server would still refuse that packet
+#[test]
+fn a_client_tape_of_format_10_with_a_lobby_call_of_protocol_31_loads() {
+    use crate::net::proto::{LobbyCommand, ToServer};
+    let (game, watcher) = recorded_match();
+    let p = &game.peers[watcher];
+    let mut rec = p.recorder.as_ref().unwrap().recording(p.sim.as_ref().unwrap());
+    rec.steps.push(crate::net::record::Step { now: 1.0e6, call: crate::net::record::Call::Lobby(LobbyCommand::Ready(true)), received: Vec::new() });
+    let mut bytes = rec.to_bytes();
+    // As the writer of format 10 made it: no flags, and the call's packet in protocol 31
+    let at = 8 + 2 + rec.build.len();
+    bytes.drain(at..at + 4);
+    bytes[7] = 10;
+    let packet = ToServer::Lobby { token: 0, seq: 0, generation: 0, command: LobbyCommand::Ready(true) }.encode();
+    let mut old = packet.clone();
+    old[2] = 31;
+    let place = bytes.windows(packet.len()).position(|w| w == &packet[..]).expect("the call's packet is in the file");
+    bytes[place..place + packet.len()].copy_from_slice(&old);
+    assert!(ToServer::decode(&old).is_err(), "the packet is the old protocol's");
+    let back = ClientRecording::from_bytes(&bytes).expect("the tape loads");
+    assert_eq!((back.version, back.flags.bits()), (10, 0));
+    assert!(matches!(back.steps.last().map(|s| &s.call), Some(crate::net::record::Call::Lobby(LobbyCommand::Ready(true)))));
+}
+
+/// A tape of format 11 or 10 read and written again keeps no newer protocol's lobby call under its old header: format 11 comes out as
+/// the current format (its rules and messages read the same), format 10 keeps its format with the call's packet in protocol 31
+#[test]
+fn an_old_client_tape_written_again_holds_no_lobby_call_of_a_newer_protocol_than_its_format() {
+    use crate::net::proto::{LobbyCommand, ToServer};
+    let (game, watcher) = recorded_match();
+    let p = &game.peers[watcher];
+    let mut rec = p.recorder.as_ref().unwrap().recording(p.sim.as_ref().unwrap());
+    rec.steps.push(crate::net::record::Step { now: 1.0e6, call: crate::net::record::Call::Lobby(LobbyCommand::Ready(true)), received: Vec::new() });
+    let packet = ToServer::Lobby { token: 0, seq: 0, generation: 0, command: LobbyCommand::Ready(true) }.encode();
+    let with_packet_of = |bytes: &mut Vec<u8>, protocol: u8| {
+        let mut old = packet.clone();
+        old[2] = protocol;
+        let place = bytes.windows(packet.len()).position(|w| w == &packet[..]).expect("the call's packet is in the file");
+        bytes[place..place + packet.len()].copy_from_slice(&old);
+        old
+    };
+    // Format 11, the call in protocol 32
+    let mut bytes = rec.to_bytes();
+    bytes[7] = 11;
+    with_packet_of(&mut bytes, 32);
+    let back = ClientRecording::from_bytes(&bytes).unwrap();
+    assert_eq!(back.version, 11);
+    let again = back.to_bytes();
+    assert_eq!(again[7], 12, "written as the current format");
+    assert!(again.windows(packet.len()).any(|w| w == &packet[..]), "its call in the current protocol");
+    assert_eq!(ClientRecording::from_bytes(&again).unwrap().version, 12);
+    // Format 10, the call in protocol 31
+    let mut bytes = rec.to_bytes();
+    let at = 8 + 2 + rec.build.len();
+    bytes.drain(at..at + 4);
+    bytes[7] = 10;
+    let old = with_packet_of(&mut bytes, 31);
+    let back = ClientRecording::from_bytes(&bytes).unwrap();
+    let again = back.to_bytes();
+    assert_eq!(again[7], 10);
+    assert!(again.windows(old.len()).any(|w| w == &old[..]), "its call in protocol 31, as it was");
+    assert!(!again.windows(packet.len()).any(|w| w == &packet[..]));
+}
+
+/// Why the old client tapes need the rule off: with a body in the game, the rule changes the checksum from the first tick, before
+/// anything has moved
+#[test]
+fn with_a_body_in_the_game_the_body_rooms_rule_changes_the_checksum_from_the_start() {
+    let (map, mission) = ("data/map/CR02/cr02.map", "data/mission/CR02_ASLMed.mdf");
+    if !std::path::Path::new(map).exists() || !std::path::Path::new(mission).exists() {
+        return;
+    }
+    let setup = crate::net::proto::Setup { map: map.to_string(), mission: Some(mission.to_string()), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), ..crate::net::lab::demo_setup() };
+    let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+    sim.add_player([30310.0, 32803.0, 35990.0]).unwrap();
+    sim.tick(&[Input::default()], TICK);
+    assert!(!sim.npcs.is_empty(), "the mission put no one in the game");
+    let on = sim.checksum();
+    sim.body_rooms = false;
+    assert_ne!(on, sim.checksum());
+}
+
+/// Two real tapes, recorded by a build from before a body walked against the walls of its own rooms (a client tape of format 9 and
+/// a server tape of format 13), on CR02 with a body in the game: they replay exactly on this code. Kept in `data/golden-tapes`
+/// (git-ignored, like the game's data). A run given the game data (RR_DATA set) must have both: one missing fails the test;
+/// only with no game data does the test say SKIPPED and pass
+#[test]
+fn real_tapes_made_before_the_body_rooms_rule_replay_exactly_on_this_code() {
+    let dir = std::path::Path::new("data/golden-tapes");
+    let (client, server) = (dir.join("client-v9.rrc"), dir.join("server-v13.rrs"));
+    if !client.is_file() || !server.is_file() {
+        assert!(std::env::var_os("RR_DATA").is_none(), "RR_DATA is set and data/golden-tapes lacks client-v9.rrc or server-v13.rrs: record them with a build of fba7b2d");
+        eprintln!("SKIPPED: no game data (RR_DATA unset) and no old tapes in data/golden-tapes (client-v9.rrc, server-v13.rrs)");
+        return;
+    }
+    let rec = ClientRecording::from_bytes(&std::fs::read(&client).unwrap()).unwrap();
+    assert_eq!(rec.version, 9);
+    let sim = rec.replay(|_, _, _, _| {}).expect("the old client tape no longer replays exactly");
+    assert!(!sim.body_rooms, "an old tape replays with the rule off");
+    assert!(!sim.npcs.is_empty(), "a body was in the game");
+    let rec = ServerRecording::from_bytes(&std::fs::read(&server).unwrap()).unwrap();
+    assert_eq!(rec.version, 13);
+    rec.replay().expect("the old server tape no longer replays exactly");
+
+    // The negative control: with the rule forced on, the same tapes stop matching at their first checksum (it is the format
+    // number that turns the rule off, and nothing else about the newer format makes them fail)
+    let desync = |e: anyhow::Error| *e.downcast_ref::<crate::recording::Desync>().unwrap_or_else(|| panic!("not a checksum desync: {e:#}"));
+    let mut forced = std::fs::read(&client).unwrap();
+    forced[7] = 10;
+    let on = ClientRecording::from_bytes(&forced).unwrap();
+    let first = on.checks.first().expect("the client tape has checksums").0;
+    let d = desync(on.replay(|_, _, _, _| {}).err().expect("the old client tape replayed with the rule on: the tape does not test it"));
+    assert_eq!(d.tick, first, "the client tape stopped matching at tick {}, not at its first checksum", d.tick);
+    let mut forced = std::fs::read(&server).unwrap();
+    forced[7] = 14;
+    let on = ServerRecording::from_bytes(&forced).unwrap();
+    let first = on.checks.first().expect("the server tape has checksums").0;
+    let d = desync(on.replay().err().expect("the old server tape replayed with the rule on: the tape does not test it"));
+    assert_eq!(d.tick, first, "the server tape stopped matching at tick {}, not at its first checksum", d.tick);
 }

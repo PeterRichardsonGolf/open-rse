@@ -12,15 +12,30 @@ pub const NPC_OWNERS: usize = 1000;
 #[derive(Default)]
 pub struct Scene {
     pub decals: Vec<impact::Decal>,
+    // How many bullet holes the level keeps (the bullet_holes setting, read when the mission
+    // starts); 0 until it is set, which means the original's number
+    pub hole_cap: usize,
     // The pools of blood under the corpses
     pub pools: rogue_reborn::blood::Pools,
+    // The same under the players' own fallen bodies, by player slot
+    pub player_pools: rogue_reborn::blood::Pools,
+    // The gunshot wounds on the bodies, by character
+    pub wounds: rogue_reborn::wound::Wounds,
     pub effects: impact::Effects,
     pub blast_lights: Vec<blastlight::BlastLight>,
+    // The original's light patches of blasts (FX_spotlight), drawn whatever the settings
+    pub spotlights: Vec<blastlight::BlastLight>,
     // The shards of broken glass fall for a moment afterwards
     pub fractures: Vec<glass::Fracture>,
     pub player_flashes: Flashes,
     pub npc_flashes: Flashes,
     pub casings: casings::Casings,
+    // Rain or snow, read from the mission at the first frame, and what it is drawn with
+    pub weather: rogue_reborn::weather::Weather,
+    pub weather_art: Option<crate::render::weather::WeatherArt>,
+    // The footprints men leave in snow, and the models they are drawn with
+    pub prints: rogue_reborn::footprint::Prints,
+    pub footprint_art: Option<crate::render::footprints::FootprintArt>,
     // The rounds fired since the guns were last drawn, by owner: the casings they owe
     pub casing_pending: HashMap<usize, u32>,
     pub remote_anim: Animators,
@@ -34,4 +49,128 @@ pub struct Scene {
     pub arms: crate::render::arms::ArmsRender,
     // The characters' foot shadows (see render/shadows.rs)
     pub shadows: crate::render::shadows::Shadows,
+}
+
+impl Scene {
+    /// The scene for the level started over (a test run's next card on the same level): as a
+    /// fresh load has it, so nothing of the last scene stays on screen. Only what the drawing
+    /// loaded once to use again is kept: the shadows' picture and the first-person arms' models
+    /// and pictures. Anything else, a field added later too, starts as its default.
+    pub fn restart(&mut self) {
+        let mut fresh = Scene { shadows: std::mem::take(&mut self.shadows).restart(), hole_cap: self.hole_cap, weather_art: self.weather_art.take(), footprint_art: self.footprint_art.take(), ..Scene::default() };
+        #[cfg(feature = "viewmodel")]
+        std::mem::swap(&mut fresh.arms, &mut self.arms);
+        *self = fresh;
+    }
+
+    /// The bodies the players' own pools lie under, by slot, so a pool lasts as long as the body
+    /// drawn over it: the body of a player who is down (`down`), else their body still drawn
+    /// where they fell (`corpses`, which keeps it after they come back), in its uniform
+    /// (`worn`), else none (a standing body, which has no pool). A new fall while the last body
+    /// is still drawn replaces that body, so for that frame the slot stands and the old pool goes.
+    pub fn player_falls(&self, slots: usize, down: impl Fn(usize) -> Option<Npc>, worn: impl Fn(usize) -> Option<usize>) -> Vec<Npc> {
+        let fall_start = |body: &Npc| match body.health.state {
+            rogue_reborn::combat::NpcState::Dead { start, .. } => Some(start),
+            _ => None,
+        };
+        (0..slots).map(|slot| {
+            let kept = self.corpses.get(&slot).map(|(_, body)| body);
+            match (down(slot), kept) {
+                (Some(body), Some(kept)) if fall_start(&body) != fall_start(kept) => Npc::default(),
+                (Some(body), _) => body,
+                (None, Some(kept)) => Npc { body: worn(slot), ..kept.clone() },
+                (None, None) => Npc::default(),
+            }
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rogue_reborn::blood::{Pool, Pools};
+
+    #[test]
+    fn a_players_pool_stays_under_their_body_for_as_long_as_it_is_drawn() {
+        let fell = |at: f32, start: f32| {
+            let mut body = Npc { pos: [at, 0.0, 0.0], ..Npc::default() };
+            body.health.state = rogue_reborn::combat::NpcState::Dead { motion: "thdu_1", start };
+            body.health.zone = 5;
+            body
+        };
+        let mut scene = Scene::default();
+        let lay = |scene: &mut Scene, down: Option<Npc>, now: f32| {
+            let falls = scene.player_falls(1, |_| down.clone(), |_| Some(4));
+            scene.player_pools.update(&falls, now, true, 1.0, &|_| Some(30.0), &|_, _, _| None);
+        };
+        // Down, and the fall over: the pool is laid
+        let first = fell(0.0, 1.0);
+        lay(&mut scene, Some(first.clone()), 5.0);
+        assert_eq!(scene.player_pools.pools.len(), 1, "the pool under the fallen body");
+        // The body is drawn where they fell (as the drawing keeps it, without its uniform)
+        scene.corpses.insert(0, (1.0, Npc { body: None, ..first }));
+        // They come back somewhere else: the body still lies there, and so does its pool
+        lay(&mut scene, None, 6.0);
+        assert_eq!(scene.player_pools.pools.len(), 1, "the pool stays while the body is drawn");
+        assert_eq!(scene.player_falls(1, |_| None, |_| Some(4))[0].body, Some(4), "the kept body in its uniform");
+        // They fall again elsewhere: the new body takes the old one's place, and the pool goes with it
+        let second = fell(500.0, 7.0);
+        lay(&mut scene, Some(second.clone()), 7.0);
+        assert!(scene.player_pools.pools.is_empty(), "the old body's pool goes with it");
+        scene.corpses.insert(0, (7.0, Npc { body: None, ..second.clone() }));
+        lay(&mut scene, Some(second), 9.0);
+        assert_eq!(scene.player_pools.pools.len(), 1, "the new body's pool");
+        assert!(scene.player_pools.pools[0].pos[0] > 400.0, "under the new body");
+        // The body is no longer drawn (a new round, or its time is up): its pool goes
+        scene.corpses.clear();
+        lay(&mut scene, None, 10.0);
+        assert!(scene.player_pools.pools.is_empty());
+    }
+
+    #[test]
+    fn a_restarted_scene_keeps_nothing_of_the_last() {
+        let mut scene = Scene::default();
+        let up = [0.0, 1.0, 0.0];
+        scene.decals.push(impact::Decal::wound([0.0; 3], up));
+        let pool = Pool { pos: [0.0; 3], radius: 10.0, born: 1.0, npc: 0 };
+        scene.pools.pools.push(pool);
+        scene.player_pools.pools.push(pool);
+        scene.wounds.add(0, Vec::new());
+        scene.wounds.track([(true, 0.0)].into_iter());
+        scene.effects.impact(impact::Surface::Concrete, [0.0; 3], up, [0.0, -1.0, 0.0], 3);
+        scene.blast_lights.push(blastlight::BlastLight::spotlight([0.0; 3], &[], 1.0, 1.0));
+        scene.spotlights.push(blastlight::BlastLight::spotlight([0.0; 3], &[], 1.0, 1.0));
+        scene.fractures.push(glass::Fracture { material: 0, opacity: 1.0, shards: Vec::new(), flecks: Vec::new() });
+        scene.player_flashes.shows(0, 1.0, 1.0);
+        scene.npc_flashes.shows(0, 1.0, 1.0);
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        scene.casings.eject(&identity, &identity, &casings::Ejector { port: [0.0; 3], length: 1.0 }, 0, 1.0);
+        scene.casing_pending.insert(0, 3);
+        scene.remote_anim.update(1, [0.0; 3], 0.0, 0.1, rogue_reborn::net::animation::Doing::default(), |_| 30.0, 1.0, 1.0);
+        scene.bodies.insert(0, BodyState::default());
+        scene.corpses.insert(0, (1.0, Npc::default()));
+        scene.shadows.remember(0);
+        // Each of them is there to be cleared
+        assert!(!scene.effects.particles.is_empty() && !scene.casings.is_empty() && !scene.remote_anim.is_empty());
+        assert!(!scene.player_flashes.is_empty() && scene.shadows.remembered() == 1);
+        scene.restart();
+        let none = format!("{:?}", Pools::default());
+        let empty = |what: &str, cleared: bool| assert!(cleared, "{what} stayed from the last scene");
+        empty("decals", scene.decals.is_empty());
+        empty("pools", format!("{:?}", scene.pools) == none);
+        empty("player pools", format!("{:?}", scene.player_pools) == none);
+        empty("wounds", format!("{:?}", scene.wounds) == format!("{:?}", rogue_reborn::wound::Wounds::default()));
+        empty("particles", scene.effects.particles.is_empty() && scene.effects.puffs.is_empty());
+        empty("blast lights", scene.blast_lights.is_empty());
+        empty("spotlights", scene.spotlights.is_empty());
+        empty("glass", scene.fractures.is_empty());
+        empty("player flashes", scene.player_flashes.is_empty());
+        empty("character flashes", scene.npc_flashes.is_empty());
+        empty("casings", scene.casings.is_empty());
+        empty("casings owed", scene.casing_pending.is_empty());
+        empty("other players' animation", scene.remote_anim.is_empty());
+        empty("bodies", scene.bodies.is_empty());
+        empty("corpses", scene.corpses.is_empty());
+        empty("shadow steps", scene.shadows.remembered() == 0);
+    }
 }

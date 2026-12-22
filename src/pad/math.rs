@@ -28,6 +28,18 @@ pub fn shape_stick(x: f32, y: f32, dz: f32, exponent: f32) -> (f32, f32) {
     (x * k, y * k)
 }
 
+/// How far the left stick is pushed, as the whole steps the sim takes (1 up to
+/// `STICK_STEPS`, the most), so that the game sees the same number whoever plays it: the stick's
+/// magnitude `m` (0..=1, past its dead zone) through the response curve and rounded up. A stick
+/// at rest is 0.
+pub fn push_steps(m: f32, exponent: f32) -> u8 {
+    use crate::sim::movement::STICK_STEPS;
+    if m <= f32::EPSILON {
+        return 0;
+    }
+    ((response(m, exponent) * STICK_STEPS as f32).ceil() as u8).clamp(1, STICK_STEPS)
+}
+
 /// A key held by an analog value, with hysteresis so jitter at the threshold cannot chatter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Hysteresis {
@@ -111,6 +123,26 @@ mod tests {
         assert_eq!(x, 0.0);
         assert!((y + 1.0).abs() < 1e-6);
         assert_eq!(shape_stick(0.05, 0.05, 0.1, 2.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_push_is_whole_steps_from_one_to_the_most() {
+        use crate::sim::movement::STICK_STEPS;
+        assert_eq!(push_steps(0.0, 1.0), 0);
+        assert_eq!(push_steps(0.001, 1.0), 1);
+        assert_eq!(push_steps(1.0, 1.0), STICK_STEPS);
+        assert_eq!(push_steps(1.5, 1.0), STICK_STEPS);
+        // The same push gives the same step, and a harder push never a lower one
+        let mut last = 0;
+        for k in 0..=100 {
+            let m = k as f32 / 100.0;
+            let s = push_steps(m, 1.5);
+            assert_eq!(s, push_steps(m, 1.5));
+            assert!(s >= last, "{m}");
+            last = s;
+        }
+        // The curve is gentle near the centre: half a push is less than half the steps
+        assert!(push_steps(0.5, 1.5) < push_steps(0.5, 1.0));
     }
 
     #[test]

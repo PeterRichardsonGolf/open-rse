@@ -31,9 +31,11 @@ impl Camera {
 // The listener for positional sounds, in map space (camera space has Z flipped)
 pub fn listener_of(camera: &Camera) -> sound::Listener {
     let r = camera.get_right();
+    let f = camera.get_forward();
     sound::Listener {
         pos: [camera.position[0], camera.position[1], -camera.position[2]],
         right: [r[0], r[1], -r[2]],
+        forward: [f[0], f[1], -f[2]],
     }
 }
 

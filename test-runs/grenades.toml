@@ -8,16 +8,19 @@ feature = "Grenades by the kit"
 # mouse button to wind up, let go to throw: the fuse is 3 seconds. With no plan and no `gear`, key 3
 # takes out frag grenades (the original's grenade model, not the smoke canister it once showed).
 # Blasts follow the game's explosion chart (kit/ecm.txt): a roll per sample point, so a frag by a terrorist
-# mostly kills but not always. The `smoke_cloud` console setting (on by default) gives smoke a cloud; `smoke_cloud 0` makes it go off as a frag.
+# mostly kills but not always. The `smoke_cloud` console setting (off by default; the cards that need it turn it on) gives smoke a cloud; `smoke_cloud 0` makes it go off as a frag.
+# The cards that judge the original's look turn our additions off for the scene (`fx_extras`, `dynamic_blast_light`;
+# `blast_whiteout`, the white-out and ringing after a blast near you, is off by default). Only a flashbang looked at
+# with nothing in the way leaves the blue afterimage; the just-thrown cards turn the arms (`viewmodel_arms`) on.
 
 [[test]]
 id = "cycle-types"
-rev = 2
+rev = 4
 title = "{key:grenade} again steps to the next kind"
 check = ["Flashbang (FLASHBANG: 3), then {key:grenade}: frag (2)", "Throw one: that kind's count drops, the other keeps its own"]
+covers = ["src/grenade.rs", "src/binds.rs", "src/hud_modern.rs"]
 level = "rm05"
 free_play = true
-keep_level = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear mixed", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.6", "key 3 down", "wait 0.1", "key 3 up", "wait 1"]
 
 [[test]]
@@ -26,40 +29,44 @@ rev = 3
 team = 0
 title = "A flashbang stuns a terrorist, he lives"
 check = ["The flashbang goes off by him: a flash and a bang", "He crouches blind 4 s (it is behind him), then fights"]
+covers = ["src/grenade.rs", "src/sim/terrorist.rs", "src/flash.rs"]
 level = "rm05"
 free_play = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console gear flash", "god on", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.8", "key MOUSE1 up", "wait 4"]
 
 [[test]]
 id = "flashbang-blinds-you"
-rev = 3
-title = "A flashbang ahead: dark, with a blue afterimage"
-check = ["It goes off a few metres ahead: the view goes dark", "Soft blue blobs where it was, fading to yellow"]
+rev = 7
+title = "A flashbang ahead: afterimage for 30 s"
+check = ["All white for a blink, then the burst and soot", "Looked at: a blue blob where it was, fading to yellow"]
+covers = ["src/flash.rs", "src/view.rs", "src/overlay.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
-steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 8"]
+steps = ["terrorists none", "console fx_extras 0", "console dynamic_blast_light 0", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 8"]
 
 [[test]]
 id = "flashbang-behind-you"
-rev = 1
-title = "A flashbang you are not looking at: a short wash"
-check = ["You turn away before it goes off: a brief pale wash", "No dark and no blue afterimage; the ringing stays"]
+rev = 3
+title = "Flash wash on: a flashbang you are not looking at"
+check = ["You turn away before it goes off: a brief pale wash", "No dark; none of the blue blob, it is behind you"]
+covers = ["src/flash.rs", "src/view.rs", "src/overlay.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
-steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 1.2", "look 42060,31967,40000", "wait 5"]
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console flash_wash 1", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 1.2", "look 42060,31967,40000", "wait 5"]
 
 [[test]]
 id = "frag-terrorist"
-rev = 4
+rev = 5
 team = 0
 title = "A frag grenade by a terrorist: the data's odds"
-check = ["It goes off by him: he is mostly killed outright", "GRENADE KILL shows; a survivor is hurt and stunned"]
+check = ["By him: fireball, trails, a faint cloud that thins away", "He mostly dies (GRENADE KILL); no white-out, no ringing"]
+covers = ["src/grenade.rs", "src/combat.rs", "src/render/effects.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
-steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console gear frag", "god on", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.8", "key MOUSE1 up", "wait 4"]
+steps = ["terrorists none", "console fx_extras 0", "console dynamic_blast_light 0", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console gear frag", "god on", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.8", "key MOUSE1 up", "wait 4"]
 expect = ["terrorists_down 1 within 8", "grenade_visible 8 within 8", "drawn_every_frame"]
 
 [[test]]
@@ -67,6 +74,7 @@ id = "throw-count"
 rev = 2
 title = "Throwing a flashbang uses one up"
 check = ["Throw one: the screen then says FLASHBANG: 2", "The flash goes off about 3 seconds after the throw"]
+covers = ["src/grenade.rs", "src/hud_modern.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
@@ -78,6 +86,7 @@ id = "grenade-and-back"
 rev = 2
 title = "{key:gun} stows it, {key:grenade} brings it back"
 check = ["{key:gun}: the gun and AMMO are back, drawn up from low", "{key:grenade} again takes out the first kind, FLASHBANG: 3"]
+covers = ["src/grenade.rs", "src/binds.rs", "src/sim/arms.rs", "src/hud_modern.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
@@ -85,33 +94,24 @@ steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear mixed", "
 
 [[test]]
 id = "smoke-cloud"
-rev = 3
+rev = 4
 team = 0
 title = "Smoke leaves a cloud"
 check = ["A short throw: a grey cloud about 6 m across, 30 s", "It harms no one; the terrorist behind it cannot see you"]
+covers = ["src/grenade.rs", "src/render/effects.rs", "src/visibility.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
-steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console gear smoke", "god on", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 7"]
+steps = ["terrorists none", "console smoke_cloud 1", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console gear smoke", "god on", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 7"]
 expect = ["grenade_visible 5 within 6", "smoke_cloud within 10"]
 
 [[test]]
-id = "flash-just-thrown"
-rev = 1
-title = "Just after the flashbang is thrown"
-check = ["The hand has swung forward and is empty", "The arm lowers, and the next grenade is drawn up"]
+id = "flashbang-afterimage-30s"
+rev = 4
+title = "A flashbang looked at, 10 m off: the afterimage"
+check = ["It goes off ahead: a blue blob where it was", "It shrinks, turns yellow, gone in about 20 s this far"]
+covers = ["src/flash.rs", "src/view.rs", "src/overlay.rs"]
 level = "rm05"
 free_play = true
-keep_level = true
-steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 1", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 0.4"]
-
-[[test]]
-id = "frag-just-thrown"
-rev = 1
-title = "Just after the frag grenade is thrown"
-check = ["The hand has swung forward and is empty", "The arm lowers, and the next grenade is drawn up"]
-level = "rm05"
-free_play = true
-keep_level = true
-steps = ["terrorists none", "pos 42060,31967,37460 180", "console gear frag", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 1", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 0.4"]
+steps = ["terrorists none", "console fx_extras 0", "console dynamic_blast_light 0", "pos 42060,31967,37460 180", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 0.3", "key MOUSE1 down", "wait 0.05", "key MOUSE1 up", "wait 34"]
 

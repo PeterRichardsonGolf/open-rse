@@ -5,7 +5,7 @@ use std::path::Path;
 /// The .bmp materials of each map with no texture properties of their own whose .tga name has
 /// some, and whether a plain "<name>.rsb" exists: `tga-properties MAP...`
 fn main() -> Result<()> {
-    let properties = cxp::TextureProperties::load();
+    let properties = cxp::TextureProperties::load_or_warn();
     for arg in std::env::args().skip(1) {
         let level = map::read(Path::new(&arg))?;
         let dir = Path::new(&arg).parent().unwrap().to_path_buf();

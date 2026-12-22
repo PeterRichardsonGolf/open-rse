@@ -1,0 +1,63 @@
+id = "language-reticles"
+feature = "Language and reticle sets, read from the install"
+
+# Black Ops's language tool copies the language's fontsXX.fdf over fonts.fdf, and its reticle tool
+# copies a set of the rets folder over data. The game does the same at read time and writes nothing
+# to the install. Both settings start at the game's own (English, default). The reticle card needs
+# the install's rets folder (next to data) and the language card the language's fonts file.
+
+[[test]]
+id = "language-fonts"
+rev = 1
+title = "French: the end message in the French Impact"
+check = ["Set to French: Mission Successful mid-screen in Impact", "Sized as the French fonts file sets it, not cut off"]
+covers = ["src/ui/font.rs", "src/gamedata.rs", "src/hud.rs", "src/overlay.rs"]
+level = "rm05"
+team = 0
+seed = 1
+card = "bottom-right"
+steps = ["terrorists none", "god on", "console hud_style original", "console language french", "pos 42060,31967,37460 180", "terrorist 42060,31967,37160 0 idle", "wait 1", "look 42060,32047,37160", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 0.5"]
+
+[[test]]
+id = "language-options"
+rev = 2
+title = "GAMEPLAY+ has the language and reticle rows"
+check = ["At the foot of GAMEPLAY+: rows LANGUAGE and RETICLES", "LANGUAGE reads FRENCH, the menu text in the French fonts"]
+shell = "options"
+steps = ["pad lb", "pad lb", "wait 0.3", "console language french", "wait 0.5"]
+expect = ["screen options", "focus gameplay+"]
+
+[[test]]
+id = "reticle-set-dot"
+rev = 1
+title = "Reticle set Dot - Red shows a red dot"
+check = ["The crosshair is the set's red dot, not the game's cross", "Aim with the right mouse button: the same dot"]
+covers = ["src/reticle.rs", "src/render/assets.rs", "src/overlay.rs", "src/gamedata.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+card = "bottom-right"
+steps = ["god on", "console hud_style original", "console reticle_set \"Dot - Red\"", "wait 1"]
+
+[[test]]
+id = "reticle-set-default"
+rev = 1
+title = "Reticle set back to default shows the game's own"
+check = ["Back at default: the game's own crosshair again", "The same crosshair as before any set was chosen"]
+covers = ["src/reticle.rs", "src/render/assets.rs", "src/overlay.rs", "src/gamedata.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+card = "bottom-right"
+steps = ["god on", "console hud_style original", "console reticle_set \"Dot - Red\"", "wait 0.5", "console reticle_set default", "wait 1"]
+
+[[test]]
+id = "reticle-dropdown-scroll"
+rev = 2
+title = "RETICLES scrolls to the last set; mouse picks it"
+check = ["The open list stays inside the panel and scrolls", "The last set is picked and its name stops before the arrow"]
+shell = "options"
+steps = ["pad lb", "pad lb", "wait 0.3", "click 531,353", "wait 0.3", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "pad down", "wait 0.5", "click 531,428", "wait 0.5"]
+expect = ["screen options", "focus reticle_set"]

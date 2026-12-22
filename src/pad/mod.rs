@@ -9,6 +9,7 @@ pub mod detect;
 pub mod gyro;
 pub mod lizard;
 pub mod math;
+pub mod steam;
 pub mod trackpad;
 
 #[cfg(feature = "pad")]
@@ -16,7 +17,7 @@ pub mod sdl;
 
 use crate::binds::Input;
 use gyro::{GyroCfg, gyro_counts};
-use math::{Hysteresis, radial_dead_zone, shape_stick};
+use math::{Hysteresis, push_steps, radial_dead_zone, shape_stick};
 use trackpad::{AimCfg, AimPad, Touch};
 
 /// A digital input on the pad. Triggers are analog; the mapper thresholds them into
@@ -164,6 +165,9 @@ pub struct MapperCfg {
     pub move_dead_zone: f32,
     pub move_on: f32,
     pub move_off: f32,
+    /// How the push on the left stick, past its dead zone, becomes a walk's share: the response
+    /// curve's exponent (see `Mapper::walk_push`)
+    pub walk_exponent: f32,
     /// Right stick: dead zone, response exponent, and cursor units per second at full deflection
     pub look_dead_zone: f32,
     pub look_exponent: f32,
@@ -185,6 +189,7 @@ impl Default for MapperCfg {
             move_dead_zone: 0.15,
             move_on: 0.40,
             move_off: 0.30,
+            walk_exponent: 1.5,
             look_dead_zone: 0.10,
             look_exponent: 2.0,
             look_per_sec: 1250.0,
@@ -206,13 +211,19 @@ pub struct Mapper {
     held: u32,
     /// The left stick's directions: up, down, left, right
     stick: [Hysteresis; 4],
+    /// How far the left stick is pushed, in the sim's steps, while a direction is held
+    push: u8,
     triggers: [Hysteresis; 2],
     aim_pad: AimPad,
+    /// Modern handling: the aim blend (0 to 1) the stick's slowing while aiming is eased in with (`fov::eased_scale`), in place
+    /// of its whole at the press; none keeps the whole at the press
+    pub aim_ease: Option<f32>,
     /// The lean a stick click made while aiming: -1 left, 0 none, 1 right
     lean: i8,
     /// Stick clicks down now that were taken as a lean, not as their own buttons
     as_lean: u32,
-    /// Stick clicks held through a hand-off: let go before they count again
+    /// Buttons (triggers and stick clicks too) held through a hand-off: their release was given
+    /// then, and they are let go before they count again
     stale: u32,
     /// The buttons that tap to one thing and hold for another (see `TIMED`): how each is held
     timed: [XHold; TIMED.len()],
@@ -245,6 +256,21 @@ enum XHold {
     Waiting(f32),
     /// Down, and taken as a hold
     Held,
+}
+
+/// A pad just opened may report its left stick pushed before it has been touched (a stale or
+/// resting reading), which would hold a direction and walk the menus' focus to an end. Until the
+/// stick has once been read inside its dead zone, its push is taken as none. `settled` starts
+/// false for each newly opened pad.
+pub fn settle_stick(s: &mut PadState, settled: &mut bool, dead_zone: f32) {
+    if !*settled {
+        if radial_dead_zone(s.lx, s.ly, dead_zone) == (0.0, 0.0) {
+            *settled = true;
+        } else {
+            s.lx = 0.0;
+            s.ly = 0.0;
+        }
+    }
 }
 
 const STICK: [Input; 4] = [Input::PadLUp, Input::PadLDown, Input::PadLLeft, Input::PadLRight];
@@ -297,9 +323,17 @@ impl Mapper {
             }
         }
 
+        // How hard it is pushed, for a walk that goes by it
+        self.push = if self.stick.iter().any(|h| h.down) { push_steps(x.hypot(y), c.walk_exponent) } else { 0 };
+
         // The look: the right stick, a finger on the right trackpad (not while it is pressed
         // in, which is a button), and the gyro
-        let scale = c.look_per_sec * dt * if aiming { c.aim_look_scale } else { 1.0 };
+        let slowing = match self.aim_ease {
+            Some(blend) => crate::fov::eased_scale(c.aim_look_scale, blend),
+            None if aiming => c.aim_look_scale,
+            None => 1.0,
+        };
+        let scale = c.look_per_sec * dt * slowing;
         let (sx, sy) = shape_stick(s.rx, s.ry, c.look_dead_zone, c.look_exponent);
         let (px, py) = if self.held & Btn::RPadClick.bit() != 0 {
             self.aim_pad.suppress();
@@ -315,11 +349,22 @@ impl Mapper {
         out
     }
 
+    /// How far the left stick is pushed, in whole steps from 1 (the lightest push that moves) to
+    /// `STICK_STEPS` (all the way), after the dead zone and the curve; 0 when no direction is held
+    pub fn walk_push(&self) -> u8 {
+        self.push
+    }
+
     fn set(&mut self, b: Btn, down: bool, out: &mut Vec<PadOut>) {
         if (self.held & b.bit() != 0) == down {
             return;
         }
         self.held ^= b.bit();
+        // Held through a hand-off, which gave its release then: nothing until it is let go
+        if self.stale & b.bit() != 0 {
+            self.stale &= !b.bit();
+            return;
+        }
         if let Some(n) = TIMED.iter().position(|t| t.0 == b).filter(|_| self.cfg.timed) {
             match (down, self.timed[n]) {
                 (true, _) => self.timed[n] = XHold::Waiting(0.0),
@@ -340,17 +385,13 @@ impl Mapper {
             _ => 0,
         };
         if side != 0 {
-            let stale = self.stale & b.bit() != 0;
-            if down && (stale || self.triggers[0].down) {
+            if down && self.triggers[0].down {
                 self.as_lean |= b.bit();
-                if !stale {
-                    self.toggle_lean(side, out);
-                }
+                self.toggle_lean(side, out);
                 return;
             }
             if !down && self.as_lean & b.bit() != 0 {
                 self.as_lean &= !b.bit();
-                self.stale &= !b.bit();
                 return;
             }
         }
@@ -382,22 +423,29 @@ impl Mapper {
         out
     }
 
-    /// Everything held goes up: the pad is gone, or the keys go to the console or the lobby.
-    /// What the pad still holds is pressed again by the next update.
+    /// Everything held goes up: the pad is gone, or the keys go to the console, the lobby or a
+    /// menu. A button the pad still holds is let go before it counts again, so the one that opened
+    /// a menu does not press again in it (Start held would open and close the quick menu every
+    /// frame); the left stick, a position, counts again at once.
     pub fn release_all(&mut self) -> Vec<PadOut> {
         let mut out = Vec::new();
-        let sticks = self.held & (Btn::LStick.bit() | Btn::RStick.bit());
+        let held = self.held & !self.stale;
         // A button still waiting to be a tap is dropped, not pressed
         self.timed = [XHold::Held; TIMED.len()];
-        for b in Btn::ALL {
+        // One already let go by an earlier hand-off and still held stays as it is
+        let stale = self.stale;
+        for b in Btn::ALL.into_iter().filter(|b| stale & b.bit() == 0) {
             self.set(b, false, &mut out);
         }
-        self.stale = sticks;
+        // Still down as far as the pad knows, with their releases given
+        self.held |= held;
+        self.stale |= held;
         self.timed = [XHold::Up; TIMED.len()];
         if self.lean != 0 {
             let lean = self.lean;
             self.toggle_lean(lean, &mut out);
         }
+        self.push = 0;
         for (h, input) in self.stick.iter_mut().zip(STICK) {
             if std::mem::take(&mut h.down) {
                 out.push(PadOut::Key(input, false));
@@ -453,6 +501,27 @@ mod tests {
     }
 
     #[test]
+    fn a_newly_opened_pad_s_stick_counts_only_after_it_was_once_centred() {
+        let mut m = Mapper::new(MapperCfg::default());
+        let dz = MapperCfg::default().move_dead_zone;
+        let mut settled = false;
+        let mut frame = |y: f32, settled: &mut bool, m: &mut Mapper| {
+            let mut s = PadState { ly: y, ..PadState::default() };
+            settle_stick(&mut s, settled, dz);
+            keys(&m.update(&s, DT, false))
+        };
+        // Pushed down from the first reading: no direction, however long it lasts
+        assert_eq!(frame(1.0, &mut settled, &mut m), []);
+        assert_eq!(frame(1.0, &mut settled, &mut m), []);
+        assert!(!settled);
+        // Once centred, the stick counts as usual
+        assert_eq!(frame(0.0, &mut settled, &mut m), []);
+        assert!(settled);
+        assert_eq!(frame(1.0, &mut settled, &mut m), [(Input::PadLDown, true)]);
+        assert_eq!(frame(0.0, &mut settled, &mut m), [(Input::PadLDown, false)]);
+    }
+
+    #[test]
     fn a_trigger_is_a_button_past_its_threshold() {
         let mut m = Mapper::new(MapperCfg::default());
         let rt = |v: f32| PadState { rt: v, ..PadState::default() };
@@ -471,6 +540,23 @@ mod tests {
         let (dx, _) = look(&m.update(&right, 0.5, true));
         assert!((dx - 312.5).abs() < 1.0, "{dx}");
         assert_eq!(look(&m.update(&PadState { rx: 0.05, ..PadState::default() }, 0.5, false)), (0.0, 0.0), "dead zone");
+    }
+
+    #[test]
+    fn one_aim_transition_eases_the_sticks_slowing_in_with_the_aim_blend_under_modern_handling_only() {
+        let right = PadState { rx: 1.0, ..PadState::default() };
+        let dx = |ease: Option<f32>, aiming: bool| {
+            let mut m = Mapper::new(MapperCfg::default());
+            m.aim_ease = ease;
+            look(&m.update(&right, 0.5, aiming)).0
+        };
+        assert!((dx(None, true) - 312.5).abs() < 1.0, "as it was: whole at the press");
+        assert!((dx(Some(0.0), true) - 625.0).abs() < 1.0, "the press itself changes nothing yet");
+        assert!((dx(Some(1.0), true) - 312.5).abs() < 1.0, "whole aim: the same slowing");
+        let mid = dx(Some(0.5), true);
+        assert!(mid > 312.5 && mid < 625.0, "{mid}");
+        assert!((dx(Some(1.0), false) - 312.5).abs() < 1.0, "letting go eases out with the blend, not at once");
+        assert!((dx(Some(0.0), false) - 625.0).abs() < 1.0);
     }
 
     #[test]
@@ -514,8 +600,110 @@ mod tests {
         want.sort();
         assert_eq!(up, want);
         assert_eq!(keys(&m.release_all()), []);
-        // The pad still reports them held: they are pressed again
-        assert_eq!(keys(&m.update(&s, DT, false)).len(), 3);
+        // The pad still reports them held: the stick, a position, counts again at once; the
+        // button and the trigger are let go before they count again
+        assert_eq!(keys(&m.update(&s, DT, false)), [(Input::PadLUp, true)]);
+        assert_eq!(keys(&m.update(&PadState { ly: -1.0, ..PadState::default() }, DT, false)), []);
+        assert_eq!(keys(&m.update(&s, DT, false)), [(Input::PadA, true), (Input::PadRt, true)]);
+    }
+
+    #[test]
+    fn the_stick_push_tells_a_creep_from_a_full_walk() {
+        use crate::sim::movement::STICK_STEPS;
+        let mut m = Mapper::new(MapperCfg::default());
+        let at = |y: f32| PadState { ly: -y, ..PadState::default() };
+        assert_eq!(m.walk_push(), 0);
+        // Inside the dead zone, or short of a direction: no push
+        m.update(&at(0.1), DT, false);
+        assert_eq!(m.walk_push(), 0);
+        m.update(&at(0.5), DT, false);
+        let light = m.walk_push();
+        assert!(light >= 1 && light < STICK_STEPS / 2, "{light}");
+        m.update(&at(0.75), DT, false);
+        let half = m.walk_push();
+        assert!(half > light && half < STICK_STEPS, "{half}");
+        m.update(&at(1.0), DT, false);
+        assert_eq!(m.walk_push(), STICK_STEPS);
+        // Let back to the dead zone, the key is let go and the push with it
+        m.update(&at(0.1), DT, false);
+        assert_eq!(m.walk_push(), 0);
+        // A hand-off lets go of the stick: no push
+        m.update(&at(1.0), DT, false);
+        m.release_all();
+        assert_eq!(m.walk_push(), 0);
+    }
+
+    /// The game's quick menu as the pad sees it: Start going down opens it when shut, and closes it
+    /// when open (the menu's back); either way the keys change hands and the pad lets go of all
+    fn menu_frames(m: &mut Mapper, open: &mut bool, toggles: &mut u32, held: bool, frames: usize) {
+        let s = PadState { buttons: if held { Btn::Start.bit() } else { 0 }, ..PadState::default() };
+        for _ in 0..frames {
+            for (input, down) in keys(&m.update(&s, DT, false)) {
+                if input == Input::PadMenu && down {
+                    *open = !*open;
+                    *toggles += 1;
+                    m.release_all();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_start_opens_the_menu_once_and_a_second_press_closes_it() {
+        let mut m = Mapper::new(MapperCfg::default());
+        let (mut open, mut toggles) = (false, 0);
+        // Held for a second: opened once, and nothing more until it is let go
+        menu_frames(&mut m, &mut open, &mut toggles, true, 60);
+        assert!(open && toggles == 1, "open {open}, toggled {toggles} times");
+        menu_frames(&mut m, &mut open, &mut toggles, false, 5);
+        assert!(open && toggles == 1);
+        // A second press closes it, and holding that one does not open it again
+        menu_frames(&mut m, &mut open, &mut toggles, true, 60);
+        assert!(!open && toggles == 2, "open {open}, toggled {toggles} times");
+        menu_frames(&mut m, &mut open, &mut toggles, false, 5);
+        menu_frames(&mut m, &mut open, &mut toggles, true, 1);
+        assert!(open && toggles == 3);
+    }
+
+    #[test]
+    fn a_button_held_through_a_hand_off_is_let_go_before_it_counts_again() {
+        // B closing a menu (its back), View, A, a d-pad button, a trigger: none is pressed again
+        // for the game while it stays down
+        for (b, input) in [(Btn::East, Input::PadB), (Btn::Back, Input::PadView), (Btn::South, Input::PadA), (Btn::Start, Input::PadMenu)] {
+            let mut m = Mapper::new(MapperCfg::default());
+            let s = PadState { buttons: b.bit(), ..PadState::default() };
+            assert_eq!(keys(&m.update(&s, DT, false)), [(input, true)]);
+            assert_eq!(keys(&m.release_all()), [(input, false)]);
+            for _ in 0..30 {
+                assert_eq!(keys(&m.update(&s, DT, false)), [], "{input:?}");
+            }
+            // Let go: no second release; the next press counts
+            assert_eq!(keys(&m.update(&PadState::default(), DT, false)), []);
+            assert_eq!(keys(&m.update(&s, DT, false)), [(input, true)]);
+        }
+        // A press and a release inside one frame after the hand-off is a new press
+        let mut m = Mapper::new(MapperCfg::default());
+        m.update(&PadState { buttons: Btn::East.bit(), ..PadState::default() }, DT, false);
+        m.release_all();
+        let again = PadState { edges: vec![(Btn::East, false, 0.001), (Btn::East, true, 0.009)], buttons: Btn::East.bit(), ..PadState::default() };
+        assert_eq!(keys(&m.update(&again, DT, false)), [(Input::PadB, true)]);
+        // A d-pad button held through it is not a tap when let go, nor a hold
+        let mut m = Mapper::new(MapperCfg::default());
+        let left = PadState { buttons: Btn::DLeft.bit(), ..PadState::default() };
+        m.update(&left, DT, false);
+        m.release_all();
+        for _ in 0..60 {
+            assert_eq!(keys(&m.update(&left, DT, false)), []);
+        }
+        assert_eq!(keys(&m.update(&PadState::default(), DT, false)), []);
+        // The trigger too
+        let mut m = Mapper::new(MapperCfg::default());
+        let rt = PadState { rt: 1.0, ..PadState::default() };
+        m.update(&rt, DT, false);
+        m.release_all();
+        assert_eq!(keys(&m.update(&rt, DT, false)), []);
+        assert_eq!(keys(&m.update(&PadState::default(), DT, false)), []);
+        assert_eq!(keys(&m.update(&rt, DT, false)), [(Input::PadRt, true)]);
     }
 
     // Aiming (LT held), a stick click leans that way and stays leaning; the same click again

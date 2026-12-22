@@ -1,0 +1,16 @@
+# Runs ci.yml when a push to any other branch changes a workflow file, so an edit to the CI can
+# be tried without waiting for the night. Pushes to master and public-export run ci.yml itself.
+name: CI (workflow edit)
+
+on:
+  push:
+    branches-ignore: [master, public-export]
+    paths: [".github/workflows/**"]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml

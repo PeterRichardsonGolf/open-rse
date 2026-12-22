@@ -27,6 +27,26 @@ pub static KINDS: [&str; 116] = [
     "end", "cmon", "gogo", "mvit", "clos1", "clos2", "wnd1", "wnd2", "wnd3", "wnd4", "wnd5", "inc1", "inc2", "inc3", "cant1", "cant2",
 ];
 
+/// How a teammate stands when a hit lands on him
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitState {
+    Whole,
+    Wounded,
+    Incapacitated,
+    Dead,
+}
+
+/// The radio line a hit teammate says, by how he stood and a roll: whole, one time in five, clos1
+/// or clos2; wounded or dead, one of wnd1-5; incapacitated, one of inc1-3
+pub fn team_hit_kind(state: HitState, roll: u32) -> Option<u8> {
+    let pick = roll / 100;
+    match state {
+        HitState::Whole => (roll % 100 < 20).then(|| K_CLOSE + (pick % 2) as u8),
+        HitState::Wounded | HitState::Dead => Some(K_WOUNDED + (pick % 5) as u8),
+        HitState::Incapacitated => Some(K_INCAPACITATED + (pick % 3) as u8),
+    }
+}
+
 /// The radio message with the template `name`
 pub fn kind_of(name: &str) -> Option<u8> {
     KINDS.iter().position(|k| *k == name).map(|i| i as u8)
@@ -39,12 +59,24 @@ pub const K_STANDING_BY: u8 = 6;
 pub const K_ROGER: u8 = 7;
 pub const K_ACK: u8 = 8;
 pub const K_WATCH: u8 = 9;
+/// What a teammate says when hit: clos1/2 whole, wnd1-5 wounded, inc1-3 incapacitated
+pub const K_CLOSE: u8 = 104;
+pub const K_WOUNDED: u8 = 106;
+pub const K_INCAPACITATED: u8 = 111;
 pub const K_ESCORTING: u8 = 10;
+/// An Escort team's status answer while it holds a hostage (esc1), or the mission's primary-objective one (esc2)
+pub const K_ESCORT_HOSTAGE: u8 = 11;
+pub const K_ESCORT_PRIMARY: u8 = 12;
+/// A rescuer's lines to a hostage: stay1, stay2 when it is left, come1 to come3 when it joins
+pub const K_STAY: u8 = 95;
+pub const K_COME: u8 = 97;
 pub const K_WAITING: u8 = 13;
 pub const K_IN_POSITION: u8 = 14;
 pub const K_HOSTAGE_DOWN: u8 = 46;
 pub const K_TANGO_DOWN: u8 = 52;
 pub const K_CHECK: u8 = 55;
+/// The room-clear call (`clr`): what a team says when the room it cleared, or the area it searched, is clear
+pub const K_CLEAR: u8 = 30;
 pub const K_MOVING: u8 = 61;
 pub const K_BLUE: u8 = 70;
 pub const K_GOLD: u8 = 71;
@@ -58,6 +90,48 @@ pub const K_INFILTRATING: u8 = 79;
 pub const K_RECON: u8 = 80;
 pub const K_SNIPING: u8 = 81;
 pub const K_BREACHING: u8 = 19;
+
+/// The radio message for starting (`finish == false`) or completing (`finish == true`) a mission
+/// objective action (ManipulateObject)
+pub fn mission_action_kind(action: &str, finish: bool) -> Option<u8> {
+    let name = match (action.to_ascii_lowercase().as_str(), finish) {
+        ("deactivate security", false) => "sec1",
+        ("deactivate security", true) => "sec2",
+        ("download files", false) => "cmpac",
+        ("download files", true) => "cmpdn",
+        ("place camera", false) => "cam1",
+        ("place camera", true) => "cam2",
+        ("place explosives", false) => "exp1",
+        ("place explosives", true) => "exp2",
+        ("plant bug", false) => "bugpl",
+        ("plant bug", true) => "bugac",
+        ("disarm bomb", false) => "bmdis",
+        ("disarm bomb", true) => "bmneu",
+        ("disarm gun", false) => "gndis",
+        ("disarm gun", true) => "gnneu",
+        _ => return None,
+    };
+    kind_of(name)
+}
+
+/// The message a Snipe shooter opens a report with, naming the team's colour (`snblu`, `snred`,
+/// `sngrn`, `sngld` for teams 0 to 3)
+pub fn sniper_colour_kind(number: u32) -> u8 {
+    let name = ["snblu", "snred", "sngrn", "sngld"][(number % 4) as usize];
+    kind_of(name).unwrap_or(K_SNIPING)
+}
+
+/// The message a Snipe shooter follows its colour with: `trac1` or `trac2` with a target,
+/// `lost1` or `lost2` without, `coin` choosing the one
+pub fn sniper_target_kind(has_target: bool, coin: bool) -> u8 {
+    let name = match (has_target, coin) {
+        (true, false) => "trac1",
+        (true, true) => "trac2",
+        (false, false) => "lost1",
+        (false, true) => "lost2",
+    };
+    kind_of(name).unwrap_or(K_SNIPING)
+}
 
 /// The message that names team colour `number` (0 blue, 1 red, 2 green, 3 gold), as the original's
 /// status report picks it
@@ -107,6 +181,16 @@ pub enum Line {
     Kind(u8),
 }
 
+impl Line {
+    /// Whether the player's own operative says it when he gives the order (go codes, the status
+    /// call, hold, the sniper calls and the order lines), as the original's do: the teammate who
+    /// carries the order out does not
+    pub fn players_own(self) -> bool {
+        matches!(self, Line::GoCode(_) | Line::Status | Line::Hold | Line::Standby | Line::SnipersHold | Line::SnipersFire
+            | Line::Flash | Line::Frag | Line::Breach | Line::Snipe | Line::Cover | Line::Defend)
+    }
+}
+
 /// The names (without `tm_`/`tf_` and `.wav`) a line can be spoken as, one picked by the roll
 fn names(line: Line) -> &'static [&'static str] {
     match line {
@@ -115,7 +199,8 @@ fn names(line: Line) -> &'static [&'static str] {
         Line::Standby => &["stnby"],
         Line::Cant => &["cant1", "cant2"],
         Line::Hold => &["hldup", "stnby"],
-        Line::Regroup => &["follw", "form", "come1", "come2", "come3"],
+        // The "come" lines are a rescuer's words to a hostage he picks up, never a team order
+        Line::Regroup => &["follw", "form"],
         Line::Go => &["gogo", "move", "mvng"],
         Line::Follow => &["follw"],
         Line::Status => &["stat"],
@@ -155,19 +240,51 @@ pub fn team_line(line: Line, sex: Sex, roll: u32, has: &dyn Fn(&str) -> bool) ->
     None
 }
 
+/// Who says "man down" when `victim` falls (ours: the original has no such call)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManDownCall {
+    /// The player's own team: a teammate's call, with no colour in front
+    Own,
+    /// Another team: its leader (or the next one up) says the team's colour, then the call
+    Other { colour: u8, speaker: usize },
+}
+
+/// The call for a fall. `own` is the slots of the player's team; `others` the other teams by
+/// number, each in file (the leader first); `alive` says whether a slot is on its feet. Another
+/// team's call is said by its first member still up (never the one who fell), and by no one when
+/// the whole team is down.
+pub fn man_down_call(own: &[usize], others: &[(u32, Vec<usize>)], victim: usize, alive: &dyn Fn(usize) -> bool) -> Option<ManDownCall> {
+    if own.contains(&victim) {
+        return Some(ManDownCall::Own);
+    }
+    let (number, members) = others.iter().find(|(_, members)| members.contains(&victim))?;
+    let speaker = members.iter().copied().find(|&s| s != victim && alive(s))?;
+    Some(ManDownCall::Other { colour: colour_kind(*number), speaker })
+}
+
 /// The path a team line is played by: `<language>/<file>`, from `data/sound`
 pub fn team_path(language: &str, file: &str) -> String {
     format!("{language}/{file}")
 }
 
+/// Whether a sound the sim asks for by name is a character's voice: the wound and death cries
+/// are asked for under a voice folder (`English/re_inc1.wav`, `t2/t2_ded1.wav`); every other
+/// sound the sim asks for is a bare file name
+pub fn is_spoken(name: &str) -> bool {
+    name.contains(['/', '\\'])
+}
+
 /// A thing a terrorist shouts
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bark {
-    /// He has seen or heard someone
+    /// His team is put on alert ("Intruders", "Sound the alarm")
     Alert,
     /// Shot at, or a shot near him
     Startled,
     Wounded,
+    /// Hurt so badly he goes down
+    Incapacitated,
+    /// He has just shot an operative down
     Death,
     /// A grenade
     Grenade,
@@ -175,46 +292,118 @@ pub enum Bark {
     Surrender,
     /// Searching or looking into a noise
     Search,
+    /// Something makes him suspicious ("What was that?")
     Investigate,
 }
 
-fn bark_names(bark: Bark) -> &'static [&'static str] {
-    match bark {
-        Bark::Alert => &["alrt1", "alrt2"],
-        Bark::Startled => &["strt1", "strt2", "strt3"],
-        Bark::Wounded => &["wnd1", "wnd2", "wnd3"],
-        Bark::Death => &["ded1", "ded2"],
-        Bark::Grenade => &["gren1", "gren2"],
-        Bark::Panic => &["pan1", "pan2", "pan3", "pan4", "pan5"],
-        Bark::Surrender => &["sur1", "sur2", "sur3"],
-        Bark::Search => &["srch1", "srch2", "srch3", "srch4"],
-        Bark::Investigate => &["inv1", "inv2", "inv3", "inv4", "inv5"],
+impl Bark {
+    /// Every bark, for the checks that each has its files
+    pub const ALL: [Bark; 10] = [Bark::Alert, Bark::Startled, Bark::Wounded, Bark::Incapacitated, Bark::Death, Bark::Grenade, Bark::Panic, Bark::Surrender, Bark::Search, Bark::Investigate];
+
+    /// The names of its lines, in the order the original numbers them
+    pub fn names(self) -> &'static [&'static str] {
+        match self {
+            Bark::Alert => &["alrt1", "alrt2"],
+            Bark::Startled => &["strt1", "strt2", "strt3"],
+            Bark::Wounded => &["wnd1", "wnd2", "wnd3"],
+            Bark::Incapacitated => &["inc1", "inc2", "inc3"],
+            Bark::Death => &["ded1", "ded2"],
+            Bark::Grenade => &["gren1", "gren2"],
+            Bark::Panic => &["pan1", "pan2", "pan3", "pan4", "pan5"],
+            Bark::Surrender => &["sur1", "sur2", "sur3"],
+            Bark::Search => &["srch1", "srch2", "srch3", "srch4"],
+            Bark::Investigate => &["inv1", "inv2", "inv3", "inv4", "inv5"],
+        }
     }
 }
 
-/// The sound for a terrorist's bark, `roll` picking among its variants: a name under
-/// `data/sound`, as `Sound::play` takes it
-pub fn bark(bark: Bark, roll: u32) -> String {
-    let names = bark_names(bark);
-    format!("t2/t2_{}.wav", names[roll as usize % names.len()])
+/// Which voice a terrorist shouts in. An actor file that says `alternatevoice` and then 1 takes
+/// the second voice (`data/sound/t2/t2_*`); any other terrorist the mission's voice, the Russian
+/// one (`rr_*`) when its mission file says its terrorists speak Russian, else the usual one
+/// (`re_*`), both in the language's folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TerroristVoice {
+    #[default]
+    Usual,
+    Russian,
+    Second,
 }
 
-/// A message the radio has to say: its number, its file, and the message that follows it
+impl TerroristVoice {
+    /// The voice of a terrorist whose actor file says `alternate` (`alternatevoice` 1), in a
+    /// mission whose terrorists speak Russian or not
+    pub fn of(alternate: bool, russian: bool) -> TerroristVoice {
+        match (alternate, russian) {
+            (true, _) => TerroristVoice::Second,
+            (false, true) => TerroristVoice::Russian,
+            (false, false) => TerroristVoice::Usual,
+        }
+    }
+
+    /// The file of the line `name` (`ded1`) in this voice: a name under `data/sound`, as
+    /// `Sound::play` takes it
+    pub fn file(self, name: &str) -> String {
+        match self {
+            TerroristVoice::Usual => format!("English/re_{name}.wav"),
+            TerroristVoice::Russian => format!("English/rr_{name}.wav"),
+            TerroristVoice::Second => format!("t2/t2_{name}.wav"),
+        }
+    }
+}
+
+impl TerroristVoice {
+    /// The file of a hostage's line, as a terrorist of this voice says it (`PlaySound` of a hostage cue): the
+    /// template (`hxh_esc1`, `hx_pan2`) takes the voice's letter in its second place, or `t2` over its first two for
+    /// the second voice
+    pub fn hostage_file(self, template: &str) -> String {
+        let rest = &template[2..];
+        match self {
+            TerroristVoice::Usual => format!("English/he{rest}.wav"),
+            TerroristVoice::Russian => format!("English/hr{rest}.wav"),
+            TerroristVoice::Second => format!("t2/t2{rest}.wav"),
+        }
+    }
+}
+
+/// The sound for a terrorist's bark in `voice`, the `variant`th of its lines (wrapping round)
+pub fn bark(voice: TerroristVoice, bark: Bark, variant: usize) -> String {
+    let names = bark.names();
+    voice.file(names[variant % names.len()])
+}
+
+/// Which of five lines a draw `u` (0 to 1) picks, a fifth each, as the original's investigate
+/// and panic barks split it (below 0.2, 0.4, 0.6, 0.8, and the rest)
+pub fn fifth(u: f32) -> usize {
+    [0.2, 0.4, 0.6, 0.8].iter().take_while(|&&edge| u >= edge).count()
+}
+
+/// A message the radio has to say: its number, its file, the message that follows it, and the
+/// rate it plays at (its speaker's radio pitch, see `radio_rate`)
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub kind: u8,
     pub file: String,
     pub then: Option<Box<Message>>,
+    pub rate: f32,
 }
 
-/// The original's radio message manager: messages are said one at a
-/// time, in the order they came; a message of a kind that is already waiting or playing is
-/// dropped; a message with a follower says it when its own is done (the colour of a team, then
-/// what it is doing)
+/// A message on the radio: the line it says now, and the game time that line ends (none until it
+/// has started)
+#[derive(Debug)]
+struct Node {
+    message: Message,
+    until: Option<f32>,
+}
+
+/// The radio message manager. A message plays at once, beside any others playing: it is dropped
+/// only when a message on the radio is saying a line of the same kind now. A message with a
+/// follow-up says it when its own line ends (the colour of a team, then what it is doing), at the
+/// same rate, and leaves the radio when its last line ends. A line at a rate below 1 ends later. The messages that wait for an idle
+/// radio (the status answers) start one at a time, each when nothing is on the radio.
 #[derive(Default)]
 pub struct Radio {
-    queue: std::collections::VecDeque<Message>,
-    playing: Option<(Message, f32)>,
+    nodes: Vec<Node>,
+    idle_wait: std::collections::VecDeque<Message>,
     /// The time of the last `update`: a clock that goes back (a new mission, a restart) empties
     /// the radio, so no voice waits for a time that will not come
     last: f32,
@@ -224,70 +413,125 @@ pub struct Radio {
 pub const NO_KIND: u8 = u8::MAX;
 
 impl Radio {
-    /// Whether anything is waiting or playing
+    /// Whether any message is on the radio
     pub fn busy(&self) -> bool {
-        self.playing.is_some() || !self.queue.is_empty()
+        !self.nodes.is_empty()
     }
 
-    /// Whether `kind` is waiting or playing now
+    /// Whether a message on the radio is saying a line of `kind` now (a follow-up still to come
+    /// does not count)
     pub fn has(&self, kind: u8) -> bool {
-        fn chain(m: &Message, kind: u8) -> bool {
-            m.kind == kind || m.then.as_ref().is_some_and(|t| chain(t, kind))
-        }
-        self.playing.as_ref().is_some_and(|(m, _)| chain(m, kind)) || self.queue.iter().any(|m| chain(m, kind))
+        self.nodes.iter().any(|n| n.message.kind == kind)
     }
 
-    /// Put `message` in line; false when its kind is already there and it was dropped
+    /// Put `message` on the radio, to start with the next `update`; false when its kind is
+    /// being said and it was dropped
     pub fn say(&mut self, message: Message) -> bool {
         if message.kind != NO_KIND && self.has(message.kind) {
             return false;
         }
-        self.queue.push_back(message);
+        self.nodes.push(Node { message, until: None });
         true
     }
 
-    /// Move to time `now`: the files to start playing at this moment, in order. `length` is how
-    /// long a file plays, in seconds.
-    pub fn update(&mut self, now: f32, length: &mut dyn FnMut(&str) -> f32) -> Vec<String> {
+    /// Keep `message` until the radio is idle, then say it
+    pub fn say_when_idle(&mut self, message: Message) {
+        self.idle_wait.push_back(message);
+    }
+
+    /// Move to time `now`: the files to start playing at this moment, in order, each with its
+    /// rate. `length` is how long a file plays at its own rate, in seconds; a line holds the radio
+    /// for that over its rate.
+    pub fn update(&mut self, now: f32, length: &mut dyn FnMut(&str) -> f32) -> Vec<(String, f32)> {
         let mut start = Vec::new();
         if now < self.last {
-            self.queue.clear();
-            self.playing = None;
+            self.nodes.clear();
+            self.idle_wait.clear();
         }
         self.last = now;
         loop {
-            if let Some((message, until)) = self.playing.take() {
-                if now < until {
-                    self.playing = Some((message, until));
-                    break;
+            self.nodes.retain_mut(|node| loop {
+                match node.until {
+                    None => {
+                        start.push((node.message.file.clone(), node.message.rate));
+                        // At its speaker's rate a line plays for its file's length over the rate
+                        node.until = Some(now + length(&node.message.file) / node.message.rate);
+                    }
+                    Some(until) if now < until => return true,
+                    Some(_) => {
+                        let Some(next) = node.message.then.take() else { return false };
+                        let rate = node.message.rate;
+                        node.message = *next;
+                        node.message.rate = rate;
+                        node.until = None;
+                    }
                 }
-                if let Some(next) = message.then {
-                    start.push(next.file.clone());
-                    let until = now + length(&next.file);
-                    self.playing = Some((*next, until));
-                    continue;
-                }
+            });
+            if !self.nodes.is_empty() {
+                break;
             }
-            let Some(message) = self.queue.pop_front() else { break };
-            start.push(message.file.clone());
-            let until = now + length(&message.file);
-            self.playing = Some((message, until));
+            let Some(message) = self.idle_wait.pop_front() else { break };
+            self.say(message);
         }
         start
     }
 }
 
+/// The rate a speaker's radio lines play at, from his actor file's radio voice pitch (1000 is
+/// normal): the pitch in thousandths, which changes both the pitch and the speed. With no pitch
+/// given, or one of 0, below or not a number, they play as recorded (a frequency of 0 is the
+/// file's own rate to the sound device).
+pub fn radio_rate(pitch: Option<f32>) -> f32 {
+    pitch.filter(|p| p.is_finite() && *p > 0.0).map_or(1.0, |p| p * 0.001)
+}
+
 /// The files in a language's folder, lowercase, to ask `team_line` with
 pub fn files_in(dir: &std::path::Path) -> std::collections::HashSet<String> {
-    std::fs::read_dir(dir).map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()).collect()).unwrap_or_default()
+    crate::gamedata::files(dir).iter().filter_map(|p| Some(p.file_name()?.to_string_lossy().to_ascii_lowercase())).collect()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_rescuers_lines_are_the_come_and_stay_messages() {
+        assert_eq!([K_STAY, K_STAY + 1, K_COME, K_COME + 1, K_COME + 2].map(|k| KINDS[k as usize]), ["stay1", "stay2", "come1", "come2", "come3"]);
+    }
+
+    #[test]
+    fn the_fall_in_order_never_speaks_a_line_said_to_a_hostage() {
+        for roll in 0..50 {
+            let name = names(Line::Regroup)[roll % names(Line::Regroup).len()];
+            assert!(!name.starts_with("come"), "fall in said {name}, a rescuer's line to a hostage");
+        }
+    }
+
     use super::*;
 
     fn all(_: &str) -> bool {
         true
+    }
+
+    #[test]
+    fn a_man_down_call_is_said_by_the_team_that_lost_him() {
+        let others = vec![(1, vec![4, 5, 6]), (2, vec![7, 8])];
+        let up = |_: usize| true;
+        assert_eq!(man_down_call(&[0, 1, 2], &others, 1, &up), Some(ManDownCall::Own), "the player's own team: no colour");
+        assert_eq!(man_down_call(&[0, 1, 2], &others, 5, &up), Some(ManDownCall::Other { colour: K_RED, speaker: 4 }), "another team: its leader, its colour");
+        assert_eq!(man_down_call(&[0, 1, 2], &others, 8, &up), Some(ManDownCall::Other { colour: K_GREEN, speaker: 7 }));
+        assert_eq!(man_down_call(&[0, 1, 2], &others, 9, &up), None, "no team has him");
+    }
+
+    #[test]
+    fn when_the_leader_falls_the_next_one_up_says_it() {
+        let others = vec![(3, vec![4, 5, 6])];
+        let down = |s: usize| s != 4;
+        assert_eq!(man_down_call(&[0], &others, 4, &down), Some(ManDownCall::Other { colour: K_GOLD, speaker: 5 }));
+        let last_up = |s: usize| s == 6;
+        assert_eq!(man_down_call(&[0], &others, 4, &last_up), Some(ManDownCall::Other { colour: K_GOLD, speaker: 6 }), "a fallen member is skipped");
+        let none = |_: usize| false;
+        assert_eq!(man_down_call(&[0], &others, 6, &none), None, "the whole team is down: no one calls");
+        let all_up = |_: usize| true;
+        assert_eq!(man_down_call(&[0], &[(3, vec![4])], 4, &all_up), None, "never the man who fell");
     }
 
     #[test]
@@ -319,15 +563,15 @@ mod tests {
         for line in [Line::Roger, Line::Ack, Line::Standby, Line::Cant, Line::Hold, Line::Regroup, Line::Go, Line::Follow, Line::Status, Line::SnipersHold, Line::SnipersFire, Line::GoCode(0), Line::GoCode(9), Line::ManDown, Line::Flash, Line::Frag, Line::Breach, Line::Snipe, Line::Cover, Line::Defend, Line::Proceed, Line::Kind(115)] {
             assert!(team_line(line, Sex::Male, 3, &all).is_some(), "{line:?}");
         }
-        assert_eq!(bark(Bark::Death, 0), "t2/t2_ded1.wav");
-        assert_eq!(bark(Bark::Death, 3), "t2/t2_ded2.wav");
+        assert_eq!(bark(TerroristVoice::Second, Bark::Death, 0), "t2/t2_ded1.wav");
+        assert_eq!(bark(TerroristVoice::Second, Bark::Death, 3), "t2/t2_ded2.wav");
         assert_eq!(team_path("english", "tm_hold.wav"), "english/tm_hold.wav");
     }
 
     #[test]
-    fn the_kind_table_is_the_exes_order() {
+    fn the_kind_table_is_the_originals_order() {
         assert_eq!(KINDS.len(), 116);
-        // The anchors that were read in the code: stat 0, hold-up 5, watch 9, the colours 70 to 73,
+        // The kinds whose places are known: stat 0, hold-up 5, watch 9, the colours 70 to 73,
         // tango down 52 to 54, hostage down 46, moving 61, cant 114 and 115
         assert_eq!([KINDS[0], KINDS[5], KINDS[9], KINDS[46], KINDS[52], KINDS[61], KINDS[114], KINDS[115]], ["stat", "hldup", "watch", "hstdn", "tngd1", "mvng", "cant1", "cant2"]);
         assert_eq!([KINDS[70], KINDS[71], KINDS[72], KINDS[73]], ["blue", "gold", "grn", "red"]);
@@ -351,37 +595,144 @@ mod tests {
     }
 
     fn msg(kind: u8, then: Option<Message>) -> Message {
-        Message { kind, file: format!("k{kind}"), then: then.map(Box::new) }
+        Message { kind, file: format!("k{kind}"), then: then.map(Box::new), rate: 1.0 }
+    }
+
+    /// The files an update starts, without their rates
+    fn files(started: Vec<(String, f32)>) -> Vec<String> {
+        started.into_iter().map(|(f, _)| f).collect()
     }
 
     #[test]
-    fn the_radio_says_one_at_a_time_a_follower_after_its_own_and_drops_a_repeat() {
+    fn two_lines_of_different_kinds_posted_together_both_play_at_once() {
+        let mut radio = Radio::default();
+        let mut one_second = |_: &str| 1.0;
+        assert!(radio.say(msg(52, None)));
+        assert!(radio.say(msg(104, None)));
+        assert_eq!(files(radio.update(0.0, &mut one_second)), ["k52", "k104"]);
+        assert!(radio.say(msg(42, None)), "a third kind posted while two play");
+        assert_eq!(files(radio.update(0.5, &mut one_second)), ["k42"], "it plays at once too");
+        assert_eq!(files(radio.update(1.0, &mut one_second)), Vec::<String>::new());
+        assert!(radio.busy(), "the third is still on");
+        assert_eq!(files(radio.update(1.5, &mut one_second)), Vec::<String>::new());
+        assert!(!radio.busy());
+    }
+
+    #[test]
+    fn a_second_line_of_the_same_kind_while_the_first_is_listed_is_dropped() {
+        let mut radio = Radio::default();
+        let mut one_second = |_: &str| 1.0;
+        assert!(radio.say(msg(105, None)));
+        assert!(!radio.say(msg(105, None)), "listed, not yet started");
+        assert_eq!(files(radio.update(0.0, &mut one_second)), ["k105"]);
+        assert!(!radio.say(msg(105, None)), "listed and playing");
+        assert_eq!(files(radio.update(1.0, &mut one_second)), Vec::<String>::new());
+        assert!(radio.say(msg(105, None)), "once its line is done it can be said again");
+        // A waiting follow-up is not checked: only the kind a node is saying now
+        assert!(radio.say(msg(70, Some(msg(14, None)))));
+        assert!(radio.say(msg(14, None)), "14 only waits as a follow-up");
+        assert!(radio.say(msg(NO_KIND, None)));
+        assert!(radio.say(msg(NO_KIND, None)), "lines not in the table are not repeats of each other");
+    }
+
+    #[test]
+    fn a_follow_up_plays_when_its_nodes_line_ends() {
+        let mut radio = Radio::default();
+        let mut len = |f: &str| if f == "k70" { 1.0 } else { 3.0 };
+        assert!(radio.say(msg(70, Some(msg(14, None)))));
+        assert!(radio.say(msg(52, None)));
+        assert_eq!(files(radio.update(0.0, &mut len)), ["k70", "k52"]);
+        assert_eq!(files(radio.update(0.5, &mut len)), Vec::<String>::new());
+        assert_eq!(files(radio.update(1.0, &mut len)), ["k14"], "the follow-up, while the other line still plays");
+        // The node now says 14: a 14 posted is dropped, a 70 is not
+        assert!(!radio.say(msg(14, None)));
+        assert!(radio.say(msg(70, None)));
+    }
+
+    #[test]
+    fn a_follow_up_plays_at_its_nodes_rate() {
+        let mut radio = Radio::default();
+        let mut one_second = |_: &str| 1.0;
+        let mut first = msg(70, Some(msg(14, None)));
+        first.rate = 0.9;
+        radio.say(first);
+        assert_eq!(radio.update(0.0, &mut one_second), [("k70".to_string(), 0.9)]);
+        // At 0.9 the first line of a second holds the radio for 1 / 0.9 s
+        assert_eq!(radio.update(1.0, &mut one_second), Vec::<(String, f32)>::new());
+        assert_eq!(radio.update(1.12, &mut one_second), [("k14".to_string(), 0.9)]);
+    }
+
+    #[test]
+    fn a_low_voiced_speakers_line_holds_the_radio_longer_than_a_high_voiced_ones() {
+        let mut radio = Radio::default();
+        let mut one_second = |_: &str| 1.0;
+        let (mut low, mut high) = (msg(70, Some(msg(14, None))), msg(71, Some(msg(13, None))));
+        low.rate = radio_rate(Some(900.0));
+        high.rate = radio_rate(Some(1060.0));
+        radio.say(low);
+        radio.say(high);
+        assert_eq!(files(radio.update(0.0, &mut one_second)), ["k70", "k71"]);
+        // The 1060 line ends at 1 / 1.06 s, the 900 line at 1 / 0.9 s
+        assert_eq!(files(radio.update(0.95, &mut one_second)), ["k13"], "the high voice's follow-up first");
+        assert_eq!(files(radio.update(1.05, &mut one_second)), Vec::<String>::new(), "the low voice still holds the radio");
+        assert_eq!(files(radio.update(1.12, &mut one_second)), ["k14"]);
+    }
+
+    #[test]
+    fn a_status_answer_waits_for_an_idle_radio() {
         let mut radio = Radio::default();
         let mut one_second = |_: &str| 1.0;
         assert!(radio.say(msg(0, None)));
-        assert!(radio.say(msg(70, Some(msg(14, None)))));
-        assert!(!radio.say(msg(70, None)), "a kind already waiting is not said twice");
-        assert!(radio.say(msg(73, Some(msg(13, None)))));
-        assert_eq!(radio.update(0.0, &mut one_second), ["k0"]);
-        assert!(!radio.say(msg(0, None)), "nor one playing");
-        assert_eq!(radio.update(0.5, &mut one_second), Vec::<String>::new());
-        assert_eq!(radio.update(1.0, &mut one_second), ["k70"]);
-        assert_eq!(radio.update(2.0, &mut one_second), ["k14"], "the follower plays when its leader is done");
-        assert_eq!(radio.update(3.0, &mut one_second), ["k73"]);
-        assert_eq!(radio.update(4.0, &mut one_second), ["k13"]);
-        assert!(radio.busy());
-        assert_eq!(radio.update(5.0, &mut one_second), Vec::<String>::new());
+        radio.say_when_idle(msg(71, Some(msg(14, None))));
+        radio.say_when_idle(msg(72, Some(msg(13, None))));
+        assert_eq!(files(radio.update(0.0, &mut one_second)), ["k0"], "the answers wait while stat plays");
+        assert_eq!(files(radio.update(1.0, &mut one_second)), ["k71"], "the first answer when the radio is idle");
+        assert!(radio.say(msg(52, None)), "a post still plays at once");
+        assert_eq!(files(radio.update(1.5, &mut one_second)), ["k52"]);
+        assert_eq!(files(radio.update(2.0, &mut one_second)), ["k14"]);
+        assert_eq!(files(radio.update(2.5, &mut one_second)), Vec::<String>::new(), "52 still plays");
+        assert_eq!(files(radio.update(3.0, &mut one_second)), ["k72"], "the next answer when all are done");
+        assert_eq!(files(radio.update(4.0, &mut one_second)), ["k13"]);
+        assert_eq!(files(radio.update(5.0, &mut one_second)), Vec::<String>::new());
         assert!(!radio.busy());
-        assert!(radio.say(msg(0, None)), "a kind that has been said can be said again");
     }
 
     #[test]
-    fn the_radio_drops_a_kind_that_waits_as_a_follower_and_keeps_lines_of_our_own() {
-        let mut radio = Radio::default();
-        assert!(radio.say(msg(70, Some(msg(14, None)))));
-        assert!(!radio.say(msg(14, None)), "a follower waiting counts");
-        assert!(radio.say(msg(NO_KIND, None)));
-        assert!(radio.say(msg(NO_KIND, None)), "lines not in the table are not repeats of each other");
+    fn a_speakers_pitch_sets_the_rate_of_his_radio_lines() {
+        assert!((radio_rate(Some(900.0)) - 0.9).abs() < 1e-6);
+        assert!((radio_rate(Some(1060.0)) - 1.06).abs() < 1e-6);
+        assert_eq!(radio_rate(None), 1.0, "no value: normal");
+    }
+
+    // The dead state says a wound line, as the wounded do
+    #[test]
+    fn a_dead_man_says_one_of_the_wound_lines() {
+        let picks: Vec<u8> = (0..300).filter_map(|r| team_hit_kind(HitState::Dead, r * 100)).collect();
+        assert_eq!(picks.len(), 300);
+        assert!((K_WOUNDED..K_WOUNDED + 5).all(|k| picks.contains(&k)) && picks.iter().all(|k| (K_WOUNDED..K_WOUNDED + 5).contains(k)));
+    }
+
+    // A pitch of 0 plays the file at its own rate, as the sound device takes a frequency of 0; a
+    // negative or unreadable one does the same
+    #[test]
+    fn a_pitch_of_zero_or_below_or_not_a_number_plays_as_recorded() {
+        for p in [0.0, -0.0, -500.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(radio_rate(Some(p)), 1.0, "{p}");
+        }
+    }
+
+    #[test]
+    fn the_operatives_pitch_comes_from_their_own_actor_files() {
+        let dir = std::path::Path::new("data/actor");
+        if !dir.exists() {
+            eprintln!("SKIPPED: no data/actor, so the actors' pitch is not checked");
+            return;
+        }
+        let pitch = |name: &str| crate::actor::read(&crate::util::find_file(dir, name, "act").expect(name)).unwrap().radio_pitch;
+        assert_eq!(pitch("Haider"), Some(900.0));
+        assert_eq!(pitch("Pak"), Some(1060.0));
+        assert!((radio_rate(pitch("Haider")) - 0.9).abs() < 1e-6);
+        assert!((radio_rate(pitch("Pak")) - 1.06).abs() < 1e-6);
     }
 
     #[test]
@@ -389,14 +740,14 @@ mod tests {
         let mut radio = Radio::default();
         let mut long = |_: &str| 100.0;
         radio.say(msg(0, None));
-        assert_eq!(radio.update(500.0, &mut long), ["k0"]);
+        assert_eq!(files(radio.update(500.0, &mut long)), ["k0"]);
         radio.say(msg(70, None));
         assert!(radio.busy());
         // A new mission: the clock starts again, and what waited for the old one is gone
-        assert_eq!(radio.update(0.0, &mut long), Vec::<String>::new());
+        assert_eq!(files(radio.update(0.0, &mut long)), Vec::<String>::new());
         assert!(!radio.busy());
         radio.say(msg(5, None));
-        assert_eq!(radio.update(0.0, &mut long), ["k5"]);
+        assert_eq!(files(radio.update(0.0, &mut long)), ["k5"]);
     }
 
     #[test]
@@ -418,13 +769,32 @@ mod tests {
                 }
             }
         }
-        let t2 = std::path::Path::new("data/sound");
-        for b in [Bark::Alert, Bark::Startled, Bark::Wounded, Bark::Death, Bark::Grenade, Bark::Panic, Bark::Surrender, Bark::Search, Bark::Investigate] {
-            for roll in 0..5 {
-                let p = bark(b, roll);
-                let (folder, file) = p.split_once('/').unwrap();
-                assert!(files_in(&t2.join(folder)).contains(file), "{p}");
+        let sound = std::path::Path::new("data/sound");
+        for voice in [TerroristVoice::Usual, TerroristVoice::Russian, TerroristVoice::Second] {
+            for b in Bark::ALL {
+                for variant in 0..b.names().len() {
+                    let p = bark(voice, b, variant);
+                    let (folder, file) = p.split_once('/').unwrap();
+                    assert!(files_in(&sound.join(folder.to_ascii_lowercase())).contains(&file.to_ascii_lowercase()), "{p}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_terrorist_shouts_in_the_second_voice_by_its_actor_else_in_the_missions() {
+        assert_eq!(TerroristVoice::of(true, false), TerroristVoice::Second);
+        assert_eq!(TerroristVoice::of(true, true), TerroristVoice::Second, "the actor's own voice comes first");
+        assert_eq!(TerroristVoice::of(false, true), TerroristVoice::Russian);
+        assert_eq!(TerroristVoice::of(false, false), TerroristVoice::Usual);
+        assert_eq!(bark(TerroristVoice::Usual, Bark::Grenade, 1), "English/re_gren2.wav");
+        assert_eq!(bark(TerroristVoice::Russian, Bark::Investigate, 4), "English/rr_inv5.wav");
+        assert_eq!(bark(TerroristVoice::Second, Bark::Alert, 0), "t2/t2_alrt1.wav");
+        assert_eq!(bark(TerroristVoice::Usual, Bark::Incapacitated, 2), "English/re_inc3.wav");
+    }
+
+    #[test]
+    fn five_lines_are_picked_a_fifth_each() {
+        assert_eq!([0.0, 0.19, 0.2, 0.39, 0.4, 0.59, 0.6, 0.79, 0.8, 0.999].map(fifth), [0, 0, 1, 1, 2, 2, 3, 3, 4, 4]);
     }
 }

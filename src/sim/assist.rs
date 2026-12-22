@@ -19,6 +19,44 @@ pub fn capture(level: f32, fov_ratio: f32) -> f32 {
     LEVEL_DEGREES[i].to_radians() * fov_ratio.clamp(0.1, 1.0)
 }
 
+/// One step of `Input::assist`, in radians
+pub const STEP: f32 = 1.0 / 2048.0;
+
+/// A capture (radians) as `Input::assist` keeps it: the nearest whole step, at most 255 of them (7 degrees)
+pub fn quantize(capture: f32) -> u8 {
+    (capture / STEP).round().clamp(0.0, 255.0) as u8
+}
+
+/// The capture (radians) an `Input::assist` stands for
+pub fn dequantize(steps: u8) -> f32 {
+    f32::from(steps) * STEP
+}
+
+/// Where a frame's assist comes from
+#[derive(Clone, Copy, Debug)]
+pub struct Source {
+    /// The game is played alone, live: not on a server and not a recording or a scene played again (they keep the input)
+    pub live_alone: bool,
+    /// A pad is what the player is using
+    pub pad_active: bool,
+    /// The view watches a teammate: the man in view is the AI's, not the player's
+    pub observing: bool,
+    /// The `aim_assist` setting's level (see `capture`)
+    pub level: f32,
+    /// The view's field of view now over the setting's, and the setting's (0 when there is none)
+    pub fov: f32,
+    pub fov_set: f32,
+}
+
+/// The `Input::assist` of a frame's input: the man the player plays has the assist when the player uses a pad, alone and live;
+/// a man watched has none, and a game played again or on a server takes the input as it was kept
+pub fn for_frame(source: Source) -> u8 {
+    if !source.live_alone || !source.pad_active || source.observing || source.fov_set <= 0.0 {
+        return 0;
+    }
+    quantize(capture(source.level, source.fov / source.fov_set))
+}
+
 /// Among `targets`, the one at the smallest angle from the unit vector `aimed` as seen from
 /// `eye`, inside `capture` (radians) and with a `clear` line from the eye
 pub fn pick(eye: V3, aimed: V3, targets: &[V3], capture: f32, clear: impl Fn(V3) -> bool) -> Option<V3> {
@@ -52,6 +90,24 @@ mod tests {
         assert!(capture(3.0, 1.0) > capture(2.0, 1.0) && capture(2.0, 1.0) > capture(1.0, 1.0));
         assert!((capture(2.0, 0.8) - 2.0f32.to_radians()).abs() < 1e-6);
         assert_eq!(capture(9.0, 1.0), capture(3.0, 1.0));
+    }
+
+    fn source() -> Source {
+        Source { live_alone: true, pad_active: true, observing: false, level: 3.0, fov: 90.0, fov_set: 90.0 }
+    }
+
+    #[test]
+    fn the_assist_goes_to_the_man_the_player_plays_on_a_pad_alone_and_never_to_one_watched() {
+        let full = quantize(capture(3.0, 1.0));
+        assert!(full > 100, "4 degrees is about 143 steps: {full}");
+        assert_eq!(for_frame(source()), full);
+        assert_eq!(for_frame(Source { observing: true, ..source() }), 0, "the watched bot has no assist");
+        assert_eq!(for_frame(Source { pad_active: false, ..source() }), 0, "keys and mouse have none");
+        assert_eq!(for_frame(Source { live_alone: false, ..source() }), 0, "a recording or a server brings its own");
+        assert_eq!(for_frame(Source { fov_set: 0.0, ..source() }), 0, "no field of view, no assist");
+        assert!(for_frame(Source { fov: 45.0, ..source() }) < full, "aiming narrows it");
+        let c = capture(2.0, 1.0);
+        assert!((dequantize(quantize(c)) - c).abs() <= STEP / 2.0 + 1e-6, "kept to within half a step");
     }
 
     #[test]

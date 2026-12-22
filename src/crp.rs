@@ -158,6 +158,39 @@ impl Crp {
         open
     }
 
+    /// How far bone `bone` of `skeleton` reaches out to its side: 0.85 times the furthest any vertex
+    /// it moves lies, across, from the upright line through the middle of the box round the bone's
+    /// own point, those vertices and its children's points (each relative to the bone, in the bind
+    /// pose), as the original works it out for each bone when it dresses a skeleton in a model. 0
+    /// for a bone that moves no vertex. The skeleton files keep the same number after each bone.
+    pub fn bone_reach(&self, skeleton: &Skeleton, bone: usize) -> f32 {
+        let Some(b) = skeleton.bones.get(bone) else { return 0.0 };
+        let at = b.bind_pos;
+        let rel = |p: [f32; 3]| [p[0] - at[0], p[1] - at[1], p[2] - at[2]];
+        let mut verts: Vec<[f32; 3]> = Vec::new();
+        for group in &self.groups {
+            let Some(&(first, l)) = group.first() else { continue };
+            let Some(m) = self.vertices.get(first as usize) else { continue };
+            let origin = [m[0] - l[0], m[1] - l[1], m[2] - l[2]];
+            if skeleton.nearest_bone(origin).is_some_and(|(i, d)| i == bone && d <= 0.5) {
+                verts.extend(group.iter().filter_map(|&(v, _)| self.vertices.get(v as usize)).map(|&v| rel(v)));
+            }
+        }
+        if verts.is_empty() {
+            return 0.0;
+        }
+        let kids = skeleton.bones.iter().filter(|c| c.parent == Some(bone)).map(|c| rel(c.bind_pos));
+        let (mut lo, mut hi) = ([0.0f32; 3], [0.0f32; 3]);
+        for p in verts.iter().copied().chain(kids) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let (cx, cz) = ((lo[0] + hi[0]) * 0.5, (lo[2] + hi[2]) * 0.5);
+        0.85 * verts.iter().map(|v| (v[0] - cx).hypot(v[2] - cz)).fold(0.0f32, f32::max)
+    }
+
     /// (min, max) corners of the bind-pose vertices
     pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
         let mut min = [f32::INFINITY; 3];
@@ -452,6 +485,19 @@ mod tests {
             .map(|(a, b)| (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0f32, f32::max))
             .fold(0.0f32, f32::max);
         assert!(worst < 0.01, "worst error {worst}");
+    }
+
+    #[test]
+    fn a_bones_reach_is_the_number_its_skeleton_file_keeps_for_it() {
+        let Some(c) = load() else { return };
+        let skel = crate::skeleton::read(Path::new("data/character/team_hrt/Arctic1_H_a.SKL"))
+            .expect("skeleton");
+        // The last number of the block after each bone's name in the skeleton file
+        for (name, kept) in [("Hips", 24.92), ("Chest", 19.08), ("Head", 13.30), ("RightFoot", 14.22), ("LeftUpLeg", 15.28)] {
+            let k = skel.bones.iter().position(|b| b.name == name).unwrap();
+            let reach = c.bone_reach(&skel, k);
+            assert!((reach - kept).abs() < 0.01, "{name}: {reach} against {kept}");
+        }
     }
 
     #[test]

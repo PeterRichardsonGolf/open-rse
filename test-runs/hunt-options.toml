@@ -1,0 +1,39 @@
+id = "hunt-options"
+feature = "Our hunt settings: a safe distance from the team, and more terrorists"
+judge = "none"
+
+# Two settings of ours on GAMEPLAY+, both off by default (the original's placement): HUNT SAFE
+# DISTANCE keeps a hunt's terrorists at least 10, 20 or 30 m (in a straight line) from where the
+# team starts, and MORE HUNT TERRORISTS lets a hunt take up to 120 where the original stops at 30.
+# The cards set them themselves, whatever the options say. The seed is fixed, so the same
+# terrorists start in the same places every time.
+
+[[test]]
+id = "bt02-hunt-safe-twenty"
+rev = 1
+title = "A hunt with a 20 m safe distance"
+check = ["No terrorist is within 20 m of you", "The TERRORISTS count shows 30"]
+covers = ["src/sim/rules.rs", "src/mission.rs", "src/session.rs", "src/args.rs"]
+level = "bt02"
+mission = "bt02_tht"
+hunt_safe_distance = 20
+team = 0
+seed = 4
+steps = ["god on", "wait 2"]
+expect = ["terrorists_left 30", "terrorists_clear 20"]
+
+[[test]]
+id = "bt02-hunt-sixty"
+rev = 1
+title = "A hunt with 60 terrorists (uncapped)"
+check = ["The TERRORISTS count shows 60", "Look around: they stand or squat on floors", "Nobody in a wall or on top of another"]
+judge = "eyes"
+covers = ["src/sim/rules.rs", "src/mission.rs", "src/session.rs", "src/args.rs"]
+level = "bt02"
+mission = "bt02_tht"
+terrorists = 60
+hunt_uncapped = true
+team = 0
+seed = 4
+steps = ["god on", "wait 2"]
+expect = ["terrorists_left 60"]

@@ -1,0 +1,21 @@
+# The missions `rrlab score` plays (see src/score.rs): a label and the mission's file in
+# data/mission a line. Each is one whose terrorists meet the team within the run's time.
+#
+# BT02_asl  assault on BT02, 20 terrorists: the team is in a fight within the first minute
+# rm10_asl  assault on Rogue Spear's RM10, 21 terrorists: a fight in the first minute or two that
+#           the seed changes (who falls, when, how many terrorists go down)
+# cl01_hrc  hostage rescue on CL01, the campaign's first mission, 9 terrorists
+# bt02_tht  terrorist hunt on BT02, 30 terrorists (the game's count when none is asked for),
+#           started at random on the level's walking graph by the seed, as a game played alone
+#           starts them
+#
+# Left out:
+# - RM05 (the campaign's hostage rescue): its teams wait for go codes A and B, which the scripted
+#   lead never gives, so no fight is played (an earlier set had it losing every seed the same
+#   way, a plan-reading fault since fixed).
+# - CL11: its only mission with set terrorists is a recon, failed the moment a terrorist sees
+#   the team (about 15 s in), so no fight is played.
+BT02_asl  BT02_ASLMed.mdf
+rm10_asl  RM10_ASLMed.mdf
+cl01_hrc  cl01_hrcMed.mdf
+bt02_tht  BT02_THT.tht

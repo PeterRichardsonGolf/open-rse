@@ -5,7 +5,7 @@ use rogue_reborn::console::{ClientCommand, Console, Target};
 use rogue_reborn::gesture::{Gesture, Source, TapKind};
 use rogue_reborn::net::client::Status;
 use rogue_reborn::pad::PadOut;
-use rogue_reborn::prompt::{self, Prompt};
+use rogue_reborn::prompt::{self, ClipKey, Clipboard, Prompt};
 use rogue_reborn::testrun::Handled;
 use crate::args::Args;
 use crate::camera::Camera;
@@ -15,7 +15,7 @@ use crate::opengl::*;
 use crate::overlay::Overlay;
 use crate::scene::Scene;
 use crate::session::Session;
-use crate::state::{Pressed, Timing, Toggles};
+use crate::state::{bound_zoom_release, Pressed, Timing, Toggles};
 use crate::testrun_client::TestRunClient;
 use crate::view::PlayerView;
 
@@ -27,6 +27,70 @@ pub struct InputPass<'a> {
 
 // How long a press of the aim button can last and still be a tap of the zoom button, in seconds
 pub const ZOOM_TAP: f32 = 0.2;
+
+// What the aim button's edge does to the zoom, as (step, release). Without hold to zoom a press let
+// go inside `ZOOM_TAP` is a step and a longer one only aims; with it a press steps at once and
+// letting go drops the zoom. `held` is how long the button was down, known at its release.
+fn is_aim_button(target: Option<Target>) -> bool {
+    target == Some(Target::Hold(rogue_reborn::binds::Action::Walk))
+}
+
+fn aim_zoom(hold: bool, down: bool, held: Option<f32>, stepped: bool, modern: bool) -> (bool, bool, bool) {
+    if hold {
+        // Modern handling asks for the scope's first step; before it the press steps the cycle as it did
+        (down && !modern, !down, down && modern)
+    } else {
+        (!down && !(stepped && modern) && held.is_some_and(|secs| secs < ZOOM_TAP), false, false)
+    }
+}
+
+/// What the game takes of the input that was already there when its window began: the click or
+/// the key that started the mission in the menus, or a press made while the game loaded, is the
+/// menus'. Everything queued before the first frame is dropped, and a mouse button still down then
+/// does nothing in the game until it is let go and pressed anew. (The game is a process of its own,
+/// started by the menus or the launcher, or by the debriefing's continue or retry, so the fire
+/// button held for the start must not be read as the player's trigger.) The player's `fire` is
+/// the only reader: the AI men take theirs from their own plans, never from this input.
+#[derive(Default)]
+pub struct Handover {
+    settled: bool,
+    held: Vec<Input>,
+}
+
+impl Handover {
+    /// Whether this is the first frame's input, which is dropped. `down` holds the buttons that
+    /// are down now; they are let through again only after a release.
+    pub fn first_frame(&mut self, down: &[Input]) -> bool {
+        if self.settled {
+            return false;
+        }
+        self.settled = true;
+        self.held = down.to_vec();
+        true
+    }
+
+    /// Whether a button's edge reaches the game: a release of a button held across the handover
+    /// ends its block (and goes no further), a press of it is ignored.
+    pub fn admits(&mut self, input: Input, down: bool) -> bool {
+        if !self.held.contains(&input) {
+            return true;
+        }
+        if !down {
+            self.held.retain(|&i| i != input);
+        }
+        false
+    }
+}
+
+// The mouse buttons that are down in the window now
+fn buttons_down(window: &glfw::PWindow) -> Vec<Input> {
+    use glfw::MouseButton::*;
+    [Button1, Button2, Button3, Button4, Button5, Button6, Button7, Button8]
+        .into_iter()
+        .filter(|&b| window.get_mouse_button(b) == glfw::Action::Press)
+        .map(button_input)
+        .collect()
+}
 
 // The game state that keys and console commands change
 pub struct Controls<'a> {
@@ -43,24 +107,72 @@ pub struct Controls<'a> {
 
 // Whether a key goes to the quick menu: every key while it is open, and Esc or the pad's Menu
 // (Start) going down to open it (the loop decides whether it opens: not once the mission is over)
-fn for_menu(input: Input, down: bool, open: bool) -> bool {
+pub(crate) fn for_menu(input: Input, down: bool, open: bool) -> bool {
     open || (down && matches!(input, Input::Escape | Input::PadMenu))
+}
+
+/// Whether a key press is the dump key: the F2 dump is taken wherever the keys are, the quick menu
+/// (the start prompt, the debriefing) open as well as the game running
+pub(crate) fn is_dump_press(bound: Option<Target>, down: bool) -> bool {
+    down && bound == Some(Target::Client(ClientCommand::Dump))
 }
 
 impl Controls<'_> {
     // A key or button went down or up during play. While watching a teammate, the fire and walk
     // keys switch to the next or previous teammate instead.
     pub fn key(&mut self, input: Input, down: bool) {
+        // What fires, for the aim assist: a pad's shot only (kept whatever else the key does, so that a release is never missed)
+        if self.console.bindings().get(input) == Some(Target::Hold(rogue_reborn::binds::Action::Attack)) {
+            self.toggles.attack_input(input, down);
+        }
         if for_menu(input, down, self.toggles.menu_open) {
+            self.toggles.dump_requested |= is_dump_press(self.console.bindings().get(input), down);
             self.pressed.menu_keys.push((input, down));
             return;
         }
-        // The aim button's tap is the sniper mode: a press let go inside `ZOOM_TAP` steps the zoom, a hold aims
-        if input == Input::Mouse2 {
-            if down {
+        // A 3D view size step does nothing under the open full-screen map; every other key goes on
+        if down && self.toggles.map.holds_back(self.console.bindings().get(input)) {
+            return;
+        }
+        // The d-pad's up and down, with the input bound to aim held, step the zoom in place of their bindings
+        if down {
+            if let Some(up) = crate::state::pad_zoom_step(self.toggles.pad_dpad_zoom, self.pressed.zoom_down.is_some(), input) {
+                self.pressed.zoom_edge(if up { rogue_reborn::sim::ZOOM_IN } else { rogue_reborn::sim::ZOOM_OUT });
+                self.pressed.zoom_stepped = true;
+                return;
+            }
+        }
+        // The aim button's tap is the sniper mode: a press let go inside `ZOOM_TAP` steps the zoom, a hold aims.
+        // Whatever is bound to aim (the right mouse button, a pad's trigger, a key) works the same
+        if is_aim_button(self.console.bindings().get(input)) {
+            let held = if down {
                 self.pressed.zoom_down = Some(std::time::Instant::now());
-            } else if self.pressed.zoom_down.take().is_some_and(|at| at.elapsed().as_secs_f32() < ZOOM_TAP) {
-                self.pressed.zoom = true;
+                None
+            } else {
+                self.pressed.zoom_down.take().map(|at| at.elapsed().as_secs_f32())
+            };
+            let (step, release, first) = aim_zoom(self.toggles.zoom_hold, down, held, std::mem::take(&mut self.pressed.zoom_stepped), self.toggles.modern_view);
+            use rogue_reborn::sim::{ZOOM_FIRST, ZOOM_RELEASE, ZOOM_STEP};
+            for (on, bit) in [(step, ZOOM_STEP), (first, ZOOM_FIRST), (release, ZOOM_RELEASE)] {
+                if on {
+                    self.pressed.zoom_edge(bit);
+                }
+            }
+        } else if !down && self.console.bindings().get(input) == Some(Target::Client(ClientCommand::Zoom)) {
+            // A key bound to the zoom command steps on its press (also while the aim button is
+            // held, which is how a held scope reaches its further steps); with hold to zoom, letting
+            // go drops it, unless the aim button is still held
+            if bound_zoom_release(self.toggles.zoom_hold, self.pressed.zoom_down.is_some()) {
+                self.pressed.zoom_edge(rogue_reborn::sim::ZOOM_RELEASE);
+            }
+        }
+        if self.console.bindings().get(input) == Some(Target::Client(ClientCommand::Use)) {
+            if down {
+                if !self.pressed.use_held.contains(&input) {
+                    self.pressed.use_held.push(input);
+                }
+            } else {
+                self.pressed.use_held.retain(|&i| i != input);
             }
         }
         // LB and the forward side button also carry the gestures: a tap, a double tap and a hold
@@ -82,8 +194,14 @@ impl Controls<'_> {
         if input.is_pad() && self.console.bindings().get(input) == Some(Target::Hold(Action::Speed)) {
             self.toggles.run_latch = true;
         }
+        // Over the player's fallen operative, most keys go on to the next of the team
+        if rogue_reborn::death_view::ends_the_wait(self.console.bindings().get(input), input) {
+            self.pressed.takeover = true;
+        }
         let mut out = Vec::new();
         let client = self.console.press(self.toggles, input, &mut out);
+        // A setting a key changes is logged as the key's (see `settinglog`)
+        crate::settinglog::look(self.console, self.toggles, "bind");
         self.finish(out, client);
     }
 
@@ -124,11 +242,27 @@ impl Controls<'_> {
         }
     }
 
-    // Runs a console line, such as one from --exec
+    // Runs a console line, such as one from --exec. A `;` ends one command and starts the next.
     pub fn run(&mut self, line: &str) {
-        let mut out = Vec::new();
-        let client = self.console.run(self.toggles, line, &mut out);
-        self.finish(out, client);
+        self.run_as(line, "console");
+    }
+
+    // Runs a console line for a source (`menu`, `preset`...), which the settings log names for what it changes
+    pub fn run_as(&mut self, line: &str, source: &'static str) {
+        for command in rogue_reborn::command::split_commands(line) {
+            let mut out = Vec::new();
+            let client = self.console.run(self.toggles, command, &mut out);
+            crate::settinglog::look(self.console, self.toggles, source);
+            self.finish(out, client);
+        }
+    }
+
+    // Shows a line entered at the console as typed, then runs it
+    fn enter(&mut self, line: &str) {
+        let echo = format!("{}{line}", prompt::MARK);
+        println!("{echo}");
+        self.prompt.print(echo);
+        self.run(line);
     }
 
     // Carries out the command, then prints the output and also keeps it in the console
@@ -157,12 +291,25 @@ impl Controls<'_> {
             ClientCommand::Kit(kit, team) => pressed.kit = Some((kit, team)),
             ClientCommand::Item => pressed.item = true,
             ClientCommand::Night => pressed.night = true,
-            ClientCommand::Zoom => pressed.zoom = true,
+            ClientCommand::Zoom => pressed.zoom_edge(rogue_reborn::sim::ZOOM_STEP),
+            ClientCommand::ZoomIn => {
+                pressed.zoom_stepped |= pressed.zoom_down.is_some();
+                pressed.zoom_edge(rogue_reborn::sim::ZOOM_IN);
+            }
+            ClientCommand::ZoomOut => {
+                pressed.zoom_stepped |= pressed.zoom_down.is_some();
+                pressed.zoom_edge(rogue_reborn::sim::ZOOM_OUT);
+            }
             ClientCommand::Detonate => pressed.detonate = true,
             ClientCommand::LockDoor => pressed.lock_door = true,
+            ClientCommand::Puck => pressed.puck = true,
+            ClientCommand::QuietRoom => pressed.quiet_room = true,
             ClientCommand::Cull => pressed.culling = true,
             ClientCommand::Squad(order) => {
-                pressed.squad = Some(order);
+                // A second order in the same frame waits its turn, not replaces the first
+                if !pressed.give_order(order) {
+                    return;
+                }
                 if let Some((kind, aim)) = toggles.gestures.firing {
                     (pressed.squad_tap, pressed.squad_aim) = (Some(kind), Some(aim));
                 }
@@ -174,6 +321,10 @@ impl Controls<'_> {
             // Switches between free-fly and the player's body. The body drops in where the view is.
             ClientCommand::FreeFly if session.playback.is_none() && session.net.is_none() => toggles.first_person = !toggles.first_person,
             ClientCommand::FreeFly => {}
+            // Cheat words act in a game played alone only: not in a recording or a replay (the
+            // file would not hold them) and not on a server, where the line is chat
+            ClientCommand::Cheats(line) if session.net.is_none() && session.recorder.is_none() && session.playback.is_none() => pressed.cheats = Some(line),
+            ClientCommand::Cheats(_) => {}
             ClientCommand::Dump => toggles.dump_requested = true,
             ClientCommand::Restart => {
                 toggles.reload = true;
@@ -193,7 +344,39 @@ impl Controls<'_> {
                 }
             }
             ClientCommand::WriteConfig => config.save(console, toggles, out),
+            ClientCommand::NavGoal(goal) => toggles.set_nav_goal(goal),
+            // The map windows are the original strip's: where no strip is drawn their orders do nothing
+            ClientCommand::Map(order) => {
+                if crate::map_window::map_drawn(toggles.hud_style, toggles.hud_map, session.net.is_some()) {
+                    toggles.map.order(order);
+                }
+            }
         }
+    }
+}
+
+// What a clipboard key is: Ctrl+V, Ctrl+C, and Ctrl+Shift+C for the output
+fn clip_key(key: glfw::Key, mods: glfw::Modifiers) -> Option<ClipKey> {
+    if !mods.contains(glfw::Modifiers::Control) {
+        return None;
+    }
+    match key {
+        glfw::Key::V => Some(ClipKey::Paste),
+        glfw::Key::C if mods.contains(glfw::Modifiers::Shift) => Some(ClipKey::CopyLog),
+        glfw::Key::C => Some(ClipKey::Copy),
+        _ => None,
+    }
+}
+
+// The window's clipboard. With none on the machine, a paste gets nothing and a copy goes nowhere.
+struct WindowClipboard<'a>(&'a mut glfw::PWindow);
+
+impl Clipboard for WindowClipboard<'_> {
+    fn text(&mut self) -> Option<String> {
+        self.0.get_clipboard_string()
+    }
+    fn set_text(&mut self, text: &str) {
+        self.0.set_clipboard_string(text);
     }
 }
 
@@ -215,7 +398,8 @@ thread_local! {
 fn held_input(held: &mut std::collections::HashMap<glfw::Key, Input>, key: glfw::Key, action: glfw::Action, mods: glfw::Modifiers) -> Option<Input> {
     match action {
         glfw::Action::Release => held.remove(&key).or_else(|| key_input_mods(key, mods)),
-        glfw::Action::Repeat => held.get(&key).copied().or_else(|| key_input_mods(key, mods)),
+        // A repeat with no press seen is a key held since before the window (the menus' key): not the game's
+        glfw::Action::Repeat => held.get(&key).copied(),
         glfw::Action::Press => {
             let input = key_input_mods(key, mods)?;
             held.insert(key, input);
@@ -238,13 +422,31 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
         scene.casing_pending.clear();
     }
 
+    // Whatever was pressed before the game's first frame is the menus' (see `Handover`)
+    let first = overlay.handover.first_frame(&buttons_down(c.window));
     for (_, event) in glfw::flush_messages(events) {
         match event {
+            WindowEvent::Key(..) | WindowEvent::MouseButton(..) | WindowEvent::Char(_) | WindowEvent::Scroll(..) if first => {}
             WindowEvent::Focus(_) => hand_off(overlay, c),
             // The pointer coming over the window grabs it afresh (see grab_cursor)
             WindowEvent::CursorEnter(true) if !(overlay.gate.showing() || c.prompt.is_open() || c.toggles.menu_open) => {
                 grab_cursor(c.window, true);
                 overlay.last_cursor_pos = None;
+            }
+            // Alt+Enter switches fullscreen and goes no further
+            WindowEvent::Key(key, _, action, mods) if crate::render::window::is_fullscreen_toggle(key, mods) => {
+                if action == glfw::Action::Press {
+                    crate::render::window::toggle_fullscreen(glfw, c.window);
+                }
+            }
+            // The open console's clipboard keys: Ctrl+V pastes, Ctrl+C copies the line
+            WindowEvent::Key(key, _, action, mods) if c.prompt.is_open() && action != glfw::Action::Release && clip_key(key, mods).is_some() => {
+                if let Some(key) = clip_key(key, mods) {
+                    let lines = c.prompt.clip_key(key, &mut WindowClipboard(&mut *c.window));
+                    for line in lines {
+                        c.enter(&line);
+                    }
+                }
             }
             WindowEvent::Key(key, _, action, mods) => {
                 // The keyboard and mouse take over from the pad (the aim assist is for the pad)
@@ -254,6 +456,7 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
                     route(Event::Key(input, action), base_speed, overlay, c);
                 }
             }
+            WindowEvent::MouseButton(button, action, _) if !overlay.handover.admits(button_input(button), action != glfw::Action::Release) => {}
             WindowEvent::MouseButton(button, action, _) => {
                 c.toggles.pad_active = false;
                 route(Event::Key(button_input(button), action), base_speed, overlay, c)
@@ -274,7 +477,7 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
                         c.toggles.orbit.0 -= dx * 0.2;
                         c.toggles.orbit.1 = (c.toggles.orbit.1 - dy * 0.1).clamp(-60.0, 60.0);
                     } else {
-                        look(&mut c.pview.camera, dx, dy, c.toggles.look_sensitivity(c.pview.aim));
+                        turn_view(c, dx, dy);
                     }
                 }
                 overlay.last_cursor_pos = Some((xpos, ypos));
@@ -289,10 +492,17 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
     let steered = args.walk.is_none() && c.session.playback.is_none();
     // Running stands the player up straight: a lean the pad toggled is dropped (a held Q or E is the player's own)
     let aiming = c.console.down(Action::Walk);
+    overlay.pad.set_aim_ease(c.toggles.modern_view.then_some(c.pview.aim));
     let mut outs = overlay.pad.poll(aiming);
+    // A pad button already down at the first frame is the menus': it counts after it is let go
+    if first {
+        outs.clear();
+        overlay.pad.let_go();
+    }
     if !aiming && (c.console.down(Action::Speed) || c.toggles.run_latch) {
         outs.extend(overlay.pad.drop_lean());
     }
+    c.toggles.pad_push = overlay.pad.walk_push();
     for out in outs {
         c.toggles.pad_active = true;
         match out {
@@ -301,7 +511,7 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
                 route(Event::Key(input, action), base_speed, overlay, c);
             }
             PadOut::Look(dx, dy) if steered && !overlay.gate.showing() && !c.prompt.is_open() && !c.testrun.note_open() && !c.toggles.menu_open => {
-                look(&mut c.pview.camera, dx, dy, c.toggles.look_sensitivity(c.pview.aim));
+                turn_view(c, dx, dy);
             }
             PadOut::Look(..) => {}
         }
@@ -309,7 +519,19 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
     c.tick_gestures();
 }
 
-fn look(camera: &mut Camera, dx: f32, dy: f32, sensitivity: f32) {
+// The mouse or the right stick turns the view: the man's look, or, watching a man in the
+// over-the-shoulder camera, the camera round him (he is not turned)
+fn turn_view(c: &mut Controls, dx: f32, dy: f32) {
+    let sensitivity = c.toggles.look_sensitivity(c.pview.aim);
+    if c.toggles.cam3p_active && c.pview.watching {
+        c.toggles.orbit.0 -= dx * sensitivity;
+        c.toggles.orbit.1 = (c.toggles.orbit.1 - dy * sensitivity).clamp(-60.0, 60.0);
+    } else {
+        look(&mut c.pview.camera, dx, dy, sensitivity);
+    }
+}
+
+pub(crate) fn look(camera: &mut Camera, dx: f32, dy: f32, sensitivity: f32) {
     camera.yaw -= dx * sensitivity;
     camera.pitch = (camera.pitch - dy * sensitivity).clamp(-89.0, 89.0);
 }
@@ -334,6 +556,7 @@ fn route(event: Event, base_speed: f32, overlay: &mut Overlay, c: &mut Controls)
                 }
             }
             Event::Char(ch) if c.testrun.typed(*ch) => return,
+            Event::Wheel(y) if c.testrun.wheel(*y) => return,
             Event::Wheel(_) if c.testrun.note_open() => return,
             _ => {}
         }
@@ -349,6 +572,7 @@ fn route(event: Event, base_speed: f32, overlay: &mut Overlay, c: &mut Controls)
     };
     // The quick menu, open, has every key but the console's (its own keys: the shell's)
     if c.toggles.menu_open && !c.prompt.is_open() && input != Input::Grave {
+        c.toggles.dump_requested |= is_dump_press(c.console.bindings().get(input), action == glfw::Action::Press);
         return c.pressed.menu_keys.push((input, action != glfw::Action::Release));
     }
     if action == glfw::Action::Release {
@@ -378,10 +602,7 @@ fn route(event: Event, base_speed: f32, overlay: &mut Overlay, c: &mut Controls)
         Input::Escape => {}
         _ if c.prompt.is_open() => {
             if let Some(line) = c.prompt.key(input) {
-                let echo = format!("{}{line}", prompt::MARK);
-                println!("{echo}");
-                c.prompt.print(echo);
-                c.run(&line);
+                c.enter(&line);
             }
         }
         // In the lobby, typing goes to chat. Only a non-typing key bound to dump, clip or
@@ -402,6 +623,24 @@ fn route(event: Event, base_speed: f32, overlay: &mut Overlay, c: &mut Controls)
 #[cfg(test)]
 mod end_tests {
     use super::*;
+
+    #[test]
+    fn ctrl_v_and_ctrl_c_are_the_clipboard_keys() {
+        use glfw::{Key, Modifiers};
+        assert_eq!(clip_key(Key::V, Modifiers::Control), Some(ClipKey::Paste));
+        assert_eq!(clip_key(Key::C, Modifiers::Control), Some(ClipKey::Copy));
+        assert_eq!(clip_key(Key::C, Modifiers::Control | Modifiers::Shift), Some(ClipKey::CopyLog));
+        assert_eq!(clip_key(Key::V, Modifiers::empty()), None, "a bare V is typed");
+        assert_eq!(clip_key(Key::X, Modifiers::Control), None);
+    }
+
+    #[test]
+    fn the_dump_key_is_taken_with_the_quick_menu_open() {
+        assert!(is_dump_press(Some(Target::Client(ClientCommand::Dump)), true));
+        assert!(!is_dump_press(Some(Target::Client(ClientCommand::Dump)), false), "a let go dumps nothing");
+        assert!(!is_dump_press(Some(Target::Client(ClientCommand::Clip)), true));
+        assert!(!is_dump_press(None, true));
+    }
 
     #[test]
     fn esc_and_the_pads_menu_open_the_quick_menu_which_then_has_every_key() {
@@ -445,7 +684,8 @@ pub fn hand_off(overlay: &mut Overlay, c: &mut Controls) {
     HELD.with(|h| h.borrow_mut().clear());
     c.console.let_go();
     c.testrun.let_go();
-    *c.pressed = Pressed::default();
+    c.toggles.attack_held.clear();
+    c.pressed.hand_off(c.toggles.zoom_hold);
     (c.pview.watch_next, c.pview.watch_previous, c.pview.watch_mode) = (false, false, false);
     (overlay.pointer_down, overlay.wheel) = (false, 0.0);
     overlay.ui.cancel();
@@ -552,6 +792,108 @@ pub fn script_keys(args: &Args, sim: &rogue_reborn::sim::Sim, me: usize, timing:
 mod tests {
     use super::*;
 
+    // The click that started the mission is still down on the game's first frame: no fire
+    #[test]
+    fn a_button_held_at_the_handover_does_nothing_until_pressed_anew() {
+        let mut h = Handover::default();
+        assert!(h.first_frame(&[Input::Mouse1]));
+        assert!(!h.first_frame(&[]), "only the first frame is the handover");
+        assert!(!h.admits(Input::Mouse1, true), "a repeated press of the held button");
+        assert!(h.admits(Input::Mouse2, true), "another button is the player's");
+        assert!(!h.admits(Input::Mouse1, false), "its release goes no further");
+        assert!(h.admits(Input::Mouse1, true), "pressed anew it fires");
+    }
+
+    #[test]
+    fn nothing_held_blocks_nothing() {
+        let mut h = Handover::default();
+        assert!(h.first_frame(&[]));
+        assert!(h.admits(Input::Mouse1, true) && h.admits(Input::Mouse1, false));
+    }
+
+    #[test]
+    fn the_aim_button_steps_on_a_tap_or_holds_the_zoom() {
+        // Without hold to zoom: a short press steps (on its release), a long one only aims
+        assert_eq!(aim_zoom(false, true, None, false, true), (false, false, false));
+        assert_eq!(aim_zoom(false, false, Some(0.1), false, true), (true, false, false));
+        assert_eq!(aim_zoom(false, false, Some(1.0), false, true), (false, false, false));
+        // With it: a press asks for the scope's first step at once (not the next on the cycle) and letting go, however long, drops the zoom
+        assert_eq!(aim_zoom(true, true, None, false, true), (false, false, true));
+        assert_eq!(aim_zoom(true, false, Some(1.0), false, true), (false, true, false));
+        assert_eq!(aim_zoom(true, false, Some(0.05), false, true), (false, true, false));
+    }
+
+    // The first-step hold and the tap that follows a scope step are modern handling's: with it off (a Legacy game, an older scene) the
+    // aim button is the gesture it was, the hold's press steps the cycle and a tap after a step steps again
+    #[test]
+    fn the_new_aim_gestures_are_modern_handlings_only_review() {
+        assert_eq!(aim_zoom(true, true, None, false, true), (false, false, true));
+        assert_eq!(aim_zoom(true, true, None, false, false), (true, false, false), "legacy: the press steps the cycle");
+        assert_eq!(aim_zoom(true, false, Some(1.0), false, false), (false, true, false));
+        assert_eq!(aim_zoom(false, false, Some(0.1), true, true), (false, false, false));
+        assert_eq!(aim_zoom(false, false, Some(0.1), true, false), (true, false, false), "legacy: a tap steps whatever came before");
+    }
+
+    // A tap of the aim button steps the cycle, but not one that stepped the scope itself while the button was down (the d-pad or
+    // the wheel in or out): letting go of that is the end of an aim, not a second step
+    #[test]
+    fn a_quick_aim_after_a_scope_step_does_not_step_again_on_its_release() {
+        assert_eq!(aim_zoom(false, false, Some(0.1), true, true), (false, false, false));
+        assert_eq!(aim_zoom(false, false, Some(0.1), false, true), (true, false, false));
+        // The button going down again forgets the step before
+        let mut pressed = Pressed::default();
+        pressed.zoom_stepped = true;
+        let (step, ..) = aim_zoom(false, false, Some(0.1), std::mem::take(&mut pressed.zoom_stepped), true);
+        assert!(!step && !pressed.zoom_stepped);
+    }
+
+    // A pad's trigger bound to aim zoomed nothing: only the right mouse button stepped the zoom
+    #[test]
+    fn any_input_bound_to_aim_steps_the_zoom_and_no_other() {
+        use rogue_reborn::binds::Action;
+        assert!(is_aim_button(Some(Target::Hold(Action::Walk))));
+        assert!(!is_aim_button(Some(Target::Hold(Action::Speed))));
+        assert!(!is_aim_button(None));
+    }
+
+    // With the aim input held, the d-pad's up and down are the zoom steps instead of their bindings
+    #[test]
+    fn the_d_pad_zooms_only_while_aim_is_held_and_the_setting_is_on() {
+        use crate::state::pad_zoom_step;
+        for (input, step) in [(Input::PadDUp, Some(true)), (Input::PadDUpHold, Some(true)), (Input::PadDDown, Some(false)), (Input::PadDDownHold, Some(false)), (Input::PadDLeft, None), (Input::PadDRight, None), (Input::PadA, None), (Input::WheelUp, None)] {
+            assert_eq!(pad_zoom_step(true, true, input), step, "{input:?} with the trigger");
+            assert_eq!(pad_zoom_step(true, false, input), None, "{input:?} without it keeps its own binding");
+            assert_eq!(pad_zoom_step(false, true, input), None, "{input:?} with the setting off");
+        }
+    }
+
+    #[test]
+    fn the_zoom_steps_are_taken_once() {
+        let mut p = Pressed { zoom_in: true, ..Pressed::default() };
+        assert_eq!(p.zoom_step_actions(), (true, false));
+        assert_eq!(p.zoom_step_actions(), (false, false));
+        let mut q = Pressed { zoom_out: true, ..Pressed::default() };
+        assert_eq!(q.zoom_step_actions(), (false, true));
+    }
+
+    #[test]
+    fn without_it_a_tap_still_steps_and_stays() {
+        // A tap's edges through the same path the keys take: one step, no release, the scope stays
+        let mut pressed = Pressed::default();
+        for (down, held) in [(true, None), (false, Some(0.1))] {
+            let (step, release, _) = aim_zoom(false, down, held, false, true);
+            pressed.zoom |= step;
+            pressed.zoom_release |= release;
+        }
+        assert_eq!(pressed.zoom_actions(), (true, false));
+        let mut l = rogue_reborn::gadget::Loadout::default();
+        l.cycle_zoom(&[6.0]);
+        assert_eq!(l.zoom, 1, "stays zoomed with nothing to release it");
+        // A hand-off with the setting off leaves it alone
+        pressed.hand_off(false);
+        assert_eq!(pressed.zoom_actions(), (false, false));
+    }
+
     #[test]
     fn twice_the_sensitivity_turns_twice_as_far() {
         let (mut slow, mut fast) = (Camera::new(), Camera::new());
@@ -570,6 +912,8 @@ mod tests {
         // Pressed with Num Lock off, released with it on
         assert_eq!(held_input(&mut held, Key::Kp9, Action::Press, Modifiers::empty()), Some(Input::PageUp));
         assert_eq!(held_input(&mut held, Key::Kp9, Action::Release, Modifiers::NumLock), Some(Input::PageUp));
+        // A repeat of a key whose press was never seen (held from the menus) is nothing
+        assert_eq!(held_input(&mut held, Key::Kp9, Action::Repeat, Modifiers::empty()), None);
         assert!(held.is_empty());
         // Pressed with Control, released without
         assert_eq!(held_input(&mut held, Key::Kp9, Action::Press, Modifiers::Control), Some(Input::Kp9));

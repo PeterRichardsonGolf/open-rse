@@ -1,0 +1,56 @@
+id = "fonts"
+feature = "The game's own fonts in its text"
+
+# The text over the game in the original's style (hud_style original), the name tags and the
+# console are written in the game's fonts (data/font, fonts.fdf): OCR font and Impact, never the dot
+# letters. The dots show only when the game's fonts are missing. The modern HUD is not part of
+# this list. The results after a mission are menus.toml's debrief cards.
+
+[[test]]
+id = "original-hud-lines"
+rev = 2
+title = "Original HUD: its lines in the game's OCR font"
+check = ["Bottom left: objective, gun, kills, time in OCR font", "Top right: the readouts in the small OCR font", "Nothing cut off or overlapping"]
+covers = ["src/ui/font.rs", "src/hud.rs", "src/hud_modern.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+card = "top-right"
+steps = ["god on", "console hud_style original", "wait 1"]
+
+[[test]]
+id = "original-end-message"
+rev = 1
+title = "Original HUD: the end message in the game's Impact"
+check = ["The terrorist ahead is shot: Mission Successful", "Mid-screen in the bold Impact font, not dot letters", "Bottom left: kills 1, terrorists 0/1 in OCR font"]
+covers = ["src/ui/font.rs", "src/hud.rs", "src/overlay.rs"]
+level = "rm05"
+team = 0
+seed = 1
+card = "bottom-right"
+steps = ["terrorists none", "god on", "console hud_style original", "pos 42060,31967,37460 180", "terrorist 42060,31967,37160 0 idle", "wait 1", "look 42060,32047,37160", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 0.5"]
+
+[[test]]
+id = "original-name-tag"
+rev = 1
+title = "Original HUD: a tagged teammate's name in OCR font"
+check = ["Over him: the tag and his name in OCR font, centred", "Small and sharp, no dot letters"]
+covers = ["src/ui/font.rs", "src/hud.rs", "src/hud_modern.rs"]
+level = "rm05"
+team = 3
+card = "bottom-right"
+steps = ["terrorists none", "console hud_style original", "pos 42060,31967,37460 180", "team 3", "member 1 42060,31967,37160", "order hold", "wait 1", "look 42060,32087,37160", "key MOUSE5 down", "wait 0.1", "key MOUSE5 up", "wait 1.5"]
+
+[[test]]
+id = "console-ocrb"
+rev = 1
+title = "The console writes in the game's OCR font"
+check = ["The console over the top half, its lines in OCR font", "The typed line and its cursor at the foot"]
+covers = ["src/console_draw.rs", "src/ui/font.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+card = "bottom-right"
+steps = ["god on", "console hud_style original", "console hud_style", "console fov", "key GRAVE down", "key GRAVE up", "wait 0.5"]

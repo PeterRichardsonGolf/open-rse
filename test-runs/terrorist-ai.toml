@@ -1,5 +1,6 @@
 id = "terrorist-ai"
 feature = "Terrorists by the data"
+judge = "none"
 
 # The terrorists' plan steps from the mission files (grenades, posts to defend and snipe from, objects,
 # the radio) and what they hear. The first two scenes are on rm05, in the drainage ditch (see
@@ -12,40 +13,94 @@ id = "shot-wakes-a-guard"
 rev = 1
 title = "A shot behind a guard wakes him"
 check = ["He has his back to you and does not see you", "You fire up into the air: he turns, gun up"]
+covers = ["src/sim/terrorist.rs", "src/sim/hearing.rs"]
 level = "rm05"
 steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 180 idle", "console arm mp5", "god on", "wait 1", "look 42060,34500,37000", "wait 0.6", "key MOUSE1 down", "wait 0.4", "key MOUSE1 up", "wait 3"]
 expect = ["terrorists_aware 1 within 5"]
 
 [[test]]
 id = "footsteps-behind-a-guard"
-rev = 1
-title = "Running up behind a guard is heard"
-check = ["Run at him from 15 m: he hears you at about 5 m", "He turns round before you reach him"]
+rev = 2
+team = 0
+judge = "eyes"
+title = "Running up behind a guard may be heard"
+check = ["Run at him from 15 m: he does not hear every step", "He may turn late, or only when you are on him"]
+covers = ["src/sim/terrorist.rs", "src/sim/hearing.rs", "src/footsteps.rs", "src/sim/original_ai.rs"]
 level = "rm05"
 keep_level = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 180 idle", "god on", "wait 0.5", "walk 7 W"]
-expect = ["terrorists_aware 1 within 10"]
+
+# Running to and fro across the ditch behind his back, about 3.5 m off: as in the original, a
+# moving operative rolls for noise only every 5 to 15 steps, against his Stealth, so the guard is
+# not woken by the first step. Only a run is heard at all here.
+[[test]]
+id = "steps-heard-by-stealth"
+rev = 1
+team = 0
+judge = "eyes"
+title = "Steps behind a guard are heard only now and then"
+check = ["You run to and fro behind him", "He does not turn at your first steps", "If he turns, it is only after a few steps"]
+covers = ["src/sim/original_ai.rs", "src/sim/mod.rs", "src/sim/terrorist.rs", "src/sim/hearing.rs"]
+level = "rm05"
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,36300 90", "terrorist 42060,31967,35950 180 idle", "god on", "wait 0.5", "look 43000,32130,36300", "walk 0.6 W", "look 41000,32130,36300", "walk 1.2 W", "look 43000,32130,36300", "walk 1.2 W", "look 41000,32130,36300", "walk 1.2 W", "look 43000,32130,36300", "walk 1.2 W", "look 41000,32130,36300", "walk 1.2 W", "look 43000,32130,36300", "walk 1.2 W", "look 41000,32130,36300", "walk 0.6 W", "wait 1"]
+
+# An A/B of one rule, for the tester to choose between by feel (see `rules_off` in README.md). Both
+# cards are the same scene: you at 42060,31967,37460 facing down the ditch, a guard 15 m ahead with
+# his back to you, another 15 m behind you with his back to you, both idle. You run up behind each
+# in turn, as often as you like (quick menu: restart the scene for fresh guards). Way 1 (the A card) plays the game as
+# it is (a runner is heard only now and then, by a roll against the guard's Stealth); way 2 (the B card) takes that
+# rule off (a runner is heard within 5 m on every step).
+[[test]]
+id = "stealth-ab-a-roll"
+rev = 1
+team = 0
+judge = "eyes"
+title = "Way 1: a runner is heard now and then"
+check = ["Run up behind each guard: most hear you only when close", "Walking up is never heard in either", "Which feels right? Say way 1 or way 2 in your note"]
+covers = ["src/sim/original_ai.rs", "src/sim/mod.rs", "src/sim/terrorist.rs", "src/frame.rs", "src/sim/hearing.rs"]
+level = "rm05"
+free_play = true
+keep_level = true
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 180 idle", "terrorist 42060,31967,38970 0 idle", "god on", "wait 0.5"]
+
+[[test]]
+id = "stealth-ab-b-every-step"
+rev = 1
+team = 0
+judge = "eyes"
+title = "Way 2: a runner is heard on every step"
+check = ["Run up behind each guard: each hears you about 5 m off", "Walking up is never heard in either", "Which feels right? Say way 1 or way 2 in your note"]
+covers = ["src/sim/original_ai.rs", "src/sim/mod.rs", "src/sim/terrorist.rs", "src/frame.rs", "src/sim/hearing.rs"]
+level = "rm05"
+free_play = true
+rules_off = ["fear_and_stealth"]
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 180 idle", "terrorist 42060,31967,38970 0 idle", "god on", "wait 0.5"]
 
 [[test]]
 id = "grenadier-runs-and-throws"
-rev = 3
+rev = 5
 title = "A shut-in guard holds his frag"
 check = ["You stand where the frag is aimed: the guard comes", "Shut in, he cannot throw: none flies up and over"]
+judge = "eyes"
+covers = ["src/sim/terrorist.rs", "src/sim/lob.rs", "src/grenade.rs"]
 level = "cr02"
 difficulty = "medium"
 team = 0
-steps = ["pos 23683,32977,30341 0", "god on", "wait 45"]
+steps = ["pos 23686,32977,29478 0", "god on", "only-grenadier", "wait 45"]
+expect = ["terrorists_aware 1 within 20"]
 
 [[test]]
 id = "grenadier-clear-line"
-rev = 2
+rev = 3
 title = "A guard with a clear line throws a frag"
 check = ["A guard throws a frag at where you stand", "It lands by you and goes off (god on keeps you alive)"]
+covers = ["src/sim/terrorist.rs", "src/sim/lob.rs", "src/grenade.rs"]
 level = "cr01"
 mission = "cr01_def"
 difficulty = "medium"
 team = 0
-steps = ["pos 30512.2,32417,29431.4 -139", "god on", "look 31230.8,32523.2,28600.5", "wait 20"]
+steps = ["pos 30512.2,32417,29431.4 -139", "god on", "only-grenadier", "look 31230.8,32523.2,28600.5", "wait 20"]
 expect = ["grenades_thrown 1 within 15"]
 
 [[test]]
@@ -53,33 +108,88 @@ id = "defenders-hold-their-posts"
 rev = 1
 title = "Defenders walk to a post and hold it"
 check = ["At the start they run to points across the level", "At a post they stand and face out, and stay"]
+judge = "eyes"
+covers = ["src/sim/terrorist.rs", "src/sim/idle.rs", "src/sim/nav.rs"]
 level = "cl13"
 difficulty = "medium"
 free_play = true
 
 [[test]]
 id = "snipers-hold-their-posts"
-rev = 1
+rev = 2
 title = "Snipers stand on a post and watch a place"
 check = ["They go to the spot, stand, and face the place to watch", "They fire on you in sight, and stay put otherwise"]
+judge = "eyes"
+covers = ["src/sim/terrorist.rs", "src/sim/idle.rs", "src/sim/nav.rs"]
 level = "bt09"
 difficulty = "medium"
-free_play = true
+team = 0
+steps = ["god on", "wait 0.5"]
 
 [[test]]
 id = "radio-call-sets-off-the-alarm"
 rev = 1
 title = "A guard with a radio calls for help"
 check = ["Be seen by the guards: one speaks into a radio", "The other guards come at the alarm"]
+judge = "eyes"
+covers = ["src/sim/terrorist.rs", "src/sim/hearing.rs", "src/sim/idle.rs"]
 level = "rm01"
 difficulty = "medium"
 free_play = true
 
 [[test]]
 id = "terrorist-works-an-object"
-rev = 1
+rev = 3
 title = "A terrorist goes to a switch and works it"
 check = ["Be seen: a guard goes to a panel or a switch", "He stands at it a few seconds, then goes on"]
+judge = "eyes"
+covers = ["src/sim/terrorist.rs", "src/sim/idle.rs", "src/sim/nav.rs"]
 level = "bt06"
 difficulty = "medium"
-free_play = true
+team = 0
+steps = ["god on", "pos 35330,30825,31960 270", "look 35637.6,30925.8,31844.7", "wait 0.5"]
+
+# Five guards from the owner's ep04 hunt (the Investigate ones among them) hear a burst fired at a door and go to
+# see, as the original's team does: every one that can go is sent to the same point. The original drops that
+# walk 10 s after the sound and the guard's plan goes on (these have none, so they stand where they are).
+[[test]]
+id = "guards-give-up-a-walk-to-a-shot"
+rev = 1
+title = "Guards give up a walk to a shot after 10 s"
+check = ["You fire at the door: five guards come from far rooms", "Ten seconds on, those still walking stand where they are"]
+judge = "eyes"
+covers = ["src/sim/terrorist.rs", "src/sim/nav.rs", "src/recording.rs"]
+level = "ep04"
+mission = "mp_bt04_asl"
+difficulty = "medium"
+team = 0
+steps = ["terrorists none", "pos 32009,32417,33570 144", "wait 0.3", "terrorist 32142,32767,33140 0 idle investigate", "terrorist 33452,32767,32994 0 idle investigate", "terrorist 34892,32727,31874 0 idle investigate", "terrorist 33662,33107,32804 0 idle investigate", "terrorist 32572,33107,33364 0 idle investigate", "console arm mp5", "look 31888,32532,33420", "wait 1", "key MOUSE1 down", "wait 0.4", "key MOUSE1 up", "wait 34"]
+expect = ["terrorists_aware 3 within 10"]
+
+# The terrorists' skills follow the difficulty (Assault and Self-control four fifths on Recruit, a fifth of
+# the rest more on Elite). The same scene on both cards: you at 42060,31967,37460 facing down the ditch, a
+# guard 15 m ahead facing you, awake. He needs a moment on you before his first shot: longer on Recruit,
+# shorter on Elite (god on keeps you alive).
+[[test]]
+id = "recruit-guard-fires-late"
+rev = 1
+team = 0
+judge = "eyes"
+title = "A Recruit guard is slow to fire"
+check = ["He faces you from 15 m: he waits, then fires", "Compare with the Elite card: his first shot is later"]
+covers = ["src/sim/characters.rs", "src/gfcm.rs", "src/recording.rs", "src/session.rs"]
+level = "rm05"
+difficulty = "easy"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "god on", "wait 6"]
+
+[[test]]
+id = "elite-guard-fires-early"
+rev = 1
+team = 0
+judge = "eyes"
+title = "An Elite guard fires early"
+check = ["He faces you from 15 m: he fires almost at once", "Compare with the Recruit card: his first shot is sooner"]
+covers = ["src/sim/characters.rs", "src/gfcm.rs", "src/recording.rs", "src/session.rs"]
+level = "rm05"
+difficulty = "hard"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "god on", "wait 6"]

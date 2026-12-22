@@ -67,6 +67,48 @@ pub fn touch_slots(touchpads: u16) -> (Option<u16>, Option<u16>) {
     }
 }
 
+/// Which PlayStation pad it is, where its buttons' names differ (PS3 Select and Start, PS4 Share and Options, PS5
+/// Create and Options)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayStationModel {
+    Ps3,
+    Ps4,
+    Ps5,
+}
+
+/// The family of a pad, for the pictures its prompts show
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadType {
+    /// An Xbox 360, One or Series pad, or another XInput pad
+    Xbox,
+    /// A PS3, PS4 or PS5 pad
+    PlayStation,
+    /// A Switch Pro pad or Joy-Cons
+    Switch,
+    /// Steam Input's virtual pad
+    SteamVirtual,
+    /// A Steam Controller read through its own device
+    SteamController,
+    /// The Steam Deck's built-in pad
+    SteamDeck,
+    Other,
+}
+
+/// The Steam Deck's built-in pad's USB product id (Valve's vendor id)
+pub const STEAM_DECK: u16 = 0x1205;
+
+/// A pad's family: Valve's own pads by their USB ids, any other by the family SDL reports (`sdl`)
+pub fn gamepad_type(vendor: u16, product: u16, sdl: GamepadType) -> GamepadType {
+    if vendor == VALVE_VENDOR && product == STEAM_DECK {
+        return GamepadType::SteamDeck;
+    }
+    match classify(vendor, product) {
+        Some(Kind::SteamVirtual) => GamepadType::SteamVirtual,
+        Some(k) if k.is_steam_controller() => GamepadType::SteamController,
+        _ => sdl,
+    }
+}
+
 /// Classifies a USB vendor and product id.
 pub fn classify(vendor: u16, product: u16) -> Option<Kind> {
     if vendor != VALVE_VENDOR {
@@ -229,6 +271,18 @@ mod tests {
         assert_eq!(classify(0x28DE, 0x11FF), Some(Kind::SteamVirtual));
         assert_eq!(classify(0x28DE, 0x1142), None, "an older Valve device");
         assert_eq!(classify(0x045E, 0x1302), None, "wrong vendor");
+    }
+
+    #[test]
+    fn valves_pads_are_known_by_their_usb_ids_and_the_rest_by_sdls_family() {
+        assert_eq!(gamepad_type(0x28DE, 0x1205, GamepadType::Other), GamepadType::SteamDeck);
+        assert_eq!(gamepad_type(0x28DE, 0x11FF, GamepadType::Xbox), GamepadType::SteamVirtual, "Steam's virtual pad says it is an Xbox pad");
+        for p in [0x1302, 0x1303, 0x1304, 0x1305] {
+            assert_eq!(gamepad_type(0x28DE, p, GamepadType::Other), GamepadType::SteamController);
+        }
+        assert_eq!(gamepad_type(0x054C, 0x0CE6, GamepadType::PlayStation), GamepadType::PlayStation);
+        assert_eq!(gamepad_type(0x045E, 0x0B12, GamepadType::Xbox), GamepadType::Xbox);
+        assert_eq!(gamepad_type(0x28DE, 0x1142, GamepadType::Other), GamepadType::Other, "an older Valve device");
     }
 
     #[test]

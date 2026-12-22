@@ -8,7 +8,7 @@ use sdl3::gamepad::{Axis, Button, Gamepad};
 use sdl3_sys::gamepad as sys;
 use sdl3_sys::sensor::SDL_SENSOR_GYRO;
 
-use super::detect::{Kind, classify, preferred, touch_slots};
+use super::detect::{GamepadType, Kind, PlayStationModel, classify, gamepad_type, preferred, touch_slots};
 use super::trackpad::Touch;
 use super::{Btn, PadState};
 
@@ -20,6 +20,10 @@ pub struct SdlPad {
     pub kind: Kind,
     pub has_gyro: bool,
     pub touchpads: u16,
+    /// The pad's family, for the pictures its prompts show
+    family: GamepadType,
+    /// Which PlayStation pad it is (None for any other), where its buttons' names differ
+    ps_model: Option<PlayStationModel>,
     /// SDL buttons to ours, the face buttons resolved by their printed label.
     buttons: Vec<(Button, Btn)>,
     /// The same by SDL's raw button number, for button events.
@@ -99,7 +103,39 @@ fn axis(pad: &Gamepad, a: Axis) -> f32 {
     (f32::from(pad.axis(a)) / 32767.0).clamp(-1.0, 1.0)
 }
 
+/// The family SDL reports for a pad
+fn sdl_family(t: sdl3::gamepad::GamepadType) -> GamepadType {
+    use sdl3::gamepad::GamepadType as T;
+    match t {
+        T::Xbox360 | T::XboxOne => GamepadType::Xbox,
+        T::PS3 | T::PS4 | T::PS5 => GamepadType::PlayStation,
+        T::NintendoSwitchPro | T::NintendoSwitchJoyconLeft | T::NintendoSwitchJoyconRight | T::NintendoSwitchJoyconPair => GamepadType::Switch,
+        T::Unknown | T::Standard => GamepadType::Other,
+    }
+}
+
+/// Which PlayStation pad SDL reports, None for any other
+fn sdl_ps_model(t: sdl3::gamepad::GamepadType) -> Option<PlayStationModel> {
+    use sdl3::gamepad::GamepadType as T;
+    match t {
+        T::PS3 => Some(PlayStationModel::Ps3),
+        T::PS4 => Some(PlayStationModel::Ps4),
+        T::PS5 => Some(PlayStationModel::Ps5),
+        _ => None,
+    }
+}
+
 impl SdlPad {
+    /// The pad's family: Valve's pads by their USB ids, any other by the type SDL gives it
+    pub fn gamepad_type(&self) -> GamepadType {
+        self.family
+    }
+
+    /// Which PlayStation pad it is (None for any other)
+    pub fn ps_model(&self) -> Option<PlayStationModel> {
+        if self.family == GamepadType::PlayStation { self.ps_model } else { None }
+    }
+
     /// Opens a pad: a real Steam Controller if one is plugged in, else any other pad SDL knows
     /// (an Xbox pad, a DualSense), else Steam Input's virtual pad. `Ok(None)`: no pad.
     pub fn open() -> Result<Option<Self>, String> {
@@ -130,6 +166,8 @@ impl SdlPad {
                 sys::SDL_GamepadHasSensor(raw, SDL_SENSOR_GYRO) && sys::SDL_SetGamepadSensorEnabled(raw, SDL_SENSOR_GYRO, true)
             };
             let touchpads = pad.touchpads_count();
+            let family = gamepad_type(pad.vendor_id().unwrap_or(0), pad.product_id().unwrap_or(0), sdl_family(pad.r#type()));
+            let ps_model = sdl_ps_model(pad.r#type());
             let mut buttons = BUTTONS.to_vec();
             for (i, (pos, fallback)) in [
                 (sys::SDL_GAMEPAD_BUTTON_SOUTH, Btn::South),
@@ -165,6 +203,8 @@ impl SdlPad {
                 kind,
                 has_gyro,
                 touchpads,
+                family,
+                ps_model,
                 buttons,
                 raw: raw_map,
                 id: pad_id,

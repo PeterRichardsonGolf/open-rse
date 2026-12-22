@@ -42,16 +42,19 @@ pub struct Assets {
     /// The other grenade models kits carry, by file name
     pub grenade_models: HashMap<String, Option<WeaponDraw>>,
     pub flash_draw: Option<FlashDraw>,
+    /// The game's shell model (data/model/shell.qob) and how big it is, for the `casings` setting
+    pub casing_draw: Option<(FlashDraw, casings::ShellShape)>,
+    /// The breaching charge's blast: the original's breachBlast2 model
+    pub breach_draw: Option<FlashDraw>,
     pub hole_tex: HashMap<(Surface, usize), u32>,
     /// blood_pool_1, under a corpse
     pub pool_tex: Option<u32>,
-    pub cloud_tex: Option<u32>,
-    pub flash_tex: Option<u32>,
-    pub glare_tex: Option<u32>,
-    pub smoke_tex: Option<u32>,
-    /// A smoke grenade's cloud: the data's own smoke picture
-    pub cloud_smoke_tex: Option<u32>,
-    pub ring_tex: Option<u32>,
+    /// blood_droplet_1, a drop of blood thrown from a hit
+    pub droplet_tex: Option<u32>,
+    /// wound, the gunshot wound laid on a body where it was hit; it does not repeat past its square
+    pub wound_tex: Option<u32>,
+    /// The pictures of the effects' sprites, the game's own (see `PuffKind::texture`)
+    pub puff_tex: HashMap<impact::PuffKind, u32>,
     pub light_tex: Option<u32>,
     /// The afterimage of a flashbang: blind_spot_03
     pub blind_spot_tex: Option<u32>,
@@ -71,6 +74,8 @@ pub struct Assets {
     pub carried: HashMap<String, Carried>,
     /// The reticles of `data/kit/reticules.txt` with their pictures
     pub reticles: Vec<ReticleArt>,
+    // The gamedata::changes count the reticles were read at
+    reticles_read: u64,
 }
 
 /// A reticle with the pictures of its arms and centre
@@ -94,13 +99,12 @@ fn slot_motion(args: &Args, slot: &str, default: &str) -> Option<rogue_reborn::m
 
 // A reticle's picture, from `data/texture` (its list names the .bmp, and the file is the .rsb). Black
 // is clear, so the picture goes up white with its brightness as its alpha, to take the reticle's
-// colour.
+// colour; a .tga keeps its own alpha (see reticle::picture_pixels).
 fn load_reticle_picture(name: &str) -> Option<u32> {
     let dir = Path::new("data/texture");
-    let file = Path::new(name).with_extension("rsb");
-    let path = rogue_reborn::util::find_named(dir, &file.to_string_lossy())?;
+    let path = reticle::picture_files(name).iter().find_map(|file| rogue_reborn::util::find_named(dir, file))?;
     let tex = rsb::read(&path).inspect_err(|e| eprintln!("{e:#}")).ok()?;
-    let rgba: Vec<u8> = tex.to_rgba8().chunks_exact(4).flat_map(|p| [255, 255, 255, p[0].max(p[1]).max(p[2])]).collect();
+    let rgba = reticle::picture_pixels(name, &tex.to_rgba8());
     upload_rgba_to_gl(tex.width, tex.height, &rgba)
 }
 
@@ -111,20 +115,7 @@ fn load_reticles() -> Vec<ReticleArt> {
     list.into_iter().map(|def| ReticleArt { marker: picture(&def.marker_texture), center: picture(&def.center_texture), def }).collect()
 }
 
-/// The texture file a model is drawn with, one to a model: that of the material most of its
-/// faces use, in data/texture: "<name>.rsb", or "TGA<name>.rsb", as the game keeps a .tga
-/// material's (the shotgun's spas12_000.tga is TGAspas12_000.rsb)
-fn model_texture(model: &map::Model) -> Option<PathBuf> {
-    let mut uses: HashMap<u32, usize> = HashMap::new();
-    for od in model.geometries.objects.iter().flat_map(|o| &o.object_datas) {
-        *uses.entry(od.material).or_default() += od.faces.face_indices.len();
-    }
-    let main = uses.iter().max_by_key(|(m, n)| (**n, std::cmp::Reverse(**m))).map_or(0, |(m, _)| *m as usize);
-    let material = &model.materials.materials.get(main).or(model.materials.materials.first())?.filename;
-    let stem = Path::new(material).file_stem()?.to_string_lossy().to_string();
-    let dir = Path::new("data/texture");
-    find_file(dir, &stem, "rsb").or_else(|| find_file(dir, &format!("TGA{stem}"), "rsb"))
-}
+use rogue_reborn::texpath::model_texture;
 
 /// The model a kit or a weapon names in data/model, whatever case its file is in (sw_40.wpn
 /// names "rsw_Usp.qob", which is rsw_usp.qob)
@@ -210,7 +201,17 @@ fn load_grenade_draw(file: &str) -> Option<WeaponDraw> {
 }
 
 fn load_flash_draw() -> Option<FlashDraw> {
-    let model = map::read_model(Path::new("data/model/muzzle_flash.qob")).ok()?;
+    load_effect_model("muzzle_flash.qob")
+}
+
+/// One of the game's effect models (data/model/`name`), every part with its own texture
+fn load_effect_model(name: &str) -> Option<FlashDraw> {
+    let model = map::read_model(&Path::new("data/model").join(name)).ok()?;
+    effect_from_model(name, &model)
+}
+
+/// The parts of an effect model already read, every one with its own texture
+pub fn effect_from_model(name: &str, model: &map::Model) -> Option<FlashDraw> {
     let mut parts = Vec::new();
     for object in &model.geometries.objects {
         for od in &object.object_datas {
@@ -236,11 +237,11 @@ fn load_flash_draw() -> Option<FlashDraw> {
             parts.push(FlashPart { verts, uvs, texture });
         }
     }
-    println!("loaded muzzle_flash.qob ({} triangles)", parts.iter().map(|p| p.verts.len() / 3).sum::<usize>());
+    println!("loaded {name} ({} triangles)", parts.iter().map(|p| p.verts.len() / 3).sum::<usize>());
     Some(FlashDraw { parts })
 }
 
-fn sprite(stem: &str) -> Option<u32> {
+pub fn sprite(stem: &str) -> Option<u32> {
     find_file(Path::new("data/texture"), stem, "rsb").and_then(|p| rsb::read(&p).ok()).and_then(|t| upload_world_rsb_to_gl(&t))
 }
 
@@ -258,6 +259,22 @@ fn textures_of(c: &crp::Crp, dir: &Path) -> Vec<Option<u32>> {
     }).collect()
 }
 
+/// The guns, grenades and uniforms a game's start deals, loaded to be drawn
+impl rogue_reborn::deal::Loads for Assets {
+    fn load_carried(&mut self, guns: &[(std::rc::Rc<weapon::Weapon>, u32)]) {
+        Assets::load_carried(self, guns.iter().map(|(w, _)| &**w));
+    }
+
+    fn load_gear(&mut self, grenades: &[(std::rc::Rc<equipment::GrenadeDef>, u32)]) {
+        Assets::load_gear(self, grenades.iter().map(|(d, _)| &**d));
+    }
+
+    fn dressed(&mut self, characters: &Option<Characters>, faces: &[(usize, actor::Actor)]) {
+        self.load_held(characters);
+        self.dress_players(characters, faces);
+    }
+}
+
 impl Assets {
     pub fn load(args: &Args, characters: &Option<Characters>, model_path: &Path, joined: &Option<Setup>) -> Assets {
         let player_motions = PlayerMotions::load(characters.as_ref().and_then(|c| c.rig.as_ref()).map(|r| &r.skeleton), |slot, default| slot_motion(args, slot, default));
@@ -269,6 +286,12 @@ impl Assets {
         let grenade_draw = load_grenade_draw(&equipment::GrenadeDef::frag().model);
         // The original's flash model has crossed planes along the barrel and a four-point star
         let flash_draw = load_flash_draw();
+        // One read of the game's shell model (mods over data/) gives both what is drawn and its size
+        let casing_draw = map::read_model(&Path::new("data/model").join(casings::SHELL_MODEL)).ok()
+            .and_then(|m| effect_from_model(casings::SHELL_MODEL, &m).zip(casings::ShellShape::of(&m)));
+        if casing_draw.is_none() {
+            println!("no model {} (or it could not be read): with casings on, no casings show", casings::SHELL_MODEL);
+        }
 
         // Bullet holes: the game own sprites, or with --realistic-decals pictures drawn for each surface
         let mut hole_tex: HashMap<(Surface, usize), u32> = HashMap::new();
@@ -299,30 +322,89 @@ impl Assets {
                 hole_tex.insert((Surface::Glass, 0), id);
             }
         }
-        // Soft clouds for dust and a bright sprite for the flash of a spark
-        let cloud_tex = sprite("TGAdirt_cloud");
+        // The effects' sprites, each the game's own picture (dust's is the data's dirt cloud, ours).
+        // partcle_black000 is a BMP in the original, with no alpha of its own: it is keyed as the
+        // BMP holes are.
+        let mut puff_tex = HashMap::new();
+        for kind in impact::PuffKind::PICTURED {
+            let id = if kind == impact::PuffKind::Black {
+                find_file(Path::new("data/texture"), kind.texture(), "rsb").and_then(|p| rsb::read(&p).ok()).and_then(|t| {
+                    let mut px = t.to_rgba8();
+                    impact::key_alpha(&mut px, t.width as usize, t.height as usize);
+                    upload_world_rgba_to_gl(t.width as u32, t.height as u32, &px)
+                })
+            } else {
+                sprite(kind.texture())
+            };
+            match id {
+                Some(id) => {
+                    puff_tex.insert(kind, id);
+                }
+                None => println!("no picture {} for {kind:?}: it is not drawn", kind.texture()),
+            }
+        }
+        let breach_draw = load_effect_model(impact::BREACH_MODEL);
+        if breach_draw.is_none() {
+            println!("no model {} (or a texture of it): a breaching charge's blast shows no model", impact::BREACH_MODEL);
+        }
         // The pool of blood under a corpse
         let pool_tex = sprite("TGAblood_pool_1");
-        // The flash sprite sits on a flat color, which would show as a square, so key it out
-        let flash_tex = find_file(Path::new("data/texture"), "Sparks1", "rsb").and_then(|p| rsb::read(&p).ok()).and_then(|t| {
-            let mut px = t.to_rgba8();
-            impact::key_alpha(&mut px, t.width as usize, t.height as usize);
-            upload_world_rgba_to_gl(t.width as u32, t.height as u32, &px)
-        });
-        // A blast: its flash, its smoke, the ring of its shockwave, and the soot it leaves
-        let glare_tex = sprite("TGAgrenade_explosion_1");
-        let smoke_tex = sprite("TGAgrenade_blast_03");
-        let ring_tex = sprite("TGAgrenade_smoke_ring_1");
+        let droplet_tex = sprite("TGAblood_droplet_1");
+        if droplet_tex.is_none() {
+            println!("no picture TGAblood_droplet_1: a hit on a body sheds no drops of blood");
+        }
+        // The gunshot wound laid on a body (and, ours with `fx_extras`, the stain on the level behind
+        // it). Clamped: the wound lies on whole triangles of the body, and its picture is clear at
+        // the edges, so past its square nothing shows.
+        let wound_tex = sprite("TGAwound");
+        if wound_tex.is_none() {
+            println!("no picture TGAwound: a hit on a body leaves no wound on it");
+        }
+        if let Some(id) = wound_tex {
+            unsafe {
+                glBindTexture(GL_TEXTURE_2D, id);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
+            }
+            hole_tex.insert((Surface::Wound, 0), id);
+        }
         let blind_spot_tex = sprite("TGAblind_spot_03");
-        let cloud_smoke_tex = sprite("TGAgrenade_smoke_1");
+        // The scorch mark a blast leaves is the original's grenade_Scorch_mark645640 picture, the
+        // one the original's grenades and flashbangs leave. Ours, drawn in code, stands in only if
+        // the file is missing.
+        let original_scorch = sprite("TGAgrenade_Scorch_mark645640");
+        if original_scorch.is_none() {
+            println!("no picture TGAgrenade_Scorch_mark645640: scorch marks are drawn in code instead");
+        }
         for v in 0..SCORCH_VARIANTS {
+            if let Some(id) = original_scorch {
+                hole_tex.insert((Surface::Scorch, v), id);
+                continue;
+            }
             let px = impact::hole_texture(Surface::Scorch, 0x5C0 + v as u64 * 3571);
             if let Some(id) = upload_world_rgba_to_gl(impact::TEXTURE_SIZE as u32, impact::TEXTURE_SIZE as u32, &px) {
                 hole_tex.insert((Surface::Scorch, v), id);
             }
         }
-        // The light of a blast: a round patch of light, laid over each surface it reaches
-        let light_tex = upload_rgba_to_gl(blastlight::TEXTURE_SIZE as u32, blastlight::TEXTURE_SIZE as u32, &blastlight::texture());
+        // The light of a blast: a round patch of light, laid over each surface it reaches. The
+        // original's own patch is its FX_spotlight picture, a glow in the alpha channel; ours
+        // (drawn in code) stands in only if that file is missing.
+        let spotlight = find_file(Path::new("data/texture"), "TGAFX_spotlight", "rsb").and_then(|p| rsb::read(&p).ok());
+        if spotlight.is_none() {
+            println!("no picture TGAFX_spotlight: the light patch of a blast is drawn in code instead");
+        }
+        let light_tex = spotlight.and_then(|t| {
+            let mut px = t.to_rgba8();
+            // The glow is added to what is there, so its strength becomes the color. How the
+            // original blends it is not settled: adding is our choice.
+            for p in px.chunks_exact_mut(4) {
+                p[0] = p[3];
+                p[1] = p[3];
+                p[2] = p[3];
+                p[3] = 255;
+            }
+            upload_rgba_to_gl(t.width as u32, t.height as u32, &px)
+        }).or_else(|| upload_rgba_to_gl(blastlight::TEXTURE_SIZE as u32, blastlight::TEXTURE_SIZE as u32, &blastlight::texture()));
         if let Some(id) = light_tex {
             unsafe {
                 glBindTexture(GL_TEXTURE_2D, id);
@@ -387,10 +469,10 @@ impl Assets {
         }).collect();
 
         Assets {
-            player_motions, weapon_def, weapon_draw, grenade_draw, grenade_models: HashMap::new(), flash_draw, hole_tex, pool_tex, cloud_tex, flash_tex,
-            glare_tex, smoke_tex, cloud_smoke_tex, ring_tex, light_tex, blind_spot_tex, weapon_attach, part_textures, character_arrays,
+            player_motions, weapon_def, weapon_draw, grenade_draw, grenade_models: HashMap::new(), flash_draw, casing_draw, breach_draw, hole_tex, pool_tex, droplet_tex, wound_tex,
+            puff_tex, light_tex, blind_spot_tex, weapon_attach, part_textures, character_arrays,
             side_dress, actors, face_textures, player_looks: HashMap::new(),
-            body_draws: Vec::new(), held_draws: Vec::new(), held_ejectors: Vec::new(), carried: HashMap::new(), reticles: load_reticles(),
+            body_draws: Vec::new(), held_draws: Vec::new(), held_ejectors: Vec::new(), carried: HashMap::new(), reticles: load_reticles(), reticles_read: rogue_reborn::gamedata::changes(),
         }
     }
 
@@ -439,17 +521,34 @@ impl Assets {
         self.grenade_model(&p.gear.def().model)
     }
 
+    /// Reads the reticles again when the reticle set was changed since they were read
+    pub fn refresh_reticles(&mut self) {
+        let now = rogue_reborn::gamedata::changes();
+        if now != self.reticles_read {
+            self.reticles_read = now;
+            self.reticles = load_reticles();
+        }
+    }
+
     /// What draws the reticle called `name` at a spread of `spread` pixels, at `scale` pixels to a
-    /// unit: none for a weapon with no reticle
-    pub fn reticle_draw(&self, name: &str, spread: f32, scale: f32) -> Option<crate::hud::ReticleDraw> {
+    /// unit: none for a weapon with no reticle. Its parts are the original's size and a range finder
+    /// writes `range` (centimetres to what the view's middle rests on, none when nothing is in reach)
+    /// under its picture, whichever HUD is drawn.
+    pub fn reticle_draw(&self, name: &str, spread: f32, scale: f32, range: Option<f32>) -> Option<crate::hud::ReticleDraw> {
         let found = self.reticles.iter().find(|r| r.def.name == name).or_else(|| self.reticles.first().filter(|_| name != "none"))?;
         let rgb = |c: [u8; 3]| c.map(|v| v as f32 / 255.0);
+        let text = (found.def.style == reticle::Style::RangeFinder).then(|| {
+            let [dx, dy] = found.def.text_offset;
+            // Right and down in the file, right and up on the screen
+            (reticle::range_text(range), [dx * scale, -dy * scale], rgb(found.def.text_color))
+        });
         Some(crate::hud::ReticleDraw {
-            parts: found.def.parts(spread, scale),
+            parts: found.def.original_parts(spread, scale),
             marker_tex: found.marker,
             center_tex: found.center,
             marker_color: rgb(found.def.marker_color),
             center_color: rgb(found.def.center_color),
+            text,
         })
     }
 

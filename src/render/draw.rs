@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use rogue_reborn::{map, crp, glass, visibility};
+use rogue_reborn::{map, crp, glass, visibility, wound};
 use rogue_reborn::lighting::CharacterLight;
 use crate::opengl::*;
 use crate::textures::{ensure_texture, is_tga};
@@ -114,6 +114,31 @@ pub fn draw_flash_here(flash: &FlashDraw, spot: &FlashSpot) {
     }
 }
 
+/// An effect model drawn solid, with `to_map` taking its space to the world's (the casings' model
+/// matrix). Needs the world's model-view matrix to be current.
+pub fn draw_model_solid(model: &FlashDraw, to_map: &[f32; 16], light: [f32; 3]) {
+    unsafe {
+        glPushMatrix();
+        glMultMatrixf(to_map.as_ptr());
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_TEXTURE_2D);
+        glDisable(GL_BLEND);
+        glColor3f(light[0], light[1], light[2]);
+        for part in &model.parts {
+            glBindTexture(GL_TEXTURE_2D, part.texture);
+            glBegin(GL_TRIANGLES);
+            for (v, uv) in part.verts.iter().zip(&part.uvs) {
+                glTexCoord2f(uv[0], uv[1]);
+                glVertex3f(v[0], v[1], v[2]);
+            }
+            glEnd();
+        }
+        // The casings drew untextured before; later passes expect that
+        glDisable(GL_TEXTURE_2D);
+        glPopMatrix();
+    }
+}
+
 // The original shows each shot's flash for at least one frame.
 // It stays visible until FLASH_SECONDS after the shot.
 #[derive(Default)]
@@ -135,6 +160,12 @@ impl Flashes {
         let show = !e.1 || now - shot <= FLASH_SECONDS;
         e.1 = true;
         show
+    }
+
+    /// Whether no gun's shot is remembered
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
     }
 }
 
@@ -261,6 +292,46 @@ pub fn draw_character(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]]
     }
 }
 
+/// The gunshot wounds on a character just drawn by `draw_character` with the same `arrays` and
+/// `verts`: the triangles each wound lies on, again, with the wound picture blended over the body.
+/// `lit` says the body was lit, and so the wound takes the light of the corners under it.
+pub fn draw_wounds(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]], wounds: &[wound::WoundTri], tex: u32, lit: bool) {
+    if wounds.is_empty() {
+        return;
+    }
+    let colors = arrays.colors.borrow();
+    unsafe {
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthFunc(GL_LEQUAL); // The same triangles again
+        glDepthMask(0);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-1.0, -1.0);
+        glBegin(GL_TRIANGLES);
+        for w in wounds {
+            let (Some(t), Some(&first)) = (c.parts.get(w.part).and_then(|p| p.triangles.get(w.tri)), arrays.first.get(w.part)) else { continue };
+            for k in 0..3 {
+                let corner = (first as usize + w.tri * 3 + k) * 3;
+                match colors.get(corner..corner + 3) {
+                    Some(rgb) if lit => glColor4f(rgb[0], rgb[1], rgb[2], 1.0),
+                    _ => glColor4f(1.0, 1.0, 1.0, 1.0),
+                }
+                let Some(v) = verts.get(t[k] as usize) else { continue };
+                glTexCoord2f(w.uv[k][0], w.uv[k][1]);
+                glVertex3f(v[0], v[1], v[2]);
+            }
+        }
+        glEnd();
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDepthMask(1);
+        glDepthFunc(GL_LESS);
+        glDisable(GL_BLEND);
+        glColor4f(1.0, 1.0, 1.0, 1.0);
+    }
+}
+
 // Draw blended glass triangles (world space corners and UVs) with a material's texture
 pub fn draw_glass(
     materials: &map::Materials,
@@ -285,6 +356,7 @@ pub fn draw_glass(
                 glColor4f(0.6, 0.8, 0.9, alpha.max(0.3));
             }
         }
+        let scrolled = textured && materials.materials.get(material).is_some_and(|m| crate::textures::begin_scroll(&m.filename));
         glBegin(GL_TRIANGLES);
         for (p, uv) in tris {
             for k in 0..3 {
@@ -293,6 +365,7 @@ pub fn draw_glass(
             }
         }
         glEnd();
+        crate::textures::end_scroll(scrolled);
         glDisable(GL_BLEND);
         glColor4f(1.0, 1.0, 1.0, 1.0);
     }
@@ -407,7 +480,7 @@ pub unsafe fn draw_plan(node: &visibility::PlanNode<'_>, level: i32, fill_mode: 
         // edge of 521's volume, and rounding cut it. A whole PLANE_SLACK brings back a hairline
         // of 121's stairs in the ceiling of rm11's 119.
         // Outside the box: past one of its sides, or above or below it (a unit short of its top,
-        // as in wipe_opening)
+        // as the doorway wipe did)
         let outside = |b: [f32; 4], h: Option<[f32; 2]>| {
             let mut sides = vec![[-1.0, 0.0, 0.0, b[0]], [1.0, 0.0, 0.0, -b[2]], [0.0, 0.0, -1.0, b[1]], [0.0, 0.0, 1.0, -b[3]]];
             if let Some([low, high]) = h {
@@ -423,6 +496,12 @@ pub unsafe fn draw_plan(node: &visibility::PlanNode<'_>, level: i32, fill_mode: 
             (Some(p), Some(b)) if node.touched => {
                 ways.push(vec![slackened(p)]);
                 ways.extend(outside(b, node.cut_in_self_height).into_iter().map(|o| vec![o]));
+                // Seen through the other doorways into it, it is whole
+                ways.extend(node.also.iter().map(|way| way.iter().map(|&a| slackened(a)).collect()));
+            }
+            (Some(p), _) if node.touched && !node.also.is_empty() => {
+                ways.push(vec![slackened(p)]);
+                ways.extend(node.also.iter().map(|way| way.iter().map(|&a| slackened(a)).collect()));
             }
             (Some(p), _) => fixed.push(slackened(p)),
             _ => {}
@@ -511,98 +590,6 @@ pub unsafe fn draw_plan(node: &visibility::PlanNode<'_>, level: i32, fill_mode: 
                 glEnable(GL_TEXTURE_2D);
             }
             glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        }
-    }
-}
-
-/// Wipe the depth in the part of one of the player's room's doorways that is not behind
-/// something nearer, where what is drawn there lies inside the floor plan `plan` of the room
-/// beyond (min x, min z, max x, max z, map space) and within its `height` (low, high), seen
-/// from `eye`, so that room, drawn next, shows there in front of it. Not above or below the
-/// room beyond: it has nothing there to show, and the wipe would open a hole in the player's
-/// room (rm08's nook between the crates is 280 high, and 105's wall above it is inside its
-/// floor plan). Rooms overlap: this is what hides rm11's hall's wall one step into room 119,
-/// as the original engine does. The stencil is expected to be 1 everywhere, and is left so.
-pub unsafe fn wipe_opening(polygon: &[[f32; 3]], plan: [f32; 4], height: Option<[f32; 2]>, eye: [f32; 3], fill_mode: u32, textured: bool) {
-    unsafe {
-        let opening = || {
-            glBegin(GL_TRIANGLE_FAN);
-            for p in polygon {
-                glVertex3f(p[0], p[1], p[2]);
-            }
-            glEnd();
-        };
-        // The room's box, as the six planes bounding it: an axis, where along it, and which
-        // way is out
-        let [x0, z0, x1, z1] = plan;
-        // Tall enough for anything seen through the opening, when the room's height is not known
-        let tall = (polygon.iter().map(|p| p[1]).fold(f32::MAX, f32::min) - 2000.0, polygon.iter().map(|p| p[1]).fold(f32::MIN, f32::max) + 2000.0);
-        // A unit short of the room's top: walls resting on it (rm08's 105 over the nook) meet
-        // the plane there, and along that line the depth test speckles
-        let (y0, y1) = height.map_or(tall, |h| (h[0] - BOX_SLACK, h[1] - 1.0));
-        let planes = [(0, x0, -1.0), (0, x1, 1.0), (1, y0, -1.0), (1, y1, 1.0), (2, z0, -1.0), (2, z1, 1.0)];
-        // A plane as a quad big enough to cover the view, centered on the eye
-        const FAR: f32 = 100_000.0;
-        let plane_quad = |axis: usize, at: f32| {
-            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-            glBegin(GL_QUADS);
-            for (du, dv) in [(-FAR, -FAR), (FAR, -FAR), (FAR, FAR), (-FAR, FAR)] {
-                let mut p = [0.0f32; 3];
-                p[axis] = at;
-                p[u] = eye[u] + du;
-                p[v] = eye[v] + dv;
-                glVertex3f(p[0], p[1], p[2]);
-            }
-            glEnd();
-        };
-        glEnable(GL_STENCIL_TEST);
-        glDisable(GL_TEXTURE_2D);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        glColorMask(0, 0, 0, 0);
-        glDepthMask(0);
-        // Mark the visible part. The polygon is nudged deeper, so walls lying in the portal's
-        // own plane are not wiped.
-        glStencilFunc(GL_ALWAYS, 3, !0);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(2.0, 2.0);
-        opening();
-        glDisable(GL_POLYGON_OFFSET_FILL);
-        // Unmark where what is drawn lies outside the box, on the outer side of one of its
-        // planes: past the plane where the eye is inside it (the plane is nearer), in front of
-        // it where the eye is outside (the plane is farther). Not only the box's far faces: a
-        // line of sight can pass over a low room's box without going through it.
-        glStencilFunc(GL_EQUAL, 3, !0);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_DECR);
-        for (axis, at, out) in planes {
-            let eye_out = (eye[axis] - at) * out > 0.0;
-            glDepthFunc(if eye_out { GL_GREATER } else { GL_LESS });
-            plane_quad(axis, at);
-        }
-        glDepthFunc(GL_LESS);
-        // Wipe the depth where the mark is left
-        glStencilFunc(GL_EQUAL, 3, !0);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        glDepthFunc(GL_ALWAYS);
-        glDepthMask(1);
-        glDepthRange(1.0, 1.0);
-        opening();
-        glDepthRange(0.0, 1.0);
-        glDepthFunc(GL_LESS);
-        // And put the stencil back
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(0);
-        glStencilFunc(GL_ALWAYS, 1, !0);
-        glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
-        opening();
-        glEnable(GL_DEPTH_TEST);
-        glDepthMask(1);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        glDisable(GL_STENCIL_TEST);
-        glColorMask(1, 1, 1, 1);
-        glPolygonMode(GL_FRONT_AND_BACK, fill_mode);
-        if textured {
-            glEnable(GL_TEXTURE_2D);
         }
     }
 }

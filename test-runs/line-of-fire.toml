@@ -1,0 +1,142 @@
+id = "line-of-fire"
+feature = "Bullets and sight go where the level is open"
+judge = "none"
+
+# Shots and sight between two rooms that meet at an opening: what the picture shows open, a
+# bullet and a terrorist's eyes pass through too, and real walls still stop them.
+
+[[test]]
+id = "bt02-arch-shot"
+rev = 1
+title = "BT02: shoot the terrorist through the arch"
+check = ["He stands in plain view through the arch", "The burst hits him and he goes down", "No holes on the wall beside the arch"]
+judge = "eyes"
+covers = ["src/collision.rs", "src/sim/aim.rs", "src/sim/terrorist.rs", "src/visibility.rs"]
+level = "bt02"
+mission = "bt02_tht"
+terrorists = 20
+difficulty = "medium"
+team = 0
+seed = 1
+steps = ["god on", "last-terrorist 34387,32765,35029 265", "pos 33182,32767,34924 275", "wait 1", "look 34387,32855,35029", "wait 0.3", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 3"]
+expect = ["terrorists_down 20 within 8", "mission complete within 10"]
+
+[[test]]
+id = "citystreet-shed-shot"
+rev = 1
+title = "Citystreet: shoot the terrorist across the shed"
+check = ["He stands across the small shed from you", "The burst hits him and he goes down", "No holes on the wall behind him"]
+judge = "eyes"
+covers = ["src/collision.rs", "src/sim/aim.rs", "src/sim/terrorist.rs", "src/visibility.rs"]
+level = "citystreet_large"
+mission = "mp_rs04_tht"
+terrorists = 20
+difficulty = "medium"
+team = 0
+seed = 1
+steps = ["god on", "last-terrorist 31850,33187,31982 248", "pos 31577,33187,31682 318", "wait 1", "look 31850,33277,31982", "wait 0.3", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 3"]
+expect = ["terrorists_down 20 within 8", "mission complete within 10"]
+
+[[test]]
+id = "citystreet-window-standoff"
+rev = 4
+title = "Citystreet: a terrorist fires at you through glass"
+check = ["He faces you from inside, through the window", "He sees you and fires: the glass breaks", "His rounds reach you (you take no harm)"]
+judge = "eyes"
+covers = ["src/glass.rs", "src/collision.rs", "src/sim/terrorist.rs", "src/visibility.rs"]
+level = "citystreet_large"
+mission = "mp_rs04_tht"
+team = 0
+seed = 1
+terrorists = 20
+steps = ["god on", "last-terrorist 31813,32777,32675 319", "pos 32080,32767,32950 225", "wait 0.5", "look 31813,32900,32675", "wait 8"]
+expect = ["terrorists_aware 1 within 6", "panes_broken 1 within 6"]
+
+[[test]]
+id = "citystreet-window-teammate"
+rev = 2
+title = "Citystreet: a teammate fires through a window"
+check = ["A teammate outside, a terrorist inside the window", "The teammate fires through the glass, which breaks", "The terrorist goes down"]
+judge = "eyes"
+covers = ["src/glass.rs", "src/collision.rs", "src/sim/squad.rs", "src/sim/aim.rs"]
+level = "citystreet_large"
+mission = "mp_rs04_tht"
+team = 1
+seed = 1
+terrorists = 20
+steps = ["god on", "last-terrorist 31813,32777,32675 319", "pos 32300,32767,33300 225", "team 1", "member 1 32080,32767,32950", "order hold", "look 31937,32900,32817", "wait 12"]
+expect = ["terrorists_down 20 within 14"]
+
+
+[[test]]
+id = "mp07-upper-floor-shot"
+rev = 1
+title = "mp07: shoot down from the upper floor"
+check = ["Upstairs, you see him on the stairs outside", "The burst hits him and he goes down", "No holes on the window frame beside him"]
+judge = "eyes"
+covers = ["src/collision.rs", "src/sim/aim.rs", "src/sim/terrorist.rs", "src/visibility.rs"]
+level = "mp07"
+mission = "mp_uo07_tht"
+terrorists = 20
+difficulty = "medium"
+team = 0
+seed = 1
+steps = ["god on", "last-terrorist 32167,32985,32213 0", "pos 31800,33005,33396 180", "wait 1", "look 32167,33075,32213", "wait 0.3", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 3"]
+expect = ["terrorists_down 20 within 8", "mission complete within 10"]
+
+# BT02's multiplayer map (ep02), the alley behind the office building. A terrorist stands at its far end,
+# 16 m up the alley, behind a stack of cardboard boxes. There is no wall between you, only the boxes. The
+# open ground is held by room 51 and floored by room 52, and he was left out of the picture because only
+# the room holding him was looked at: he shot at you and you could not see him.
+
+[[test]]
+id = "ep02-alley-terrorist-drawn"
+rev = 1
+title = "EP02: you see the terrorist 16 m up the alley"
+check = ["He stands in the open alley beyond the boxes", "He is drawn, not missing, while he is in view", "No wall stands between you and him"]
+judge = "eyes"
+covers = ["src/render/world.rs", "src/render/characters.rs", "src/sim/mod.rs"]
+level = "ep02"
+mission = "mp_bt02_tht"
+terrorists = 20
+difficulty = "easy"
+team = 0
+seed = 1
+steps = ["god on", "last-terrorist 30684,32767,33421 180", "pos 30759.5,32740.4,31823.7 2.7", "wait 1", "look 30684,32900,33421", "wait 4"]
+expect = ["drawn_every_frame"]
+
+# cl01: you stand on the stairs up to the top floor; a terrorist in the hall up there faces down
+# them. From his eyes only your head shows over the edge of the hall's floor. He fired at your
+# chest, so every round went into the carpet at the top of the stairs. Now he aims at the part
+# of you he sees (rule aim_at_seen_part, recording version 28).
+[[test]]
+id = "cl01-stair-head-shows"
+rev = 1
+title = "CL01: a terrorist fires at your head on the stairs"
+check = ["Up the stairs he sees only your head", "He fires at your head, not at the top step", "His rounds reach you (god on): no floor holes"]
+judge = "eyes"
+covers = ["src/sim/terrorist.rs", "src/sim/mod.rs", "src/recording.rs"]
+level = "cl01"
+mission = "cl01_tht"
+difficulty = "easy"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "terrorist 26262,33677,32058 90 aware", "pos 24845,33477,32019 270", "wait 1", "look 26262,33830,32058", "wait 6"]
+expect = ["terrorists_aware 1 within 4"]
+
+# rm10, the dining room: two elite teammates at one end of the table, a terrorist standing at
+# the other. The chairs' see-through metal backs stop bullets: from the teammates' side they hide
+# his chest, not his head. They saw him by his head and held fire on his chest for 8 s while he
+# shot them. Now they aim at his head and fire (rule aim_at_seen_part, recording version 28).
+[[test]]
+id = "rm10-chair-backs-head"
+rev = 1
+title = "RM10: teammates fire at a head over the chairs"
+check = ["He stands past the chairs at the table's far end", "The teammates fire at his head over the chairs", "He goes down; they do not stand and wait"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/elite/sense.rs", "src/sim/squad/elite/engage.rs", "src/recording.rs"]
+level = "rm10"
+team = 2
+seed = 1
+steps = ["terrorists none", "console rainbow_ai elite", "god on", "pos 33037,32767,29804 70", "team 2", "wait 1", "member 1 33214,32767,29603", "member 2 33261,32767,29726", "order hold", "terrorist 32447,32767,30007 242 aware", "look 32447,32900,30007", "wait 10"]
+expect = ["terrorists_down 1 within 10"]

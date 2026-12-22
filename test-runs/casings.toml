@@ -1,0 +1,37 @@
+id = "casings"
+feature = "Spent casings from the game's shell model"
+
+# The original draws no casings; ours are the `casings` setting, off to begin with, and they are
+# drawn with the game's own model/shell.qob and texture/shellcasing. Your own are seen only in
+# third person (the `view` command), as in first person they are only heard. The texture is the
+# original's own, a dark brown, so the casings read dark on the sand; they are small (a pistol's 2 units, a
+# rifle's 4.5), so the card runs at a narrow field of view.
+
+[[test]]
+id = "casings-on-mp5"
+rev = 1
+title = "Casings fly from the MP5 with the setting on"
+check = ["Small dark shells leave the right of the gun and bounce", "They lie on the sand, then shrink away"]
+covers = ["src/casings.rs", "src/render/effects.rs", "src/state.rs"]
+level = "rm03"
+free_play = true
+steps = ["console casings 1", "god on", "console view", "console fov 50", "pos 35756,32867,31774 180", "console arm mp5", "look 35756,32867,31600", "wait 0.5", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 2"]
+
+[[test]]
+id = "casings-off-by-default"
+rev = 1
+title = "No casings are drawn with the setting off"
+check = ["Same shots, same place: no shells are seen"]
+covers = ["src/casings.rs", "src/render/effects.rs", "src/state.rs"]
+level = "rm03"
+free_play = true
+steps = ["console casings 0", "god on", "console view", "console fov 50", "pos 35756,32867,31774 180", "console arm mp5", "look 35756,32867,31600", "wait 0.5", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 2"]
+
+[[test]]
+id = "casings-option-row"
+rev = 2
+title = "The casings row on the EFFECTS+ tab"
+check = ["SPENT CASINGS sits in the list like its neighbours"]
+shell = "options"
+steps = ["pad lb", "wait 0.5"]
+expect = ["screen options", "focus EFFECTS+"]

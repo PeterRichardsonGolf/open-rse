@@ -3,9 +3,21 @@
 //! and text keys, and the flow the extractor decoded.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::toml::{self, Value};
+
+/// The extractor's cache folder: `open-rse` under `$XDG_CACHE_HOME`, else `~/.cache`, else
+/// `%LOCALAPPDATA%` (the folder tools/menus_extract.py writes to)
+pub fn menus_cache_dir() -> Option<PathBuf> {
+    menus_cache_dir_for(|name| std::env::var_os(name))
+}
+
+pub fn menus_cache_dir_for(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let dir = |name: &str| var(name).map(PathBuf::from).filter(|d| d.is_absolute());
+    let base = dir("XDG_CACHE_HOME").or_else(|| dir("HOME").map(|h| h.join(".cache"))).or_else(|| dir("LOCALAPPDATA"))?;
+    Some(base.join("open-rse"))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -54,6 +66,8 @@ pub struct Widget {
     pub h: i32,
     pub bitmap: Option<String>,
     pub frames: u32,
+    /// The frame of its art a label shows (its window picks it)
+    pub frame: u32,
     pub font: Option<String>,
     pub font_selected: Option<String>,
     pub text_key: Option<String>,
@@ -77,6 +91,9 @@ pub struct Widget {
     pub list_highlight_args: Vec<i64>,
     pub list_text_inset: Vec<i64>,
     pub list_area: Vec<i64>,
+    /// A list whose lines are each centred in its area (the original's prompt messages); else
+    /// they start at its left
+    pub list_centred: bool,
     pub list_scrollbar_rect: Vec<i64>,
     pub list_scroll_bitmaps: Vec<String>,
     pub rows: i64,
@@ -93,6 +110,13 @@ pub struct Widget {
     /// The help line a button shows while it has the pointer or the focus, and where it shows
     pub help_key: Option<String>,
     pub help_rect: Vec<i64>,
+    /// On a page with tabbed panels, the panel it belongs to ("all", "map_controls", or a tab)
+    pub panel: Option<String>,
+    /// How its panel shows it: "team" (the frame is the team's), "roster_kit" (placed from the
+    /// roster), "recon_icons" / "recon_legend" (one of the two), "map_level" (the map level's frame)
+    pub rule: Option<String>,
+    /// The setting a control of the options window's tabs of ours sets (never from the toml)
+    pub cvar: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,11 +151,15 @@ pub struct Screen {
     pub centred: bool,
     /// The button a key stands for: escape, return (read from its handler)
     pub keys: BTreeMap<String, i64>,
+    /// A page with tabbed panels: the tab open when it opens
+    pub default_panel: Option<String>,
     /// The yes/no window it asks with
     pub prompt: Option<String>,
     /// Its texts by name (string-table keys), and its choice lists
     pub texts: BTreeMap<String, String>,
     pub lists: BTreeMap<String, Vec<String>>,
+    /// Where the parts it paints itself sit, by name (the results' team table and operative card)
+    pub places: BTreeMap<String, [i32; 2]>,
     /// Button id -> what it does, as decoded ("goto training", "open options", "quit")
     pub flow: BTreeMap<i64, String>,
     pub pages: Vec<Page>,
@@ -170,6 +198,7 @@ fn widget(v: &Value) -> Widget {
         h: i(v, "h", -1) as i32,
         bitmap: s(v, "bitmap"),
         frames: i(v, "frames", 1).max(1) as u32,
+        frame: 0,
         font: s(v, "font"),
         font_selected: s(v, "font_selected"),
         text_key: s(v, "text_key"),
@@ -191,6 +220,7 @@ fn widget(v: &Value) -> Widget {
         list_highlight_args: ints(v, "list_highlight_args"),
         list_text_inset: ints(v, "list_text_inset"),
         list_area: ints(v, "list_area"),
+        list_centred: v.get("list_centred").and_then(Value::bool).unwrap_or(false),
         list_scrollbar_rect: ints(v, "list_scrollbar_rect"),
         list_scroll_bitmaps: strs(v, "list_scroll_bitmaps"),
         rows: i(v, "rows", 0),
@@ -202,13 +232,38 @@ fn widget(v: &Value) -> Widget {
         optional: s(v, "optional"),
         list_colours: strs(v, "list_colours"),
         help_key: s(v, "help_key"),
+        panel: s(v, "panel"),
+        rule: s(v, "rule"),
         help_rect: ints(v, "help_rect"),
+        cvar: None,
     }
 }
 
 fn slides(v: Option<&Value>) -> Vec<Slide> {
     v.map(|a| a.array().iter().filter_map(|x| Some(Slide { bitmap: s(x, "bitmap")?, ms: i(x, "ms", 10000) })).collect()).unwrap_or_default()
 }
+
+impl Widget {
+    /// How many icon rows a list's highlight strip holds (its first argument, at least one)
+    pub fn highlight_icons(&self) -> u32 {
+        self.list_highlight_args.first().copied().unwrap_or(1).max(1) as u32
+    }
+}
+
+/// A row's height in a list's highlight strip `h` high with `icons` icon rows: the icons, then the same rows lit; one
+/// icon is the whole strip
+pub fn highlight_row_h(h: u32, icons: u32) -> u32 {
+    if icons > 1 { h / (icons * 2) } else { h }
+}
+
+/// The strip row a list's row shows: its icon (`medal`, kept inside the `icons` the strip declares), lit rows after the
+/// icons; one icon is the whole strip
+pub fn highlight_src_row(medal: u32, icons: u32, lit: bool) -> u32 {
+    if icons > 1 { medal.min(icons - 1) + if lit { icons } else { 0 } } else { 0 }
+}
+
+/// The custom mission screen and its difficulty list: the list whose highlight strip holds the difficulties' medals
+pub const DIFFICULTY_LIST: (&str, i64) = ("custom_mission", 9);
 
 impl Menus {
     pub fn parse(text: &str) -> Result<Menus, String> {
@@ -237,9 +292,14 @@ impl Menus {
                 tiles,
                 centred: v.get("centred").and_then(Value::bool).unwrap_or(false),
                 keys,
+                default_panel: s(v, "default_panel"),
                 prompt: s(v, "prompt"),
                 texts: v.get("texts").and_then(Value::table).map(|t| t.iter().filter_map(|(k, a)| Some((k.clone(), a.str()?.to_string()))).collect()).unwrap_or_default(),
                 lists: v.get("lists").and_then(Value::table).map(|t| t.iter().map(|(k, a)| (k.clone(), a.array().iter().filter_map(|x| x.str().map(str::to_string)).collect())).collect()).unwrap_or_default(),
+                places: v.get("places").and_then(Value::table).map(|t| t.iter().filter_map(|(k, a)| match a.array() {
+                    [x, y] => Some((k.clone(), [x.int()? as i32, y.int()? as i32])),
+                    _ => None,
+                }).collect()).unwrap_or_default(),
                 flow,
                 pages,
                 slides_short: slides(v.get("slides").and_then(|x| x.get("short"))),
@@ -249,6 +309,18 @@ impl Menus {
         Ok(Menus { screens })
     }
 
+    /// The menus file of the install in `root`: the one the extractor keeps in its cache for the
+    /// program file of the install (`open-rse/<sha256 of the program>/menus.toml`) when there is
+    /// one, else `data/menus.toml` as before
+    pub fn file_for(root: &Path) -> PathBuf {
+        Menus::file_in(root, menus_cache_dir().as_deref())
+    }
+
+    /// `file_for` with the cache folder given
+    pub fn file_in(root: &Path, cache: Option<&Path>) -> PathBuf {
+        crate::exe_tables::cached_file(root, cache, "menus.toml").unwrap_or_else(|| root.join("data/menus.toml"))
+    }
+
     pub fn read(path: &Path) -> Result<Menus, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Menus::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
@@ -256,6 +328,12 @@ impl Menus {
 
     pub fn screen(&self, name: &str) -> Option<&Screen> {
         self.screens.get(name)
+    }
+
+    /// The custom mission's difficulty list's highlight strip and its icon count: the difficulties' medals
+    pub fn difficulty_medals(&self) -> Option<(String, u32)> {
+        let w = self.screen(DIFFICULTY_LIST.0)?.widgets.iter().find(|w| w.id == DIFFICULTY_LIST.1 && w.kind == Kind::List)?;
+        Some((w.list_highlight.clone()?, w.highlight_icons()))
     }
 }
 
@@ -279,6 +357,19 @@ mod tests {
     }
 
     #[test]
+    fn the_difficulty_medals_are_the_difficulty_lists_strip_and_its_declared_icons() {
+        let text = "[screens.custom_mission]\n\n[[screens.custom_mission.widgets]]\nkind = \"list\"\nid = 8\nlist_highlight = \"levels\"\nlist_highlight_args = [8, 2, 3]\n\n[[screens.custom_mission.widgets]]\nkind = \"list\"\nid = 9\nlist_highlight = \"medals\"\nlist_highlight_args = [5, 0, 1]\n";
+        let m = Menus::parse(text).unwrap();
+        assert_eq!(m.difficulty_medals(), Some(("medals".to_string(), 5)));
+        let none = Menus::parse("[screens.custom_mission]\n").unwrap();
+        assert_eq!(none.difficulty_medals(), None);
+        let w = &m.screen("custom_mission").unwrap().widgets[0];
+        assert_eq!(w.highlight_icons(), 8);
+        assert_eq!(highlight_row_h(32, 8), 2, "icons rows, then the same rows lit");
+        assert_eq!(highlight_row_h(16, 1), 16, "one icon: the whole strip");
+    }
+
+    #[test]
     fn a_centred_window_its_tiles_keys_and_prompt() {
         let text = "[screens.quick_menu]\noverlay = true\ncentred = true\nprompt = \"prompt\"\nkeys = { escape = 4 }\nsurfaces = [{ bitmap = \"haze\", tile = true }, { bitmap = \"quick_menu_bg\", x = 0, y = 0 }]\n\n[[screens.quick_menu.widgets]]\nkind = \"text_button\"\nid = 2\noptional = \"never_show_box\"\nlist_colours = [\"A\", \"B\"]\n";
         let m = Menus::parse(text).unwrap();
@@ -293,10 +384,57 @@ mod tests {
 
     #[test]
     fn the_generated_file_reads_when_it_is_there() {
-        let Ok(m) = Menus::read(Path::new("data/menus.toml")) else { return };
+        let Ok(m) = Menus::read(&Menus::file_for(Path::new("."))) else { return };
         for name in ["main_menu", "custom_mission", "training", "options", "credits"] {
             assert!(m.screen(name).is_some_and(|s| !s.widgets.is_empty()), "{name}");
         }
         assert_eq!(m.screen("main_menu").unwrap().widgets.iter().filter(|w| w.kind.is_button()).count(), 8);
+    }
+
+    #[test]
+    fn the_cache_of_the_programs_menus_comes_before_the_data_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Game.EXE"), b"abc").unwrap();
+        // nothing cached: the data folder's file, as before
+        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), root.path().join("data/menus.toml"));
+        assert_eq!(Menus::file_in(root.path(), None), root.path().join("data/menus.toml"));
+        // another program's menus do not count
+        let other = cache.path().join(crate::sha256::hex(b"other"));
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("menus.toml"), "").unwrap();
+        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), root.path().join("data/menus.toml"));
+        // this program's do, even with a data/menus.toml beside them
+        let mine = cache.path().join("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("menus.toml"), "").unwrap();
+        std::fs::create_dir_all(root.path().join("data")).unwrap();
+        std::fs::write(root.path().join("data/menus.toml"), "").unwrap();
+        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), mine.join("menus.toml"));
+    }
+
+    #[test]
+    fn a_menus_file_cached_under_any_program_of_the_folder_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("RogueSpear.exe"), b"base").unwrap();
+        std::fs::write(root.path().join("UrbanOperations.exe"), b"urban").unwrap();
+        let folder = cache.path().join(crate::sha256::hex(b"urban"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("menus.toml"), "").unwrap();
+        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), folder.join("menus.toml"));
+        // the program of the install is looked up before the others
+        let own = cache.path().join(crate::sha256::hex(b"base"));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("menus.toml"), "").unwrap();
+        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), own.join("menus.toml"));
+    }
+
+    #[test]
+    fn the_cache_folder_follows_the_environment() {
+        let with = |vars: &[(&str, &str)]| menus_cache_dir_for(|n| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| (*v).into()));
+        assert_eq!(with(&[("XDG_CACHE_HOME", "/x/cache"), ("HOME", "/h")]), Some(PathBuf::from("/x/cache/open-rse")));
+        assert_eq!(with(&[("XDG_CACHE_HOME", "relative"), ("HOME", "/h")]), Some(PathBuf::from("/h/.cache/open-rse")));
+        assert_eq!(with(&[]), None);
     }
 }

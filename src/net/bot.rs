@@ -311,6 +311,18 @@ impl Bot {
         Input { fire: asked.fire, ..Input::default() }
     }
 
+    /// Change how well it plays: a teammate whose stats set its reaction, aim and turn rate
+    pub fn set_skill(&mut self, skill: Skill) {
+        self.skill = skill;
+    }
+
+    /// Whether it looks at `aim` from `eye` as closely as it needs to before it starts firing
+    pub fn is_aimed_at(&self, eye: V3, aim: V3) -> bool {
+        let d = sub(aim, eye);
+        let off = angle_between(self.yaw, yaw_of(d)).abs().max((self.pitch - pitch_of(d)).abs());
+        off < 3.0 + 1.5 * self.skill.aim_error
+    }
+
     /// Stop fighting whoever it was fighting
     pub fn stand_down(&mut self) {
         self.target = None;
@@ -492,7 +504,7 @@ impl Bot {
         input.set_look(self.yaw, self.pitch);
         if let Some(k) = door_to_use {
             let look = crate::sim::movement::forward(input.look().0, input.look().1);
-            if crate::sim::door_target(eye, [look[0], look[1], -look[2]], &sim.doors, &sim.door_states) == Some(k) {
+            if sim.usable_door(eye, [look[0], look[1], -look[2]]) == Some(k) {
                 if closing_door {
                     if self.time - self.recovery_use >= RECOVER_USE_AGAIN {
                         input.use_key = true;

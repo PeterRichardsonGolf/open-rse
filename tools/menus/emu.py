@@ -156,6 +156,10 @@ class Emu:
         self.inline = None      # predicate(target, ecx) -> walk into this callee too
         self.vmethods = {}      # (object name, vtable slot) -> (arg count, fn(emu, ecx, args) or None)
         self.depth = 0
+        self.max_depth = 3      # how deep inlined callees may nest
+        self.returns_this = set()  # inlined callees that return their `this` (composite constructors)
+        self.real_vtables = False
+        self.trace = set()        # addresses at which the registers are recorded (debugging)  # count a virtual call's arguments from its method's `ret N`
 
     # ---- memory ----
     def addr(self, op, regs):
@@ -257,6 +261,8 @@ class Emu:
             steps += 1
             if stop_at is not None and pc in stop_at:
                 return R
+            if pc in self.trace:
+                self.events.append(("trace", pc, list(R)))
             try:
                 i = self.dec.decode(pc)
             except DecodeError:
@@ -270,6 +276,10 @@ class Emu:
                 if t == "imm":
                     return o[1]
                 if t == "reg":
+                    if o[2] == 1 and o[1] >= 4:
+                        # ah, ch, dh, bh: the second byte of eax..ebx
+                        v = R[o[1] - 4]
+                        return (v >> 8) & 0xFF if isinstance(v, int) else None
                     v = R[o[1]]
                     if o[2] == 1 and isinstance(v, int):
                         return v & 0xFF
@@ -281,7 +291,13 @@ class Emu:
                 return None
 
             def put(o, v):
-                if o[0] == "reg":
+                if o[0] == "reg" and o[2] == 1 and o[1] >= 4:
+                    r = o[1] - 4
+                    if isinstance(R[r], int) and isinstance(v, int):
+                        R[r] = (R[r] & ~0xFF00 & MASK) | ((v & 0xFF) << 8)
+                    else:
+                        R[r] = None
+                elif o[0] == "reg":
                     if o[2] == 4:
                         R[o[1]] = v
                     elif isinstance(R[o[1]], int) and isinstance(v, int):
@@ -458,6 +474,9 @@ class Emu:
                     known = self.vmethods.get((target.obj.base, target.slot))
                 if known is not None:
                     n = known[0]
+                elif isinstance(target, int) and self.img.is_code(target) and self.real_vtables:
+                    # an object whose real vtable its constructor stored: the method's own `ret N`
+                    n = self.callee_pops(target) // 4
                 else:
                     # unknown method: it pops what was pushed since the last call
                     pushed = (last_call_esp - R[ESP]) if isinstance(R[ESP], int) and isinstance(last_call_esp, int) else 0
@@ -494,7 +513,7 @@ class Emu:
             R[ECX] = R[EDX] = None
             return
         pops = self.callee_pops(t)
-        if self.inline is not None and self.depth < 3 and self.inline(t, R[ECX]):
+        if self.inline is not None and self.depth < self.max_depth and self.inline(t, R[ECX]):
             args = [self.load(R[ESP] + 4 * k) for k in range(pops // 4)]
             self.events.append(("enter", insn.addr, t, R[ECX], args))
             saved = list(R)
@@ -508,7 +527,7 @@ class Emu:
                 self.depth -= 1
             R[:] = saved
             R[ESP] += pops
-            R[EAX] = None
+            R[EAX] = saved[ECX] if t in self.returns_this else None
             R[ECX] = R[EDX] = None
             self.events.append(("leave", insn.addr, t))
             return

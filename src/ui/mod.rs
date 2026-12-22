@@ -7,7 +7,6 @@
 
 pub mod font;
 
-use std::path::Path;
 
 use font::Font;
 
@@ -271,15 +270,12 @@ impl Ui {
         Ui { text, big, draws: Vec::new(), pointer: Pointer::default(), was_down: false, pressed: None, generation: 0 }
     }
 
-    /// With the game's fonts if `data/font` has them, or the dot font
-    pub fn load(fonts: &Path) -> Ui {
-        let font = |name: &str, height: usize| Font::read(fonts, name).unwrap_or_else(|e| {
-            eprintln!("{e:#}: using the dot font");
-            Font::dots(height)
-        });
+    /// With the game's fonts (see `Font::original`), or the dot font without them
+    pub fn load() -> Ui {
         // The original's session and results screens write in the plain OCR-B 10, not the
-        // antialiased, and the results' banner in Impact 24
-        Ui::new(font("OCRB10", 11), font("IMPACT24_A", 26))
+        // antialiased, and the results' banner in Impact 24. The console (ours) writes in the
+        // same OCR-B 10.
+        Ui::new(Font::original_or_dots("OCRB10", 11), Font::original_or_dots("IMPACT24_A", 26))
     }
 
     pub fn font(&self, id: FontId) -> &Font {

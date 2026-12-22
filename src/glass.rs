@@ -19,12 +19,78 @@ pub struct PaneTri {
 #[derive(Clone, Debug)]
 pub struct Pane {
     pub name: String,
+    /// What glass it is, by its record (`Kind::of_record`)
+    pub kind: Kind,
+    /// The pane's object, as an index into the MAP's objects
+    pub object: usize,
     /// Index into the MAP's materials
     pub material: usize,
     /// Fraction of light let through (the material's opacity)
     pub opacity: f32,
     /// One side of the pane: the MAP stores both, for a two-sided material
     pub tris: Vec<PaneTri>,
+}
+
+/// The kinds of glass a level's record names: what breaks it and what stops a bullet
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    Standard,
+    Safety,
+    BulletResistant,
+    HeavyBulletResistant,
+}
+
+impl Kind {
+    /// The kind a glass record names: "safetyGlass", "bulletResistantGlass" or
+    /// "heavyBulletResistantGlass", and plain glass for any other word ("standardGlass", ...)
+    pub fn of_record(word: &str) -> Kind {
+        match word {
+            "safetyGlass" => Kind::Safety,
+            "bulletResistantGlass" => Kind::BulletResistant,
+            "heavyBulletResistantGlass" => Kind::HeavyBulletResistant,
+            _ => Kind::Standard,
+        }
+    }
+
+    /// What it takes from a bullet that goes through, before the ammunition's door number scales
+    /// it (`door::pierces`): plain and safety glass nothing, bullet-resistant 650, heavy 850. These
+    /// are the game's own numbers for the kinds, not the level's.
+    pub fn resistance(self) -> f32 {
+        match self {
+            Kind::Standard | Kind::Safety => 0.0,
+            Kind::BulletResistant => 650.0,
+            Kind::HeavyBulletResistant => 850.0,
+        }
+    }
+
+    /// Whether a bullet's strike breaks it: `damage` is the bullet's (`gfcm::Gunfire::thing_damage`)
+    /// and `hits` the pane's count of strikes, each adding the damage's remainder by 3, plus 1,
+    /// this one counted. Plain glass breaks from damage over 3 or a second count; safety glass
+    /// once the count passes 30; bullet-resistant glass never from a bullet.
+    pub fn bullet_breaks(self, damage: u32, hits: u32) -> bool {
+        match self {
+            Kind::Standard => damage > 3 || hits > 1,
+            Kind::Safety => hits > 30,
+            Kind::BulletResistant | Kind::HeavyBulletResistant => false,
+        }
+    }
+
+    /// As `bullet_breaks`, for a blast's strike: plain glass as from a bullet, safety glass also
+    /// from damage over 8, bullet-resistant glass from damage over 16, heavy from 25 up
+    pub fn blast_breaks(self, damage: u32, hits: u32) -> bool {
+        match self {
+            Kind::Standard => damage > 3 || hits > 1,
+            Kind::Safety => damage > 8 || hits > 30,
+            Kind::BulletResistant => damage > 16,
+            Kind::HeavyBulletResistant => damage >= 25,
+        }
+    }
+}
+
+/// What a strike of `damage` adds to a pane's count (`Kind::bullet_breaks`)
+pub fn strike_count(damage: u32) -> u32 {
+    damage % 3 + 1
 }
 
 impl Pane {
@@ -63,7 +129,11 @@ pub fn panes(level: &map::Map) -> Vec<Pane> {
         if !matches!(d.kind, DynamicObjectKind::Glass { .. }) {
             continue;
         }
-        let Some(object) = level.geometries.objects.iter().find(|o| o.name == d.name) else { continue };
+        // The object with the very name. Whether the original compares the names without case is
+        // not known; a record naming no object so is reported when the level is read (`Map::problems`)
+        let objects = &level.geometries.objects;
+        let Some(index) = objects.iter().position(|o| o.name == d.name) else { continue };
+        let object = &objects[index];
         let tm = &d.tm;
         let place = |v: &map::Vertex| -> V3 {
             [
@@ -77,16 +147,16 @@ pub fn panes(level: &map::Map) -> Vec<Pane> {
         let mut material = 0;
         for od in &object.object_datas {
             material = od.material as usize;
-            let n = od.faces.face_indices.len().min(od.faces.texture_indices.len());
-            for k in 0..n {
-                let (i0, i1, i2) = od.faces.face_indices[k];
+            // Every face; one whose texture corners are missing is drawn with none (what is
+            // missing is reported when the level is read, `Map::problems`)
+            for (k, &(i0, i1, i2)) in od.faces.face_indices.iter().enumerate() {
                 let mut key = [i0, i1, i2];
                 key.sort_unstable();
                 if seen.contains(&key) {
                     continue; // the back side of one already taken
                 }
                 seen.push(key);
-                let (t0, t1, t2) = od.faces.texture_indices[k];
+                let (t0, t1, t2) = od.faces.texture_indices.get(k).copied().unwrap_or((u16::MAX, u16::MAX, u16::MAX));
                 let (Some(a), Some(b), Some(c)) = (
                     object.vertices.get(i0 as usize),
                     object.vertices.get(i1 as usize),
@@ -97,7 +167,11 @@ pub fn panes(level: &map::Map) -> Vec<Pane> {
             }
         }
         let opacity = level.materials.materials.get(material).map_or(1.0, |m| m.opacity);
-        out.push(Pane { name: d.name.clone(), material, opacity, tris });
+        let kind = match &d.kind {
+            DynamicObjectKind::Glass { name } => Kind::of_record(name),
+            _ => Kind::Standard,
+        };
+        out.push(Pane { name: d.name.clone(), kind, object: index, material, opacity, tris });
     }
     out
 }
@@ -508,8 +582,58 @@ mod tests {
         panes(&map::read(Path::new("data/map/m00/citystreet_large.map")).unwrap())
     }
 
+    #[test]
+    fn a_records_word_names_its_glass_and_what_breaks_it() {
+        assert_eq!(Kind::of_record("safetyGlass"), Kind::Safety);
+        assert_eq!(Kind::of_record("heavyBulletResistantGlass"), Kind::HeavyBulletResistant);
+        assert_eq!(Kind::of_record("standardGlass"), Kind::Standard);
+        assert_eq!(Kind::of_record("security glass"), Kind::Standard);
+        assert!(Kind::Standard.bullet_breaks(4, 2) && Kind::Standard.bullet_breaks(0, 2) && !Kind::Standard.bullet_breaks(3, 1));
+        assert!(!Kind::Safety.bullet_breaks(20, 30) && Kind::Safety.bullet_breaks(0, 31));
+        assert!(!Kind::BulletResistant.bullet_breaks(38, 1000));
+        assert_eq!((strike_count(0), strike_count(4), strike_count(5)), (1, 2, 3));
+        assert!(Kind::Safety.blast_breaks(9, 1) && !Kind::Safety.blast_breaks(8, 3));
+        assert!(Kind::BulletResistant.blast_breaks(17, 1) && !Kind::BulletResistant.blast_breaks(16, 99));
+        assert!(Kind::HeavyBulletResistant.blast_breaks(25, 1) && !Kind::HeavyBulletResistant.blast_breaks(24, 99));
+    }
+
+    #[test]
+    fn cl07s_panes_are_heavy_bullet_resistant() {
+        let path = std::path::Path::new("data/map/cl07/cl07.map");
+        if !path.exists() {
+            return;
+        }
+        let level = crate::map::read(path).unwrap();
+        let panes = panes(&level);
+        assert!(panes.iter().any(|p| p.name == "02_glass01" && p.kind == Kind::HeavyBulletResistant), "{:?}", panes.iter().map(|p| (&p.name, p.kind)).collect::<Vec<_>>());
+    }
+
     fn window() -> Pane {
         citystreet().into_iter().find(|p| p.name == "02_glass").unwrap()
+    }
+
+    // A pane's record names its object exactly: one that names it in other letters finds no
+    // object, makes no pane, and is reported when the level is read; the object is then a wall,
+    // as any other
+    #[test]
+    fn a_pane_whose_record_names_its_object_in_other_letters_is_reported_and_left_out() {
+        let path = Path::new("data/map/m00/citystreet_large.map");
+        if !path.exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
+        let level = map::read(path).unwrap();
+        let mut renamed = level.clone();
+        let record = renamed.dynamic_objects.dynamic_objects.iter_mut().find(|d| d.name == "02_glass").unwrap();
+        record.name = "02_GLASS".to_string();
+        let found = panes(&renamed);
+        assert_eq!(found.len(), 6);
+        assert!(found.iter().all(|p| p.name != "02_GLASS"));
+        // Each pane's own object, by its place in the level
+        for p in &panes(&level) {
+            assert_eq!(level.geometries.objects[p.object].name, p.name);
+        }
+        assert!(renamed.problems().iter().any(|p| p.contains("glass \"02_GLASS\" names no object")), "{:?}", renamed.problems());
     }
 
     #[test]

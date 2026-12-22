@@ -1,0 +1,154 @@
+id = "hud-original"
+feature = "The original's HUD: the strip and its maps"
+judge = "eyes"
+
+# The original's HUD (`hud_style original`): the strip along the bottom of a mission and the map. The strip's
+# left cell is the small map: the level's walls in grey round the member it watches, who stays in the middle
+# facing up, his team's route in the team's colour, each operator a ring with a facing line. The map key (T in
+# the built-in bindings, the original's Toggle Map Fullscreen) shows the same map on the whole screen; the game
+# goes on under it and the player still moves and fires. The brackets zoom every map, Backslash watches the next
+# member. No pad button is the map's: a pad reaches its orders (`map`, `map zoomin`, `map zoomout`, `map watchnext`,
+# `map close`) through the player's bindings or the pad's command list, and every button keeps its own binding while
+# the map is open. The view size steps (`viewsize`) shrink the 3D view and grow it back.
+
+[[test]]
+id = "strip-start"
+rev = 2
+title = "The strip at the start of a mission"
+check = ["Four team rows as the retail shot; blue says ASSAULTING", "Blue row: two lights and the marker on its right", "Counters (terrorists, time, kills) at the top left"]
+covers = ["src/strip/mod.rs", "src/strip_gl.rs", "src/map_window.rs", "src/map_view/mod.rs", "src/overlay.rs", "src/hud.rs", "src/hud_layout.rs", "src/sim/squad/team.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+plan_teams = true
+team = 3
+seed = 1
+card = "top-right"
+steps = ["god on", "console hud_style original", "wait 2"]
+
+[[test]]
+id = "strip-wounded"
+rev = 2
+title = "A teammate shot: his light on the strip"
+check = ["You shoot the member ahead once", "One light turns orange, the trace changes", "Red, green, gold rows show their teams, as blue does"]
+covers = ["src/strip/mod.rs", "src/strip/tgw.rs", "src/strip/page.rs", "src/strip_gl.rs"]
+level = "rm05"
+hurt = true
+mission = "rm05_hrc"
+plan_teams = true
+team = 3
+seed = 1
+card = "top-right"
+steps = ["console hud_style original", "pos 42060,31967,37460 180", "team 3", "member 1 42060,31967,37160", "order hold", "console arm pistol", "wait 1", "look 42060,32067,37160", "wait 0.3", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 1.5"]
+
+[[test]]
+id = "view-levels"
+rev = 1
+title = "The view shrinks, then fills the screen"
+check = ["The view shrinks three steps over the strip", "Then grows four: it fills the screen"]
+covers = ["src/viewport.rs", "src/state.rs", "src/strip_gl.rs", "src/map_window.rs"]
+level = "rm05"
+team = 0
+seed = 1
+card = "top-right"
+steps = ["terrorists none", "god on", "console hud_style original", "pos 42060,31967,37460 180", "wait 1", "console viewsize smaller", "wait 0.5", "console viewsize smaller", "wait 0.5", "console viewsize smaller", "wait 0.5", "console viewsize bigger", "wait 0.5", "console viewsize bigger", "wait 0.5", "console viewsize bigger", "wait 0.5", "console viewsize bigger", "wait 1"]
+
+[[test]]
+id = "map-small-route"
+rev = 2
+title = "The small map shows the walls and the route"
+check = ["Grey walls round you on the small map", "The route in blue, a square at each point", "Your teammates as blue rings in file behind you"]
+covers = ["src/map_window.rs", "src/map_view/mod.rs", "src/map_view/marks.rs", "src/map_view/wire.rs", "src/strip/mod.rs"]
+level = "rm05"
+mission = "rm05_hrc"
+plan_teams = true
+team = 3
+seed = 1
+card = "top-right"
+steps = ["terrorists none", "god on", "console hud_style original", "wait 2"]
+
+[[test]]
+id = "map-full"
+rev = 1
+title = "The full map on the whole screen"
+check = ["{key:map}: grey walls, blue rings with a facing line", "You in the middle facing up; the blue route", "{key:map} again: the game and the strip are back"]
+covers = ["src/map_window.rs", "src/map_view/mod.rs", "src/overlay.rs", "src/input.rs", "src/binds.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+plan_teams = true
+team = 3
+seed = 1
+card = "top-left"
+steps = ["terrorists none", "god on", "console hud_style original", "pos 24418,32668,33840 96", "wait 1", "console map", "wait 1"]
+
+[[test]]
+id = "map-pad"
+rev = 1
+title = "The full map with a pad alone"
+check = ["Left upper grip zooms in, the ... button zooms out", "Left pad click: the next man; the stick still walks you", "Right pad click shuts the map"]
+covers = ["src/map_window.rs", "src/input.rs", "src/binds.rs", "src/console.rs"]
+level = "rm05"
+team = 3
+seed = 1
+card = "top-left"
+steps = ["terrorists none", "god on", "console hud_style original", "pos 42060,31967,37460 180", "team 3", "console bind PAD_LGRIP1 \"map zoomin\"", "console bind PAD_MISC \"map zoomout\"", "console bind PAD_LPAD \"map watchnext\"", "console bind PAD_RPAD \"map close\"", "wait 1", "console map", "wait 0.5", "key PAD_LGRIP1 down", "key PAD_LGRIP1 up", "wait 0.5", "key PAD_LGRIP1 down", "key PAD_LGRIP1 up", "wait 0.5", "key PAD_MISC down", "key PAD_MISC up", "wait 0.5", "key PAD_LPAD down", "key PAD_LPAD up", "wait 0.5", "key PAD_LUP down", "wait 1", "key PAD_LUP up", "wait 0.5", "key PAD_RPAD down", "key PAD_RPAD up", "wait 1"]
+
+# The heartbeat sensor in the original's HUD: it has no screen of its own. What it finds is marked on the map like any
+# character: a terrorist in the enemy colour, a hostage in the neutral colour (a terrorist found only by the sensor is
+# neutral on the hard difficulty). It senses 10 m all round, only from the sensor in hand or a remote sensor put down,
+# and not in a room the mission hides from it. The `puck` and `quietroom` console commands are lab ones for these cards.
+
+[[test]]
+id = "sensor-marks"
+rev = 1
+title = "The sensor's finds on the small map"
+check = ["Sensor out: red marks for the two within 10 m", "None for the one at 15 m; no round panel"]
+covers = ["src/sim/gadgets.rs", "src/map_window.rs", "src/map_view/marks.rs", "src/render/gadgets.rs", "src/strip_gl.rs"]
+level = "rm05"
+seed = 1
+card = "top-right"
+steps = ["terrorists none", "console hud_style original", "pos 42060,31967,37460 180", "terrorist 42060,31967,36960 0 idle", "terrorist 42060,31967,38260 180 idle", "terrorist 42060,31967,35960 0 idle", "god on", "console kit sensor", "wait 0.5", "console item", "wait 1"]
+
+[[test]]
+id = "sensor-marks-full"
+rev = 2
+title = "The sensor's finds on the full map"
+check = ["{key:map}, sensor out: the same red marks, larger", "Sensor put away: the marks go"]
+covers = ["src/sim/gadgets.rs", "src/map_window.rs", "src/map_view/marks.rs", "src/overlay.rs"]
+level = "rm05"
+seed = 1
+card = "top-left"
+steps = ["terrorists none", "console hud_style original", "pos 42060,31967,37460 180", "terrorist 42060,31967,36960 0 idle", "terrorist 42060,31967,38260 180 idle", "terrorist 42060,31967,35960 0 idle", "god on", "console kit sensor", "wait 0.5", "console item", "wait 0.5", "console map", "wait 1", "console item", "wait 1"]
+
+[[test]]
+id = "sensor-marks-hard"
+rev = 1
+title = "On hard the sensor's terrorists are neutral"
+difficulty = "hard"
+check = ["The two within 10 m are marked in the neutral colour", "Easier difficulties show them red (sensor-marks)"]
+covers = ["src/map_window.rs", "src/map_view/marks.rs", "src/overlay.rs"]
+level = "rm05"
+seed = 1
+card = "top-right"
+steps = ["terrorists none", "console hud_style original", "pos 42060,31967,37460 180", "terrorist 42060,31967,36960 0 idle", "terrorist 42060,31967,38260 180 idle", "god on", "console kit sensor", "wait 0.5", "console item", "wait 1"]
+
+[[test]]
+id = "sensor-puck"
+rev = 1
+title = "A remote sensor senses with none in hand"
+check = ["Remote sensor put down, you walk 7 m off; {key:map}", "The one by the remote sensor is marked, the one by you not"]
+covers = ["src/sim/gadgets.rs", "src/map_window.rs", "src/map_view/marks.rs", "src/console.rs"]
+level = "rm05"
+seed = 1
+card = "top-right"
+steps = ["terrorists none", "console hud_style original", "pos 42060,31967,37460 180", "god on", "wait 1.5", "console puck", "wait 0.3", "terrorist 42060,31967,37260 0 idle", "pos 42060,31967,36760 180", "terrorist 42060,31967,36360 0 idle", "wait 0.5", "console map", "wait 1"]
+
+[[test]]
+id = "sensor-quiet-room"
+rev = 2
+title = "A room the mission hides is not sensed"
+check = ["Sensor out in a hidden room: the one beside you is unmarked", "An ordinary room (sensor-marks) marks them"]
+covers = ["src/sim/gadgets.rs", "src/mission.rs", "src/map_window.rs", "src/console.rs"]
+level = "rm05"
+seed = 1
+card = "top-right"
+steps = ["terrorists none", "console hud_style original", "pos 42060,31967,37460 180", "terrorist 42060,31967,37160 0 idle", "god on", "console quietroom", "console kit sensor", "wait 0.5", "console item", "wait 1"]

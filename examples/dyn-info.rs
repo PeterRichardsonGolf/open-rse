@@ -12,7 +12,8 @@ fn main() -> Result<()> {
             DynamicObjectKind::Dynamic { .. } => "Dynamic".into(),
             DynamicObjectKind::Animation { .. } => "Animation".into(),
             DynamicObjectKind::RepeatableTouchplate { .. } => "RepeatableTouchplate".into(),
-            DynamicObjectKind::OneTimeTouchplate { .. } => "OneTimeTouchplate".into(),
+            DynamicObjectKind::Touchplate { .. } => "Touchplate".into(),
+            DynamicObjectKind::TouchplateValue33 { .. } => "TouchplateValue33".into(),
             DynamicObjectKind::Halo { .. } => "Halo".into(),
             DynamicObjectKind::StaticEffect => "StaticEffect".into(),
         };

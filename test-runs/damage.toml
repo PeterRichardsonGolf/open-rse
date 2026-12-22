@@ -1,0 +1,56 @@
+id = "damage"
+feature = "What a bullet does to someone in body armor"
+judge = "eyes"
+
+# Body armor from the kit takes its share of a bullet's energy before the gunfire chart is read: the
+# plan's armor for the operatives, the kit's armor file for the terrorists. On bt09's open approach a
+# terrorist with an MP5K fires at you from 15 m. The plans of bt09 put the team in standard armor
+# (hostage rescue), heavy armor (defend) or light armor (recon), and the terrorist wears the kit's
+# standard vest. The scenes keep one seed, so the same shots fly in each: only the armor differs.
+
+[[test]]
+id = "standard-armor-9mm"
+rev = 1
+title = "Standard armor: an MP5K at 15 m"
+check = ["A terrorist 15 m off fires at you", "A body hit wounds you at worst: no one-shot fall", "Only wound after wound brings you down"]
+covers = ["src/gfcm.rs", "src/equipment.rs", "src/sim/mod.rs", "src/session.rs"]
+level = "bt09"
+mission = "bt09_hrc"
+difficulty = "medium"
+team = 0
+seed = 3
+hurt = true
+steps = ["terrorists none", "pos 35181,32738,31455 191", "terrorist 35463,32697,29985 11 aware", "wait 0.3", "look 35463,32820,29985"]
+expect = ["player_hurt within 2", "player_up"]
+
+[[test]]
+id = "standard-armor-9mm-off"
+rev = 1
+title = "The same shots with the armor rule off"
+check = ["The same terrorist fires the same shots", "Without the armor's share you fall much sooner"]
+covers = ["src/gfcm.rs", "src/sim/mod.rs", "src/recording.rs"]
+level = "bt09"
+mission = "bt09_hrc"
+difficulty = "medium"
+team = 0
+seed = 3
+hurt = true
+rules_off = ["armour_damage"]
+steps = ["terrorists none", "pos 35181,32738,31455 191", "terrorist 35463,32697,29985 11 aware", "wait 0.3", "look 35463,32820,29985"]
+expect = ["player_hurt within 2"]
+
+[[test]]
+id = "heavy-armor-9mm"
+rev = 1
+title = "Heavy armor: an MP5K at 15 m"
+check = ["A terrorist 15 m off fires at you", "Most body hits do nothing to you", "You stay on your feet far longer"]
+covers = ["src/gfcm.rs", "src/equipment.rs", "src/sim/mod.rs", "src/session.rs"]
+level = "bt09"
+mission = "bt09_def"
+difficulty = "medium"
+team = 0
+seed = 3
+hurt = true
+steps = ["terrorists none", "pos 35181,32738,31455 191", "terrorist 35463,32697,29985 11 aware", "wait 0.3", "look 35463,32820,29985"]
+expect = ["player_hurt within 2", "player_up"]
+

@@ -185,9 +185,11 @@ impl PlayerMotions {
         }
     }
 
-    pub fn moving(&self, movement: Movement, peek: Option<Peek>, flinch: bool) -> bool {
-        let peeking = !flinch && peek.is_some_and(|k| self.peek(k.right, k.crouched).is_some());
-        !peeking && matches!(movement, Movement::Walk | Movement::Run | Movement::Back | Movement::RunBack | Movement::StrafeLeft | Movement::StrafeRight | Movement::WalkLeft | Movement::WalkRight)
+    /// Whether the legs run a walk or step cycle. A leaning body that walks (`Sim::lean_move`)
+    /// does too: its legs keep the cycle and the lean is layered on the upper body (see `pose`).
+    /// Leaning still, the animation says it is not moving and the lean takes the whole body.
+    pub fn moving(&self, movement: Movement) -> bool {
+        matches!(movement, Movement::Walk | Movement::Run | Movement::Back | Movement::RunBack | Movement::StrafeLeft | Movement::StrafeRight | Movement::WalkLeft | Movement::WalkRight)
     }
 }
 
@@ -241,7 +243,10 @@ pub struct Pose {
 pub fn pose(motions: &PlayerMotions, skel: &Skeleton, d: &Doing) -> Option<Pose> {
     let Doing { movement, frame, crouched, limp, reloading, firing, flinch, peek, hip_turn, changing, shuffle, clock } = *d;
     let peeking = peek.filter(|_| flinch.is_none()).and_then(|k| motions.peek(k.right, k.crouched).map(|m| (m, k.frame, k.right)));
-    let moving = motions.moving(movement, peek, flinch.is_some());
+    let moving = motions.moving(movement);
+    // A lean held while the body walks (`Sim::lean_move`) keeps the legs' cycle, with the lean on
+    // the upper body only. Once the key is let go the lean unwinds on the whole body, as it did.
+    let lean_walk = peeking.is_some() && moving && peek.is_some_and(|k| !k.returning);
     let reload = reloading.and_then(|r| motions.reload(r, crouched).map(|m| (m, reload_frame(r, crouched, m.frames.max(1) as f32))));
     // Crouched, firing and throwing are done kneeling, by the arms, as they are while the body
     // crouches down or stands up. A reload has a kneeling motion of its own.
@@ -254,7 +259,7 @@ pub fn pose(motions: &PlayerMotions, skel: &Skeleton, d: &Doing) -> Option<Pose>
     let whole = flinch.filter(|_| !moving);
     let (mot, at) = match (whole, changing, shuffle, movement, reload) {
         (Some(f), ..) => f,
-        _ if peeking.is_some() => peeking.map(|(m, f, _)| (m, f))?,
+        _ if peeking.is_some() && !lean_walk => peeking.map(|(m, f, _)| (m, f))?,
         _ if layered.is_some() => (motions.get(movement, crouched, limp)?, frame),
         (None, Some(change), ..) => change,
         (None, None, Some(s), ..) => s,
@@ -270,11 +275,12 @@ pub fn pose(motions: &PlayerMotions, skel: &Skeleton, d: &Doing) -> Option<Pose>
     let aiming = (firing || movement == Movement::Fire) && reload.is_none() && flinch.is_none();
     // The legs come from the motion, and the upper body is layered over them.
     let shuffling = flinch.is_none() && peeking.is_none() && shuffle.is_some();
-    if whole.is_none() && peeking.is_none() && (moving || arms_only || shuffling) {
+    if whole.is_none() && (peeking.is_none() || lean_walk) && (moving || arms_only || shuffling) {
         let fire = motions.get(Movement::Fire, crouched, false).filter(|_| aiming).map(|m| (m, looping(m)));
         let throw = motions.get(Movement::Throw, crouched, false).filter(|_| (arms_only || shuffling) && movement == Movement::Throw).map(|m| (m, at));
         let flinched = layered.map(|(m, f)| (m, f.min(m.frames.saturating_sub(1) as f32)));
-        let upper = flinched.or(reload).or(fire).or(throw).or_else(|| motions.get(Movement::Idle, crouched, false).map(|hold| (hold, 0.0)));
+        let leaning = peeking.filter(|_| lean_walk).map(|(m, f, _)| (m, f));
+        let upper = leaning.or(flinched).or(reload).or(fire).or(throw).or_else(|| motions.get(Movement::Idle, crouched, false).map(|hold| (hold, 0.0)));
         if let Some((upper, upper_at)) = upper {
             let (_, hold_rots) = upper.sample(upper_at);
             // The hips of a crouched move pitch well forward of the kneeling hold's. Crouched,
@@ -282,7 +288,7 @@ pub fn pose(motions: &PlayerMotions, skel: &Skeleton, d: &Doing) -> Option<Pose>
             // A layered flinch gets the same chest correction.
             let hips = skel.bones.iter().find(|b| b.name == "Hips").map(|b| b.anim_index);
             let (from, to) = match hips.and_then(|h| Some((*hold_rots.get(h)?, *rots.get(h)?))) {
-                Some((held, under)) if crouched || changing.is_some() || layered.is_some() => (held, under),
+                Some((held, under)) if crouched || changing.is_some() || layered.is_some() || lean_walk => (held, under),
                 _ => ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
             };
             let undo = [-to[0], -to[1], -to[2], to[3]];
@@ -393,5 +399,52 @@ mod tests {
         assert_eq!(hit.rotations[arm], flinched[arm]);
         assert!(std::ptr::eq(chars.player.get(Movement::Walk, true, true).unwrap(), chars.player.get(Movement::Walk, true, false).unwrap()));
         assert!(!std::ptr::eq(chars.player.get(Movement::Run, true, true).unwrap(), chars.player.get(Movement::Run, true, false).unwrap()));
+    }
+
+    /// Leaning and walking (`Sim::lean_move`), the body slid in the lean pose with no legs. The
+    /// legs play the cycle that matches the movement and the lean stays on the upper body.
+    #[test]
+    fn a_leaning_body_that_moves_walks_or_steps_with_the_lean_on_its_upper_body() {
+        let Some(chars) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+        let skel = match chars.rig.as_ref() { Some(r) => &r.skeleton, None => return };
+        let bone = |name: &str| skel.bones.iter().find(|b| b.name == name).unwrap().anim_index;
+        for right in [false, true] {
+            let Some(lean) = chars.player.peek(right, false) else { return };
+            let (at, frame) = (lean.frames.saturating_sub(1).min(8) as f32, 7.0);
+            let (_, leaned) = lean.sample(at);
+            for movement in [Movement::Walk, Movement::StrafeLeft, Movement::StrafeRight] {
+                let Some(cycle) = chars.player.get(movement, false, false) else { continue };
+                let (_, cycled) = cycle.sample(frame);
+                let peek = Some(Peek { right, crouched: false, frame: at, returning: false });
+                let pose = super::pose(&chars.player, skel, &Doing { peek, ..doing(movement, frame, None) }).unwrap();
+                assert_eq!(pose.peeking, Some(right));
+                for b in skel.bones.iter().filter(|b| !is_upper_body(&b.name)) {
+                    assert_eq!(pose.rotations[b.anim_index], cycled[b.anim_index], "{:?} {}", movement, b.name);
+                }
+                for n in ["Neck", "Head"] {
+                    assert_eq!(pose.rotations[bone(n)], leaned[bone(n)], "{n}");
+                }
+                // The chest keeps the lean's facing, whatever the legs' hips do
+                let (h, c) = (bone("Hips"), bone("Chest"));
+                assert!(same(quat_mul(pose.rotations[h], pose.rotations[c]), quat_mul(leaned[h], leaned[c])));
+            }
+            // Leaning still, the lean takes the whole body, as it did
+            let still = super::pose(&chars.player, skel, &Doing { peek: Some(Peek { right, crouched: false, frame: at, returning: false }), ..doing(Movement::Idle, 0.0, None) }).unwrap();
+            assert!(still.rotations.iter().zip(&leaned).all(|(a, b)| same(*a, *b)));
+        }
+    }
+
+    /// With the lean key let go the body may walk on while the lean unwinds: that plays the
+    /// whole-body lean, not the legs.
+    #[test]
+    fn an_unwinding_lean_keeps_the_whole_body_lean_whatever_the_legs_do() {
+        let Some(chars) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+        let skel = match chars.rig.as_ref() { Some(r) => &r.skeleton, None => return };
+        let Some(lean) = chars.player.peek(false, false) else { return };
+        let at = lean.frames.saturating_sub(1).min(8) as f32;
+        let (_, leaned) = lean.sample(at);
+        let peek = Some(Peek { right: false, crouched: false, frame: at, returning: true });
+        let pose = super::pose(&chars.player, skel, &Doing { peek, ..doing(Movement::Walk, 7.0, None) }).unwrap();
+        assert!(pose.rotations.iter().zip(&leaned).all(|(a, b)| same(*a, *b)));
     }
 }

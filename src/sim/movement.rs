@@ -90,6 +90,16 @@ pub fn pace(m: Movement, crouched: bool, wounds: u8, leg_wounds: u8) -> f32 {
     speed * wound_slowdown(wounds)
 }
 
+/// The whole steps a pad's left stick push is told in: 1 for the lightest push that moves, this
+/// many for a full one. 0 in `Input::stick` is no stick (keys), which walks at full speed.
+pub const STICK_STEPS: u8 = 15;
+
+/// The share of a walk's speed a stick push of `steps` gives: a full push (and no stick, 0) the
+/// whole walk, a light one a creep. Run is not scaled.
+pub fn stick_share(steps: u8) -> f32 {
+    if steps == 0 || steps >= STICK_STEPS { 1.0 } else { steps as f32 / STICK_STEPS as f32 }
+}
+
 /// Pick the movement from the held keys
 pub fn movement_from_keys(forward: bool, back: bool, left: bool, right: bool, run: bool) -> Movement {
     if forward {

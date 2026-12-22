@@ -408,7 +408,7 @@ impl Server {
     /// Record the match from here, which must be before it has begun
     pub fn record(&mut self) {
         assert!(self.tick == 0 && self.remotes.is_empty(), "a match is recorded from its start");
-        let mut rec = ServerRecorder::new(&self.build, self.setup.clone(), self.spawns.clone());
+        let mut rec = ServerRecorder::new(&self.build, self.setup.clone(), self.spawns.clone(), crate::recording::RuleFlags::of_sim(&self.sim));
         // Waiting in the lobby already
         if self.sim.frozen {
             rec.changed(Change::Frozen(true));
@@ -537,7 +537,7 @@ impl Server {
                     let next = *r.next_seq.get_or_insert(seq);
                     // Old news, or nonsense from far in the future
                     if seq.wrapping_sub(next) < 1 << 16 {
-                        r.queue.insert(seq, (input, view));
+                        r.queue.insert(seq, (input.from_client(), view));
                     }
                 }
                 while r.in_flight.front().is_some_and(|&(tick, _)| tick <= ack_snapshot) {

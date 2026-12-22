@@ -144,6 +144,14 @@ impl Skeleton {
     /// the root bone and `rotations` the per-animation-index local rotations
     /// (relative to the bind pose, in which every rotation is identity).
     pub fn pose(&self, root: [f32; 3], rotations: &[[f32; 4]]) -> Vec<Transform> {
+        self.pose_turned(root, rotations, &[])
+    }
+
+    /// `pose`, with a turn laid over some bones after their pose is found: for each `(bone, q)` the
+    /// bone's turn in the model's frame becomes `q` times it, about the bone's own point, and
+    /// every bone under it (its children, theirs) is carried with it, as the original lays a
+    /// dead body's fitted limb turns over the motion's pose.
+    pub fn pose_turned(&self, root: [f32; 3], rotations: &[[f32; 4]], turns: &[(usize, [f32; 4])]) -> Vec<Transform> {
         let mut out: Vec<Option<Transform>> = vec![None; self.bones.len()];
         // Bones are stored leaf-first, so resolve parents on demand
         fn resolve(
@@ -151,6 +159,7 @@ impl Skeleton {
             i: usize,
             root: [f32; 3],
             rotations: &[[f32; 4]],
+            turns: &[(usize, [f32; 4])],
             out: &mut Vec<Option<Transform>>,
         ) -> Transform {
             if let Some(t) = out[i] {
@@ -161,7 +170,7 @@ impl Skeleton {
             let t = match bone.parent {
                 None => Transform { rot: local, pos: root },
                 Some(p) => {
-                    let pt = resolve(sk, p, root, rotations, out);
+                    let pt = resolve(sk, p, root, rotations, turns, out);
                     let off = [
                         bone.bind_pos[0] - sk.bones[p].bind_pos[0],
                         bone.bind_pos[1] - sk.bones[p].bind_pos[1],
@@ -174,11 +183,15 @@ impl Skeleton {
                     }
                 }
             };
+            let t = match turns.iter().find(|(b, _)| *b == i) {
+                Some(&(_, q)) => Transform { rot: crate::motion::quat_mul(q, t.rot), ..t },
+                None => t,
+            };
             out[i] = Some(t);
             t
         }
         for i in 0..self.bones.len() {
-            resolve(self, i, root, rotations, &mut out);
+            resolve(self, i, root, rotations, turns, &mut out);
         }
         out.into_iter().map(|t| t.unwrap()).collect()
     }

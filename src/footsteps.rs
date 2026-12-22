@@ -77,17 +77,30 @@ impl Footsteps {
         Footsteps { surfaces, floors: HashMap::new(), players: HashMap::new(), npcs: HashMap::new() }
     }
 
+    /// The map's `.stp`: what each texture is made of
+    pub fn surfaces(&self) -> &Surfaces {
+        &self.surfaces
+    }
+
     /// The floor under `feet`: what the face below is made of, by the map's `.stp`; concrete
     /// where there is no file or no face
     pub fn floor_at(&mut self, sim: &Sim, level: &Map, feet: V3) -> Floor {
+        self.floor_hit(sim, level, feet).0
+    }
+
+    /// The same, and where the face below is and how it lies: the point on it under `feet` and its
+    /// unit normal
+    pub fn floor_hit(&mut self, sim: &Sim, level: &Map, feet: V3) -> (Floor, Option<(V3, V3)>) {
         let origin = [feet[0], feet[1] + PROBE_UP, feet[2]];
-        let Some(m) = sim.world.raycast_hit(origin, [0.0, -1.0, 0.0], PROBE_UP + PROBE_DOWN).and_then(|h| h.material) else { return Floor::Concrete };
+        let Some(hit) = sim.world.raycast_hit(origin, [0.0, -1.0, 0.0], PROBE_UP + PROBE_DOWN) else { return (Floor::Concrete, None) };
+        let place = Some(([origin[0], origin[1] - hit.dist, origin[2]], hit.normal));
+        let Some(m) = hit.material else { return (Floor::Concrete, place) };
         if let Some(f) = self.floors.get(&m) {
-            return *f;
+            return (*f, place);
         }
         let floor = level.materials.materials.get(m).map_or(Floor::Concrete, |mat| self.surfaces.floor_of(&mat.filename));
         self.floors.insert(m, floor);
-        floor
+        (floor, place)
     }
 
     /// The steps landing this frame: for every player but `me` (whose steps follow the
@@ -100,7 +113,8 @@ impl Footsteps {
                 self.players.remove(&slot);
                 continue;
             }
-            let pace = Pace::of_speed(p.moved_speed, p.player.crouched);
+            // A creep at the stick's light push sounds as the walk it is a share of
+            let pace = Pace::of_speed(p.moved_speed / p.walk_share, p.player.crouched);
             let stride = self.players.entry(slot).or_default();
             if p.moved_speed < 30.0 {
                 // Standing: no step, but the place is kept so that starting off is one

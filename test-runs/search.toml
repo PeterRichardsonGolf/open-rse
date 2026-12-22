@@ -1,0 +1,168 @@
+id = "search"
+feature = "Team search order"
+judge = "none"
+
+# The team's Search order: your teammates (not you) sweep the level room by room, the first one
+# leading and the others following, and say when no room is left. The orders are on the NumPad keys
+# the original's map leaves free: 4 searches, 6 searches carefully (the same for now), 0 stops them
+# where they stand; any other order to the team (fall in, hold, go) ends the search too. A shut door
+# on their way is not opened by whoever comes to it: the leader stops short of it and the team goes in
+# the way it has the means for (open the door and clear the room; a flashbang or a frag first when a
+# terrorist was seen behind it; a charge or a shotgun on a locked one), and a locked door with nothing to
+# open it is left alone. Each scene is staged in cl01's rooms 106 and 107, with terrorists none. The
+# team number is 0: the player's own, as the original numbers it.
+#
+# Every team can search, sharing the level: the NumPad's plus sends all of them (`team search all`),
+# and the console sends one team by its colour (`team search red`) or the others (`team search
+# others`); `team searchstop all` stops them. No two teams go to the same place at once, nor go in by
+# one door together, and a team that finishes names itself ("Red: area secure"). The two cards below
+# play cl01 from the plan's start, with the plan's four teams.
+#
+# Terrorists: where one is seen is searched first, and only walking it clears it. With one left, a
+# team goes where he was last seen, or his gunfire last heard; with all swept and one still up
+# unseen, it goes round once more, oldest rooms first; the last one down ends every search: "Area
+# secure". A team that a hostage comes to follow stops there: "Hostage found" (another team goes on
+# with its plan, the hostage along).
+
+[[test]]
+id = "sweeps-open-rooms"
+rev = 2
+title = "Search: they sweep the level through its doors"
+check = ["{key:team search}: your teammates leave you and sweep", "They open each shut door, clear the room, then go on"]
+judge = "eyes"
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs", "src/sim/squad/team.rs", "src/sim/nav/continuation.rs"]
+level = "cl01"
+team = 3
+steps = ["terrorists none", "pos 24540,32768,33940 90", "team 3", "wait 1", "key KP4 down", "key KP4 up", "wait 110"]
+expect = ["search 0 searching within 3", "door_open 108_door01 within 40", "sectors_swept 8 within 90", "search 0 searching after 105"]
+
+[[test]]
+id = "shut-door-entry"
+rev = 1
+title = "Search: they go in by a shut door"
+check = ["At the shut door they stop, open it and clear the room", "Then they sweep on into the rooms beyond"]
+judge = "eyes"
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs", "src/sim/squad/team.rs"]
+level = "cl01"
+team = 3
+steps = ["terrorists none", "pos 24540,32768,33940 90", "team 3", "wait 1", "key KP4 down", "key KP4 up", "wait 20"]
+expect = ["search 0 searching within 3", "door_open 108_door01 within 40", "sectors_swept 4 within 40"]
+
+[[test]]
+id = "locked-no-breacher"
+rev = 1
+title = "Search: a locked door with nothing to open it"
+check = ["The locked door is left alone: they go on another way", "They do not open it, shoot it or throw at it"]
+judge = "eyes"
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs", "src/sim/squad/team.rs"]
+level = "cl01"
+team = 3
+steps = ["terrorists none", "pos 24590,32767,33003 90", "wait 1", "console lockdoor", "wait 1", "pos 24540,32768,33940 90", "team 3", "wait 1", "key KP4 down", "key KP4 up", "wait 30"]
+expect = ["door_locked 106_door01", "search 0 searching within 8", "sectors_swept 4 within 60", "search 0 searching after 25"]
+
+[[test]]
+id = "stop-holds"
+rev = 1
+title = "Stop search: they hold where they stand"
+check = ["{key:team searchstop} while they sweep: they stop and stand"]
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs", "src/sim/squad/team.rs"]
+level = "cl01"
+team = 3
+steps = ["terrorists none", "pos 24540,32768,33940 90", "team 3", "wait 1", "key KP4 down", "key KP4 up", "wait 1.5", "key KP0 down", "key KP0 up", "wait 6"]
+expect = ["search 0 searching within 3", "search 0 stopped after 3", "team_still after 8"]
+
+[[test]]
+id = "fall-in-ends-it"
+rev = 1
+title = "Fall in ends a search"
+check = ["A fall in while they sweep: they come back to you"]
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs", "src/sim/squad/team.rs"]
+level = "cl01"
+team = 3
+steps = ["terrorists none", "pos 24540,32768,33940 90", "team 3", "wait 1", "key KP4 down", "key KP4 up", "wait 1.5", "order regroup", "wait 4"]
+expect = ["search 0 searching within 3", "search 0 none after 4", "order follow after 4"]
+
+[[test]]
+id = "two-teams"
+rev = 1
+title = "Search: your team and red share the level"
+check = ["{key:team search}: your teammates search the level", "Red team is sent too: the teams take other rooms", "Neither team sweeps a room the other has swept"]
+judge = "eyes"
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs", "src/console.rs"]
+level = "cl01"
+plan_teams = true
+steps = ["terrorists none", "wait 1", "key KP4 down", "key KP4 up", "console team search red", "wait 110"]
+expect = ["search 0 searching within 3", "search 1 searching within 3", "sectors_swept 25 within 100", "search_apart"]
+
+[[test]]
+id = "all-teams"
+rev = 1
+title = "Search: all four teams sweep the level"
+check = ["{key:team search all}: every team searches the level", "The teams spread out, each to rooms of its own", "As each team finishes, it says it by its colour"]
+judge = "eyes"
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs", "src/binds.rs"]
+level = "cl01"
+plan_teams = true
+steps = ["terrorists none", "wait 1", "key KPPLUS down", "key KPPLUS up", "wait 230"]
+expect = ["search 0 searching within 3", "search 1 searching within 3", "sectors_swept 30 within 130", "search_apart", "search 0 swept within 270", "search 1 swept within 270"]
+
+[[test]]
+id = "terrorist-left"
+rev = 1
+title = "Search: a terrorist left is never called secure"
+check = ["{key:team search}: your teammates search the level", "One terrorist waits in the yard below, past a ladder", "The end says 1 terrorist left, never AREA SECURE"]
+judge = "eyes"
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs"]
+level = "cl14"
+team = 3
+steps = ["terrorists none", "terrorist 34220,31787,36620 0 idle", "pos 32827,33337,31722 0", "team 3", "wait 1", "key KP4 down", "key KP4 up", "wait 160"]
+expect = ["search 0 searching within 3", "caption terrorist left within 220"]
+
+[[test]]
+id = "end-call"
+rev = 1
+title = "Search: the end of a search is the room-clear call"
+check = ["{key:team search all}: every team searches the level", "Each team that finishes calls the room clear", "Never the line about the security system"]
+judge = "ears"
+covers = ["src/sim/squad/search_run.rs", "src/voice.rs"]
+level = "cl01"
+plan_teams = true
+steps = ["terrorists none", "wait 1", "key KPPLUS down", "key KPPLUS up", "wait 230"]
+expect = ["search 0 swept within 225", "voice tm_clr within 225"]
+
+[[test]]
+id = "switch-goes-on"
+rev = 1
+title = "Search: the team you leave goes on searching"
+check = ["{key:team next}: you take over red team's leader", "Red stops its search: it is yours now", "Blue, the team you left, goes on searching"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/search_run.rs"]
+level = "cl01"
+plan_teams = true
+steps = ["terrorists none", "wait 1", "key KPPLUS down", "key KPPLUS up", "wait 3", "key PAGEDOWN down", "key PAGEDOWN up", "wait 12"]
+expect = ["search 0 searching after 6", "search 1 none after 6", "search 2 searching after 6"]
+
+[[test]]
+id = "revisit-then-secure"
+rev = 1
+title = "Search: the last terrorist, then area secure"
+check = ["{key:team search all}: one terrorist left, far off", "All swept with him unseen: they go round again", "No AREA SECURE while he is up; his fall wins it"]
+judge = "eyes"
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+plan_teams = true
+steps = ["last-terrorist 25380,33687,32730 0", "wait 1", "key KPPLUS down", "key KPPLUS up", "wait 170"]
+expect = ["search 0 searching within 3", "mission complete within 165"]
+
+[[test]]
+id = "last-terrorist-found"
+rev = 1
+title = "Search: the last terrorist, unseen in the sauna"
+check = ["{key:team search}: your teammates search the level", "The last terrorist waits in the sauna, unseen", "They come to the sauna, find him and put him down"]
+judge = "eyes"
+covers = ["src/sim/squad/search.rs", "src/sim/squad/search_run.rs", "src/sim/squad.rs"]
+level = "rm10"
+team = 3
+steps = ["last-terrorist 34457,32767,33677 0", "pos 34460,32767,32100 0", "team 3", "wait 1", "key KP4 down", "key KP4 up", "wait 300"]
+expect = ["search 0 searching within 3", "mission complete within 295"]

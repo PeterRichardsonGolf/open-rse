@@ -128,6 +128,38 @@ pub struct Plan {
     pub speed: Speed,
     pub steps: Vec<String>,
     pub route: Vec<Step>,
+    /// The way when a `PlanTrack` runs as the original runs it (`Sim::track_loops`), when the plan
+    /// has one: the track is a loop of its steps in file order and then reversed, in which a move
+    /// and a guard put themselves at the end again. None when the plan has no track, or one the
+    /// rule does not cover (a loop or a track inside it)
+    pub track_route: Option<Vec<Step>>,
+    /// The ROE words as the original reads them (`Sim::heard_reaction`): the mode word's number in
+    /// `MODE_WORDS`, and the speed word, each none when the plan names none
+    pub mode: Option<u8>,
+    pub pace: Option<crate::sim::original_ai::Pace>,
+    /// The way as recordings before version 89 had it, for a plan holding another plan (an `EscortHostage` walk): the
+    /// plan then ended at the walk's end and the walk's steps were its own. None when the plan holds none.
+    pub before_89: Option<Box<(Vec<Step>, Option<Vec<Step>>)>>,
+}
+
+/// The original's ROE mode words, each at its number: 0 to 3 the operatives' modes, 4 to 7 the
+/// terrorists', 8 and 9 the hostages'
+pub const MODE_WORDS: [&str; 10] = ["engage", "silentengage", "recon", "escort", "investigate", "defend", "advance", "terroristescort", "hostage", "hostagecaptive"];
+
+/// A terrorist team's ROE before any plan names one: Investigate (mode 4), at Normal
+pub const TERRORIST_ROE: (u8, crate::sim::original_ai::Pace) = (4, crate::sim::original_ai::Pace::Normal);
+
+/// The ROE a team has once `plan` is its plan, from the ROE it had (`now`): the plan's mode word
+/// only when it is of the same class as the mode it had (0-3, 4-7, 8-9), else the mode it had; the
+/// plan's speed word, else the speed it had
+pub fn roe_after(now: (u8, crate::sim::original_ai::Pace), plan: &Plan) -> (u8, crate::sim::original_ai::Pace) {
+    let class = |m: u8| match m {
+        0..=3 => 0,
+        4..=7 => 1,
+        _ => 2,
+    };
+    let mode = plan.mode.filter(|&m| class(m) == class(now.0)).unwrap_or(now.0);
+    (mode, plan.pace.unwrap_or(now.1))
 }
 
 /// One step of the way a plan takes a team
@@ -166,38 +198,69 @@ pub enum Step {
     Manipulate(String),
     /// Call for help on the radio, which the other teams hear as an alarm (`UseRadio`)
     UseRadio,
+    /// Say a line (`PlaySound`): its number in `original_ai::PLAY_SOUNDS`, none for a word the table
+    /// lacks. A step the recordings before version 88 leave out.
+    Say(Option<usize>),
+    /// Go for a named character and stay on them (`TargetActor`)
+    Target(String),
+    /// The whole team dies, of the wound at this number in `original_ai::KILL_SELF_WOUNDS` (`KillSelf`)
+    KillTeam(u8),
+    /// Play an animation once and wait for it to end (`PlayAnimation`): the input action it presses,
+    /// none for a word the table lacks
+    Animate(Option<u8>),
+    /// Radio the other teams' leaders now and then (`RadioCheckIn`): the mission seconds one of which is its first
+    /// call (drawn when the step starts), and the seconds between rounds. A step the recordings before version 89 leave out.
+    CheckIn { times: Vec<f32>, interval: f32 },
+    /// Go to a named hostage, take them along on a walk, and let them go at its end (`EscortHostage`)
+    Escort { hostage: String, walk: Vec<Step> },
+    /// The team's carrier of a breaching charge puts it on the doorway nearest the point (`SetBreachingCharge`)
+    Charge(V3),
+    /// Set off the charges it put down (`DetonateBreachingCharge`)
+    Detonate,
+    /// Give up (`Surrender`)
+    Surrender,
 }
 
 /// The way a plan's steps take a team: where it goes, round again or once, and where it stops.
-/// A track (`PlanTrack`) is a way taken once; the steps with nothing to walk or do yet (`PlaySound`,
-/// `KillSelf` and the like) are left out.
+/// A track (`PlanTrack`) is a way taken once; the steps with nothing to walk or do yet (`RadioCheckIn`
+/// and the like) are left out.
 fn route(steps: &[String]) -> Vec<Step> {
+    steps::parse(steps).into_iter().flat_map(route_of).collect()
+}
+
+/// The route steps a parsed plan step gives the terrorist: none for the ones the route leaves out
+fn route_of(step: steps::Step) -> Vec<Step> {
     use steps::Step as S;
-    let mut route = Vec::new();
-    for step in steps::parse(steps) {
-        match step {
-            S::MoveTo { at, .. } => route.push(Step::Move(at)),
-            S::PatrolPath(points) => route.extend(points.into_iter().map(Step::Move)),
-            S::PlanLoop => route.push(Step::Loop),
-            S::EndLoop => route.push(Step::EndLoop),
-            S::ChangeSpeed(v) => route.push(Step::Speed(v)),
-            S::GuardSpot { seconds, .. } => route.push(Step::Guard(seconds)),
-            S::AddZone(z) => route.push(Step::AddZone(z)),
-            S::ClearZones => route.push(Step::ClearZones),
-            S::PatrolZones => route.push(Step::PatrolZones),
-            S::Cover { watch, at } => route.push(Step::Cover { watch, at }),
-            S::SearchAndDestroy(name) => route.push(Step::Hunt(name)),
-            S::EngageHostages(on) => route.push(Step::EngageHostages(on)),
-            S::Defend { at } => route.push(Step::Defend(at)),
-            S::Snipe { target, at } => route.push(Step::Snipe { watch: target, at }),
-            S::GrenadeLocation { grenade, target, from } => route.push(Step::Throw { grenade, target, from: Some(from) }),
-            S::GrenadeRoom { grenade, at } => route.push(Step::Throw { grenade, target: at, from: None }),
-            S::ManipulateObject(name) => route.push(Step::Manipulate(name)),
-            S::UseRadio => route.push(Step::UseRadio),
-            _ => {}
-        }
+    match step {
+        S::MoveTo { at, .. } => vec![Step::Move(at)],
+        S::PatrolPath(points) => points.into_iter().map(Step::Move).collect(),
+        S::PlanLoop => vec![Step::Loop],
+        S::EndLoop => vec![Step::EndLoop],
+        S::ChangeSpeed(v) => vec![Step::Speed(v)],
+        S::GuardSpot { seconds, .. } => vec![Step::Guard(seconds)],
+        S::AddZone(z) => vec![Step::AddZone(z)],
+        S::ClearZones => vec![Step::ClearZones],
+        S::PatrolZones => vec![Step::PatrolZones],
+        S::Cover { watch, at } => vec![Step::Cover { watch, at }],
+        S::SearchAndDestroy(name) => vec![Step::Hunt(name)],
+        S::EngageHostages(on) => vec![Step::EngageHostages(on)],
+        S::Defend { at } => vec![Step::Defend(at)],
+        S::Snipe { target, at } => vec![Step::Snipe { watch: target, at }],
+        S::GrenadeLocation { grenade, target, from } => vec![Step::Throw { grenade, target, from: Some(from) }],
+        S::GrenadeRoom { grenade, at } => vec![Step::Throw { grenade, target: at, from: None }],
+        S::ManipulateObject(name) => vec![Step::Manipulate(name)],
+        S::UseRadio => vec![Step::UseRadio],
+        S::PlaySound(word) => vec![Step::Say(crate::sim::original_ai::PLAY_SOUNDS.iter().position(|(name, _)| *name == word))],
+        S::TargetActor(name) => vec![Step::Target(name)],
+        S::KillSelf(word) => vec![Step::KillTeam(crate::sim::original_ai::kill_self_wound(&word))],
+        S::PlayAnimation(word) => vec![Step::Animate(crate::sim::original_ai::play_animation(&word))],
+        S::RadioCheckIn { times, interval } => vec![Step::CheckIn { times, interval }],
+        S::EscortHostage { name, walk } => vec![Step::Escort { hostage: name, walk: walk.into_iter().flat_map(route_of).collect() }],
+        S::SetBreachingCharge(at) => vec![Step::Charge(at)],
+        S::DetonateBreachingCharge => vec![Step::Detonate],
+        S::Surrender => vec![Step::Surrender],
+        _ => Vec::new(),
     }
-    route
 }
 
 /// A plan the team turns to when one of its conditions comes about
@@ -224,6 +287,8 @@ pub struct Member {
     pub stance: Stance,
     /// Whether it carries a radio (a cell phone or an earpiece), which `UseRadio` needs
     pub radio: bool,
+    /// Whether the mission marks this character as a primary objective
+    pub primary: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -231,37 +296,178 @@ pub struct Team {
     pub name: String,
     /// Terrorists, or hostages
     pub terrorists: bool,
+    /// Whether the team's location is known at planning time ("Is Location Known?")
+    pub location_known: bool,
+    /// Whether the team shows an icon on the planning map ("Is Icon Shown?")
+    pub icon_shown: bool,
+    /// Group on the planning map: true when the first member's character type is Terrorist, else Hostage
+    pub first_member_terrorist: bool,
     pub members: Vec<Member>,
     /// Where the team can start, and which way it faces there, in 256ths of a turn
     pub starts: Vec<(V3, f32)>,
     /// Its plan, and the plans it turns to when they are set off
     pub plan: Plan,
     pub reactions: Vec<Reaction>,
+    /// Whether its start is a point of the level's walking graph (a hunt's terrorist, see
+    /// `start_hunt`), whose own height is the floor it stands on, rather than a place a mission file
+    /// names
+    pub at_node: bool,
 }
 
 /// A plan's lines between `BeginPlan` and `EndPlan`
 fn plan(lines: &[String]) -> Plan {
     let mut plan = Plan::default();
-    for line in lines {
+    // A plan inside it (an `EscortHostage` walk) ends the ROE the plan reads: what follows is not read for it
+    let nested = lines.iter().any(|l| l == "BeginPlan");
+    let cut = if nested { lines.iter().position(|l| l == "EndPlan").unwrap_or(lines.len()) } else { lines.len() };
+    for (at, line) in lines.iter().enumerate() {
+        if at >= cut {
+            plan.steps.push(line.clone());
+            continue;
+        }
         let mut words = line.split_whitespace();
         match (words.next(), words.next()) {
-            (Some("ROE"), Some(word)) => match word.to_ascii_lowercase().as_str() {
-                "normal" => plan.speed = Speed::Normal,
-                "blitz" => plan.speed = Speed::Blitz,
-                "advance" => plan.roe = Roe::Advance,
-                "investigate" => plan.roe = Roe::Investigate,
-                "defend" => plan.roe = Roe::Defend,
-                "cautious" => plan.roe = Roe::Cautious,
-                "hostagecaptive" => plan.roe = Roe::HostageCaptive,
-                "hostage" => plan.roe = Roe::Hostage,
-                "terroristescort" => plan.roe = Roe::TerroristEscort,
-                _ => {}
-            },
+            (Some("ROE"), Some(word)) => {
+                // As the original reads it: a mode by its number, or a speed (Cautious is one)
+                use crate::sim::original_ai::Pace;
+                let lower = word.to_ascii_lowercase();
+                if let Some(m) = MODE_WORDS.iter().position(|w| *w == lower) {
+                    plan.mode = Some(m as u8);
+                }
+                match lower.as_str() {
+                    "cautious" => plan.pace = Some(Pace::Cautious),
+                    "normal" => plan.pace = Some(Pace::Normal),
+                    "blitz" => plan.pace = Some(Pace::Blitz),
+                    _ => {}
+                }
+                // As ours always has (the old rules)
+                match lower.as_str() {
+                    "normal" => plan.speed = Speed::Normal,
+                    "blitz" => plan.speed = Speed::Blitz,
+                    "advance" => plan.roe = Roe::Advance,
+                    "investigate" => plan.roe = Roe::Investigate,
+                    "defend" => plan.roe = Roe::Defend,
+                    "cautious" => plan.roe = Roe::Cautious,
+                    "hostagecaptive" => plan.roe = Roe::HostageCaptive,
+                    "hostage" => plan.roe = Roe::Hostage,
+                    "terroristescort" => plan.roe = Roe::TerroristEscort,
+                    _ => {}
+                }
+            }
             _ => plan.steps.push(line.clone()),
         }
     }
     plan.route = route(&plan.steps);
+    plan.track_route = track_route(&plan.steps);
+    if nested {
+        // The walk's lines in the plan's own way, and nothing after them
+        let flat: Vec<String> = lines[..cut].iter().filter(|l| *l != "BeginPlan" && !l.starts_with("EscortHostage") && !is_roe_line(l)).cloned().collect();
+        plan.before_89 = Some(Box::new((route(&flat), track_route(&flat))));
+    }
     plan
+}
+
+fn is_roe_line(line: &str) -> bool {
+    steps::is_roe(line)
+}
+
+/// The way of a plan whose `PlanTrack` runs as the original's: a copy of the track's steps in file
+/// order and one in reverse make a `PlanLoop`, in which a move puts a copy of itself at the end of
+/// the loop unless the end is a move to the same place (each axis within 0.0001), and a guard puts
+/// one there always; any other step runs once. The way is what that does, step by step, up to the
+/// round that comes again and again (`Step::Loop` .. `Step::EndLoop`); what follows the track is
+/// never reached. None when the plan has no track, or the track holds a loop or a track, or is
+/// itself in a loop.
+fn track_route(lines: &[String]) -> Option<Vec<Step>> {
+    use steps::Step as S;
+    let parsed = steps::parse(lines);
+    let start = parsed.iter().position(|s| *s == S::PlanTrack)?;
+    let mut out: Vec<Step> = Vec::new();
+    let mut open = 0usize;
+    for step in &parsed[..start] {
+        match step {
+            S::PlanLoop => open += 1,
+            S::EndLoop => open = open.saturating_sub(1),
+            S::PlanTrack | S::EndTrack => return None,
+            _ => {}
+        }
+        out.extend(route_of(step.clone()));
+    }
+    if open > 0 {
+        return None;
+    }
+    let mut body: Vec<Step> = Vec::new();
+    for step in &parsed[start + 1..] {
+        match step {
+            S::EndTrack => break,
+            S::PlanLoop | S::EndLoop | S::PlanTrack => return None,
+            _ => body.extend(route_of(step.clone())),
+        }
+    }
+    let mut queue: Vec<Step> = body.iter().cloned().chain(body.iter().rev().cloned()).collect();
+    let mut walked: Vec<Step> = Vec::new();
+    // The queue after each step, to find the round that repeats: it only ever keeps its length or
+    // loses a step, so it comes back to a state within its length squared
+    let mut states: Vec<Vec<Step>> = vec![queue.clone()];
+    let rounds = queue.len() * queue.len() + queue.len();
+    for _ in 0..=rounds {
+        if queue.is_empty() {
+            out.extend(walked);
+            return Some(out);
+        }
+        let head = queue.remove(0);
+        let again = match (&head, queue.last()) {
+            (Step::Move(at), Some(Step::Move(end))) => !at.iter().zip(end).all(|(a, b)| (a - b).abs() < TRACK_SAME_POINT),
+            (Step::Move(_) | Step::Guard(_), _) => true,
+            _ => false,
+        };
+        if again {
+            queue.push(head.clone());
+        }
+        walked.push(head);
+        if let Some(at) = states.iter().position(|s| *s == queue) {
+            // The steps from the state's first time to here are the round
+            out.extend(walked[..at].iter().cloned());
+            out.push(Step::Loop);
+            out.extend(walked[at..].iter().cloned());
+            out.push(Step::EndLoop);
+            return Some(out);
+        }
+        states.push(queue.clone());
+    }
+    None
+}
+
+/// How near two points of a loop are to be the same, on each axis, for a move not to put itself at
+/// the end again
+const TRACK_SAME_POINT: f32 = 0.0001;
+
+/// Whether the terrorists' route keeps a plan step the parser understood (`route` drops the rest)
+pub fn step_is_kept(step: &steps::Step) -> bool {
+    !route_of(step.clone()).is_empty()
+}
+
+/// Whether `plan` does something with the word after `ROE`
+pub fn roe_word_known(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    MODE_WORDS.contains(&lower.as_str()) || ["cautious", "normal", "blitz"].contains(&lower.as_str())
+}
+
+/// The condition a `Trigger` line's words name, if it names one
+pub fn condition_of(rest: &str) -> Option<Condition> {
+    let mut w = rest.split_whitespace();
+    match w.next().unwrap_or("") {
+        "GloballySuspicious" => Some(Condition::GloballySuspicious),
+        "GloballyAware" => Some(Condition::GloballyAware),
+        "SuspiciousThreat" => Some(Condition::SuspiciousThreat),
+        "DistantThreat" => Some(Condition::DistantThreat),
+        "ImmediateThreat" => Some(Condition::ImmediateThreat),
+        "DeadlyThreat" => Some(Condition::DeadlyThreat),
+        "ThreatInZone" => Some(Condition::ThreatInZone(w.next().and_then(|z| z.parse().ok()).unwrap_or(0))),
+        "Sound" => Some(Condition::Sound(w.next().unwrap_or("").to_string())),
+        "Time" => w.next().and_then(|t| t.parse().ok()).map(Condition::Time),
+        _ => None,
+    }
 }
 
 /// A team's plan and its trigger plans, from the lines after its starting places
@@ -271,7 +477,18 @@ fn orders(lines: &[String]) -> Result<(Plan, Vec<Reaction>)> {
     let mut i = 0;
     let between = |i: &mut usize, end: &str| -> Result<Vec<String>> {
         let from = *i;
-        while lines.get(*i).context("a plan ends early")? != end {
+        // A plan inside the plan (an `EscortHostage` walk) has its own end
+        let mut inner = 0;
+        loop {
+            let line = lines.get(*i).context("a plan ends early")?;
+            if line == end && inner == 0 {
+                break;
+            }
+            match line.as_str() {
+                "BeginPlan" => inner += 1,
+                "EndPlan" => inner -= 1,
+                _ => {}
+            }
             *i += 1;
         }
         *i += 1;
@@ -294,19 +511,7 @@ fn orders(lines: &[String]) -> Result<(Plan, Vec<Reaction>)> {
                         "Priority" => priority = rest.parse().unwrap_or(0),
                         "RemoveSamePriorityTriggers" => only = true,
                         "Trigger" => {
-                            let mut w = rest.split_whitespace();
-                            let condition = match w.next().unwrap_or("") {
-                                "GloballySuspicious" => Some(Condition::GloballySuspicious),
-                                "GloballyAware" => Some(Condition::GloballyAware),
-                                "SuspiciousThreat" => Some(Condition::SuspiciousThreat),
-                                "DistantThreat" => Some(Condition::DistantThreat),
-                                "ImmediateThreat" => Some(Condition::ImmediateThreat),
-                                "DeadlyThreat" => Some(Condition::DeadlyThreat),
-                                "ThreatInZone" => Some(Condition::ThreatInZone(w.next().and_then(|z| z.parse().ok()).unwrap_or(0))),
-                                "Sound" => Some(Condition::Sound(w.next().unwrap_or("").to_string())),
-                                "Time" => w.next().and_then(|t| t.parse().ok()).map(Condition::Time),
-                                _ => None,
-                            };
+                            let condition = condition_of(rest);
                             when.extend(condition);
                         }
                         _ => {}
@@ -353,11 +558,28 @@ pub struct Setting {
     pub zones: std::collections::HashMap<u32, Vec<u32>>,
     /// Its objective objects by name in lower case: what `ManipulateObject` works
     pub objects: std::collections::HashMap<String, Objective>,
+    /// The difficulty it is played at, which weakens or hardens its terrorists
+    /// (`gfcm::terrorist_skill`): Medium unless the game says
+    pub difficulty: Difficulty,
+    /// Whether its terrorists' skills follow the difficulty (`recording::Rules::difficulty_skills`);
+    /// off by default, so a game that does not ask has them as their files say
+    pub scaled_skills: bool,
+    /// Whether its terrorists speak Russian (its "Terrorists speak Russian?" line), which picks
+    /// their voice (`voice::TerroristVoice`)
+    pub russian: bool,
+    /// Whether a hunt's terrorists stand at the height of the walking-graph point they start on
+    /// (`recording::Rules::node_height_starts`); off by default, so they are put on the highest
+    /// floor within a step above it, as before version 46
+    pub node_height_starts: bool,
+    /// Whether a hunt's terrorists run the rules of engagement drawn for their teams
+    /// (`recording::Rules::hunt_roe`); off by default, so that they all run Investigate, as before
+    /// version 96
+    pub hunt_roe: bool,
 }
 
 impl Default for Setting {
     fn default() -> Setting {
-        Setting { sight: 4000.0, zones: Default::default(), objects: Default::default() }
+        Setting { sight: 4000.0, zones: Default::default(), objects: Default::default(), difficulty: Difficulty::Medium, scaled_skills: false, russian: false, node_height_starts: false, hunt_roe: false }
     }
 }
 
@@ -398,8 +620,99 @@ pub fn objects(text: &str, mso: impl Fn(&str) -> Option<f32>) -> std::collection
 }
 
 /// The seconds working an object takes, from the text of its `.mso` file: its `Minimum Time`
+/// The actor skill named by an `.mso` file's `Skill required` line
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsoSkill {
+    Demolitions,
+    Electronics,
+}
+
+/// The `Minimum Time` of an `.mso` file, in seconds
 pub fn mso_seconds(text: &str) -> Option<f32> {
     text.lines().find(|l| l.contains("// Minimum Time")).and_then(|l| l.split("//").next()?.trim().parse().ok())
+}
+
+/// The `Skill required` of an `.mso` file ("demolitions" or "electronics")
+pub fn mso_skill(text: &str) -> Option<MsoSkill> {
+    let raw = text.lines()
+        .find(|l| l.to_ascii_lowercase().contains("// skill required"))
+        .and_then(|l| l.split("//").next())?
+        .trim().trim_matches('"');
+    match raw.to_ascii_lowercase().as_str() {
+        "demolitions" => Some(MsoSkill::Demolitions),
+        "electronics" => Some(MsoSkill::Electronics),
+        _ => None,
+    }
+}
+
+/// The `Objective completed sound` of an `.mso` file (None when empty or "none.wav")
+pub fn mso_done_sound(text: &str) -> Option<String> {
+    let raw = text.lines()
+        .find(|l| l.to_ascii_lowercase().contains("// objective completed sound"))
+        .and_then(|l| l.split("//").next())?
+        .trim().trim_matches('"');
+    (!raw.is_empty() && !raw.eq_ignore_ascii_case("none.wav") && !raw.eq_ignore_ascii_case("none")).then(|| raw.to_string())
+}
+
+/// What a mission's text says of each room in `RoomFlags` (a line a room and its flags), by room number
+pub fn room_flags_in(text: &str) -> std::collections::HashMap<u32, u32> {
+    let mut lines = text.lines().map(str::trim).skip_while(|l| *l != "RoomFlags").skip(1);
+    let mut out = std::collections::HashMap::new();
+    for line in lines.by_ref().take_while(|l| *l != "End") {
+        let v: Vec<u32> = line.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        if let [room, flags] = v[..] {
+            out.insert(room, flags);
+        }
+    }
+    out
+}
+
+/// The `RoomFlags` bit that makes a room count as flagged for what a sound in it does to the
+/// reverb heard in another room, and for the occlusion of a sound between two flagged rooms
+pub const SOUND_ROOM_FLAG: u32 = 2;
+
+/// The rooms a mission's text flags `RoomFlags` with bit value 4 (a line a room and its flags):
+/// what a heartbeat sensor does not sense in
+pub fn quiet_rooms_in(text: &str) -> Vec<u32> {
+    let mut lines = text.lines().map(str::trim).skip_while(|l| *l != "RoomFlags").skip(1);
+    let mut out = Vec::new();
+    for line in lines.by_ref().take_while(|l| *l != "End") {
+        let v: Vec<u32> = line.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        if let [room, flags] = v[..] {
+            if flags & 4 != 0 {
+                out.push(room);
+            }
+        }
+    }
+    out
+}
+
+/// The text of the mission being played: the one `name` names, else the one found for the map
+pub fn text_of(map_path: &Path, name: Option<&str>, difficulty: Difficulty) -> String {
+    let file = match name {
+        Some(name) => named(name, difficulty),
+        None => find(map_path, difficulty),
+    };
+    file.and_then(|f| definition(&f))
+        .and_then(|p| crate::gamedata::read(p).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
+/// The `RoomFlags` of the mission beside a difficulty file, by room number
+pub fn room_flags(difficulty_file: &Path) -> std::collections::HashMap<u32, u32> {
+    definition(difficulty_file).and_then(|p| std::fs::read(p).ok()).map_or_else(Default::default, |b| room_flags_in(&String::from_utf8_lossy(&b)))
+}
+
+/// The rooms the mission beside a difficulty file hides from a heartbeat sensor
+pub fn quiet_rooms(difficulty_file: &Path) -> Vec<u32> {
+    definition(difficulty_file).and_then(|p| std::fs::read(p).ok()).map_or_else(Vec::new, |b| quiet_rooms_in(&String::from_utf8_lossy(&b)))
+}
+
+/// Whether a mission file's "Terrorists speak Russian?" line says they do (not 0)
+fn russian_in(text: &str) -> bool {
+    text.lines().find(|l| l.to_ascii_lowercase().contains("// terrorists speak russian"))
+        .and_then(|l| l.split("//").next()?.trim().parse::<i32>().ok()).is_some_and(|v| v != 0)
 }
 
 /// The mission file beside a difficulty file (`RM01Med.mdf` has `RM01.mis`), as `Setting`
@@ -410,6 +723,7 @@ pub fn setting(difficulty_file: &Path) -> Setting {
     if let Some(v) = text.lines().find(|l| l.to_ascii_lowercase().contains("// max los distance")).and_then(|l| l.split("//").next()?.trim().parse().ok()) {
         setting.sight = v;
     }
+    setting.russian = russian_in(&text);
     let mut lines = text.lines().map(str::trim).skip_while(|l| *l != "ZoneRooms").skip(1);
     for line in lines.by_ref().take_while(|l| *l != "End") {
         let v: Vec<u32> = line.split_whitespace().filter_map(|n| n.parse().ok()).collect();
@@ -419,9 +733,8 @@ pub fn setting(difficulty_file: &Path) -> Setting {
     }
     // The objects its teams work are listed in the teams file, their working times in `actor`
     if let Ok(bytes) = std::fs::read(difficulty_file) {
-        let actors = difficulty_file.parent().unwrap_or(Path::new(".")).join("..").join("actor");
         setting.objects = objects(&String::from_utf8_lossy(&bytes), |file| {
-            let path = crate::util::find_named(&actors, file)?;
+            let path = beside(difficulty_file, "actor", file)?;
             mso_seconds(&String::from_utf8_lossy(&std::fs::read(path).ok()?))
         });
     }
@@ -439,39 +752,89 @@ pub fn definition(difficulty_file: &Path) -> Option<PathBuf> {
     }
     let stem = difficulty_file.file_stem()?.to_string_lossy().into_owned();
     let lower = stem.to_lowercase();
-    let cut = ["easy", "med", "hard"].iter().find_map(|d| lower.strip_suffix(d))?.len();
+    // A file with no difficulty in its name (`BT08_THT.mdf`) is one name throughout
+    let cut = ["easy", "med", "hard"].iter().find_map(|d| lower.strip_suffix(d)).map_or(stem.len(), str::len);
     let name = &stem[..cut];
     let dir = difficulty_file.parent().unwrap_or(Path::new("."));
     // The name as it is, with each extension, then Take Down's "tm01_mis" as "tm01.mis"
     let plain = name.to_lowercase().strip_suffix("_mis").map(|s| name[..s.len()].to_string());
     [name].into_iter().chain(plain.as_deref())
         .flat_map(|n| ["mis", "hrc", "asl", "def", "rcn", "lwf", "tht"].map(|e| (n, e)))
-        .find_map(|(n, e)| crate::util::find_file(dir, n, e))
+        .find_map(|(n, e)| beside(difficulty_file, dir.file_name().and_then(|f| f.to_str()).unwrap_or("mission"), &format!("{n}.{e}")))
+}
+
+/// The folders the game searches for files laid out like data/, the first first, that belong to the
+/// install the file is in (none when it is in no install)
+fn layer_dirs(file: &Path) -> Vec<PathBuf> {
+    let Some(root) = install_root(file) else { return Vec::new() };
+    crate::gamedata::search_path().into_iter().filter(|d| d.starts_with(&root)).collect()
+}
+
+/// A file in the folder `folder` of the layers the game searches (a mod over data), looked for as
+/// the game looks for any data file, so a mod that ships only a difficulty file still gets the
+/// files below it; else in the folder of that name beside the file's own folder
+pub(crate) fn beside(file: &Path, folder: &str, name: &str) -> Option<PathBuf> {
+    beside_in(&layer_dirs(file), file, folder, name)
+}
+
+fn beside_in(layers: &[PathBuf], file: &Path, folder: &str, name: &str) -> Option<PathBuf> {
+    let layered = (!layers.is_empty()).then(|| crate::gamedata::resolve_from(layers, &Path::new("data").join(folder).join(name))).flatten();
+    layered.or_else(|| {
+        let dir = file.parent().unwrap_or(Path::new("."));
+        let own = if dir.file_name().is_some_and(|f| f.eq_ignore_ascii_case(folder)) { dir.to_path_buf() } else { dir.join("..").join(folder) };
+        crate::util::find_named(&own, name)
+    })
 }
 
 /// The plan the mission's definition file names as its default (`cl01_hrc.pln`, which is
-/// `data/plan/CL01_Hrc.pln` in any case), in the folder beside the mission folder
+/// `data/plan/CL01_Hrc.pln` in any case): looked for as the game looks for any data file, in every
+/// place its search path holds (a Black Ops mission names a plan the Rainbow Six pack holds), else
+/// in the folder beside the mission folder
 pub fn default_plan(difficulty_file: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(definition(difficulty_file)?).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let named = text.lines().find(|l| l.contains("// Default Plan")).or_else(|| text.lines().filter(|l| l.trim_start().starts_with('"')).nth(3))?;
-    let name = named.split('"').nth(1)?;
-    let plans = difficulty_file.parent().unwrap_or(Path::new(".")).join("..").join("plan");
-    crate::util::find_named(&plans, name)
+    let name = default_plan_name(&String::from_utf8_lossy(&bytes))?.to_string();
+    beside(difficulty_file, "plan", &name)
+}
+
+/// The install a file in a data folder belongs to: the folder holding `data/`, or `mods/` for a
+/// file in a mod (`<install>/mods/NAME/mission/x.mis`)
+fn install_root(file: &Path) -> Option<PathBuf> {
+    let layer = file.parent()?.parent()?;
+    let above = layer.parent()?;
+    let named = |p: &Path, n: &str| p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(n));
+    if named(layer, "data") {
+        Some(above.to_path_buf())
+    } else if named(above, "mods") {
+        above.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+/// The plan file a mission definition's text names as its default, as written: the line marked
+/// `// Default Plan` (`"TM09_mis.pln" // Default Plan`; some hunt and lone-wolf files write
+/// `// Default plan file name`). None when it names none: a multiplayer one's "" or "NONE".
+pub fn default_plan_name(definition: &str) -> Option<&str> {
+    let named = definition.lines().find(|l| l.to_ascii_lowercase().contains("// default plan"))?;
+    named.split('"').nth(1).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("none"))
 }
 
 /// Where the player's team starts the mission on the level at `map_path`, from the plan its
-/// definition names: None when the level has no mission, no plan, or a plan with no start for
-/// the player
-pub fn insertion(map_path: &Path, difficulty: Difficulty) -> Option<crate::plan::Start> {
-    insertion_of(&find(map_path, difficulty)?)
+/// definition names, and the plan's teams, started by `rule`: None when the level has no mission,
+/// no plan, or a plan with no start for the player
+pub fn insertion(map_path: &Path, difficulty: Difficulty, rule: crate::plan::StartRule) -> Option<crate::plan::Start> {
+    insertion_of(&find(map_path, difficulty)?, rule)
 }
 
 /// The same for a mission's teams file (a difficulty file, or a definition with its own teams)
-pub fn insertion_of(teams_file: &Path) -> Option<crate::plan::Start> {
-    let path = default_plan(teams_file)?;
-    match crate::plan::read(&path) {
-        Ok(plan) => plan.start(),
+pub fn insertion_of(teams_file: &Path, rule: crate::plan::StartRule) -> Option<crate::plan::Start> {
+    insertion_from(&default_plan(teams_file)?, rule)
+}
+
+/// The same from a plan file given (the milestone plan the planning pages wrote)
+pub fn insertion_from(path: &Path, rule: crate::plan::StartRule) -> Option<crate::plan::Start> {
+    match crate::plan::read(path) {
+        Ok(plan) => plan.start(rule),
         Err(e) => {
             eprintln!("{e:#}");
             None
@@ -483,12 +846,18 @@ pub fn insertion_of(teams_file: &Path) -> Option<crate::plan::Start> {
 /// file at `difficulty` ("cl01_hrc" is cl01_hrcMed.mdf, Take Down's "tm01" tm01_misMed.mdf), or
 /// else its definition when that holds its own teams, as a training scenario's does
 pub fn named(name: &str, difficulty: Difficulty) -> Option<PathBuf> {
+    let roots = crate::gamedata::search_path();
+    if let Some(found) = roots.iter().find_map(|r| crate::util::find_path(r, "mission").and_then(|dir| named_in(&dir, name, difficulty))) {
+        return Some(found);
+    }
     named_in(Path::new("data/mission"), name, difficulty)
 }
 
-fn named_in(dir: &Path, name: &str, difficulty: Difficulty) -> Option<PathBuf> {
+pub fn named_in(dir: &Path, name: &str, difficulty: Difficulty) -> Option<PathBuf> {
     let mdf = [String::new(), "_mis".to_string()].into_iter()
-        .find_map(|kind| crate::util::find_named(dir, &format!("{name}{kind}{}.mdf", difficulty.suffix())));
+        .find_map(|kind| crate::util::find_named(dir, &format!("{name}{kind}{}.mdf", difficulty.suffix())))
+        // Black Ops' `BT08_THT.mdf` names no difficulty: it is the one for each
+        .or_else(|| crate::util::find_named(dir, &format!("{name}.mdf")));
     mdf.or_else(|| {
         ["mis", "hrc", "asl", "def", "rcn", "lwf", "tht"].into_iter()
             .filter_map(|e| crate::util::find_file(dir, name, e))
@@ -563,8 +932,8 @@ pub fn parse(text: &str) -> Result<Vec<Team>> {
         // A hunt's roster: a team and its actor and kit on one line, each one terrorist, with no
         // place or plan (see `hunt`)
         if let Some([name, actor, kit]) = roster_line(first) {
-            let member = Member { name: name.clone(), actor, kit, alertness: Alertness::Bored, stance: Stance::Stand, radio: false };
-            teams.push(Team { name, terrorists: true, members: vec![member], starts: Vec::new(), plan: Plan::default(), reactions: Vec::new() });
+            let member = Member { name: name.clone(), actor, kit, alertness: Alertness::Bored, stance: Stance::Stand, radio: false, primary: false };
+            teams.push(Team { name, terrorists: true, location_known: false, icon_shown: false, first_member_terrorist: true, members: vec![member], starts: Vec::new(), plan: Plan::default(), reactions: Vec::new(), at_node: false });
             continue;
         }
         let name = unquote(first);
@@ -574,21 +943,25 @@ pub fn parse(text: &str) -> Result<Vec<Team>> {
             other => bail!("team {name} is of no type the game has: {other}"),
         };
         // Starts active, whether its place is known, whether its icon is shown
-        for what in ["whether it starts active", "whether its place is known", "whether its icon is shown"] {
-            next(what)?;
-        }
+        next("whether it starts active")?;
+        let location_known = next("whether its place is known")? == "1";
+        let icon_shown = next("whether its icon is shown")? == "1";
         let mut members = Vec::new();
+        let mut first_member_terrorist = terrorists;
         loop {
             let line = next("a character or BeginTeamPlan")?;
             if line == "BeginTeamPlan" {
                 break;
+            }
+            if members.is_empty() {
+                first_member_terrorist = unquote(line).eq_ignore_ascii_case("Terrorist");
             }
             // The character's type comes first, then the rest of them
             let mut field = |what: &str| next(what).map(unquote);
             let name = field("the character's name")?;
             let actor = field("the actor file")?;
             let kit = field("the kit file")?;
-            field("whether they are a primary objective")?;
+            let primary = field("whether they are a primary objective")? == "1";
             let alertness = field("their alertness")?;
             let alertness = Alertness::parse(&alertness).unwrap_or_default();
             let radio = field("their radio")?;
@@ -596,7 +969,7 @@ pub fn parse(text: &str) -> Result<Vec<Team>> {
             let stance = field("their stance")?;
             // The original stands a character whose stance it does not know
             let stance = Stance::parse(&stance).unwrap_or_default();
-            members.push(Member { name, actor, kit, alertness, stance, radio });
+            members.push(Member { name, actor, kit, alertness, stance, radio, primary });
         }
         let count: usize = next("how many places it starts at")?.parse().with_context(|| format!("team {name}'s count of starting places"))?;
         let mut starts = Vec::with_capacity(count.min(64));
@@ -615,7 +988,7 @@ pub fn parse(text: &str) -> Result<Vec<Team>> {
             lines.push(line.to_string());
         }
         let (plan, reactions) = orders(&lines).with_context(|| format!("team {name}'s plans"))?;
-        teams.push(Team { name, terrorists, members, starts, plan, reactions });
+        teams.push(Team { name, terrorists, location_known, icon_shown, first_member_terrorist, members, starts, plan, reactions, at_node: false });
     }
 }
 
@@ -662,6 +1035,18 @@ fn missions_drawn(map_path: &Path) -> Vec<String> {
 pub fn renderer(map_path: &Path) -> Option<Renderer> {
     missions_drawn(map_path).iter().find_map(|text| renderer_of(text))
 }
+
+/// The rooms of the mission on the level at `map_path` its fog is drawn in: those whose `RoomFlags`
+/// value has the fog bit, read from the same file as the fog itself (`renderer`)
+pub fn fog_rooms(map_path: &Path) -> Vec<u32> {
+    let Some(text) = missions_drawn(map_path).into_iter().find(|text| renderer_of(text).is_some()) else { return Vec::new() };
+    let mut rooms: Vec<u32> = room_flags_in(&text).into_iter().filter(|(_, f)| f & FOG_ROOM_FLAG != 0).map(|(r, _)| r).collect();
+    rooms.sort();
+    rooms
+}
+
+/// The `RoomFlags` bit of a room the mission's fog is drawn in
+pub const FOG_ROOM_FLAG: u32 = 1;
 
 /// The sky model (`sky_night_rainy.qob`) the mission on the level at `map_path` names, if it has a sky
 pub fn sky(map_path: &Path) -> Option<String> {
@@ -775,16 +1160,118 @@ pub struct ObjectiveObject {
     pub at: V3,
 }
 
+/// A door's starting state from a mission file's `DoorStates` block
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorStateKind {
+    /// 1: locked at the start (with its linked leaves)
+    Locked,
+    /// 2: locked, never opens, takes no damage
+    Jammed,
+    /// 3: starts swinging open at the start without sound
+    Open,
+}
+
+/// A planning-map landmark from the mission's Landmarks block
+#[derive(Clone, Debug, PartialEq)]
+pub struct Landmark {
+    pub name: String,
+    pub at: V3,
+    pub primary: bool,
+}
+
+/// A vehicle from the mission's Vehicle Data block, with its icon/primary flags and PatrolPath points
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vehicle {
+    pub name: String,
+    pub icon_shown: bool,
+    pub primary: bool,
+    pub path: Vec<V3>,
+}
+
+/// Titles and descriptions read from a mission's `.mtd` text file (`text/mission/<language>/`)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MissionText {
+    pub landmarks: Vec<(String, String, String)>,
+    pub teams: Vec<(String, String, String)>,
+    pub vehicles: Vec<(String, String, String)>,
+}
+
+impl MissionText {
+    pub fn landmark(&self, name: &str) -> Option<(&str, &str)> {
+        self.landmarks.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name)).map(|(_, t, d)| (t.as_str(), d.as_str()))
+    }
+
+    pub fn team(&self, name: &str) -> Option<(&str, &str)> {
+        self.teams.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name)).map(|(_, t, d)| (t.as_str(), d.as_str()))
+    }
+
+    pub fn vehicle(&self, name: &str) -> Option<(&str, &str)> {
+        self.vehicles.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name)).map(|(_, t, d)| (t.as_str(), d.as_str()))
+    }
+}
+
+/// Whether a mission file loads a `.mtd` text file (skipped for multiplayer, terrorist hunt and lone wolf)
+pub fn mtd_eligible(path: &Path) -> bool {
+    let lower = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    !lower.ends_with("_mul.mis") && !lower.ends_with("_mult.mis") && !lower.ends_with("_tht.tht") && !lower.ends_with("_lwf.lwf")
+}
+
+/// Split quoted strings (`"a" "b" "c"`) out of a line
+fn quoted_strings(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('"') else { break };
+        out.push(rest[..end].to_string());
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
+/// Parse a `.mtd` mission text file: landmarks block, teams block, and optional vehicles block,
+/// each led by its count followed by `"name" "title" "description"` lines
+pub fn parse_mtd(text: &str) -> MissionText {
+    let mut lines = text.lines()
+        .map(|l| l.split("//").next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty());
+    let mut read_block = |lines: &mut dyn Iterator<Item = &str>| -> Vec<(String, String, String)> {
+        let Some(count_line) = lines.next() else { return Vec::new() };
+        let count: usize = count_line.split_whitespace().next().and_then(|w| w.parse().ok()).unwrap_or(0);
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let Some(line) = lines.next() else { break };
+            let q = quoted_strings(line);
+            if q.len() >= 3 {
+                out.push((q[0].clone(), q[1].clone(), q[2].clone()));
+            } else if q.len() == 2 {
+                out.push((q[0].clone(), q[1].clone(), String::new()));
+            }
+        }
+        out
+    };
+    let landmarks = read_block(&mut lines);
+    let teams = read_block(&mut lines);
+    let vehicles = read_block(&mut lines);
+    MissionText { landmarks, teams, vehicles }
+}
+
 /// What a mission's file says of the way it is won, apart from its teams
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     /// The victory conditions file's name (`VicCond_CL01_HRC.txt`)
     pub viccond: Option<String>,
     pub objects: Vec<ObjectiveObject>,
+    pub landmarks: Vec<Landmark>,
+    pub vehicles: Vec<Vehicle>,
     pub extraction: Option<Zone>,
     /// Whether the mission cannot end before the team is there
     pub extraction_required: bool,
     pub insertion: Option<Zone>,
+    /// Every insertion zone of the file (`insertion` is the first)
+    pub insertions: Vec<Zone>,
+    /// Door starting states from the `DoorStates ... End` block
+    pub door_states: Vec<(String, DoorStateKind)>,
 }
 
 /// The victory conditions file, the objects, and the extraction and insertion zones of a
@@ -809,22 +1296,79 @@ pub fn layout_of(text: &str) -> Layout {
     let at = |what: &str| rows.iter().position(|(_, c)| c.to_ascii_lowercase().starts_with(what));
     // The values after a line, with no comment lines or empty ones between
     let after = |i: usize| rows[i + 1..].iter().filter(|(v, _)| !v.is_empty()).map(|(v, _)| *v);
+    if let Some(i) = at("number of landmarks") {
+        let n: usize = rows[i].0.parse().unwrap_or(0);
+        let mut it = after(i);
+        for _ in 0..n {
+            let (Some(name), Some(pos), Some(prim)) = (it.next(), it.next().and_then(place), it.next()) else { break };
+            out.landmarks.push(Landmark {
+                name: name.trim_matches('"').to_string(),
+                at: pos,
+                primary: prim.split_whitespace().next() == Some("1"),
+            });
+        }
+    }
+    if let Some(i) = at("number of vehicles") {
+        let n: usize = rows[i].0.parse().unwrap_or(0);
+        let mut it = after(i);
+        for _ in 0..n {
+            let Some(_kind) = it.next() else { break };
+            let icon_shown = it.next().is_some_and(|v| v.split_whitespace().next() == Some("1"));
+            let primary = it.next().is_some_and(|v| v.split_whitespace().next() == Some("1"));
+            let Some(_avoid) = it.next() else { break };
+            let Some(name_line) = it.next() else { break };
+            let name = quoted_strings(name_line).into_iter().next().unwrap_or_else(|| name_line.trim_matches('"').to_string());
+            let passengers: usize = it.next().and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0);
+            for _ in 0..passengers {
+                it.next();
+            }
+            // Target vehicle name, time delay, start position + heading, SOP
+            for _ in 0..4 {
+                it.next();
+            }
+            let steps: usize = it.next().and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0);
+            let mut path = Vec::new();
+            for _ in 0..steps {
+                let Some(step) = it.next() else { break };
+                let mut words = step.split_whitespace();
+                if words.next().is_some_and(|w| w.eq_ignore_ascii_case("PatrolPath")) {
+                    let count: usize = words.last().and_then(|w| w.parse().ok()).unwrap_or(0);
+                    for _ in 0..count {
+                        let Some(pt_line) = it.next() else { break };
+                        let nums: Vec<f32> = pt_line.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+                        if nums.len() >= 3 {
+                            path.push([nums[0], nums[1], nums[2]]);
+                        }
+                    }
+                }
+            }
+            out.vehicles.push(Vehicle { name, icon_shown, primary, path });
+        }
+    }
     if let Some(i) = at("number of mission objective objects") {
         let n: usize = rows[i].0.parse().unwrap_or(0);
         let mut it = after(i);
         for _ in 0..n {
             let (Some(action), Some(name), Some(model), Some(pos)) = (it.next(), it.next(), it.next(), it.next().and_then(place)) else { break };
-            // The turn and whether it is a primary objective
+            // The turn, then the prerequisite count and that many prerequisite names
             it.next();
-            it.next();
+            let prereqs: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            for _ in 0..prereqs {
+                it.next();
+            }
             let q = |s: &str| s.trim_matches('"').to_string();
             out.objects.push(ObjectiveObject { action: q(action), name: q(name), model: q(model), at: pos });
         }
     }
     if let Some(i) = at("number of insertion zones") {
-        if rows[i].0.parse::<u32>().unwrap_or(0) > 0 {
+        let n = rows[i].0.parse::<usize>().unwrap_or(0);
+        if n > 0 {
             let mut it = after(i).filter_map(place);
-            out.insertion = it.next().zip(it.next()).map(|(a, b)| Zone::new(a, b));
+            for _ in 0..n {
+                let Some((a, b)) = it.next().zip(it.next()) else { break };
+                out.insertions.push(Zone::new(a, b));
+            }
+            out.insertion = out.insertions.first().copied();
         }
     }
     if let Some(i) = at("extraction zone defined") {
@@ -833,6 +1377,26 @@ pub fn layout_of(text: &str) -> Layout {
             out.extraction_required = it.next().is_some_and(|v| v.split_whitespace().next() == Some("1"));
             let mut corners = it.filter_map(place);
             out.extraction = corners.next().zip(corners.next()).map(|(a, b)| Zone::new(a, b));
+        }
+    }
+    if let Some(i) = rows.iter().position(|(v, _)| v.eq_ignore_ascii_case("DoorStates")) {
+        for &(v, _) in &rows[i + 1..] {
+            if v.eq_ignore_ascii_case("End") {
+                break;
+            }
+            if let Some(rest) = v.strip_prefix('"') {
+                if let Some((name, after_name)) = rest.split_once('"') {
+                    let kind = match after_name.trim().parse::<u32>() {
+                        Ok(1) => Some(DoorStateKind::Locked),
+                        Ok(2) => Some(DoorStateKind::Jammed),
+                        Ok(3) => Some(DoorStateKind::Open),
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        out.door_states.push((name.to_string(), k));
+                    }
+                }
+            }
         }
     }
     out
@@ -853,8 +1417,8 @@ pub fn viccond(teams_file: &Path) -> Option<PathBuf> {
 /// The victory conditions a mission plays by. Every kind but the hunts has a file of its own that
 /// it cannot be played without (what the hostages, the extraction, the objects and the failures
 /// are): when it is missing or will not read, that is an error to say at launch, and not a game
-/// that quietly asks for the terrorists to be killed. The hunts' rule is that one, so they keep it
-/// when their file is not there.
+/// that quietly asks for the terrorists to be killed. Only a file that names none (a hunt's, a
+/// multiplayer scenario's) plays by that rule.
 pub fn conditions(teams_file: &Path) -> Result<crate::objectives::VicCond, String> {
     conditions_with(kind_of(teams_file), viccond(teams_file).as_deref(), teams_file)
 }
@@ -869,44 +1433,238 @@ fn conditions_with(kind: Kind, found: Option<&Path>, teams_file: &Path) -> Resul
             None => "it names no victory conditions file".to_string(),
         },
     };
-    // The multiplayer scenarios (`BT08_MUL.mdf`) name none: kill them all is all there is
-    if kind.random_terrorists() || (kind == Kind::Classic && named.is_none()) {
+    // The multiplayer scenarios (`BT08_MUL.mdf`) and a hunt's file that names none: kill them all
+    // is all there is. A file that is named and missing is never made up for.
+    if named.is_none() && (kind.random_terrorists() || kind == Kind::Classic) {
         eprintln!("no victory conditions for {}: the terrorists are to be killed ({why})", teams_file.display());
         return Ok(crate::objectives::VicCond::parse(crate::objectives::KILL_ALL));
     }
     Err(format!("cannot start {} ({kind:?}): its victory conditions are missing: {why}", teams_file.display()))
 }
 
-/// The teams of a Terrorist Hunt or Lone Wolf at one of `places` (a spot and a heading) each:
-/// `count` of the roster's terrorists in turn, who roam the zones the mission has, or guard
-/// their spot when it has none. The roster is the file's teams (see `read`).
-pub fn hunt(roster: &[Team], count: usize, places: &[(V3, f32)], setting: &Setting) -> Vec<Team> {
-    if roster.is_empty() || places.is_empty() {
-        return Vec::new();
-    }
-    let mut zones: Vec<u32> = setting.zones.keys().copied().collect();
-    zones.sort_unstable();
-    let route = if zones.is_empty() {
-        // Held for good, as the data's long guards are
-        vec![Step::Guard(10000.0)]
-    } else {
-        zones.iter().map(|&z| Step::AddZone(z)).chain([Step::PatrolZones]).collect()
-    };
-    (0..count).map(|i| {
-        let mut team = roster[i % roster.len()].clone();
-        team.name = format!("Hunt{}Team", i + 1);
-        team.starts = vec![places[i % places.len()]];
-        team.plan = Plan { roe: Roe::Defend, speed: Speed::Normal, steps: Vec::new(), route: route.clone() };
+/// The name a hunt's roster gives each of its random terrorists' teams: `"Random1Team" ...`
+const RANDOM_TEAM: &str = "Random";
+
+/// The random terrorists of a Terrorist Hunt or Lone Wolf, made as the game makes them from the
+/// file's roster: the first `count` of its `Random...` lines, in the file's order (fewer when the
+/// file has fewer), each a team of one named `<team>Member`, ready, standing 74 times in 100
+/// or else squatting, its rules of engagement Investigate 24 times in 100 or else Defend, and
+/// holding where it starts. The draws come from `rng`, the stance then the rules for each in turn.
+/// They have no start yet: `sim::rules::hunt_starts` gives them theirs (see `start_hunt`).
+pub fn hunt(roster: &[Team], count: usize, rng: &mut u64) -> Vec<Team> {
+    hunt_with(roster, count, rng, false)
+}
+
+/// `hunt`, and with `again` (ours, `hunt_uncapped`) a count past the roster's random lines goes
+/// on from its first line again: the second time round a line's team is `<team>2` (its member
+/// `<team>2Member`), the third `<team>3`, and so on, so that every name is its own. Up to the
+/// roster's own lines, the terrorists and the draws are `hunt`'s.
+pub fn hunt_with(roster: &[Team], count: usize, rng: &mut u64, again: bool) -> Vec<Team> {
+    use crate::sim::rules::draw;
+    let lines: Vec<&Team> = roster.iter().filter(|t| t.starts.is_empty() && t.name.starts_with(RANDOM_TEAM) && !t.members.is_empty()).collect();
+    let count = if again { count } else { count.min(lines.len()) };
+    (0..count).map_while(|k| lines.get(k % lines.len().max(1)).map(|t| (k / lines.len(), *t))).map(|(round, t)| {
+        let mut team = t.clone();
+        if round > 0 {
+            team.name = format!("{}{}", team.name, round + 1);
+        }
+        team.members.truncate(1);
+        let member = &mut team.members[0];
+        member.name = format!("{}Member", team.name);
+        member.alertness = Alertness::Ready;
+        member.radio = false;
+        member.stance = if draw(rng, 1, 100) < 75 { Stance::Stand } else { Stance::Squat };
+        // Its plan is the one ROE step the game gives it, read as a mission file's is: its mode is the
+        // drawn one (`Setting::hunt_roe` decides whether its terrorists run it)
+        let word = if draw(rng, 1, 100) < 25 { "Investigate" } else { "Defend" };
+        team.terrorists = true;
+        team.plan = plan(&[format!("ROE {word}")]);
         team
     }).collect()
+}
+
+/// The hunt's terrorists each at the start the game picked for it, in turn; one left without a
+/// start (the level had too few) is not placed
+pub fn start_hunt(teams: Vec<Team>, starts: &[(V3, f32)]) -> Vec<Team> {
+    teams.into_iter().zip(starts).map(|(mut team, &start)| {
+        team.starts = vec![start];
+        team.at_node = true;
+        team
+    }).collect()
+}
+
+/// The state a hunt's draws start from for `seed` (ours): the seed mixed through splitmix64's
+/// finaliser, so every seed draws its own placement, and never zero, which the generator
+/// (`util::next_rng`) would never leave
+pub fn hunt_rng(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) | 1
+}
+
+/// How many terrorists a hunt places when it is not asked (the game's own when no count is set)
+pub const HUNT_TERRORISTS: usize = 30;
+
+/// The most terrorists a hunt's menu offers (the Black Ops listing: up to 30)
+pub const HUNT_MENU_MOST: usize = 30;
+
+/// Ours: the most terrorists a hunt takes with `hunt_uncapped` on. Four times the menu's 30, past
+/// the game's 99 starts; the walking graph of a small level may hold fewer points than this.
+pub const HUNT_MOST: usize = 120;
+
+/// Ours: how far apart (map units, 3 m) a hunt's starts are kept when its start rules are spaced
+pub const HUNT_APART: f32 = 300.0;
+
+/// How far apart a hunt's terrorists are kept when they start (ours)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spacing {
+    /// The game's own draw, which only refuses the very same point
+    Off,
+    /// At least `HUNT_APART` (recordings of version 32 and 33)
+    Fixed,
+    /// The widest gap at which every terrorist still starts (`sim::rules::hunt_starts_scaled`)
+    Scaled,
+}
+
+impl Spacing {
+    /// The spacing a game's rules ask for
+    pub fn of(spaced: bool, scaled: bool) -> Spacing {
+        match (spaced, scaled) {
+            (false, _) => Spacing::Off,
+            (true, false) => Spacing::Fixed,
+            (true, true) => Spacing::Scaled,
+        }
+    }
+}
+
+/// The distances `hunt_safe_distance` offers, in metres ("0" is off: the game's own placement)
+pub const SAFE_DISTANCES: [&str; 4] = ["0", "10", "20", "30"];
+
+/// Map units in a metre
+const UNITS_PER_METRE: f32 = 100.0;
+
+/// Our two hunt settings, additions to the game's placement, both off by default. They go into a
+/// recording, so that a replay places what was played.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HuntOptions {
+    /// `hunt_safe_distance`: no terrorist starts within this many metres (in a straight line) of
+    /// where the team starts; 0 is off. The game's own rule (its "team areas", not known in single
+    /// player) is not this, and stays as it is.
+    pub safe_metres: u32,
+    /// `hunt_uncapped`: a hunt may take more terrorists than the menu's 30 and the game's 99 starts,
+    /// up to `HUNT_MOST`; past the roster's random lines they go round it again (`hunt_with`)
+    pub uncapped: bool,
+}
+
+impl HuntOptions {
+    /// The most terrorists a hunt may be asked for under these settings
+    pub fn most(&self) -> usize {
+        if self.uncapped { HUNT_MOST } else { HUNT_MENU_MOST }
+    }
+
+    /// The rules the starts are picked by: the game's, with ours added where they are on.
+    /// `away_from` is where the team starts (map space).
+    pub fn start_rules(&self, away_from: &[V3]) -> crate::sim::rules::StartRules {
+        let original = crate::sim::rules::StartRules::original();
+        crate::sim::rules::StartRules {
+            most: if self.uncapped { HUNT_MOST.max(original.most) } else { original.most },
+            away_from: if self.safe_metres > 0 { away_from.to_vec() } else { Vec::new() },
+            clear: self.safe_metres as f32 * UNITS_PER_METRE,
+            apart: 0.0,
+            zones: Vec::new(),
+            boxes: Vec::new(),
+            flagged: Vec::new(),
+        }
+    }
+}
+
+/// A hunt's teams as the game starts them, in place of `teams` (the hunt file's roster): its set
+/// teams as they are, and `count` of its random lines (`hunt`), each started at a point of the
+/// level's walking graph (the .sht beside `map_path`, `portals` the level's portal count;
+/// `sim::rules::hunt_starts`), every draw from `seed`. How many were started comes back; when the
+/// walking graph cannot be read none is, and the error says why.
+pub fn place_hunt(teams: &mut Vec<Team>, count: usize, map_path: &Path, portals: usize, seed: u64) -> Result<usize> {
+    place_hunt_with(teams, count, map_path, portals, seed, &HuntOptions::default(), &[], Spacing::Off, &[], None)
+}
+
+/// `place_hunt` with our settings `options`, `away_from` being where the team starts (map space),
+/// and `zones` the mission's insertion zones when terrorists face away from them (none: a random
+/// way, as before recording version 39). `refused` is the zones whose grown boxes keep the starts
+/// out, with the mission's `RoomFlags` (none: they may start anywhere, as before version 41).
+/// With both off it is `place_hunt`. When the safe distance leaves fewer points than terrorists,
+/// as many as fit are started (none nearer than the distance) and the rest are left out, and it
+/// says so.
+pub fn place_hunt_with(teams: &mut Vec<Team>, count: usize, map_path: &Path, portals: usize, seed: u64, options: &HuntOptions, away_from: &[V3], spacing: Spacing, zones: &[Zone], refused: Option<(&[Zone], &std::collections::HashMap<u32, u32>)>) -> Result<usize> {
+    let mut rng = hunt_rng(seed);
+    let random = hunt_with(teams, count, &mut rng, options.uncapped);
+    let graph = crate::sht::read(map_path, portals);
+    // Ours: fixed, no two terrorists start nearer than `HUNT_APART`; scaled, the widest gap that fits all
+    let mut rules = options.start_rules(away_from);
+    if spacing == Spacing::Fixed {
+        rules.apart = HUNT_APART;
+    }
+    rules.zones = zones.iter().map(|z| [(z.min[0] + z.max[0]) / 2.0, (z.min[2] + z.max[2]) / 2.0]).collect();
+    if let (Ok(graph), Some((boxes, flags))) = (&graph, refused) {
+        let corners: Vec<(V3, V3)> = boxes.iter().map(|z| (z.min, z.max)).collect();
+        rules.refuse_zones(graph, &corners, flags);
+    }
+    let (starts, gap) = match &graph {
+        Ok(graph) if spacing == Spacing::Scaled => crate::sim::rules::hunt_starts_scaled(graph, random.len(), &mut rng, &rules),
+        Ok(graph) => (crate::sim::rules::hunt_starts_with(graph, random.len(), &mut rng, &rules), rules.apart),
+        Err(_) => (Vec::new(), 0.0),
+    };
+    let gap_note = if gap > 0.0 { format!(", at least {:.1} m apart", gap / UNITS_PER_METRE) } else { String::new() };
+    if let Ok(graph) = &graph {
+        if starts.len() >= random.len() && gap > 0.0 {
+            println!("hunt: {} of {} terrorists started{gap_note}", starts.len(), random.len());
+        }
+        if starts.len() < random.len() {
+            let all = crate::sim::rules::hunt_points(graph, &crate::sim::rules::StartRules::original());
+            let clear = crate::sim::rules::hunt_points(graph, &rules);
+            if options.safe_metres > 0 {
+                println!("hunt: {} of {} terrorists started{gap_note}: {clear} of the level's {all} starting points are at least {} m from the team's start (hunt_safe_distance); the rest are left out", starts.len(), random.len(), options.safe_metres);
+            } else {
+                println!("hunt: {} of {} terrorists started{gap_note}: the level has {all} starting points, and at most {} are taken", starts.len(), random.len(), rules.most);
+            }
+        }
+    }
+    let placed = start_hunt(random, &starts);
+    teams.retain(|t| !t.starts.is_empty());
+    let n = placed.len();
+    teams.extend(placed);
+    graph.map(|_| n)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // Every seed starts a hunt's draws apart, neighbours too, and none at zero
     #[test]
-    fn a_missing_conditions_file_is_a_launch_error_except_for_the_hunts() {
+    fn room_flags_are_read_by_room_number_and_the_sound_bit_is_value_two() {
+        let flags = room_flags_in("Other\n1 4\nEnd\nRoomFlags\n\t1\t11\n\t200\t34\n\t5\t4\nEnd\nZoneRooms\n3 4\nEnd\n");
+        assert_eq!(flags.len(), 3);
+        assert_eq!(flags[&1], 11);
+        assert!(flags[&1] & SOUND_ROOM_FLAG != 0, "11 has the 2 bit");
+        assert!(flags[&200] & SOUND_ROOM_FLAG != 0, "34 has the 2 bit");
+        assert!(flags[&5] & SOUND_ROOM_FLAG == 0, "4 does not");
+        assert!(room_flags_in("Foo\n").is_empty());
+    }
+
+    #[test]
+    fn each_seed_starts_its_own_hunt_draws() {
+        let states: Vec<u64> = (0..4096u64).chain([u64::MAX, u64::MAX - 1]).map(hunt_rng).collect();
+        assert!(states.iter().all(|&s| s != 0));
+        let mut sorted = states.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), states.len(), "two seeds share a start");
+        assert_ne!(hunt_rng(2), hunt_rng(3));
+    }
+
+    #[test]
+    fn a_missing_conditions_file_is_a_launch_error_for_every_kind() {
         let dir = std::env::temp_dir().join(format!("rr-conditions-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -926,11 +1684,15 @@ mod tests {
         }
         // A multiplayer scenario names none, and has only the one rule
         assert!(conditions_with(Kind::Classic, None, &silent).is_ok());
-        // Kill them all is the hunts' own rule
+        // Kill them all is the hunts' own rule when their file names none, never a stand-in for
+        // a file that is named and missing
         for kind in [Kind::TerroristHunt, Kind::LoneWolf] {
             let v = conditions_with(kind, None, &silent).unwrap();
             assert_eq!(v.conds.len(), 1);
-            assert!(conditions_with(kind, Some(&dir.join("gone.txt")), &naming).is_ok());
+            let e = conditions_with(kind, None, &naming).unwrap_err();
+            assert!(e.contains("VicCond_X_HRC.txt is not in the data") && e.contains("x_hrcMed.mdf"), "{kind:?}: {e}");
+            let e = conditions_with(kind, Some(&dir.join("gone.txt")), &naming).unwrap_err();
+            assert!(e.contains("cannot be read"), "{kind:?}: {e}");
         }
         // A file that is there is read, whatever the kind
         let file = dir.join("VicCond_X_HRC.txt");
@@ -986,6 +1748,12 @@ mod tests {
         assert_eq!(named("m00_hr_office_1", Difficulty::Medium).as_deref(), Some("m00_hr_office_1.mis"), "its own teams");
         assert_eq!(named("cl01", Difficulty::Medium), None, "a definition with no teams and no difficulty file");
         assert_eq!(named("nothing", Difficulty::Medium), None);
+        // A teams file with no difficulty in its name is the one for every difficulty
+        std::fs::write(missions.join("BT08_THT.tht"), def("bt08.map", "bt08", false)).unwrap();
+        std::fs::write(missions.join("BT08_THT.mdf"), b"BeginTeams\r\nEndTeams\r\n").unwrap();
+        for d in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
+            assert_eq!(named("bt08_tht", d).as_deref(), Some("BT08_THT.mdf"));
+        }
         let training = named_in(&missions, "m00_hr_office_1", Difficulty::Medium).unwrap();
         assert_eq!(definition(&training), Some(training.clone()), "a definition is its own");
         assert_eq!(map_of_in(&root.join("map"), &training), Some(root.join("map").join("M00").join("KillHouse_Office.MAP")));
@@ -1028,12 +1796,41 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_with_only_a_difficulty_file_gets_the_files_below_it() {
+        let dir = std::env::temp_dir().join(format!("rr-mission-layers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["data/mission", "data/actor", "data/plan", "mods/M/mission", "mods/M/actor"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("mods/M/mission/rm01Med.mdf"), "").unwrap();
+        std::fs::write(dir.join("data/mission/RM01.mis"), "").unwrap();
+        std::fs::write(dir.join("data/actor/a.mso"), "data").unwrap();
+        std::fs::write(dir.join("data/actor/b.mso"), "data").unwrap();
+        std::fs::write(dir.join("mods/M/actor/b.mso"), "mod").unwrap();
+        std::fs::write(dir.join("data/plan/RM01.pln"), "").unwrap();
+        let layers = vec![dir.join("mods/M"), dir.join("data")];
+        let mdf = dir.join("mods/M/mission/rm01Med.mdf");
+        assert_eq!(beside_in(&layers, &mdf, "mission", "RM01.mis"), Some(dir.join("data/mission/RM01.mis")));
+        assert_eq!(beside_in(&layers, &mdf, "actor", "a.mso"), Some(dir.join("data/actor/a.mso")));
+        // The mod's own copy wins over data's
+        assert_eq!(beside_in(&layers, &mdf, "actor", "b.mso"), Some(dir.join("mods/M/actor/b.mso")));
+        assert_eq!(beside_in(&layers, &mdf, "plan", "rm01.PLN"), Some(dir.join("data/plan/RM01.pln")));
+        // With every file in one folder, the folder beside the file's own is read
+        let one = mission_dir("one-folder", &[("mission/cl01_hrcMed.mdf", ""), ("plan/CL01_Hrc.PLN", "")]);
+        let mdf = one.join("mission").join("cl01_hrcMed.mdf");
+        assert_eq!(beside_in(&[], &mdf, "plan", "cl01_hrc.pln"), Some(one.join("mission").join("..").join("plan").join("CL01_Hrc.PLN")));
+        std::fs::remove_dir_all(&one).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_difficulty_file_has_its_definition_file_of_any_kind() {
         let dir = mission_dir("definition", &[
             ("mission/RM05Med.mdf", ""), ("mission/RM05.mis", ""), ("mission/rm05_hrcMed.mdf", ""), ("mission/RM05_HRC.hrc", ""),
             ("mission/tm01_misMed.mdf", ""), ("mission/tm01.mis", ""), ("mission/BT03_ASLEasy.mdf", ""), ("mission/BT03_ASL.asl", ""),
             ("mission/CL09_DEFMed.mdf", ""), ("mission/cl09_def.def", ""), ("mission/ew01_rcnHard.mdf", ""), ("mission/EW01_RCN.rcn", ""),
-            ("mission/none_hrcMed.mdf", ""),
+            ("mission/none_hrcMed.mdf", ""), ("mission/BT08_THT.mdf", ""), ("mission/BT08_THT.tht", ""),
+            ("mission/BT08_LWF.mdf", ""), ("mission/BT08_LWF.lwf", ""),
         ]);
         let m = dir.join("mission");
         let name = |p: Option<PathBuf>| p.map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
@@ -1044,7 +1841,39 @@ mod tests {
         assert_eq!(name(definition(&m.join("CL09_DEFMed.mdf"))).as_deref(), Some("cl09_def.def"));
         assert_eq!(name(definition(&m.join("ew01_rcnHard.mdf"))).as_deref(), Some("EW01_RCN.rcn"));
         assert_eq!(definition(&m.join("none_hrcMed.mdf")), None);
+        // A file with no difficulty in its name has the definition of its own name
+        assert_eq!(name(definition(&m.join("BT08_THT.mdf"))).as_deref(), Some("BT08_THT.tht"));
+        assert_eq!(name(definition(&m.join("BT08_LWF.mdf"))).as_deref(), Some("BT08_LWF.lwf"));
+        assert_eq!(kind_of(&m.join("BT08_THT.mdf")), Kind::TerroristHunt);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missions_install_is_the_folder_over_its_data_or_mods_folder() {
+        let at = |p: &str| install_root(Path::new(p));
+        assert_eq!(at("/g/data/mission/cl01.mis"), Some(PathBuf::from("/g")));
+        assert_eq!(at("/g/mods/Black Ops/mission/cl01_hrcMed.mdf"), Some(PathBuf::from("/g")));
+        assert_eq!(at("/g/MODS/Take Down/Mission/tm01.mis"), Some(PathBuf::from("/g")));
+        assert_eq!(at("/tmp/x/mission/cl01.mis"), None);
+    }
+
+    #[test]
+    fn a_mission_flags_the_rooms_a_sensor_cannot_sense_in() {
+        // Bit value 4 hides the room: 34 (32 + 2) does not, 7 and 4 do
+        let text = "Other\n1 4\nEnd\nRoomFlags\n\t200\t34\n\t201\t34\n\t5\t7\n\t9\t4\nEnd\nZoneRooms\n3 4\nEnd\n";
+        assert_eq!(quiet_rooms_in(text), vec![5, 9]);
+        assert!(quiet_rooms_in("no flags here\n").is_empty());
+        let dir = mission_dir("quiet", &[("mission/rm09Med.mdf", ""), ("mission/rm09.mis", "RoomFlags\n6\t4\nEnd\n")]);
+        assert_eq!(quiet_rooms(&dir.join("mission").join("rm09Med.mdf")), vec![6]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_game_mission_flags_its_hidden_rooms() {
+        let path = Path::new("data/mission/BO_BioCorp_MUL.mis");
+        if path.exists() {
+            assert_eq!(quiet_rooms(path), vec![305, 306, 314, 313]);
+        }
     }
 
     #[test]
@@ -1059,6 +1888,22 @@ mod tests {
         // The plan's folder is beside the mission's
         assert_eq!(default_plan(&mdf), Some(dir.join("mission").join("..").join("plan").join("CL01_Hrc.PLN")));
         std::fs::remove_dir_all(&dir).unwrap();
+        // A multiplayer definition names no plan: it has none (not the plan folder)
+        let mul = "\"cl01.map\"\t// Map Filename\n\"cl01\"\t// Map Directory\n\"MSN_NAME_MUL_CL01\"\t// Mission Name\n\"\"\t// Default Plan\n";
+        let dir = mission_dir("no-plan", &[("mission/cl01_MUL.mis", mul), ("plan/CL01_Hrc.PLN", "")]);
+        assert_eq!(default_plan(&dir.join("mission").join("cl01_MUL.mis")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Rogue Spear's hunt and lone-wolf files mark the plan "// Default plan file name"; a file
+    // with no such line names none, whatever its other quoted lines say
+    #[test]
+    fn the_default_plan_is_the_line_marked_so_in_any_case() {
+        let tht = "\"RM05.map\"\t\t// Map file name\n\"RM05\"\t\t\t// Map directory\n\"MSN_NAME_TERRHUNT_RM05\"\t// Name of mission\n\"RM05_tht.pln\"\t\t// Default plan file name\n\"jcf_gen1.wav\"\t\t// Sound to play at mission start\n";
+        assert_eq!(default_plan_name(tht), Some("RM05_tht.pln"));
+        assert_eq!(default_plan_name("\"TM09_mis.pln\"\t// Default Plan\n"), Some("TM09_mis.pln"));
+        assert_eq!(default_plan_name("\"NONE\"\t// Default Plan\n"), None);
+        assert_eq!(default_plan_name("\"a.map\"\n\"A\"\n\"NAME\"\n\"a.pln\"\n"), None);
     }
 
     // Every level with a mission starts the player at its plan's insertion point: on a floor, near
@@ -1074,19 +1919,31 @@ mod tests {
                 continue;
             }
             levels += 1;
-            let Some(start) = insertion(&path, Difficulty::Medium) else {
-                missing.push(format!("{name}: no start in its plan"));
-                continue;
-            };
             let level = crate::map::read(&path).unwrap();
             let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
-            let p = start.spots()[start.place];
-            let floor = world.ground_at(p[0], p[2], p[1] + 100.0);
-            let clear = floor.map(|y| world.wall_clearance(&crate::collision::Player::new([p[0], y, p[2]])));
-            println!("{name}: team {} at {p:?}, floor {floor:?}, wall clearance {clear:?}, {} mates", start.team, start.mates.len());
-            // The plans give points up to a few hundred units above the floor (a landing, a stair)
-            if !floor.is_some_and(|y| (y - p[1]).abs() < 350.0) || clear.is_some_and(|c| c < -5.0) {
-                missing.push(format!("{name}: floor {floor:?}, clearance {clear:?} at {p:?}"));
+            let room_of = |p: [f32; 3]| crate::sim::room_with_floor(&level, &world, p);
+            // As before the start in file, and as a live game starts the team now
+            let mut spots = Vec::new();
+            for rule in [crate::plan::StartRule::Before, crate::plan::StartRule::live(1)] {
+                let Some(start) = insertion(&path, Difficulty::Medium, rule) else {
+                    missing.push(format!("{name}: no start in its plan"));
+                    break;
+                };
+                let p = start.own_spot(room_of);
+                let floor = world.ground_at(p[0], p[2], p[1] + 100.0);
+                let clear = floor.map(|y| world.wall_clearance(&crate::collision::Player::new([p[0], y, p[2]])));
+                println!("{name} ({rule:?}): team {} at {p:?}, floor {floor:?}, wall clearance {clear:?}, {} mates", start.team, start.mates.len());
+                // The plans give points up to a few hundred units above the floor (a landing, a stair)
+                if !floor.is_some_and(|y| (y - p[1]).abs() < 350.0) || clear.is_some_and(|c| c < -5.0) {
+                    missing.push(format!("{name} ({rule:?}): floor {floor:?}, clearance {clear:?} at {p:?}"));
+                }
+                spots.push((p, start.at));
+            }
+            // Where the player's start moved with the start in file: from his place side by side
+            // to his place in file, and how far behind the start point he now stands
+            if let [(before, _), (now, at)] = spots[..] {
+                let flat = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                println!("{name}: the player's start moved {:.0} ({:.0} from the start point)", flat(before, now), flat(now, at));
             }
         }
         assert!(levels == 0 || levels >= 59, "{levels} levels with a mission");
@@ -1151,6 +2008,21 @@ mod tests {
         BeginTriggerPlan\nName \"React\"\nPriority 2\nTrigger ImmediateThreat\nTrigger ThreatInZone 3\nEndTriggers\n\
         BeginPlan\nROE Advance\nROE Blitz\nEndPlan\nEndTriggerPlan\nEndTeamPlan\nEndTeams\n";
 
+    // An escort's walk is a plan of its own inside the plan: the plan goes on after it (what recordings before version 89 did not
+    // read), and those recordings' way is the walk's steps alone
+    #[test]
+    fn an_escort_step_holds_its_walk_and_the_plan_goes_on_after_it() {
+        let text = TEAM.replace("BeginPlan\nROE Investigate\nPlanLoop\nMoveTo 1 2 3 0\nEndLoop\nEndPlan\n",
+            "BeginPlan\nROE Investigate\nEscortHostage \"General\"\nBeginPlan\nMoveTo 1 2 3 0\nROE Defend\nEndPlan\nMoveTo 4 5 6 0\nEndPlan\n");
+        let teams = parse(&text).unwrap();
+        let plan = &teams[0].plan;
+        assert_eq!(plan.route, [Step::Escort { hostage: "General".into(), walk: vec![Step::Move([1.0, 2.0, 3.0])] }, Step::Move([4.0, 5.0, 6.0])]);
+        assert_eq!(plan.before_89.as_ref().map(|o| o.0.clone()), Some(vec![Step::Move([1.0, 2.0, 3.0])]));
+        assert_eq!(teams[0].reactions.len(), 1, "the trigger plan after it is read");
+        // A plan with no walk in it has no old way of its own
+        assert!(parse(TEAM).unwrap()[0].plan.before_89.is_none());
+    }
+
     #[test]
     fn reads_cover_and_search_and_destroy_steps() {
         let lines = ["EngageHostagesOn", "SearchAndDestroy \"Female VIP #2\"", "Cover 28879.6 32767 31988.9  28582.9 32777 32425.7 -1", "EngageHostagesOff"];
@@ -1209,7 +2081,109 @@ mod tests {
             Step::Throw { grenade: crate::plan::Grenade::Flashbang, target: [5.0; 3], from: None },
             Step::Manipulate("Switch".into()),
             Step::UseRadio,
+            Step::Say(Some(31)),
+            Step::KillTeam(0),
         ]);
+    }
+
+    // The four steps the route used to drop are in it now: a sound by its number, a target by its name, the death by its
+    // number, an animation by its action, and a word the tables lack by none (a kill word the table lacks is the first)
+    #[test]
+    fn a_sound_a_target_a_kill_and_an_animation_are_route_steps() {
+        let lines = ["PlaySound Intruders", "PlaySound Nonsense", "TargetActor \"Hostage 1\"", "KillSelf ExplosionToChestBack", "KillSelf Nonsense",
+                     "PlayAnimation GenericStartle", "PlayAnimation Salute", "PlayAnimation Nonsense"];
+        assert_eq!(route(&lines.map(String::from)), [
+            Step::Say(Some(31)), Step::Say(None), Step::Target("Hostage 1".into()), Step::KillTeam(9), Step::KillTeam(0),
+            Step::Animate(Some(crate::sim::original_ai::GENERIC_STARTLE)), Step::Animate(Some(0xad)), Step::Animate(None),
+        ]);
+    }
+
+    /// The plan of these lines, as a team's plan is read
+    fn plan_of(lines: &[&str]) -> Plan {
+        plan(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>())
+    }
+
+    fn mv(x: f32) -> Step {
+        Step::Move([x, 0.0, 0.0])
+    }
+
+    #[test]
+    fn a_track_is_a_loop_of_the_way_there_and_back_with_no_doubled_end_points() {
+        let p = plan_of(&["PlanTrack", "MoveTo 1 0 0 0", "MoveTo 2 0 0 0", "MoveTo 3 0 0 0", "EndTrack"]);
+        // The old reading drops the markers and takes the moves once
+        assert_eq!(p.route, [mv(1.0), mv(2.0), mv(3.0)]);
+        // 1, 2, 3, then 3 again (there already) and back: 2, 1, and on 2, 3, 2, 1, ... to and fro,
+        // each end point once a round
+        assert_eq!(p.track_route.as_deref(), Some(&[mv(1.0), mv(2.0), mv(3.0), mv(3.0), Step::Loop, mv(2.0), mv(1.0), mv(2.0), mv(3.0), Step::EndLoop][..]));
+    }
+
+    #[test]
+    fn a_track_of_two_points_goes_to_and_fro() {
+        let p = plan_of(&["PlanTrack", "MoveTo 1 0 0 0", "MoveTo 2 0 0 0", "EndTrack"]);
+        assert_eq!(p.track_route.as_deref(), Some(&[mv(1.0), mv(2.0), mv(2.0), Step::Loop, mv(1.0), mv(2.0), Step::EndLoop][..]));
+    }
+
+    #[test]
+    fn a_guard_of_a_track_is_kept_each_round_and_the_steps_that_run_once_run_once() {
+        let p = plan_of(&["PlanTrack", "MoveTo 1 0 0 0", "GuardSpot plus 5 0", "MoveTo 2 0 0 0", "EndTrack"]);
+        let g = Step::Guard(5.0);
+        assert_eq!(p.track_route.as_deref(), Some(&[mv(1.0), g.clone(), mv(2.0), mv(2.0), Step::Loop, g.clone(), mv(1.0), g.clone(), mv(2.0), Step::EndLoop][..]));
+        // Not a walking step: it is done once in each copy, on the first pass only (the way back
+        // has its own, last), and never again
+        let q = plan_of(&["PlanTrack", "AddZone 3", "MoveTo 1 0 0 0", "MoveTo 2 0 0 0", "EndTrack"]);
+        let z = Step::AddZone(3);
+        assert_eq!(q.track_route.as_deref(), Some(&[z.clone(), mv(1.0), mv(2.0), mv(2.0), mv(1.0), z, mv(1.0), Step::Loop, mv(2.0), mv(1.0), Step::EndLoop][..]));
+    }
+
+    #[test]
+    fn nothing_after_a_track_is_reached_and_a_plan_without_one_has_no_track_route() {
+        let p = plan_of(&["MoveTo 9 0 0 0", "PlanTrack", "MoveTo 1 0 0 0", "MoveTo 2 0 0 0", "EndTrack", "MoveTo 7 0 0 0"]);
+        assert_eq!(p.track_route.as_deref(), Some(&[mv(9.0), mv(1.0), mv(2.0), mv(2.0), Step::Loop, mv(1.0), mv(2.0), Step::EndLoop][..]));
+        assert_eq!(plan_of(&["PlanLoop", "MoveTo 1 0 0 0", "EndLoop"]).track_route, None);
+        // A track with a track or a loop inside is not told how it runs: the old reading stands
+        assert_eq!(plan_of(&["PlanTrack", "PlanLoop", "MoveTo 1 0 0 0", "EndLoop", "EndTrack"]).track_route, None);
+        assert_eq!(plan_of(&["PlanLoop", "PlanTrack", "MoveTo 1 0 0 0", "EndTrack", "EndLoop"]).track_route, None);
+    }
+
+    #[test]
+    fn a_terrorist_plan_naming_no_mode_is_investigate_at_normal() {
+        use crate::sim::original_ai::{Mode, Pace};
+        let p = plan_of(&["MoveTo 1 2 3 0"]);
+        assert_eq!((p.mode, p.pace), (None, None));
+        let roe = roe_after(TERRORIST_ROE, &p);
+        assert_eq!((Mode::of(roe.0), roe.1), (Some(Mode::Investigate), Pace::Normal));
+        // A trigger plan naming none keeps the team's
+        let defend = roe_after(TERRORIST_ROE, &plan_of(&["ROE Defend", "ROE Blitz"]));
+        assert_eq!((Mode::of(defend.0), defend.1), (Some(Mode::Defend), Pace::Blitz));
+        assert_eq!(roe_after(defend, &plan_of(&["GuardSpot plus 4 0"])), defend);
+        // The old fields read as before
+        assert_eq!((p.roe, p.speed), (Roe::Defend, Speed::Normal));
+    }
+
+    #[test]
+    fn cautious_is_a_pace() {
+        use crate::sim::original_ai::{Mode, Pace};
+        let p = plan_of(&["ROE Advance", "ROE Cautious"]);
+        assert_eq!((p.mode, p.pace), (Some(6), Some(Pace::Cautious)));
+        let roe = roe_after(TERRORIST_ROE, &p);
+        assert_eq!((Mode::of(roe.0), roe.1), (Some(Mode::Advance), Pace::Cautious));
+        // Alone, it leaves the mode as it was
+        let roe = roe_after(TERRORIST_ROE, &plan_of(&["ROE Cautious"]));
+        assert_eq!((Mode::of(roe.0), roe.1), (Some(Mode::Investigate), Pace::Cautious));
+    }
+
+    #[test]
+    fn a_mode_word_of_another_class_is_ignored() {
+        use crate::sim::original_ai::Mode;
+        for word in ["Engage", "SilentEngage", "Recon", "Escort", "Hostage", "HostageCaptive"] {
+            let roe = roe_after(TERRORIST_ROE, &plan_of(&[&format!("ROE {word}")]));
+            assert_eq!(Mode::of(roe.0), Some(Mode::Investigate), "{word}");
+        }
+        let roe = roe_after(TERRORIST_ROE, &plan_of(&["ROE TerroristEscort"]));
+        assert_eq!(Mode::of(roe.0), Some(Mode::TerroristEscort));
+        // A hostage's team keeps to the hostages' modes
+        assert_eq!(roe_after((8, crate::sim::original_ai::Pace::Normal), &plan_of(&["ROE HostageCaptive"])).0, 9);
+        assert_eq!(roe_after((8, crate::sim::original_ai::Pace::Normal), &plan_of(&["ROE Defend"])).0, 8);
     }
 
     #[test]
@@ -1257,6 +2231,13 @@ mod tests {
     }
 
     #[test]
+    fn a_mission_says_whether_its_terrorists_speak_russian() {
+        assert!(russian_in("2500\t// Max LOS Distance\r\n1\t// Terrorists speak Russian?\r\n"));
+        assert!(!russian_in("2500\t// Max LOS Distance\n0\t// Terrorists speak Russian?\n"));
+        assert!(!russian_in("2500\t// Max LOS Distance\n"));
+    }
+
+    #[test]
     fn a_mission_says_how_far_its_characters_see_and_its_zones() {
         let path = Path::new("data/mission/RM02Med.mdf");
         if path.exists() {
@@ -1298,6 +2279,25 @@ mod layout_tests {
     }
 
     #[test]
+    fn every_insertion_zone_of_a_file_is_read_and_the_first_is_the_insertion() {
+        let l = layout_of("2\t// Number of Insertion Zones\r\n\r\n1 2 3\r\n4 5 6\r\n7 8 9\r\n10 11 12\r\n0\t// Extraction Zone Defined\r\n");
+        assert_eq!(l.insertions, [Zone::new([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]), Zone::new([7.0, 8.0, 9.0], [10.0, 11.0, 12.0])]);
+        assert_eq!(l.insertion, l.insertions.first().copied());
+        assert!(layout_of("0\t// Number of Insertion Zones\r\n").insertions.is_empty());
+    }
+
+    // The embassy hunt has one insertion zone, two corners of three floats
+    #[test]
+    fn the_embassy_hunt_file_has_one_insertion_zone() {
+        let Some(file) = named("cl01_tht", Difficulty::Medium) else {
+            eprintln!("skipping: no game data");
+            return;
+        };
+        let l = layout(&file);
+        assert_eq!(l.insertions, [Zone::new([24278.2, 32662.7, 29974.8], [23876.8, 32680.6, 30234.5])]);
+    }
+
+    #[test]
     fn a_file_with_no_extraction_zone_has_none() {
         let l = layout_of("0\t// Extraction Zone Defined\r\n0\t// Extraction Zone Required for Game End\r\n");
         assert_eq!(l.extraction, None);
@@ -1314,22 +2314,106 @@ mod layout_tests {
     }
 
     #[test]
-    fn a_hunt_has_as_many_terrorists_as_asked_each_at_a_place_of_its_own() {
-        let roster = parse("BeginTeams\n\"A\" \"a.ter\" \"a.kit\"\n\"B\" \"b.ter\" \"b.kit\"\nEndTeams\n").unwrap();
-        let places: Vec<(V3, f32)> = (0..7).map(|i| ([i as f32 * 100.0, 0.0, 0.0], 0.0)).collect();
-        let mut setting = Setting::default();
-        let teams = hunt(&roster, 5, &places, &setting);
-        assert_eq!(teams.len(), 5);
-        assert_eq!(teams[3].members[0].actor, "b.ter");
-        assert_eq!(teams[3].starts, [places[3]]);
-        assert_eq!(teams[0].plan.route, [Step::Guard(10000.0)]);
-        setting.zones.insert(2, vec![1]);
-        setting.zones.insert(1, vec![3]);
-        let roamers = hunt(&roster, 1, &places, &setting);
-        assert_eq!(roamers[0].plan.route, [Step::AddZone(1), Step::AddZone(2), Step::PatrolZones]);
-        // More than there are places: they are used again
-        assert_eq!(hunt(&roster, 12, &places[..3], &setting).len(), 12);
-        assert!(hunt(&roster, 3, &[], &setting).is_empty());
+    fn a_hunt_takes_the_first_random_lines_in_order_as_teams_of_one() {
+        let roster = parse("BeginTeams\n\"Random1Team\" \"a.ter\" \"a.kit\"\n\"Random2Team\" \"b.ter\" \"b.kit\"\n\"Random3Team\" \"c.ter\" \"c.kit\"\nEndTeams\n").unwrap();
+        let mut rng = 5u64;
+        let teams = hunt(&roster, 2, &mut rng);
+        assert_eq!(teams.len(), 2);
+        assert_eq!((teams[0].name.as_str(), teams[1].members[0].actor.as_str()), ("Random1Team", "b.ter"));
+        assert_eq!(teams[0].members[0].name, "Random1TeamMember");
+        assert!(teams.iter().all(|t| t.terrorists && t.starts.is_empty() && t.plan.route.is_empty()));
+        assert!(teams.iter().all(|t| t.members[0].alertness == Alertness::Ready));
+        // No more than the file has
+        assert_eq!(hunt(&roster, 30, &mut rng).len(), 3);
+        // Only the roster's random lines
+        let other = parse("BeginTeams\n\"Guards\" \"a.ter\" \"a.kit\"\nEndTeams\n").unwrap();
+        assert!(hunt(&other, 5, &mut rng).is_empty());
+    }
+
+    #[test]
+    fn a_hunts_stances_and_rules_are_drawn_74_and_24_in_100() {
+        let line = "\"Random1Team\" \"a.ter\" \"a.kit\"\n";
+        let roster = parse(&format!("BeginTeams\n{}EndTeams\n", line.repeat(4000))).unwrap();
+        let mut rng = 11u64;
+        let teams = hunt(&roster, 4000, &mut rng);
+        let standing = teams.iter().filter(|t| t.members[0].stance == Stance::Stand).count();
+        let squatting = teams.iter().filter(|t| t.members[0].stance == Stance::Squat).count();
+        let investigating = teams.iter().filter(|t| t.plan.roe == Roe::Investigate).count();
+        assert_eq!(standing + squatting, 4000);
+        assert!((2800..3120).contains(&standing), "{standing} of 4000 standing");
+        assert!((850..1100).contains(&investigating), "{investigating} of 4000 investigating");
+        assert!(teams.iter().all(|t| matches!(t.plan.roe, Roe::Investigate | Roe::Defend)));
+        // The same seed, the same lot
+        let mut again = 11u64;
+        let names = |ts: &[Team]| ts.iter().map(|t| (t.members[0].stance, t.plan.roe)).collect::<Vec<_>>();
+        assert_eq!(names(&hunt(&roster, 4000, &mut again)), names(&teams));
+    }
+
+    // A hunt team's drawn rules of engagement are its plan's ROE step: read as a mission file's
+    // `ROE` line is, so that Defend is the mode its terrorists run (5) and Investigate 4
+    #[test]
+    fn a_hunts_drawn_rules_are_the_mode_its_plan_reads() {
+        use crate::sim::original_ai::Mode;
+        let line = "\"Random1Team\" \"a.ter\" \"a.kit\"\n";
+        let roster = parse(&format!("BeginTeams\n{}EndTeams\n", line.repeat(40))).unwrap();
+        let mut rng = 7u64;
+        let teams = hunt(&roster, 40, &mut rng);
+        let mut seen = [false; 2];
+        for t in &teams {
+            let word = if t.plan.roe == Roe::Investigate { "ROE Investigate" } else { "ROE Defend" };
+            assert_eq!(t.plan, plan(&[word.to_string()]), "{}", t.name);
+            let mode = Mode::of(roe_after(TERRORIST_ROE, &t.plan).0);
+            match t.plan.roe {
+                Roe::Investigate => (assert_eq!(mode, Some(Mode::Investigate)), seen[0] = true),
+                _ => (assert_eq!(mode, Some(Mode::Defend)), seen[1] = true),
+            };
+        }
+        assert_eq!(seen, [true, true], "both rules drawn");
+    }
+
+    // Ours (hunt_uncapped): past the roster's random lines the count goes round them again, each
+    // name its own; up to them, and with the setting off, the game's own lot and draws
+    #[test]
+    fn an_uncapped_hunt_goes_round_its_roster_again() {
+        let roster = parse("BeginTeams\n\"Random1Team\" \"a.ter\" \"a.kit\"\n\"Guards\" \"g.ter\" \"g.kit\"\n\"Random2Team\" \"b.ter\" \"b.kit\"\n\"Random3Team\" \"c.ter\" \"c.kit\"\nEndTeams\n").unwrap();
+        let (mut a, mut b) = (5u64, 5u64);
+        let teams = hunt_with(&roster, 7, &mut a, true);
+        let names: Vec<&str> = teams.iter().map(|t| t.members[0].name.as_str()).collect();
+        assert_eq!(names, ["Random1TeamMember", "Random2TeamMember", "Random3TeamMember", "Random1Team2Member", "Random2Team2Member", "Random3Team2Member", "Random1Team3Member"]);
+        assert_eq!((teams[3].name.as_str(), teams[4].members[0].actor.as_str()), ("Random1Team2", "b.ter"));
+        // The first three as the game's, drawn the same
+        let theirs = hunt(&roster, 3, &mut b);
+        assert_eq!(teams[..3], theirs[..]);
+        let (mut c, mut d) = (9u64, 9u64);
+        assert_eq!(hunt_with(&roster, 3, &mut c, true), hunt(&roster, 3, &mut d));
+        assert_eq!(c, d);
+        // Off: no more than the roster has
+        assert_eq!(hunt_with(&roster, 7, &mut c, false).len(), 3);
+        // A roster with no random lines has none to go round
+        let other = parse("BeginTeams\n\"Guards\" \"a.ter\" \"a.kit\"\nEndTeams\n").unwrap();
+        assert!(hunt_with(&other, 5, &mut c, true).is_empty());
+    }
+
+    #[test]
+    fn the_hunt_settings_are_the_games_own_when_off() {
+        let off = HuntOptions::default();
+        assert_eq!((off.safe_metres, off.uncapped, off.most()), (0, false, HUNT_MENU_MOST));
+        assert_eq!(off.start_rules(&[[1.0; 3]]), crate::sim::rules::StartRules::original());
+        let on = HuntOptions { safe_metres: 20, uncapped: true };
+        let rules = on.start_rules(&[[1.0; 3]]);
+        assert_eq!((on.most(), rules.most, rules.clear, rules.away_from.len()), (HUNT_MOST, HUNT_MOST, 2000.0, 1));
+        assert!(HUNT_MOST > crate::sim::rules::HUNT_STARTS);
+    }
+
+    #[test]
+    fn a_hunts_terrorists_take_their_starts_in_turn() {
+        let roster = parse("BeginTeams\n\"Random1Team\" \"a.ter\" \"a.kit\"\n\"Random2Team\" \"b.ter\" \"b.kit\"\nEndTeams\n").unwrap();
+        let mut rng = 5u64;
+        let teams = hunt(&roster, 2, &mut rng);
+        let starts = [([1.0, 2.0, 3.0], 40.0), ([4.0, 5.0, 6.0], 200.0)];
+        let placed = start_hunt(teams.clone(), &starts);
+        assert_eq!(placed[1].starts, [starts[1]]);
+        assert_eq!(start_hunt(teams, &starts[..1]).len(), 1, "one without a start is left out");
     }
 
     #[test]
@@ -1338,6 +2422,31 @@ mod layout_tests {
             assert_eq!(Kind::of_extension(ext), kind);
         }
         assert!(Kind::LoneWolf.alone() && Kind::TerroristHunt.random_terrorists() && !Kind::Assault.random_terrorists());
+    }
+
+    #[test]
+    fn layout_of_skips_objective_prerequisites_and_keeps_following_objects() {
+        let text = "\
+2 // Number of mission objective objects
+\"Deactivate Security\"
+\"Keypad\"
+\"keypad.mso\"
+10 20 30
+0 0 0 1
+2
+\"PrereqA\"
+\"PrereqB\"
+\"Plant Bug\"
+\"Phone\"
+\"phone.mso\"
+40 50 60
+0 0 0 1
+0
+";
+        let l = layout_of(text);
+        assert_eq!(l.objects.len(), 2);
+        assert_eq!((l.objects[0].action.as_str(), l.objects[0].name.as_str(), l.objects[0].at), ("Deactivate Security", "Keypad", [10.0, 20.0, 30.0]));
+        assert_eq!((l.objects[1].action.as_str(), l.objects[1].name.as_str(), l.objects[1].at), ("Plant Bug", "Phone", [40.0, 50.0, 60.0]));
     }
 
     // Each mission of the game names a conditions file that is there, and has its zones
@@ -1370,5 +2479,102 @@ mod layout_tests {
         assert!(missing.len() <= 3, "{missing:#?}");
         // A hostage rescue has somewhere to take them
         assert!(hrc > 0 && hrc_with_zone * 10 >= hrc * 9, "{hrc_with_zone} of {hrc}");
+    }
+
+    #[test]
+    fn door_states_block_parses_locked_jammed_open_and_ignores_others() {
+        let text = "
+DoorStates
+\"132_door01\"\t3
+\"131_door03\"\t1
+\"152_door100\"\t2
+\"99_ignored\"\t4
+\"98_zero\"\t0
+End
+";
+        let l = layout_of(text);
+        assert_eq!(l.door_states, vec![
+            ("132_door01".to_string(), DoorStateKind::Open),
+            ("131_door03".to_string(), DoorStateKind::Locked),
+            ("152_door100".to_string(), DoorStateKind::Jammed),
+        ]);
+        if let Some(p) = crate::util::find_named(Path::new("data/mission"), "RM06.mis") {
+            let rm06 = layout(&p);
+            assert_eq!(rm06.door_states.iter().filter(|(_, k)| *k == DoorStateKind::Locked).count(), 8);
+            assert_eq!(rm06.door_states.iter().filter(|(_, k)| *k == DoorStateKind::Open).count(), 3);
+        }
+        if let Some(p) = crate::util::find_named(Path::new("data/mission"), "TM09_hrc.hrc") {
+            let tm09 = layout(&p);
+            assert!(tm09.door_states.iter().any(|(n, k)| n.eq_ignore_ascii_case("152_door100") && *k == DoorStateKind::Jammed));
+        }
+    }
+
+    #[test]
+    fn mtd_parser_reads_landmarks_teams_vehicles_and_skips_mp_hunt_files() {
+        assert!(mtd_eligible(Path::new("cl01_hrc.hrc")));
+        assert!(mtd_eligible(Path::new("RM05.mis")));
+        assert!(!mtd_eligible(Path::new("cl01_mul.mis")));
+        assert!(!mtd_eligible(Path::new("cl01_MULT.MIS")));
+        assert!(!mtd_eligible(Path::new("cl01_tht.tht")));
+        assert!(!mtd_eligible(Path::new("cl01_lwf.lwf")));
+        let mtd = parse_mtd(r#"
+// Landmarks
+2 // Number of landmarks
+"landmark0" "Front Door" "Barricaded."
+"landmark1" "Foyer" "Death trap."
+
+// Teams
+1 // Number of teams
+"Ambassador" "Ambassador" "Hiding nearby."
+
+// Vehicles
+1 Number of vehicles
+"FuelTruck" "Fuel Truck" "Planned route."
+"#);
+        assert_eq!(mtd.landmark("LANDMARK1"), Some(("Foyer", "Death trap.")));
+        assert_eq!(mtd.team("ambassador"), Some(("Ambassador", "Hiding nearby.")));
+        assert_eq!(mtd.vehicle("fueltruck"), Some(("Fuel Truck", "Planned route.")));
+    }
+
+    #[test]
+    fn layout_parses_landmarks_and_vehicles_with_patrol_paths() {
+        let text = r#"
+2 // Number of landmarks
+"landmark0"
+10 20 30
+0 // Is Primary Objective
+"landmark1"
+40 50 60
+1 // Is Primary Objective
+
+1 // Number of Vehicles
+car
+1 // Is icon shown
+1 // Is primary objective
+0 // Does avoid humans
+"FuelTruck" "fuel_truck.vcl"
+1 // Number of actors passengers
+    "Driver"
+NONE // Target vehicle name
+0 // Time delay
+100 200 300 64
+NONE // No SOP
+2
+    ChangeSpeed 377
+    PatrolPath Once 2
+        100 200 300 0
+        400 200 500 0
+"#;
+        let l = layout_of(text);
+        assert_eq!(l.landmarks.len(), 2);
+        assert_eq!(l.landmarks[0], Landmark { name: "landmark0".into(), at: [10.0, 20.0, 30.0], primary: false });
+        assert_eq!(l.landmarks[1], Landmark { name: "landmark1".into(), at: [40.0, 50.0, 60.0], primary: true });
+        assert_eq!(l.vehicles.len(), 1);
+        assert_eq!(l.vehicles[0], Vehicle {
+            name: "FuelTruck".into(),
+            icon_shown: true,
+            primary: true,
+            path: vec![[100.0, 200.0, 300.0], [400.0, 200.0, 500.0]],
+        });
     }
 }

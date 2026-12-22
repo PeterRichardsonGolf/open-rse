@@ -1,0 +1,58 @@
+id = "tactical"
+feature = "Tactical maps: the debug views"
+
+# The tactical maps (console tactical_maps 1) are built a tick after they are turned on, from
+# where the player stands; then the debug views draw them as lines: r_navmesh 1 the nav mesh's
+# polygons (coloured by the part of the level they join; each outline runs over its floor cell by
+# cell, so on stairs it steps up the treads) and its links (doorway cyan, ladder
+# yellow, glass light blue, probed walk magenta), r_navmesh 2 also the way from your feet to the
+# navgoal point (white, its corners red), r_cover 1 the cover points (green: walls high on two
+# sides or more, yellow: less) and the door edges (an orange frame round the whole opening, sill
+# to top, and near corners; grey wall traces at chest height), r_sightings 1 the team's contacts (red seen, orange heard, purple shot from, grey once
+# lost). They are tools for the coming elite AI: nothing in play reads the maps yet.
+
+[[test]]
+id = "navmesh-polygons"
+rev = 2
+title = "The nav mesh tiles the floor"
+check = ["Floor tiled with outlined polygons", "A cyan link through the doorway"]
+covers = ["src/render/tactical.rs", "src/sim/tactical/mesh.rs", "src/sim/nav.rs"]
+level = "rm05"
+steps = ["terrorists none", "pos 32307,32067,27322 0", "console tactical_maps 1", "wait 1", "console r_navmesh 1", "look 32307,32067,27522", "wait 1"]
+
+[[test]]
+id = "navpath-stairs"
+rev = 2
+title = "A way up the stairs"
+check = ["The outlines step up the treads, no gaps", "A white path climbs the stairs", "It ends at the white cross"]
+covers = ["src/render/tactical.rs", "src/sim/tactical/route.rs", "src/sim/nav.rs"]
+level = "cl11"
+steps = ["terrorists none", "pos 30900,32777,31395 270", "console tactical_maps 1", "wait 1", "console navgoal 31170,32987,31395", "console r_navmesh 2", "wait 1"]
+
+[[test]]
+id = "navpath-closest"
+rev = 1
+title = "A way to a point out of reach"
+check = ["The path stops at the nearest spot it can reach"]
+covers = ["src/render/tactical.rs", "src/sim/tactical/route.rs", "src/sim/nav.rs"]
+level = "rm05"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console tactical_maps 1", "wait 1", "console navgoal 42060,32767,36300", "console r_navmesh 2", "wait 1"]
+
+[[test]]
+id = "cover-points"
+rev = 1
+title = "Cover points along the ditch"
+check = ["Green and yellow ticks along the walls", "None out on the open floor"]
+covers = ["src/render/tactical.rs", "src/sim/tactical/cover.rs"]
+level = "rm05"
+steps = ["terrorists none", "pos 42060,31967,37460 180", "console tactical_maps 1", "wait 1", "console r_cover 1", "wait 6"]
+
+[[test]]
+id = "door-edges"
+rev = 2
+title = "A door edge: frame, traces, corners"
+check = ["An orange frame round the whole doorway", "Three grey trace lines at chest height", "Crosses in the two corners beside the door"]
+covers = ["src/render/tactical.rs", "src/sim/tactical/probe.rs", "src/sim/tactical/mesh.rs", "src/door.rs"]
+level = "rm05"
+steps = ["terrorists none", "pos 32307,32067,27322 0", "console tactical_maps 1", "wait 1", "console r_cover 1", "wait 1"]
+

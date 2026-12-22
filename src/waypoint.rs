@@ -13,11 +13,6 @@ pub const LIFT: f32 = 130.0;
 /// The player has reached a point within this far across the floor, and this far up or down
 pub const REACH_ACROSS: f32 = 120.0;
 pub const REACH_VERTICAL: f32 = 150.0;
-/// How many points ahead of the cursor are looked at for one the player has reached
-pub const LOOK_AHEAD: usize = 4;
-/// A move of more than this in a frame is a jump (a teleport, a respawn, a load): the cursor is
-/// placed again
-pub const JUMP: f32 = 400.0;
 /// A plan point stands this far over the floor it is on, where the plan's own height is not to be
 /// trusted (see `on_floor`)
 pub const PLAN_RISE: f32 = 20.0;
@@ -133,6 +128,14 @@ pub fn on_floor(route: &mut [Waypoint], ground: impl Fn(f32, f32, f32) -> Option
     }
 }
 
+/// Whether a route has no point of its own: every point is the team's start (a hunt's plan holds a
+/// single move to its start point, the planner's insertion move), so the player is standing on
+/// the only point there is. A route with a point anywhere else has points. An empty route has none
+/// either way.
+pub fn only_the_start(route: &[Waypoint], start: V3) -> bool {
+    route.iter().all(|p| (p.at[0] - start[0]).abs() < 1.0 && (p.at[2] - start[2]).abs() < 1.0)
+}
+
 /// Whether feet at `feet` have reached `at`
 pub fn reached(feet: V3, at: V3) -> bool {
     let (dx, dz) = (feet[0] - at[0], feet[2] - at[2]);
@@ -144,73 +147,10 @@ pub fn distance_text(units: f32) -> String {
     format!("{}m", ((units / UNITS_PER_METRE).round() as i64).max(1))
 }
 
-/// How far along the route the player is
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct Cursor {
-    /// The point to go to now (past the end: the plan is done)
-    pub next: usize,
-    /// When the player came to the point `next`, while on it
-    pub arrived: Option<f32>,
-    /// Where the player was last time
-    pub at: Option<V3>,
-}
-
-impl Cursor {
-    /// Moves on for feet at `feet` at time `now`: the furthest point reached among the next
-    /// `LOOK_AHEAD` is passed (never back, except after a jump). A point with an action holds the cursor while the
-    /// player is on it, until they leave or its go code is given (`codes`, when each go code was
-    /// last given); a plain move is passed at once.
-    pub fn advance(&mut self, route: &[Waypoint], feet: V3, now: f32, codes: [f32; 4]) {
-        // The first look, and after a jump: the nearest point of the whole route
-        let jumped = self.at.is_none_or(|p| (p[0] - feet[0]).hypot(p[2] - feet[2]) > JUMP || (p[1] - feet[1]).abs() > JUMP);
-        self.at = Some(feet);
-        if jumped {
-            let d = |w: &Waypoint| (w.at[0] - feet[0]).powi(2) + (w.at[1] - feet[1]).powi(2) + (w.at[2] - feet[2]).powi(2);
-            self.next = route.iter().enumerate().min_by(|a, b| d(a.1).total_cmp(&d(b.1))).map_or(0, |(i, _)| i);
-            self.arrived = None;
-        }
-        // Left a point they were on: on to the next
-        if let (Some(_), Some(p)) = (self.arrived, route.get(self.next)) {
-            if !reached(feet, p.at) {
-                self.next += 1;
-                self.arrived = None;
-            }
-        }
-        let end = (self.next + LOOK_AHEAD + 1).min(route.len());
-        let Some(i) = (self.next..end).rev().find(|&i| reached(feet, route[i].at)) else { return };
-        if route[i].action.is_none() {
-            self.next = i + 1;
-            self.arrived = None;
-            return;
-        }
-        // On an action point
-        if i != self.next || self.arrived.is_none() {
-            self.next = i;
-            self.arrived = Some(now);
-        }
-        if let (Some(code), Some(since)) = (route[i].action.and_then(ActionWord::code), self.arrived) {
-            if codes[code] >= since {
-                self.next = i + 1;
-                self.arrived = None;
-            }
-        }
-    }
-
-    /// The player skips the point being gone to: the cursor goes on to the next (past the last
-    /// there is nothing to skip: the plan is done), whether or not the player has reached it
-    pub fn skip(&mut self, route: &[Waypoint]) {
-        if self.next < route.len() {
-            self.next += 1;
-        }
-        self.arrived = None;
-    }
-
-    /// The caption while the player is on the point: its word; none when they are outside the
-    /// reach (the dot keeps its word then) or the point is a plain move
-    pub fn caption(&self, route: &[Waypoint], feet: V3) -> Option<String> {
-        let p = route.get(self.next)?;
-        if reached(feet, p.at) { p.action.map(ActionWord::caption) } else { None }
-    }
+/// The caption while the player is at `point`: its word. None outside the reach (the dot keeps its
+/// word then), and for a plain move.
+pub fn caption(point: &Waypoint, feet: V3) -> Option<String> {
+    if reached(feet, point.at) { point.action.map(ActionWord::caption) } else { None }
 }
 
 #[cfg(test)]
@@ -223,7 +163,18 @@ mod tests {
         Step::MoveTo { at: [x, 0.0, 0.0], flag: 0 }
     }
 
-    const NEVER: [f32; 4] = [f32::NEG_INFINITY; 4];
+    #[test]
+    fn no_waypoint_marker_when_the_players_plan_has_no_points() {
+        let start = [36698.4, 31616.9, 45680.3];
+        // A hunt's plan: its rules of engagement and one move to the team's own start point
+        let hunt = vec![Step::Mode(RoeMode::Engage), Step::MoveTo { at: start, flag: 0 }];
+        assert!(only_the_start(&route(&hunt), start));
+        // A plan that also goes somewhere else has points
+        let planned = vec![Step::MoveTo { at: start, flag: 0 }, mv(500.0)];
+        assert!(!only_the_start(&route(&planned), start));
+        // A plan with a point of its own away from the start
+        assert!(!only_the_start(&route(&[mv(500.0)]), start));
+    }
 
     #[test]
     fn each_move_cover_defend_snipe_and_breach_is_a_point_and_nothing_else() {
@@ -269,94 +220,12 @@ mod tests {
         assert_eq!(distance_text(10.0), "1m");
     }
 
-    fn far_route() -> Vec<Waypoint> {
-        route(&(0..10).map(|i| mv(i as f32 * 400.0)).collect::<Vec<_>>())
-    }
-
     #[test]
-    fn the_cursor_passes_a_point_reached_and_never_goes_back() {
-        let r = far_route();
-        let mut c = Cursor::default();
-        c.advance(&r, [-1000.0, 0.0, 0.0], 0.0, NEVER);
-        assert_eq!(c.next, 0, "nothing reached");
-        c.advance(&r, [50.0, 0.0, 0.0], 1.0, NEVER);
-        assert_eq!(c.next, 1);
-        // Back at the start: the cursor stays
-        c.advance(&r, [0.0, 0.0, 0.0], 2.0, NEVER);
-        assert_eq!(c.next, 1);
-        // The reach is 120 across and 150 up
-        c.advance(&r, [400.0, 151.0, 0.0], 3.0, NEVER);
-        assert_eq!(c.next, 1);
-        c.advance(&r, [400.0 + 119.0, 149.0, 0.0], 3.0, NEVER);
-        assert_eq!(c.next, 2);
-    }
-
-    #[test]
-    fn the_cursor_skips_ahead_to_the_furthest_reached_of_the_next_four() {
-        let r = far_route();
-        let mut c = Cursor { at: Some([1200.0, 0.0, 0.0]), ..Cursor::default() };
-        c.advance(&r, [3.0 * 400.0, 0.0, 0.0], 0.0, NEVER);
-        assert_eq!(c.next, 4);
-        // A point 5 ahead is not looked at
-        let at = |x: f32| Cursor { at: Some([x, 0.0, 0.0]), ..Cursor::default() };
-        let mut c = at(5.0 * 400.0);
-        c.advance(&r, [5.0 * 400.0, 0.0, 0.0], 0.0, NEVER);
-        assert_eq!(c.next, 0);
-        let mut c = at(4.0 * 400.0);
-        c.advance(&r, [4.0 * 400.0, 0.0, 0.0], 0.0, NEVER);
-        assert_eq!(c.next, 5);
-    }
-
-    #[test]
-    fn an_action_point_holds_the_cursor_while_the_player_is_on_it() {
-        let r = route(&[mv(0.0), mv(400.0), Step::WaitFor { code: 0 }, mv(800.0), mv(1200.0)]);
-        let mut c = Cursor::default();
-        c.advance(&r, [400.0, 0.0, 0.0], 5.0, NEVER);
-        assert_eq!((c.next, c.arrived), (1, Some(5.0)), "on the wait point: it stays the target");
-        c.advance(&r, [420.0, 0.0, 0.0], 6.0, NEVER);
-        assert_eq!(c.next, 1);
-        // The go code arrives after they came
-        c.advance(&r, [420.0, 0.0, 0.0], 7.0, [7.0, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]);
-        assert_eq!(c.next, 2);
-        // Or they leave it
-        let mut c = Cursor::default();
-        c.advance(&r, [400.0, 0.0, 0.0], 5.0, NEVER);
-        c.advance(&r, [650.0, 0.0, 0.0], 6.0, NEVER);
-        assert_eq!(c.next, 2);
-    }
-
-    #[test]
-    fn the_caption_is_empty_two_metres_outside_the_reach_and_present_inside_it() {
-        let r = route(&[mv(0.0), Step::WaitFor { code: 0 }, mv(2000.0)]);
-        let mut c = Cursor::default();
-        let outside = [REACH_ACROSS + 200.0, 0.0, 0.0];
-        c.advance(&r, outside, 0.0, NEVER);
-        assert_eq!(c.caption(&r, outside), None, "travelling to it: the word stays on the dot");
-        let inside = [REACH_ACROSS - 20.0, 0.0, 0.0];
-        c.advance(&r, inside, 1.0, NEVER);
-        assert_eq!(c.caption(&r, inside).as_deref(), Some("WAIT - ALPHA"));
-        // Leaving it hides the caption again
-        c.advance(&r, outside, 2.0, NEVER);
-        assert_eq!(c.caption(&r, outside), None);
-        // A plain move has none even on it
-        let r = route(&[mv(0.0), mv(1000.0)]);
-        let c = Cursor::default();
-        assert_eq!(c.caption(&r, [0.0; 3]), None);
-    }
-
-    #[test]
-    fn the_first_look_and_a_jump_place_the_cursor_at_the_nearest_point() {
-        let r = far_route();
-        // Loaded, or put, at point 6's: the cursor is there at once (and passes it as reached)
-        let mut c = Cursor::default();
-        c.advance(&r, [6.0 * 400.0 + 200.0, 0.0, 0.0], 0.0, NEVER);
-        assert_eq!(c.next, 6, "nearest to the first place, not yet reached");
-        // A step of a few metres is walking, not a jump
-        c.advance(&r, [6.0 * 400.0 + 100.0, 0.0, 0.0], 1.0, NEVER);
-        assert_eq!(c.next, 7);
-        // A put of 20 metres back is a jump: placed again, there
-        c.advance(&r, [1.0 * 400.0 - 150.0, 0.0, 0.0], 2.0, NEVER);
-        assert_eq!(c.next, 1);
+    fn the_caption_is_the_points_word_while_he_is_at_it() {
+        let r = route(&[mv(0.0), Step::WaitFor { code: 0 }, mv(1000.0)]);
+        assert!(caption(&r[0], [0.0; 3]).is_some_and(|c| c.contains("ALPHA")));
+        assert_eq!(caption(&r[0], [500.0, 0.0, 0.0]), None, "away from it");
+        assert_eq!(caption(&r[1], [1000.0, 0.0, 0.0]), None, "a plain move");
     }
 
     #[test]
@@ -373,28 +242,8 @@ mod tests {
         assert_eq!(r[1].at[1], 100.0, "no floor: the point keeps its height");
     }
 
-    #[test]
-    fn skipping_goes_to_the_next_point_and_stops_at_the_end() {
-        let r = far_route();
-        let mut c = Cursor::default();
-        c.advance(&r, [-1000.0, 0.0, 0.0], 0.0, NEVER);
-        c.skip(&r);
-        assert_eq!((c.next, c.arrived), (1, None));
-        // Held on an action point: the skip lets go of it
-        let r2 = route(&[mv(0.0), Step::WaitFor { code: 0 }, mv(400.0)]);
-        let mut c = Cursor::default();
-        c.advance(&r2, [0.0, 0.0, 0.0], 1.0, NEVER);
-        assert_eq!((c.next, c.arrived), (0, Some(1.0)));
-        c.skip(&r2);
-        assert_eq!((c.next, c.arrived), (1, None));
-        c.skip(&r2);
-        c.skip(&r2);
-        assert_eq!(c.next, 2, "past the last point there is nothing to skip");
-    }
-
     /// The embassy levels' plans (cl01, and bt02, the Japanese embassy), played by the player: a
-    /// point 140 to 210 over its floor was never reached from the floor, and the cursor stopped
-    /// at the first run of five such points for good. Needs the game's data.
+    /// point 140 to 210 over its floor was never reached from the floor. Needs the game's data.
     #[test]
     fn every_point_of_the_embassy_plans_is_reached_from_the_floor_under_it() {
         use crate::collision::{CollisionWorld, Params};

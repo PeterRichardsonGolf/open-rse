@@ -220,6 +220,8 @@ impl Job {
                 .map(|door| LeafState { door, open: sim.door_states[door].open, opening: sim.door_states[door].opening })
                 .collect::<Vec<_>>(),
         )
+        .bar(nav.barred.clone())
+        .forbid_ladders(nav.no_ladders)
     }
 
     fn restart(&mut self, feet: V3) -> bool {

@@ -142,6 +142,9 @@ pub struct Cond {
     pub sound: Option<String>,
     /// An objective of the mission
     pub primary: bool,
+    /// A goal the planning pages list (its GOAL_TYPE is PRIMARY_GOAL or ADDITIONAL_GOAL: not NOT_GOAL,
+    /// and none at all reads as NOT_GOAL)
+    pub listed: bool,
     pub verdict: Verdict,
     /// The side of a team game it is for
     pub side: Option<u32>,
@@ -214,6 +217,7 @@ struct Draft {
     failure_text: Option<String>,
     sound: Option<String>,
     primary: bool,
+    listed: bool,
     verdict: Verdict,
     side: Option<u32>,
 }
@@ -260,14 +264,14 @@ impl Draft {
             "HOSTAGE_CASUALTY_COUNT" => Test::Casualties { class: Class::Hostages, threshold: self.threshold.unwrap_or(Count::Any), above: self.above, by: self.by },
             _ => Test::Casualties { class: Class::Terrorists, threshold: self.threshold.unwrap_or(Count::Any), above: self.above, by: self.by },
         };
-        Cond { test, description: self.description, failure_text: self.failure_text, sound: self.sound, primary: self.primary, verdict: self.verdict, side: self.side }
+        Cond { test, description: self.description, failure_text: self.failure_text, sound: self.sound, primary: self.primary, listed: self.listed, verdict: self.verdict, side: self.side }
     }
 }
 
 impl VicCond {
     /// The file at `path`
     pub fn read(path: &Path) -> std::io::Result<VicCond> {
-        Ok(VicCond::parse(&String::from_utf8_lossy(&std::fs::read(path)?)))
+        Ok(VicCond::parse(&String::from_utf8_lossy(&crate::gamedata::read(path)?)))
     }
 
     pub fn parse(text: &str) -> VicCond {
@@ -316,7 +320,10 @@ impl VicCond {
                 "DESCRIPTION" => d.description = rest.to_string(),
                 "\"FAILURE" => d.failure_text = rest.split_once('"').map(|(_, t)| t.trim().to_string()),
                 "SOUND_FILE" => d.sound = Some(rest.to_string()),
-                "GOAL_TYPE" => d.primary = rest.eq_ignore_ascii_case("PRIMARY_GOAL"),
+                "GOAL_TYPE" => {
+                    d.primary = rest.eq_ignore_ascii_case("PRIMARY_GOAL");
+                    d.listed = d.primary || rest.eq_ignore_ascii_case("ADDITIONAL_GOAL");
+                }
                 "RESULT" => {
                     d.verdict = match rest.to_ascii_uppercase().as_str() {
                         "SUCCESS" => Verdict::Success,
@@ -577,6 +584,11 @@ impl Tracker {
         self.file.conds.iter().enumerate().filter(|(_, c)| c.primary).map(|(i, c)| (i, c, self.states[i])).collect()
     }
 
+    /// The goals the planning pages list (objectives and additional goals), in the file's order, with where each stands
+    pub fn listed(&self) -> Vec<(usize, &Cond, State)> {
+        self.file.conds.iter().enumerate().filter(|(_, c)| c.listed).map(|(i, c)| (i, c, self.states[i])).collect()
+    }
+
     /// The objective to show now: the first not met that can be (its predecessors are met)
     pub fn current(&self) -> Option<&Cond> {
         self.goals().into_iter()
@@ -768,7 +780,7 @@ mod tests {
     // `TIME_LIMIT` is read (a condition stores IS_TIMED and the limit)
     // but what the original does with it is not worked out yet, so it changes nothing
     #[test]
-    fn a_timed_objects_limit_is_read_and_not_acted_on_until_the_original_is_traced() {
+    fn a_timed_objects_limit_is_read_and_not_acted_on_until_the_original_is_known() {
         let Ok(text) = std::fs::read("data/mission/VicCond_CL15_aslMed.txt") else { return };
         let v = VicCond::parse(&String::from_utf8_lossy(&text));
         let bomb_b = v.conds.iter().position(|c| matches!(&c.test, Test::Object { name, secs: Some(s) } if name == "BombB" && *s == 30.0)).expect("BombB is timed");

@@ -1,0 +1,77 @@
+id = "hunts"
+feature = "Terrorist Hunt and Lone Wolf: the random terrorists"
+judge = "none"
+
+# A hunt's terrorists are the first of its file's random lines, as many as asked (30 when not
+# asked), each started at a random point of the level's own walking graph (its .sht file), facing a
+# random way, 74 in 100 standing and the rest squatting. The seed is fixed, so the same
+# terrorists start in the same places every time. Look around: nobody should stand in a wall, hang
+# in the air or start on top of another.
+
+[[test]]
+id = "bt02-hunt-thirty"
+rev = 1
+title = "A hunt on bt02 starts 30 terrorists"
+check = ["The TERRORISTS count shows 30", "Look around: they stand or squat on floors", "Nobody in a wall or on top of another"]
+judge = "eyes"
+covers = ["src/sim/rules.rs", "src/mission.rs", "src/session.rs", "src/sim/terrorist.rs"]
+level = "bt02"
+mission = "bt02_tht"
+team = 0
+seed = 4
+steps = ["god on", "wait 2"]
+expect = ["terrorists_left 30"]
+
+[[test]]
+id = "cl01-hunt-twelve"
+rev = 1
+title = "A hunt on cl01 with 12 terrorists asked for"
+check = ["The TERRORISTS count shows 12", "They are spread over the level"]
+covers = ["src/sim/rules.rs", "src/mission.rs", "src/session.rs", "src/sim/terrorist.rs"]
+level = "cl01"
+mission = "cl01_tht"
+terrorists = 12
+team = 0
+seed = 4
+steps = ["god on", "wait 2"]
+expect = ["terrorists_left 12"]
+
+[[test]]
+id = "bt08-hunt-no-difficulty"
+rev = 1
+title = "bt08's hunt, whose file names no difficulty"
+check = ["The level loads as a hunt", "The TERRORISTS count shows 20"]
+covers = ["src/sim/rules.rs", "src/mission.rs", "src/session.rs", "src/sim/terrorist.rs"]
+level = "bt08"
+mission = "bt08_tht"
+terrorists = 20
+team = 0
+seed = 4
+steps = ["god on", "wait 2"]
+expect = ["terrorists_left 20"]
+
+[[test]]
+id = "bt03-lone-wolf"
+rev = 1
+title = "A lone wolf on bt03 starts 30 terrorists"
+check = ["You are alone", "The TERRORISTS count shows 30"]
+covers = ["src/sim/rules.rs", "src/mission.rs", "src/session.rs", "src/sim/terrorist.rs"]
+level = "bt03"
+mission = "bt03_lwf"
+team = 0
+seed = 4
+steps = ["god on", "wait 2"]
+expect = ["terrorists_left 30"]
+
+[[test]]
+id = "bt04-hunt-hall-stairs"
+rev = 2
+title = "Nobody drawn on the stair hall wall"
+check = ["Nobody is drawn on the hall wall by the door", "Upstairs people stay hidden behind it"]
+judge = "eyes"
+covers = ["src/render/world.rs", "src/render/draw.rs"]
+level = "ep04"
+mission = "mp_bt04_tht"
+terrorists = 20
+team = 0
+steps = ["terrorists none", "god on", "console fov 102", "pos 31814,32417,34392 -122.9", "terrorist 34542,33067,31674 297 idle", "terrorist 32437,33107,32494 10 idle", "terrorist 33647,32866,33124 281 idle", "terrorist 34922,33067,31694 328 idle", "terrorist 32930,32767,32104 127 idle", "terrorist 34402,32987,31874 276 idle", "terrorist 33662,33107,32744 127 idle", "terrorist 32292,32767,32214 340 idle", "terrorist 32752,32812,31926 143 idle", "terrorist 32932,32767,32224 318 idle", "terrorist 33202,32767,32784 191 idle", "terrorist 32572,32417,33364 13 idle", "terrorist 32142,32767,33140 200 idle", "terrorist 33256,32767,32600 32 idle", "terrorist 33452,32767,32994 224 idle", "terrorist 32292,32417,32244 6 idle", "terrorist 34892,32727,31874 346 idle", "terrorist 33662,33107,32804 108 idle", "terrorist 32572,33107,33364 107 idle", "terrorist 33246,32767,32740 201 idle", "wait 1"]

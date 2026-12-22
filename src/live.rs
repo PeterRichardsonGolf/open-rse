@@ -8,16 +8,16 @@
 //! written aside and renamed over. The file is removed when the game ends, so a `live.json` that
 //! is there with a `pid` that is not running is a game that stopped badly.
 //!
-//! Beside it a `control` file takes commands, one a line: `mark`, `dump` and `quit`. The game
-//! reads it about once a second, takes the commands, and removes it, so a command is written with
-//! `echo mark >> control`.
+//! Beside it a `control` file takes commands, one a line: `mark`, `dump`, `quit`, and in a test
+//! run `skip` and `redo`. The game reads it about once a second, takes the commands, and removes
+//! it, so a command is written with `echo mark >> control`.
 
 use std::path::{Path, PathBuf};
 
 use crate::sim::squad::{Doing, Order, Squad, team as squad_team};
 use crate::sim::{Input, Sim};
 use crate::testrun::Phase;
-use crate::testrun_expect::{Check, Facts, MemberFacts, TeamFacts};
+use crate::testrun_expect::{Check, Facts, MemberFacts, TeamFacts, TeamFile};
 
 /// Seconds between one write of `live.json` and the next, and between looks at `control`
 pub const EVERY: f32 = 1.0;
@@ -37,6 +37,8 @@ pub enum Control {
     Quit,
     /// In a test run, skip the card as the tester's skip key does (during setup too)
     Skip,
+    /// In a test run, stage the scene again as the tester's redo key does (during setup too)
+    Redo,
 }
 
 impl Control {
@@ -45,6 +47,7 @@ impl Control {
             "mark" => Some(Control::Mark),
             "dump" => Some(Control::Dump),
             "skip" => Some(Control::Skip),
+            "redo" => Some(Control::Redo),
             "quit" => Some(Control::Quit),
             _ => None,
         }
@@ -105,7 +108,7 @@ impl Live {
         let _ = std::fs::remove_file(&path);
         let (ok, bad) = parse_control(&text);
         for line in bad {
-            eprintln!("control: {line:?} is not a command (mark, dump, quit)");
+            eprintln!("control: {line:?} is not a command (mark, dump, quit, skip, redo)");
         }
         ok
     }
@@ -187,13 +190,35 @@ pub fn member_facts(sim: &Sim, squad: &Squad, me: usize) -> Vec<MemberFacts> {
     let feet = sim.players[me].player.pos;
     squad.members().iter().filter(|m| m.doing != Doing::Down && sim.players[m.slot].respawn_at.is_none()).map(|m| {
         let p = &sim.players[m.slot];
-        MemberFacts { dist: dist(p.player.pos, feet), speed: p.moved_speed, crouched: p.player.crouched }
+        MemberFacts { dist: dist(p.player.pos, feet), speed: p.moved_speed, crouched: p.player.crouched, pos: p.player.pos }
     }).collect()
 }
 
-/// How many of the level's armed terrorists are down
+/// How many of the level's armed terrorists are down, those that have given up among them
 pub fn terrorists_down(sim: &Sim) -> usize {
-    sim.npcs.iter().filter(|n| n.mind.is_some() && n.health.is_dead()).count()
+    sim.npcs.iter().filter(|n| n.mind.is_some() && (n.health.is_dead() || n.surrendered())).count()
+}
+
+/// How far the nearest armed terrorist still up stands from `feet`, in metres (a straight line
+/// between their feet); one that has given up counts as down
+pub fn nearest_terrorist(sim: &Sim, feet: [f32; 3]) -> Option<f32> {
+    sim.npcs.iter().filter(|n| n.mind.is_some() && !n.health.is_dead() && !n.surrendered()).map(|n| {
+        let d = [n.pos[0] - feet[0], n.pos[1] - feet[1], n.pos[2] - feet[2]];
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 100.0
+    }).reduce(f32::min)
+}
+
+/// How the mission's plan started each team (`Squad::start_file`), with where each operative
+/// stood and looked as the game's first tick began (none before it): a team moves off at once
+pub fn start_files(squad: &Squad) -> Vec<TeamFile> {
+    squad.teams().filter_map(|t| {
+        let file = t.start_file.as_ref()?;
+        let members = file.places.iter().filter_map(|&(slot, place)| {
+            let &(_, feet, yaw) = file.seen.iter().find(|s| s.0 == slot)?;
+            Some((place, feet, yaw))
+        }).collect();
+        Some(TeamFile { number: t.team.number, at: file.at, heading: file.heading, members })
+    }).collect()
 }
 
 /// The facts of the scene at this moment, but for the AI events' counts and the time, which the
@@ -212,14 +237,21 @@ pub fn facts_of(sim: &Sim, squad: Option<&Squad>, me: usize) -> Facts {
         }).to_string(),
         hostages_out: sim.mission_status().map_or(0, |m| m.hostages_out as usize),
         grenades_thrown: sim.tally.grenades as usize,
+        panes_broken: sim.broken_at.iter().filter(|b| b.is_some()).count(),
         terrorists_aware: sim.npcs.iter().filter(|n| !n.health.is_dead() && n.mind.as_ref().is_some_and(|m| m.awareness >= 1)).count(),
         smoke_clouds: sim.smoke.len(),
         action_bar: sim.action_bar(me).map(|b| (b.id.number(), b.fill)),
         terrorists_left: sim.mission_status().map_or(0, |m| m.terrorists_left as usize),
+        nearest_terrorist: nearest_terrorist(sim, p.player.pos),
         hostages_total: sim.mission_status().map_or(0, |m| m.hostages_total as usize),
         caption: if sim.time < p.message.1 { p.message.0.clone() } else { String::new() },
         hand: if sim.gadgets.in_hand(me) { "gadget".to_string() } else if p.equipped_grenade { "grenade".to_string() } else { format!("gun{}", p.arms.current + 1) },
+        search: squad.map(|s| s.teams().map(|t| (t.team.number, t.search_state())).collect()).unwrap_or_default(),
+        sectors_swept: squad.and_then(|s| s.sectors_swept()).unwrap_or(0),
+        search_shared: squad.map_or(0, |s| s.search_shared()),
+        doors: sim.doors.iter().zip(&sim.door_states).enumerate().map(|(i, (d, s))| (d.name.to_ascii_lowercase(), s.open, sim.gadgets.locked.contains(&i))).collect(),
         teams: squad.map(|s| s.team_lines(sim, me).into_iter().map(|l| TeamFacts { number: l.number, action: l.action.to_ascii_lowercase(), step: l.step }).collect()).unwrap_or_default(),
+        files: squad.map(start_files).unwrap_or_default(),
         ..Facts::default()
     }
 }
@@ -282,6 +314,7 @@ pub fn phase_name(phase: &Phase) -> &'static str {
         Phase::SettingUp => "setting_up",
         Phase::Showing => "showing",
         Phase::Note(_) => "note",
+        Phase::Picker(_) => "picker",
         Phase::Error { .. } => "error",
         Phase::Summary => "summary",
         Phase::Over => "over",
@@ -299,6 +332,7 @@ mod tests {
         let (ok, bad) = parse_control("mark\n  DUMP \n\nquit\nfly\n");
         assert_eq!(ok, [Control::Mark, Control::Dump, Control::Quit]);
         assert_eq!(Control::parse("skip"), Some(Control::Skip));
+        assert_eq!(Control::parse("redo"), Some(Control::Redo));
         assert_eq!(bad, ["fly"]);
     }
 

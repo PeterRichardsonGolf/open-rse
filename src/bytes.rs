@@ -12,6 +12,8 @@ pub struct Before {
     pub buttons: u16,
     pub yaw: u16,
     pub pitch: u16,
+    pub stick: u8,
+    pub assist: u8,
 }
 
 /// The buttons as bits
@@ -93,7 +95,10 @@ impl Writer {
         let control = (buttons != before.buttons) as u8
             | ((i.yaw != before.yaw) as u8) << 1
             | ((i.pitch != before.pitch) as u8) << 2
-            | (i.observer.is_some() as u8) << 3;
+            | (i.observer.is_some() as u8) << 3
+            | ((i.stick != before.stick) as u8) << 4
+            | ((i.assist != before.assist) as u8) << 5
+            | ((i.zoom != 0) as u8) << 6;
         self.u8(control);
         if control & 1 != 0 {
             self.u16(buttons);
@@ -104,10 +109,19 @@ impl Writer {
         if control & 4 != 0 {
             self.varint(zigzag(turn(before.pitch, i.pitch)));
         }
+        if control & 16 != 0 {
+            self.u8(i.stick);
+        }
+        if control & 32 != 0 {
+            self.u8(i.assist);
+        }
+        if control & 64 != 0 {
+            self.u8(i.zoom);
+        }
         if let Some(o) = i.observer {
             o.iter().for_each(|&c| self.f32(c));
         }
-        *before = Before { buttons, yaw: i.yaw, pitch: i.pitch };
+        *before = Before { buttons, yaw: i.yaw, pitch: i.pitch, stick: i.stick, assist: i.assist };
     }
 }
 
@@ -188,15 +202,19 @@ impl<'a> Reader<'a> {
     }
     pub fn input(&mut self, before: &mut Before) -> Result<Input> {
         let control = self.u8()?;
-        ensure!(control & 0xF0 == 0, "an input in the recording makes no sense");
+        ensure!(control & 0x80 == 0, "an input in the recording makes no sense");
         let buttons = if control & 1 != 0 { self.u16()? } else { before.buttons };
         let yaw = if control & 2 != 0 { before.yaw.wrapping_add(unzigzag(self.varint()?) as u16) } else { before.yaw };
         let pitch = if control & 4 != 0 { before.pitch.wrapping_add(unzigzag(self.varint()?) as u16) } else { before.pitch };
+        let stick = if control & 16 != 0 { self.u8()? } else { before.stick };
+        let assist = if control & 32 != 0 { self.u8()? } else { before.assist };
+        let zoom = if control & 64 != 0 { self.u8()? } else { 0 };
+        ensure!(zoom & !crate::sim::ZOOM_ALL == 0, "an input in the recording makes no sense");
         let observer = if control & 8 != 0 { Some([self.f32()?, self.f32()?, self.f32()?]) } else { None };
-        *before = Before { buttons, yaw, pitch };
+        *before = Before { buttons, yaw, pitch, stick, assist };
         let on = |n: usize| buttons >> n & 1 != 0;
         Ok(Input {
-            yaw, pitch,
+            yaw, pitch, stick, assist, zoom,
             forward: on(0), back: on(1), left: on(2), right: on(3), run: on(4), fire: on(5),
             use_key: on(6), reload: on(7), gun: on(8), grenade: on(9), toggle_culling: on(10), crouch: on(11),
             peek_left: on(12), peek_right: on(13), firemode: on(14),
@@ -208,6 +226,42 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stick_push_is_kept_when_it_changes_and_costs_nothing_otherwise() {
+        let inputs: Vec<Input> = [0u8, 0, 4, 4, 15, 0].iter().map(|&stick| Input { forward: true, stick, ..Input::default() }).collect();
+        let (mut w, mut before) = (Writer::new(), Before::default());
+        inputs.iter().for_each(|i| w.input(i, &mut before));
+        let (mut r, mut before) = (Reader::new(&w.0), Before::default());
+        for i in &inputs {
+            assert_eq!(r.input(&mut before).unwrap(), *i);
+        }
+        // An input with no stick is stored as it was before the push existed: its control byte
+        // never has the stick's bit
+        let (mut w, mut before) = (Writer::new(), Before::default());
+        w.input(&Input { forward: true, ..Input::default() }, &mut before);
+        assert_eq!(w.0, [1, 1, 0]);
+        // Bits no version has used are refused
+        assert!(Reader::new(&[0x80]).input(&mut Before::default()).is_err());
+    }
+
+    #[test]
+    fn the_assist_and_the_scope_presses_are_kept_and_cost_nothing_when_there_are_none() {
+        let inputs: Vec<Input> = [(0u8, 0u8), (143, 0), (143, 0), (60, crate::sim::ZOOM_STEP | crate::sim::ZOOM_IN), (0, crate::sim::ZOOM_FIRST), (0, 0)]
+            .iter().map(|&(assist, zoom)| Input { fire: true, assist, zoom, ..Input::default() }).collect();
+        let (mut w, mut before) = (Writer::new(), Before::default());
+        inputs.iter().for_each(|i| w.input(i, &mut before));
+        let (mut r, mut before) = (Reader::new(&w.0), Before::default());
+        for i in &inputs {
+            assert_eq!(r.input(&mut before).unwrap(), *i);
+        }
+        // Neither adds a byte to an input that has none
+        let (mut w, mut before) = (Writer::new(), Before::default());
+        w.input(&Input { forward: true, ..Input::default() }, &mut before);
+        assert_eq!(w.0, [1, 1, 0]);
+        // A scope press no build has is refused
+        assert!(Reader::new(&[64, 128]).input(&mut Before::default()).is_err());
+    }
 
     #[test]
     fn numbers_are_stored_in_as_few_bytes_as_they_need() {

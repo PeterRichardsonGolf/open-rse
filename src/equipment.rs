@@ -86,19 +86,24 @@ impl GrenadeDef {
 
     /// The name as the screen shows it: "FRAG GRENADE", "FLASHBANG"
     pub fn label(&self) -> String {
+        self.title().to_ascii_uppercase()
+    }
+
+    /// The name in its file's own case, a space before each inner capital: "Frag Grenade"
+    pub fn title(&self) -> String {
         let mut out = String::new();
         for (i, c) in self.name.chars().enumerate() {
             if i > 0 && c.is_uppercase() {
                 out.push(' ');
             }
-            out.push(c.to_ascii_uppercase());
+            out.push(c);
         }
         out
     }
 }
 
 /// The values of a file's lines: quoted or bare, comments gone, blank lines skipped
-fn values(text: &str) -> Vec<String> {
+pub(crate) fn values(text: &str) -> Vec<String> {
     text.lines().filter_map(|l| {
         let l = l.split("//").next().unwrap_or("").trim();
         if l.is_empty() {
@@ -109,6 +114,76 @@ fn values(text: &str) -> Vec<String> {
             None => l.split_whitespace().next().unwrap_or("").to_string(),
         })
     }).collect()
+}
+
+/// The body armor a file describes (the type `BodyArmor`: after the encumbrance, the armor on the
+/// chest, the stomach, the legs and the head, each a kind the gunfire chart names), or none for
+/// any other type, or a kind the chart does not know
+pub fn parse_armor(text: &str) -> Option<crate::gfcm::BodyArmor> {
+    use crate::gfcm::Armor;
+    let v = values(text);
+    if !v.get(2)?.eq_ignore_ascii_case("BodyArmor") {
+        return None;
+    }
+    let kind = |i: usize| Armor::from_name(v.get(i)?);
+    Some(crate::gfcm::BodyArmor { chest: kind(4)?, abdomen: kind(5)?, legs: kind(6)?, head: kind(7)? })
+}
+
+/// Which set of motions a body plays, by the uniform it wears (the `MotionType` line of its armor
+/// file). Their numbers are 0 to 4 in this order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MotionClass {
+    /// `TeamMotionType`, and a body with no uniform
+    #[default]
+    Team,
+    /// `HeavyTeamMotionType`
+    HeavyTeam,
+    /// `TerroristMotionType`
+    Terrorist,
+    /// `Terrorist2MotionType`
+    Terrorist2,
+    /// `HostageMotionType`
+    Hostage,
+}
+
+impl MotionClass {
+    /// The class a `MotionType` word names; any word it does not know is a team's
+    pub fn from_name(name: &str) -> MotionClass {
+        match name.to_ascii_lowercase().as_str() {
+            "heavyteammotiontype" => MotionClass::HeavyTeam,
+            "terroristmotiontype" => MotionClass::Terrorist,
+            "terrorist2motiontype" => MotionClass::Terrorist2,
+            "hostagemotiontype" => MotionClass::Hostage,
+            _ => MotionClass::Team,
+        }
+    }
+
+    /// Whether the class plays the terrorists' motions (legs and rests): terrorists and hostages
+    pub fn terrorist_column(self) -> bool {
+        matches!(self, MotionClass::Terrorist | MotionClass::Terrorist2 | MotionClass::Hostage)
+    }
+}
+
+/// The class an armor file's `MotionType` line names, or none for a file with no such line
+pub fn parse_motion_class(text: &str) -> Option<MotionClass> {
+    values(text).iter().find(|v| v.to_ascii_lowercase().ends_with("motiontype")).map(|v| MotionClass::from_name(v))
+}
+
+/// The class of the first of a kit's equipment files that has a `MotionType` line: its uniform's
+pub fn read_motion_class(dir: &Path, equipment: &[(String, u32)]) -> Option<MotionClass> {
+    equipment.iter().find_map(|(file, _)| {
+        let path = crate::gamedata::resolve(&dir.join(file))?;
+        parse_motion_class(&String::from_utf8_lossy(&crate::gamedata::read(path).ok()?))
+    })
+}
+
+/// The body armor among a kit's equipment (file names with counts, as a plan or a kit lists them):
+/// the first armor file there that can be read; none without one
+pub fn read_armor(dir: &Path, equipment: &[(String, u32)]) -> Option<crate::gfcm::BodyArmor> {
+    equipment.iter().find_map(|(file, _)| {
+        let path = crate::gamedata::resolve(&dir.join(file))?;
+        parse_armor(&String::from_utf8_lossy(&crate::gamedata::read(path).ok()?))
+    })
 }
 
 /// The grenade a file describes, or none if its type is not `Grenade`
@@ -188,7 +263,12 @@ impl ItemDef {
     /// The name as the screen shows it, from the text file's key (`texts`) or else the
     /// simulation name, in capitals: "HEARTBEAT SENSOR"
     pub fn label(&self, texts: &std::collections::HashMap<String, String>) -> String {
-        texts.get(&self.key).filter(|t| !t.is_empty()).map_or_else(|| self.name.clone(), |t| t.clone()).to_ascii_uppercase()
+        self.title(texts).to_ascii_uppercase()
+    }
+
+    /// The same name in the text file's own case: "Heartbeat Sensor"
+    pub fn title(&self, texts: &std::collections::HashMap<String, String>) -> String {
+        texts.get(&self.key).filter(|t| !t.is_empty()).map_or_else(|| self.name.clone(), |t| t.clone())
     }
 }
 
@@ -261,12 +341,22 @@ fn merged(equipment: &[(String, u32)]) -> Vec<(String, u32)> {
     merged
 }
 
+/// The simulation names (lowercase) of a kit's items, grenades included, in the plan's order
+pub fn item_order(dir: &Path, equipment: &[(String, u32)]) -> Vec<String> {
+    merged(equipment).iter().filter_map(|(file, _)| {
+        let path = crate::gamedata::resolve(&dir.join(file))?;
+        let text = String::from_utf8_lossy(&crate::gamedata::read(path).ok()?).into_owned();
+        let name = parse(&text).map(|d| d.name).or_else(|| parse_item(&text).map(|d| d.name))?;
+        Some(name.to_ascii_lowercase())
+    }).collect()
+}
+
 /// The gadgets among a kit's equipment (sensors, kits, charges, binoculars, drop items) with how
 /// many of each, in the plan's order. Grenades, armor and files that cannot be read are left out.
 pub fn read_items(dir: &Path, equipment: &[(String, u32)]) -> Vec<(Rc<ItemDef>, u32)> {
     merged(equipment).iter().filter_map(|(file, count)| {
-        let path = [dir.join(file), dir.join(file.to_ascii_lowercase())].into_iter().find(|p| p.exists())?;
-        let def = parse_item(&String::from_utf8_lossy(&std::fs::read(path).ok()?))?;
+        let path = crate::gamedata::resolve(&dir.join(file))?;
+        let def = parse_item(&String::from_utf8_lossy(&crate::gamedata::read(path).ok()?))?;
         Some((Rc::new(def), *count))
     }).collect()
 }
@@ -283,8 +373,8 @@ pub fn read_grenades(dir: &Path, equipment: &[(String, u32)]) -> Vec<(Rc<Grenade
         }
     }
     merged.iter().filter_map(|(file, count)| {
-        let path = [dir.join(file), dir.join(file.to_ascii_lowercase())].into_iter().find(|p| p.exists())?;
-        let def = parse(&String::from_utf8_lossy(&std::fs::read(path).ok()?))?;
+        let path = crate::gamedata::resolve(&dir.join(file))?;
+        let def = parse(&String::from_utf8_lossy(&crate::gamedata::read(path).ok()?))?;
         Some((Rc::new(def), *count))
     }).collect()
 }
@@ -323,6 +413,71 @@ mod tests {
         assert_eq!((d.model.as_deref(), d.explosion.as_deref()), (Some("breach_charge.qob"), Some("Breaching Charge")));
         let p = parse_item(PUCK).unwrap();
         assert_eq!((p.kind, p.model.as_deref(), p.explosion), (ItemKind::Drop, Some("hbpuck.sob"), None));
+    }
+
+    const MEDIUM: &str = "RSS_NONE\t\t// Position of name text in localization file\n\"\"\t\t\t// Simulation name\nBodyArmor\t\t// Type\n180\t\t\t// Encumberance\n\"standard armor\"\t// Chest Protection\n\"standard armor\"\t// Stomach Protection\n\"light armor\"\t\t// Legs Protection\n\"heavy armor\"\t// Head Protection\n\"TeamMotionType\" \t// MotionType";
+
+    #[test]
+    fn the_motion_class_comes_from_the_uniform() {
+        let eq = |word: &str| MEDIUM.replace("\"TeamMotionType\" \t// MotionType", &format!("\"{word}\" \t// MotionType"));
+        for (word, class) in [
+            ("TeamMotionType", MotionClass::Team), ("HeavyTeamMotionType", MotionClass::HeavyTeam), ("TerroristMotionType", MotionClass::Terrorist),
+            ("Terrorist2MotionType", MotionClass::Terrorist2), ("HostageMotionType", MotionClass::Hostage), ("SomethingElseMotionType", MotionClass::Team),
+        ] {
+            assert_eq!(parse_motion_class(&eq(word)), Some(class), "{word}");
+        }
+        // A file with no such line says nothing, and a body with no uniform plays a team's
+        assert_eq!(parse_motion_class(FLASH), None);
+        assert_eq!(MotionClass::default(), MotionClass::Team);
+        assert!(MotionClass::Hostage.terrorist_column() && MotionClass::Terrorist.terrorist_column() && !MotionClass::HeavyTeam.terrorist_column());
+        // In the data every hostage kit wears H_ARM1 (a hostage), a terrorist's armor says terrorist
+        let dir = Path::new("data/kit");
+        let Some(kit) = crate::util::find_file(dir, "TER_BT_Grunt_02_ak47", "kit") else { return };
+        assert_eq!(crate::kit::read(&kit).unwrap().motion, MotionClass::Terrorist);
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut hostages = 0;
+        for path in entries.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_uppercase().starts_with("HOS_"))) {
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("kit")) {
+                assert_eq!(crate::kit::read(&path).unwrap().motion, MotionClass::Hostage, "{}", path.display());
+                hostages += 1;
+            }
+        }
+        assert!(hostages > 100, "{hostages} hostage kits");
+    }
+
+    #[test]
+    fn an_armor_file_says_what_each_part_of_the_body_wears() {
+        use crate::gfcm::{Armor, BodyArmor};
+        assert_eq!(parse_armor(MEDIUM), Some(BodyArmor { chest: Armor::Standard, abdomen: Armor::Standard, legs: Armor::Light, head: Armor::Heavy }));
+        // Not armor, or armor of a kind the chart does not know
+        assert_eq!(parse_armor(FLASH), None);
+        assert_eq!(parse_armor(&MEDIUM.replace("heavy armor", "paper armor")), None);
+        assert_eq!(parse_armor("RSS_NONE\n\"\"\nBodyArmor\n180\n"), None);
+    }
+
+    #[test]
+    fn the_games_armor_files_read() {
+        use crate::gfcm::{Armor, BodyArmor};
+        let dir = Path::new("data/kit");
+        if !dir.join("medium_grey.eq").exists() {
+            return;
+        }
+        let read = |file: &str| read_armor(dir, &[("ex_flash.eq".to_string(), 3), (file.to_string(), 1)]);
+        assert_eq!(read("light_grey.eq"), Some(BodyArmor::LIGHT));
+        assert_eq!(read("medium_grey.eq"), Some(BodyArmor { chest: Armor::Standard, abdomen: Armor::Standard, legs: Armor::Light, head: Armor::Standard }));
+        assert_eq!(read("heavy_grey.eq"), Some(BodyArmor { chest: Armor::Heavy, abdomen: Armor::Heavy, legs: Armor::Light, head: Armor::Heavy }));
+        // The terrorists' kits' armor, in the case the kits write its name
+        assert_eq!(read("TR_ARM2.eq"), Some(BodyArmor { chest: Armor::Standard, abdomen: Armor::Standard, legs: Armor::Light, head: Armor::Light }));
+        assert_eq!(read("tr_arm3.eq"), Some(BodyArmor { chest: Armor::Standard, abdomen: Armor::Standard, legs: Armor::Standard, head: Armor::Standard }));
+        // A kit with no armor file wears none
+        assert_eq!(read_armor(dir, &[("ex_flash.eq".to_string(), 3)]), None);
+        // Every armor file of the game reads
+        for f in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("eq"))) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            if values(&text).get(2).is_some_and(|t| t.eq_ignore_ascii_case("BodyArmor")) {
+                assert!(parse_armor(&text).is_some(), "{}", f.display());
+            }
+        }
     }
 
     #[test]

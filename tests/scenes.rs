@@ -22,6 +22,9 @@ fn lists() -> Vec<PathBuf> {
 /// The list's text with every wait and walk cut to `SHORT` seconds
 const SHORT: &str = "0.2";
 
+/// How long one card may take to stage before it counts as hung (they take seconds)
+const CARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+
 fn shortened(text: &str) -> String {
     text.lines().map(|line| {
         if !line.trim_start().starts_with("steps") {
@@ -51,6 +54,44 @@ fn waits_and_walks_are_cut_and_nothing_else_is_touched() {
     let cut = shortened(text);
     assert!(cut.contains("[\"pos 1,2,3 180\", \"wait 0.2\", \"key SPACE down\", \"walk 0.2 W\", \"walk 0.2 W S\"]"), "{cut}");
     assert!(cut.contains("title = \"wait 5\""));
+}
+
+/// A card whose steps cannot be done is the card's fault: its check ends held, with 3 and the
+/// reason, not failed with 1. (A step the lists can tell is wrong, such as a fifth member on a team
+/// of one, stops the run at its lint; a spot with no floor is only found in the level.)
+#[test]
+fn a_card_whose_setup_fails_exits_3() {
+    let required = std::env::var_os("RR_REQUIRE_SCENES").is_some_and(|v| v == "1");
+    let skip = |why: &str| {
+        println!("SKIPPED: {why}");
+        assert!(!required, "RR_REQUIRE_SCENES=1 and the scene test skipped: {why}");
+    };
+    if !Path::new("data/map/rm05/rm05.map").is_file() {
+        skip("needs the game's data in data/");
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let list = scratch.path().join("held.toml");
+    std::fs::write(&list, "id = \"held\"\nfeature = \"Held\"\n\
+        [[test]]\nid = \"no-floor\"\nrev = 1\ntitle = \"A member put where there is no floor\"\ncheck = [\"c\"]\nlevel = \"rm05\"\nteam = 1\n\
+        steps = [\"terrorists none\", \"pos 42060,31967,37460 180\", \"member 1 1,1,1\", \"wait 1\"]\nexpect = [\"no_stuck\"]\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rr"))
+        .args(["--testrun", &list.display().to_string(), "--testrun-check", "held", "no-floor", "--json"])
+        .env("XDG_DATA_HOME", scratch.path().join("data"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
+        .env("RR_SOUND_NULL", "1")
+        .output()
+        .expect("rr starts");
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if stderr.contains("panicked") && (stderr.contains("window.rs") || stderr.contains("GLFW")) {
+        skip("no display to open the hidden window on (set DISPLAY)");
+        return;
+    }
+    assert_eq!(out.status.code(), Some(3), "{stdout}\n{stderr}");
+    assert!(stdout.contains("check held/no-floor: HELD no floor at 1,1,1"), "{stdout}");
+    let json = stdout.lines().find(|l| l.starts_with("{\"testrun\":")).unwrap_or_else(|| panic!("no JSON line: {stdout}"));
+    assert!(json.contains("\"held\":\"no floor at 1,1,1\""), "{json}");
+    assert!(json.contains("\"checks_text\":\"no_stuck=pending\"") || json.contains("\"checks_text\":\"no_stuck=pass\""), "{json}");
 }
 
 #[test]
@@ -92,21 +133,45 @@ fn every_test_card_stages_its_scene() {
                     return;
                 }
                 let picture = scratch.path().join(format!("{i}.png"));
-                let out = Command::new(env!("CARGO_BIN_EXE_rr"))
+                // The output goes to files, read once it is done, so a run that prints a lot
+                // never waits on a full pipe
+                let (out_file, err_file) = (scratch.path().join(format!("{i}.out")), scratch.path().join(format!("{i}.err")));
+                let mut child = Command::new(env!("CARGO_BIN_EXE_rr"))
                     .args(["--testrun-setup", list, test, "--screenshot", &picture.display().to_string()])
                     .env("RR_TEST_RUNS", folder.path())
                     .env("XDG_DATA_HOME", scratch.path().join(format!("data{i}")))
+                    // Never the user's cache of the tactical maps
+                    .env("XDG_CACHE_HOME", scratch.path().join("cache"))
                     .env("RR_SOUND_NULL", "1")
-                    .output()
+                    .stdout(std::fs::File::create(&out_file).unwrap())
+                    .stderr(std::fs::File::create(&err_file).unwrap())
+                    .spawn()
                     .expect("rr starts");
-                let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                // A card that never ends fails here instead of holding up the suite
+                let begun = std::time::Instant::now();
+                let status = loop {
+                    if let Some(status) = child.try_wait().expect("rr runs") {
+                        break Some(status);
+                    }
+                    if begun.elapsed() > CARD_LIMIT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                };
+                let (stdout, stderr) = (std::fs::read_to_string(&out_file).unwrap_or_default(), std::fs::read_to_string(&err_file).unwrap_or_default());
                 if stderr.contains("panicked") && (stderr.contains("window.rs") || stderr.contains("GLFW")) {
                     *no_display.lock().unwrap() = true;
                     return;
                 }
-                if !out.status.success() {
-                    let why = stderr.lines().chain(stdout.lines()).find(|l| l.contains("could not be set up")).unwrap_or("did not finish").to_string();
-                    problems.lock().unwrap().push(format!("{list}/{test}: {why}"));
+                match status {
+                    None => problems.lock().unwrap().push(format!("{list}/{test}: still running after {} s", CARD_LIMIT.as_secs())),
+                    Some(s) if !s.success() => {
+                        let why = stderr.lines().chain(stdout.lines()).find(|l| l.contains("could not be set up")).unwrap_or("did not finish").to_string();
+                        problems.lock().unwrap().push(format!("{list}/{test}: {why}"));
+                    }
+                    Some(_) => {}
                 }
             });
         }

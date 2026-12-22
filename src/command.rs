@@ -46,6 +46,31 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
+/// Splits an entered line at its `;` into the commands it holds. A `;` inside double quotes or in a
+/// trailing `//` comment is part of its command. Empty commands are dropped.
+pub fn split_commands(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut escaped, mut boundary) = (0, false, false, true);
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '/' if !quoted && boundary && chars.peek().is_some_and(|&(_, n)| n == '/') => break,
+            ';' if !quoted => {
+                parts.push(&line[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        boundary = !quoted && c.is_whitespace();
+    }
+    parts.push(&line[start..]);
+    parts.retain(|p| !p.trim().is_empty());
+    parts
+}
+
 /// Writes a token so that tokenize reads it back unchanged
 pub fn quote(s: &str) -> String {
     let plain = !s.is_empty() && !s.contains("//") && !s.contains(|c: char| c.is_whitespace() || c == '"' || c == '\\');
@@ -122,5 +147,17 @@ mod tests {
         assert_eq!(quote("r_sky"), "r_sky");
         assert_eq!(quote(""), "\"\"");
         assert_eq!(quote("a b"), "\"a b\"");
+    }
+
+    #[test]
+    fn a_semicolon_splits_the_line_except_in_quotes_or_a_comment() {
+        assert_eq!(split_commands("fov 100; handling modern"), ["fov 100", " handling modern"]);
+        assert_eq!(split_commands(r#"say "a;b"; fov 100"#), [r#"say "a;b""#, " fov 100"]);
+        assert_eq!(split_commands(r#"say "a\";b"; x"#), [r#"say "a\";b""#, " x"]);
+        assert_eq!(split_commands("a;;b; ;"), ["a", "b"]);
+        assert_eq!(split_commands("fov 100 // note; not a command"), ["fov 100 // note; not a command"]);
+        assert_eq!(split_commands("a//b;c"), ["a//b", "c"]);
+        assert_eq!(split_commands("plain"), ["plain"]);
+        assert!(split_commands("  ").is_empty());
     }
 }

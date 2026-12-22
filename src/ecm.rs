@@ -126,7 +126,7 @@ pub struct Ecm {
 }
 
 pub fn read(path: &Path) -> Result<Ecm> {
-    let bytes = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let bytes = crate::gamedata::read(path).with_context(|| format!("could not read {}", path.display()))?;
     parse(&String::from_utf8_lossy(&bytes)).with_context(|| format!("{}", path.display()))
 }
 
@@ -156,10 +156,36 @@ impl Words {
     }
 }
 
+/// The model from every place of the search path that has one, as `gfcm::layered`: an explosion in more than one is as the
+/// most important has it, and a file that ends after its explosions leaves the charts of the files before it
+pub fn layered(files: &[Vec<u8>]) -> Option<Ecm> {
+    let mut all = Ecm { explosions: Vec::new(), stun: Vec::new(), kill: Vec::new() };
+    for file in files.iter().rev() {
+        let mut one = Ecm { explosions: Vec::new(), stun: Vec::new(), kill: Vec::new() };
+        let whole = parse_into(&String::from_utf8_lossy(file), &mut one);
+        for e in one.explosions {
+            match all.explosions.iter_mut().find(|b| b.name.eq_ignore_ascii_case(&e.name)) {
+                Some(b) => *b = e,
+                None => all.explosions.push(e),
+            }
+        }
+        if whole.is_ok() {
+            (all.stun, all.kill) = (one.stun, one.kill);
+        }
+    }
+    (!all.kill.is_empty()).then_some(all)
+}
+
 pub fn parse(text: &str) -> Result<Ecm> {
+    let mut all = Ecm { explosions: Vec::new(), stun: Vec::new(), kill: Vec::new() };
+    parse_into(text, &mut all)?;
+    Ok(all)
+}
+
+/// Reads the model `text` into `out`, which keeps the explosions read before an error
+fn parse_into(text: &str, out: &mut Ecm) -> Result<()> {
     let mut w = Words { words: crate::gfcm::words(text), at: 0 };
     w.word("BeginList")?;
-    let mut explosions = Vec::new();
     loop {
         let name = w.next()?.to_string();
         if name == "EndList" {
@@ -180,23 +206,23 @@ pub fn parse(text: &str) -> Result<Ecm> {
         } else {
             None
         };
-        explosions.push(Explosion { name, directional, visual, blast_radius, flash_radius, zone, back });
+        out.explosions.push(Explosion { name, directional, visual, blast_radius, flash_radius, zone, back });
     }
-    let stun = chart(&mut w, false, |s| match s.to_ascii_lowercase().as_str() {
+    out.stun = chart(&mut w, false, |s| match s.to_ascii_lowercase().as_str() {
         "no effect" => Some(Stun::Nothing),
         "stunned" => Some(Stun::Stunned),
         "dazed" => Some(Stun::Dazed),
         "wounded" => Some(Stun::Wounded),
         _ => None,
     })?;
-    let kill = chart(&mut w, true, |s| match s.to_ascii_lowercase().as_str() {
+    out.kill = chart(&mut w, true, |s| match s.to_ascii_lowercase().as_str() {
         "no effect" => Some(Effect::Nothing),
         "wounded" => Some(Effect::Wounded),
         "incapacitated" => Some(Effect::Incapacitated),
         "dead" => Some(Effect::Dead),
         _ => None,
     })?;
-    Ok(Ecm { explosions, stun, kill })
+    Ok(())
 }
 
 fn read_zone(w: &mut Words) -> Result<Zone> {
@@ -297,7 +323,9 @@ impl Ecm {
     }
 
     /// What a blast of `zone` does to something that is not a person, `meters` away: the
-    /// kill chart's damage for the energy there, none past the reach
+    /// kill chart's damage for the energy there, held to the chart, from the row whose energies,
+    /// from its least up to but not its most, hold it (the last such row); none at or past the
+    /// reach
     pub fn non_human_damage(&self, zone: &Zone, meters: f32) -> u32 {
         if meters >= zone.kill_range {
             return 0;
@@ -306,7 +334,7 @@ impl Ecm {
         let lowest = self.kill.iter().map(|r| r.min).fold(f32::INFINITY, f32::min);
         let highest = self.kill.iter().map(|r| r.max).fold(0.0, f32::max);
         let energy = energy.clamp(lowest, highest);
-        self.kill.iter().find(|r| (r.min..=r.max).contains(&energy)).map_or(0, |r| r.non_human)
+        self.kill.iter().rev().find(|r| r.min <= energy && energy < r.max).map_or(0, |r| r.non_human)
     }
 }
 
@@ -321,6 +349,60 @@ pub fn flash(zone: &Zone, meters: f32, toward: bool, clear: bool) -> Flash {
         Flash::Strong
     } else {
         Flash::Weak
+    }
+}
+
+/// Where a person stands against a flashbang's room (`flash_in_room`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlashPlace {
+    /// In the room it went off in, of this flash space
+    SameRoom(crate::map::FlashSpace),
+    /// In another room the flash reaches through the doorways within its range; `clear` is whether
+    /// nothing at all is in the way between the blast and the person
+    OtherRoom { clear: bool },
+}
+
+/// How a flash of `zone` takes a person `meters` from it as the original's does, who looks `toward`
+/// it (within half their field of view, 0.9 radians each side) or not.
+/// - In the room it went off in, the room's flash space decides, and no wall counts: in a small room
+///   everyone in it, strong within the stunned range and weak beyond; in an enclosed one, strong
+///   within the dazed range, weak within the stunned range, and beyond it weak for one who looks at
+///   it and nothing for one who does not; in an open one, only those within the stunned range, strong
+///   within the dazed range if they look at it and weak if not, weak beyond that if they look at it
+///   and nothing if not.
+/// - In another room, anything in the way is nothing; otherwise strong within the dazed range, weak
+///   within the stunned range, and looking does not matter.
+/// The ranges are the original's two steps, inclusive.
+pub fn flash_in_room(zone: &Zone, meters: f32, toward: bool, place: FlashPlace) -> Flash {
+    use crate::map::FlashSpace;
+    let (dazed, stunned) = (meters <= zone.dazed_range, meters <= zone.stunned_range);
+    match place {
+        FlashPlace::OtherRoom { clear } => match (clear, dazed, stunned) {
+            (false, _, _) => Flash::None,
+            (true, true, _) => Flash::Strong,
+            (true, false, true) => Flash::Weak,
+            _ => Flash::None,
+        },
+        FlashPlace::SameRoom(FlashSpace::Small) => if stunned { Flash::Strong } else { Flash::Weak },
+        FlashPlace::SameRoom(FlashSpace::Enclosed) => match (dazed, stunned, toward) {
+            (true, _, _) => Flash::Strong,
+            (false, true, _) | (false, false, true) => Flash::Weak,
+            _ => Flash::None,
+        },
+        FlashPlace::SameRoom(FlashSpace::Open) => match (dazed, stunned, toward) {
+            (true, _, true) => Flash::Strong,
+            (true, _, false) => Flash::Weak,
+            (false, true, true) => Flash::Weak,
+            _ => Flash::None,
+        },
+    }
+}
+
+/// The level an operative, a player or a teammate, takes of the level the flash gave: one less
+pub fn operative_level(level: Flash) -> Flash {
+    match level {
+        Flash::Strong => Flash::Weak,
+        _ => Flash::None,
     }
 }
 
@@ -371,6 +453,11 @@ impl Ecm {
     /// The game's model from `data/kit/ecm.txt`, or ours if it is not there
     pub fn load() -> Ecm {
         read(Path::new("data/kit/ecm.txt")).unwrap_or_else(|_| Ecm::fallback())
+    }
+
+    /// As `load`, from every `ecm.txt` of the search path (`layered`)
+    pub fn load_layers() -> Ecm {
+        layered(&crate::gamedata::read_every("data/kit/ecm.txt")).unwrap_or_else(Ecm::fallback)
     }
 }
 
@@ -518,6 +605,19 @@ EndChart
     }
 
     #[test]
+    fn a_mods_file_of_one_more_explosion_adds_to_the_games_and_leaves_its_charts() {
+        let game = FALLBACK.as_bytes().to_vec();
+        let list = &GRENADE[..GRENADE.find("BeginChart").unwrap_or(GRENADE.len())];
+        let more = list.replace("Grenade", "SGrenade").into_bytes();
+        assert!(parse(&String::from_utf8_lossy(&more)).is_err(), "by itself it is no model");
+        let (both, alone) = (layered(&[more.clone(), game]).expect("the game's charts are there"), Ecm::fallback());
+        let names: Vec<&str> = both.explosions.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Grenade", "Flashbang", "SGrenade", "Breaching Charge"], "its Flashbang takes the place of the game's");
+        assert_eq!((both.stun, both.kill), (alone.stun, alone.kill));
+        assert!(layered(&[more]).is_none());
+    }
+
+    #[test]
     fn reads_the_classes_with_their_zones_and_the_two_charts() {
         let e = inline();
         assert_eq!(e.explosions.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Grenade", "Flashbang", "Breaching Charge"]);
@@ -634,6 +734,55 @@ EndChart
         assert_eq!(flash(z, 12.9, true, true), Flash::Weak);
         assert_eq!(flash(z, 13.0, true, true), Flash::None);
         assert!(Flash::Strong > Flash::Weak && Flash::Weak > Flash::None);
+    }
+
+    // The original's table: the room's flash space, 3 m / 10 m / 20 m, facing and not
+    #[test]
+    fn the_flash_in_the_room_goes_by_its_flash_space() {
+        use crate::map::FlashSpace::{Enclosed, Open, Small};
+        let e = inline();
+        let z = &e.explosion("Flashbang").unwrap().zone;
+        let at = |space, m, toward| flash_in_room(z, m, toward, FlashPlace::SameRoom(space));
+        // Small: everyone in the room, facing or not, strong in range and weak beyond
+        for toward in [true, false] {
+            assert_eq!(at(Small, 3.0, toward), Flash::Strong);
+            assert_eq!(at(Small, 10.0, toward), Flash::Strong);
+            assert_eq!(at(Small, 20.0, toward), Flash::Weak);
+        }
+        // Enclosed: by range alone within the stunned range; past it, only one who looks at it
+        for toward in [true, false] {
+            assert_eq!(at(Enclosed, 3.0, toward), Flash::Strong);
+            assert_eq!(at(Enclosed, 10.0, toward), Flash::Weak);
+        }
+        assert_eq!(at(Enclosed, 20.0, true), Flash::Weak);
+        assert_eq!(at(Enclosed, 20.0, false), Flash::None);
+        // Open: facing matters; nothing beyond the stunned range
+        assert_eq!(at(Open, 3.0, true), Flash::Strong);
+        assert_eq!(at(Open, 3.0, false), Flash::Weak);
+        assert_eq!(at(Open, 10.0, true), Flash::Weak);
+        assert_eq!(at(Open, 10.0, false), Flash::None);
+        assert_eq!(at(Open, 20.0, true), Flash::None);
+        assert_eq!(at(Open, 20.0, false), Flash::None);
+        // The steps are inclusive and have no fall-off between
+        assert_eq!(at(Open, 5.0, true), Flash::Strong);
+        assert_eq!(at(Open, 4.99, true), at(Open, 0.5, true));
+    }
+
+    #[test]
+    fn the_flash_in_another_room_needs_nothing_in_the_way_and_ignores_looking() {
+        let e = inline();
+        let z = &e.explosion("Flashbang").unwrap().zone;
+        let other = |m, clear| flash_in_room(z, m, false, FlashPlace::OtherRoom { clear });
+        assert_eq!((other(3.0, true), other(10.0, true), other(20.0, true)), (Flash::Strong, Flash::Weak, Flash::None));
+        assert_eq!((other(3.0, false), other(10.0, false), other(20.0, false)), (Flash::None, Flash::None, Flash::None));
+        assert_eq!(flash_in_room(z, 3.0, true, FlashPlace::OtherRoom { clear: true }), Flash::Strong);
+    }
+
+    #[test]
+    fn an_operative_takes_one_level_less() {
+        assert_eq!(operative_level(Flash::Strong), Flash::Weak);
+        assert_eq!(operative_level(Flash::Weak), Flash::None);
+        assert_eq!(operative_level(Flash::None), Flash::None);
     }
 
     #[test]

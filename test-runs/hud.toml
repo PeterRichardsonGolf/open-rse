@@ -8,48 +8,52 @@ feature = "Modern HUD uniformity pass"
 
 [[test]]
 id = "rifle-and-chip"
-rev = 4
-title = "Weapon box: rifle, grenade in its own section"
-check = ["Five bullets (auto) at the left, rounds centred, thin line", "Right of it: flashbang glyph over the divider, x 3 below"]
+rev = 7
+title = "Weapon box: the rifle alone"
+check = ["Five bullets (auto) at the left, rounds and x mags centred", "Gun picture and name above the line; nothing at the right"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/weapon.rs"]
 level = "cl01"
 mission = "cl01_hrc"
-team = 3
+team = 0
 seed = 1
 card = "top-right"
 steps = ["god on", "wait 1"]
 
 [[test]]
 id = "reload"
-rev = 1
+rev = 2
 title = "Reloading: RELOAD where the rounds were"
 check = ["RELOAD in place of the big number, magazines dimmed", "No fire mode while it reloads"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/weapon.rs"]
 level = "cl01"
 mission = "cl01_hrc"
-team = 3
+team = 0
 seed = 1
 card = "top-right"
 steps = ["god on", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "console reload", "wait 0.4"]
 
 [[test]]
 id = "low-ammo"
-rev = 2
+rev = 3
 title = "Low ammo: the rounds turn red and say LOW"
 check = ["The rounds are orange-red with fewer than 3 left", "LOW stands in the box; the fire mode stays as bullets"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/weapon.rs"]
 level = "cl01"
 mission = "cl01_hrc"
-team = 3
+team = 0
 seed = 1
 card = "top-right"
 steps = ["god on", "key MOUSE1 down", "wait 2.25", "key MOUSE1 up", "wait 0.3"]
 
 [[test]]
 id = "crouch-and-lean"
-rev = 3
+rev = 4
 title = "Crouched: the operator box's figure kneels"
 check = ["Top left box: the crouched figure left of your health dot", "The bottom middle box stays empty: it shows actions only"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/sim/peek.rs"]
 level = "cl01"
 mission = "cl01_hrc"
-team = 3
+team = 0
 seed = 1
 card = "top-right"
 free_play = true
@@ -60,6 +64,7 @@ id = "run-stands-up-from-lean"
 rev = 2
 title = "Running puts a toggled lean back to centre (pad)"
 check = ["Aim ({key:+walk}), click L3: lean; it stays", "Run (hold {key:+speed} with LT up): you stand up, stay up", "Aim and click L3 again: you lean again"]
+covers = ["src/pad_input.rs", "src/sim/peek.rs", "src/input.rs", "src/hud_modern.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -73,6 +78,7 @@ id = "teammate-down"
 rev = 1
 title = "A teammate down, shown by shape as well as colour"
 check = ["The top right row has two dots, one struck through", "Your own dot is at the top left, not in the row"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 3
@@ -85,6 +91,7 @@ id = "three-plan-teams"
 rev = 2
 title = "Three other teams stacked at the bottom right"
 check = ["Red box on top, then green, then gold, each in its colour", "Each box: name, dots, then its state, centred"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/hud_layout.rs"]
 level = "cl01"
 plan_teams = true
 seed = 1
@@ -96,9 +103,10 @@ steps = ["terrorists none", "wait 4", "down 1", "wait 0.5"]
 
 [[test]]
 id = "wp-dot-and-word"
-rev = 1
+rev = 2
 title = "Waypoint on the way: a dot, its word and distance"
 check = ["A white dot on the next plan point, WAIT ALPHA over it", "The distance under it (1m); no caption mid-screen"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/sim/squad.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 plan_teams = true
@@ -108,9 +116,10 @@ steps = ["terrorists none", "god on", "pos 25912.3,33340,34340 180", "wait 1.5"]
 
 [[test]]
 id = "wp-caption-on-point"
-rev = 1
+rev = 2
 title = "On the point the word moves to the caption"
 check = ["WAIT - ALPHA shows under the crosshair", "The arrow (point is under you) keeps only its distance"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/sim/squad.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 plan_teams = true
@@ -123,6 +132,7 @@ id = "wp-code-clears"
 rev = 1
 title = "The go code ends the wait: the point moves on"
 check = ["After {key:gocode a}: GO CODE ALPHA replaces the caption", "A Go code: ALPHA line shows at the top; the point moves on"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/sim/squad.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 plan_teams = true
@@ -132,9 +142,10 @@ steps = ["terrorists none", "god on", "pos 25912.3,33340,34340 180", "wait 1", "
 
 [[test]]
 id = "wp-arrow"
-rev = 1
+rev = 2
 title = "Off screen: an arrow at the edge of the view"
 check = ["An arrow on the oval toward the point, same white face", "Its distance under it; it turns as you turn"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/sim/squad.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 plan_teams = true
@@ -147,6 +158,7 @@ id = "wp-off"
 rev = 1
 title = "Waypoints off: no dot, no arrow"
 check = ["With hud_waypoints 0 nothing is drawn for the plan point", "The boxes and messages are as they were"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/sim/squad.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 plan_teams = true
@@ -156,24 +168,26 @@ steps = ["terrorists none", "god on", "console hud_waypoints 0", "pos 25912.3,33
 
 [[test]]
 id = "stance-stand"
-rev = 1
+rev = 2
 title = "Standing: the operator box's figure"
 check = ["Top left box: the standing figure, rifle held across", "The figure's frame is the same for all three stances"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/hud_mask.rs"]
 level = "cl01"
 mission = "cl01_hrc"
-team = 3
+team = 0
 seed = 1
 card = "top-right"
 steps = ["god on", "wait 1"]
 
 [[test]]
 id = "stance-prone"
-rev = 1
+rev = 2
 title = "Prone: the operator box's figure lies down"
 check = ["Top left box: the prone figure (shown by hud_stance)", "Same size and ground line as standing"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/hud_mask.rs"]
 level = "cl01"
 mission = "cl01_hrc"
-team = 3
+team = 0
 seed = 1
 card = "top-right"
 steps = ["god on", "console hud_stance prone", "wait 1"]
@@ -183,6 +197,7 @@ id = "status-after-hostage-dies"
 rev = 1
 title = "A hostage dies: a message stacks at the top"
 check = ["Find a hostage and shoot them: A hostage has died", "It shows at the top centre, never mid-screen"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/events.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -192,22 +207,25 @@ card = "bottom-right"
 
 [[test]]
 id = "status-everyone-down"
-rev = 1
+rev = 4
 title = "Everyone down: the message at the top centre"
-check = ["Killed by a terrorist shows at the top centre", "Nothing is drawn mid-screen"]
+check = ["Killed by a terrorist shows at the top centre", "Only the kill feed at the left; nothing mid-screen", "Calls and messages when operatives fall is on"]
+covers = ["src/hud_modern.rs", "src/overlay.rs", "src/events.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 2
+hurt = true
 seed = 1
 card = "bottom-right"
-steps = ["terrorists none", "down 1", "down 2", "down me", "wait 1.5"]
-expect = ["members_alive 0"]
+steps = ["terrorists none", "console sp_feed 1", "down 1", "down 2", "down me", "wait 1.5"]
+expect = ["members_alive 0", "caption killed by a terrorist"]
 
 [[test]]
 id = "boxes-on"
 rev = 1
 title = "Coloured boxes: your blocks in your team's colour"
 check = ["Top left, top right and bottom left boxes are blue", "See-through, a thin light line round each"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 plan_teams = true
@@ -217,9 +235,10 @@ steps = ["terrorists none", "god on", "wait 3"]
 
 [[test]]
 id = "boxes-off"
-rev = 1
+rev = 2
 title = "Boxes off: the bare text and pictures"
-check = ["With hud_panels 0 there are no boxes at all", "Text and pictures stand as they did before the boxes"]
+check = ["With hud_panels 0 there are no boxes at all", "Name, class and teams in the boxed type; mode as bullets"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/hud_layout.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 plan_teams = true
@@ -232,6 +251,7 @@ id = "context-ladder"
 rev = 1
 title = "At a ladder's foot the bottom box shows a ladder"
 check = ["White ladder icon in the bottom middle box", "Walk away and the box is gone"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/ladder.rs"]
 level = "cl01"
 team = 0
 seed = 1
@@ -240,12 +260,13 @@ steps = ["terrorists none", "pos 24407,32668,33845 180", "wait 1"]
 
 [[test]]
 id = "grenade-in-hand"
-rev = 1
+rev = 4
 title = "A grenade in hand: its name, count and picture"
-check = ["Weapon box shows the grenade where the gun was", "Top left box and the rest are unchanged"]
+check = ["Weapon box: the grenade where the gun was, count as x 3", "Nothing at the right of the box"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/grenade.rs"]
 level = "cl01"
 mission = "cl01_hrc"
-team = 3
+team = 0
 seed = 1
 card = "top-right"
 steps = ["god on", "console gear flash", "wait 0.5", "key 3 down", "wait 0.1", "key 3 up", "wait 1"]
@@ -255,6 +276,7 @@ id = "context-ladder-boxes-off"
 rev = 1
 title = "Boxes off: the ladder icon stays in its box"
 check = ["With hud_panels 0 the bottom middle box shows the ladder", "Away from any action the box is not drawn at all"]
+covers = ["src/hud_modern.rs", "src/modern_draw.rs", "src/overlay.rs", "src/ladder.rs"]
 level = "cl01"
 team = 0
 seed = 1

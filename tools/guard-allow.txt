@@ -20,3 +20,20 @@ tests/host.rs:0.0.0.0  # bind-any address for a local UDP socket
 scripts/team-test.sh:--host your  # prose: the --host flag followed by an English word
 scripts/team-test.sh:--host needs  # prose: the --host flag followed by an English word
 src/bin/rrlab.rs:hits(&f.lan)  # a struct field named lan, not a host name
+src/exe_tables.rs:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/exe_tables.rs:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/gamedata.rs:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/gamespec.rs:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/gamespec.rs:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/launcher/library.rs:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/launcher/library.rs:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/shell/layout.rs:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
+tools/exe_tables.py:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
+tools/test_exe_tables.py:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
+tools/test_exe_tables.py:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/launcher/favourites.rs:unread file  # a file that could not be read, not a tracing note
+src/launcher/flow.rs:unread table  # a file that could not be read, not a tracing note
+src/testrun.rs:&[l]  # a slice holding a variable named l, not a confidence tag
+tools/guard-allow.txt:the owner allowed the names  # the lines above name the program files they allow
+tools/guard-allow.txt:not a tracing note  # the lines above hold the words they allow
+tools/guard-allow.txt:not a confidence tag  # the line above holds the slice it allows

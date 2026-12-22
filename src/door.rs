@@ -3,24 +3,77 @@
 //! A MAP lists each door twice: as a dynamic object (`RepeatableTouchplate`, with the
 //! transform that places it, how it moves and its sounds) and as a small slab in the geometry
 //! list, in the door's own space. The slab is the door leaf: a swinging door extends along
-//! its local +z from the hinge at the origin, a sliding one along its local -x. Many doors
-//! share one model, each with its own transform.
+//! its local +z from the hinge at the origin. Many doors share one model, each with its own
+//! transform.
 //!
-//! How the numbers read, checked against rm11 (swinging) and rm02 (swinging and sliding):
-//! - `oneTimeRotation`: the second value of `direction` is the angle the door turns, in
-//!   radians, and its sign picks the way; the first is twice that, which is the turning
-//!   speed that makes every door take half a second. The hinge is the leaf's local axis
-//!   that points up in the world. That is Y for most doors, but 25 doors (rm05, rm06, rm08,
-//!   rm10, rm12, rm17) have their model turned on its side, with X up, and the leaf then
-//!   extends along local -z from a hinge on X. Nothing in the record names the hinge.
-//! - `oneTimeTranslation`: the second value is how far the door slides and the first the
-//!   speed in units a second (150 for 115 units, about 0.77 s). The last value and
-//!   `velocity` make a world X/Z direction (1,0), (0,1), (-1,0) or (0,-1) that says which
-//!   way along the door it goes.
+//! After the animation type, a door's record holds five numbers: a speed, an amount, and a
+//! direction (x, y, z). The map reader names them `direction.x`, `direction.y`, then
+//! `direction.z`, `distance` and `velocity`.
+//! - `oneTimeRotation`: the amount is the angle the door turns, in radians, and its sign picks
+//!   the way; the speed is twice that, which makes every door take half a second. The
+//!   direction is the axis it turns about, straight up or down for every door shipped. The
+//!   hinge is the leaf's local axis that points up in the world. That is Y for most doors, but
+//!   25 doors (rm05, rm06, rm08, rm10, rm12, rm17) have their model turned on its side, with X
+//!   up, and the leaf then extends along local -z from a hinge on X.
+//! - `oneTimeTranslation`: the door slides by the amount, at the speed in units a second (150
+//!   for 115 units, about 0.77 s), along the direction, which is in the world and not turned
+//!   with the door's model. rm02's doors slide along their own width (local x), BT02's shoji
+//!   panels in room 415 along local z, and cl16's blast doors rise straight up.
 
 use crate::map::{self, DynamicObjectKind, Map};
 
+/// Bit of a door record's flags that marks an automatic door driven by touchplates
+pub const AUTO_FLAG: u32 = 0x4;
+/// Bit of a door record's flags that starts the door locked
+pub const LOCKED_FLAG: u32 = 0x8;
+/// Base seconds to pick a locked door (for Electronics 100 without a lockpick kit)
+pub const PICK_SECONDS: f32 = 4.0;
+
+/// Seconds to pick a locked door for `electronics` skill (out of 100) and whether a lockpick kit
+/// is carried (in hand or not): `4.0 * 100 / electronics`, halved when carrying a lockpick kit
+pub fn pick_seconds(electronics: f32, has_kit: bool) -> f32 {
+    let base = PICK_SECONDS * 100.0 / electronics.max(1.0);
+    if has_kit { base * 0.5 } else { base }
+}
+
+/// What a door makes when its record's sound is "NONE", and what it makes on use when locked and
+/// when its lock is picked (the record holds no locked sound; the open and close names are its two)
+pub const OPEN_SOUND: &str = "E_DWODOP.wav";
+pub const CLOSE_SOUND: &str = "E_DWODCL.wav";
+pub const LOCKED_SOUND: &str = "E_DLCKW.wav";
+pub const UNLOCK_SOUND: &str = "E_DLCKDB.wav";
+
+/// The sound a door's record names for opening (`opening`) or closing, with "NONE" the wooden
+/// door's; None for a sound that is empty
+pub fn sound_named(name: &str, opening: bool) -> Option<String> {
+    sound_named_for(name, opening, false)
+}
+
+/// The sound a door's record names for opening (`opening`) or closing: "NONE" stays silent for
+/// automatic doors (`auto`), and falls back to the wooden door's sound for manual doors
+pub fn sound_named_for(name: &str, opening: bool, auto: bool) -> Option<String> {
+    if name.is_empty() {
+        None
+    } else if name.eq_ignore_ascii_case("none") {
+        (!auto).then(|| if opening { OPEN_SOUND } else { CLOSE_SOUND }.to_string())
+    } else {
+        Some(name.to_string())
+    }
+}
+
 type V3 = [f32; 3];
+
+/// `v` turned `angle` radians about the unit `axis` (right-handed, as the swing is)
+fn turned(v: V3, axis: V3, angle: f32) -> V3 {
+    // A record with no axis turns nothing
+    if axis == [0.0; 3] {
+        return v;
+    }
+    let (s, c) = angle.sin_cos();
+    let d = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+    let x = [axis[1] * v[2] - axis[2] * v[1], axis[2] * v[0] - axis[0] * v[2], axis[0] * v[1] - axis[1] * v[0]];
+    std::array::from_fn(|i| v[i] * c + x[i] * s + axis[i] * d * (1.0 - c))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motion {
@@ -29,6 +82,123 @@ pub enum Motion {
     Swing { angle: f32 },
     /// Slides along this unit direction, in the world, by this distance
     Slide { dir: V3, distance: f32 },
+    /// Turns about this unit axis, in the world, through the leaf's own origin, by `amount`
+    /// radians (signed) when fully open: the oscillating rotation
+    Spin { axis: V3, amount: f32 },
+    /// Turns about this unit axis, in the world, through the leaf's own origin, by the angle the
+    /// state keeps (`DoorState::open` is then radians, not a share): the looping rotation
+    Loop { axis: V3 },
+}
+
+/// A full turn as the original's looping rotation wraps it
+pub const TURN: f32 = 6.2831855;
+
+/// The animation type a record's word names (the original's compares are exact and case-sensitive:
+/// any other word, "none" and "NONE" too, is no type and never moves)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimType {
+    None,
+    OneTimeRotation,
+    OneTimeTranslation,
+    OscilateRotation,
+    OscilateTranslation,
+    LoopRotation,
+}
+
+impl AnimType {
+    pub fn of(word: &str) -> AnimType {
+        match word {
+            "oneTimeRotation" => AnimType::OneTimeRotation,
+            "oneTimeTranslation" => AnimType::OneTimeTranslation,
+            "oscilateRotation" => AnimType::OscilateRotation,
+            "oscilateTranslation" => AnimType::OscilateTranslation,
+            "loopRotation" => AnimType::LoopRotation,
+            _ => AnimType::None,
+        }
+    }
+}
+
+/// What a door or animated object keeps doing after it starts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeat {
+    /// Goes once from 0 to its amount and stops there (an animated object of the one-time types;
+    /// a door of those types has no `Anim`)
+    Once,
+    /// Swings or slides between 0 and its amount for ever, turning round at each end
+    Oscillate,
+    /// Turns round and round
+    Loop,
+}
+
+/// The animations a door record or an animated object has beyond a plain door's: the repeating
+/// types (3, 4 and 5) and, for an animated object only, the one-time types (1 and 2)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anim {
+    pub repeat: Repeat,
+    /// The record's speed: units a second, or radians a second
+    pub speed: f32,
+    /// The record's amount: how far it goes (a looping rotation has no use for it but one test)
+    pub amount: f32,
+    /// An animated object (the record's section 15) and not a door: it starts going forward, a
+    /// toggle (a plate, never a use) starts and stops it and keeps its direction, and nothing
+    /// blocks it; a door starts going back, and a toggle reverses it and never stops it
+    pub object: bool,
+    /// The record's flag word has bit 0x2: it is moving from the start of the mission
+    pub at_start: bool,
+}
+
+/// Bit of a record's flags that has the object moving from the start
+pub const MOVING_FLAG: u32 = 0x2;
+
+/// What a door's leaf is to a ray (a bullet, a grenade's flight, a terrorist's eye line): its
+/// record's 3D collision type
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RayBody {
+    /// "box": the leaf stops rays whatever its texture says
+    Box,
+    /// "polygon": each face of the leaf, which lets through what its texture lets through
+    /// (`gunpass`, `grenadepass` in the texture properties)
+    Polygon,
+    /// Anything else ("none"): no body for rays at all; bullets and sight go through
+    None,
+}
+
+impl RayBody {
+    /// The kind a door record's 3D collision type names
+    pub fn of(collision_type_3d: &str) -> Self {
+        match collision_type_3d.to_ascii_lowercase().as_str() {
+            "box" => RayBody::Box,
+            "polygon" => RayBody::Polygon,
+            _ => RayBody::None,
+        }
+    }
+}
+
+/// How hard a door's leaf is for a bullet to go through, by its record's penetration type, as the
+/// original game gives it: thin hollow wood the least, thick solid metal the most, any other type
+/// (and "NONE") nothing. A bullet goes through when its energy is more than this times its
+/// ammunition's door number (`gfcm::Ammo::penetration`). The names are matched in any case (the
+/// game's levels spell them one way; whether the original minds the case is not known).
+pub fn resistance(penetration_type: &str) -> f32 {
+    match penetration_type.to_ascii_lowercase().as_str() {
+        "hollowthinwood" => 300.0,
+        "solidthinwood" => 400.0,
+        "hollowthickwood" => 325.0,
+        "solidthickwood" => 500.0,
+        "hollowthinmetal" => 400.0,
+        "solidthinmetal" => 700.0,
+        "hollowthickmetal" => 800.0,
+        "solidthickmetal" => 1000.0,
+        _ => 0.0,
+    }
+}
+
+/// What a bullet with `energy` left where it strikes a leaf of `resistance` keeps going on through
+/// it, for ammunition whose door number is `factor`: none when the door stops it. The energy is
+/// what the bullet has after the distance it flew (`gfcm::Gunfire::energy_from`).
+pub fn pierces(energy: f32, resistance: f32, factor: f32) -> Option<f32> {
+    let left = energy - resistance * factor;
+    (left > 0.0).then_some(left)
 }
 
 #[derive(Clone, Debug)]
@@ -52,13 +222,61 @@ pub struct Door {
     pub rooms: Vec<u32>,
     /// The middle of the leaf in the door's own space
     pub center_local: V3,
+    /// The local axis across the leaf's thickness. Ours: taken as its model's thinnest side (how the
+    /// original finds a leaf's face, if it needs one, is not known)
+    pub thin_axis: usize,
+    /// What the leaf is to rays (its record's 3D collision type)
+    pub ray_body: RayBody,
+    /// How hard the leaf is to shoot through (its record's penetration type, see `resistance`)
+    pub resistance: f32,
+    /// The objects the record names to move with the leaf (a glass door's glass), as indices into
+    /// the geometry list
+    pub attachments: Vec<usize>,
+    /// Whether the map's door record carries the locked flag (0x8)
+    pub start_locked: bool,
+    /// Whether the map's door record carries the automatic-door flag (0x4)
+    pub auto: bool,
+    /// Set for the repeating types: oscillating (3, 4) or looping (5). None for a one-time door.
+    pub anim: Option<Anim>,
+    /// The sound an animated object plays looping at its place from the start of the mission (the
+    /// record's fourth sound name, when it is not "NONE"); empty for none, and for every door
+    pub loop_sound: String,
 }
 
 impl Door {
+    /// Whether this is an automatic leaf, such as RM15's `420_adoorsealed03`, which starts shut.
+    /// Recordings of versions 61 and 62 kept it shut; from version 63 it opens as any door does
+    pub fn sealed(&self) -> bool {
+        self.name.to_ascii_lowercase().contains("adoorsealed")
+    }
+
     /// Which local axis (0 for X, 1 for Y) is the hinge of a swinging door: the one that
     /// points up in the world
     pub fn hinge(&self) -> usize {
         if self.axes[0][1].abs() > self.axes[1][1].abs() { 0 } else { 1 }
+    }
+
+    /// The leaf's face direction in the world with the door closed: across its thickness. A swinging
+    /// leaf spans its hinge and local z, so it faces along the other of x and y. A sliding one, ours:
+    /// across its model's thinnest side (`thin_axis`); the original's rule is not known.
+    pub fn normal(&self) -> V3 {
+        match self.motion {
+            Motion::Slide { .. } | Motion::Spin { .. } | Motion::Loop { .. } => self.axes[self.thin_axis],
+            Motion::Swing { .. } => self.axes[1 - self.hinge()],
+        }
+    }
+
+    /// The local axis the leaf runs along, across its doorway: a swinging leaf's local z, out from
+    /// its hinge. A sliding leaf, ours: the side of its model that is neither up nor its thickness
+    /// (`thin_axis`); the original's rule is not known.
+    pub fn run_axis(&self) -> usize {
+        match self.motion {
+            Motion::Swing { .. } => 2,
+            Motion::Slide { .. } | Motion::Spin { .. } | Motion::Loop { .. } => {
+                let up = (0..3).max_by(|&a, &b| self.axes[a][1].abs().total_cmp(&self.axes[b][1].abs())).unwrap_or(1);
+                (0..3).find(|&k| k != up && k != self.thin_axis).unwrap_or(0)
+            }
+        }
     }
 
     /// A point of the door's own space in the world, with the door `open` of the way (0 to 1)
@@ -77,9 +295,16 @@ impl Door {
             Motion::Slide { dir, distance } => {
                 shift = [dir[0] * distance * open, dir[1] * distance * open, dir[2] * distance * open];
             }
+            Motion::Spin { .. } | Motion::Loop { .. } => {}
         }
         let [ax, ay, az] = self.axes;
-        std::array::from_fn(|i| self.origin[i] + ax[i] * x + ay[i] * y + az[i] * z + shift[i])
+        let mut at: V3 = std::array::from_fn(|i| ax[i] * x + ay[i] * y + az[i] * z);
+        match self.motion {
+            Motion::Spin { axis, amount } => at = turned(at, axis, amount * open),
+            Motion::Loop { axis } => at = turned(at, axis, open),
+            _ => {}
+        }
+        std::array::from_fn(|i| self.origin[i] + at[i] + shift[i])
     }
 
     /// The point of the door's own space that `place` puts at `p` in the world with the door
@@ -87,9 +312,14 @@ impl Door {
     pub fn unplace(&self, p: V3, open: f32) -> V3 {
         let shift = match self.motion {
             Motion::Slide { dir, distance } => [dir[0] * distance * open, dir[1] * distance * open, dir[2] * distance * open],
-            Motion::Swing { .. } => [0.0; 3],
+            Motion::Swing { .. } | Motion::Spin { .. } | Motion::Loop { .. } => [0.0; 3],
         };
-        let q: V3 = std::array::from_fn(|i| p[i] - self.origin[i] - shift[i]);
+        let mut q: V3 = std::array::from_fn(|i| p[i] - self.origin[i] - shift[i]);
+        match self.motion {
+            Motion::Spin { axis, amount } => q = turned(q, axis, -amount * open),
+            Motion::Loop { axis } => q = turned(q, axis, -open),
+            _ => {}
+        }
         let along = |a: V3| (q[0] * a[0] + q[1] * a[1] + q[2] * a[2]) / (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).max(1e-9);
         let [ax, ay, az] = self.axes;
         let (mut x, mut y, mut z) = (along(ax), along(ay), along(az));
@@ -122,13 +352,25 @@ impl Door {
     }
 }
 
+/// Whether a door record's animation type gives the door a motion (`doors` makes no door of any other)
+pub fn moves_by(animation_type: &str) -> bool {
+    AnimType::of(animation_type) != AnimType::None
+}
+
 /// Every door in the level
 pub fn doors(level: &Map) -> Vec<Door> {
     let mut out: Vec<Door> = Vec::new();
     // For each door, the opening its closed leaf stands in, if any
     let mut openings: Vec<Option<usize>> = Vec::new();
     for d in &level.dynamic_objects.dynamic_objects {
-        let DynamicObjectKind::RepeatableTouchplate { animation_type, direction, name2, name3, .. } = &d.kind else { continue };
+        // A door (section 16), or an animated object (section 15) of any type, which has no open or close sounds
+        let (common, names, animation_type, direction, distance, velocity, name2, name3, object) = match &d.kind {
+            DynamicObjectKind::RepeatableTouchplate { common, names, animation_type, direction, distance, velocity, name2, name3, .. } => (common, names, animation_type, direction, distance, velocity, name2.clone(), name3.clone(), false),
+            DynamicObjectKind::Animation { common, names, animation_type, direction, distance, velocity, .. }
+                if AnimType::of(animation_type) != AnimType::None =>
+                (common, names, animation_type, direction, distance, velocity, String::new(), String::new(), true),
+            _ => continue,
+        };
         let Some(model_index) = level.geometries.objects.iter().position(|o| o.name.eq_ignore_ascii_case(&d.name)) else { continue };
         let tm = &d.tm;
         let axes = [
@@ -137,23 +379,48 @@ pub fn doors(level: &Map) -> Vec<Door> {
             [tm.z_axis.x, tm.z_axis.y, tm.z_axis.z],
         ];
         let origin = [tm.position.x, tm.position.y, tm.position.z];
+        // The record's last three numbers, made a unit vector (none if it has no length)
+        let way = [direction.z, *distance, *velocity];
+        let len = (way[0] * way[0] + way[1] * way[1] + way[2] * way[2]).sqrt();
+        let unit = if len > 1e-6 { [way[0] / len, way[1] / len, way[2] / len] } else { [0.0; 3] };
+        let (speed, amount) = (direction.x, direction.y);
+        let mut anim = None;
 
-        let (motion, seconds) = match animation_type.as_str() {
-            "oneTimeRotation" => {
+        let (motion, seconds) = match AnimType::of(animation_type) {
+            // A one-time object goes once, 0 to its amount, about its world axis or along its
+            // world direction, as the repeating ones; a one-time door swings about its hinge
+            kind @ (AnimType::OneTimeRotation | AnimType::OneTimeTranslation) if object => {
+                anim = Some(Anim { repeat: Repeat::Once, speed, amount, object, at_start: common.unknown1 & MOVING_FLAG != 0 });
+                let seconds = if speed > 0.0 { amount.abs() / speed } else { 0.0 };
+                if kind == AnimType::OneTimeRotation {
+                    (Motion::Spin { axis: unit, amount }, seconds)
+                } else {
+                    (Motion::Slide { dir: unit, distance: amount }, seconds)
+                }
+            }
+            AnimType::OneTimeRotation => {
                 let angle = direction.y;
                 let speed = direction.x.abs();
                 (Motion::Swing { angle }, if speed > 1e-3 { angle.abs() / speed } else { 0.5 })
             }
-            "oneTimeTranslation" => {
-                // Slides along its own width, the way round given by the world X/Z pair
-                let toward = [direction.z, 0.0, if let DynamicObjectKind::RepeatableTouchplate { velocity, .. } = &d.kind { *velocity } else { 0.0 }];
-                let along = axes[0];
-                let sign = if toward[0] * along[0] + toward[2] * along[2] < 0.0 { -1.0 } else { 1.0 };
-                let distance = direction.y;
+            AnimType::OneTimeTranslation => {
+                // The direction is in the world; a record with none does not move
+                let amount = direction.y;
                 let speed = direction.x.abs();
-                (Motion::Slide { dir: [along[0] * sign, along[1] * sign, along[2] * sign], distance }, if speed > 1e-3 { distance / speed } else { 0.8 })
+                (Motion::Slide { dir: unit, distance: amount }, if speed > 1e-3 { amount.abs() / speed } else { 0.8 })
             }
-            _ => continue,
+            kind @ (AnimType::OscilateRotation | AnimType::OscilateTranslation | AnimType::LoopRotation) => {
+                let repeat = if kind == AnimType::LoopRotation { Repeat::Loop } else { Repeat::Oscillate };
+                anim = Some(Anim { repeat, speed, amount, object, at_start: common.unknown1 & MOVING_FLAG != 0 });
+                let seconds = if speed > 0.0 { amount.abs() / speed } else { 0.0 };
+                match kind {
+                    AnimType::OscilateRotation => (Motion::Spin { axis: unit, amount }, seconds),
+                    AnimType::OscilateTranslation => (Motion::Slide { dir: unit, distance: amount }, seconds),
+                    _ => (Motion::Loop { axis: unit }, 0.0),
+                }
+            }
+            // Any other word matches no type: the record never moves, and no door is made of it
+            AnimType::None => continue,
         };
 
         let mut door = Door {
@@ -164,16 +431,27 @@ pub fn doors(level: &Map) -> Vec<Door> {
             axes,
             motion,
             seconds,
-            open_sound: name2.clone(),
-            close_sound: name3.clone(),
+            open_sound: name2,
+            close_sound: name3,
             portal: None,
             rooms: map::object_room(&d.section_name).into_iter().collect(),
             center_local: [0.0; 3],
+            thin_axis: 2,
+            ray_body: RayBody::of(&common.collision_type_3d),
+            resistance: resistance(&common.penetration_type),
+            // (the record's list of object names after its debris models: the reader calls it `names`)
+            attachments: names.iter().filter_map(|a| level.geometries.objects.iter().position(|o| o.name.eq_ignore_ascii_case(a))).collect(),
+            start_locked: common.unknown1 & LOCKED_FLAG != 0,
+            auto: common.unknown1 & AUTO_FLAG != 0,
+            anim,
+            // An object's loop sound is its record's fourth name; a door's is not played (the open
+            // question in the notes)
+            loop_sound: if object && !common.sounds[3].is_empty() && !common.sounds[3].eq_ignore_ascii_case("none") { common.sounds[3].clone() } else { String::new() },
         };
 
         // The portal in the doorway is the one the closed leaf stands in: its middle near the
         // opening's (a pair of leaves sharing a doorway is matched below)
-        door.center_local = leaf_center(level, &door);
+        (door.center_local, door.thin_axis) = leaf_center(level, &door);
         let center = door.center(0.0);
         let middle = |p: &map::Portal| {
             let n = p.coordinates.len().max(1) as f32;
@@ -187,7 +465,9 @@ pub fn doors(level: &Map) -> Vec<Door> {
         let nearest = level.portals.portals.iter().enumerate()
             .map(|(i, p)| (i, dist(middle(p))))
             .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((i, _)) = nearest.filter(|&(_, d)| d <= PORTAL_MATCH) {
+        // A repeating animation is no doorway's leaf: it fills no portal, shut or open
+        let repeating = door.anim.is_some();
+        if let Some((i, _)) = nearest.filter(|&(_, d)| d <= PORTAL_MATCH && !repeating) {
             let p = &level.portals.portals[i];
             door.portal = Some(i);
             door.rooms = vec![p.room, p.opposite_room];
@@ -199,7 +479,7 @@ pub fn doors(level: &Map) -> Vec<Door> {
             .map(|(i, p)| (i, dist(middle(p))))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i);
-        openings.push(within);
+        openings.push(within.filter(|_| !repeating));
     }
     // A pair of leaves that share a doorway (cl01's balcony doors) each fill half of it, their
     // middles off the opening's: two or more leaves standing in the same opening are in it. A
@@ -212,6 +492,96 @@ pub fn doors(level: &Map) -> Vec<Door> {
             out[k].portal = Some(i);
             out[k].rooms = vec![p.room, p.opposite_room];
         }
+    }
+    out
+}
+
+/// Which actors trigger a MAP touchplate, chosen from its record name
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchFilter {
+    /// Any human actor (operatives, terrorists, hostages)
+    All,
+    /// Operatives only (record name contains "team")
+    Team,
+    /// Vehicles only (record name contains "vehicle")
+    Vehicle,
+}
+
+/// A press-and-release floor trigger from a MAP's object list that toggles attached doors
+#[derive(Clone, Debug, PartialEq)]
+pub struct Touchplate {
+    pub name: String,
+    pub origin: V3,
+    pub axes: [V3; 3],
+    /// Component-wise normalized local-space bounds
+    pub min: V3,
+    pub max: V3,
+    pub filter: TouchFilter,
+    /// Indices into `doors(level)` driven by this plate
+    pub doors: Vec<usize>,
+}
+
+impl Touchplate {
+    /// Actor filter chosen from a touchplate's record name
+    pub fn filter_for(name: &str) -> TouchFilter {
+        if name.contains("team") {
+            TouchFilter::Team
+        } else if name.contains("vehicle") {
+            TouchFilter::Vehicle
+        } else {
+            TouchFilter::All
+        }
+    }
+
+    /// World point `p` transformed into the plate's local space
+    pub fn to_local(&self, p: V3) -> V3 {
+        let d = [p[0] - self.origin[0], p[1] - self.origin[1], p[2] - self.origin[2]];
+        std::array::from_fn(|k| {
+            let a = self.axes[k];
+            d[0] * a[0] + d[1] * a[1] + d[2] * a[2]
+        })
+    }
+
+    /// Whether an actor with `feet` and `eye` in world space occupies this touchplate:
+    /// half-open X/Z containment on feet in local space, and vertical interval overlap on `[feet.y, eye.y]`
+    pub fn contains_actor(&self, feet: V3, eye: V3) -> bool {
+        let fl = self.to_local(feet);
+        if fl[0] < self.min[0] || fl[0] >= self.max[0] || fl[2] < self.min[2] || fl[2] >= self.max[2] {
+            return false;
+        }
+        let el = self.to_local(eye);
+        (self.min[1] <= fl[1] || self.min[1] <= el[1]) && (fl[1] <= self.max[1] || el[1] <= self.max[1])
+    }
+}
+
+/// Every touchplate in the level, with attachment names resolved to indices in `doors`
+pub fn touchplates(level: &Map, doors: &[Door]) -> Vec<Touchplate> {
+    let mut out = Vec::new();
+    for d in &level.dynamic_objects.dynamic_objects {
+        let DynamicObjectKind::Touchplate { coordinates: c, attachments, .. } = &d.kind else { continue };
+        let tm = &d.tm;
+        let axes = [
+            [tm.x_axis.x, tm.x_axis.y, tm.x_axis.z],
+            [tm.y_axis.x, tm.y_axis.y, tm.y_axis.z],
+            [tm.z_axis.x, tm.z_axis.y, tm.z_axis.z],
+        ];
+        let origin = [tm.position.x, tm.position.y, tm.position.z];
+        let min = [c.x1.min(c.x2), c.y1.min(c.y2), c.z1.min(c.z2)];
+        let max = [c.x1.max(c.x2), c.y1.max(c.y2), c.z1.max(c.z2)];
+        let name = if d.section_name.is_empty() { d.name.clone() } else { d.section_name.clone() };
+        let filter = match Touchplate::filter_for(&d.section_name) {
+            TouchFilter::All => Touchplate::filter_for(&d.name),
+            other => other,
+        };
+        let mut resolved = Vec::new();
+        for att in attachments {
+            if let Some(idx) = doors.iter().position(|door| door.name.eq_ignore_ascii_case(att)) {
+                if !resolved.contains(&idx) {
+                    resolved.push(idx);
+                }
+            }
+        }
+        out.push(Touchplate { name, origin, axes, min, max, filter, doors: resolved });
     }
     out
 }
@@ -303,8 +673,8 @@ fn in_opening(opening: &[V3], p: V3) -> bool {
     (lo..=hi).contains(&along(p)) && (bottom..=top).contains(&p[1])
 }
 
-/// The middle of the leaf, in the door's own space
-fn leaf_center(level: &Map, door: &Door) -> V3 {
+/// The box round the leaf's model in the door's own space (least and greatest corners)
+pub fn leaf_box(level: &Map, door: &Door) -> (V3, V3) {
     let object = &level.geometries.objects[door.model_index];
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for v in &object.vertices {
@@ -313,7 +683,35 @@ fn leaf_center(level: &Map, door: &Door) -> V3 {
             hi[a] = hi[a].max(x);
         }
     }
-    [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]
+    (lo, hi)
+}
+
+/// Whether something at `p`, seen from `eye`, stands in front of the leaf of `door` (open `open`
+/// of the way, its box `leaf` as `leaf_box` gives it): the line from the eye through `p` goes on
+/// to meet the middle of the leaf's thickness, within the leaf. What does, and writes no depth (a
+/// puff of dust, a spark, a muzzle flash), is drawn after a leaf seen through, over it; the rest
+/// before, under it.
+pub fn in_front_of_leaf(door: &Door, open: f32, leaf: (V3, V3), eye: V3, p: V3) -> bool {
+    let (lo, hi) = leaf;
+    if lo[0] > hi[0] {
+        return false;
+    }
+    let (e, q) = (door.unplace(eye, open), door.unplace(p, open));
+    let t = door.thin_axis;
+    let d = q[t] - e[t];
+    if d.abs() < 1e-6 {
+        return false;
+    }
+    let s = ((lo[t] + hi[t]) / 2.0 - e[t]) / d;
+    s > 1.0 && (0..3).filter(|&k| k != t).all(|k| (lo[k]..=hi[k]).contains(&(e[k] + s * (q[k] - e[k]))))
+}
+
+/// The middle of the leaf, in the door's own space, and the local axis across its thinnest side
+/// (ours: taken as the leaf's thickness, see `Door::thin_axis`)
+fn leaf_center(level: &Map, door: &Door) -> (V3, usize) {
+    let (lo, hi) = leaf_box(level, door);
+    let thin = (0..3).min_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap_or(2);
+    ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0], thin)
 }
 
 /// The door leaf as triangles in the door's own space, with the MAP material of each
@@ -411,10 +809,24 @@ pub fn covered_portals(level: &Map, doors: &[Door]) -> Vec<bool> {
     }).collect()
 }
 
-/// The portals that shut doors block for drawing: where they cover the opening (see `covers`).
-/// Where a door does not, the room beyond is drawn through it, and the door in front of that.
-pub fn blocked_for_drawing(blocked: &[bool], covered: &[bool]) -> Vec<bool> {
-    blocked.iter().zip(covered).map(|(&b, &c)| b && c).collect()
+/// The portals that shut doors block for drawing: where they cover the opening (see `covers`),
+/// and none of their doors is seen through (`see_through`, by portal). Where a door does not
+/// cover it, or is seen through (BT02's paper doors, whose texture is blended by its alpha), the
+/// room beyond is drawn through it, and the door in front of that.
+pub fn blocked_for_drawing(blocked: &[bool], covered: &[bool], see_through: &[bool]) -> Vec<bool> {
+    blocked.iter().zip(covered).enumerate().map(|(p, (&b, &c))| b && c && !see_through.get(p).copied().unwrap_or(false)).collect()
+}
+
+/// For each of `portals` portals, whether a door in it is seen through: one of `doors` whose
+/// `see_through` is set (its leaf's texture is blended by its alpha)
+pub fn see_through_portals(portals: usize, doors: &[Door], see_through: &[bool]) -> Vec<bool> {
+    let mut out = vec![false; portals];
+    for (d, &through) in doors.iter().zip(see_through) {
+        if let Some(p) = d.portal.filter(|&p| through && p < portals) {
+            out[p] = true;
+        }
+    }
+    out
 }
 
 /// Whether the doorway `portal` is shut: every door in it shut (a pair of leaves shares one)
@@ -422,25 +834,198 @@ pub fn portal_shut(doors: &[Door], states: &[DoorState], portal: usize) -> bool 
     doors.iter().zip(states).filter(|(d, _)| d.portal == Some(portal)).all(|(_, s)| s.closed())
 }
 
+/// Ours: a door less than half open costs a path as shut. The planner and the tactical view
+/// take a door this far open or more as a way through; below it, a leaf left ajar is still in
+/// the way.
+pub const SHUT_BELOW: f32 = 0.5;
+
+/// Whether a path counts the door as shut (see `SHUT_BELOW`)
+pub fn counts_shut(s: &DoorState) -> bool {
+    s.open < SHUT_BELOW
+}
+
+/// Ours: how far a cracked door's leaf turns, in degrees: enough for an eye or a muzzle at the
+/// gap, little enough that the leaf still covers the one at it
+pub const CRACK_DEGREES: f32 = 25.0;
+/// Ours: how much of its way a cracked sliding door moves
+pub const CRACK_SLIDE: f32 = 0.15;
+
+/// The opening (0..1) that cracks `door`: the share of its swing that turns the leaf
+/// `CRACK_DEGREES`, or `CRACK_SLIDE` of a slide. A leaf that turns less than that opens fully.
+pub fn crack_amount(door: &Door) -> f32 {
+    match door.motion {
+        Motion::Swing { angle } => (CRACK_DEGREES.to_radians() / angle.abs().max(1e-6)).min(1.0),
+        Motion::Spin { amount, .. } => (CRACK_DEGREES.to_radians() / amount.abs().max(f32::EPSILON)).min(1.0),
+        Motion::Slide { .. } | Motion::Loop { .. } => CRACK_SLIDE,
+    }
+}
+
 /// How open a door is, and which way it is going
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DoorState {
     /// 0 closed to 1 open
     pub open: f32,
     /// Where it is heading: true to open, false to close
     pub opening: bool,
+    /// A free target in 0..1 that the door moves to, up or down, and stops at. None goes all
+    /// the way, open or shut as `opening` says. Only a sim with `free_doors` keeps one.
+    pub aim: Option<f32>,
+    /// A repeating animation (`Door::anim`) is standing still: not yet started, or stopped. Once
+    /// started it turns round at its ends and never stops by itself. A one-time door has none (it
+    /// is moving while it is short of its target).
+    pub still: bool,
+    /// An animated object's loop sound is playing: from the start of the mission, until a toggle
+    /// stops it (see `press`)
+    pub loop_on: bool,
+    /// A leaf held where it stands by a man in its way, and the seconds it still waits after he is
+    /// gone (none: not yet counting)
+    pub blocked: bool,
+    pub wait: Option<f32>,
 }
 
+/// A man's body to a door's leaf: a vertical cylinder of this radius and this height above his
+/// feet, in map units, whatever his posture
+pub const ACTOR_RADIUS: f32 = 36.25;
+pub const ACTOR_HEIGHT: f32 = 158.0;
+/// How far either side of the way a leaf moves a man in its way is held by it, as an angle
+pub const BLOCK_ARC: f32 = 1.570796;
+/// How long a leaf waits, after the man who held it is gone, before it moves on
+pub const BLOCK_WAIT: f32 = 0.4;
+
 impl DoorState {
+    /// Where the door is moving to: its aim, else all the way open or shut
+    pub fn target(&self) -> f32 {
+        self.aim.unwrap_or(if self.opening { 1.0 } else { 0.0 })
+    }
+
+    /// The state of a door at the start of the mission: still, but for a repeating animation whose
+    /// record has the moving flag. An animated object starts at 0 going forward whatever its flag;
+    /// a door starts at 0 going back, and is turned forward by its first press or by its own
+    /// turning round at 0.
+    pub fn at_start(door: &Door) -> DoorState {
+        let Some(a) = door.anim else { return DoorState::default() };
+        DoorState { opening: a.object, still: !a.at_start, loop_on: !door.loop_sound.is_empty(), ..DoorState::default() }
+    }
+
     /// Move `dt` seconds toward the target; true if it moved
     pub fn advance(&mut self, door: &Door, dt: f32) -> bool {
-        let target = if self.opening { 1.0 } else { 0.0 };
+        match door.anim {
+            Some(Anim { repeat: Repeat::Once, speed, amount, .. }) => return self.go_once(speed, amount, dt),
+            Some(Anim { repeat: Repeat::Oscillate, speed, amount, .. }) => return self.oscillate(speed, amount, dt),
+            Some(Anim { repeat: Repeat::Loop, speed, amount, .. }) => return self.turn(speed, amount, dt),
+            None => {}
+        }
+        let target = self.target();
         if self.open == target {
             return false;
         }
         let step = dt / door.seconds.max(0.05);
-        self.open = if self.opening { (self.open + step).min(1.0) } else { (self.open - step).max(0.0) };
+        self.open = if target > self.open { (self.open + step).min(target) } else { (self.open - step).max(target) };
         true
+    }
+
+    /// One step of a one-time object, `open` being the share of `amount` gone: on by `speed` a
+    /// second, and stopped (not moving) on reaching the whole amount. True if it moved.
+    fn go_once(&mut self, speed: f32, amount: f32, dt: f32) -> bool {
+        if self.still {
+            return false;
+        }
+        let before = self.open;
+        if amount != 0.0 {
+            self.open = (self.open + speed * dt / amount.abs()).min(1.0);
+        } else {
+            self.open = 1.0;
+        }
+        if self.open >= 1.0 {
+            self.still = true;
+        }
+        self.open != before
+    }
+
+    /// One step of an oscillation, `open` being the share of `amount` gone: forward goes on by
+    /// `speed` a second and back comes toward 0 the same, each held at its end; at 0 or at the
+    /// whole amount the direction turns round and the motion goes on. True if it moved.
+    fn oscillate(&mut self, speed: f32, amount: f32, dt: f32) -> bool {
+        if self.still {
+            return false;
+        }
+        let before = self.open;
+        if amount != 0.0 {
+            let step = speed * dt / amount.abs();
+            self.open = if self.opening { (self.open + step).min(1.0) } else { (self.open - step).max(0.0) };
+        } else {
+            self.open = 0.0;
+        }
+        if self.open == 1.0 || self.open == 0.0 {
+            self.opening = !self.opening;
+        }
+        self.open != before
+    }
+
+    /// One step of a looping rotation, `open` being the angle in radians: forward goes on by `speed`
+    /// a second and starts over from 0 at a whole turn, with what went over dropped; back goes
+    /// down by the same, wrapping to 0 only when the record's `amount` is not above minus a whole
+    /// turn. True if it moved.
+    fn turn(&mut self, speed: f32, amount: f32, dt: f32) -> bool {
+        if self.still {
+            return false;
+        }
+        let before = self.open;
+        if self.opening {
+            self.open += speed * dt;
+            if self.open >= TURN {
+                self.open = 0.0;
+            }
+        } else {
+            self.open -= speed * dt;
+            if !(amount > -TURN) {
+                self.open = 0.0;
+            }
+        }
+        self.open != before
+    }
+
+    /// What a plate edge or a use does to the door or object, as the sim presses it; the way it
+    /// now heads (opening, or for an object whether it is moving). An animated object (section 15)
+    /// starts or stops, keeping its direction: stopping stops its loop sound too, starting starts
+    /// it (one that is playing goes on). Any other door reverses and goes all the way: a press
+    /// never stops a door, and a repeating one goes on turning round.
+    pub fn press(&mut self, door: &Door) -> bool {
+        if door.anim.is_some_and(|a| a.object) {
+            if self.still {
+                self.still = false;
+                self.loop_on = !door.loop_sound.is_empty();
+            } else {
+                self.still = true;
+                self.loop_on = false;
+            }
+            !self.still
+        } else {
+            let opening = !self.opening;
+            self.head(opening);
+            opening
+        }
+    }
+
+    /// Aim the door at `a` (held to 0..1): it moves there and stops. Any opening counts as
+    /// opening, so a use then closes it.
+    pub fn set_aim(&mut self, a: f32) {
+        let a = a.clamp(0.0, 1.0);
+        self.aim = Some(a);
+        self.opening = a > 0.0;
+    }
+
+    /// Go all the way open, or shut, dropping any aim: what a use, an opener or a blast does
+    pub fn head(&mut self, opening: bool) {
+        self.aim = None;
+        self.opening = opening;
+        self.still = false;
+    }
+
+    /// Whether something that wants the door fully open has to start it: it is not open and
+    /// not already going all the way (opening with no aim, or aimed all the way open)
+    pub fn wants_opening(&self) -> bool {
+        self.open < 1.0 && self.target() < 1.0
     }
 
     /// Fully closed: nothing can pass or be seen through
@@ -463,6 +1048,302 @@ mod tests {
         Some(map::read(path).expect("map loads"))
     }
 
+    /// A door of `motion` with a repeating animation of `speed` and `amount`
+    fn animated(motion: Motion, repeat: Repeat, speed: f32, amount: f32, object: bool, at_start: bool) -> Door {
+        Door {
+            name: "a".into(), model: "a".into(), model_index: 0, origin: [10.0, 20.0, 30.0],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], motion, seconds: 0.0,
+            open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2,
+            ray_body: RayBody::None, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false,
+            anim: Some(Anim { repeat, speed, amount, object, at_start }), loop_sound: String::new(),
+        }
+    }
+
+    /// Steps `s` for `ticks` ticks of `dt`
+    fn steps(s: &mut DoorState, d: &Door, ticks: usize, dt: f32) {
+        for _ in 0..ticks {
+            s.advance(d, dt);
+        }
+    }
+
+    #[test]
+    fn the_type_words_are_exact_and_any_other_is_no_type() {
+        assert_eq!(AnimType::of("oneTimeRotation"), AnimType::OneTimeRotation);
+        assert_eq!(AnimType::of("oneTimeTranslation"), AnimType::OneTimeTranslation);
+        assert_eq!(AnimType::of("oscilateRotation"), AnimType::OscilateRotation);
+        assert_eq!(AnimType::of("oscilateTranslation"), AnimType::OscilateTranslation);
+        assert_eq!(AnimType::of("loopRotation"), AnimType::LoopRotation);
+        for word in ["none", "NONE", "", "OscilateRotation", "oscillateRotation", "looprotation", "loopRotation "] {
+            assert_eq!(AnimType::of(word), AnimType::None, "{word:?}");
+            assert!(!moves_by(word), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn an_oscillation_swings_between_0_and_its_amount_for_ever_and_the_overshoot_is_dropped() {
+        // 2 a second over an amount of 1: half a period of 0.5 s, a full swing of 1 s
+        let door = animated(Motion::Slide { dir: [0.0, 0.0, 1.0], distance: 1.0 }, Repeat::Oscillate, 2.0, 1.0, false, false);
+        let mut s = DoorState { still: false, ..DoorState::default() };
+        // Going back at 0 it turns round, and moves nothing that tick
+        assert!(!s.advance(&door, 0.1));
+        assert!(s.opening);
+        steps(&mut s, &door, 2, 0.1);
+        assert!((s.open - 0.4).abs() < 1e-5, "{}", s.open);
+        // A step of 0.4 s would go to 1.2: held at the end, and the direction turns
+        s.advance(&door, 0.4);
+        assert_eq!((s.open, s.opening), (1.0, false));
+        // Back from the end, with nothing carried over
+        s.advance(&door, 0.1);
+        assert!((s.open - 0.8).abs() < 1e-5, "{}", s.open);
+        s.advance(&door, 1.0);
+        assert_eq!((s.open, s.opening), (0.0, true));
+        // And on for ever
+        for _ in 0..4 {
+            s.advance(&door, 0.5);
+            s.advance(&door, 0.5);
+        }
+        assert!(s.open == 0.0 || s.open == 1.0);
+        assert!(!s.still);
+    }
+
+    #[test]
+    fn an_oscillation_with_a_negative_amount_swings_to_its_side_and_still_comes_back() {
+        let door = animated(Motion::Spin { axis: [0.0, 1.0, 0.0], amount: -2.0 }, Repeat::Oscillate, 1.0, -2.0, false, false);
+        let mut s = DoorState { opening: true, still: false, ..DoorState::default() };
+        steps(&mut s, &door, 10, 0.1);
+        assert!((s.open - 0.5).abs() < 1e-5, "{}", s.open);
+        // Half the way to -2 radians: local +z turns to -sin(1) along x
+        let turned = door.place([0.0, 0.0, 100.0], s.open);
+        assert!((turned[0] - 10.0 + 100.0 * 1.0f32.sin()).abs() < 1e-3, "{turned:?}");
+        steps(&mut s, &door, 12, 0.1);
+        assert!(!s.opening && s.open > 0.85, "turned round at the end: {} {}", s.open, s.opening);
+        steps(&mut s, &door, 25, 0.1);
+        assert!(s.opening && s.open < 0.5, "and again at 0: {} {}", s.open, s.opening);
+    }
+
+    #[test]
+    fn a_still_oscillation_does_not_move_until_a_press_and_a_press_only_reverses_it() {
+        let door = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 10.0 }, Repeat::Oscillate, 10.0, 10.0, false, false);
+        let mut s = DoorState::at_start(&door);
+        assert!(s.still);
+        assert!(!s.advance(&door, 1.0) && s.open == 0.0);
+        // A press on a door reverses it (closing, so opening now) and starts it
+        assert!(s.press(&door));
+        assert!(!s.still && s.opening);
+        s.advance(&door, 0.5);
+        assert!((s.open - 0.5).abs() < 1e-5);
+        // A press while going reverses it and never stops it
+        assert!(!s.press(&door));
+        assert!(!s.still && !s.opening);
+        s.advance(&door, 0.25);
+        assert!((s.open - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_record_with_the_moving_flag_runs_from_the_start() {
+        let door = animated(Motion::Loop { axis: [0.0, 1.0, 0.0] }, Repeat::Loop, 2.0, TURN, true, true);
+        let mut s = DoorState::at_start(&door);
+        assert!(!s.still);
+        s.advance(&door, 0.5);
+        assert!((s.open - 1.0).abs() < 1e-5, "an object starts going forward: {}", s.open);
+        let held = animated(Motion::Loop { axis: [0.0, 1.0, 0.0] }, Repeat::Loop, 2.0, TURN, true, false);
+        assert!(DoorState::at_start(&held).still);
+        // A one-time door has no such state
+        let mut once = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 10.0 }, Repeat::Loop, 2.0, 10.0, false, false);
+        once.anim = None;
+        assert!(!DoorState::at_start(&once).still);
+    }
+
+    #[test]
+    fn an_object_starts_at_0_going_forward_moving_or_not_and_a_door_starts_going_back() {
+        for at_start in [false, true] {
+            let object = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 10.0 }, Repeat::Oscillate, 10.0, 10.0, true, at_start);
+            let s = DoorState::at_start(&object);
+            assert!(s.opening && s.open == 0.0 && s.still == !at_start, "object, flag {at_start}: {s:?}");
+            let door = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 10.0 }, Repeat::Oscillate, 10.0, 10.0, false, at_start);
+            let s = DoorState::at_start(&door);
+            assert!(!s.opening && s.open == 0.0 && s.still == !at_start, "door, flag {at_start}: {s:?}");
+        }
+        // A toggle keeps the direction: an object that was still goes forward when started
+        let object = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 10.0 }, Repeat::Oscillate, 10.0, 10.0, true, false);
+        let mut s = DoorState::at_start(&object);
+        assert!(s.press(&object) && s.opening);
+        s.advance(&object, 0.5);
+        assert!((s.open - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_door_with_the_moving_flag_goes_by_its_type_from_its_start_going_back() {
+        // Types 1 and 2 (no `Anim`): going back from 0 they do not move
+        let mut one_time = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 10.0 }, Repeat::Oscillate, 10.0, 10.0, false, true);
+        one_time.anim = None;
+        let mut s = DoorState::at_start(&one_time);
+        assert!(!s.advance(&one_time, 1.0) && s.open == 0.0);
+        // Types 3 and 4: held for a tick at 0, then forward
+        let osc = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 10.0 }, Repeat::Oscillate, 10.0, 10.0, false, true);
+        let mut s = DoorState::at_start(&osc);
+        assert!(!s.advance(&osc, 0.1) && s.open == 0.0 && s.opening, "the first tick turns it round at 0");
+        assert!(s.advance(&osc, 0.1) && s.open > 0.0, "and the second goes forward");
+        // Type 5: the negative way for ever, no wrap
+        let spin = animated(Motion::Loop { axis: [0.0, 1.0, 0.0] }, Repeat::Loop, 2.0, TURN, false, true);
+        let mut s = DoorState::at_start(&spin);
+        steps(&mut s, &spin, 100, 0.1);
+        assert!((s.open + 20.0).abs() < 1e-3 && !s.still, "{}", s.open);
+    }
+
+    #[test]
+    fn a_one_time_object_goes_forward_once_stops_at_its_amount_and_a_toggle_carries_it_on_never_back() {
+        let object = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 10.0 }, Repeat::Once, 10.0, 10.0, true, false);
+        let mut s = DoorState::at_start(&object);
+        assert!(s.still && s.opening);
+        assert!(!s.advance(&object, 1.0) && s.open == 0.0, "stands until a toggle");
+        // Started, it goes a quarter of the way, and a toggle while moving pauses it where it is
+        assert!(s.press(&object));
+        s.advance(&object, 0.25);
+        assert!((s.open - 0.25).abs() < 1e-5 && !s.still);
+        assert!(!s.press(&object));
+        assert!(!s.advance(&object, 1.0) && (s.open - 0.25).abs() < 1e-5);
+        // The next carries on forward, to the amount, and stops there on its own
+        assert!(s.press(&object));
+        s.advance(&object, 0.5);
+        assert!((s.open - 0.75).abs() < 1e-5);
+        s.advance(&object, 5.0);
+        assert!(s.open == 1.0 && s.still && s.opening, "{s:?}");
+        // At the end a toggle starts it and it stops at once, with no motion; it never comes back
+        assert!(s.press(&object));
+        assert!(!s.advance(&object, 1.0) && s.open == 1.0 && s.still && s.opening);
+        // A negative amount goes the other way along its run: the share still runs 0 to 1
+        let back = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: -10.0 }, Repeat::Once, 10.0, -10.0, true, true);
+        let mut s = DoorState::at_start(&back);
+        s.advance(&back, 0.5);
+        assert!((s.open - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn an_objects_toggle_starts_and_stops_its_loop_sound_and_a_door_has_none() {
+        let mut object = animated(Motion::Loop { axis: [0.0, 1.0, 0.0] }, Repeat::Loop, 1.0, TURN, true, false);
+        object.loop_sound = "hum.wav".into();
+        let mut s = DoorState::at_start(&object);
+        assert!(s.loop_on && s.still, "sounding from the start, standing");
+        assert!(s.press(&object) && s.loop_on, "started: the sound goes on");
+        assert!(!s.press(&object) && !s.loop_on && s.still, "stopped, and the sound with it");
+        assert!(s.press(&object) && s.loop_on);
+        let mut door = animated(Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 10.0 }, Repeat::Oscillate, 10.0, 10.0, false, false);
+        door.loop_sound = String::new();
+        assert!(!DoorState::at_start(&door).loop_on);
+    }
+
+    #[test]
+    fn a_looping_rotation_wraps_forward_at_a_whole_turn_with_the_overshoot_dropped() {
+        let door = animated(Motion::Loop { axis: [0.0, 1.0, 0.0] }, Repeat::Loop, 10.471975, TURN, true, true);
+        let mut s = DoorState::at_start(&door);
+        // 0.733 radians a tick: 8 ticks make 5.864, the 9th passes a whole turn and starts over from 0
+        steps(&mut s, &door, 8, 0.07);
+        assert!((s.open - 8.0 * 0.733_038).abs() < 1e-3 && s.open < TURN, "{}", s.open);
+        s.advance(&door, 0.07);
+        assert_eq!(s.open, 0.0);
+        s.advance(&door, 0.07);
+        assert!((s.open - 0.733_038).abs() < 1e-4, "{}", s.open);
+        // It never stops by itself
+        steps(&mut s, &door, 200, 0.07);
+        assert!(!s.still);
+    }
+
+    #[test]
+    fn a_looping_rotation_going_back_keeps_going_down_unless_its_amount_is_a_turn_back() {
+        let ordinary = animated(Motion::Loop { axis: [0.0, 1.0, 0.0] }, Repeat::Loop, 3.0, TURN, true, true);
+        let mut s = DoorState { open: 1.0, opening: false, still: false, ..DoorState::default() };
+        steps(&mut s, &ordinary, 4, 1.0);
+        assert!((s.open - (1.0 - 12.0)).abs() < 1e-4, "no wrap with an ordinary amount: {}", s.open);
+        // An amount of no more than minus a whole turn takes the angle to 0 at each step
+        let odd = animated(Motion::Loop { axis: [0.0, 1.0, 0.0] }, Repeat::Loop, 3.0, -TURN, true, true);
+        let mut s = DoorState { open: 1.0, opening: false, still: false, ..DoorState::default() };
+        s.advance(&odd, 1.0);
+        assert_eq!(s.open, 0.0);
+    }
+
+    #[test]
+    fn using_an_object_starts_and_stops_it_and_keeps_its_direction() {
+        let object = animated(Motion::Loop { axis: [0.0, 1.0, 0.0] }, Repeat::Loop, 1.0, TURN, true, false);
+        let mut s = DoorState { opening: false, ..DoorState::at_start(&object) };
+        assert!(s.still);
+        assert!(s.press(&object), "started");
+        assert!(!s.opening, "direction kept");
+        s.advance(&object, 1.0);
+        assert!(s.open < 0.0);
+        assert!(!s.press(&object), "stopped");
+        let at = s.open;
+        s.advance(&object, 1.0);
+        assert_eq!(s.open, at);
+        s.press(&object);
+        s.advance(&object, 1.0);
+        assert!(s.open < at, "went on the same way");
+    }
+
+    #[test]
+    fn a_spin_and_a_loop_turn_about_their_world_axis_through_the_origin() {
+        let spin = animated(Motion::Spin { axis: [0.0, 1.0, 0.0], amount: std::f32::consts::PI }, Repeat::Oscillate, 1.0, std::f32::consts::PI, false, false);
+        // Half open is a quarter turn about up: local +z goes to +x
+        let p = spin.place([0.0, 5.0, 100.0], 0.5);
+        assert!((p[0] - 110.0).abs() < 1e-3 && (p[1] - 25.0).abs() < 1e-4 && (p[2] - 30.0).abs() < 1e-3, "{p:?}");
+        let lp = animated(Motion::Loop { axis: [0.0, 1.0, 0.0] }, Repeat::Loop, 1.0, TURN, true, true);
+        let q = lp.place([0.0, 5.0, 100.0], std::f32::consts::FRAC_PI_2);
+        assert!((q[0] - 110.0).abs() < 1e-3 && (q[2] - 30.0).abs() < 1e-3, "{q:?}");
+        for (door, open) in [(&spin, 0.3), (&spin, 1.0), (&lp, 2.5), (&lp, -1.0)] {
+            let at = [12.0, 34.0, -56.0];
+            let back = door.unplace(door.place(at, open), open);
+            assert!((0..3).all(|k| (back[k] - at[k]).abs() < 1e-3), "{:?} at {open}: {back:?}", door.motion);
+        }
+        // A record with no axis turns nothing
+        let none = animated(Motion::Loop { axis: [0.0; 3] }, Repeat::Loop, 1.0, TURN, true, true);
+        assert_eq!(none.place([1.0, 2.0, 3.0], 1.0), [11.0, 22.0, 33.0]);
+    }
+
+    // Training's t01 is the main user of the repeating types: its targets swing, slide and spin
+    // as the records say
+    #[test]
+    fn t01s_targets_move_as_their_records_say() {
+        let Some(map) = load("data/map/t01/t01.map") else { return };
+        let all = doors(&map);
+        let find = |name: &str| all.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("no {name}"));
+        // Type 3: half a turn about up in 0.9 s, started by its plate (a press), then on for ever
+        let turner = find("105_adoor_11");
+        assert_eq!(turner.motion, Motion::Spin { axis: [0.0, 1.0, 0.0], amount: std::f32::consts::PI });
+        let mut s = DoorState::at_start(turner);
+        assert!(s.still, "flag 0x4 only: it waits for its plate");
+        s.press(turner);
+        steps(&mut s, turner, 45, 0.01);
+        assert!((s.open - 0.5).abs() < 0.01, "{}", s.open);
+        steps(&mut s, turner, 50, 0.01);
+        assert!(!s.opening, "turned round at the end: {} {}", s.open, s.opening);
+        steps(&mut s, turner, 100, 0.01);
+        assert!(!s.still && s.open < 1.0, "it swings back");
+        // Type 4: slides 480 along z at 210 a second, and back
+        let slider = find("105_adoor_04");
+        let Motion::Slide { dir, distance } = slider.motion else { panic!("{:?}", slider.motion) };
+        assert_eq!((dir, distance), ([0.0, 0.0, 1.0], 480.0));
+        let mut s = DoorState::at_start(slider);
+        s.press(slider);
+        steps(&mut s, slider, 100, 0.01);
+        assert!((s.open * 480.0 - 210.0).abs() < 0.5, "{}", s.open * 480.0);
+        let (a, b) = (slider.place([0.0; 3], 0.0), slider.place([0.0; 3], s.open));
+        assert!((b[2] - a[2] - 210.0).abs() < 0.5 && (b[0] - a[0]).abs() < 1e-3, "{a:?} {b:?}");
+        steps(&mut s, slider, 160, 0.01);
+        assert!(!s.opening && s.open < 1.0, "turned round at the far end: {} {}", s.open, s.opening);
+        // Type 5: the fan of section 15 spins from the start, an object
+        let fan = find("105_anim01");
+        assert!(fan.anim.is_some_and(|a| a.object && a.repeat == Repeat::Loop && a.at_start));
+        assert!(matches!(fan.motion, Motion::Loop { axis } if axis == [0.0, 1.0, 0.0]));
+        let mut s = DoorState::at_start(fan);
+        assert!(!s.still);
+        steps(&mut s, fan, 8, 0.07);
+        assert!(s.open > 5.0 && s.open < TURN, "{}", s.open);
+        steps(&mut s, fan, 1, 0.07);
+        assert_eq!(s.open, 0.0);
+        // None of them fills a doorway
+        assert!(all.iter().filter(|d| d.anim.is_some()).all(|d| d.portal.is_none()));
+    }
+
     // A doorway 100 wide and 200 high in the plane z = 50, as a leaf pair covers or misses it
     fn doorway() -> Vec<V3> {
         vec![[0.0, 0.0, 50.0], [100.0, 0.0, 50.0], [100.0, 200.0, 50.0], [0.0, 200.0, 50.0]]
@@ -472,6 +1353,22 @@ mod tests {
     fn leaf(x: (f32, f32), y: (f32, f32), z: f32) -> Vec<[V3; 3]> {
         let (a, b, c, d) = ([x.0, y.0, z], [x.1, y.0, z], [x.1, y.1, z], [x.0, y.1, z]);
         vec![[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn a_leafs_face_is_across_its_thickness() {
+        let door = |axes: [V3; 3], motion: Motion| Door {
+            name: "d".into(), model: "d".into(), model_index: 0, origin: [0.0; 3], axes, motion, seconds: 0.5,
+            open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+        };
+        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        // Hinge on Y, the leaf along z: it faces along x
+        assert_eq!(door(id, Motion::Swing { angle: 1.0 }).normal(), [1.0, 0.0, 0.0]);
+        // A model on its side, X up, the leaf along -z: it faces along its y
+        let side = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        assert_eq!(door(side, Motion::Swing { angle: 1.0 }).normal(), [1.0, 0.0, 0.0]);
+        // A sliding leaf along x: it faces along z
+        assert_eq!(door(id, Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 100.0 }).normal(), [0.0, 0.0, 1.0]);
     }
 
     #[test]
@@ -507,7 +1404,40 @@ mod tests {
 
     #[test]
     fn only_a_covering_door_blocks_for_drawing() {
-        assert_eq!(blocked_for_drawing(&[true, true, false, false], &[true, false, true, false]), [true, false, false, false]);
+        assert_eq!(blocked_for_drawing(&[true, true, false, false], &[true, false, true, false], &[]), [true, false, false, false]);
+    }
+
+    // What is between the eye and a leaf is in front of it; what is beyond it, beside it, or level
+    // with the eye's side of nothing is not
+    #[test]
+    fn what_stands_between_the_eye_and_a_leaf_is_in_front_of_it() {
+        // A leaf 100 wide (x), 200 high (y), 4 thick (z) round the plane z = 0, shut, axes as the world's
+        let door = Door { name: String::new(), model: String::new(), model_index: 0, origin: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            motion: Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 100.0 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(),
+            portal: None, rooms: vec![], center_local: [50.0, 100.0, 0.0], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new() };
+        let leaf = ([0.0, 0.0, -2.0], [100.0, 200.0, 2.0]);
+        let eye = [50.0, 160.0, -300.0];
+        // A puff on the near face, and one halfway to the eye: in front
+        assert!(in_front_of_leaf(&door, 0.0, leaf, eye, [50.0, 120.0, -3.0]));
+        assert!(in_front_of_leaf(&door, 0.0, leaf, eye, [40.0, 140.0, -150.0]));
+        // Behind the leaf (in the room beyond), or off to its side: not
+        assert!(!in_front_of_leaf(&door, 0.0, leaf, eye, [50.0, 120.0, 80.0]));
+        assert!(!in_front_of_leaf(&door, 0.0, leaf, eye, [400.0, 120.0, -100.0]));
+        // Behind the eye: the line from the eye through it goes away from the leaf
+        assert!(!in_front_of_leaf(&door, 0.0, leaf, eye, [50.0, 160.0, -400.0]));
+        // Slid open out of the way, the same spot is in front of nothing
+        assert!(!in_front_of_leaf(&door, 1.0, leaf, eye, [50.0, 120.0, -3.0]));
+    }
+
+    // A shut door seen through (BT02's paper doors) leaves the room beyond drawn
+    #[test]
+    fn a_shut_door_seen_through_does_not_block_drawing() {
+        assert_eq!(blocked_for_drawing(&[true, true, true], &[true, true, false], &[false, true, true]), [true, false, false]);
+        let door = |portal: Option<usize>| Door { name: String::new(), model: String::new(), model_index: 0, origin: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            motion: Motion::Swing { angle: 1.0 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new() };
+        // A pair in portal 1, one leaf seen through; an opaque door in portal 0; one in no portal
+        let doors = [door(Some(1)), door(Some(1)), door(Some(0)), door(None)];
+        assert_eq!(see_through_portals(3, &doors, &[false, true, false, true]), [false, true, false]);
     }
 
     // cl01's door 402_door01 stands 9 units behind its doorway's plane. Shut, room 402 was left out,
@@ -521,7 +1451,7 @@ mod tests {
         let portal = door.portal.expect("it is in a doorway");
         assert!(!covered[portal], "the leaf is set back from the doorway");
         let blocked: Vec<bool> = (0..covered.len()).map(|p| p == portal).collect();
-        assert!(!blocked_for_drawing(&blocked, &covered)[portal]);
+        assert!(!blocked_for_drawing(&blocked, &covered, &[])[portal]);
         // From room 401, the shut door's room is left out by the sight rule, and drawn by the
         // drawing rule
         let vis = crate::visibility::Visibility::new(&map);
@@ -529,7 +1459,7 @@ mod tests {
         let eye = [25528.0, 33842.0, 33777.0];
         let beside = |blocked: &[bool]| -> Vec<u32> { vis.plan(&map, 401, &[], eye, blocked, &everywhere).children.iter().map(|c| c.room).collect() };
         assert!(!beside(&blocked).contains(&402), "sight is stopped by the shut door");
-        assert!(beside(&blocked_for_drawing(&blocked, &covered)).contains(&402), "the room shows round the leaf");
+        assert!(beside(&blocked_for_drawing(&blocked, &covered, &[])).contains(&402), "the room shows round the leaf");
 
         // On rm11 the doors stand in their doorways' planes, so drawing is as before
         let Some(map) = load("data/map/rm11/rm11.map") else { return };
@@ -546,7 +1476,7 @@ mod tests {
             origin: [100.0, 0.0, 200.0],
             axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Swing { angle: std::f32::consts::FRAC_PI_2 },
-            seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3],
+            seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
         };
         // Closed, the free end (120 along z) is where it says
         assert_eq!(door.place([0.0, 0.0, 120.0], 0.0), [100.0, 0.0, 320.0]);
@@ -564,7 +1494,7 @@ mod tests {
     fn unplace_undoes_place_for_every_motion_and_angle() {
         let swing = |axes| Door {
             name: "d".into(), model: "d".into(), model_index: 0, origin: [100.0, 5.0, 200.0], axes,
-            motion: Motion::Swing { angle: 1.7 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3],
+            motion: Motion::Swing { angle: 1.7 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
         };
         let upright = swing([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
         let on_its_side = swing([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]);
@@ -587,7 +1517,7 @@ mod tests {
             origin: [100.0, 0.0, 200.0],
             axes: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Swing { angle: -std::f32::consts::FRAC_PI_2 },
-            seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3],
+            seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
         };
         assert_eq!(door.hinge(), 0);
         // The free end stays at the hinge's height and the hinge stays put
@@ -672,9 +1602,9 @@ mod tests {
             name: "d".into(), model: "d".into(), model_index: 0, origin: [0.0; 3],
             axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Swing { angle: 1.0 }, seconds: 0.5,
-            open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3],
+            open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
         };
-        let mut s = DoorState { open: 0.0, opening: true };
+        let mut s = DoorState { open: 0.0, opening: true, ..DoorState::default() };
         assert!(s.advance(&door, 0.25) && (s.open - 0.5).abs() < 1e-6);
         assert!(s.advance(&door, 1.0) && s.open == 1.0);
         assert!(!s.advance(&door, 1.0));
@@ -682,6 +1612,127 @@ mod tests {
         assert!(!s.closed());
         while s.advance(&door, 0.1) {}
         assert!(s.closed());
+    }
+
+    /// A door that swings a quarter turn in half a second, as `a_door_opens_in_its_time` has
+    fn quarter_turn(angle: f32) -> Door {
+        Door {
+            name: "d".into(), model: "d".into(), model_index: 0, origin: [0.0; 3],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            motion: Motion::Swing { angle }, seconds: 0.5,
+            open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+        }
+    }
+
+    /// Steps of a sixtieth of a second for `seconds`
+    fn run(s: &mut DoorState, door: &Door, seconds: f32) {
+        for _ in 0..(seconds * 60.0).round() as usize {
+            s.advance(door, 1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn a_door_aimed_part_open_stops_there() {
+        let door = quarter_turn(std::f32::consts::FRAC_PI_2);
+        let mut s = DoorState::default();
+        s.set_aim(0.25);
+        assert!(s.opening);
+        run(&mut s, &door, door.seconds);
+        assert_eq!(s.open, 0.25);
+        run(&mut s, &door, 2.0);
+        assert_eq!(s.open, 0.25, "it stays where it was aimed");
+        assert!(!s.advance(&door, 1.0 / 60.0));
+        assert!(!s.closed());
+    }
+
+    #[test]
+    fn a_door_aimed_shut_closes_and_counts_closed() {
+        let door = quarter_turn(std::f32::consts::FRAC_PI_2);
+        let mut s = DoorState::default();
+        s.set_aim(0.25);
+        run(&mut s, &door, door.seconds);
+        s.set_aim(0.0);
+        assert!(!s.opening);
+        run(&mut s, &door, door.seconds);
+        assert_eq!(s.open, 0.0);
+        assert!(s.closed());
+    }
+
+    #[test]
+    fn a_door_aimed_down_from_fully_open_moves_down_and_stops_at_the_aim() {
+        let door = quarter_turn(std::f32::consts::FRAC_PI_2);
+        let mut s = DoorState { open: 1.0, opening: true, ..DoorState::default() };
+        s.set_aim(0.25);
+        // Part open is still opening, but the way is down, toward the aim
+        assert!(s.opening);
+        assert!(s.advance(&door, 1.0 / 60.0) && s.open < 1.0);
+        run(&mut s, &door, door.seconds);
+        assert_eq!(s.open, 0.25);
+        // An aim out of range is held to it
+        s.set_aim(3.0);
+        assert_eq!(s.aim, Some(1.0));
+        s.set_aim(-1.0);
+        assert_eq!((s.aim, s.opening), (Some(0.0), false));
+    }
+
+    #[test]
+    fn heading_all_the_way_drops_the_aim() {
+        let door = quarter_turn(std::f32::consts::FRAC_PI_2);
+        let mut s = DoorState::default();
+        s.set_aim(0.25);
+        run(&mut s, &door, door.seconds);
+        s.head(true);
+        assert_eq!(s.aim, None);
+        run(&mut s, &door, door.seconds);
+        assert_eq!(s.open, 1.0);
+    }
+
+    #[test]
+    fn only_a_door_not_going_all_the_way_open_wants_opening() {
+        let at = |open: f32, opening: bool, aim: Option<f32>| DoorState { open, opening, aim, ..DoorState::default() }.wants_opening();
+        // As before aims: shut or closing wants it, opening does not, fully open does not
+        assert!(at(0.0, false, None) && at(0.5, false, None));
+        assert!(!at(0.5, true, None) && !at(1.0, true, None) && !at(1.0, false, None));
+        // Aimed short of open wants it; aimed all the way open is already going there
+        assert!(at(0.25, true, Some(0.25)) && at(0.0, false, Some(0.0)));
+        assert!(!at(0.25, true, Some(1.0)));
+        assert!(!at(1.0, true, Some(0.25)));
+    }
+
+    #[test]
+    fn counts_shut_is_below_half() {
+        let at = |open: f32| DoorState { open, opening: true, ..DoorState::default() };
+        assert!(counts_shut(&at(0.49)));
+        assert!(!counts_shut(&at(0.5)));
+        assert!(counts_shut(&DoorState::default()));
+        assert_eq!(SHUT_BELOW, 0.5);
+    }
+
+    #[test]
+    fn crack_amount_turns_a_swinging_leaf_25_degrees() {
+        let quarter = 90.0f32.to_radians();
+        assert!((crack_amount(&quarter_turn(quarter)) - 25.0 / 90.0).abs() < 1e-6);
+        assert!((crack_amount(&quarter_turn(-quarter)) - 25.0 / 90.0).abs() < 1e-6);
+        // A leaf that turns less than that opens all the way
+        assert_eq!(crack_amount(&quarter_turn(10.0f32.to_radians())), 1.0);
+        let slide = Door { motion: Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 100.0 }, ..quarter_turn(quarter) };
+        assert_eq!(crack_amount(&slide), 0.15);
+    }
+
+    // Every door of RM15 runs all the way open and all the way shut, in the time its record gives
+    #[test]
+    fn rm15_doors_run_all_the_way_open_and_shut() {
+        let Some(map) = load("data/map/rm15/rm15.map") else { return };
+        let doors = doors(&map);
+        assert!(!doors.is_empty());
+        for d in &doors {
+            let mut s = DoorState { open: 0.0, opening: true, ..DoorState::default() };
+            run(&mut s, d, d.seconds + 0.05);
+            assert_eq!(s.open, 1.0, "{} opens to {}", d.name, s.open);
+            s.head(false);
+            run(&mut s, d, d.seconds + 0.05);
+            assert_eq!(s.open, 0.0, "{} shuts to {}", d.name, s.open);
+        }
     }
 
     #[test]
@@ -717,6 +1768,334 @@ mod tests {
             let (closed, open) = (d.place([0.0; 3], 0.0), d.place([0.0; 3], 1.0));
             let moved = ((open[0] - closed[0]).powi(2) + (open[2] - closed[2]).powi(2)).sqrt();
             assert!((moved - 115.0).abs() < 0.01);
+        }
+    }
+
+    // A sliding door goes the way its record's last three numbers point, in the world, whatever
+    // way its model is laid out: rm02's along their width (local x), BT02's shoji panels along
+    // local z, cl16's blast doors straight up, ep04's at a slant
+    #[test]
+    fn a_sliding_door_goes_the_way_its_record_points() {
+        for path in ["data/map/BT02/bt02.map", "data/map/rm02/rm02.map", "data/map/cl16/cl16.map", "data/map/ep04/ep04.map"] {
+        let Some(map) = load(path) else { continue };
+        let doors = doors(&map);
+        for d in &map.dynamic_objects.dynamic_objects {
+            let DynamicObjectKind::RepeatableTouchplate { animation_type, direction, distance, velocity, .. } = &d.kind else { continue };
+            if animation_type != "oneTimeTranslation" {
+                continue;
+            }
+            let door = doors.iter().find(|x| x.name == d.section_name).expect("the door");
+            let way = [direction.z, *distance, *velocity];
+            let n = (way[0] * way[0] + way[1] * way[1] + way[2] * way[2]).sqrt();
+            let Motion::Slide { dir, distance } = door.motion else { panic!("{} does not slide", door.name) };
+            // cl16's 404_adoor21 has no direction and no amount: it does not move
+            let want = if n > 1e-6 { way.map(|w| w / n) } else { [0.0; 3] };
+            assert!((0..3).all(|k| (dir[k] - want[k]).abs() < 1e-4), "{}: {dir:?} for {way:?}", door.name);
+            assert_eq!(distance, direction.y, "{}", door.name);
+        }
+        }
+        // cl16's 01_adoor01 rises by 125 at 50 a second
+        let Some(map) = load("data/map/cl16/cl16.map") else { return };
+        let doors = doors(&map);
+        let d = doors.iter().find(|d| d.name == "01_adoor01").expect("the blast door");
+        let (shut, open) = (d.center(0.0), d.center(1.0));
+        assert!((open[1] - shut[1] - 125.0).abs() < 0.01 && (open[0] - shut[0]).abs() < 0.01 && (open[2] - shut[2]).abs() < 0.01, "{shut:?} to {open:?}");
+        assert!((d.seconds - 2.5).abs() < 0.01);
+    }
+
+    // BT02's room 415: the Japanese pavilion's shoji panels part along their walls. 415_door04 and
+    // 415_door041 have their models laid along local z, and once slid out along local x, into the
+    // room, where they stood free, took bullets and blocked the way.
+    #[test]
+    fn bt02_shoji_panels_slide_along_their_walls() {
+        let Some(map) = load("data/map/BT02/bt02.map") else { return };
+        let doors = doors(&map);
+        let door = |name: &str| doors.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("no door {name}"));
+        // (name, which way it parts in the world)
+        for (name, way) in [("415_door04", [0.0, 0.0, 1.0]), ("415_door041", [0.0, 0.0, -1.0]), ("415_door03", [-1.0, 0.0, 0.0]),
+            ("415_door031", [1.0, 0.0, 0.0]), ("415_door01", [1.0, 0.0, 0.0]), ("415_door011", [-1.0, 0.0, 0.0])] {
+            let d = door(name);
+            assert_eq!(d.portal.map(|p| map.portals.portals[p].name.as_str()), Some("pd415_404"), "{name}");
+            let (shut, open) = (d.center(0.0), d.center(1.0));
+            let moved: V3 = std::array::from_fn(|k| open[k] - shut[k]);
+            assert!((0..3).all(|k| (moved[k] - way[k] * 100.0).abs() < 0.01), "{name} moves {moved:?}");
+            // It stays in its wall: its face does not move across
+            let n = d.normal();
+            let across = moved[0] * n[0] + moved[1] * n[1] + moved[2] * n[2];
+            assert!(across.abs() < 0.01, "{name} leaves its wall by {across}");
+            // The face is across the leaf's thinnest side (12.5 units)
+            let leaf: Vec<V3> = leaf_triangles(&map, d).into_iter().flat_map(|(t, _)| t).map(|p| d.place(p, 0.0)).collect();
+            let depth = leaf.iter().map(|p| p[0] * n[0] + p[1] * n[1] + p[2] * n[2]).fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+            assert!(depth.1 - depth.0 < 13.0, "{name} is {} thick along {n:?}", depth.1 - depth.0);
+        }
+    }
+
+    #[test]
+    fn a_sliding_leafs_face_is_across_its_run_and_up() {
+        // A leaf whose model is thinnest along `thin`
+        let door = |thin: usize, dir: V3| Door {
+            name: "d".into(), model: "d".into(), model_index: 0, origin: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            motion: Motion::Slide { dir, distance: 100.0 }, seconds: 0.5,
+            open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: thin, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+        };
+        // Laid along x (thin along z), sliding along x, like rm02's: it faces along z and runs along x
+        assert_eq!(door(2, [1.0, 0.0, 0.0]).normal(), [0.0, 0.0, 1.0]);
+        assert_eq!(door(2, [1.0, 0.0, 0.0]).run_axis(), 0);
+        // Laid along z (thin along x), sliding along z, like BT02's shoji: it faces along x and runs along z
+        assert_eq!(door(0, [0.0, 0.0, -1.0]).normal(), [1.0, 0.0, 0.0]);
+        assert_eq!(door(0, [0.0, 0.0, -1.0]).run_axis(), 2);
+        // Rising, like cl16's blast doors (thin along x): it still runs along z, across its doorway
+        assert_eq!(door(0, [0.0, 1.0, 0.0]).normal(), [1.0, 0.0, 0.0]);
+        assert_eq!(door(0, [0.0, 1.0, 0.0]).run_axis(), 2);
+    }
+
+    #[test]
+    fn a_doors_ray_body_is_its_3d_collision_type() {
+        assert_eq!(RayBody::of("box"), RayBody::Box);
+        assert_eq!(RayBody::of("polygon"), RayBody::Polygon);
+        assert_eq!(RayBody::of("none"), RayBody::None);
+        assert_eq!(RayBody::of(""), RayBody::None);
+    }
+
+    #[test]
+    fn each_penetration_type_has_the_games_resistance() {
+        let table = [("hollowThinWood", 300.0), ("solidThinWood", 400.0), ("hollowThickWood", 325.0), ("solidThickWood", 500.0),
+            ("hollowThinMetal", 400.0), ("solidThinMetal", 700.0), ("hollowThickMetal", 800.0), ("solidThickMetal", 1000.0), ("NONE", 0.0)];
+        for (name, r) in table {
+            assert_eq!(resistance(name), r, "{name}");
+            assert_eq!(resistance(&name.to_ascii_uppercase()), r, "{name} in capitals");
+        }
+    }
+
+    #[test]
+    fn a_bullet_goes_through_with_what_the_door_leaves_it() {
+        // 9mm FMJ at 5 m (203 left) against thin hollow wood: 203 - 300 x 0.26 = 125
+        assert_eq!(pierces(203.0, 300.0, 0.26).map(|l| l.round()), Some(125.0));
+        // 9mm JHP (541) stops: 541 - 300 x 3 is below 0
+        assert_eq!(pierces(541.0, 300.0, 3.0), None);
+        // Just enough is not enough: it must have more than the door takes
+        assert_eq!(pierces(600.0, 300.0, 2.0), None);
+        // A door of no penetration type takes nothing
+        assert_eq!(pierces(5.0, 0.0, 3.0), Some(5.0));
+    }
+
+    // BT02's paper (shoji) leaves in room 415: a box to rays, thin hollow wood
+    #[test]
+    fn bt02s_paper_doors_are_boxes_of_thin_hollow_wood() {
+        let Some(level) = load("data/map/BT02/bt02.map") else { return };
+        let all = doors(&level);
+        let shoji: Vec<&Door> = all.iter().filter(|d| d.name.starts_with("415_door")).collect();
+        assert_eq!(shoji.len(), 6, "{:?}", all.iter().map(|d| &d.name).collect::<Vec<_>>());
+        for d in shoji {
+            assert_eq!((d.ray_body, d.resistance), (RayBody::Box, 300.0), "{}", d.name);
+        }
+    }
+
+    /// Every dynamic object of every level, counted by penetration type and by 3D collision type,
+    /// with an example of each, and what a rifle's and a pistol's rounds do against each type
+    #[test]
+    #[ignore]
+    fn door_census() {
+        use std::collections::BTreeMap;
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from("data/map")];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() { dirs.push(p) } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("map")) { files.push(p) }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        files.retain(|p| std::fs::canonicalize(p).is_ok_and(|c| seen.insert(c)));
+        files.sort();
+        // (kind, what) -> (count, example)
+        let mut by_pen: BTreeMap<(String, String), (usize, String)> = BTreeMap::new();
+        let mut by_3d: BTreeMap<(String, String), (usize, String)> = BTreeMap::new();
+        let mut levels = 0;
+        for f in &files {
+            let Ok(level) = map::read(f) else { println!("unreadable: {}", f.display()); continue };
+            levels += 1;
+            for d in &level.dynamic_objects.dynamic_objects {
+                let (kind, common) = match &d.kind {
+                    DynamicObjectKind::RepeatableTouchplate { common, .. } => ("door", common),
+                    DynamicObjectKind::Dynamic { common, .. } => ("dynamic", common),
+                    DynamicObjectKind::Animation { common, .. } => ("animation", common),
+                    _ => continue,
+                };
+                let example = format!("{} {}", f.display(), d.section_name);
+                let e = by_pen.entry((kind.into(), common.penetration_type.clone())).or_insert((0, example.clone()));
+                e.0 += 1;
+                let e = by_3d.entry((kind.into(), common.collision_type_3d.clone())).or_insert((0, example));
+                e.0 += 1;
+            }
+            // The doors built: a polygon leaf's faces that bullets or grenades pass, a leaf seen
+            // through (a face blended by its alpha), and the .tga materials blended by their alpha
+            let Ok(cxp) = crate::cxp::TextureProperties::load() else { continue };
+            let texture = |m: usize| level.materials.materials.get(m).map(|m| m.filename.clone()).unwrap_or_default();
+            for d in doors(&level) {
+                let faces = leaf_triangles(&level, &d);
+                let mut materials: Vec<usize> = faces.iter().map(|(_, m)| *m).collect();
+                materials.sort();
+                materials.dedup();
+                if d.ray_body == RayBody::Polygon {
+                    let passes: Vec<String> = materials.iter().filter_map(|&m| {
+                        let p = cxp.of_material(&texture(m))?;
+                        (p.gun_pass || p.grenade_pass).then(|| format!("{} gun {} grenade {}", texture(m), p.gun_pass, p.grenade_pass))
+                    }).collect();
+                    println!("census polygon | {} {} | {} faces | passes: {}", f.display(), d.name, faces.len(), if passes.is_empty() { "none".to_string() } else { passes.join(", ") });
+                }
+                let blended: Vec<String> = materials.iter().map(|&m| texture(m)).filter(|t| cxp.of_material(t).is_some_and(|p| p.alpha_blend)).collect();
+                if !blended.is_empty() {
+                    println!("census seen-through | {} {} | {:?} | {}", f.display(), d.name, d.ray_body, blended.join(", "));
+                }
+            }
+            for m in &level.materials.materials {
+                let tga = m.filename.to_ascii_lowercase().ends_with(".tga");
+                if tga && cxp.of_material(&m.filename).is_some_and(|p| p.alpha_blend) {
+                    println!("census alphablend-tga | {} | {} | emissive {} | two-sided {}", f.display(), m.filename, m.emissive_strength, m.two_sided);
+                }
+            }
+        }
+        println!("census: {levels} levels of {} files", files.len());
+        for ((kind, pen), (n, ex)) in &by_pen {
+            println!("census pen | {kind} | {pen} | {n} | resistance {} | {ex}", resistance(pen));
+        }
+        for ((kind, c3), (n, ex)) in &by_3d {
+            println!("census 3d | {kind} | {c3} | {n} | {:?} | {ex}", RayBody::of(c3));
+        }
+        let Ok(g) = crate::gfcm::read(Path::new("data/kit/gfcm.txt")) else { return };
+        let mut types: Vec<&String> = by_pen.keys().map(|(_, p)| p).collect();
+        types.sort();
+        types.dedup();
+        for name in ["5.56x45mm(FMJ)", "5.56x45mm(JHP)", "9mmP(FMJ)", "9mmP(JHP)"] {
+            let a = g.ammo(name, false).unwrap();
+            for m in [5.0, 20.0] {
+                let e = crate::gfcm::Gunfire::energy(a, m);
+                let row: Vec<String> = types.iter().map(|t| match pierces(e, resistance(t), a.penetration) {
+                    Some(left) => format!("{t} passes {left:.0}"),
+                    None => format!("{t} stops ({:.0})", e - resistance(t) * a.penetration),
+                }).collect();
+                println!("census ammo | {name} x{} | {m} m | energy {e:.0} | {}", a.penetration, row.join(" | "));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod attachments {
+    use super::*;
+
+    // A door's record names the objects that move with its leaf: BT03's glass doors carry their glass
+    #[test]
+    fn a_doors_glass_is_its_attachment() {
+        let path = "data/map/BT03/BT03.map";
+        if !std::path::Path::new(path).exists() { return; }
+        let map = map::read(std::path::Path::new(path)).expect("map loads");
+        let d = doors(&map).into_iter().find(|d| d.name == "408_doorglass1").expect("the door");
+        let names: Vec<&str> = d.attachments.iter().map(|&i| map.geometries.objects[i].name.as_str()).collect();
+        assert!(names.iter().any(|n| n.eq_ignore_ascii_case("408_doorglass1glass0")), "{names:?}");
+    }
+
+    #[test]
+    fn automatic_door_keeps_none_sound_silent_and_touchplate_filters_match_name() {
+        assert_eq!(AUTO_FLAG, 0x4);
+        assert_eq!(sound_named_for("NONE", true, false), Some(OPEN_SOUND.to_string()));
+        assert_eq!(sound_named_for("NONE", false, false), Some(CLOSE_SOUND.to_string()));
+        assert_eq!(sound_named_for("NONE", true, true), None);
+        assert_eq!(sound_named_for("NONE", false, true), None);
+        assert_eq!(sound_named_for("E_dprsop.wav", true, true), Some("E_dprsop.wav".to_string()));
+        assert_eq!(Touchplate::filter_for("01_adtplate01"), TouchFilter::All);
+        assert_eq!(Touchplate::filter_for("01_adtplateteam01"), TouchFilter::Team);
+        assert_eq!(Touchplate::filter_for("101_adtplatevehicle01"), TouchFilter::Vehicle);
+    }
+
+    #[test]
+    fn touchplate_containment_handles_rotation_y_overlap_and_dead_bodies() {
+        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        // Axis-aligned plate with cl16-style y=[0, 25]
+        let plate = Touchplate {
+            name: "p".into(), origin: [100.0, 0.0, 200.0], axes: id,
+            min: [-50.0, 0.0, -50.0], max: [50.0, 25.0, 50.0],
+            filter: TouchFilter::All, doors: vec![0],
+        };
+        assert!(plate.contains_actor([100.0, 0.0, 200.0], [100.0, 165.0, 200.0]));
+        // X/Z half-open [min, max)
+        assert!(plate.contains_actor([50.0, 0.0, 150.0], [50.0, 165.0, 150.0]));
+        assert!(!plate.contains_actor([150.0, 0.0, 200.0], [150.0, 165.0, 200.0]));
+        // Floor above or below rejected
+        assert!(!plate.contains_actor([100.0, 300.0, 200.0], [100.0, 465.0, 200.0]));
+        assert!(!plate.contains_actor([100.0, -300.0, 200.0], [100.0, -135.0, 200.0]));
+        // Dead body resting on plate (eye == feet) still holds it depressed
+        assert!(plate.contains_actor([100.0, 0.0, 200.0], [100.0, 0.0, 200.0]));
+
+        // Flat y=[0, 0] plate (t01)
+        let flat = Touchplate { min: [-40.0, 0.0, -40.0], max: [40.0, 0.0, 40.0], ..plate.clone() };
+        assert!(flat.contains_actor([100.0, 0.0, 200.0], [100.0, 165.0, 200.0]));
+        assert!(!flat.contains_actor([100.0, 20.0, 200.0], [100.0, 185.0, 200.0]));
+
+        // Raised y=[40, 70] plate (k01 / td13): standing body interval [0, 165] overlaps [40, 70]
+        let raised = Touchplate { min: [-40.0, 40.0, -40.0], max: [40.0, 70.0, 40.0], ..plate.clone() };
+        assert!(raised.contains_actor([100.0, 0.0, 200.0], [100.0, 165.0, 200.0]));
+        assert!(!raised.contains_actor([100.0, 100.0, 200.0], [100.0, 265.0, 200.0]));
+
+        // Negative y=[-200, 0] plate (rm19)
+        let neg = Touchplate { min: [-40.0, -200.0, -40.0], max: [40.0, 0.0, 40.0], ..plate.clone() };
+        assert!(neg.contains_actor([100.0, 0.0, 200.0], [100.0, 165.0, 200.0]));
+        assert!(!neg.contains_actor([100.0, 50.0, 200.0], [100.0, 215.0, 200.0]));
+
+        // 90-degree rotated plate: local X along world +Z, local Z along world -X; elongated along local X [-100, 100], narrow along local Z [-20, 20]
+        let rot = Touchplate {
+            axes: [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]],
+            min: [-100.0, 0.0, -20.0], max: [100.0, 25.0, 20.0],
+            ..plate
+        };
+        // Along world +Z by 80 -> local (80, 0, 0) inside; along world +X by 80 -> local (0, 0, -80) outside
+        assert!(rot.contains_actor([100.0, 0.0, 280.0], [100.0, 165.0, 280.0]));
+        assert!(!rot.contains_actor([180.0, 0.0, 200.0], [180.0, 165.0, 200.0]));
+    }
+
+    #[test]
+    fn shipped_maps_load_touchplates_and_automatic_doors() {
+        let cl16 = "data/map/cl16/cl16.map";
+        if std::path::Path::new(cl16).exists() {
+            let level = map::read(std::path::Path::new(cl16)).expect("cl16 loads");
+            let ds = doors(&level);
+            let ps = touchplates(&level, &ds);
+            assert_eq!(ds.len(), 175);
+            assert!(ds.iter().all(|d| d.auto));
+            assert_eq!(ps.len(), 150);
+            assert!(ps.iter().all(|p| (0..3).all(|k| p.min[k] <= p.max[k])), "bounds must be normalized");
+            let p1 = ps.iter().find(|p| p.name.eq_ignore_ascii_case("01_adtplate01")).expect("01_adtplate01");
+            assert_eq!(p1.doors.len(), 3, "3-leaf sliding door");
+            assert_eq!(p1.filter, TouchFilter::All);
+            let sealed = ds.iter().find(|d| d.name.eq_ignore_ascii_case("404_adoor21")).expect("404_adoor21");
+            assert!(sealed.auto && sealed.start_locked);
+            assert!(ps.iter().all(|p| !p.doors.iter().any(|&di| ds[di].name.eq_ignore_ascii_case("404_adoor21"))));
+        }
+        let rm09 = "data/map/rm09/rm09.map";
+        if std::path::Path::new(rm09).exists() {
+            let level = map::read(std::path::Path::new(rm09)).expect("rm09 loads");
+            let ds = doors(&level);
+            let ps = touchplates(&level, &ds);
+            let veh: Vec<_> = ps.iter().filter(|p| p.filter == TouchFilter::Vehicle).collect();
+            assert_eq!(veh.len(), 2, "rm09 vehicle touchplates");
+        }
+        let k02 = "data/map/k02/k02.map";
+        if std::path::Path::new(k02).exists() {
+            let level = map::read(std::path::Path::new(k02)).expect("k02 loads");
+            let ds = doors(&level);
+            let ps = touchplates(&level, &ds);
+            assert_eq!(ps.len(), 28, "k02 plates load even when some attachment names are absent");
+            assert!(ps.iter().all(|p| p.doors.iter().all(|&di| di < ds.len())));
+        }
+        let rm15 = "data/map/rm15/rm15.map";
+        if std::path::Path::new(rm15).exists() {
+            let level = map::read(std::path::Path::new(rm15)).expect("rm15 loads");
+            let ds = doors(&level);
+            let ps = touchplates(&level, &ds);
+            assert_eq!(ps.len(), 2);
+            assert!(ps.iter().all(|p| !p.doors.is_empty()));
         }
     }
 }

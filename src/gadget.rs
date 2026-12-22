@@ -5,10 +5,10 @@
 //!
 //! What the data says: each item's type, name, encumbrance, pictures and (for a charge) its
 //! model and explosion class, and the binoculars' zooms; a mission's `.mdf` lists its objective
-//! objects (`"Disarm Bomb"`, `"bomb"`, its model, where it is). What it does not say, and so is
-//! ours here: the sensor's range, how long each action takes, which kit does which action, and
-//! that a door can be locked (nothing in the data locks one; a lockpick opens what the
-//! `lockdoor` console command locked).
+//! objects (`"Disarm Bomb"`, `"bomb"`, its model, where it is); locked doors come from the map's
+//! door flags (0x8) and the mission file's `DoorStates` block, picked by holding use (or fire with
+//! a lockpick kit in hand) in `4.0 * 100 / electronics` seconds (halved when carrying a lockpick
+//! kit).
 
 use std::rc::Rc;
 
@@ -25,8 +25,7 @@ pub const OBJECT_REACH: f32 = 180.0;
 pub const PLACE_REACH: f32 = 250.0;
 /// Seconds to put a charge down
 pub const PLACE_SECONDS: f32 = 1.5;
-/// Seconds to pick a lock
-pub const PICK_SECONDS: f32 = 4.0;
+pub use crate::door::{PICK_SECONDS, pick_seconds};
 /// A claymore's reach and its half-angle in degrees, and a proximity mine's reach, in map units
 pub const CLAYMORE_REACH: f32 = 500.0;
 pub const CLAYMORE_HALF_ANGLE: f32 = 60.0;
@@ -39,16 +38,91 @@ pub struct Item {
     pub left: u32,
 }
 
+/// Normal view angle in radians used for zoom transitions
+pub const NORMAL_VIEW_RAD: f32 = 1.8;
+/// Seconds per radian of angle change while the zoom view moves
+pub const ZOOM_TIME_PER_RAD: f32 = 0.25;
+/// Greatest zoom factor an AI operative asks for (stops at the first factor over 10.0)
+pub const AI_ZOOM_MAX: f32 = 10.0;
+
+/// View angle in radians for a zoom `factor` (`<= 1.0` returns `NORMAL_VIEW_RAD`)
+pub fn view_angle(factor: f32) -> f32 {
+    if factor <= 1.0 {
+        NORMAL_VIEW_RAD
+    } else {
+        2.0 * ((NORMAL_VIEW_RAD / 2.0).tan() / factor).atan()
+    }
+}
+
+/// Magnification corresponding to view `angle` in radians
+pub fn angle_factor(angle: f32) -> f32 {
+    if angle >= NORMAL_VIEW_RAD {
+        1.0
+    } else {
+        ((NORMAL_VIEW_RAD / 2.0).tan() / (angle / 2.0).tan()).max(1.0)
+    }
+}
+
+/// Straight-line duration in seconds for a view move from `from_angle` to `to_angle` (radians)
+pub fn zoom_transition_seconds(from_angle: f32, to_angle: f32) -> f32 {
+    (to_angle - from_angle).abs() * ZOOM_TIME_PER_RAD
+}
+
+/// Target zoom factor an AI man wants for a gun with `scope` factors when his scope-up flag is
+/// `raised`: last factor from the start that is `<= 10.0` (stopping at the first `> 10.0`), or 1.0
+pub fn ai_want_zoom(scope: &[f32], raised: bool) -> f32 {
+    if !raised {
+        return 1.0;
+    }
+    let mut want = 1.0;
+    for &z in scope {
+        if z > AI_ZOOM_MAX {
+            break;
+        }
+        want = z;
+    }
+    want
+}
+
 /// What one player carries of the gadgets, which is in hand, and how they see
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Loadout {
     pub items: Vec<Item>,
     /// The item in hand, among `items`, or none with the gun (or a grenade) out
     pub selected: Option<usize>,
     /// Night vision is on
     pub night: bool,
+    /// The plan's order of its items (grenades too), by lowercase simulation name, which the
+    /// inventory window places them by; empty when the kit did not come from a plan
+    pub order: Vec<String>,
     /// The zoom step: 0 for none, then 1 for the first of the scope's (or the binoculars') zooms
     pub zoom: usize,
+    /// Direction of the zoom cycle: false = stepping up, true = stepping back down
+    pub zoom_down: bool,
+    /// Current view angle in radians (lerped linearly toward `zoom_target`)
+    pub zoom_angle: f32,
+    pub zoom_start: f32,
+    pub zoom_target: f32,
+    pub zoom_elapsed: f32,
+    pub zoom_duration: f32,
+}
+
+impl Default for Loadout {
+    fn default() -> Loadout {
+        Loadout {
+            items: Vec::new(),
+            selected: None,
+            night: false,
+            order: Vec::new(),
+            zoom: 0,
+            zoom_down: false,
+            zoom_angle: NORMAL_VIEW_RAD,
+            zoom_start: NORMAL_VIEW_RAD,
+            zoom_target: NORMAL_VIEW_RAD,
+            zoom_elapsed: 0.0,
+            zoom_duration: 0.0,
+        }
+    }
 }
 
 impl Loadout {
@@ -76,23 +150,100 @@ impl Loadout {
     pub fn select_next(&mut self) -> bool {
         let from = self.selected.map_or(0, |s| s + 1);
         self.selected = (from..self.items.len()).find(|&k| self.items[k].left > 0);
-        self.zoom = if self.kind() == Some(ItemKind::Binoculars) { 1 } else { 0 };
+        self.sync_item_zoom();
         self.selected.is_some()
     }
 
     /// Takes out the first item of a kind, if any is carried
     pub fn select_kind(&mut self, kind: ItemKind) -> bool {
         self.selected = self.items.iter().position(|i| i.def.kind == kind && i.left > 0);
-        self.zoom = if self.kind() == Some(ItemKind::Binoculars) { 1 } else { 0 };
+        self.sync_item_zoom();
         self.selected.is_some()
     }
 
     /// Puts the item away
     pub fn put_away(&mut self) {
-        if self.kind() == Some(ItemKind::Binoculars) {
-            self.zoom = 0;
-        }
+        let was_item = self.selected.is_some();
         self.selected = None;
+        if was_item {
+            self.reset_zoom();
+        }
+    }
+
+    /// Syncs zoom state when changing the item in hand: binoculars start at their first factor,
+    /// anything else resets to normal view (index 0, direction up)
+    fn sync_item_zoom(&mut self) {
+        self.zoom_down = false;
+        let binoc = self.in_hand().filter(|i| i.def.kind == ItemKind::Binoculars).map(|i| (!i.def.zooms.is_empty(), i.def.zooms.first().copied().unwrap_or(1.0)));
+        if let Some((has_zooms, factor)) = binoc {
+            self.zoom = usize::from(has_zooms);
+            self.snap_zoom_angle(view_angle(factor));
+        } else {
+            self.zoom = 0;
+            self.snap_zoom_angle(NORMAL_VIEW_RAD);
+        }
+    }
+
+    fn snap_zoom_angle(&mut self, angle: f32) {
+        self.zoom_angle = angle;
+        self.zoom_start = angle;
+        self.zoom_target = angle;
+        self.zoom_elapsed = 0.0;
+        self.zoom_duration = 0.0;
+    }
+
+    fn begin_zoom_move(&mut self, scope: &[f32], instant: bool) {
+        let target = view_angle(self.target_magnification(scope));
+        if instant {
+            self.snap_zoom_angle(target);
+            return;
+        }
+        let dur = zoom_transition_seconds(self.zoom_angle, target);
+        self.zoom_start = self.zoom_angle;
+        self.zoom_target = target;
+        self.zoom_elapsed = 0.0;
+        self.zoom_duration = dur;
+        if dur <= 0.0 {
+            self.zoom_angle = target;
+        }
+    }
+
+    /// Resets zoom immediately to normal view (index 0, direction up) on item change or takeover
+    pub fn reset_zoom(&mut self) {
+        self.zoom = 0;
+        self.zoom_down = false;
+        self.snap_zoom_angle(NORMAL_VIEW_RAD);
+    }
+
+    /// Whether the zoom view is still moving between angles
+    pub fn zoom_moving(&self) -> bool {
+        self.zoom_elapsed < self.zoom_duration
+    }
+
+    /// The seconds the zoom view has still to move (0 when it is still)
+    pub fn zoom_seconds_left(&self) -> f32 {
+        (self.zoom_duration - self.zoom_elapsed).max(0.0)
+    }
+
+    /// Whether the zoom view is still closing in toward a narrower angle
+    pub fn zoom_closing(&self) -> bool {
+        self.zoom_moving() && self.zoom_target < self.zoom_start
+    }
+
+    /// Advances the linear zoom angle move by `dt` seconds
+    pub fn step_zoom(&mut self, dt: f32) {
+        if self.zoom_elapsed < self.zoom_duration {
+            self.zoom_elapsed = (self.zoom_elapsed + dt).min(self.zoom_duration);
+            let t = if self.zoom_duration > 0.0 { self.zoom_elapsed / self.zoom_duration } else { 1.0 };
+            self.zoom_angle = self.zoom_start + (self.zoom_target - self.zoom_start) * t;
+        }
+    }
+
+    /// Gives one of the first item of `kind` back (a charge taken off a door)
+    pub fn give_back(&mut self, kind: ItemKind) {
+        if let Some(i) = self.items.iter_mut().find(|i| i.def.kind == kind) {
+            i.left += 1;
+        }
     }
 
     /// Uses one of the item in hand up (a charge)
@@ -111,9 +262,109 @@ impl Loadout {
         }
     }
 
-    /// A tap of the zoom button: the next step, and after the last, none (the binoculars keep
-    /// to their steps, going back round to the first)
+    /// A tap of the zoom button: steps up and back down the list (1, 3, 12, 3, 1) and reverses if
+    /// pressed while the view is still closing in. Binoculars step up and back down their own list.
     pub fn cycle_zoom(&mut self, scope: &[f32]) {
+        let n = self.zoom_levels(scope).len();
+        if n == 0 {
+            self.zoom = 0;
+            self.zoom_down = false;
+            self.begin_zoom_move(scope, false);
+            return;
+        }
+        let closing = self.zoom_closing();
+        if self.kind() == Some(ItemKind::Binoculars) {
+            // Binoculars step through their carried zoom factors
+            let cur = self.zoom.clamp(1, n) - 1;
+            let next = if closing {
+                if !self.zoom_down {
+                    if cur > 0 { cur - 1 } else { n - 1 }
+                } else if cur + 1 < n {
+                    cur + 1
+                } else {
+                    n.saturating_sub(2)
+                }
+            } else if !self.zoom_down {
+                if cur + 1 < n {
+                    cur + 1
+                } else {
+                    self.zoom_down = true;
+                    n.saturating_sub(2)
+                }
+            } else if cur > 0 {
+                cur - 1
+            } else {
+                self.zoom_down = false;
+                if n >= 2 { 1 } else { 0 }
+            };
+            self.zoom = next + 1;
+        } else {
+            let total = n + 1;
+            let cur = self.zoom.min(total - 1);
+            if closing {
+                if !self.zoom_down {
+                    self.zoom = if cur > 0 { cur - 1 } else { total - 1 };
+                } else {
+                    self.zoom = if cur + 1 < total { cur + 1 } else { total.saturating_sub(2) };
+                }
+            } else if !self.zoom_down {
+                if cur + 1 < total {
+                    self.zoom = cur + 1;
+                } else {
+                    self.zoom_down = true;
+                    self.zoom = total.saturating_sub(2);
+                }
+            } else if cur > 0 {
+                self.zoom = cur - 1;
+            } else {
+                self.zoom_down = false;
+                self.zoom = if total >= 2 { 1 } else { 0 };
+            }
+        }
+        self.begin_zoom_move(scope, false);
+    }
+
+    /// The first step of the list: the gun's first factor, the binoculars' first, whatever step it was at and which way the cycle
+    /// was going. Nothing moves when it is the step it is at.
+    pub fn zoom_first(&mut self, scope: &[f32]) {
+        if self.zoom_levels(scope).is_empty() || (self.zoom == 1 && !self.zoom_down) {
+            return;
+        }
+        self.zoom = 1;
+        self.zoom_down = false;
+        self.begin_zoom_move(scope, false);
+    }
+
+    /// One step up the zoom list (a wheel notch or the pad's d-pad), stopping at the last: no wrap
+    /// and no turning back. The view moves as it does for the zoom button's step.
+    pub fn zoom_in(&mut self, scope: &[f32]) {
+        self.zoom_by(scope, true);
+    }
+
+    /// One step down the zoom list, stopping at the first (the gun's 1, the binoculars' first factor)
+    pub fn zoom_out(&mut self, scope: &[f32]) {
+        self.zoom_by(scope, false);
+    }
+
+    fn zoom_by(&mut self, scope: &[f32], up: bool) {
+        let n = self.zoom_levels(scope).len();
+        if n == 0 {
+            return;
+        }
+        // A gun's index 0 is the normal view, the binoculars' list starts at index 1
+        let (lowest, highest) = if self.kind() == Some(ItemKind::Binoculars) { (1, n) } else { (0, n) };
+        let cur = self.zoom.clamp(lowest, highest);
+        let next = if up { (cur + 1).min(highest) } else { cur.saturating_sub(1).max(lowest) };
+        if next == self.zoom {
+            return;
+        }
+        self.zoom = next;
+        self.zoom_down = !up;
+        self.begin_zoom_move(scope, false);
+    }
+
+    /// Legacy instant wrap-around zoom cycle used for pre-version-73 recordings
+    pub fn cycle_zoom_legacy(&mut self, scope: &[f32]) {
         let n = self.zoom_levels(scope).len();
         if n == 0 {
             self.zoom = 0;
@@ -122,14 +373,34 @@ impl Loadout {
         } else {
             self.zoom = (self.zoom + 1) % (n + 1);
         }
+        self.zoom_down = false;
+        self.begin_zoom_move(scope, true);
     }
 
-    /// How much the view is magnified now: 1 for none
-    pub fn magnification(&self, scope: &[f32]) -> f32 {
+    /// The zoom button let go with hold-to-zoom on: back to no zoom (the binoculars keep theirs)
+    pub fn release_zoom(&mut self) {
+        if self.kind() != Some(ItemKind::Binoculars) {
+            self.zoom = 0;
+            self.zoom_down = false;
+            self.begin_zoom_move(&[], false);
+        }
+    }
+
+    /// Target magnification for the current zoom step: 1 for none
+    pub fn target_magnification(&self, scope: &[f32]) -> f32 {
         let levels = self.zoom_levels(scope);
         match self.zoom {
             0 => 1.0,
             z => levels.get(z - 1).copied().unwrap_or(1.0),
+        }
+    }
+
+    /// How much the view is magnified now: smoothly interpolated while moving, exact target when settled
+    pub fn magnification(&self, scope: &[f32]) -> f32 {
+        if self.zoom_moving() {
+            angle_factor(self.zoom_angle)
+        } else {
+            self.target_magnification(scope)
         }
     }
 
@@ -182,17 +453,54 @@ pub struct MissionObject {
     pub name: String,
     pub model: String,
     pub pos: V3,
+    /// How it is turned, as the file gives it: a quaternion (x, y, z, w). CL08's second jet and
+    /// both Cessnas are turned half round about the up axis.
+    pub turn: [f32; 4],
     /// The objects it works on (a switch's mines), by name
     pub linked: Vec<String>,
     pub done: bool,
     /// Seconds the work takes at the least, from the object's `.mso` (`Minimum Time`); none when
     /// the file is not there
     pub minimum: Option<f32>,
+    /// Skill named by the object's `.mso` (`Skill required`: demolitions or electronics)
+    pub skill: Option<crate::mission::MsoSkill>,
+    /// Whether this object is active and can be worked (starts false for `~Manipulate` objects)
+    pub active: bool,
+    /// Sound played when this object is completed (`.mso` `Objective completed sound`)
+    pub done_sound: Option<String>,
 }
 
 impl MissionObject {
-    /// The kit this takes. Ours: bombs and charges want the demolitions kit, bugs, cameras,
-    /// panels, files and switches the electronics kit.
+    /// The kit matching this object's `.mso` skill (for halving work time and FIRE-with-kit use)
+    pub fn matching_kit(&self) -> Option<ItemKind> {
+        match self.skill {
+            Some(crate::mission::MsoSkill::Demolitions) => Some(ItemKind::DemolitionsKit),
+            Some(crate::mission::MsoSkill::Electronics) => Some(ItemKind::ElectronicsKit),
+            None => None,
+        }
+    }
+
+    /// Seconds to work this object: `100 / skill + Minimum Time`, halved when carrying the matching
+    /// kit (in hand or not). A Switch takes 0 s. With no skill in `.mso`, Minimum Time alone.
+    pub fn work_seconds(&self, demolitions: f32, electronics: f32, has_demo_kit: bool, has_elec_kit: bool) -> f32 {
+        if self.action.eq_ignore_ascii_case("switch") {
+            return 0.0;
+        }
+        let min_t = self.minimum.unwrap_or(0.0);
+        match self.skill {
+            Some(crate::mission::MsoSkill::Demolitions) => {
+                let t = 100.0 / demolitions.max(1.0) + min_t;
+                if has_demo_kit { t * 0.5 } else { t }
+            }
+            Some(crate::mission::MsoSkill::Electronics) => {
+                let t = 100.0 / electronics.max(1.0) + min_t;
+                if has_elec_kit { t * 0.5 } else { t }
+            }
+            None => min_t,
+        }
+    }
+
+    /// The kit this takes (legacy rule kept for recordings before version 72)
     pub fn needs(&self) -> Option<ItemKind> {
         match self.action.to_ascii_lowercase().as_str() {
             "disarm bomb" | "disarm gun" | "place explosives" => Some(ItemKind::DemolitionsKit),
@@ -247,13 +555,20 @@ pub fn parse_objects(text: &str) -> Vec<MissionObject> {
         let mut out = Vec::new();
         let mut at = 0;
         for _ in 0..n {
-            let Some([action, name, model, place, _orientation, links]) = rest.get(at..at + 6).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]]) else { break };
+            let Some([action, name, model, place, orientation, links]) = rest.get(at..at + 6).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]]) else { break };
             let linked: usize = links.parse().unwrap_or(0);
             at += 6 + linked;
             let v: Vec<f32> = place.split_whitespace().filter_map(|w| w.parse().ok()).collect();
             let [x, y, z] = v[..] else { break };
             let linked = rest.get(at - linked..at).unwrap_or_default().iter().map(|l| quoted(l)).collect();
-            out.push(MissionObject { action: quoted(action), name: quoted(name), model: quoted(model), pos: [x, y, z], linked, done: false, minimum: None });
+            let q: Vec<f32> = orientation.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+            let turn = match q[..] {
+                [x, y, z, w] if (x * x + y * y + z * z + w * w) > 1e-6 => [x, y, z, w],
+                _ => [0.0, 0.0, 0.0, 1.0],
+            };
+            let obj_name = quoted(name);
+            let active = !obj_name.contains("~Manipulate");
+            out.push(MissionObject { action: quoted(action), name: obj_name, model: quoted(model), pos: [x, y, z], turn, linked, done: false, minimum: None, skill: None, active, done_sound: None });
         }
         return out;
     }
@@ -262,13 +577,18 @@ pub fn parse_objects(text: &str) -> Vec<MissionObject> {
 
 /// The objective objects of the difficulty file at `path`; none if it cannot be read
 pub fn read_objects(path: &std::path::Path) -> Vec<MissionObject> {
-    let mut objects = std::fs::read(path).map(|b| parse_objects(&String::from_utf8_lossy(&b))).unwrap_or_default();
-    // Their working times are in the `.mso` files of the game's `actor` folder
-    let actors = path.parent().unwrap_or(std::path::Path::new(".")).join("..").join("actor");
+    let mut objects = crate::gamedata::read(path).map(|b| parse_objects(&String::from_utf8_lossy(&b))).unwrap_or_default();
+    // Their working times are in the `.mso` files of the game's `actor` folder, found through the
+    // layers as any data file is (a mod with only a difficulty file still gets data's)
     for o in &mut objects {
-        o.minimum = crate::util::find_named(&actors, &o.model)
+        if let Some(text) = crate::mission::beside(path, "actor", &o.model)
             .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| crate::mission::mso_seconds(&String::from_utf8_lossy(&b)));
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        {
+            o.minimum = crate::mission::mso_seconds(&text);
+            o.skill = crate::mission::mso_skill(&text);
+            o.done_sound = crate::mission::mso_done_sound(&text);
+        }
     }
     objects
 }
@@ -280,8 +600,9 @@ pub enum Target {
     Object(usize),
     /// Door `n`'s lock
     Lock(usize),
-    /// A charge going down
-    Place { kind: ChargeKind, pos: V3, facing: V3, door: Option<usize>, record: String },
+    /// A charge going down, the face it goes on (pointing out of it), and the model its item file
+    /// names
+    Place { kind: ChargeKind, pos: V3, facing: V3, normal: V3, door: Option<usize>, record: String, model: Option<String> },
 }
 
 /// A timed action under way: the fire button held on a target
@@ -325,10 +646,14 @@ pub struct Placed {
     pub pos: V3,
     /// Where it faces, on the ground (a claymore's front)
     pub facing: V3,
+    /// The face it was put on, pointing out of it: the floor's up, a wall's or the door's face
+    pub normal: V3,
     pub door: Option<usize>,
     pub by: usize,
     /// The `ecm.txt` record it goes off as
     pub record: String,
+    /// The model its item file names, in `data/model` ("breach_charge.qob", "c4.rob")
+    pub model: Option<String>,
 }
 
 impl Placed {
@@ -366,6 +691,14 @@ pub enum GadgetEvent {
     Detonated { kind: ChargeKind, pos: V3, door: Option<usize> },
 }
 
+/// A remote heartbeat sensor put down on the floor: it senses on its own, for the side of the
+/// player who put it down
+#[derive(Clone, Debug, PartialEq)]
+pub struct Puck {
+    pub pos: V3,
+    pub by: usize,
+}
+
 /// Everything the gadgets keep in a game
 #[derive(Clone, Debug, Default)]
 pub struct Gadgets {
@@ -376,8 +709,13 @@ pub struct Gadgets {
     /// The timed action each player has under way
     pub holds: Vec<Option<Hold>>,
     pub placed: Vec<Placed>,
-    /// Doors locked (by `lockdoor`) and doors blown open
+    /// The remote heartbeat sensors put down
+    pub pucks: Vec<Puck>,
+    /// The rooms (by number) the mission's room flags hide from a heartbeat sensor
+    pub quiet_rooms: Vec<u32>,
+    /// Doors locked, jammed (never open, take no damage) and doors blown open
     pub locked: Vec<usize>,
+    pub jammed: Vec<usize>,
     pub blown: Vec<usize>,
     /// What happened, until the reader takes it (`take_events`)
     pub events: Vec<GadgetEvent>,
@@ -441,12 +779,21 @@ impl Gadgets {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GadgetView {
     pub night: bool,
+    /// How far night vision's fade has got, 0 to 1 (see `night_fade_step`): the player's view
+    /// sets it, the gadgets do not know
+    pub night_fade: f32,
     /// How much the view is magnified (1 for none)
     pub magnification: f32,
     /// The magnification is the binoculars' rather than a scope's
     pub binoculars: bool,
     /// The heartbeat sensor's blips, when it is out
     pub sensor: Option<Vec<Blip>>,
+    /// The reticle the item in hand names (its file's reticle type), none with the gun out
+    pub reticle: Option<String>,
+    /// With the binoculars in hand: centimetres from the eye to what the view's middle rests on,
+    /// none when nothing is within the range finder's reach. Ours: a ray through the level from the
+    /// eye; where the original takes its range from is not known.
+    pub range: Option<f32>,
 }
 
 /// Gadget kits the console's `kit` hands out, to try them without a plan
@@ -498,17 +845,30 @@ impl KitPreset {
     }
 }
 
-/// The night-vision picture's colour filter: the frame is multiplied by it, so only the green
-/// channel is left (the original pushes a (0, g, 0, 1) colour, g the fade's progress, and its
-/// retail pictures have no red or blue anywhere in the 3D view). The fade's length is a setting
-/// the original reads from its options (not matched here), so the filter comes on at once.
-pub const fn night_tint() -> [f32; 3] {
-    [0.0, 1.0, 0.0]
+/// How long night vision takes to fade in when it goes on, and out when it goes off, in seconds
+/// (the original's setting, 1.0)
+pub const NIGHT_FADE_SECONDS: f32 = 1.0;
+
+/// How far the night-vision fade has got after `dt` more seconds: from 0 (off) to 1 (all the way
+/// on) in `NIGHT_FADE_SECONDS`, in a straight line, and back down the same way when `on` ends
+pub fn night_fade_step(progress: f32, on: bool, dt: f32) -> f32 {
+    let step = dt / NIGHT_FADE_SECONDS;
+    (if on { progress + step } else { progress - step }).clamp(0.0, 1.0)
 }
 
-/// What a pixel of the 3D view becomes in night vision: the lit colour's green channel alone
+/// The night-vision picture's colour filter at `progress` of the fade (1 when it is all the way
+/// on): the frame is multiplied by it, so only the green channel is left, and the green is
+/// let through as far as the fade has got (the original pushes a (0, g, 0, 1) colour, g the fade's
+/// progress, and its retail pictures have no red or blue anywhere in the 3D view). What the fade
+/// does to the sky is not known.
+pub const fn night_tint(progress: f32) -> [f32; 3] {
+    [0.0, progress, 0.0]
+}
+
+/// What a pixel of the 3D view becomes in night vision, all the way on: the lit colour's green
+/// channel alone
 pub fn night_pixel(rgb: [f32; 3]) -> [f32; 3] {
-    let t = night_tint();
+    let t = night_tint(1.0);
     [rgb[0] * t[0], rgb[1] * t[1], rgb[2] * t[2]]
 }
 
@@ -564,16 +924,53 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_cycles_its_zooms_and_then_off() {
+    fn with_hold_to_zoom_letting_go_drops_the_scope() {
+        let mut l = Loadout::default();
+        let scope = [3.0, 12.0];
+        l.cycle_zoom(&scope);
+        assert_eq!(l.target_magnification(&scope), 3.0);
+        l.step_zoom(1.0);
+        assert_eq!(l.magnification(&scope), 3.0);
+        l.release_zoom();
+        assert_eq!(l.target_magnification(&scope), 1.0, "letting go targets none");
+        l.step_zoom(1.0);
+        assert_eq!(l.magnification(&scope), 1.0, "letting go finishes at none");
+        let mut b = kit();
+        b.select_kind(ItemKind::Binoculars);
+        b.release_zoom();
+        assert_eq!(b.magnification(&[6.0]), 4.0, "the binoculars keep their zoom");
+    }
+
+    #[test]
+    fn a_scope_cycles_up_and_back_down_and_reverses_mid_close() {
         let mut l = Loadout::default();
         let scope = [3.0, 12.0];
         assert_eq!(l.magnification(&scope), 1.0);
+        // AWS ping-pong: 1 -> 3 -> 12 -> 3 -> 1 -> 3
+        for want in [3.0, 12.0, 3.0, 1.0, 3.0] {
+            l.cycle_zoom(&scope);
+            assert_eq!(l.target_magnification(&scope), want);
+            l.step_zoom(1.0);
+            assert_eq!(l.magnification(&scope), want);
+        }
+        // Pressing again while still closing in reverses the step
         l.cycle_zoom(&scope);
-        assert_eq!(l.magnification(&scope), 3.0);
+        assert_eq!(l.target_magnification(&scope), 12.0);
+        assert!(l.zoom_closing());
+        l.step_zoom(0.02);
+        assert!(l.zoom_closing());
         l.cycle_zoom(&scope);
-        assert_eq!(l.magnification(&scope), 12.0);
-        l.cycle_zoom(&scope);
-        assert_eq!(l.magnification(&scope), 1.0, "a third tap is back to none");
+        assert_eq!(l.target_magnification(&scope), 3.0, "reversed mid-close back to 3");
+        // Transition time is |new - old| * 0.25 s (~0.35 s for PSG1 1 -> 6, ~0.07 s for M4 1 -> 1.25)
+        let psg_dur = zoom_transition_seconds(view_angle(1.0), view_angle(6.0));
+        let m4_dur = zoom_transition_seconds(view_angle(1.0), view_angle(1.25));
+        assert!((psg_dur - 0.35).abs() < 0.02, "psg_dur={psg_dur}");
+        assert!((m4_dur - 0.07).abs() < 0.02, "m4_dur={m4_dur}");
+        // AI target zoom: last entry <= 10.0, stopping at first > 10.0
+        assert_eq!(ai_want_zoom(&[6.0], true), 6.0);
+        assert_eq!(ai_want_zoom(&[3.0, 12.0], true), 3.0);
+        assert_eq!(ai_want_zoom(&[1.25], true), 1.25);
+        assert_eq!(ai_want_zoom(&[6.0], false), 1.0);
         l.cycle_zoom(&[]);
         assert_eq!(l.zoom, 0, "no scope, no zoom");
     }
@@ -584,11 +981,67 @@ mod tests {
         l.select_kind(ItemKind::Binoculars);
         assert_eq!(l.magnification(&[6.0]), 4.0, "the gun's scope is not used");
         l.cycle_zoom(&[6.0]);
+        l.step_zoom(1.0);
         assert_eq!(l.magnification(&[6.0]), 8.0);
         l.cycle_zoom(&[6.0]);
+        l.step_zoom(1.0);
         assert_eq!(l.magnification(&[6.0]), 4.0);
         l.put_away();
         assert_eq!(l.magnification(&[6.0]), 1.0);
+    }
+
+    #[test]
+    fn zoom_in_and_out_stop_at_the_ends_of_a_guns_list() {
+        let mut l = Loadout::default();
+        let scope = [1.6, 6.0];
+        l.zoom_in(&scope);
+        l.step_zoom(1.0);
+        assert_eq!(l.magnification(&scope), 1.6);
+        l.zoom_in(&scope);
+        l.step_zoom(1.0);
+        assert_eq!(l.magnification(&scope), 6.0);
+        l.zoom_in(&scope);
+        l.step_zoom(1.0);
+        assert_eq!(l.magnification(&scope), 6.0, "stops at the top, no wrap");
+        assert!(!l.zoom_moving(), "nothing to move to");
+        for want in [1.6, 1.0, 1.0] {
+            l.zoom_out(&scope);
+            l.step_zoom(1.0);
+            assert_eq!(l.magnification(&scope), want);
+        }
+        l.zoom_in(&[]);
+        assert_eq!(l.zoom, 0, "a gun with no zoom stays at 1");
+    }
+
+    #[test]
+    fn zoom_in_and_out_move_the_view_at_the_original_speed() {
+        let mut l = Loadout::default();
+        l.zoom_in(&[6.0]);
+        assert!(l.zoom_moving() && l.zoom_closing());
+        let want = zoom_transition_seconds(view_angle(1.0), view_angle(6.0));
+        l.step_zoom(want - 0.01);
+        assert!(l.zoom_moving());
+        l.step_zoom(0.02);
+        assert!(!l.zoom_moving());
+    }
+
+    #[test]
+    fn zoom_in_and_out_use_the_binoculars_own_list_and_stop_at_its_ends() {
+        let mut l = kit();
+        l.select_kind(ItemKind::Binoculars);
+        assert_eq!(l.magnification(&[6.0]), 4.0);
+        l.zoom_out(&[6.0]);
+        l.step_zoom(1.0);
+        assert_eq!(l.magnification(&[6.0]), 4.0, "already at the first");
+        l.zoom_in(&[6.0]);
+        l.step_zoom(1.0);
+        assert_eq!(l.magnification(&[6.0]), 8.0);
+        l.zoom_in(&[6.0]);
+        l.step_zoom(1.0);
+        assert_eq!(l.magnification(&[6.0]), 8.0, "already at the last");
+        l.zoom_out(&[6.0]);
+        l.step_zoom(1.0);
+        assert_eq!(l.magnification(&[6.0]), 4.0);
     }
 
     #[test]
@@ -603,7 +1056,29 @@ mod tests {
     fn night_picture_keeps_only_green() {
         assert_eq!(night_pixel([0.9, 0.4, 0.7]), [0.0, 0.4, 0.0]);
         assert_eq!(night_pixel([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
-        assert_eq!(night_tint(), [0.0, 1.0, 0.0]);
+        assert_eq!(night_tint(1.0), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn the_night_vision_fade_takes_one_second_each_way_in_a_straight_line() {
+        let mut p = 0.0;
+        for _ in 0..5 {
+            p = night_fade_step(p, true, 0.1);
+        }
+        assert!((p - 0.5).abs() < 1e-5, "{p}");
+        assert_eq!(night_tint(p), [0.0, p, 0.0]);
+        // Half a second more is all the way, and it stays there
+        for _ in 0..5 {
+            p = night_fade_step(p, true, 0.1);
+        }
+        assert!((p - 1.0).abs() < 1e-5);
+        assert_eq!(night_fade_step(p, true, 5.0), 1.0);
+        // Off: the same way back, and no lower than none
+        let q = night_fade_step(1.0, false, 0.25);
+        assert!((q - 0.75).abs() < 1e-5);
+        assert_eq!(night_fade_step(0.1, false, 1.0), 0.0);
+        // A turn round half way goes back from where it is
+        assert!((night_fade_step(0.5, false, 0.2) - 0.3).abs() < 1e-5);
     }
 
     #[test]
@@ -712,7 +1187,7 @@ mod tests {
 
     #[test]
     fn a_claymore_trips_in_its_cone_and_a_mine_in_its_ring() {
-        let clay = Placed { kind: ChargeKind::Claymore, pos: [0.0, 0.0, 0.0], facing: [0.0, 0.0, 1.0], door: None, by: 0, record: "claymore".to_string() };
+        let clay = Placed { kind: ChargeKind::Claymore, pos: [0.0, 0.0, 0.0], facing: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0], door: None, by: 0, record: "claymore".to_string(), model: None };
         assert!(clay.trips([0.0, 0.0, 300.0]));
         assert!(clay.trips([250.0, 0.0, 300.0]), "within 60 degrees");
         assert!(!clay.trips([0.0, 0.0, -300.0]), "behind it");
@@ -742,5 +1217,16 @@ mod tests {
         assert!(!g.object_done("bomb") && !g.object_done("nothing"));
         g.objects[0].done = true;
         assert!(g.object_done("BOMB"));
+    }
+
+    // CL08's second jet: its record's orientation line is a quaternion (x, y, z, w), half a turn
+    // about the up axis; it is kept, and a record whose line does not read is unturned
+    #[test]
+    fn an_objects_turn_is_read_from_its_record() {
+        let text = "2 // Number of mission objective objects\n\"[None]\"\n\"Hawker 2\"\n\"hawker.mso\"\n43301.1 32767 41357.2\n0 0.999978 0 0.00654486\n0\n\"[None]\"\n\"x\"\n\"x.mso\"\n1 2 3\nturned\n0\n";
+        let objects = parse_objects(text);
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[0].turn, [0.0, 0.999978, 0.0, 0.00654486]);
+        assert_eq!(objects[1].turn, [0.0, 0.0, 0.0, 1.0]);
     }
 }

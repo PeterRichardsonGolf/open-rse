@@ -3,6 +3,10 @@
 //! A FOV setting is the horizontal angle at 4:3. The vertical angle follows from it and stays
 //! put, so a wider screen shows more across and the picture is never stretched.
 
+/// The `fov` setting's default and the range it takes, degrees across at 4:3
+pub const DEFAULT_FOV: f32 = 90.0;
+pub const FOV_RANGE: (f32, f32) = (50.0, 130.0);
+
 /// The shape a FOV setting is given at
 const BASE_ASPECT: f32 = 4.0 / 3.0;
 
@@ -51,6 +55,52 @@ pub fn zoomed(fov: f32, scale: f32, blend: f32) -> f32 {
 /// the narrower view
 pub fn look_scale(scale: f32, blend: f32) -> f32 {
     zoomed(1.0, scale, blend)
+}
+
+/// Modern handling: the one transition the shoulder, the view's narrowing and the look's slowing share. It has a start and a deadline
+/// of its own: the aim time away from where it began, put back to the optic's own deadline when the optic's move (a straight line in
+/// view angle, `gadget::ZOOM_TIME_PER_RAD`, 0.25 s a radian) ends later, as one that starts after it began does. The blend then ends at
+/// the later of the two, which is when the optic's move ends if that is the later; an optic that ends sooner is still its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AimMotion {
+    /// Where it is now, 0 (not aiming) to 1 (aimed): what the view's narrowing, the gun's pose and the look are eased from
+    pub blend: f32,
+    from: f32,
+    to: f32,
+    start: f32,
+    end: f32,
+    now: f32,
+}
+
+impl AimMotion {
+    /// Moves the blend `dt` seconds on toward the aim held (1) or let go (0) taking `aim_time` for the whole way, and no sooner than
+    /// the optic's move, which has `optic_left` seconds to go, ends. Returns the blend.
+    pub fn step(&mut self, dt: f32, held: bool, aim_time: f32, optic_left: f32) -> f32 {
+        let target = if held { 1.0 } else { 0.0 };
+        // A new aim, or a blend moved from outside (a reset) that is not where it was going
+        if target != self.to || (self.now >= self.end && self.blend != self.to) {
+            (self.from, self.to, self.start) = (self.blend, target, self.now);
+            self.end = self.now + aim_time * (target - self.blend).abs();
+        }
+        // The optic's move outlasts the deadline: the deadline is its
+        if self.blend != self.to && optic_left > 0.0 && self.now + optic_left > self.end + 1e-4 {
+            (self.from, self.start, self.end) = (self.blend, self.now, self.now + optic_left);
+        }
+        self.now += dt;
+        self.blend = if self.now >= self.end { self.to } else { self.from + (self.to - self.from) * ((self.now - self.start) / (self.end - self.start)) };
+        self.blend
+    }
+}
+
+/// Modern handling: how much a look turn is scaled, from the view as it is shown (aim narrowing and optic together): the
+/// tangent of its half angle over the one set, so that a unit of look moves the picture the same distance at any zoom.
+pub fn view_gain(shown_fov: f32, set_fov: f32) -> f32 {
+    half_view_tan(shown_fov) / half_view_tan(set_fov)
+}
+
+/// Modern handling: a stick's own slowing while aiming (`scale` at full aim), eased in with the aim blend instead of at the press
+pub fn eased_scale(scale: f32, blend: f32) -> f32 {
+    1.0 + (scale - 1.0) * ease(blend)
 }
 
 /// The kinds of gun held in view, each with its own pose
@@ -224,5 +274,61 @@ mod tests {
         let p = GunClass::Rifle.pose();
         let q = p.offset(by);
         assert_eq!((q.x - p.x, q.y - p.y, q.z - p.z, q.yaw - p.yaw, q.pitch - p.pitch), (1.0, -2.0, 3.0, 4.0, -5.0));
+    }
+
+    const DT: f32 = 1.0 / 240.0;
+
+    // Runs a motion `seconds` on: where the blend is each step, and the optic's time left (from `optic_at` it has `optic` seconds to go)
+    fn run(m: &mut AimMotion, held: bool, aim_time: f32, optic: f32, optic_at: f32, seconds: f32) -> Vec<(f32, f32)> {
+        let mut out = Vec::new();
+        let mut t = 0.0;
+        while t < seconds {
+            let left = if t >= optic_at { (optic - (t - optic_at)).max(0.0) } else { 0.0 };
+            out.push((t + DT, m.step(DT, held, aim_time, left)));
+            t += DT;
+        }
+        out
+    }
+
+    // The aim blend has an explicit start and deadline: with the optic's move under way it ends when the optic's does, not before it
+    #[test]
+    fn one_aim_transition_ends_with_the_optics_move_not_before_it_review() {
+        // No optic: the aim time, as the plain blend has it
+        let mut m = AimMotion::default();
+        let none = run(&mut m, true, 0.15, 0.0, 0.0, 0.5);
+        let done = none.iter().find(|&&(_, b)| b >= 1.0).map(|&(t, _)| t).unwrap();
+        assert!((done - 0.15).abs() < 0.01, "{done}");
+        // The optic's move (0.35 s) outlasts the aim time (0.15 s): the blend takes all of it, finishing as the optic does
+        let mut m = AimMotion::default();
+        let both = run(&mut m, true, 0.15, 0.35, 0.0, 0.6);
+        let done = both.iter().find(|&&(_, b)| b >= 1.0).map(|&(t, _)| t).unwrap();
+        assert!((done - 0.35).abs() < 0.01, "{done}");
+        assert!(both.windows(2).all(|w| w[1].1 >= w[0].1), "never backwards");
+        assert!(both.iter().find(|&&(t, _)| t > 0.2).unwrap().1 < 0.7, "not at 0.15's pace");
+        // The optic's move starts after the blend has (a held aim, then the first step): both end at the later deadline
+        let mut m = AimMotion::default();
+        let late = run(&mut m, true, 0.15, 0.35, 0.1, 0.8);
+        let done = late.iter().find(|&&(_, b)| b >= 1.0).map(|&(t, _)| t).unwrap();
+        assert!((done - 0.45).abs() < 0.01, "{done}");
+        assert!(late.windows(2).all(|w| w[1].1 >= w[0].1), "never backwards");
+        // Letting go goes back over the aim time (the optic's drop, when there is one, is under way too)
+        let mut m = AimMotion { blend: 1.0, ..Default::default() };
+        let back = run(&mut m, false, 0.15, 0.0, 0.0, 0.5);
+        let gone = back.iter().find(|&&(_, b)| b <= 0.0).map(|&(t, _)| t).unwrap();
+        assert!((gone - 0.15).abs() < 0.01, "{gone}");
+    }
+
+    #[test]
+    fn one_aim_transition_scales_the_look_by_the_view_as_shown() {
+        assert!((view_gain(100.0, 100.0) - 1.0).abs() < 1e-6);
+        // A view whose half-angle tangent is a quarter turns a quarter as far
+        let set = 100.0f32;
+        let shown = 2.0 * ((set.to_radians() / 2.0).tan() / 4.0).atan().to_degrees();
+        assert!((view_gain(shown, set) - 0.25).abs() < 1e-4, "{}", view_gain(shown, set));
+        // The pad's stick is eased in with the blend, whole at both ends
+        assert_eq!(eased_scale(0.5, 0.0), 1.0);
+        assert_eq!(eased_scale(0.5, 1.0), 0.5);
+        let mid = eased_scale(0.5, 0.5);
+        assert!(mid > 0.5 && mid < 1.0, "{mid}");
     }
 }

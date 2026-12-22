@@ -26,6 +26,9 @@ pub struct Light {
     pub cone_degrees: f32,
     pub range: f32,
     pub diffuse: [f32; 3],
+    /// The light's own ambient color. It adds to the ambient of a character the light is on, in
+    /// proportion to how far the light has faded in; the level's baked corners do not use it.
+    pub ambient: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -95,10 +98,11 @@ fn light(buf: &mut Cursor<&[u8]>) -> Result<Option<Light>> {
     let direction = floats::<3>(buf)?;
     let position = floats::<3>(buf)?;
     let cone_degrees = buf.read_f32::<LE>()?;
-    // Five floats the original keeps and the lighting never reads
+    // Five floats the original keeps: only its lit spot lights would use them, and the baked
+    // corners never do
     floats::<5>(buf)?;
     let range = buf.read_f32::<LE>()?;
-    let _ambient = floats::<4>(buf)?;
+    let [ar, ag, ab, _alpha] = floats::<4>(buf)?;
     let [r, g, b, _alpha] = floats::<4>(buf)?;
     let _specular = floats::<4>(buf)?;
     let _orientation = floats::<4>(buf)?;
@@ -109,7 +113,7 @@ fn light(buf: &mut Cursor<&[u8]>) -> Result<Option<Light>> {
         6 => Kind::Spot,
         _ => return Ok(None),
     };
-    Ok(Some(Light { room, name, kind, direction, position, cone_degrees, range, diffuse: [r, g, b] }))
+    Ok(Some(Light { room, name, kind, direction, position, cone_degrees, range, diffuse: [r, g, b], ambient: [ar, ag, ab] }))
 }
 
 pub fn read(path: &Path) -> Result<Dmp> {
@@ -135,6 +139,13 @@ mod tests {
         assert!((first.range - 338.42).abs() < 0.01);
         assert!((first.diffuse[0] - 0.9294).abs() < 0.001);
         assert!((d.ambient[2] - 0.1765).abs() < 0.001);
+    }
+
+    #[test]
+    fn every_bt02_light_has_its_own_grey_ambient() {
+        let Some(d) = load("bt02") else { return };
+        assert!(!d.lights.is_empty());
+        assert!(d.lights.iter().all(|l| l.ambient.iter().all(|&c| (c - 0.2).abs() < 1e-6)), "{:?}", d.lights[0].ambient);
     }
 
     #[test]

@@ -18,6 +18,108 @@ pub const DRAW_SECONDS: f32 = 0.6;
 /// How long a burst's last round waits before the next burst can begin, over the gun's own gap
 pub const BURST_PAUSE: f32 = 0.2;
 
+/// What a player wants a gun to start in, per class of gun: the stock option's own value
+/// (`Inherit`), or one chosen for the class. A gun without the chosen mode starts in the fastest it has;
+/// a safety is chosen for any gun, with or without the safety flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartPref {
+    #[default]
+    Inherit,
+    Single,
+    Burst,
+    Auto,
+    Safety,
+}
+
+/// The names of the `StartPref`s, as the settings take them
+pub const START_PREFS: [&str; 5] = ["inherit", "single", "burst", "auto", "safety"];
+
+impl StartPref {
+    pub fn name(self) -> &'static str {
+        START_PREFS[self as usize]
+    }
+
+    pub fn from_code(c: u8) -> Option<StartPref> {
+        [StartPref::Inherit, StartPref::Single, StartPref::Burst, StartPref::Auto, StartPref::Safety].get(c as usize).copied()
+    }
+
+    pub fn from_name(n: &str) -> Option<StartPref> {
+        START_PREFS.iter().position(|p| *p == n).and_then(|i| StartPref::from_code(i as u8))
+    }
+
+    /// What the original's PREFERRED RATE OF FIRE (0 full auto, 1 three round burst, 2 single round,
+    /// 3 safety) asks of a gun: a gun without the mode starts in its fastest, which is
+    /// the original's own fallback. Full auto is the gun's fastest, so it is `Inherit`.
+    pub fn of_rate_of_fire(code: usize) -> StartPref {
+        match code {
+            1 => StartPref::Burst,
+            2 => StartPref::Single,
+            3 => StartPref::Safety,
+            _ => StartPref::Inherit,
+        }
+    }
+}
+
+/// The classes of gun a player sets a start mode for (the class is the weapon file's own, see
+/// `fov::GunClass::of`): assault rifles, submachine guns, shotguns and pistols
+pub const START_CLASSES: [crate::fov::GunClass; 4] = [crate::fov::GunClass::Rifle, crate::fov::GunClass::Smg, crate::fov::GunClass::Shotgun, crate::fov::GunClass::Pistol];
+
+/// The names the settings carry for `START_CLASSES`
+pub const START_CLASS_NAMES: [&str; 4] = ["rifle", "smg", "shotgun", "pistol"];
+
+/// A player's start mode for each of `START_CLASSES`. The default is the original's (every gun
+/// in its own first mode), which the settings start at too (Legacy); `ENHANCED` is what the
+/// Enhanced preset sets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartModes(pub [StartPref; 4]);
+
+impl StartModes {
+    /// The four rows as the codes a file keeps them by
+    pub fn codes(&self) -> [u8; 4] {
+        self.0.map(|p| p as u8)
+    }
+
+    /// The rows kept as `codes`, if every code is one
+    pub fn from_codes(codes: [u8; 4]) -> Option<StartModes> {
+        Some(StartModes([StartPref::from_code(codes[0])?, StartPref::from_code(codes[1])?, StartPref::from_code(codes[2])?, StartPref::from_code(codes[3])?]))
+    }
+
+    /// What the Enhanced preset sets: rifles and subguns on single, the rest as the original
+    pub const ENHANCED: StartModes = StartModes([StartPref::Single, StartPref::Single, StartPref::Inherit, StartPref::Inherit]);
+
+    /// The mode `w` starts in. With `select` (`Sim::fire_select`) the original's own rule: the chosen mode where the gun has
+    /// it, else its fastest (auto, burst, single, safety); a safety for any gun. A gun of a class with no row of its own (a
+    /// sniper rifle, a machine gun) takes `global`, the option itself. Without `select` the rule before recording version 105,
+    /// which has no safety and keeps the rows for the four classes only.
+    pub fn of(&self, w: &Weapon, select: bool, global: StartPref) -> Mode {
+        let class = w.gun_class();
+        let row = START_CLASSES.iter().position(|c| *c == class).map(|i| self.0[i]);
+        let wanted = row.unwrap_or(if select { global } else { StartPref::Inherit });
+        Self::pick(w.modes, wanted, select)
+    }
+
+    /// The mode a gun with `modes` starts in for `wanted`
+    fn pick(modes: crate::weapon::Modes, wanted: StartPref, select: bool) -> Mode {
+        let mode = match wanted {
+            StartPref::Inherit => return if select { modes.fastest() } else { modes.first() },
+            StartPref::Single => Mode::Single,
+            StartPref::Burst => Mode::Burst,
+            StartPref::Auto => Mode::Auto,
+            StartPref::Safety if select => return Mode::Safety,
+            StartPref::Safety => return modes.first(),
+        };
+        if modes.has(mode) { mode } else if select { modes.fastest() } else { modes.first() }
+    }
+
+    /// The mode the gun every man has when his kit gives none starts in (`BARE_MODES`), by `global`
+    pub fn of_bare(global: StartPref) -> Mode {
+        Self::pick(BARE_MODES, global, true)
+    }
+}
+
+/// The modes of the gun a man carries when his kit gives none (the weapon file of the MP5's has all four)
+pub const BARE_MODES: crate::weapon::Modes = crate::weapon::Modes { safety: true, single: true, burst: true, auto: true };
+
 /// Kits the console's `arm` hands out, to try the guns without a plan: the first gun is in the hand
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
@@ -121,19 +223,33 @@ pub struct Held {
     pub mode: Mode,
     /// The spare magazines it started with, for a player who comes back
     pub spare: u32,
+    /// The mode the player left it in when he went to another man, for when he comes back to this one (see `Sim::make_own`)
+    pub left: Option<Mode>,
 }
 
 /// What a player carries
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Arms {
     /// The primary, then the secondary. Empty means the MP5K.
     pub held: Vec<Held>,
     /// Which is in the hand
     pub current: usize,
+    /// How the implicit gun is set when the kit gives none (`Sim::fire_select`); the held guns keep their own
+    pub bare: Mode,
+    /// As `Held::left`, for the implicit gun
+    pub bare_left: Option<Mode>,
     /// How many rounds of a burst are still to fire
     pub burst: u8,
+    /// Until when the gun just taken out is being drawn (`Sim::fire_select`: the fire mode key waits)
+    pub draw_until: f32,
     /// Whether the trigger was down at the last tick: single shots and bursts need it let go
     pub down: bool,
+}
+
+impl Default for Arms {
+    fn default() -> Arms {
+        Arms { held: Vec::new(), current: 0, bare: Mode::Auto, bare_left: None, burst: 0, draw_until: 0.0, down: false }
+    }
 }
 
 impl Arms {
@@ -174,7 +290,10 @@ impl PlayerState {
 
     /// Takes out the other gun, if they carry two and it can be done now. A reload or a burst
     /// under way is given up, and the gun cannot fire until it is drawn.
-    pub fn switch_gun(&mut self, now: f32) -> bool {
+    ///
+    /// With `fresh_aim` (the gun handling rule) the gun taken out starts its spread as a gun first drawn does, not from what the one
+    /// put away had opened; nothing of it is touched when no swap happens.
+    pub fn switch_gun(&mut self, now: f32, fresh_aim: bool) -> bool {
         if self.arms.held.len() < 2 || self.throw.is_some() {
             return false;
         }
@@ -185,27 +304,71 @@ impl PlayerState {
         self.reload_until = None;
         self.arms.burst = 0;
         self.next_shot = now + DRAW_SECONDS;
+        self.arms.draw_until = now + DRAW_SECONDS;
+        if fresh_aim {
+            self.aim = super::aim::Aim { look: self.aim.look, ..super::aim::Aim::default() };
+        }
         true
     }
 
-    /// Sets the gun in the hand to its next way of firing, if it has more than one
-    pub fn cycle_mode(&mut self) -> Option<Mode> {
-        let h = self.arms.held.get_mut(self.arms.current)?;
-        h.mode = h.weapon.modes.next(h.mode);
+    /// Sets the gun in the hand to its next way of firing, if it has more than one. With `select` (`Sim::fire_select`) the
+    /// safety is in the cycle.
+    pub fn cycle_mode(&mut self, select: bool) -> Option<Mode> {
+        let Some(h) = self.arms.held.get_mut(self.arms.current) else {
+            // The implicit gun has the four modes, and the key steps it only under the rule
+            if !select {
+                return None;
+            }
+            self.arms.bare = BARE_MODES.cycle(self.arms.bare);
+            self.arms.burst = 0;
+            return Some(self.arms.bare);
+        };
+        h.mode = if select { h.weapon.modes.cycle(h.mode) } else { h.weapon.modes.next(h.mode) };
         self.arms.burst = 0;
         Some(h.mode)
     }
 
     /// Takes on `kit`, each gun with how many spare magazines it has: the first in the hand,
-    /// loaded, each in the mode it fires fastest in. At most a primary and a secondary.
-    pub fn arm(&mut self, kit: &[(Rc<Weapon>, u32)]) {
+    /// loaded, each in the mode `starts` gives it. At most a primary and a secondary.
+    pub fn arm(&mut self, kit: &[(Rc<Weapon>, u32)], starts: StartModes, select: bool, global: StartPref) {
         self.arms = Arms {
-            held: kit.iter().take(2).map(|(w, spare)| Held { weapon: w.clone(), ammo: w.magazine, reserve: spare * w.magazine, mode: w.modes.first(), spare: *spare }).collect(),
+            held: kit.iter().take(2).map(|(w, spare)| Held { weapon: w.clone(), ammo: w.magazine, reserve: spare * w.magazine, mode: starts.of(w, select, global), spare: *spare, left: None }).collect(),
+            bare: if select { StartModes::of_bare(global) } else { Mode::Auto },
             ..Arms::default()
         };
         if let Some(h) = self.arms.held.first() {
             (self.ammo, self.reserve) = (h.ammo, h.reserve);
         }
+    }
+
+    /// Sets each gun carried to the mode `starts` gives it
+    pub fn start_in(&mut self, starts: StartModes, select: bool, global: StartPref) {
+        for h in &mut self.arms.held {
+            h.mode = starts.of(&h.weapon, select, global);
+        }
+        if select {
+            self.arms.bare = StartModes::of_bare(global);
+        }
+        self.arms.burst = 0;
+    }
+
+    /// The player goes to another man: each gun's mode is kept for when he comes back
+    pub fn keep_modes(&mut self) {
+        for h in &mut self.arms.held {
+            h.left = Some(h.mode);
+        }
+        self.arms.bare_left = Some(self.arms.bare);
+    }
+
+    /// The player takes the man over: each gun goes to the mode the player left it in, else to the one `starts` gives it,
+    /// which on full auto (no wish) is the mode it has
+    pub fn take_modes(&mut self, starts: StartModes, global: StartPref) {
+        let wish = global != StartPref::Inherit;
+        for h in &mut self.arms.held {
+            h.mode = h.left.unwrap_or(if wish { starts.of(&h.weapon, true, global) } else { h.mode });
+        }
+        self.arms.bare = self.arms.bare_left.unwrap_or(if wish { StartModes::of_bare(global) } else { self.arms.bare });
+        self.arms.burst = 0;
     }
 
     /// What `arm` was given
@@ -264,6 +427,25 @@ impl PlayerState {
         if let Some(i) = self.gear.items.first() {
             self.grenades_left = i.left;
         }
+    }
+
+    /// Fills every gun, its spare magazines and every grenade type to what the kit started with;
+    /// with no kit, to the starting loadout's counts
+    pub fn refill(&mut self, loadout: (u32, u32, u32)) {
+        let current = self.arms.current;
+        for (i, h) in self.arms.held.iter_mut().enumerate() {
+            (h.ammo, h.reserve) = (h.weapon.magazine, h.spare * h.weapon.magazine);
+            if i == current {
+                (self.ammo, self.reserve) = (h.ammo, h.reserve);
+            }
+        }
+        if self.arms.held.is_empty() {
+            (self.ammo, self.reserve) = (loadout.0, loadout.1);
+        }
+        for i in &mut self.gear.items {
+            i.left = i.full;
+        }
+        self.grenades_left = self.gear.items.get(self.gear.current).map_or(loadout.2, |i| i.left);
     }
 
     /// What `equip` was given, with the counts it started with

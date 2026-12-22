@@ -1,73 +1,96 @@
-# rogue-reborn
+# Open-RSE
 
-A reimplementation of Tom Clancy's Rainbow Six: Rogue Spear, played from your own copy of the
-game. The maps, textures, characters, animations and sounds all come straight from the original
-data files.
+**The open classic tactical shooter engine.** Open-RSE runs *Tom Clancy's Rainbow Six: Rogue Spear* and the
+*Black Ops* mod on modern systems, from your own copy of the game. It is written in Rust.
+
+It is a fork of **[rogue-reborn by cwvh](https://github.com/cwvh/rogue-reborn)**, who built the engine this stands on.
+Huge credit to them. The project is now called Open-RSE; the repository still has its old name, `rogue-reborn`.
 
 ![a firefight in a hotel hallway, in third person](screenshots/firefight.webp)
 
-## What works
+## Status
 
-Pick any of the original's missions and fight through it alone. The terrorists stand where the
-mission puts them, and they shoot back. Or host a team game on a multiplayer map, against
-friends or bots, in rounds that start from a lobby and end on a results screen.
+This is early. There are no downloads yet, so you [build it yourself](#build).
 
-In more detail:
+**Works today**
 
-- Levels drawn with the original's textures, rooms and portals, with collision, doors that open
-  and glass that breaks.
-- The original's gunfire: a spread that opens as you move and fire, damage by where a bullet
-  lands, and the wound reactions. Frag grenades bounce, blast and break glass. More weapons are
-  easy to add.
-- The missions' terrorists, placed, dressed and armed as in the original. They wait in their
-  stance, see and hear you by how alert they are, come to look at a noise, and turn and fire in
-  bursts as their skill allows. Patrols and cover are still to come.
-- Network play built the way Quake 3 did it. The server runs the game and sends each client only
-  what changed. Every packet repeats your latest inputs, so a lost one costs nothing, and your
-  own player moves at once. Play with bots, free for all or in two teams, in rounds of Team
-  Survival or Survival.
-- Recordings, also in the Quake 3 style: a client keeps every packet the server sent and plays
-  the game back exactly. Single-player games record and replay too.
+- The original missions, alone or with a team the AI plays.
+- Team games over a network, with friends or bots, in rounds with a lobby and a results screen.
+- The original's levels, characters, animations, weapons and sounds, read from your game's own files.
+- Black Ops: its missions, mods and menus.
+- Mouse and keyboard, and controllers.
 
-<p><img src="screenshots/theater.webp" width="49%" alt="the theater level in first person"> <img src="screenshots/grenade.webp" width="49%" alt="a control room after a grenade"></p>
+**In the works**
 
-## Game data
+- Smarter AI for your team, modern gun handling and larger teams, each as a setting.
+- Not every mission can be finished by the AI alone yet.
+- Network play needs more testing between real players over the internet.
 
-The game's data is not included: no maps, textures, models, sounds, menus or executables are in this repository, and a check (`tools/check_public.sh`, installed as a pre-push hook by `tools/install-hooks.sh`) refuses any tree that holds game files. The menus are read from your own copy of the game's program file by `tools/menus_extract.py`, which writes `data/menus.toml` locally; its output is never committed. The game looks for your install in the usual places, or you
-can name it with `--game-dir`, which is then remembered:
+**The goal** is to match the original's features and feel, and to fix its old bugs and limits. Changes to how the game
+plays are settings, so the original stays the original.
 
-```
-cargo rdev --game-dir "C:\Program Files (x86)\Red Storm Entertainment\Rogue Spear"
-```
+| Platform | State |
+| --- | --- |
+| Linux, x86-64 | played and tested most |
+| Windows, x86-64 | built automatically; needs testers |
+| Steam Deck | not tested; the Linux build should run |
+| macOS | never built or tested; needs someone with a Mac |
 
-A `data/` folder copied next to `Cargo.toml` is used before anything else. Rainbow Six: Black
-Ops installs work too: pass the whole install folder, and its mods are read along with its data.
-[docs/development.md](docs/development.md) lists what each folder is used for and how to pack a
-single level.
+## You need your own copy
+
+No game files are included: no maps, textures, models, sounds, menus or programs. You need an installed copy of Rogue
+Spear or Black Ops. Your install is only read.
 
 ## Build
 
-You need Rust (a recent stable, edition 2024) and CMake, because GLFW is built from source.
+You need git, a recent stable [Rust](https://rustup.rs) and CMake.
 
-- **Windows:** install [w64devkit](https://github.com/skeeto/w64devkit), put its `bin` on your
-  `PATH` and run `rustup target add x86_64-pc-windows-gnu`. The cargo aliases pass the target.
-- **Linux:** `apt install cmake libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
-  libgl1-mesa-dev`. Not tested recently.
+**Linux** (the packages are for Ubuntu 24.04):
+
+```sh
+sudo apt install build-essential cmake pkg-config libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+    libwayland-dev wayland-protocols libxkbcommon-dev libgl1-mesa-dev libasound2-dev libudev-dev
+git clone REPOSITORY    # the address under this page's green Code button
+cd rogue-reborn
+cargo build --release
+```
+
+**Windows:** install [w64devkit](https://github.com/skeeto/w64devkit) and put its `bin` folder on your `PATH`. Then:
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+git clone REPOSITORY    # the address under this page's green Code button
+cd rogue-reborn
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+The programs are in `target/release` on Linux and `target/x86_64-pc-windows-gnu/release` on Windows. Add
+`--features pad` for Steam Controller support; it needs SDL3 installed.
 
 ## Play
 
-```
-cargo demo                                          # citystreet_large, first person, 30 grenades, god mode
-cargo rdev --level rm11                             # any level, any options
-cargo rdev --list-levels                            # what is in data/map
+Run these from the repository folder. On Windows, use the path above and `rr.exe`.
+
+```sh
+target/release/rr --game-dir "/path/to/Rogue Spear" --level rm11    # the folder is remembered
+target/release/rr --list-levels
+target/release/rr --level rm11 --difficulty hard
 ```
 
-Without the aliases: `cargo run --bin rr -- --level rm11`.
+`--game-dir` takes the install folder, the one with `data` in it. Without it the game looks in the usual places.
+
+**The original's menus** are read from your own copy of the game's program file. This works best with
+Black Ops 2.0; others are tested less. It needs Python 3. Make them once, then start `rr` with no level:
+
+```sh
+python3 -I tools/menus_extract.py --exe "/path/to/the game's program file"
+target/release/rr
+```
 
 | Input | Action |
 | --- | --- |
 | W A S D, mouse | move, look |
-| Left mouse | fire, hold for full auto |
+| Left mouse | fire |
 | Right mouse (hold) | walk instead of run |
 | Left Ctrl | crouch or stand |
 | Q / E (hold) | peek left / right |
@@ -75,72 +98,39 @@ Without the aliases: `cargo run --bin rr -- --level rm11`.
 | R | reload |
 | 1 / 3 | gun / frag grenade: hold left mouse to wind up, let go to throw |
 | F | third-person view |
-| Esc | quit |
+| F2 | save a screenshot and a report of the spot, for bug reports |
 
-| Option | Effect |
-| --- | --- |
-| `--level NAME` | pick a level by name |
-| `--difficulty easy\|medium\|hard` | which terrorists the mission places |
-| `--gamma N` | brighten the 3D world (1.6 is a good start) |
-| `--fullscreen`, `--resolution WxH` | fill the screen, window size or screen mode (`1920x1080` or `1920,1080`) |
-| `--realistic-decals` | bullet holes with splinters, sparks and dust |
-| `--no-sound`, `--volume 0.0-1.0` | sound off, master volume |
-
-[docs/development.md](docs/development.md) has all the options and the debug keys.
+All options, keys and settings are in [docs/development.md](docs/development.md).
 
 ## Multiplayer
 
-```
-rr --host --level citystreet_large --name NAME
-rr --connect HOST:27960 --side blue --name NAME
-rrsrv --level citystreet_large --teams --rounds        # a dedicated server
-```
-
-Everyone waits in the lobby. Pick a side, ready up, and the round starts. Build `rr` and
-`rrsrv` from the same commit.
-
-![a Team Survival round on citystreet_large](screenshots/multiplayer.webp)
-
-To play alone against bots, `scripts/mp.sh` starts a server, the bots and your window:
-
-```
-scripts/mp.sh                              # the box room, three bots
-scripts/mp.sh rm11 --bots 5 --skill hard   # a level, five hard bots
-scripts/mp.sh rm08 --net bad               # a poor connection for you
+```sh
+rr --host --level citystreet_large --name NAME      # host and play
+rr --connect HOST:27960 --side blue --name NAME     # join
+rrsrv --level citystreet_large --teams --rounds     # a dedicated server
 ```
 
-<p><img src="screenshots/lobby.webp" width="49%" alt="the multiplayer lobby"> <img src="screenshots/results.webp" width="49%" alt="the results screen"></p>
+Everyone must build from the same commit. `scripts/mp.sh` starts a game against bots on your own machine. See
+[docs/multiplayer.md](docs/multiplayer.md) for how it works.
 
-See [docs/multiplayer.md](docs/multiplayer.md) for how network play works.
+<p><img src="screenshots/lobby.webp" width="49%" alt="the multiplayer lobby"> <img src="screenshots/multiplayer.webp" width="49%" alt="a Team Survival round on citystreet_large"></p>
 
-## Layout
+## Help wanted
 
-    src/sim/      the game: no clock, window or sound. Input in, Events out
-    src/net/      server, client, wire format, rounds, recordings, lab
-    src/main.rs   the client window, with its modules
-    src/bin/      rrsrv (server), rrbot (bots), rrlab (fairness lab)
-    docs/         design notes
+- **Testers** on Windows, Steam Deck and Linux.
+- **Mac owners**, to build it there and say what breaks.
+- **Rogue Spear players** who can say what feels wrong next to the original.
+- **Networking people**, for our network play and for how the original's worked.
+- **Modders**, to try their mods and say what does not load.
+- **Developers and co-maintainers.**
 
-`rr` is the client. `rrbot` plays bots over a real network. `rrlab` plays them over pretend
-connections and measures how fair it was. More design notes are in
-[terrorist-ai.md](docs/terrorist-ai.md) and [walking.md](docs/walking.md).
-
-## Testing
-
-    cargo wtest
-
-The sim is deterministic and a test checks it. Recordings check themselves and can be kept as
-tests. The lab's fairness figures are held by tests, so a change that makes play less fair fails.
-
-Screenshots drive much of the rest. F2 saves a picture of the screen and a text file beside it.
-The text file has where you stand, which way you look, the rooms around you, what you are
-looking at, and a command that puts you back on the same spot. That pair is a complete bug
-report. An LLM can read both, rerun the command, and check a fix against the same view, pixel
-for pixel. F4 does the same for every frame over two seconds, for problems you only see in
-motion. `scripts/shots.sh` and `scripts/golden.sh` render a fixed set of views and scripted runs,
-so a change can be compared with the build before it.
+Found a bug? [Open an issue](../../issues). Press F2 where it happens and
+attach the two files it saves in `debug/`. Questions, ideas and offers to help go in
+[Discussions](../../discussions).
 
 ## Credits
+
+[rogue-reborn](https://github.com/cwvh/rogue-reborn) by cwvh is the engine Open-RSE is forked from.
 
 .MAP and .RSB parsing credit to [RSE-file-formats](https://github.com/AlexKimov/RSE-file-formats)
 by Alexander Evdokimov. I adapted his 010 templates to Rust in 2023. As of 2026, frontier
@@ -150,6 +140,15 @@ The modern HUD's stance figures (`assets/hud/`, shapes unchanged, drawn in the t
 
 - Person icon by Delapouite, https://game-icons.net, CC BY 3.0
 - Kneeling icon by Delapouite, https://game-icons.net, CC BY 3.0
+
+The launcher's Kenney crosshairs (`assets/crosshairs/kenney-shapes.txt`) are the shapes of the Crosshair Pack by
+Kenney, https://kenney.nl, CC0 1.0, generated from the pack's vector shapes by `tools/kenney_shapes.py` and committed.
+
+3D headphone sound hears each 3D sound through a set of measured ear responses, loaded at run time
+from `addons/hrtf` and never part of this repository. The set Black Ops uses is the one built into
+its sound library (OpenAL Soft's built-in set); `tools/hrtf_extract.py` takes it out of the
+player's own copy. That set is made from the KEMAR dummy-head measurements by Bill Gardner and
+Keith Martin at the MIT Media Lab (1994), which are free to use with credit to their authors.
 
 ## License
 

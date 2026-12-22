@@ -1,0 +1,59 @@
+name: Something is wrong
+description: A crash, a bug, or something that does not play like the original
+body:
+  - type: markdown
+    attributes:
+      value: Please do not attach game files. Pictures of the screen are fine.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you saw and what you expected. If the original game does it differently, say how.
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Mission or level
+      placeholder: rm11, second floor
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows
+        - Linux
+        - Steam Deck
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: graphics
+    attributes:
+      label: Graphics card and driver
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Your game
+      description: Rogue Spear, Urban Operations, Black Thorn or Black Ops, and its version if you know it
+    validations:
+      required: true
+  - type: input
+    id: mods
+    attributes:
+      label: Mods in use
+      placeholder: none
+  - type: input
+    id: commit
+    attributes:
+      label: Commit you built
+      description: The output of `git rev-parse --short HEAD`
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Pictures and logs
+      description: Press F2 where it happens, then drop the two files from `debug/` here. For a crash, paste what the terminal printed.

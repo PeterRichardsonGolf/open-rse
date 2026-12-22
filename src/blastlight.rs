@@ -21,10 +21,15 @@ fn norm(a: V3) -> Option<V3> {
 pub const RADIUS: f32 = 1000.0;
 /// Seconds until it is out: about as long as the fragments are in flight
 pub const DURATION: f32 = 0.08;
-/// A flashbang's light stays on this long, seconds (the original's flash object lights its
-/// surroundings: its range and time were not read, so this is set from a picture of a lit
-/// room seen from outside): a guess
+/// A flashbang's light stays on this long, seconds (how long the original's flash object lights
+/// its surroundings is not known, so this is set from a picture of a lit room seen from
+/// outside): a guess
 pub const FLASH_DURATION: f32 = 1.0;
+/// How far a flashbang's light reaches, in map units (the original's value)
+pub const FLASH_RADIUS: f32 = 500.0;
+/// How far from where a flashbang went off, along the direction of the blast, its light sits
+/// (the original's: 250 times 0.33)
+pub const FLASH_LIFT: f32 = 82.5;
 /// How many lights are kept at once
 pub const MOST: usize = 4;
 /// How much of the light a character takes, next to a wall: a body is lit less than plaster
@@ -49,25 +54,63 @@ pub struct BlastLight {
     /// How long it lasts, and whether it stays white (a flashbang's) and does not go orange
     pub duration: f32,
     pub white: bool,
+    /// How far the light reaches
+    pub radius: f32,
     pub pos: V3,
     pub age: f32,
     pub lit: Vec<Lit>,
+    /// The original's light patch (its FX_spotlight decal): drawn whatever the settings, at full
+    /// strength until it goes
+    pub original: bool,
 }
 
 impl BlastLight {
+    /// The original's light patch of a blast at `pos`: its FX_spotlight picture laid on every
+    /// surface `near` it whose plane is within `half` of it, as a square of half side `half` seen
+    /// straight on, for `seconds`. Not settled: that the original's size is half the side (it may
+    /// be the whole side), and whether it fades with distance or is shadowed: here it is the same
+    /// strength everywhere it lies.
+    pub fn spotlight(pos: V3, near: &[[V3; 3]], half: f32, seconds: f32) -> BlastLight {
+        let mut lit = Vec::new();
+        for t in near {
+            let Some(n) = norm(cross(sub(t[1], t[0]), sub(t[2], t[0]))) else { continue };
+            let mut n = n;
+            let mut d = dot(n, sub(pos, t[0]));
+            if d < 0.0 {
+                n = [-n[0], -n[1], -n[2]];
+                d = -d;
+            }
+            if d >= half {
+                continue;
+            }
+            let under = [pos[0] - n[0] * d, pos[1] - n[1] * d, pos[2] - n[2] * d];
+            let across = norm(cross(n, if n[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] })).unwrap_or([1.0, 0.0, 0.0]);
+            let up = cross(n, across);
+            let uv = t.map(|c| {
+                let from = sub(c, under);
+                [0.5 + dot(from, across) / (2.0 * half), 0.5 + dot(from, up) / (2.0 * half)]
+            });
+            if uv.iter().all(|p| p[0] < 0.0) || uv.iter().all(|p| p[0] > 1.0) || uv.iter().all(|p| p[1] < 0.0) || uv.iter().all(|p| p[1] > 1.0) {
+                continue;
+            }
+            lit.push(Lit { corners: *t, uv, strength: [1.0; 3] });
+        }
+        BlastLight { duration: seconds, white: true, radius: half, pos, age: 0.0, lit, original: true }
+    }
+
     /// A light at `pos` over the triangles `near` it. `blocked(from, to)` says whether something
     /// solid stands between two points.
     pub fn new(pos: V3, near: &[[V3; 3]], blocked: &dyn Fn(V3, V3) -> bool) -> BlastLight {
-        BlastLight::over(pos, near, blocked)
+        BlastLight::over(pos, near, blocked, RADIUS)
     }
 
-    /// The light of a flashbang: white, and on for `FLASH_DURATION`, long enough to light a room
-    /// for someone looking in from outside it
+    /// The light of a flashbang: white, reaching `FLASH_RADIUS`, and on for `FLASH_DURATION`, long
+    /// enough to light a room for someone looking in from outside it
     pub fn flash(pos: V3, near: &[[V3; 3]], blocked: &dyn Fn(V3, V3) -> bool) -> BlastLight {
-        BlastLight { duration: FLASH_DURATION, white: true, ..BlastLight::over(pos, near, blocked) }
+        BlastLight { duration: FLASH_DURATION, white: true, ..BlastLight::over(pos, near, blocked, FLASH_RADIUS) }
     }
 
-    fn over(pos: V3, near: &[[V3; 3]], blocked: &dyn Fn(V3, V3) -> bool) -> BlastLight {
+    fn over(pos: V3, near: &[[V3; 3]], blocked: &dyn Fn(V3, V3) -> bool, radius: f32) -> BlastLight {
         let mut lit = Vec::new();
         for t in near {
             let Some(n) = norm(cross(sub(t[1], t[0]), sub(t[2], t[0]))) else { continue };
@@ -78,13 +121,13 @@ impl BlastLight {
                 n = [-n[0], -n[1], -n[2]];
                 d = -d;
             }
-            if d >= RADIUS {
+            if d >= radius {
                 continue;
             }
             // The patch is a circle on the plane around the point under the light, as wide
             // as the light's sphere is where it cuts the plane
             let under = [pos[0] - n[0] * d, pos[1] - n[1] * d, pos[2] - n[2] * d];
-            let r = (RADIUS * RADIUS - d * d).sqrt();
+            let r = (radius * radius - d * d).sqrt();
             let across = norm(cross(n, if n[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] })).unwrap_or([1.0, 0.0, 0.0]);
             let up = cross(n, across);
             let mut uv = [[0.0; 2]; 3];
@@ -101,11 +144,11 @@ impl BlastLight {
                 continue;
             }
             // Surfaces edge-on to the light still catch some of it
-            let near_ness = 1.0 - (d / RADIUS) * (d / RADIUS);
+            let near_ness = 1.0 - (d / radius) * (d / radius);
             let strength = t.map(|c| (0.4 + 0.6 * dot(n, norm(sub(pos, c)).unwrap_or(n)).max(0.0)) * near_ness);
             lit.push(Lit { corners: *t, uv, strength });
         }
-        BlastLight { duration: DURATION, white: false, pos, age: 0.0, lit }
+        BlastLight { duration: DURATION, white: false, radius, pos, age: 0.0, lit, original: false }
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -117,7 +160,7 @@ impl BlastLight {
     /// something solid is between. Checked last, as it is the costly part.
     pub fn glow_at(&self, point: V3, blocked: &dyn Fn(V3, V3) -> bool) -> V3 {
         let d = sub(point, self.pos);
-        let near = 1.0 - dot(d, d) / (RADIUS * RADIUS);
+        let near = 1.0 - dot(d, d) / (self.radius * self.radius);
         let k = self.intensity() * near * BODY_EXPOSURE;
         if near <= 0.0 || k < 0.003 || blocked(self.pos, point) {
             return [0.0; 3];
@@ -133,6 +176,9 @@ impl BlastLight {
     pub fn intensity(&self) -> f32 {
         if self.done() {
             return 0.0;
+        }
+        if self.original {
+            return 1.0;
         }
         let left = 1.0 - self.age / self.duration;
         1.5 * left * left
@@ -210,6 +256,35 @@ mod tests {
         let mut out = light.clone();
         out.update(DURATION);
         assert_eq!(out.glow_at([200.0, 100.0, 0.0], &|_, _| false), [0.0; 3]);
+    }
+
+    #[test]
+    fn the_originals_light_patch_is_a_square_of_its_size_at_full_strength_until_it_goes() {
+        let mut s = BlastLight::spotlight([0.0, 100.0, 0.0], &[FLOOR], 500.0, 0.1);
+        assert_eq!(s.lit.len(), 1);
+        // The point under it is the middle of the picture; 500 off is its edge
+        let uv = &s.lit[0].uv;
+        assert!((uv[0][0] - 0.0).abs() < 1e-4 || (uv[0][0] - 1.0).abs() < 1e-4, "{uv:?}");
+        assert_eq!((s.lit[0].strength, s.intensity(), s.color()), ([1.0; 3], 1.0, [1.0; 3]));
+        s.update(0.099);
+        assert_eq!(s.intensity(), 1.0);
+        s.update(0.002);
+        assert!(s.done());
+        // A floor further off than its size is not reached
+        assert!(BlastLight::spotlight([0.0, 600.0, 0.0], &[FLOOR], 500.0, 0.1).lit.is_empty());
+    }
+
+    #[test]
+    fn a_flashbangs_light_reaches_500_and_sits_82_5_along_the_blast() {
+        assert_eq!(FLASH_RADIUS, 500.0);
+        assert!((FLASH_LIFT - 250.0 * 0.33).abs() < 1e-4);
+        let flash = BlastLight::flash([0.0, 100.0, 0.0], &[FLOOR], &|_, _| false);
+        assert_eq!(flash.radius, 500.0);
+        assert!(flash.glow_at([400.0, 100.0, 0.0], &|_, _| false)[0] > 0.0);
+        assert_eq!(flash.glow_at([505.0, 100.0, 0.0], &|_, _| false), [0.0; 3]);
+        // A floor further than that from the light is not lit
+        assert!(BlastLight::flash([0.0, 505.0, 0.0], &[FLOOR], &|_, _| false).lit.is_empty());
+        assert_eq!(BlastLight::new([0.0, 505.0, 0.0], &[FLOOR], &|_, _| false).lit.len(), 1);
     }
 
     #[test]

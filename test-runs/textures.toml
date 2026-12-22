@@ -1,0 +1,75 @@
+id = "textures"
+feature = "The level's textures as the original loads them"
+
+# A .tga material is drawn from its "TGA<name>.rsb" file, the one with the alpha that cuts the
+# leaves and spindles out. Its "<name>.rsb" twin, where a map has one, is opaque and is not used.
+# cl11's trees, potted plants and turned balusters showed that twin: black squares round the leaves
+# and black between the spindles.
+
+[[test]]
+id = "cl11-tree"
+rev = 1
+title = "A garden tree on crossed cards, cut out"
+check = ["Leaves and branches with the wall seen between them", "No black squares round the tree"]
+covers = ["src/textures.rs", "src/render/assets.rs", "src/render/level.rs", "src/render/world.rs"]
+level = "cl11"
+mission = "cl11_tht"
+team = 0
+steps = ["terrorists none", "pos 29773,32767,33119 0", "look 30028,32991,33192", "wait 1"]
+
+[[test]]
+id = "cl11-tree-edge"
+rev = 1
+title = "A tree card seen nearly edge on"
+check = ["No black strip down the middle of the tree", "No black squares round the leaves"]
+covers = ["src/textures.rs", "src/render/assets.rs", "src/render/level.rs", "src/render/world.rs"]
+level = "cl11"
+mission = "cl11_tht"
+team = 0
+steps = ["terrorists none", "pos 30232,32767,31935 0", "look 30499,32953,31757", "wait 1"]
+
+[[test]]
+id = "cl11-plant"
+rev = 1
+title = "A potted plant upstairs, cut out"
+check = ["Leaves with the room seen between them", "No dark cards round the plant"]
+covers = ["src/textures.rs", "src/render/assets.rs", "src/render/level.rs", "src/render/world.rs"]
+level = "cl11"
+mission = "cl11_tht"
+team = 0
+steps = ["terrorists none", "pos 32471,33267,32013 0", "look 32441,33411,31776", "wait 1"]
+
+[[test]]
+id = "cl11-rails"
+rev = 1
+title = "Turned balusters on the stairs, cut out"
+check = ["The stairs and wall show between the spindles", "No black between the spindles"]
+covers = ["src/textures.rs", "src/render/assets.rs", "src/render/level.rs", "src/render/world.rs"]
+level = "cl11"
+mission = "cl11_tht"
+team = 0
+steps = ["terrorists none", "pos 30481,33147,32339 0", "look 30510,33241,32267", "wait 1"]
+
+[[test]]
+id = "cl11-rails-landing"
+rev = 1
+title = "The landing's balusters, cut out"
+check = ["The room below shows between the spindles", "No black between the spindles"]
+covers = ["src/textures.rs", "src/render/assets.rs", "src/render/level.rs", "src/render/world.rs"]
+level = "cl11"
+mission = "cl11_tht"
+team = 0
+steps = ["terrorists none", "pos 30980,33267,32399 0", "look 31087,33335,32434", "wait 1"]
+
+# A texture that Rommel.CXP lists as `animated` shows one texture after another, an interval each,
+# in the game's own time (so it stands still while the game is paused)
+[[test]]
+id = "cl09-fountain"
+rev = 1
+title = "The lobby fountain's water moves"
+check = ["The pool and the spout change a few times a second", "Each picture is water: no hole, no flash of the room"]
+covers = ["src/textures.rs", "src/cxp.rs", "src/rsb.rs", "src/render/world.rs"]
+judge = "eyes"
+level = "cl09"
+team = 0
+steps = ["terrorists none", "pos 30917,32827,30800 0", "look 30917,32840,31317", "wait 1"]

@@ -34,10 +34,18 @@ pub enum ClientCommand {
     Night,
     /// The sniper mode button: a scope's or the binoculars' next zoom step
     Zoom,
+    /// One step up the zoom list, stopping at its last (`zoom in`)
+    ZoomIn,
+    /// One step down the zoom list, stopping at its first (`zoom out`)
+    ZoomOut,
     /// Set off the charges put down
     Detonate,
     /// Lock the door ahead, for the lockpick to open
     LockDoor,
+    /// Put a remote heartbeat sensor down where the player stands
+    Puck,
+    /// Hide the room the player stands in from heartbeat sensors
+    QuietRoom,
     Cull,
     View,
     FreeFly,
@@ -48,6 +56,13 @@ pub enum ClientCommand {
     WriteConfig,
     /// An order to the player's teammates
     Squad(SquadCommand),
+    /// The point the nav mesh's debug view finds a way to from the player's feet, in map units;
+    /// None clears it
+    NavGoal(Option<[i32; 3]>),
+    /// The map windows: the full-screen map, the scale, the member each watches
+    Map(crate::map_view::MapOrder),
+    /// The cheat words, typed alone (see `cheats`)
+    Cheats(crate::cheats::Line),
 }
 
 /// What a key does. It is resolved when the key is bound.
@@ -58,12 +73,16 @@ pub enum Target {
     Toggle(CvarId),
     Set(CvarId, Value),
     Query(CvarId),
+    /// A step of the 3D view's size level, taken when the key is pressed
+    ViewSize(crate::viewport::Step),
+    /// A page of the strip, taken when the key is pressed
+    ActionBar(crate::strip::page::BarPage),
     BindList,
     CvarList,
     Help,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Bindings {
     keys: [Option<Target>; Input::COUNT],
 }
@@ -120,6 +139,10 @@ enum Does {
     Arm,
     Gear,
     Kit,
+    NavGoal,
+    ViewSize,
+    ActionBar,
+    Map,
     Client(ClientCommand),
 }
 
@@ -148,10 +171,14 @@ const COMMANDS: &[Command] = &[
     local("cvarlist", "cvarlist", "list the settings and their values", Does::CvarList),
     local("toggle", "toggle NAME", "flip a 0/1 setting, or step a choice to the next value", Does::Toggle),
     local("arm", "arm [team] mp5|shotgun|sniper|pistol|file <weapon>", "give yourself a kit: a primary and a secondary, the first in the hand (file: one weapon file of data/kit, as in arm file pw_m4; arm team ...: give it to each of your teammates instead)", Does::Arm),
+    local("navgoal", "navgoal x,y,z|off", "set the point the nav mesh view (r_navmesh 2, with tactical_maps) finds a way to from your feet, in map units as the F2 dump gives them, or clear it", Does::NavGoal),
     local("gear", "gear [team] flash|frag|smoke|mixed", "give yourself grenades from the kit files: the first type is taken out by the grenade key, which steps on to the next (gear team ...: give them to each of your teammates instead)", Does::Gear),
     local("squad", "squad hold|regroup|go|next|smart|fallin|select", "order the teammates: hold or move on, fall in on you, or go to where you look; take over the next living one; or the smart command (what the crosshair is on decides: select a teammate, stack up at a door, go to a floor point, or fall in), fall in, or select the teammate it is on", Does::Squad),
-    local("team", "team hold|follow|roe|speed|flash|frag|breach|snipe|cover|defend|next|prev|status|holdcontrol|snipercontrol|skip", "give your team its orders: hold in place or move on, keep to you or run its plan, cycle its mode (assault, infiltrate, recon, escort) or its speed (blitz, normal, cautious); flashbang or frag the room, breach the door, snipe, cover or defend the point where you look; take over the next or previous team's leader; report what each team is doing; flip hold control or sniper control (the snipers' hold fire / fire at will); or skip the waypoint being gone to", Does::Team),
+    local("team", "team hold|follow|roe|speed|flash|frag|breach|snipe|cover|defend|next|prev|status|holdcontrol|snipercontrol|skip|search|searchcareful|searchstop [blue|red|green|gold|others|all]", "give your team its orders: hold in place or move on, keep to you or run its plan, cycle its mode (assault, infiltrate, recon, escort) or its speed (blitz, normal, cautious); flashbang or frag the room, breach the door, snipe, cover or defend the point where you look; take over the next or previous team's leader; report what each team is doing; flip hold control or sniper control (the snipers' hold fire / fire at will); skip the waypoint being gone to; or have your teammates search the level room by room (the first leads, and they say when none is left), carefully (the same for now), or stop and hold; a search order followed by a team's colour, others (every team but yours) or all is for those teams instead, which share the level between them", Does::Team),
     local("gocode", "gocode a|b|c|d", "give go code Alpha, Bravo, Charlie or Delta: the teams that wait for it go on", Does::GoCode),
+    local("viewsize", "viewsize bigger|smaller|1..9", "make the 3D view one size level bigger or smaller (the original's Expand and Shrink Cinema Window), or set its level, 1 to 9: level 9 is the whole window with no panel", Does::ViewSize),
+    local("map", "map [zoomin|zoomout|watchnext|close]", "open the map on the whole screen, or close it (the original's Toggle Map Fullscreen); zoom every map window in or out (Map Zoom In, Map Zoom Out); each map window watches the next member of its team (Watch Next Member in Map); or close the full map", Does::Map),
+    local("actionbar", "actionbar maps|orders", "show the strip's page of the teams' maps (the original's Toggle Action Bar Maps Mode), or its orders page (Orders Mode): again, back to the member page", Does::ActionBar),
     client("writeconfig", "save the bindings and saved settings", ClientCommand::WriteConfig),
     client("togglecrouch", "crouch, or stand if crouched", ClientCommand::ToggleCrouch),
     client("use", "use the door or item in front", ClientCommand::Use),
@@ -161,10 +188,12 @@ const COMMANDS: &[Command] = &[
     client("grenade", "take out the grenade, or with one out, the next kind", ClientCommand::Grenade),
     client("item", "take out the next gadget (sensor, kit, charge, binoculars), or put it away", ClientCommand::Item),
     client("nightvision", "night vision on or off", ClientCommand::Night),
-    client("zoom", "a scope's or the binoculars' next zoom step", ClientCommand::Zoom),
+    Command { name: "zoom", usage: "zoom [in|out]", about: "a scope's or the binoculars' next zoom step; zoom in and zoom out go one step up or down the list and stop at its ends", does: Does::Client(ClientCommand::Zoom) },
     client("detonate", "set off the charges you put down", ClientCommand::Detonate),
     client("lockdoor", "lock the door ahead (the data has no locks: for the lockpick)", ClientCommand::LockDoor),
     local("kit", "kit [team] sensor|demo|elec|lock|breach|c4|claymore|mine|binoc|all", "give yourself gadgets from the kit files: the item key takes them out (kit team ...: give them to each of your teammates instead)", Does::Kit),
+    client("puck", "put a remote heartbeat sensor down where you stand (a lab command: putting one down with the item is not built yet)", ClientCommand::Puck),
+    client("quietroom", "hide the room you stand in from heartbeat sensors, as a mission's room flags do (a lab command)", ClientCommand::QuietRoom),
     client("cull", "turn visibility culling on or off", ClientCommand::Cull),
     client("view", "change the view: third person, or the watch view", ClientCommand::View),
     client("freefly", "switch between playing and free-fly", ClientCommand::FreeFly),
@@ -184,19 +213,62 @@ pub fn is_bindable(text: &str) -> bool {
     match text.split_whitespace().collect::<Vec<_>>()[..] {
         ["squad", what] => SquadCommand::from_name(what).is_some(),
         ["team", what] => SquadCommand::of_team(what).is_some_and(|c| !matches!(c, SquadCommand::GoCode(_))),
+        ["team", what, who] => SquadCommand::of_team_for(what, who).is_some(),
         ["gocode", what] => SquadCommand::of_go_code(what).is_some(),
         ["toggle", _] => true,
+        ["viewsize", what] => view_step(what).is_some(),
+        ["actionbar", what] => crate::strip::page::BarPage::from_name(what).is_some(),
+        ["map"] => true,
+        ["zoom", what] => zoom_word(what).is_some(),
+        ["map", what] => crate::map_view::MapOrder::from_word(Some(what)).is_some(),
         [one] => Action::from_name(one).is_some() || find_command(one).is_some_and(|c| matches!(c.does, Does::Client(_))),
         _ => false,
     }
 }
 
+/// What `zoom` takes after it: `in` or `out`, one step up or down the zoom list
+fn zoom_word(word: &str) -> Option<ClientCommand> {
+    match word.to_ascii_lowercase().as_str() {
+        "in" => Some(ClientCommand::ZoomIn),
+        "out" => Some(ClientCommand::ZoomOut),
+        _ => None,
+    }
+}
+
+/// What `viewsize` takes: bigger, smaller, or a level from 1 to 9
+fn view_step(what: &str) -> Option<crate::viewport::Step> {
+    use crate::viewport::{Step, MAX_LEVEL, MIN_LEVEL};
+    match what.to_ascii_lowercase().as_str() {
+        "bigger" => Some(Step::Bigger),
+        "smaller" => Some(Step::Smaller),
+        n => n.parse::<u8>().ok().filter(|l| (MIN_LEVEL..=MAX_LEVEL).contains(l)).map(Step::To),
+    }
+}
+
+/// A point written `x,y,z` in map units, each rounded to the unit
+fn nav_point(text: &str) -> Option<[i32; 3]> {
+    let parts: Vec<f32> = text.split(',').map(|v| v.trim().parse::<f32>().ok().filter(|v| v.is_finite())).collect::<Option<_>>()?;
+    let [x, y, z] = parts[..] else { return None };
+    Some([x, y, z].map(|v| v.round() as i32))
+}
+
 fn client_name(which: ClientCommand) -> &'static str {
+    match which {
+        ClientCommand::ZoomIn => return "zoom in",
+        ClientCommand::ZoomOut => return "zoom out",
+        _ => {}
+    }
     if let ClientCommand::Squad(order) = which {
         return order.line();
     }
     if let ClientCommand::Arm(kit) | ClientCommand::ArmTeam(kit) = which {
         return kit.line();
+    }
+    if let ClientCommand::NavGoal(_) = which {
+        return "navgoal";
+    }
+    if let ClientCommand::Map(order) = which {
+        return order.line();
     }
     COMMANDS.iter().find(|c| c.does == Does::Client(which)).expect("every client command is in the table").name
 }
@@ -213,6 +285,9 @@ enum Line<'a> {
 }
 
 // The first lines of a saved config
+// Settings an older config may still name: their lines load without a word
+const RETIRED_SETTINGS: &[&str] = &["death_tint", "start_mode_rifle", "start_mode_smg", "start_mode_shotgun", "start_mode_pistol"];
+
 const CONFIG_HEADER: &str = "// The bindings and settings that differ from the defaults.\n\
     // Saving rewrites this file, so comments added here are lost.\n";
 
@@ -299,6 +374,23 @@ impl<T> Console<T> {
         ids.into_iter().map(|id| (id, self.cvars.get(id).current(t))).collect()
     }
 
+    // The bindings now, to put back with `restore_bindings`: a test run keeps what a card binds
+    // from reaching the next card, or the player's config file
+    pub fn bindings_snapshot(&self) -> Bindings {
+        self.binds.clone()
+    }
+
+    // Puts the bindings back as `bindings_snapshot` had them. Returns whether any had changed; the
+    // keys held then are let go, so each needs a fresh press.
+    pub fn restore_bindings(&mut self, saved: &Bindings) -> bool {
+        if self.binds == *saved {
+            return false;
+        }
+        self.binds = saved.clone();
+        self.let_go();
+        true
+    }
+
     // Puts the settings back as `snapshot` had them. Returns the names of those that had changed.
     pub fn restore(&self, t: &mut T, saved: &[(CvarId, Value)], out: &mut Vec<String>) -> Vec<&'static str> {
         let mut changed = Vec::new();
@@ -320,6 +412,11 @@ impl<T> Console<T> {
                 return None;
             }
         };
+        // A line that starts with a cheat word is a line of them: every
+        // cheat word in it counts, whatever else it holds
+        if tokens.first().is_some_and(|w| crate::cheats::Code::of_word(w).is_some()) {
+            return Some(ClientCommand::Cheats(crate::cheats::Line::of_words(tokens.iter().map(|w| w.as_str()))));
+        }
         match self.parse(t, &tokens).and_then(|l| self.perform(t, l, out)) {
             Ok(client) => client,
             Err(e) => {
@@ -336,6 +433,10 @@ impl<T> Console<T> {
         for (i, line) in text.lines().enumerate() {
             let result = tokenize(line).and_then(|tokens| {
                 if tokens.is_empty() {
+                    return Ok(());
+                }
+                // A setting dropped since an older save: its line is skipped, with no complaint
+                if RETIRED_SETTINGS.contains(&tokens[0].as_str()) {
                     return Ok(());
                 }
                 match self.parse(t, &tokens)? {
@@ -399,10 +500,16 @@ impl<T> Console<T> {
         match target {
             Target::Hold(a) => a.name().to_string(),
             Target::Client(ClientCommand::Arm(crate::sim::arms::Preset::File(stem))) => format!("arm file {}", stem.as_str()),
+            Target::Client(ClientCommand::NavGoal(Some([x, y, z]))) => format!("navgoal {x},{y},{z}"),
+            Target::Client(ClientCommand::NavGoal(None)) => "navgoal off".to_string(),
             Target::Client(which) => client_name(which).to_string(),
             Target::Toggle(id) => format!("toggle {}", self.cvars.get(id).name),
             Target::Set(id, value) => format!("{} {value}", self.cvars.get(id).name),
             Target::Query(id) => self.cvars.get(id).name.to_string(),
+            Target::ViewSize(crate::viewport::Step::Bigger) => "viewsize bigger".to_string(),
+            Target::ViewSize(crate::viewport::Step::Smaller) => "viewsize smaller".to_string(),
+            Target::ViewSize(crate::viewport::Step::To(level)) => format!("viewsize {level}"),
+            Target::ActionBar(page) => format!("actionbar {}", page.name()),
             Target::BindList => "bindlist".to_string(),
             Target::CvarList => "cvarlist".to_string(),
             Target::Help => "help".to_string(),
@@ -435,7 +542,24 @@ impl<T> Console<T> {
                     self.cvars.check_toggle(id)?;
                     Line::Run(Target::Toggle(id))
                 }
+                (Does::ViewSize, [what]) => match view_step(what) {
+                    Some(step) => Line::Run(Target::ViewSize(step)),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::ActionBar, [what]) => match crate::strip::page::BarPage::from_name(what) {
+                    Some(page) => Line::Run(Target::ActionBar(page)),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Map, []) => Line::Run(Target::Client(ClientCommand::Map(crate::map_view::MapOrder::Toggle))),
+                (Does::Map, [word]) => match crate::map_view::MapOrder::from_word(Some(word)) {
+                    Some(order) => Line::Run(Target::Client(ClientCommand::Map(order))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
                 (Does::Client(which), []) => Line::Run(Target::Client(which)),
+                (Does::Client(ClientCommand::Zoom), [word]) => match zoom_word(word) {
+                    Some(step) => Line::Run(Target::Client(step)),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
                 (Does::Arm, [word, name]) if word == "file" => match crate::sim::arms::Stem::new(name) {
                     Some(stem) => Line::Run(Target::Client(ClientCommand::Arm(crate::sim::arms::Preset::File(stem)))),
                     None => return Err(format!("usage: {}", cmd.usage)),
@@ -446,6 +570,11 @@ impl<T> Console<T> {
                 },
                 (Does::Arm, [team, kit]) if team == "team" => match crate::sim::arms::Preset::from_name(kit).filter(|k| !matches!(k, crate::sim::arms::Preset::File(_))) {
                     Some(kit) => Line::Run(Target::Client(ClientCommand::ArmTeam(kit))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::NavGoal, [word]) if word.eq_ignore_ascii_case("off") => Line::Run(Target::Client(ClientCommand::NavGoal(None))),
+                (Does::NavGoal, [point]) => match nav_point(point) {
+                    Some(at) => Line::Run(Target::Client(ClientCommand::NavGoal(Some(at)))),
                     None => return Err(format!("usage: {}", cmd.usage)),
                 },
                 (Does::Gear, [kit]) => match crate::sim::arms::GearPreset::from_name(kit) {
@@ -469,6 +598,11 @@ impl<T> Console<T> {
                     None => return Err(format!("usage: {}", cmd.usage)),
                 },
                 (Does::Team, [order]) => match SquadCommand::of_team(order).filter(|c| !matches!(c, SquadCommand::GoCode(_))) {
+                    Some(order) => Line::Run(Target::Client(ClientCommand::Squad(order))),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                // A search order for a team named by its colour, the other teams, or all
+                (Does::Team, [order, who]) => match SquadCommand::of_team_for(order, who) {
                     Some(order) => Line::Run(Target::Client(ClientCommand::Squad(order))),
                     None => return Err(format!("usage: {}", cmd.usage)),
                 },
@@ -550,6 +684,19 @@ impl<T> Console<T> {
             Target::Toggle(id) => self.cvars.toggle(id, t, out)?,
             Target::Set(id, value) => self.cvars.set(id, t, value, out)?,
             Target::Query(id) => out.push(self.cvars.query(id, t)),
+            Target::ViewSize(step) => {
+                let id = self.cvars.find("view_level").ok_or_else(|| "there is no view_level setting".to_string())?;
+                let Value::Int(stored) = self.cvars.get(id).current(t) else { return Ok(None) };
+                let level = crate::viewport::step_level(crate::viewport::level_of_setting(stored), step);
+                self.cvars.set(id, t, Value::Int(crate::viewport::setting_of_level(level)), out)?;
+            }
+            Target::ActionBar(page) => {
+                let id = self.cvars.find("action_page").ok_or_else(|| "there is no action_page setting".to_string())?;
+                let Value::Int(shown) = self.cvars.get(id).current(t) else { return Ok(None) };
+                if let Some(next) = page.press(shown) {
+                    self.cvars.set(id, t, Value::Int(next), out)?;
+                }
+            }
             Target::BindList => out.extend(self.binds.iter().map(|(i, tg)| self.bind_line(i, tg))),
             Target::CvarList => self.cvar_lines(t, "", out),
             Target::Help => self.help(t, out),
@@ -609,6 +756,7 @@ mod tests {
         spritemode: usize,
         rooms: bool,
         collisions: bool,
+        cam3p_left: bool,
         hitboxes: bool,
         blink: bool,
         sensitivity: f32,
@@ -619,6 +767,21 @@ mod tests {
 
     fn flag(c: &mut Console<Game>, name: &'static str, get: fn(&mut Game) -> &mut bool) {
         c.add_cvar(Cvar::bool(name, "a debug toggle", false, get));
+    }
+
+    #[test]
+    fn a_line_of_the_originals_cheat_words_comes_back_as_one_command() {
+        use crate::cheats::{Code, Line as Words};
+        let (mut c, mut g) = console();
+        let mut out = Vec::new();
+        let said = c.run(&mut g, "TeamGod nonsense 1-900", &mut out);
+        assert_eq!(said, Some(ClientCommand::Cheats(Words::of_words(["teamgod", "1-900"]))));
+        assert!(out.is_empty(), "the game prints their messages");
+        let Some(ClientCommand::Cheats(line)) = said else { unreachable!() };
+        assert!(line.has(Code::TeamGod) && line.has(Code::HeavyBreathing));
+        // A command that merely mentions a word is still that command
+        assert_eq!(c.run(&mut g, "bind F1 reload", &mut out), None);
+        assert!(c.run(&mut g, "help", &mut out).is_none());
     }
 
     #[test]
@@ -638,6 +801,22 @@ mod tests {
         assert_eq!(c.config(&mut g), before);
     }
 
+    #[test]
+    fn a_bindings_snapshot_puts_a_cards_binds_back() {
+        let (mut c, mut g) = console();
+        let mut out = Vec::new();
+        let saved = c.bindings_snapshot();
+        let before = c.config(&mut g);
+        c.run(&mut g, "bind KP5 \"map zoomin\"", &mut out);
+        c.run(&mut g, "unbind W", &mut out);
+        assert!(c.bindings().get(Input::Kp5).is_some() && c.bindings().get(Input::W).is_none(), "{out:?}");
+        assert!(c.restore_bindings(&saved), "they had changed");
+        assert!(c.bindings().get(Input::Kp5).is_none() && c.bindings().get(Input::W).is_some(), "both back as they were");
+        assert!(!c.restore_bindings(&saved), "nothing left to put back");
+        // What the config would save is what it was: nothing from the card
+        assert_eq!(c.config(&mut g), before);
+    }
+
     fn console() -> (Console<Game>, Game) {
         let mut c = Console::default();
         flag(&mut c, "r_textured", |g| &mut g.textured);
@@ -650,9 +829,10 @@ mod tests {
             None
         }));
         flag(&mut c, "r_collisions", |g| &mut g.collisions);
+        flag(&mut c, "cam3p_left", |g| &mut g.cam3p_left);
         flag(&mut c, "r_hitboxes", |g| &mut g.hitboxes);
         flag(&mut c, "r_blink", |g| &mut g.blink);
-        c.add_cvar(Cvar::float("sensitivity", "degrees per cursor unit", 0.1, (0.0, 10.0), true, |g: &mut Game| &mut g.sensitivity).archived());
+        c.add_cvar(Cvar::float("sensitivity", "degrees per cursor unit", 0.1, (0.0, 10.0), true, |g: &mut Game| &mut g.sensitivity).archived().original());
         c.add_cvar(Cvar::int("r_planlevel", "the planning level", 0, |g: &Game| g.levels, |g: &mut Game| &mut g.planlevel));
         let mut g = Game { sensitivity: 0.1, ..Game::default() };
         let mut out = Vec::new();
@@ -749,7 +929,7 @@ mod tests {
         assert!(say(&mut c, &mut g, "help w").contains("+forward"));
         assert!(say(&mut c, &mut g, "help nonsense").contains("no help"));
         let list = run(&mut c, &mut g, "cvarlist").0;
-        assert_eq!(list.len(), 11);
+        assert_eq!(list.len(), 12);
         assert!(list.iter().any(|l| l.starts_with("sensitivity \"0.1\" (saved)")));
     }
 
@@ -1013,6 +1193,16 @@ mod tests {
     }
 
     #[test]
+    fn load_skips_a_retired_setting_quietly() {
+        let (mut c, mut g) = console();
+        let errors = load(&mut c, &mut g, "death_tint 1\nsensitivity 0.4\n", "config.cfg");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(g.sensitivity, 0.4);
+        // Typed in the console it is still unknown
+        assert_eq!(run(&mut c, &mut g, "death_tint 1").0, vec!["unknown command \"death_tint\"".to_string()]);
+    }
+
+    #[test]
     fn load_refuses_interactive_commands() {
         let (mut c, mut g) = console();
         let errors = load(&mut c, &mut g, "sensitivity 0.2\nwriteconfig\nrestart\nhelp\ntoggle r_sky\nsensitivity\nuse\nbind W\n+forward\nfoo\n", "config.cfg");
@@ -1098,8 +1288,8 @@ mod tests {
     #[test]
     fn team_and_go_code_commands_come_back_as_squad_commands_and_can_be_bound() {
         let (mut c, mut g) = console();
-        for (line, order) in [("team flash", SquadCommand::TeamFlash), ("team frag", SquadCommand::TeamFrag), ("team breach", SquadCommand::TeamBreach), ("team snipe", SquadCommand::TeamSnipe),
-            ("team cover", SquadCommand::TeamCover), ("team defend", SquadCommand::TeamDefend), ("team hold", SquadCommand::Hold), ("team follow", SquadCommand::TeamFollow),
+        for (line, order) in [("team flash", SquadCommand::TeamFlash), ("team frag", SquadCommand::TeamFrag), ("team breach", SquadCommand::TeamBreach), ("team snipe", SquadCommand::TeamSnipe), ("team snipehere", SquadCommand::TeamSnipeHere),
+            ("team cover", SquadCommand::TeamCover), ("team defend", SquadCommand::TeamDefend), ("team hold", SquadCommand::Hold), ("team follow", SquadCommand::TeamFollow), ("team observe", SquadCommand::Observe),
             ("team roe", SquadCommand::TeamRoe), ("team speed", SquadCommand::TeamSpeed), ("team next", SquadCommand::TeamNext), ("team prev", SquadCommand::TeamPrev),
             ("team status", SquadCommand::TeamStatus), ("team holdcontrol", SquadCommand::TeamHoldControl), ("team snipercontrol", SquadCommand::TeamSniperControl), ("gocode a", SquadCommand::GoCode(0)), ("gocode D", SquadCommand::GoCode(3))] {
             assert_eq!(run(&mut c, &mut g, line), (vec![], Some(ClientCommand::Squad(order))), "{line}");
@@ -1108,6 +1298,69 @@ mod tests {
         assert!(say(&mut c, &mut g, "team a").starts_with("usage: team"));
         assert_eq!(say(&mut c, &mut g, "gocode e"), "usage: gocode a|b|c|d");
         assert!(is_bindable("team flash") && is_bindable("gocode b") && !is_bindable("team dance"));
+    }
+
+    #[test]
+    fn team_search_words_are_bindable() {
+        let (mut c, mut g) = console();
+        for (line, order) in [("team search", SquadCommand::TeamSearch), ("team searchcareful", SquadCommand::TeamSearchCareful), ("team searchstop", SquadCommand::TeamSearchStop)] {
+            assert_eq!(run(&mut c, &mut g, line), (vec![], Some(ClientCommand::Squad(order))), "{line}");
+            assert!(is_bindable(line), "{line}");
+            assert_eq!(SquadCommand::from_name(order.name()), Some(order), "{line}");
+            assert_eq!(order.line(), line);
+        }
+        assert!(!is_bindable("team searching"));
+    }
+
+    #[test]
+    fn a_search_order_names_a_team_by_its_colour_the_others_or_all() {
+        use crate::sim::squad::SearchScope;
+        let (mut c, mut g) = console();
+        for (line, order) in [("team search all", SquadCommand::TeamsSearch(SearchScope::All, false)), ("team search red", SquadCommand::TeamsSearch(SearchScope::Team(1), false)),
+            ("team searchcareful others", SquadCommand::TeamsSearch(SearchScope::AllAi, true)), ("team searchstop all", SquadCommand::TeamsSearchStop(SearchScope::All)),
+            ("team searchstop gold", SquadCommand::TeamsSearchStop(SearchScope::Team(3))), ("team search blue", SquadCommand::TeamsSearch(SearchScope::Team(0), false))] {
+            assert_eq!(run(&mut c, &mut g, line), (vec![], Some(ClientCommand::Squad(order))), "{line}");
+            assert!(is_bindable(line), "{line}");
+            // Its name is one word, as a scene's replay writes and reads it, and its line is the one typed
+            assert_eq!(SquadCommand::from_name(order.name()), Some(order), "{line}");
+            assert!(!order.name().contains(' '));
+            assert_eq!(order.line(), line);
+        }
+        // Only the search orders take a team, and only a team the console knows
+        assert!(say(&mut c, &mut g, "team search purple").starts_with("usage: team"));
+        assert!(say(&mut c, &mut g, "team flash red").starts_with("usage: team"));
+        assert!(!is_bindable("team flash all") && !is_bindable("team search purple"));
+        // A key bound to it shows the line
+        run(&mut c, &mut g, "bind F9 \"team searchstop all\"");
+        assert_eq!(bound(&c, Input::F9).as_deref(), Some("team searchstop all"));
+    }
+
+    #[test]
+    fn all_teams_search_is_on_the_numpad_plus_which_no_bind_set_uses() {
+        let (mut c, mut g) = console();
+        assert_eq!(press(&mut c, &mut g, Input::KpPlus), Some(ClientCommand::Squad(SquadCommand::TeamsSearch(crate::sim::squad::SearchScope::All, false))));
+        c.release(Input::KpPlus);
+        // No other line of the built-in bindings, nor of any preset, is on it
+        for lines in std::iter::once(crate::binds::DEFAULT_BINDS).chain(crate::binds::PRESETS.iter().map(|p| p.lines)) {
+            let on: Vec<&&str> = lines.iter().filter(|l| l.split_whitespace().nth(1).is_some_and(|k| k.eq_ignore_ascii_case("KPPLUS"))).collect();
+            assert!(on.len() <= 1 && on.iter().all(|l| l.contains("team search all")), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn the_search_keys_are_bound() {
+        let (mut c, mut g) = console();
+        // Keys the original's map leaves free: 4 searches, 6 searches carefully, 0 stops
+        for (key, order) in [(Input::Kp4, SquadCommand::TeamSearch), (Input::Kp6, SquadCommand::TeamSearchCareful), (Input::Kp0, SquadCommand::TeamSearchStop)] {
+            assert_eq!(press(&mut c, &mut g, key), Some(ClientCommand::Squad(order)), "{key:?}");
+            c.release(key);
+        }
+        // The pad's stopgap until the command list has a row: the upper left grip searches
+        assert_eq!(press(&mut c, &mut g, Input::PadLGrip1), Some(ClientCommand::Squad(SquadCommand::TeamSearch)));
+        c.release(Input::PadLGrip1);
+        // The keys the original's map uses keep what they were
+        assert_eq!(bound(&c, Input::Kp1).as_deref(), Some("team flash"));
+        assert_eq!(bound(&c, Input::Kp9).as_deref(), Some("team defend"));
     }
 
     #[test]
@@ -1130,12 +1383,12 @@ mod tests {
     #[test]
     fn the_default_keys_and_pad_buttons_give_the_squad_its_orders() {
         let (mut c, mut g) = console();
-        // As the original's key map has them: F team hold, / follow; X sends the team where the
+        // As the original's key map has them: F team hold, / the observer mode; X sends the team where the
         // player looks (not in the original). The pad's d-pad: down holds the team and, held,
-        // falls it in; right skips the waypoint and, held, goes to the next team; left is sniper
+        // opens the map; right skips the waypoint and, held, goes to the next team; left is sniper
         // control and, held, the previous team; up is the rules of engagement.
-        let orders = [(Input::F, SquadCommand::Hold), (Input::Slash, SquadCommand::TeamFollow), (Input::X, SquadCommand::Go),
-            (Input::PadDDown, SquadCommand::Hold), (Input::PadDDownHold, SquadCommand::FallIn),
+        let orders = [(Input::F, SquadCommand::Hold), (Input::Slash, SquadCommand::Observe), (Input::X, SquadCommand::Go),
+            (Input::PadDDown, SquadCommand::Hold),
             (Input::PadDRight, SquadCommand::TeamSkip), (Input::PadDRightHold, SquadCommand::TeamNext),
             (Input::PadDLeft, SquadCommand::TeamSniperControl), (Input::PadDLeftHold, SquadCommand::TeamPrev),
             (Input::PadDUp, SquadCommand::TeamRoe), (Input::N, SquadCommand::TeamSkip),
@@ -1145,6 +1398,9 @@ mod tests {
             assert_eq!(press(&mut c, &mut g, key), Some(ClientCommand::Squad(order)), "{key:?}");
             c.release(key);
         }
+        // Holding the d-pad down opens the map
+        assert_eq!(press(&mut c, &mut g, Input::PadDDownHold), Some(ClientCommand::Map(crate::map_view::MapOrder::Toggle)));
+        c.release(Input::PadDDownHold);
         // The debug toggles are on F-keys the original's map leaves free
         assert_eq!(press(&mut c, &mut g, Input::F11), None);
         assert!(g.collisions);
@@ -1157,9 +1413,9 @@ mod tests {
             (Input::PageUp, SquadCommand::TeamPrev), (Input::PageDown, SquadCommand::TeamNext), (Input::F, SquadCommand::Hold),
             (Input::Z, SquadCommand::TeamRoe), (Input::V, SquadCommand::TeamSpeed), (Input::Num7, SquadCommand::TeamStatus),
             (Input::J, SquadCommand::GoCode(0)), (Input::K, SquadCommand::GoCode(1)), (Input::L, SquadCommand::GoCode(2)), (Input::M, SquadCommand::GoCode(3)),
-            (Input::Slash, SquadCommand::TeamFollow), (Input::H, SquadCommand::TeamHoldControl), (Input::Y, SquadCommand::TeamSniperControl),
+            (Input::Slash, SquadCommand::Observe), (Input::Period, SquadCommand::TeamFollow), (Input::H, SquadCommand::TeamHoldControl), (Input::Y, SquadCommand::TeamSniperControl),
             (Input::Kp1, SquadCommand::TeamFlash), (Input::Kp2, SquadCommand::TeamFrag), (Input::Kp3, SquadCommand::TeamBreach),
-            (Input::Kp7, SquadCommand::TeamSnipe), (Input::Kp8, SquadCommand::TeamCover), (Input::Kp9, SquadCommand::TeamDefend),
+            (Input::Kp7, SquadCommand::TeamSnipe), (Input::KpMinus, SquadCommand::TeamSnipeHere), (Input::Kp8, SquadCommand::TeamCover), (Input::Kp9, SquadCommand::TeamDefend),
         ];
         for (key, order) in keys {
             assert_eq!(press(&mut c, &mut g, key), Some(ClientCommand::Squad(order)), "{key:?}");
@@ -1220,6 +1476,23 @@ mod tests {
         let (mut c, mut g) = console();
         assert_eq!(press(&mut c, &mut g, Input::N), Some(ClientCommand::Squad(SquadCommand::TeamSkip)));
         assert_eq!(bound(&c, Input::Mouse5Tap).as_deref(), Some("squad smart"));
+    }
+
+    #[test]
+    fn the_mouse_wheel_zooms_in_and_out_in_every_layout_and_can_be_rebound() {
+        for preset in ["original", "tactical"] {
+            let (mut c, mut g) = console();
+            run(&mut c, &mut g, &format!("bindpreset {preset}"));
+            assert_eq!(press(&mut c, &mut g, Input::WheelUp), Some(ClientCommand::ZoomIn), "{preset}");
+            c.release(Input::WheelUp);
+            assert_eq!(press(&mut c, &mut g, Input::WheelDown), Some(ClientCommand::ZoomOut), "{preset}");
+            c.release(Input::WheelDown);
+        }
+        let (mut c, mut g) = console();
+        run(&mut c, &mut g, "bind MWHEELUP zoom");
+        assert_eq!(press(&mut c, &mut g, Input::WheelUp), Some(ClientCommand::Zoom), "rebindable");
+        assert_eq!(run(&mut c, &mut g, "zoom in").1, Some(ClientCommand::ZoomIn));
+        assert_eq!(run(&mut c, &mut g, "zoom out").1, Some(ClientCommand::ZoomOut));
     }
 
     #[test]

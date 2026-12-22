@@ -186,6 +186,23 @@ impl Shadows {
     pub fn forget(&self, key: u32) {
         self.steps.borrow_mut().remove(&key);
     }
+
+    /// The shadows for a scene started over: the picture kept, no character's step remembered
+    pub fn restart(self) -> Shadows {
+        Shadows { texture: self.texture, ..Default::default() }
+    }
+
+    /// Remembers a step for character `key`, as a frame drawing it does
+    #[cfg(test)]
+    pub fn remember(&self, key: u32) {
+        self.steps.borrow_mut().insert(key, ([0.0; 2], self.frame.get()));
+    }
+
+    /// How many characters' steps are remembered
+    #[cfg(test)]
+    pub fn remembered(&self) -> usize {
+        self.steps.borrow().len()
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +215,16 @@ mod tests {
 
     fn length(v: [f32; 2]) -> f32 {
         (v[0] * v[0] + v[1] * v[1]).sqrt()
+    }
+
+    #[test]
+    fn a_restarted_scene_keeps_the_picture_and_forgets_the_steps() {
+        let shadows = Shadows::default();
+        *shadows.texture.borrow_mut() = Some(Some(7));
+        shadows.remember(3);
+        let shadows = shadows.restart();
+        assert_eq!(*shadows.texture.borrow(), Some(Some(7)), "the picture is not loaded again");
+        assert_eq!(shadows.remembered(), 0);
     }
 
     #[test]

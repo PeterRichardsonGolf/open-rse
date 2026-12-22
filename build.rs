@@ -28,6 +28,10 @@ fn main() {
     if let Some(id) = buildid::choose(env.as_deref(), head.as_deref(), &changes) {
         println!("cargo:rustc-env=GIT_HASH={id}");
     }
+    // The code the squad's nav mesh is built by: its cache (src/sim/tactical/cache.rs) keeps no
+    // file another version of it wrote. The files are found from the mesh's own (see
+    // buildid::mesh_sources), so a file the mesh comes to call on is hashed without a list to keep.
+    println!("cargo:rustc-env=RR_TACTICAL_CODE={:016x}", buildid::mesh_code(std::path::Path::new("src")));
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 

@@ -51,12 +51,68 @@ class DecoderTest(unittest.TestCase):
         self.assertEqual((i.op, i.ops[0][1]), ("ret", 12))
 
 
+class EmuTest(unittest.TestCase):
+    """The walk over a few bytes of code at a fake address."""
+
+    def walk(self, code, regs=None):
+        import struct
+        from emu import Emu
+
+        class Img:
+            def __init__(s, buf):
+                s.buf = bytes(buf) + b"\xc3" + b"\x90" * 16
+            def read(s, a, n):
+                return s.buf[a - 0x1000:a - 0x1000 + n] if a >= 0x1000 else b""
+            def mapped(s, a):
+                return False
+            def is_code(s, a):
+                return 0x1000 <= a < 0x1000 + len(s.buf)
+
+        e = Emu(Img(code))
+        R = [None] * 8
+        for k, v in (regs or {}).items():
+            R[k] = v
+        return e.run(0x1000, regs=R)
+
+    def test_high_byte_registers_are_the_second_byte(self):
+        # or bh, 1 ; and bh, 0xfe ; inc edi: bh is ebx's second byte, edi stays its own
+        R = self.walk(b"\x80\xcf\x01\x80\xe7\xfe\x47", {3: 0x80, 7: 1})
+        self.assertEqual((R[3], R[7]), (0x80, 2))
+        # mov ah, 0x12 ; mov al, ah
+        R = self.walk(b"\xb4\x12\x88\xe0", {0: 0})
+        self.assertEqual(R[0], 0x1212)
+
+
 class BuildCheckTest(unittest.TestCase):
     def test_refuses_other_builds(self):
         with self.assertRaises(SystemExit) as cm:
             mx.check_build(b"not the game")
         self.assertIn("different build", str(cm.exception))
         self.assertIn(mx.BUILD_SHA256, str(cm.exception))
+
+
+class CachePathTest(unittest.TestCase):
+    def test_the_default_output_is_in_the_cache_under_the_programs_hash(self):
+        old = os.environ.get("XDG_CACHE_HOME")
+        try:
+            os.environ["XDG_CACHE_HOME"] = "/x/cache"
+            self.assertEqual(mx.cache_path("ab12"), "/x/cache/open-rse/ab12/menus.toml")
+            del os.environ["XDG_CACHE_HOME"]
+            self.assertTrue(mx.cache_path("ab12").endswith("/.cache/open-rse/ab12/menus.toml"))
+        finally:
+            if old is not None:
+                os.environ["XDG_CACHE_HOME"] = old
+
+    def test_a_relative_cache_variable_is_ignored(self):
+        old = os.environ.get("XDG_CACHE_HOME")
+        try:
+            os.environ["XDG_CACHE_HOME"] = "relative"
+            self.assertFalse(mx.cache_path("ab12").startswith("relative"))
+        finally:
+            if old is None:
+                del os.environ["XDG_CACHE_HOME"]
+            else:
+                os.environ["XDG_CACHE_HOME"] = old
 
 
 class TomlTest(unittest.TestCase):
@@ -75,6 +131,55 @@ class TomlTest(unittest.TestCase):
         self.assertEqual(mm["music"], {"cd_track": 2, "loop": True})
         self.assertEqual(mm["widgets"][0]["text_key"], 'MMW_"X"')
         self.assertNotIn("at", mm["widgets"][0])
+
+
+@unittest.skipUnless(EXE and os.path.exists(EXE), "set RR_R6BO_EXE to the user's R6BO.exe")
+class AnchoredTest(unittest.TestCase):
+    """The run that finds its addresses in the executable gives the file the pinned run gives."""
+
+    def run_tool(self, out, *extra):
+        import subprocess
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "menus_extract.py"), "--exe", EXE,
+                            "--out", out, *extra], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_anchored_file_is_the_pinned_file_byte_for_byte(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "anchored.toml"), os.path.join(d, "pinned.toml")
+            self.run_tool(a)
+            self.run_tool(b, "--pinned")
+            with open(a, "rb") as fa, open(b, "rb") as fb:
+                self.assertEqual(fa.read(), fb.read())
+
+    def test_every_address_is_found_where_the_pinned_run_has_it(self):
+        import anchors
+        from index import Index
+        with open(EXE, "rb") as f:
+            ix = Index(f.read())
+        values, why = anchors.resolve(ix)
+        pinned = dict(mx.slots())
+        self.assertEqual({k: why.get(k) for k in pinned if values.get(k) is None}, {})
+        self.assertEqual([k for k, a in pinned.items() if values[k] != a], [])
+
+    def test_a_program_that_is_not_the_game_is_reported_not_guessed(self):
+        # the same code with its strings broken: the screens' anchors are gone, nothing is written
+        import tempfile
+        with open(EXE, "rb") as f:
+            data = bytearray(f.read())
+        at = data.find(b"MMW_QUIT\0")
+        data[at:at + 3] = b"XXX"
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "Other.exe")
+            with open(exe, "wb") as f:
+                f.write(data)
+            import subprocess
+            out = os.path.join(d, "m.toml")
+            r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "menus_extract.py"), "--exe", exe,
+                                "--out", out], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("main_menu.ctor", r.stderr)
+            self.assertFalse(os.path.exists(out))
 
 
 @unittest.skipUnless(EXE and os.path.exists(EXE), "set RR_R6BO_EXE to the user's R6BO.exe")
@@ -113,7 +218,141 @@ class ExtractTest(unittest.TestCase):
         # Two methods must agree: the emulator walk (one widget per constructor it saw run) and
         # the static count (each constructor call site times the trips of the loops around it).
         for name, s in self.screens.items():
-            self.assertEqual(self.kinds(name), s["counts"]["static_call_sites"], name)
+            want = dict(s["counts"]["static_call_sites"])
+            for k, n in s["counts"].get("made_in_loops", {}).items():
+                want[k] = want.get(k, 0) + n
+            self.assertEqual(self.kinds(name), want, name)
+
+    def test_planning_plan_page(self):
+        # the PLAN page: the team buttons, the orders (go codes, mode, speed, actions) and the
+        # waypoint and map controls, by the ids its handler switches on
+        ids = {w["id"]: w for w in self.screens["planning_plan"]["widgets"] if w["id"] >= 0}
+        self.assertEqual([ids[i]["bitmap"] for i in (12, 13, 14, 15)],
+                         ["pmw_team_b", "pmw_team_r", "pmw_team_g", "pmw_team_d"])
+        self.assertEqual(sorted(i for i, w in ids.items() if w.get("bitmap") == "pmw_orders_bl"),
+                         list(range(47, 59)))
+        self.assertEqual(ids[68]["bitmap"], "wpc_delete_btn")
+        self.assertEqual(ids[69]["bitmap"], "wpc_deleteall_btn")
+        self.assertEqual((ids[6]["x"], ids[6]["y"]), (472, 435))
+
+    def test_planning_kit_page(self):
+        ids = {w["id"]: w for w in self.screens["planning_kit"]["widgets"] if w["id"] >= 0}
+        self.assertEqual([ids[i]["bitmap"] for i in (3, 4, 13, 14)],
+                         ["pmw_load_btn", "pmw_save_btn", "pmw_kit_accept_btn", "pmw_kit_cancel_btn"])
+        self.assertEqual(sorted(i for i, w in ids.items() if w["kind"] == "list"), [11, 12, 15, 16])
+
+    def test_kit_page_slots_are_composites_with_their_children(self):
+        # the five slot widgets the KIT page makes (class 0x482aa0): id, kind index, place, size
+        kit = self.screens["planning_kit"]
+        slots = [(c["class"], c["id"], c["index"], c["x"], c["y"], c["w"], c["h"], c["layer"])
+                 for c in kit["composites"] if c["class"] == "kit_slot"]
+        self.assertEqual(slots, [("kit_slot", 0x13, 0, 376, 42, 241, 128, 2),
+                                 ("kit_slot", 0x14, 1, 376, 173, 239, 101, 2),
+                                 ("kit_slot", 0x15, 2, 376, 276, 122, 120, 2),
+                                 ("kit_slot", 0x16, 3, 498, 276, 122, 120, 2),
+                                 ("kit_slot", 0x17, 4, 184, 42, 187, 354, 2)])
+
+    def test_kit_page_outline_buttons_match_the_measured_rects(self):
+        # The kit page's outlines: seven 1 px outline-only buttons, drawn over the pictures
+        kids = self.screens["planning_kit"]["children"]
+        outl = [w for w in kids if w["kind"] == "button" and not w.get("bitmap")]
+        self.assertEqual(sorted((w["x"], w["y"], w["w"], w["h"]) for w in outl),
+                         sorted([(376, 85, 241, 77), (561, 66, 43, 17), (376, 192, 119, 73),
+                                 (561, 192, 43, 17), (376, 314, 119, 73), (498, 314, 119, 73),
+                                 (184, 66, 187, 321)]))
+        for w in outl:
+            self.assertEqual((w["colour_normal"], w["colour_disabled"], w["colour_pressed"],
+                              w["colour_highlighted"], w["layer"]),
+                             ("RSC_PMK_RECT_BUTTON", "RSC_PMK_RECT_BUTTON", "RSC_PMK_RECT_BUTTON_PRESSED",
+                              "RSC_PMK_RECT_BUTTON_HIGHLIGHTED", 2))
+            self.assertEqual(w["type"], 0)
+            self.assertIn(w["slot_index"], (1, 2))
+
+    def test_kit_page_slot_art_pictures_and_assign_buttons(self):
+        kids = self.screens["planning_kit"]["children"]
+        art = {(w["slot"], w["bitmap"]): w for w in kids if w["kind"] == "bitmap" and w.get("layer") == 0}
+        self.assertEqual(sorted((s, b, w["x"], w["y"], w["frames"]) for (s, b), w in art.items()),
+                         [(0x13, "pmw_kit_primarytop", 376, 42, 2), (0x14, "pmw_kit_secondarybg", 376, 173, 2),
+                          (0x15, "pmw_kit_item1top", 376, 276, 2), (0x16, "pmw_kit_item2top", 498, 276, 2),
+                          (0x17, "pmw_kit_uniformtop", 184, 42, 2)])
+        pics = sorted((w["slot"], w["rel"][0], w["rel"][1]) for w in kids
+                      if w["kind"] == "bitmap" and w.get("layer") == 1)
+        self.assertEqual(pics, [(0x13, 1, 44), (0x13, 186, 25), (0x14, 1, 20), (0x14, 186, 20),
+                                (0x15, 1, 39), (0x16, 1, 39), (0x17, 1, 25)])
+        assign = sorted((w["slot"], w["rel"][0], w["rel"][1]) for w in kids
+                        if w["kind"] == "button" and w.get("bitmap") == "pmw_kit_assign_item")
+        self.assertEqual(assign, [(0x13, 185, 0), (0x14, 185, 0), (0x15, 13, 0), (0x16, 63, 0),
+                                  (0x17, 131, 0)])
+
+    def test_roster_list_rows(self):
+        # the operatives list on the KIT page: at (25, 67), 8 rows stacked with a
+        # gap of 5, each row's art kit_roster_select2, three text lines from x 46
+        kit = self.screens["planning_kit"]
+        lst = [c for c in kit["composites"] if c["class"] == "roster_list"]
+        self.assertEqual([(c["x"], c["y"], c["row_gap"], c["children"]) for c in lst], [(25, 67, 5, 8)])
+        rows = [w for w in kit["children"] if w.get("slot_class") == "roster_list"]
+        self.assertEqual([w["index"] for w in rows], list(range(8)))
+        self.assertEqual((rows[0]["x"], rows[0]["y"]), (25, 67))
+        self.assertTrue(all(w["bitmap"] == "kit_roster_select2" and w["lines"] == 3 for w in rows))
+        self.assertEqual(rows[0]["line_rects"], [46, 0, 143, 10, 46, 12, 143, 22, 46, 24, 143, 34])
+        self.assertEqual(rows[0]["picture_at"], [7, 2])
+        self.assertEqual(rows[0]["colour_line_2_disabled"], "RSC_ACTORSW_TEXT_2_DISABLED")
+
+    def test_team_page_team_boxes(self):
+        # the TEAM page's four team boxes, placed and coloured by the page
+        team = self.screens["planning_team"]
+        boxes = [c for c in team["composites"] if c["class"] == "team_list"]
+        self.assertEqual([(c["x"], c["y"], c["w"], c["h"], c["header_bitmap"], c["frame_colour"])
+                          for c in boxes],
+                         [(186, 42, 211, 173, "pmw_team_list_b", "RSC_PMC_BLUE"),
+                          (403, 42, 211, 173, "pmw_team_list_r", "RSC_PMC_RED"),
+                          (186, 221, 211, 173, "pmw_team_list_g", "RSC_PMC_GREEN"),
+                          (403, 221, 211, 173, "pmw_team_list_d", "RSC_PMC_GOLD")])
+        rows = [w for w in team["children"] if w.get("slot_class") == "team_list" and w["index"] == 0]
+        self.assertEqual([(w["x"], w["y"], w["bitmap"]) for w in rows],
+                         [(216, 68, "pmw_roster_b"), (433, 68, "pmw_roster_r"), (216, 247, "pmw_roster_g"),
+                          (433, 247, "pmw_roster_d")])
+
+    def test_coverage_has_no_composite_without_children(self):
+        # every widget class a screen makes is extracted with its children or is a window of its
+        # own in the file (the --check table)
+        for name, s in self.screens.items():
+            for c in s.get("composites", []):
+                # a painted widget (the plan map) makes no widgets: its place and size are written
+                self.assertTrue(c["children"] > 0 or c.get("painted"), (name, c))
+            self.assertEqual(s["coverage"]["missing"], [], name)
+        self.assertEqual(self.screens["planning_kit"]["coverage"]["composites"],
+                         {"kit_slot": 35, "roster_list": 8})
+        # the two classes made only at run time say so, with why
+        self.assertEqual(sorted(self.screens["planning_plan"]["coverage"]["run_time"]), ["0x41d2e0"])
+        self.assertEqual(sorted(self.screens["results"]["coverage"]["run_time"]), ["0x4a33d0"])
+
+    def test_execute_page(self):
+        k = self.kinds("planning_execute")
+        self.assertEqual((k.get("text_button"), k.get("button"), k.get("list")), (9, 8, 1))
+        tb = [w for w in self.screens["planning_execute"]["widgets"] if w["kind"] == "text_button"]
+        go = {(w["x"], w["y"], w["bitmap"]) for w in tb}
+        self.assertIn((216, 46, "pmw_team_blue_gocodes_btn"), go)
+        self.assertIn((531, 225, "pmw_team_gold_waypoints_btn"), go)
+        rl = [c for c in self.screens["planning_execute"]["composites"] if c["class"] == "roster_list"]
+        self.assertTrue(rl and rl[0].get("placed_later"))
+        boxes = [(c["x"], c["y"], c["frame_colour"]) for c in self.screens["planning_execute"]["composites"]
+                 if c["class"] == "team_list"]
+        self.assertEqual(boxes, [(186, 42, "RSC_PMC_BLUE"), (403, 42, "RSC_PMC_RED"),
+                                 (186, 221, "RSC_PMC_GREEN"), (403, 221, "RSC_PMC_GOLD")])
+
+    def test_planning_windows(self):
+        pw = self.screens["plan_window"]["widgets"]
+        self.assertEqual([(w["x"], w["y"]) for w in pw if w["kind"] == "text_button"],
+                         [(16, 273), (92, 273), (168, 273), (244, 273)])
+        ed = [(w["x"], w["y"], w["w"], w["h"], w["max_chars"]) for w in pw if w["kind"] == "edit_box"]
+        self.assertEqual(ed, [(17, 35, 287, 17, 50), (17, 253, 287, 17, 255)])
+        kw = [w for w in self.screens["kit_window"]["widgets"] if w["kind"] == "text_button"]
+        self.assertEqual(len(kw), 11)
+        self.assertEqual(self.kinds("remap_keys").get("dropdown"), 20)
+        self.assertEqual(self.kinds("mission_rewards"), {"bitmap": 1, "label": 3, "button": 2, "list": 2})
+        rc = [c for c in self.screens["results"]["composites"] if c["class"] == "operative_card"]
+        self.assertTrue(rc and all(c["children"] > 0 for c in rc))
 
     def test_training(self):
         k = self.kinds("training")
@@ -123,7 +362,7 @@ class ExtractTest(unittest.TestCase):
         self.assertIn({"bitmap": "shell_single_camp_list", "x": 177, "y": 61}, surf)
 
     def test_options_pages(self):
-        # The page switch FUN_00533170 names each page by its tab and shows its widgets
+        # The page switch names each page by its tab and shows its widgets
         op = self.screens["options"]
         self.assertEqual([p["name"] for p in op["pages"]],
                          ["game", "mods", "sound", "graphics", "advanced", "mp_game", "mp_server", "joystick"])
@@ -139,7 +378,7 @@ class ExtractTest(unittest.TestCase):
         self.assertFalse([w for w in op["widgets"] if "page" not in w])
 
     def test_options_dropdowns(self):
-        # Placed through vtable +0xc, sized by FUN_00628950, filled from the string table
+        # Placed, then sized, then filled from the string table
         dd = {w["id"]: w for w in self.screens["options"]["widgets"] if w["kind"] == "dropdown"}
         self.assertEqual((dd[93]["x"], dd[93]["y"], dd[93]["w"], dd[93]["h"]), (461, 266, 142, 15))
         self.assertEqual(dd[93]["item_keys"][0], "OMW_MAP_ZOOM_MAX_ZOOMED_IN")
@@ -175,6 +414,9 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual((by_id[1]["text_key"], by_id[1]["x"], by_id[1]["y"]), ("YNND_NO", 165, 139))
         self.assertEqual(by_id[2]["optional"], "never_show_box")
         self.assertEqual(pr["keys"], {"escape": 1, "return": 0})
+        # Its message list centres each line
+        msg = [w for w in pr["widgets"] if w["kind"] == "list"][0]
+        self.assertTrue(msg.get("list_centred"))
 
     def test_results(self):
         # The mission's results: a PDA frame, the outcome's label, the objectives, four lines of
@@ -191,6 +433,45 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(bitmaps[:4], ["pda_top", "pda_left", "pda_right", "pda_btm"])
         sel = self.screens["select"]
         self.assertEqual([w["text_key"] for w in sel["widgets"] if w["kind"] == "text_button"][-1], "SDW_CANCEL")
+
+    def test_campaign_screen(self):
+        # the CAMPAIGN screen (shell mode 10): 15 buttons with the ids the handler switches on,
+        # the GAME / CAMPAIGN / MISSIONS lists (0x10..0x12), the name box and the two prompts
+        c = self.screens["campaign"]
+        self.assertEqual(c["shell_mode"], 10)
+        btn = {w["id"]: w for w in c["widgets"] if w["kind"] == "text_button"}
+        self.assertEqual(sorted(btn), list(range(15)))
+        keys = ["RESUME_CAMPAIGN", "NEW_CAMPAIGN", "DELETE_CAMPAIGN", "BRANCH_CAMPAIGN", "PRACTICE_MISSION",
+                "VIEW_RESULTS", "LONE_WOLF", "TERRORIST_HUNT", "RECRUIT", "VETERAN", "ELITE", "ENTER",
+                "CANCEL", "MAIN_MENU", "OPTIONS"]
+        self.assertEqual([btn[i]["text_key"] for i in range(15)], ["SPM_" + k for k in keys])
+        self.assertEqual([btn[i]["tooltip_key"] for i in range(15)], ["SPM_" + k + "_TT" for k in keys])
+        self.assertEqual([(btn[i]["x"], btn[i]["y"]) for i in range(15)],
+                         [(30, 226), (30, 258), (30, 290), (30, 322), (30, 354), (194, 354), (194, 397),
+                          (194, 429), (227, 156), (227, 180), (227, 204), (200, 243), (283, 243),
+                          (30, 397), (30, 429)])
+        self.assertEqual([btn[i]["type"] for i in (8, 9, 10)], [1, 1, 1])      # the difficulty radio
+        self.assertEqual([btn[i]["bitmap"] for i in (11, 12)], ["mps_teambtn"] * 2)
+        lists = {w["id"]: w for w in c["widgets"] if w["kind"] == "list"}
+        self.assertEqual(sorted(lists), [0x10, 0x11, 0x12])
+        self.assertEqual([lists[i]["list_background"] for i in (0x10, 0x11, 0x12)],
+                         ["shell_single_gametbbg", "shell_single_camptbbg", "shell_single_misstbbg"])
+        box = [w for w in c["widgets"] if w["kind"] == "edit_box"]
+        self.assertEqual(len(box), 1)
+        self.assertEqual((box[0]["bitmap"], box[0]["font"], box[0]["max_chars"]), ("sp_edit1", "OCRB12", 32))
+        self.assertEqual(box[0]["colours"], ["RSC_SP_EDIT_LIST"] * 2)
+        self.assertEqual(c["prompts"], [{"id": 0x15, "type": 2, "text_key": "SPM_PROMPT_TEXT"},
+                                         {"id": 0x16, "type": 1, "text_key": "SPM_STATUS_TEXT"}])
+        self.assertEqual(c["texts"]["campaign_name"], "SPM_CAMPAIGN_NAME")
+        self.assertEqual(c["texts"]["elite"], "SPM_ELITE")
+
+    def test_other_screens_carry_no_campaign_only_keys(self):
+        for name, s in self.screens.items():
+            # the load/save plan window has edit boxes and opens a prompt of its own too
+            if name not in ("campaign", "plan_window"):
+                self.assertNotIn("prompts", s, name)
+                self.assertNotIn("loaded", s, name)
+                self.assertFalse(any("max_chars" in w for w in s["widgets"]), name)
 
     def test_credits(self):
         cr = self.screens["credits"]

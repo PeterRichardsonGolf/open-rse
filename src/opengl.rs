@@ -22,9 +22,7 @@ pub const GL_ALWAYS: u32 = 0x0207;
 // Stencil operations
 pub const GL_ZERO: u32 = 0x0000;
 pub const GL_KEEP: u32 = 0x1E00;
-pub const GL_REPLACE: u32 = 0x1E01;
 pub const GL_INCR: u32 = 0x1E02;
-pub const GL_DECR: u32 = 0x1E03;
 
 // Blend factors
 pub const GL_ONE: u32 = 0x0001;
@@ -58,6 +56,7 @@ pub const GL_CLIP_PLANE0: u32 = 0x3000;
 pub const GL_BACK: u32 = 0x0405;
 pub const GL_FRONT_AND_BACK: u32 = 0x0408;
 pub const GL_CW: u32 = 0x0900;
+pub const GL_CCW: u32 = 0x0901;
 pub const GL_LINE: u32 = 0x1B01;
 pub const GL_FILL: u32 = 0x1B02;
 
@@ -67,6 +66,7 @@ pub const GL_PROJECTION: u32 = 0x1701;
 pub const GL_MODELVIEW_MATRIX: u32 = 0x0BA6;
 pub const GL_PROJECTION_MATRIX: u32 = 0x0BA7;
 pub const GL_VIEWPORT: u32 = 0x0BA2;
+pub const GL_COLOR_WRITEMASK: u32 = 0x0C23;
 
 // Client arrays
 pub const GL_VERTEX_ARRAY: u32 = 0x8074;
@@ -75,6 +75,16 @@ pub const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
 
 // Textures and pixel formats
 pub const GL_TEXTURE_2D: u32 = 0x0DE1;
+pub const GL_TEXTURE: u32 = 0x1702;
+pub const GL_MODULATE: u32 = 0x2100;
+pub const GL_TEXTURE_ENV_MODE: u32 = 0x2200;
+pub const GL_TEXTURE_ENV: u32 = 0x2300;
+pub const GL_COMBINE: u32 = 0x8570;
+pub const GL_COMBINE_RGB: u32 = 0x8571;
+pub const GL_COMBINE_ALPHA: u32 = 0x8572;
+pub const GL_RGB_SCALE: u32 = 0x8573;
+pub const GL_PREVIOUS: u32 = 0x8578;
+pub const GL_SOURCE0_ALPHA: u32 = 0x8588;
 pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 pub const GL_TEXTURE_WRAP_S: u32 = 0x2802;
@@ -91,6 +101,7 @@ pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
 pub const GL_FLOAT: u32 = 0x1406;
 pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 pub const GL_DEPTH_BITS: u32 = 0x0D56;
+pub const GL_DEPTH_FUNC: u32 = 0x0B74;
 pub const GL_STENCIL_BITS: u32 = 0x0D57;
 
 #[cfg_attr(windows, link(name = "opengl32"))]
@@ -124,6 +135,7 @@ unsafe extern "C" {
     pub fn glDisableClientState(array: u32);
     pub fn glVertexPointer(size: i32, kind: u32, stride: i32, pointer: *const std::ffi::c_void);
     pub fn glTexCoordPointer(size: i32, kind: u32, stride: i32, pointer: *const std::ffi::c_void);
+    pub fn glTexEnvi(target: u32, pname: u32, param: i32);
     pub fn glColorPointer(size: i32, kind: u32, stride: i32, pointer: *const std::ffi::c_void);
     pub fn glDrawArrays(mode: u32, first: i32, count: i32);
     pub fn glPointSize(size: f32);
@@ -274,6 +286,11 @@ pub fn upload_rgba_to_gl(width: u32, height: u32, rgba: &[u8]) -> Option<u32> {
     if rgba.len() != (width * height * 4) as usize || rgba.is_empty() {
         return None;
     }
+    // No texture without a GL context on this thread (a game set up with no window, as the tests
+    // do): once a driver is loaded, a GL call with no context current can crash in it
+    if unsafe { glfw::ffi::glfwGetCurrentContext() }.is_null() {
+        return None;
+    }
 
     let mut id = 0;
     unsafe {
@@ -297,4 +314,25 @@ pub fn upload_rgba_to_gl(width: u32, height: u32, rgba: &[u8]) -> Option<u32> {
         );
     }
     Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A game set up with no window, as the tests set one up, loads its textures on a thread with no
+    // GL context: none is made, and nothing is asked of GL. Once a window has been opened in the
+    // process (another test's), a GL call there would go through a driver with no context and crash
+    #[test]
+    fn a_thread_with_no_gl_context_makes_no_texture() {
+        if crate::render::window::no_display() {
+            return;
+        }
+        let args = crate::args::Args { dump: true, ..crate::args::Args::default() };
+        let _one = crate::render::window::one_window_at_a_time();
+        let (_glfw, _window, _events) = crate::render::window::open(&args);
+        let pixel = [255u8; 4];
+        let made = std::thread::spawn(move || upload_rgba_to_gl(1, 1, &pixel)).join().unwrap();
+        assert_eq!(made, None);
+    }
 }

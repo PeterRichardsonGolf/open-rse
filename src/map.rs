@@ -76,6 +76,11 @@ pub struct Model {
 
 /// Read a standalone model file
 pub fn read_model(filename: &Path) -> anyhow::Result<Model> {
+    read_model_counted(filename).map(|(model, _)| model)
+}
+
+/// `read_model`, with the number of bytes at the end of the file that the reader does not use
+pub fn read_model_counted(filename: &Path) -> anyhow::Result<(Model, usize)> {
     let bytes = crate::gamedata::read(filename).context("could not read model file")?;
     let mut buf = Cursor::new(bytes);
     let magic = buf.read_cstring().context("model magic")?;
@@ -85,11 +90,16 @@ pub fn read_model(filename: &Path) -> anyhow::Result<Model> {
     // in another layout, so those are read their own way
     if filename.extension().is_some_and(|e| e.eq_ignore_ascii_case("sob")) {
         buf.set_position(from);
-        return read_sob(&mut buf).context("solid object model");
+        let model = read_sob(&mut buf).context("solid object model")?;
+        return Ok((model, buf.get_ref().len().saturating_sub(buf.position() as usize)));
     }
     let materials = Materials::read(&mut buf).context("Materials List")?;
-    let geometries = Geometries::read_in_model(&mut buf).context("Geometry List")?;
-    Ok(Model { materials, geometries })
+    // A `.rob` object has a second header after its own (RSE-file-formats ROB.bt), then the same
+    // vertices and meshes as a `.qob`'s
+    let rob = filename.extension().is_some_and(|e| e.eq_ignore_ascii_case("rob"));
+    let geometries = Geometries::read_in_model(&mut buf, rob).context("Geometry List")?;
+    let unused = buf.get_ref().len().saturating_sub(buf.position() as usize);
+    Ok((Model { materials, geometries }, unused))
 }
 
 /// A `.sob` after its `BeginModel`: materials whose colors are three numbers each, and objects
@@ -201,12 +211,65 @@ pub fn object_room(name: &str) -> Option<u32> {
 }
 
 pub fn read(filename: &Path) -> anyhow::Result<Map> {
+    read_counted(filename).map(|(map, _)| map)
+}
+
+/// `read`, with the number of bytes at the end of the file that the reader does not use
+pub fn read_counted(filename: &Path) -> anyhow::Result<(Map, usize)> {
     let file = crate::gamedata::open(filename).context("could not open MAP file")?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf).context("failed to read MAP file")?;
     let mut buf = Cursor::new(buf);
-    Map::read(&mut buf)
+    let map = Map::read(&mut buf)?;
+    for problem in map.problems() {
+        eprintln!("warning: {}: {problem}", filename.display());
+    }
+    let unused = buf.get_ref().len().saturating_sub(buf.position() as usize);
+    Ok((map, unused))
+}
+
+impl Map {
+    /// What the level's faces and records refer to that is not there, each with where it is: a
+    /// face's normal or texture corners missing, a corner past the object's vertices, a glass
+    /// record naming no object. The level still loads: a face without its normal takes it from
+    /// its corners, one without texture corners is drawn without, one with a corner missing is
+    /// left out, and so is a pane without its object; this says so, so that a hole is not a
+    /// mystery. Empty for every level the game ships.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for o in &self.geometries.objects {
+            for (g, d) in o.object_datas.iter().enumerate() {
+                let f = &d.faces;
+                let n = f.face_indices.len();
+                let at = format!("object {:?}, group {g}", o.name);
+                if f.normals.len() != n {
+                    out.push(format!("{at}: {} face normals for {n} faces (a face without one takes it from its corners)", f.normals.len()));
+                }
+                if f.texture_indices.len() != n {
+                    out.push(format!("{at}: {} faces' texture corners for {n} faces (a face without them is drawn without)", f.texture_indices.len()));
+                }
+                let past = |indices: &[(u16, u16, u16)], count: usize| -> Option<(usize, u16, usize)> {
+                    let bad = |&(a, b, c): &(u16, u16, u16)| [a, b, c].into_iter().find(|&v| v as usize >= count);
+                    let (first, v) = indices.iter().enumerate().find_map(|(i, t)| bad(t).map(|v| (i, v)))?;
+                    Some((first, v, indices.iter().filter(|t| bad(t).is_some()).count()))
+                };
+                if let Some((i, v, many)) = past(&f.face_indices, o.vertices.len()) {
+                    out.push(format!("{at}: face {i} uses vertex {v}, past its {} vertices ({many} faces so, left out)", o.vertices.len()));
+                }
+                let uvs = d.texture_vertices.uv_coords.len();
+                if let Some((i, t, many)) = past(&f.texture_indices, uvs) {
+                    out.push(format!("{at}: face {i} uses texture corner {t}, past its {uvs} ({many} faces so, drawn without)"));
+                }
+            }
+        }
+        for d in &self.dynamic_objects.dynamic_objects {
+            if matches!(d.kind, DynamicObjectKind::Glass { .. }) && !self.geometries.objects.iter().any(|o| o.name == d.name) {
+                out.push(format!("glass {:?} names no object (the pane is left out)", d.name));
+            }
+        }
+        out
+    }
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -320,6 +383,8 @@ pub enum TextureAddressMode {
     Opaque,
     Wrap,
     Clamp,
+    /// The file's value 2, drawn as the default addressing (`Wrap`)
+    Value2,
 }
 
 impl TextureAddressMode {
@@ -329,6 +394,7 @@ impl TextureAddressMode {
         Ok(match address_mode {
             0 => Self::Opaque,
             1 => Self::Wrap,
+            2 => Self::Value2,
             3 => Self::Clamp,
             e => bail!("unknown texture mode address value: {e}"),
         })
@@ -383,14 +449,14 @@ impl Geometries {
 }
 
 impl Geometries {
-    fn read_in_model(buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
+    fn read_in_model(buf: &mut Cursor<Vec<u8>>, rob: bool) -> Result<Self> {
         let (id, _name) = section_header(buf)
             .context("geometry list section header")?;
 
         let n = buf.read_u32::<LE>().context("missing number of objects")?;
         let mut objects = buf.vec_for(n);
         for _ in 0..n {
-            objects.push(Object::read_in_model(buf)?);
+            objects.push(Object::read_in_model(buf, rob)?);
         }
         Ok(Self { id, objects })
     }
@@ -430,12 +496,15 @@ impl Object {
     /// Objects in standalone model files have a single section header and
     /// no readable collision data after the faces, so only the geometry is
     /// read and the rest of the object is skipped by its size.
-    fn read_in_model(buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
+    fn read_in_model(buf: &mut Cursor<Vec<u8>>, rob: bool) -> Result<Self> {
         let start = buf.position() as usize;
         let size = buf.get_ref().get(start..start + 4)
             .context("model object size")?
             .try_into().map(u32::from_le_bytes).unwrap_or(0) as usize;
         let (id, name) = section_header(buf).context("model object section header")?;
+        if rob {
+            section_header(buf).context("model object's second section header")?;
+        }
 
         let n = buf.read_u32::<LE>().context("vertex count")?;
         let mut vertices = buf.vec_for(n);
@@ -921,11 +990,14 @@ pub enum Id {
     /// Breakable glass
     Glass = 20,
 
-    /// A one-time interaction, such as some doors that open once
-    OneTimeTouchplate = 25,
+    /// A press-and-release touchplate that drives attached doors
+    Touchplate = 25,
 
     /// Halo
     Halo = 31,
+
+    /// A touchplate record of the Extra Map Pack: the same fields as `Touchplate`
+    TouchplateValue33 = 33,
 
     /// Static world effects like manhole steam and smoke stacks
     StaticEffect = 36,
@@ -942,8 +1014,9 @@ impl std::convert::TryFrom<u32> for Id {
                 Self::RepeatableTouchplate
             },
             x if x == Self::Glass as u32 => Self::Glass,
-            x if x == Self::OneTimeTouchplate as u32 => Self::OneTimeTouchplate,
+            x if x == Self::Touchplate as u32 => Self::Touchplate,
             x if x == Self::Halo as u32 => Self::Halo,
+            x if x == Self::TouchplateValue33 as u32 => Self::TouchplateValue33,
             x if x == Self::StaticEffect as u32 => Self::StaticEffect,
             e => bail!("unhandled id value: {e}"),
         })
@@ -1273,12 +1346,21 @@ pub enum DynamicObjectKind {
         name: String,
     },
 
-    /// A one-time interaction, such as some doors that open once
-    // OneTimeTouchplate = 25,
-    OneTimeTouchplate {
+    /// A press-and-release touchplate that drives attached doors
+    // Touchplate = 25,
+    Touchplate {
         collision_type_2d: String,
         collision_type_3d: String,
 
+        coordinates: Vec6f,
+        attachments: Vec<String>,
+    },
+
+    /// Id 33: read like a touchplate but kept apart from `Touchplate`, so nothing acts on it
+    // TouchplateValue33 = 33,
+    TouchplateValue33 {
+        collision_type_2d: String,
+        collision_type_3d: String,
         coordinates: Vec6f,
         attachments: Vec<String>,
     },
@@ -1302,8 +1384,9 @@ impl DynamicObjectKind {
             Id::Animation => Self::animation,
             Id::RepeatableTouchplate => Self::repeatable_touchplate,
             Id::Glass => Self::glass,
-            Id::OneTimeTouchplate => Self::one_time_touchplate,
+            Id::Touchplate => Self::touchplate,
             Id::Halo => Self::halo,
+            Id::TouchplateValue33 => Self::touchplate_value33,
             Id::StaticEffect => Self::static_effect,
         };
         Ok(reader(buf)?)
@@ -1429,32 +1512,40 @@ impl DynamicObjectKind {
         Ok(Self::Glass { name: String::from_utf8(name)? })
     }
 
-    /// A one-time interaction, such as some doors that open once
-    fn one_time_touchplate(buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
+    /// A press-and-release touchplate that drives attached doors
+    fn touchplate(buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
         let collision_type_2d = latin1_to_utf8(&buf.read_cstring()
-            .context("one-time touchplate 2D collision type")?);
+            .context("touchplate 2D collision type")?);
         let collision_type_3d = latin1_to_utf8(&buf.read_cstring()
-            .context("one-time touchplate 3D collision type")?);
+            .context("touchplate 3D collision type")?);
 
         let coordinates = Vec6f::read(buf)
-            .context("one-time touchplate coordinates")?;
+            .context("touchplate coordinates")?;
 
         let n = buf.read_u32::<LE>()
-            .context("one-time touchplate attachment count")?;
+            .context("touchplate attachment count")?;
         let mut attachments = buf.vec_for(n);
         for i in 0..n {
             let cstring = buf.read_cstring().with_context(|| {
-                format!("one-time touchplate attachment name {i} of {n}")
+                format!("touchplate attachment name {i} of {n}")
             })?;
             attachments.push(latin1_to_utf8(&cstring));
         }
 
-        Ok(Self::OneTimeTouchplate {
+        Ok(Self::Touchplate {
             collision_type_2d,
             collision_type_3d,
             coordinates,
             attachments,
         })
+    }
+
+    /// Id 33 holds the fields of a touchplate, read the same way
+    fn touchplate_value33(buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
+        let Self::Touchplate { collision_type_2d, collision_type_3d, coordinates, attachments } = Self::touchplate(buf)? else {
+            unreachable!("touchplate reads a touchplate")
+        };
+        Ok(Self::TouchplateValue33 { collision_type_2d, collision_type_3d, coordinates, attachments })
     }
 
     /// Halo
@@ -1505,6 +1596,25 @@ impl Rooms {
         (0..self.rooms.len()).filter(|&i| {
             self.rooms[i].sherman_levels.iter().flat_map(|l| &l.tm_with_aabb).any(|v| v.crossed(a, b))
         }).collect()
+    }
+
+    /// The names of the floor sections (the rooms' levels) whose volumes hold the point, in the rooms
+    /// that hold it. The original names a floor this way to tell a stair from a flat floor when a body
+    /// falls.
+    pub fn section_names(&self, p: [f32; 3]) -> Vec<&str> {
+        self.rooms.iter().flat_map(|r| &r.sherman_levels)
+            .filter(|l| l.tm_with_aabb.iter().any(|b| b.measure(p).0 == 0.0))
+            .map(|l| l.name.as_str()).collect()
+    }
+
+    /// `section_names`, but only over the floor sections of the rooms numbered `rooms` (the rooms
+    /// whose floor someone stands on): the original reads a fallen body's floor among the sections
+    /// of its own room alone, and its room is the one that owns the floor under its feet
+    pub fn section_names_in(&self, rooms: &[u32], p: [f32; 3]) -> Vec<&str> {
+        self.rooms.iter().filter(|r| r.section_name.parse::<u32>().is_ok_and(|n| rooms.contains(&n)))
+            .flat_map(|r| &r.sherman_levels)
+            .filter(|l| l.tm_with_aabb.iter().any(|b| b.measure(p).0 == 0.0))
+            .map(|l| l.name.as_str()).collect()
     }
 
     /// Every room with a volume that contains the point, as indices into `rooms`
@@ -1616,6 +1726,33 @@ impl Room {
             }
             f
         }).collect()
+    }
+
+    /// The box (min, max) round all of the room's level volumes, in map space
+    pub fn volume_bounds(&self) -> Option<[[f32; 3]; 2]> {
+        let mut out: Option<[[f32; 3]; 2]> = None;
+        for b in self.sherman_levels.iter().flat_map(|l| &l.tm_with_aabb) {
+            let (o, a) = (&b.tm.position, &b.aabb);
+            for corner in 0..8 {
+                let local = [
+                    if corner & 1 == 0 { a[0] } else { a[3] },
+                    if corner & 2 == 0 { a[1] } else { a[4] },
+                    if corner & 4 == 0 { a[2] } else { a[5] },
+                ];
+                let (x, y, z) = (&b.tm.x_axis, &b.tm.y_axis, &b.tm.z_axis);
+                let p = [
+                    o.x + x.x * local[0] + y.x * local[1] + z.x * local[2],
+                    o.y + x.y * local[0] + y.y * local[1] + z.y * local[2],
+                    o.z + x.z * local[0] + y.z * local[1] + z.z * local[2],
+                ];
+                let [lo, hi] = out.get_or_insert([p, p]);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        out
     }
 
     /// How much of this room's floor plan lies inside `outer`'s: 1.0 for a stairwell
@@ -1764,7 +1901,22 @@ impl TransformationWithAABB {
 
     /// Whether the segment from `a` to `b` (map space) passes through the box
     pub fn crossed(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        self.crossed_up_to(a, b, None)
+    }
+
+    /// As `crossed`, with the box reaching from map height `heights[0]` to `heights[1]` as well
+    /// when it stands upright: a room's volume is often a thin slab on its floor, under the walls
+    /// that stand on it. Standing a volume up so is our rule for the line tests, not the original's
+    /// (not known).
+    pub fn crossed_up_to(&self, a: [f32; 3], b: [f32; 3], heights: Option<[f32; 2]>) -> bool {
         let o = &self.tm.position;
+        let mut aabb = self.aabb;
+        if let Some([low, high]) = heights.filter(|_| self.tm.y_axis.y.abs() > 0.99) {
+            let flip = self.tm.y_axis.y.signum();
+            let (l, h) = ((low - o.y) * flip, (high - o.y) * flip);
+            aabb[1] = aabb[1].min(l.min(h));
+            aabb[4] = aabb[4].max(l.max(h));
+        }
         let local = |p: [f32; 3]| {
             let d = [p[0] - o.x, p[1] - o.y, p[2] - o.z];
             let dot = |v: &Vec3f| d[0] * v.x + d[1] * v.y + d[2] * v.z;
@@ -1774,7 +1926,7 @@ impl TransformationWithAABB {
         let (mut t0, mut t1) = (0.0f32, 1.0f32);
         for i in 0..3 {
             let d = q[i] - p[i];
-            let (lo, hi) = (self.aabb[i], self.aabb[i + 3]);
+            let (lo, hi) = (aabb[i], aabb[i + 3]);
             if d.abs() < 1e-9 {
                 if p[i] < lo || p[i] > hi {
                     return false;
@@ -2108,6 +2260,86 @@ mod damaged_tests {
 mod model_tests {
     use super::*;
 
+    /// Every level under the install's data/ and mods/ (RR_BO_INSTALL, or ~/rr-bo-install)
+    fn install_maps() -> Vec<std::path::PathBuf> {
+        let Some(root) = std::env::var_os("RR_BO_INSTALL").map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("rr-bo-install")))
+            .filter(|p| p.is_dir()) else { return Vec::new() };
+        let mut found = Vec::new();
+        let mut todo = vec![root];
+        while let Some(dir) = todo.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("map")) {
+                    found.push(p);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    // Two Extra Map Pack levels hold a texture address mode and a dynamic object id the reader
+    // did not know
+    #[test]
+    fn the_extra_map_pack_levels_dust_and_the_lobby_read() {
+        let maps = install_maps();
+        let mut seen = 0;
+        for want in ["dust.map", "the_lobby.map"] {
+            for path in maps.iter().filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(want)) && p.to_string_lossy().contains("MP Extra Map Pack")) {
+                read(path).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+                seen += 1;
+            }
+        }
+        if seen == 0 {
+            eprintln!("SKIPPED: no install with the Extra Map Pack");
+        }
+    }
+
+    #[test]
+    #[ignore = "reads every level of the install"]
+    fn every_level_of_the_install_reads() {
+        let mut failed = Vec::new();
+        for path in install_maps() {
+            if let Err(e) = read(&path) {
+                failed.push(format!("{}: {e:#}", path.display()));
+            }
+        }
+        assert_eq!(failed, Vec::<String>::new());
+    }
+
+    // What a level's faces and records refer to that is not there is said out loud when it is
+    // read, with where it is
+    #[test]
+    fn faces_and_records_that_point_at_nothing_are_reported() {
+        let path = Path::new("data/map/m00/citystreet_large.map");
+        if !path.exists() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
+        let level = read(path).unwrap();
+        assert_eq!(level.problems(), Vec::<String>::new());
+        let mut broken = level.clone();
+        let (object, group) = broken.geometries.objects.iter().enumerate()
+            .find_map(|(i, o)| o.object_datas.iter().position(|d| d.faces.face_indices.len() > 2).map(|g| (i, g))).unwrap();
+        let name = broken.geometries.objects[object].name.clone();
+        let faces = &mut broken.geometries.objects[object].object_datas[group].faces;
+        let count = faces.face_indices.len();
+        faces.normals.truncate(count - 1);
+        faces.face_indices[1].2 = u16::MAX;
+        faces.texture_indices[2].0 = u16::MAX;
+        let glass = broken.dynamic_objects.dynamic_objects.iter_mut().find(|d| matches!(d.kind, DynamicObjectKind::Glass { .. })).unwrap();
+        glass.name = "no_such_pane".to_string();
+        let problems = broken.problems();
+        assert_eq!(problems.len(), 4, "{problems:#?}");
+        assert!(problems[0].contains(&format!("object {name:?}")) && problems[0].contains(&format!("{} face normals for {count} faces", count - 1)), "{problems:#?}");
+        assert!(problems[1].contains("face 1 uses vertex 65535"), "{problems:#?}");
+        assert!(problems[2].contains("face 2 uses texture corner 65535"), "{problems:#?}");
+        assert!(problems[3].contains("no_such_pane"), "{problems:#?}");
+    }
+
     #[test]
     fn an_objects_room_is_the_number_its_name_starts_with() {
         assert_eq!(object_room("204"), Some(204));
@@ -2154,6 +2386,27 @@ mod model_tests {
 #[cfg(test)]
 mod sob_tests {
     use super::*;
+
+    #[test]
+    fn every_rob_model_reads_with_its_faces_in_range() {
+        let Ok(dir) = std::fs::read_dir("data/model") else { return };
+        let mut n = 0;
+        for e in dir.flatten() {
+            let p = e.path();
+            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rob")) || p.is_symlink() {
+                continue;
+            }
+            let m = read_model(&p).unwrap_or_else(|err| panic!("{}: {err:#}", p.display()));
+            for o in &m.geometries.objects {
+                for d in &o.object_datas {
+                    assert!(d.faces.face_indices.iter().all(|f| (f.0 as usize) < o.vertices.len() && (f.1 as usize) < o.vertices.len() && (f.2 as usize) < o.vertices.len()), "{}", p.display());
+                    assert!(d.faces.texture_indices.iter().all(|f| (f.0 as usize) < d.texture_vertices.uv_coords.len()), "{}", p.display());
+                }
+            }
+            n += 1;
+        }
+        assert!(n > 0 || !Path::new("data/model/c4.rob").exists());
+    }
 
     #[test]
     fn the_solid_object_models_of_the_grenades_read_with_their_materials_and_faces() {

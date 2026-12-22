@@ -1,5 +1,6 @@
 id = "teams"
 feature = "Team commands and plan teams"
+judge = "none"
 
 # Every scene is staged on the campaign's first mission (cl01) with the plan's own teams: yours
 # (blue, two operatives) at its insertion point, and three more that each walk their plan. The team's
@@ -12,9 +13,11 @@ feature = "Team commands and plan teams"
 
 [[test]]
 id = "teams-start-apart"
-rev = 1
+rev = 2
 title = "The plan's four teams start apart and move out"
-check = ["Your team stands at its insertion point", "Three other teams are in the level, each on its own plan"]
+check = ["Your team stands in file at its insertion point", "Three other teams are in the level, each on its own plan"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/plan.rs", "src/plan/steps.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 4"]
@@ -25,6 +28,7 @@ id = "go-code-releases-a-wait"
 rev = 2
 title = "A team waits at its go code, then goes on"
 check = ["Teams 1 and 3 walk to a point and stop there: WAIT-A", "After {key:gocode a} they move off, and you hear it"]
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/plan/steps.rs", "src/binds.rs", "src/voice.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 50", "key J down", "key J up", "wait 12"]
@@ -35,6 +39,8 @@ id = "go-code-then-flashbang"
 rev = 3
 title = "Team 3 flashes the room after Alpha"
 check = ["After {key:gocode a} you are put behind gold team, upstairs", "It opens the door ahead and flashes the room: FLASHBANG"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/sim/squad/team/room.rs", "src/plan/steps.rs", "src/grenade.rs"]
 level = "cl01"
 plan_teams = true
 # Gold team's flashbang is upstairs, far from the insertion point: the player is put in the
@@ -44,32 +50,38 @@ expect = ["team_action 3 wait-a within 49", "team_action 3 flashbang after 51 wi
 
 [[test]]
 id = "flashbang-room-order"
-rev = 4
+rev = 5
 title = "Flashbang at a shut door: opened, then thrown in"
 check = ["{key:team flash} at the shut door: FLASHBANG ROOM, a voice", "Your teammate goes beside the door, opens it, throws", "The flashbang goes deep into the room; then he goes in"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/sim/squad/team/room.rs", "src/voice.rs", "src/binds.rs"]
 level = "cl01"
 plan_teams = true
-steps = ["terrorists none", "pos 23950,32668,33004 270", "team 1", "wait 1", "look 24467,32830,33000", "key KP1 down", "key KP1 up", "wait 18"]
+steps = ["terrorists none", "console team_room_entry 1", "pos 23950,32668,33004 270", "team 1", "wait 1", "look 24467,32830,33000", "key KP1 down", "key KP1 up", "wait 18"]
 expect = ["team_action 0 flashbang within 4", "bang_inside 300 within 14", "room_door_open after 17", "team_inside after 17", "no_team_hurt", "no_stuck"]
 
 [[test]]
 id = "flashbang-room-stack"
-rev = 1
+rev = 2
 title = "Flashbang room: a stack on both sides of the door"
 check = ["{key:team flash} at the shut door: they stack both sides", "One opens, the one across throws it hard and level", "It goes off deep in the room; then they go in"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/sim/squad/team/room.rs", "src/voice.rs", "src/binds.rs"]
 level = "cl01"
 team = 3
-steps = ["terrorists none", "pos 23950,32668,33004 270", "team 3", "console gear team flash", "wait 1", "look 24467,32830,33000", "key KP1 down", "key KP1 up", "wait 22"]
+steps = ["terrorists none", "console team_room_entry 1", "pos 23950,32668,33004 270", "team 3", "console gear team flash", "wait 1", "look 24467,32830,33000", "key KP1 down", "key KP1 up", "wait 22"]
 expect = ["stack_both_sides within 12", "bang_inside 300 within 16", "room_door_open after 21", "team_inside after 21", "no_team_hurt", "no_stuck"]
 
 [[test]]
 id = "breach-room-order"
-rev = 1
+rev = 2
 title = "Breach: charge set, carrier back, door blown"
 check = ["{key:team breach} at the shut door: BREACH DOOR, a voice", "A teammate puts the charge on the door, steps back", "The charge blows the door open; then they go in"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/sim/squad/team/room.rs", "src/voice.rs", "src/binds.rs"]
 level = "cl01"
 team = 3
-steps = ["terrorists none", "god on", "pos 23950,32668,33004 270", "team 3", "console kit team breach", "wait 1", "look 24467,32830,33000", "key KP3 down", "key KP3 up", "wait 22"]
+steps = ["terrorists none", "console team_room_entry 1", "god on", "pos 23950,32668,33004 270", "team 3", "console kit team breach", "wait 1", "look 24467,32830,33000", "key KP3 down", "key KP3 up", "wait 22"]
 expect = ["caption breach door within 3", "room_door_open after 21", "team_inside after 21", "no_team_hurt", "no_stuck"]
 
 [[test]]
@@ -77,6 +89,7 @@ id = "hold-toggle"
 rev = 3
 title = "Team hold stops your team, and again sends it on"
 check = ["{key:squad hold}: ALL HOLD, a voice, and they stay put", "A second press: ALL PROCEED, and they move out"]
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/voice.rs", "src/binds.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 1", "key F down", "key F up", "wait 3", "key F down", "key F up", "wait 3"]
@@ -87,6 +100,7 @@ id = "roe-cooldown"
 rev = 3
 title = "Mode and speed change a second apart"
 check = ["{key:team roe} shows ROE MODE: INFILTRATE, a voice says it", "{key:team speed} at once shows Wait, a later one RECON"]
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/voice.rs", "src/binds.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 1", "key Z down", "key Z up", "wait 0.2", "key V down", "key V up", "wait 1.3", "key Z down", "key Z up", "wait 1"]
@@ -97,6 +111,7 @@ id = "switch-teams"
 rev = 2
 title = "Next and previous team switch your leader"
 check = ["{key:team next}: you lead the red team", "{key:team prev} brings you back to yours"]
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/binds.rs", "src/view.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 2", "key PAGEDOWN down", "key PAGEDOWN up", "wait 3", "key PAGEUP down", "key PAGEUP up", "wait 2"]
@@ -107,6 +122,7 @@ id = "status-report"
 rev = 3
 title = "Status report shows what your team is doing"
 check = ["{key:team status}: your team, its status, how many are up", "The rules are shown too: mode and speed, and a voice"]
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/voice.rs", "src/binds.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 2", "key 7 down", "key 7 up", "wait 2"]
@@ -117,6 +133,7 @@ id = "run-the-plan"
 rev = 2
 title = "Follow off: your team runs its own plan"
 check = ["{key:team follow}: RUN PLAN shows, and a voice answers", "Your operatives move off along the plan without you"]
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/plan/steps.rs", "src/binds.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 1", "key SLASH down", "key SLASH up", "wait 6"]
@@ -127,6 +144,7 @@ id = "frag-room-order"
 rev = 3
 title = "Frag room with no frags is refused"
 check = ["{key:team frag}: NO FRAGS shows, and a voice says no", "This team carries only flashbangs: nothing is queued"]
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/sim/squad/team/room.rs", "src/voice.rs", "src/binds.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 1", "look 24206,32727,32300", "key KP2 down", "key KP2 up", "wait 6"]
@@ -137,6 +155,8 @@ id = "snipe-cover-defend-keys"
 rev = 1
 title = "Snipe, cover and defend on the NumPad"
 check = ["{key:team snipe}, {key:team cover}, {key:team defend}: a word each", "Each is said by a teammate in turn"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/binds.rs", "src/voice.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 1", "look 24206,32727,32300", "key KP7 down", "key KP7 up", "wait 2", "key KP8 down", "key KP8 up", "wait 2", "key KP9 down", "key KP9 up", "wait 2"]
@@ -147,6 +167,7 @@ id = "breach-no-door-refused"
 rev = 1
 title = "Breach with no door in sight is refused"
 check = ["{key:team breach} on open floor: a refusal shows", "A teammate says it cannot be done"]
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/sim/squad/team/room.rs", "src/voice.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 1", "look 24206,32727,32300", "key KP3 down", "key KP3 up", "wait 2"]
@@ -157,6 +178,8 @@ id = "hold-and-sniper-control"
 rev = 1
 title = "Hold control and sniper control flip"
 check = ["{key:team holdcontrol}: HOLD CONTROL ON, then OFF", "{key:team snipercontrol}: SNIPERS HOLD, then SNIPERS FIRE"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/binds.rs", "src/voice.rs"]
 level = "cl01"
 plan_teams = true
 steps = ["terrorists none", "wait 1", "key H down", "key H up", "wait 1", "key H down", "key H up", "wait 1", "key Y down", "key Y up", "wait 1", "key Y down", "key Y up", "wait 1"]
@@ -164,12 +187,14 @@ expect = ["caption snipers fire within 8"]
 
 [[test]]
 id = "tango-down"
-rev = 1
-title = "A terrorist falls: a teammate calls tango down"
-check = ["When one drops, a teammate says tango down", "A voice, one of three lines, not a beep"]
+rev = 2
+title = "A teammate drops a terrorist: he calls tango down"
+check = ["Hold your fire: your team shoots him", "The one who shot says tango down, one of three lines", "Your own kill is not called, as in the original"]
+covers = ["src/sim/squad.rs", "src/voice.rs", "src/events.rs"]
 level = "rm05"
+team = 3
 free_play = true
-steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 1", "terrorist 42060,31967,36100 0 idle", "console arm mp5", "wait 0.3", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 6"]
+steps = ["terrorists none", "god on", "pos 42060,31967,37460 180", "team 3", "wait 1", "terrorist 42060,31967,36100 180 idle", "wait 10"]
 expect = ["terrorists_down 1 within 12", "voice tm_tngd1/tm_tngd2/tm_tngd3 within 14"]
 
 [[test]]
@@ -177,17 +202,21 @@ id = "friendly-fire"
 rev = 1
 title = "You shoot a teammate: he says watch your fire"
 check = ["The teammate you hit calls out", "Said by the one who was hit, in a voice"]
+covers = ["src/sim/squad.rs", "src/voice.rs", "src/events.rs"]
 level = "rm05"
+team = 3
 free_play = true
 steps = ["terrorists none", "pos 42060,31967,37460 180", "team 1", "wait 1", "member 1 42060,31967,36700", "console arm mp5", "wait 0.3", "key MOUSE1 down", "wait 0.6", "key MOUSE1 up", "wait 3"]
 expect = ["voice tm_watch within 8"]
 
 [[test]]
 id = "shotgun-breach-order"
-rev = 1
+rev = 2
 title = "Breach with no charge: a shotgun on the lock"
 check = ["{key:team breach} at the shut door: BREACH DOOR, a voice", "No charge on the team: the one with the shotgun fires", "The door gives; then they go in"]
+judge = "eyes"
+covers = ["src/sim/squad.rs", "src/sim/squad/team.rs", "src/sim/squad/team/room.rs", "src/door.rs", "src/voice.rs"]
 level = "cl01"
 team = 3
-steps = ["terrorists none", "god on", "pos 23950,32668,33004 270", "team 3", "console arm team shotgun", "wait 1", "look 24467,32830,33000", "key KP3 down", "key KP3 up", "wait 20"]
+steps = ["terrorists none", "console team_room_entry 1", "god on", "pos 23950,32668,33004 270", "team 3", "console arm team shotgun", "wait 1", "look 24467,32830,33000", "key KP3 down", "key KP3 up", "wait 20"]
 expect = ["caption breach door within 3", "room_door_open after 19", "team_inside after 19", "no_team_hurt", "no_stuck"]

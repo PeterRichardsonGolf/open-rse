@@ -10,7 +10,61 @@ id = "shotgun-breach"
 rev = 1
 title = "A shotgun round at the doorknob breaches the door"
 check = ["Fire at the knob: the door swings wide open", "Fire at the middle of the leaf: it stays shut"]
+covers = ["src/door.rs", "src/impact.rs"]
 level = "demolitions_area"
 mission = "m00_fm_door_breaching"
 free_play = true
 steps = ["terrorists none", "pos 33297,32777,31800 0", "god on", "console arm shotgun", "wait 0.5", "look 33297,32887,31992", "wait 0.5", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 1.5"]
+
+# BT02's Japanese pavilion, room 415: its doorways are shoji, pairs of sliding panels that part along
+# their walls. Each panel slides the way its MAP record points, in the world. The west pair's models
+# are laid along their own z, and once slid out along their x instead: into the room, where they stood
+# free, took bullets and blocked the way. The card opens that pair, one panel after the other.
+
+[[test]]
+id = "bt02-shoji-slide"
+rev = 1
+title = "The pavilion's shoji panels slide along the wall"
+check = ["Each panel slides sideways along the wall, apart", "No panel stands out in the room", "Open, walk through the doorway: nothing blocks"]
+covers = ["src/door.rs", "src/collision.rs"]
+level = "bt02"
+mission = "bt02_tht"
+steps = ["terrorists none", "god on", "pos 35760,32764.5,32828.8 90", "wait 1", "look 35632,32894,32768.8", "wait 0.3", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.8", "look 35632,32894,32888.8", "wait 0.3", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.8", "pos 35990,32764.5,32828.8 90", "wait 0.3", "look 35560,32894,32828.8", "wait 1"]
+
+# BT02's paper (shoji) doors, shut, as the retail game shows them: the room behind and whoever is in it
+# show softly through the paper panes, tinted by the paper; the red frame is solid. Room 415 is behind the
+# panel 415_door04 (x = 35632); the player stands in the garden in front of it. One terrorist stands just
+# behind the paper, another further in. They do not see the player through it.
+
+[[test]]
+id = "shoji-see-through"
+rev = 1
+title = "A shut shoji shows the room behind its paper"
+check = ["The terrorists behind show through the paper", "The red frame is solid, the paper milky", "Open it: the same room, clear"]
+covers = ["src/door.rs", "src/render/world.rs", "src/visibility.rs"]
+level = "bt02"
+mission = "bt02_tht"
+steps = ["terrorists none", "god on", "terrorist 35680,32764.5,32900 90 idle", "terrorist 35900,32764.5,32800 60 idle", "pos 35482,32764.5,32888.8 270", "wait 1", "look 35700,32850,32888.8", "wait 2"]
+
+# A bullet goes through a door when its energy where it strikes is more than the door's resistance times its
+# ammunition's door number (gfcm.txt): BT02's paper doors are thin hollow wood (300). The M4's 5.56 FMJ (2.0)
+# keeps about 336 of its 936 and kills the terrorist behind the shut paper; the suppressed M4's 5.56 SS FMJ
+# (93, 0.9) stops in it. The holes stay in the paper, dark on it. The
+# suppressed card fires along the same line as this one, so this card is the proof that line reaches him.
+
+[[test]]
+id = "shoji-fire-behind"
+rev = 1
+title = "A gunfight behind a shut shoji shows through it"
+check = ["Muzzle flashes behind show softly through the paper", "Nothing behind the paper draws sharp over it", "Holes in the paper itself show dark"]
+covers = ["src/door.rs", "src/render/effects.rs", "src/render/world.rs", "src/impact.rs"]
+level = "bt02"
+team = 3
+mission = "bt02_tht"
+steps = ["terrorists none", "god on", "pos 35950,32764.5,32950 90", "team 1", "wait 1", "order hold", "wait 0.5", "member 1 35690,32764.5,32830", "wait 2", "pos 35482,32764.5,32860 270", "wait 0.3", "look 35800,32860,32860", "terrorist 36080,32764.5,32700 90 aware", "terrorist 36080,32764.5,33050 90 aware", "wait 6"]
+
+# What flies off a hit on the near side of the paper is in front of it and is drawn over it, not under it: with the
+# extra debris on (fx_extras, ours, off by default), the splinters and dust of the M4's rounds on the shut shoji
+# show bright in front of the paper and the frame. A cloud or a muzzle flash in the garden is drawn over the paper
+# the same way; one behind it shows softened through it (shoji-fire-behind).
+

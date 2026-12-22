@@ -1,0 +1,29 @@
+id = "handling"
+feature = "Modern gun handling (handling)"
+seed = 1
+
+# On bt10's plaza in daylight, facing the building across the street, about 20 m off. The player
+# runs at it, and once the spread has settled to the running one fires a second's burst on the
+# move, then is put 6 m from the wall to look at the holes. The first test is the setting's
+# default (original: as the gun's file has it); the second the same run with modern handling,
+# whose group of holes should be clearly tighter. Play them one after the other to compare.
+# The difference shows only once the player has been running for about 0.6 s (the steps wait that
+# long before firing): a burst held from a standstill looks much the same under both.
+
+[[test]]
+id = "walk-and-fire-original"
+rev = 1
+title = "Firing on the move: original handling"
+check = ["The holes spread wide over the wall", "Note how wide the group is"]
+covers = ["src/sim/aim.rs", "src/state.rs"]
+level = "bt10"
+steps = ["terrorists none", "god on", "console arm mp5", "pos 29510,32467,30567 90", "wait 1", "key W down", "wait 0.6", "key MOUSE1 down", "wait 1", "key MOUSE1 up", "key W up", "wait 0.5", "pos 29260,32467,30567 90", "wait 2"]
+
+[[test]]
+id = "walk-and-fire"
+rev = 1
+title = "Firing on the move: modern handling"
+check = ["The group of holes is clearly tighter than original"]
+covers = ["src/sim/aim.rs", "src/state.rs"]
+level = "bt10"
+steps = ["terrorists none", "god on", "console arm mp5", "console handling modern", "pos 29510,32467,30567 90", "wait 1", "key W down", "wait 0.6", "key MOUSE1 down", "wait 1", "key MOUSE1 up", "key W up", "wait 0.5", "pos 29260,32467,30567 90", "wait 2"]

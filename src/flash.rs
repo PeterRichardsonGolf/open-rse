@@ -1,33 +1,36 @@
 //! What a flashbang does to the view of the one who sees it go off.
 //!
-//! The original keeps an afterimage: the picture `blind_spot_03` laid over the view at the place
+//! First the whole view goes white for a tenth of a second, whoever the flash reaches. Then the
+//! original keeps an afterimage: the picture `blind_spot_03` laid over the view at the place
 //! on the screen where the blast was, fixed there while it fades. It is blue to begin with and
-//! turns through yellow to nothing. Behind it the scene is dark. Which flashes leave one is the
-//! sim's rule (`Event::PlayerFlash`: looked at, in range, nothing in the way); one that is not
-//! looked at leaves no afterimage and only a short wash. Numbers marked "set" below are guesses,
-//! not read from the original.
+//! turns through yellow to nothing. Only a flash looked at with nothing in between leaves one
+//! (the sim's rule, `Event::PlayerFlash`), and it lasts 30 s, unless it shrinks away first. A
+//! flash not looked at leaves none. Whether the scene goes dark after the white, and how, and
+//! the wash of a flash not looked at are still not known: the numbers marked "set" below are guesses, and both are ours, shown
+//! only with the setting `flash_wash` (off by default).
 
 type V3 = [f32; 3];
 
 /// The afterimage's radius in map units: the size the blast is projected at (200.0,
 /// divided by the distance to the blast)
 pub const RADIUS: f32 = 200.0;
-/// How long it lasts, in seconds: 30 when the flash was close and square on, 5 otherwise
-pub const NEAR_SECONDS: f32 = 30.0;
-pub const FAR_SECONDS: f32 = 5.0;
+/// How long it lasts, in seconds. (The original also knows 5 s, for a flash of no level, which no
+/// flashbang gives.)
+pub const SECONDS: f32 = 30.0;
 /// Its half sizes (as fractions of the view) shrink by this much each second
 pub const SHRINK_PER_SECOND: f32 = 0.005;
-/// It appears this long after the flash. The original starts a 0.1 s timer when its white-out timer
-/// ends and switches the afterimage on when that runs out; we have no white-out phase
-/// (not found), so the 0.1 s runs from the flash itself
-pub const DELAY_SECONDS: f32 = 0.1;
+/// Any flash that reaches the player, looked at or not, whites the whole view out for this long:
+/// nothing of the world shows, only the reticle. The afterimage shows when it ends.
+pub const WHITE_SECONDS: f32 = 0.1;
+/// It appears this long after the flash: when the white is over
+pub const DELAY_SECONDS: f32 = WHITE_SECONDS;
 
 /// How much of the scene is left in the dark that follows a flash looked at (the original's
-/// dimming was not found in the code: this is set from a picture of the retail game,
+/// dimming is not known: this is set from a picture of the retail game,
 /// where the scene is all but black): a guess
 pub const DARK_LEFT: f32 = 0.06;
 /// The wash of a flash that was not looked at, as its peak opacity and how long it takes to
-/// clear, in seconds (the original's was not found: set from a description, a short
+/// clear, in seconds (the original's is not known: set from a description, a short
 /// dim flash): guesses
 pub const WASH_PEAK: f32 = 0.35;
 pub const WASH_SECONDS: f32 = 0.8;
@@ -49,7 +52,7 @@ impl Afterimage {
     /// `hud_layout::view_vector`), through a view whose half height is `half_tan_y` of its distance
     /// and half width `half_tan_y * aspect`. None when the blast is behind the view or the
     /// picture would lie off the screen.
-    pub fn project(view: V3, half_tan_y: f32, aspect: f32, near: bool) -> Option<Afterimage> {
+    pub fn project(view: V3, half_tan_y: f32, aspect: f32) -> Option<Afterimage> {
         let dist = dot(view, view).sqrt();
         let z = view[2];
         if dist < 1.0 || z <= 0.0 || half_tan_y <= 0.0 {
@@ -60,7 +63,7 @@ impl Afterimage {
         let reach = RADIUS / dist;
         let half = [reach / (2.0 * half_tan_x), reach / (2.0 * half_tan_y)];
         let on = at[0] + half[0] > 0.0 && at[0] - half[0] < 1.0 && at[1] + half[1] > 0.0 && at[1] - half[1] < 1.0;
-        on.then_some(Afterimage { at, half, delay: DELAY_SECONDS, age: 0.0, seconds: if near { NEAR_SECONDS } else { FAR_SECONDS } })
+        on.then_some(Afterimage { at, half, delay: DELAY_SECONDS, age: 0.0, seconds: SECONDS })
     }
 
     pub fn showing(&self) -> bool {
@@ -116,7 +119,7 @@ mod tests {
 
     // The view vector of a point 400 ahead, as the player sees it
     fn at(across: f32, up: f32, ahead: f32) -> Option<Afterimage> {
-        Afterimage::project([across, up, ahead], 0.75, 4.0 / 3.0, true)
+        Afterimage::project([across, up, ahead], 0.75, 4.0 / 3.0)
     }
 
     #[test]
@@ -147,15 +150,22 @@ mod tests {
     }
 
     #[test]
-    fn it_comes_after_a_tenth_of_a_second_then_lasts_30_seconds_close_and_5_otherwise() {
-        let mut a = at(0.0, 0.0, 400.0).unwrap();
+    fn it_comes_after_a_tenth_of_a_second_then_lasts_30_seconds_unless_it_shrinks_away_first() {
+        // Close: big enough to last its 30 s
+        let mut a = at(0.0, 0.0, 100.0).unwrap();
         assert!(!a.showing());
         assert!(a.update(0.11) && a.showing());
-        assert_eq!(a.seconds, NEAR_SECONDS);
-        let mut f = Afterimage::project([0.0, 0.0, 400.0], 0.75, 4.0 / 3.0, false).unwrap();
-        assert_eq!(f.seconds, FAR_SECONDS);
-        f.update(0.11);
-        assert!(f.update(4.8) && !f.update(0.3));
+        assert_eq!(a.seconds, SECONDS);
+        assert!(a.update(29.8) && !a.update(0.3));
+        // Ten metres off it is small, and shrinks away well before (a tenth of the view's width
+        // either side of its middle, a half percent less a second: about 20 s)
+        let mut far = at(0.0, 0.0, 1000.0).unwrap();
+        far.update(0.11);
+        let mut shown = 0.0;
+        while far.update(0.1) {
+            shown += 0.1;
+        }
+        assert!((19.0..21.0).contains(&shown), "{shown}");
     }
 
     #[test]

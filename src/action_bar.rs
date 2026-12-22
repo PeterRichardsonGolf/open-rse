@@ -136,18 +136,49 @@ pub fn modern_label(s: &str) -> String {
 
 // ---- the original's bar (pixels of the font, times `m`)
 
-/// The label's top is this far above the view's bottom, in the 480-high layout
+/// The label's top is this far above the view's bottom, in the strip's units (a unit is one pixel
+/// of the original's video mode)
 pub const PAR_ABOVE_VIEW: f32 = 30.0;
 /// The box's margin, the gap between label and track, the track's height, the font's height
 pub const PAR_PAD: i32 = 4;
 pub const PAR_GAP: i32 = 4;
 pub const PAR_BAR_H: i32 = 5;
 pub const PAR_FONT_H: i32 = 14;
-/// The colours the data's table has: RSC_BLACK, RSC_ACB_TEXT, RSC_CB_BACKGROUND and RSC_CB_BAR
-pub const PAR_BOX: [u8; 3] = [0, 0, 0];
-pub const PAR_TEXT: [u8; 3] = [248, 192, 0];
-pub const PAR_TRACK: [u8; 3] = [0, 53, 71];
-pub const PAR_FILL: [u8; 3] = [248, 192, 0];
+
+/// The colours of the original's bar, each by its key in the data's colour table
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParColours {
+    pub boxed: [u8; 3],
+    pub text: [u8; 3],
+    pub track: [u8; 3],
+    pub fill: [u8; 3],
+}
+
+impl ParColours {
+    /// The box (RSC_BLACK), the label (RSC_ACB_TEXT), the empty track (RSC_CB_BACKGROUND) and the
+    /// fill (RSC_CB_BAR) from a colour table's lines; a key the table lacks is white, as the shell's
+    /// lookup has it
+    pub fn from_table(colours: &std::collections::HashMap<String, [u8; 3]>) -> ParColours {
+        let get = |key: &str| colours.get(key).copied().unwrap_or([255, 255, 255]);
+        ParColours { boxed: get("RSC_BLACK"), text: get("RSC_ACB_TEXT"), track: get("RSC_CB_BACKGROUND"), fill: get("RSC_CB_BAR") }
+    }
+
+    /// The colour table of the files in use, read again when the install, the mods or the campaign change
+    pub fn game() -> ParColours {
+        static COLOURS: crate::gamedata::ByChanges<ParColours> = crate::gamedata::ByChanges::new();
+        *COLOURS.get(|| ParColours::from_table(&Self::layered_table(crate::gamedata::read_every("data/text/r6_color_table.txt"))))
+    }
+
+    /// The colour tables of every layer, the most important first, with a later layer replacing
+    /// single keys only, as the shell reads them
+    pub fn layered_table(tables: Vec<Vec<u8>>) -> std::collections::HashMap<String, [u8; 3]> {
+        let mut colours = std::collections::HashMap::new();
+        for bytes in tables.iter().rev() {
+            colours.extend(crate::shell::tables::parse_colours(&String::from_utf8_lossy(bytes)));
+        }
+        colours
+    }
+}
 
 /// The whole multiple of the font's pixels the original's bar is drawn at: the nearest to the
 /// window's height over 480 (times the HUD's scale), at least 1
@@ -165,11 +196,20 @@ pub struct ParRects {
     pub track: [i32; 4],
 }
 
-/// Where the original's bar goes in a `w` by `h` window: centred, its label's top 30 of the 480-high
-/// layout above `view_bottom` (the 3D view's bottom in that layout: 480 with no panel under it, 358
-/// in the original's 640 by 480 view), `label_w` font pixels wide at `m` times
-pub fn par_geometry(w: i32, h: i32, label_w: i32, m: i32, view_bottom: f32) -> ParRects {
-    let top = ((view_bottom - PAR_ABOVE_VIEW) * h as f32 / 480.0).round_ties_even() as i32;
+/// Where the original's bar goes in a window `w` wide: centred, its label's top `PAR_ABOVE_VIEW`
+/// units above `view_bottom` (the 3D view's bottom edge, in pixels from the window's top), a unit
+/// being `unit` pixels (the strip's), the label `label_w` font pixels wide at `m` times
+pub fn par_geometry(w: i32, label_w: i32, m: i32, view_bottom: f32, unit: f32) -> ParRects {
+    par_geometry_sized(w, i32::MAX, label_w, m, view_bottom, unit, 1.0)
+}
+
+/// The original's bar in a `w` by `h` window at the HUD's size `size` (`hud_scale`): `m` grows with
+/// the size, so the label's top stands `PAR_ABOVE_VIEW` units times the size above `view_bottom`
+/// (it keeps its place against the view's bottom as it grows), and never so low that the box
+/// passes the window's bottom (`m`, a whole multiple, can round up past the size)
+pub fn par_geometry_sized(w: i32, h: i32, label_w: i32, m: i32, view_bottom: f32, unit: f32, size: f32) -> ParRects {
+    let lowest = h.saturating_sub((PAR_FONT_H + PAR_GAP + PAR_BAR_H + PAR_PAD) * m);
+    let top = ((view_bottom - PAR_ABOVE_VIEW * unit * size).round_ties_even() as i32).min(lowest);
     let lw = label_w * m;
     let x0 = (w as f32 / 2.0 - lw as f32 / 2.0).round_ties_even() as i32;
     let (pad, gap, bar, font) = (PAR_PAD * m, PAR_GAP * m, PAR_BAR_H * m, PAR_FONT_H * m);
@@ -178,6 +218,13 @@ pub fn par_geometry(w: i32, h: i32, label_w: i32, m: i32, view_bottom: f32) -> P
         label: [x0, top],
         track: [x0, top + font + gap, x0 + lw, top + font + gap + bar],
     }
+}
+
+/// The strip's unit in the window's own coordinates: `unit` is framebuffer pixels a unit, and the
+/// window may be fewer coordinates across than the framebuffer (a display that draws twice as many
+/// pixels as the window has points), while the bar's geometry is in the window's
+pub fn window_unit(unit: f32, window_w: i32, framebuffer_w: i32) -> f32 {
+    unit * window_w as f32 / framebuffer_w.max(1) as f32
 }
 
 /// How many pixels of a track `width` wide the fill covers: the original truncates
@@ -213,12 +260,18 @@ pub struct ModernRects {
 /// Where the modern bar goes, centred on `centre` (the anchor area's middle), for a label
 /// `label_w` units wide: flush to the bottom, never narrower than `ACT_MIN_W`
 pub fn modern_geometry(centre: f32, label_w: f32) -> ModernRects {
+    modern_geometry_at(centre, VIRTUAL_HEIGHT, label_w)
+}
+
+/// The modern bar on a window whose bottom edge is `bottom` units down (the layout's `bottom()`,
+/// which the HUD's size sets)
+pub fn modern_geometry_at(centre: f32, bottom: f32, label_w: f32) -> ModernRects {
     let w = ACT_MIN_W.max(label_w + 2.0 * PAD);
-    let top = VIRTUAL_HEIGHT - ACT_H;
+    let top = bottom - ACT_H;
     ModernRects {
-        boxed: [centre - w / 2.0, top, centre + w / 2.0, VIRTUAL_HEIGHT],
+        boxed: [centre - w / 2.0, top, centre + w / 2.0, bottom],
         baseline: top + PAD + CAP_P,
-        track: [centre - w / 2.0 + PAD, VIRTUAL_HEIGHT - PAD - ACT_BAR_H, centre + w / 2.0 - PAD, VIRTUAL_HEIGHT - PAD],
+        track: [centre - w / 2.0 + PAD, bottom - PAD - ACT_BAR_H, centre + w / 2.0 - PAD, bottom - PAD],
     }
 }
 
@@ -270,6 +323,26 @@ pub fn dump_line(bar: Option<(ActionBar, &str)>, texts: &std::collections::HashM
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn on_a_display_with_twice_the_pixels_the_bar_keeps_its_distance_above_the_view() {
+        use super::*;
+        // A 1280 x 720 window on a 2560 x 1440 framebuffer: the strip's unit is 2 pixels of it
+        let (window, framebuffer, unit_fb) = ([1280, 720], [2560, 1440], 2.0f32);
+        let unit = window_unit(unit_fb, window[0], framebuffer[0]);
+        assert_eq!(unit, 1.0, "a unit is one coordinate of the window");
+        let view_bottom_fb = 1300.0f32;
+        let view_bottom = view_bottom_fb * window[1] as f32 / framebuffer[1] as f32;
+        let r = par_geometry(window[0], 145, 1, view_bottom, unit);
+        // The label's top is PAR_ABOVE_VIEW units above the view's bottom: 30 framebuffer-unit
+        // lengths, which is 60 framebuffer pixels
+        assert_eq!(r.label[1] as f32 * framebuffer[1] as f32 / window[1] as f32, view_bottom_fb - PAR_ABOVE_VIEW * unit_fb);
+        // Not the framebuffer's unit in the window's coordinates, which put it twice as far up
+        let wrong = par_geometry(window[0], 145, 1, view_bottom, unit_fb);
+        assert_eq!(wrong.label[1], r.label[1] - PAR_ABOVE_VIEW as i32);
+        // The same display at one pixel a point changes nothing
+        assert_eq!(window_unit(1.5, 1920, 1920), 1.5);
+    }
+
     use super::*;
     use crate::hud_modern::B0;
 
@@ -319,20 +392,72 @@ mod tests {
     }
 
     #[test]
-    fn the_original_frag_box_at_640_by_480_is_where_the_exe_puts_it() {
-        // The view is 358 high there, the label 145 wide
-        let r = par_geometry(640, 480, 145, 1, 358.0);
+    fn the_par_bar_sits_30_units_above_the_view_bottom_on_the_strips_unit() {
+        // 640 by 480 in a 640 by 480 mode: a unit is a pixel, the view is 358 high, the label 145 wide
+        let r = par_geometry(640, 145, 1, 358.0, 1.0);
         assert_eq!(r.boxed, [244, 324, 397, 355]);
         assert_eq!(r.label, [248, 328]);
         assert_eq!(r.track, [248, 346, 393, 351]);
-    }
-
-    #[test]
-    fn the_original_bar_at_1080_is_the_font_doubled_and_clears_the_window_bottom() {
-        let r = par_geometry(1920, 1080, 145, 2, 480.0);
+        // 1920 by 1080 in a 1920 by 1080 mode (a unit a pixel): the view ends at 958, the label 30 above it
+        let r = par_geometry(1920, 145, 1, 958.0, 1.0);
+        assert_eq!(r.label[1], 928);
+        // At a unit of 2.25 pixels (a 640 by 480 mode on a 1080 display), the full-window view
+        let r = par_geometry(1920, 145, 2, 1080.0, 2.25);
         assert_eq!(r.label[1], 1012);
         assert_eq!(r.boxed, [807, 1004, 1113, 1066]);
         assert!(r.boxed[3] < 1080);
+    }
+
+    #[test]
+    fn the_par_bar_stays_on_the_screen_and_holds_to_the_view_bottom_at_every_hud_size() {
+        let (lo, hi) = crate::hud_modern::HUD_SIZES;
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1080), (3840, 2160), (1024, 768), (1280, 1024), (2560, 1440), (800, 600)] {
+            // The strip's unit for a 640 by 480 mode on this display, and for a mode of the display's own size;
+            // the view to the window's bottom (no strip) and above the strip's 122 rows
+            for unit in [h as f32 / 480.0, 1.0] {
+                for view_bottom in [h as f32, h as f32 - 122.0 * unit] {
+                    let mut last_gap = f32::MIN;
+                    for n in 0..=20 {
+                        let size = lo + (hi - lo) * n as f32 / 20.0;
+                        let ctx = format!("{w}x{h} unit {unit} view bottom {view_bottom} size {size}");
+                        let m = par_scale(h as f32, size) as i32;
+                        // The longest label the table has, about 150 font pixels
+                        let r = par_geometry_sized(w, h, 150, m, view_bottom, unit, size);
+                        assert!(r.boxed[0] >= 0 && r.boxed[1] >= 0 && r.boxed[2] <= w && r.boxed[3] <= h, "{:?} off the window at {ctx}", r.boxed);
+                        assert!(r.label[0] >= r.boxed[0] && r.label[1] >= r.boxed[1] && r.track[2] <= r.boxed[2] && r.track[3] <= r.boxed[3], "{ctx}");
+                        // Held to the view's bottom: the room under the label grows with the size, never shrinks
+                        let gap = view_bottom - r.label[1] as f32;
+                        assert!(gap >= last_gap, "the bar moves down as the HUD grows at {ctx}");
+                        last_gap = gap;
+                    }
+                }
+            }
+        }
+        // At the default size it is where it always was
+        for (view_bottom, unit, m) in [(358.0, 1.0, 1), (958.0, 1.0, 1), (1080.0, 2.25, 2)] {
+            assert_eq!(par_geometry_sized(1920, 1080, 145, m, view_bottom, unit, 1.0), par_geometry(1920, 145, m, view_bottom, unit));
+        }
+    }
+
+    #[test]
+    fn par_bar_colours_merge_every_layer_of_the_table() {
+        let base = b"RSC_BLACK 1 2 3\nRSC_CB_BAR 10 11 12\n".to_vec();
+        let top = b"RSC_CB_BAR 20 21 22\n".to_vec();
+        let c = ParColours::from_table(&ParColours::layered_table(vec![top, base]));
+        assert_eq!((c.boxed, c.fill), ([1, 2, 3], [20, 21, 22]));
+    }
+
+    #[test]
+    fn par_bar_colours_come_from_the_table() {
+        let table = "RSC_BLACK 1 2 3
+RSC_ACB_TEXT 4 5 6
+RSC_CB_BACKGROUND 7 8 9
+RSC_CB_BAR 10 11 12
+";
+        let c = ParColours::from_table(&crate::shell::tables::parse_colours(table));
+        assert_eq!((c.boxed, c.text, c.track, c.fill), ([1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]));
+        // A key the table lacks is white, not a colour of ours
+        assert_eq!(ParColours::from_table(&Default::default()).fill, [255, 255, 255]);
     }
 
     #[test]

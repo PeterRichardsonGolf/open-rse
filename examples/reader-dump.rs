@@ -132,8 +132,16 @@ fn dynamic_object(o: &mut String, d: &DynamicObject) {
             utf8(o, name);
             o.push('\n');
         }
-        DynamicObjectKind::OneTimeTouchplate { collision_type_2d, collision_type_3d, coordinates: c, attachments } => {
+        DynamicObjectKind::Touchplate { collision_type_2d, collision_type_3d, coordinates: c, attachments } => {
             o.push_str("once");
+            s(o, collision_type_2d);
+            s(o, collision_type_3d);
+            fs(o, &[c.x1, c.y1, c.z1, c.x2, c.y2, c.z2]);
+            strs(o, attachments);
+            o.push('\n');
+        }
+        DynamicObjectKind::TouchplateValue33 { collision_type_2d, collision_type_3d, coordinates: c, attachments } => {
+            o.push_str("touchplate33");
             s(o, collision_type_2d);
             s(o, collision_type_3d);
             fs(o, &[c.x1, c.y1, c.z1, c.x2, c.y2, c.z2]);
@@ -161,7 +169,7 @@ fn full(m: &Map) -> String {
         s(o, &t.name);
         s(o, &t.filename);
         f(o, t.opacity);
-        let mode = match t.address_mode { TextureAddressMode::Opaque => 0, TextureAddressMode::Wrap => 1, TextureAddressMode::Clamp => 3 };
+        let mode = match t.address_mode { TextureAddressMode::Opaque => 0, TextureAddressMode::Wrap => 1, TextureAddressMode::Value2 => 2, TextureAddressMode::Clamp => 3 };
         write!(o, " {} {mode}", t.emissive_strength).unwrap();
         color(o, &t.ambient);
         color(o, &t.diffuse);

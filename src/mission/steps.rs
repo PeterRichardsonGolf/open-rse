@@ -51,7 +51,8 @@ pub enum Step {
     EngageHostages(bool),
     /// `TargetActor "name"`, `EscortHostage "name"`
     TargetActor(String),
-    EscortHostage(String),
+    /// `EscortHostage "name"` and the `BeginPlan` .. `EndPlan` after it: the walk with the hostage
+    EscortHostage { name: String, walk: Vec<Step> },
     /// `UseRadio`: call for help, which the other teams hear as an alarm
     UseRadio,
     /// `RadioCheckIn`, then a line `n t1 .. tn` (the seconds of the check-ins) and a line of
@@ -64,6 +65,7 @@ pub enum Step {
     KillSelf(String),
     ActivateTeam(String),
     SetBreachingCharge(V3),
+    DetonateBreachingCharge,
     Surrender,
     /// A line not understood, as written
     Other(String),
@@ -88,7 +90,7 @@ fn name(line: &str) -> String {
 /// `PatrolPath` takes the lines of its points
 pub fn parse(lines: &[String]) -> Vec<Step> {
     let mut out = Vec::new();
-    let mut lines = lines.iter().filter(|l| !is_roe(l));
+    let mut lines = lines.iter().filter(|l| !is_roe(l)).peekable();
     while let Some(line) = lines.next() {
         let mut words = line.split_whitespace();
         let Some(word) = words.next() else { continue };
@@ -134,7 +136,23 @@ pub fn parse(lines: &[String]) -> Vec<Step> {
                 _ if is("EngageHostagesOn") => Step::EngageHostages(true),
                 _ if is("EngageHostagesOff") => Step::EngageHostages(false),
                 _ if is("TargetActor") => Step::TargetActor(name(line)),
-                _ if is("EscortHostage") => Step::EscortHostage(name(line)),
+                _ if is("EscortHostage") => {
+                    // The walk with the hostage is the plan that follows, `BeginPlan` to its own `EndPlan`
+                    let mut walk = Vec::new();
+                    if lines.next_if(|l| l.trim().eq_ignore_ascii_case("BeginPlan")).is_some() {
+                        let mut depth = 0;
+                        while let Some(l) = lines.next() {
+                            match l.trim() {
+                                w if w.eq_ignore_ascii_case("BeginPlan") => depth += 1,
+                                w if w.eq_ignore_ascii_case("EndPlan") && depth == 0 => break,
+                                w if w.eq_ignore_ascii_case("EndPlan") => depth -= 1,
+                                _ => {}
+                            }
+                            walk.push(l.clone());
+                        }
+                    }
+                    Step::EscortHostage { name: name(line), walk: parse(&walk) }
+                }
                 _ if is("UseRadio") => Step::UseRadio,
                 _ if is("RadioCheckIn") => {
                     let times: Vec<f32> = lines.next()?.split_whitespace().skip(1).filter_map(|t| t.parse().ok()).collect();
@@ -145,6 +163,7 @@ pub fn parse(lines: &[String]) -> Vec<Step> {
                 _ if is("KillSelf") => Step::KillSelf(name(line)),
                 _ if is("ActivateTeam") => Step::ActivateTeam(name(line)),
                 _ if is("SetBreachingCharge") => Step::SetBreachingCharge(point(&mut words)?),
+                _ if is("DetonateBreachingCharge") => Step::DetonateBreachingCharge,
                 _ if is("Surrender") => Step::Surrender,
                 _ => return None,
             })
@@ -192,9 +211,39 @@ mod tests {
         assert_eq!(s[15], Step::GrenadeLocation { grenade: Grenade::Flashbang, target: [1.0, 2.0, 3.0], from: [4.0, 5.0, 6.0] });
         assert_eq!(s[16], Step::GrenadeRoom { grenade: Grenade::FragGrenade, at: [7.0, 8.0, 9.0] });
         assert_eq!(s[17], Step::ManipulateObject("Big Red Button".into()));
-        assert_eq!(s[22], Step::EscortHostage("General".into()));
+        assert_eq!(s[22], Step::EscortHostage { name: "General".into(), walk: Vec::new() });
         assert_eq!(s[24], Step::RadioCheckIn { times: vec![15.0, 30.0, 45.0], interval: 60.0 });
         assert_eq!(s[27], Step::KillSelf("BulletToHeadFront".into()));
+    }
+
+    /// BT02's hard defence sends a lone frag thrower (team "MedWaveFrag"): its plan line names the place it throws at first,
+    /// then the place it throws from, then the go code. The place it throws from is on its start's floor; the target is a
+    /// floor lower.
+    #[test]
+    fn a_grenade_location_line_reads_its_target_then_its_throw_from_point() {
+        let Ok(teams) = super::super::read(std::path::Path::new("data/mission/BT02_DEFHard.mdf")) else { return };
+        let team = teams.iter().find(|t| t.name == "MedWaveFrag").expect("the frag thrower's team");
+        let line = team.plan.steps.iter().find(|l| l.trim_start().starts_with("GrenadeLocation")).expect("its GrenadeLocation line");
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let num = |k: usize| words[k].parse::<f32>().unwrap();
+        let Step::GrenadeLocation { grenade, target, from } = parse(std::slice::from_ref(line))[0].clone() else { panic!("{line}") };
+        assert_eq!(grenade, Grenade::FragGrenade);
+        assert_eq!(target, [num(2), num(3), num(4)], "{line}");
+        assert_eq!(from, [num(5), num(6), num(7)], "{line}");
+        assert_eq!(words[8], "-1", "no go code: {line}");
+        let start = team.starts[0].0;
+        assert_eq!(from[1], start[1], "throws from its start's floor");
+        assert!(target[1] < from[1], "at the floor below: {line}");
+    }
+
+    #[test]
+    fn an_escort_takes_the_plan_after_it_as_its_walk() {
+        let s = steps(&["EscortHostage \"General\"", "BeginPlan", "MoveTo 1 2 3 0", "ROE Defend", "MoveTo 4 5 6 1", "EndPlan", "MoveTo 7 8 9 0", "DetonateBreachingCharge"]);
+        assert_eq!(s, [
+            Step::EscortHostage { name: "General".into(), walk: vec![Step::MoveTo { at: [1.0, 2.0, 3.0], flag: 0 }, Step::MoveTo { at: [4.0, 5.0, 6.0], flag: 1 }] },
+            Step::MoveTo { at: [7.0, 8.0, 9.0], flag: 0 },
+            Step::DetonateBreachingCharge,
+        ]);
     }
 
     #[test]
@@ -245,7 +294,7 @@ mod tests {
                             Step::SearchAndDestroy(_) => "SearchAndDestroy",
                             Step::EngageHostages(_) => "EngageHostages",
                             Step::TargetActor(_) => "TargetActor",
-                            Step::EscortHostage(_) => "EscortHostage",
+                            Step::EscortHostage { .. } => "EscortHostage",
                             Step::UseRadio => "UseRadio",
                             Step::RadioCheckIn { .. } => "RadioCheckIn",
                             Step::PlaySound(_) => "PlaySound",
@@ -253,6 +302,7 @@ mod tests {
                             Step::KillSelf(_) => "KillSelf",
                             Step::ActivateTeam(_) => "ActivateTeam",
                             Step::SetBreachingCharge(_) => "SetBreachingCharge",
+                            Step::DetonateBreachingCharge => "DetonateBreachingCharge",
                             Step::Surrender => "Surrender",
                             Step::Other(l) => {
                                 other.push(format!("{}: {l}", path.display()));

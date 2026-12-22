@@ -1,0 +1,47 @@
+id = "fire-modes"
+feature = "Preferred rate of fire (options, GAME)"
+seed = 1
+
+# On bt10's plaza facing the building across the street, 6 m from the wall. The player is issued
+# a rifle (pw_m4, which fires single, burst and auto) and holds the trigger for a second, then
+# looks at the holes: one hole means it started on single, a long line of them on auto. The
+# setting is set before the rifle is issued, as the options menu would have it. The fire mode key
+# still steps through every mode (press B and hold the trigger again to see).
+
+[[test]]
+id = "team-keeps-original"
+rev = 2
+title = "A teammate's gun keeps the original start"
+check = ["Your own HUD shows SINGLE", "Hold the trigger: you fire one shot"]
+covers = ["src/weapon.rs", "src/sim/squad.rs"]
+level = "bt10"
+team = 1
+steps = ["terrorists none", "god on", "pos 29260,32467,30567 90", "team 1", "wait 1", "console rate_of_fire single", "wait 0.5", "console arm team mp5", "console arm mp5", "wait 1", "key MOUSE1 down", "wait 1", "key MOUSE1 up", "wait 2"]
+
+# The gun a mission's plan issues at its start, before anything can be typed: the setting is
+# the player's from the options window (a card cannot change a setting before its level starts).
+# With PREFERRED RATE OF FIRE on single the primary starts on single: one round
+# for a held trigger. With it on full auto, as the options start, it starts as the original
+# has it: a line of rounds. Set it on the GAME page before playing each.
+
+[[test]]
+id = "plan-kit-single"
+rev = 1
+title = "Issued rifle starts on single (set in options)"
+check = ["With the preferred rate of fire on single: one round only"]
+covers = ["src/kit.rs", "src/weapon.rs", "src/equipment.rs"]
+level = "rm05"
+mission = "rm05_tht"
+plan_teams = true
+steps = ["terrorists none", "god on", "wait 2", "key MOUSE1 down", "wait 1", "key MOUSE1 up", "wait 1"]
+
+[[test]]
+id = "plan-kit-original"
+rev = 1
+title = "Issued rifle starts as the original has it"
+check = ["With it on full auto: a line of rounds"]
+covers = ["src/kit.rs", "src/weapon.rs", "src/equipment.rs"]
+level = "rm05"
+mission = "rm05_tht"
+plan_teams = true
+steps = ["terrorists none", "god on", "wait 2", "key MOUSE1 down", "wait 1", "key MOUSE1 up", "wait 1"]

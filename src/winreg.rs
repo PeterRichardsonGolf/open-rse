@@ -103,14 +103,18 @@ pub fn read_key(text: &str, key: &str) -> Option<HashMap<String, RegValue>> {
     Some(out)
 }
 
-/// Where the game's settings are looked for in a prefix, the first found wins: the 64-bit
-/// prefix's 32-bit view of HKLM, plain HKLM, then the copies Wine's virtual store keeps
-const KEYS: [(&str, &str); 4] = [
-    ("system.reg", r"Software\\Wow6432Node\\Red Storm Entertainment\\Black Ops"),
-    ("system.reg", r"Software\\Red Storm Entertainment\\Black Ops"),
-    ("user.reg", r"Software\\Classes\\VirtualStore\\MACHINE\\SOFTWARE\\Wow6432Node\\Red Storm Entertainment\\Black Ops"),
-    ("user.reg", r"Software\\Classes\\VirtualStore\\MACHINE\\SOFTWARE\\Red Storm Entertainment\\Black Ops"),
-];
+/// Where a game's settings are looked for in a prefix, the first found wins: the 64-bit
+/// prefix's 32-bit view of HKLM, plain HKLM, then the copies Wine's virtual store keeps. `game` is
+/// the name of its key under `Red Storm Entertainment` (`GameSpec::registry_name`).
+fn keys_for(game: &str) -> [(&'static str, String); 4] {
+    let vendor = format!(r"Red Storm Entertainment\\{game}");
+    [
+        ("system.reg", format!(r"Software\\Wow6432Node\\{vendor}")),
+        ("system.reg", format!(r"Software\\{vendor}")),
+        ("user.reg", format!(r"Software\\Classes\\VirtualStore\\MACHINE\\SOFTWARE\\Wow6432Node\\{vendor}")),
+        ("user.reg", format!(r"Software\\Classes\\VirtualStore\\MACHINE\\SOFTWARE\\{vendor}")),
+    ]
+}
 
 /// The largest registry file read: Wine's are a few megabytes
 pub const MAX_REG_BYTES: u64 = 64 << 20;
@@ -128,9 +132,11 @@ pub fn reg_text(bytes: &[u8]) -> String {
     }
 }
 
-/// The original's settings from the Wine prefix at `prefix`, or none (with a warning)
-pub fn game_settings(prefix: &Path) -> HashMap<String, RegValue> {
-    for (file, key) in KEYS {
+/// The settings of the game `spec` from the Wine prefix at `prefix`; empty when the game lists no key
+/// or the prefix holds none
+pub fn game_settings_of(prefix: &Path, spec: &crate::gamespec::GameSpec) -> HashMap<String, RegValue> {
+    let Some(name) = spec.registry_name else { return HashMap::new() };
+    for (file, key) in keys_for(name) {
         let path = prefix.join(file);
         match std::fs::metadata(&path) {
             Ok(m) if m.len() > MAX_REG_BYTES => {
@@ -141,25 +147,48 @@ pub fn game_settings(prefix: &Path) -> HashMap<String, RegValue> {
             Err(_) => continue,
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };
-        if let Some(values) = read_key(&reg_text(&bytes), key) {
+        if let Some(values) = read_key(&reg_text(&bytes), &key) {
             if !values.is_empty() {
                 return values;
             }
         }
     }
-    eprintln!("the Wine prefix has no Black Ops settings key: the original's options show as unset");
+    HashMap::new()
+}
+
+/// The games whose keys are tried for the install in `root`, in order: the game its files make
+/// (`gamespec::detect`), then every other game rr plays, Black Ops first, each once
+fn search_order(root: &Path) -> Vec<&'static crate::gamespec::GameSpec> {
+    let detected = crate::gamespec::detect(root);
+    detected.into_iter().chain(crate::gamespec::GAMES.iter().rev().filter(|g| g.playable && detected.is_none_or(|d| d.id != g.id))).collect()
+}
+
+/// The settings of the game in the install `root` from the Wine prefix at `prefix`: its own key
+/// first, then, when the prefix has none, the key of another game rr plays (a retail install
+/// sharing a prefix with Black Ops reads that one). One warning, at the end, when none is found.
+pub fn game_settings(root: &Path, prefix: &Path) -> HashMap<String, RegValue> {
+    let order = search_order(root);
+    if let Some(found) = order.iter().map(|spec| game_settings_of(prefix, spec)).find(|v| !v.is_empty()) {
+        return found;
+    }
+    let titles: Vec<&str> = order.iter().map(|g| g.title).collect();
+    eprintln!("the Wine prefix has no settings key for {}: the original's options show as unset", titles.join(" or "));
     HashMap::new()
 }
 
 /// The game's Wine prefix: `RR_WINE_PREFIX`, else `pfx` beside the game folder `root` (the
-/// rogue-reborn folder sits beside the prefix in an install), if it is there
+/// rogue-reborn folder sits beside the prefix in an install), else the prefix the game folder is
+/// installed in (the folder holding its `drive_c`), if it is there. An empty `root` is the
+/// current folder.
 pub fn prefix_for(root: &Path) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("RR_WINE_PREFIX").map(PathBuf::from) {
         return Some(p);
     }
+    let root = if root.as_os_str().is_empty() { Path::new(".") } else { root };
     let root = root.canonicalize().ok()?;
-    let p = root.parent()?.join("pfx");
-    p.join("system.reg").is_file().then_some(p)
+    let beside = root.parent().map(|p| p.join("pfx"));
+    let holding = root.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("drive_c"))).and_then(Path::parent).map(Path::to_path_buf);
+    beside.into_iter().chain(holding).find(|p| p.join("system.reg").is_file())
 }
 
 #[cfg(test)]
@@ -185,9 +214,59 @@ mod tests {
     fn the_prefix_files_are_searched_in_order() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("user.reg"), "[Software\\\\Classes\\\\VirtualStore\\\\MACHINE\\\\SOFTWARE\\\\Red Storm Entertainment\\\\Black Ops] 1\n\"GoreOn\"=\"FALSE\"\n").unwrap();
-        assert_eq!(game_settings(dir.path()).get("GoreOn").and_then(RegValue::as_bool), Some(false));
+        assert_eq!(game_settings(dir.path(), dir.path()).get("GoreOn").and_then(RegValue::as_bool), Some(false));
         std::fs::write(dir.path().join("system.reg"), TEXT).unwrap();
-        assert_eq!(game_settings(dir.path()).get("GoreOn").and_then(RegValue::as_bool), Some(true));
+        assert_eq!(game_settings(dir.path(), dir.path()).get("GoreOn").and_then(RegValue::as_bool), Some(true));
+    }
+
+    #[test]
+    fn the_prefix_is_found_beside_the_game_or_around_it() {
+        if std::env::var_os("RR_WINE_PREFIX").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("pfx");
+        let game = prefix.join("drive_c/Games/Rainbow Six Black Ops");
+        let beside = dir.path().join("rogue-reborn");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&beside).unwrap();
+        assert_eq!(prefix_for(&game), None, "no registry yet");
+        std::fs::write(prefix.join("system.reg"), TEXT).unwrap();
+        let canon = prefix.canonicalize().unwrap();
+        assert_eq!(prefix_for(&game), Some(canon.clone()), "the prefix the game is installed in");
+        assert_eq!(prefix_for(&beside), Some(canon), "the prefix beside our folder");
+    }
+
+    #[test]
+    fn a_game_reads_its_own_key_and_a_game_with_no_traced_key_reads_none() {
+        use crate::gamespec::{spec_of, GameId};
+        let dir = tempfile::tempdir().unwrap();
+        let both = "WINE REGISTRY Version 2\n\n[Software\\\\Wow6432Node\\\\Red Storm Entertainment\\\\Rogue Spear] 1\n\"CurrentCampaign\"=\"RS\"\n\n[Software\\\\Wow6432Node\\\\Red Storm Entertainment\\\\Black Ops] 1\n\"CurrentCampaign\"=\"BO\"\n";
+        std::fs::write(dir.path().join("system.reg"), both).unwrap();
+        let campaign = |id| game_settings_of(dir.path(), spec_of(id)).get("CurrentCampaign").and_then(RegValue::as_str).map(str::to_string);
+        assert_eq!(campaign(GameId::BlackOps).as_deref(), Some("BO"));
+        assert_eq!(campaign(GameId::RogueSpear), None, "its key is not known: nothing is read");
+        assert_eq!(campaign(GameId::GhostRecon), None);
+    }
+
+    #[test]
+    fn the_game_is_detected_from_the_root_given_and_the_others_follow_once() {
+        use crate::gamespec::GameId;
+        let tree = |files: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            for f in files {
+                let p = dir.path().join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, "").unwrap();
+            }
+            dir
+        };
+        let ids = |root: &Path| search_order(root).iter().map(|g| g.id).collect::<Vec<_>>();
+        let retail = tree(&["data/map/a.rsb", "data/texture/a.rsb"]);
+        let bo = tree(&["data/map/a.rsb", "data/texture/a.rsb", "mods/Black Ops/ModsContents.txt"]);
+        assert_eq!(ids(bo.path()), [GameId::BlackOps, GameId::RogueSpear], "the detected game once, then the other playable game");
+        assert_eq!(ids(retail.path()), [GameId::RogueSpear, GameId::BlackOps], "a retail install tries a Black Ops key in the same prefix after its own");
+        assert_eq!(ids(tree(&["x"]).path()), [GameId::BlackOps, GameId::RogueSpear], "no game detected: every playable game");
     }
 
     #[test]

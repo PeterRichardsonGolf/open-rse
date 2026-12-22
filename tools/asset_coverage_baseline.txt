@@ -1,14 +1,15 @@
 # UNUSED original assets per category (tools/asset_coverage.py --check fails if one grows).
-# Measured against the Black Ops install's data/ + mods/ + music/. Lower a number when files
+# Searched layers only (the menus set: listed mods, campaign mods, data/, music/); shadowed and
+# unsearched-mod files are not counted. Lower a number when files
 # get wired in: python3 -I tools/asset_coverage.py --write-baseline
-textures = 1494
-shell art = 1411
-fonts = 12
-sounds = 620
+textures = 686
+shell art = 1326
+fonts = 7
+sounds = 599
 music = 1
 video = 3
-models = 479
-animations = 350
-string tables = 8377
-map data = 518
-data tables = 1779
+models = 330
+animations = 344
+string tables = 8015
+map data = 116
+data tables = 814

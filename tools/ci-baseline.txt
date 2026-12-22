@@ -1,0 +1,3 @@
+# Tests known to fail on CI, which has no game data in data/ and no display (2026-12-12: none).
+# tools/ci-test.sh fails the CI job only for failures not listed here, one test path a line.
+# A test that needs data/ should skip with a SKIPPED message instead of landing here.

@@ -5,7 +5,8 @@
 
 DIR is a plain folder holding a copy of the tree (not a git checkout you want to keep). Removes the
 paths in tools/public-exclude.txt, the `viewmodel` feature from Cargo.toml (the code behind it is
-then not built), the test cards that use the rig, and its documentation. Used by tools/publish.sh.
+then not built), the test cards that use the rig, its documentation, and the lines of the hook installer
+that run the checks left out. Used by tools/publish.sh.
 """
 import os
 import re
@@ -54,6 +55,8 @@ def main(root):
             head, *cards = re.split(r"(?m)^(?=\[\[test\]\])", text)
             kept = [c for c in cards if "viewmodel" not in c and "arm file" not in c]
             if len(kept) != len(cards):
+                # A list's first card has no card before it whose level it could keep
+                kept[:1] = [re.sub(r"(?m)^keep_level = true\n", "", c) for c in kept[:1]]
                 if not kept:
                     os.remove(p)
                 else:
@@ -70,6 +73,14 @@ def main(root):
     shots = os.path.join(root, "scripts", "shots.sh")
     if os.path.exists(shots):
         write(shots, read(shots).replace(" --viewmodel", ""))
+
+    # The public copy has no private notes, so its hooks run the guard only
+    hooks = os.path.join(root, "tools", "install-hooks.sh")
+    if os.path.exists(hooks):
+        t = read(hooks)
+        t = re.sub(r"(?m)^# pre-commit also refuses new numbers[^\n]*\n#[^\n]*\n", "", t)
+        t = re.sub(r"""(?ms)^install_hook pre-commit '.*?'$""", """install_hook pre-commit 'exec "$guard" --staged'""", t, count=1)
+        write(hooks, t)
 
     todo = os.path.join(root, "TODO")
     if os.path.exists(todo):

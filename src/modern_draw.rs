@@ -20,11 +20,13 @@ use std::rc::Rc;
 use rogue_reborn::action_bar::{self, ActionBar, ModernRects};
 use rogue_reborn::hud_mask::Mask;
 use rogue_reborn::hud_modern::{
-    B0, B1, CANVAS_SCALE, CAPTION_Y, CAP_L, CAP_M, CAP_P, CAP_S, CHIP_ICON, CTX_ICON, CTX_ORDER, CTX_OWN, DOT, DOT_IN, DOT_P, DOT_RING, DOT_STEP_P, DOT_STRIKE, FIG_ORIGIN,
-    FIG_RING, FONTS, GAP, GROUP, Carried, Facts, Health, IconKey, ICON_BOX, MARGIN, ModernLayout, NADE_GLYPH, OBJECTIVE_W, PAD, PANEL_ALPHA, PANEL_LINE, PITCH, Place, Reach,
+    CANVAS_SCALE, CAP_L, CAP_M, CAP_P, CAP_S, CHIP_ICON, CTX_ICON, CTX_ORDER, CTX_OWN, DOT, DOT_IN, DOT_P, DOT_RING, DOT_STEP_P, DOT_STRIKE, FIG_ORIGIN,
+    FIG_RING, FONTS, GAP, GROUP, Carried, Facts, Health, IconKey, ICON_BOX, MARGIN, ModernLayout, NAME_IN, OBJECTIVE_W, PAD, PANEL_ALPHA, PANEL_LINE, PITCH, Place, Reach,
     Role, STANCE, STANCE_ICON, STATUS_B1, STATUS_PITCH, STRIP, T1, T1P, T2, T2P, T3, TEAM_PAD, TEAM_PITCH, TEXT_IN, TeamBlock, TextAlign, COLUMN_HALF, WP_ARROW_SIZE, WP_DIST_ALPHA,
-    WP_DIST_TOP, WP_ACTION_GAP, WP_RING, WP_SIZE, WaypointFacts, KEEP_OUT_ALPHA, Stance, chip_glyph, fit_line, grenade_picture, inventory_picture, pick_for, team_fill,
-    track_gaps, track_px,
+    WP_ACTION_GAP, WP_RING, WP_SIZE, WaypointFacts, KEEP_OUT_ALPHA, Stance, chip_glyph, fit_line, grenade_picture, inventory_picture, pick_for, team_fill,
+    track_gaps, track_px, MissionGrid, OBJECTIVE_LINES, wrap_words, cut_to_words, status_room, EMPTY_SLOT_ICON, kit_cell_layout, kit_alpha, KitArt, Line, PIECES_ROLE,
+    WP_DIST_OUTLINE_ALPHA, WP_DIST_ROLE, counts_in_pieces, dist_top, fire_bullets, fit_tracked, frameless_rows, kit_look, line_role, mode_word, order_grid, pieces_text,
+    tracked_width, STRIP_CLEAR, FontPick,
 };
 use rogue_reborn::rsb;
 use rogue_reborn::ui::font::Font;
@@ -36,7 +38,6 @@ use crate::opengl::*;
 /// reloading), the dev line's, and the low-ammo red
 const TEXT: [f32; 4] = [230.0 / 255.0, 230.0 / 255.0, 230.0 / 255.0, 1.0];
 const TEXT_DIM: [f32; 4] = [TEXT[0], TEXT[1], TEXT[2], 128.0 / 255.0];
-const TEXT_DEV: [f32; 4] = [TEXT[0], TEXT[1], TEXT[2], 200.0 / 255.0];
 const LOW: [f32; 4] = [1.0, 80.0 / 255.0, 48.0 / 255.0, 1.0];
 /// The stance box's fill and line
 const BOX_FILL: [f32; 4] = [0.0, 0.0, 0.0, 90.0 / 255.0];
@@ -152,6 +153,12 @@ impl ModernArt {
     fn canvas(&self, key: &IconKey) -> Option<Rc<Mask>> {
         let name = format!("canvas:{key:?}");
         self.icons.borrow_mut().entry(name).or_insert_with(|| load_picture(key, false, true).map(Rc::new)).clone()
+    }
+
+    /// A kit slot's icon as a mask: the game's `act_inv_*` named by the item's own file (a gun's
+    /// `.wpn`, a grenade's or gadget's `.eq`), or the empty slot's
+    fn kit_icon(&self, art: &KitArt) -> Option<Rc<Mask>> {
+        self.icons.borrow_mut().entry(format!("kit:{art:?}")).or_insert_with(|| load_kit_icon(art).map(Rc::new)).clone()
     }
 
     /// The magazine strip's glyph, stacked twice
@@ -294,6 +301,24 @@ fn load_picture(key: &IconKey, glyph: bool, canvas: bool) -> Option<Mask> {
     })
 }
 
+/// The slot icon of a kit cell from the game's data: the second picture its item's file names
+fn load_kit_icon(art: &KitArt) -> Option<Mask> {
+    let name = match art {
+        KitArt::Empty => EMPTY_SLOT_ICON.to_string(),
+        KitArt::Slot(key) => {
+            let kit = Path::new("data/kit");
+            let text = match key {
+                IconKey::Gun(f) => String::from_utf8_lossy(&std::fs::read(find_named(kit, &format!("{f}.wpn"))?).ok()?).into_owned(),
+                IconKey::Grenade(n) | IconKey::Item(n) => rogue_reborn::strip::item_file(kit, n)?,
+            };
+            rogue_reborn::strip::pictures_in(&text).1?
+        }
+    };
+    let tex = rsb::read(&find_named(Path::new("data/bitmap"), &format!("{name}.rsb"))?).inspect_err(|e| eprintln!("{e:#}")).ok()?;
+    let m = Mask::from_item_glyph(&tex.to_rgba8(), tex.width as usize, tex.height as usize);
+    (!m.is_empty()).then_some(m)
+}
+
 /// A line of a font as a mask: each glyph's lit columns, side by side as the font lays them out,
 /// with `track` extra columns after each letter that is not beside a space
 fn text_mask(font: &Font, text: &str, track: usize) -> Mask {
@@ -356,13 +381,17 @@ struct Pen<'a> {
     s: f32,
     /// The edge's width in pixels
     d: usize,
+    /// The area the boxes are set in, in pixels: x0, y0, x1, y1
+    area: [f32; 4],
     /// The dots being drawn are on a red box: a dead one's strike is then in the text colour
     on_red: std::cell::Cell<bool>,
+    /// How much of the dark edge is drawn: less while a message fades out
+    shade: Cell<f32>,
 }
 
 impl Pen<'_> {
     fn new<'a>(art: &'a ModernArt, layout: &ModernLayout) -> Pen<'a> {
-        Pen { art, s: layout.scale, d: (layout.scale / 1.8).round().max(1.0) as usize, on_red: Default::default() }
+        Pen { art, s: layout.scale, d: rogue_reborn::hud_modern::line_weight(layout.scale) as usize, area: [layout.left() * layout.scale, 0.0, layout.right() * layout.scale, layout.height], on_red: Default::default(), shade: Cell::new(1.0) }
     }
 
     fn px(&self, u: f32) -> i32 {
@@ -372,7 +401,7 @@ impl Pen<'_> {
     /// A mask drawn with its edge, its top left at (x, y) pixels
     fn stamp(&self, e: Entry, x: i32, y: i32, color: [f32; 4]) {
         let d = self.d as i32;
-        blit(e.shadow, x - d, y - d, e.w + 2 * d, e.h + 2 * d, [0.0, 0.0, 0.0, 1.0]);
+        blit(e.shadow, x - d, y - d, e.w + 2 * d, e.h + 2 * d, [0.0, 0.0, 0.0, self.shade.get()]);
         blit(e.ink, x, y, e.w, e.h, color);
     }
 
@@ -411,13 +440,37 @@ impl Pen<'_> {
             let width = |i: usize, t: &str| self.art.font(i).map_or(0.0, |f| f.width(t));
             fit_line(text, role, self.s, fit.unwrap_or(f32::INFINITY), &width)
         };
-        self.draw_picked(p, &shown, tracked, x, base, align, color)
+        self.draw_picked(p, &shown, role.track(), x, base, align, color)
     }
 
     /// A line in a font and size already picked
-    fn draw_picked(&self, p: rogue_reborn::hud_modern::FontPick, shown: &str, tracked: bool, x: f32, base: f32, align: TextAlign, color: [f32; 4]) -> f32 {
+    fn draw_picked(&self, p: rogue_reborn::hud_modern::FontPick, shown: &str, track: f32, x: f32, base: f32, align: TextAlign, color: [f32; 4]) -> f32 {
+        self.draw_picked_outlined(p, shown, track, x, base, align, color, None)
+    }
+
+    /// A line of words in `role` with a dark outline one pixel wide under it (black at `outline`
+    /// alpha, at the four one-pixel offsets), its baseline at `base` units, set against `x`
+    fn text_outlined(&self, role: Role, text: &str, x: f32, base: f32, align: TextAlign, color: [f32; 4], outline: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        self.draw_picked_outlined(pick_for(role, self.s), text, role.track(), x, base, align, color, Some(outline))
+    }
+
+    /// The operator's name in the tracked role, fitted to `room` units: a size down, then cut at a word
+    fn fitted_name(&self, text: &str, room: f32) -> (FontPick, String) {
+        fit_tracked(text, self.s, room, &|i, t| self.art.font(i).map_or(0.0, |f| f.width(t)))
+    }
+
+    /// How wide a tracked line is in a pick already made, in units
+    fn tracked_width_of(&self, p: FontPick, text: &str) -> f32 {
+        tracked_width(p, text, self.s, &|i, t| self.art.font(i).map_or(0.0, |f| f.width(t)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_picked_outlined(&self, p: rogue_reborn::hud_modern::FontPick, shown: &str, track: f32, x: f32, base: f32, align: TextAlign, color: [f32; 4], outline: Option<f32>) -> f32 {
         let Some(font) = self.art.font(p.font) else { return 0.0 };
-        let track = if tracked { track_px(self.s, p.scale) } else { 0 };
+        let track = track_px(track, self.s, p.scale);
         let key = format!("t:{}:{:.3}:{}:{}:{}", p.font, p.scale, self.d, track, shown);
         let Some(e) = self.art.entry(key, self.d, || {
             let m = text_mask(font, shown, track);
@@ -428,7 +481,13 @@ impl Pen<'_> {
             TextAlign::Centre => (x * self.s - e.w as f32 / 2.0).round() as i32,
             TextAlign::Right => (x * self.s - e.w as f32).round() as i32,
         };
-        self.stamp(e, left, (base * self.s - p.baseline_px()).round() as i32, color);
+        let top = (base * self.s - p.baseline_px()).round() as i32;
+        if let Some(a) = outline {
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                blit(e.ink, left + dx, top + dy, e.w, e.h, [0.0, 0.0, 0.0, a]);
+            }
+        }
+        self.stamp(e, left, top, color);
         e.w as f32 / self.s
     }
 
@@ -499,15 +558,39 @@ impl Pen<'_> {
     }
 
     /// A box in units from the corners [x0, y0, x1, y1]: its team's fill at the boxes' alpha and a
-    /// thin light line
+    /// thin light line, its corners off the window's edges rounded
     fn boxed(&self, r: [f32; 4], team: u32) {
         let [fr, fg, fb] = team_fill(team);
-        let (x0, y0, x1, y1) = (self.px(r[0]), self.px(r[1]), self.px(r[2]), self.px(r[3]));
-        let d = self.d as i32;
-        fill(x0, y0, x1 - x0, y1 - y0, [fr as f32 / 255.0, fg as f32 / 255.0, fb as f32 / 255.0, PANEL_ALPHA as f32 / 255.0]);
+        let outer = [self.px(r[0]) as f32, self.px(r[1]) as f32, self.px(r[2]) as f32, self.px(r[3]) as f32];
+        let d = self.d as f32;
+        let round = (rogue_reborn::hud_modern::BOX_CORNER * self.s).round();
+        let free = rogue_reborn::hud_modern::free_corners(outer, self.area);
+        let radii = free.map(|f| if f { round } else { 0.0 });
+        let o = rogue_reborn::hud_modern::rounded_outline(outer, radii);
+        let i = rogue_reborn::hud_modern::rounded_outline([outer[0] + d, outer[1] + d, outer[2] - d, outer[3] - d], radii.map(|v| (v - d).max(0.0)));
+        let fill_c = [fr as f32 / 255.0, fg as f32 / 255.0, fb as f32 / 255.0, PANEL_ALPHA as f32 / 255.0];
         let line = [PANEL_LINE[0] as f32 / 255.0, PANEL_LINE[1] as f32 / 255.0, PANEL_LINE[2] as f32 / 255.0, PANEL_LINE[3] as f32 / 255.0];
-        for (x, y, w, h) in [(x0, y0, x1 - x0, d), (x0, y1 - d, x1 - x0, d), (x0, y0 + d, d, y1 - y0 - 2 * d), (x1 - d, y0 + d, d, y1 - y0 - 2 * d)] {
-            fill(x, y, w, h, line);
+        let (cx, cy) = ((outer[0] + outer[2]) / 2.0, (outer[1] + outer[3]) / 2.0);
+        unsafe {
+            glDisable(GL_TEXTURE_2D);
+            // The fill: a fan from the middle round the outline
+            glColor4f(fill_c[0], fill_c[1], fill_c[2], fill_c[3]);
+            glBegin(GL_TRIANGLE_FAN);
+            glVertex3f(cx, cy, 0.0);
+            for p in o.iter().chain(o.first()) {
+                glVertex3f(p[0], p[1], 0.0);
+            }
+            glEnd();
+            // The line: the band between the outline and the same outline inset by its weight
+            glColor4f(line[0], line[1], line[2], line[3]);
+            glBegin(GL_QUADS);
+            for k in 0..o.len() {
+                let n = (k + 1) % o.len();
+                for p in [o[k], o[n], i[n], i[k]] {
+                    glVertex3f(p[0], p[1], 0.0);
+                }
+            }
+            glEnd();
         }
     }
 
@@ -530,7 +613,7 @@ impl Pen<'_> {
 fn carried(pen: &Pen, layout: &ModernLayout, art: &ModernArt, c: &Carried, id: &str) -> (f32, f32) {
     let (lx, align) = layout.left_column();
     let has_count = !c.count.is_empty();
-    let name_base = if has_count { B1 } else { B0 };
+    let name_base = if has_count { layout.b1() } else { layout.b0() };
     let mut row_end = 0.0;
     if has_count {
         // Reloading says so in place of the rounds, and the magazines dim
@@ -539,21 +622,24 @@ fn carried(pen: &Pen, layout: &ModernLayout, art: &ModernArt, c: &Carried, id: &
         let mags = c.mags.as_deref();
         let mw = mags.map_or(0.0, |m| pen.width(Role::M, m));
         let gap = if mags.is_some() { GROUP } else { 0.0 };
+        // The fire mode's bullets (the boxed style's too) stand first in the row, the rounds after them
+        let bullets = fire_bullets(c).filter(|_| align == TextAlign::Left).and_then(|m| art.firemode(m).map(|k| (m, k)));
+        let lead = match bullets.as_ref() {
+            Some((m, mask)) => pen.picture(&format!("fm:{m}"), mask, layout.b0(), Some(lx), 0.0, STRIP, 0.0, TEXT)[0] + STRIP_CLEAR,
+            None => 0.0,
+        };
         let left = match align {
-            TextAlign::Left => lx,
+            TextAlign::Left => lx + lead,
             _ => lx - (cw + gap + mw) / 2.0,
         };
-        pen.text(role, rounds, left, B0, TextAlign::Left, color, None);
+        pen.text(role, rounds, left, layout.b0(), TextAlign::Left, color, None);
         if let Some(m) = mags {
-            pen.text(Role::M, m, left + cw + gap, B0, TextAlign::Left, if c.reloading { TEXT_DIM } else { TEXT }, None);
+            pen.text(Role::M, m, left + cw + gap, layout.b0(), TextAlign::Left, if c.reloading { TEXT_DIM } else { TEXT }, None);
         }
         row_end = left + cw + gap + mw;
-        // The fire mode hangs off the row's end; a low magazine says LOW in its place
-        if !c.reloading && mags.is_some() {
-            let word = if c.low { Some(("LOW", LOW)) } else { c.mode.map(|m| (m, TEXT)) };
-            if let Some((word, color)) = word {
-                row_end += GROUP + pen.text(Role::L, word, row_end + GROUP, B0, TextAlign::Left, color, None);
-            }
+        // A low magazine says LOW at the row's end; the mode is the bullets, a word only without their art
+        if let Some((word, low)) = mode_word(c, bullets.is_some()) {
+            row_end += GROUP + pen.text(Role::L, word, row_end + GROUP, layout.b0(), TextAlign::Left, if low { LOW } else { TEXT }, None);
         }
     }
     pen.text(Role::L, &c.name, lx, name_base, align, TEXT, Some(2.0 * COLUMN_HALF));
@@ -570,19 +656,19 @@ fn chip(pen: &Pen, layout: &ModernLayout, art: &ModernArt, c: &Carried, row_end:
     let x = layout.chip_x(picture_w, row_end);
     if let Some((key, mask)) = c.icon.as_ref().and_then(|k| art.picture(k, true).map(|m| (k, m))) {
         let id = format!("chip:{key:?}");
-        pen.picture(&id, &mask, B1 - CAP_L - GAP, Some(x), x, CHIP_ICON, 0.0, TEXT);
+        pen.picture(&id, &mask, layout.b1() - CAP_L - GAP, Some(x), x, CHIP_ICON, 0.0, TEXT);
     }
-    pen.text(Role::L, &c.name, x, B1, TextAlign::Left, TEXT, None);
-    pen.text(Role::M, &format!("x {}", c.count), x, B0, TextAlign::Left, TEXT, None);
+    pen.text(Role::L, &c.name, x, layout.b1(), TextAlign::Left, TEXT, None);
+    pen.text(Role::M, &format!("x {}", c.count), x, layout.b0(), TextAlign::Left, TEXT, None);
 }
 
 fn other_team(pen: &Pen, layout: &ModernLayout, t: &TeamBlock, k: usize) {
     let (x, align) = layout.right_text();
     let off = TEAM_PITCH * k as f32;
     let fit = Some(2.0 * COLUMN_HALF);
-    pen.text(Role::L, &t.state, x, B0 - off, align, TEXT, fit);
-    pen.dots(layout.right_dots_middle(t.members.len()), B0 - off - CAP_L - GAP - DOT / 2.0, &t.members);
-    pen.text(Role::L, &t.name, x, B1 - off, align, TEXT, fit);
+    pen.text(line_role(Line::TeamState), &t.state, x, layout.b0() - off, align, TEXT, fit);
+    pen.dots(layout.right_dots_middle(t.members.len()), layout.b0() - off - CAP_L - GAP - DOT / 2.0, &t.members);
+    pen.text(line_role(Line::TeamName), &t.name, x, layout.b1() - off, align, TEXT, fit);
 }
 
 fn begin(w: i32, h: i32) {
@@ -641,7 +727,7 @@ fn weapon_panel(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts
     if c.mags.is_some() {
         // The fire mode's bullets (one, three, or the full stack) take the strip; without them the magazine stack
         // and the mode's word
-        let bullets = c.mode.and_then(|m| art.firemode(m).map(|k| (m, k)));
+        let bullets = fire_bullets(c).and_then(|m| art.firemode(m).map(|k| (m, k)));
         if let Some((m, mask)) = bullets.as_ref() {
             let [w, _] = pen.picture(&format!("fm:{m}"), mask, g.b0, Some(l + PAD), 0.0, STRIP, 0.0, TEXT);
             strip_w = w;
@@ -651,21 +737,24 @@ fn weapon_panel(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts
         }
         has_bullets = bullets.is_some();
     }
-    if !c.count.is_empty() {
+    if counts_in_pieces(c) {
+        // A grenade or a charge: how many, in the magazines' size, in the middle of the section
+        pen.text(PIECES_ROLE, &pieces_text(c), g.gx, g.b0, TextAlign::Centre, TEXT, None);
+    } else if !c.count.is_empty() {
         let (rounds, color) = if c.reloading { ("RELOAD", TEXT) } else { (c.count.as_str(), if c.low { LOW } else { TEXT }) };
         let rp = pen.rounds_pick();
         let wr = if c.reloading { pen.width(Role::M, rounds) } else { pen.width_picked(rp, rounds) };
         let mags = c.mags.as_deref();
         let wm = mags.map_or(0.0, |m| pen.width(Role::M, m));
         // The fire mode (or LOW) hangs off the group's end, and drops out if the group does not fit
-        let word = if c.reloading || mags.is_none() { None } else if c.low { Some(("LOW", LOW)) } else if has_bullets { None } else { c.mode.map(|m| (m, TEXT)) };
+        let word = mode_word(c, has_bullets).map(|(t, low)| (t, if low { LOW } else { TEXT }));
         let wo = word.map_or(0.0, |(t, _)| pen.width(Role::L, t));
         let base = wr + if mags.is_some() { 4.0 + wm } else { 0.0 };
         let (lo, hi) = (l + PAD + strip_w + rogue_reborn::hud_modern::STRIP_CLEAR, g.gun_right - PAD);
         let with_mode = word.is_some() && base + GROUP + wo <= hi - lo;
         let group = if with_mode { base + GROUP + wo } else { base };
         let x = (g.gx - group / 2.0).min(hi - group).max(lo);
-        let mut at = x + if c.reloading { pen.text(Role::M, rounds, x, g.b0, TextAlign::Left, color, None) } else { pen.draw_picked(rp, rounds, false, x, g.b0, TextAlign::Left, color) };
+        let mut at = x + if c.reloading { pen.text(Role::M, rounds, x, g.b0, TextAlign::Left, color, None) } else { pen.draw_picked(rp, rounds, 0.0, x, g.b0, TextAlign::Left, color) };
         if let Some(m) = mags {
             at += 4.0;
             at += pen.text(Role::M, m, at, g.b0, TextAlign::Left, if c.reloading { TEXT_DIM } else { TEXT }, None);
@@ -674,27 +763,50 @@ fn weapon_panel(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts
             pen.text(Role::L, t, at + GROUP, g.b0, TextAlign::Left, color, None);
         }
     }
-    // The item: its glyph over the divider's cell, its count on the rounds' baseline
-    match (&facts.grenade, g.item_x) {
-        (Some(n), Some(nx)) => {
-            if let Some((key, mask)) = n.icon.as_ref().and_then(|k| art.picture(k, true).map(|m| (k, m))) {
-                pen.picture_centred(&format!("item:{key:?}"), &mask, nx, g.cell_mid, NADE_GLYPH, TEXT);
-            }
-            pen.text(Role::M, &format!("x {}", n.count), nx, g.b0, TextAlign::Centre, TEXT, None);
+    // The kit column: the four slots in the strip's order, each with its own icon and its count; the
+    // one in hand is a light cell with its icon drawn dark
+    if let Some(cells) = g.cells {
+        for (r, cell) in cells.iter().zip(&facts.kit) {
+            kit_cell(pen, art, *r, cell);
         }
-        _ => {}
     }
-    // The divider, in two parts round the line so the crossing is drawn once
-    let right = g.boxed[2];
+    // The divider under the gun's name, then the thin line down the middle of the box when there is a kit
     match g.line_x {
         Some(xv) => {
             let half = pen.d as f32 / pen.s / 2.0;
             pen.line(false, g.div, 0.0, xv - half);
-            pen.line(false, g.div, xv + half, right);
             pen.line(true, xv, g.boxed[1], g.boxed[3]);
         }
-        None => pen.line(false, g.div, 0.0, right),
+        None => pen.line(false, g.div, 0.0, g.boxed[2]),
     }
+}
+
+/// One cell of the kit column: its icon fitted inside with a little padding and its count ("x 3", the
+/// magazines' size) right of it. The slot in hand is full white inside a thin outline; the others dim.
+fn kit_cell(pen: &Pen, art: &ModernArt, r: [f32; 4], cell: &Option<rogue_reborn::hud_modern::KitCell>) {
+    let look = kit_look(cell);
+    let alpha = kit_alpha(look.in_hand) as f32 / 255.0;
+    let ink = [TEXT[0], TEXT[1], TEXT[2], alpha];
+    let line = [PANEL_LINE[0] as f32 / 255.0, PANEL_LINE[1] as f32 / 255.0, PANEL_LINE[2] as f32 / 255.0, PANEL_LINE[3] as f32 / 255.0];
+    let (x0, y0, x1, y1) = (pen.px(r[0]), pen.px(r[1]), pen.px(r[2]), pen.px(r[3]));
+    if look.in_hand {
+        let d = 1;
+        for (x, y, w, h) in [(x0, y0, x1 - x0, d), (x0, y1 - d, x1 - x0, d), (x0, y0 + d, d, y1 - y0 - 2 * d), (x1 - d, y0 + d, d, y1 - y0 - 2 * d)] {
+            fill(x, y, w, h, line);
+        }
+    }
+    let shade = pen.shade.replace(alpha);
+    // The count is the digit alone; the icon takes the room left of it
+    let label = cell.as_ref().and_then(|c| c.count.as_deref());
+    let at = kit_cell_layout(r, label.map(|c| pen.width(PIECES_ROLE, c)));
+    let cy = (r[1] + r[3]) / 2.0;
+    if let Some(mask) = art.kit_icon(&look.art) {
+        pen.picture_centred(&format!("kit:{:?}", look.art), &mask, at.icon_cx, cy, at.icon_box, ink);
+    }
+    if let (Some(c), Some(right)) = (label, at.count_right) {
+        pen.text(PIECES_ROLE, c, right, cy + CAP_M / 2.0, TextAlign::Right, ink, None);
+    }
+    pen.shade.set(shade);
 }
 
 /// Draws the waypoint: a dot on the point or an arrow toward it, with its words. Returns where it
@@ -702,7 +814,7 @@ fn weapon_panel(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts
 fn waypoint(pen: &Pen, layout: &ModernLayout, art: &ModernArt, wp: &WaypointFacts, blocks: &[[f32; 4]]) -> Place {
     let dist = rogue_reborn::waypoint::distance_text(wp.dist);
     let action = wp.action.as_deref();
-    let word_w = action.map_or(0.0, |a| pen.width(Role::L, a)).max(pen.width(Role::S, &dist));
+    let word_w = action.map_or(0.0, |a| pen.width(Role::L, a)).max(pen.width(WP_DIST_ROLE, &dist));
     let ease = art.ease.get();
     let place = layout.waypoint_place(wp, word_w, blocks, ease.kept);
     let (target, kept) = match place {
@@ -743,7 +855,10 @@ fn waypoint(pen: &Pen, layout: &ModernLayout, art: &ModernArt, wp: &WaypointFact
         if let Some(a) = action {
             pen.text(Role::L, a, x, y - size / 2.0 - WP_ACTION_GAP, TextAlign::Centre, TEXT, None);
         }
-        pen.text(Role::S, &dist, x, y + WP_DIST_TOP + CAP_S, TextAlign::Centre, [TEXT[0], TEXT[1], TEXT[2], WP_DIST_ALPHA * alpha], None);
+        // The distance: the small label's size, the text colour a little under full, a dark outline under it
+        let base = y + dist_top(size) + WP_DIST_ROLE.cap();
+        let face = [TEXT[0], TEXT[1], TEXT[2], WP_DIST_ALPHA as f32 / 255.0 * alpha];
+        pen.text_outlined(WP_DIST_ROLE, &dist, x, base, TextAlign::Centre, face, WP_DIST_OUTLINE_ALPHA as f32 / 255.0 * alpha);
     }
     place
 }
@@ -755,20 +870,34 @@ pub fn draw_modern(w: i32, h: i32, layout: &ModernLayout, facts: &Facts, mission
     let pen = Pen::new(art, layout);
     let shown = &facts.others[..facts.others.len().min(3)];
     // Where everything goes: the boxes and what a waypoint keeps clear of
-    let name_w = pen.width(Role::P, &facts.operator);
+    let (name_pick, name_shown) = pen.fitted_name(&facts.operator, layout.name_room());
+    let name_w = pen.tracked_width_of(name_pick, &name_shown);
     let gun_w = pen.width(Role::P, &facts.in_hand.name);
-    let item = facts.grenade.is_some();
+    let item = facts.kit_shown();
     let mut boxes = facts.panels.then(|| layout.panel_boxes(name_w, gun_w, item, shown.len()));
+    if let (Some(b), true) = (boxes.as_mut(), facts.snipers_hold) {
+        b.add_sniper_row();
+    }
     // An action in progress takes the bottom centre slot from the context icon: its box is the block there
     let action = facts.action.map(|a| {
-        let label = action_bar::modern_label(&a.id.label(rogue_reborn::weapon::texts()));
-        let rects = action_bar::modern_geometry(layout.centre(), pen.width(Role::P, &label));
+        let label = action_bar::modern_label(&a.id.label(&rogue_reborn::weapon::texts()));
+        let rects = action_bar::modern_geometry_at(layout.centre(), layout.bottom(), pen.width(Role::P, &label));
         (a, label, rects)
     });
     if let (Some(b), Some((_, _, r))) = (boxes.as_mut(), &action) {
         b.context = r.boxed;
     }
-    let status_w = facts.status.iter().map(|t| pen.width(Role::P, t)).fold(0.0, f32::max);
+    // The mission box holds the lines it has: the objective wrapped at its inner width
+    let mission_box = boxes.as_mut().map(|b| {
+        let room = layout.mission_grid(b.operator[2], 0, 0);
+        let objective = facts.objective.as_deref().map_or_else(Vec::new, |o| wrap_words(o.trim(), &|t| pen.width(Role::L, t), room.right - room.left, OBJECTIVE_LINES));
+        let grid = layout.mission_grid(b.operator[2], mission.len(), objective.len());
+        b.mission = grid.boxed;
+        (grid, objective)
+    });
+    // The messages, each cut at a word to the room between the top boxes
+    let status = fitted_messages(&pen, &facts.status, status_room(layout, boxes.as_ref()));
+    let status_w = status.iter().map(|(t, _)| pen.width(Role::P, t)).fold(0.0, f32::max);
     let status_block = layout.status_block(facts.status.len(), status_w);
     let mut blocks = layout.blocks(boxes.as_ref(), shown.len(), status_block);
     if let (None, Some((_, _, r))) = (&boxes, &action) {
@@ -781,8 +910,8 @@ pub fn draw_modern(w: i32, h: i32, layout: &ModernLayout, facts: &Facts, mission
         }
         None => art.placed.set(Place::None),
     }
-    if let Some(b) = &boxes {
-        panels_body(&pen, layout, art, facts, mission, b, shown);
+    if let (Some(b), Some((grid, objective))) = (&boxes, &mission_box) {
+        panels_body(&pen, layout, art, facts, (mission, grid, objective), b, shown);
     } else {
         frameless_body(&pen, layout, art, facts, mission, shown);
     }
@@ -791,26 +920,58 @@ pub fn draw_modern(w: i32, h: i32, layout: &ModernLayout, facts: &Facts, mission
     }
     // The messages at the top centre, then the caption under the crosshair
     let c = layout.centre();
-    for (i, line) in facts.status.iter().enumerate() {
-        pen.text(Role::P, line, c, STATUS_B1 + i as f32 * STATUS_PITCH, TextAlign::Centre, TEXT, None);
-    }
+    messages(&pen, c, &status);
     if let Some(cap) = &facts.caption {
-        pen.text(Role::Cap, cap, c, CAPTION_Y + CAP_M / 2.0, TextAlign::Centre, TEXT, None);
+        pen.text(Role::Cap, cap, c, layout.caption_y() + CAP_M / 2.0, TextAlign::Centre, TEXT, None);
     }
     end();
 }
 
+/// The messages, each cut at a word to `room` units
+fn fitted_messages(pen: &Pen, lines: &[(String, f32)], room: f32) -> Vec<(String, f32)> {
+    lines.iter().map(|(t, a)| (cut_to_words(t, &|x| pen.width(Role::P, x), room), *a)).collect()
+}
+
+/// The messages at the top centre, centred on `c`, each with its alpha (the ink and its edge fade)
+fn messages(pen: &Pen, c: f32, lines: &[(String, f32)]) {
+    for (i, (line, alpha)) in lines.iter().enumerate() {
+        pen.shade.set(*alpha);
+        pen.text(Role::P, line, c, STATUS_B1 + i as f32 * STATUS_PITCH, TextAlign::Centre, [TEXT[0], TEXT[1], TEXT[2], *alpha], None);
+    }
+    pen.shade.set(1.0);
+}
+
+/// Draws only the modern HUD's messages at the top centre: while the player is dead and looking
+/// about, or watching another, when the rest of the HUD is not the player's
+pub fn draw_modern_messages(w: i32, h: i32, layout: &ModernLayout, lines: &[(String, f32)], art: &ModernArt) {
+    if lines.is_empty() {
+        return;
+    }
+    begin(w, h);
+    let pen = Pen::new(art, layout);
+    let lines = fitted_messages(&pen, lines, status_room(layout, None));
+    messages(&pen, layout.centre(), &lines);
+    end();
+}
+
 /// The coloured boxes and what is in them
-fn panels_body(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts, mission: &[(String, String)], b: &rogue_reborn::hud_modern::PanelBoxes, shown: &[TeamBlock]) {
+fn panels_body(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts, (mission, grid, objective): (&[(String, String)], &MissionGrid, &[String]), b: &rogue_reborn::hud_modern::PanelBoxes, shown: &[TeamBlock]) {
     let (l, r) = (layout.left(), layout.right());
     let own = facts.own_team;
     // The boxes first
     pen.boxed(b.operator, own);
+    if !mission.is_empty() || !objective.is_empty() {
+        pen.boxed(grid.boxed, own);
+    }
     pen.boxed(b.team, own);
     pen.boxed(b.weapon, own);
     for (i, t) in shown.iter().enumerate() {
         // `others` has the lowest box first; the shown list has the highest-numbered block on top
         pen.boxed(b.others[shown.len() - 1 - i], t.number);
+        // A member's health just changed: the box takes its fill twice, which brightens it
+        if t.flash {
+            pen.boxed(b.others[shown.len() - 1 - i], t.number);
+        }
     }
     let ctx = context_icon(art, facts);
     if ctx.is_some() {
@@ -825,38 +986,42 @@ fn panels_body(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts,
     let cap_p = CAP_P;
     pen.on_red.set(team_fill(own) == team_fill(1));
     pen.dot_sized(l + DOT_IN + DOT_P / 2.0, T1P - cap_p / 2.0, facts.health, DOT_P);
-    pen.text(Role::P, &facts.operator, layout.name_x(), T1P, TextAlign::Left, TEXT, None);
-    pen.text(Role::P, facts.roe, l + DOT_IN, T2P, TextAlign::Left, TEXT, None);
-    // The mission's lines, unboxed, 8 units under the operator box
-    let xd = l + DOT_IN;
-    let top = layout.mission_top();
-    let label_w = mission.iter().map(|(k, _)| pen.width(Role::L, k)).fold(0.0, f32::max);
-    for (i, (k, v)) in mission.iter().enumerate() {
-        let base = top + i as f32 * PITCH;
-        pen.text(Role::L, k, xd, base, TextAlign::Left, TEXT, None);
-        pen.text(Role::L, v, xd + label_w + GROUP, base, TextAlign::Left, TEXT, None);
+    let (name_pick, name_shown) = pen.fitted_name(&facts.operator, layout.name_room());
+    pen.draw_picked(name_pick, &name_shown, Role::P.track(), layout.name_x(), T1P, TextAlign::Left, TEXT);
+    pen.text(line_role(Line::Class), &facts.roe_line(), l + DOT_IN, T2P, TextAlign::Left, TEXT, None);
+    // The mission's lines in their box: the labels and the objective on its left pad, the values
+    // against its right pad (a label with no value has the whole width)
+    let room = grid.right - grid.left;
+    for ((k, v), &base) in mission.iter().zip(&grid.rows) {
+        let label_w = pen.text(Role::L, k, grid.left, base, TextAlign::Left, TEXT, Some(room));
+        pen.text(Role::L, v, grid.right, base, TextAlign::Right, TEXT, Some(room - label_w - GROUP));
     }
-    if let Some(o) = &facts.objective {
-        pen.text(Role::L, o.trim(), xd, top + mission.len() as f32 * PITCH, TextAlign::Left, TEXT, Some(OBJECTIVE_W));
+    for (line, &base) in objective.iter().zip(&grid.objective) {
+        pen.text(Role::L, line, grid.left, base, TextAlign::Left, TEXT, None);
     }
     // The team: the teammates' dots and the order, centred in the box
     let tc = r - layout.panel_w() / 2.0;
     pen.on_red.set(team_fill(own) == team_fill(1));
-    if !facts.team.is_empty() {
-        pen.dots_of(tc, T1P - CAP_P / 2.0, &facts.team, DOT_STEP_P, DOT_P);
+    let order = order_grid(!facts.team.is_empty());
+    if let Some(dots_y) = order.dots {
+        pen.dots_of(tc, dots_y, &facts.team, DOT_STEP_P, DOT_P);
     }
-    pen.text(Role::P, &facts.order, tc, T2P, TextAlign::Centre, TEXT, None);
+    pen.text(line_role(Line::Order), &facts.order, tc, order.base, TextAlign::Centre, TEXT, None);
+    if facts.snipers_hold {
+        pen.text(line_role(Line::Order), rogue_reborn::hud_modern::SNIPERS_HOLD_TEXT, tc, rogue_reborn::hud_modern::sniper_base(!facts.team.is_empty()), TextAlign::Centre, TEXT, Some(layout.panel_w() - 2.0 * TEAM_PAD));
+    }
     // The other teams: name, dots, state, centred
     for (i, t) in shown.iter().enumerate() {
         let o = b.others[shown.len() - 1 - i];
         let (nb, sb) = (o[1] + TEAM_PAD + CAP_P, o[3] - TEAM_PAD);
-        pen.text(Role::P, &t.name, tc, nb, TextAlign::Centre, TEXT, None);
+        pen.text(line_role(Line::TeamName), &t.name, tc, nb, TextAlign::Centre, TEXT, None);
         pen.on_red.set(team_fill(t.number) == team_fill(1));
         pen.dots_of(tc, (nb + sb - CAP_P) / 2.0, &t.members, DOT_STEP_P, DOT_P);
-        pen.text(Role::P, &t.state, tc, sb, TextAlign::Centre, TEXT, None);
+        pen.text(line_role(Line::TeamState), &t.state, tc, sb, TextAlign::Centre, TEXT, None);
     }
     // The weapon box
-    let grid = layout.weapon_grid(pen.width(Role::P, &facts.in_hand.name), facts.grenade.is_some());
+    // The box holds only what is in hand: no side section and no kit column (the reference box has none)
+    let grid = layout.weapon_grid(pen.width(Role::P, &facts.in_hand.name), false);
     weapon_panel(pen, layout, art, facts, &grid);
     // The context icon, in its own box, only when the use key would do something
     if let Some((id, mask, c)) = ctx {
@@ -905,23 +1070,25 @@ fn action_box(pen: &Pen, panels: bool, team: u32, bar: ActionBar, label: &str, r
 
 /// The original's action bar over the frame: an opaque black box, the label of the string table in
 /// amber, and a teal track under it that fills in amber, the font's pixels at a whole multiple `m`.
-/// `view_bottom` is the 3D view's bottom in the 480-high layout. Returns whether it drew (it needs the
-/// game's font).
-pub fn draw_par_bar(w: i32, h: i32, m: u32, label: &str, fill_to: f32, view_bottom: f32, art: &ModernArt) -> bool {
+/// `view_bottom` is the 3D view's bottom edge in pixels from the window's top and `unit` the strip's
+/// pixels to a unit, `size` the HUD's size (see `par_geometry_sized`). Returns whether it drew (it
+/// needs the game's font).
+pub fn draw_par_bar(w: i32, h: i32, m: u32, size: f32, label: &str, fill_to: f32, view_bottom: f32, unit: f32, art: &ModernArt) -> bool {
     let Some(font) = art.impact() else { return false };
     let mask = text_mask(font, label, 0);
     let m = m.max(1) as i32;
-    let r = action_bar::par_geometry(w, h, mask.w as i32, m, view_bottom);
+    let r = action_bar::par_geometry_sized(w, h, mask.w as i32, m, view_bottom, unit, size);
     let c = |rgb: [u8; 3]| [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, 1.0];
+    let colours = action_bar::ParColours::game();
     let key = format!("par:{m}:{label}");
     let Some(e) = art.entry_with(key, || mask.replicated(m as usize), |k| Mask::new(k.w.min(1), k.h.min(1))) else { return false };
     begin(w, h);
-    fill(r.boxed[0], r.boxed[1], r.boxed[2] - r.boxed[0], r.boxed[3] - r.boxed[1], c(action_bar::PAR_BOX));
-    blit(e.ink, r.label[0], r.label[1], e.w, e.h, c(action_bar::PAR_TEXT));
-    fill(r.track[0], r.track[1], r.track[2] - r.track[0], r.track[3] - r.track[1], c(action_bar::PAR_TRACK));
+    fill(r.boxed[0], r.boxed[1], r.boxed[2] - r.boxed[0], r.boxed[3] - r.boxed[1], c(colours.boxed));
+    blit(e.ink, r.label[0], r.label[1], e.w, e.h, c(colours.text));
+    fill(r.track[0], r.track[1], r.track[2] - r.track[0], r.track[3] - r.track[1], c(colours.track));
     let on = action_bar::par_fill_px(r.track[2] - r.track[0], fill_to);
     if on > 0 {
-        fill(r.track[0], r.track[1], on, r.track[3] - r.track[1], c(action_bar::PAR_FILL));
+        fill(r.track[0], r.track[1], on, r.track[3] - r.track[1], c(colours.fill));
     }
     end();
     true
@@ -947,23 +1114,30 @@ fn frameless_body(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Fac
     pen.dot(l + MARGIN + DOT / 2.0, T1 - CAP_L / 2.0, facts.health);
     let xt = l + TEXT_IN;
     let fit = Some(2.0 * COLUMN_HALF - (TEXT_IN - MARGIN));
-    pen.text(Role::L, &facts.operator, xt, T1, TextAlign::Left, TEXT, fit);
-    pen.text(Role::L, facts.roe, xt, T2, TextAlign::Left, TEXT, fit);
+    // The name and the class line are the boxed style's roles and tracking, the name fitted to its column
+    let (name_pick, name_shown) = pen.fitted_name(&facts.operator, layout.centre() - xt - PAD);
+    pen.draw_picked(name_pick, &name_shown, Role::P.track(), xt, T1, TextAlign::Left, TEXT);
+    pen.text(line_role(Line::Class), &facts.roe_line(), xt, T2, TextAlign::Left, TEXT, fit);
+    // The mission's rows; the kills row stands under the class line, with the name block
     let label_w = mission.iter().map(|(k, _)| pen.width(Role::L, k)).fold(0.0, f32::max);
-    for (i, (k, v)) in mission.iter().enumerate() {
-        let base = T3 + i as f32 * PITCH;
+    let labels: Vec<&str> = mission.iter().map(|(k, _)| k.as_str()).collect();
+    let rows = frameless_rows(&labels);
+    for ((k, v), &base) in mission.iter().zip(&rows.bases) {
         pen.text(Role::L, k, xt, base, TextAlign::Left, TEXT, None);
         pen.text(Role::L, v, xt + label_w + GROUP, base, TextAlign::Left, TEXT, None);
     }
     if let Some(o) = &facts.objective {
-        pen.text(Role::L, o.trim(), xt, T3 + mission.len() as f32 * PITCH, TextAlign::Left, TEXT, Some(OBJECTIVE_W));
+        pen.text(Role::L, o.trim(), xt, rows.objective, TextAlign::Left, TEXT, Some(OBJECTIVE_W));
     }
     // Top right: the teammates' dots (not the player's) and the order
     let (rx, ralign) = layout.right_text();
     if !facts.team.is_empty() {
         pen.dots(layout.right_dots_middle(facts.team.len()), T1 - CAP_L / 2.0, &facts.team);
     }
-    pen.text(Role::L, &facts.order, rx, T2, ralign, TEXT, Some(2.0 * COLUMN_HALF));
+    pen.text(line_role(Line::Order), &facts.order, rx, T2, ralign, TEXT, Some(2.0 * COLUMN_HALF));
+    if facts.snipers_hold {
+        pen.text(line_role(Line::Order), rogue_reborn::hud_modern::SNIPERS_HOLD_TEXT, rx, T2 + PITCH, ralign, TEXT, Some(2.0 * COLUMN_HALF));
+    }
     // Bottom right: the other teams, the first in the stack's top
     for (i, t) in shown.iter().enumerate() {
         other_team(pen, layout, t, shown.len() - 1 - i);
@@ -976,13 +1150,13 @@ fn frameless_body(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Fac
     // Bottom centre: a box only for an action, never the stance
     if let Some((id, mask, c)) = context_icon(art, facts) {
         let (cx, b) = (layout.centre(), STANCE);
-        let (x0, y0, x1, y1) = (pen.px(cx - b / 2.0), pen.px(B0 - b), pen.px(cx + b / 2.0), pen.px(B0));
+        let (x0, y0, x1, y1) = (pen.px(cx - b / 2.0), pen.px(layout.b0() - b), pen.px(cx + b / 2.0), pen.px(layout.b0()));
         let d = pen.d as i32;
         fill(x0 + d, y0 + d, x1 - x0 - 2 * d, y1 - y0 - 2 * d, BOX_FILL);
         for (x, y, bw, bh) in [(x0, y0, x1 - x0, d), (x0, y1 - d, x1 - x0, d), (x0, y0 + d, d, y1 - y0 - 2 * d), (x1 - d, y0 + d, d, y1 - y0 - 2 * d)] {
             fill(x, y, bw, bh, BOX_LINE);
         }
-        pen.picture_centred(&id, &mask, cx, B0 - b / 2.0, [STANCE_ICON, STANCE_ICON], [c, c, c, 1.0]);
+        pen.picture_centred(&id, &mask, cx, layout.b0() - b / 2.0, [STANCE_ICON, STANCE_ICON], [c, c, c, 1.0]);
     }
 }
 
@@ -998,14 +1172,46 @@ pub fn draw_modern_tags(w: i32, h: i32, layout: &ModernLayout, tags: &[([f32; 2]
     end();
 }
 
-/// Draws the dev readout, the lines top right under the order line: right-aligned on the margin
-pub fn draw_modern_dev(w: i32, h: i32, layout: &ModernLayout, lines: &[String], panels: bool, art: &ModernArt) {
+/// Draws the performance panel at the top right under the order line, right-aligned on the margin,
+/// on a dark backing: labels at the left, numbers right-aligned in fixed-width digits at a larger
+/// size, the notes after them
+pub fn draw_modern_dev(w: i32, h: i32, layout: &ModernLayout, rows: &[rogue_reborn::perf_panel::Row], panels: bool, below: f32, art: &ModernArt) {
+    use rogue_reborn::perf_panel::{cut_to, geometry, slots};
     begin(w, h);
     let pen = Pen::new(art, layout);
-    // Under the team box when there is one
-    let first = if panels { layout.mission_top() } else { T3 };
-    for (i, line) in lines.iter().enumerate() {
-        pen.text(Role::L, line, layout.right() - MARGIN, first + i as f32 * PITCH, TextAlign::Right, TEXT_DEV, None);
+    // Under the team box, or the small map under it, when there is one
+    let first = rogue_reborn::hud_modern::readout_first(layout, panels, below);
+    let room = rogue_reborn::hud_modern::readout_room(layout);
+    // The numbers are larger than the words
+    let big = rogue_reborn::hud_modern::pick(rogue_reborn::hud_modern::CAP_V, pen.s);
+    let words = |t: &str| pen.width(Role::L, t);
+    let numbers = |t: &str| pen.width_picked(big, t);
+    let gap = GROUP;
+    let geo = geometry(rows, &words, &numbers, &words, gap, room);
+    let right = layout.right() - MARGIN;
+    let left = right - geo.width;
+    let pad = GAP;
+    let top = first - CAP_L - pad;
+    let bottom = first + (rows.len() as f32 - 1.0) * PITCH + pad + 2.0;
+    let px = |u: f32| (u * pen.s).round() as i32;
+    fill(px(left - pad), px(top), px(right + pad) - px(left - pad), px(bottom) - px(top), rogue_reborn::perf_panel::BACK);
+    for (i, row) in rows.iter().enumerate() {
+        let base = first + i as f32 * PITCH;
+        pen.text(Role::L, row.label, left, base, TextAlign::Left, [rogue_reborn::perf_panel::LABEL[0], rogue_reborn::perf_panel::LABEL[1], rogue_reborn::perf_panel::LABEL[2], 1.0], None);
+        let ink = crate::hud::cue_ink(row.cue);
+        let ink = [ink[0], ink[1], ink[2], 1.0];
+        if row.numeric {
+            let (at, total) = slots(&row.value, &numbers);
+            for (c, dx) in at {
+                pen.draw_picked(big, &c.to_string(), 0.0, left + geo.num_edge - total + dx, base, TextAlign::Left, ink);
+            }
+        } else {
+            let value = cut_to(&row.value, geo.width - geo.value_x, &words);
+            pen.text(Role::L, &value, left + geo.value_x, base, TextAlign::Left, ink, None);
+        }
+        if let (Some(nx), false) = (geo.note_x, row.note.is_empty()) {
+            pen.text(Role::L, &row.note, left + nx, base, TextAlign::Left, if row.cue == rogue_reborn::perf_panel::Cue::Neutral { [rogue_reborn::perf_panel::LABEL[0], rogue_reborn::perf_panel::LABEL[1], rogue_reborn::perf_panel::LABEL[2], 1.0] } else { ink }, None);
+        }
     }
     end();
 }

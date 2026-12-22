@@ -12,6 +12,23 @@ const PAGE: i32 = 8;
 // Comes before the typed line, and before each submitted line in the output
 pub const MARK: &str = "] ";
 
+/// The system clipboard, as far as the console uses it. A machine with none gets nothing and keeps nothing.
+pub trait Clipboard {
+    fn text(&mut self) -> Option<String>;
+    fn set_text(&mut self, text: &str);
+}
+
+/// The clipboard keys the console answers to
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipKey {
+    /// Ctrl+V: the clipboard goes into the line
+    Paste,
+    /// Ctrl+C: the line goes to the clipboard
+    Copy,
+    /// Ctrl+Shift+C: the output goes to the clipboard
+    CopyLog,
+}
+
 #[derive(Default)]
 pub struct Prompt {
     open: bool,
@@ -64,6 +81,33 @@ impl Prompt {
             self.line.insert(self.cursor, ch);
             self.cursor += ch.len_utf8();
         }
+    }
+
+    // Puts pasted text in the line at the cursor. A paste of several lines enters each as typed and
+    // returns them, in order, to be run; a paste of one line stays in the line to be edited.
+    pub fn paste(&mut self, text: &str) -> Vec<String> {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', " ");
+        if !text.contains('\n') {
+            text.chars().for_each(|ch| self.typed(ch));
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        for part in text.lines() {
+            part.chars().for_each(|ch| self.typed(ch));
+            lines.extend(self.submit());
+        }
+        lines
+    }
+
+    // Answers a clipboard key. The lines it returns are run by the caller.
+    pub fn clip_key(&mut self, key: ClipKey, clipboard: &mut dyn Clipboard) -> Vec<String> {
+        match key {
+            ClipKey::Paste => return clipboard.text().map(|text| self.paste(&text)).unwrap_or_default(),
+            ClipKey::Copy if !self.line.is_empty() => clipboard.set_text(&self.line),
+            ClipKey::CopyLog if !self.output.is_empty() => clipboard.set_text(&self.output.iter().map(String::as_str).collect::<Vec<_>>().join("\n")),
+            ClipKey::Copy | ClipKey::CopyLog => {}
+        }
+        Vec::new()
     }
 
     // Edits the line or scrolls the output. Returns the line when Enter submits one.
@@ -300,5 +344,64 @@ mod tests {
         p.other_key();
         assert!(!p.skips_char());
         assert!(!p.is_open());
+    }
+
+    #[derive(Default)]
+    struct Fake(Option<String>);
+
+    impl Clipboard for Fake {
+        fn text(&mut self) -> Option<String> {
+            self.0.clone()
+        }
+        fn set_text(&mut self, text: &str) {
+            self.0 = Some(text.to_string());
+        }
+    }
+
+    #[test]
+    fn a_pasted_line_stays_in_the_line_at_the_cursor() {
+        let mut p = Prompt::default();
+        typed(&mut p, "fov ");
+        typed(&mut p, "!");
+        p.key(Input::LeftArrow);
+        let mut clip = Fake(Some("100".to_string()));
+        assert!(p.clip_key(ClipKey::Paste, &mut clip).is_empty());
+        assert_eq!((p.line(), p.cursor()), ("fov 100!", 7));
+    }
+
+    #[test]
+    fn pasted_lines_each_run_in_order() {
+        let mut p = Prompt::default();
+        let mut clip = Fake(Some("fov 100\r\nhandling modern\n\n\tbindlist\n".to_string()));
+        assert_eq!(p.clip_key(ClipKey::Paste, &mut clip), ["fov 100", "handling modern", " bindlist"]);
+        assert_eq!(p.line(), "");
+        assert_eq!(p.history, ["fov 100", "handling modern", " bindlist"]);
+        // Without a trailing newline the last line runs too
+        let mut clip = Fake(Some("fov 100\nhandling modern".to_string()));
+        assert_eq!(p.clip_key(ClipKey::Paste, &mut clip), ["fov 100", "handling modern"]);
+    }
+
+    #[test]
+    fn no_clipboard_text_pastes_nothing() {
+        let mut p = Prompt::default();
+        typed(&mut p, "a");
+        assert!(p.clip_key(ClipKey::Paste, &mut Fake(None)).is_empty());
+        assert_eq!(p.line(), "a");
+    }
+
+    #[test]
+    fn copy_takes_the_line_and_shift_copy_the_output() {
+        let mut p = Prompt::default();
+        let mut clip = Fake(None);
+        p.clip_key(ClipKey::Copy, &mut clip);
+        p.clip_key(ClipKey::CopyLog, &mut clip);
+        assert_eq!(clip.0, None, "an empty line or log leaves the clipboard alone");
+        typed(&mut p, "fov 100");
+        p.clip_key(ClipKey::Copy, &mut clip);
+        assert_eq!((clip.0.as_deref(), p.line()), (Some("fov 100"), "fov 100"));
+        p.print("one".to_string());
+        p.print("two".to_string());
+        p.clip_key(ClipKey::CopyLog, &mut clip);
+        assert_eq!(clip.0.as_deref(), Some("one\ntwo"));
     }
 }

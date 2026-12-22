@@ -55,6 +55,10 @@ pub struct DebugReport<'a> {
     pub hud: &'a [String],
     /// The game's latest log lines (shots, hits, doors, what terrorists turn to)
     pub log: &'a [String],
+    /// The rules in force and every saved setting's value (see `settinglog`)
+    pub settings: &'a [String],
+    /// The last second's frames and the last hitches in plain words, from `hitch`
+    pub frame_timing: &'a [String],
 }
 
 // The seconds since the epoch, to name dumps and clips by
@@ -62,12 +66,37 @@ pub fn stamp() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-// Write `<stem>.png` and `.txt` (by default debug/dump-<time>); returns the path without extension
-pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, stem: Option<String>) -> anyhow::Result<String> {
-    use std::fmt::Write as _;
+/// How long the line saying a dump was saved stays on screen, in seconds
+pub const DUMP_SAID: f32 = 3.0;
+
+/// The line that says where F2 saved its picture and notes
+pub fn dump_saved_line(stem: &str) -> String {
+    format!("Saved {stem}.png and .txt")
+}
+
+/// The saved line and the game time it stays until, for a dump taken at `now`
+pub fn dump_said(stem: &str, now: f32) -> (String, f32) {
+    (dump_saved_line(stem), now + DUMP_SAID)
+}
+
+/// The line still to show at `now`, if its time has not passed
+pub fn dump_line_shown(said: &Option<(String, f32)>, now: f32) -> Option<&str> {
+    said.as_ref().filter(|(_, until)| now < *until).map(|(line, _)| line.as_str())
+}
+
+/// Write `<stem>.png` and `<stem>.txt` (by default debug/dump-<time>); returns the path without
+/// extension. Every F2 writes its files here: the game's, the menus' and the later-map viewer's.
+pub fn write_dump_files(text: &str, rgb: &[u8], width: u32, height: u32, stem: Option<String>) -> anyhow::Result<String> {
     std::fs::create_dir_all("debug")?;
     let stem = stem.unwrap_or_else(|| format!("debug/dump-{}", stamp()));
     rogue_reborn::png::write_png(Path::new(&format!("{stem}.png")), width, height, rgb)?;
+    std::fs::write(format!("{stem}.txt"), text)?;
+    Ok(stem)
+}
+
+// Write `<stem>.png` and `.txt` (by default debug/dump-<time>); returns the path without extension
+pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, stem: Option<String>) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
 
     let rooms_at = |p: [f32; 3]| -> Vec<&str> {
         r.level.rooms.rooms.iter().filter(|room| room.contains(p, 50.0)).map(|room| room.section_name.as_str()).collect()
@@ -80,7 +109,13 @@ pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, st
     writeln!(t, "toggles: textured={} room_colors={} portals={} collisions={}", r.textured, r.room_debug, r.show_portals, r.show_collisions)?;
     writeln!(t, "sprite mode: {} ({})", r.sprite_mode, crate::SPRITE_MODES[r.sprite_mode % crate::SPRITE_MODES.len()])?;
     writeln!(t, "depth buffer: {} bits", r.depth_bits)?;
-    writeln!(t, "frame: {:.1} fps, {:.2} ms render", r.fps, r.render_ms)?;
+    for line in rogue_reborn::perf_panel::dump_head(r.fps, r.render_ms) {
+        writeln!(t, "{line}")?;
+    }
+    writeln!(t)?;
+    for line in r.frame_timing {
+        writeln!(t, "{line}")?;
+    }
     writeln!(t)?;
     writeln!(t, "eye (map space): {:.1}, {:.1}, {:.1}", r.eye[0], r.eye[1], r.eye[2])?;
     writeln!(t, "feet (map space): {:.1}, {:.1}, {:.1}", r.feet[0], r.feet[1], r.feet[2])?;
@@ -162,6 +197,7 @@ pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, st
             writeln!(t, "  {line}")?;
         }
     }
+    write!(t, "{}", crate::settinglog::dump_block(r.settings))?;
     if !r.log.is_empty() {
         writeln!(t, "\nlatest log:")?;
         for line in r.log {
@@ -170,6 +206,24 @@ pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, st
     }
     writeln!(t, "\nreproduce: {repro}")?;
     writeln!(t, "build: {}", option_env!("GIT_HASH").unwrap_or("unknown"))?;
-    std::fs::write(format!("{stem}.txt"), t)?;
-    Ok(stem)
+    write_dump_files(&t, rgb, width, height, stem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dump_says_where_it_was_saved() {
+        assert_eq!(dump_saved_line("debug/dump-17"), "Saved debug/dump-17.png and .txt");
+    }
+
+    #[test]
+    fn the_saved_line_stays_for_its_time_and_then_goes() {
+        let said = Some(dump_said("debug/dump-17", 10.0));
+        assert_eq!(dump_line_shown(&said, 10.0), Some("Saved debug/dump-17.png and .txt"));
+        assert_eq!(dump_line_shown(&said, 10.0 + DUMP_SAID - 0.01), Some("Saved debug/dump-17.png and .txt"));
+        assert_eq!(dump_line_shown(&said, 10.0 + DUMP_SAID), None);
+        assert_eq!(dump_line_shown(&None, 0.0), None);
+    }
 }

@@ -1,18 +1,22 @@
 id = "missions"
 feature = "Mission rules: objectives, hostages, mission types"
+judge = "none"
 
 # The campaign's first mission, Steel Wind (cl01), and one of each other kind. Each is played as a
 # game: the mission's own victory conditions decide how it ends, with MISSION COMPLETE or MISSION
 # FAILED and the objectives listed as met or failed. The seed is fixed, so the hostages are where
 # the steps say: the Staff member at the back of the building, the Ambassador upstairs. The
-# extraction zone is at the front. Walking into a hostage's reach takes them along; {key:use}
-# tells them to stay, and again to come.
+# extraction zone is at the front. A hostage goes with a team that is on the Escort rule (its
+# rules of engagement) and has them in sight; the use key does not touch them. The cards that
+# walk a hostage set the team to Escort first (three `order roe` steps).
 
 [[test]]
 id = "steel-wind-objective-line"
 rev = 2
 title = "Steel Wind shows its objective and the hostages"
 check = ["The top left has a small line: RESCUE THE AMBASSADOR", "HOSTAGES 0/2 and the TERRORISTS count show above it"]
+judge = "eyes"
+covers = ["src/mission.rs", "src/mission/steps.rs", "src/objectives.rs", "src/sim/rules.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -22,34 +26,38 @@ expect = ["hostages_total 2"]
 
 [[test]]
 id = "steel-wind-hostage-follows"
-rev = 4
+rev = 5
 title = "Walk a hostage to the extraction zone"
-check = ["You start by the Staff member: they follow you", "Walk them to the zone at the front: HOSTAGES 1/2", "Not done yet: the Ambassador is still to rescue too"]
+check = ["You start by the Staff member, team on ESCORT: they follow", "Walk them to the zone at the front: HOSTAGES 1/2", "Not done yet: the Ambassador is still to rescue too"]
+covers = ["src/mission.rs", "src/sim/rules.rs", "src/sim/nav.rs", "src/objectives.rs"]
 level = "cl01"
 mission = "cl01_hrc"
-team = 0
+team = 1
 seed = 1
 free_play = true
-steps = ["god on", "pos 26740,32767,33919 90", "wait 1"]
+steps = ["god on", "pos 26740,32767,33919 90", "order roe", "wait 1.2", "order roe", "wait 1.2", "order roe", "wait 1.2"]
 expect = ["hostages_out 1"]
 
 [[test]]
 id = "steel-wind-hostage-stays"
-rev = 2
-title = "Use tells a hostage to stay, and again to come"
-check = ["Staff member 2.5 m ahead: {key:use} tells them to stay", "Walk off and they stay; {key:use} facing them: they come"]
+rev = 3
+title = "A team on Escort takes the hostage it sees"
+check = ["Staff member 2.5 m ahead, team on ESCORT: they follow", "{key:use} facing them does nothing to them", "Take the team off ESCORT: they stay, with a line"]
+judge = "eyes"
+covers = ["src/mission.rs", "src/sim/rules.rs", "src/sim/nav.rs", "src/input.rs"]
 level = "cl01"
 mission = "cl01_hrc"
-team = 0
+team = 1
 seed = 1
 free_play = true
-steps = ["terrorists none", "god on", "hostage 26798,32767,33919", "pos 26548,32767,33919 270", "wait 1"]
+steps = ["terrorists none", "god on", "hostage 26798,32767,33919", "pos 26548,32767,33919 270", "order roe", "wait 1.2", "order roe", "wait 1.2", "order roe", "wait 1.2"]
 
 [[test]]
 id = "steel-wind-all-terrorists-down"
-rev = 2
-title = "Neutralise the last terrorist: mission complete"
-check = ["One terrorist stands 7 m ahead with his back to you", "Shoot him: the banner says MISSION COMPLETE"]
+rev = 3
+title = "Neutralise the last terrorist: mission successful"
+check = ["One terrorist stands 7 m ahead with his back to you", "Shoot him: the banner says MISSION SUCCESSFUL"]
+covers = ["src/mission.rs", "src/mission/steps.rs", "src/objectives.rs", "src/sim/rules.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -62,7 +70,10 @@ id = "steel-wind-hostage-killed"
 rev = 1
 title = "Kill a hostage: mission failed"
 check = ["Shoot a hostage: MISSION FAILED", "The rescue shows as failed, and why it was lost"]
+judge = "eyes"
+covers = ["src/mission.rs", "src/mission/steps.rs", "src/objectives.rs", "src/sim/rules.rs"]
 level = "cl01"
+steps = ["god on", "pos 26548,32767,33919 270", "look 26798,32900,33919", "wait 0.5"]
 mission = "cl01_hrc"
 team = 0
 seed = 1
@@ -74,6 +85,7 @@ id = "terrorist-hunt-twelve"
 rev = 2
 title = "Terrorist hunt: twelve terrorists, random places"
 check = ["TERRORISTS 12/12 shows", "They stand in other places each seed; down them to win"]
+covers = ["src/sim/rules.rs", "src/mission.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_tht"
 terrorists = 12
@@ -87,6 +99,7 @@ id = "terrorist-hunt-thirty"
 rev = 2
 title = "Terrorist hunt: the most, thirty"
 check = ["TERRORISTS 30/30 shows", "They are spread over the level, none beside your start"]
+covers = ["src/sim/rules.rs", "src/mission.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_tht"
 terrorists = 30
@@ -100,6 +113,7 @@ id = "lone-wolf-extraction"
 rev = 1
 title = "Lone wolf: alone, reach the extraction zone"
 check = ["No teammates with you, and a level of terrorists", "At the extraction zone the banner says MISSION COMPLETE"]
+covers = ["src/sim/rules.rs", "src/mission.rs", "src/objectives.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_lwf"
 terrorists = 20
@@ -110,39 +124,50 @@ expect = ["mission complete within 8"]
 
 [[test]]
 id = "recon-unseen"
-rev = 1
+rev = 2
 title = "Recon: seen or a kill fails the mission"
 check = ["Stay out of sight to do the job and reach the zone", "A terrorist seeing you, or a kill, fails it: AVOID DETECTION"]
+judge = "eyes"
+covers = ["src/mission.rs", "src/mission/steps.rs", "src/objectives.rs", "src/sim/rules.rs"]
 level = "bt02"
+steps = ["god on", "pos 30900,32767,32753 270", "look 31063,32898,32753", "wait 0.5"]
 mission = "bt02_rcn"
-team = 3
+team = 0
 free_play = true
 
 [[test]]
 id = "defend-informant"
-rev = 1
+rev = 2
 title = "Defend: keep the informant alive"
 check = ["Kill the terrorists, informant alive: MISSION COMPLETE", "If the informant dies it fails"]
+judge = "eyes"
+covers = ["src/mission.rs", "src/mission/steps.rs", "src/objectives.rs", "src/sim/rules.rs"]
 level = "bt08"
+steps = ["god on", "pos 36001,32624,35210 180", "last-terrorist 36251,32624,35210 90", "look 36001,32700,34960", "wait 0.5"]
 mission = "bt08_def"
-team = 3
+team = 0
 free_play = true
 
 [[test]]
 id = "assault-objects"
-rev = 1
+rev = 3
 title = "Assault with objects to plant on and disarm"
 check = ["The objective line says what to do, as PLACE EXPLOSIVES", "Killing every terrorist also completes it"]
+judge = "eyes"
+covers = ["src/mission.rs", "src/mission/steps.rs", "src/objectives.rs", "src/sim/rules.rs"]
 level = "rm13"
 mission = "rm13"
-team = 3
+team = 0
 free_play = true
+steps = ["god on", "pos 30356,34200,27900 0", "last-terrorist 30156,34200,27900 270", "look 30356,34064,28108", "wait 0.5"]
 
 [[test]]
 id = "training-hostage-shot"
 rev = 1
 title = "Training: shoot the hostage with terrorists left"
 check = ["Fire at the hostage on the second floor: MISSION FAILED", "The failure says the hostage was killed"]
+judge = "eyes"
+covers = ["src/mission.rs", "src/mission/steps.rs", "src/objectives.rs", "src/sim/rules.rs"]
 level = "killhouse_2story"
 mission = "m00_hr_twostory_3"
 team = 0
@@ -156,6 +181,8 @@ id = "training-hostage-after-win"
 rev = 2
 title = "Training: last terrorist down, play ends"
 check = ["Last terrorist falls: MISSION COMPLETE and play stops", "Shots at the hostage after it do nothing; it stays COMPLETE"]
+judge = "eyes"
+covers = ["src/mission.rs", "src/mission/steps.rs", "src/objectives.rs", "src/sim/rules.rs"]
 level = "killhouse_2story"
 mission = "m00_hr_twostory_3"
 team = 0

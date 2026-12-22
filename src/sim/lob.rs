@@ -1,6 +1,6 @@
 //! Working out a throw: how hard, and at what angle, a grenade must leave a terrorist's hand to
 //! go off near a place. The flight is `grenade::Grenade`'s, so the walls and the bounces are
-//! the real ones; the choice of throw is ours (the original's executable gives no throw).
+//! the real ones; the choice of throw is ours (the original gives no throw).
 
 use crate::collision::CollisionWorld;
 use crate::grenade::{self, Grenade};

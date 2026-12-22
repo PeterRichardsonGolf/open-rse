@@ -45,6 +45,7 @@ fn the_regression_scenes_still_hold() {
             let out = Command::new(env!("CARGO_BIN_EXE_rr"))
                 .args(["--testrun", &file.display().to_string(), "--testrun-check", &list.id, &test.id])
                 .env("XDG_DATA_HOME", scratch.path())
+                .env("XDG_CACHE_HOME", scratch.path().join("cache"))
                 .output()
                 .expect("rr starts");
             let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

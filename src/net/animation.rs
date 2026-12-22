@@ -54,6 +54,11 @@ impl Animators {
         self.players.remove(&slot);
     }
 
+    /// Whether no player's animation is remembered
+    pub fn is_empty(&self) -> bool {
+        self.players.is_empty()
+    }
+
     /// Advance a player's animation by `dt` seconds, given where they are seen now and where they
     /// face (`yaw`, degrees, as a camera's). `frames` says how long each movement's animation is,
     /// `speed_scale` how fast players move compared to normal and `anim_pace` how fast the animation

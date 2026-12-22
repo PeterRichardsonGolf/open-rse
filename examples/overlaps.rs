@@ -484,7 +484,7 @@ impl Game {
                 let d = sub(p, eye);
                 [dot(d, f.right) * f.scale[0], dot(d, f.up) * f.scale[1], 0.0, dot(d, f.forward)]
             };
-            self.visibility.rect_plan(level, &starts, &body, eye, &self.blocked, &clip)
+            self.visibility.walk(&starts, eye, &clip, [1000.0, 1000.0])
         }).collect();
         Some(Seer { eye, starts, faces, plans })
     }
@@ -529,19 +529,6 @@ impl Game {
             let r = rr.rect;
             if at[0] < r[0] || at[0] > r[2] || at[1] < r[1] || at[1] > r[3] {
                 continue;
-            }
-            // The doorway wipes, before the room is drawn
-            for &(p, plan) in &rr.doorways {
-                let Some((through, _)) = depth else { break };
-                let Some(opening) = crosses_polygon(eye, dir, self.visibility.polygon(p)) else { continue };
-                if opening >= through {
-                    continue;
-                }
-                let s = [eye[0] + dir[0] * through, eye[1] + dir[1] * through, eye[2] + dir[2] * through];
-                let height = self.visibility.height(rr.room).map_or([f32::MIN, f32::MAX], |h| [h[0] - 0.25, h[1] - 1.0]);
-                if s[0] >= plan[0] && s[0] <= plan[2] && s[2] >= plan[1] && s[2] <= plan[3] && s[1] >= height[0] && s[1] <= height[1] {
-                    depth = None;
-                }
             }
             draw(rr.room, &mut depth);
         }
@@ -642,7 +629,7 @@ fn report(name: &str, level: &map::Map, opts: &Options) {
         println!("starts {:?}", seer.as_ref().map(|s| s.starts.clone()));
         if let Some(seer) = seer {
             for (f, plan) in seer.plans.iter().enumerate() {
-                println!("face {f}: {:?}", plan.iter().map(|r| (r.room, r.rect.map(|x| (x * 100.0).round() / 100.0), r.doorways.len())).collect::<Vec<_>>());
+                println!("face {f}: {:?}", plan.iter().map(|r| (r.room, r.rect.map(|x| (x * 100.0).round() / 100.0), r.depth)).collect::<Vec<_>>());
             }
             for c in &crossings {
                 let (s, t) = (&scene.tris[c.s], &scene.tris[c.t]);

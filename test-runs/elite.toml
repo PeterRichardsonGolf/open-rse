@@ -1,0 +1,36 @@
+id = "elite"
+feature = "Elite operatives"
+judge = "eyes"
+
+# The elite teammates (`rainbow_ai elite`), staged on rm05 in the drainage ditch (see grenades.toml):
+# you at 42060,31967,37700 facing down it (yaw 180), one teammate 2.4 m ahead of you at 42060,31967,37460, and
+# terrorists ahead with their backs to you (yaw 180). Each card turns the setting on itself. Judge them
+# on a frame sequence (rr --testrun-check elite ID --clip DIR --clip-every 0.1).
+
+[[test]]
+id = "fire-drill"
+rev = 1
+title = "A teammate fires two to the chest, one to the head"
+check = ["Quick single shots, never a spray", "Two, then one a beat later, then he waits and starts again"]
+covers = ["src/sim/brain/fire.rs", "src/sim/squad/elite/engage.rs"]
+level = "rm05"
+team = 1
+steps = ["terrorists none", "console rainbow_ai elite", "pos 42060,31967,37700 180", "team 1", "wait 1", "member 1 42060,31967,37460", "terrorist 42060,31967,35950 180 idle", "terrorist 42000,31967,35300 180 idle", "god on", "wait 8"]
+
+[[test]]
+id = "single-by-default"
+rev = 1
+title = "His gun is on single shots unless the moment calls"
+check = ["At 15 m with nothing sudden he fires single shots", "No bursts and no full auto here"]
+covers = ["src/sim/brain/fire.rs", "src/sim/squad/elite/act.rs"]
+same_scene = "fire-drill"
+
+[[test]]
+id = "close-surprise-burst"
+rev = 1
+title = "A close surprise gets a burst, then single shots"
+check = ["The terrorist is 4 m away and unseen until now", "He fires a burst first, and then single shots"]
+covers = ["src/sim/brain/fire.rs", "src/sim/squad/elite/engage.rs"]
+level = "rm05"
+team = 1
+steps = ["terrorists none", "console rainbow_ai elite", "pos 42060,31967,37700 180", "team 1", "wait 1", "member 1 42060,31967,37460", "terrorist 42100,31967,37000 180 idle", "god on", "wait 6"]

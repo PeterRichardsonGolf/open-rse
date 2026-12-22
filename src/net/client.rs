@@ -45,6 +45,8 @@ pub struct Frame {
     pub time: f32,
     pub players: Vec<Seen>,
     pub npcs: Vec<(V3, f32)>,
+    /// The leg clip each character plays (`Npc::legs`), as the snapshot had it
+    pub legs: Vec<Option<&'static str>>,
     pub grenades: Vec<Flying>,
 }
 
@@ -89,6 +91,8 @@ pub struct Client {
     server: Addr,
     token: u32,
     build: String,
+    /// Reads the messages of the protocol before the fire mode was sent too (`accept_old_protocol`)
+    old_protocol: bool,
     pub status: Status,
     setup: Option<Setup>,
     slot: usize,
@@ -164,7 +168,7 @@ pub struct Client {
 impl Client {
     pub fn new(server: Addr, token: u32, build: &str) -> Client {
         Client {
-            server, token, build: build.to_string(), status: Status::Connecting, setup: None, slot: 0, seq: 1,
+            server, token, build: build.to_string(), old_protocol: false, status: Status::Connecting, setup: None, slot: 0, seq: 1,
             recent: VecDeque::new(), pending: VecDeque::new(), last_snapshot: 0, event_seen: 0, heard: 0.0,
             asked: f64::NEG_INFINITY, correction: 0.0, snapshots: 0,
             history: VecDeque::new(), received: VecDeque::new(), parts: Parts::default(), wish: None, view_delay: VIEW_DELAY, frames: 0, starved: 0, tape: None, arrived: 0.0, view_tick: None, view_at: 0.0,
@@ -184,6 +188,11 @@ impl Client {
             lobby_seq: 0,
             lobby_sent: f64::NEG_INFINITY,
         }
+    }
+
+    /// Reads the messages of the protocol before the fire mode was sent, as a replay of a client tape of format 9 or 10 must
+    pub fn accept_old_protocol(&mut self) {
+        self.old_protocol = true;
     }
 
     /// Join with this host key (see `ToServer::Connect`)
@@ -294,13 +303,13 @@ impl Client {
                 tape.push(bytes.clone());
             }
             let received = &self.received;
-            let Ok(msg) = ToClient::decode_with(&bytes, &|tick| received.iter().find(|s| s.tick == tick)) else { continue };
+            let Ok(msg) = ToClient::decode_old_with(&bytes, &|tick| received.iter().find(|s| s.tick == tick), self.old_protocol) else { continue };
             // A message in parts is read once the last of them comes
             let msg = match msg {
                 ToClient::Part { tick, index, count, bytes } => {
                     let Some(whole) = self.parts.add(tick, index, count, bytes) else { continue };
                     let received = &self.received;
-                    let Ok(msg) = ToClient::decode_with(&whole, &|tick| received.iter().find(|s| s.tick == tick)) else { continue };
+                    let Ok(msg) = ToClient::decode_old_with(&whole, &|tick| received.iter().find(|s| s.tick == tick), self.old_protocol) else { continue };
                     msg
                 }
                 msg => msg,
@@ -423,6 +432,7 @@ impl Client {
                 slot: p.slot as usize, feet: p.pos, look: p.look, dead: p.respawn_at, crouched: p.crouched, peek: p.peek, joined: p.joined,
             }).collect(),
             npcs: snap.npcs.iter().map(|n| (n.pos, n.yaw)).collect(),
+            legs: snap.npcs.iter().map(|n| n.legs).collect(),
             grenades: snap.thrown.iter().map(|t| (t.owner, t.pos, t.spin, t.kind)).collect(),
         }));
         while self.history.len() > HISTORY {
@@ -537,6 +547,9 @@ fn blend(history: &VecDeque<(u32, Frame)>, t: f64) -> Frame {
         b.npcs.clone()
     };
 
+    // A leg clip is as it was until the later snapshot, as a crouch is
+    let legs = if a.npcs.len() == b.npcs.len() && f < 1.0 { a.legs.clone() } else { b.legs.clone() };
+
     // A grenade is the same one in both if it is the same thrower's first, second, and so on
     let nth = |list: &[Flying], owner: u8, n: usize| list.iter().filter(|g| g.0 == owner).nth(n).copied();
     let mut counted = [0usize; 256];
@@ -548,7 +561,7 @@ fn blend(history: &VecDeque<(u32, Frame)>, t: f64) -> Frame {
             None => (owner, pos, spin, kind),
         }
     }).collect();
-    Frame { time: a.time + (b.time - a.time) * f, players, npcs, grenades }
+    Frame { time: a.time + (b.time - a.time) * f, players, npcs, legs, grenades }
 }
 
 fn distance(a: V3, b: V3) -> f32 {
@@ -575,6 +588,7 @@ mod tests {
             time: t as f32 * TICK,
             players: vec![seen(1, [x, 0.0, 0.0], yaw, None)],
             npcs: vec![([x, 0.0, 0.0], yaw as f32)],
+            legs: vec![None],
             grenades: vec![(2, [x, 1.0, 0.0], x * 10.0, 1)],
         })).collect()
     }
@@ -632,6 +646,17 @@ mod tests {
         // One leaning back, or the other way, is not blended into
         h[2].1.players[0].peek = Some(Peek { returning: true, ..lean(8.0).unwrap() });
         assert_eq!(blend(&h, 13.0).players[0].peek, lean(4.0));
+    }
+
+    #[test]
+    fn a_characters_leg_clip_is_the_one_of_the_displayed_moment() {
+        let mut h = history(&[(10, 0.0, 0), (12, 2.0, 100)]);
+        h[0].1.legs = vec![Some("rmu_wk0")];
+        h[1].1.legs = vec![Some("rmu_wk2")];
+        assert_eq!(blend(&h, 10.0).legs, [Some("rmu_wk0")]);
+        assert_eq!(blend(&h, 11.0).legs, [Some("rmu_wk0")], "as it was until the later snapshot");
+        assert_eq!(blend(&h, 12.0).legs, [Some("rmu_wk2")]);
+        assert_eq!(blend(&h, 99.0).legs, [Some("rmu_wk2")]);
     }
 
     #[test]

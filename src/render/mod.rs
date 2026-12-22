@@ -9,7 +9,10 @@ pub mod level;
 pub mod seen;
 pub mod shadows;
 pub mod sky;
+pub mod tactical;
 #[cfg(feature = "viewmodel")]
 pub mod view_model;
+pub mod footprints;
+pub mod weather;
 pub mod window;
 pub mod world;

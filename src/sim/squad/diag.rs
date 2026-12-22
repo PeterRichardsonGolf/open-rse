@@ -83,12 +83,15 @@ fn build(name: &str) -> Option<(Sim, Vec<V3>, String)> {
     if !Path::new(&map).exists() || !Path::new(model).exists() {
         return None;
     }
-    let mission = crate::mission::find(Path::new(&map), crate::mission::Difficulty::Medium)?;
-    let setup = crate::net::proto::Setup { map: map.clone(), model: model.to_string(), mission: Some(mission.display().to_string()), respawn: false, ..crate::net::lab::demo_setup() };
+    // A level with no mission file of its own (EP06) is built bare
+    let mission = crate::mission::find(Path::new(&map), crate::mission::Difficulty::Medium);
+    let setup = crate::net::proto::Setup { map: map.clone(), model: model.to_string(), mission: mission.map(|m| m.display().to_string()), respawn: false, ..crate::net::lab::demo_setup() };
     let mut sim = crate::net::setup::build_sim(&setup).ok()?;
     sim.god = false;
     let spawns = crate::levels::find_mission_spawns(Path::new(&map));
-    let p = *spawns.first()?;
+    // A level with no spawn of its own is started at `START` (feet, x,y,z)
+    let start = std::env::var("START").ok().and_then(|v| <[f32; 3]>::try_from(v.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<f32>>()).ok());
+    let p = spawns.first().copied().or(start)?;
     let floor = sim.world.ground_at(p[0], p[2], p[1] + 100.0).unwrap_or(p[1]);
     assert_eq!(sim.add_player([p[0], floor, p[2]]), Some(HUMAN));
     Some((sim, spawns, map))
@@ -566,7 +569,7 @@ fn terrorist_hits_through_walls() {
 
 /// Where on a level the room-limited sight test lets a line through that a bullet would not get
 /// along: eye spots on a lattice round `AT` (feet, x,y,z) toward the point `TO`, `REACH` out and
-/// `STEP` apart.
+/// `STEP` apart. `SIGHT=0` leaves the bullet rule of sight (`Sim::bullet_sight`) off.
 #[test]
 #[ignore = "manual: where the room-limited sight test and a bullet disagree"]
 fn sight_against_bullet() {
@@ -580,7 +583,9 @@ fn sight_against_bullet() {
     let to = pt(env("TO", "25646,33742,33314"));
     let reach: f32 = env("REACH", "2500").parse().unwrap();
     let step: f32 = env("STEP", "80").parse().unwrap();
-    let Some((sim, _, _)) = build(&level) else { println!("skipped"); return };
+    let Some((mut sim, _, _)) = build(&level) else { println!("skipped"); return };
+    // `SIGHT=0` plays the sight without the bullet rule, as it was
+    sim.bullet_sight = env("SIGHT", "1") == "1";
     let (mut n, mut leaks) = (0, 0);
     let mut x = -reach;
     while x <= reach {
@@ -596,7 +601,9 @@ fn sight_against_bullet() {
                     if legacy >= d - 30.0 && bullet < d - 30.0 {
                         leaks += 1;
                         if leaks <= 8 {
-                            println!("LEAK eye {:.0},{:.0},{:.0} dist {d:.0} bullet stops at {bullet:.0}", eye[0], eye[1], eye[2]);
+                            let dir = sub(to, eye).map(|c| c / d);
+                            let stop = sim.world.shot_hit(eye, dir, d).map(|h| (h.material, h.room));
+                            println!("LEAK eye {:.0},{:.0},{:.0} dist {d:.0} bullet stops at {bullet:.0} on {stop:?}", eye[0], eye[1], eye[2]);
                         }
                     }
                 }
@@ -605,5 +612,56 @@ fn sight_against_bullet() {
         }
         x += step;
     }
-    println!("SIGHTVS {level} spots {n} leaks {leaks}");
+    println!("SIGHTVS {level} rule {} spots {n} leaks {leaks}", sim.bullet_sight);
+}
+
+/// A mission played in watch mode for `SECS` seconds (default 30) with the sight rule as `SIGHT` says (`1`, the default, or
+/// `0`), and what the squad's bullets did: how many were fired, how many stopped within `NEAR` units (default 600) of the
+/// eye at a face, and how many struck a terrorist. `MISSION` names the file (default MP_BT05_THT.THT), `SEED` the seed.
+#[test]
+#[ignore = "manual: the squad's shots into props in a watch run"]
+fn watch_shots_into_props() {
+    use crate::eventlog::Actor;
+    use crate::sim::fightlog::FightEvent;
+    let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let (file, secs, near): (String, f32, f32) = (env("MISSION", "MP_BT05_THT.THT"), env("SECS", "30").parse().unwrap(), env("NEAR", "600").parse().unwrap());
+    let (seed, sight): (u64, bool) = (env("SEED", "1").parse().unwrap(), env("SIGHT", "1") == "1");
+    let m = crate::score::Mission { label: file.clone(), file: file.into() };
+    let Ok(mut game) = crate::score::mission_game_with(&m, seed, crate::score::Ai::Elite, crate::score::elite_switches("", false).unwrap_or_default()) else { println!("skipped"); return };
+    game.sim.bullet_sight = sight;
+    // `PLACE` names a file of lines `p3 x y z` and `n10 x y z` (a roster's places), to put those men and terrorists there
+    if let Ok(text) = std::fs::read_to_string(env("PLACE", "")) {
+        for line in text.lines() {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            let (Some(kind), Ok(k)) = (w.first().and_then(|w| w.chars().next()), w.first().map_or("", |w| &w[1..]).parse::<usize>()) else { continue };
+            let nums: Vec<f32> = w.iter().skip(1).filter_map(|v| v.parse().ok()).collect();
+            let &[x, y, z] = &nums[..] else { continue };
+            let at = [x, y, z];
+            match kind {
+                'p' if k < game.sim.players.len() && game.sim.players[k].active => game.sim.players[k].player = Player::new(at),
+                'n' if k < game.sim.npcs.len() => (game.sim.npcs[k].pos, game.sim.npcs[k].floor) = (at, at[1]),
+                _ => {}
+            }
+        }
+    }
+    let me = game.slot;
+    assert!(game.squad.observe(&mut game.sim, me).is_some(), "watch mode starts");
+    let played = crate::score::play_watched(game, secs, true, &mut |_, _| {});
+    let (mut shots, mut short, mut hits, mut kills) = (0, 0, 0, 0);
+    for e in &played.log.events {
+        match e {
+            FightEvent::Shot { shooter: Actor::Player(_), eye, line, .. } => {
+                shots += 1;
+                if line.as_ref().and_then(|l| l.end).is_some_and(|end| dist3(*eye, end) < near) {
+                    short += 1;
+                }
+            }
+            FightEvent::Hit { shooter: Actor::Player(_), victim: Actor::Npc(_), result, .. } => {
+                hits += 1;
+                kills += (result == "Killed") as u32;
+            }
+            _ => {}
+        }
+    }
+    println!("WATCH sight {sight} seed {seed} {secs}s: outcome {}, squad shots {shots}, stopped within {near} of the eye {short}, hits on terrorists {hits}, kills {kills}, operatives dead {}", played.outcome, played.deaths.len());
 }

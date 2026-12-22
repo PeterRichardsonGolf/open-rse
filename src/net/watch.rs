@@ -219,10 +219,10 @@ impl Watch {
             let (yaw, pitch) = Input { yaw: s.look.0, pitch: s.look.1, ..Input::default() }.look();
             self.last = Some((Pose { eye, yaw, pitch }, s.slot, s.feet));
         }
-        let (eyes, ..) = self.last?;
+        let (eyes, _, feet) = self.last?;
         Some(match self.mode {
             WatchMode::Eyes => eyes,
-            WatchMode::Behind => behind(cx.sim, eyes, BEHIND, RISE, 0.0),
+            WatchMode::Behind => behind(cx.sim, eyes, BEHIND, RISE, 0.0, &cx.sim.standing_rooms(feet, None).0),
         })
     }
 }
@@ -230,8 +230,10 @@ impl Watch {
 /// Places the camera `distance` behind the eye and `rise` above that point. Adds `orbit` degrees to
 /// the yaw before computing the desired position. Traces the central ray and four rays offset by
 /// `SPREAD`, then stops `CLEARANCE` short of the nearest hit. This approximates a camera volume to
-/// reduce near-plane clipping.
-pub fn behind(sim: &Sim, from: Pose, distance: f32, rise: f32, orbit: f32) -> Pose {
+/// reduce near-plane clipping. The faces of `rooms`, the rooms the one watched stands in, stop it
+/// too, wherever the eyes are: it stays in the player's room, as the original keeps it, and the
+/// view is drawn from that room.
+pub fn behind(sim: &Sim, from: Pose, distance: f32, rise: f32, orbit: f32, rooms: &[u32]) -> Pose {
     let yaw = from.yaw + orbit;
     let (y, p) = (yaw.to_radians(), from.pitch.to_radians());
     // Along the look, in map space
@@ -250,10 +252,105 @@ pub fn behind(sim: &Sim, from: Pose, distance: f32, rise: f32, orbit: f32) -> Po
     let reach = offsets.iter().map(|o| {
         let a = [0, 1, 2].map(|k| e[k] + o[k] * SPREAD);
         let b = [0, 1, 2].map(|k| a[k] + line[k] * beyond);
-        sim.line_reach(a, b)
+        sim.camera_reach(a, b, rooms)
     }).fold(f32::INFINITY, f32::min);
     let go = (reach - CLEARANCE).clamp(0.0, length) / length;
     Pose { eye: [0, 1, 2].map(|k| e[k] + line[k] * go), yaw, pitch: from.pitch }
+}
+
+/// The original's third-person camera, as its own view places it: from the head, 200 back and
+/// 100 (plus the rise) up, turned by the aim (heading and pitch); a ray from the head toward that place
+/// against the whole level stops it 35 units in front of what it meets. It looks at a point 100
+/// ahead of the head and 50 up.
+pub const THIRD_BACK: f32 = 200.0;
+pub const THIRD_UP: f32 = 100.0;
+pub const THIRD_AHEAD: f32 = 100.0;
+pub const THIRD_LOOK_UP: f32 = 50.0;
+pub const THIRD_STOP: f32 = 35.0;
+/// The rise: when the camera is pulled in, it climbs up to 50 over the man, by 0.002 of the
+/// difference of the squared horizontal lengths, moving 5% of the way each frame
+pub const THIRD_RISE_MOST: f32 = 50.0;
+pub const THIRD_RISE_SCALE: f32 = 0.002;
+pub const THIRD_RISE_RATE: f32 = 0.05;
+
+/// The way the aim points, from the heading and pitch (degrees)
+pub fn aim_vector(yaw: f32, pitch: f32) -> V3 {
+    let (y, p) = (yaw.to_radians(), pitch.to_radians());
+    [-y.sin() * p.cos(), p.sin(), y.cos() * p.cos()]
+}
+
+/// `v` turned by the shortest arc that takes the fixed world axis +z onto `aim`: the turn the
+/// original gives the camera's offset and look-ahead. With the aim straight back along -z the arc
+/// is a half turn round the up axis.
+pub fn turned_by_aim(aim: V3, v: V3) -> V3 {
+    let sin = (aim[0] * aim[0] + aim[1] * aim[1]).sqrt();
+    if sin < 0.0001 {
+        return if aim[2] > 0.0 { v } else { [-v[0], v[1], -v[2]] };
+    }
+    let cos = aim[2].clamp(-1.0, 1.0);
+    // The axis is +z x aim, unit length
+    let k = [-aim[1] / sin, aim[0] / sin, 0.0];
+    let kv = k[0] * v[0] + k[1] * v[1];
+    let cross = [k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]];
+    [0, 1, 2].map(|i| v[i] * cos + cross[i] * sin + k[i] * kv * (1.0 - cos))
+}
+
+/// Where the camera wants to be and what it looks at, from the head, the aim and the rise: the
+/// offset (0, 100, -`back`) and the look-ahead (0, 0, 100) turned by the aim, then the rise and the
+/// look's lift added straight up
+pub fn third_person_want(head: V3, yaw: f32, pitch: f32, back: f32, rise: f32) -> (V3, V3) {
+    let aim = aim_vector(yaw, pitch);
+    let offset = turned_by_aim(aim, [0.0, THIRD_UP, -back]);
+    let ahead = turned_by_aim(aim, [0.0, 0.0, THIRD_AHEAD]);
+    let want = [head[0] + offset[0], head[1] + offset[1] + rise, head[2] + offset[2]];
+    let look = [head[0] + ahead[0], head[1] + ahead[1] + THIRD_LOOK_UP, head[2] + ahead[2]];
+    (want, look)
+}
+
+/// The least the view's way to the look point may run along the aim's heading, in units, and the
+/// run below which its sideways part is given up for the aim's own heading: a camera that would
+/// sit level with or past the look point (looking steeply down) keeps looking the way the man
+/// faces instead of swinging round to the other side
+const LOOK_FORWARD_LEAST: f32 = 1.0;
+const LOOK_FOLLOW: f32 = 10.0;
+
+/// The pose at `eye` looking at `look`, the level horizon kept, the heading never turned more than
+/// a right angle from the aim's `yaw`
+pub fn look_pose(eye: V3, look: V3, yaw: f32) -> Pose {
+    let v = [look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]];
+    let facing = [-yaw.to_radians().sin(), yaw.to_radians().cos()];
+    let along = v[0] * facing[0] + v[2] * facing[1];
+    let side = [v[0] - facing[0] * along, v[2] - facing[1] * along];
+    let keep = (along / LOOK_FOLLOW).clamp(0.0, 1.0);
+    let run = along.max(LOOK_FORWARD_LEAST);
+    let h = [facing[0] * run + side[0] * keep, facing[1] * run + side[1] * keep];
+    Pose { eye, yaw: (-h[0]).atan2(h[1]).to_degrees(), pitch: v[1].atan2((h[0] * h[0] + h[1] * h[1]).sqrt()).to_degrees() }
+}
+
+/// The camera's pose from the head `head`, the heading `yaw` (degrees) and the rise now, `back`
+/// units back; and the rise it is going toward
+pub fn third_person(sim: &Sim, head: V3, yaw: f32, pitch: f32, back: f32, rise: f32) -> (Pose, f32) {
+    let (want, look) = third_person_want(head, yaw, pitch, back, rise);
+    let line = [want[0] - head[0], want[1] - head[1], want[2] - head[2]];
+    let length = (line[0] * line[0] + line[1] * line[1] + line[2] * line[2]).sqrt();
+    let eye = if length < 1e-3 {
+        head
+    } else {
+        let dir = line.map(|v| v / length);
+        match sim.world.raycast(head, dir, length) {
+            Some(hit) => [0, 1, 2].map(|k| head[k] + dir[k] * (hit - THIRD_STOP).max(0.0)),
+            None => want,
+        }
+    };
+    let pose = look_pose(eye, look, yaw);
+    let horizontal = |a: V3, b: V3| (a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2);
+    let target = ((horizontal(look, want) - horizontal(look, eye)) * THIRD_RISE_SCALE).clamp(0.0, THIRD_RISE_MOST);
+    (pose, target)
+}
+
+/// One frame of the rise going toward `target`
+pub fn third_person_rise(rise: f32, target: f32) -> f32 {
+    rise + (target - rise) * THIRD_RISE_RATE
 }
 
 #[cfg(test)]
@@ -274,7 +371,7 @@ mod tests {
             sim.players[i].side = team.then_some(side);
         }
         sim.players[0].respawn_at = Some(10.0);
-        sim.players[0].hit = Some(Struck { motion: "thdu_1", start: 0.0 });
+        sim.players[0].hit = Some(Struck { motion: "thdu_1", start: 0.0, zone: 0 });
         sim
     }
 
@@ -479,11 +576,82 @@ mod tests {
     }
 
     #[test]
+    fn the_third_person_camera_is_the_originals_and_stops_35_short_of_a_wall_then_rises() {
+        let sim = build_sim(&demo_setup()).unwrap();
+        // In the open: 200 back, 100 up, looking at 100 ahead and 50 up; no rise wanted
+        let (cam, target) = third_person(&sim, [0.0, 165.0, 0.0], 0.0, 0.0, THIRD_BACK, 0.0);
+        assert!((cam.eye[0]).abs() < 0.01 && (cam.eye[1] - 265.0).abs() < 0.01 && (cam.eye[2] + 200.0).abs() < 0.01, "{:?}", cam.eye);
+        assert!(cam.yaw.abs() < 0.01 && (cam.pitch - (-50.0f32).atan2(300.0).to_degrees()).abs() < 0.01, "{cam:?}");
+        assert_eq!(target, 0.0);
+        // A wall right behind: the camera is 35 in front of it along the ray, and the rise goes up
+        let (cam, target) = third_person(&sim, [0.0, 165.0, -450.0], 0.0, 0.0, THIRD_BACK, 0.0);
+        assert!(inside(cam.eye) >= THIRD_STOP * 0.4, "the camera at {:?} is {} inside", cam.eye, inside(cam.eye));
+        assert!(cam.eye[2] > -650.0 && target > 0.0 && target <= THIRD_RISE_MOST, "{:?} {target}", cam.eye);
+        // Looking up or down swings the camera round the head with the look, as in first person
+        let level = third_person(&sim, [0.0, 165.0, 0.0], 0.0, 0.0, THIRD_BACK, 0.0).0;
+        let up = third_person(&sim, [0.0, 165.0, 0.0], 0.0, 30.0, THIRD_BACK, 0.0).0;
+        let down = third_person(&sim, [0.0, 165.0, 0.0], 0.0, -30.0, THIRD_BACK, 0.0).0;
+        // (looking down, the demo room's ceiling stops the camera short, which turns the view less)
+        assert!((up.pitch - level.pitch - 30.0).abs() < 0.5 && down.pitch < level.pitch - 20.0, "{level:?} {up:?} {down:?}");
+        assert!(up.eye[1] < level.eye[1] && down.eye[1] > level.eye[1], "{level:?} {up:?} {down:?}");
+        // The rise moves 5% of the way each frame
+        assert!((third_person_rise(0.0, 50.0) - 2.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_offset_is_the_shortest_arc_from_world_z_to_the_aim_as_logged() {
+        // (aim, the offset the original logged for it), from its own camera
+        let rows: [(V3, V3); 6] = [
+            ([0.0, 0.0, 1.0], [0.0, 100.0, -200.0]),
+            ([0.0, 0.866, 0.5], [0.0, -123.6, -186.3]),
+            ([0.0, -0.866, 0.5], [0.0, 223.2, -12.9]),
+            ([0.498, 0.867, 0.0], [-142.8, -148.6, -86.7]),
+            ([0.0, 0.866, -0.5], [0.0, -223.2, 12.9]),
+            ([0.0, -0.866, -0.5], [0.0, 123.6, 186.3]),
+        ];
+        for (aim, logged) in rows {
+            let got = turned_by_aim(aim, [0.0, 100.0, -200.0]);
+            assert!((0..3).all(|i| (got[i] - logged[i]).abs() < 1.5), "aim {aim:?}: {got:?}, logged {logged:?}");
+            // The look-ahead is 100 along the aim itself
+            let ahead = turned_by_aim(aim, [0.0, 0.0, 100.0]);
+            assert!((0..3).all(|i| (ahead[i] - aim[i] * 100.0).abs() < 0.2), "{ahead:?}");
+        }
+        // Straight back along -z with the aim level, a half turn about up
+        assert_eq!(turned_by_aim([0.0, 0.0, -1.0], [0.0, 100.0, -200.0]), [0.0, 100.0, 200.0]);
+    }
+
+    #[test]
+    fn looking_steeply_down_never_swings_the_camera_round_to_the_other_side() {
+        for yaw in [0.0f32, 30.0, 60.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
+            let mut pitch = -60.0f32;
+            while pitch >= -89.0 {
+                let (want, look) = third_person_want([0.0, 165.0, 0.0], yaw, pitch, THIRD_BACK, 0.0);
+                let pose = look_pose(want, look, yaw);
+                let turn = ((pose.yaw - yaw + 540.0).rem_euclid(360.0) - 180.0).abs();
+                assert!(turn < 90.0, "heading {yaw}, pitch {pitch}: the view faces {} ({turn} off)", pose.yaw);
+                if yaw == 0.0 {
+                    assert!(turn < 1.0, "heading 0, pitch {pitch}: the view faces {}", pose.yaw);
+                }
+                pitch -= 1.0;
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_that_does_not_swing_is_the_original_view() {
+        // Facing +z, 14 up: the camera behind, and the pose is the plain look from it at the look point
+        let (want, look) = third_person_want([0.0, 165.0, 0.0], 0.0, 14.0, THIRD_BACK, 0.0);
+        let pose = look_pose(want, look, 0.0);
+        let v = [look[0] - want[0], look[1] - want[1], look[2] - want[2]];
+        assert!(pose.yaw.abs() < 0.01 && (pose.pitch - v[1].atan2(v[2]).to_degrees()).abs() < 0.01, "{pose:?}");
+    }
+
+    #[test]
     fn the_camera_behind_stops_short_of_walls_corners_and_the_ceiling() {
         let sim = build_sim(&demo_setup()).unwrap();
         let pose = |eye: V3, yaw: f32, pitch: f32| Pose { eye, yaw, pitch };
         // In the open, the whole way back
-        let cam = behind(&sim, pose([0.0, 165.0, 0.0], 0.0, 0.0), BEHIND, RISE, 0.0);
+        let cam = behind(&sim, pose([0.0, 165.0, 0.0], 0.0, 0.0), BEHIND, RISE, 0.0, &[]);
         assert!((cam.eye[2] + BEHIND).abs() < 0.01 && (cam.eye[1] - 205.0).abs() < 0.01, "{:?}", cam.eye);
         for (name, from, distance, orbit) in [
             ("a wall right behind", pose([0.0, 165.0, -450.0], 0.0, 0.0), BEHIND, 0.0),
@@ -492,7 +660,7 @@ mod tests {
             ("turned round and further back", pose([0.0, 165.0, -400.0], 0.0, 0.0), 400.0, 180.0),
             ("the far corner, turned", pose([400.0, 165.0, 400.0], 0.0, 0.0), 300.0, 45.0),
         ] {
-            let cam = behind(&sim, from, distance, RISE, orbit);
+            let cam = behind(&sim, from, distance, RISE, orbit, &[]);
             assert!(inside(cam.eye) >= 4.0, "{name}: the camera at {:?} is {} inside", cam.eye, inside(cam.eye));
         }
     }
@@ -505,11 +673,35 @@ mod tests {
         let feet = [33533.0, 32887.0, 34907.4];
         for yaw in [0.0f32, 90.0, 133.3, 180.0, 270.0, 313.3] {
             let from = Pose { eye: [feet[0], feet[1] + 165.0, feet[2]], yaw, pitch: 0.0 };
-            let cam = behind(&sim, from, BEHIND, RISE, 0.0);
+            let cam = behind(&sim, from, BEHIND, RISE, 0.0, &sim.standing_rooms(feet, None).0);
             let d = ((cam.eye[0] - from.eye[0]).powi(2) + (cam.eye[1] - from.eye[1]).powi(2) + (cam.eye[2] - from.eye[2]).powi(2)).sqrt();
             // Nothing between the eyes and the camera, nor just past it
             let past = [0, 1, 2].map(|k| from.eye[k] + (cam.eye[k] - from.eye[k]) * (d + 6.0) / d.max(1e-3));
             assert!(sim.line_reach(from.eye, past) >= d + 5.9, "at {yaw} degrees, the camera {d} back is at a wall");
         }
+    }
+
+    // CL02's upper landing (room 107), by the stairs: the eyes are inside the volume of the room
+    // above (207), so the rooms around them are 207's alone, and the line back from them met
+    // neither 107's wall 56 units behind nor the house's outside wall. The camera went out of the
+    // house, where nothing but the player's rooms is drawn: black all round. It stays in the
+    // player's room, as the original keeps it (PORTALS.md, rm05 in third person).
+    #[test]
+    fn the_camera_behind_stays_inside_the_players_room_when_the_eyes_are_in_the_room_above() {
+        let path = std::path::Path::new("data/map/cl02/cl02.map");
+        if !path.exists() {
+            return;
+        }
+        let level = std::rc::Rc::new(crate::map::read(path).expect("cl02"));
+        let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
+        let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let sim = Sim::new(level, world, config, None, Vec::new());
+        let feet = [32738.7, 33577.0, 28844.6];
+        let from = Pose { eye: [feet[0], feet[1] + 165.0, feet[2]], yaw: -123.4, pitch: -14.4 };
+        let rooms = sim.standing_rooms(feet, None).0;
+        assert_eq!(rooms, [107]);
+        let cam = behind(&sim, from, BEHIND, RISE, 0.0, &rooms);
+        let d = ((cam.eye[0] - from.eye[0]).powi(2) + (cam.eye[1] - from.eye[1]).powi(2) + (cam.eye[2] - from.eye[2]).powi(2)).sqrt();
+        assert!(d < 56.0, "the camera is {d} back, past the landing's wall 56 back");
     }
 }

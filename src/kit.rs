@@ -19,6 +19,10 @@ pub struct Kit {
     /// The frag grenades (`"ex_frag.eq" 3`) and flashbangs (`"ex_flash.eq"`) they carry
     pub frags: u32,
     pub flashbangs: u32,
+    /// The body armor its armor file (`"tr_arm1.eq" 1`) puts on them: light all over without one
+    pub armor: crate::gfcm::BodyArmor,
+    /// The motions its uniform (an equipment file's `MotionType`) has it play: a team's without one
+    pub motion: crate::equipment::MotionClass,
 }
 
 pub fn read(kit: &Path) -> Result<Kit> {
@@ -26,7 +30,17 @@ pub fn read(kit: &Path) -> Result<Kit> {
     let text = String::from_utf8_lossy(&bytes);
     let (model, weapon) = parse(&text);
     let model = model.and_then(|(dir, name)| crate::util::find_model(Path::new("data/character"), &dir, &name));
-    Ok(Kit { model, weapon, sidearm: sidearm(&text), frags: gadget(&text, "ex_frag.eq"), flashbangs: gadget(&text, "ex_flash.eq") })
+    let dir = kit.parent().unwrap_or(Path::new("."));
+    let armor = crate::equipment::read_armor(dir, &equipment(&text)).unwrap_or_default();
+    let motion = crate::equipment::read_motion_class(dir, &equipment(&text)).unwrap_or_default();
+    Ok(Kit { model, weapon, sidearm: sidearm(&text), frags: gadget(&text, "ex_frag.eq"), flashbangs: gadget(&text, "ex_flash.eq"), armor, motion })
+}
+
+/// The kit's equipment files (`"tr_arm1.eq" 1`), each with its count, in the kit's order
+pub fn equipment(text: &str) -> Vec<(String, u32)> {
+    words(text).iter().filter(|l| l.len() >= 2 && l[0].to_ascii_lowercase().ends_with(".eq"))
+        .map(|l| (l[0].to_string(), l[1].chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(1)))
+        .collect()
 }
 
 /// How many of a gadget the kit carries (`"ex_frag.eq" 3`), none when it does not list it
@@ -78,6 +92,19 @@ mod tests {
         assert_eq!((gadget(kit, "ex_frag.eq"), gadget(kit, "ex_flash.eq"), gadget(kit, "ex_smoke.eq")), (3, 2, 0));
         // Some kits run the next kit's header on to the line
         assert_eq!(gadget("\"ex_frag.eq\" 3\"TERRORIST\"\n\"TER_x\"\n", "ex_frag.eq"), 3);
+    }
+
+    #[test]
+    fn a_kit_lists_its_equipment_and_wears_its_armor_file() {
+        let kit = "\"TERRORIST\"\n\"Primary\" \"tw_ak47.wpn\" 5\n1\n\"TR_ARM2.eq\" 1\n\"ex_frag.eq\" 3\"TERRORIST\"\n";
+        assert_eq!(equipment(kit), [("TR_ARM2.eq".to_string(), 1), ("ex_frag.eq".to_string(), 3)]);
+        let Some(path) = crate::util::find_file(Path::new("data/kit"), "TER_BT_Grunt_02_ak47", "kit") else { return };
+        use crate::gfcm::{Armor, BodyArmor};
+        assert_eq!(read(&path).unwrap().armor, BodyArmor { chest: Armor::Standard, abdomen: Armor::Standard, legs: Armor::Light, head: Armor::Light });
+        let light = crate::util::find_file(Path::new("data/kit"), "TER_CL_euro_1_uzi", "kit").unwrap();
+        assert_eq!(read(&light).unwrap().armor, BodyArmor::LIGHT);
+        let heavy = crate::util::find_file(Path::new("data/kit"), "TER_bt01_heavy_01_mp5", "kit").unwrap();
+        assert_eq!(read(&heavy).unwrap().armor.head, Armor::Standard);
     }
 
     #[test]

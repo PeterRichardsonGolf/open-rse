@@ -62,18 +62,19 @@ fn multiplayer_spawns(map_path: &Path) -> Vec<[f32; 3]> {
 // it as the default plan, or when the plan's first two lines are the map's file and folder. The
 // missions' own plans come first.
 fn plan_starts(map_path: &Path) -> Vec<[f32; 3]> {
-    let defaults: Vec<String> = missions_of(map_path).iter().filter_map(|t| default_plan(t)).collect();
-    let mut plans: Vec<(bool, String)> = crate::gamedata::list_every("data/plan").into_iter()
+    let defaults: Vec<String> = missions_of(map_path).iter().filter_map(|t| crate::mission::default_plan_name(t)).map(crate::gamedata::fold).collect();
+    let mut plans: Vec<(bool, crate::plan::Plan)> = crate::gamedata::list_every("data/plan").into_iter()
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pln")))
         .filter_map(|p| {
-            let named = defaults.contains(&p.file_name()?.to_string_lossy().to_lowercase());
-            let text = String::from_utf8_lossy(&crate::gamedata::read(&p).ok()?).into_owned();
-            (named || plan_is_for(&text, map_path)).then_some((!named, text))
+            let named = defaults.contains(&crate::gamedata::fold(&p.file_name()?.to_string_lossy()));
+            // A plan the reader cannot read is said, with its file, and left out
+            let plan = crate::plan::read(&p).inspect_err(|e| eprintln!("no start places from this plan: {e:#}")).ok()?;
+            (named || plan_is_for(&plan, map_path)).then_some((!named, plan))
         })
         .collect();
     plans.sort_by_key(|(later, _)| *later);
     let mut points: Vec<[f32; 3]> = Vec::new();
-    for p in plans.iter().flat_map(|(_, text)| plan_start_points(text)) {
+    for p in plans.iter().flat_map(|(_, plan)| plan_start_points(plan)) {
         if !points.contains(&p) {
             points.push(p);
         }
@@ -81,28 +82,16 @@ fn plan_starts(map_path: &Path) -> Vec<[f32; 3]> {
     points
 }
 
-// The plan a mission starts with ("TM09_mis.pln" // Default Plan), in lower case
-fn default_plan(mission: &str) -> Option<String> {
-    let line = mission.lines().find(|l| l.contains("// Default Plan"))?;
-    let name = line.split('"').nth(1)?.to_lowercase();
-    (!name.is_empty() && name != "none").then_some(name)
-}
-
-// Whether a plan's first two lines are this map's file and folder ("BT08.map", "BT08")
-fn plan_is_for(plan: &str, map_path: &Path) -> bool {
+// Whether a plan's header names this map's file and folder ("BT08.map", "BT08")
+fn plan_is_for(plan: &crate::plan::Plan, map_path: &Path) -> bool {
     let name = |p: Option<&std::ffi::OsStr>| p.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut lines = plan.lines().map(str::trim);
-    let (file, folder) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
-    file.eq_ignore_ascii_case(&name(map_path.file_name())) && folder.eq_ignore_ascii_case(&name(map_path.parent().and_then(Path::file_name)))
+    crate::gamedata::same_name(&plan.map, &name(map_path.file_name())) && crate::gamedata::same_name(&plan.dir, &name(map_path.parent().and_then(Path::file_name)))
 }
 
-/// Where each team in a plan starts: the "x y z n" line before each BeginPlan
-pub fn plan_start_points(plan: &str) -> Vec<[f32; 3]> {
-    let lines: Vec<&str> = plan.lines().map(str::trim).collect();
-    lines.iter().enumerate().filter(|(_, l)| **l == "BeginPlan").filter_map(|(i, _)| {
-        let v: Vec<f32> = lines[..i].iter().rev().find(|l| !l.is_empty())?.split_whitespace().map_while(|n| n.parse().ok()).collect();
-        (v.len() >= 3).then(|| [v[0], v[1], v[2]])
-    }).collect()
+/// Where the teams in a plan start, team by team: for each team with a plan block, the last place
+/// listed before it (the one written just above its BeginPlan)
+pub fn plan_start_points(plan: &crate::plan::Plan) -> Vec<[f32; 3]> {
+    plan.teams.iter().filter(|t| t.has_plan).filter_map(|t| t.starts.last().map(|(at, _)| *at)).collect()
 }
 
 // The text of every mission file that is for this map, in file name order
@@ -130,7 +119,7 @@ pub fn mission_is_for(text: &str, map_path: &Path) -> bool {
     let (file, folder) = (name(map_path.file_name()), name(map_path.parent().and_then(Path::file_name)));
     let named = text.lines().map(str::trim).find(|l| l.starts_with('"')).and_then(quoted);
     let named_folder = text.lines().find(|l| l.contains("// Map Directory")).and_then(quoted);
-    named.is_some_and(|n| n.eq_ignore_ascii_case(&file)) && named_folder.is_none_or(|d| d.eq_ignore_ascii_case(&folder))
+    named.is_some_and(|n| crate::gamedata::same_name(&n, &file)) && named_folder.is_none_or(|d| crate::gamedata::same_name(&d, &folder))
 }
 
 /// A side's base in a multiplayer mission: a box between two corners (map space), and its name
@@ -165,48 +154,40 @@ pub struct BasePair {
 //: after "Number of base pairs", each pair is its quoted name, then for each side two
 // corners and the base's quoted name. The game picks one at random, or the host names one.
 pub fn find_bases(map_path: &Path) -> Vec<BasePair> {
-    for text in missions_of(map_path) {
-        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        let Some(at) = lines.iter().position(|l| l.contains("Number of base pairs")) else { continue };
-        let count: usize = lines[at].split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        let quoted = |l: &str| -> Option<String> {
-            let rest = l.strip_prefix('"')?;
-            Some(rest[..rest.find('"')?].to_string())
-        };
-        let point = |l: &str| -> Option<[f32; 3]> {
-            let v: Vec<f32> = l.split_whitespace().map_while(|n| n.parse().ok()).collect();
-            (v.len() >= 3).then(|| [v[0], v[1], v[2]])
-        };
-        let base = |l: &[&str]| -> Option<Base> { Some(Base { corners: [point(l[0])?, point(l[1])?], name: quoted(l[2])? }) };
-        let pairs: Option<Vec<BasePair>> = (0..count).map(|i| {
-            let l = lines.get(at + 1 + i * 7..at + 8 + i * 7)?;
-            Some(BasePair { name: quoted(l[0])?, blue: base(&l[1..4])?, gold: base(&l[4..7])? })
-        }).collect();
-        if let Some(pairs) = pairs.filter(|p| !p.is_empty()) {
-            return pairs;
-        }
-    }
-    Vec::new()
+    missions_of(map_path).iter().map(|text| bases_in(text)).find(|pairs| !pairs.is_empty()).unwrap_or_default()
 }
 
-/// The game's text for one of its string IDs (`ZONE_CSL_GROUP_1_DESC` is "Upper Floors"), from
-/// its English string table
+/// The base pairs one mission file's text lists (none when it has no complete pair)
+pub fn bases_in(text: &str) -> Vec<BasePair> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let Some(at) = lines.iter().position(|l| l.contains("Number of base pairs")) else { return Vec::new() };
+    let count: usize = lines[at].split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let quoted = |l: &str| -> Option<String> {
+        let rest = l.strip_prefix('"')?;
+        Some(rest[..rest.find('"')?].to_string())
+    };
+    let point = |l: &str| -> Option<[f32; 3]> {
+        let v: Vec<f32> = l.split_whitespace().map_while(|n| n.parse().ok()).collect();
+        (v.len() >= 3).then(|| [v[0], v[1], v[2]])
+    };
+    let base = |l: &[&str]| -> Option<Base> { Some(Base { corners: [point(l[0])?, point(l[1])?], name: quoted(l[2])? }) };
+    let pairs: Option<Vec<BasePair>> = (0..count).map(|i| {
+        let l = lines.get(at + 1 + i * 7..at + 8 + i * 7)?;
+        Some(BasePair { name: quoted(l[0])?, blue: base(&l[1..4])?, gold: base(&l[4..7])? })
+    }).collect();
+    pairs.unwrap_or_default()
+}
+
+/// The game's text for a string ID, from the selected language's active tables.
 pub fn game_text(id: &str) -> Option<String> {
-    let bytes = crate::gamedata::read("data/text/interface/english/r6_string_table.txt").ok()?;
-    // Latin-1, as the game's fonts are
-    let text: String = bytes.iter().map(|&b| b as char).collect();
-    text.lines().find_map(|line| {
-        let (key, rest) = line.trim().split_once(char::is_whitespace)?;
-        let rest = rest.trim().strip_prefix('"')?;
-        (key == id).then(|| rest[..rest.find('"').unwrap_or(rest.len())].to_string())
-    })
+    crate::shell::tables::game_strings().get(id).cloned()
 }
 
 /// A level's mission name as the original shows it ("City Street Large"), from the multiplayer
 /// mission file (`data/mission/*_MUL.mis`) whose map is `map`, the level's file
 pub fn mission_name(map: &str) -> Option<String> {
     crate::gamedata::list("data/mission").into_iter().find_map(|path| {
-        let stem = path.file_name()?.to_string_lossy().to_lowercase();
+        let stem = crate::gamedata::fold(&path.file_name()?.to_string_lossy());
         if !stem.ends_with("_mul.mis") {
             return None;
         }
@@ -250,35 +231,37 @@ fn list_levels_in(maps: &Path) -> Vec<(String, String, PathBuf)> {
     levels_in(dirs, None)
 }
 
-// The levels in these level folders, each named under `named_under` if given. Data copied from a
-// case-insensitive filesystem may have links giving a map more names ("cl08/cl08.map" for
-// "CL08/CL08.map"): each file is listed once, under the path with the fewest links.
-fn levels_in(dirs: Vec<PathBuf>, named_under: Option<&Path>) -> Vec<(String, String, PathBuf)> {
-    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-    let mut by_file: std::collections::HashMap<PathBuf, (usize, (String, String, PathBuf))> = Default::default();
+// The levels in these level folders, each named under `named_under` if given. A level is one
+// folder and file name under the data's one folding rule (`gamedata::fold`): data copied from a
+// case-insensitive filesystem that holds a map under more cases ("cl08/cl08.map" and
+// "CL08/CL08.map") lists it once, the first in name order.
+fn levels_in(mut dirs: Vec<PathBuf>, named_under: Option<&Path>) -> Vec<(String, String, PathBuf)> {
+    use crate::gamedata::fold;
+    dirs.sort();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
     for dir in dirs {
         let Some(dir_name) = dir.file_name() else { continue };
         let Ok(files) = std::fs::read_dir(&dir) else { continue };
-        for f in files.flatten() {
-            let path = f.path();
-            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("map")) {
-                let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let links = is_link(&dir) as usize + is_link(&path) as usize;
-                let named = match named_under {
-                    Some(under) => under.join(dir_name).join(f.file_name()),
-                    None => path.clone(),
-                };
-                let level = (dir_name.to_string_lossy().into_owned(), name, named);
-                let file = std::fs::canonicalize(&path).unwrap_or(path);
-                match by_file.get(&file) {
-                    Some((fewest, kept)) if (*fewest, &kept.2) <= (links, &level.2) => {}
-                    _ => { by_file.insert(file, (links, level)); }
-                }
+        let mut files: Vec<_> = files.flatten().map(|f| f.file_name()).collect();
+        files.sort();
+        for file in files {
+            let path = dir.join(&file);
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("map")) {
+                continue;
             }
+            let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !seen.insert((fold(&dir_name.to_string_lossy()), fold(&file.to_string_lossy()))) {
+                continue;
+            }
+            let named = match named_under {
+                Some(under) => under.join(dir_name).join(&file),
+                None => path,
+            };
+            out.push((dir_name.to_string_lossy().into_owned(), name, named));
         }
     }
-    let mut out: Vec<_> = by_file.into_values().map(|(_, level)| level).collect();
-    out.sort_by(|a, b| (a.0.to_lowercase(), a.1.to_lowercase()).cmp(&(b.0.to_lowercase(), b.1.to_lowercase())));
+    out.sort_by(|a, b| (fold(&a.0), fold(&a.1)).cmp(&(fold(&b.0), fold(&b.1))));
     out
 }
 
@@ -294,9 +277,9 @@ fn find_level_in(maps: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 fn pick_level(levels: Vec<(String, String, PathBuf)>, name: &str) -> Result<PathBuf, String> {
-    let want = name.trim().trim_end_matches(".map").to_lowercase().replace('\\', "/");
+    let want = crate::gamedata::fold(name.trim().trim_end_matches(".map"));
     let found: Vec<&(String, String, PathBuf)> = levels.iter()
-        .filter(|(dir, n, _)| want == n.to_lowercase() || want == format!("{}/{}", dir.to_lowercase(), n.to_lowercase()))
+        .filter(|(dir, n, _)| want == crate::gamedata::fold(n) || want == format!("{}/{}", crate::gamedata::fold(dir), crate::gamedata::fold(n)))
         .collect();
     match found.as_slice() {
         [one] => Ok(one.2.clone()),
@@ -325,13 +308,21 @@ pub fn extract_map_num(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_keys_text_is_its_last_line_in_a_table() {
+        let strings = crate::shell::tables::parse_strings("A \"one\"\nB \"bee\"\nA \"two\"\n");
+        assert_eq!(strings.get("A").map(String::as_str), Some("two"));
+        assert_eq!(strings.get("B").map(String::as_str), Some("bee"));
+        assert!(!strings.contains_key("C"));
+    }
+
     use super::*;
 
-    // The Black Ops data copied to Linux has links giving each map its name in other cases
-    // ("cl08" for "CL08", "cl08.map" for "CL08.map"); a level is still found by its name
+    // Data copied to Linux with links giving each map its name in other cases ("cl08" for "CL08",
+    // "cl08.map" for "CL08.map"), or a copy holding a map under two cases, lists a level once
     #[cfg(unix)]
     #[test]
-    fn a_map_linked_under_other_cases_is_one_level() {
+    fn a_map_under_other_cases_is_one_level() {
         use std::os::unix::fs::symlink;
         let root = std::env::temp_dir().join(format!("rr-levels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -340,6 +331,11 @@ mod tests {
         std::fs::write(map.join("CL08").join("CL08.map"), b"").unwrap();
         symlink("CL08.map", map.join("CL08").join("cl08.map")).unwrap();
         symlink("CL08", map.join("cl08")).unwrap();
+        // A copy that holds the map under two cases as two files (no link) is one level too
+        for dir in ["CL09", "cl09"] {
+            std::fs::create_dir_all(map.join(dir)).unwrap();
+            std::fs::write(map.join(dir).join(format!("{dir}.map")), b"").unwrap();
+        }
         // Two maps of the same name that are different files are still two levels
         for dir in ["a", "b"] {
             std::fs::create_dir_all(map.join(dir)).unwrap();
@@ -347,20 +343,102 @@ mod tests {
         }
         let levels = list_levels_in(&map);
         assert_eq!(levels.iter().filter(|l| l.1.eq_ignore_ascii_case("cl08")).count(), 1, "{levels:?}");
+        assert_eq!(levels.iter().filter(|l| l.1.eq_ignore_ascii_case("cl09")).count(), 1, "{levels:?}");
         assert_eq!(find_level_in(&map, "cl08"), Ok(map.join("CL08").join("CL08.map")));
         assert!(find_level_in(&map, "twin").is_err_and(|e| e.contains("matches several")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
+    fn a_mission_and_a_level_match_under_the_one_folding_rule() {
+        let map = Path::new("data/map/CL\u{c9}/\u{c9}CLAIR.map");
+        assert!(mission_is_for("\"\u{e9}clair.map\"\n\"cl\u{e9}\" // Map Directory\n", map), "a non-ASCII capital matches its lower case");
+        assert!(!mission_is_for("\"other.map\"\n", map));
+        let levels = vec![("CL\u{c9}".to_string(), "\u{c9}CLAIR".to_string(), PathBuf::from("x"))];
+        assert!(pick_level(levels, "cl\u{e9}\\\u{e9}clair").is_ok(), "a backslash names the folder like a slash");
+    }
+
+    // The fallback once scanned plan text for the line above each BeginPlan, and named plans by
+    // their first two lines as written. Reading with the plan reader must give the same places
+    // in the same order (`--spawn N` counts in it), so the old scan is kept here as the measure.
+    #[test]
+    fn the_plan_reader_gives_the_fallback_the_places_the_text_scan_gave() {
+        let plans: Vec<std::path::PathBuf> = crate::gamedata::list_every("data/plan").into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pln"))).collect();
+        if plans.is_empty() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
+        let scan = |text: &str| -> Vec<[f32; 3]> {
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            lines.iter().enumerate().filter(|(_, l)| **l == "BeginPlan").filter_map(|(i, _)| {
+                let v: Vec<f32> = lines[..i].iter().rev().find(|l| !l.is_empty())?.split_whitespace().map_while(|n| n.parse().ok()).collect();
+                (v.len() >= 3).then(|| [v[0], v[1], v[2]])
+            }).collect()
+        };
+        let text_of = |p: &Path| String::from_utf8_lossy(&crate::gamedata::read(p).unwrap()).into_owned();
+        // Every plan: the same places. Black Ops' 500 plans give each team one place; a team with
+        // several (another game's or a mod's plans) is checked here too when the data has one, and
+        // always by a_plan_says_where_each_team_starts.
+        let mut several = 0;
+        for p in &plans {
+            let plan = crate::plan::read(p).unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(plan_start_points(&plan), scan(&text_of(p)), "{}", p.display());
+            several += plan.teams.iter().any(|t| t.has_plan && t.starts.len() > 1) as usize;
+        }
+        // Every map that falls back: the same list, so the same place for each --spawn N
+        let old_is_for = |text: &str, map: &Path| {
+            let name = |p: Option<&std::ffi::OsStr>| p.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut lines = text.lines().map(str::trim);
+            crate::gamedata::same_name(lines.next().unwrap_or(""), &name(map.file_name())) && crate::gamedata::same_name(lines.next().unwrap_or(""), &name(map.parent().and_then(Path::file_name)))
+        };
+        let mut fallbacks = 0;
+        for (_, _, map) in list_levels() {
+            if !multiplayer_spawns(&map).is_empty() {
+                continue;
+            }
+            let defaults: Vec<String> = missions_of(&map).iter().filter_map(|t| {
+                let name = t.lines().find(|l| l.contains("// Default Plan"))?.split('"').nth(1).map(crate::gamedata::fold)?;
+                (!name.is_empty() && name != "none").then_some(name)
+            }).collect();
+            let mut mine: Vec<(bool, String)> = plans.iter().filter_map(|p| {
+                let named = defaults.contains(&crate::gamedata::fold(&p.file_name()?.to_string_lossy()));
+                let text = text_of(p);
+                (named || old_is_for(&text, &map)).then_some((!named, text))
+            }).collect();
+            mine.sort_by_key(|(later, _)| *later);
+            let mut old: Vec<[f32; 3]> = Vec::new();
+            for p in mine.iter().flat_map(|(_, t)| scan(t)) {
+                if !old.contains(&p) {
+                    old.push(p);
+                }
+            }
+            assert_eq!(plan_starts(&map), old, "{}", map.display());
+            fallbacks += 1;
+            if mine.iter().any(|(_, t)| crate::plan::parse(t).is_ok_and(|p| p.teams.iter().any(|t| t.has_plan && t.starts.len() > 1))) {
+                println!("falls back with a team of several places: {} ({} places)", map.display(), old.len());
+            }
+        }
+        assert!(fallbacks > 0, "no map falls back to its plans");
+        println!("{} plans ({several} with a team of several places), {fallbacks} maps that fall back", plans.len());
+    }
+
+    #[test]
     fn a_plan_says_where_each_team_starts() {
-        let plan = "BT08.map\nBT08\nBT08.mis\n2\n\"TeamMember0\"\n\n0\n1\n30828.1 32724 37687.4 0\nBeginPlan\nMoveTo 30828.1 32724 37687.4 0\n\
-            MoveTo 31164.5 32724 37559.3 1\nEndPlan\n0\n1\n29688 31952 33387.7 64\n\nBeginPlan\nEndPlan\n";
-        assert_eq!(plan_start_points(plan), [[30828.1, 32724.0, 37687.4], [29688.0, 31952.0, 33387.7]]);
-        assert!(plan_is_for(plan, Path::new("data/map/bt08/bt08.map")));
-        assert!(!plan_is_for(plan, Path::new("data/map/other/bt08.map")));
-        assert_eq!(default_plan("\"sp02.map\"\t// Map Filename\n\"TM09_mis.pln\"\t// Default Plan\n"), Some("tm09_mis.pln".to_string()));
-        assert_eq!(default_plan("\"NONE\"\t// Default Plan\n"), None);
+        // Read by the plan reader. Each team with a plan block starts at the place written just
+        // above its BeginPlan: the second team's last of two. The third has no plan block, so none.
+        let plan = crate::plan::parse("BT08.map\nBT08 // the folder\nBT08.mis\n1\n\
+            \"TeamMember0\" \"X\" \"[ No Designation ]\" 0 x.bmp x.act avatar 0 0 0 0 0\n\"TEAM MEMBER\"\n\"Kit\"\n\"NONE\"\n\"NONE\"\n\n\
+            BT08.mis\n3\n0\n1\n30828.1 32724 37687.4 0\nBeginPlan\nMoveTo 30828.1 32724 37687.4 0\nMoveTo 31164.5 32724 37559.3 1\nEndPlan\n\
+            1\n2\n29688 31952 33387.7 64\n29000 31952 33000 0\n\nBeginPlan\nEndPlan\n2\n1\n1 2 3 0\n").unwrap();
+        assert_eq!(plan_start_points(&plan), [[30828.1, 32724.0, 37687.4], [29000.0, 31952.0, 33000.0]]);
+        assert!(plan_is_for(&plan, Path::new("data/map/bt08/bt08.map")));
+        assert!(!plan_is_for(&plan, Path::new("data/map/other/bt08.map")));
+        // The missions' own plans, named the way the mission reader names them
+        let named = |text: &str| crate::mission::default_plan_name(text).map(crate::gamedata::fold);
+        assert_eq!(named("\"sp02.map\"\t// Map Filename\n\"TM09_mis.pln\"\t// Default Plan\n"), Some("tm09_mis.pln".to_string()));
+        assert_eq!(named("\"NONE\"\t// Default Plan\n"), None);
+        assert_eq!(named("\"\"\t// Default Plan\n"), None);
     }
 
     #[test]
@@ -380,7 +458,12 @@ mod tests {
 
     #[test]
     fn the_double_killhouse_has_four_pairs_of_bases() {
-        let pairs = find_bases(Path::new("data/map/m00/killhouse_2story_dbl.map"));
+        let map = Path::new("data/map/m00/killhouse_2story_dbl.map");
+        if !map.exists() {
+            eprintln!("SKIPPED: no {}", map.display());
+            return;
+        }
+        let pairs = find_bases(map);
         assert_eq!(pairs.len(), 4);
         let p = &pairs[0];
         assert_eq!(p.name, "ZONE_KDBL_GROUP_4_DESC");

@@ -1,0 +1,31 @@
+id = "death-view"
+feature = "Your operative killed: the first person view"
+
+# On rm05's drainage ditch, as the AI teammates' scenes are. The player's operative is shot dead
+# 2 s in; its fall plays, then the view darkens, and a key goes on to the next of the team.
+
+[[test]]
+id = "killed-first-person"
+rev = 2
+title = "Player killed in first person"
+check = ["Dark red flash on the killing hit, then the body falls", "Blood pool spreads under you once down; view dims to 1/4", "Dim holds at a quarter, no red tint; a key takes the next"]
+covers = ["src/death_view.rs", "src/view.rs", "src/session.rs", "src/overlay.rs", "src/blood.rs"]
+level = "rm05"
+hurt = true
+team = 3
+seed = 1
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 2", "down me", "wait 8", "key SPACE down", "wait 0.1", "key SPACE up", "wait 2"]
+expect = ["members_alive 2"]
+
+[[test]]
+id = "killed-key-too-soon"
+rev = 1
+title = "A key while you fall does nothing"
+check = ["A key pressed as the body goes down is not taken", "The view stays down and darkens until a later key"]
+covers = ["src/death_view.rs", "src/view.rs", "src/session.rs", "src/overlay.rs"]
+level = "rm05"
+hurt = true
+team = 3
+seed = 1
+steps = ["terrorists none", "pos 42060,31967,37460 180", "team 3", "wait 2", "down me", "wait 0.3", "key SPACE down", "wait 0.1", "key SPACE up", "wait 6"]
+expect = ["members_alive 3"]

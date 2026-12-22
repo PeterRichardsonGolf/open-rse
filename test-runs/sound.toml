@@ -1,5 +1,6 @@
 id = "sound"
 feature = "Sound world: floors, ambience, music, voices"
+judge = "ears"
 
 # Listen to each scene. A headless run proves the same by log: with RR_SOUND_NULL=1 the game prints a
 # line "sound: FILE vol=.. at=(x,y,z) d=.." for each sound it starts, "sound: music trackNN.ogg (once)"
@@ -9,17 +10,18 @@ feature = "Sound world: floors, ambience, music, voices"
 # Music as the original: no CD track in a mission; a short sting (track31-33.wav) once when the
 # player's own operative is incapacitated or killed, and for nothing else (a fight, a contact, a
 # terrorist or a teammate going down play none); the debrief's track once when the mission ends
-# (5 won, 4 lost). The scene's checks read the files the music started (`music`, `no_music`). music_mission plus
+# (5 won, 4 lost). The scene's checks read the files the music started (`music`, `no_music`). music_mission soundtrack
 # plays the CD through the mission too, from track 7 or 8 by the map's name (music.txt in the music
 # folder can name one), one track after another.
-# Settings: music (on/off), music_volume (0 to 1, 0.5 to begin with), music_mission (par to begin
-# with, or plus), all saved.
+# Settings: music (on/off), music_volume (0 to 1, 0.5 to begin with), music_mission (original to begin
+# with, or soundtrack), all saved.
 
 [[test]]
 id = "steps-open-ground"
 rev = 1
 title = "Footsteps on open ground sound like ground"
 check = ["Soft steps, as on grass or earth, not hard concrete", "One step to each stride, not a buzz"]
+covers = ["src/footsteps.rs", "src/sound.rs", "src/stp.rs", "src/audio.rs"]
 level = "rm05"
 free_play = true
 steps = ["terrorists none", "pos 22494,32067,28395 240", "wait 1", "walk 6 W"]
@@ -29,6 +31,7 @@ id = "steps-indoors"
 rev = 1
 title = "Indoors your steps change with the floor"
 check = ["Through the door the steps ring as on a hard floor", "Going back out, they soften again"]
+covers = ["src/footsteps.rs", "src/sound.rs", "src/stp.rs", "src/audio.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
@@ -39,6 +42,7 @@ id = "walk-run-creep"
 rev = 1
 title = "Run is brisker than walk, a creep is quiet"
 check = ["Walking slowly: soft steps", "Running: quicker and louder", "Crouched and moving: the quietest"]
+covers = ["src/footsteps.rs", "src/sound.rs", "src/stp.rs", "src/audio.rs"]
 level = "rm05"
 free_play = true
 keep_level = true
@@ -46,12 +50,13 @@ steps = ["terrorists none", "pos 42060,31967,37460 180", "wait 1", "walk 4 N", "
 
 [[test]]
 id = "team-steps"
-rev = 1
+rev = 2
 title = "You hear your team walk behind you"
 check = ["Steps behind you, from the side each walks on", "They fade with distance and do not drown yours"]
+covers = ["src/footsteps.rs", "src/audio.rs", "src/sound.rs", "src/sim/squad.rs"]
 level = "rm05"
+team = 3
 free_play = true
-keep_level = true
 steps = ["terrorists none", "pos 22494,32067,28395 240", "team 3", "wait 1", "walk 6 W", "wait 4"]
 
 [[test]]
@@ -59,58 +64,66 @@ id = "gunfire-distance"
 rev = 1
 title = "Their gunfire is as loud as it should be"
 check = ["The team's shots at the terrorist are clear, not dull", "They come from the side they are on"]
+covers = ["src/audio.rs", "src/sound.rs", "src/events.rs", "src/stp.rs"]
 level = "rm05"
+team = 3
 free_play = true
 keep_level = true
 steps = ["terrorists none", "god on", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 23793,32067,27645 60 aware", "wait 5"]
 
 [[test]]
 id = "man-down"
-rev = 1
+rev = 2
 title = "A teammate falls: someone calls it"
-check = ["If someone falls, a teammate calls man down", "A voice, not a beep"]
+check = ["If someone falls, a teammate calls man down", "A voice, not a beep", "Calls and messages when operatives fall is on"]
+covers = ["src/voice.rs", "src/audio.rs", "src/events.rs", "src/sound.rs"]
 level = "rm05"
+team = 3
 free_play = true
 keep_level = true
-steps = ["terrorists none", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 22300,32067,28700 240 aware", "terrorist 22350,32067,28750 240 aware", "terrorist 22200,32067,28650 240 aware", "terrorist 22400,32067,28800 240 aware", "wait 15"]
+steps = ["terrorists none", "console sp_feed 1", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 22300,32067,28700 240 aware", "terrorist 22350,32067,28750 240 aware", "terrorist 22200,32067,28650 240 aware", "terrorist 22400,32067,28800 240 aware", "wait 15"]
 
 [[test]]
 id = "soundtrack"
-rev = 2
-title = "Plus plays the soundtrack; volume and switch work"
-check = ["A calm track plays under the mission", "music_volume 0.1 is quiet, music 0 stops it", "music 1 brings it back"]
+rev = 4
+title = "Plus plays the soundtrack; its switches work"
+check = ["A calm track plays at full volume under the mission", "music_volume 0.1 does not change it, music 0 stops it", "music 1 brings it back"]
+covers = ["src/music.rs", "src/audio.rs", "src/datapath.rs", "src/console.rs"]
 level = "cl01"
 free_play = true
-steps = ["terrorists none", "console music_mission plus", "wait 8", "console music_volume 0.1", "wait 5", "console music 0", "wait 3", "console music 1", "console music_volume 0.5", "wait 5", "console music_mission par"]
+steps = ["terrorists none", "console music_mission soundtrack", "wait 8", "console music_volume 0.1", "wait 5", "console music 0", "wait 3", "console music 1", "console music_volume 0.5", "wait 5"]
 
 [[test]]
 id = "training-silent"
 rev = 1
 title = "The shooting range plays no music"
 check = ["No music at all, as the original", "Only the range's own sounds"]
+covers = ["src/music.rs", "src/audio.rs"]
 level = "range"
 mission = "m00_fm_shooting_range_1"
 team = 0
-steps = ["console music_mission par", "wait 15"]
+steps = ["console music_mission original", "wait 15"]
 
 [[test]]
 id = "fight-music"
-rev = 2
+rev = 3
 title = "A fight plays no music; the end, the debrief's"
-check = ["Silence while he sees you and shoots: no sting for a fight", "He falls: the debrief's track plays once"]
+check = ["Silence while he sees you and shoots: no sting for a fight", "He falls: the debriefing comes and its track plays once"]
+covers = ["src/music.rs", "src/audio.rs", "src/session.rs", "src/events.rs"]
 level = "rm05"
 team = 0
-steps = ["terrorists none", "console music_mission par", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "console arm mp5", "god on", "wait 1.5", "look 42060,32100,35950", "wait 0.6", "key MOUSE1 down", "wait 3", "key MOUSE1 up", "wait 20"]
-expect = ["music track05"]
+steps = ["console music_mission original", "pos 42060,31967,37460 180", "last-terrorist 42060,31967,35950 0", "console arm mp5", "god on", "wait 1.5", "look 42060,32100,35950", "wait 0.6", "key MOUSE1 down", "wait 3", "key MOUSE1 up", "wait 20"]
+expect = ["mission complete", "menu_shown results", "music track05"]
 
 [[test]]
 id = "fight-silent"
 rev = 1
 title = "A terrorist who has seen you starts no music"
 check = ["Silence, the terrorist shoots at you and nothing plays", "No sting: it is for you going down, not for a fight"]
+covers = ["src/music.rs", "src/audio.rs", "src/sim/terrorist.rs", "src/events.rs"]
 level = "rm05"
 team = 0
-steps = ["terrorists none", "console music_mission par", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "god on", "wait 15"]
+steps = ["terrorists none", "console music_mission original", "pos 42060,31967,37460 180", "terrorist 42060,31967,35950 0 aware", "god on", "wait 15"]
 expect = ["no_music"]
 
 [[test]]
@@ -118,17 +131,256 @@ id = "player-down-sting"
 rev = 1
 title = "You fall: a short sting plays once"
 check = ["Silence, then you fall: one short sting plays (track 31-33)", "It does not loop and does not play again while you stay down", "A teammate falling plays none"]
+covers = ["src/music.rs", "src/audio.rs", "src/events.rs", "src/death_view.rs"]
 level = "rm05"
+hurt = true
 team = 3
-steps = ["terrorists none", "console music_mission par", "pos 42060,31967,37460 180", "team 3", "wait 1", "down 2", "wait 3", "down me", "wait 14"]
+steps = ["terrorists none", "console music_mission original", "pos 42060,31967,37460 180", "team 3", "wait 1", "down 2", "wait 3", "down me", "wait 14"]
 expect = ["music track31/track32/track33 after 4 within 8"]
 
 [[test]]
 id = "ambience"
-rev = 1
+rev = 3
 title = "The level has its own ambient sounds"
-check = ["Outside: traffic, and now and then birds or a dog", "Indoors the outside gives way to the room's tone"]
+check = ["Outside: traffic, and now and then birds or a dog", "Indoors the outside gives way to the room's tone", "The birds and the dog sit left or right, never moving"]
+covers = ["src/ambience.rs", "src/audio.rs", "src/sound.rs"]
 level = "cl01"
 free_play = true
-keep_level = true
 steps = ["terrorists none", "wait 25"]
+
+# Bullet hits sound as the map's .stp code for the texture says: MUD gives C_BLMUD, SND (sand,
+# gravel, dirt) the earth's C_BLEAR, WOD C_BLWOD, MET C_BLMTTK. On the hard surfaces (concrete,
+# metal, asphalt, steel...) one hit in ten rings off instead (C_BLRIC1 or C_BLRIC2). A headless run
+# logs each hit as "shot hit ... (texture, CODE) ... sound FILE" and checks the files with hit_sound.
+
+[[test]]
+id = "hit-mud"
+rev = 2
+title = "Shots into mud splat"
+check = ["A wet, soft splat where the bullets hit the dark mud", "Not the hard crack of concrete"]
+covers = ["src/impact.rs", "src/stp.rs", "src/audio.rs", "src/sound.rs"]
+level = "cl14"
+team = 0
+steps = ["terrorists none", "pos 34484,31787,37500 180", "console arm mp5", "god on", "wait 1", "look 34484,31787,37150", "wait 0.5", "key MOUSE1 down", "wait 0.15", "key MOUSE1 up", "wait 1.5"]
+expect = ["hit_sound c_blmud within 4"]
+
+[[test]]
+id = "hit-sand"
+rev = 1
+title = "Shots into dirt thud"
+check = ["A dull thud of earth where the bullets hit the ground", "Not the hard crack of concrete"]
+covers = ["src/impact.rs", "src/stp.rs", "src/audio.rs", "src/sound.rs"]
+level = "cl11"
+team = 0
+steps = ["terrorists none", "pos 31854,32777,34450 0", "console arm mp5", "god on", "wait 1", "look 31854,32767,34664", "wait 0.5", "key MOUSE1 down", "wait 0.15", "key MOUSE1 up", "wait 1.5"]
+expect = ["hit_sound c_blear within 4"]
+
+[[test]]
+id = "hit-wood"
+rev = 1
+title = "Shots into a wooden wall knock"
+check = ["A woody knock where the bullets hit the plank wall", "Not metal, not concrete"]
+covers = ["src/impact.rs", "src/stp.rs", "src/audio.rs", "src/sound.rs"]
+level = "cl14"
+team = 0
+steps = ["terrorists none", "pos 30937,32780,29700 180", "console arm mp5", "god on", "wait 1", "look 30937,32860,29397", "wait 0.5", "key MOUSE1 down", "wait 0.15", "key MOUSE1 up", "wait 1.5"]
+expect = ["hit_sound c_blwod within 4"]
+
+[[test]]
+id = "hit-metal"
+rev = 1
+title = "Shots into metal clang, now and then a ricochet"
+check = ["A metal clang where the bullets hit the wall", "Now and then one whines off as a ricochet"]
+covers = ["src/impact.rs", "src/stp.rs", "src/audio.rs", "src/sound.rs"]
+level = "cr03"
+team = 0
+steps = ["terrorists none", "pos 39642,32777,30390 135", "console arm mp5", "god on", "wait 1", "look 39925,32837,30107", "wait 0.5", "key MOUSE1 down", "wait 1.5", "key MOUSE1 up", "wait 1.5"]
+expect = ["hit_sound c_blmttk/c_blric1/c_blric2 within 5"]
+
+# Sound par: 3D voices and the room's reverb. The ears judge all of these. A headless run says the
+# same by log: with RR_SOUND_NULL=1 each sound is a "sound: FILE vol=.. at=(x,y,z) d=.." line, and
+# each change of the room's reverb is "sound: room reverb PRESET" (or "off"). The presets come
+# from addons/sound/eax_presets.toml (OpenAL Soft's table), and each mission names its rooms'
+# presets in its EAXRooms block. Volumes go through the DirectSound curve (half a volume is 15 dB
+# down), a sound is muted beyond its range (soundvol.txt), and a sound out of the original's
+# list has no range.
+
+[[test]]
+id = "sound-near-far"
+rev = 2
+title = "A far fight is quiet, a near one loud"
+check = ["The team's far shots are soft and from their side", "The terrorist close by is loud, not the same as far", "Never more than six shots at once: the rest drop"]
+covers = ["src/sound.rs", "src/audio.rs", "src/events.rs"]
+level = "rm05"
+team = 3
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "god on", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 23793,32067,27645 60 aware", "wait 5", "terrorist 22300,32067,28700 240 aware", "wait 6"]
+
+[[test]]
+id = "sound-turn-head"
+rev = 1
+title = "Turn your head: shots stay where they are"
+check = ["As you turn, the shots swing round to the other ear", "They keep their place in the world, not on your head"]
+covers = ["src/sound.rs", "src/audio.rs", "src/camera.rs"]
+level = "rm05"
+team = 3
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "god on", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 23793,32067,27645 60 aware", "wait 2", "look 21500,32067,28395", "wait 2", "look 23500,32067,28395", "wait 2", "look 22494,32067,27395", "wait 3"]
+
+[[test]]
+id = "sound-room-reverb"
+rev = 2
+title = "Each room has its own echo"
+check = ["Inside, the team's steps echo as the room does", "Outside, on the plain, there is hardly any echo", "The change is at the door, at once"]
+covers = ["src/sound.rs", "src/reverb.rs", "src/eax.rs", "src/audio.rs"]
+level = "rm05"
+team = 3
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "god on", "pos 32307,32067,27322 0", "team 3", "wait 1", "walk 3 W", "wait 4", "walk 3 S", "wait 4", "walk 3 W", "wait 4"]
+
+[[test]]
+id = "sound-page"
+rev = 2
+title = "The SOUND page's rows each work"
+check = ["Gunshot off: the shots stop, the steps go on", "Footstep off: the steps stop, the shots go on", "Master off: all stops and nothing new starts"]
+covers = ["src/sound.rs", "src/audio.rs", "src/state.rs", "src/shell/mod.rs"]
+level = "rm05"
+team = 3
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "god on", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 22300,32067,28700 240 aware", "console gunshot_sound 0", "wait 5", "console gunshot_sound 1", "console gunshot_sound_volume 1", "console footstep_sound 0", "walk 4 W", "wait 3", "console footstep_sound 1", "console footstep_sound_volume 1", "console master_sound 0", "wait 3", "console master_sound 1", "console master_sound_volume 0.5", "wait 3"]
+
+[[test]]
+id = "sound-enhanced"
+rev = 1
+title = "Our extras: soft edge, Doppler, room fade"
+check = ["Soft edge: a far sound dies out gradually at its end", "Doppler: a moving sound bends in pitch as it passes", "Room fade: the echo changes over a second and a half"]
+covers = ["src/sound.rs", "src/reverb.rs", "src/state.rs"]
+level = "rm05"
+team = 3
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "god on", "console sound_soft_edge 1", "console sound_doppler 1", "console room_reverb_fade 1", "pos 32307,32067,27322 0", "team 3", "wait 1", "walk 3 W", "wait 4", "walk 3 S", "wait 4", "walk 3 W", "wait 4"]
+
+# Round 2: the original's rules. Volumes are (master x class x soundvol) through the curve, master once;
+# master off starts nothing; unchecking a row stores 0 in its volume (re-check it, then move the slider
+# up again). The CD tracks (the soundtrack, the debrief's) are on or off: ACTION MUSIC's box and MENU
+# MUSIC's gate them and MASTER does not scale them. The WAV sting is master x ACTION MUSIC's slider.
+
+[[test]]
+id = "sound-master-action"
+rev = 1
+title = "Master and the action slider set the sting"
+check = ["You fall: a sting, quieter than before", "It follows master x the action slider, nothing else"]
+covers = ["src/audio.rs", "src/sound.rs", "src/music.rs", "src/state.rs"]
+level = "rm05"
+team = 3
+judge = "ears"
+steps = ["terrorists none", "console music_mission original", "console master_sound_volume 0.3", "console music_volume 1", "pos 42060,31967,37460 180", "team 3", "wait 1", "down me", "wait 8"]
+
+[[test]]
+id = "sound-menu-music-volume"
+rev = 1
+title = "Menu music volume turns the CD music down"
+check = ["The CD track plays at full first", "At 0.2 it is much quieter, at once", "At 0 it is silent, back at 1 it is full again"]
+covers = ["src/audio.rs", "src/shell_run.rs", "src/state.rs", "src/sound.rs"]
+level = "cl01"
+team = 0
+judge = "ears"
+steps = ["terrorists none", "console music_mission soundtrack", "wait 6", "console menu_music_volume 0.2", "wait 5", "console menu_music_volume 0", "wait 4", "console menu_music_volume 1", "wait 5"]
+
+[[test]]
+id = "sound-menu-music-master-0"
+rev = 1
+title = "CD music ignores master; menu music off stops it"
+check = ["Master at 0: the effects are silent, the CD track plays", "menu_music 0 stops the track, 1 starts the next"]
+covers = ["src/audio.rs", "src/music.rs", "src/state.rs"]
+level = "cl01"
+team = 0
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "console music_mission soundtrack", "console master_sound_volume 0", "wait 8", "console menu_music 0", "wait 4", "console menu_music 1", "wait 8"]
+
+[[test]]
+id = "sound-max-sounds"
+rev = 1
+title = "Maximal sounds: twice the voices at mission start"
+check = ["Unticked: a long fight drops shots when six sound at once", "Tick it in the options, restart: twice the shots are heard", "Ticking it mid-mission changes nothing until the restart"]
+covers = ["src/audio.rs", "src/sound.rs", "src/state.rs", "src/shell/mod.rs"]
+level = "rm05"
+team = 3
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "god on", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 23793,32067,27645 60 aware", "terrorist 22300,32067,28700 240 aware", "terrorist 22350,32067,28750 240 aware", "wait 12"]
+
+[[test]]
+id = "sound-spot-pan"
+rev = 1
+title = "Birds and a dog sit left or right"
+check = ["Each bird call is turned down on one side by a random amount", "It does not change pitch and does not move"]
+covers = ["src/ambience.rs", "src/sound.rs"]
+level = "cl01"
+team = 0
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "wait 40"]
+
+# Cross-room sound (the portals the sound goes through, from the level's portals and the mission's RoomFlags).
+# Judge by ear, wired headphones. A headless run says the same by log: with RR_SOUND_NULL=1 each 3D sound
+# prints "sound: mix FILE d=.. direct=.. (bare ..) hf=.. lf=.. send=.. (bare ..) kept=..": its direct gain,
+# the gain of its highs (hf) and lows (lf), its send to the room's reverb, and the share of its volume kept;
+# "bare" is what it would be in an empty level, and a sound that does not reach you has direct=0.
+# The two cards below put a terrorist the same distance away, once in your room and once next door.
+
+[[test]]
+id = "death-cry-clear"
+rev = 2
+title = "A terrorist's death cry, close, in a room"
+check = ["Shoot the three: each death cry is clear", "No buzz or chopping, as if through a fan", "The room's echo is a soft tail, not a loud ring"]
+covers = ["src/sound.rs", "src/reverb.rs", "src/audio.rs"]
+level = "cl01"
+team = 0
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "god on", "pos 26600,32767,33300 0", "wait 1", "terrorist 26600,32767,33140 0 idle", "terrorist 26560,32767,33140 0 idle", "terrorist 26640,32767,33140 0 idle", "wait 2"]
+
+[[test]]
+id = "shot-same-room"
+rev = 3
+title = "A shot in your own room, close"
+check = ["Hear how loud, sharp and echoing the shots are", "The echo is a tail of the shot: no drone, no pipe ring", "Note it: the next card is the same shots next door"]
+covers = ["src/propagation.rs", "src/soundway.rs", "src/occlusion.rs", "src/audio.rs", "src/sound.rs", "src/reverb.rs"]
+level = "cl01"
+team = 0
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "god on", "pos 26600,32767,33300 0", "wait 1", "terrorist 26600,32767,33140 0 aware", "wait 10"]
+
+[[test]]
+id = "shot-next-room"
+rev = 1
+title = "The same shots from the next room"
+check = ["Duller and quieter than in your own room", "Less echo than the same shots in your room", "Not a clean, close shot with the wall gone"]
+covers = ["src/propagation.rs", "src/soundway.rs", "src/occlusion.rs", "src/audio.rs", "src/sound.rs"]
+level = "cl01"
+team = 0
+judge = "ears"
+free_play = true
+steps = ["terrorists none", "god on", "pos 26600,32767,33300 0", "wait 1", "terrorist 26760,32767,33300 90 aware", "wait 10"]
+
+[[test]]
+id = "steps-behind-walls"
+rev = 1
+title = "Terrorists walking in other rooms"
+check = ["Steps from rooms far or walled off are not heard", "A step you do hear is faint and dull, not close and echoing"]
+covers = ["src/propagation.rs", "src/soundway.rs", "src/occlusion.rs", "src/audio.rs", "src/sound.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+terrorists = 14
+team = 0
+judge = "ears"
+free_play = true
+steps = ["god on", "pos 26600,32767,33300 0", "wait 40"]

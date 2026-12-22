@@ -1,0 +1,1320 @@
+//! The launcher's OPTIONS page, which HOME's OPTIONS, the O key and every page's OPTIONS prompt open: the groups on the
+//! left (PLAY, DISPLAY, CROSSHAIR, CONTROLS, MODS, LIBRARY), the chosen group's settings on the right, a row each with
+//! its words and its control (OFF / ON, a choice, a number). A row whose value is not Stock says CHANGED, the foot
+//! names the Stock value and Y sets it back; every change is saved at once. Up and down move in a column, Right goes
+//! from the groups to the rows and Left back, LB and RB step the groups from anywhere, A changes the row (on a number
+//! it takes the value: Left and Right step it, A lets go), B goes back to the page OPTIONS was opened from. The mouse
+//! clicks a group, a row, a control's part, drags a number's track; the foot's prompts click too.
+
+use eframe::egui::{self, Align, CursorIcon, Pos2, Rect, Sense, Stroke, Vec2};
+
+use super::super::bitmap_text::Typeface;
+use super::super::draw::{Cx, Ink};
+use super::super::flow::Screen;
+use super::super::focus::{Action, Dir};
+use super::super::input;
+use super::super::ops_gear;
+use super::super::ops_layout as lay;
+use super::super::prompts::{self, Glyphs};
+use super::super::settings::{self, Kind, Row, Store, Value};
+use super::super::tokens::{ACCENT, BG, BODY, DIM, LINE, PANEL, RADIUS, RAISED, SELECTED, TEXT};
+use crate::mission::Difficulty;
+
+/// The page's two columns: the groups, the chosen group's rows
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Zone {
+    #[default]
+    Groups,
+    Rows,
+    /// CROSSHAIR's own column (`crosshair_page`)
+    Crosshair,
+    /// MODS' two lists (`mods_group`)
+    Mods,
+    /// LIBRARY's rows (`mods_group`)
+    Library,
+}
+
+/// The page's own state; made again each time OPTIONS is entered
+#[derive(Debug, Default)]
+pub struct State {
+    pub zone: Zone,
+    /// The row with the ring (in the Rows zone)
+    pub row: usize,
+    /// A number's row holds the pad and the arrows: Left and Right step its value
+    pub adjusting: bool,
+    /// What went wrong saving the last change
+    pub note: Option<String>,
+    /// Where the last frame drew the groups, the rows, each row's control parts with the value each sets, each
+    /// number's track
+    pub group_rects: Vec<Rect>,
+    pub row_rects: Vec<Rect>,
+    pub controls: Vec<Vec<(Rect, Value)>>,
+    pub tracks: Vec<Option<Rect>>,
+    /// The crosshair's maker is open: every action in the crosshair's zone is its own (LB RB its tabs, B closes it)
+    pub hold: bool,
+    /// The first row drawn: a group with more rows than the page holds scrolls to keep the ring's row in view
+    pub first: usize,
+    /// How many groups the page has (the launcher's, then the game's pages); none set: the launcher's
+    pub groups: usize,
+    /// A number being typed into a row's value box: the row and the text so far
+    pub typing: Option<(usize, String)>,
+}
+
+/// What an action asks of the launcher
+#[derive(Clone, Debug, PartialEq)]
+pub enum Out {
+    Stay,
+    Back,
+    Home,
+    Group(usize),
+    Set(usize, Value),
+    Reset(usize),
+    /// An action row's A: what it does (`run_setting`)
+    Run(usize),
+    /// An action with the ring in CROSSHAIR's column, and what a click there asked
+    Crosshair(Action),
+    X(super::crosshair_page::XOut),
+    /// An action with the ring in MODS' lists, in LIBRARY
+    Mods(Action),
+    Library(Action),
+}
+
+/// The action `a` on the page showing `group` with its `rows`
+pub fn act(st: &mut State, group: usize, a: Action, rows: &[Row]) -> Out {
+    let last_group = st.groups.max(settings::GROUPS.len()) - 1;
+    st.row = st.row.min(rows.len().saturating_sub(1));
+    if st.hold && st.zone == Zone::Crosshair {
+        return Out::Crosshair(a);
+    }
+    match (st.zone, a) {
+        (_, Action::LB) if group > 0 => return Out::Group(group - 1),
+        (_, Action::RB) if group < last_group => return Out::Group(group + 1),
+        (_, Action::Back) if st.adjusting => st.adjusting = false,
+        (_, Action::Back) => return Out::Back,
+        (Zone::Crosshair, a) => return Out::Crosshair(a),
+        (Zone::Mods, a) => return Out::Mods(a),
+        (Zone::Library, a) => return Out::Library(a),
+        (Zone::Groups, Action::Move(Dir::Right) | Action::Confirm) if group == settings::CROSSHAIR => st.zone = Zone::Crosshair,
+        (Zone::Groups, Action::Move(Dir::Right) | Action::Confirm) if group == settings::MODS => st.zone = Zone::Mods,
+        (Zone::Groups, Action::Move(Dir::Right) | Action::Confirm) if group == settings::LIBRARY => st.zone = Zone::Library,
+        // MODS: Up from its first row goes back to the mods over the rows
+        (Zone::Rows, Action::Move(Dir::Up)) if group == settings::MODS && st.row == 0 => st.zone = Zone::Mods,
+        (Zone::Groups, Action::Move(Dir::Up)) if group > 0 => return Out::Group(group - 1),
+        (Zone::Groups, Action::Move(Dir::Down)) if group < last_group => return Out::Group(group + 1),
+        (Zone::Groups, Action::Move(Dir::Right) | Action::Confirm) if !rows.is_empty() => {
+            st.zone = Zone::Rows;
+            st.row = 0;
+        }
+        (Zone::Rows, Action::Move(Dir::Up)) => {
+            st.adjusting = false;
+            st.row = st.row.saturating_sub(1);
+        }
+        (Zone::Rows, Action::Move(Dir::Down)) => {
+            st.adjusting = false;
+            st.row = (st.row + 1).min(rows.len().saturating_sub(1));
+        }
+        (Zone::Rows, Action::Move(d @ (Dir::Left | Dir::Right))) if st.adjusting => {
+            if let Some(v) = rows.get(st.row).and_then(|r| r.stepped(d == Dir::Right)) {
+                return Out::Set(st.row, v);
+            }
+        }
+        (Zone::Rows, Action::Move(Dir::Left)) => st.zone = Zone::Groups,
+        // The right stick and Page Up / Page Down move the ring a row at a time; the rows scroll with it
+        (Zone::Rows, Action::Scroll(v)) if !st.adjusting => {
+            st.row = if v < 0.0 { st.row.saturating_sub(1) } else { (st.row + 1).min(rows.len().saturating_sub(1)) };
+        }
+        (Zone::Rows, Action::Confirm) => match rows.get(st.row) {
+            // A greyed row: the foot says why it does not change
+            // A greyed row: the foot says why it does not change (its own reason)
+            Some(r) if r.inert => st.note = Some(r.help.clone()),
+            Some(r) if matches!(r.kind, Kind::Range { .. }) => st.adjusting = !st.adjusting,
+            Some(r) if r.kind == Kind::Action => return Out::Run(st.row),
+            Some(r) => {
+                if let Some(v) = r.stepped(true) {
+                    return Out::Set(st.row, v);
+                }
+            }
+            None => {}
+        },
+        (Zone::Rows, Action::Y) if rows.get(st.row).is_some_and(Row::changed) => return Out::Reset(st.row),
+        _ => {}
+    }
+    Out::Stay
+}
+
+/// The foot's words while the crosshair's maker is open
+const MAKER_TAB: &str = "Tab";
+const MAKER_SAVED: &str = "Saved crosshair";
+const MAKER_USE: &str = "Use it";
+const MAKER_BACK: &str = "Custom";
+/// The page's word sizes (the game's font): the header's words, a group's name, the group's title, a row's title, a
+/// control's words, the CHANGED tag
+const TAB_TEXT: u32 = 18;
+const GROUP_TEXT: u32 = 16;
+const TITLE_TEXT: u32 = 22;
+pub(super) const ROW_TEXT: u32 = 16;
+pub(super) const CONTROL_TEXT: u32 = 14;
+const TAG_TEXT: u32 = 10;
+/// Body sizes (egui's font): the header's note, a row's help, the group's line, the foot
+const NOTE_TEXT: f32 = 14.0;
+pub(super) const HELP_TEXT: f32 = 14.0;
+const LEAD_TEXT: f32 = 16.0;
+/// Where things are, in units (4.4 of the launcher flow): the header's height, the groups' column (its left, width,
+/// first row, row height and gap), the rows' column (its left, the title's band, the first row, row height and gap,
+/// the words' inset, the help's width and lines), a control's height, a toggle's half, a segment's inset and gap, a
+/// number's track and value widths and the knob, the chosen part's accent foot, the CHANGED tag's inset, the foot's
+/// height, the gap under the groups to their prompts, the space between the prompts
+const HEADER_H: f32 = 72.0;
+const GROUPS_X: f32 = 32.0;
+const GROUPS_W: f32 = 320.0;
+const GROUPS_TOP: f32 = 112.0;
+const GROUP_H: f32 = 48.0;
+const GROUP_GAP: f32 = 4.0;
+const ROWS_X: f32 = 376.0;
+const TITLE_TOP: f32 = 96.0;
+const TITLE_H: f32 = 32.0;
+pub(super) const ROWS_TOP: f32 = 144.0;
+pub(super) const ROW_H: f32 = 92.0;
+pub(super) const ROW_GAP: f32 = 8.0;
+pub(super) const INSET: f32 = 20.0;
+pub(super) const TITLE_Y: f32 = 18.0;
+pub(super) const HELP_Y: f32 = 44.0;
+const HELP_W: f32 = 760.0;
+const HELP_LINES: usize = 2;
+pub(super) const CONTROL_H: f32 = 36.0;
+pub(super) const TOGGLE_W: f32 = 88.0;
+const SEGMENT_PAD: f32 = 20.0;
+const SEGMENT_GAP: f32 = 4.0;
+const TRACK_W: f32 = 280.0;
+const VALUE_W: f32 = 72.0;
+const KNOB: f32 = 6.0;
+pub(super) const FOOT: f32 = 3.0;
+const TAG_PAD: f32 = 4.0;
+const FOOT_H: f32 = 56.0;
+const UNDER_GROUPS: f32 = 16.0;
+/// The space between the launcher's groups and the game's pages
+const GAME_GAP: f32 = 16.0;
+const PROMPT_GAP: f32 = 8.0;
+const ITEM_GAP: f32 = 32.0;
+
+/// What "Game controls" starts rr on: its menus' options window, on its controller page (`joystick`, the page the
+/// game's menus name OMW_JOYSTICK), until the game's REMAP KEYS has a page of its own
+pub const GAME_CONTROLS: &str = "options:joystick";
+
+/// Our words on the page (the launcher's own; the header word is the game's MMW_OPTIONS)
+const HOME_WORD: &str = "HOME";
+const SAVED: &str = "Saved as you change them";
+const GROUP_KEYS: &str = "Previous / next group";
+pub(super) const CHANGE: &str = "Change";
+const SET_BACK: &str = "Back to Stock";
+const SET_BACK_STOCK: &str = "Back to stock";
+const GROUP: &str = "Group";
+const BACK_HOME: &str = "Home";
+const BACK: &str = "Back";
+const CHANGED: &str = "CHANGED";
+const OPEN: &str = "OPEN";
+const APPLIES: &str = "A change applies at the next mission start.";
+const NOT_USED_TAG: &str = "NOT USED";
+const NOT_SAVED: &str = "not saved, the setting stays as it was";
+const NOT_A_NUMBER: &str = "not a number, nothing changed";
+/// The game's DETAIL LEVEL list, which writes its preset each time it is picked
+const DETAIL_LEVEL: &str = "detail_level";
+/// The key table's column words
+const TABLE_HEADS: [&str; 4] = ["ACTION", "PAD", "KEYBOARD", "MOUSE"];
+
+impl super::Launcher {
+    /// The rows of OPTIONS' group `group`, at the values the launcher's options and rr's config hold now
+    pub(super) fn setting_rows(&self, group: usize) -> Vec<Row> {
+        if group >= settings::GROUPS.len() {
+            return self.game_groups().into_iter().nth(group - settings::GROUPS.len()).map(|(_, rows)| rows).unwrap_or_default();
+        }
+        let config = self.config.clone();
+        let mut rows = settings::group_rows(group, &self.options, &|name| crate::config::saved_value(&config, name));
+        // MODS' rows are the game's boxes, in its words: their keys made words, and when a change applies
+        if group == settings::MODS {
+            for (which, r) in rows.iter_mut().enumerate() {
+                r.title_key_or_text = self.word(&r.title_key_or_text);
+                let tip = self.word(&r.help);
+                let stop = if tip.ends_with(['.', '!', '?']) { "" } else { "." };
+                r.help = format!("{tip}{stop} {APPLIES}");
+                // A box no active mod has the list for is greyed, as rr's page greys it
+                if !self.mods_supplied(which) {
+                    r.inert = true;
+                    r.help = super::mods_group::NO_LIST.to_string();
+                }
+            }
+        }
+        rows
+    }
+
+    /// A choice's word as the page shows it: Stock, or the game's name of the difficulty
+    fn choice_label(&self, word: &str) -> String {
+        match word {
+            super::super::options::STOCK => return "Stock".to_string(),
+            "auto" => return "Auto".to_string(),
+            "xbox" => return "Xbox".to_string(),
+            "playstation" => return "PlayStation".to_string(),
+            "keys" => return "Keyboard".to_string(),
+            _ => {}
+        }
+        Difficulty::parse(word).map_or_else(|| word.to_string(), |d| self.difficulty_name(d))
+    }
+
+    /// A value as the foot and the controls say it
+    fn value_label(&self, row: &Row, v: &Value) -> String {
+        match v {
+            Value::Bool(b) => if *b { "On" } else { "Off" }.to_string(),
+            Value::Word(w) => match (&row.kind, row.labels.is_empty()) {
+                (Kind::Choice(words), false) => words.iter().position(|x| x == w).and_then(|k| row.labels.get(k)).cloned().unwrap_or_else(|| w.clone()),
+                _ => self.choice_label(w),
+            },
+            Value::Num(n) => number_text(row, *n),
+        }
+    }
+
+    /// Sets the row's value to `v` and keeps it at once (the launcher's file, or rr's config read again first); a value
+    /// the row already holds writes nothing
+    fn apply_setting(&mut self, row: &Row, v: Value) {
+        let mut r = row.clone();
+        // DETAIL LEVEL picked again writes its preset again, as the game's list does
+        if r.set(v).is_err() || (r.value() == row.value() && row.key != DETAIL_LEVEL) {
+            return;
+        }
+        self.opage.note = None;
+        match r.store {
+            Store::Launcher => {
+                let before = self.options;
+                if settings::apply_launcher(&mut self.options, &r) {
+                    // Not kept: the row goes back to what the file holds, and the foot says so
+                    let kept = self.options_file().map_or(Ok(()), |p| super::super::options::save(&p, &self.options));
+                    if let Err(e) = kept {
+                        self.options = before;
+                        self.opage.note = Some(format!("{}: {NOT_SAVED} ({e}).", r.title_key_or_text));
+                    }
+                }
+            }
+            Store::Rr(_) => {
+                let result = self.config.clone().and_then(|p| settings::write_row(&p, row, &r.value()));
+                if let Err(e) = result {
+                    self.opage.note = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Takes the number typed into a row's value box: held in the row's range, as A and the arrows hold it; text that
+    /// is no number changes nothing and the foot says so
+    pub(super) fn options_take_typed(&mut self) {
+        let Some((k, text)) = self.opage.typing.take() else { return };
+        let Screen::Options(group) = self.screen else { return };
+        let Some(row) = self.setting_rows(group).get(k).cloned() else { return };
+        match text.trim().parse::<f32>() {
+            Ok(n) if n.is_finite() => self.apply_setting(&row, Value::Num(n)),
+            _ => self.opage.note = Some(format!("{}: {NOT_A_NUMBER}", text.trim())),
+        }
+    }
+
+    /// "Game controls": rr on its own options window at its controller page, with the launcher's start options
+    fn play_game_controls(&mut self, ctx: &egui::Context) {
+        let spec = super::super::run::LaunchSpec { shell_return: Some(GAME_CONTROLS.to_string()), game_dir: self.game_dir.clone(), fullscreen: self.options.fullscreen, exit_after: self.options.return_to_launcher, ..Default::default() };
+        self.launch(ctx, spec, None, None);
+    }
+
+    /// What OPTIONS' proof state asks: `key` puts the ring on that row of the group shown, `key=word` also sets it (in
+    /// memory only: a proof picture writes none of the player's files)
+    fn options_proof(&mut self, group: usize, state: &str) {
+        // `controls`: CONTROLS with the ring on its first row; `crosshair[:SET]`: CROSSHAIR with the ring in its column
+        // (on SET)
+        // `game[:N[:R]]`: the game's page N (from 0) with the ring on its row R (its first)
+        if let Some(rest) = state.strip_prefix("game") {
+            let mut at = rest.split(':').skip(1).map(|n| n.parse::<usize>().unwrap_or(0));
+            self.screen = Screen::Options(settings::GROUPS.len() + at.next().unwrap_or(0));
+            self.opage.zone = Zone::Rows;
+            self.opage.row = at.next().unwrap_or(0);
+            return;
+        }
+        if state == "controls" {
+            self.screen = Screen::Options(settings::CONTROLS);
+            self.opage.zone = Zone::Rows;
+            self.opage.row = 0;
+            return;
+        }
+        // `mods[:help]`: MODS with the ring on ACTIVE's first mod (its contents shown); `library[:typing]`: LIBRARY with
+        // the ring on the game folder (its typed field open)
+        if let Some(rest) = state.strip_prefix("mods") {
+            self.screen = Screen::Options(settings::MODS);
+            self.opage.zone = Zone::Mods;
+            self.modsg.list = 1;
+            if rest == ":help" {
+                self.mods_act(Action::Help);
+            }
+            return;
+        }
+        if let Some(rest) = state.strip_prefix("library") {
+            self.screen = Screen::Options(settings::LIBRARY);
+            self.opage.zone = Zone::Library;
+            if rest == ":typing" {
+                self.library_type();
+            }
+            return;
+        }
+        if let Some(rest) = state.strip_prefix("crosshair") {
+            self.screen = Screen::Options(settings::CROSSHAIR);
+            self.opage.zone = Zone::Crosshair;
+            if let Some(set) = rest.strip_prefix(':') {
+                self.focus_set = Some(set.to_string());
+            }
+            return;
+        }
+        let (key, word) = match state.split_once('=') {
+            Some((k, w)) => (k, Some(w)),
+            None => (state, None),
+        };
+        let rows = self.setting_rows(group);
+        let Some(at) = rows.iter().position(|r| r.key == key) else { return };
+        self.opage.zone = Zone::Rows;
+        self.opage.row = at;
+        if let (Some(w), Store::Launcher) = (word, rows[at].store) {
+            self.options.set_word(key, w);
+        }
+    }
+
+    /// The OPTIONS page: its keys, pad and mouse, then its draw
+    pub(super) fn options_page(&mut self, root: &mut egui::Ui, ctx: &egui::Context, pad: Vec<Action>) {
+        self.game_menus_load();
+        let groups = self.group_names().len();
+        self.opage.groups = groups;
+        let mut group = match self.screen {
+            Screen::Options(g) => g.min(groups - 1),
+            _ => return,
+        };
+        // Only a game group asks rr for its settings, and it does not wait for them
+        if group >= settings::GROUPS.len() {
+            self.game_probe(ctx);
+        }
+        if group == settings::MODS {
+            self.mods_refresh_if_changed();
+        }
+        // The crosshair page's backgrounds turned off anywhere: what is being taken stops
+        if !self.options.crosshair_frames {
+            self.crosshair_frames_off();
+        }
+        if let Some(s) = self.state_proof.take() {
+            self.options_proof(group, &s);
+            if let Screen::Options(g) = self.screen {
+                group = g;
+            }
+        }
+        let mut acts = pad;
+        // The maker's on-screen keys take the keyboard's typing themselves
+        let keys_open = self.xpage.maker.as_ref().is_some_and(|m| m.keys.is_some());
+        if !ops_gear::typing(ctx) && !self.typed_before && !keys_open {
+            acts.extend(ctx.input(|i| input::key_actions(&i.events)));
+        }
+        let mut outs = Vec::new();
+        // The mod contents shown over the page take the frame's actions; so does the typed game folder (A takes it, B
+        // closes it)
+        let mut help_acts = Vec::new();
+        for a in acts {
+            if self.modsg.help.is_some() {
+                help_acts.push(a);
+                continue;
+            }
+            if self.opage.typing.is_some() {
+                match a {
+                    Action::Back => self.opage.typing = None,
+                    Action::Confirm => self.options_take_typed(),
+                    _ => {}
+                }
+                continue;
+            }
+            if self.libg.typed.is_some() {
+                match a {
+                    Action::Back => self.libg.typed = None,
+                    Action::Confirm => self.library_take_typed(),
+                    _ => {}
+                }
+                continue;
+            }
+            self.opage.hold = self.xpage.maker.is_some();
+            let rows = self.setting_rows(group);
+            let o = act(&mut self.opage, group, a, &rows);
+            if let Out::Group(g) = o {
+                group = g;
+            }
+            outs.push(o);
+            if !self.options_out(ctx, outs.last().cloned().unwrap_or(Out::Stay)) {
+                return;
+            }
+        }
+        let addons = self.rr.parent().unwrap_or(std::path::Path::new(".")).join("addons");
+        let set = self.prompt_set();
+        let face = self.face.take().unwrap_or_else(|| Typeface::new(self.dp.clone()));
+        let mut glyphs = self.glyphs.take().unwrap_or_else(|| Glyphs::new(&addons));
+        let size = ctx.content_rect().size();
+        let rows = self.setting_rows(group);
+        let clicked = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG))
+            .show_inside(root, |ui| {
+                let cx = Cx { ctx: ctx.clone(), p: ui.painter().clone(), u: lay::unit([size.x, size.y]), origin: ui.max_rect().min.to_vec2() };
+                let ink = Ink { cx: &cx, face: &face };
+                let outs = self.options_draw(ui, &ink, &mut glyphs, set, group, &rows);
+                if let Some(mut h) = self.modsg.help.take() {
+                    if h.show(&ink, &mut glyphs, set, ui, &help_acts) {
+                        self.modsg.help = Some(h);
+                    }
+                }
+                outs
+            })
+            .inner;
+        self.face = Some(face);
+        self.glyphs = Some(glyphs);
+        for o in clicked {
+            if !self.options_out(ctx, o) {
+                return;
+            }
+        }
+    }
+
+    /// Does what an action on the page asked; false when the page was left
+    fn options_out(&mut self, ctx: &egui::Context, o: Out) -> bool {
+        let Screen::Options(group) = self.screen else { return false };
+        match o {
+            Out::Stay => {}
+            Out::Back => {
+                self.go_back();
+                return false;
+            }
+            Out::Home => {
+                self.leave_for(Screen::Home);
+                return !matches!(self.screen, Screen::Home) && self.prompt.is_none();
+            }
+            Out::Crosshair(a) => {
+                let x = self.crosshair_act(a);
+                return self.crosshair_apply(x);
+            }
+            Out::X(x) => return self.crosshair_apply(x),
+            Out::Mods(a) => self.mods_act(a),
+            Out::Library(a) => self.library_act(a),
+            Out::Group(g) => {
+                self.screen = Screen::Options(g);
+                self.opage.row = 0;
+                self.opage.first = 0;
+                self.opage.typing = None;
+                self.opage.note = None;
+                self.opage.adjusting = false;
+                self.libg.typed = None;
+                if self.setting_rows(g).is_empty() || matches!(self.opage.zone, Zone::Crosshair | Zone::Mods | Zone::Library) {
+                    self.opage.zone = Zone::Groups;
+                }
+            }
+            Out::Set(i, v) => {
+                if group == settings::MODS && !self.mods_box_takes(i, &v) {
+                    return true;
+                }
+                self.modsg.note = None;
+                if let Some(r) = self.setting_rows(group).get(i) {
+                    self.apply_setting(r, v);
+                }
+            }
+            Out::Run(i) => {
+                if self.setting_rows(group).get(i).is_some_and(|r| r.key == "game_controls") {
+                    self.play_game_controls(ctx);
+                }
+            }
+            Out::Reset(i) => {
+                if let Some(r) = self.setting_rows(group).get(i).filter(|r| r.changed()) {
+                    let stock = r.origin.stock().clone();
+                    self.apply_setting(r, stock);
+                }
+            }
+        }
+        true
+    }
+
+    /// Draws the page; what its clicks asked, in order
+    fn options_draw(&mut self, ui: &mut egui::Ui, ink: &Ink, g: &mut Glyphs, set: prompts::Set, group: usize, rows: &[Row]) -> Vec<Out> {
+        let cx = ink.cx;
+        let u = cx.u;
+        let ctx = cx.ctx.clone();
+        let whole = ui.max_rect();
+        let size = [whole.width(), whole.height()];
+        let mut out = Vec::new();
+        let word_y = |r: Rect, listed: u32| r.center().y - ink.face.height(&ctx, listed, u) / 2.0;
+
+        // ---- the header: HOME, OPTIONS, and "Saved as you change them" at the right margin
+        let band = Rect::from_min_size(whole.min, Vec2::new(whole.width(), HEADER_H * u));
+        ink.fill(band, PANEL);
+        cx.p.hline(band.x_range(), band.bottom(), Stroke::new(1.0, LINE));
+        let word = self.word("MMW_OPTIONS").to_uppercase();
+        let hl = lay::header(size, &[ink.text_w(TAB_TEXT, &word)], ink.text_w(TAB_TEXT, HOME_WORD), [0.0, 0.0]);
+        let crumb = cx.rect(&hl.crumb);
+        let resp = ui.interact(crumb, egui::Id::new("options-crumb"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        ink.say(TAB_TEXT, Pos2::new(crumb.left(), word_y(crumb, TAB_TEXT)), Align::Min, HOME_WORD, if resp.hovered() { TEXT } else { DIM });
+        if resp.clicked() {
+            out.push(Out::Home);
+        }
+        ink.fill(cx.rect(&hl.divider), LINE);
+        if let Some(t) = hl.tabs.first().map(|r| cx.rect(r)) {
+            ink.say(TAB_TEXT, Pos2::new(t.left(), word_y(t, TAB_TEXT)), Align::Min, &word, TEXT);
+            ink.fill(Rect::from_min_max(Pos2::new(t.left(), t.bottom() - FOOT * u), t.right_bottom()), ACCENT);
+        }
+        let saved = ink.body_galley(NOTE_TEXT, SAVED, DIM, f32::INFINITY);
+        cx.p.galley(Pos2::new(whole.right() - lay::MARGIN * u - saved.size().x, crumb.center().y - saved.size().y / 2.0), saved, DIM);
+
+        // ---- the body, in the 16:9 box of a wider window
+        let bx = lay::wide_box(size);
+        let left = whole.left() + bx.x;
+        let right = left + bx.w - lay::MARGIN * u;
+        let foot_top = whole.bottom() - FOOT_H * u;
+
+        // The groups, a row each; a click shows one
+        self.opage.group_rects.clear();
+        let names = self.group_names();
+        for (k, name) in names.iter().enumerate() {
+            // The game's pages stand apart from the launcher's own groups
+            let apart = if k >= settings::GROUPS.len() { GAME_GAP } else { 0.0 };
+            let r = Rect::from_min_size(Pos2::new(left + GROUPS_X * u, whole.top() + (GROUPS_TOP + k as f32 * (GROUP_H + GROUP_GAP) + apart) * u), Vec2::new(GROUPS_W * u, GROUP_H * u));
+            self.opage.group_rects.push(r);
+            let resp = ui.interact(r, egui::Id::new(("options-group", k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if resp.clicked() {
+                self.opage.zone = Zone::Groups;
+                out.push(Out::Group(k));
+            }
+            let on = k == group;
+            ink.round(r, RADIUS, if on { SELECTED } else { PANEL });
+            if on {
+                ink.fill(Rect::from_min_max(Pos2::new(r.left(), r.bottom() - FOOT * u), r.max), ACCENT);
+            }
+            ink.say_in(GROUP_TEXT, r, Align::Min, 16.0 * u, name, if on || resp.hovered() { TEXT } else { BODY });
+            if on && self.opage.zone == Zone::Groups {
+                ink.ring(r);
+            }
+        }
+        // LB RB "Previous / next group" under them; each picture clicks
+        let keys_top = self.opage.group_rects.last().map_or(whole.top(), |r| r.bottom()) + UNDER_GROUPS * u;
+        let mut x = left + GROUPS_X * u;
+        for (act, step) in [(Action::LB, -1i32), (Action::RB, 1)] {
+            let w = prompts::draw(ink, g, set, Pos2::new(x, keys_top), act, input::binding(act).label, false);
+            let hit = Rect::from_min_size(Pos2::new(x, keys_top), Vec2::new(w, prompts::KEYCAP_H * u));
+            if ui.interact(hit, egui::Id::new(("options-group-key", step)), Sense::click()).clicked() {
+                let to = group as i32 + step;
+                if (0..names.len() as i32).contains(&to) {
+                    out.push(Out::Group(to as usize));
+                }
+            }
+            x += w + PROMPT_GAP * u;
+        }
+        let keys = ink.body_galley(NOTE_TEXT, GROUP_KEYS, DIM, f32::INFINITY);
+        cx.p.galley(Pos2::new(x, keys_top + prompts::KEYCAP_H * u / 2.0 - keys.size().y / 2.0), keys, DIM);
+
+        // The group's title and its line
+        let x0 = left + ROWS_X * u;
+        let title_r = Rect::from_min_size(Pos2::new(x0, whole.top() + TITLE_TOP * u), Vec2::new(right - x0, TITLE_H * u));
+        let name = names.get(group).cloned().unwrap_or_default();
+        let name = name.as_str();
+        ink.say_in(TITLE_TEXT, title_r, Align::Min, 0.0, name, TEXT);
+        let lead = settings::GROUP_NOTES.get(group).copied().unwrap_or("");
+        if !lead.is_empty() {
+            let gl = ink.body_galley(LEAD_TEXT, lead, DIM, f32::INFINITY);
+            let lx = title_r.left() + ink.text_w(TITLE_TEXT, name) + 2.0 * lay::MARGIN * u;
+            cx.p.galley(Pos2::new(lx, title_r.center().y - gl.size().y / 2.0), gl, DIM);
+        }
+
+        // CROSSHAIR: the crosshair page in the rows' place (its own controls, saved as they were)
+        if group == settings::CROSSHAIR {
+            let focused = self.opage.zone == Zone::Crosshair;
+            let xs = self.crosshair_draw(ui, ink, g, set, whole, focused);
+            out.extend(xs.into_iter().map(Out::X));
+        }
+
+        // MODS: the mods' two lists over the rows; LIBRARY: its own rows
+        let mut rows_top = whole.top() + ROWS_TOP * u;
+        if group == settings::MODS {
+            rows_top = self.mods_draw(ui, ink, x0, right, rows_top);
+        }
+        if group == settings::LIBRARY {
+            self.library_draw(ui, ink, x0, right, rows_top);
+        }
+
+        // The rows
+        self.opage.row_rects.clear();
+        self.opage.controls.clear();
+        self.opage.tracks.clear();
+        // As many rows as fit above the foot, from the first; the ring's row is kept in view, the wheel scrolls them
+        let pitch = (ROW_H + ROW_GAP) * u;
+        let fit = (((foot_top - rows_top + ROW_GAP * u) / pitch).floor() as usize).max(1);
+        let most = rows.len().saturating_sub(fit);
+        let rows_area = Rect::from_min_max(Pos2::new(x0, rows_top), Pos2::new(right, foot_top));
+        let mut wheeled = false;
+        if ui.rect_contains_pointer(rows_area) && rows.len() > fit {
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel.abs() >= pitch / 2.0 {
+                self.opage.first = (if wheel > 0.0 { self.opage.first.saturating_sub(1) } else { self.opage.first + 1 }).min(most);
+                wheeled = true;
+            }
+        }
+        if wheeled {
+            // The wheel moves the rows; the ring stays on a row in view
+            self.opage.row = self.opage.row.clamp(self.opage.first, (self.opage.first + fit - 1).min(rows.len().saturating_sub(1)));
+        } else if self.opage.zone == Zone::Rows && self.opage.row < self.opage.first {
+            self.opage.first = self.opage.row;
+        } else if self.opage.zone == Zone::Rows && self.opage.row >= self.opage.first + fit {
+            self.opage.first = self.opage.row + 1 - fit;
+        }
+        self.opage.first = self.opage.first.min(most);
+        for (k, row) in rows.iter().enumerate() {
+            if k < self.opage.first || k >= self.opage.first + fit {
+                self.opage.row_rects.push(Rect::NOTHING);
+                self.opage.controls.push(Vec::new());
+                self.opage.tracks.push(None);
+                continue;
+            }
+            let at = (k - self.opage.first) as f32;
+            let r = Rect::from_min_max(Pos2::new(x0, rows_top + at * pitch), Pos2::new(right, rows_top + at * pitch + ROW_H * u));
+            self.opage.row_rects.push(r);
+            let focused = self.opage.zone == Zone::Rows && self.opage.row == k;
+            let resp = ui.interact(r, egui::Id::new(("options-row", group, k)), Sense::click());
+            if resp.clicked() {
+                self.opage.zone = Zone::Rows;
+                self.opage.row = k;
+            }
+            ink.round(r, RADIUS, PANEL);
+            // The control, right-aligned
+            let ctl_right = r.right() - INSET * u;
+            let ctl_top = r.top() + HELP_Y * u - CONTROL_H * u / 2.0 + 2.0 * u;
+            let (parts, ctl, track) = if row.inert {
+                // A greyed row: no control, a tag that says so
+                let w = ink.text_w(TAG_TEXT, NOT_USED_TAG) + 2.0 * SEGMENT_PAD * u;
+                let tag = Rect::from_min_size(Pos2::new(ctl_right - w, ctl_top), Vec2::new(w, CONTROL_H * u));
+                ink.say_in(TAG_TEXT, tag, Align::Center, 0.0, NOT_USED_TAG, DIM);
+                (Vec::new(), tag, None)
+            } else {
+                self.options_control(ui, ink, row, group, k, ctl_right, ctl_top, focused, &mut out)
+            };
+            self.opage.controls.push(parts);
+            self.opage.tracks.push(track);
+            if focused {
+                ink.ring(ctl);
+            }
+            // Title, the CHANGED tag, the help
+            let tx = r.left() + INSET * u;
+            let title = row.title_key_or_text.to_uppercase();
+            let ty = r.top() + TITLE_Y * u;
+            ink.say(ROW_TEXT, Pos2::new(tx, ty), Align::Min, &title, if row.inert { DIM } else { TEXT });
+            if row.changed() {
+                let tw = ink.text_w(TAG_TEXT, CHANGED);
+                let th = ink.face.height(&ctx, TAG_TEXT, u);
+                let rh = ink.face.height(&ctx, ROW_TEXT, u);
+                let tag = Rect::from_min_size(Pos2::new(tx + ink.text_w(ROW_TEXT, &title) + 12.0 * u, ty + rh / 2.0 - th / 2.0 - TAG_PAD * u), Vec2::new(tw + 2.0 * TAG_PAD * u, th + 2.0 * TAG_PAD * u));
+                ink.round(tag, 2.0, BG);
+                ink.say_in(TAG_TEXT, tag, Align::Center, 0.0, CHANGED, ACCENT);
+            }
+            let help_w = (HELP_W * u).min(ctl.left() - tx - 2.0 * lay::MARGIN * u).max(0.0);
+            ink.body(Rect::from_min_size(Pos2::new(tx, r.top() + HELP_Y * u - 4.0 * u), Vec2::new(help_w, 2.0 * HELP_TEXT * 1.5 * u)), HELP_TEXT, HELP_LINES, &row.help, DIM);
+        }
+
+        // CONTROLS: the key table under the rows, in two halves
+        if group == settings::CONTROLS {
+            let top = self.opage.row_rects.last().map_or(whole.top() + ROWS_TOP * u, |r| r.bottom()) + ROW_GAP * u * 2.0;
+            self.key_table(ink, g, set, Rect::from_min_max(Pos2::new(x0, top), Pos2::new(right, foot_top - lay::MARGIN * u)));
+        }
+
+        // ---- the foot: the note (the focused changed row's Stock value, or what went wrong), the prompts on the right
+        let foot = Rect::from_min_max(Pos2::new(whole.left(), foot_top), whole.max);
+        ink.fill(foot, PANEL);
+        cx.p.hline(foot.x_range(), foot.top(), Stroke::new(1.0, LINE));
+        let focused_row = rows.get(self.opage.row).filter(|_| self.opage.zone == Zone::Rows);
+        let crosshair = group == settings::CROSSHAIR;
+        let (x_note, a_word) = if crosshair { self.crosshair_foot() } else { (None, CHANGE) };
+        let side_note = match group {
+            settings::MODS => self.modsg.note.clone(),
+            settings::LIBRARY => self.libg.note.clone(),
+            g if g >= settings::GROUPS.len() && self.opage.note.is_none() => self.game_note(),
+            _ => None,
+        };
+        let note = match (&self.opage.note, focused_row) {
+            _ if crosshair => x_note.clone(),
+            _ if side_note.is_some() => side_note.map(|n| (n, true)),
+            (Some(n), _) => Some((n.clone(), true)),
+            (None, Some(r)) if r.changed() => Some((format!("{}: Stock is {}.", r.title_key_or_text, self.value_label(r, r.origin.stock())), false)),
+            _ => None,
+        };
+        if let Some((n, alert)) = note {
+            let colour = if alert { ACCENT } else { DIM };
+            let gl = ink.body_galley(NOTE_TEXT, &n, colour, f32::INFINITY);
+            cx.p.galley(Pos2::new(whole.left() + lay::MARGIN * u, foot.center().y - gl.size().y / 2.0), gl, colour);
+        }
+        let back = if self.options_from.is_none_or(|s| s == Screen::Home) { BACK_HOME } else { BACK };
+        let mut items: Vec<(Vec<Action>, &str)> = Vec::new();
+        let making = crosshair && self.xpage.maker.is_some();
+        // MODS' lists and LIBRARY name their own actions
+        let own = match self.opage.zone {
+            Zone::Mods => self.mods_prompts(),
+            Zone::Library => self.library_prompts(),
+            _ => Vec::new(),
+        };
+        let typing = self.libg.typed.is_some();
+        // The mod contents shown over the page has its own EXIT
+        let reading = self.modsg.help.is_some();
+        if matches!(self.opage.zone, Zone::Mods | Zone::Library) {
+            if !reading {
+                items.extend(own.iter().map(|(a, w)| (a.clone(), w.as_str())));
+            }
+        } else if making {
+            items.extend([(vec![Action::Confirm], a_word), (vec![Action::LB, Action::RB], MAKER_TAB), (vec![Action::Y], MAKER_SAVED), (vec![Action::Start], MAKER_USE), (vec![Action::Back], MAKER_BACK)]);
+        } else if matches!(self.opage.zone, Zone::Rows | Zone::Crosshair) {
+            items.push((vec![Action::Confirm], a_word));
+        }
+        if !making && (focused_row.is_some_and(Row::changed) || (crosshair && self.crosshair_changed())) {
+            items.push((vec![Action::Y], if crosshair { SET_BACK_STOCK } else { SET_BACK }));
+        }
+        if !making && !typing && !reading {
+            items.push((vec![Action::LB, Action::RB], GROUP));
+            items.push((vec![Action::Back], back));
+        }
+        // Laid out from the right
+        let widths: Vec<f32> = items
+            .iter()
+            .map(|(acts, label)| acts.iter().map(|a| prompts::width(ink, g, set, *a, input::binding(*a).label) + PROMPT_GAP * u).sum::<f32>() + ink.body_galley(NOTE_TEXT, label, TEXT, f32::INFINITY).size().x)
+            .collect();
+        let mut x = whole.right() - lay::MARGIN * u - widths.iter().sum::<f32>() - ITEM_GAP * u * (items.len() as f32 - 1.0);
+        let top = foot.center().y - prompts::KEYCAP_H * u / 2.0;
+        for ((acts, label), w) in items.iter().zip(&widths) {
+            let hit = Rect::from_min_size(Pos2::new(x, top), Vec2::new(*w, prompts::KEYCAP_H * u));
+            let resp = ui.interact(hit, egui::Id::new(("options-foot", *label)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let mut px = x;
+            for a in acts {
+                px += prompts::draw(ink, g, set, Pos2::new(px, top), *a, input::binding(*a).label, false) + PROMPT_GAP * u;
+            }
+            let gl = ink.body_galley(NOTE_TEXT, label, TEXT, f32::INFINITY);
+            cx.p.galley(Pos2::new(px, foot.center().y - gl.size().y / 2.0), gl, TEXT);
+            if resp.clicked() {
+                let a = match acts.as_slice() {
+                    [Action::LB, Action::RB] => Action::RB,
+                    [a, ..] => *a,
+                    [] => continue,
+                };
+                out.push(match self.opage.zone {
+                    Zone::Library if typing => match a {
+                        Action::Back => {
+                            self.libg.typed = None;
+                            Out::Stay
+                        }
+                        _ => {
+                            self.library_take_typed();
+                            Out::Stay
+                        }
+                    },
+                    Zone::Mods if !matches!(a, Action::LB | Action::RB | Action::Back) => Out::Mods(a),
+                    Zone::Library if !matches!(a, Action::LB | Action::RB | Action::Back) => Out::Library(a),
+                    _ if making || (crosshair && matches!(a, Action::Confirm | Action::Y)) => Out::Crosshair(a),
+                    _ => act(&mut self.opage, group, a, rows),
+                });
+            }
+            x += w + ITEM_GAP * u;
+        }
+        out
+    }
+
+    /// Draws the row's control with its right edge at `right`: its parts with the value each sets, its whole rectangle,
+    /// a number's track. A click on a part sets it (`out`); a number's track takes a click or a drag
+    #[allow(clippy::too_many_arguments)]
+    fn options_control(&mut self, ui: &mut egui::Ui, ink: &Ink, row: &Row, group: usize, k: usize, right: f32, top: f32, focused: bool, out: &mut Vec<Out>) -> (Vec<(Rect, Value)>, Rect, Option<Rect>) {
+        let u = ink.cx.u;
+        let h = CONTROL_H * u;
+        let value = row.value();
+        let segments: Vec<(String, Value, f32)> = match &row.kind {
+            Kind::Toggle => [false, true].into_iter().map(|b| (if b { "ON" } else { "OFF" }.to_string(), Value::Bool(b), TOGGLE_W * u)).collect(),
+            Kind::Choice(words) => words
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let label = row.labels.get(i).cloned().unwrap_or_else(|| self.choice_label(w)).to_uppercase();
+                    let width = ink.text_w(CONTROL_TEXT, &label) + 2.0 * SEGMENT_PAD * u;
+                    (label, Value::Word(w.clone()), width)
+                })
+                .collect(),
+            Kind::Range { min, max, step } => {
+                // The track and the value beside it
+                let whole = Rect::from_min_max(Pos2::new(right - (TRACK_W + VALUE_W) * u, top), Pos2::new(right, top + h));
+                let track = Rect::from_min_max(Pos2::new(whole.left(), top), Pos2::new(whole.left() + TRACK_W * u, top + h));
+                let resp = ui.interact(track, egui::Id::new(("options-track", group, k)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+                if resp.clicked() || resp.dragged() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let t = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                        let raw = min + t * (max - min);
+                        let snapped = (min + ((raw - min) / step).round() * step).clamp(*min, *max);
+                        self.opage.zone = Zone::Rows;
+                        self.opage.row = k;
+                        out.push(Out::Set(k, Value::Num(snapped)));
+                    }
+                }
+                let n = if let Value::Num(n) = value { n } else { *min };
+                let t = if max > min { (n - min) / (max - min) } else { 0.0 };
+                let line = Rect::from_center_size(Pos2::new(track.center().x, track.center().y), Vec2::new(track.width() - 2.0 * KNOB * u, 4.0 * u));
+                ink.round(line, 2.0, RAISED);
+                let kx = line.left() + t.clamp(0.0, 1.0) * line.width();
+                ink.round(Rect::from_min_max(line.min, Pos2::new(kx, line.bottom())), 2.0, ACCENT);
+                let adjusting = focused && self.opage.adjusting;
+                ink.cx.p.circle_filled(Pos2::new(kx, line.center().y), KNOB * u * if adjusting { 1.5 } else { 1.0 }, if adjusting { ACCENT } else { TEXT });
+                // The number: a click types one, taken when the field is left (Enter, or a click away), Esc closes it
+                let vr = Rect::from_min_max(Pos2::new(track.right(), top), whole.max);
+                ink.round(vr, RADIUS, RAISED);
+                let typing = self.opage.typing.as_ref().is_some_and(|(r, _)| *r == k);
+                if typing {
+                    let mut text = self.opage.typing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+                    let field = egui::TextEdit::singleline(&mut text).font(egui::FontId::proportional(HELP_TEXT * u)).horizontal_align(Align::Center);
+                    let fr = ui.put(vr.shrink(2.0 * u), field);
+                    if !fr.has_focus() && !fr.lost_focus() {
+                        fr.request_focus();
+                    }
+                    self.opage.typing = Some((k, text));
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.opage.typing = None;
+                    } else if fr.lost_focus() {
+                        self.options_take_typed();
+                    }
+                } else {
+                    ink.say_in(CONTROL_TEXT, vr, Align::Center, 0.0, &number_text(row, n), TEXT);
+                    if ui.interact(vr, egui::Id::new(("options-value", group, k)), Sense::click()).on_hover_cursor(CursorIcon::Text).clicked() {
+                        self.opage.zone = Zone::Rows;
+                        self.opage.row = k;
+                        self.opage.typing = Some((k, number_text(row, n)));
+                    }
+                }
+                return (Vec::new(), whole, Some(track));
+            }
+            Kind::Action => vec![(OPEN.to_string(), Value::Word(String::new()), TOGGLE_W * u)],
+            Kind::Text => Vec::new(),
+        };
+        let total: f32 = segments.iter().map(|(_, _, w)| w).sum::<f32>() + SEGMENT_GAP * u * (segments.len().max(1) as f32 - 1.0);
+        let mut x = right - total;
+        let mut parts = Vec::new();
+        for (label, v, w) in segments {
+            let r = Rect::from_min_size(Pos2::new(x, top), Vec2::new(w, h));
+            let resp = ui.interact(r, egui::Id::new(("options-part", group, k, label.clone())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if resp.clicked() {
+                self.opage.zone = Zone::Rows;
+                self.opage.row = k;
+                out.push(if row.kind == Kind::Action { Out::Run(k) } else { Out::Set(k, v.clone()) });
+            }
+            let on = v == value && row.kind != Kind::Action;
+            ink.round(r, RADIUS, if on { SELECTED } else { RAISED });
+            if on {
+                ink.fill(Rect::from_min_max(Pos2::new(r.left(), r.bottom() - FOOT * u), r.max), ACCENT);
+            }
+            ink.say_in(CONTROL_TEXT, r, Align::Center, 0.0, &label, if on || resp.hovered() { TEXT } else { DIM });
+            parts.push((r, v));
+            x += w + SEGMENT_GAP * u;
+        }
+        let whole = Rect::from_min_max(Pos2::new(right - total, top), Pos2::new(right, top + h));
+        (parts, whole, None)
+    }
+}
+
+impl super::Launcher {
+    /// OPTIONS > CONTROLS' key table in `area`: every line of `input::key_table`, its pad pictures (the pad's set; a
+    /// pad's when the prompts show keys), its keys and the mouse's way, in two halves side by side
+    fn key_table(&self, ink: &Ink, g: &mut Glyphs, set: prompts::Set, area: Rect) {
+        use super::super::pad::Device;
+        let u = ink.cx.u;
+        let pad_set = if set == prompts::Set::Keys { prompts::set_for_model(prompts::Choice::Auto, Device::Pad, self.pad.gamepad_type(), self.pad.ps_model()) } else { set };
+        let table = input::key_table();
+        let half = table.len().div_ceil(2);
+        let col_w = (area.width() - TABLE_GAP * u) / 2.0;
+        // The columns' starts in a half, as shares of its width
+        let cols = TABLE_COLS.map(|f| f * col_w);
+        for (h, rows) in table.chunks(half.max(1)).enumerate() {
+            let left = area.left() + h as f32 * (col_w + TABLE_GAP * u);
+            let head = Rect::from_min_size(Pos2::new(left, area.top()), Vec2::new(col_w, TABLE_HEAD * u));
+            for (c, word) in TABLE_HEADS.iter().enumerate() {
+                ink.say_in(TAG_TEXT, Rect::from_min_max(Pos2::new(left + cols[c] + TABLE_PAD * u, head.top()), head.max), Align::Min, 0.0, word, DIM);
+            }
+            for (k, r) in rows.iter().enumerate() {
+                let band = Rect::from_min_size(Pos2::new(left, head.bottom() + k as f32 * TABLE_ROW * u), Vec2::new(col_w, TABLE_ROW * u));
+                if k % 2 == 0 {
+                    ink.round(band, RADIUS, PANEL);
+                }
+                let cell = |c: usize| Rect::from_min_max(Pos2::new(left + cols[c] + TABLE_PAD * u, band.top()), Pos2::new(left + cols.get(c + 1).copied().unwrap_or(col_w), band.bottom()));
+                // A row the pad reaches by holding a button says so ("Give to every team (hold)")
+                let said = match r.acts.as_slice() {
+                    [a] => prompts::held_words(pad_set, *a, r.words),
+                    _ => r.words.to_string(),
+                };
+                let words = super::super::widgets::body_fit(ink, HELP_TEXT, &said, cell(0).width() - TABLE_PAD * u);
+                let gl = ink.body_galley(HELP_TEXT, &words, TEXT, f32::INFINITY);
+                ink.cx.p.galley(Pos2::new(cell(0).left(), band.center().y - gl.size().y / 2.0), gl, TEXT);
+                for (c, s) in [(1, pad_set), (2, prompts::Set::Keys)] {
+                    let mut x = cell(c).left();
+                    let mut last = None;
+                    for a in &r.acts {
+                        let file = prompts::file(s, *a);
+                        // The same picture twice (the four moves on one d-pad) is drawn once
+                        if file.is_some() && file == last {
+                            continue;
+                        }
+                        last = file;
+                        if s != prompts::Set::Keys && input::binding(*a).pad.is_none() && !matches!(a, Action::Menu | Action::GiveAll) {
+                            continue;
+                        }
+                        x += prompts::draw(ink, g, s, Pos2::new(x, band.center().y - prompts::KEYCAP_H * u / 2.0), *a, input::binding(*a).label, false) + PROMPT_GAP * u / 2.0;
+                    }
+                }
+                if !r.mouse.is_empty() {
+                    let gl = ink.body_galley(HELP_TEXT, r.mouse, BODY, f32::INFINITY);
+                    ink.cx.p.galley(Pos2::new(cell(3).left(), band.center().y - gl.size().y / 2.0), gl, BODY);
+                }
+            }
+        }
+    }
+}
+
+/// The key table's sizes, in units: the gap between its halves, its heading's and its lines' heights, the words'
+/// inset; and where its four columns start in a half, as shares of the half's width
+const TABLE_GAP: f32 = 24.0;
+const TABLE_HEAD: f32 = 28.0;
+const TABLE_ROW: f32 = 36.0;
+const TABLE_PAD: f32 = 12.0;
+const TABLE_COLS: [f32; 4] = [0.0, 0.46, 0.6, 0.75];
+
+/// A number as a range row shows it: whole for whole steps, else two places
+fn number_text(row: &Row, n: f32) -> String {
+    match row.kind {
+        Kind::Range { step, .. } if step >= 1.0 => format!("{n:.0}"),
+        _ => format!("{n:.2}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::catalog::{MissionRef, Mode};
+    use super::super::super::flow::{self, Screen};
+    use super::super::super::focus::{Action, Dir};
+    use super::super::super::ops_gear::Page;
+    use super::super::super::options;
+    use super::super::super::settings::{self, Value};
+    use super::super::Launcher;
+    use super::*;
+    use crate::mission::Difficulty;
+    use eframe::egui;
+    use std::path::Path;
+
+    /// A launcher over an empty install, its files under `dir`, on HOME
+    fn opts(dir: &Path) -> Launcher {
+        let mut l = Launcher::new_in(dir.join("no-such-rr"), None, dir, Some(dir.join("scratch")));
+        l.catalog.custom = vec![(Mode::Assault, vec![MissionRef { id: "M".into(), title: "Mission".into(), mode: Mode::Assault, picture: None, viewer: None }, MissionRef { id: "N".into(), title: "Next".into(), mode: Mode::Assault, picture: None, viewer: None }])];
+        l.textures.insert("rr:m".to_string(), None);
+        l.textures.insert("rr:n".to_string(), None);
+        l
+    }
+
+    fn step(l: &mut Launcher, ctx: &egui::Context, events: Vec<egui::Event>, pad: Vec<Action>) {
+        let input = egui::RawInput { events, focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))), ..Default::default() };
+        let _ = ctx.run_ui(input, |ui| l.frame(ui, Some(pad.clone())));
+    }
+
+    fn pad(l: &mut Launcher, ctx: &egui::Context, a: Action) {
+        step(l, ctx, vec![], vec![a]);
+    }
+
+    fn key(l: &mut Launcher, ctx: &egui::Context, k: egui::Key) {
+        let e = |pressed| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        step(l, ctx, vec![e(true)], vec![]);
+        step(l, ctx, vec![e(false)], vec![]);
+    }
+
+    fn click(l: &mut Launcher, ctx: &egui::Context, at: egui::Pos2) {
+        let b = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        step(l, ctx, vec![egui::Event::PointerMoved(at)], vec![]);
+        step(l, ctx, vec![b(true)], vec![]);
+        step(l, ctx, vec![b(false)], vec![]);
+    }
+
+    fn saved(dir: &Path) -> options::Options {
+        options::load(&dir.join("scratch/options.txt"))
+    }
+
+    /// The place of the row `key` in the group shown
+    fn row_of(l: &Launcher, key: &str) -> usize {
+        let Screen::Options(g) = l.screen else { panic!("not on OPTIONS: {:?}", l.screen) };
+        l.setting_rows(g).iter().position(|r| r.key == key).unwrap_or_else(|| panic!("no row {key}"))
+    }
+
+    /// The ring put on the row `key` of the group shown, by the pad
+    fn ring_on(l: &mut Launcher, ctx: &egui::Context, key: &str) {
+        let at = row_of(l, key);
+        pad(l, ctx, Action::Move(Dir::Right));
+        assert_eq!(l.opage.zone, Zone::Rows, "Right from the groups goes to the rows");
+        for _ in 0..at {
+            pad(l, ctx, Action::Move(Dir::Down));
+        }
+        assert_eq!(l.opage.row, at);
+    }
+
+    #[test]
+    fn choosing_playstation_prompts_switches_the_set() {
+        use super::super::super::pad::Device;
+        use super::super::super::prompts::Set;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.device = Device::Keys;
+        assert_eq!(l.prompt_set(), Set::Keys, "Auto follows the keyboard");
+        l.open_options(settings::CONTROLS);
+        step(&mut l, &ctx, vec![], vec![]);
+        ring_on(&mut l, &ctx, "prompts");
+        let row = row_of(&l, "prompts");
+        let ps = l.opage.controls[row].iter().find(|(_, v)| *v == Value::Word("playstation".into())).expect("a PLAYSTATION segment").0.center();
+        click(&mut l, &ctx, ps);
+        assert_eq!(l.options.prompts, "playstation");
+        assert_eq!(saved(dir.path()).prompts, "playstation", "the choice was not saved");
+        assert_eq!(l.prompt_set(), Set::PlayStation, "the prompts did not switch with the keyboard in use");
+        // A steps it on: KEYBOARD
+        pad(&mut l, &ctx, Action::Confirm);
+        assert_eq!(l.prompt_set(), Set::Keys);
+    }
+
+    #[test]
+    fn game_controls_starts_rr_on_its_own_options_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.open_options(settings::CONTROLS);
+        step(&mut l, &ctx, vec![], vec![]);
+        ring_on(&mut l, &ctx, "game_controls");
+        pad(&mut l, &ctx, Action::Confirm);
+        let spec = l.specs.last().expect("rr was started");
+        assert_eq!(spec.shell_return.as_deref(), Some(GAME_CONTROLS));
+        assert!(!dir.path().join("scratch/options.txt").exists(), "the action wrote the options");
+    }
+
+    #[test]
+    fn the_crosshair_group_is_the_flows_crosshair_group() {
+        assert_eq!(flow::CROSSHAIR_GROUP, settings::CROSSHAIR);
+        assert_eq!(flow::FIRST_GROUP, settings::PLAY);
+    }
+
+    #[test]
+    fn lb_rb_step_groups_and_b_goes_back_where_options_was_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.picked = Some("M".into());
+        l.go(Screen::Flow(Page::Mission));
+        step(&mut l, &ctx, vec![], vec![]);
+        l.open_options(flow::FIRST_GROUP);
+        step(&mut l, &ctx, vec![], vec![]);
+        pad(&mut l, &ctx, Action::RB);
+        assert_eq!(l.screen, Screen::Options(settings::DISPLAY), "RB is the next group");
+        key(&mut l, &ctx, egui::Key::E);
+        assert_eq!(l.screen, Screen::Options(settings::CROSSHAIR), "E is RB");
+        key(&mut l, &ctx, egui::Key::Q);
+        pad(&mut l, &ctx, Action::LB);
+        assert_eq!(l.screen, Screen::Options(settings::PLAY));
+        pad(&mut l, &ctx, Action::LB);
+        assert_eq!(l.screen, Screen::Options(settings::PLAY), "no group before the first");
+        // Down in the groups shows the next group too
+        pad(&mut l, &ctx, Action::Move(Dir::Down));
+        assert_eq!(l.screen, Screen::Options(settings::DISPLAY));
+        // B: the page OPTIONS was opened from
+        pad(&mut l, &ctx, Action::Back);
+        assert_eq!((l.screen, l.picked.as_deref()), (Screen::Flow(Page::Mission), Some("M")));
+        // Opened from HOME: B goes HOME; Esc is B
+        l.go(Screen::Home);
+        l.open_options(flow::FIRST_GROUP);
+        step(&mut l, &ctx, vec![], vec![]);
+        key(&mut l, &ctx, egui::Key::Escape);
+        assert_eq!(l.screen, Screen::Home);
+        // In the rows B goes back too
+        l.open_options(flow::FIRST_GROUP);
+        step(&mut l, &ctx, vec![], vec![]);
+        pad(&mut l, &ctx, Action::Move(Dir::Right));
+        pad(&mut l, &ctx, Action::Move(Dir::Left));
+        assert_eq!(l.opage.zone, Zone::Groups, "Left from the rows goes back to the groups");
+        pad(&mut l, &ctx, Action::Move(Dir::Right));
+        pad(&mut l, &ctx, Action::Back);
+        assert_eq!(l.screen, Screen::Home);
+    }
+
+    #[test]
+    fn auto_kit_is_a_play_row_the_pad_turns_off_and_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.open_options(settings::PLAY);
+        step(&mut l, &ctx, vec![], vec![]);
+        assert!(l.options.auto_kit, "on by default, a launcher feature");
+        ring_on(&mut l, &ctx, "auto_kit");
+        pad(&mut l, &ctx, Action::Confirm);
+        assert!(!l.options.auto_kit, "A on the row turns AUTO KIT off");
+        assert!(!saved(dir.path()).auto_kit, "and it is saved at once");
+        pad(&mut l, &ctx, Action::Confirm);
+        assert!(l.options.auto_kit && saved(dir.path()).auto_kit, "and on again");
+    }
+
+    #[test]
+    fn pad_mouse_and_keys_flip_a_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.open_options(flow::FIRST_GROUP);
+        step(&mut l, &ctx, vec![], vec![]);
+        ring_on(&mut l, &ctx, "unlock_all_levels");
+        // The pad's A
+        pad(&mut l, &ctx, Action::Confirm);
+        assert!(l.options.unlock_all_levels, "A did not turn it on");
+        assert!(saved(dir.path()).unlock_all_levels, "the change was not saved at once");
+        assert!(l.setting_rows(settings::PLAY)[l.opage.row].changed(), "the row is not changed");
+        // The keys' Enter (a frame apart: an Enter right after A is that press's own late half)
+        step(&mut l, &ctx, vec![], vec![]);
+        key(&mut l, &ctx, egui::Key::Enter);
+        assert!(!l.options.unlock_all_levels, "Enter did not turn it off");
+        assert!(!saved(dir.path()).unlock_all_levels);
+        // The mouse: a click on ON
+        step(&mut l, &ctx, vec![], vec![]);
+        let row = row_of(&l, "unlock_all_levels");
+        let on = l.opage.controls[row].iter().find(|(_, v)| *v == Value::Bool(true)).expect("an ON segment").0.center();
+        click(&mut l, &ctx, on);
+        assert!(l.options.unlock_all_levels, "a click on ON did not turn it on");
+        assert!(saved(dir.path()).unlock_all_levels);
+        assert!(l.running.is_none(), "a key on OPTIONS started the game");
+        // A click on a group shows it
+        let display = l.opage.group_rects[settings::DISPLAY].center();
+        click(&mut l, &ctx, display);
+        assert_eq!(l.screen, Screen::Options(settings::DISPLAY));
+    }
+
+    #[test]
+    fn y_on_an_unchanged_row_does_nothing_and_on_a_changed_one_sets_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.open_options(flow::FIRST_GROUP);
+        step(&mut l, &ctx, vec![], vec![]);
+        ring_on(&mut l, &ctx, "watch_default");
+        pad(&mut l, &ctx, Action::Y);
+        assert!(!dir.path().join("scratch/options.txt").exists(), "Y on an unchanged row wrote the options");
+        assert!(!l.options.watch_default);
+        pad(&mut l, &ctx, Action::Confirm);
+        assert!(saved(dir.path()).watch_default);
+        // T is Y on the keyboard
+        key(&mut l, &ctx, egui::Key::T);
+        assert!(!l.options.watch_default && !saved(dir.path()).watch_default, "Y did not set it back");
+        assert!(!l.setting_rows(settings::PLAY)[l.opage.row].changed());
+    }
+
+    #[test]
+    fn return_to_the_launcher_starts_on_changed_from_stock_off_and_y_turns_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.open_options(flow::FIRST_GROUP);
+        step(&mut l, &ctx, vec![], vec![]);
+        ring_on(&mut l, &ctx, "return_to_launcher");
+        assert!(l.options.return_to_launcher);
+        assert!(l.setting_rows(settings::PLAY)[l.opage.row].changed(), "on out of the box, Stock is off");
+        pad(&mut l, &ctx, Action::Y);
+        assert!(!l.options.return_to_launcher && !saved(dir.path()).return_to_launcher);
+    }
+
+    #[test]
+    fn start_on_options_turns_no_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.open_options(flow::FIRST_GROUP);
+        step(&mut l, &ctx, vec![], vec![]);
+        ring_on(&mut l, &ctx, "menu_music");
+        pad(&mut l, &ctx, Action::Start);
+        key(&mut l, &ctx, egui::Key::F);
+        assert!(!l.options.menu_music, "Start or F turned Menu music");
+        assert!(l.running.is_none());
+    }
+
+    #[test]
+    fn a_range_row_steps_with_the_pad_and_the_keys_and_writes_rr_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.open_options(settings::DISPLAY);
+        step(&mut l, &ctx, vec![], vec![]);
+        ring_on(&mut l, &ctx, "hud_max_aspect");
+        // A takes the value; Right and Left step it
+        pad(&mut l, &ctx, Action::Confirm);
+        assert!(l.opage.adjusting);
+        pad(&mut l, &ctx, Action::Move(Dir::Right));
+        key(&mut l, &ctx, egui::Key::ArrowRight);
+        let cfg = dir.path().join("scratch/rr.cfg");
+        assert_eq!(crate::config::saved_value(&Ok(cfg.clone()), "hud_max_aspect").as_deref(), Some("1.9"));
+        // A again lets go: Left is the groups again
+        pad(&mut l, &ctx, Action::Confirm);
+        assert!(!l.opage.adjusting);
+        // Y sets it back to stock
+        pad(&mut l, &ctx, Action::Y);
+        let row = &l.setting_rows(settings::DISPLAY)[l.opage.row];
+        assert!(!row.changed(), "Y left {:?}", row.value());
+        pad(&mut l, &ctx, Action::Move(Dir::Left));
+        assert_eq!(l.opage.zone, Zone::Groups);
+    }
+
+    #[test]
+    fn the_watch_default_opens_the_launcher_in_watch_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        options::save(&dir.path().join("scratch/options.txt"), &options::Options { watch_default: true, ..Default::default() }).unwrap();
+        assert!(opts(dir.path()).observe);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!opts(dir.path()).observe);
+    }
+
+    #[test]
+    fn a_level_not_played_is_picked_at_the_default_difficulty() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        l.recent = vec![super::super::super::recent::Recent { mission: "N".into(), difficulty: Difficulty::Easy, ..Default::default() }];
+        l.picked = Some("M".into());
+        l.difficulty = Difficulty::Medium;
+        step(&mut l, &ctx, vec![], vec![]);
+        // Stock: the last pick stays
+        l.picked = Some("N".into());
+        step(&mut l, &ctx, vec![], vec![]);
+        assert_eq!(l.difficulty, Difficulty::Medium);
+        l.options.difficulty_default = Some(Difficulty::Hard);
+        // A level not played takes the default; one played keeps the pick
+        l.picked = Some("M".into());
+        step(&mut l, &ctx, vec![], vec![]);
+        assert_eq!(l.difficulty, Difficulty::Hard, "a level not played took no default");
+        l.difficulty = Difficulty::Easy;
+        l.picked = Some("N".into());
+        step(&mut l, &ctx, vec![], vec![]);
+        assert_eq!(l.difficulty, Difficulty::Easy, "a level played took the default");
+    }
+
+    #[test]
+    fn the_proof_state_puts_the_ring_on_a_row_and_changes_it_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path()).with_page(Some(Screen::Options(flow::FIRST_GROUP)), None, None, None, Some("unlock_all_levels=on".into()));
+        step(&mut l, &ctx, vec![], vec![]);
+        assert_eq!((l.opage.zone, l.opage.row), (Zone::Rows, row_of(&l, "unlock_all_levels")));
+        assert!(l.options.unlock_all_levels);
+        assert!(!dir.path().join("scratch/options.txt").exists(), "the proof wrote the player's options");
+    }
+
+    #[test]
+    fn a_failed_options_write_is_shown_and_the_row_keeps_what_is_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = opts(dir.path());
+        // The options file cannot be written: a folder stands in its place
+        std::fs::create_dir_all(dir.path().join("scratch/options.txt")).unwrap();
+        l.open_options(flow::FIRST_GROUP);
+        step(&mut l, &ctx, vec![], vec![]);
+        ring_on(&mut l, &ctx, "return_to_launcher");
+        assert!(l.options.return_to_launcher);
+        pad(&mut l, &ctx, Action::Confirm);
+        assert!(l.options.return_to_launcher, "the row still says what the next start will use");
+        assert!(l.opage.note.as_deref().is_some_and(|n| n.contains("not saved")), "{:?}", l.opage.note);
+    }
+}

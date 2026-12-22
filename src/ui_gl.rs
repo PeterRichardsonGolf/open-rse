@@ -49,6 +49,15 @@ impl UiGl {
         UiGl { art, text: upload_font(&ui.text), big: upload_font(&ui.big) }
     }
 
+    /// The fonts' textures made again from `ui`'s fonts, the old ones freed
+    pub fn reload_fonts(&mut self, ui: &Ui) {
+        for id in [self.text.take(), self.big.take()].into_iter().flatten() {
+            unsafe { glDeleteTextures(1, &id) };
+        }
+        self.text = upload_font(&ui.text);
+        self.big = upload_font(&ui.big);
+    }
+
     /// Draw a frame of the UI over the whole framebuffer
     pub fn draw(&self, ui: &Ui, draws: &[Draw], framebuffer: [i32; 2]) {
         unsafe {

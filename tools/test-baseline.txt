@@ -3,13 +3,10 @@
 # failures not listed here, and listed ones that now pass.
 actor::tests::every_actor_file_has_an_hrt_face_that_exists
 casings::tests::a_shotgun_ejects_nothing_and_a_machine_gun_does
-gfcm::tests::a_bullet_does_less_the_further_it_flies_and_the_head_is_worst
-gfcm::tests::reads_every_kind_of_ammunition_and_the_kill_chart
 levels::tests::a_level_is_named_as_its_multiplayer_mission_names_it
 levels::tests::the_double_killhouse_has_four_pairs_of_bases
 mission::tests::reads_cover_and_search_and_destroy_steps
 mission::tests::reads_every_mission_in_the_game
-sim::tests::a_bullet_does_what_the_gunfire_chart_rolls_for_it
 ui::font::tests::the_games_fonts_are_proportional
 weapon::tests::a_shotgun_fires_its_ammunitions_pellets
 weapon::tests::flash_scales_follow_the_weapon

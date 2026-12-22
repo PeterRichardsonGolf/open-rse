@@ -54,6 +54,15 @@ steps = ["click 535,178", "wait 0.2", "click 540,440", "wait 0.2"]
 expect = ["starts --terrorists 21", "starts --difficulty easy"]
 
 [[test]]
+id = "custom-mission-one-file-per-name"
+rev = 1
+title = "A hunt's name starts the single-player file"
+check = ["The first hunt, BT01 Japanese Embassy, starts BT02_THT", "A multiplayer copy never takes a single-player name"]
+shell = "custom_mission"
+steps = ["click 535,178", "wait 0.2", "click 540,440", "wait 0.2"]
+expect = ["starts --mission BT02_THT"]
+
+[[test]]
 id = "training"
 rev = 1
 title = "Training lists the skill sets and courses"
@@ -82,9 +91,9 @@ expect = ["screen options", "focus omw_game"]
 
 [[test]]
 id = "options-sound"
-rev = 1
+rev = 2
 title = "The right bumper goes to the SOUND page"
-check = ["Six sound rows with sliders, music rows, the EAX logo"]
+check = ["Six sound rows with sliders, music rows, the EAX logo", "A MISSION MUSIC list; a slider on the menus' music row", "Three new boxes below, none over the original's rows"]
 shell = "options"
 steps = ["pad rb", "pad rb", "wait 0.5"]
 expect = ["screen options", "focus omw_sound"]
@@ -100,12 +109,30 @@ expect = ["screen options", "focus omw_graphics"]
 
 [[test]]
 id = "options-our-tabs"
-rev = 1
-title = "Our settings on VIEW and GAMEPLAY+ tabs"
-check = ["Two more tabs in the original's tab art below REMAP KEYS", "Rows of check boxes, sliders, dropdowns as the original's"]
+rev = 2
+title = "Our settings on VIEW, GAMEPLAY+ and EFFECTS+ tabs"
+check = ["Three more tabs in the original's art below REMAP KEYS", "None of them touches the exit button below", "Rows of check boxes, sliders, dropdowns as the original's"]
+shell = "options"
+steps = ["pad lb", "pad lb", "pad lb", "wait 0.5"]
+expect = ["screen options", "focus view"]
+
+[[test]]
+id = "options-gameplay-tab"
+rev = 2
+title = "The GAMEPLAY+ tab: every row inside the panel"
+check = ["TEAM CLEARS THE ROOM AFTER A BANG is there; no effects rows", "RETICLES, the last row, stands inside the panel's frame", "LANGUAGE and RETICLES open three rows or more below"]
 shell = "options"
 steps = ["pad lb", "pad lb", "wait 0.5"]
-expect = ["screen options", "focus view"]
+expect = ["screen options", "focus gameplay+"]
+
+[[test]]
+id = "options-effects-tab"
+rev = 1
+title = "The EFFECTS+ tab: our effect settings"
+check = ["BLASTS LIGHT, FLASHBANG WASH, DEBRIS, CASINGS rows", "BODIES SETTLE, off"]
+shell = "options"
+steps = ["pad lb", "wait 0.5"]
+expect = ["screen options", "focus effects+"]
 
 [[test]]
 id = "options-back"
@@ -133,6 +160,7 @@ id = "quick-menu-pauses"
 rev = 2
 title = "Esc opens the quick menu and the game stands still"
 check = ["The quick menu, small in the middle, nothing lit", "The view all but black under it; the HUD stays", "Esc again: back in the mission"]
+covers = ["src/quick_menu.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -145,6 +173,7 @@ id = "quick-menu-return"
 rev = 2
 title = "Return to Mission goes back to the mission"
 check = ["The arrows walk the buttons, the lit one highlighted", "Enter on Return to Mission: the game goes on"]
+covers = ["src/quick_menu.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -157,6 +186,7 @@ id = "quick-menu-options"
 rev = 2
 title = "Options from the quick menu, with our tabs"
 check = ["The options window opens, our two tabs included", "A change there takes at once (field of view)", "Closing it goes back to the mission"]
+covers = ["src/quick_menu.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -169,6 +199,7 @@ id = "quick-menu-main-menu"
 rev = 2
 title = "Main Menu asks first; Yes goes to the shell"
 check = ["An Attention window asks to return to the main menu", "Yes: the game ends and the main menu opens"]
+covers = ["src/quick_menu.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -181,6 +212,7 @@ id = "quick-menu-abort-no"
 rev = 2
 title = "Abort Mission asks; No goes back to the mission"
 check = ["An Attention window asks to abort the mission", "Esc (No): back in the mission, as the original does"]
+covers = ["src/quick_menu.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -193,6 +225,7 @@ id = "quick-menu-exit"
 rev = 1
 title = "Exit Black Ops asks; Yes ends the program"
 check = ["An Attention window asks to exit Black Ops", "Yes: the program ends, no shell"]
+covers = ["src/quick_menu.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -205,6 +238,7 @@ id = "quick-menu-pad"
 rev = 1
 title = "The pad's Start opens the quick menu"
 check = ["Start (Options on a DualSense) opens it", "The d-pad walks its buttons", "The back button goes back to the mission"]
+covers = ["src/quick_menu.rs", "src/pad_input.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
@@ -212,8 +246,65 @@ seed = 1
 steps = ["terrorists none", "god on", "wait 1", "key PAD_MENU down", "key PAD_MENU up", "wait 1", "key PAD_DDOWN down", "key PAD_DDOWN up", "wait 0.5", "key PAD_B down", "key PAD_B up", "wait 1"]
 expect = ["menu_shown quick_menu", "paused 1", "menu none after 3"]
 
+# The original's start prompt: a new mission played alone waits behind ATTENTION "Press OK to start
+# the mission.", the game paused, until OK; its DISABLE THIS DIALOG box turns it off for later
+# missions (GAMEPLAY+ PROMPT FOR GAME START turns it back on). A test run starts its scenes without
+# it, so these cards turn it on first; the scene's start is the mission's.
+
+[[test]]
+id = "start-prompt-shows"
+rev = 2
+title = "A new mission waits behind the start prompt"
+check = ["ATTENTION: Press OK to start the mission.", "OK alone, the DISABLE THIS DIALOG box above it", "The mission's view behind it, the game still"]
+covers = ["src/prompt.rs", "src/session.rs", "src/state.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "console hud_style original", "console start_prompt 1", "wait 2"]
+expect = ["menu prompt", "menu_shown prompt", "paused 1.5"]
+
+[[test]]
+id = "start-prompt-ok"
+rev = 1
+title = "OK starts the mission"
+check = ["Enter on the prompt: it closes", "The mission goes on: the game moves again"]
+covers = ["src/prompt.rs", "src/session.rs", "src/state.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "console start_prompt 1", "wait 1", "key ENTER down", "key ENTER up", "wait 1"]
+expect = ["menu_shown prompt", "paused 0.8", "menu none after 1.5"]
+
+[[test]]
+id = "start-prompt-pad"
+rev = 1
+title = "The pad's confirm is the prompt's OK"
+check = ["The confirm button with nothing lit: OK, the mission starts", "The d-pad lights OK and the box"]
+covers = ["src/prompt.rs", "src/pad_input.rs", "src/session.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "console start_prompt 1", "wait 1", "key PAD_A down", "key PAD_A up", "wait 1"]
+expect = ["menu_shown prompt", "paused 0.8", "menu none after 1.5"]
+
+[[test]]
+id = "start-prompt-disable"
+rev = 2
+title = "The box keeps the prompt off from now on"
+check = ["The d-pad to the box, confirm ticks it, Enter: the mission", "Options, GAMEPLAY+: PROMPT FOR GAME START is off", "So the next mission starts at once"]
+covers = ["src/prompt.rs", "src/session.rs", "src/state.rs"]
+level = "cl01"
+mission = "cl01_hrc"
+team = 0
+seed = 1
+steps = ["terrorists none", "god on", "console start_prompt 1", "wait 1", "key PAD_DDOWN down", "key PAD_DDOWN up", "key PAD_DUP down", "key PAD_DUP up", "key PAD_A down", "key PAD_A up", "wait 0.5", "key ENTER down", "key ENTER up", "wait 0.5", "key ESCAPE down", "key ESCAPE up", "wait 0.3", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key ENTER down", "key ENTER up", "wait 0.3", "key PAD_LB down", "key PAD_LB up", "key PAD_LB down", "key PAD_LB up", "wait 1"]
+expect = ["menu_shown prompt", "setting start_prompt 0", "menu_shown options", "menu options"]
+
 # The end of a mission as the original's: the game goes on a moment (3 s won, 6 s lost), then the
-# debriefing: the level's picture (won: alone a while, until a key), then the RESULTS window with
+# debriefing: the level's picture (won: alone, until a key), then the RESULTS window with
 # the outcome, the objectives, the mission's data and each operative's numbers; RETRY, CONTINUE and
 # the selection menu at the bottom. The debrief's music plays with it.
 
@@ -222,6 +313,7 @@ id = "debrief-won"
 rev = 1
 title = "A won mission: its picture, then the results"
 check = ["A moment after the zone, the debriefing picture", "Enter: the results, Mission Successful", "Continue goes back to the shell"]
+covers = ["src/results.rs", "src/shell/debrief.rs", "src/score.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_lwf"
 terrorists = 20
@@ -232,24 +324,64 @@ expect = ["mission complete", "menu_shown results", "music track05", "leaves --s
 
 [[test]]
 id = "debrief-lost"
-rev = 1
+rev = 2
 title = "A lost mission: the results at once"
 check = ["The hostage falls; a moment on, the failed picture", "The results say Mission Failed, the rescue failed", "Retry: Retry Action starts the mission again"]
+covers = ["src/results.rs", "src/shell/debrief.rs", "src/score.rs", "src/session.rs"]
 level = "killhouse_2story"
 mission = "m00_hr_twostory_3"
 team = 0
 seed = 1
-steps = ["god on", "pos 32400.6,33127,32520 180", "look 32400.6,33280,32298", "wait 0.5", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "wait 10"]
-expect = ["mission failed", "menu results after 11", "music track04"]
+steps = ["god on", "wait 2", "pos 32400.6,33127,32520 180", "look 32400.6,33280,32298", "wait 0.5", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "key MOUSE1 down", "wait 0.1", "key MOUSE1 up", "wait 0.45", "wait 10"]
+expect = ["mission failed", "menu results after 13", "music track04"]
 
 [[test]]
 id = "debrief-aborted"
-rev = 1
+rev = 2
 title = "Abort Mission: the results, aborted"
-check = ["Quick menu, Abort Mission, Yes", "The failed picture and the results: Mission Aborted"]
+check = ["Quick menu, Abort Mission, Yes", "On the blue grid: MISSION ABORTED in a yellow box", "Location and date from the briefing"]
+covers = ["src/results.rs", "src/shell/debrief.rs", "src/score.rs", "src/session.rs"]
 level = "cl01"
 mission = "cl01_hrc"
 team = 0
 seed = 1
 steps = ["terrorists none", "god on", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 0.5", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key ENTER down", "key ENTER up", "wait 0.5", "key ENTER down", "key ENTER up", "wait 2"]
 expect = ["menu_shown prompt", "menu results after 2", "music track04"]
+
+[[test]]
+id = "debrief-aborted-hunt"
+rev = 1
+title = "Abort a hunt with a full team: the results"
+check = ["Rows in team colours, first picked, TOTAL TEAM STATS", "The card: flag, portrait, name, specialty, FATIGUED", "Terrorist Hunt, Congo, 04.15.00 0200"]
+covers = ["src/results.rs", "src/shell/debrief.rs", "src/score.rs", "src/session.rs"]
+level = "cl02"
+mission = "cl02_tht"
+team = 7
+terrorists = 5
+seed = 1
+steps = ["god on", "wait 1", "key ESCAPE down", "key ESCAPE up", "wait 0.5", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key DOWNARROW down", "key DOWNARROW up", "key ENTER down", "key ENTER up", "wait 0.5", "key ENTER down", "key ENTER up", "wait 2"]
+expect = ["menu_shown prompt", "menu results after 2", "music track04"]
+
+[[test]]
+id = "debrief-won-hunt"
+rev = 2
+title = "A won hunt with the plan's four teams: the results"
+check = ["Rows in blue, red, green and gold, all lights green", "MISSION SUCCESSFUL in green; the objective: Success", "London, UK; the elapsed time counts the mission"]
+covers = ["src/results.rs", "src/shell/debrief.rs", "src/score.rs", "src/session.rs"]
+level = "cl01"
+mission = "cl01_tht"
+plan_teams = true
+seed = 1
+steps = ["god on", "pos 24140,32668,31925 0", "wait 3", "last-terrorist 24140,32668,32625 0", "wait 1", "look 24140,32760,32625", "wait 0.3", "key MOUSE1 down", "wait 2", "key MOUSE1 up", "wait 6", "key ENTER down", "key ENTER up", "wait 2"]
+expect = ["terrorists_down 1 within 12", "mission complete", "menu_shown results"]
+
+[[test]]
+id = "planning-blocked-next-attention"
+rev = 1
+title = "A blocked next arrow opens the ATTENTION window"
+check = ["Next with no operatives: the ATTENTION window", "Its status text in the box, OK alone, as the original"]
+judge = "eyes"
+covers = ["src/shell/mod.rs"]
+shell = "custom_mission"
+steps = ["click 520,440", "wait 2", "click 420,440", "wait 1", "click 420,440", "wait 1", "pad b", "wait 1", "click 420,440", "wait 1"]
+expect = ["screen prompt"]

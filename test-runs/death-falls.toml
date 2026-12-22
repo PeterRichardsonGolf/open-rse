@@ -1,0 +1,51 @@
+id = "death-falls"
+feature = "Faster terrorist falls (death_fall_speed)"
+
+# On rm05's drainage ditch, as the AI teammates' scenes are. A terrorist stands 3 m ahead and is
+# shot. The tests are the same scene at 1x (the original's pace), 1.5x, 2x and 3x: the faster the
+# setting, the sooner his body comes to rest, his weapon drops and the pool under him starts.
+# Play them one after the other to compare.
+
+[[test]]
+id = "terrorist-falls-usual"
+rev = 1
+title = "A terrorist shot dead falls at 1x"
+check = ["He falls at the usual pace", "Note how long until his body lies still"]
+covers = ["src/sim/characters.rs", "src/blood.rs", "src/render/characters.rs", "src/wound.rs"]
+level = "rm05"
+seed = 1
+steps = ["terrorists none", "god on", "pos 42060,31967,37460 180", "terrorist 42060,31967,37160 0 idle", "wait 1", "look 42060,32047,37160", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 3"]
+expect = ["terrorists_down 1 within 4"]
+
+[[test]]
+id = "terrorist-falls-fast"
+rev = 1
+title = "A terrorist shot dead falls at 2x"
+check = ["He lies still about half as soon as at 1x", "His gun drops and his blood pool starts sooner too"]
+covers = ["src/sim/characters.rs", "src/blood.rs", "src/render/characters.rs", "src/wound.rs"]
+level = "rm05"
+seed = 1
+steps = ["terrorists none", "god on", "console death_fall_speed 2", "pos 42060,31967,37460 180", "terrorist 42060,31967,37160 0 idle", "wait 1", "look 42060,32047,37160", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 3"]
+expect = ["terrorists_down 1 within 4"]
+
+[[test]]
+id = "terrorist-falls-mild"
+rev = 1
+title = "A terrorist shot dead falls at 1.5x"
+check = ["He lies still about two thirds as soon as at 1x", "Compare with 1x and 2x"]
+covers = ["src/sim/characters.rs", "src/blood.rs", "src/render/characters.rs", "src/wound.rs"]
+level = "rm05"
+seed = 1
+steps = ["terrorists none", "god on", "console death_fall_speed 1.5", "pos 42060,31967,37460 180", "terrorist 42060,31967,37160 0 idle", "wait 1", "look 42060,32047,37160", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 3"]
+expect = ["terrorists_down 1 within 4"]
+
+[[test]]
+id = "terrorist-falls-fastest"
+rev = 1
+title = "A terrorist shot dead falls at 3x"
+check = ["He lies still about a third as soon as at 1x", "Compare with 2x: is this too quick?"]
+covers = ["src/sim/characters.rs", "src/blood.rs", "src/render/characters.rs", "src/wound.rs"]
+level = "rm05"
+seed = 1
+steps = ["terrorists none", "god on", "console death_fall_speed 3", "pos 42060,31967,37460 180", "terrorist 42060,31967,37160 0 idle", "wait 1", "look 42060,32047,37160", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 3"]
+expect = ["terrorists_down 1 within 4"]

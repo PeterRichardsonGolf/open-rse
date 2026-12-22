@@ -16,7 +16,7 @@ the commands from (the repository root).
 | `data/mission/` | spawn points, and where the terrorists start |
 | `data/sound/` | all sound effects and `soundvol.txt` |
 
-The repository carries only two maps and two face textures. Without a level's textures the
+The repository carries none of these files. Without a level's textures the
 level is not drawn at all (only the glass shows). Without the character, animation and sound
 folders you get no characters, no weapon animation and no sound. The viewer prints what it could
 not load and carries on.
@@ -47,7 +47,9 @@ Audio plays through the default output device. With none, sound is switched off 
 | `--spawn N` | start at the Nth mission spawn point (1-based) |
 | `--difficulty easy\|medium\|hard` | which of the mission's difficulty files places its terrorists (medium by default). On the 18 RM levels the terrorists stand where the mission starts them, a team at one of its places picked at random (`--seed` fixes it), each in the model their kit names, holding its weapon and waiting in their stance. A terrorist who sees you turns and fires, and one who hears you comes to see. Elsewhere, characters stand at the spawn points |
 | `--team N` | how many teammates play with you alone in a mission: three by default on a level with a mission, none elsewhere, `--team 0` for none. They follow you in single file, fight the terrorists they see, and take orders: Z holds (again, moves on), X falls in, C goes to where you look (on a Steam Controller, the d-pad up, down and right). Not while recording or replaying |
-| `--terrorists N` | how many terrorists a Terrorist Hunt or Lone Wolf mission (`--mission cl01_tht`, `cl01_lwf`) places at random spots of the level, 1 to 30 (20 without it) |
+| `--terrorists N` | how many terrorists a Terrorist Hunt or Lone Wolf mission (`--mission cl01_tht`, `cl01_lwf`) places at random points of the level's walking graph, 1 to 30 (30 without it; up to 120 with `--hunt-uncapped`) |
+| `--hunt-safe-distance M` | ours: a hunt's terrorists start at least M metres (in a straight line) from where the team starts (the `hunt_safe_distance` setting without it; 0 is off). When too few points are that far, fewer start, and the game says how many |
+| `--hunt-uncapped` | ours: a hunt may take more terrorists than the original's 30, up to 120, and more than its 99 starting points; past the hunt's own list of terrorists it goes round the list again (the `hunt_uncapped` setting without it) |
 | `--max-fps N` | cap the frame rate (turns vsync off); the default is vsync |
 | `--game-dir DIR` | read the game from this install folder, the one with `data/` in it, and remember it in the config. Without it: `./data`, then the remembered folder, then the usual install places (the registry on Windows, Wine prefixes on Linux), Rogue Spear before Black Ops. An install's `mods/*` folders are read after its `data/`, `mods/Rainbow Six` first: a file missing from `data/kit` is looked for in each `mods/*/kit` |
 | `--fullscreen` | fill the primary monitor, at its current mode unless `--resolution` names one. Screenshot and dump runs stay in a hidden window |
@@ -209,3 +211,30 @@ test. Recordings work alone or on a server (see [multiplayer.md](multiplayer.md)
   the log and a screenshot of each, to compare before and after a change to how the game works.
 
 Network scripts (`mp.sh`, `net-test.sh`) are in [multiplayer.md](multiplayer.md).
+
+## Layout
+
+    src/sim/      the game: no clock, window or sound. Input in, Events out
+    src/net/      server, client, wire format, rounds, recordings, lab
+    src/main.rs   the client window, with its modules
+    src/bin/      rrsrv (server), rrbot (bots), rrlab (fairness lab)
+    docs/         design notes
+
+`rr` is the client. `rrbot` plays bots over a real network. `rrlab` plays them over pretend
+connections and measures how fair it was. More design notes are in
+[terrorist-ai.md](terrorist-ai.md) and [walking.md](walking.md).
+
+## Testing
+
+    cargo wtest
+
+The sim is deterministic and a test checks it. Recordings check themselves and can be kept as
+tests. The lab's fairness figures are held by tests, so a change that makes play less fair fails.
+
+Screenshots drive much of the rest. F2 saves a picture of the screen and a text file beside it.
+The text file has where you stand, which way you look, the rooms around you, what you are
+looking at, and a command that puts you back on the same spot. That pair is a complete bug
+report. An LLM can read both, rerun the command, and check a fix against the same view, pixel
+for pixel. F4 does the same for every frame over two seconds, for problems you only see in
+motion. `scripts/shots.sh` and `scripts/golden.sh` render a fixed set of views and scripted runs,
+so a change can be compared with the build before it.

@@ -1,6 +1,11 @@
-//! The heads-up display: status text, crosshair, and the bitmap font.
+//! The heads-up display: status text, crosshair, and the dot font that stands in for the game's
+//! fonts when they are not there.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use rogue_reborn::concussion;
+use rogue_reborn::ui::font::{Font, InGameText};
 use rogue_reborn::hud_layout::{HudLayout, TEXT};
 use rogue_reborn::net::meter::{FIX, Meter, WINDOW};
 use rogue_reborn::reticle::Parts;
@@ -11,21 +16,27 @@ use crate::opengl::*;
 /// What a flashbang leaves on the view (see flash.rs): the dark over the scene, the white wash of
 /// one not looked at, and the afterimage with its picture
 pub struct FlashLook {
+    /// The whole view white (the original's, right after a flash)
+    pub white: bool,
     pub dark: f32,
     pub wash: f32,
     /// Its middle and half sizes as fractions of the view from the top left, its color and its picture
     pub image: Option<([f32; 2], [f32; 2], [f32; 4], u32)>,
 }
 
-pub fn draw_flash_look(win_w: i32, win_h: i32, look: &FlashLook) {
-    if look.dark <= 0.003 && look.wash <= 0.003 && look.image.is_none() {
+/// `view` is the 3D view's rectangle in the window (x, y, width, height, y down): the look is over it and
+/// nowhere else.
+pub fn draw_flash_look(win_w: i32, win_h: i32, view: [i32; 4], look: &FlashLook) {
+    if !look.white && look.dark <= 0.003 && look.wash <= 0.003 && look.image.is_none() {
         return;
     }
     let (w, h) = (win_w.max(1) as f32, win_h.max(1) as f32);
+    // The view's edges, up from the window's bottom
+    let (left, right, bottom, top) = (view[0] as f32, (view[0] + view[2]) as f32, h - (view[1] + view[3]) as f32, h - view[1] as f32);
     let cover = |r: f32, g: f32, b: f32, a: f32| unsafe {
         glColor4f(r, g, b, a);
         glBegin(GL_QUADS);
-        for (x, y) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)] {
+        for (x, y) in [(left, bottom), (right, bottom), (right, top), (left, top)] {
             glVertex3f(x, y, 0.0);
         }
         glEnd();
@@ -40,6 +51,9 @@ pub fn draw_flash_look(win_w: i32, win_h: i32, look: &FlashLook) {
         glDisable(GL_TEXTURE_2D);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        if look.white {
+            cover(1.0, 1.0, 1.0, 1.0);
+        }
         if look.dark > 0.003 {
             cover(0.0, 0.0, 0.0, look.dark * (1.0 - rogue_reborn::flash::DARK_LEFT));
         }
@@ -54,7 +68,8 @@ pub fn draw_flash_look(win_w: i32, win_h: i32, look: &FlashLook) {
             glBegin(GL_QUADS);
             for (x, y, u, v) in [(-1.0, -1.0, 0.0, 0.0), (1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0), (-1.0, 1.0, 0.0, 1.0)] {
                 glTexCoord2f(u, v);
-                glVertex3f((at[0] + x * half[0]) * w, (1.0 - (at[1] + y * half[1])) * h, 0.0);
+                let [px, py] = rogue_reborn::viewport::fraction_to_window(view, [at[0] + x * half[0], at[1] + y * half[1]]);
+                glVertex3f(px, h - py, 0.0);
             }
             glEnd();
             glDisable(GL_TEXTURE_2D);
@@ -64,14 +79,78 @@ pub fn draw_flash_look(win_w: i32, win_h: i32, look: &FlashLook) {
     }
 }
 
+/// The side of each corner's picture in the original's observer frame, in pixels: drawn at that
+/// size, not scaled with the view
+const OBSERVER_CORNER: f32 = 32.0;
+
+/// Where the original's observer frame and caption are, as it shows them at 1920x1080 with the 3D
+/// view 0 to 955 down: the frame's rectangle runs 370
+/// to 1550 across and 175 to 778 down, and the caption's middle is at (960, 790). Each is kept at
+/// the same fraction of another view. Returns the four corners' top left in the window (pixels
+/// across and down: top left, bottom left, top right, bottom right, as the picture has them) and
+/// the caption's middle and its baseline.
+pub fn observer_places(view: [i32; 4]) -> ([[f32; 2]; 4], [f32; 2]) {
+    let (w, h) = (view[2] as f32, view[3] as f32);
+    let across = |x: f32| view[0] as f32 + x / 1920.0 * w;
+    let down = |y: f32| view[1] as f32 + y / 955.0 * h;
+    let (left, right, top, bottom) = (across(370.0), across(1550.0), down(175.0), down(778.0));
+    let corners = [[left, top], [left, bottom - OBSERVER_CORNER], [right - OBSERVER_CORNER, top], [right - OBSERVER_CORNER, bottom - OBSERVER_CORNER]];
+    // 790 is the middle of the small letters: the baseline is half their height lower
+    (corners, [across(960.0), down(790.0) + TEXT / 2.0])
+}
+
+/// The original's observer frame and caption over the view while the player watches: the four
+/// corners of its picture (32 pixels square each, top to bottom in it: top left, bottom left, top
+/// right, bottom right) and the caption in the message font, white. Both at the pictures' and the
+/// font's own size, where the original's shot has them (see `observer_places`).
+pub fn draw_observer(win_w: i32, win_h: i32, view: [i32; 4], frame: Option<u32>, caption: &str) {
+    let h = win_h.max(1) as f32;
+    let (corners, [cx, baseline]) = observer_places(view);
+    unsafe {
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        ortho_2d(0.0, win_w.max(1) as f32, 0.0, h);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(1.0, 1.0, 1.0, 1.0);
+        if let Some(tex) = frame {
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glBegin(GL_QUADS);
+            for (k, [left, top]) in corners.into_iter().enumerate() {
+                let (v0, v1) = (k as f32 / 4.0, (k + 1) as f32 / 4.0);
+                for (dx, dy, u, v) in [(0.0, OBSERVER_CORNER, 0.0, v1), (OBSERVER_CORNER, OBSERVER_CORNER, 1.0, v1), (OBSERVER_CORNER, 0.0, 1.0, v0), (0.0, 0.0, 0.0, v0)] {
+                    glTexCoord2f(u, v);
+                    glVertex3f(left + dx, h - (top + dy), 0.0);
+                }
+            }
+            glEnd();
+            glDisable(GL_TEXTURE_2D);
+        }
+        glPushMatrix();
+        glTranslatef(cx, h - baseline, 0.0);
+        write(InGameText::Message, true, caption, -text_width(InGameText::Message, true, caption, TEXT) / 2.0, 0.0, TEXT);
+        glPopMatrix();
+        glDisable(GL_BLEND);
+        glColor4f(1.0, 1.0, 1.0, 1.0);
+    }
+}
+
 // Heads-up display: the weapon's reticle at the center (see `ReticleDraw`), status lines bottom-left, the latest kills top-left
 // (each with its color, under the lag meter if it is shown, with the time now) and a message
-// under the reticle. A dead player's view is tinted red. Leaves the 2D projection set; the
+// under the reticle. Leaves the 2D projection set; the
 // debug text that follows re-enables depth testing. The text's size and place come from the
 // layout (see hud_layout.rs), which holds them to the corners of the picture at the size of the
-// original's, and so do the reticle's.
+// original's, and so do the reticle's. With the HUD in the original's style (`original`) the
+// text is in the game's fonts; under the modern HUD the lag meter keeps the dot font, and the kill
+// feed is not drawn here: its lines are among the modern HUD's messages at the top centre.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_hud(win_w: i32, win_h: i32, layout: &HudLayout, status: &[String], message: &str, hit_marker: bool, veil: f32, daze: f32, feed: &[(String, [f32; 3])], dead: bool, reticle: Option<&ReticleDraw>, meter: Option<(&Meter, f64)>) {
+pub fn draw_hud(win_w: i32, win_h: i32, layout: &HudLayout, status: &[String], message: &str, hit_marker: bool, veil: f32, daze: f32, feed: &[(String, [f32; 3])], reticle: Option<&ReticleDraw>, meter: Option<(&Meter, f64)>, original: bool, view: [i32; 4], reticle_shift: [f32; 2]) {
+    // The middle of the 3D view, in pixels up from the window's bottom
+    let view_centre = [view[0] as f32 + view[2] as f32 / 2.0, win_h as f32 - view[1] as f32 - view[3] as f32 / 2.0];
     unsafe {
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
@@ -87,10 +166,10 @@ pub fn draw_hud(win_w: i32, win_h: i32, layout: &HudLayout, status: &[String], m
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             // Rings of dark from the edge of the clear middle out past the corners, coming on
             // quickly at first so the tunnel has a wall and not just a dim edge
-            let (cx, cy) = (win_w as f32 / 2.0, win_h as f32 / 2.0);
-            let corner = (cx * cx + cy * cy).sqrt();
+            let (cx, cy) = (view_centre[0], view_centre[1]);
+            let corner = (view[2] as f32 / 2.0).hypot(view[3] as f32 / 2.0);
             // The edge of the eye, scaled so that it reaches past every corner of the screen
-            let corner_angle = cy.atan2(cx);
+            let corner_angle = (view[3] as f32 / 2.0).atan2(view[2] as f32 / 2.0);
             let outer = corner * 1.05 / concussion::eye(corner_angle);
             let inner = outer * concussion::clear_radius(daze);
             let edge = concussion::edge_darkness(daze);
@@ -122,26 +201,16 @@ pub fn draw_hud(win_w: i32, win_h: i32, layout: &HudLayout, status: &[String], m
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glColor4f(1.0, 0.97, 0.92, veil.min(1.0) * 0.9);
             glBegin(GL_QUADS);
-            for (x, y) in [(0.0, 0.0), (win_w as f32, 0.0), (win_w as f32, win_h as f32), (0.0, win_h as f32)] {
+            let (left, right, bottom, top) = (view[0] as f32, (view[0] + view[2]) as f32, win_h as f32 - (view[1] + view[3]) as f32, win_h as f32 - view[1] as f32);
+            for (x, y) in [(left, bottom), (right, bottom), (right, top), (left, top)] {
                 glVertex3f(x, y, 0.0);
             }
             glEnd();
             glDisable(GL_BLEND);
         }
 
-        if dead {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glColor4f(0.45, 0.0, 0.0, 0.4);
-            glBegin(GL_QUADS);
-            for (x, y) in [(0.0, 0.0), (win_w as f32, 0.0), (win_w as f32, win_h as f32), (0.0, win_h as f32)] {
-                glVertex3f(x, y, 0.0);
-            }
-            glEnd();
-            glDisable(GL_BLEND);
-        }
-
-        let (cx, cy) = (win_w as f32 / 2.0, win_h as f32 / 2.0);
+        // The reticle is at the middle of the view, or where the operative watched aims
+        let (cx, cy) = (view_centre[0] + reticle_shift[0], view_centre[1] + reticle_shift[1]);
         if let Some(r) = reticle {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -150,6 +219,13 @@ pub fn draw_hud(win_w: i32, win_h: i32, layout: &HudLayout, status: &[String], m
                 let [red, green, blue] = r.center_color;
                 glColor4f(red, green, blue, 1.0);
                 reticle_quad(Some(t), r.parts.center, cx, cy);
+            }
+            // A range finder's figure (the original's style only). Ours: its font, the dot font, and
+            // that it starts at its point; the original's are not known
+            if let Some((text, [dx, dy], [red, green, blue])) = &r.text {
+                glDisable(GL_TEXTURE_2D);
+                glColor4f(*red, *green, *blue, 1.0);
+                draw_text(text, cx + dx, cy + dy, TEXT * layout.scale);
             }
             let [red, green, blue] = if hit_marker { [1.0, 0.25, 0.25] } else { r.marker_color };
             glColor4f(red, green, blue, 1.0);
@@ -165,24 +241,27 @@ pub fn draw_hud(win_w: i32, win_h: i32, layout: &HudLayout, status: &[String], m
         glTranslatef(layout.left, 0.0, 0.0);
         glScalef(layout.scale, layout.scale, 1.0);
         glColor3f(1.0, 1.0, 1.0);
-        let adv = TEXT * 0.8;
         let [status_x, status_y] = layout.status();
         for (i, line) in status.iter().enumerate() {
-            draw_text(line, status_x, status_y + i as f32 * TEXT * 1.5, TEXT);
+            write(InGameText::Status, original, line, status_x, status_y - i as f32 * TEXT * 1.5, TEXT);
         }
+        // The kill feed and the lag meter stand under the status block, which is at the top left
         let [feed_x, feed_y] = layout.feed();
+        let feed_y = feed_y - layout.status_clearance(status.len());
         let feed_top = match meter {
-            Some((meter, now)) => draw_lag_meter(feed_y, meter, now) - TEXT - 8.0,
+            Some((meter, now)) => draw_lag_meter(feed_y, meter, now, original) - TEXT - 8.0,
             None => feed_y,
         };
         for (i, (line, color)) in feed.iter().enumerate() {
             glColor3f(color[0], color[1], color[2]);
-            draw_text(line, feed_x, feed_top - i as f32 * TEXT * 1.5, TEXT);
+            write(InGameText::Feed, original, line, feed_x, feed_top - i as f32 * TEXT * 1.5, TEXT);
         }
         if !message.is_empty() {
             glColor3f(1.0, 0.85, 0.3);
-            let [middle, y] = layout.message();
-            draw_text(message, middle - adv * message.chars().count() as f32 / 2.0, y, TEXT);
+            let [middle, mut y] = layout.message();
+            // The message is below the middle of the view
+            y += (view_centre[1] - win_h as f32 / 2.0) / layout.scale;
+            write(InGameText::Message, original, message, middle - text_width(InGameText::Message, original, message, TEXT) / 2.0, y, TEXT);
         }
         glPopMatrix();
         glColor3f(1.0, 1.0, 1.0);
@@ -197,6 +276,8 @@ pub struct ReticleDraw {
     pub center_tex: Option<u32>,
     pub marker_color: [f32; 3],
     pub center_color: [f32; 3],
+    /// A range finder's text, where it starts (pixels right and up from the middle) and its colour
+    pub text: Option<(String, [f32; 2], [f32; 3])>,
 }
 
 /// A rectangle `[left, bottom, right, top]` in pixels from the point (`cx`, `cy`), with the
@@ -226,7 +307,7 @@ unsafe fn reticle_quad(tex: Option<u32>, rect: [f32; 4], cx: f32, cy: f32) {
 /// ping (the top is 200 ms, or the next 100 above the worst, and is written beside it), red the
 /// whole height for one that never came, and yellow down from the top for a fix of the player's
 /// position (20 units the whole height). Returns where it ends.
-fn draw_lag_meter(top: f32, meter: &Meter, now: f64) -> f32 {
+fn draw_lag_meter(top: f32, meter: &Meter, now: f64, original: bool) -> f32 {
     let f = meter.figures();
     let ms = |s: f32| (s * 1000.0).round();
     let scale = 14.0f32;
@@ -238,7 +319,7 @@ fn draw_lag_meter(top: f32, meter: &Meter, now: f64) -> f32 {
     ];
     for (i, (text, color)) in figures.iter().enumerate() {
         unsafe { glColor3f(color[0], color[1], color[2]) };
-        draw_text(text, 12.0, top - i as f32 * line, scale);
+        write(InGameText::Dev, original, text, 12.0, top - i as f32 * line, scale);
     }
 
     let (left, width) = (12.0f32, 280.0f32);
@@ -288,8 +369,8 @@ fn draw_lag_meter(top: f32, meter: &Meter, now: f64) -> f32 {
         let worst = meter.columns.iter().filter_map(|c| c.ping).fold(0.0f32, f32::max);
         let full = (worst * 10.0).ceil().max(2.0) / 10.0;
         glColor3f(0.6, 0.6, 0.6);
-        draw_text(&format!("{} MS", (full * 1000.0).round()), left + width + 6.0, bottom + ping_h - 10.0, 10.0);
-        draw_text(&format!("{} MS", (full * 500.0).round()), left + width + 6.0, bottom + ping_h / 2.0 - 5.0, 10.0);
+        write(InGameText::Dev, original, &format!("{} MS", (full * 1000.0).round()), left + width + 6.0, bottom + ping_h - 10.0, 10.0);
+        write(InGameText::Dev, original, &format!("{} MS", (full * 500.0).round()), left + width + 6.0, bottom + ping_h / 2.0 - 5.0, 10.0);
 
         let column = (width * meter.interval().unwrap_or(2.0 * TICK) / WINDOW as f32).max(1.0);
         glBegin(GL_QUADS);
@@ -318,7 +399,6 @@ fn draw_lag_meter(top: f32, meter: &Meter, now: f64) -> f32 {
 /// A tag over each selected teammate: where its middle is, in pixels from the window's bottom left,
 /// and what it says. Drawn after `draw_hud`, which leaves the 2D projection set.
 pub fn draw_tags(win_w: i32, win_h: i32, layout: &HudLayout, tags: &[([f32; 2], String)]) {
-    let size = TEXT * layout.scale;
     unsafe {
         // Pixels up from the bottom: the modern HUD before this leaves the top as zero
         glMatrixMode(GL_PROJECTION);
@@ -329,22 +409,120 @@ pub fn draw_tags(win_w: i32, win_h: i32, layout: &HudLayout, tags: &[([f32; 2], 
         glDisable(GL_TEXTURE_2D);
         glColor3f(0.45, 1.0, 0.45);
     }
+    // In the HUD's units, a font's pixel to a unit, as the rest of its text
     for ([x, y], text) in tags {
-        draw_text(text, x - size * 0.8 * text.chars().count() as f32 / 2.0, *y, size);
+        unsafe {
+            glPushMatrix();
+            glTranslatef(*x, *y, 0.0);
+            glScalef(layout.scale, layout.scale, 1.0);
+        }
+        write(InGameText::Tag, true, text, -text_width(InGameText::Tag, true, text, TEXT) / 2.0, 0.0, TEXT);
+        unsafe {
+            glPopMatrix();
+        }
     }
     unsafe {
         glColor3f(1.0, 1.0, 1.0);
     }
 }
 
+// The original's fonts for the HUD's text, by name, and their textures (None without the game's
+// fonts: the dot font then), loaded by the first frame that writes in them, when GL is ready
+thread_local! {
+    static FONTS: RefCell<HashMap<&'static str, (Font, Option<u32>)>> = RefCell::new(HashMap::new());
+    // The gamedata::changes count the fonts were read at: a language chosen since reads them again
+    static FONTS_READ: std::cell::Cell<u64> = std::cell::Cell::new(0);
+}
+
+// The font for `kind` with the HUD in the original's style or not (see `InGameText::font_for`),
+// and its texture: no texture is the dot font
+fn with_font<R>(kind: InGameText, original: bool, f: impl FnOnce(&Font, Option<u32>) -> R) -> R {
+    let Some(name) = kind.font_for(original) else { return f(&Font::dots(TEXT as usize), None) };
+    FONTS.with(|fonts| {
+        let mut fonts = fonts.borrow_mut();
+        let changes = rogue_reborn::gamedata::changes();
+        if FONTS_READ.replace(changes) != changes {
+            fonts.clear();
+        }
+        let (font, tex) = fonts.entry(name).or_insert_with(|| {
+            let font = Font::original_or_dots(name, TEXT as usize);
+            let tex = crate::ui_gl::upload_font(&font);
+            (font, tex)
+        });
+        f(font, *tex)
+    })
+}
+
+/// How wide `write` makes the line, in the units it is drawn in
+fn text_width(kind: InGameText, original: bool, text: &str, dots: f32) -> f32 {
+    with_font(kind, original, |font, tex| match tex {
+        Some(_) => font.width(text),
+        None => dots * 0.8 * text.chars().count() as f32,
+    })
+}
+
+/// A line in the original's font for `kind`, its cells' foot at `y`, a pixel of the font to a
+/// unit, in the colour set before. Under the modern HUD (`original` false), or without the game's
+/// fonts, the dot font `dots` units tall, as it always was.
+fn write(kind: InGameText, original: bool, text: &str, x: f32, y: f32, dots: f32) {
+    with_font(kind, original, |font, tex| {
+        let Some(id) = tex else { return draw_text(text, x, y, dots) };
+        let [cw, ch] = [font.cell[0] as f32, font.height()];
+        let total = (font.coverage.len() / font.cell[0].max(1)) as f32;
+        unsafe {
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, id);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glBegin(GL_QUADS);
+            for (cell, left, width, at) in font.layout(text) {
+                if width == 0 {
+                    continue;
+                }
+                let (u0, u1) = (left as f32 / cw, (left + width) as f32 / cw);
+                // Half a pixel in, so that the glyphs above and below do not bleed in; the cell's
+                // top row is at the top
+                let (v0, v1) = ((cell as f32 * ch + 0.5) / total, ((cell as f32 + 1.0) * ch - 0.5) / total);
+                let (x0, x1) = (x + at, x + at + width as f32);
+                glTexCoord2f(u0, v1);
+                glVertex3f(x0, y, 0.0);
+                glTexCoord2f(u1, v1);
+                glVertex3f(x1, y, 0.0);
+                glTexCoord2f(u1, v0);
+                glVertex3f(x1, y + ch, 0.0);
+                glTexCoord2f(u0, v0);
+                glVertex3f(x0, y + ch, 0.0);
+            }
+            glEnd();
+            glDisable(GL_TEXTURE_2D);
+            glDisable(GL_BLEND);
+        }
+    })
+}
+
+/// The dot font's line, for when the game's fonts are not there
 fn draw_text(text: &str, x: f32, y: f32, scale: f32) {
     for (i, ch) in text.chars().enumerate() {
         draw_glyph(ch, x + i as f32 * scale * 0.8, y, scale);
     }
 }
 
-/// The debug lines, from the top right of the layout's area down
-pub fn draw_debug_text(win_w: i32, win_h: i32, layout: &HudLayout, lines: &[&str]) {
+/// The ink for a value under a cue
+pub fn cue_ink(cue: rogue_reborn::perf_panel::Cue) -> [f32; 3] {
+    use rogue_reborn::perf_panel::{self as pp, Cue};
+    match cue {
+        Cue::Neutral => pp::INK,
+        Cue::Good => pp::GOOD,
+        Cue::Slow => pp::SLOW,
+        Cue::Bad => pp::BAD,
+    }
+}
+
+/// The performance panel at the top right of the layout's area, on a dark backing: labels at the
+/// left, numbers right-aligned in fixed-width digits, the notes after them
+pub fn draw_perf_panel(win_w: i32, win_h: i32, layout: &HudLayout, rows: &[rogue_reborn::perf_panel::Row]) {
+    use rogue_reborn::perf_panel::{cut_to, geometry, slots};
+    let w = |t: &str| text_width(InGameText::Dev, true, t, TEXT);
     unsafe {
         // Ortho for pixel coordinates with origin at bottom-left
         glMatrixMode(GL_PROJECTION);
@@ -352,23 +530,53 @@ pub fn draw_debug_text(win_w: i32, win_h: i32, layout: &HudLayout, lines: &[&str
         ortho_2d(0.0, win_w.max(1) as f32, 0.0, win_h.max(1) as f32);
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
-
-        // Render settings for HUD
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_TEXTURE_2D);
-        glColor3f(1.0, 1.0, 1.0);
 
         // In the original's units, from the area's left edge
         glTranslatef(layout.left, 0.0, 0.0);
         glScalef(layout.scale, layout.scale, 1.0);
         let line_h = TEXT * 1.5;
-        let adv = TEXT * 0.8;
+        let pad = 6.0;
+        let gap = TEXT;
         let [right, top] = layout.debug();
-
-        for (i, text) in lines.iter().enumerate() {
-            let len = text.chars().count() as f32;
-            draw_text(text, right - adv * len, top - (i as f32) * line_h, TEXT);
+        let room = layout.units_wide() * 0.5 - pad;
+        let geo = geometry(rows, &w, &w, &w, gap, room);
+        let left = right - geo.width;
+        let (x0, x1) = (left - pad, right + pad);
+        let (y0, y1) = (top - (rows.len() as f32 - 1.0) * line_h - pad, top + TEXT + pad);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(rogue_reborn::perf_panel::BACK[0], rogue_reborn::perf_panel::BACK[1], rogue_reborn::perf_panel::BACK[2], rogue_reborn::perf_panel::BACK[3]);
+        glBegin(GL_QUADS);
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            glVertex3f(x, y, 0.0);
         }
+        glEnd();
+        for (i, row) in rows.iter().enumerate() {
+            let y = top - i as f32 * line_h;
+            glColor3f(rogue_reborn::perf_panel::LABEL[0], rogue_reborn::perf_panel::LABEL[1], rogue_reborn::perf_panel::LABEL[2]);
+            write(InGameText::Dev, true, row.label, left, y, TEXT);
+            let ink = cue_ink(row.cue);
+            glColor3f(ink[0], ink[1], ink[2]);
+            if row.numeric {
+                let (at, total) = slots(&row.value, &w);
+                for (c, dx) in at {
+                    write(InGameText::Dev, true, &c.to_string(), left + geo.num_edge - total + dx, y, TEXT);
+                }
+            } else {
+                let value = cut_to(&row.value, geo.width - geo.value_x, &w);
+                write(InGameText::Dev, true, &value, left + geo.value_x, y, TEXT);
+            }
+            if let (Some(nx), false) = (geo.note_x, row.note.is_empty()) {
+                if row.cue == rogue_reborn::perf_panel::Cue::Neutral {
+                    glColor3f(rogue_reborn::perf_panel::LABEL[0], rogue_reborn::perf_panel::LABEL[1], rogue_reborn::perf_panel::LABEL[2]);
+                }
+                write(InGameText::Dev, true, &row.note, left + nx, y, TEXT);
+            }
+        }
+        glDisable(GL_BLEND);
+        glColor3f(1.0, 1.0, 1.0);
         glLoadIdentity();
 
         // Leave depth state restored for next frame's 3D
@@ -452,6 +660,8 @@ fn glyph_bitmap(c: char) -> Option<[u8; 7]> {
         '_' => Some([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F]),
         '<' => Some([0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02]),
         '>' => Some([0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08]),
+        '[' => Some([0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E]),
+        ']' => Some([0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E]),
         _ => None,
     }
 }
@@ -503,10 +713,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_font_draws_every_character_a_card_may_use() {
-        for ch in ('a'..='z').chain('A'..='Z').chain('0'..='9').chain(rogue_reborn::testrun::FONT_PUNCTUATION.chars()) {
+    fn the_font_draws_letters_digits_and_its_punctuation() {
+        // The test card's last fallback draws these (card_font::caps_has)
+        for ch in ('a'..='z').chain('A'..='Z').chain('0'..='9').chain(rogue_reborn::card_font::CAPS_PUNCTUATION.chars()) {
             assert!(has_glyph(ch), "no glyph for {ch:?}");
         }
         assert!(!has_glyph('*') && !has_glyph('"'));
+    }
+
+    #[test]
+    fn the_observer_frame_is_where_the_owners_shot_has_it_at_its_own_size() {
+        // The 3D view of the 1920x1080 shot: 0 to 955 down
+        let (corners, caption) = observer_places([0, 0, 1920, 955]);
+        assert_eq!(corners[0], [370.0, 175.0]);
+        assert_eq!(corners[1], [370.0, 778.0 - OBSERVER_CORNER]);
+        assert_eq!(corners[2], [1550.0 - OBSERVER_CORNER, 175.0]);
+        assert_eq!(corners[3], [1550.0 - OBSERVER_CORNER, 778.0 - OBSERVER_CORNER]);
+        assert_eq!(caption[0], 960.0);
+        assert!((caption[1] - 790.0).abs() < TEXT, "{caption:?}");
+        // The pictures keep their own size in a bigger view, and the places keep their fractions
+        let (big, _) = observer_places([0, 0, 3840, 1910]);
+        assert_eq!(big[0], [740.0, 350.0]);
+        assert_eq!(big[2][0] - big[0][0], 1180.0 * 2.0 - OBSERVER_CORNER);
     }
 }

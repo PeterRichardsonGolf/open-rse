@@ -1,49 +1,57 @@
 id = "ladders"
 feature = "Ladders"
 
-# Every scene is on cl01, whose two ladders climb the west side of the main building. The first
-# is at x 24407, z 33795: its foot (y 32668) is on the +z side, 50 units out, and its top is the
-# roof of the second floor (y 33339), which you step off onto toward -z. The player faces yaw 180
-# (toward -z) at the foot, and yaw 0 (toward +z, the drop) on the roof. The climb is the
-# original's pace, 50 units a second, so a full climb takes about 14 seconds.
+# Every scene is on cl01. The ladders are the wall strips the level's file flags as ladders (not
+# its transition lines): the two up the west side of the main building (strips of 62, the first at
+# x 24407, z 33795, its foot (y 32668) on the +z side), and the vine trellis at the back door. You
+# hang 22.5 off the strip's face, climb until the strip's top is under 127 over your feet (the first
+# ladder: 573 up, 11.4 seconds, then you step off 38 behind the strip onto the roof of the second
+# floor, y 33337), and from the roof you mount from the top and go down until your feet are under 40
+# over the floor. The player faces yaw 180 (toward -z) at the foot, and yaw 0 (toward +z, the drop)
+# on the roof. The climb is the original's pace, 50 units a second (the cards walk it, `N` is a
+# walk: holding run, the climb is a faster 84 a second, as the run card shows).
 
 [[test]]
 id = "climb-up"
-rev = 1
+rev = 3
 title = "Climb the ladder up the side of the building"
 check = ["{key:use} at the foot: on; {key:+forward} climbs", "At the top you step off onto the roof"]
+covers = ["src/ladder.rs", "src/sim/characters.rs", "src/render/characters.rs"]
 level = "cl01"
 team = 0
-steps = ["terrorists none", "pos 24407,32668,33845 180", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14.3 W"]
+steps = ["terrorists none", "pos 24407,32668,33845 180", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14.3 WN"]
 
 [[test]]
 id = "look-around"
-rev = 1
+rev = 2
 title = "Look round on the ladder, with no gun"
 check = ["Turn the view, fire, crouch: you stay on the rungs", "You cannot shoot or throw while on a ladder"]
+covers = ["src/ladder.rs", "src/sim/characters.rs", "src/input.rs"]
 level = "cl01"
 team = 0
 keep_level = true
-steps = ["terrorists none", "pos 24407,32668,33845 180", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 6 W", "look 24000,33200,34200", "wait 3"]
+steps = ["terrorists none", "pos 24407,32668,33845 180", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 6 WN", "look 24000,33200,34200", "wait 3"]
 
 [[test]]
 id = "climb-down-from-top"
-rev = 1
+rev = 3
 title = "Mount from the roof and climb down"
 check = ["{key:use} on the roof, facing the drop: on the ladder", "{key:+back} climbs down; you step off on the ground"]
+covers = ["src/ladder.rs", "src/sim/characters.rs", "src/render/characters.rs"]
 level = "cl01"
 team = 0
 keep_level = true
-steps = ["terrorists none", "pos 24407,33339,33750 0", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14 S"]
+steps = ["terrorists none", "pos 24407,33339,33750 0", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14 SN"]
 
 [[test]]
 id = "team-follows-up"
 rev = 2
 title = "Team follows you up the ladder, one at a time"
 check = ["You climb first, then each teammate in turn", "Each waits at the foot until the one ahead is off"]
+covers = ["src/ladder.rs", "src/sim/squad.rs", "src/sim/nav.rs", "src/sim/characters.rs"]
 level = "cl01"
 team = 3
-steps = ["terrorists none", "pos 24407,32668,33845 180", "team 3", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14.3 W", "wait 50"]
+steps = ["terrorists none", "pos 24407,32668,33845 180", "team 3", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14.3 WN", "wait 50"]
 expect = ["facing_ladder 35"]
 
 [[test]]
@@ -51,7 +59,48 @@ id = "team-follows-down"
 rev = 1
 title = "Team follows you down the ladder from the roof"
 check = ["You mount at the top and climb down", "They come after you down the ladder, one at a time"]
+covers = ["src/ladder.rs", "src/sim/squad.rs", "src/sim/nav.rs", "src/sim/characters.rs"]
 level = "cl01"
 team = 3
 keep_level = true
-steps = ["terrorists none", "pos 24407,33339,33750 0", "team 3", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14 S", "wait 50"]
+steps = ["terrorists none", "pos 24407,33339,33750 0", "team 3", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14 SN", "wait 50"]
+
+[[test]]
+id = "run-climbs-faster"
+rev = 1
+title = "Hold run on a ladder: the climb is faster"
+check = ["{key:use} at the foot; hold {key:+speed} and {key:+forward}", "You climb in 6 tenths of the time; the hands go faster"]
+covers = ["src/ladder.rs", "src/sim/mod.rs", "src/recording.rs", "src/input.rs"]
+level = "cl01"
+team = 0
+judge = "eyes"
+steps = ["terrorists none", "pos 24407,32668,33845 180", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 8.6 W", "wait 1"]
+
+# The vine trellis at the back door of the embassy is a ladder too: a wall strip 526 long, flagged
+# so in the level's file (x 25648 to 26175 along z 34599, y 32666 to 33444), its foot on the +z side
+# and the roof of the second floor (y 33337) behind it. You mount it where you stand along it, and
+# so does each of the plan's operatives, one at a time, each waiting behind the one ahead.
+
+[[test]]
+id = "trellis-up-and-down"
+rev = 1
+title = "Climb the vine trellis at the back door"
+check = ["{key:use} at its foot, a little along it: you are on it", "Up to the roof; {key:use} facing the drop: down again"]
+covers = ["src/ladder.rs", "src/sht.rs", "src/sim/mod.rs", "src/recording.rs", "src/sim/characters.rs", "src/render/characters.rs"]
+judge = "eyes"
+level = "cl01"
+team = 0
+steps = ["terrorists none", "pos 25780,32668,34640 180", "wait 1", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 13.5 WN", "wait 1.5", "look 25780,33437,34800", "wait 0.5", "key SPACE down", "wait 0.1", "key SPACE up", "wait 0.7", "walk 14 SN"]
+expect = ["player_near 25780,33337,34560 80 within 17", "player_near 25780,32668,34648 80 after 29 within 33"]
+
+[[test]]
+id = "blue-plan-over-the-trellis"
+rev = 1
+title = "Blue's plan takes the team over the trellis"
+check = ["{key:team follow}: the team runs its plan", "It goes up the trellis at the back door and on"]
+covers = ["src/ladder.rs", "src/sht.rs", "src/sim/nav.rs", "src/sim/squad.rs", "src/sim/squad/team.rs", "src/recording.rs"]
+judge = "eyes"
+level = "cl01"
+plan_teams = true
+steps = ["terrorists none", "god on", "wait 1", "key SLASH down", "key SLASH up", "wait 150"]
+expect = ["member_near 25912,33000,34621 70 within 150", "member_near 25912,33337,34560 80 within 150"]

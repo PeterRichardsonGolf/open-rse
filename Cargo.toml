@@ -10,6 +10,10 @@ serde = ["dep:serde", "dep:serde_json"]
 get-size = ["dep:get-size"]
 # Steam Controller support through SDL3 (see src/pad)
 pad = ["dep:sdl3", "dep:sdl3-sys"]
+# The same, with SDL3 built from source and linked in (for CI, where no SDL3 package exists)
+pad-static = ["pad", "sdl3/build-from-source-static"]
+# The desktop launcher, rrlaunch (egui); rr itself does not use it
+launcher = ["dep:eframe"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("viewmodel"))'] }
@@ -18,6 +22,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("viewmodel
 [[bin]]
 name = "rr"
 path = "src/main.rs"
+
+[[bin]]
+name = "rrlaunch"
+path = "src/bin/rrlaunch.rs"
+required-features = ["launcher"]
 
 [[example]]
 name = "map-dump"
@@ -32,6 +41,11 @@ opt-level = 1
 debug = 1
 incremental = true
 
+# Its debug check panics when a frame's textures are dropped undrawn, as the launcher's tests do
+[profile.dev.package.epaint]
+opt-level = 2
+debug-assertions = false
+
 [profile.dev.package."*"]
 opt-level = 2
 
@@ -41,6 +55,8 @@ debug = true
 strip = false
 
 [dependencies]
+# Rasterises the test card's typeface (assets/fonts)
+ab_glyph = { version = "0.2.32", default-features = false, features = ["std"] }
 anyhow = "1.0.75"
 byteorder = "1.5.0"
 get-size = { version = "0.1.4", optional = true, features = ["derive"] }
@@ -52,6 +68,7 @@ rodio = { version = "0.22.2", default-features = false, features = ["wav", "vorb
 serde = { version = "1", optional = true, features = ["derive"] }
 serde_json = { version = "1", optional = true }
 sdl3 = { version = "0.22.1", optional = true }
+eframe = { version = "0.38.1", optional = true, default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 sdl3-sys = { version = "0.7.3", optional = true }
 
 [dev-dependencies]

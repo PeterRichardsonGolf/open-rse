@@ -40,6 +40,20 @@ pub struct Definition {
     pub spots: Vec<Spot>,
 }
 
+impl Definition {
+    /// Every sound it plays, each once, with whether it loops (for `Sound::prepare`)
+    pub fn sounds(&self) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let all = self.loops.iter().map(|l| (l.file.clone(), true)).chain(self.spots.iter().flat_map(|s| s.sounds.iter().map(|(f, ..)| (f.clone(), false))));
+        for (file, looped) in all {
+            if !out.iter().any(|(f, l)| f.eq_ignore_ascii_case(&file) && *l == looped) {
+                out.push((file, looped));
+            }
+        }
+        out
+    }
+}
+
 /// Read a level's `.ass` file; `None` if it does not exist
 pub fn read(path: &Path) -> Option<Definition> {
     Some(parse(&crate::gamedata::read_to_string(path).ok()?))
@@ -100,8 +114,15 @@ pub struct Ambience {
 
 /// Seconds for a loop to fade from silent to full
 const FADE_SECONDS: f32 = 1.5;
-/// How far from the listener spot sounds are placed
-const SPOT_DISTANCE: f32 = 700.0;
+/// The farthest a spot sound's random pan goes, in hundredths of a decibel
+const SPOT_PAN: i32 = 3000;
+
+/// The pan of a spot sound from a random number in 0..1: a whole number from -3000 to 3000
+/// hundredths of a decibel, as DirectSound's SetPan takes it (the sound is turned down on one
+/// side by up to 30 dB; there is no change of pitch)
+pub fn spot_pan(roll: f32) -> i32 {
+    ((roll.clamp(0.0, 1.0) * (2 * SPOT_PAN + 1) as f32).floor() as i32 - SPOT_PAN).clamp(-SPOT_PAN, SPOT_PAN)
+}
 
 impl Ambience {
     pub fn new(def: Definition) -> Self {
@@ -113,6 +134,11 @@ impl Ambience {
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         (self.rng >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Every sound it plays, with whether it loops (`Definition::sounds`)
+    pub fn sounds(&self) -> Vec<(String, bool)> {
+        self.def.sounds()
     }
 
     // Dropping an audio player stops its sound
@@ -130,7 +156,7 @@ impl Ambience {
     }
 
     /// Advance by `dt` seconds with the player in the rooms named `rooms`
-    pub fn update(&mut self, snd: &mut Sound, rooms: &[&str], listener: Listener, now: f32, dt: f32) {
+    pub fn update(&mut self, snd: &mut Sound, rooms: &[&str], _listener: Listener, now: f32, dt: f32) {
         for i in 0..self.def.loops.len() {
             let target = self.loop_target(i, rooms);
             let current = self.playing.get(&i).map_or(0.0, |p| p.1);
@@ -142,13 +168,13 @@ impl Ambience {
             }
             let file = &self.def.loops[i].file;
             if !self.playing.contains_key(&i) {
-                if let Some(player) = snd.play_loop(file, gain) {
+                if let Some(player) = snd.play_loop_as(crate::sound::Class::Ambient, file, gain) {
                     self.playing.insert(i, (player, gain));
                 }
             }
             if let Some((player, g)) = self.playing.get_mut(&i) {
                 *g = gain;
-                player.set_volume(snd.output_volume(file, gain));
+                player.set_volume(snd.output_volume_as(crate::sound::Class::Ambient, file, gain));
             }
         }
 
@@ -174,13 +200,7 @@ impl Ambience {
             let sounds = &self.def.spots[i].sounds;
             let (file, vmin, vmax) = &sounds[(pick * sounds.len() as f32) as usize % sounds.len()];
             let gain = vmin + vol_roll * (vmax - vmin);
-            let a = angle * std::f32::consts::TAU;
-            let at = [
-                listener.pos[0] + a.cos() * SPOT_DISTANCE,
-                listener.pos[1],
-                listener.pos[2] + a.sin() * SPOT_DISTANCE,
-            ];
-            snd.play_at(file, at, listener, gain);
+            snd.play_panned(crate::sound::Class::Ambient, file, gain, spot_pan(angle));
             self.next_spot.insert(i, now + lo + again * (hi - lo));
         }
     }
@@ -204,6 +224,21 @@ pub fn listener_rooms<'a>(floor: Vec<&'a str>, current: Option<&'a str>, around_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spot_sounds_pan_is_a_whole_number_in_hundredths_of_a_decibel_up_to_3000_either_way() {
+        assert_eq!(spot_pan(0.0), -3000);
+        assert_eq!(spot_pan(1.0), 3000);
+        assert_eq!(spot_pan(0.5), 0);
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..=1000 {
+            let p = spot_pan(i as f32 / 1000.0);
+            assert!((-3000..=3000).contains(&p), "{p}");
+            seen.insert(p);
+        }
+        assert!(seen.len() > 900, "spread across the whole range, as a pan and not a few places");
+        assert!(spot_pan(0.2) < 0 && spot_pan(0.8) > 0);
+    }
 
     #[test]
     fn only_the_players_room_plays_when_volumes_overlap() {
