@@ -88,7 +88,7 @@ fn volley(sim: &Sim, squad: &mut Squad, slot: usize, origin: V3) {
     let eye = sim.eye(slot);
     let on = unit3(sub(eye, origin));
     let events = [Event::CharacterShot { npc: 0, start: origin, end: [eye[0] + on[0] * 300.0, eye[1] + on[1] * 300.0, eye[2] + on[2] * 300.0] }];
-    squad.elite_after_tick(sim, HUMAN, &events);
+    squad.elite_after_tick(sim, HUMAN, &events, &Default::default());
 }
 
 // The owner's run of 2026-12-11 (bt02, easy), 26.75 s: p3, answering a shooter he did not see
@@ -247,7 +247,7 @@ fn a_posed_body_stays_within_body_reach() {
                         let peek = peek.map(|right| crate::sim::peek::Peek { right, crouched, frame, returning: false });
                         let doing = crate::body::Doing {
                             movement, frame, crouched, limp: false, reloading: None, firing, flinch: None, peek, hip_turn: 0.0, changing: None, shuffle: None,
-                            clock: frame / 30.0,
+                            clock: frame / 30.0, launcher: false,
                         };
                         let Some(pose) = crate::body::pose(&chars.player, &rig.skeleton, &doing) else { continue };
                         let verts = rig.skin.apply(&rig.skeleton.pose([0.0, pose.root[1], 0.0], &pose.rotations));
@@ -447,4 +447,201 @@ fn an_elite_mans_shots_blasts_gate_and_step_aside_follow_separate_fields_review(
     let before = sim.players[HUMAN].hp;
     sim.bullet(eye, dir, crate::sim::Shooter::Player(slot), &mut ev);
     assert_eq!(sim.players[HUMAN].hp, before, "and his bullet goes through");
+}
+
+// A side step is walked straight, with no route: none is taken that the level holds him from
+#[test]
+fn an_elite_man_takes_no_step_aside_into_a_strips_end() {
+    // rm15: a wall strip ends just west of here, and holds a body from the point a step that way
+    let (feet, to) = ([23264.0, 28447.0, 32627.0], [23205.0, 28447.0, 32637.0]);
+    let Some((mut sim, spawns)) = crate::sim::squad::tests::level("rm15") else { return };
+    sim.npcs.retain(|n| n.mind.is_none());
+    let path = std::path::Path::new("data/map/rm15/rm15.map");
+    let read = crate::map::read(path).unwrap();
+    sim.sht = Some(crate::sht::read_with_planes(path, &read).unwrap());
+    (sim.wall_strips, sim.squeeze_out) = (true, true);
+    let mut squad = Squad::new(None);
+    assert_eq!(squad.enlist(&mut sim, HUMAN, &spawns, 1).len(), 1);
+    let slot = squad.members()[0].slot;
+    sim.players[slot].player = Player { on_ground: true, ..Player::new(feet) };
+    // A friend pressed against him on the other side: straight away from that one is the step
+    let (away, _) = axes(to, feet);
+    sim.players[HUMAN].player = Player::new([feet[0] + away[0] * 40.0, feet[1], feet[2] + away[2] * 40.0]);
+    let mut d = Decision::default();
+    assert!(!step_off(&sim, slot, 0.0, [to[0], to[1] + 100.0, to[2]], &mut d), "he is sent to {:?}", d.goal);
+}
+
+/// A man does not walk across the line of a man who has just fired
+#[test]
+fn he_does_not_step_into_the_fire_of_a_man_who_has_just_fired() {
+    let (mut sim, squad) = room(1);
+    let (shooter, man) = (HUMAN, squad.members[0].slot);
+    sim.players[shooter].player = Player::new([0.0, 0.0, 0.0]);
+    sim.players[man].player = Player::new([-90.0, 0.0, 200.0]);
+    let mut look = Input::default();
+    look.set_look(yaw_of([0.0, 0.0, 1.0]), 0.0);
+    sim.players[shooter].look = (look.yaw, look.pitch);
+    let mut keys = Input { forward: true, ..Input::default() };
+    keys.set_look(yaw_of([1.0, 0.0, 0.0]), 0.0);
+    let mut held = keys;
+    keep_out_of_fire(&sim, man, &[shooter], &mut held);
+    assert!(held.forward, "no one has fired");
+    sim.players[shooter].fired_at = sim.time;
+    keep_out_of_fire(&sim, man, &[shooter], &mut held);
+    assert!(!held.forward, "across his line");
+}
+
+/// The world step the keys of `input` ask for, across the floor
+fn asked(input: &Input) -> V3 {
+    let yaw = input.look().0;
+    let flat = |v: [f32; 3]| [v[0], 0.0, -v[2]];
+    let (f, r) = (flat(crate::sim::movement::forward(yaw, 0.0)), flat(crate::sim::movement::right(yaw)));
+    let (a, b) = (i32::from(input.forward) - i32::from(input.back), i32::from(input.right) - i32::from(input.left));
+    [f[0] * a as f32 + r[0] * b as f32, 0.0, f[2] * a as f32 + r[2] * b as f32]
+}
+
+/// The player at the middle looking +z, having just fired; the member at `at`, keys `walk` toward +x
+fn under_fire_from_the_player(at: V3) -> (Sim, usize, Input) {
+    let (mut sim, squad) = room(1);
+    let man = squad.members[0].slot;
+    sim.players[HUMAN].player = Player::new([0.0, 0.0, 0.0]);
+    sim.players[man].player = Player::new(at);
+    let mut look = Input::default();
+    look.set_look(yaw_of([0.0, 0.0, 1.0]), 0.0);
+    sim.players[HUMAN].look = (look.yaw, look.pitch);
+    sim.players[HUMAN].fired_at = sim.time;
+    let mut keys = Input::default();
+    keys.set_look(yaw_of([1.0, 0.0, 0.0]), 0.0);
+    (sim, man, keys)
+}
+
+#[test]
+fn a_man_already_in_the_line_steps_out_to_the_nearer_side() {
+    for x in [20.0f32, -20.0] {
+        let (sim, man, mut keys) = under_fire_from_the_player([x, 0.0, 200.0]);
+        keep_out_of_fire(&sim, man, &[HUMAN], &mut keys);
+        assert!(asked(&keys)[0] * x > 0.0 && asked(&keys)[2].abs() < 0.5, "at x {x}: {:?}", asked(&keys));
+    }
+}
+
+#[test]
+fn a_dead_man_a_wall_another_floor_and_a_ladder_hold_no_one() {
+    let walking = |sim: &Sim, man: usize, mut keys: Input| {
+        keys.forward = true;
+        let before = keys;
+        keep_out_of_fire(sim, man, &[HUMAN], &mut keys);
+        keys.forward == before.forward && keys.left == before.left && keys.right == before.right
+    };
+    let (mut sim, man, keys) = under_fire_from_the_player([-90.0, 0.0, 200.0]);
+    assert!(!walking(&sim, man, keys), "the control: held");
+    sim.players[HUMAN].respawn_at = Some(sim.time + 9.0);
+    assert!(walking(&sim, man, keys), "a dead man's line");
+    let (mut sim, man, keys) = under_fire_from_the_player([0.0, 0.0, 200.0]);
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([-600.0, 0.0, 90.0], [600.0, 500.0, 110.0])]);
+    assert!(walking(&sim, man, keys), "a wall between");
+    let (mut sim, man, keys) = under_fire_from_the_player([0.0, 0.0, 200.0]);
+    sim.players[man].player = Player::new([0.0, 400.0, 200.0]);
+    assert!(walking(&sim, man, keys), "another floor");
+    let (mut sim, man, keys) = under_fire_from_the_player([0.0, 0.0, 200.0]);
+    sim.players[man].ladder = Some(crate::ladder::OnLadder { index: 0, phase: crate::ladder::Phase::On { y: 0.0 }, lateral: 0.0, going_up: true });
+    assert!(walking(&sim, man, keys), "on a ladder");
+}
+
+/// A gun with no automatic fire, cut short mid burst with the fire mode the player's to pick, is never left on safe
+#[test]
+fn a_cut_burst_never_leaves_the_gun_on_safe() {
+    for modes in ["\n1\t0\t1\t0\n", "\n1\t1\t1\t0\n"] {
+        let (mut sim, mut squad, slot) = scene_with([0.0, 0.0, -300.0], Switches::default());
+        sim.fire_select = true;
+        let text = gun_text().replace("\n1\t1\t1\t1\n", modes);
+        sim.arm(slot, &[(Rc::new(crate::weapon::parse(&text).unwrap()), 3)]);
+        sim.npcs = vec![silent_at([0.0, 0.0, 0.0])];
+        let keep = |sim: &mut Sim, _: &mut Squad| sim.npcs[0].health = Default::default();
+        assert!(!play(&mut sim, &mut squad, slot, 3.0, keep).is_empty(), "he never fired");
+        let open = std::mem::replace(&mut sim.world, crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([-600.0, 0.0, -160.0], [600.0, 500.0, -140.0])]));
+        sim.players[slot].arms.burst = 2;
+        sim.players[slot].next_shot = 0.0;
+        play(&mut sim, &mut squad, slot, TICK, |_, _| {});
+        sim.world = open;
+        let shots = play(&mut sim, &mut squad, slot, 3.0, keep);
+        assert!(sim.players[slot].arms.mode() != Some(Mode::Safety), "left on safe, {modes:?}");
+        assert!(!shots.is_empty(), "he never fired again, {modes:?}");
+    }
+}
+
+/// A burst at no one he has in view is judged by its own line, not by the last man's
+#[test]
+fn the_line_of_an_old_fight_is_forgotten() {
+    let (mut sim, mut squad, slot) = scene_with([0.0, 0.0, -300.0], Switches::default());
+    sim.npcs = vec![silent_at([0.0, 0.0, 0.0])];
+    assert!(!play(&mut sim, &mut squad, slot, 3.0, |sim, _| sim.npcs[0].health = Default::default()).is_empty());
+    sim.npcs.clear();
+    sim.players[slot].arms.burst = 0;
+    play(&mut sim, &mut squad, slot, 0.5, |_, _| {});
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([-600.0, 0.0, -160.0], [600.0, 500.0, -140.0])]);
+    let mind = &squad.elite.as_ref().unwrap().minds[0];
+    assert!(!mind.engage.walled(&sim, slot), "the old line is still checked");
+}
+
+/// The rounds left of a burst do not go into a wall that has come between the gun and what it was fired at
+#[test]
+fn a_burst_under_way_is_cut_short_when_the_line_is_no_longer_clear() {
+    let (mut sim, mut squad, slot) = scene_with([0.0, 0.0, -300.0], Switches::default());
+    let text = gun_text().replace("\n1\t1\t1\t1\n", "\n1\t0\t1\t0\n");
+    sim.arm(slot, &[(Rc::new(crate::weapon::parse(&text).unwrap()), 3)]);
+    sim.npcs = vec![silent_at([0.0, 0.0, 0.0])];
+    let shots = play(&mut sim, &mut squad, slot, 3.0, |sim, _| sim.npcs[0].health = Default::default());
+    assert!(!shots.is_empty(), "he never fired: the scene does not test the burst");
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([-600.0, 0.0, -160.0], [600.0, 500.0, -140.0])]);
+    let p = &mut sim.players[slot];
+    p.arms.burst = 2;
+    p.next_shot = 0.0;
+    let shots = play(&mut sim, &mut squad, slot, TICK, |_, _| {});
+    assert!(shots.is_empty(), "a round of the burst went into the wall: {shots:?}");
+    assert_eq!(sim.players[slot].arms.burst, 0);
+}
+
+/// The man watched keeps his team's mark
+#[test]
+fn a_watched_elite_man_keeps_his_teams_mark() {
+    let (mut sim, mut squad, slot) = scene([0.0, 0.0, -300.0]);
+    squad.observing = true;
+    let input = stand(&sim);
+    squad.tick(&mut sim, slot, input);
+    assert!(sim.players[slot].elite_played);
+}
+
+/// With his fire rules off and the fire mode the player's to pick, a gun left on safe still comes off it, whichever
+/// tick it is left so on
+#[test]
+fn a_gun_on_safe_comes_off_it_with_a_target_and_the_fire_rules_off() {
+    for off in 0..4 {
+        let (mut sim, mut squad, slot) = scene_with([0.0, 0.0, -300.0], Switches { fire: false, ..Switches::default() });
+        sim.fire_select = true;
+        sim.npcs = vec![silent_at([0.0, 0.0, 0.0])];
+        let keep = |sim: &mut Sim, _: &mut Squad| sim.npcs[0].health = Default::default();
+        play(&mut sim, &mut squad, slot, 1.0 + off as f32 * TICK, keep);
+        let current = sim.players[slot].arms.current;
+        sim.players[slot].arms.held[current].mode = Mode::Safety;
+        let shots = play(&mut sim, &mut squad, slot, 3.0, keep);
+        assert!(sim.players[slot].arms.mode() != Some(Mode::Safety), "left on safe, {off}");
+        assert!(!shots.is_empty(), "he never fired, {off}");
+    }
+}
+
+/// The cone a friend is looked for in, as a loaded man sets off at a run, is that of his own sprint, not of a whole
+/// unloaded run he cannot make
+#[test]
+fn the_cone_of_a_loaded_man_setting_off_is_that_of_his_own_sprint() {
+    let (mut sim, _, slot) = scene([0.0, 0.0, 0.0]);
+    (sim.modern_handling, sim.bloom_by_speed, sim.bloom_on_sprint, sim.load_pace) = (true, true, true, true);
+    let mut w = (*gun()).clone();
+    w.gun.as_mut().expect("a gun").moving = [1.9, 1.9, 1.9, 1.9, 3000.0];
+    sim.arm(slot, &[(Rc::new(w), 3)]);
+    sim.players[slot].armor_load = 1000;
+    assert!(sim.own_paces(slot).sprint <= 0.75);
+    let still = sim.players[slot].aim.angle;
+    let run = Input { forward: true, run: true, ..Input::default() };
+    let at = spread_next(&sim, slot, &run);
+    assert!(at <= still.max(0.01) * 1.5, "{at} from {still}");
 }

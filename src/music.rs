@@ -4,20 +4,23 @@
 //!
 //! No mission, plan, map or text file names a track: the game's own code picks them, from a
 //! table of track numbers in its built-in settings (the CD's first track is data, so the
-//! settings' track 1 is the CD's track 2). This is what it plays, from a static study of the
-//! game's code:
+//! settings' track 1 is the CD's track 2). This is what it plays, from a study of the game:
 //! - the main menu: track 2, over and over;
 //! - planning and the loading screen: one of tracks 9 to 14, over and over, which stops when
 //!   the mission has loaded;
-//! - the mission itself: no CD track at all. A short sting (`track31.wav` to `track33.wav`,
-//!   once) plays when the player's own operative is incapacitated or killed, and for nothing
-//!   else: not a fight, a contact, a terrorist or a hostage, not a teammate going down;
-//! - the debrief: track 5 when the mission is won, track 4 when it is lost, once.
+//! - the mission itself: no CD track. Whenever no music plays a clock runs, and after 30 to 60 s
+//!   (half that with a terrorist within 5 m of the man you play) one of `track11.wav` to
+//!   `track15.wav` plays once; every seventh is one of `track16.wav` to `track20.wav`. A short
+//!   sting (`track31.wav` to `track33.wav`, once) cuts it when the player's own operative is
+//!   incapacitated or killed. Nothing else starts music: not a fight, a contact, a terrorist,
+//!   a hostage or a teammate going down;
+//! - the debrief: track 5 when the mission is won, track 4 when it is lost, once; a mission's
+//!   track still playing is cut.
 //!
-//! So a mission plays in silence but for that sting (`par`, the original). The `music_mission`
-//! setting's `plus` plays the CD through a mission as well, one track after another, from one
-//! of the two tracks the original keeps for its game (7 and 8), picked by the map's name or
-//! by an optional `music.txt` in the music folder (`cl01 7` or `cl01 track07`).
+//! The `music_mission` setting's `plus` plays the CD through a mission, one track after another,
+//! in place of the mission's own tracks, from one of the two tracks the original keeps for its
+//! game (7 and 8), picked by the map's name or by an optional `music.txt` in the music folder
+//! (`cl01 7` or `cl01 track07`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +30,17 @@ use std::path::{Path, PathBuf};
 pub struct Track {
     pub number: u32,
     pub path: PathBuf,
+}
+
+/// One of planning's tracks by chance, which planning and a mission's load each take
+pub fn planning_track(seed: &mut u64) -> u32 {
+    PLANNING_TRACKS[((crate::util::next_rng(seed) >> 32) % PLANNING_TRACKS.len() as u64) as usize]
+}
+
+/// The track a mission's load plays, over and over; none when the folder has not the one picked
+pub fn load_track<'a>(tracks: &'a [Track], seed: &mut u64) -> Option<&'a Track> {
+    let number = planning_track(seed);
+    tracks.iter().find(|t| t.number == number)
 }
 
 /// The main menu's track, played over and over
@@ -41,8 +55,8 @@ pub const WON_CLEAN_TRACK: u32 = 3;
 pub const PLANNING_TRACKS: [u32; 6] = [9, 10, 11, 12, 13, 14];
 /// The two tracks the original keeps for its game (it plays one to try the music setting)
 pub const GAME_TRACKS: [u32; 2] = [7, 8];
-/// The stings of the player going down: `trackNN.wav`, one of them once. The folder's other
-/// WAVs (11 to 20, 34 to 38) are never asked for by the original's code
+/// The stings of the player going down: `trackNN.wav`, one of them once. The folder's WAVs
+/// 34 to 38 are never asked for by the original's code
 pub const ACTION_TRACKS: [u32; 3] = [31, 32, 33];
 /// The least time from one piece of action music to the next, in seconds: the original lets
 /// the same music in again only 10 seconds after it last chose
@@ -51,7 +65,7 @@ pub const ACTION_GAP: f32 = 10.0;
 /// What plays in a mission (`music_mission`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MissionMusic {
-    /// The original: no soundtrack, a sting when the player goes down
+    /// The original: a track now and then, a sting when the player goes down
     Par,
     /// The CD as well, one track after another
     Plus,
@@ -134,6 +148,15 @@ pub fn find_cd(root: &Path) -> Option<(PathBuf, Vec<Track>)> {
 /// The action music there is under `root`: the `ACTION_TRACKS` of `ACTION_FOLDER`
 pub fn find_action(root: &Path) -> Vec<Track> {
     find_action_in(root, &crate::exe_tables::current())
+}
+
+/// The mission's own tracks there are under `root`: the `AMBIENT_TRACKS` and `LATE_TRACKS` of `ACTION_FOLDER`,
+/// which are Black Ops's (another game's program is not read for its own)
+pub fn find_ambient(root: &Path) -> Vec<Track> {
+    if !crate::exe_tables::current().plays_ambient() {
+        return Vec::new();
+    }
+    scan(&under(root, ACTION_FOLDER)).into_iter().filter(|t| AMBIENT_TRACKS.contains(&t.number) || LATE_TRACKS.contains(&t.number)).collect()
 }
 
 /// `find_action` with the program's tables given
@@ -240,14 +263,121 @@ impl Action {
     }
 }
 
+/// The tracks a mission plays between its long silences, and those every seventh one is from
+pub const AMBIENT_TRACKS: std::ops::RangeInclusive<u32> = 11..=15;
+pub const LATE_TRACKS: std::ops::RangeInclusive<u32> = 16..=20;
+/// After this many of `AMBIENT_TRACKS` the next is one of `LATE_TRACKS`
+pub const AMBIENT_EVERY: u32 = 6;
+/// The silence before a track: drawn between these, in seconds
+pub const AMBIENT_WAIT: (f32, f32) = (30.0, 60.0);
+/// A terrorist this near the man the player plays halves the wait, measured flat
+pub const NEAR_REACH: f32 = 500.0;
+/// How often that is looked at, in seconds
+pub const NEAR_LOOK: f32 = 1.0;
+
+/// Whether any of `terrorists` is within `NEAR_REACH` of the man the player plays, on the level's plan (no
+/// height counts); never with no such man. Nothing asks whether they are alive or seen.
+pub fn terrorist_near(man: Option<[f32; 3]>, terrorists: impl IntoIterator<Item = [f32; 3]>) -> bool {
+    let Some(man) = man else { return false };
+    terrorists.into_iter().any(|t| (t[0] - man[0]).powi(2) + (t[2] - man[2]).powi(2) <= NEAR_REACH * NEAR_REACH)
+}
+
+/// The clock of a mission's music: it runs while no music plays, and when it passes the wait (half of it with a
+/// terrorist near) one track starts
+#[derive(Clone, Debug)]
+pub struct Ambient {
+    seed: u64,
+    draws: u64,
+    wait: f32,
+    waited: f32,
+    near: bool,
+    // Seconds since `near` was last looked at
+    looked: f32,
+    // The tracks of `AMBIENT_TRACKS` since the last of `LATE_TRACKS`
+    count: u32,
+    last: Option<u32>,
+}
+
+impl Ambient {
+    pub fn new(seed: u64) -> Ambient {
+        let mut a = Ambient { seed, draws: 0, wait: 0.0, waited: 0.0, near: false, looked: NEAR_LOOK, count: 0, last: None };
+        a.stopped();
+        a
+    }
+
+    // A number in 0..1, the next of this clock's
+    fn draw(&mut self) -> f32 {
+        self.draws += 1;
+        let mut x = self.seed.wrapping_add(self.draws.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((x ^ (x >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// The silence now being waited out (not halved)
+    pub fn wait(&self) -> f32 {
+        self.wait
+    }
+
+    /// The music has stopped (or the mission starts): the clock starts again with a new wait
+    pub fn stopped(&mut self) {
+        self.waited = 0.0;
+        self.wait = AMBIENT_WAIT.0 + (AMBIENT_WAIT.1 - AMBIENT_WAIT.0) * self.draw();
+    }
+
+    /// `dt` seconds with no music playing: the track of `tracks` to start now, if any. `near` says whether a
+    /// terrorist is near the man the player plays. A number with no file is passed over.
+    pub fn update<'a>(&mut self, dt: f32, near: &mut dyn FnMut() -> bool, tracks: &'a [Track]) -> Option<&'a Track> {
+        self.looked += dt;
+        if self.looked >= NEAR_LOOK {
+            self.looked = 0.0;
+            self.near = near();
+        }
+        self.waited += dt;
+        if self.waited < if self.near { self.wait / 2.0 } else { self.wait } {
+            return None;
+        }
+        let late = self.count >= AMBIENT_EVERY;
+        self.count = if late { 0 } else { self.count + 1 };
+        let range = if late { LATE_TRACKS } else { AMBIENT_TRACKS };
+        let pool: Vec<&Track> = tracks.iter().filter(|t| range.contains(&t.number)).collect();
+        let fresh: Vec<&Track> = pool.iter().copied().filter(|t| Some(t.number) != self.last).collect();
+        let pool = if fresh.is_empty() { pool } else { fresh };
+        if pool.is_empty() {
+            self.stopped();
+            return None;
+        }
+        let pick = pool[((self.draw() * pool.len() as f32) as usize).min(pool.len() - 1)];
+        self.last = Some(pick.number);
+        self.waited = 0.0;
+        Some(pick)
+    }
+}
+
 /// The volume to play at, from the setting and the master volume
 pub fn volume(setting: f32, master: f32) -> f32 {
     setting.clamp(0.0, 1.0) * master.clamp(0.0, 1.0)
 }
 
+/// What the music's switches stop of what is playing: (the CD track, the action music). ACTION MUSIC
+/// off (`on`) stops nothing that is playing, so MENU MUSIC off (`menu`) stops the track. The disc played
+/// through a mission over and over (`soundtrack`, a setting) goes with its ACTION MUSIC box too.
+pub fn switched_off(on: bool, menu: bool, soundtrack: bool) -> (bool, bool) {
+    (!menu || (!on && soundtrack), false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missions_load_plays_one_of_the_planning_tracks_by_chance() {
+        let cd = tracks(&[2, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        let mut seed = 1;
+        let got: std::collections::BTreeSet<u32> = (0..200).filter_map(|_| load_track(&cd, &mut seed).map(|t| t.number)).collect();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), [9, 10, 11, 12, 13, 14]);
+        assert!(load_track(&tracks(&[2, 7]), &mut seed).is_none(), "no such track: silence");
+    }
 
     fn tracks(numbers: &[u32]) -> Vec<Track> {
         numbers.iter().map(|&n| Track { number: n, path: PathBuf::from(format!("track{n:02}.ogg")) }).collect()
@@ -256,6 +386,15 @@ mod tests {
     // The CD as Black Ops has it: tracks 2 to 14
     fn cd() -> Vec<Track> {
         tracks(&(2..=14).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn action_music_off_stops_nothing_that_is_playing() {
+        assert_eq!(switched_off(false, true, false), (false, false));
+        assert_eq!(switched_off(true, false, false), (true, false));
+        assert_eq!(switched_off(false, false, false), (true, false));
+        assert_eq!(switched_off(false, true, true), (true, false));
+        assert_eq!(switched_off(true, true, true), (false, false));
     }
 
     #[test]
@@ -406,6 +545,92 @@ mod tests {
         assert_eq!(a.update(true, 1.0, &one).unwrap().number, 32);
         a.update(false, 2.0, &one);
         assert_eq!(a.update(true, 20.0, &one).unwrap().number, 32);
+    }
+
+    fn ambient_wavs() -> Vec<Track> {
+        AMBIENT_TRACKS.chain(LATE_TRACKS).map(|n| Track { number: n, path: PathBuf::from(format!("track{n}.wav")) }).collect()
+    }
+
+    // Steps of 0.1 s until a track starts: how long that took, and its number
+    fn until(a: &mut Ambient, near: bool, tracks: &[Track]) -> Option<(f32, u32)> {
+        (1..1000).find_map(|i| a.update(0.1, &mut || near, tracks).map(|t| (i as f32 * 0.1, t.number)))
+    }
+
+    #[test]
+    fn a_track_starts_when_the_drawn_wait_has_passed_and_the_next_wait_is_drawn_when_it_ends() {
+        let t = ambient_wavs();
+        let mut a = Ambient::new(7);
+        let mut waits = Vec::new();
+        for _ in 0..20 {
+            let wait = a.wait();
+            assert!((30.0..=60.0).contains(&wait), "{wait}");
+            let (after, _) = until(&mut a, false, &t).unwrap();
+            assert!((after - wait).abs() < 0.15, "{after} for a wait of {wait}");
+            a.stopped();
+            waits.push(wait);
+        }
+        assert!(waits.windows(2).any(|w| w[0] != w[1]), "{waits:?}");
+        assert_ne!(Ambient::new(1).wait(), Ambient::new(2).wait());
+    }
+
+    #[test]
+    fn a_terrorist_near_halves_the_wait() {
+        let t = ambient_wavs();
+        let mut a = Ambient::new(3);
+        let wait = a.wait();
+        let (after, _) = until(&mut a, true, &t).unwrap();
+        assert!((after - wait / 2.0).abs() < 1.2, "{after} for a wait of {wait}");
+    }
+
+    #[test]
+    fn a_terrorist_near_is_looked_for_once_a_second() {
+        let t = ambient_wavs();
+        let mut a = Ambient::new(3);
+        let mut looks = 0;
+        for _ in 0..100 {
+            a.update(0.1, &mut || {
+                looks += 1;
+                false
+            }, &t);
+        }
+        assert!((9..=11).contains(&looks), "{looks}");
+    }
+
+    #[test]
+    fn six_of_eleven_to_fifteen_then_one_of_sixteen_to_twenty_and_again_never_twice_running() {
+        let t = ambient_wavs();
+        let mut a = Ambient::new(11);
+        let mut played = Vec::new();
+        for _ in 0..70 {
+            played.push(until(&mut a, false, &t).unwrap().1);
+            a.stopped();
+        }
+        for (i, n) in played.iter().enumerate() {
+            let range = if i % 7 == 6 { LATE_TRACKS } else { AMBIENT_TRACKS };
+            assert!(range.contains(n), "pick {i}: {played:?}");
+        }
+        assert!(played.windows(2).all(|w| w[0] != w[1]), "{played:?}");
+    }
+
+    #[test]
+    fn a_missing_track_is_passed_over() {
+        let t: Vec<Track> = ambient_wavs().into_iter().filter(|t| [12, 14].contains(&t.number)).collect();
+        let mut a = Ambient::new(5);
+        for _ in 0..6 {
+            assert!([12, 14].contains(&until(&mut a, false, &t).unwrap().1));
+            a.stopped();
+        }
+        // The seventh is one of 16 to 20: none is there, so none plays, and the count starts again
+        assert!(until(&mut a, false, &t).map_or(true, |(_, n)| [12, 14].contains(&n)));
+        assert!(Ambient::new(5).update(1000.0, &mut || false, &[]).is_none());
+    }
+
+    #[test]
+    fn near_is_flat_within_five_metres_of_the_players_man() {
+        let man = Some([100.0, 0.0, 100.0]);
+        assert!(terrorist_near(man, [[400.0, 900.0, 500.0]]));
+        assert!(!terrorist_near(man, [[401.0, 0.0, 500.0]]));
+        assert!(!terrorist_near(None, [[100.0, 0.0, 100.0]]));
     }
 
     #[test]

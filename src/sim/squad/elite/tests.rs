@@ -34,13 +34,25 @@ fn rm05_team() -> Option<(Sim, Squad)> {
 }
 
 #[test]
+fn routeentry_is_off_until_it_is_asked_for() {
+    for list in ["", "cover", "routeentry"] {
+        assert!(!Switches::parse(list).unwrap().routeentry, "{list:?}");
+    }
+    assert!(!Switches::default().routeentry);
+    assert!(Switches::default().searchentry && Switches::default().alert && Switches::default().coverlead);
+    let on = Switches::parse("+routeentry cover").unwrap();
+    assert!(on.routeentry && !on.cover);
+    assert!(Switches::parse("+flying").is_err());
+}
+
+#[test]
 fn switches_parse_turns_the_named_parts_off_and_leaves_the_players_senses() {
     let s = Switches::parse("watch, cover").unwrap();
-    assert_eq!(s, Switches { watch: false, cover: false, ..Switches::ALL });
+    assert_eq!(s, Switches { watch: false, cover: false, ..Switches::STARTING });
     let none = every_switch_off();
     assert!(none.player_senses);
     assert!(!(none.sight || none.hearing || none.targets || none.fire || none.watch || none.react || none.cover || none.reload || none.mate || none.lanes || none.roles || none.entries || none.shooter));
-    assert_eq!(Switches::parse("").unwrap(), Switches::ALL);
+    assert_eq!(Switches::parse("").unwrap(), Switches::STARTING);
     assert!(Switches::parse("cover,flying").is_err());
     assert_eq!((RainbowAi::of("Elite"), RainbowAi::of("original"), RainbowAi::of("x")), (Some(RainbowAi::Elite), Some(RainbowAi::Original), None));
     assert_eq!(RainbowAi::Elite.name(), "elite");
@@ -375,6 +387,7 @@ fn an_elite_door_aim_reaches_the_doors_state() {
         motion: crate::door::Motion::Swing { angle: std::f32::consts::FRAC_PI_2 },
         seconds: 0.5, open_sound: "none".into(), close_sound: "none".into(), portal: None, rooms: vec![], center_local: [0.0, 100.0, 50.0], thin_axis: 0,
         ray_body: crate::door::RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+        leaf: Default::default(),
     };
     let mut sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
     sim.doors.push(door.clone());
@@ -591,4 +604,65 @@ fn on_cl08_a_member_who_sees_the_terrorist_shooting_the_player_fires_back() {
         let t = targeted.expect("the member never had the terrorist as his target");
         assert!(fired.is_some_and(|f| f - t <= 3.0), "walk {walk}: target from {t:.2} s, first shot {fired:?}");
     }
+}
+
+// The team's pace (`Sim::team_pace`) holds an elite man only while he keeps his place in the file
+#[test]
+fn an_elite_man_on_a_move_of_his_own_is_not_held_to_the_teams_pace() {
+    assert!(!Decision::default().moves_on_his_own());
+    for legs in Behaviour::ALL.into_iter().filter(|&l| l != Behaviour::Follow) {
+        assert!(Decision { legs, ..Decision::default() }.moves_on_his_own(), "{legs:?}");
+    }
+    assert!(Decision { aside: true, ..Decision::default() }.moves_on_his_own());
+    assert!(Decision { strafe: true, ..Decision::default() }.moves_on_his_own());
+}
+
+#[test]
+fn a_man_at_29_and_a_half_from_his_cover_is_not_stepped_out_of_it() {
+    let model = "data/character/team_hrt/blue_M_a.CRP";
+    let Some(chars) = crate::sim::characters::Characters::load(std::path::Path::new(model), "up_none_cyc") else {
+        eprintln!("SKIPPED: {model} is not there or cannot be read");
+        return;
+    };
+    let (mut sim, mut squad) = crate::sim::squad::tests::room(1);
+    sim.characters = Some(chars);
+    squad.set_ai(RainbowAi::Elite, 7);
+    let slot = squad.members()[0].slot;
+    for _ in 0..60 {
+        let input = crate::sim::squad::tests::stand(&sim);
+        squad.tick(&mut sim, crate::sim::squad::tests::HUMAN, input);
+    }
+    let feet = sim.players[slot].player.pos;
+    let man = sim.living(crate::sim::Actor::Player(slot)).unwrap();
+    // The way some of him, or his muzzle, reaches farthest: the wall goes there, outside the room his
+    // body takes, so that nothing but the step back would move him
+    let out = |p: &[f32; 3], (x, z): (f32, f32)| (p[0] - feet[0]) * x + (p[2] - feet[2]) * z;
+    let (far, (x, z)) = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].iter()
+        .flat_map(|&d| man.points.iter().chain(&man.muzzle).map(move |p| (out(p, d), d)))
+        .max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+    let near = far - 5.0;
+    assert!(near > sim.world.params().radius + 1.0, "he reaches {far} only");
+    let (cx, cz) = (feet[0] + x * (near + 1.0), feet[2] + z * (near + 1.0));
+    let (wx, wz) = (if x == 0.0 { 100.0 } else { 1.0 }, if z == 0.0 { 100.0 } else { 1.0 });
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([cx - wx, 0.0, cz - wz], [cx + wx, 300.0, cz + wz])]);
+    squad.test_cover_spot(0, [feet[0] + x * 29.5, feet[1], feet[2] + z * 29.5]);
+    squad.tell_sent(&mut sim);
+    sim.body_clearance = true;
+    for _ in 0..(10.0 / TICK) as usize {
+        sim.tick(&vec![crate::sim::Input::default(); sim.players.len()], TICK);
+    }
+    assert!(squad.test_at_cover(&sim, 0), "out of his cover: {:?} from {feet:?}", sim.players[slot].player.pos);
+    let moved = crate::net::bot::sub(sim.players[slot].player.pos, feet);
+    assert!(moved[0].hypot(moved[2]) < 0.5, "{:?} from {feet:?}", sim.players[slot].player.pos);
+}
+
+#[test]
+fn a_servers_teams_think_as_the_commanders_saved_settings_say() {
+    let of = |saved: &'static [(&str, &str)]| TeamSettings::from_saved(move |name| saved.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string()));
+    assert_eq!(of(&[]), TeamSettings::starting(RainbowAi::Original, Switches { player_senses: false, ..Switches::STARTING }), "with none saved, as a game starts");
+    let elite = of(&[("rainbow_ai", "elite"), ("elite_off", "push"), ("team_wait_arcs", "1"), ("team_walk_through", "0")]);
+    assert_eq!(elite.ai, RainbowAi::Elite);
+    assert!(!elite.switches.push && elite.switches.searchentry && elite.wait_arcs && !elite.walk_through);
+    // A value nobody can read is as if it were not saved
+    assert_eq!(of(&[("rainbow_ai", "nobody"), ("elite_off", "nothing_like_it")]), of(&[]));
 }

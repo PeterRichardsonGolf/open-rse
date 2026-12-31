@@ -32,6 +32,7 @@ pub enum ClientCommand {
     Item,
     /// Night vision on or off
     Night,
+    AutoAim,
     /// The sniper mode button: a scope's or the binoculars' next zoom step
     Zoom,
     /// One step up the zoom list, stopping at its last (`zoom in`)
@@ -50,6 +51,14 @@ pub enum ClientCommand {
     View,
     FreeFly,
     Dump,
+    /// Stops the game, or starts it again
+    Pause,
+    /// The game's speed: twice as fast, half as fast, or its own again
+    Speed(SpeedStep),
+    /// STATUS DISPLAY: the results so far
+    Status,
+    /// Hides the reticle, or shows it again
+    Reticle,
     Restart,
     Clip,
     Mark,
@@ -63,6 +72,26 @@ pub enum ClientCommand {
     Map(crate::map_view::MapOrder),
     /// The cheat words, typed alone (see `cheats`)
     Cheats(crate::cheats::Line),
+}
+
+/// A step of the game's speed, as `speed` takes it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeedStep {
+    Double,
+    Half,
+    Normal,
+}
+
+impl SpeedStep {
+    const ALL: [(SpeedStep, &'static str, &'static str); 3] = [(SpeedStep::Double, "double", "speed double"), (SpeedStep::Half, "half", "speed half"), (SpeedStep::Normal, "normal", "speed normal")];
+
+    fn from_word(word: &str) -> Option<SpeedStep> {
+        Self::ALL.iter().find(|s| s.1.eq_ignore_ascii_case(word)).map(|s| s.0)
+    }
+
+    fn line(self) -> &'static str {
+        Self::ALL.iter().find(|s| s.0 == self).map_or("speed normal", |s| s.2)
+    }
 }
 
 /// What a key does. It is resolved when the key is bound.
@@ -141,6 +170,7 @@ enum Does {
     Kit,
     NavGoal,
     ViewSize,
+    Speed,
     ActionBar,
     Map,
     Client(ClientCommand),
@@ -174,9 +204,9 @@ const COMMANDS: &[Command] = &[
     local("navgoal", "navgoal x,y,z|off", "set the point the nav mesh view (r_navmesh 2, with tactical_maps) finds a way to from your feet, in map units as the F2 dump gives them, or clear it", Does::NavGoal),
     local("gear", "gear [team] flash|frag|smoke|mixed", "give yourself grenades from the kit files: the first type is taken out by the grenade key, which steps on to the next (gear team ...: give them to each of your teammates instead)", Does::Gear),
     local("squad", "squad hold|regroup|go|next|smart|fallin|select", "order the teammates: hold or move on, fall in on you, or go to where you look; take over the next living one; or the smart command (what the crosshair is on decides: select a teammate, stack up at a door, go to a floor point, or fall in), fall in, or select the teammate it is on", Does::Squad),
-    local("team", "team hold|follow|roe|speed|flash|frag|breach|snipe|cover|defend|next|prev|status|holdcontrol|snipercontrol|skip|search|searchcareful|searchstop [blue|red|green|gold|others|all]", "give your team its orders: hold in place or move on, keep to you or run its plan, cycle its mode (assault, infiltrate, recon, escort) or its speed (blitz, normal, cautious); flashbang or frag the room, breach the door, snipe, cover or defend the point where you look; take over the next or previous team's leader; report what each team is doing; flip hold control or sniper control (the snipers' hold fire / fire at will); skip the waypoint being gone to; or have your teammates search the level room by room (the first leads, and they say when none is left), carefully (the same for now), or stop and hold; a search order followed by a team's colour, others (every team but yours) or all is for those teams instead, which share the level between them", Does::Team),
+    local("team", "team hold|follow|roe|speed|flash|frag|breach|snipe|cover|defend|deactivate|download|camera|explosives|bug|disarmbomb|disarmgun|next|prev|status|holdcontrol|snipercontrol|skip|search|searchcareful|searchstop [blue|red|green|gold|others|all]", "give your team its orders: hold in place or move on, keep to you or run its plan, cycle its mode (assault, infiltrate, recon, escort) or its speed (blitz, normal, cautious); flashbang or frag the room, breach the door, snipe, cover or defend the point where you look; work the nearest mission object of that kind within 5 m of the team's leader (deactivate security, download files, place camera, explosives, plant bug, disarm bomb or gun); take over the next or previous team's leader; report what each team is doing; flip hold control or sniper control (the snipers' hold fire / fire at will); skip the waypoint being gone to; or have your teammates search the level room by room (the first leads, and they say when none is left), carefully (the same for now), or stop and hold; a search order followed by a team's colour, others (every team but yours) or all is for those teams instead, which share the level between them", Does::Team),
     local("gocode", "gocode a|b|c|d", "give go code Alpha, Bravo, Charlie or Delta: the teams that wait for it go on", Does::GoCode),
-    local("viewsize", "viewsize bigger|smaller|1..9", "make the 3D view one size level bigger or smaller (the original's Expand and Shrink Cinema Window), or set its level, 1 to 9: level 9 is the whole window with no panel", Does::ViewSize),
+    local("viewsize", "viewsize bigger|smaller|1..10", "make the 3D view one size level bigger or smaller (the original's Expand and Shrink Cinema Window), or set its level, 1 to 10: level 9 is the whole window with the map and the ammo in its corners, level 10 the whole window alone", Does::ViewSize),
     local("map", "map [zoomin|zoomout|watchnext|close]", "open the map on the whole screen, or close it (the original's Toggle Map Fullscreen); zoom every map window in or out (Map Zoom In, Map Zoom Out); each map window watches the next member of its team (Watch Next Member in Map); or close the full map", Does::Map),
     local("actionbar", "actionbar maps|orders", "show the strip's page of the teams' maps (the original's Toggle Action Bar Maps Mode), or its orders page (Orders Mode): again, back to the member page", Does::ActionBar),
     client("writeconfig", "save the bindings and saved settings", ClientCommand::WriteConfig),
@@ -188,16 +218,21 @@ const COMMANDS: &[Command] = &[
     client("grenade", "take out the grenade, or with one out, the next kind", ClientCommand::Grenade),
     client("item", "take out the next gadget (sensor, kit, charge, binoculars), or put it away", ClientCommand::Item),
     client("nightvision", "night vision on or off", ClientCommand::Night),
+    client("autoaim", "auto-targeting on or off for the man you play (the original's Toggle Auto Aim); the saved option stays", ClientCommand::AutoAim),
     Command { name: "zoom", usage: "zoom [in|out]", about: "a scope's or the binoculars' next zoom step; zoom in and zoom out go one step up or down the list and stop at its ends", does: Does::Client(ClientCommand::Zoom) },
     client("detonate", "set off the charges you put down", ClientCommand::Detonate),
     client("lockdoor", "lock the door ahead (the data has no locks: for the lockpick)", ClientCommand::LockDoor),
-    local("kit", "kit [team] sensor|demo|elec|lock|breach|c4|claymore|mine|binoc|all", "give yourself gadgets from the kit files: the item key takes them out (kit team ...: give them to each of your teammates instead)", Does::Kit),
-    client("puck", "put a remote heartbeat sensor down where you stand (a lab command: putting one down with the item is not built yet)", ClientCommand::Puck),
+    local("kit", "kit [team] sensor|demo|elec|lock|breach|c4|claymore|mine|remote|jammer|decoy|binoc|all", "give yourself gadgets from the kit files: the item key takes them out (kit team ...: give them to each of your teammates instead)", Does::Kit),
+    client("puck", "put a remote heartbeat sensor down where you stand (a lab command: it takes none from what he carries)", ClientCommand::Puck),
     client("quietroom", "hide the room you stand in from heartbeat sensors, as a mission's room flags do (a lab command)", ClientCommand::QuietRoom),
     client("cull", "turn visibility culling on or off", ClientCommand::Cull),
-    client("view", "change the view: third person, or the watch view", ClientCommand::View),
+    client("view", "change the view: third person, or the watch view; in a replay on to a camera left standing", ClientCommand::View),
     client("freefly", "switch between playing and free-fly", ClientCommand::FreeFly),
     client("dump", "dump debug state", ClientCommand::Dump),
+    client("pause", "stop the game, or start it again (alone only)", ClientCommand::Pause),
+    local("speed", "speed double|half|normal", "make the game run twice as fast, half as fast, or at its own speed again (alone only)", Does::Speed),
+    client("status", "open STATUS DISPLAY, the results so far (alone only)", ClientCommand::Status),
+    client("reticle", "hide the reticle, or show it again", ClientCommand::Reticle),
     client("restart", "restart the client", ClientCommand::Restart),
     client("clip", "capture a clip", ClientCommand::Clip),
     client("mark", "mark the recording", ClientCommand::Mark),
@@ -217,6 +252,7 @@ pub fn is_bindable(text: &str) -> bool {
         ["gocode", what] => SquadCommand::of_go_code(what).is_some(),
         ["toggle", _] => true,
         ["viewsize", what] => view_step(what).is_some(),
+        ["speed", what] => SpeedStep::from_word(what).is_some(),
         ["actionbar", what] => crate::strip::page::BarPage::from_name(what).is_some(),
         ["map"] => true,
         ["zoom", what] => zoom_word(what).is_some(),
@@ -235,7 +271,7 @@ fn zoom_word(word: &str) -> Option<ClientCommand> {
     }
 }
 
-/// What `viewsize` takes: bigger, smaller, or a level from 1 to 9
+/// What `viewsize` takes: bigger, smaller, or a level from 1 to 10
 fn view_step(what: &str) -> Option<crate::viewport::Step> {
     use crate::viewport::{Step, MAX_LEVEL, MIN_LEVEL};
     match what.to_ascii_lowercase().as_str() {
@@ -269,6 +305,9 @@ fn client_name(which: ClientCommand) -> &'static str {
     }
     if let ClientCommand::Map(order) = which {
         return order.line();
+    }
+    if let ClientCommand::Speed(step) = which {
+        return step.line();
     }
     COMMANDS.iter().find(|c| c.does == Does::Client(which)).expect("every client command is in the table").name
 }
@@ -430,6 +469,8 @@ impl<T> Console<T> {
     // file and line. Loading goes on after an error.
     pub fn load(&mut self, t: &mut T, text: &str, file_name: &str, out: &mut Vec<String>) {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // Settings that became another are read as that one
+        let text = crate::config::take_over(text);
         for (i, line) in text.lines().enumerate() {
             let result = tokenize(line).and_then(|tokens| {
                 if tokens.is_empty() {
@@ -473,6 +514,11 @@ impl<T> Console<T> {
                 None
             }),
         }
+    }
+
+    /// Whether `input` is down as far as the console knows: a press of it does nothing until it is let go
+    pub fn held(&self, input: Input) -> bool {
+        !input.is_wheel() && self.down[input as usize]
     }
 
     pub fn release(&mut self, input: Input) {
@@ -544,6 +590,10 @@ impl<T> Console<T> {
                 }
                 (Does::ViewSize, [what]) => match view_step(what) {
                     Some(step) => Line::Run(Target::ViewSize(step)),
+                    None => return Err(format!("usage: {}", cmd.usage)),
+                },
+                (Does::Speed, [what]) => match SpeedStep::from_word(what) {
+                    Some(step) => Line::Run(Target::Client(ClientCommand::Speed(step))),
                     None => return Err(format!("usage: {}", cmd.usage)),
                 },
                 (Does::ActionBar, [what]) => match crate::strip::page::BarPage::from_name(what) {
@@ -1289,7 +1339,8 @@ mod tests {
     fn team_and_go_code_commands_come_back_as_squad_commands_and_can_be_bound() {
         let (mut c, mut g) = console();
         for (line, order) in [("team flash", SquadCommand::TeamFlash), ("team frag", SquadCommand::TeamFrag), ("team breach", SquadCommand::TeamBreach), ("team snipe", SquadCommand::TeamSnipe), ("team snipehere", SquadCommand::TeamSnipeHere),
-            ("team cover", SquadCommand::TeamCover), ("team defend", SquadCommand::TeamDefend), ("team hold", SquadCommand::Hold), ("team follow", SquadCommand::TeamFollow), ("team observe", SquadCommand::Observe),
+            ("team cover", SquadCommand::TeamCover), ("team defend", SquadCommand::TeamDefend), ("team deactivate", SquadCommand::TeamObject(1)), ("team download", SquadCommand::TeamObject(2)), ("team camera", SquadCommand::TeamObject(3)),
+            ("team explosives", SquadCommand::TeamObject(4)), ("team bug", SquadCommand::TeamObject(5)), ("team disarmbomb", SquadCommand::TeamObject(6)), ("team disarmgun", SquadCommand::TeamObject(7)), ("team hold", SquadCommand::Hold), ("team follow", SquadCommand::TeamFollow), ("team observe", SquadCommand::Observe),
             ("team roe", SquadCommand::TeamRoe), ("team speed", SquadCommand::TeamSpeed), ("team next", SquadCommand::TeamNext), ("team prev", SquadCommand::TeamPrev),
             ("team status", SquadCommand::TeamStatus), ("team holdcontrol", SquadCommand::TeamHoldControl), ("team snipercontrol", SquadCommand::TeamSniperControl), ("gocode a", SquadCommand::GoCode(0)), ("gocode D", SquadCommand::GoCode(3))] {
             assert_eq!(run(&mut c, &mut g, line), (vec![], Some(ClientCommand::Squad(order))), "{line}");

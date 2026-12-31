@@ -3,7 +3,7 @@
 //!
 //! A step is a foot's height coming down under 16 after being above it. On snow the step leaves a
 //! print and the boots carry snow on; the next four steps on any floor leave fainter prints (alpha
-//! 1 - n/5 for n = 0 to 3). The prints sit in a ring of 150 that reuses the oldest, and fade by a
+//! 1 - n/5 for n = 0 to 3). The prints sit in a ring (20, 40 or 150 by DETAIL LEVEL) that reuses the oldest, and fade by a
 //! tenth of alpha a second. All of it is for looks: it is read from the bones the frame poses, never
 //! from the sim's state, and it is not sent or recorded.
 
@@ -13,7 +13,7 @@ type V3 = [f32; 3];
 
 /// A foot is up at or over this height (in the man's own space), and a step is it coming down under
 pub const STEP_HEIGHT: f32 = 16.0;
-/// How many prints the level keeps; the oldest is reused
+/// How many prints a ring holds until `Prints::keep` says, High's; the oldest is reused
 pub const POOL: usize = 150;
 /// How much alpha a print loses a second
 pub const FADE_PER_SECOND: f32 = 0.1;
@@ -142,10 +142,16 @@ impl Prints {
         }
     }
 
+    /// How many prints the level keeps, set as it starts (DETAIL LEVEL's number)
+    pub fn keep(&mut self, most: usize) {
+        self.slots = vec![None; most.max(1)];
+        self.next = 0;
+    }
+
     /// Lay a print, over the oldest if the ring is full
     pub fn place(&mut self, print: Print) {
         self.slots[self.next] = Some(print);
-        self.next = (self.next + 1) % POOL;
+        self.next = (self.next + 1) % self.slots.len();
     }
 
     /// Let the prints fade by `dt` seconds; one at no alpha is gone
@@ -188,6 +194,16 @@ mod tests {
     fn stride(p: &mut Prints, key: u32, foot: Foot, x: f32, snow: bool) {
         p.foot(key, foot, 30.0, || None);
         p.foot(key, foot, 5.0, floor(x, snow));
+    }
+
+    #[test]
+    fn the_level_keeps_as_many_prints_as_it_is_told() {
+        let mut p = Prints::default();
+        p.keep(20);
+        for i in 0..30 {
+            stride(&mut p, 1, Foot::Left, i as f32 * 50.0, true);
+        }
+        assert_eq!(p.len(), 20);
     }
 
     #[test]

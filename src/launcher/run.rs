@@ -32,10 +32,18 @@ pub struct LaunchSpec {
     /// the mission, difficulty and the rest are then the menus' to choose
     pub shell_return: Option<String>,
     pub viewer: Option<ViewerSpec>,
+    /// Walk the viewer's level as a game (`--later-walk`), with the people of the game `rr` plays
+    pub walk: bool,
+    /// With `walk`: a Terrorist Hunt on that level (`--later-hunt`), with the difficulty, terrorists and watch mode asked
+    pub hunt: bool,
     /// Host a team game (`--host`) on this level (`--level`, the folder and the map's name), joining it as its host;
     /// the mission, difficulty and the rest are then the host's game's
     pub host: bool,
     pub level: Option<String>,
+    /// A split-screen hunt (`--couch`): each player's team of the plan, by its number, and his controller
+    pub couch: Vec<(usize, crate::pad::detect::PadId)>,
+    /// Who comes along with them (`--backup`)
+    pub backup: crate::net::seats::Backup,
     /// Join the game of the server at this address (`--connect`, host:port)
     pub connect: Option<String>,
     /// Play this recording back (`--play`): the replay alone, the mission's words left out
@@ -46,6 +54,8 @@ pub struct LaunchSpec {
     pub exit_after: bool,
     /// The game keeps the extra stats RESULTS shows (`--results-stats`)
     pub results_stats: bool,
+    /// The mission is a training course (`--course`)
+    pub course: bool,
 }
 
 /// How a launch ended
@@ -64,7 +74,7 @@ pub fn command_line(spec: &LaunchSpec) -> Vec<OsString> {
         out.push("--fullscreen".into());
     }
     // The map viewer is no game that goes back to the menus: it has nothing to exit
-    if spec.exit_after && spec.viewer.is_none() {
+    if spec.exit_after && (spec.viewer.is_none() || spec.walk) {
         out.push("--exit-after".into());
     }
     // A game's results, not the map viewer's (it plays no mission)
@@ -72,6 +82,14 @@ pub fn command_line(spec: &LaunchSpec) -> Vec<OsString> {
         out.push("--results-stats".into());
     }
     out
+}
+
+fn difficulty_word(difficulty: Difficulty) -> &'static str {
+    match difficulty {
+        Difficulty::Easy => "easy",
+        Difficulty::Medium => "medium",
+        Difficulty::Hard => "hard",
+    }
 }
 
 fn base_line(spec: &LaunchSpec) -> Vec<OsString> {
@@ -83,16 +101,33 @@ fn base_line(spec: &LaunchSpec) -> Vec<OsString> {
         return out;
     }
     if let Some(viewer) = &spec.viewer {
-        return [
+        let mut out: Vec<OsString> = vec![
             "--later-game".into(), viewer.install.clone().into_os_string(),
             "--later-map".into(), viewer.map.clone().into_os_string(),
             "--later-mission".into(), viewer.mission.clone().into_os_string(),
-        ].into();
+        ];
+        if spec.walk {
+            out.push("--later-walk".into());
+            if spec.hunt {
+                out.push("--later-hunt".into());
+                out.extend(["--difficulty".into(), difficulty_word(spec.difficulty).into()]);
+                if let Some(n) = spec.terrorists {
+                    out.extend(["--terrorists".into(), n.to_string().into()]);
+                }
+                if spec.observe {
+                    out.push("--observe".into());
+                }
+            }
+            if let Some(dir) = &spec.game_dir {
+                out.extend(["--game-dir".into(), dir.clone().into_os_string()]);
+            }
+        }
+        return out;
     }
     if let Some(state) = &spec.shell_return {
-        // A campaign mission played from the squad's plan names that plan last
+        // A campaign mission played from the squad's plan, and the launcher's PLAN, name that plan last
         let state = match &spec.plan {
-            Some(plan) if state.starts_with(super::campaign::PLAY_STATE) || state.starts_with(super::campaign::WATCH_STATE) => format!("{state}:{}", plan.display()),
+            Some(plan) if [super::campaign::PLAY_STATE, super::campaign::WATCH_STATE, crate::shell::LAUNCHER_PLAN].iter().any(|p| state.starts_with(p)) => format!("{state}:{}", plan.display()),
             _ => state.clone(),
         };
         let mut out: Vec<OsString> = vec!["--shell".into(), "--shell-return".into(), state.into()];
@@ -110,22 +145,46 @@ fn base_line(spec: &LaunchSpec) -> Vec<OsString> {
         if let (true, Some(level)) = (spec.host && spec.connect.is_none(), &spec.level) {
             out.extend(["--level".into(), level.clone().into()]);
         }
+        // A hunt played together: its mission, how many terrorists and how hard
+        if spec.host && spec.connect.is_none() && spec.level.is_none() && !spec.mission.is_empty() {
+            out.extend(["--hunt".into(), spec.mission.clone().into(), "--difficulty".into(), difficulty_word(spec.difficulty).into()]);
+            if let Some(n) = spec.terrorists {
+                out.extend(["--terrorists".into(), n.to_string().into()]);
+            }
+        }
         if let Some(dir) = &spec.game_dir {
             out.extend(["--game-dir".into(), dir.clone().into_os_string()]);
         }
         return out;
     }
-    let difficulty = match spec.difficulty {
-        Difficulty::Easy => "easy",
-        Difficulty::Medium => "medium",
-        Difficulty::Hard => "hard",
-    };
-    let mut out: Vec<OsString> = vec!["--mission".into(), spec.mission.clone().into(), "--difficulty".into(), difficulty.into()];
+    if !spec.couch.is_empty() {
+        let mut out: Vec<OsString> = vec!["--couch".into(), "--hunt".into(), spec.mission.clone().into(), "--difficulty".into(), difficulty_word(spec.difficulty).into()];
+        if let Some(n) = spec.terrorists {
+            out.extend(["--terrorists".into(), n.to_string().into()]);
+        }
+        if let Some(plan) = &spec.plan {
+            out.extend(["--plan".into(), plan.clone().into_os_string()]);
+        }
+        for (team, pad) in &spec.couch {
+            out.extend(["--seat".into(), format!("{team}={}", pad.0).into()]);
+        }
+        if spec.backup != crate::net::seats::Backup::None {
+            out.extend(["--backup".into(), spec.backup.word().into()]);
+        }
+        if let Some(dir) = &spec.game_dir {
+            out.extend(["--game-dir".into(), dir.clone().into_os_string()]);
+        }
+        return out;
+    }
+    let mut out: Vec<OsString> = vec!["--mission".into(), spec.mission.clone().into(), "--difficulty".into(), difficulty_word(spec.difficulty).into()];
     if let Some(plan) = &spec.plan {
         out.extend(["--plan".into(), plan.clone().into_os_string()]);
     }
     if spec.observe {
         out.push("--observe".into());
+    }
+    if spec.course {
+        out.push("--course".into());
     }
     if let Some(n) = spec.terrorists {
         out.extend(["--terrorists".into(), n.to_string().into()]);
@@ -163,6 +222,12 @@ pub fn launch_with(spec: &LaunchSpec, rr: &Path, attempt: &str, started: impl Fn
 mod tests {
 
     #[test]
+    fn a_courses_start_says_it_is_one() {
+        let spec = LaunchSpec { mission: "m00_x".into(), course: true, ..Default::default() };
+        assert_eq!(words(&spec), ["--mission", "m00_x", "--difficulty", "medium", "--course"]);
+    }
+
+    #[test]
     fn a_game_started_with_the_extra_stats_asks_rr_for_them() {
         let words = |spec: &LaunchSpec| command_line(spec).into_iter().map(|w| w.to_string_lossy().to_string()).collect::<Vec<_>>();
         let on = LaunchSpec { mission: "CL01".into(), results_stats: true, ..Default::default() };
@@ -197,6 +262,20 @@ mod tests {
             "Map/Some Level.map", "--later-mission", "Mission/Mission A.mis"]);
     }
 
+    #[test]
+    fn a_walk_names_the_later_game_its_map_and_mission_and_the_game_that_plays_it() {
+        let viewer = ViewerSpec { install: "G".into(), map: "m.map".into(), mission: "a.mis".into() };
+        let spec = LaunchSpec { viewer: Some(viewer), walk: true, game_dir: Some("B".into()), exit_after: true, ..Default::default() };
+        assert_eq!(words(&spec), ["--later-game", "G", "--later-map", "m.map", "--later-mission", "a.mis", "--later-walk", "--game-dir", "B", "--exit-after"]);
+    }
+
+    #[test]
+    fn a_hunt_on_a_later_map_walks_it_with_the_launchers_hunt_options() {
+        let viewer = ViewerSpec { install: "G".into(), map: "m.map".into(), mission: "a.mis".into() };
+        let spec = LaunchSpec { viewer: Some(viewer), walk: true, hunt: true, difficulty: Difficulty::Hard, terrorists: Some(12), observe: true, exit_after: true, ..Default::default() };
+        assert_eq!(words(&spec), ["--later-game", "G", "--later-map", "m.map", "--later-mission", "a.mis", "--later-walk", "--later-hunt", "--difficulty", "hard", "--terrorists", "12", "--observe", "--exit-after"]);
+    }
+
     fn words(spec: &LaunchSpec) -> Vec<String> {
         command_line(spec).into_iter().map(|w| w.to_string_lossy().into_owned()).collect()
     }
@@ -226,6 +305,12 @@ mod tests {
     }
 
     #[test]
+    fn the_launchers_planning_state_names_the_handed_plan() {
+        let spec = LaunchSpec { shell_return: Some("launcher_plan:CL01_HRC:hard:-:0".into()), mission: "CL01_HRC".into(), plan: Some(PathBuf::from("d/squad.pln")), exit_after: true, ..Default::default() };
+        assert_eq!(words(&spec), ["--shell", "--shell-return", "launcher_plan:CL01_HRC:hard:-:0:d/squad.pln", "--exit-after"]);
+    }
+
+    #[test]
     fn fullscreen_and_return_to_the_launcher_add_their_flags_to_a_mission() {
         let spec = LaunchSpec { mission: "RM01_ASL".into(), fullscreen: true, exit_after: true, game_dir: Some(PathBuf::from("g")), ..Default::default() };
         assert_eq!(words(&spec), ["--mission", "RM01_ASL", "--difficulty", "medium", "--game-dir", "g", "--fullscreen", "--exit-after"]);
@@ -250,8 +335,19 @@ mod tests {
     fn hosting_and_joining_use_rr_s_network_flags() {
         let host = LaunchSpec { host: true, level: Some("Arena/arena".into()), mission: "ignored".into(), game_dir: Some(PathBuf::from("g")), ..Default::default() };
         assert_eq!(words(&host), ["--host", "--level", "Arena/arena", "--game-dir", "g"]);
+        let hunt = LaunchSpec { host: true, mission: "rm05_tht".into(), terrorists: Some(20), ..Default::default() };
+        assert_eq!(words(&hunt), ["--host", "--hunt", "rm05_tht", "--difficulty", "medium", "--terrorists", "20"]);
         let join = LaunchSpec { connect: Some("server:4000".into()), fullscreen: true, exit_after: true, ..Default::default() };
         assert_eq!(words(&join), ["--connect", "server:4000", "--fullscreen", "--exit-after"]);
+    }
+
+    #[test]
+    fn play_on_the_players_page_starts_a_split_screen_hunt() {
+        let pad = |s: &str| crate::pad::detect::PadId(s.into());
+        let spec = LaunchSpec { mission: "rm05_tht".into(), terrorists: Some(12), plan: Some("squad.pln".into()), couch: vec![(2, pad("serial:A")), (0, pad("path:b"))], exit_after: true, ..Default::default() };
+        assert_eq!(words(&spec), ["--couch", "--hunt", "rm05_tht", "--difficulty", "medium", "--terrorists", "12", "--plan", "squad.pln", "--seat", "2=serial:A", "--seat", "0=path:b", "--exit-after"]);
+        let men = words(&LaunchSpec { backup: crate::net::seats::Backup::Partner, ..spec });
+        assert!(men.windows(2).any(|w| w == ["--backup", "partner"]), "{men:?}");
     }
 
     #[test]

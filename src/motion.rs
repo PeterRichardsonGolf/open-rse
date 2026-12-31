@@ -34,8 +34,28 @@ pub struct Motion {
     pub velocity: [f32; 3],
 }
 
-/// Motion frames per second, measured in the original
-pub const MOTION_FPS: f32 = 32.55;
+/// Motion frames a second as the original plays them: one to each 0.03 s of game time
+pub const MOTION_FPS: f32 = 1.0 / 0.03;
+
+/// Frames a second motions played at before `Sim::motion_clock`: a recording made without the rule takes its ground
+/// speeds, its climb and the length of every motion from it
+pub const OLD_MOTION_FPS: f32 = 32.55;
+
+/// The frames a second motions play at, by the original's clock or not
+pub fn rate(clock: bool) -> f32 {
+    if clock { MOTION_FPS } else { OLD_MOTION_FPS }
+}
+
+/// Frames a second a walking or a reacting body is posed at. Without the clock it is 30, as recordings made before it
+/// judge their shots
+pub fn pose_rate(clock: bool) -> f32 {
+    if clock { MOTION_FPS } else { 30.0 }
+}
+
+/// What a speed made from `OLD_MOTION_FPS` is multiplied by; exactly 1 without the original's clock
+pub fn scale(clock: bool) -> f32 {
+    rate(clock) / OLD_MOTION_FPS
+}
 
 pub fn read(path: &Path) -> Result<Motion> {
     let data = crate::gamedata::read(path)

@@ -70,6 +70,14 @@ pub fn level_name(stem: &str, title: &str, strings: &HashMap<String, String>, br
     LevelName { map: map.to_string(), game: game.unwrap_or("").to_string(), op }
 }
 
+/// "ASSAULT" -> "Assault", "TERRORIST HUNT" -> "Terrorist Hunt"
+pub fn title_case(s: &str) -> String {
+    s.split_whitespace().map(|w| {
+        let mut c = w.chars();
+        c.next().map(|f| f.to_uppercase().chain(c.flat_map(|x| x.to_lowercase())).collect::<String>()).unwrap_or_default()
+    }).collect::<Vec<_>>().join(" ")
+}
+
 /// The line under a level's name: its game and its operation, a dot between, each left out when empty
 pub fn sub_line(n: &LevelName) -> String {
     [n.game.as_str(), n.op.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" \u{b7} ")

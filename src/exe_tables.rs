@@ -1,9 +1,12 @@
-//! The small tables of the player's own game program, as `tools/exe_tables.py` reads them into the
+//! The small tables of the player's own game program, read (`menus_make::tables`) into the
 //! extractor's cache (`open-rse/<sha256 of the program>/tables.toml`, beside the menus file): the
 //! default splash pictures, the music tracks the program picks from, the credits slides, the custom
 //! mission types and the training groups.
 //!
-//! A table the tool did not find in a build is not in its file, and the engine reads it as empty
+//! The file is made by `menus_make::tables_place`: nothing here names the maker, so the sim's code
+//! fingerprints (`buildid`) do not follow this file into it.
+//!
+//! A table not found in a build is not in its file, and the engine reads it as empty
 //! for that game. Only Black Ops keeps the engine's own entries (its six mission types, its
 //! training groups, its splash pictures) for what is missing; no other game falls back on them.
 
@@ -31,31 +34,73 @@ pub fn program_of(root: &Path) -> Option<PathBuf> {
     exes.into_iter().next()
 }
 
-/// The sha256 of the game's program (`program_of`)
+#[cfg(test)]
+thread_local! {
+    /// Program files hashed on this thread
+    pub(crate) static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The largest program file read (several times the games' own)
+pub const MOST_PROGRAM: u64 = 64 << 20;
+
+/// A program file's bytes: only a plain file of a program's size is opened (never a pipe, which
+/// would wait for its writer)
+pub(crate) fn read_plain(file: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::metadata(file).ok()?;
+    if !meta.is_file() || meta.len() > MOST_PROGRAM {
+        return None;
+    }
+    let mut out = Vec::new();
+    std::fs::File::open(file).ok()?.take(MOST_PROGRAM).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+static SHAS: std::sync::Mutex<Vec<(PathBuf, Stamp, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn stamp(file: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(file).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// Keeps a program's sha256 for this run, while the file stays as it was when `then` was taken
+fn remember_sha(program: &Path, then: Stamp, sha: &str) {
+    let mut shas = SHAS.lock().unwrap_or_else(|e| e.into_inner());
+    shas.retain(|s| s.0 != program);
+    shas.push((program.to_path_buf(), then, sha.to_string()));
+}
+
+/// `read`s the program and keeps its sha256 for this run
+pub(crate) fn read_and_remember(program: &Path, read: impl FnOnce(&Path) -> Option<Vec<u8>>) -> Option<(Vec<u8>, String)> {
+    let before = stamp(program)?;
+    let data = read(program)?;
+    let sha = crate::sha256::hex(&data);
+    remember_sha(program, before, &sha);
+    Some((data, sha))
+}
+
+/// The sha256 of the game's program (`program_of`), read once a run
 fn program_sha(root: &Path) -> Option<String> {
-    Some(crate::sha256::hex(&std::fs::read(program_of(root)?).ok()?))
+    let program = program_of(root)?;
+    let now = stamp(&program)?;
+    let known = SHAS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|s| s.0 == program && s.1 == now).map(|s| s.2.clone());
+    if known.is_some() {
+        return known;
+    }
+    #[cfg(test)]
+    HASHED.with(|n| n.set(n.get() + 1));
+    read_and_remember(&program, read_plain).map(|(_, sha)| sha)
 }
 
 /// The file of `name` in the extractor's cache for the game's program (`program_of`):
-/// `<cache>/<sha256 of the program>/<name>`, when it exists; else, for a folder holding several
-/// programs, the one cached under any other program's hash of the folder (by file name order)
+/// `<cache>/<sha256 of the program>/<name>`, when it exists. With no file of that name in the cache
+/// at all, the program is not read
 pub fn cached_file(root: &Path, cache: Option<&Path>, name: &str) -> Option<PathBuf> {
     let cache = cache?;
-    if let Some(own) = cache_path(root, cache, name).filter(|p| p.is_file()) {
-        return Some(own);
-    }
-    let mut programs: Vec<PathBuf> = std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
-        .collect();
-    programs.sort();
-    programs.into_iter().find_map(|p| {
-        let found = cache.join(crate::sha256::hex(&std::fs::read(p).ok()?)).join(name);
-        found.is_file().then_some(found)
-    })
+    std::fs::read_dir(cache).ok()?.flatten().any(|e| e.path().join(name).is_file()).then_some(())?;
+    cache_path(root, cache, name).filter(|p| p.is_file())
 }
 
 fn cache_path(root: &Path, cache: &Path, name: &str) -> Option<PathBuf> {
@@ -63,7 +108,7 @@ fn cache_path(root: &Path, cache: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Whether `root` holds the Black Ops game: its program, its files, or the program's hash
-fn is_black_ops(root: &Path, sha: Option<&str>) -> bool {
+pub(crate) fn is_black_ops(root: &Path, sha: Option<&str>) -> bool {
     sha == Some(BLACK_OPS_SHA256)
         || program_of(root).is_some_and(|p| p.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case("R6BO.exe")))
         || crate::gamespec::detect(root).is_some_and(|g| g.id == crate::gamespec::GameId::BlackOps)
@@ -174,7 +219,7 @@ impl ExeTables {
         match read_file(&file, &sha, black_ops) {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("{}: {e} (make it again with tools/exe_tables.py)", file.display());
+                eprintln!("{}: {e} (it is made again at the next start)", file.display());
                 ExeTables::none_for(black_ops)
             }
         }
@@ -183,6 +228,11 @@ impl ExeTables {
     /// The default splash pictures this program names, as `(loading, debrief fail, debrief win)`
     pub fn splash_pictures(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
         (self.loading.as_deref(), self.debrief_fail.as_deref(), self.debrief_win.as_deref())
+    }
+
+    /// Whether its missions play tracks of their own (`music::AMBIENT_TRACKS`): Black Ops
+    pub fn plays_ambient(&self) -> bool {
+        self.black_ops
     }
 
     /// The track numbers of the sting: the program's range, else Black Ops's own
@@ -231,7 +281,7 @@ fn read_file(file: &Path, sha: &str, black_ops: bool) -> Result<ExeTables, Strin
 }
 
 /// Whether the cache holds a file for the program in `root` that reads and was made from it
-fn valid(root: &Path, cache: &Path) -> bool {
+pub(crate) fn valid(root: &Path, cache: &Path) -> bool {
     let Some(sha) = program_sha(root) else { return false };
     let file = cache.join(&sha).join("tables.toml");
     read_file(&file, &sha, false).is_ok()
@@ -261,31 +311,9 @@ pub fn for_root(root: &Path) -> Arc<ExeTables> {
     tables
 }
 
-/// Reads the tables again at the next `current` or `for_root` (after the tool made the file)
+/// Reads the tables again at the next `current` or `for_root` (after the file was made)
 pub fn reload() {
     READ.write().unwrap_or_else(|e| e.into_inner()).clear();
-}
-
-/// Makes the tables file of the program in `root` when its cache lacks a good one (none, one that
-/// does not read, or one made from another program), by running `tools/exe_tables.py` (found in one
-/// of `tools`) through `run(script, program, cache)`, `cache` being the folder the engine reads
-/// (the tool writes under the hash of the bytes it read). Returns what the player should be told:
-/// nothing when a good file is there or was made, else why not (never silent).
-pub fn ensure(root: &Path, cache: Option<&Path>, tools: &[PathBuf], run: impl Fn(&Path, &Path, &Path) -> Result<(), String>) -> Option<String> {
-    let program = program_of(root)?;
-    let cache = cache?;
-    if valid(root, cache) {
-        return None;
-    }
-    let name = program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let Some(script) = tools.iter().map(|d| d.join("exe_tables.py")).find(|p| p.is_file()) else {
-        return Some(format!("The tables of {name} were not read: tools/exe_tables.py was not found next to the game. The Black Ops values are used."));
-    };
-    match run(&script, &program, cache) {
-        Ok(()) if valid(root, cache) => None,
-        Ok(()) => Some(format!("The tables of {name} were not read: the program changed while they were made, or the file made does not read.")),
-        Err(why) => Some(format!("The tables of {name} were not read: {why}. The Black Ops values are used.")),
-    }
 }
 
 /// Whether the game in `root` has a program and no good tables file in the cache yet
@@ -298,55 +326,11 @@ pub fn needed_in(root: &Path, cache: Option<&Path>) -> bool {
     program_of(root).is_some() && cache.is_some_and(|c| !valid(root, c))
 }
 
-/// The folders the tool is looked for in: `RR_TOOLS` (for development), then `tools/` beside the
-/// running program. The current folder is not trusted: a game folder could hold a script.
-pub fn tool_dirs(current_exe: Option<&Path>, dev: Option<std::ffi::OsString>) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = dev.map(PathBuf::from).into_iter().collect();
-    dirs.extend(current_exe.and_then(Path::parent).map(|d| d.join("tools")));
-    dirs
-}
-
-/// How long the tool may run before it is given up
-pub const TOOL_SECONDS: u64 = 60;
-
-/// `ensure` running the script with `python3 -I` (python3 is the one `PATH` names), killed after
-/// `TOOL_SECONDS`. Blocks: run it on a thread.
-pub fn ensure_here(root: &Path) -> Option<String> {
-    let tools = tool_dirs(std::env::current_exe().ok().as_deref(), std::env::var_os("RR_TOOLS"));
-    ensure(root, menus_cache_dir().as_deref(), &tools, |script, program, cache| {
-        let mut child = std::process::Command::new("python3")
-            .arg("-I").arg(script).arg("--exe").arg(program).arg("--cache").arg(cache)
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "python3 is not installed (install Python 3 and start again)".to_string() } else { format!("python3 did not start: {e}") })?;
-        let start = std::time::Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(_)) => {
-                    let mut err = String::new();
-                    if let Some(mut e) = child.stderr.take() {
-                        let _ = std::io::Read::read_to_string(&mut e, &mut err);
-                    }
-                    return Err(err.lines().last().unwrap_or("the script failed").to_string());
-                }
-                Ok(None) if start.elapsed().as_secs() >= TOOL_SECONDS => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("it took more than {TOOL_SECONDS} seconds"));
-                }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // What `tools/exe_tables.py` writes for R6BO.exe (the dummy hash marks it as a fixture)
+    // What the maker (and `tools/exe_tables.py`) writes for R6BO.exe (the dummy hash marks it as a fixture)
     const FIXTURE: &str = include_str!("../tools/fixtures/exe_tables.toml");
 
     fn known() -> String {
@@ -453,28 +437,17 @@ mod tests {
     }
 
     #[test]
-    fn the_tables_are_made_once_into_the_cache_the_engine_reads() {
+    fn a_program_replaced_while_it_is_read_is_read_again() {
         let root = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let tools = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("R6BO.exe"), b"program").unwrap();
-        let t = vec![tools.path().to_path_buf()];
-        let asked = std::cell::RefCell::new(Vec::new());
-        let run = |_: &Path, _: &Path, out: &Path| {
-            asked.borrow_mut().push(out.to_path_buf());
-            Err("python3 is not installed".to_string())
-        };
-        let said = ensure(root.path(), Some(cache.path()), &t, run);
-        assert!(said.unwrap().contains("tools/exe_tables.py was not found"), "no script: said");
-        std::fs::write(tools.path().join("exe_tables.py"), "").unwrap();
-        let said = ensure(root.path(), Some(cache.path()), &t, run).unwrap();
-        assert!(said.contains("R6BO.exe") && said.contains("python3 is not installed"), "{said}");
-        let folder = cache.path().join(crate::sha256::hex(b"program"));
-        assert_eq!(*asked.borrow(), vec![cache.path().to_path_buf()], "the tool is told the cache the engine reads, and names the file by what it read");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("tables.toml"), format!("[source]\nexe_sha256 = \"{}\"\n", crate::sha256::hex(b"program"))).unwrap();
-        assert_eq!(ensure(root.path(), Some(cache.path()), &t, run), None, "with the file there, nothing runs");
-        assert_eq!(asked.borrow().len(), 1);
+        std::fs::write(root.path().join("Game.exe"), b"first").unwrap();
+        let (data, sha) = read_and_remember(&root.path().join("Game.exe"), |p| {
+            let data = read_plain(p);
+            std::fs::write(p, b"the second").unwrap();
+            data
+        })
+        .unwrap();
+        assert_eq!((data, sha), (b"first".to_vec(), crate::sha256::hex(b"first")));
+        assert_eq!(program_sha(root.path()), Some(crate::sha256::hex(b"the second")), "the old hash is not kept for the new file");
     }
 
     fn put(cache: &Path, program: &[u8], text: &str) -> PathBuf {
@@ -498,42 +471,5 @@ mod tests {
         assert_eq!(ExeTables::read_in(root.path(), Some(cache.path())).loading.as_deref(), Some("x_loading.bmp"));
         put(cache.path(), b"first", "[splash]\nloading = \"y_loading.bmp\"\n");
         assert_eq!(ExeTables::read_in(root.path(), Some(cache.path())).loading, None, "a file that does not say what it was made from is not trusted");
-    }
-
-    #[test]
-    fn a_cache_that_does_not_read_is_made_again() {
-        let root = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let tools = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("Game.exe"), b"program").unwrap();
-        std::fs::write(tools.path().join("exe_tables.py"), "").unwrap();
-        let t = vec![tools.path().to_path_buf()];
-        let runs = std::cell::Cell::new(0);
-        let run = |_: &Path, _: &Path, _: &Path| {
-            runs.set(runs.get() + 1);
-            Ok(())
-        };
-        for bad in ["", "[splash\nloading = = \"", "[splash]\nloading = \"a.bmp\"\n"] {
-            let file = put(cache.path(), b"program", bad);
-            assert!(needed_in(root.path(), Some(cache.path())), "{bad:?}");
-            let before = runs.get();
-            let _ = ensure(root.path(), Some(cache.path()), &t, run);
-            assert_eq!(runs.get(), before + 1, "{bad:?} is made again");
-            std::fs::remove_file(file).unwrap();
-        }
-        let good = format!("[source]\nexe_sha256 = \"{}\"\n", crate::sha256::hex(b"program"));
-        put(cache.path(), b"program", &good);
-        assert!(!needed_in(root.path(), Some(cache.path())));
-        let before = runs.get();
-        assert_eq!(ensure(root.path(), Some(cache.path()), &t, run), None);
-        assert_eq!(runs.get(), before, "a file that reads and is this program's is left");
-    }
-
-    #[test]
-    fn only_the_folder_beside_the_program_holds_trusted_tools() {
-        let dirs = tool_dirs(Some(Path::new("/opt/rr/rrlaunch")), None);
-        assert_eq!(dirs, vec![PathBuf::from("/opt/rr/tools")]);
-        let dirs = tool_dirs(Some(Path::new("/opt/rr/rrlaunch")), Some("/dev/tools".into()));
-        assert_eq!(dirs, vec![PathBuf::from("/dev/tools"), PathBuf::from("/opt/rr/tools")], "RR_TOOLS is for development");
     }
 }

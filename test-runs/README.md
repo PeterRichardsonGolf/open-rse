@@ -265,8 +265,9 @@ queued earlier is played again from there, and one that is not queued (an auto-p
 session left out) is added. A note kept on the card is written down first. The game's keys do
 nothing while the picker is open, and the game's own play is as before when it is closed.
 
-The NumPad's team orders need Num Lock on: with it off, NumPad 9 and 3 are Page Up and Page Down (team
-prev and next). Ctrl chords are not affected.
+The NumPad's team orders are the same with Num Lock on or off. A keyboard with no Page Up and Page Down keys
+changes team with Fn+Up and Fn+Down where the laptop has them, with keys of its own bound in the controls, or
+with the pad's d-pad held left and right.
 
 After the head of a shared scene gets its verdict, its follower's card is up at once: a note kept
 on the head goes with the head's verdict, and the follower starts with none. Redo or back on a
@@ -338,7 +339,7 @@ in seconds since the scene's steps began to run the game (its first `wait`, `wal
 | `stack_both_sides` | reaching | when that door began to open, members stood beside the doorway on both of its sides on the team's side, and none in front of it (the original's stack) |
 | `no_team_hurt` | steady | no member has lost health yet; fails for good at the first |
 | `caption <words>` | reaching | the player's caption has those words (any case) |
-| `feed <words>` | reaching | a line of the kill feed on screen has those words (any case): `feed shot timothy hanley`. A `down` step's death is shown there as a terrorist's shot is. Alone, the feed has lines only with `console sp_feed 1` |
+| `feed <words>` | reaching | a line of the kill feed on screen has those words (any case): `feed shot timothy hanley`. A `down` step's death is shown there as a terrorist's shot is. Alone, the feed has lines only with `console man_down lines` |
 | `no_feed` | steady | no kill feed line has been on screen; fails for good at the first |
 | `team_action <n> <caption>` | reaching | team n (the plan's number) shows that status: `wait-a`, `assaulting`, `holding`, `flashbang`, `covering`... |
 | `terrorists_left <n>` | state | the mission has exactly n terrorists still up (needs mission rules: a `mission` card that keeps its terrorists); `terrorists_left 12` checks a hunt placed twelve |

@@ -3,6 +3,8 @@ carries. A maintainer's tool: run it when the extractor learns a new address, th
 table. Each address gets the first recipe that finds it again in the same executable.
 
     python3 -I tools/menus/record.py --exe "<R6BO.exe>" --out tools/menus/recipes.py
+    python3 -I tools/menus/record.py --game rogue_spear --exe "<RogueSpear.exe>" \\
+        --out tools/menus/recipes_rogue_spear.py
 """
 
 import argparse
@@ -25,7 +27,7 @@ SCREEN_ANCHORS = {
     "main_menu": ("MMW_QUIT", "build"),
     "custom_mission": ("CMW_ELITE", "build"),
     "training": ("TRAIN_COURSES", "build"),
-    "options": ("OMW_JOYSTICK_HELP", "build"),
+    "options": ("OMW_JOYSTICK_HELP", "code"),
     "planning_briefing": ("PMBW_CANCEL_PROMPT", "build"),
     "planning_intel": ("PMIW_CANCEL_PROMPT", "build"),
     "planning_roster": ("PMRW_MEDICAL_HELP", "build"),
@@ -146,6 +148,15 @@ class Recorder:
                         d, r = min(near)
                         self.add(key, ("dref", k, refs.index(r), d))
                         return
+        # a helper the screen's paint calls, which no walk reads
+        for pk in [k for k in self.R.values if k.startswith(scr + ".paint.") and self.R.values[k]]:
+            for f in self.ix.calls_of(self.R.values[pk]):
+                if not self.ix.tv <= f < self.ix.tend or a not in self.R.data_refs(f):
+                    continue
+                k = self.fname(f)
+                if k:
+                    self.add(key, ("dref", k, self.R.data_refs(f).index(a)))
+                    return
         self.fails.append((key, "no function loads %#x" % a))
 
 
@@ -168,7 +179,11 @@ def prune(recipes, wanted):
     return [(k, r) for k, r in recipes if k in need or k.startswith(("api.", "ctor.", "method."))]
 
 
-def record(exe):
+def record(exe, game="black_ops"):
+    mx.use_game(game)
+    if game == "rogue_spear":
+        from rogue_spear_addresses import ADDRESSES
+        mx.configure(ADDRESSES)
     rc = Recorder(exe)
     ix, R, pinned = rc.ix, rc.R, rc.pinned
     fpm = R.fp_map()
@@ -200,6 +215,11 @@ def record(exe):
         if n not in SCREEN_ANCHORS:
             continue
         text, role = SCREEN_ANCHORS[n]
+        if role == "code":
+            # found by its own code: a later build's options text builder reads as two functions,
+            # so what calls it cannot be told there
+            rc.add(n + ".ctor", ("fp", ixm.fingerprint(ix, c)[0], ""))
+            continue
         hosts = ix.funcs_using(text)
         kind = "uses"
         if not hosts:
@@ -221,7 +241,10 @@ def record(exe):
     for key, a in mx.slots():
         if key in done or key in api_keys or key.startswith("static."):
             continue
-        if key == "api.APP" or ".places." in key or ".table." in key or ".slides." in key:
+        if key == "options.table":
+            # by its place after the options page's own function, for the same reason
+            rc.add(key, ("rel", "options.func", a - pinned["options.func"], ixm.fingerprint(ix, pinned["options.func"])[0]))
+        elif key == "api.APP" or ".places." in key or ".table." in key or ".slides." in key:
             rc.data_slot(key, a)
         elif a in ix._insns_by_start:
             rc.function_slot(key, a)
@@ -236,8 +259,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
     ap.add_argument("--out")
+    ap.add_argument("--game", default="black_ops", choices=mx.GAMES)
     a = ap.parse_args()
-    rc = record(a.exe)
+    rc = record(a.exe, a.game)
     print("%d recipes, %d unrecorded" % (len(rc.recipes), len(rc.fails)))
     for k, why in rc.fails:
         print("  unrecorded", k, why)
@@ -245,7 +269,8 @@ if __name__ == "__main__":
     print("%d recipes kept" % len(rc.recipes))
     if a.out:
         with open(a.out, "w") as f:
-            f.write('"""The recipes tools/menus/anchors.py resolves, written by tools/menus/record.py. Do not edit."""\n\n')
+            of = "" if a.game == "black_ops" else " (%s)" % a.game
+            f.write('"""The recipes tools/menus/anchors.py resolves%s, written by tools/menus/record.py. Do not edit."""\n\n' % of)
             f.write("RECIPES = ")
             f.write(pprint.pformat(rc.recipes, width=110, compact=True))
             f.write("\n")

@@ -64,8 +64,9 @@ pub fn verdict(v: &ResultsView) -> Verdict {
     let won = match v.results.outcome {
         Outcome::Won(side) => v.results.rows[mine].side == Some(side),
         Outcome::Survived(_) => v.results.winner == Some(mine as u8),
-        Outcome::Draw => false,
+        Outcome::Draw | Outcome::HuntLost => false,
         Outcome::CalledOff => return Verdict::Aborted,
+        Outcome::HuntWon => true,
     };
     if won { Verdict::Successful } else { Verdict::Failed }
 }
@@ -81,6 +82,8 @@ pub fn result_text(results: &RoundResults) -> String {
         },
         Outcome::Draw => "Everybody Lost".to_string(),
         Outcome::CalledOff => "The round was called off".to_string(),
+        Outcome::HuntWon => "Hunt won".to_string(),
+        Outcome::HuntLost => "Hunt lost".to_string(),
     }
 }
 

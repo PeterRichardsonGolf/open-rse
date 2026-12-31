@@ -10,13 +10,14 @@
 //! widget's own (far 20000, near 40, 45 degrees).
 
 use super::plan_doorway::{self, Doorway};
+use super::plan_stairs;
 use super::tables::{Rgb, Tables};
 use super::Draw;
 
 
 /// The widget's frame on the page's grid (x, y, w, h), measured from the original's shot; the
 /// camera looks over this inset by one pixel (its code says two, from the widget's own edge)
-pub const FRAME: [f32; 4] = [184.0, 42.0, 432.0, 279.0];
+pub const FRAME: [f32; 4] = [184.0, 42.0, 433.0, 279.0];
 
 /// The camera's near and far planes and its vertical field of view, in degrees
 pub const NEAR: f32 = 40.0;
@@ -331,6 +332,13 @@ fn same(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-3
 }
 
+/// The floor (by place among `heights`) a height is on: the highest one at or just under it, else the lowest
+pub fn floor_of(heights: impl Iterator<Item = f32> + Clone, y: f32) -> Option<usize> {
+    let by_height = |a: &(usize, f32), b: &(usize, f32)| a.1.total_cmp(&b.1);
+    let floors = || heights.clone().enumerate();
+    floors().filter(|(_, h)| *h <= y + 60.0).max_by(by_height).or_else(|| floors().min_by(by_height)).map(|(i, _)| i)
+}
+
 /// One planning level of the map's list: its number, its floor height and its rooms (by place in
 /// `Scene::rooms`, in the list's order; a name no room has is skipped)
 #[derive(Clone, Debug, PartialEq)]
@@ -365,6 +373,8 @@ pub struct Scene {
     pub extraction: Option<Zone>,
     /// The mission's first insertion box, in the mission's order
     pub first_insertion: Option<Zone>,
+    /// The rooms the level's file keeps out of the 3D view of a level, by place in `rooms`, with that level's number
+    pub not_in_3d: Vec<(usize, f32)>,
 }
 
 impl Scene {
@@ -375,7 +385,40 @@ impl Scene {
             height: *height,
             rooms: names.iter().filter_map(|n| rooms.iter().position(|r| r.name == *n)).collect(),
         }).collect();
-        Scene { rooms, levels, insertions: Vec::new(), extraction: None, first_insertion: None }
+        Scene { rooms, levels, insertions: Vec::new(), extraction: None, first_insertion: None, not_in_3d: Vec::new() }
+    }
+
+    /// The floor of the level at place `shown` in the list that the ray from `eye` along `dir` meets, the highest
+    /// one hit winning, a floor no box holds (`FloorPlan::beyond`) only where no other is hit; `seen` is where a point of
+    /// the level is painted (the flat map squashes heights)
+    pub fn floor_hit(&self, shown: usize, eye: V3, dir: V3, seen: impl Fn(V3) -> V3) -> Option<V3> {
+        let level = self.levels.get(shown)?;
+        let mut best: Option<(bool, V3)> = None;
+        for f in level.rooms.iter().flat_map(|&r| self.rooms[r].floors.iter()).filter(|f| same(f.level, level.key)) {
+            for tri in &f.tris {
+                let [a, b, c] = tri.map(|p| seen(p));
+                // Moller-Trumbore, in the seen space; the hit is the same mix of the true corners
+                let (e1, e2) = (sub(b, a), sub(c, a));
+                let h = cross(dir, e2);
+                let det = dot(e1, h);
+                if det.abs() < 1e-9 {
+                    continue;
+                }
+                let s = sub(eye, a);
+                let u = dot(s, h) / det;
+                let q = cross(s, e1);
+                let v = dot(dir, q) / det;
+                if !(0.0..=1.0).contains(&u) || v < 0.0 || u + v > 1.0 || dot(e2, q) / det < 0.0 {
+                    continue;
+                }
+                let hit = [0, 1, 2].map(|i| tri[0][i] + (tri[1][i] - tri[0][i]) * u + (tri[2][i] - tri[0][i]) * v);
+                let held = !f.beyond.contains(tri);
+                if best.is_none_or(|(h, b)| (held, hit[1]) > (h, b[1])) {
+                    best = Some((held, hit));
+                }
+            }
+        }
+        best.map(|b| b.1)
     }
 
     /// The place of the level with this number in the list (the first, a number being listed once)
@@ -386,9 +429,7 @@ impl Scene {
     /// The level (by place in the list) a height is on: the highest one at or just under it, else
     /// the lowest
     pub fn level_by_height(&self, y: f32) -> Option<usize> {
-        let by_height = |a: &(usize, &Level), b: &(usize, &Level)| a.1.height.total_cmp(&b.1.height);
-        let levels = || self.levels.iter().enumerate();
-        levels().filter(|(_, l)| l.height <= y + 60.0).max_by(by_height).or_else(|| levels().min_by(by_height)).map(|(i, _)| i)
+        floor_of(self.levels.iter().map(|l| l.height), y)
     }
 
     /// A zone of two corners, on the level the number gives; none when no listed level has it
@@ -403,6 +444,16 @@ pub enum RoomAction {
     Breach,
     Flash,
     Frag,
+    /// Work on a mission object
+    Object,
+}
+
+/// A mission object as the 3D view shows it: its model's file (none: nothing to draw), place and turn
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanObject {
+    pub model: Option<String>,
+    pub at: V3,
+    pub turn: [f32; 4],
 }
 
 /// What the map shows of one team: where it starts and the plan's points in order, and which of
@@ -491,6 +542,23 @@ pub fn recon_icon_frame(group: usize, primary: bool, known: bool) -> u32 {
 /// mission teams, layout landmarks/vehicles, and `.mtd` texts. Primary entries are placed at the
 /// front of their group list, others at the end.
 pub fn build_recon_groups(teams: &[crate::mission::Team], layout: &crate::mission::Layout, mtd: &crate::mission::MissionText) -> [Vec<ReconMarker>; 3] {
+    recon_groups_at(teams, layout, mtd, |t| t.starts.first().map(|s| s.0))
+}
+
+/// `build_recon_groups` as the game's planning map has them: each team's sign at one of the places its file gives it,
+/// each as likely as another, drawn by `seed`; a place in no room (`in_room`) has neither sign nor entry
+pub fn build_recon_groups_drawn(teams: &[crate::mission::Team], layout: &crate::mission::Layout, mtd: &crate::mission::MissionText, seed: u64, in_room: impl Fn(V3) -> bool) -> [Vec<ReconMarker>; 3] {
+    // Spread the seed's bits first: seeds near each other must not draw alike
+    let mut state = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    recon_groups_at(teams, layout, mtd, |t| {
+        crate::util::next_rng(&mut state);
+        let n = t.starts.len().max(1) as u64;
+        t.starts.get(((crate::util::next_rng(&mut state) >> 32) % n) as usize).map(|s| s.0).filter(|&p| in_room(p))
+    })
+}
+
+/// The recon groups with each team's sign where `place` puts it
+fn recon_groups_at(teams: &[crate::mission::Team], layout: &crate::mission::Layout, mtd: &crate::mission::MissionText, mut place: impl FnMut(&crate::mission::Team) -> Option<V3>) -> [Vec<ReconMarker>; 3] {
     let mut groups: [Vec<ReconMarker>; 3] = Default::default();
     let push = |list: &mut Vec<ReconMarker>, entry: ReconMarker| {
         if entry.primary {
@@ -503,7 +571,7 @@ pub fn build_recon_groups(teams: &[crate::mission::Team], layout: &crate::missio
         if !t.icon_shown {
             continue;
         }
-        let Some(&(pos, _)) = t.starts.first() else { continue };
+        let Some(pos) = place(t) else { continue };
         let group = usize::from(t.first_member_terrorist);
         let primary = t.members.iter().any(|m| m.primary);
         let (title, desc) = mtd.team(&t.name).map_or_else(|| (t.name.clone(), String::new()), |(ti, d)| (ti.to_string(), d.to_string()));
@@ -717,7 +785,8 @@ pub fn link(model: &MarkModel, a: V3, b: V3, floor: f32, width: f32) -> Option<M
 /// A waypoint's marker: at the point across the map and on its level's floor, at the zoom's
 /// scale, facing the next waypoint (the last keeps the model's own turn)
 pub fn waypoint_mark(model: &MarkModel, at: V3, floor: f32, next: Option<V3>, scale: f32) -> MarkModel {
-    let dir = next.map_or([0.0, 0.0], |n| [n[0] - at[0], n[2] - at[2]]);
+    // Only from 1 away on the flat, as a connector is laid; else the model's own turn
+    let dir = next.map(|n| [n[0] - at[0], n[2] - at[2]]).filter(|d| d[0].hypot(d[1]) >= 1.0).unwrap_or_default();
     placed(model, [at[0], floor, at[2]], dir, [scale; 3])
 }
 
@@ -806,6 +875,12 @@ fn half(c: Rgb) -> Rgb {
     c.map(|v| v / 2)
 }
 
+/// Of a room's planning levels, the one a record takes: the only one, else the first that is not `before`, the first
+/// level of the room of the record it follows
+fn pick_level(levels: &[f32], before: Option<f32>) -> Option<f32> {
+    levels.iter().copied().find(|&k| before.is_some_and(|b| !same(k, b))).or_else(|| levels.first().copied())
+}
+
 /// The PLAN page's map
 #[derive(Clone, Debug)]
 pub struct PlanMap {
@@ -823,7 +898,7 @@ pub struct PlanMap {
     pub remembered: [Option<usize>; 4],
     pub held: Held,
     /// The level, to say which level a point is on
-    pub level: Option<std::sync::Arc<crate::map::Map>>,
+    pub level: Option<std::sync::Arc<dyn crate::level::Level>>,
     /// The level's openings between rooms: the ORDERS tab's door actions are for these
     pub doorways: Vec<Doorway>,
     /// The level's rooms and floors, to say which room a waypoint is in
@@ -837,6 +912,8 @@ pub struct PlanMap {
     /// The mission's objective objects: their type (1 Deactivate Security .. 7 Disarm Gun, 0 other),
     /// name and place, for the ORDERS tab's mission actions
     pub objects: Vec<(u8, String, [f32; 3])>,
+    /// The same objects' models, for the 3D view
+    pub object_models: Vec<PlanObject>,
     /// The marker models, and the mission's six marker sizes (none: unscaled)
     pub marks: Marks,
     pub sizes: Option<[f32; 6]>,
@@ -846,6 +923,8 @@ pub struct PlanMap {
     pub map_path: Option<std::path::PathBuf>,
     /// The arcs a right click turned toward their aim, by team and waypoint place: the flat way
     pub arc_turn: std::collections::HashMap<(usize, [u32; 3]), [f32; 2]>,
+    /// The level of a waypoint added this session where its room is on more than one, by team and waypoint place
+    pub level_pick: std::collections::HashMap<(usize, [u32; 3]), f32>,
     /// Recon map markers by group: 0 hostages, 1 terrorists, 2 landmarks & vehicles
     pub recon_groups: [Vec<ReconMarker>; 3],
     /// Which recon groups are currently shown on the planning map
@@ -870,7 +949,7 @@ impl PlanMap {
     /// Where a grenade icon thrown from `room` through doorway `i` lies
     fn past_doorway(&self, i: usize, room: u32) -> V3 {
         let past = self.past.get_or_init(|| {
-            let world = self.level.as_ref().map(|l| crate::collision::CollisionWorld::from_map(l, Default::default()));
+            let world = self.level.as_ref().map(|l| crate::collision::CollisionWorld::from_level(l.as_ref(), Default::default()));
             let wall = |from: V3, way: V3, reach: f32| {
                 let hit = world.as_ref()?.level_raycast(from, way, reach)?;
                 Some(([0, 1, 2].map(|k| from[k] + way[k] * hit.dist), hit.normal))
@@ -882,7 +961,7 @@ impl PlanMap {
 
     /// A map of `scene`, the first level shown, the camera over the middle of its outlines
     pub fn new(info: &MapInfo, scene: Scene) -> PlanMap {
-        let mut m = PlanMap { camera: Camera::new(info, [0.0; 3]), scene, shown: 0, display: [true; 4], selected: [None; 4], remembered: [None; 4], held: Held::default(), level: None, doorways: Vec::new(), sht: None, past: Default::default(), playing: false, play_timer: 0.0, objects: Vec::new(), marks: Marks::default(), sizes: None, map_num: String::new(), map_path: None, arc_turn: Default::default(), recon_groups: Default::default(), recon_shown: [true; 3], recon_highlight: None, blink_shown: true, blink_due: std::time::Instant::now() + std::time::Duration::from_millis(BLINK_MS), blink_team: 0 };
+        let mut m = PlanMap { camera: Camera::new(info, [0.0; 3]), scene, shown: 0, display: [true; 4], selected: [None; 4], remembered: [None; 4], held: Held::default(), level: None, doorways: Vec::new(), sht: None, past: Default::default(), playing: false, play_timer: 0.0, objects: Vec::new(), object_models: Vec::new(), marks: Marks::default(), sizes: None, map_num: String::new(), map_path: None, arc_turn: Default::default(), level_pick: Default::default(), recon_groups: Default::default(), recon_shown: [true; 3], recon_highlight: None, blink_shown: true, blink_due: std::time::Instant::now() + std::time::Duration::from_millis(BLINK_MS), blink_team: 0 };
         let height = m.scene.levels.first().map_or(0.0, |l| l.height);
         let at = m.middle();
         m.camera.target = [at[0], height, at[1]];
@@ -963,6 +1042,57 @@ impl PlanMap {
         !self.blink_shown && team == self.blink_team && self.selected[team] == Some(n)
     }
 
+    pub fn note_added(&mut self, team: usize, at: V3, after: Option<V3>) {
+        let before = after.and_then(|p| self.room_levels(p)?.first().copied());
+        match self.room_levels(at).and_then(|levels| pick_level(levels, before)) {
+            Some(key) => self.level_pick.insert(arc_key(team, at), key),
+            None => self.level_pick.remove(&arc_key(team, at)),
+        };
+    }
+
+    /// The planning levels of the room whose floor `p` stands on; none without the level's rooms or off them all
+    fn room_levels(&self, p: V3) -> Option<&[f32]> {
+        let sht = self.sht.as_ref()?;
+        let (room, area) = sht.area_of(p)?;
+        Some(&sht.rooms[room].areas[area].levels)
+    }
+
+    /// The level (by place in the list) a sign at `p` is on: its room's first; by height for a point in no room
+    fn sign_level(&self, p: V3) -> Option<usize> {
+        match self.room_levels(p).and_then(|l| l.first()) {
+            Some(&key) => self.scene.level_index(key),
+            None => self.level_by_height(p),
+        }
+    }
+
+    /// The level (by place in the list) of each record of a team's plan: its room's one, or the first of its room's
+    /// levels that is not the first of the room of the record before it; by height for a point in no room
+    pub fn record_levels(&self, team: usize, points: &[(V3, bool)]) -> Vec<Option<usize>> {
+        let mut before = None;
+        points.iter().map(|&(p, _)| {
+            let levels = self.room_levels(p);
+            let key = self.level_pick.get(&arc_key(team, p)).copied().or_else(|| pick_level(levels?, before));
+            before = levels.and_then(|l| l.first().copied());
+            match key {
+                Some(key) => self.scene.level_index(key),
+                None => self.level_by_height(p),
+            }
+        }).collect()
+    }
+
+    /// The mission object nearest the selected waypoint's marker, when its action is work on one
+    fn picture_object(&self, routes: &[Route; 4], team: usize) -> Option<PlanObject> {
+        let n = self.selected[team].filter(|_| !(!self.blink_shown && team == self.blink_team))?;
+        let r = &routes[team];
+        if r.room_actions.get(n).copied().flatten() != Some(RoomAction::Object) {
+            return None;
+        }
+        let level = self.record_levels(team, &r.points).get(n).copied().flatten()?;
+        let (at, _) = *r.points.get(n)?;
+        let marker = [at[0], self.scene.levels.get(level)?.height, at[2]];
+        self.object_models.iter().min_by(|a, b| crate::util::dist3(a.at, marker).total_cmp(&crate::util::dist3(b.at, marker))).cloned()
+    }
+
     /// Sets the highlighted RECON marker and shows it until the next blink flip
     pub fn set_recon_highlight(&mut self, to: Option<(usize, usize)>) {
         self.recon_highlight = to;
@@ -985,9 +1115,37 @@ impl PlanMap {
     }
 
     /// The connectors a team's route lays on the shown level: one from each point of its plan to the next, route
-    /// points included, so the route bends where they are; each on the level of the point it runs to
+    /// points included, so the route bends where they are; each on every level of the room it runs to
     pub fn route_legs(&self, r: &Route) -> Vec<(V3, V3)> {
-        r.points.windows(2).filter(|w| self.level_by_height(w[1].0) == Some(self.shown)).map(|w| (w[0].0, w[1].0)).collect()
+        r.points.windows(2).filter(|w| self.on_shown_floor(w[1].0)).map(|w| (w[0].0, w[1].0)).collect()
+    }
+
+    /// Whether the shown level is one of the point's room's; by height without the level's graph
+    fn on_shown_floor(&self, p: V3) -> bool {
+        let area = self.sht.as_ref().and_then(|s| s.area_of(p).map(|(r, a)| &s.rooms[r].areas[a]));
+        match (area, self.scene.levels.get(self.shown)) {
+            (Some(a), Some(l)) => a.levels.iter().any(|&k| same(k, l.key)),
+            _ => self.level_by_height(p) == Some(self.shown),
+        }
+    }
+
+    /// The point a press on the map's pixel stands for: the floor point under it, or the far end of
+    /// the stairs or ladder there, the view then going to that end's floor. None when it hits no
+    /// floor, or stairs that lead nowhere.
+    pub fn pick_way(&mut self, frame: [f32; 4], px: [f32; 2]) -> Option<V3> {
+        let at = self.pick_in(frame, px)?;
+        let Some((sht, shown)) = self.sht.clone().zip(self.scene.levels.get(self.shown).map(|l| l.key)) else { return Some(at) };
+        let Some(area) = sht.area_of(at) else { return Some(at) };
+        match plan_stairs::stairs_pick(&sht, area, shown, at) {
+            plan_stairs::Pick::Stays => Some(at),
+            plan_stairs::Pick::Nothing => None,
+            plan_stairs::Pick::Moved(to, key) => {
+                if let Some(level) = self.scene.level_index(key) {
+                    self.goto([to[0], to[2]], level);
+                }
+                Some(to)
+            }
+        }
     }
 
     /// Glide to the first insertion zone's centre, if the mission has one
@@ -1003,7 +1161,7 @@ impl PlanMap {
     /// has (where the view goes to a waypoint); without the level's rooms, as `level_by_height`
     pub fn level_of(&self, p: V3) -> Option<usize> {
         if let Some(map) = &self.level {
-            if let Some(k) = crate::map_view::levels_at(map, p).last().and_then(|k| self.scene.level_index(*k)) {
+            if let Some(k) = crate::map_view::levels_at(map.as_ref(), p).last().and_then(|k| self.scene.level_index(*k)) {
                 return Some(k);
             }
         }
@@ -1026,33 +1184,8 @@ impl PlanMap {
     /// The point is at the floor's true height.
     pub fn pick_in(&self, frame: [f32; 4], px: [f32; 2]) -> Option<V3> {
         let inner = [frame[0] + 1.0, frame[1] + 1.0, frame[2] - 2.0, frame[3] - 2.0];
-        let level = self.scene.levels.get(self.shown)?;
         let (eye, dir) = self.camera.ray(inner, px);
-        let mut best: Option<V3> = None;
-        for f in level.rooms.iter().flat_map(|&r| self.scene.rooms[r].floors.iter()).filter(|f| same(f.level, level.key)) {
-            for tri in &f.tris {
-                let [a, b, c] = tri.map(|p| self.camera.seen(p));
-                // Moller-Trumbore, in the seen space; the hit is the same mix of the true corners
-                let (e1, e2) = (sub(b, a), sub(c, a));
-                let h = cross(dir, e2);
-                let det = dot(e1, h);
-                if det.abs() < 1e-9 {
-                    continue;
-                }
-                let s = sub(eye, a);
-                let u = dot(s, h) / det;
-                let q = cross(s, e1);
-                let v = dot(dir, q) / det;
-                if !(0.0..=1.0).contains(&u) || v < 0.0 || u + v > 1.0 || dot(e2, q) / det < 0.0 {
-                    continue;
-                }
-                let hit = [0, 1, 2].map(|i| tri[0][i] + (tri[1][i] - tri[0][i]) * u + (tri[2][i] - tri[0][i]) * v);
-                if best.is_none_or(|b| hit[1] > b[1]) {
-                    best = Some(hit);
-                }
-            }
-        }
-        best
+        self.scene.floor_hit(self.shown, eye, dir, |p| self.camera.seen(p))
     }
 
     /// Whether a point's marker is in `FRAME`'s edge band (45 across, 30 up and down) or off view
@@ -1078,6 +1211,13 @@ impl PlanMap {
     /// its own floors, the zones, its outlines; 3D: its rooms squashed), each shown team's route
     /// on its own level, then the frame in the team's colour
     pub fn draws_in(&self, frame: [f32; 4], routes: &[Route; 4], team: usize, t: &Tables) -> Vec<Draw> {
+        self.draws_pointing(frame, routes, team, t, false, false)
+    }
+
+    /// As `draws_in`; `point` marks the floor point at the middle of the view, which the pad's buttons act on
+    /// while the map has the focus. The 3D view shows the selected record alone, or with `every_route` all that the
+    /// flat map's level has (par+: plan_3d_routes)
+    pub fn draws_pointing(&self, frame: [f32; 4], routes: &[Route; 4], team: usize, t: &Tables, point: bool, every_route: bool) -> Vec<Draw> {
         let inner = [frame[0] + 1.0, frame[1] + 1.0, frame[2] - 2.0, frame[3] - 2.0];
         let col = |k: &str| -> Rgb { t.colour(Some(k)) };
         let mut out = vec![Draw::Clip(Some(inner)), Draw::Fill { rect: inner, colour: [0, 0, 0] }];
@@ -1129,8 +1269,9 @@ impl PlanMap {
             let rooms: Vec<&RoomPlan> = l.rooms.iter().map(|&r| &self.scene.rooms[r]).collect();
             if cam.three_d {
                 // The rooms of the level, each its own textured model, heights squashed about the
-                // shown floor
-                out.push(Draw::Level3d { rect: inner, matrix: cam.clip_matrix(inner), rooms: rooms.iter().map(|r| r.name.clone()).collect() });
+                // shown floor, without those the level's file keeps out
+                let solid = l.rooms.iter().filter(|&&r| !self.scene.not_in_3d.contains(&(r, l.key))).map(|&r| self.scene.rooms[r].name.clone()).collect();
+                out.push(Draw::Level3d { rect: inner, matrix: cam.clip_matrix(inner), rooms: solid, objects: self.picture_object(routes, team).into_iter().collect() });
             } else {
                 // The levels before it in the list with a lower number, under the rooms it lists
                 for m in self.scene.levels[..self.shown].iter().filter(|m| m.key < l.key) {
@@ -1198,17 +1339,21 @@ impl PlanMap {
         }
         let (scale, width) = marker_sizes(self.sizes, cam.distance, cam.min, cam.max);
         let shown = self.scene.levels.get(self.shown).map(|l| l.height);
-        for (k, r) in routes.iter().enumerate().filter(|(k, _)| self.display[*k]) {
+        let alone = cam.three_d && !every_route;
+        for (k, r) in routes.iter().enumerate().filter(|(k, _)| if alone { *k == team } else { self.display[*k] }) {
             let Some(floor) = shown else { break };
             // The plan's points in order, the waypoints with their go code and action (the team's
             // start is no point of its plan: a team with none shows nothing)
             let all: Vec<(V3, Option<(bool, bool)>)> = r.points.iter().enumerate()
                 .map(|(i, (p, w))| (*p, w.then(|| r.marks.get(i).copied().unwrap_or_default())))
                 .collect();
-            let waypoints: Vec<usize> = (0..all.len()).filter(|&i| all[i].1.is_some()).collect();
+            let waypoints: Vec<usize> = (0..all.len()).filter(|&i| all[i].1.is_some() && (!alone || self.selected[k] == Some(i))).collect();
+            let levels = self.record_levels(k, &r.points);
+            // The height a level's things are drawn at here: on the shown level, or wherever the record drawn alone is
+            let height = |level: Option<usize>| level.filter(|&l| alone || l == self.shown).and_then(|l| Some(self.scene.levels.get(l)?.height));
             // A connector from each point of the plan to the next, route points included, so the route bends where
             // they are; it lies on the level of the point it runs to
-            for (from, to) in self.route_legs(r) {
+            for (from, to) in self.route_legs(r).into_iter().filter(|_| !alone) {
                 if let Some(c) = link(&self.marks.link, from, to, floor, width) {
                     model(&mut out, &c, Some(col(PATH[k])));
                 }
@@ -1218,7 +1363,10 @@ impl PlanMap {
             for &i in &waypoints {
                 let Some(Some((kind, aim))) = r.posts.get(i).copied() else { continue };
                 let at = all[i].0;
-                if self.level_by_height(at) == Some(self.shown) && !self.blinked_off(k, i) {
+                if self.blinked_off(k, i) {
+                    continue;
+                }
+                if let Some(floor) = height(levels[i]) {
                     let turn = if kind < 2 {
                         self.arc_turn.get(&arc_key(k, at)).copied().or_else(|| arc_aim_turn(at, aim))
                     } else {
@@ -1226,7 +1374,7 @@ impl PlanMap {
                     };
                     model(&mut out, &arc_mark(&self.marks.arcs[kind.min(2)], at, floor, turn), None);
                 }
-                if kind < 2 && self.level_by_height(aim) == Some(self.shown) {
+                if let Some(floor) = height(self.sign_level(aim)).filter(|_| kind < 2) {
                     model(&mut out, &placed(&self.marks.focus, [aim[0], floor + FOCUS_RAISE, aim[2]], [0.0, 0.0], [1.0; 3]), None);
                 }
             }
@@ -1234,29 +1382,30 @@ impl PlanMap {
             for &i in &waypoints {
                 let Some(Some(action)) = r.room_actions.get(i).copied() else { continue };
                 let at = all[i].0;
-                if self.level_by_height(at) == Some(self.shown) {
-                    let icon = match action {
-                        RoomAction::Breach => &self.marks.breach_icon,
-                        RoomAction::Flash => &self.marks.flash_icon,
-                        RoomAction::Frag => &self.marks.frag_icon,
-                    };
-                    let mark = self.room_of(at).and_then(|room| room_action_mark(icon, action, room, at, floor, &self.doorways, |i, room| self.past_doorway(i, room)));
-                    if let Some(m) = mark {
-                        model(&mut out, &m, None);
-                    }
+                let Some(floor) = height(levels[i]).filter(|_| !self.blinked_off(k, i)) else { continue };
+                let icon = match action {
+                    RoomAction::Breach => &self.marks.breach_icon,
+                    RoomAction::Flash => &self.marks.flash_icon,
+                    RoomAction::Frag => &self.marks.frag_icon,
+                    RoomAction::Object => continue,
+                };
+                let mark = self.room_of(at).and_then(|room| room_action_mark(icon, action, room, at, floor, &self.doorways, |i, room| self.past_doorway(i, room)));
+                if let Some(m) = mark {
+                    model(&mut out, &m, None);
                 }
             }
-            for (n, &i) in waypoints.iter().enumerate() {
+            for &i in &waypoints {
                 let (at, marks) = (all[i].0, all[i].1.unwrap_or_default());
-                if self.level_by_height(at) == Some(self.shown) && !self.blinked_off(k, i) {
-                    let next = waypoints.get(n + 1).map(|&j| all[j].0);
+                if let Some(floor) = height(levels[i]).filter(|_| !self.blinked_off(k, i)) {
+                    // Turned to the record after it, a route point too
+                    let next = all.get(i + 1).map(|p| p.0);
                     let m = &self.marks.waypoint[k][marker_kind(marks.0, marks.1)];
                     model(&mut out, &waypoint_mark(m, at, floor, next, scale), None);
                 }
             }
         }
         // Recon markers (hostages, terrorists, landmarks) and vehicles on the shown level
-        if let Some(floor) = shown {
+        if let Some(floor) = shown.filter(|_| !alone) {
             for g in 0..3 {
                 if !self.recon_shown[g] {
                     continue;
@@ -1269,19 +1418,19 @@ impl PlanMap {
                         let m = &self.marks.vehicle[usize::from(entry.primary)];
                         let link_col = col(VEHICLE_LINK_COLOURS[usize::from(entry.primary)]);
                         for w in entry.points.windows(2) {
-                            if self.level_by_height(w[0]) == Some(self.shown) || self.level_by_height(w[1]) == Some(self.shown) {
+                            if self.sign_level(w[0]) == Some(self.shown) || self.sign_level(w[1]) == Some(self.shown) {
                                 if let Some(bar) = link(&self.marks.link, w[0], w[1], floor, width) {
                                     model(&mut out, &bar, Some(link_col));
                                 }
                             }
                         }
                         for &pt in &entry.points {
-                            if self.level_by_height(pt) == Some(self.shown) {
+                            if self.sign_level(pt) == Some(self.shown) {
                                 model(&mut out, &placed(m, [pt[0], floor, pt[2]], [0.0, 0.0], [scale; 3]), None);
                             }
                         }
                     } else if let Some(&pt) = entry.points.first() {
-                        if self.level_by_height(pt) == Some(self.shown) {
+                        if self.sign_level(pt) == Some(self.shown) {
                             let m = match g {
                                 0 => &self.marks.recon_hos[usize::from(entry.primary) * 2 + usize::from(entry.location_known)],
                                 1 => &self.marks.recon_ter[usize::from(entry.primary) * 2 + usize::from(entry.location_known)],
@@ -1292,6 +1441,10 @@ impl PlanMap {
                     }
                 }
             }
+        }
+        let mid = [frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0];
+        if let Some(p) = self.pick_in(frame, mid).filter(|_| point && !cam.three_d) {
+            model(&mut out, &placed(&self.marks.focus, [p[0], p[1] + FOCUS_RAISE, p[2]], [0.0, 0.0], [1.0; 3]), None);
         }
         out.push(Draw::Clip(None));
         const FRAME_COLOUR: [&str; 4] = ["RSC_ACT_BLUE", "RSC_ACT_RED", "RSC_ACT_GREEN", "RSC_ACT_GOLD"];
@@ -1745,6 +1898,27 @@ mod tests {
         assert!(!out.iter().any(|d| matches!(d, Draw::Line { .. })), "no outlines in the 3D view");
     }
 
+    // A room the level's file keeps out of the shown level's 3D view is not in it; the flat map still has it
+    #[test]
+    fn a_room_kept_out_of_the_3d_view_is_drawn_on_the_flat_map_alone() {
+        let mut scene = building();
+        scene.not_in_3d = vec![(1, 2.0)];
+        let mut m = over(scene);
+        let flat = |m: &PlanMap| m.draws(&Default::default(), 0, &colours());
+        let models = |m: &PlanMap| flat(m).iter().filter_map(|d| match d { Draw::Level3d { rooms, .. } => Some(rooms.clone()), _ => None }).flatten().collect::<Vec<_>>();
+        m.change_floor(true);
+        let mut same = over(building());
+        same.change_floor(true);
+        assert_eq!(flat(&m), flat(&same), "the flat map is as without");
+        m.camera.set_3d(true);
+        m.camera.step(2.0, Held::default());
+        assert_eq!(models(&m), names(&["a"]));
+        m.change_floor(false);
+        m.camera.step(2.0, Held::default());
+        let first = &m.scene.levels[0];
+        assert_eq!(models(&m).len(), first.rooms.len(), "it is kept out of the listed level only");
+    }
+
     #[test]
     fn a_room_not_on_the_shown_level_draws_nothing_and_empty_area_is_black() {
         let rooms = vec![room("a", vec![square(1.0, 0.0, [0.0, 0.0], 100.0)]), room("b", vec![square(2.0, 300.0, [0.0, 0.0], 100.0)])];
@@ -1928,7 +2102,7 @@ mod tests {
         assert!(!m.blink_shown);
         assert_eq!((fills(&m, [9, 3, 0]), fills(&m, [7, 0, 0])), (0, 0));
         assert!(fills(&m, [9, 0, 0]) > 0, "the other waypoint stays");
-        assert_eq!((fills(&m, [6, 0, 0]), fills(&m, [8, 3, 0]), fills(&m, path)), (focus, other, link_fill));
+        assert_eq!((fills(&m, [6, 0, 0]), fills(&m, [8, 3, 0]), fills(&m, path)), (0, other, link_fill), "the aim marker goes too");
         // Inside the phase nothing flips; after it, on again
         m.blink_tick(ms(400));
         assert!(!m.blink_shown);
@@ -1962,6 +2136,17 @@ mod tests {
         [FRAME[0] + FRAME[2] / 2.0, FRAME[1] + FRAME[3] / 2.0]
     }
 
+    // A floor no box holds never hides one: it takes the click only where the ray meets no other
+    #[test]
+    fn a_floor_no_box_holds_does_not_hide_the_floor_under_it() {
+        let mut over = square(1.0, 100.0, [0.0, 0.0], 200.0);
+        over.beyond = over.tris.clone();
+        let rooms = vec![RoomPlan { name: "r".into(), floors: vec![square(1.0, 0.0, [0.0, 0.0], 100.0), over] }];
+        let scene = Scene::new(rooms, &[(1.0, 0.0, vec!["r".into()])]);
+        let at = |x: f32| scene.floor_hit(0, [x, 1000.0, 50.0], [0.0, -1.0, 0.0], |p| p).map(|p| p[1]);
+        assert_eq!((at(50.0), at(150.0)), (Some(0.0), Some(100.0)));
+    }
+
     #[test]
     fn a_click_picks_the_floor_point_under_the_pixel_of_the_shown_level_only() {
         let mut m = over(building());
@@ -1977,6 +2162,56 @@ mod tests {
         m.camera.target = [50.0, 300.0, 50.0];
         let p = m.pick(middle_pixel()).unwrap();
         assert!((p[1] - 300.0).abs() < 0.01, "{p:?}");
+    }
+
+    /// The building's graph: room "a"'s area on the levels `levels`, over all of it, and a loft
+    /// area on level 3 alone beside it, a ladder line joining them at x 150
+    fn graph(levels: &[f32]) -> std::sync::Arc<crate::sht::Sht> {
+        use crate::sht::{Area, FloorTri, Link, Room, Sht};
+        // A floor triangle that holds every point of its room's box
+        let tri = |y: f32| FloorTri { top: y, bottom: y, ..FloorTri::default() };
+        let area = |levels: &[f32], k: u16| Area { levels: levels.to_vec(), floor_tris: vec![k], links: vec![0], ..Area::default() };
+        let room = |areas, y: f32, x: f32| Room { areas, floor_tris: vec![tri(y)], bounds: [x, y - 10.0, -1000.0, x + 150.0, y + 200.0, 1000.0], ..Room::default() };
+        std::sync::Arc::new(Sht {
+            rooms: vec![room(vec![area(levels, 0)], 0.0, 0.0), room(vec![area(&[3.0], 0)], 600.0, 150.0)],
+            links: vec![Link { name: "a_ladder".into(), ends: [(0, 0), (1, 0)], line: [[100.0, 0.0], [100.0, 100.0]], points: [[90.0, 0.0, 50.0], [180.0, 600.0, 50.0]], ..Link::default() }],
+        })
+    }
+
+    #[test]
+    fn a_connector_is_laid_on_every_level_of_the_room_it_runs_to() {
+        let mut m = over(building());
+        m.sht = Some(graph(&[1.0, 2.0]));
+        let r = Route { points: vec![([10.0, 0.0, 10.0], true), ([60.0, 0.0, 10.0], true)], ..Route::default() };
+        for (shown, legs) in [(0, 1), (1, 1), (2, 0)] {
+            m.shown = shown;
+            assert_eq!(m.route_legs(&r).len(), legs, "level {shown}");
+        }
+    }
+
+    #[test]
+    fn a_pick_beside_a_ladder_goes_to_the_far_end_and_shows_its_floor() {
+        let mut m = over(building());
+        m.sht = Some(graph(&[1.0]));
+        m.camera.target = [90.0, 0.0, 50.0];
+        assert_eq!(m.pick_way(FRAME, middle_pixel()), Some([180.0, 600.0, 50.0]));
+        assert_eq!(m.shown, 2);
+        // Away from the line the point stays
+        m.shown = 0;
+        m.camera = Camera::new(&MapInfo { zoom: 800.0, min: 200.0, max: 4000.0, rotation: 0.0, north: 0.0 }, [20.0, 0.0, 50.0]);
+        let p = m.pick_way(FRAME, middle_pixel()).unwrap();
+        assert!((p[0] - 20.0).abs() < 1.0, "{p:?}");
+        assert_eq!(m.shown, 0);
+    }
+
+    #[test]
+    fn the_point_the_pad_acts_on_is_marked_with_the_aim_mark() {
+        let mut m = over(building());
+        m.camera.target = [50.0, 0.0, 50.0];
+        m.marks.focus = vec![([[-40.0, 0.0, -40.0], [40.0, 0.0, -40.0], [0.0, 0.0, 40.0]], [4, 0, 0])];
+        let marked = |point: bool| m.draws_pointing(FRAME, &Default::default(), 0, &colours(), point, false).iter().any(|d| matches!(d, Draw::Fill { colour: [4, 0, 0], .. }));
+        assert!(marked(true));
+        assert!(!marked(false));
     }
 
     #[test]
@@ -2038,12 +2273,15 @@ mod tests {
             terrorists: ter,
             location_known: known,
             icon_shown: shown,
+                active: true,
             first_member_terrorist: ter,
-            members: vec![Member { name: name.into(), actor: String::new(), kit: String::new(), alertness: Alertness::Bored, stance: Stance::Stand, radio: false, primary }],
+            members: vec![Member { name: name.into(), actor: String::new(), kit: String::new(), alertness: Alertness::Bored, stance: Stance::Stand, radio: false, phone: false, primary }],
             starts,
             plan: MPlan::default(),
             reactions: Vec::new(),
             at_node: false,
+            fire_team: None,
+            start_sight: None,
         };
         let teams = vec![
             mk_team("Staff", false, true, true, false, vec![([30.0, 0.0, 30.0], 0.0)]),
@@ -2058,8 +2296,8 @@ mod tests {
                 Landmark { name: "lm1".into(), at: [70.0, 0.0, 70.0], primary: true },
             ],
             vehicles: vec![
-                Vehicle { name: "Truck".into(), icon_shown: true, primary: true, path: vec![[10.0, 0.0, 10.0], [90.0, 0.0, 10.0]] },
-                Vehicle { name: "HiddenCar".into(), icon_shown: false, primary: false, path: vec![[10.0, 0.0, 20.0]] },
+                Vehicle { name: "Truck".into(), icon_shown: true, primary: true, path: vec![[10.0, 0.0, 10.0], [90.0, 0.0, 10.0]], drive: Default::default() },
+                Vehicle { name: "HiddenCar".into(), icon_shown: false, primary: false, path: vec![[10.0, 0.0, 20.0]], drive: Default::default() },
             ],
             ..Layout::default()
         };
@@ -2123,5 +2361,228 @@ mod tests {
         assert_eq!(fills(&off, [11, 0, 0]), 0, "highlighted recon marker should blink off");
         assert!(fills(&off, [33, 0, 0]) > 0, "other recon markers stay drawn");
     }
-}
 
+    /// Two rooms side by side on floors at height 0: one on level 1, the next a stair room on levels 1 and 2,
+    /// and past it a room on levels 2 and 3
+    fn stairs() -> std::sync::Arc<crate::sht::Sht> {
+        use crate::sht::{Area, FloorTri, Room, Sht};
+        let room = |levels: &[f32], x: f32| Room {
+            areas: vec![Area { levels: levels.to_vec(), floor_tris: vec![0], ..Area::default() }],
+            floor_tris: vec![FloorTri::default()],
+            bounds: [x, -10.0, -1000.0, x + 100.0, 200.0, 1000.0],
+            ..Room::default()
+        };
+        std::sync::Arc::new(Sht { rooms: vec![room(&[1.0], 0.0), room(&[1.0, 2.0], 100.0), room(&[2.0, 3.0], 200.0)], links: Vec::new() })
+    }
+
+    fn fill_rects(out: &[Draw], c: Rgb) -> Vec<[f32; 4]> {
+        out.iter().filter_map(|d| match d { Draw::Fill { rect, colour } if *colour == c => Some(*rect), _ => None }).collect()
+    }
+
+    /// Over the stair rooms, the red team's four markers and a long arrow
+    fn marked(x: f32) -> PlanMap {
+        let mut m = over(building());
+        m.sht = Some(stairs());
+        m.camera.target = [x, 0.0, 50.0];
+        m.marks.waypoint[1] = [arrow([9, 0, 0]), arrow([9, 1, 0]), arrow([9, 2, 0]), arrow([9, 3, 0])];
+        m.marks.waypoint[2] = [arrow([8, 0, 0]), arrow([8, 1, 0]), arrow([8, 2, 0]), arrow([8, 3, 0])];
+        m.marks.arcs = [arrow([7, 0, 0]), arrow([7, 1, 0]), arrow([7, 2, 0])];
+        m.marks.focus = arrow([6, 0, 0]);
+        m.marks.flash_icon = arrow([5, 0, 0]);
+        m.marks.link = connector();
+        m
+    }
+
+    fn red(points: Vec<(V3, bool)>, marks: Vec<(bool, bool)>) -> [Route; 4] {
+        let mut routes: [Route; 4] = Default::default();
+        routes[1] = Route { points, marks, ..Route::default() };
+        routes
+    }
+
+    // A marker is on one level: its room's one, or the first of its room's that is not the first of the room of the
+    // record before it
+    #[test]
+    fn a_marker_on_a_stair_is_on_the_level_its_way_leads_to() {
+        let mut m = marked(100.0);
+        let routes = red(vec![([50.0, 0.0, 50.0], true), ([150.0, 0.0, 50.0], true)], vec![(false, false), (true, true)]);
+        let t = colours();
+        let on = |m: &PlanMap, c: Rgb| !fill_rects(&m.draws(&routes, 1, &t), c).is_empty();
+        assert_eq!((on(&m, [9, 0, 0]), on(&m, [9, 3, 0])), (true, false), "level 1");
+        m.shown = 1;
+        m.camera.target = [100.0, 300.0, 50.0];
+        assert_eq!((on(&m, [9, 0, 0]), on(&m, [9, 3, 0])), (false, true), "level 2, at its height");
+        // With no record before it, the room's first level; a route point before it counts as the record before
+        m.shown = 0;
+        m.camera.target = [150.0, 0.0, 50.0];
+        let lone = red(vec![([150.0, 0.0, 50.0], true)], vec![(false, false)]);
+        assert!(!fill_rects(&m.draws(&lone, 1, &t), [9, 0, 0]).is_empty());
+        let from_above = red(vec![([250.0, 0.0, 50.0], false), ([150.0, 0.0, 50.0], true)], vec![(false, false); 2]);
+        assert!(!fill_rects(&m.draws(&from_above, 1, &t), [9, 0, 0]).is_empty(), "from a room on 2: level 1");
+    }
+
+    // A point added after the selected one takes its level from that one, not from the route points laid between
+    #[test]
+    fn an_added_waypoints_level_comes_from_the_selected_record() {
+        let mut m = marked(150.0);
+        let at = [150.0, 0.0, 50.0];
+        let routes = red(vec![([50.0, 0.0, 50.0], true), ([250.0, 0.0, 50.0], false), (at, true)], vec![(false, false); 3]);
+        m.note_added(1, at, Some([50.0, 0.0, 50.0]));
+        let t = colours();
+        let near = |m: &PlanMap| fill_rects(&m.draws(&routes, 1, &t), [9, 0, 0]).iter().filter(|r| (r[0] - (FRAME[0] + FRAME[2] / 2.0)).abs() < 40.0).count();
+        assert_eq!(near(&m), 0, "it is on level 2");
+        m.shown = 1;
+        m.camera.target = [150.0, 300.0, 50.0];
+        assert!(near(&m) > 0);
+    }
+
+    // The signs and the arcs' aim marker take their room's first level
+    #[test]
+    fn a_sign_and_an_aim_marker_take_their_rooms_first_level() {
+        let mut m = marked(150.0);
+        m.recon_shown = [true, false, false];
+        m.recon_groups[0] = vec![ReconMarker { name: "H".into(), title: String::new(), desc: String::new(), primary: false, location_known: false, vehicle: false, points: vec![[250.0, 0.0, 50.0]] }];
+        m.marks.recon_hos[0] = arrow([11, 0, 0]);
+        let mut routes = red(vec![([50.0, 0.0, 50.0], true)], vec![(false, true)]);
+        routes[1].posts = vec![Some((0, [250.0, 0.0, 50.0]))];
+        let t = colours();
+        let on = |m: &PlanMap, c: Rgb| !fill_rects(&m.draws(&routes, 1, &t), c).is_empty();
+        assert_eq!((on(&m, [11, 0, 0]), on(&m, [6, 0, 0])), (false, false), "not on level 1");
+        m.shown = 1;
+        m.camera.target = [150.0, 300.0, 50.0];
+        assert_eq!((on(&m, [11, 0, 0]), on(&m, [6, 0, 0])), (true, true), "on level 2");
+    }
+
+    // The selected marker's picture blinks with it
+    #[test]
+    fn the_selected_waypoints_room_icon_blinks_with_it() {
+        let mut m = marked(50.0);
+        m.doorways = vec![Doorway { face: Vec::new(), rooms: [1, 2], centre: [60.0, 0.0, 50.0], facing: [1.0, 0.0, 0.0], automatic: false }];
+        let sht = m.sht.as_mut().unwrap();
+        std::sync::Arc::get_mut(sht).unwrap().rooms[0].name = "1".into();
+        m.past = vec![[[70.0, 0.0, 50.0], [40.0, 0.0, 50.0]]].into();
+        let mut routes = red(vec![([50.0, 0.0, 50.0], true)], vec![(false, true)]);
+        routes[1].room_actions = vec![Some(RoomAction::Flash)];
+        m.select(1, Some(0));
+        let t = colours();
+        assert!(!fill_rects(&m.draws(&routes, 1, &t), [5, 0, 0]).is_empty());
+        m.blink_shown = false;
+        assert!(fill_rects(&m.draws(&routes, 1, &t), [5, 0, 0]).is_empty());
+    }
+
+    // The marker turns to the next record, a route point too, on the flat and only from 1 away
+    #[test]
+    fn a_marker_faces_the_next_record_of_its_plan() {
+        let mut m = marked(50.0);
+        // Longer than it is wide, so that the drawn shape says which way it points
+        m.marks.waypoint[1][0] = vec![([[0.0, 0.0, 40.0], [5.0, 0.0, 0.0], [-5.0, 0.0, 0.0]], [9, 0, 0])];
+        let t = colours();
+        let wide = |second: V3| {
+            let routes = red(vec![([50.0, 0.0, 50.0], true), (second, false), ([50.0, 0.0, 95.0], true)], vec![(false, false), (false, false), (true, true)]);
+            let rects = fill_rects(&m.draws(&routes, 1, &t), [9, 0, 0]);
+            let right = rects.iter().map(|r| r[0] + r[2]).fold(f32::MIN, f32::max);
+            let left = rects.iter().map(|r| r[0]).fold(f32::MAX, f32::min);
+            (right - left, rects.len() as f32)
+        };
+        let (width, rows) = wide([80.0, 0.0, 50.0]);
+        assert!(width > rows, "the route point lies to the side: {width} by {rows}");
+        let (width, rows) = wide([50.5, 0.0, 50.0]);
+        assert!(rows > width, "under 1 away it keeps its own turn: {width} by {rows}");
+    }
+
+    // The 3D view: the rooms, and of the selected record alone its marker, aim marker and picture, whatever level
+    // is shown
+    #[test]
+    fn the_3d_view_draws_the_selected_record_alone() {
+        let mut m = marked(100.0);
+        m.recon_groups[0] = vec![ReconMarker { name: "H".into(), title: String::new(), desc: String::new(), primary: false, location_known: false, vehicle: false, points: vec![[60.0, 0.0, 50.0]] }];
+        m.marks.recon_hos[0] = arrow([11, 0, 0]);
+        let mut routes = red(vec![([30.0, 0.0, 50.0], true), ([150.0, 0.0, 50.0], true)], vec![(false, true), (true, true)]);
+        routes[1].posts = vec![Some((0, [40.0, 0.0, 40.0])), Some((0, [90.0, 0.0, 40.0]))];
+        routes[2] = Route { points: vec![([80.0, 0.0, 50.0], true)], marks: vec![(false, false)], ..Route::default() };
+        m.select(1, Some(1));
+        m.camera.set_3d(true);
+        let t = colours();
+        let out = m.draws(&routes, 1, &t);
+        let count = |c: Rgb| fill_rects(&out, c).len();
+        assert!(count([9, 3, 0]) > 0, "the selected marker, on the other level: {out:?}");
+        assert!(count([7, 0, 0]) > 0 && count([6, 0, 0]) > 0, "its arc and aim marker");
+        assert_eq!((count([9, 1, 0]), count([8, 0, 0]), count([11, 0, 0]), count(t.colour(Some("RSC_PMAP_RED_PATH")))), (0, 0, 0, 0));
+        // One arc only: the other waypoint's is not drawn
+        let alone = {
+            let mut one = routes.clone();
+            one[1].posts[0] = None;
+            fill_rects(&m.draws(&one, 1, &t), [7, 0, 0]).len()
+        };
+        assert_eq!(count([7, 0, 0]), alone);
+        // Nothing selected: the rooms alone
+        m.selected[1] = None;
+        let out = m.draws(&routes, 1, &t);
+        assert!(out.iter().all(|d| !matches!(d, Draw::Fill { colour: [9 | 8 | 7 | 6, _, _], .. })));
+    }
+
+    // A mission action's picture is the nearest mission object's model: in the 3D view only, and it blinks
+    #[test]
+    fn a_mission_action_shows_the_nearest_objects_model_in_3d_only() {
+        let mut m = marked(50.0);
+        let object = |file: &str, x: f32| PlanObject { model: Some(file.into()), at: [x, 0.0, 50.0], turn: [0.0, 0.0, 0.0, 1.0] };
+        m.object_models = vec![object("far.rob", 90.0), object("near.rob", 55.0)];
+        let mut routes = red(vec![([50.0, 0.0, 50.0], true)], vec![(false, true)]);
+        routes[1].room_actions = vec![Some(RoomAction::Object)];
+        m.select(1, Some(0));
+        let t = colours();
+        let models = |m: &PlanMap| {
+            m.draws(&routes, 1, &t).iter().filter_map(|d| match d { Draw::Level3d { objects, .. } => Some(objects.clone()), _ => None }).flatten().collect::<Vec<_>>()
+        };
+        assert!(models(&m).is_empty(), "nothing on the flat map");
+        m.camera.set_3d(true);
+        assert_eq!(models(&m), [object("near.rob", 55.0)]);
+        m.blink_shown = false;
+        assert!(models(&m).is_empty());
+    }
+
+    // Each team's sign is at one of its places, each as often as another, the same one for one planning; a place in
+    // no room gives no sign
+    #[test]
+    fn a_teams_sign_is_at_one_of_its_places_drawn_evenly() {
+        use crate::mission::{Layout, MissionText, Team};
+        let team = |name: &str, xs: &[f32]| Team { name: name.into(), terrorists: false, location_known: true, icon_shown: true, active: true, first_member_terrorist: false, members: Vec::new(), starts: xs.iter().map(|&x| ([x, 0.0, 0.0], 0.0)).collect(), plan: Default::default(), reactions: Vec::new(), at_node: false, fire_team: None, start_sight: None };
+        let teams = vec![team("three", &[1.0, 2.0, 3.0]), team("lost", &[9.0])];
+        let signs = |seed: u64| build_recon_groups_drawn(&teams, &Layout::default(), &MissionText::default(), seed, |p| p[0] < 9.0);
+        let mut seen = [0; 3];
+        for seed in 0..600u64 {
+            let groups = signs(seed);
+            assert_eq!(groups[0].len(), 1, "a place in no room has no entry");
+            seen[groups[0][0].points[0][0] as usize - 1] += 1;
+            assert_eq!(signs(seed), groups, "one planning keeps its signs");
+        }
+        assert!(seen.iter().all(|&n| n > 150), "{seen:?}");
+    }
+
+    // With the setting on, the 3D view keeps every team's route, markers and signs; the mission object shows either way
+    #[test]
+    fn the_3d_view_keeps_every_route_and_sign_when_asked() {
+        let mut m = marked(50.0);
+        m.recon_groups[0] = vec![ReconMarker { name: "H".into(), title: String::new(), desc: String::new(), primary: false, location_known: false, vehicle: false, points: vec![[60.0, 0.0, 50.0]] }];
+        m.marks.recon_hos[0] = arrow([11, 0, 0]);
+        m.object_models = vec![PlanObject { model: Some("a.rob".into()), at: [55.0, 0.0, 50.0], turn: [0.0, 0.0, 0.0, 1.0] }];
+        let mut routes = red(vec![([30.0, 0.0, 50.0], true), ([80.0, 0.0, 50.0], true)], vec![(false, true), (false, false)]);
+        routes[1].room_actions = vec![Some(RoomAction::Object), None];
+        routes[2] = Route { points: vec![([90.0, 0.0, 80.0], true)], marks: vec![(false, false)], ..Route::default() };
+        m.select(1, Some(0));
+        m.camera.set_3d(true);
+        let t = colours();
+        let out = m.draws_pointing(FRAME, &routes, 1, &t, false, true);
+        let count = |c: Rgb| fill_rects(&out, c).len();
+        assert!(count([9, 1, 0]) > 0 && count([9, 0, 0]) > 0 && count([8, 0, 0]) > 0 && count([11, 0, 0]) > 0, "{out:?}");
+        assert!(count(t.colour(Some("RSC_PMAP_RED_PATH"))) > 0, "the connectors");
+        assert!(out.iter().any(|d| matches!(d, Draw::Level3d { objects, .. } if objects.len() == 1)), "the object too");
+    }
+
+    // A point of a plan that stands in no room is still drawn, on the floor its height says
+    #[test]
+    fn a_waypoint_in_no_room_is_still_drawn() {
+        let m = marked(50.0);
+        let routes = red(vec![([50.0, 0.0, 1500.0], true)], vec![(false, false)]);
+        assert_eq!(m.record_levels(1, &routes[1].points), [Some(0)]);
+    }
+}

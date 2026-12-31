@@ -25,11 +25,24 @@
 use std::collections::VecDeque;
 
 use super::*;
+use crate::plan::holds::{Extra, Way};
 use crate::equipment::Class;
 use crate::grenade;
+use crate::sim::peek::Peek;
+use crate::sim::PLAYER_HP;
 use crate::plan::{Grenade, RoeMode, RoeSpeed, Step};
 
 pub mod room;
+mod spot;
+mod toss;
+pub(crate) use toss::release_bars;
+use toss::{Found, Search, bad_words, spared, throw_goes_in};
+#[cfg(test)]
+use toss::checked_aim;
+mod way;
+pub use spot::{doors_to_open, solve_spot, IN_REACH};
+mod waits;
+mod doorguard;
 use room::Doorway;
 pub(crate) use crate::sim::tactical::doorway::{leaf_doorway, portal_doorway, swings_toward};
 
@@ -53,6 +66,9 @@ pub fn code_in(codes: &[f32; 4], code: i32, now: f32, set_out: f32, early_counts
     now - given < GO_CODE_WINDOW || (early_counts && given > set_out)
 }
 
+/// The most points a way round is let grow to
+const MOST_ROUND: usize = 24;
+
 /// A second between one change of mode or speed and the next, as the original holds them off
 pub const ROE_COOLDOWN: f32 = 1.0;
 /// How close the leader comes to the last point of a route for it to count as reached
@@ -61,12 +77,39 @@ const LEG_ARRIVE: f32 = 90.0;
 const ROUTE_AHEAD: f32 = 150.0;
 /// How long a leg may make no headway before the step is given up
 const LEG_PATIENCE: f32 = 14.0;
+/// How much higher than its file has it the planner's map keeps a plan's point
+const POINT_LIFT: f32 = 10.0;
 /// A plan leg's point is reached this near across
 const LEG_REACHED: f32 = 5.0;
+/// The distance a cautious leader walks before the team regroups at the point he is going to
+pub(crate) const CAUTIOUS_REGROUP: f32 = 1600.0;
+/// How near, across the floor, every man behind the leader must be for the regroup to end
+const REGROUP_CLOSE: f32 = 120.0;
+/// The first look-around of a regroup comes after a draw from this many seconds, and each later one
+/// after a draw from the second range
+pub(crate) const REGROUP_LOOK_FIRST: (f32, f32) = (0.0, 2.0);
+pub(crate) const REGROUP_LOOK_EVERY: (f32, f32) = (3.0, 15.0);
+/// A man on his spot at a Cover or Defend post first looks around after a draw of his own from this range
+const POST_LOOK_FIRST: (f32, f32) = (0.0, 6.0);
+/// and after each look again after a draw from this one
+const POST_LOOK_EVERY: (f32, f32) = (4.0, 18.0);
+/// The one man of a Defend starts on his facing; his first turn to the way behind him comes after a draw
+/// from this range
+const LONE_TURN_FIRST: (f32, f32) = (3.0, 7.0);
+/// and each later turn after one from this
+const LONE_TURN_EVERY: (f32, f32) = (3.0, 8.0);
+/// The frames a second the character renderer plays a motion at
+const LOOK_MOTION_FPS: f32 = 30.0;
+/// How far inside a wall's reach our mover may leave a body that slides along it, before it counts as too near the wall
+pub(super) const WALL_SLACK: f32 = 2.0;
+/// How long a leader steps on from a corner he sees no way from before he gives the point up
+const STEP_OFF_LIMIT: f32 = 1.0;
 /// ... or this near (a body's radius) when the leader moved this tick and looks this many degrees or more off the way to
 /// it: he has passed it
 const LEG_PASSED: f32 = 36.25;
 const LEG_PASSED_ANGLE: f32 = 120.0;
+/// A leg to a point with no other after it ends this near it
+pub(super) const LEG_NEAR: f32 = LEG_PASSED + LEG_REACHED;
 
 /// Whether a plan leg's point `p` is reached by a leader at `me` whose view is `view` (unit, x and z), having moved this
 /// tick or not: within `LEG_REACHED` across, or within `LEG_PASSED` once he has walked past it and looks away
@@ -119,6 +162,8 @@ const SWING_LIMIT: f32 = 3.0;
 /// their way (ours: the original turns a stuck member's collision with people off for 3.5 s after
 /// 5 s and keeps waiting)
 const STACK_LIMIT: f32 = 12.0;
+/// How far past its mark a grenade's wind-up is held before the trigger is let go
+const LET_GO_PAST: f32 = 0.02;
 
 /// What an open-and-clear's stack does next
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +203,7 @@ const DOOR_NEAR: f32 = 650.0;
 /// How close to a door the leader stands before it is opened, and how long it waits for it to open
 const DOOR_STAND: f32 = 220.0;
 const DOOR_OPENS: f32 = 1.2;
-/// How long the carrier of a breaching charge may take to put it down, and to go back from it
+/// How long the carrier of a breaching charge may take to come to where he sets it, and to go back from it
 const PLACE_LIMIT: f32 = 10.0;
 const BACK_LIMIT: f32 = 6.0;
 /// How long a lock may take to be shot open before the step is given up (ours)
@@ -172,28 +217,9 @@ const CLEAR_SWEEP_SCALE: f32 = 0.9;
 const CLEAR_LOOK_TEAM_SIZE: usize = 3;
 /// The members hold the room cleared on the player's order till the player is this near its point
 const ROOM_HOLD_NEAR: f32 = 400.0;
-/// How the leader of a team that is sent walks (see `Gait`)
-const ESCORT_NO_FASTER: Gait = Gait::Walk;
-
-/// How the leader of a team that has a plan to follow moves. The speed of a team picks it: our own
-/// gaits are a run, a walk and a crouched walk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Gait {
-    Run,
-    Walk,
-    Crouch,
-}
-
-/// The gait a team moves at: blitz runs, normal walks, cautious walks crouched. An escort walks
-/// at most, so as not to leave those it brings behind.
-pub fn gait_of(mode: RoeMode, speed: RoeSpeed) -> Gait {
-    let g = match speed {
-        RoeSpeed::Blitz => Gait::Run,
-        RoeSpeed::Normal => Gait::Walk,
-        RoeSpeed::Cautious => Gait::Crouch,
-    };
-    if mode == RoeMode::Escort && g == Gait::Run { ESCORT_NO_FASTER } else { g }
-}
+/// par+: rainbow_ai
+/// The farthest a man's feet are from a doorway's height and he is still on its floor
+const HELD_FLOOR: f32 = 150.0;
 
 /// A step in a team's queue, and whether the player ordered it (it runs even when the team
 /// follows the player) or the plan gave it
@@ -201,6 +227,9 @@ pub fn gait_of(mode: RoeMode, speed: RoeSpeed) -> Gait {
 pub struct Queued {
     pub step: Step,
     pub order: bool,
+    /// par+: rainbow_ai
+    /// Queued by the team's own search, which alone takes it away again
+    pub search: bool,
 }
 
 /// What a step under way is up to
@@ -240,6 +269,10 @@ struct Aim {
     yaw: f32,
     pitch: f32,
     at: V3,
+    /// Which peek key he holds as he throws: -1 left, 1 right, 0 upright
+    lean: i8,
+    /// The share of a full charge he lets go at
+    power: f32,
 }
 
 /// Where a step puts a member, and what it faces there
@@ -268,8 +301,12 @@ pub(crate) const SNIPE_GUARD_GLANCE: (f32, f32) = (4.0, 18.0);
 /// puts it one unit ahead of the post; the file's rounding moves it by up to a tenth
 const SNIPE_NO_AIM: f32 = 2.0;
 /// Yaw tolerance (degrees) for finishing a turn to face the aim or rear
-const SNIPE_TURN_TOL: f32 = 1.0;
+pub(crate) const SNIPE_TURN_TOL: f32 = 1.0;
 
+/// How far from the leader the object of an ACTIONS order may be
+const OBJECT_ORDER_REACH: f32 = 500.0;
+/// The object types an ACTIONS order names, 1 to 7, as an object's `.mso` writes them
+const OBJECT_TYPES: [&str; 7] = ["Deactivate Security", "Download Files", "Place Camera", "Place Explosives", "Plant Bug", "Disarm Bomb", "Disarm Gun"];
 /// Max vertical difference (units) between eye and mission object for AI ManipulateObject
 const OBJECT_AI_Y: f32 = 200.0;
 /// Seconds without arriving before AI ManipulateObject asks for a new route
@@ -314,11 +351,49 @@ pub(crate) struct SnipeState {
 
 #[derive(Clone, Debug)]
 struct Running {
+    /// The men of the player's team with no spot at a post, each held where he stood when the others were given theirs
+    stays: Vec<Spot>,
+    /// Seconds each man at a post has left till he next looks around
+    looks: Vec<(usize, f32)>,
+    /// A lone defender: seconds till he next turns about, whether he looks behind, and the yaw he took at the post
+    turn: Option<(f32, bool, f32)>,
     item: Queued,
+    /// The plan's own line, where the step under way was made out of it
+    said: Option<Step>,
+    /// The carrier has said he places the charge
+    said_placing: bool,
+    /// The door the plan's way opens, whatever its name is or shares
+    way_door: Option<usize>,
     began: f32,
     stage: Stage,
+    /// par+: rainbow_ai
+    /// The search for a throw under way, and the grenade thrown, by its flight's number
+    search: Option<Box<Search>>,
+    flight: Option<u32>,
+    /// Why the throw was last kept in the hand
+    kept: Option<String>,
+    /// The man given the thrower's spot as he was sent to another place to throw from, and where his own was
+    swapped: Option<(usize, V3)>,
+    /// The man at the work on an object
+    worker: Option<usize>,
+    /// Where the way to an object began, the plan's own point, and whether the worker is on his way back to it
+    way_in: Option<V3>,
+    back: bool,
+    /// He has gone back once: finding nothing again, he has no other side to press it from
+    went_back: bool,
     /// The point being gone to, on the floor
     goal: Option<V3>,
+    /// A plan leg's point as the leg keeps it (`plan_leg`): at the plan's height, moved off the walls, or the corner's cut
+    node: Option<V3>,
+    /// The shut door a plan leg met, being gathered for and opened
+    leg_door: Option<LegDoor>,
+    /// The point of the leg the leader goes to by a route: he walks it to its end, and is not asked again whether he could
+    /// walk straight at the point
+    routed: Option<V3>,
+    /// The points of the way round to a plan leg's point still to walk before it (`TeamState::way_on`)
+    round: VecDeque<V3>,
+    /// When the leader began to step off a corner he sees no way from; long past once he is off it
+    stepped_off: Option<f32>,
     best: f32,
     best_at: f32,
     /// When it came to the post (or began to wait)
@@ -332,6 +407,10 @@ struct Running {
     spots: Vec<Spot>,
     /// Who throws the grenade (or carries the breaching charge)
     thrower: Option<usize>,
+    /// Who has a grenade out for it that has not left his hand
+    winding: Option<usize>,
+    /// A fight at the doorway has stopped this step, which starts over when it ends (`doorguard`)
+    fought: bool,
     aim: Option<Aim>,
     /// When the grenade left the hand
     released: Option<f32>,
@@ -341,22 +420,45 @@ struct Running {
     handed: bool,
     /// Per-member Snipe progress once the firing list is built
     snipe: Option<SnipeState>,
+    /// GrenadeRoom: the go code the stack waited for has come
+    cleared: bool,
     /// Whether a breach has looked for its doorway, and whether it is a plain one: no charge on
     /// the team (the door is opened) or no doorway (the team goes to the point)
     door_looked: bool,
     plain: bool,
     pressed_at: f32,
+    /// The door was opened for an opener who did not: said once
+    forced: bool,
     charge_began: f32,
+    /// How long the carrier's work on the charge takes him
+    placing: f32,
     swung: bool,
     move_from: Option<(usize, V3)>,
     entry_clear: Option<Box<Running>>,
     clear_entry: Option<(u32, V3)>,
     clear_said: Vec<usize>,
+    /// GrenadeRoom: by when a thrower off his spot has to be back on it
+    back_by: Option<f32>,
+    /// GrenadeRoom, an elite team's flashbang: whether the thrower was sent to another place to throw from, where the
+    /// flashbang was last seen in the air, and whether it was thrown a second time
+    placed: bool,
+    burst: Option<V3>,
+    retried: bool,
+    /// The same: the grenade was seen to pass through the doorway, and the throw was looked for a second time
+    through: bool,
+    looked_again: bool,
+    /// ShotgunBreach: when the shooter started on the door
+    shot_began: Option<f32>,
+    /// ThrowAt: the throw at a spot as it goes (`spot`)
+    throwing: spot::Throwing,
+    /// BreachDoor: where each man the charge would hurt is sent, since when; and the points that did not serve
+    away: Vec<(usize, V3, f32)>,
+    tried: Vec<(usize, V3)>,
 }
 
 fn clear_room_at(sim: &Sim, at: V3) -> Option<u32> {
     sim.sht_floor_room(at).or_else(|| {
-        sim.level.rooms.locate(at, None).and_then(|i| sim.visibility.number_of(i))
+        sim.level.rooms().locate(at, None).and_then(|i| sim.visibility.number_of(i))
     })
 }
 
@@ -389,18 +491,107 @@ fn entered_room(sim: &Sim, from: V3, feet: V3) -> Option<(u32, V3)> {
     if old == new || sim.cleared_rooms.contains(&new) || span <= f32::EPSILON || span > CLEAR_PORTAL_SPAN {
         return None;
     }
-    if sim.level.rooms.rooms[sim.visibility.index_of(new)?].flash_space != crate::map::FlashSpace::Enclosed {
+    if sim.level.rooms().rooms[sim.visibility.index_of(new)?].flash_space != crate::map::FlashSpace::Enclosed {
         return None;
     }
     let direction = if (feet[0] - from[0]) * normal[0] + (feet[2] - from[2]) * normal[2] < 0.0 { -1.0 } else { 1.0 };
     Some((new, normal.map(|v| v * direction)))
 }
 
-fn sees_clear_threat(members: &[Member], sim: &Sim, slot: usize) -> bool {
+/// Whether the man `slot` has a threat that keeps him from calling a room clear: by the original's rules (`brain`) the terrorist
+/// he has made out and fights, else any in his view
+fn sees_clear_threat(members: &[Member], sim: &Sim, slot: usize, brain: bool) -> bool {
     members.iter().find(|m| m.slot == slot).is_some_and(|member| {
+        if brain {
+            return member.target.is_some();
+        }
         let (yaw, all_round) = member.view(sim.time);
-        !scan(sim, sim.eye(slot), yaw, all_round).is_empty()
+        !scan(sim, slot, sim.eye(slot), yaw, all_round).is_empty()
     })
+}
+
+/// What the man whose wait for a go code ends says of it; `chance` and `third` are two draws from 0 up to 1
+fn go_answer(mode: RoeMode, speed: RoeSpeed, chance: f32, third: f32) -> Option<u8> {
+    let share = match speed {
+        RoeSpeed::Cautious => 0.0,
+        RoeSpeed::Normal => 0.5,
+        RoeSpeed::Blitz => 0.75,
+    };
+    if mode != RoeMode::Engage || chance >= share {
+        return None;
+    }
+    let name = if third < 0.33 {
+        "cmon"
+    } else if third < 0.67 {
+        "gogo"
+    } else {
+        "mvit"
+    };
+    crate::voice::kind_of(name)
+}
+
+/// par+: rainbow_ai
+/// One more reason for the message line: two of one tick are both told
+pub(super) fn also_tell(told: &mut Option<String>, why: String) {
+    *told = Some(match told.take() {
+        Some(first) => format!("{first}; {why}"),
+        None => why,
+    });
+}
+
+/// par+: rainbow_ai
+/// Why an order was called off or skipped, as the message line says it, from the reason the step logs. None for a step that
+/// is not a room order or a post.
+fn called_off_words(step: &Step, detail: &str) -> Option<String> {
+    let order = match step {
+        Step::GrenadeRoom { grenade: Grenade::Flashbang, .. } => "Flash",
+        Step::GrenadeRoom { .. } => "Frag",
+        Step::BreachDoor { .. } => "Breach",
+        Step::Snipe { .. } => "Snipe",
+        Step::Cover { .. } => "Cover",
+        Step::Defend { .. } => "Defend",
+        _ => return None,
+    };
+    if let Some(what) = detail.strip_prefix("no one carries a ") {
+        return Some(match what {
+            "flashbang" => "No flashbangs".to_string(),
+            "frag grenade" => "No frags".to_string(),
+            other => format!("No {other}"),
+        });
+    }
+    if detail.starts_with("replaced by") {
+        return Some(format!("{order} called off: another order"));
+    }
+    let has = |words: &[&str]| words.iter().any(|w| detail.contains(w));
+    let why = if detail.starts_with("no doorway") {
+        return Some("No door".to_string());
+    } else if has(&["from where it would land", "it would hurt"]) {
+        "too close"
+    } else if has(&["hostage"]) {
+        "a hostage is in the way"
+    } else if has(&["friend", "doorway from the team's side"]) {
+        "a teammate is in the way"
+    } else if has(&["is down", "no thrower"]) {
+        "the man for it is down"
+    } else if has(&["is jammed"]) {
+        "the door is jammed"
+    } else if has(&["not open", "stayed shut", "shoot the lock"]) {
+        "the door stayed shut"
+    } else if has(&["no way", "no floor", "no headway", "could not get", "cannot get clear", "no room"]) {
+        "can't get there"
+    } else {
+        "can't be done"
+    };
+    Some(format!("{order} called off: {why}"))
+}
+
+/// Two draws from 0 up to 1 for the radio, from the time and the speaker, so the sim's own numbers are not touched
+fn radio_draws(now: f32, slot: usize) -> (f32, f32) {
+    let mix = u64::from(now.to_bits()) ^ (slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mix = (mix ^ (mix >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mix = (mix ^ (mix >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let part = |bits: u64| (bits & 0xFFFF) as f32 / 65536.0;
+    (part(mix >> 16), part(mix >> 40))
 }
 
 fn room_clear_line(slot: usize) -> Said {
@@ -408,9 +599,48 @@ fn room_clear_line(slot: usize) -> Said {
 }
 
 impl Running {
+    /// The step begun again as it was given, its stack, its go code and its grenade or charge to come anew
+    fn start_over(&mut self, now: f32) {
+        let mut item = self.item.clone();
+        item.step = self.said.clone().unwrap_or(item.step);
+        *self = Running::new(item, now);
+    }
+
+    /// The same after a fight: a go code that came is not asked for again, and a grenade thrown before still counts
+    fn start_over_after_fight(&mut self, now: f32) {
+        let (cleared, retried) = (self.cleared, self.retried);
+        self.start_over(now);
+        (self.cleared, self.retried) = (cleared, retried);
+    }
+
     fn new(item: Queued, now: f32) -> Running {
-        Running { item, began: now, stage: Stage::Go, goal: None, best: f32::INFINITY, best_at: now, arrived: None, until: 0.0, door: None, doorway: None, doors: Vec::new(), opener: None, spots: Vec::new(), thrower: None, aim: None, released: None, came: None, handed: false, door_looked: false, plain: false,
-            pressed_at: f32::NEG_INFINITY, charge_began: 0.0, swung: false, move_from: None, entry_clear: None, clear_entry: None, clear_said: Vec::new(), snipe: None }
+        Running { search: None, flight: None, kept: None, swapped: None, stays: Vec::new(), looks: Vec::new(), turn: None, said: None, way_door: None, item, began: now, stage: Stage::Go, worker: None, goal: None, node: None, leg_door: None, routed: None, round: VecDeque::new(), stepped_off: None, best: f32::INFINITY, best_at: now, arrived: None, until: 0.0, door: None, doorway: None, doors: Vec::new(), opener: None, spots: Vec::new(), thrower: None, winding: None, fought: false, cleared: false, aim: None, released: None, came: None, handed: false, door_looked: false, plain: false, throwing: spot::Throwing::default(),
+            back_by: None, placed: false, burst: None, retried: false, through: false, looked_again: false, shot_began: None, away: Vec::new(), tried: Vec::new(), pressed_at: f32::NEG_INFINITY, forced: false, charge_began: 0.0, placing: 0.0, swung: false, move_from: None, way_in: None, back: false, went_back: false, entry_clear: None, clear_entry: None, clear_said: Vec::new(), snipe: None, said_placing: false }
+    }
+
+    /// par+: rainbow_ai
+    /// Whether its grenade went through its doorway and off in the room behind it, on that floor
+    fn went_in(&self, sim: &Sim) -> bool {
+        let (Some(d), Some(at)) = (self.doorway, self.burst) else { return false };
+        if !self.through || d.depth(at) <= 0.0 || at[1] < d.centre[1] - HELD_FLOOR || at[1] > d.centre[1] + 2.0 * HELD_FLOOR {
+            return false;
+        }
+        let behind = sim.standing_rooms(d.inside(HIT_RADIUS), None).0;
+        let there = sim.standing_rooms(at, None).0;
+        behind.is_empty() || there.is_empty() || there.iter().any(|n| behind.contains(n))
+    }
+
+    /// The step as it goes back in the queue: the plan's own line, to be made of afresh
+    fn into_item(self) -> Queued {
+        match self.said {
+            Some(step) => Queued { step, ..self.item },
+            None => self.item,
+        }
+    }
+
+    fn becomes(&mut self, step: Step) {
+        let was = std::mem::replace(&mut self.item.step, step);
+        self.said.get_or_insert(was);
     }
 }
 
@@ -424,11 +654,52 @@ pub struct Script {
     pub fire: bool,
     pub gun: bool,
     pub use_key: bool,
+    /// He walks backward
+    pub back: bool,
+    /// He walks the way he faces
+    pub ahead: bool,
+    /// He stays crouched if he is, rather than stand up
+    pub as_he_is: bool,
+    /// The peek key held: -1 left, 1 right
+    pub lean: i8,
+    /// He keeps the run and the crouch of his own walk
+    pub keep_pace: bool,
+}
+
+/// Whether the use key of the man `slot`, turned to the shut door `door`, works it from where he stands: from farther he
+/// walks on to it first. Older recordings' key reaches farther than he ever stands
+fn key_reaches(sim: &Sim, slot: usize, door: usize) -> bool {
+    let eye = sim.eye(slot);
+    let to = sub(sim.doors[door].center(sim.door_states[door].open), eye);
+    let away = length(to).max(1.0);
+    !sim.charge_rules || sim.usable_door(eye, to.map(|v| v / away)) == Some(door)
+}
+
+/// Whether the man `slot`, walking straight at the shut door `door`, comes to where his use key works it
+fn walks_to_door(sim: &Sim, slot: usize, door: usize) -> bool {
+    let at = sim.doors[door].center(sim.door_states[door].open);
+    let mut body = sim.players[slot].player;
+    let up = sub(sim.eye(slot), body.pos);
+    let pace = sim.world.params().radius;
+    // As many paces as the straight way has: a man who slides along a wall does not get there in them
+    for _ in 0..=(flat(body.pos, at) / pace).ceil() as usize {
+        let eye = [0, 1, 2].map(|k| body.pos[k] + up[k]);
+        let to = sub(at, eye);
+        let away = length(to).max(1.0);
+        if sim.usable_door(eye, to.map(|v| v / away)) == Some(door) {
+            return true;
+        }
+        let far = flat(body.pos, at).max(1.0);
+        sim.world.step(&mut body, [to[0] / far * pace, to[2] / far * pace], super::super::TICK);
+    }
+    false
 }
 
 /// A team's own state: its plan's steps and the rules it is under
 #[derive(Clone, Debug)]
 pub struct TeamState {
+    /// The post of the plan the player has reached, while the team he leads holds it
+    at_post: Option<Box<Running>>,
     /// The plan's number for the team
     pub number: u32,
     pub mode: RoeMode,
@@ -436,6 +707,11 @@ pub struct TeamState {
     /// Whether the team keeps to the player rather than running its plan: only the player's team
     /// has anyone to follow
     pub follow: bool,
+    /// Whether the leader stands this tick only to wait for a man left far behind him: set by whichever
+    /// brain walks the team, read by its search
+    pub(super) leader_waits: bool,
+    /// How long the team's room steps have waited on fights at their doorways (`doorguard`)
+    door_fight: crate::sim::brain::pinned::Hold,
     /// The steps still to run, the front first
     pub queue: VecDeque<Queued>,
     /// The plan's steps after its opening rules, kept whole: the waypoint's route
@@ -452,6 +728,10 @@ pub struct TeamState {
     /// The doorway of the last room step that found one, and its doors: for the test cards' room lines
     pub room: Option<(Doorway, Vec<usize>)>,
     held_at: V3,
+    /// The doorway of a breached room held: the player releases it by coming in, not only near
+    held_door: Option<Doorway>,
+    /// The room behind `held_door`
+    held_room: u32,
     /// The team's search, while it has one (see `search.rs`)
     pub search: Option<super::search::SearchRun>,
     /// How the team's last search ended (`swept`, `stop`, or what ended it otherwise), until the next begins
@@ -462,10 +742,19 @@ pub struct TeamState {
     /// The door whose next open step of ours stacks the team at its doorway first (the player's
     /// open-and-clear order sets it, the step takes it)
     stack_first: Option<usize>,
+    /// The man winding up a throw for the step under way, as of the last tick
+    winding: Option<usize>,
     /// When the team set out for the wait it is on its way to or waiting at: when its plan began to
     /// run, or the last wait ended. A go code given since then counts for the wait
     /// (`code_in`'s `early_counts`).
     set_out: Option<f32>,
+    /// Since when a go code counts for the coming wait because the team was held by fire on its way
+    /// there (ours, elite): a code given meanwhile is not lost
+    /// par+: rainbow_ai
+    held_from: Option<f32>,
+    /// Whether the player has sent the team somewhere since the step under way began: fire holds no
+    /// team against his order
+    player_sent: bool,
     /// When the go code of the post at the front of the player's plan came (`player_cursor`)
     post_came: Option<f32>,
     /// The slot that led the team when it last ran, to know when the leader has changed
@@ -482,16 +771,84 @@ pub struct TeamState {
     pending_cleared: Vec<u32>,
     /// Each (room, operative) whose clear call an elite team made: a man calls a room once
     elite_called: std::collections::HashSet<(u32, usize)>,
+    /// The cautious walk's count: the distance the leader has moved since the last regroup, frozen
+    /// (`f32::MIN`) once past `CAUTIOUS_REGROUP` until the regroup that follows has ended
+    pub cautious_walked: f32,
+    /// Where the leader stood at the last tick the count ran, and when
+    walk_last: Option<(f32, usize, V3)>,
+    /// The regroup under way, at the point the MoveTo reached
+    regroup: Option<Regroup>,
+    /// The way round to the plan's next point, from the point just done, for the step that goes there: that point as the plan
+    /// has it, and the points to walk before it
+    way_on: Option<(V3, VecDeque<V3>)>,
+    /// For the event log only: where the leader stands on a walk to a point, since when, and when that was last told
+    standing: Option<(V3, f32, f32)>,
+    /// The meeting point, time or quiet the team waits for (`waits`)
+    pub waits: waits::Waits,
+}
+
+/// Who keeps a team from being closed up
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Behind {
+    Man(usize),
+    Hostage(usize),
+}
+
+/// How long a leader stands on his walk before the log says what for, and how long until it says so again
+const STANDS_TOLD: f32 = 5.0;
+const STANDS_AGAIN: f32 = 10.0;
+
+/// A regroup (the leader waiting for those behind him to close up) while it lasts
+#[derive(Clone, Copy, Debug)]
+struct Regroup {
+    /// When the leader next asks for a look-around
+    look_at: f32,
 }
 
 impl Default for TeamState {
     fn default() -> TeamState {
-        TeamState { number: 0, mode: RoeMode::Engage, speed: RoeSpeed::Normal, follow: true, queue: VecDeque::new(), plan: Vec::new(), cur: None, owns_order: false, planned: 0, finished: 0, held: Vec::new(), held_at: [0.0; 3], room: None, search: None, search_end: None, search_hold: false, stack_first: None, set_out: None, post_came: None, led_by: None, event_point: None, hps: Vec::new(), hurt_at: f32::NEG_INFINITY, room_calls: VecDeque::new(), elite_reported_rooms: Default::default(), pending_cleared: Vec::new(), elite_called: Default::default() }
+        TeamState { number: 0, mode: RoeMode::Engage, speed: RoeSpeed::Normal, follow: true, leader_waits: false, door_fight: Default::default(), queue: VecDeque::new(), plan: Vec::new(), cur: None, owns_order: false, planned: 0, finished: 0, held: Vec::new(), held_at: [0.0; 3], held_door: None, held_room: 0, room: None, search: None, search_end: None, search_hold: false, stack_first: None, winding: None, set_out: None, held_from: None, player_sent: false, post_came: None, led_by: None, event_point: None, hps: Vec::new(), hurt_at: f32::NEG_INFINITY, room_calls: VecDeque::new(), elite_reported_rooms: Default::default(), pending_cleared: Vec::new(), elite_called: Default::default(), cautious_walked: 0.0, walk_last: None, regroup: None, way_on: None, standing: None, at_post: None, waits: Default::default() }
     }
 }
 
 impl TeamState {
     /// The step being carried out, if any
+    /// Whether the team holds a Cover, Defend or Snipe post of its plan: it has come to it
+    pub fn at_post(&self) -> bool {
+        self.cur.as_ref().is_some_and(|r| r.stage != Stage::Go && matches!(r.item.step, Step::Cover { .. } | Step::Defend { .. } | Step::Snipe { .. }))
+    }
+
+    /// The go code the post the team holds waits for, until it comes; None at no post, or at one that waits for none
+    pub fn post_code(&self) -> Option<i32> {
+        let r = self.cur.as_ref().filter(|r| self.at_post() && r.came.is_none())?;
+        match r.item.step {
+            Step::Cover { code, .. } | Step::Defend { code, .. } | Step::Snipe { code, .. } => Some(code).filter(|c| (0..4).contains(c)),
+            _ => None,
+        }
+    }
+
+    /// The go code the team waits for at a door: stacked to throw through it, or its charge set; None on its way and once it came
+    pub fn door_code(&self) -> Option<i32> {
+        let r = self.cur.as_ref().filter(|r| r.arrived.is_some())?;
+        match (&r.item.step, r.stage) {
+            (Step::GrenadeRoom { n, .. }, Stage::Stack) | (Step::BreachDoor { n, .. }, Stage::Detonate) => Some(*n).filter(|c| (0..4).contains(c)),
+            _ => None,
+        }
+    }
+
+    /// Whether the plan has nothing more to do: every step is done, or the last is a post the team has come to
+    pub(super) fn plan_over(&self) -> bool {
+        self.queue.is_empty() && self.cur.as_ref().is_none_or(|r| r.arrived.is_some() && matches!(r.item.step, Step::Cover { .. } | Step::Defend { .. } | Step::Snipe { .. }))
+    }
+
+    /// The point of the plan's leg under way, as its file has it
+    pub(super) fn leg_at(&self) -> Option<V3> {
+        match self.cur.as_ref()?.item.step {
+            Step::MoveTo { at, .. } => Some(at),
+            _ => None,
+        }
+    }
+
     pub fn current(&self) -> Option<&Step> {
         self.cur.as_ref().map(|r| &r.item.step)
     }
@@ -530,8 +887,27 @@ impl TeamState {
     fn point_at(&self, route: &[crate::waypoint::Waypoint]) -> Option<usize> {
         let at = self.plan_index();
         let waits = matches!(self.plan.get(at), Some(Step::WaitFor { .. }));
-        let here = if waits { route.iter().rposition(|p| p.step < at && matches!(p.action, Some(crate::waypoint::ActionWord::Wait(_)))) } else { None };
+        // A meeting point, time or quiet is at the point before it, which has no word of its own
+        let held = waits && self.plan.get(at).is_some_and(|s| crate::plan::holds::Hold::on(s).is_some());
+        let here = if waits { route.iter().rposition(|p| p.step < at && (held || matches!(p.action, Some(crate::waypoint::ActionWord::Wait(_))))) } else { None };
         here.or_else(|| route.iter().position(|p| p.step >= at))
+    }
+
+    /// A cautious leader's walk adds the distance (3D) he moved since the last tick to the count; past `CAUTIOUS_REGROUP` the
+    /// count freezes and the regroup waits for the point being gone to. True when the count has just frozen. Only a leader
+    /// who was counted the tick before (the same man) adds.
+    pub(super) fn count_walk(&mut self, now: f32, lead: usize, me: V3) -> bool {
+        let before = self.walk_last.replace((now, lead, me));
+        if self.speed != RoeSpeed::Cautious || self.cautious_walked < 0.0 {
+            return false;
+        }
+        let Some((_, _, from)) = before.filter(|&(t, who, _)| who == lead && now - t < 2.0 * TICK) else { return false };
+        self.cautious_walked += dist3(me, from);
+        if self.cautious_walked > CAUTIOUS_REGROUP {
+            self.cautious_walked = f32::MIN;
+            return true;
+        }
+        false
     }
 
     /// Gives up the point being gone to, as the HUD's waypoint names it, and the plan steps that
@@ -560,6 +936,9 @@ impl TeamState {
         });
         self.finished += before - self.queue.len();
         self.held.clear();
+        self.waits.clear();
+        // The wait that went with the point goes with it; the count stays frozen for the next
+        self.regroup = None;
         true
     }
 
@@ -572,6 +951,12 @@ impl TeamState {
     /// room clear is only passed. The player's own orders are never touched, and do not hold the
     /// cursor up: it walks the plan's steps behind them.
     pub fn player_cursor(&mut self, feet: V3, codes: &[f32; 4], now: f32, original: bool) -> Vec<Step> {
+        self.player_cursor_with(feet, codes, now, original, true, 0.0)
+    }
+
+    /// `player_cursor` where a frozen cautious count has the team wait at a point until `gathered` (the men behind have closed
+    /// up), the first look-around coming `look_in` seconds after it begins
+    pub(super) fn player_cursor_with(&mut self, feet: V3, codes: &[f32; 4], now: f32, original: bool, gathered: bool, look_in: f32) -> Vec<Step> {
         let mut handed = Vec::new();
         while let Some(at) = self.queue.iter().position(|q| !q.order) {
             let q = &self.queue[at];
@@ -581,22 +966,37 @@ impl TeamState {
                     if d2 >= PLAYER_POINT_REACH * PLAYER_POINT_REACH {
                         return handed;
                     }
+                    // His count has frozen: the team waits at this point until it has closed up on him, as for a leader the AI plays
+                    if original && self.cautious_walked < 0.0 {
+                        if self.regroup.is_none() {
+                            self.regroup = Some(Regroup { look_at: now + look_in });
+                        }
+                        if !gathered || self.regroup.is_none() {
+                            return handed;
+                        }
+                        self.regroup = None;
+                        self.cautious_walked = 0.0;
+                    }
                 }
                 Step::Mode(m) => self.mode = *m,
                 Step::Speed(s) => self.speed = *s,
                 Step::WaitFor { code } => {
-                    if (0..4).contains(code) {
+                    let code = *code;
+                    if (0..4).contains(&code) || crate::plan::holds::Hold::of(code).is_some() {
                         let since = *self.set_out.get_or_insert(now);
-                        if !Squad::released(codes, *code, now, since, since, original) {
+                        if !self.may_go(codes, code, now, since, since, original) {
                             return handed;
                         }
                     }
                     self.set_out = None;
                 }
+                // The order of the launcher's plan is the team's to carry out
+                s @ Step::Other(_) if Extra::of(s).is_some() => handed.push(s.clone()),
                 Step::ManipulateObject { .. } | Step::Other(_) => {}
                 // A post: reached once his feet come within 325 of it, then its go code comes (at
                 // once when it names none) and it is passed the tick after
                 Step::Cover { at, code, .. } | Step::Defend { at, code } | Step::Snipe { at, code, .. } => {
+                    let (at, code) = (*at, *code);
                     match self.post_came {
                         Some(t) if now > t => self.post_came = None,
                         Some(_) => return handed,
@@ -606,7 +1006,7 @@ impl TeamState {
                                 return handed;
                             }
                             let since = *self.set_out.get_or_insert(now);
-                            if Squad::released(codes, *code, now, since, since, original) {
+                            if self.may_go(codes, code, now, since, since, original) {
                                 self.post_came = Some(now);
                             }
                             return handed;
@@ -633,7 +1033,7 @@ impl TeamState {
 
     /// The Snipe state under way, if any
     pub(super) fn snipe(&self) -> Option<&SnipeState> {
-        self.cur.as_ref().and_then(|r| r.snipe.as_ref())
+        self.cur.as_ref().or(self.at_post.as_deref()).and_then(|r| r.snipe.as_ref())
     }
 
     /// Whether the members are held on the spots of a room cleared
@@ -645,6 +1045,26 @@ impl TeamState {
     /// Whether a step of an order is under way or waiting to be (the plan's own steps do not count)
     pub(super) fn has_steps(&self) -> bool {
         self.cur.is_some() || self.queue.iter().any(|q| q.order)
+    }
+
+    /// Fire holds the team at `now`: a go code from now on is kept for the wait ahead
+    pub(super) fn note_held(&mut self, now: f32) {
+        self.held_from.get_or_insert(now);
+    }
+
+    /// The time from which a go code counts for a wait come to at `since`
+    fn code_since(&self, since: f32) -> f32 {
+        self.held_from.map_or(since, |held| since.min(held))
+    }
+
+    /// Whether the player has sent the team somewhere since the step under way began
+    pub(super) fn player_sent(&self) -> bool {
+        self.player_sent
+    }
+
+    /// The player has sent the team somewhere (`Squad::send_to`, `Squad::stack_at`)
+    pub(super) fn note_player_sent(&mut self) {
+        self.player_sent = true;
     }
 
     /// The squad's order is no longer the executor's own
@@ -661,6 +1081,14 @@ impl TeamState {
     pub(in crate::sim::squad) fn room_step(&self) -> Option<RoomStep> {
         let r = self.cur.as_ref().filter(|r| matches!(r.item.step, Step::GrenadeRoom { .. } | Step::BreachDoor { .. }))?;
         Some(RoomStep { step: r.item.step.clone(), order: r.item.order, doorway: r.doorway, doors: r.doors.clone(), thrower: r.thrower })
+    }
+
+    /// A test's way to pass the room step's throw to another man, as a step begun again may
+    #[cfg(test)]
+    pub(in crate::sim::squad) fn hand_room_step(&mut self, to: usize) {
+        if let Some(r) = self.cur.as_mut() {
+            r.thrower = Some(to);
+        }
     }
 }
 
@@ -716,6 +1144,13 @@ pub fn next_speed(s: RoeSpeed, original: bool) -> RoeSpeed {
     }
 }
 
+/// How long the look-around motion for a standing or a crouched man plays, in seconds, from its file
+/// (none when the file is not there)
+fn look_around_seconds(crouched: bool) -> Option<f32> {
+    static LENGTHS: std::sync::OnceLock<[Option<f32>; 2]> = std::sync::OnceLock::new();
+    LENGTHS.get_or_init(|| crate::sim::characters::CLEAR_LOOK_MOTIONS.map(|name| crate::sim::characters::load_motion(name).map(|m| m.frames as f32 / LOOK_MOTION_FPS)))[usize::from(crouched)]
+}
+
 /// The name of a go code, 0 to 3
 pub fn code_name(code: i32) -> &'static str {
     ["ALPHA", "BRAVO", "CHARLIE", "DELTA"].get(code as usize).copied().unwrap_or("NONE")
@@ -731,6 +1166,11 @@ pub fn colour(number: u32) -> &'static str {
 /// the strip shows the key's own text
 pub const SEARCHING_KEY: &str = "SEARCHING";
 
+/// The strip's key for a team waiting for the men behind its leader to close up
+pub const STACKING_KEY: &str = "TEAM_ACTION_STACKING";
+/// The caption of a team whose leader opens a door on his way
+pub const OPENING_KEY: &str = "TEAM_ACTION_OPENINGDOOR";
+
 /// What a step is called in the telemetry
 pub fn step_name(s: &Step) -> &'static str {
     match s {
@@ -745,7 +1185,13 @@ pub fn step_name(s: &Step) -> &'static str {
         Step::GrenadeRoom { .. } => "GrenadeRoom",
         Step::BreachDoor { .. } => "BreachDoor",
         Step::ClearRoom { .. } => "ClearRoom",
-        Step::Other(_) => "Other",
+        Step::Other(_) => match Extra::of(s) {
+            Some(Extra::Throw { .. }) => "ThrowAt",
+            Some(Extra::Way { .. }) => "TakeDoor",
+            Some(Extra::Clear { .. }) => "ClearBehind",
+            Some(Extra::Search { .. }) => "SearchFromHere",
+            None => "Other",
+        },
     }
 }
 
@@ -772,7 +1218,14 @@ pub fn caption_for(cur: Option<&Step>, queue_empty: bool, mode: RoeMode) -> Opti
         Some(Step::BreachDoor { .. }) => Some(("TEAM_ACTION_BREACHINGDOOR", None)),
         Some(Step::ManipulateObject { .. }) => Some(("TEAM_ACTION_SPECIAL", None)),
         Some(Step::MoveTo { .. } | Step::Mode(_) | Step::Speed(_)) => rule(),
-        Some(Step::ClearRoom { .. } | Step::Other(_)) => None,
+        Some(s @ Step::Other(_)) => Extra::of(s).and_then(|x| match x {
+            Extra::Throw { grenade, .. } => Some((if grenade == Grenade::Flashbang { "TEAM_ACTION_FLASHBANG" } else { "TEAM_ACTION_GRENADE" }, None)),
+            Extra::Way { way: Way::Flash, .. } => Some(("TEAM_ACTION_FLASHBANG", None)),
+            Extra::Way { way: Way::Breach, .. } => Some(("TEAM_ACTION_BREACHINGDOOR", None)),
+            Extra::Way { way: Way::Open, .. } => Some(("TEAM_ACTION_SPECIAL", None)),
+            Extra::Clear { .. } | Extra::Search { .. } => None,
+        }),
+        Some(Step::ClearRoom { .. }) => None,
         None if queue_empty => Some(("TEAM_ACTION_PLANCOMPLETE", None)),
         None => None,
     }
@@ -793,6 +1246,9 @@ pub struct TeamLine {
     /// The string key of the strip's action words, and the go code (0 to 3) whose suffix follows
     /// them; none where the squad's state has no words in the game's list
     pub caption: Option<(&'static str, Option<u8>)>,
+    /// The words for a meeting point, a time or quiet the step waits for, which the strip and the
+    /// boxes show where a go code's letter stands: MEET-2, COVERING-14, WAIT-QUIET
+    pub hold: Option<String>,
     pub mode: RoeMode,
     pub speed: RoeSpeed,
     /// How many steps are still to run
@@ -839,7 +1295,7 @@ impl Need {
 
 /// Whether a grenade item is of `kind`: the flashbang, or the frag grenade proper (a smoke
 /// grenade goes off as a frag does, by its file, but is not one)
-fn is_kind(def: &crate::equipment::GrenadeDef, kind: Grenade) -> bool {
+pub(super) fn is_kind(def: &crate::equipment::GrenadeDef, kind: Grenade) -> bool {
     match kind {
         Grenade::Flashbang => def.class == Class::Flashbang,
         Grenade::FragGrenade => def.class == Class::Frag && def.name.eq_ignore_ascii_case("FragGrenade"),
@@ -847,7 +1303,7 @@ fn is_kind(def: &crate::equipment::GrenadeDef, kind: Grenade) -> bool {
 }
 
 /// Whether the grenade in `p`'s hand is of `kind`
-fn holding_kind(p: &PlayerState, kind: Grenade) -> bool {
+pub(super) fn holding_kind(p: &PlayerState, kind: Grenade) -> bool {
     p.equipped_grenade && if p.gear.items.is_empty() { kind == Grenade::FragGrenade } else { is_kind(&p.gear.def(), kind) }
 }
 
@@ -897,13 +1353,149 @@ pub(crate) fn post_spot(post: V3, d: [f32; 2], k: usize, m: usize, defend: bool,
     (at, [d[0] * c + d[1] * s, -d[0] * s + d[1] * c])
 }
 
+/// Where a body can stand at a plan's point: the point, or the point moved out to a body's radius off the walls it is
+/// nearer to, one wall after the other; None when the walls' pushes leave it where it was
+pub(super) fn off_the_walls(sim: &Sim, p: V3) -> Option<V3> {
+    let height = sim.world.params().height;
+    match sim.sht.as_ref().and_then(|sht| crate::sim::sweep::push_out(sht, p, p, LEG_PASSED, height)) {
+        Some((q, _)) if flat(p, q) < 1e-4 => None,
+        Some((q, _)) => Some(q),
+        None => Some(p),
+    }
+}
+
+/// Whether the lines from `a` to `b` and from `c` to `d`, across the floor, cross
+fn crossed(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
+    let side = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+    side(a, b, c) * side(a, b, d) <= 0.0 && side(c, d, a) * side(c, d, b) <= 0.0
+}
+
+/// The shut door a plan leg has met (`door_on_leg`)
+#[derive(Clone, Copy, Debug)]
+struct LegDoor {
+    door: usize,
+    /// The team is with the leader: the door is being opened
+    gathered: bool,
+    /// Since when it has been
+    since: f32,
+    /// When the leader next looks round while he waits
+    look_at: f32,
+    /// Its lock was to be shot open, and that is over
+    shot: bool,
+}
+
+/// The room (its number) over whose floor `p` is
+fn room_at(sim: &Sim, p: V3) -> Option<u32> {
+    if sim.sht.is_some() {
+        return sim.sht_floor_room(p);
+    }
+    sim.level.rooms().locate(p, None).and_then(|i| sim.level.rooms().rooms[i].section_name.parse().ok())
+}
+
+/// A point the man `slot` can walk to where the charges of `by` would not hurt him, not one of `tried`: back from the door at
+/// `c` on the team's side of the doorway `d`, straight or to a side
+fn clear_of_charge(sim: &mut Sim, by: usize, slot: usize, d: &Doorway, c: V3, tried: &[(usize, V3)]) -> Option<V3> {
+    let feet = sim.players[slot].player.pos;
+    let (n, side) = (d.normal, [d.normal[2], 0.0, -d.normal[0]]);
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let ways = [(1.0, 0.0), (half, half), (half, -half), (0.0, 1.0), (0.0, -1.0)];
+    for far in [room::CHARGE_BACK, 2.0 * room::CHARGE_BACK] {
+        for (out, along) in ways {
+            let p = [c[0] + far * (out * n[0] + along * side[0]), feet[1], c[2] + far * (out * n[2] + along * side[2])];
+            let Some(to) = spot_floor(sim, p) else { continue };
+            if tried.iter().any(|t| t.0 == slot && flat(t.1, to) < 1.0) || sim.charge_endangers(by, slot, to) {
+                continue;
+            }
+            let walks = if sim.sht.is_some() { leg_way(sim, feet, to).is_some() } else { sim.world.clear_body_sweep(feet, to, sim.world.params().radius) };
+            if walks {
+                return Some(to);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a door is shut, and not on its way open
+pub(super) fn door_is_shut(sim: &Sim, door: usize) -> bool {
+    sim.door_states.get(door).is_some_and(|d| d.open == 0.0 && !d.opening)
+}
+
+/// Whether a door stands part open and is held there: aimed where it is, or stopped
+fn door_is_held(sim: &Sim, door: usize) -> bool {
+    sim.door_states.get(door).is_some_and(|d| d.open > 0.0 && d.open < 1.0 && (d.still || d.aim.is_some_and(|a| (d.open - a).abs() < 1e-3)))
+}
+
+/// Whether a door's leaf is on its way, or held on it by a man
+fn door_is_moving(sim: &Sim, door: usize) -> bool {
+    sim.door_states.get(door).is_some_and(|d| d.aim.is_none() && !d.still && if d.opening { d.open < 1.0 } else { d.open > 0.0 })
+}
+
+/// Whether a body walks straight from `a` to `b` on the level's floors, and then whether a ledge crosses the way; None when
+/// something blocks it, or a ladder's wall crosses it: that way is climbed, by the route (the original's walk test passes
+/// over a ladder's wall, and its men walk off a roof or climb back up for it: its own bug, fixed by default)
+pub(crate) fn leg_way(sim: &Sim, a: V3, b: V3) -> Option<bool> {
+    use crate::sim::sweep::{Sweep, sweep_with_radius};
+    let Some(sht) = sim.sht.as_ref() else { return Some(false) };
+    let (a, b) = (floor_of(sim, a)?, floor_of(sim, b)?);
+    let (low, high) = (a[1].min(b[1]), a[1].max(b[1]));
+    if high - low > sim.world.params().step_up && sht.ladder_walls().any(|(_, w)| w.bottom < high && w.top > low && crossed([a[0], a[2]], [b[0], b[2]], w.from, w.to)) {
+        return None;
+    }
+    match sweep_with_radius(sht, a, b, 0.9 * LEG_PASSED) {
+        Sweep::Clear => Some(false),
+        Sweep::Ledge => Some(true),
+        Sweep::Blocked => None,
+    }
+}
+
+/// How a plan's leader gets from one point to the next when the straight way is blocked (`way_round`)
+enum Round {
+    /// By these points, the first the one he comes from; the next point itself is not among them
+    Way(VecDeque<V3>),
+    /// By a ladder, or by a part of the way he does not walk straight: his own route takes him, from the point
+    Ladder,
+    /// The level's file has no way
+    None,
+}
+
+/// The way from `a` to `b`, two points of a plan with something between them
+fn way_round(sim: &Sim, a: V3, b: V3) -> Round {
+    let Some(sht) = sim.sht.as_ref() else { return Round::Ladder };
+    if sht.ladder_walls().any(|(_, w)| crossed([a[0], a[2]], [b[0], b[2]], w.from, w.to)) {
+        return Round::Ladder;
+    }
+    let Some(way) = crate::sim::area_path::find(sht, a, b) else { return Round::None };
+    if way.windows(2).any(|w| leg_way(sim, w[0], w[1]).is_none()) {
+        return Round::Ladder;
+    }
+    let mut points = VecDeque::from(way);
+    points.pop_back();
+    Round::Way(points)
+}
+
+/// A point of a plan file as the planner's map keeps it, `POINT_LIFT` higher
+fn plan_point(at: V3) -> V3 {
+    [at[0], at[1] + POINT_LIFT, at[2]]
+}
+
 /// A point of the floor at or near `at`, as a plan gives it (a little above its floor)
-fn floor_of(sim: &Sim, at: V3) -> Option<V3> {
+pub(crate) fn floor_of(sim: &Sim, at: V3) -> Option<V3> {
     sim.world.ground_at(at[0], at[2], at[1] + 100.0).map(|y| [at[0], y, at[2]])
 }
 
+/// The point `c` of the corner cut, put over the floor a man who goes there from `me` comes to when none is near its own
+/// height: up a wall he climbs, the way to the plan's next point rises slower than the floor does
+fn on_the_way_up(sim: &Sim, me: V3, c: V3) -> Option<V3> {
+    if floor_of(sim, c).is_some() {
+        return Some(c);
+    }
+    let sht = sim.sht.as_ref()?;
+    let area = sht.step_area(sht.area_of(me)?, me, c);
+    sht.top_floor(area, c[0], c[2]).map(|y| plan_point([c[0], y, c[2]]))
+}
+
 /// Whether the straight walk from `base` to `at` at `radius` is clear of walls and ledges
-fn post_way_clear(sim: &Sim, base: V3, at: V3, radius: f32) -> bool {
+pub(crate) fn post_way_clear(sim: &Sim, base: V3, at: V3, radius: f32) -> bool {
     match sim.sht.as_ref() {
         Some(sht) => crate::sim::sweep::sweep_with_radius(sht, base, at, radius).clear(),
         None => true,
@@ -911,7 +1503,7 @@ fn post_way_clear(sim: &Sim, base: V3, at: V3, radius: f32) -> bool {
 }
 
 /// The floor under `p` when it is near `p`'s height, a spot a body fits on
-fn spot_floor(sim: &Sim, p: V3) -> Option<V3> {
+pub(crate) fn spot_floor(sim: &Sim, p: V3) -> Option<V3> {
     let y = sim.world.ground_at(p[0], p[2], p[1] + 100.0).filter(|y| (*y - p[1]).abs() <= 120.0)?;
     let spot = [p[0], y, p[2]];
     (sim.world.wall_clearance(&Player::new(spot)) >= 0.0).then_some(spot)
@@ -924,35 +1516,251 @@ fn grenade_clear(sim: &Sim, a: V3, b: V3) -> bool {
     l < 1.0 || sim.world.grenade_hit(a, d.map(|v| v / l), l).is_none_or(|h| h.dist >= l - 2.0)
 }
 
+/// How many times a leaned aim is taken again from the eye the last one put him at, until the two agree
+const AIM_ROUNDS: usize = 6;
+
+/// How the thrower aims at the doorway: level at one of the original's points on it, taken from upright or from
+/// a lean toward the doorway, among those from which the grenade, flown as it will fly, gets through the opening
+/// without striking it. Where neither gets it through, upright at the original's point.
+fn throw_aim(sim: &Sim, d: &Doorway, thrower: usize, kind: Grenade) -> Aim {
+    let man = sim.players[thrower].player;
+    let clear = |a: V3, b: V3| grenade_clear(sim, a, b);
+    let upright = sim.eye_at(man.pos, man.crouched, None, 0);
+    let aimed = |eye: V3, to: V3, lean: i8| Aim { yaw: yaw_of(sub(to, eye)), pitch: 0.0, at: to, lean, power: room::THROW_POWER };
+    if sim.blast_rules {
+        for lean in [0, -1, 1] {
+            // Where the eye is, aiming at `to`: a lean's side goes by the way he faces, and he faces `to` from there
+            let eye_for = |to: V3| {
+                let mut eye = upright;
+                for _ in 0..if lean == 0 { 0 } else { AIM_ROUNDS } {
+                    eye = eye_leaned(sim, thrower, yaw_of(sub(to, eye)), lean);
+                }
+                eye
+            };
+            let eye = eye_for([d.centre[0], upright[1], d.centre[2]]);
+            // Only a lean toward the doorway
+            if lean != 0 && d.across(eye).abs() >= d.across(upright).abs() {
+                continue;
+            }
+            let through = |_: V3, to: V3| {
+                let from = eye_for(to);
+                (lean == 0 || sim.can_lean(thrower, lean > 0, crate::sim::quantize(yaw_of(sub(to, from))))) && clear(from, to) && !strikes_the_opening(sim, d, from, to, man.crouched, kind)
+            };
+            if let Some(to) = room::aim_point(d, eye, through) {
+                return aimed(eye_for(to), to, lean);
+            }
+        }
+    }
+    let to = room::aim_point(d, upright, clear).unwrap_or([d.centre[0], upright[1], d.centre[2]]);
+    aimed(upright, to, 0)
+}
+
+/// How far out from the doorway's plane the thrower stands at the least: in it, beside the frame, he throws along the wall
+const THROW_BACK: f32 = 30.0;
+
+/// Whether a man's grenade that went from `was` to `now` passed through the opening `d`, from its near side
+fn crosses(d: &Doorway, was: V3, now: V3) -> bool {
+    let (a, b) = (d.depth(was), d.depth(now));
+    a <= 0.0 && b > 0.0 && d.across(std::array::from_fn(|i| was[i] + (now[i] - was[i]) * (-a / (b - a)))).abs() <= d.width * 0.5
+}
+
+/// The softer throws an elite team tries, as shares of a full charge: they land nearer the doorway
+const SOFTER: [f32; 3] = [0.65, 0.45, 0.3];
+
+/// The other points across a doorway a frag is aimed at, as shares of half its width from its middle
+const FAN: [f32; 6] = [-0.8, -0.5, -0.25, 0.25, 0.5, 0.8];
+
+/// Where else the thrower may stand to throw: the places the stack already uses on the team's side, and each of them
+/// and his own a step further out from the frame, his side of the doorway first
+fn throw_places(sim: &Sim, d: &Doorway, spots: &[Spot], thrower: usize) -> Vec<V3> {
+    let feet = sim.players[thrower].player.pos;
+    let own = spots.iter().find(|s| s.slot == thrower).map_or(feet, |s| s.at);
+    let side = d.across(own) >= 0.0;
+    let mut used: Vec<V3> = std::iter::once(own).chain(spots.iter().filter(|s| s.slot != thrower).map(|s| s.at)).filter(|&p| d.depth(p) < 0.0).collect();
+    used.sort_by_key(|&p| (d.across(p) >= 0.0) != side);
+    let out = |p: V3| [p[0] + d.normal[0] * room::STACK_OUT, p[1], p[2] + d.normal[2] * room::STACK_OUT];
+    used.into_iter().flat_map(|p| [Some(p), spot_floor(sim, out(p))]).flatten().collect()
+}
+
+/// How far back from the doorway and how far to each side of its middle the places beside the frame are
+const BESIDE_BACK: [f32; 2] = [75.0, 100.0];
+const BESIDE_OUT: [f32; 4] = [100.0, 125.0, 150.0, 175.0];
+
+/// Places beside the frame, out of the doorway's line, that the thrower may walk to (`walks`), his side of the doorway
+/// first: looked at only when no throw goes in from the places the stack uses (`throw_places`)
+fn beside_places<'a>(sim: &'a Sim, d: &'a Doorway, thrower: usize, walks: impl Fn(V3) -> bool + 'a) -> impl Iterator<Item = V3> + 'a {
+    let side = if d.across(sim.players[thrower].player.pos) >= 0.0 { 1.0 } else { -1.0 };
+    [side, -side].into_iter().flat_map(|side| BESIDE_BACK.into_iter().flat_map(move |back| BESIDE_OUT.into_iter().map(move |out| (back, out * side)))).filter_map(move |(back, across)| {
+        let p = d.inside(-back);
+        spot_floor(sim, [p[0] + d.along[0] * across, p[1], p[2] + d.along[2] * across]).filter(|&p| walks(p))
+    })
+}
+
+/// Whether the walk grid `nav` has a way from `from` to `to`; without a grid no way is known
+fn grid_walks(sim: &Sim, nav: Option<&Navigation>, from: V3, to: V3) -> bool {
+    nav.is_some_and(|n| n.grid.path(&sim.world, from, &sim.standing_rooms(from, None).0, to, &sim.standing_rooms(to, None).0, &[]).is_some())
+}
+
+/// The teammates of `thrower` a frag could hurt: each with his eye
+fn frag_mates(sim: &Sim, thrower: usize) -> Vec<(usize, V3)> {
+    (0..sim.players.len()).filter(|&i| i != thrower && sim.players[i].active && alive(sim, i)).map(|i| (i, sim.eye(i))).collect()
+}
+
+/// Why a frag to land at `landing` is called off: a teammate is near there. None: it may be thrown.
+fn frag_too_near(sim: &Sim, thrower: usize, mates: &[(usize, V3)], landing: V3) -> Option<String> {
+    let eyes: Vec<V3> = mates.iter().map(|m| m.1).collect();
+    // A real frag keeps a teammate with a clear line out of all its reach
+    let near = if sim.real_frags_on() { sim.frag_reach_units() } else { room::FRAG_CLEAR_NEAR };
+    room::frag_unsafe(landing, &eyes, near, |a, b| grenade_clear(sim, a, b)).then(|| {
+        let (near, off) = mates.iter().map(|&(i, e)| (i, dist3(e, landing))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((thrower, 0.0));
+        let at = landing.map(|v| v.round());
+        format!("the frag was called off: slot {near} is {off:.0} from where it would land, {at:?}")
+    })
+}
+
+fn frag_would_hurt_words((hurt, at): (usize, V3)) -> String {
+    let at = at.map(|v| v.round());
+    format!("the frag was called off: it would hurt slot {hurt} where it bursts, {at:?}")
+}
+
+/// Why a frag thrown by `thrower`, standing at `feet` with his eye at `eye`, level at `at`, is called off: a teammate is
+/// near where it would land, or the throw as it flies would hurt a teammate. None: it may be thrown.
+fn frag_bars(sim: &Sim, thrower: usize, eye: V3, at: V3, feet: V3) -> Option<String> {
+    let cast = |from: V3, dir: V3, len: f32| sim.world.raycast_hit(from, dir, len).map(|h| (h.dist, h.normal));
+    let landing = room::frag_landing(eye, at, cast);
+    if let Some(why) = frag_too_near(sim, thrower, &frag_mates(sim, thrower), landing) {
+        return Some(why);
+    }
+    // Added to the line test above: the throw as it flies, its spread allowed for, hurts no teammate where it
+    // bursts
+    sim.blast_rules.then(|| frag_would_hurt(sim, thrower, eye, at, feet)).flatten().map(frag_would_hurt_words)
+}
+
+/// The first man a frag thrown now by `thrower` (see `frag_bursts`) would hurt, himself (standing at `feet`) included,
+/// and where it bursts
+pub(super) fn frag_would_hurt(sim: &Sim, thrower: usize, eye: V3, at: V3, feet: V3) -> Option<(usize, V3)> {
+    frag_hurt_at(sim, thrower, &frag_bursts(sim, thrower, eye, at, room::THROW_POWER), feet)
+}
+
+fn frag_hurt_at(sim: &Sim, thrower: usize, bursts: &[V3], feet: V3) -> Option<(usize, V3)> {
+    let record = sim.players[thrower].grenade_label().map_or("Grenade".to_string(), |_| sim.players[thrower].gear.def().class_name().to_string());
+    bursts.iter().find_map(|&burst| {
+        (0..sim.players.len())
+            .find(|&i| sim.players[i].active && alive(sim, i) && sim.frag_endangers(&record, burst, thrower, i, if i == thrower { feet } else { sim.players[i].player.pos }))
+            .map(|i| (i, burst))
+    })
+}
+
+/// The ways a frag thrown by `thrower` from `eye` level at `at` may leave his hand: true, and as far off as his spread
+/// goes to each side, above and below; none where he aims at his own eye
+fn frag_ways(sim: &Sim, thrower: usize, eye: V3, at: V3) -> impl Iterator<Item = V3> {
+    let way = sub(at, eye);
+    let l = length(way);
+    let look = way.map(|v| v / l.max(1.0));
+    let wide = sim.players[thrower].aim.throw([0.0; 3]).0.atan();
+    let quarter = std::f32::consts::FRAC_PI_2;
+    (l >= 1.0).then(|| std::iter::once(look).chain((0..4).map(move |k| crate::sim::deflect(look, wide, k as f32 * quarter)))).into_iter().flatten()
+}
+
+/// Where a frag thrown now by `thrower` from `eye` level at `at`, let go at `power`, bursts, flown as the throw flies it
+/// (`frag_ways`)
+pub(super) fn frag_bursts(sim: &Sim, thrower: usize, eye: V3, at: V3, power: f32) -> Vec<V3> {
+    let p = &sim.players[thrower];
+    let fuse = grenade::original_fuse_of(None);
+    frag_ways(sim, thrower, eye, at).map(|d| crate::sim::lob::flight_original(&sim.world, eye, d, power, fuse, p.player.crouched).0).collect()
+}
+
+/// Where the eye of the thrower is as a throw aimed by `aim` leaves his hand
+fn thrown_from(sim: &Sim, thrower: usize, aim: &Aim) -> V3 {
+    if aim.lean == 0 { sim.eye(thrower) } else { eye_leaned(sim, thrower, aim.yaw, aim.lean) }
+}
+
+/// The eye of player `slot`, leant all the way out to the side `lean` (-1 left, 1 right) and facing `yaw`
+fn eye_leaned(sim: &Sim, slot: usize, yaw: f32, lean: i8) -> V3 {
+    let man = sim.players[slot].player;
+    sim.eye_at(man.pos, man.crouched, Some(Peek::held(lean > 0, man.crouched)), crate::sim::quantize(yaw))
+}
+
+/// Whether a grenade of `kind` thrown from `eye` level at `at` strikes the opening `d` or what stands in front of it
+fn strikes_the_opening(sim: &Sim, d: &Doorway, eye: V3, at: V3, crouched: bool, kind: Grenade) -> bool {
+    let way = sub(at, eye);
+    let l = length(way);
+    if l < 1.0 {
+        return false;
+    }
+    let mut g = grenade::Grenade::by_hand(eye, way.map(|v| v / l), room::THROW_POWER, crouched);
+    let (mut rolling, men) = (false, |_: V3, _: V3, _: f32| None);
+    let gives = |gi: usize, speed: f32| sim.panes.get(gi).is_some_and(|p| grenade::glass_gives(p.kind, speed));
+    let mut flight = grenade::Flight { rolling: &mut rolling, gives: &gives, stops: false, touched: false, men: &men, rng: None, turn: None };
+    let fuse = if kind == Grenade::Flashbang { grenade::ORIGINAL_FLASH_FUSE } else { grenade::ORIGINAL_FRAG_FUSE };
+    let (bounces, _) = g.fly_original(fuse, &sim.world, true, &mut flight);
+    // What faces along the doorway is its own as far in as its leaf reaches, standing open: further in it is the room's
+    bounces.iter().any(|b| {
+        let dot = |u: V3| b.normal[0] * u[0] + b.normal[2] * u[2];
+        let (side, front) = (dot(d.along).abs(), dot(d.normal).abs());
+        d.across(b.point).abs() <= d.width * 0.5 + grenade::RADIUS && ((side > front && d.depth(b.point) <= d.width) || (d.depth(b.point) <= 0.0 && front > b.normal[1].abs()))
+    })
+}
+
+/// How far across `at` is from the doorway whose middle is `centre`, when a room step at `at` can mean it
+pub(crate) fn step_reaches(centre: V3, at: V3) -> Option<f32> {
+    let f = flat(centre, at);
+    (f <= room::DOORWAY_NEAR && (centre[1] - at[1]).abs() < 250.0).then_some(f)
+}
+
+/// Every doorway of the level a room step can mean: each portal that is one, and each door that stands in none; with
+/// the doors in it
+fn doorways(sim: &Sim) -> impl Iterator<Item = (Doorway, Vec<usize>)> + '_ {
+    let portals = (0..sim.level.portals().len()).filter_map(move |portal| {
+        let doors = sim.doors.iter().enumerate().filter(|(_, x)| x.portal == Some(portal)).map(|(i, _)| i).collect();
+        Some((portal_doorway(sim, portal)?, doors))
+    });
+    let leaves = (0..sim.doors.len()).filter(move |&i| sim.doors[i].portal.is_none()).filter_map(move |i| Some((leaf_doorway(sim, i)?, vec![i])));
+    portals.chain(leaves)
+}
+
 /// The doorway a room step at `at` means, as the original finds it: the nearest portal of the level that is a doorway, or door that stands in none; with
 /// the doors in it, and its normal toward `team`
 fn doorway_near(sim: &Sim, at: V3, team: V3) -> Option<(Doorway, Vec<usize>)> {
-    let near = |d: &Doorway| {
-        let f = flat(d.centre, at);
-        (f <= room::DOORWAY_NEAR && (d.centre[1] - at[1]).abs() < 250.0).then_some(f)
-    };
     let mut best: Option<(f32, Doorway, Vec<usize>)> = None;
-    let mut consider = |d: Doorway, doors: Vec<usize>| {
-        if let Some(f) = near(&d) {
+    for (d, doors) in doorways(sim) {
+        if let Some(f) = step_reaches(d.centre, at) {
             if best.as_ref().is_none_or(|b| f < b.0) {
                 best = Some((f, d, doors));
             }
         }
-    };
-    for portal in 0..sim.level.portals.portals.len() {
-        if let Some(d) = portal_doorway(sim, portal) {
-            let doors = sim.doors.iter().enumerate().filter(|(_, x)| x.portal == Some(portal)).map(|(i, _)| i).collect();
-            consider(d, doors);
-        }
-    }
-    for i in 0..sim.doors.len() {
-        if sim.doors[i].portal.is_none() {
-            if let Some(d) = leaf_doorway(sim, i) {
-                consider(d, vec![i]);
-            }
-        }
     }
     best.map(|(_, d, doors)| (d.toward(team), doors))
+}
+
+/// How high above its floor a look still passes through a doorway, and how short of the doorway a face the look meets
+/// still counts as in it (its own leaf, shut)
+const LOOK_HIGH: f32 = 300.0;
+const LOOK_LEAF: f32 = 60.0;
+/// How far along the look a doorway he looks through is sought
+const LOOK_THROUGH: f32 = 3000.0;
+
+/// par+: rainbow_ai
+/// The first doorway the look from `eye` along `dir` passes through on its way to a point beyond it, as far as `reach`:
+/// its middle. A doorway behind a wall is not seen, so none.
+fn doorway_looked_through(sim: &Sim, eye: V3, dir: V3, reach: f32) -> Option<V3> {
+    let seen = sim.world.raycast_hit(eye, dir, reach).map_or(reach, |h| h.dist);
+    doorways(sim)
+        .filter_map(|(d, _)| {
+            // Faced from the side the eye is on: its normal toward him
+            let d = d.toward(eye);
+            let out = -d.depth(eye);
+            let closing = -(dir[0] * d.normal[0] + dir[2] * d.normal[2]);
+            if out <= 0.0 || closing <= 0.0 {
+                return None;
+            }
+            let t = out / closing;
+            let q: V3 = std::array::from_fn(|k| eye[k] + dir[k] * t);
+            let through = t <= seen + LOOK_LEAF && d.across(q).abs() <= d.width * 0.5 && q[1] >= d.centre[1] - LOOK_LEAF && q[1] <= d.centre[1] + LOOK_HIGH;
+            through.then_some((t, d.centre))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, centre)| centre)
 }
 
 /// What a Snipe's hand-out reads of a member: his primary gun (loaded, held as a sniper rifle),
@@ -1029,7 +1837,7 @@ pub(crate) fn snipe_sees_area(sim: &Sim, shooter_pos: V3, aim: V3) -> bool {
         return true;
     }
     let dir = d.map(|v| v / len);
-    match sim.world.shot_hit(from, dir, len) {
+    match sim.world.look_hit(from, dir, len) {
         None => true,
         Some(hit) => {
             let at = [from[0] + dir[0] * hit.dist, from[1] + dir[1] * hit.dist, from[2] + dir[2] * hit.dist];
@@ -1089,17 +1897,34 @@ fn primary_gun(sim: &Sim, slot: usize) -> (bool, bool) {
     }
 }
 
-/// Who shoots a lock: a member whose primary gun is a loaded shotgun. The original takes
-/// the one with the highest of a character number (ours: the first in
-/// file), and failing a shotgun, one whose primary gun has rounds at all; ours does not, since
-/// in the game only a shotgun round breaches a door, and the door is opened as a door is.
+/// The one of `men` with the most of a skill, the first in file among equals
+fn ablest(sim: &Sim, men: impl IntoIterator<Item = usize>, skill: impl Fn(&PlayerState) -> f32) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for slot in men {
+        let has = skill(&sim.players[slot]);
+        if best.is_none_or(|b| has > b.1) {
+            best = Some((slot, has));
+        }
+    }
+    best.map(|b| b.0)
+}
+
+/// Where a round for a door's lock is aimed: the latch, else the leaf's middle
+fn lock_point(sim: &Sim, door: usize) -> V3 {
+    sim.knobs.get(door).copied().flatten().map_or_else(|| sim.doors[door].center(0.0), |(lo, hi)| sim.doors[door].place(std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5), 0.0))
+}
+
+/// Who shoots a lock: the best at demolitions of the members whose primary gun is a loaded shotgun. With no shotgun on
+/// the team nobody does, and the door is opened as a door is: in the game only a shotgun round breaches one
 pub(super) fn lock_shooter(sim: &Sim, up: &[usize]) -> Option<usize> {
-    up.iter().copied().find(|&s| primary_gun(sim, s) == (true, true))
+    ablest(sim, up.iter().copied().filter(|&s| primary_gun(sim, s) == (true, true)), |p| p.demolitions)
 }
 
 /// How many breaching charges `slot` carries
 fn charges(sim: &Sim, slot: usize) -> u32 {
-    sim.gadgets.loadout_of(slot).map_or(0, |l| l.count(crate::equipment::ItemKind::Charge(crate::equipment::ChargeKind::Breaching)))
+    // One with a device out cannot set another
+    let kind = crate::equipment::ItemKind::Charge(crate::equipment::ChargeKind::Breaching);
+    sim.gadgets.loadout_of(slot).map_or(0, |l| l.items.iter().filter(|i| i.def.kind == kind && i.out.is_none()).map(|i| i.left).sum())
 }
 
 enum Leg {
@@ -1127,7 +1952,7 @@ impl Squad {
                 other => {
                     opening = false;
                     team.plan.push(other.clone());
-                    team.queue.push_back(Queued { step: other.clone(), order: false });
+                    team.queue.push_back(Queued { step: other.clone(), order: false, search: false });
                 }
             }
         }
@@ -1215,13 +2040,23 @@ impl Squad {
         format!("Mode: {}", mode_name(self.team.mode))
     }
 
+    /// Whether the team is waiting for those behind the leader to close up
+    pub fn regrouping(&self) -> bool {
+        self.team.regroup.is_some()
+    }
+
     /// Cycle the team's speed (see `next_speed` for `original`), under the same hold-off
     pub fn cycle_speed(&mut self, now: f32, original: bool) -> String {
         if now < self.roe_ready {
             return "Wait".to_string();
         }
         self.roe_ready = now + ROE_COOLDOWN;
-        self.team.speed = next_speed(self.team.speed, original);
+        let was = self.team.speed;
+        self.team.speed = next_speed(was, original);
+        // The key's wrap from blitz round to cautious starts the cautious walk's count again
+        if was == RoeSpeed::Blitz && self.team.speed == RoeSpeed::Cautious {
+            self.team.cautious_walked = 0.0;
+        }
         format!("Speed: {}", speed_name(self.team.speed))
     }
 
@@ -1258,12 +2093,26 @@ impl Squad {
         skipped
     }
 
+    /// Whether the team is walking a leg of its plan, on the plan's own order: not the player's go,
+    /// hold, regroup or call back, not a wait for a go code, a door on the way, a search or a room
+    /// being cleared
+    pub(super) fn plan_leg_under_way(&self, sim: &Sim) -> bool {
+        self.team.cur.as_ref().is_some_and(|r| !r.item.order && matches!(r.item.step, Step::MoveTo { .. }) && r.leg_door.is_none() && r.entry_clear.is_none())
+            && !self.team.player_sent
+            && self.team.owns_order
+            && self.team.search.is_none()
+            && self.team.regroup.is_none()
+            && sim.time >= self.hurry_until
+            && matches!(self.order, Order::Go { reached: false, .. })
+    }
+
     /// Put the step under way back at the front of the queue if the plan gave it, and let go of the order
     pub(super) fn pause_plan(&mut self) {
         self.team.set_out = None;
+        self.team.regroup = None;
         if self.team.cur.as_ref().is_some_and(|r| !r.item.order) {
             let r = self.team.cur.take().unwrap();
-            self.team.queue.push_front(r.item);
+            self.team.queue.push_front(r.into_item());
         }
         if self.team.cur.is_none() {
             self.team.owns_order = false;
@@ -1288,14 +2137,89 @@ impl Squad {
         self.end_entry();
     }
 
+    /// par+: rainbow_ai
+    /// Hold a breached room behind the doorway `door` at `spots` until the player comes in or gives an order
+    pub(super) fn hold_room(&mut self, sim: &Sim, spots: Vec<Spot>, door: Doorway, room: u32) {
+        self.team.held_door = Some(door);
+        self.team.held_room = room;
+        // With no tick between the entry's spots and these
+        self.spots.extend(spots.iter().filter(|s| alive(sim, s.slot)).copied());
+        self.team.held = spots;
+    }
+
+    /// par+: rainbow_ai
+    /// Gives up the room order under way for another: it does not come back
+    fn drop_room_order(&mut self, sim: &Sim, by: &str) {
+        if self.ai != RainbowAi::Elite {
+            return;
+        }
+        if let Some(r) = self.team.cur.take_if(|r| r.item.order && matches!(r.item.step, Step::GrenadeRoom { .. } | Step::BreachDoor { .. })) {
+            let detail = format!("replaced by the order {by}");
+            if let Some(why) = called_off_words(&r.item.step, &detail) {
+                also_tell(&mut self.called_off, why);
+            }
+            self.say(sim, "skipped", &r.item.step, detail);
+            self.end_entry();
+        }
+    }
+
+    /// par+: rainbow_ai
+    /// Whether the flashbang order under way may still throw a flashbang
+    pub(super) fn flash_may_follow(&self, sim: &Sim) -> bool {
+        self.team.cur.as_ref().is_some_and(|r| {
+            let flash = matches!(r.item.step, Step::GrenadeRoom { grenade: Grenade::Flashbang, .. });
+            let thrown_for_good = r.released.is_some() && (r.retried || r.went_in(sim));
+            flash && self.throw_checked(sim, r) && !thrown_for_good
+        })
+    }
+
+    /// par+: rainbow_ai
+    /// Whether living player `h` is in the held room: by the room he stands in and its floor; where the level has no
+    /// rooms there, past the doorway on its floor
+    fn in_held_room(&self, sim: &Sim, h: usize) -> bool {
+        let Some(door) = self.team.held_door.filter(|_| alive(sim, h)) else { return false };
+        let feet = sim.players[h].player.pos;
+        if (feet[1] - door.centre[1]).abs() > HELD_FLOOR {
+            return false;
+        }
+        let rooms = sim.standing_rooms(feet, None).0;
+        if rooms.is_empty() {
+            return door.depth(feet) > 0.0 && flat(feet, door.centre) < ROOM_HOLD_NEAR;
+        }
+        // Where the doorway parts no rooms, its near side is not in the room
+        let one_room = sim.standing_rooms(door.inside(-HIT_RADIUS), None).0.contains(&self.team.held_room);
+        rooms.contains(&self.team.held_room) && (!one_room || door.depth(feet) > 0.0)
+    }
+
+    /// par+: rainbow_ai
+    /// The points the team's plan has it walk next: where its leader is sent, the leg's point, and
+    /// the waypoints after it up to the first step that is no walking. Only a walk under way looks
+    /// ahead: a team that waits, holds a post or keeps to the player looks at nothing
+    pub(super) fn points_ahead(&self) -> Vec<V3> {
+        let Some(Step::MoveTo { at, .. }) = self.team.current().filter(|_| !self.team.follow) else { return Vec::new() };
+        let mut out = Vec::new();
+        if let Order::Go { point, .. } = self.order {
+            out.push(point);
+        }
+        out.push(*at);
+        for q in &self.team.queue {
+            match q.step {
+                Step::MoveTo { at, .. } => out.push(at),
+                Step::Mode(_) | Step::Speed(_) => {}
+                _ => break,
+            }
+        }
+        out
+    }
+
     /// Put an order at the head of the queue, as the original does: the step under way goes back
     /// behind it to start again, and the plan carries on after
     pub fn push_front(&mut self, step: Step) {
         if let Some(r) = self.team.cur.take() {
-            self.team.queue.push_front(r.item);
+            self.team.queue.push_front(r.into_item());
         }
         self.scripts.clear();
-        self.team.queue.push_front(Queued { step, order: true });
+        self.team.queue.push_front(Queued { step, order: true, search: false });
         self.team.held.clear();
         // The order takes the squad off whatever it was told to do before
         if self.order != Order::Hold && !self.team.owns_order {
@@ -1314,9 +2238,11 @@ impl Squad {
         self.members.iter().map(|m| m.slot).filter(|&s| alive(sim, s)).collect()
     }
 
-    /// The gait the leader is made to keep when it is moving on the executor's orders
-    pub(super) fn forced_gait(&self) -> Option<Gait> {
-        ((self.team.owns_order || self.team.search.is_some()) && matches!(self.order, Order::Go { .. })).then(|| gait_of(self.team.mode, self.team.speed))
+    /// Whether the leader is made to run and to crouch when he is moving on the executor's orders, by his team's
+    /// mode and speed
+    pub(super) fn forced_gait(&self) -> Option<(bool, bool)> {
+        ((self.team.owns_order || self.team.search.is_some()) && matches!(self.order, Order::Go { .. }))
+            .then(|| crate::sim::original_ai::gait_original(self.team.mode, self.team.speed))
     }
 
     pub(super) fn note_team(&mut self, sim: &Sim, step: impl Into<String>, what: &'static str, detail: impl Into<String>) {
@@ -1345,8 +2271,11 @@ impl Squad {
         // the player to): the words are of the step at the front of the queue
         let at_step = self.team.cur.as_ref().map(|r| &r.item.step).or_else(|| self.team.queue.front().map(|q| &q.step));
         let caption = self.team_caption(at_step);
+        // As the step's own words are shown
+        let busy = self.team.search.is_some() || self.team.regroup.is_some() || self.team.cur.as_ref().is_some_and(|r| r.leg_door.is_some());
+        let hold = at_step.filter(|_| !busy).and_then(|s| self.team.hold_word(s, sim.time));
         let at = self.up(sim).first().map(|&s| sim.players[s].player.pos);
-        TeamLine { number: self.team.number, player: human.is_some(), up, total, step, action, caption, mode: self.team.mode, speed: self.team.speed, left: self.team.queue.len(), at }
+        TeamLine { number: self.team.number, player: human.is_some(), up, total, step, action, caption, hold, mode: self.team.mode, speed: self.team.speed, left: self.team.queue.len(), at }
     }
 
     /// Whether the team is walking on an order of its own that is not a plan step (the player's
@@ -1362,13 +2291,19 @@ impl Squad {
         if self.team.search.is_some() {
             return Some((SEARCHING_KEY, None));
         }
+        if self.team.regroup.is_some() {
+            return Some((STACKING_KEY, None));
+        }
+        if let Some(d) = self.team.cur.as_ref().and_then(|r| r.leg_door) {
+            return Some((if d.gathered { OPENING_KEY } else { STACKING_KEY }, None));
+        }
         if at_step.is_none() && self.walking() {
             return caption_for(Some(&Step::Speed(self.team.speed)), true, self.team.mode);
         }
         caption_for(at_step, self.team.queue.is_empty(), self.team.mode)
     }
 
-    fn describe(&self, _sim: &Sim, out: bool) -> (String, String) {
+    fn describe(&self, sim: &Sim, out: bool) -> (String, String) {
         let assault = || match self.team.mode {
             RoeMode::Engage => "ASSAULTING",
             RoeMode::SilentEngage => "INFILTRATING",
@@ -1387,7 +2322,7 @@ impl Squad {
                 let name = step_name(&r.item.step).to_string();
                 let word = match &r.item.step {
                     Step::MoveTo { .. } => assault().to_string(),
-                    Step::WaitFor { code } => format!("WAIT-{}", ["A", "B", "C", "D"].get(*code as usize).copied().unwrap_or("?")),
+                    Step::WaitFor { code } => self.team.hold_word(&r.item.step, sim.time).unwrap_or_else(|| format!("WAIT-{}", ["A", "B", "C", "D"].get(*code as usize).copied().unwrap_or("?"))),
                     Step::Cover { .. } => "COVERING".to_string(),
                     Step::Defend { .. } => "DEFENDING".to_string(),
                     Step::Snipe { .. } => "SNIPING".to_string(),
@@ -1411,11 +2346,8 @@ impl Squad {
     pub fn team_lines(&self, sim: &Sim, human: usize) -> Vec<TeamLine> {
         // Watching, the team of the man watched is the first line, as the player's own is in play
         if let Some(at) = self.watched_at(human) {
-            let mut own = self.others[at].line(sim, None);
-            own.player = true;
-            let mut out = vec![own];
-            out.extend(self.others.iter().enumerate().filter(|(k, _)| *k != at).map(|(_, t)| t.line(sim, None)));
-            return out;
+            let line = |k: usize| TeamLine { player: k == at, ..self.others[k].line(sim, self.others[k].led) };
+            return std::iter::once(at).chain((0..self.others.len()).filter(|&k| k != at)).map(line).collect();
         }
         let mut out = vec![self.line(sim, Some(human))];
         out.extend(self.others.iter().map(|t| t.line(sim, None)));
@@ -1434,26 +2366,64 @@ impl Squad {
     /// team.
     pub(super) fn run_team(&mut self, sim: &mut Sim, human: Option<usize>, codes: [f32; 4]) {
         self.scripts.clear();
+        self.go_straight = None;
         self.spots.clear();
+        self.throw_smoke(sim);
+        self.halt_spots(sim);
         let up = self.up(sim);
         // The player leads the team: its plan goes on as he walks it, whatever the team does (it has
         // fallen, holds, or runs an order of his), but for a step of the plan's own under way
         if let (Some(h), true, false) = (human, self.team.follow, self.team.cur.as_ref().is_some_and(|r| !r.item.order)) {
             let feet = sim.players[h].player.pos;
-            let handed = self.team.player_cursor(feet, &codes, sim.time, sim.plan_execution);
+            if sim.plan_execution {
+                self.team.count_walk(sim.time, h, feet);
+            }
+            let chain: Vec<usize> = std::iter::once(h).chain(up.iter().copied()).collect();
+            let gathered = self.team.regroup.is_some() && self.regroup_gathered(sim, &chain);
+            let look_in = REGROUP_LOOK_FIRST.0 + (REGROUP_LOOK_FIRST.1 - REGROUP_LOOK_FIRST.0) * look_draw(self.seed, sim, 0, 0x7e60_0001);
+            let handed = self.team.player_cursor_with(feet, &codes, sim.time, sim.plan_execution, gathered, look_in);
             if !up.is_empty() {
                 handed.into_iter().rev().for_each(|step| self.push_front(step));
+            }
+        }
+        // A grenade wound up for a step that is held or gone is put away, never let go; the step starts over
+        if let Some(slot) = self.team.winding {
+            if self.order == Order::Hold || self.team.cur.as_ref().is_none_or(|r| r.winding != Some(slot)) {
+                sim.disarm_entry(&[slot], &[]);
+                self.team.winding = None;
+                if let Some(r) = self.team.cur.as_mut().filter(|r| r.winding == Some(slot)) {
+                    r.start_over(sim.time);
+                }
             }
         }
         if up.is_empty() {
             return;
         }
+        if sim.original_brain && self.team.search.is_none() {
+            let chain: Vec<usize> = human.into_iter().chain(up.iter().copied()).collect();
+            self.followers_open_doors(sim, &chain);
+        }
+        self.back_off_followers(sim, &up);
         // Held in place, nothing goes on
         if self.order == Order::Hold {
+            // A post's own rules run on. Nobody walks while held: only a man already on his spot keeps it
+            let had = self.spots.len();
+            if let Some(h) = human {
+                self.man_players_post(sim, h, &up);
+            }
+            self.held_post(sim, &up, &codes);
+            let new = self.spots.split_off(had);
+            self.spots.extend(new.into_iter().filter(|s| flat(sim.players[s.slot].player.pos, s.at) <= SNIPE_PLACED));
             return;
         }
         // A team that is searching runs no plan and sends itself nowhere: its search gives the
         // orders, and a step of its own begins only when the search itself puts one in front
+        // A plan's search ends on its go code, its time, its quiet or its meeting point
+        if let Some((code, began, set_out)) = self.team.search.as_ref().and_then(|s| Some((s.until.filter(|&c| c != -1)?, s.began, s.set_out))) {
+            if self.team.may_go(&codes, code, sim.time, began, set_out, sim.plan_execution) {
+                self.finish_search(sim, "trigger", false, false);
+            }
+        }
         if (self.team.search.is_some() || self.team.search_hold) && self.team.cur.is_none() && !self.team.queue.front().is_some_and(|q| q.order) {
             return;
         }
@@ -1472,13 +2442,21 @@ impl Squad {
         }
         // The room just cleared is held until the player comes near it, or something else is to be done
         if !self.team.held.is_empty() {
-            let near = human.is_some_and(|h| flat(sim.players[h].player.pos, self.team.held_at) < ROOM_HOLD_NEAR);
+            let near = match self.team.held_door {
+                // With no player to wait for there is nothing to hold a breached room for
+                Some(_) => human.is_none_or(|h| self.in_held_room(sim, h)),
+                None => human.is_some_and(|h| flat(sim.players[h].player.pos, self.team.held_at) < ROOM_HOLD_NEAR),
+            };
             if near || self.team.cur.is_some() || self.team.queue.front().is_some_and(|q| q.order || !self.team.follow) {
                 self.team.held.clear();
             } else {
                 let held: Vec<Spot> = self.team.held.iter().filter(|s| alive(sim, s.slot)).copied().collect();
                 self.spots.extend(held);
             }
+        }
+        match human {
+            Some(h) => self.man_players_post(sim, h, &up),
+            None => self.team.at_post = None,
         }
         for _ in 0..64 {
             if self.team.cur.is_none() {
@@ -1497,15 +2475,42 @@ impl Squad {
             let step = r.item.step.clone();
             match self.advance_with_clear(sim, &up, &codes, &mut r, human.is_none()) {
                 Flow::Running => {
+                    self.team.winding = r.winding;
                     self.team.cur = Some(r);
                     self.team.event_point = None;
                     break;
                 }
                 Flow::Done(what, detail) => {
+                    // So is one the step ends with
+                    if let Some(slot) = r.winding {
+                        sim.disarm_entry(&[slot], &[]);
+                    }
+                    self.team.winding = None;
                     self.team.finished += 1;
                     // The next wait is one the team sets out for from here
                     if matches!(step, Step::WaitFor { .. } | Step::Cover { .. } | Step::Defend { .. } | Step::Snipe { .. } | Step::GrenadeRoom { .. } | Step::BreachDoor { .. }) {
-                        self.team.set_out = None;
+                        (self.team.set_out, self.team.held_from) = (None, None);
+                    }
+                    self.team.player_sent = false;
+                    // Par+: the rainbow_ai setting. A grenade order that came to nothing is said once on the radio, by a
+                    // man on his feet, and the log says which doorway, how it stands and what comes next
+                    let nothing = what == "skipped" || detail.contains("enters without");
+                    let mut detail = detail;
+                    if self.ai == RainbowAi::Elite && nothing && matches!(step, Step::GrenadeRoom { .. }) && !r.item.search {
+                        if let Some(s) = r.thrower.filter(|&s| up.contains(&s) && alive(sim, s)).or_else(|| up.iter().copied().find(|&s| alive(sim, s))) {
+                            self.say_cant(sim.time, s);
+                        }
+                        if let Some(d) = r.doorway {
+                            let shut = !r.doors.is_empty() && r.doors.iter().all(|&i| crate::door::counts_shut(&sim.door_states[i]) && !sim.door_states[i].opening);
+                            let names: Vec<&str> = r.doors.iter().map(|&i| sim.doors[i].name.as_str()).collect();
+                            let (how, next) = if shut { ("shut", "the team follows again") } else { ("open", "the team goes in carefully") };
+                            detail = format!("{detail} (doorway {names:?} at {:?}, {how}: {next})", d.centre.map(|v| v.round()));
+                        }
+                    }
+                    if self.ai == RainbowAi::Elite && what == "skipped" && r.item.order && !r.item.search {
+                        if let Some(why) = called_off_words(&step, &detail) {
+                            also_tell(&mut self.called_off, why);
+                        }
                     }
                     self.say(sim, what, &step, detail);
                     self.scripts.clear();
@@ -1513,13 +2518,16 @@ impl Squad {
                     // Ours, a setting: after a room order of the player's that was carried out, the
                     // team goes into the room (the original's step ends here)
                     if let (true, true, "done", Some(d)) = (r.item.order, self.room_entry_on(), what, r.doorway) {
-                        if matches!(step, Step::GrenadeRoom { .. } | Step::BreachDoor { .. }) {
+                        // A plan's own clear of that room may be next
+                        let cleared = self.team.queue.front().is_some_and(|q| matches!(Extra::of(&q.step), Some(Extra::Clear { .. })));
+                        if !cleared && matches!(step, Step::GrenadeRoom { .. } | Step::BreachDoor { .. }) {
                             let at = d.inside(room::CLEAR_REACH);
-                            self.team.queue.push_front(Queued { step: Step::ClearRoom { at }, order: true });
+                            self.team.queue.push_front(Queued { step: Step::ClearRoom { at }, order: true, search: r.item.search });
                         }
                     }
                     // and holds it till the player comes, rather than walk back out to them
                     if let (true, Some(_), Step::ClearRoom { at }) = (r.item.order, human, &step) {
+                        self.team.held_door = None;
                         self.team.held = r.spots.clone();
                         self.team.held_at = *at;
                         self.spots.extend(r.spots.iter().copied());
@@ -1544,48 +2552,480 @@ impl Squad {
     }
 
     /// A plan's MoveTo leg as the original walks it: the point is reached within `LEG_REACHED`, or passed
-    /// (`leg_arrived`); near it, with a MoveTo next whose way from the point is clear, the corner is cut
+    /// (`leg_arrived`); a point by a wall is moved off it (`off_the_walls`); one with no MoveTo to walk on to is done
+    /// within a body's radius and `LEG_REACHED` more; near it, with a MoveTo next whose way from the point is clear, the corner is cut
     /// (`corner_cut`), the leader steering at a point along that way when the floor is there and his own way to it is
-    /// clear; a point with no way to it is dropped; no clock gives a leg up
-    fn plan_leg(&mut self, sim: &Sim, up: &[usize], r: &mut Running, goal: V3) -> Flow {
+    /// clear; where that way is blocked the point is done, and the way round to the next one (`way_round`) is walked in its
+    /// place, or the point is dropped when there is none; a point with no way to it is dropped; no clock gives a leg up.
+    /// `at`: the point as its file has it; `moves_on`: the step after the point is the team's next (else the point is the
+    /// walk to a post)
+    fn plan_leg(&mut self, sim: &mut Sim, up: &[usize], r: &mut Running, at: V3, moves_on: bool) -> Flow {
+        if moves_on && let Some((_, points)) = self.team.way_on.take().filter(|(to, _)| *to == at) {
+            r.round = points;
+        }
+        let flow = self.walk_leg(sim, up, r, at, moves_on);
+        // A point of the way round is done with: on to the one after it, and to the plan's own at last
+        if matches!(flow, Flow::Done(..)) && r.round.pop_front().is_some() {
+            (r.node, r.goal, r.routed, r.stepped_off) = (None, None, None, None);
+            return Flow::Running;
+        }
+        flow
+    }
+
+    /// `plan_leg`'s walk to the point it goes to now: the first of the way round while there is one, else the plan's
+    fn walk_leg(&mut self, sim: &mut Sim, up: &[usize], r: &mut Running, at: V3, moves_on: bool) -> Flow {
+        if self.team.regroup.is_some() {
+            return self.regroup_wait(sim, up);
+        }
+        // On the run to a place to reload, he is off his plan
+        if self.members.iter().any(|m| m.slot == up[0] && m.takes_refuge()) {
+            return Flow::Running;
+        }
         let lead = &sim.players[up[0]];
         let me = lead.player.pos;
+        // The tick the count freezes the leg itself does not move
+        if self.team.count_walk(sim.time, up[0], me) {
+            r.goal = None;
+            self.hold_here(sim, up, None);
+            return Flow::Running;
+        }
+        let lead = &sim.players[up[0]];
         let view = crate::net::bot::horizontal(dequantize(lead.look.0));
-        if leg_arrived(me, [view[0], view[2]], lead.moved_speed > 0.0, goal) {
+        let mut node = r.node.or_else(|| r.round.front().copied()).unwrap_or_else(|| plan_point(at));
+        if let Some(flow) = self.door_on_leg(sim, up, r, node) {
+            return flow;
+        }
+        // Stopped for a far terrorist he does not walk the leg, and may go out of his line: only a man
+        // who really is at the point has reached it
+        if self.held_by_far_stop() {
+            if flat(me, node) <= LEG_REACHED {
+                self.go_reach = None;
+                return self.reached(sim, "done", String::new());
+            }
+            return Flow::Running;
+        }
+        // Run into a vehicle, he drops the points of his plan inside it, and walks round it by its corners as points of the
+        // way there
+        let lead = &mut sim.players[up[0]];
+        if let Some(car) = lead.vehicle_met.take_if(|_| lead.door_met.is_none()) {
+            if (moves_on || !r.round.is_empty()) && sim.in_vehicle(car, node) {
+                self.go_reach = None;
+                return self.reached(sim, "skipped", "in a vehicle".to_string());
+            }
+            let corners = crate::sim::vehicle::corners_round(&sim.world.blockers, sim.sht.as_ref(), car, me, node);
+            if !corners.is_empty() {
+                // Met again and again on the way round: from here afresh
+                if r.round.len() > MOST_ROUND {
+                    r.round.clear();
+                }
+                for c in corners.into_iter().rev() {
+                    r.round.push_front(c);
+                }
+                (r.node, r.goal, r.routed, r.stepped_off) = (None, None, None, None);
+                return Flow::Running;
+            }
+        }
+        // Stuck on a way the grid has and the level's file has not, he has none: the point is dropped, and each one after it with no
+        // way in the file either, until he has come away from there
+        if let Some(spot) = self.members.first().and_then(|m| m.walled) {
+            if flat(spot, me) > PUT_BACK_HOP {
+                self.members[0].walled = None;
+            } else if sim.sht.as_ref().is_some_and(|sht| crate::sim::area_path::find(sht, me, node).is_none()) {
+                self.members[0].give_up_way();
+                self.go_reach = None;
+                return self.reached(sim, "skipped", "no way to the point".to_string());
+            }
+        }
+        // Nearer a wall than a body can stand he first walks out to where one fits, or on the way he looks when none does
+        let out = match off_the_walls(sim, me) {
+            Some(q) if flat(q, me) > WALL_SLACK => Some(q),
+            Some(_) => None,
+            None => Some([me[0] + view[0] * LEG_PASSED, me[1], me[2] + view[2] * LEG_PASSED]),
+        };
+        if let Some(q) = out {
+            self.go_reach = Some(0.0);
+            self.go_straight = Some(false);
+            self.front = yaw_of(sub(q, me));
+            self.order = Order::Go { point: q, reached: false };
+            return Flow::Running;
+        }
+        let lead = &sim.players[up[0]];
+        if leg_arrived(me, [view[0], view[2]], lead.moved_speed > 0.0, node) {
             self.go_reach = None;
-            return Flow::Done("done", String::new());
+            return self.reached(sim, "done", String::new());
         }
         if self.members.first().is_some_and(|m| m.no_way()) {
+            // By the end of a wall he sees no way anywhere: he steps on as he faces until he does, and looks again
+            let blind = sim.sht.as_ref().is_some_and(|sht| crate::sim::area_path::blind(sht, me));
+            // Held by fire he does not walk: the time to walk out does not run
+            if self.held_by_fire() {
+                if let Some(since) = r.stepped_off.as_mut().filter(|s| s.is_finite()) {
+                    *since = sim.time;
+                }
+                return Flow::Running;
+            }
+            let first = r.stepped_off.is_none();
+            let since = *r.stepped_off.get_or_insert(sim.time);
+            if blind && sim.time - since < STEP_OFF_LIMIT {
+                self.go_reach = Some(0.0);
+                self.go_straight = Some(false);
+                self.order = Order::Go { point: [me[0] + view[0] * LEG_PASSED, me[1], me[2] + view[2] * LEG_PASSED], reached: false };
+                return Flow::Running;
+            }
+            self.members[0].give_up_way();
+            if !first && !blind && since > f32::NEG_INFINITY {
+                r.stepped_off = Some(f32::NEG_INFINITY);
+                return Flow::Running;
+            }
             self.go_reach = None;
-            return Flow::Done("skipped", "no way to the point".to_string());
+            return self.reached(sim, "skipped", "no way to the point".to_string());
         }
-        let next = match self.team.queue.front() {
-            Some(Queued { step: Step::MoveTo { at, .. }, order: false }) => floor_of(sim, *at),
+        // (a frozen count has the wait after this point: the point after it is not the next step)
+        let counted = moves_on && self.team.cautious_walked >= 0.0;
+        let after = match self.team.queue.front() {
+            Some(Queued { step: Step::MoveTo { at, .. }, order: false, .. }) if counted && r.round.is_empty() => Some(*at),
             _ => None,
         };
-        let mut steer = goal;
+        let on_round = (counted && !r.round.is_empty()).then(|| r.round.get(1).copied().unwrap_or_else(|| plan_point(at)));
+        let next = on_round.or_else(|| after.map(plan_point)).filter(|_| length(sub(me, node)) <= ROUTE_AHEAD);
+        if next.is_some_and(|n| length(sub(n, node)) < 1e-3) {
+            self.go_reach = None;
+            return self.reached(sim, "done", String::new());
+        }
+        // A point nearer a wall than a body can stand is moved off it, and stays so; one the walls' pushes leave no room
+        // at is passed over
+        let Some(moved) = off_the_walls(sim, node) else {
+            self.go_reach = None;
+            return self.reached(sim, "skipped", "no room for a body at the point".to_string());
+        };
+        node = moved;
+        if next.is_none() && flat(me, node) <= LEG_NEAR {
+            self.go_reach = None;
+            return self.reached(sim, "done", String::new());
+        }
         if let Some(next) = next {
-            let clear = |a: V3, b: V3| sim.sht.as_ref().is_none_or(|sht| crate::sim::sweep::sweep_with_radius(sht, a, b, 0.9 * LEG_PASSED) != crate::sim::sweep::Sweep::Blocked);
-            match corner_cut(me, goal, next) {
-                Cut::Next if flat(next, goal) < 1e-3 || clear(goal, next) => {
-                    self.go_reach = None;
-                    return Flow::Done("done", "the corner cut".to_string());
+            let Some(next) = off_the_walls(sim, next) else {
+                if r.round.len() > 1 {
+                    r.round.remove(1);
+                } else if r.round.pop_front().is_none() {
+                    self.team.queue.pop_front();
                 }
-                Cut::Carrot(c) if clear(goal, next) => {
-                    if let Some(c) = floor_of(sim, c).filter(|c| clear(me, *c)) {
-                        r.goal = Some(c);
-                        steer = c;
+                return Flow::Running;
+            };
+            let clear = |a: V3, b: V3| leg_way(sim, a, b).is_some();
+            if let Some(after) = after && !clear(node, next) {
+                match way_round(sim, node, next) {
+                    Round::Way(points) => {
+                        self.team.way_on = Some((after, points));
+                        self.go_reach = None;
+                        return self.reached(sim, "done", "the way round to the next point".to_string());
+                    }
+                    Round::None => {
+                        self.go_reach = None;
+                        return self.reached(sim, "skipped", "no way on from the point to the next".to_string());
+                    }
+                    Round::Ladder => {}
+                }
+            }
+            match corner_cut(me, node, next) {
+                Cut::Next if clear(node, next) && clear(me, next) => {
+                    self.go_reach = None;
+                    return self.reached(sim, "done", "the corner cut".to_string());
+                }
+                Cut::Carrot(c) if clear(node, next) => {
+                    if let Some(c) = off_the_walls(sim, c).and_then(|c| on_the_way_up(sim, me, c)).filter(|c| clear(me, *c)) {
+                        node = c;
                     }
                 }
                 _ => {}
             }
         }
+        r.node = Some(node);
+        let Some(steer) = floor_of(sim, node) else {
+            self.go_reach = None;
+            return self.reached(sim, "skipped", "no floor at the point".to_string());
+        };
+        r.goal = Some(steer);
         self.go_reach = Some(LEG_REACHED);
+        self.go_straight = sim.sht.as_ref().filter(|_| r.routed != Some(steer)).and_then(|_| leg_way(sim, me, steer));
+        r.routed = self.go_straight.is_none().then_some(steer);
         if !matches!(self.order, Order::Go { point, reached: false } if point == steer) {
             self.front = yaw_of(sub(steer, me));
             self.order = Order::Go { point: steer, reached: false };
         }
         Flow::Running
+    }
+
+    /// The door, shut or its leaf on the way, the leader's walk ran into on a plan leg to `node`. A point in the room he stands in is dropped and the
+    /// door left shut; for any other he waits where he is until his men are with him, and opens it (at assault and blitz a
+    /// locked one is shot open, by one who has a shotgun). None when no door is met, or the one met is open
+    fn door_on_leg(&mut self, sim: &mut Sim, up: &[usize], r: &mut Running, node: V3) -> Option<Flow> {
+        let lead = up[0];
+        if r.leg_door.is_none() {
+            let door = sim.players[lead].door_met.filter(|&k| door_is_shut(sim, k) || door_is_moving(sim, k))?;
+            if room_at(sim, sim.players[lead].player.pos).is_some_and(|here| room_at(sim, node) == Some(here)) {
+                // (the run into the door is spent: the next point is dropped only if he runs into it again)
+                sim.players[lead].door_met = None;
+                self.go_reach = None;
+                return Some(self.reached(sim, "done", format!("door {} left shut: the point is on this side", sim.doors[door].name)));
+            }
+            let u = look_draw(self.seed, sim, lead, 0x7e60_0003);
+            r.shot_began = None;
+            r.leg_door = Some(LegDoor { door, gathered: false, since: 0.0, look_at: sim.time + REGROUP_LOOK_FIRST.0 + (REGROUP_LOOK_FIRST.1 - REGROUP_LOOK_FIRST.0) * u, shot: false });
+        }
+        let mut d = r.leg_door?;
+        if sim.door_states[d.door].open >= 1.0 {
+            r.leg_door = None;
+            r.doors.clear();
+            return None;
+        }
+        let c = sim.doors[d.door].center(0.0);
+        self.hold_here(sim, up, None);
+        if !d.gathered {
+            d.gathered = self.regroup_gathered(sim, up);
+            if !d.gathered {
+                d.look_at = self.look_round(sim, lead, d.look_at, REGROUP_LOOK_EVERY);
+            }
+            d.since = sim.time;
+            r.leg_door = Some(d);
+            return Some(Flow::Running);
+        }
+        let locked = sim.locked_doors && sim.gadgets.locked.contains(&d.door);
+        // Ours: a door that does not get open is not waited at for ever (one that is locked is picked or shot open)
+        if !locked && sim.time - d.since > OPEN_LIMIT + ELITE_OPEN_EXTRA {
+            r.leg_door = None;
+            sim.players[lead].door_met = None;
+            self.go_reach = None;
+            return Some(self.reached(sim, "skipped", format!("door {} did not open in {:.0} s", sim.doors[d.door].name, OPEN_LIMIT + ELITE_OPEN_EXTRA)));
+        }
+        // One held part open (an Elite team's crack) goes nowhere by itself: he presses it as he does a shut one
+        if !door_is_shut(sim, d.door) && !door_is_held(sim, d.door) {
+            // It moves: he waits for it, and steps back while he holds its leaf up
+            self.back_off_leaf(sim, lead, d.door);
+            return Some(Flow::Running);
+        }
+        if locked && !d.shot && self.team.mode == RoeMode::Engage && self.team.speed == RoeSpeed::Blitz
+            && let (Some(shooter), Some((way, _))) = (lock_shooter(sim, up), doorway_near(sim, c, sim.players[lead].player.pos))
+        {
+            r.doors = vec![d.door];
+            if let Flow::Done(..) = self.shoot_lock(sim, r, way, shooter) {
+                d.shot = true;
+                r.leg_door = Some(d);
+            }
+            return Some(Flow::Running);
+        }
+        if sim.locked_doors && sim.gadgets.jammed.contains(&d.door) {
+            r.leg_door = None;
+            self.go_reach = None;
+            return Some(self.reached(sim, "skipped", format!("door {} is jammed", sim.doors[d.door].name)));
+        }
+        // An Elite man's own moves may have taken him out of reach of the door while his men gathered: he walks on, and runs into it again
+        if self.ai != RainbowAi::Original {
+            let eye = sim.eye(lead);
+            let to = sub(c, eye);
+            let away = length(to).max(1.0);
+            if sim.door_looked_at(eye, to.map(|v| v / away)) != Some(d.door) {
+                r.leg_door = None;
+                sim.players[lead].door_met = None;
+                return None;
+            }
+        }
+        self.press_door(sim, lead, d.door);
+        Some(Flow::Running)
+    }
+
+    /// Whether the man `slot` has a terrorist to fight
+    fn has_threat(&self, slot: usize) -> bool {
+        self.members.iter().any(|m| m.slot == slot && m.target.is_some())
+    }
+
+    /// The man `slot` turns to a door and works it with the use key
+    fn press_door(&mut self, sim: &Sim, slot: usize, door: usize) {
+        // A lock is not worked through a fight
+        if sim.locked_doors && sim.gadgets.locked.contains(&door) && self.has_threat(slot) {
+            return;
+        }
+        let to = sub(sim.doors[door].center(0.0), sim.eye(slot));
+        let ahead = !sim.players[slot].use_holding && !key_reaches(sim, slot, door);
+        let use_key = !ahead && (sim.players[slot].use_holding || !sim.players[slot].was_use);
+        self.scripts.push(Script { slot, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key, back: false, ahead, as_he_is: false, lean: 0, keep_pace: false });
+    }
+
+    /// A man who holds up the leaf of a door on its way turns to the door's middle and walks backward off it
+    fn back_off_leaf(&mut self, sim: &Sim, slot: usize, door: usize) {
+        if sim.holds_leaf(door, slot) {
+            let to = sub(sim.doors[door].center(sim.door_states[door].open), sim.eye(slot));
+            self.scripts.push(Script { slot, yaw: yaw_of(to), pitch: 0.0, grenade: false, fire: false, gun: false, use_key: false, back: true, ahead: false, as_he_is: false, lean: 0, keep_pace: true });
+        }
+    }
+
+    /// The men behind the leader who hold up a leaf they walked into walk back off it
+    fn back_off_followers(&mut self, sim: &Sim, up: &[usize]) {
+        if !sim.double_doors {
+            return;
+        }
+        for &slot in up {
+            if sim.players[slot].ai_played && self.members.iter().any(|m| m.slot == slot && m.target.is_none()) && let Some(door) = sim.players[slot].door_met {
+                self.back_off_leaf(sim, slot, door);
+            }
+        }
+    }
+
+    /// The men behind the leader whose own walk ran into a shut door between them and the man in front open it themselves,
+    /// and nobody gathers for it
+    fn followers_open_doors(&mut self, sim: &Sim, up: &[usize]) {
+        for w in up.windows(2) {
+            let (front, slot) = (w[0], w[1]);
+            if !sim.players[slot].ai_played || !self.members.iter().any(|m| m.slot == slot && m.on_follow && m.target.is_none()) {
+                continue;
+            }
+            let Some(door) = sim.players[slot].door_met.filter(|&k| door_is_shut(sim, k)) else { continue };
+            let at = |s: usize| sim.players[s].player.pos;
+            let one_room = match sim.sht.as_ref() {
+                Some(sht) => sht.area_of(at(slot)).map(|a| a.0) == sht.area_of(at(front)).map(|a| a.0),
+                None => room_at(sim, at(slot)) == room_at(sim, at(front)),
+            };
+            if !one_room {
+                self.press_door(sim, slot, door);
+            }
+        }
+    }
+
+    /// The leg's point is reached: when the count froze on the way the team regroups here first
+    fn reached(&mut self, sim: &Sim, what: &'static str, detail: String) -> Flow {
+        if self.team.cautious_walked >= 0.0 {
+            return Flow::Done(what, detail);
+        }
+        let u = look_draw(self.seed, sim, 0, 0x7e60_0001);
+        self.team.regroup = Some(Regroup { look_at: sim.time + REGROUP_LOOK_FIRST.0 + (REGROUP_LOOK_FIRST.1 - REGROUP_LOOK_FIRST.0) * u });
+        Flow::Running
+    }
+
+    /// Whether the regroup is over: each man behind the leader in `chain` (the leader first), but one handed to another team or
+    /// played by the player, is on the follow step, not in a fight and not on a ladder, and within `REGROUP_CLOSE` across of his spot beside
+    /// the man in front of him or of that man himself; a hostage the same way, beside the man he follows or behind the one in front of it
+    fn regroup_gathered(&self, sim: &Sim, chain: &[usize]) -> bool {
+        self.closed_up(sim, chain, true)
+    }
+
+    /// `regroup_gathered` for the men alone, hostages left out
+    fn men_gathered(&self, sim: &Sim, chain: &[usize]) -> bool {
+        self.closed_up(sim, chain, false)
+    }
+
+    fn closed_up(&self, sim: &Sim, chain: &[usize], hostages: bool) -> bool {
+        self.not_closed_up(sim, chain, hostages, true).is_none()
+    }
+
+    /// The first who keeps the men of `chain` from being closed up, and by what; `fights`: a man in one is not
+    fn not_closed_up(&self, sim: &Sim, chain: &[usize], hostages: bool, fights: bool) -> Option<(Behind, &'static str)> {
+        let level = follow::team_level(self.team.mode, self.team.speed);
+        let member = |s: usize| self.members.iter().find(|m| m.slot == s);
+        let gathered = |p: V3, front: usize, place: usize, hostage: bool| {
+            let f = sim.players[front].player.pos;
+            if flat(p, f) <= REGROUP_CLOSE {
+                return true;
+            }
+            let fm = member(front);
+            let front_side = if place == 1 { 0 } else { fm.map_or(1, |m| m.fol.side) };
+            let yaw = fm.and_then(|m| m.fol.way).unwrap_or_else(|| dequantize(sim.players[front].look.0));
+            let (a, _) = follow::formation_spot(sim, f, yaw, front_side, level, place, hostage, false);
+            flat(p, a) <= REGROUP_CLOSE
+        };
+        for (i, &s) in chain.iter().enumerate().skip(1) {
+            let Some(m) = member(s).filter(|_| sim.players[s].ai_played) else { continue };
+            // An Elite man stands further off the man in front than `REGROUP_CLOSE`: where he stops by his own rule he is there
+            let stands = self.ai != RainbowAi::Original && m.close;
+            let why = if fights && self.busy(sim, s) {
+                "in a fight or on a ladder"
+            } else if !m.on_follow {
+                "not following"
+            } else if !(stands || gathered(sim.players[s].player.pos, chain[i - 1], i, false)) {
+                "too far behind"
+            } else {
+                continue;
+            };
+            return Some((Behind::Man(s), why));
+        }
+        if !hostages {
+            return None;
+        }
+        sim.hostages_following(u32::MAX, chain).into_iter().find(|&(n, whom)| {
+            // In a file it walks behind the one in front of it, a man or another hostage
+            if sim.hostage_lead(n).is_some_and(|lead| flat(sim.npcs[n].pos, lead) <= REGROUP_CLOSE) {
+                return false;
+            }
+            let at = whom.and_then(|w| chain.iter().position(|&c| c == w)).unwrap_or(0);
+            !gathered(sim.npcs[n].pos, chain[at], at + 1, true)
+        }).map(|(n, _)| (Behind::Hostage(n), "too far behind"))
+    }
+
+    /// For the event log only: a leader who has stood `STANDS_TOLD` seconds on his walk to a point says what for, and again
+    /// each `STANDS_AGAIN`
+    fn tell_standing(&mut self, sim: &Sim, up: &[usize], r: &Running) {
+        let (me, now) = (sim.players[up[0]].player.pos, sim.time);
+        let Some((_, since, told)) = self.team.standing.filter(|&(at, ..)| flat(at, me) < super::STUCK_MOVED) else {
+            self.team.standing = Some((me, now, f32::NEG_INFINITY));
+            return;
+        };
+        if now - since < STANDS_TOLD || now - told < STANDS_AGAIN {
+            return;
+        }
+        self.team.standing = Some((me, since, now));
+        let behind = |b: Option<(Behind, &str)>| match b {
+            Some((Behind::Man(s), why)) => format!("p{s} is {why}, at {:?} with {:?}", sim.players[s].player.pos.map(|v| v as i32), self.members.iter().find(|m| m.slot == s).map(|m| (m.on_follow, m.close, m.stuck, m.target))),
+            Some((Behind::Hostage(n), why)) => format!("hostage n{n} is {why}, at {:?}", sim.npcs[n].pos.map(|v| v as i32)),
+            None => "nobody".to_string(),
+        };
+        let lead = self.members.first();
+        let why = if lead.is_some_and(|m| m.takes_refuge()) {
+            "he reloads in cover".to_string()
+        } else if r.entry_clear.is_some() {
+            "the room he came into is being cleared".to_string()
+        } else if self.team.regroup.is_some() {
+            format!("the team closes up: {}", behind(self.not_closed_up(sim, up, true, true)))
+        } else if let Some(d) = &r.leg_door {
+            format!("door {}, gathered {}: {}", d.door, d.gathered, behind(self.not_closed_up(sim, up, true, true)))
+        } else {
+            format!("nothing the team waits for; order {:?}, stuck {:?}, target {:?}", self.order, lead.map(|m| m.stuck), lead.and_then(|m| m.target))
+        };
+        let step = r.item.step.clone();
+        self.say(sim, "info", &step, format!("the leader has stood {:.0} s: {why}", now - since));
+    }
+
+    /// The regroup: the leader stands where he is until the men behind have closed up, and looks round
+    /// while he waits (the motion only: neither body nor view turns)
+    fn regroup_wait(&mut self, sim: &mut Sim, up: &[usize]) -> Flow {
+        if self.regroup_gathered(sim, up) {
+            self.team.regroup = None;
+            self.team.cautious_walked = 0.0;
+            self.go_reach = None;
+            return Flow::Done("done", "regrouped".to_string());
+        }
+        self.hold_here(sim, up, None);
+        let Some(Regroup { look_at }) = self.team.regroup else { return Flow::Running };
+        self.team.regroup = Some(Regroup { look_at: self.look_round(sim, up[0], look_at, REGROUP_LOOK_EVERY) });
+        Flow::Running
+    }
+
+    /// A leader who waits for his men looks round once `look_at` comes; when the next look is
+    fn look_round(&self, sim: &mut Sim, lead: usize, look_at: f32, every: (f32, f32)) -> f32 {
+        let now = sim.time;
+        if now < look_at {
+            return look_at;
+        }
+        let crouched = sim.players[lead].player.crouched;
+        let playing = sim.players[lead].look_around.is_some_and(|t| look_around_seconds(crouched).is_some_and(|len| now - t < len));
+        if !playing {
+            sim.players[lead].look_around = Some(now);
+        }
+        let u = look_draw(self.seed, sim, lead, 0x7e60_0002);
+        now + every.0 + (every.1 - every.0) * u
+    }
+
+    /// Whether this team goes by the original AI's rules of `Sim::fight_on_the_move`: an elite team does not
+    fn fights_as_original(&self, sim: &Sim) -> bool {
+        self.ai != RainbowAi::Elite && sim.original_brain && sim.fight_on_the_move
     }
 
     /// Where to send the leader: the order and the front, once, so that the squad's own
@@ -1597,16 +3037,28 @@ impl Squad {
             r.best_at = now;
             return Leg::Moving;
         }
+        // par+: rainbow_ai
+        // Nor does it give up while an entry on its way stands
+        if self.route_entry_runs() {
+            r.best_at = now;
+        }
         let feet = sim.players[up[0]].player.pos;
         let d = flat(feet, goal);
         if d <= radius && (feet[1] - goal[1]).abs() < 150.0 {
             return Leg::Arrived;
+        }
+        // A leg held by fire is no leg that makes no headway
+        if self.held_by_fire() {
+            r.best_at = now;
         }
         if d < r.best - 40.0 {
             r.best = d;
             r.best_at = now;
         } else if now - r.best_at > LEG_PATIENCE {
             return Leg::Failed;
+        }
+        if self.fights_as_original(sim) {
+            self.go_within = Some((goal, radius));
         }
         if !matches!(self.order, Order::Go { point, reached: false } if point == goal) {
             self.front = yaw_of(sub(goal, feet));
@@ -1623,7 +3075,7 @@ impl Squad {
         if to_point > ROUTE_AHEAD {
             return false;
         }
-        let Some(Queued { step: Step::MoveTo { at: next, .. }, order: false }) = self.team.queue.front() else { return false };
+        let Some(Queued { step: Step::MoveTo { at: next, .. }, order: false, .. }) = self.team.queue.front() else { return false };
         let Some(next) = floor_of(sim, *next) else { return false };
         if !direct_clear(sim, point, next) {
             return false;
@@ -1653,6 +3105,7 @@ impl Squad {
         if ai_led && self.ai == RainbowAi::Original && self.team.search.is_none()
             && matches!(r.item.step, Step::MoveTo { .. })
         {
+            self.tell_standing(sim, up, r);
             let leader = up[0];
             let feet = sim.players[leader].player.pos;
             let before = r.move_from.replace((leader, feet));
@@ -1663,7 +3116,7 @@ impl Squad {
             {
                 let step = Step::ClearRoom { at: feet };
                 self.say(sim, "info", &step, format!("clearing room {room}"));
-                let mut clear = Running::new(Queued { step, order: true }, sim.time);
+                let mut clear = Running::new(Queued { step, order: true, search: false }, sim.time);
                 clear.clear_entry = Some((room, ahead));
                 r.entry_clear = Some(Box::new(clear));
             }
@@ -1699,13 +3152,39 @@ impl Squad {
                 self.team.speed = s;
                 Flow::Done("done", speed_name(s).to_string())
             }
-            Step::Other(line) => Flow::Done("skipped", format!("not understood: {line}")),
+            Step::Other(ref line) => match Extra::of(&step) {
+                Some(Extra::Throw { grenade, at, spot }) => self.throw_spot(sim, up, r, grenade, at, spot),
+                Some(order @ (Extra::Way { .. } | Extra::Clear { .. })) => self.take_door(sim, up, r, order),
+                Some(Extra::Search { code }) => {
+                    let set_out = self.team.set_out.unwrap_or(sim.time);
+                    // A go code already given lets it on at once, as it does a plain wait
+                    if (0..4).contains(&code) && self.team.may_go(codes, code, sim.time, sim.time, set_out, sim.plan_execution) {
+                        return Flow::Done("done", format!("no search: {} was given", code_name(code)));
+                    }
+                    let said = self.begin_search(sim, false);
+                    match self.team.search.as_mut() {
+                        Some(run) => {
+                            (run.until, run.set_out) = (Some(code), set_out);
+                            Flow::Done("done", "searches from here".to_string())
+                        }
+                        // With no search the point's wait stands as it is
+                        None if code != -1 => {
+                            self.say(sim, "info", &step, said);
+                            r.becomes(Step::WaitFor { code });
+                            Flow::Running
+                        }
+                        None => Flow::Done("skipped", said.to_string()),
+                    }
+                }
+                None => Flow::Done("skipped", format!("not understood: {line}")),
+            },
             Step::MoveTo { at, .. } => {
                 let Some(goal) = r.goal.or_else(|| floor_of(sim, at)) else { return Flow::Done("skipped", "no floor at the point".to_string()) };
                 r.goal = Some(goal);
                 if sim.plan_execution && !r.item.order {
-                    return self.plan_leg(sim, up, r, goal);
+                    return self.plan_leg(sim, up, r, at, true);
                 }
+                self.team.regroup = None;
                 self.go_reach = None;
                 match if !r.item.order && self.passed_move_point(sim, up[0], goal) { Leg::Arrived } else { self.go_to(sim, up, r, goal, LEG_ARRIVE) } {
                     Leg::Moving => Flow::Running,
@@ -1714,7 +3193,8 @@ impl Squad {
                 }
             }
             Step::WaitFor { code } => {
-                if !(0..4).contains(&code) {
+                let held = crate::plan::holds::Hold::of(code).is_some();
+                if !held && !(0..4).contains(&code) {
                     // The plans put `WaitFor -1` before a manipulation, and name no code: as the
                     // original has it the team goes on at once (it is not held)
                     return if sim.plan_execution {
@@ -1725,8 +3205,13 @@ impl Squad {
                 }
                 let since = *r.arrived.get_or_insert(now);
                 self.hold_here(sim, up, None);
-                if Self::released(codes, code, now, since, self.team.set_out.unwrap_or(since), sim.plan_execution) {
-                    Flow::Done("done", code_name(code).to_string())
+                if self.team.may_go(codes, code, now, since, self.team.set_out.unwrap_or(since), sim.plan_execution) {
+                    // The man whose wait it is may answer the go code, when the radio is quiet. One a person plays says nothing
+                    let (chance, third) = radio_draws(now, up[0]);
+                    if let Some(kind) = go_answer(self.team.mode, self.team.speed, chance, third).filter(|_| !held && sim.players[up[0]].ai_played) {
+                        self.said.push(super::Said { line: Line::Kind(kind), speaker: up[0], roll: up[0] as u32, then: None, due: 0.0, idle: true });
+                    }
+                    Flow::Done("done", if held { "its wait is over".to_string() } else { code_name(code).to_string() })
                 } else {
                     Flow::Running
                 }
@@ -1751,8 +3236,22 @@ impl Squad {
     /// Cover, defend and snipe: go to the post, and hold it until a go code releases it, or a
     /// while if none is named
     #[allow(clippy::too_many_arguments)]
-    fn post(&mut self, sim: &Sim, up: &[usize], codes: &[f32; 4], r: &mut Running, at: V3, watch: Option<V3>, code: i32) -> Flow {
+    fn post(&mut self, sim: &mut Sim, up: &[usize], codes: &[f32; 4], r: &mut Running, at: V3, watch: Option<V3>, code: i32) -> Flow {
         let now = sim.time;
+        let planned = sim.plan_execution && !r.item.order;
+        if r.stage == Stage::Go && planned {
+            if r.node.is_none() && floor_of(sim, at).is_none() {
+                return Flow::Done("skipped", "no floor at the post".to_string());
+            }
+            // The walk to the post is a leg of the plan; however it ends, he is at his post
+            match self.plan_leg(sim, up, r, at, false) {
+                Flow::Running => return Flow::Running,
+                Flow::Done(..) => {
+                    r.stage = Stage::Post;
+                    r.arrived = Some(now);
+                }
+            }
+        }
         if r.stage == Stage::Go {
             let Some(goal) = r.goal.or_else(|| floor_of(sim, at)) else { return Flow::Done("skipped", "no floor at the post".to_string()) };
             r.goal = Some(goal);
@@ -1766,41 +3265,190 @@ impl Squad {
             }
         }
         self.hold_here(sim, up, watch);
-        // An order's post is only held, but a "snipe here" (`snipe_anywhere`) covers what he sees as a plan's Snipe does
-        let snipe_here = r.item.order && self.snipe_anywhere && matches!(r.item.step, Step::Snipe { at, target, .. } if flat(at, target) <= SNIPE_NO_AIM);
-        if !r.item.order || snipe_here {
-            match (r.item.step.clone(), watch) {
-                (Step::Snipe { .. }, Some(aim)) => {
-                    if !r.handed {
-                        self.hand_out_snipe(sim, up, r, at, aim);
-                    }
-                    self.step_snipe(sim, up, r);
-                }
-                _ => {
-                    if !r.handed {
-                        self.hand_out_post(sim, up, r, at, watch);
-                    }
-                    self.keep_spots(sim, r);
-                }
-            }
-        } else {
-            self.keep_spots(sim, r);
-        }
+        // A plan's post holds no time of its own: its go code comes (at once when it names none, else when the code is
+        // in its window) and the step ends the tick after
+        let ended = r.came.is_some_and(|t| now > t) && !r.item.order;
+        self.post_runs(sim, up, codes, r, at, watch, code);
         let held = now - r.arrived.unwrap_or(now);
         let since = r.arrived.unwrap_or(now);
         if r.item.order {
             let released = codes.iter().any(|&c| c >= since) || held >= ORDER_POST;
             return if released { Flow::Done("done", format!("held {held:.0} s")) } else { Flow::Running };
         }
-        // A plan's post holds no time of its own: its go code comes (at once when it names none,
-        // else when the code is in its window) and the step ends the tick after
-        if r.came.is_some_and(|t| now > t) {
-            return Flow::Done("done", format!("held {held:.0} s"));
-        }
-        if r.came.is_none() && Self::released(codes, code, now, since, self.team.set_out.unwrap_or(since), sim.plan_execution) {
-            r.came = Some(now);
+        if ended {
+            let over = match r.item.step {
+                // A Snipe is over once its copies are dropped
+                Step::Snipe { .. } => r.snipe.is_none(),
+                _ => self.post_over(sim, up),
+            };
+            if !planned || !r.handed || over {
+                return Flow::Done("done", format!("held {held:.0} s"));
+            }
         }
         Flow::Running
+    }
+
+    /// What runs at a post once the team is there, held or not: the go code of a plan's post is noted, a plan's post
+    /// gives its spots, and on his spot a man looks about
+    #[allow(clippy::too_many_arguments)]
+    fn post_runs(&mut self, sim: &mut Sim, up: &[usize], codes: &[f32; 4], r: &mut Running, at: V3, watch: Option<V3>, code: i32) {
+        self.note_code(sim, codes, r, code);
+        // An order's post is only held, but a "snipe here" (`snipe_anywhere`) covers what he sees as a plan's Snipe does
+        let snipe_here = r.item.order && self.snipe_anywhere && matches!(r.item.step, Step::Snipe { at, target, .. } if flat(at, target) <= SNIPE_NO_AIM);
+        if !r.item.order || snipe_here {
+            self.man_post(sim, up, r, at, watch);
+        } else {
+            self.keep_spots(sim, r);
+            if !matches!(r.item.step, Step::Snipe { .. }) {
+                self.look_about(sim, up, r);
+            }
+        }
+    }
+
+    /// A team held in place walks nowhere, and the post it has come to runs on
+    fn held_post(&mut self, sim: &mut Sim, up: &[usize], codes: &[f32; 4]) {
+        let Some(mut r) = self.team.cur.take() else { return };
+        let post = match r.item.step {
+            Step::Cover { at, watch, code } => Some((at, Some(watch), code)),
+            Step::Defend { at, code } => Some((at, None, code)),
+            Step::Snipe { at, target, code } => Some((at, Some(target), code)),
+            _ => None,
+        };
+        if let Some((at, watch, code)) = post.filter(|_| r.stage == Stage::Post) {
+            self.post_runs(sim, up, codes, &mut r, at, watch, code);
+        }
+        self.team.cur = Some(r);
+    }
+
+    /// Keeps that the go code of the plan's post under way has come
+    fn note_code(&mut self, sim: &Sim, codes: &[f32; 4], r: &mut Running, code: i32) {
+        let now = sim.time;
+        let since = r.arrived.unwrap_or(now);
+        if !r.item.order && r.came.is_none() && self.team.may_go(codes, code, now, since, self.team.set_out.unwrap_or(since), sim.plan_execution) {
+            r.came = Some(now);
+        }
+    }
+
+    /// The team the player leads, at a Cover, Defend or Snipe post he has reached: the men behind him take its spots,
+    /// as a team the AI leads does, and hold them till the plan walks on with the code
+    fn man_players_post(&mut self, sim: &mut Sim, human: usize, up: &[usize]) {
+        if !self.team.follow {
+            self.team.at_post = None;
+            return;
+        }
+        // Another order of the player's has the men: their places on the post wait under it
+        if !matches!(self.order, Order::Follow | Order::Hold) || self.team.cur.is_some() || self.team.search.is_some() || self.team.search_hold
+            || self.team.queue.iter().any(|q| q.order)
+        {
+            return;
+        }
+        let reached = self.team.set_out.is_some() || self.team.post_came.is_some();
+        let post = self.team.queue.front().filter(|_| reached).and_then(|q| match q.step {
+            Step::Cover { at, watch, .. } => Some((q.step.clone(), at, Some(watch))),
+            Step::Defend { at, .. } => Some((q.step.clone(), at, None)),
+            Step::Snipe { at, target, .. } => Some((q.step.clone(), at, Some(target))),
+            _ => None,
+        });
+        let Some((step, at, watch)) = post else {
+            self.team.at_post = None;
+            return;
+        };
+        let mut r = self.team.at_post.take().filter(|r| r.item.step == step)
+            .unwrap_or_else(|| Box::new(Running::new(Queued { step: step.clone(), order: false, search: false }, sim.time)));
+        let chain: Vec<usize> = std::iter::once(human).chain(up.iter().copied()).collect();
+        // The player's cursor keeps the code of his post
+        r.came = self.team.post_came;
+        self.man_post(sim, &chain, &mut r, at, watch);
+        self.team.at_post = Some(r);
+    }
+
+    /// The men of `up`, its head first, at a plan's post: given their spots, and on them each looks about
+    fn man_post(&mut self, sim: &mut Sim, up: &[usize], r: &mut Running, at: V3, watch: Option<V3>) {
+        match (&r.item.step, watch) {
+            (Step::Snipe { .. }, Some(aim)) => {
+                // Its code come, nothing is handed out, and what was is dropped
+                if r.came.is_some() {
+                    self.drop_snipe(sim, up, r);
+                } else if !r.handed {
+                    self.hand_out_snipe(sim, up, r, at, aim);
+                }
+                self.step_snipe(sim, up, r);
+            }
+            _ => {
+                if !r.handed {
+                    self.hand_out_post(sim, up, r, at, watch);
+                }
+                if r.handed {
+                    self.look_about(sim, up, r);
+                }
+                self.keep_spots(sim, r);
+            }
+        }
+    }
+
+    /// The men at a Cover or Defend post: each on his spot looks around, and the one man of a Defend turns about.
+    /// Their timers run only while a man stands on his spot and is not in a fight
+    fn look_about(&mut self, sim: &mut Sim, up: &[usize], r: &mut Running) {
+        let now = sim.time;
+        let dt = super::super::TICK;
+        // The head of a team the player leads is none of its men
+        let men: Vec<usize> = up.iter().copied().filter(|&s| self.mine(s)).collect();
+        let lone = matches!(r.item.step, Step::Defend { .. }) && men.len() == 1;
+        for slot in men {
+            let spot = r.spots.iter().position(|s| s.slot == slot);
+            let look = dequantize(sim.players[slot].look.0);
+            let way = spot.map_or(look, |i| yaw_of(sub(r.spots[i].face, r.spots[i].at)));
+            // The head of the team stands on the post itself; a man with no spot stays where he is, and looks nowhere
+            let stands = match (spot, &r.item.step) {
+                (Some(i), _) => Some(r.spots[i].at),
+                (None, &(Step::Cover { at, .. } | Step::Defend { at, .. })) if slot == up[0] => Some(at),
+                _ => None,
+            };
+            // The head of an order's post has come to it once its walk there is over
+            let near = if spot.is_none() && r.item.order { LEG_ARRIVE } else { SNIPE_PLACED };
+            let there = stands.is_some_and(|at| flat(sim.players[slot].player.pos, at) <= near);
+            let draw = |seed: u64, sim: &Sim, range: (f32, f32), k: u64| range.0 + (range.1 - range.0) * look_draw(seed, sim, slot, k);
+            if !there || self.busy(sim, slot) {
+                continue;
+            }
+            if lone && r.turn.is_none() {
+                r.turn = Some((draw(self.seed, sim, LONE_TURN_FIRST, 0x10e_7a11), false, way));
+            }
+            let i = match r.looks.iter().position(|l| l.0 == slot) {
+                Some(i) => i,
+                None => {
+                    r.looks.push((slot, draw(self.seed, sim, POST_LOOK_FIRST, 0x10e_7a13)));
+                    r.looks.len() - 1
+                }
+            };
+            if let Some(turn) = r.turn.as_mut().filter(|_| lone) {
+                turn.0 -= dt;
+                if turn.0 <= 0.0 {
+                    *turn = (draw(self.seed, sim, LONE_TURN_EVERY, 0x10e_7a12), !turn.1, turn.2);
+                    match spot {
+                        // The point he looked at, mirrored through where he stands
+                        Some(i) => {
+                            let s = &mut r.spots[i];
+                            s.face = [2.0 * s.at[0] - s.face[0], s.face[1], 2.0 * s.at[2] - s.face[2]];
+                        }
+                        None => self.front = if turn.1 { (turn.2 + 180.0).rem_euclid(360.0) } else { turn.2 },
+                    }
+                }
+            }
+            // His look timer waits till he has come round to the way he is to look: till one tick's turn
+            // would finish it
+            if spot.is_some() && angle_between(look, way).abs() > crate::sim::original_ai::TURN_CAP * dt {
+                continue;
+            }
+            r.looks[i].1 -= dt;
+            if r.looks[i].1 <= 0.0 {
+                let crouched = sim.players[slot].player.crouched;
+                if !sim.players[slot].look_around.is_some_and(|t| look_around_seconds(crouched).is_some_and(|len| now - t < len)) {
+                    sim.players[slot].look_around = Some(now);
+                    r.looks[i].1 = draw(self.seed, sim, POST_LOOK_EVERY, 0x7e60_0002);
+                }
+            }
+        }
     }
 
     /// A post's spots, once: when the team has gathered (each member within 120, x and z, of the
@@ -1808,7 +3456,7 @@ impl Squad {
     /// way the leader looks), snapped to the floor and taken only when the way from the post to it
     /// is clear for a body; a member whose spot is not stays where he is
     fn hand_out_post(&mut self, sim: &Sim, up: &[usize], r: &mut Running, post: V3, watch: Option<V3>) {
-        if !Self::gathered(sim, up) {
+        if !self.post_gathered(sim, up) {
             return;
         }
         r.handed = true;
@@ -1828,12 +3476,72 @@ impl Squad {
         let eye = sim.world.params().eye_height;
         let m = up.len();
         let radius = 0.9 * crate::sim::sweep::RADIUS;
+        // A head the player plays is left out of the count of the men
+        let led = usize::from(!self.mine(up[0]));
+        // The point a man at `at` faces to look the way `dir`
+        let toward = |at: V3, dir: [f32; 2]| [at[0] + 200.0 * dir[0], at[1] + eye, at[2] + 200.0 * dir[1]];
         r.spots = up.iter().enumerate().skip(1).filter_map(|(k, &slot)| {
-            let (xz, dir) = post_spot(base, d, k, m, watch.is_none(), false);
+            let (xz, dir) = post_spot(base, d, k - led, m - led, watch.is_none(), false);
             let at = spot_floor(sim, [xz[0], base[1], xz[1]])?;
             let clear = post_way_clear(sim, base, at, radius);
-            clear.then_some(Spot { slot, at, face: [at[0] + 200.0 * dir[0], at[1] + eye, at[2] + 200.0 * dir[1]], pitch: false })
+            clear.then_some(Spot { slot, at, face: toward(at, dir), pitch: false })
         }).collect();
+        // A man with none keeps his step on the post all the same, so he goes after nobody: behind a head the player plays
+        // he is held where he stands, facing as he does (an AI head stands at the post, and his men with him)
+        if led == 1 {
+            r.stays = up.iter().skip(1).filter(|&&slot| self.mine(slot) && !r.spots.iter().any(|s| s.slot == slot)).map(|&slot| {
+                let at = sim.players[slot].player.pos;
+                let yaw = dequantize(sim.players[slot].look.0).to_radians();
+                Spot { slot, at, face: toward(at, [-yaw.sin(), yaw.cos()]), pitch: false }
+            }).collect();
+        }
+    }
+
+    /// Whether the men behind the leader have gathered for a post's spots: with the original's plan rules as for a
+    /// regroup (`men_gathered`), hostages left out
+    fn post_gathered(&self, sim: &Sim, up: &[usize]) -> bool {
+        if sim.plan_execution { self.men_gathered(sim, up) } else { Self::gathered(sim, up) }
+    }
+
+    /// Whether a Snipe can be handed out: with the original's plan rules every man behind the leader holds a copy of a
+    /// post already, at any range, or each is on the follow step and near (`closed_up`); a fight holds nobody back, a
+    /// ladder does
+    fn snipe_gathered(&self, sim: &Sim, up: &[usize]) -> bool {
+        if !sim.plan_execution {
+            return Self::gathered(sim, up);
+        }
+        let mut men = up.iter().skip(1).copied().filter(|&s| sim.players[s].ai_played && self.mine(s)).peekable();
+        if men.clone().any(|s| sim.players[s].ladder.is_some()) {
+            return false;
+        }
+        let on_post = |s: usize| self.team.at_post.as_ref().is_some_and(|r| {
+            r.spots.iter().chain(&r.stays).any(|p| p.slot == s) || r.snipe.as_ref().is_some_and(|n| n.entries.iter().any(|e| e.slot == s))
+        });
+        (men.peek().is_some() && men.all(on_post)) || self.not_closed_up(sim, up, false, false).is_none()
+    }
+
+    /// The code of a Snipe handed out has come: every man drops his copy, once none of them is on a ladder
+    fn drop_snipe(&self, sim: &Sim, up: &[usize], r: &mut Running) {
+        if r.handed && !up.iter().skip(1).any(|&s| self.mine(s) && sim.players[s].ladder.is_some()) {
+            r.snipe = None;
+            r.spots.clear();
+        }
+    }
+
+    /// Whether a post with its spots given is over once its go code has come: no man behind the leader is in a fight or
+    /// on a ladder
+    fn post_over(&self, sim: &Sim, up: &[usize]) -> bool {
+        up.iter().skip(1).all(|&s| !self.busy(sim, s))
+    }
+
+    /// Whether the man `slot` is one of the team's the AI plays (the man the player plays is none of them)
+    pub(super) fn mine(&self, slot: usize) -> bool {
+        self.members.iter().any(|m| m.slot == slot)
+    }
+
+    /// Whether the man `slot` of the team is off its step: in a fight, or on a ladder (the player's man never is)
+    fn busy(&self, sim: &Sim, slot: usize) -> bool {
+        sim.players[slot].ai_played && (sim.players[slot].ladder.is_some() || self.members.iter().any(|m| m.slot == slot && m.may_fight && m.target.is_some()))
     }
 
     /// Whether the team has gathered: each member within 120, x and z, of the one ahead of it or of
@@ -1850,7 +3558,7 @@ impl Squad {
     /// Build a Snipe's firing list once the team has gathered: members are handed their spots one
     /// by one in list order as each earlier member is placed (`step_snipe`)
     fn hand_out_snipe(&mut self, sim: &Sim, up: &[usize], r: &mut Running, post: V3, aim: V3) {
-        if !Self::gathered(sim, up) {
+        if !self.snipe_gathered(sim, up) {
             return;
         }
         r.handed = true;
@@ -1870,15 +3578,21 @@ impl Squad {
             let from = [base[0], base[1] + eye, base[2]];
             // As far along the level line as the mission lets anyone see (its sight distance), or to the
             // first thing in the way
-            let range = sim.world.shot_hit(from, [d[0], 0.0, d[1]], sim.sight).map_or(sim.sight, |h| h.dist.min(sim.sight));
+            let range = sim.world.look_hit(from, [d[0], 0.0, d[1]], sim.sight).map_or(sim.sight, |h| h.dist.min(sim.sight));
             [from[0] + d[0] * range, from[1], from[2] + d[1] * range]
         } else {
             aim
         };
-        let hands: Vec<SnipeHand> = up.iter().map(|&slot| self.snipe_hand(sim, slot)).collect();
-        let entries = snipe_list(&hands).into_iter().enumerate().filter_map(|(k, (slot, shooter))| {
+        let hands: Vec<SnipeHand> = up.iter().filter(|&&slot| self.mine(slot)).map(|&slot| self.snipe_hand(sim, slot)).collect();
+        let mut listed = snipe_list(&hands);
+        // The man the player plays is listed last, never shoots and counts for nothing in who does
+        if !self.mine(up[0]) {
+            listed.push((up[0], false));
+        }
+        let entries = listed.into_iter().enumerate().filter_map(|(k, (slot, shooter))| {
             let index = up.iter().position(|&s| s == slot)?;
-            let leader_at_post = k == 0 && index == 0;
+            // The player has a place in the list and is moved nowhere
+            let leader_at_post = !self.mine(slot) || (k == 0 && index == 0);
             let feet = sim.players[slot].player.pos;
             let at = if leader_at_post { feet } else { base };
             let face = if shooter { aim } else { snipe_guard_face(at, post, aim, eye) };
@@ -1958,7 +3672,7 @@ impl Squad {
 
         // 3. Per-member behaviour once placed at his spot
         for e in &mut snipe.entries {
-            if !alive(sim, e.slot) || !e.assigned || !e.placed {
+            if !alive(sim, e.slot) || !e.assigned || !e.placed || !self.members.iter().any(|m| m.slot == e.slot) {
                 continue;
             }
             let slot = e.slot;
@@ -2074,7 +3788,7 @@ impl Squad {
 
     /// Put the members at the spots the step gives them, this tick
     fn keep_spots(&mut self, sim: &Sim, r: &Running) {
-        self.spots.extend(r.spots.iter().filter(|s| alive(sim, s.slot)).copied());
+        self.spots.extend(r.spots.iter().chain(&r.stays).filter(|s| alive(sim, s.slot)).copied());
     }
 
     /// Whether a room clear is under way and `slot` has not come to its sector (a member without
@@ -2108,11 +3822,12 @@ impl Squad {
         }
     }
 
-    /// Throw a grenade into a room, as the original's GrenadeRoom does: the doorway within 350 of the point; the first member who
-    /// carries the grenade throws and the one after him opens; the team stacks on both sides of the
+    /// Throw a grenade into a room, as the original's GrenadeRoom does: the doorway within 350 of the point; the best at grenades
+    /// of those who carry one throws and the one after him opens; the team stacks on both sides of the
     /// doorway, the opener and the thrower nearest it; once all are there and the go code allows,
-    /// the opener opens the door; the thrower aims level at the doorway at eye height, holds the
-    /// throw to nine tenths of its power and lets go; the team holds the stack until the bang.
+    /// the opener opens the door; the thrower aims level at the doorway at eye height (leaning toward
+    /// it where, upright, the grenade would strike the opening), holds the throw to nine tenths of
+    /// its power and lets go; the team holds the stack until the bang.
     #[allow(clippy::too_many_arguments)]
     fn throw_room(&mut self, sim: &mut Sim, up: &[usize], codes: &[f32; 4], r: &mut Running, kind: Grenade, at: V3, code: i32) -> Flow {
         let now = sim.time;
@@ -2121,10 +3836,14 @@ impl Squad {
         if r.doorway.is_none() {
             let leader = sim.players[up[0]].player.pos;
             let Some((d, doors)) = doorway_near(sim, at, leader) else {
+                self.cant(now, up[0]);
                 return Flow::Done("skipped", format!("no doorway within {:.0} of the point to throw a {label} through", room::DOORWAY_NEAR));
             };
             let carriers = Need::Grenade(kind).carriers(sim, up);
-            let Some(&thrower) = carriers.first() else { return Flow::Done("skipped", format!("no one carries a {label}")) };
+            let Some(thrower) = ablest(sim, carriers, |p| p.grenades_skill) else {
+                self.cant(now, up[0]);
+                return Flow::Done("skipped", format!("no one carries a {label}"));
+            };
             let ti = up.iter().position(|&s| s == thrower).unwrap_or(0);
             let oi = if ti + 1 < up.len() { ti + 1 } else { ti };
             let swing = doors.iter().any(|&i| swings_toward(sim, i, &d));
@@ -2151,10 +3870,44 @@ impl Squad {
         }
         let Some(d) = r.doorway else { return Flow::Running };
         let (Some(thrower), Some(opener)) = (r.thrower, r.opener) else { return Flow::Done("skipped", "no thrower".to_string()) };
-        if !alive(sim, thrower) {
+        // Par+: the rainbow_ai setting. The player has taken the thrower over: his throw is put away (`Sim::make_own`)
+        // and another takes the order
+        if r.released.is_none() && (self.throw_checked(sim, r) || sim.men_go_on) && !up.contains(&thrower) && alive(sim, thrower) && !sim.players[thrower].throw.is_some_and(|t| t.thrown) {
+            (r.doorway, r.thrower, r.aim, r.search, r.back_by) = (None, None, None, None, None);
+            (r.placed, r.swung, r.looked_again, r.swapped) = (false, false, false, None);
+            r.stage = Stage::Go;
+            return Flow::Running;
+        }
+        // (an elite team's grenade already away goes on without him)
+        if (r.released.is_none() || !self.throw_checked(sim, r)) && !alive(sim, thrower) {
+            // Down in a fight at the doorway: the step starts over with another who carries one
+            if r.fought {
+                r.start_over_after_fight(now);
+                return Flow::Running;
+            }
             return Flow::Done("skipped", "the thrower is down".to_string());
         }
         let opener = if alive(sim, opener) { opener } else { thrower };
+        if r.released.is_some() && r.flight.is_none() {
+            r.flight = sim.thrown.iter().filter(|t| t.owner == thrower).map(|t| t.flying.id).max().filter(|&id| id > 0);
+        }
+        if r.released.is_some()
+            && let Some(g) = sim.thrown.iter().find(|t| Some(t.flying.id) == r.flight)
+        {
+            let was = r.burst.unwrap_or_else(|| sim.eye(thrower));
+            r.through |= crosses(&d, was, g.grenade.pos);
+            r.burst = Some(g.grenade.pos);
+        }
+        // Par+: the rainbow_ai setting. While the grenade has not left his hand, the doorway is watched and fought for
+        if matches!(r.stage, Stage::Open | Stage::Opening | Stage::Equip | Stage::Charge | Stage::Swing)
+            && r.released.is_none() && !sim.players[thrower].throw.is_some_and(|t| t.thrown)
+        {
+            self.door_cover(sim, up, r, &d, thrower, Some(opener));
+            if matches!(r.stage, Stage::Equip | Stage::Charge | Stage::Swing) && self.door_fight(sim, r, thrower) {
+                self.keep_spots(sim, r);
+                return Flow::Running;
+            }
+        }
         match r.stage {
             Stage::Stack => {
                 self.keep_spots(sim, r);
@@ -2164,7 +3917,8 @@ impl Squad {
                         self.say(sim, "info", &step, format!("not every member came to its spot in {STACK_LIMIT:.0} s"));
                     }
                     let since = *r.arrived.get_or_insert(now);
-                    if Self::released(codes, code, now, since, self.team.set_out.unwrap_or(since), sim.plan_execution) {
+                    if r.cleared || Self::released(codes, code, now, self.team.code_since(since), self.team.set_out.unwrap_or(since), sim.plan_execution) {
+                        r.cleared = true;
                         r.stage = Stage::Open;
                         r.until = now + OPEN_LIMIT;
                         r.pressed_at = f32::NEG_INFINITY;
@@ -2191,8 +3945,9 @@ impl Squad {
                             r.stage = Stage::Equip;
                             r.until = now + EQUIP_LIMIT;
                             r.pressed_at = f32::NEG_INFINITY;
-                            if let Some(at) = aim {
-                                r.aim = Some(Aim { yaw: yaw_of(sub(at, sim.eye(thrower))), pitch: 0.0, at });
+                            let checked = self.throw_checked(sim, r);
+                            if let Some(at) = aim.filter(|&at| !checked || throw_goes_in(sim, &d, thrower, sim.eye(thrower), at, kind, room::THROW_POWER)) {
+                                r.aim = Some(Aim { yaw: yaw_of(sub(at, sim.eye(thrower))), pitch: 0.0, at, lean: 0, power: room::THROW_POWER });
                             }
                             self.keep_spots(sim, r);
                             return Flow::Running;
@@ -2200,8 +3955,16 @@ impl Squad {
                         super::elite::DoorWay::Skip(why) => return Flow::Done("skipped", why.to_string()),
                     }
                 }
+                // His time counts from the end of his work on the lock, not while he picks it
+                if self.ai == RainbowAi::Elite && sim.is_picking(opener) {
+                    r.until = now + OPEN_LIMIT;
+                }
                 let open = r.doors.iter().all(|&i| sim.door_states[i].open >= 0.9);
                 let moving = r.doors.iter().any(|&i| sim.door_states[i].opening);
+                // Ours: a door that stays shut (an automatic one whose plate no one stands on) gives the step up
+                if !open && !moving && !r.doors.is_empty() && now > r.until + OPEN_LIMIT {
+                    return Flow::Done("skipped", format!("the door stayed shut: not opened for the {label} in {:.0} s", 2.0 * OPEN_LIMIT));
+                }
                 if r.doors.is_empty() || open || (moving && now > r.until + OPEN_LIMIT) {
                     r.stage = Stage::Equip;
                     r.until = now + EQUIP_LIMIT;
@@ -2218,19 +3981,27 @@ impl Squad {
                     // One leaf opened: a pair goes with it
                     for &i in &r.doors {
                         if !(sim.auto_doors && sim.doors[i].auto) {
-                            sim.door_states[i].head(true);
+                            sim.team_open(i, opener);
                         }
                     }
                     self.keep_spots(sim, r);
-                    return Flow::Running;
-                }
-                if now > r.until {
-                    for &i in &r.doors {
-                        if !(sim.auto_doors && sim.doors[i].auto) {
-                            sim.door_states[i].head(true);
+                    // His own leaf held by him, the opener walks back off it
+                    if sim.double_doors {
+                        for &i in &r.doors {
+                            self.back_off_leaf(sim, opener, i);
                         }
                     }
-                    self.say(sim, "info", &step, format!("door opened for the opener, slot {opener}: it did not open it in {OPEN_LIMIT:.0} s"));
+                    return Flow::Running;
+                }
+                if now > r.until && r.doors.iter().any(|&i| !(sim.auto_doors && sim.doors[i].auto)) {
+                    for &i in &r.doors {
+                        if !(sim.auto_doors && sim.doors[i].auto) {
+                            sim.team_open(i, opener);
+                        }
+                    }
+                    if !std::mem::replace(&mut r.forced, true) {
+                        self.say(sim, "info", &step, format!("door opened for the opener, slot {opener}: it did not open it in {OPEN_LIMIT:.0} s"));
+                    }
                     r.stage = Stage::Opening;
                     self.keep_spots(sim, r);
                     return Flow::Running;
@@ -2240,7 +4011,14 @@ impl Squad {
                 let door = r.doors[0];
                 let c = sim.doors[door].center(0.0);
                 let eye = sim.eye(opener);
-                let reach = dist3(eye, c) <= 200.0;
+                // He leaves his spot and walks straight at the door till his use key works it; where a step or a wall is in
+                // his way, he goes round to its front, below
+                if sim.charge_rules && walks_to_door(sim, opener, door) {
+                    self.spots.extend(r.spots.iter().filter(|s| s.slot != opener && alive(sim, s.slot)).copied());
+                    self.press_door(sim, opener, door);
+                    return Flow::Running;
+                }
+                let reach = !sim.charge_rules && dist3(eye, c) <= 200.0;
                 let mut spots = r.spots.clone();
                 if !reach {
                     let use_at = spot_floor(sim, [c[0] + d.normal[0] * 70.0, d.centre[1], c[2] + d.normal[2] * 70.0]).unwrap_or([c[0], d.centre[1], c[2]]);
@@ -2253,7 +4031,7 @@ impl Squad {
                 let standing = spots.iter().find(|s| s.slot == opener).is_none_or(|s| flat(sim.players[opener].player.pos, s.at) <= SPOT_ARRIVE + 8.0);
                 if reach && standing {
                     let to = sub(c, eye);
-                    let mut script = Script { slot: opener, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key: false };
+                    let mut script = Script { slot: opener, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key: false, back: false, ahead: false, as_he_is: false, lean: 0, keep_pace: false };
                     if now - r.pressed_at >= 0.5 {
                         script.use_key = true;
                         r.pressed_at = now;
@@ -2264,58 +4042,187 @@ impl Squad {
             }
             Stage::Equip | Stage::Charge | Stage::Swing | Stage::Stow => {
                 self.keep_spots(sim, r);
+                // Par+: the rainbow_ai setting. Once it has left his hand the order goes on by the grenade: a man down,
+                // taken over or slow to put his other away holds no one up
+                if let Some(t) = r.released.filter(|_| matches!(r.stage, Stage::Swing | Stage::Stow) && self.throw_checked(sim, r))
+                    && (!alive(sim, thrower) || !up.contains(&thrower) || now > t + SWING_LIMIT)
+                {
+                    r.stage = Stage::After;
+                    r.until = t + if kind == Grenade::Flashbang { room::AFTER_FLASH } else { room::AFTER_FRAG };
+                    r.winding = None;
+                    return Flow::Running;
+                }
                 // It lets go from its eye, where its aim at the doorway starts
                 sim.players[thrower].throw_from_eye = true;
                 let p = &sim.players[thrower];
                 // Off its spot, it goes back to it first
                 let home = r.spots.iter().find(|s| s.slot == thrower).map(|s| s.at);
-                if r.stage == Stage::Equip && home.is_some_and(|h| flat(p.player.pos, h) > room::BACK_TO_SPOT) {
+                // (on his way to a place the search sent him to, that walk has its own limit below)
+                if r.stage == Stage::Equip && !(r.placed && r.aim.is_none()) && home.is_some_and(|h| flat(p.player.pos, h) > room::BACK_TO_SPOT) {
+                    // Ours: cut off from it, he does not hold the team for ever
+                    if now > *r.back_by.get_or_insert(now + STACK_LIMIT) {
+                        return Flow::Done("skipped", format!("slot {thrower} could not get back to its spot to throw the {label}"));
+                    }
                     r.until = r.until.max(now + 1.0);
                     return Flow::Running;
                 }
+                let checked = self.throw_checked(sim, r);
+                // A frag's throw is looked for with it in his hand: the team is at its spots by then
+                let ready = kind != Grenade::FragGrenade || (sim.players[thrower].equipped_grenade && holding_kind(&sim.players[thrower], kind));
+                // Par+: the rainbow_ai setting. It was kept in his hand as it was about to leave it: on to the next throw
+                if let Some(why) = sim.players[thrower].throw_refused.take() {
+                    r.kept = Some(why);
+                    (r.aim, r.swung, r.placed) = (None, false, false);
+                    if let Some(s) = r.search.as_mut() {
+                        s.leave_place();
+                    }
+                    r.stage = Stage::Equip;
+                    r.until = now + EQUIP_LIMIT;
+                }
+                if r.stage == Stage::Equip && r.aim.is_none() && checked && ready {
+                    let feet = sim.players[thrower].player.pos;
+                    // Sent to another place, he is there before the throw is looked at from where he stands
+                    let off = r.spots.iter().find(|s| s.slot == thrower).is_some_and(|s| flat(feet, s.at) > SPOT_ARRIVE + 8.0);
+                    if r.placed && off && now <= r.back_by.unwrap_or(now) {
+                        r.until = r.until.max(now + 1.0);
+                        return Flow::Running;
+                    }
+                    // He could not get there: that place is left out
+                    if r.placed && off {
+                        r.placed = false;
+                        r.back_by = None;
+                        // He searches on from where he stands, and the man who took his spot has his own again
+                        if let Some(s) = r.spots.iter_mut().find(|s| s.slot == thrower) {
+                            s.at = feet;
+                        }
+                        if let Some((other, at)) = r.swapped.take()
+                            && let Some(s) = r.spots.iter_mut().find(|s| s.slot == other)
+                        {
+                            s.at = at;
+                        }
+                        if let Some(s) = r.search.as_mut() {
+                            s.give_up_place();
+                        }
+                    }
+                    let search = r.search.get_or_insert_with(|| Box::new(Search::new(sim, &d, &r.spots, thrower)));
+                    r.until = r.until.max(now + 1.0);
+                    match search.a_tick(sim, &d, self.nav.as_deref(), thrower, kind) {
+                        Found::Looking => return Flow::Running,
+                        Found::At(aim, place) if flat(feet, place) <= SPOT_ARRIVE + 8.0 => r.aim = Some(aim),
+                        Found::At(_, place) => {
+                            // He takes the place, and whoever had it takes his
+                            let own = r.spots.iter().find(|s| s.slot == thrower).map(|s| s.at);
+                            r.swapped = None;
+                            if let (Some(own), Some(other)) = (own, r.spots.iter_mut().find(|s| s.slot != thrower && flat(s.at, place) <= SPOT_ARRIVE)) {
+                                r.swapped = Some((other.slot, other.at));
+                                other.at = own;
+                            }
+                            let face = r.spots.first().map_or(d.centre, |s| s.face);
+                            match r.spots.iter_mut().find(|s| s.slot == thrower) {
+                                Some(s) => s.at = place,
+                                None => r.spots.push(Spot { slot: thrower, at: place, face, pitch: false }),
+                            }
+                            // Looked at again once he stands there
+                            search.look_again(place);
+                            r.placed = true;
+                            r.back_by = Some(now + STACK_LIMIT);
+                            let at = place.map(|v| v.round());
+                            self.say(sim, "info", &step, format!("no {label} thrown from here would do: slot {thrower} throws from {at:?}"));
+                            return Flow::Running;
+                        }
+                        Found::Nothing => {
+                            let bad = search.first_bad.filter(|_| kind == Grenade::FragGrenade);
+                            if sim.players[thrower].equipped_grenade {
+                                self.scripts.push(Script { slot: thrower, yaw: yaw_of(sub(d.centre, feet)), pitch: 0.0, grenade: false, fire: false, gun: true, use_key: false, back: false, ahead: false, as_he_is: false, lean: 0, keep_pace: false });
+                            }
+                            // A frag that would hurt a man is called off by name
+                            if let Some(bad @ (toss::Bad::Near(..) | toss::Bad::Hurts(..))) = bad {
+                                return Flow::Done("skipped", bad_words(bad, &spared(sim, thrower)));
+                            }
+                            if let Some(why) = r.kept.take() {
+                                return Flow::Done("skipped", why);
+                            }
+                            // Or a man stands where the plain throw would land
+                            if kind == Grenade::FragGrenade {
+                                let aim = throw_aim(sim, &d, thrower, kind);
+                                let eye = thrown_from(sim, thrower, &aim);
+                                let spare = spared(sim, thrower);
+                                if let Some(bad) = frag_bursts(sim, thrower, eye, aim.at, aim.power).into_iter().find_map(|b| toss::burst_bars(sim, thrower, &spare, b, feet)) {
+                                    return Flow::Done("skipped", bad_words(bad, &spare));
+                                }
+                            }
+                            let at = feet.map(|v| v.round());
+                            return Flow::Done("done", format!("no throw goes through the doorway from the team's side (last tried at {at:?}): the team enters without the {label}"));
+                        }
+                    }
+                }
+                let p = &sim.players[thrower];
                 let aim = match r.aim {
                     Some(a) => a,
                     None => {
-                        let eye = sim.eye(thrower);
-                        let to = room::aim_point(&d, eye, |a, b| grenade_clear(sim, a, b)).unwrap_or([d.centre[0], eye[1], d.centre[2]]);
-                        let a = Aim { yaw: yaw_of(sub(to, eye)), pitch: 0.0, at: to };
-                        r.aim = Some(a);
+                        let a = throw_aim(sim, &d, thrower, kind);
+                        // One that is to be looked for is not settled yet
+                        if !(checked && kind == Grenade::FragGrenade && r.stage == Stage::Equip) {
+                            r.aim = Some(a);
+                        }
                         a
                     }
                 };
-                let mut script = Script { slot: thrower, yaw: aim.yaw, pitch: aim.pitch, grenade: false, fire: false, gun: false, use_key: false };
+                let mut script = Script { slot: thrower, yaw: aim.yaw, pitch: aim.pitch, grenade: false, fire: false, gun: false, use_key: false, back: false, ahead: false, as_he_is: false, lean: 0, keep_pace: false };
+                // Leaning to throw, he holds the lean until the grenade has left the hand
+                if r.released.is_none() && r.stage != Stage::Stow {
+                    script.lean = aim.lean;
+                }
                 match r.stage {
                     Stage::Equip => {
                         if p.equipped_grenade && holding_kind(p, kind) && p.throw.is_none() {
-                            // A frag is called off when a teammate is near where it would land
-                            if kind == Grenade::FragGrenade {
-                                let eye = sim.eye(thrower);
-                                let cast = |from: V3, dir: V3, len: f32| sim.world.raycast_hit(from, dir, len).map(|h| (h.dist, h.normal));
-                                let landing = room::frag_landing(eye, aim.at, cast);
-                                let mates: Vec<(usize, V3)> = (0..sim.players.len()).filter(|&i| i != thrower && sim.players[i].active && alive(sim, i)).map(|i| (i, sim.eye(i))).collect();
-                                let eyes: Vec<V3> = mates.iter().map(|m| m.1).collect();
-                                if room::frag_unsafe(landing, &eyes, |a, b| grenade_clear(sim, a, b)) {
+                            // A searching team's: not with friends or a hostage in the way of it
+                            if let Some(why) = self.search_bars(sim, &d, kind) {
+                                self.scripts.push(Script { gun: true, ..script });
+                                return Flow::Done("skipped", format!("the {label} was called off: {why}"));
+                            }
+                            // A frag is called off when a teammate is near where it would land (an elite team's own throw
+                            // has been looked for, and is looked at again as it leaves the hand)
+                            if kind == Grenade::FragGrenade && !checked {
+                                // From where he will throw, leant out or not
+                                let eye = if sim.blast_rules { thrown_from(sim, thrower, &aim) } else { sim.eye(thrower) };
+                                let feet = sim.players[thrower].player.pos;
+                                if let Some(why) = frag_bars(sim, thrower, eye, aim.at, feet) {
                                     self.scripts.push(Script { gun: true, ..script });
-                                    let (near, off) = mates.iter().map(|&(i, e)| (i, dist3(e, landing))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((thrower, 0.0));
-                                    let at = landing.map(|v| v.round());
-                                    return Flow::Done("skipped", format!("the frag was called off: slot {near} is {off:.0} from where it would land, {at:?}"));
+                                    self.cant(now, thrower);
+                                    return Flow::Done("skipped", why);
                                 }
                             }
                             r.stage = Stage::Charge;
                             r.charge_began = now;
                             script.fire = true;
                         } else if now > r.until {
+                            if !Need::Grenade(kind).carriers(sim, up).contains(&thrower) {
+                                self.cant(now, thrower);
+                            }
                             return Flow::Done("skipped", format!("could not take out a {label}"));
                         } else if now - r.pressed_at >= 0.3 && p.throw.is_none() && p.reload_until.is_none() {
                             script.grenade = true;
                             r.pressed_at = now;
                         }
                     }
+                    // Out of the hand before its time, it is the step's throw all the same: no other is wound up after it
+                    Stage::Charge if p.throw.is_some() => {
+                        r.swung = true;
+                        r.stage = Stage::Swing;
+                        r.until = now + SWING_LIMIT;
+                    }
+                    // Someone came into its way while it was wound up
+                    Stage::Charge if self.search_bars(sim, &d, kind).is_some() => {
+                        let why = self.search_bars(sim, &d, kind).unwrap_or_default();
+                        sim.disarm_entry(&[thrower], &[]);
+                        return Flow::Done("skipped", format!("the {label} was called off: {why}"));
+                    }
                     Stage::Charge => {
                         // Held to nine tenths of the power: the original lets go at a power of 0.9
                         script.fire = true;
                         let held = p.charge_from.map_or(0.0, |from| now - from);
-                        if held >= (room::THROW_POWER + 0.02) * grenade::CHARGE_SECONDS {
+                        if held >= (aim.power + LET_GO_PAST) * grenade::CHARGE_SECONDS {
                             r.stage = Stage::Swing;
                             r.until = now + SWING_LIMIT;
                             script.fire = false;
@@ -2348,17 +4255,36 @@ impl Squad {
                     let eye = sim.eye(thrower);
                     self.say(sim, "info", &step, format!("slot {thrower} threw a {label} at {:.0}% power, level at the doorway: from {:.0} along it and {:.0} out, at {:.0} along it", power * 100.0, d.across(eye), -d.depth(eye), d.across(aim.at)));
                 }
+                r.winding = (r.released.is_none() && matches!(r.stage, Stage::Equip | Stage::Charge | Stage::Swing)).then_some(thrower);
+                // Par+: the rainbow_ai setting. A frag is looked at once more on the tick it leaves the hand
+                sim.players[thrower].throw_guard = (r.winding.is_some() && checked && kind == Grenade::FragGrenade).then_some(d);
                 self.scripts.push(script);
                 Flow::Running
             }
             Stage::After | Stage::Post => {
                 self.keep_spots(sim, r);
-                // The original drops the step 2 s after a flashbang (a second before its 3 s fuse is
-                // out) and 4 s after a frag; ours holds the stack until the grenade has gone off too
-                let live = sim.thrown.iter().any(|t| t.owner == thrower);
+                // The original drops the step 2 s after a flashbang and 4 s after a frag; the stack is held
+                // until the grenade has gone off too
+                let live = sim.thrown.iter().any(|t| Some(t.flying.id) == r.flight.filter(|_| self.throw_checked(sim, r))) || (!self.throw_checked(sim, r) && sim.thrown.iter().any(|t| t.owner == thrower));
                 let since = r.released.unwrap_or(r.began);
                 if (now >= r.until && !live) || now > since + BANG_LIMIT {
-                    Flow::Done("done", format!("a {label} went in"))
+                    if !self.throw_checked(sim, r) || r.went_in(sim) {
+                        return Flow::Done("done", format!("a {label} went in"));
+                    }
+                    let short = r.burst.map_or_else(|| "was not seen to go off".to_string(), |at| format!("fell short, at {:?}", at.map(|v| v.round())));
+                    // The stack holds: one more throw if he has one left, else in as without it
+                    if !r.retried && kind == Grenade::Flashbang && Need::Grenade(kind).carriers(sim, up).contains(&thrower) {
+                        self.say(sim, "info", &step, format!("the {label} {short}: thrown once more"));
+                        r.retried = true;
+                        r.stage = Stage::Equip;
+                        r.until = now + EQUIP_LIMIT;
+                        r.pressed_at = f32::NEG_INFINITY;
+                        (r.aim, r.released, r.burst, r.back_by) = (None, None, None, None);
+                        (r.search, r.flight, r.kept, r.swapped) = (None, None, None, None);
+                        (r.placed, r.swung, r.through, r.looked_again) = (false, false, false, false);
+                        return Flow::Running;
+                    }
+                    Flow::Done("done", format!("the {label} {short}: the team enters without it"))
                 } else {
                     Flow::Running
                 }
@@ -2367,9 +4293,30 @@ impl Squad {
         }
     }
 
+    /// The man running a grenade order says he can't, one of his two ways by a toss, to his own team. It changes nothing
+    /// of what anyone does.
+    fn cant(&mut self, now: f32, speaker: usize) {
+        // Par+: the rainbow_ai setting. An elite team's is said once, where its order is logged
+        if self.ai != RainbowAi::Elite {
+            self.say_cant(now, speaker);
+        }
+    }
+
+    fn say_cant(&mut self, now: f32, speaker: usize) {
+        let roll = (radio_draws(now, speaker).0 * 65536.0) as u32;
+        self.said.push(super::Said { line: crate::voice::Line::Cant, speaker, roll, then: None, due: 0.0, idle: false });
+    }
+
+    /// Whether this step's throw is one an elite team checks: its own, flown as it will fly. A plan's
+    /// step on a team the player leads is thrown as it was before.
+    fn throw_checked(&self, sim: &Sim, r: &Running) -> bool {
+        // (an order of the player's is one whatever step of the plan it looks like)
+        self.ai == RainbowAi::Elite && sim.blast_rules && (r.item.order || !self.team.follow)
+    }
+
     /// Breach a door, as the original's BreachDoor does: the doorway within 350 of the point and its
-    /// door (none: go to the point); the first member who carries a breaching charge puts it on the
-    /// door from beside its handle, goes 200 back from it along the doorway's normal, and once the go
+    /// door (none: go to the point); the best at demolitions of those who carry a breaching charge puts it on the
+    /// door from beside its handle, goes 200 back from it along the doorway's normal if that way is free, and once the go
     /// code allows sets it off; the others stay where they are. With no charge on the team, its
     /// ShotgunBreach: a member shoots the lock open (see `shoot_lock`); with no one to shoot, the
     /// door is opened as a door is.
@@ -2387,7 +4334,7 @@ impl Squad {
                     self.team.room = Some((d, r.doors.clone()));
                     // A search that is breaching a locked door with hostages possible behind it leaves its charges
                     let shotgun_only = self.team.search.as_ref().is_some_and(|s| s.shotgun_only);
-                    r.thrower = up.iter().copied().find(|&s| !shotgun_only && charges(sim, s) > 0);
+                    r.thrower = ablest(sim, up.iter().copied().filter(|&s| !shotgun_only && charges(sim, s) > 0), |p| p.demolitions);
                     if r.thrower.is_none() {
                         r.opener = lock_shooter(sim, up);
                         r.plain = r.opener.is_none();
@@ -2409,6 +4356,13 @@ impl Squad {
                 }
             }
         }
+        // A leaf blown away meanwhile is no longer breached: the one left is, and with none left the way is open
+        if !r.plain && matches!(r.stage, Stage::Go | Stage::Place) && !r.doors.is_empty() {
+            r.doors.retain(|&i| !sim.door_gone(i) && !sim.gadgets.blown.contains(&i));
+            if r.doors.is_empty() {
+                return Flow::Done("done", "the doorway is already open".to_string());
+            }
+        }
         if r.plain {
             if r.stage == Stage::Post {
                 let goal = r.goal.unwrap_or(at);
@@ -2421,11 +4375,26 @@ impl Squad {
             return self.open_door(sim, up, r, DoorWork::Breach(at));
         }
         if let (None, Some(shooter), Some(d)) = (r.thrower, r.opener, r.doorway) {
+            // Par+: the rainbow_ai setting. Until the lock is shot
+            if alive(sim, shooter) && !r.doors.iter().any(|&i| sim.door_states[i].opening) {
+                self.door_cover(sim, up, r, &d, shooter, None);
+                if self.door_fight(sim, r, shooter) {
+                    return Flow::Running;
+                }
+            }
             return self.shoot_lock(sim, r, d, shooter);
         }
         let (Some(d), Some(carrier)) = (r.doorway, r.thrower) else { return Flow::Done("skipped", "no doorway".to_string()) };
         if !alive(sim, carrier) {
-            return Flow::Done("skipped", "the carrier of the charge is down".to_string());
+            // Before he has set it, the next best of those who carry one takes his place
+            let next = ablest(sim, up.iter().copied().filter(|&s| charges(sim, s) > 0), |p| p.demolitions);
+            let Some(next) = next.filter(|_| matches!(r.stage, Stage::Go | Stage::Place)) else {
+                return Flow::Done("skipped", "the carrier of the charge is down".to_string());
+            };
+            r.thrower = Some(next);
+            r.began = now;
+            self.say(sim, "info", &step, format!("slot {carrier} is down: slot {next} takes over the charge"));
+            return Flow::Running;
         }
         let door = r.doors[0];
         let c = sim.doors[door].center(0.0);
@@ -2450,37 +4419,63 @@ impl Squad {
             }
             Stage::Place => {
                 // Beside the handle: before the leaf's middle on the team's side, within 65 of it
-                let use_at = spot_floor(sim, [c[0] + d.normal[0] * 45.0, d.centre[1], c[2] + d.normal[2] * 45.0]).unwrap_or([c[0], d.centre[1], c[2]]);
+                // Under `Sim::fight_on_the_move` it is the door's lock he goes to and is judged by
+                let lock = sim.knobs.get(door).copied().flatten().filter(|_| self.fights_as_original(sim))
+                    .map_or(c, |(lo, hi)| sim.doors[door].place(std::array::from_fn(|j| (lo[j] + hi[j]) * 0.5), 0.0));
+                // (and his spot near enough that whoever has come to it is within reach of the lock)
+                let out = if self.fights_as_original(sim) { room::CHARGE_REACH - SPOT_ARRIVE } else { 45.0 };
+                let use_at = spot_floor(sim, [lock[0] + d.normal[0] * out, d.centre[1], lock[2] + d.normal[2] * out]).unwrap_or([lock[0], d.centre[1], lock[2]]);
                 self.spots.push(Spot { slot: carrier, at: use_at, face: c, pitch: false });
                 let placed = sim.gadgets.placed.iter().any(|p| p.by == carrier && p.door.is_some_and(|i| r.doors.contains(&i)));
                 if placed {
                     let feet = sim.players[carrier].player.pos;
                     let back = [feet[0] + d.normal[0] * room::CHARGE_BACK, feet[1], feet[2] + d.normal[2] * room::CHARGE_BACK];
-                    r.goal = Some(spot_floor(sim, back).unwrap_or(back));
+                    // With the way back not free he stays where he is
+                    r.goal = Some(spot_floor(sim, back).filter(|&to| leg_way(sim, feet, to) == Some(false)).unwrap_or(feet));
                     r.stage = Stage::Back;
                     r.began = now;
+                    sim.release_fire(carrier);
+                    self.call(sim, carrier, "chrgr");
                     self.say(sim, "info", &step, format!("slot {carrier} set the charge on door {}", sim.doors[door].name));
                     return Flow::Running;
                 }
-                if now - r.began > PLACE_LIMIT {
+                // Par+: the rainbow_ai setting. Until the charge is on the door
+                self.door_cover(sim, up, r, &d, carrier, None);
+                if self.door_fight(sim, r, carrier) {
+                    return Flow::Running;
+                }
+                // With less skill at demolitions it takes him longer: he has that time as well, and no more however often it is broken off
+                if let Some(h) = sim.gadgets.hold_of(carrier).filter(|h| matches!(h.target, crate::gadget::Target::Place { .. })) {
+                    r.placing = r.placing.max(h.duration);
+                }
+                if now - r.began > PLACE_LIMIT + r.placing {
+                    sim.release_fire(carrier);
                     sim.put_away_gadget(carrier);
                     return Flow::Done("skipped", format!("slot {carrier} could not put the charge on door {}", sim.doors[door].name));
                 }
                 let feet = sim.players[carrier].player.pos;
-                if flat(feet, c) <= room::CHARGE_REACH + 25.0 {
+                if flat(feet, lock) <= room::CHARGE_REACH {
                     let kind = crate::equipment::ItemKind::Charge(crate::equipment::ChargeKind::Breaching);
                     if sim.gadgets.loadout_of(carrier).and_then(|l| l.kind()) != Some(kind) {
                         sim.gadgets.loadout(carrier).select_kind(kind);
                     }
                     let to = sub(c, sim.eye(carrier));
-                    self.scripts.push(Script { slot: carrier, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key: false });
+                    self.scripts.push(Script { slot: carrier, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key: false, back: false, ahead: false, as_he_is: false, lean: 0, keep_pace: false });
                     sim.gadget_tick(carrier, true, TICK, &mut self.pending);
+                    // Said as the placing first really begins
+                    let begun = sim.gadgets.hold_of(carrier).is_some_and(|h| matches!(h.target, crate::gadget::Target::Place { .. }));
+                    if begun && !std::mem::replace(&mut r.said_placing, true) {
+                        self.call(sim, carrier, "chrgp");
+                    }
                 }
                 Flow::Running
             }
             Stage::Back | Stage::Detonate => {
                 let back = r.goal.unwrap_or(sim.players[carrier].player.pos);
-                self.spots.push(Spot { slot: carrier, at: back, face: c, pitch: false });
+                if r.away.iter().all(|a| a.0 != carrier) {
+                    self.spots.push(Spot { slot: carrier, at: back, face: c, pitch: false });
+                }
+                self.spots.extend(r.away.iter().filter(|a| alive(sim, a.0)).map(|&(slot, at, _)| Spot { slot, at, face: c, pitch: false }));
                 if r.stage == Stage::Back {
                     if flat(sim.players[carrier].player.pos, back) <= SPOT_ARRIVE + 8.0 || now - r.began > BACK_LIMIT {
                         r.stage = Stage::Detonate;
@@ -2488,11 +4483,44 @@ impl Squad {
                     }
                     return Flow::Running;
                 }
-                if !Self::released(codes, code, now, r.arrived.unwrap_or(now), self.team.set_out.unwrap_or(now), sim.plan_execution) {
+                if !Self::released(codes, code, now, self.team.code_since(r.arrived.unwrap_or(now)), self.team.set_out.unwrap_or(now), sim.plan_execution) {
+                    return Flow::Running;
+                }
+                // Ours: a charge that would hurt a man of the team waits while he gets clear, and with no way clear for him
+                // it is not set off
+                let mut clear = true;
+                for &slot in up {
+                    let feet = sim.players[slot].player.pos;
+                    if !alive(sim, slot) || !sim.charge_endangers(carrier, slot, feet) {
+                        continue;
+                    }
+                    clear = false;
+                    let sent = r.away.iter().position(|a| a.0 == slot);
+                    if let Some(k) = sent {
+                        let (_, to, since) = r.away[k];
+                        if flat(feet, to) > SPOT_ARRIVE && now - since <= BACK_LIMIT {
+                            continue;
+                        }
+                        r.away.remove(k);
+                        r.tried.push((slot, to));
+                    }
+                    let Some(to) = clear_of_charge(sim, carrier, slot, &d, c, &r.tried) else {
+                        sim.put_away_gadget(carrier);
+                        return Flow::Done("skipped", format!("the charge is not set off: slot {slot} cannot get clear of it"));
+                    };
+                    r.away.push((slot, to, now));
+                    self.say(sim, "info", &step, format!("slot {slot} gets clear of the charge"));
+                }
+                // In a fall or landing from one the carrier sets nothing off: the order waits
+                if !clear || sim.players[carrier].plunge.holds(sim.time) {
                     return Flow::Running;
                 }
                 let off = flat(sim.players[carrier].player.pos, c);
+                if sim.charge_rules {
+                    sim.gadgets.loadout(carrier).select_kind(crate::equipment::ItemKind::Charge(crate::equipment::ChargeKind::Breaching));
+                }
                 let set_off = sim.detonate(carrier, &mut self.pending);
+                sim.release_fire(carrier);
                 sim.put_away_gadget(carrier);
                 r.stage = Stage::After;
                 r.until = now + DOOR_OPENS;
@@ -2502,6 +4530,13 @@ impl Squad {
             _ => {
                 if now >= r.until { Flow::Done("done", format!("door {} breached", sim.doors[door].name)) } else { Flow::Running }
             }
+        }
+    }
+
+    /// The radio line `name` from the man in `slot`, at once; one a person plays says nothing
+    fn call(&mut self, sim: &Sim, slot: usize, name: &str) {
+        if let Some(kind) = crate::voice::kind_of(name).filter(|_| sim.players[slot].ai_played) {
+            self.said.push(super::Said { line: Line::Kind(kind), speaker: slot, roll: slot as u32, then: None, due: 0.0, idle: false });
         }
     }
 
@@ -2523,11 +4558,10 @@ impl Squad {
         if !alive(sim, shooter) {
             return Flow::Done("skipped", "the one who was to shoot the lock is down".to_string());
         }
-        if now - r.began > SHOOT_LIMIT {
+        if now - *r.shot_began.get_or_insert(now) > SHOOT_LIMIT {
             return Flow::Done("skipped", format!("slot {shooter} did not shoot the lock open in {SHOOT_LIMIT:.0} s"));
         }
-        // Where the latch is, else the leaf's middle
-        let latch = sim.knobs.get(door).copied().flatten().map_or(c, |(lo, hi)| sim.doors[door].place(std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5), 0.0));
+        let latch = lock_point(sim, door);
         let stand = spot_floor(sim, [latch[0] + d.normal[0] * room::SHOOT_STAND, d.centre[1], latch[2] + d.normal[2] * room::SHOOT_STAND]).unwrap_or([c[0], d.centre[1], c[2]]);
         self.spots.push(Spot { slot: shooter, at: stand, face: latch, pitch: false });
         let feet = sim.players[shooter].player.pos;
@@ -2540,10 +4574,11 @@ impl Squad {
         }
         let eye = sim.eye(shooter);
         let to = sub(latch, eye);
-        let mut script = Script { slot: shooter, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key: false };
+        let mut script = Script { slot: shooter, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key: false, back: false, ahead: false, as_he_is: false, lean: 0, keep_pace: false };
         if super::friend_blocking(sim, shooter, eye, latch).is_some() {
             if now - r.pressed_at >= room::SHOOT_SIGNAL {
                 r.pressed_at = now;
+                self.call(sim, shooter, "mkwy");
                 self.say(sim, "info", &step, format!("slot {shooter} waits: a teammate is in the line of fire"));
             }
         } else {
@@ -2652,7 +4687,7 @@ impl Squad {
         }
         for s in &r.spots {
             if !alive(sim, s.slot) || r.clear_said.contains(&s.slot)
-                || !Self::at_spots(sim, std::slice::from_ref(s)) || sees_clear_threat(&self.members, sim, s.slot)
+                || !Self::at_spots(sim, std::slice::from_ref(s)) || sees_clear_threat(&self.members, sim, s.slot, sim.original_brain && !elite)
             {
                 continue;
             }
@@ -2709,7 +4744,7 @@ impl Squad {
         if !self.team.elite_reported_rooms.insert(room) {
             return;
         }
-        let calls: Vec<usize> = slots.into_iter().filter(|&slot| alive(sim, slot) && !sees_clear_threat(&self.members, sim, slot)).collect();
+        let calls: Vec<usize> = slots.into_iter().filter(|&slot| alive(sim, slot) && !sees_clear_threat(&self.members, sim, slot, false)).collect();
         for slot in calls {
             self.team.elite_called.insert((room, slot));
             self.team.room_calls.push_back(room_clear_line(slot));
@@ -2717,7 +4752,8 @@ impl Squad {
     }
 
     /// AI ManipulateObject on a mission objective object: walk to it (rerouting after 10 s if not
-    /// arrived), when within 200 vertical and 125 3D of eye face it and hold use until done,
+    /// arrived) at the place off the walls it stands by, none ending the step; when within 200 vertical and 125 3D of eye
+    /// face it and hold use until done,
     /// speaking start and completion lines
     fn work_object(&mut self, sim: &mut Sim, up: &[usize], r: &mut Running, oi: usize) -> Flow {
         let now = sim.time;
@@ -2727,7 +4763,12 @@ impl Squad {
         let (name, action, pos, active, done) = (o.name.clone(), o.action.clone(), o.pos, o.active, o.done);
         let worker = up[0];
         if done {
-            if r.stage == Stage::After {
+            // Said only by the man who did the work, as what was done names him
+            let by = sim.gadgets.events.iter().rev().find_map(|e| match e {
+                crate::gadget::GadgetEvent::ObjectDone { object, by, .. } if *object == name => Some(*by),
+                _ => None,
+            });
+            if r.stage == Stage::After && r.worker == Some(worker) && by == Some(worker) {
                 if let Some(kind) = crate::voice::mission_action_kind(&action, true) {
                     let roll = now.to_bits() ^ worker as u32;
                     self.said.push(super::Said { line: crate::voice::Line::Kind(kind), speaker: worker, roll, then: None, due: 0.0, idle: false });
@@ -2738,33 +4779,71 @@ impl Squad {
         if !active {
             return Flow::Done("skipped", format!("object {name} is not active"));
         }
+        let way_in = *r.way_in.get_or_insert(match self.order {
+            Order::Go { point, .. } => point,
+            _ => sim.players[worker].player.pos,
+        });
+        // Where a body can stand by it, as at a plan's point; the reach is to the object itself
+        let Some(spot) = off_the_walls(sim, pos) else {
+            return Flow::Done("skipped", format!("no room for a body at object {name}"));
+        };
         let eye = sim.eye(worker);
-        let in_reach = (eye[1] - pos[1]).abs() < OBJECT_AI_Y && dist3(eye, pos) < crate::sim::gadgets::OBJECT_USE_REACH;
-        if in_reach {
-            if r.stage != Stage::After {
+        // Near it with a wall between, a press works nothing: he goes on to where he sees it
+        let in_reach = (eye[1] - spot[1]).abs() < OBJECT_AI_Y && dist3(eye, pos) < crate::sim::gadgets::OBJECT_USE_REACH
+            && (self.fights_as_original(sim) || sim.gadgets.objects.get(oi).is_some_and(|o| sim.object_in_sight(o, eye)));
+        // A man with a terrorist to fight leaves the work: nothing done is kept, and after the fight he begins anew
+        if self.has_threat(worker) {
+            r.stage = Stage::Go;
+            // The fight may leave him on another side of it
+            r.went_back = false;
+        } else if r.back {
+            // There he begins again, the leg to it timed afresh
+            r.back = flat(sim.players[worker].player.pos, way_in) > SNIPE_PLACED;
+            if !r.back {
+                (r.best, r.best_at) = (f32::INFINITY, now);
+            }
+        } else if in_reach && self.fights_as_original(sim) && !sim.is_working(worker) && sim.object_to_use(worker, eye, sub(pos, eye)).is_none_or(|(i, _)| i != oi)
+            // (a man on the line for a moment is not the thing's own faces: he waits and presses again)
+            && !sim.man_on_use_line(worker, oi, eye) {
+            // In reach of it and a press would find nothing, from the far side of a thing whose own faces stop the
+            // line: he would press there for good
+            if r.went_back || flat(sim.players[worker].player.pos, way_in) <= SNIPE_PLACED {
+                return Flow::Done("skipped", format!("no side of object {name} to press it from"));
+            }
+            r.stage = Stage::Go;
+            (r.back, r.went_back) = (true, true);
+            (r.best, r.best_at) = (f32::INFINITY, now);
+        } else if in_reach {
+            if r.stage != Stage::After || r.worker != Some(worker) {
                 r.stage = Stage::After;
+                r.worker = Some(worker);
                 if let Some(kind) = crate::voice::mission_action_kind(&action, false) {
                     let roll = now.to_bits() ^ worker as u32;
                     self.said.push(super::Said { line: crate::voice::Line::Kind(kind), speaker: worker, roll, then: None, due: 0.0, idle: false });
                 }
             }
+            // In the posture he came in: standing up could take his eye out of reach again
             self.hold_here(sim, up, Some(pos));
             let to = sub(pos, eye);
             let use_key = sim.players[worker].use_holding || !sim.players[worker].was_use;
-            self.scripts.push(Script { slot: worker, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key });
+            self.scripts.push(Script { slot: worker, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key, back: false, ahead: false, as_he_is: true, lean: 0, keep_pace: false });
             return Flow::Running;
         }
         if now - r.began >= OBJECT_AI_REROUTE {
             r.began = now;
+            r.goal = None;
             if let Some(m) = self.members.iter_mut().find(|m| m.slot == worker) {
                 if let Some(n) = m.nav.as_mut() {
                     n.interrupt();
                 }
             }
         }
-        let goal = r.goal.unwrap_or_else(|| floor_of(sim, pos).unwrap_or(pos));
+        let goal = r.goal.unwrap_or_else(|| floor_of(sim, spot).unwrap_or(spot));
         r.goal = Some(goal);
-        let _ = self.go_to(sim, up, r, goal, SNIPE_PLACED);
+        let to = if r.back { way_in } else { goal };
+        if matches!(self.go_to(sim, up, r, to, SNIPE_PLACED), Leg::Failed) && r.back {
+            return Flow::Done("skipped", format!("no way back to try object {name} again"));
+        }
         Flow::Running
     }
 
@@ -2775,7 +4854,9 @@ impl Squad {
         let leader = sim.players[up[0]].player.pos;
         if r.door.is_none() && r.stage == Stage::Go {
             // A search's entry names the door it is at by its index, whatever its name is (or shares)
-            let entering = self.team.search.as_ref().and_then(|s| s.entry.as_ref()).map(|e| e.door).filter(|_| matches!(work, DoorWork::Named(_)));
+            let entry = self.team.search.as_ref().and_then(|s| s.entry.as_ref()).and_then(|e| e.door);
+            // So does a door the team was told to stack at
+            let entering = entry.or(r.way_door).filter(|_| matches!(work, DoorWork::Named(_)));
             let found = match &work {
                 _ if entering.is_some() => entering,
                 DoorWork::Breach(at) => {
@@ -2804,7 +4885,7 @@ impl Squad {
             let stand = door_stack_point(sim, self.nav.as_deref(), door, leader);
             r.goal = Some(stand.unwrap_or(leader));
             // The player's open-and-clear order: the team stacks at the doorway first, as a room step's does
-            if self.team.stack_first.take() == Some(door) {
+            if self.team.stack_first.take() == Some(door) || r.way_door == Some(door) {
                 if let Some((d, doors)) = doorway_near(sim, sim.doors[door].center(0.0), leader) {
                     let ti = 0;
                     let oi = if up.len() > 1 { 1 } else { 0 };
@@ -2844,7 +4925,7 @@ impl Squad {
                         } else {
                             for i in doors {
                                 if !(sim.locked_doors && sim.gadgets.jammed.contains(&i)) && !(sim.auto_doors && sim.doors[i].auto) {
-                                    sim.door_states[i].head(true);
+                                    sim.team_open(i, up[0]);
                                 }
                             }
                             r.stage = Stage::After;
@@ -2871,18 +4952,14 @@ impl Squad {
                     Leg::Arrived | Leg::Failed => {
                         self.hold_here(sim, up, Some(c));
                         if sim.locked_doors && sim.gadgets.locked.contains(&door) && !sim.gadgets.blown.contains(&door) {
-                            let opener = up[0];
-                            let eye = sim.eye(opener);
-                            let to = sub(c, eye);
-                            let use_key = sim.players[opener].use_holding || !sim.players[opener].was_use;
-                            self.scripts.push(Script { slot: opener, yaw: yaw_of(to), pitch: crate::net::bot::pitch_of(to), grenade: false, fire: false, gun: false, use_key });
+                            self.press_door(sim, up[0], door);
                         } else {
-                            let state = &mut sim.door_states[door];
+                            let state = sim.door_states[door];
                             let jammed = sim.locked_doors && sim.gadgets.jammed.contains(&door);
                             let auto_door = sim.auto_doors && sim.doors[door].auto;
                             let note = if jammed { "jammed" } else if auto_door { "automatic" } else if state.opening || state.open > 0.0 { "already open" } else { "opened" };
                             if !jammed && !auto_door {
-                                state.head(true);
+                                sim.team_open(door, up[0]);
                             }
                             r.stage = Stage::After;
                             r.until = now + DOOR_OPENS;
@@ -2895,12 +4972,33 @@ impl Squad {
             _ => {
                 self.keep_spots(sim, r);
                 self.hold_here(sim, up, Some(sim.doors[door].center(0.0)));
+                // He walks back off a leaf he holds up
+                if sim.double_doors {
+                    self.back_off_leaf(sim, up[0], door);
+                }
                 if now >= r.until { Flow::Done("done", format!("door {}", sim.doors[door].name)) } else { Flow::Running }
             }
         }
     }
 
+    /// Why a searching team's grenade, thrown at this aim, must not go now (none for a team that is
+    /// not searching): see `search_run::grenade_barred`
+    fn search_bars(&self, sim: &Sim, d: &Doorway, kind: Grenade) -> Option<String> {
+        let run = self.team.search.as_ref()?;
+        // A frag thrown level at a doorway has come back off the frame or the leaf and killed the
+        // men stacked there, past what its flight worked out: a searching team lets none go at one
+        if kind == Grenade::FragGrenade {
+            return Some("a frag can come back out of a doorway".to_string());
+        }
+        super::search_run::grenade_barred(sim, self.nav.as_deref()?, &run.own, d)
+    }
+
     // ---- a search's door entries
+
+    /// The flashbangs the men of `up` carry between them
+    pub(super) fn flashes(&self, sim: &Sim, up: &[usize]) -> u32 {
+        up.iter().map(|&s| carried(&sim.players[s], Grenade::Flashbang)).sum()
+    }
 
     /// What the members of `up` carry that a door entry can use
     pub(super) fn door_gear(&self, sim: &Sim, up: &[usize]) -> super::search::Gear {
@@ -2925,13 +5023,22 @@ impl Squad {
     /// returned, so that they can be taken away again. None when the door has no doorway to enter by,
     /// or its name would open another door.
     pub(super) fn queue_entry(&mut self, sim: &Sim, up: &[usize], door: usize, entry: super::search::Entry) -> Option<Vec<Step>> {
-        use super::search::Entry;
         let c = sim.doors[door].center(0.0);
         let (_, inside) = self.room_behind(sim, up, door)?;
+        self.queue_through(sim, up, c, inside, Some(door), entry)
+    }
+
+    /// As `queue_entry`, at the doorway at `c` into the room at `inside`; `door` none for a doorway with
+    /// no door, which only a grenade is queued for
+    pub(super) fn queue_through(&mut self, sim: &Sim, up: &[usize], c: V3, inside: V3, door: Option<usize>, entry: super::search::Entry) -> Option<Vec<Step>> {
+        use super::search::Entry;
+        if up.is_empty() {
+            return None;
+        }
         let first = match entry {
             Entry::Open => {
                 // (the step opens the door the entry is at, by its index: see `open_door`)
-                Step::ManipulateObject { name: sim.doors[door].name.clone() }
+                Step::ManipulateObject { name: sim.doors[door?].name.clone() }
             }
             Entry::Flash => Step::GrenadeRoom { grenade: Grenade::Flashbang, at: c, n: -1 },
             Entry::Frag => Step::GrenadeRoom { grenade: Grenade::FragGrenade, at: c, n: -1 },
@@ -2940,9 +5047,9 @@ impl Squad {
         };
         let steps = vec![first, Step::ClearRoom { at: inside }];
         if !(self.room_entry_on() && entry != Entry::Open) {
-            self.team.queue.push_front(Queued { step: steps[1].clone(), order: true });
+            self.team.queue.push_front(Queued { step: steps[1].clone(), order: true, search: false });
         }
-        self.team.queue.push_front(Queued { step: steps[0].clone(), order: true });
+        self.team.queue.push_front(Queued { step: steps[0].clone(), order: true, search: false });
         self.team.held.clear();
         self.team.stack_first = None;
         Some(steps)
@@ -2955,8 +5062,9 @@ impl Squad {
         let up = self.up(sim);
         self.room_behind(sim, &up, door)?;
         // As any order of the player's takes the squad off what it was told
+        self.drop_room_order(sim, "Open and Clear");
         if let Some(r) = self.team.cur.take() {
-            self.team.queue.push_front(r.item);
+            self.team.queue.push_front(r.into_item());
         }
         self.scripts.clear();
         if self.order != Order::Hold && !self.team.owns_order {
@@ -2971,19 +5079,61 @@ impl Squad {
     /// Takes away the steps of a door entry, `mine`, wherever they are: the one under way, those
     /// queued, and the room held after a clear; what the team was told by them goes too
     pub(super) fn drop_steps(&mut self, mine: &[Step]) {
-        if self.team.cur.as_ref().is_some_and(|r| r.item.order && mine.contains(&r.item.step)) {
+        if self.team.cur.as_ref().is_some_and(|r| r.item.search && mine.contains(&r.item.step)) {
             self.team.cur = None;
         }
-        self.team.queue.retain(|q| !(q.order && mine.contains(&q.step)));
+        self.team.queue.retain(|q| !(q.search && mine.contains(&q.step)));
         self.team.held.clear();
         self.scripts.clear();
         self.spots.clear();
+    }
+
+    /// par+: rainbow_ai
+    /// The steps the search has just queued, `steps`, are its own: nothing else queued yet is like them
+    pub(super) fn mark_searchs(&mut self, steps: &[Step]) {
+        for q in self.team.queue.iter_mut().filter(|q| q.order && steps.contains(&q.step)) {
+            q.search = true;
+        }
+        if let Some(r) = self.team.cur.as_mut().filter(|r| r.item.order && steps.contains(&r.item.step)) {
+            r.item.search = true;
+        }
+    }
+
+    /// par+: rainbow_ai
+    /// Whether the step under way is one the team's search queued
+    pub(super) fn step_is_searchs(&self) -> bool {
+        self.team.cur.as_ref().is_some_and(|r| r.item.search)
     }
 
     // ---- the player's orders
 
     /// The room orders and the posts, as the keys give them: a step of the plan's own words, aimed where the
     /// crosshair is, at the front of the queue. What to show comes back.
+    /// The bar's ACTIONS order for a mission object of type `n`, for this team. The nearest object within
+    /// reach of its leader, of any type but never a `~Manipulate` one, is the only one asked: it is worked
+    /// when it is active, not done, and its `.mso` names that type; else the order is dropped. The leader
+    /// does the work of a team watched; in the player's own team, where the player leads, the man after
+    /// him does, and a team of one drops it.
+    pub(super) fn order_object(&mut self, sim: &mut Sim, human: usize, n: u8) -> &'static str {
+        let up = self.up(sim);
+        let watched = self.members.iter().any(|m| m.slot == human);
+        let leader = if watched { up.first().copied() } else { Some(human).filter(|&s| alive(sim, s)) };
+        let (Some(leader), Some(_)) = (leader, up.first()) else { return "none" };
+        if !sim.mission_objects {
+            return "none";
+        }
+        let feet = sim.players[leader].player.pos;
+        let nearest = sim.gadgets.objects.iter().filter(|o| !o.name.contains("~Manipulate")).map(|o| (dist3(feet, o.pos), o))
+            .filter(|(d, _)| *d <= OBJECT_ORDER_REACH).min_by(|a, b| a.0.total_cmp(&b.0));
+        let kind = OBJECT_TYPES[usize::from(n.clamp(1, 7)) - 1];
+        let Some((_, o)) = nearest.filter(|(_, o)| o.active && !o.done && o.mso_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(kind))) else { return "none" };
+        let step = Step::ManipulateObject { name: o.name.clone() };
+        self.say(sim, "ordered", &step, "Team: work a mission object");
+        self.drop_room_order(sim, "Team: work a mission object");
+        self.push_front(step);
+        "none"
+    }
+
     pub(super) fn order_step(&mut self, sim: &mut Sim, human: usize, look: &Look, kind: OrderKind) -> &'static str {
         let up = self.up(sim);
         let Some(&lead) = up.first() else { return "No team" };
@@ -2992,7 +5142,13 @@ impl Squad {
         let mut snipe_here = false;
         let step = match kind {
             OrderKind::Flash | OrderKind::Frag => {
-                let Some(at) = resolve_go_point(sim, nav, look.eye, look.dir, feet, look.yaw) else { return "Can't go there" };
+                let point = resolve_go_point(sim, nav, look.eye, look.dir, feet, look.yaw);
+                // Par+: the rainbow_ai setting. A point with no doorway near it, deep in a room: the doorway he looks
+                // through counts
+                let through = point
+                    .filter(|&at| self.ai == RainbowAi::Elite && doorway_near(sim, at, sim.players[lead].player.pos).is_none())
+                    .and_then(|_| doorway_looked_through(sim, look.eye, look.dir, LOOK_THROUGH));
+                let Some(at) = through.or(point) else { return "Can't go there" };
                 // The original's single-player order does not look at what the team carries; with none, the step
                 // is skipped when it runs
                 let grenade = if kind == OrderKind::Flash { Grenade::Flashbang } else { Grenade::FragGrenade };
@@ -3000,7 +5156,7 @@ impl Squad {
             }
             OrderKind::Breach => {
                 let door = door_under_crosshair(sim, look.eye, look.dir)
-                    .or_else(|| sim.usable_door(look.eye, look.dir))
+                    .or_else(|| sim.door_looked_at(look.eye, look.dir))
                     .or_else(|| {
                         let at = resolve_go_point(sim, nav, look.eye, look.dir, feet, look.yaw)?;
                         sim.doors.iter().enumerate().map(|(i, d)| (i, flat(d.center(0.0), at))).filter(|(_, d)| *d <= DOOR_NEAR).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
@@ -3056,7 +5212,11 @@ impl Squad {
         // with its reason, rather than begun again after the new one; its entry ends with it
         if self.ai == RainbowAi::Elite {
             if let Some(r) = self.team.cur.take_if(|r| r.item.order) {
-                self.say(sim, "skipped", &r.item.step, format!("replaced by the order {what}"));
+                let detail = format!("replaced by the order {what}");
+                if let Some(why) = called_off_words(&r.item.step, &detail) {
+                    also_tell(&mut self.called_off, why);
+                }
+                self.say(sim, "skipped", &r.item.step, detail);
             }
             self.end_entry();
         }
@@ -3085,4 +5245,4 @@ pub enum OrderKind {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

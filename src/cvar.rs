@@ -56,6 +56,17 @@ pub struct Cvar<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CvarId(u16);
 
+/// A yes or no as a setting's text says it: 1, 0, true or false in any case
+pub fn parse_bool(text: &str) -> Option<bool> {
+    match text {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ if text.eq_ignore_ascii_case("false") => Some(false),
+        _ if text.eq_ignore_ascii_case("true") => Some(true),
+        _ => None,
+    }
+}
+
 /// A cvar value. Cvars::set checks it before storing it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value {
@@ -253,14 +264,7 @@ impl<T> Cvars<T> {
     pub fn parse(&self, id: CvarId, t: &T, text: &str) -> Result<Value, String> {
         let c = self.get(id);
         let value = match &c.kind {
-            Kind::Bool { .. } => match text {
-                "0" => Some(false),
-                "1" => Some(true),
-                _ if text.eq_ignore_ascii_case("false") => Some(false),
-                _ if text.eq_ignore_ascii_case("true") => Some(true),
-                _ => None,
-            }
-            .map(Value::Bool),
+            Kind::Bool { .. } => parse_bool(text).map(Value::Bool),
             // An int's range can depend on the map, so set checks it. A key bound on one map
             // then still works on another.
             Kind::Int { .. } => text.parse::<usize>().ok().or_else(|| c.choices.iter().position(|n| n.eq_ignore_ascii_case(text))).map(Value::Int),

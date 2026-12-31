@@ -343,7 +343,7 @@ fn run(level: &str, spawn: usize, seed: u64, team: usize, secs: f32, skill: Skil
                         }
                         continue;
                     }
-                    let neye = [n.pos[0], n.floor + if kneels(n.stance) { params.crouch_eye_height } else { params.eye_height }, n.pos[2]];
+                    let neye = [n.pos[0], n.floor + params.eye_of(kneels(n.stance), n.eye_drop), n.pos[2]];
                     let d = dist3(neye, body);
                     let los = d < 4500.0 && sim.bot_sight_reach(neye, body) >= d - 30.0;
                     let key = (i, slot);
@@ -533,7 +533,7 @@ fn terrorist_hits_through_walls() {
             let Some(floor) = sim.world.ground_at(p[0], p[2], p[1] + 100.0).filter(|f| (f - p[1]).abs() < 400.0) else { continue };
             let feet = [p[0], floor, p[2]];
             sim.players[HUMAN].player = Player::new(feet);
-            sim.players[HUMAN].current_room = sim.level.rooms.locate([feet[0], feet[1] + 50.0, feet[2]], None);
+            sim.players[HUMAN].current_room = sim.level.rooms().locate([feet[0], feet[1] + 50.0, feet[2]], None);
             for &(i, eye) in &eyes {
                 if sim.npcs[i].health.is_dead() || dist3(eye, feet) > reach {
                     continue;
@@ -646,7 +646,7 @@ fn watch_shots_into_props() {
     }
     let me = game.slot;
     assert!(game.squad.observe(&mut game.sim, me).is_some(), "watch mode starts");
-    let played = crate::score::play_watched(game, secs, true, &mut |_, _| {});
+    let played = crate::score::play_watched(game, secs, true, &mut |_, _, _| {});
     let (mut shots, mut short, mut hits, mut kills) = (0, 0, 0, 0);
     for e in &played.log.events {
         match e {

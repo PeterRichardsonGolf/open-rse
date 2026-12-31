@@ -234,7 +234,7 @@ class Decoder:
             r = ("reg", EAX, width)
             return done(p, "mov", [r, m] if op < 0xA2 else [m, r])
         if 0xA4 <= op <= 0xAF and op not in (0xA8, 0xA9):
-            names = {0xA4: "movsb", 0xA5: "movsd", 0xAA: "stosb", 0xAB: "stosd"}
+            names = {0xA4: "movsb", 0xA5: "movsd", 0xAA: "stosb", 0xAB: "stosd", 0xAE: "scasb"}
             return done(p, names.get(op, "other"), [])
         if op == 0xA8:
             p, v = imm(p, 1)

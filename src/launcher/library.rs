@@ -92,7 +92,7 @@ fn install_at(dir: &Path) -> Option<Install> {
     let mut mods: Vec<Pack> = child(dir, "mods").map(|m| entries(&m)).unwrap_or_default().into_iter().filter(|p| p.is_dir()).map(|p| {
         let manifest = if later { "ModsCont.txt" } else { "ModsContents.txt" };
         let contents = child(&p, manifest).and_then(|f| std::fs::read(f).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
-        let field = |key: &str| contents.as_deref().and_then(|t| contents_field(t, key));
+        let field = |key: &str| contents.as_deref().and_then(|t| crate::gamedata::contents_field(t, key));
         let campaign = if later {
             mission_dir(&p).and_then(|d| child(&d, "campaign.xml"))
         } else {
@@ -138,17 +138,6 @@ pub fn report(installs: &[Install]) -> String {
         out.push_str("no game found\n");
     }
     out
-}
-
-/// A field of a ModsContents.txt: the quoted text after its key at the start of a line
-pub fn contents_field(text: &str, key: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let line = line.trim();
-        let rest = line.strip_prefix(key).filter(|r| r.starts_with([' ', '\t']))?;
-        let rest = rest.trim();
-        let inner = rest.strip_prefix('"')?;
-        Some(inner.split('"').next().unwrap_or("").to_string()).filter(|v| !v.is_empty())
-    })
 }
 
 #[cfg(test)]

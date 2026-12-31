@@ -12,9 +12,16 @@
 //!   rrlab --map-audit --census [--only LEVEL]... [--census-map NAME]... [--out FILE]  the feature census alone: every
 //!       feature value the levels and missions use, ranked by how many use one the code does not handle; each
 //!       --census-map lists one level's or mission's features
+//!   rrlab --floor-reach [--only MISSION]... [--out FILE] [--game-dir DIR] [--jobs N]  each campaign mission's floors
+//!       that the squad's walk grid and the planner do not reach from the insertion zones, what stands on them and why
+//!       (a report only, see `floorreach`)
 //!   rrlab --tactical-perf MAP [--team N] [--seconds S] [--asks N] [--work E,L] [--rays N] [--rooms-first]
 //!                          what the squad's tactical maps, its planner and its lines cost a tick
 //!   rrlab score ...        how the operatives die in a list of missions (see `score`)
+//!   rrlab search --mission FILE...  a hunt with every team searching from the start: what the teams did to one
+//!       another (see `search_lab`)
+//!   rrlab pairs --mission FILE... --arm NAME=OFFLIST...  campaign missions in watch mode with parts of elite off,
+//!       arm by arm, paired by seed (see `pair_lab`)
 //!   rrlab campaign ...     every campaign mission played A to Z in watch mode, and why each did not win
 //!   rrlab --uniform-shots UNIFORM --out DIR [--game-dir DIR] [--root DIR]... [--stamp S] [--rr PATH]  a uniform's eight
 //!       turnaround shots for the launcher's GEAR (UNIFORM is its armour file, `medium_black.eq` or `medium_black`),
@@ -28,8 +35,9 @@ fn usage(problem: &str) -> ! {
         eprintln!("rrlab: {problem}");
     }
     eprintln!("usage: rrlab [--seconds N] [--tune] [--navigation MAP --bot-seed N --trace] [--perception-check] [--tactical MAP] [--tactical-survey] [--tactical-bake [--only LEVEL]...] [--map-audit [--only LEVEL]... [--out FILE] [--detail MATERIAL]... [--focus LEVEL]... [--census [--census-map NAME]...]]");
+    eprintln!("       rrlab --floor-reach [--only MISSION]... [--out FILE] [--game-dir DIR] [--jobs N]");
     eprintln!("       rrlab --tactical-perf MAP [--team N] [--seconds S] [--asks N] [--work E,L] [--rays N] [--rooms-first]");
-    eprintln!("       rrlab campaign [--game-dir DIR] [--campaign NAME]... [--only MISSION]... [--difficulty easy|medium|hard] [--ai original|elite] [--cheats \"WORDS\"] [--go auto|none] [--seconds S] [--seeds N] [--jobs N] [--out FILE.json] [--check]");
+    eprintln!("       rrlab campaign [--game-dir DIR] [--campaign NAME]... [--only MISSION]... [--difficulty easy|medium|hard] [--ai original|elite] [--cheats \"WORDS\"] [--go auto|none] [--no-late-finish] [--orders FILE] [--seconds S] [--seeds N] [--jobs N] [--out FILE.json] [--check]");
     eprintln!("       rrlab score --maps FILE [--seeds N] [--seconds S] [--jobs N] [--ai original|elite] [--tactical] --out FILE.json");
     std::process::exit(if problem.is_empty() { 0 } else { 2 });
 }
@@ -267,8 +275,10 @@ fn tactical_bake(only: &[String]) {
             }
         };
         // The ladders and the floors and walls a live game has, so that the grid is the one a game builds
-        sim.use_live_ladders(Path::new(&path), &[]);
+        sim.use_live_ladders(&[]);
         sim.set_original_slopes(rogue_reborn::recording::live_original_slopes());
+        // Its cover is looked over from the eyes a live game has
+        sim.set_eye_heights(rogue_reborn::recording::live_eye_heights(&[]));
         // And the floors it stands on
         sim.set_stair_floor_fix(rogue_reborn::recording::live_stair_floor_fix(&[]));
         let spawns = rogue_reborn::levels::find_mission_spawns(Path::new(&path));
@@ -284,10 +294,19 @@ fn tactical_bake(only: &[String]) {
             if plan.is_none() && !terrorists {
                 continue;
             }
-            let Some((feet, from_plan)) = Navigation::alone_feet(&sim.world, plan.as_ref(), &spawns, 0, |p| sim.room_with_floor(p)) else {
+            // The game finds where the player starts before the live rule of the listed floors is on: so does this, or a
+            // start over a face that list leaves out is another height, and the kept walk grid another file
+            sim.set_stair_floor_fix(false);
+            let found = Navigation::alone_feet(&sim.world, plan.as_ref(), &spawns, 0, |p| sim.room_with_floor(p));
+            sim.set_stair_floor_fix(rogue_reborn::recording::live_stair_floor_fix(&[]));
+            let Some((feet, from_plan)) = found else {
                 println!("{} - no start", file.display());
                 continue;
             };
+            // This mission's vehicles, standing where the game has them when it makes the grid, and no other mission's
+            sim.set_vehicle_rule(false);
+            sim.set_vehicle_rule(rogue_reborn::recording::live_vehicles(&[]));
+            sim.load_vehicles(&file);
             let grid = Navigation::for_squad_alone(&sim, &path, feet, plan.as_ref().filter(|_| from_plan)).grid;
             let maps = Tactical::build_in(&sim, &grid, Some(&dir));
             println!("{} {:.1} {}", file.display(), maps.built_ms, if maps.cached { "kept" } else { "built" });
@@ -721,6 +740,219 @@ fn score(args: &[String]) {
     }
 }
 
+/// `rrlab --floor-reach`: each campaign mission's floors that its squad and the planner do not reach (see
+/// `floorreach`). With a game folder, the missions of each of its campaign packs, with the mods as the game loads
+/// them; else those of data/. A mission that cannot be surveyed is named and left out.
+fn floor_reach(game_dir: Option<&str>, only: &[String], jobs: usize, out: Option<&str>) {
+    use rogue_reborn::{campaign_run as run, floorreach, mission::Difficulty};
+    let root = game_dir.map(|d| std::path::absolute(d).unwrap_or_else(|_| d.into()));
+    let names = root.as_ref().map_or_else(|| vec!["data".to_string()], |r| rogue_reborn::gamedata::campaign_names(r));
+    let mut report = format!("# Floor reach\n\n{}\n", floorreach::legend());
+    let mut done = std::collections::HashSet::new();
+    for name in &names {
+        if let Some(r) = &root {
+            rogue_reborn::gamedata::set_root(r.clone(), rogue_reborn::gamedata::Play::Campaign(name));
+        }
+        let list = match run::missions(Difficulty::Medium, only) {
+            Ok(l) => l,
+            Err(e) => {
+                report += &format!("\n# {name}\n\nLeft out: {e}\n");
+                continue;
+            }
+        };
+        // A mission two packs list is surveyed once
+        let list: Vec<_> = list.into_iter().filter(|(stem, _)| done.insert(stem.to_lowercase())).collect();
+        report += &format!("\n# {name}: {} missions\n", list.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found = std::sync::Mutex::new(vec![String::new(); list.len()]);
+        std::thread::scope(|s| {
+            for _ in 0..jobs {
+                s.spawn(|| loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((stem, mission)) = list.get(k) else { break };
+                    let began = std::time::Instant::now();
+                    let part = match mission {
+                        Err(e) => Err(e.clone()),
+                        Ok(m) => std::panic::catch_unwind(|| floorreach::mission(&m.file)).unwrap_or_else(|_| Err("the survey crashed".to_string())),
+                    };
+                    let part = part.map_or_else(|e| format!("## {stem}\n\nLeft out: {e}\n"), |r| r.render());
+                    eprintln!("{name} {stem}: {:.0} s", began.elapsed().as_secs_f32());
+                    found.lock().unwrap()[k] = part;
+                });
+            }
+        });
+        for part in found.into_inner().unwrap() {
+            report += "\n";
+            report += &part;
+        }
+    }
+    match out {
+        Some(path) => std::fs::write(path, report).unwrap_or_else(|e| usage(&format!("{path}: {e}"))),
+        None => print!("{report}"),
+    }
+}
+
+/// `rrlab search`: each mission, a hunt, played with the teams all searching from the start (see
+/// `search_lab`), a line a run
+fn search(args: &[String]) {
+    use rogue_reborn::search_lab as lab;
+    let fail = |problem: &str| -> ! {
+        eprintln!("rrlab search: {problem}");
+        eprintln!("usage: rrlab search --mission FILE... [--game-dir DIR] [--teams N] [--size N] [--terrorists N] [--seeds N] [--first-seed N] [--seconds S] [--jobs N] [--events DIR] [--flashbangs] [--clip] [--clearance]");
+        std::process::exit(2);
+    };
+    let (mut missions, mut o, mut seeds, mut jobs) = (Vec::new(), lab::Options::default(), 1u64, 1usize);
+    let mut first = 1u64;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--clip" {
+            o.clip = true;
+            continue;
+        }
+        if arg == "--clearance" {
+            o.clearance = true;
+            continue;
+        }
+        if arg == "--flashbangs" {
+            o.flashbangs = true;
+            continue;
+        }
+        let value = it.next().unwrap_or_else(|| fail(&format!("{arg} expects a value")));
+        let number = || value.parse::<usize>().ok().filter(|&n| n > 0).unwrap_or_else(|| fail(&format!("{arg} expects a positive integer")));
+        match arg.as_str() {
+            "--mission" => missions.push(rogue_reborn::score::Mission { label: value.trim_end_matches(".tht").to_string(), file: value.into() }),
+            "--teams" => o.teams = number() as u32,
+            "--size" => o.size = number(),
+            "--terrorists" => o.terrorists = number(),
+            "--seeds" => seeds = number() as u64,
+            "--first-seed" => first = number() as u64,
+            "--seconds" => o.seconds = number() as f32,
+            "--jobs" => jobs = number(),
+            "--events" => o.events = Some(value.into()),
+            // An installed game, its mods as the menus load them; else data/
+            "--game-dir" => rogue_reborn::gamedata::set_root(std::path::absolute(value).unwrap_or_else(|_| value.into()), rogue_reborn::gamedata::Play::Menus),
+            other => fail(&format!("unknown option {other}")),
+        }
+    }
+    let todo: Vec<(usize, u64)> = (0..missions.len()).flat_map(|m| lab::seed_range(first, seeds).map(move |s| (m, s))).collect();
+    let next = std::sync::Mutex::new(todo.into_iter());
+    let done = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| loop {
+                let Some((m, seed)) = next.lock().unwrap().next() else { break };
+                match lab::play(&missions[m], seed, &o) {
+                    Ok(run) => done.lock().unwrap().push((m, seed, run)),
+                    Err(e) => eprintln!("rrlab search: {} seed {seed}: {e}", missions[m].label),
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|r| (r.0, r.1));
+    let mut all = rogue_reborn::sim::clearance::Clipping::default();
+    for (_, _, run) in done {
+        println!("{}", run.line());
+        if let Some(clip) = run.clip {
+            println!("clipping {} seed {}, mean tick {:.2} ms\n{}", run.mission, run.seed, run.tick_ms, clip.report());
+            all.join(clip);
+        }
+    }
+    if o.clip {
+        println!("clipping all\n{}", all.report());
+    }
+}
+
+/// `rrlab pairs`: each mission at each seed once for every `--arm`, and the arms' table (see `pair_lab`)
+/// `rrlab entries`: each doorway the elite teams walk through in one round of each mission, and what
+/// the entry planner did there (`pair_lab::census`)
+fn entries(args: &[String]) {
+    use rogue_reborn::pair_lab as lab;
+    let (mut missions, mut terrorists, mut seconds) = (Vec::new(), None, 300.0f32);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let value = it.next().expect("each option takes a value");
+        match arg.as_str() {
+            "--mission" => missions.push(rogue_reborn::score::Mission { label: value.split('.').next().unwrap_or(value).to_string(), file: value.into() }),
+            "--terrorists" => terrorists = Some(value.parse::<usize>().expect("--terrorists N")),
+            "--seconds" => seconds = value.parse().expect("--seconds S"),
+            other => panic!("unknown option {other}"),
+        }
+    }
+    for m in &missions {
+        match lab::census(m, 1, terrorists, seconds) {
+            Ok(rows) => {
+                for r in rows {
+                    println!("CROSS {} team {} edge {} room {} at {:.0} s centre {:.0} {:.0} {:.0}: {}", m.label, r.team, r.edge, r.room, r.at, r.centre[0], r.centre[1], r.centre[2], r.what);
+                }
+            }
+            Err(e) => eprintln!("rrlab entries: {}: {e}", m.label),
+        }
+    }
+}
+
+fn pairs(args: &[String]) {
+    use rogue_reborn::pair_lab as lab;
+    let fail = |problem: &str| -> ! {
+        eprintln!("rrlab pairs: {problem}");
+        eprintln!("usage: rrlab pairs --mission FILE... --arm NAME=OFFLIST... [--seeds N] [--first-seed N] [--seconds S] [--jobs N] [--terrorists N]");
+        std::process::exit(2);
+    };
+    let (mut missions, mut arms, mut seeds, mut first, mut seconds, mut jobs) = (Vec::new(), Vec::new(), 1u64, 1u64, 300.0f32, 1usize);
+    let mut terrorists = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let value = it.next().unwrap_or_else(|| fail(&format!("{arg} expects a value")));
+        let number = || value.parse::<u64>().ok().filter(|&n| n > 0).unwrap_or_else(|| fail(&format!("{arg} expects a positive integer")));
+        match arg.as_str() {
+            "--mission" => missions.push(rogue_reborn::score::Mission { label: value.split('.').next().unwrap_or(value).to_string(), file: value.into() }),
+            "--arm" => {
+                let (name, off) = value.split_once('=').unwrap_or_else(|| fail("--arm is NAME=OFFLIST"));
+                rogue_reborn::score::elite_switches(off, false).unwrap_or_else(|e| fail(&e));
+                arms.push((name.to_string(), off.to_string()));
+            }
+            "--seeds" => seeds = number(),
+            "--first-seed" => first = number(),
+            "--seconds" => seconds = number() as f32,
+            "--jobs" => jobs = number() as usize,
+            "--terrorists" => terrorists = Some(number() as usize),
+            other => fail(&format!("unknown option {other}")),
+        }
+    }
+    if missions.is_empty() || arms.is_empty() {
+        fail("--mission and --arm are needed");
+    }
+    // The arms side by side for each mission and seed, so that the machine's load falls on all alike
+    let todo: Vec<(usize, u64, usize)> = (0..missions.len()).flat_map(|m| (first..first + seeds).map(move |s| (m, s))).flat_map(|(m, s)| (0..arms.len()).map(move |a| (m, s, a))).collect();
+    let next = std::sync::Mutex::new(todo.into_iter());
+    let done = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| loop {
+                let Some((m, seed, a)) = next.lock().unwrap().next() else { break };
+                match lab::play(&missions[m], seed, &arms[a].1, seconds, terrorists) {
+                    Ok(r) => {
+                        println!("round {} seed {seed} {}: {} at {:.0} s, lost {}, second {}, failure {}, entries {:?}", missions[m].label, arms[a].0, r.outcome, r.seconds, r.lost, r.second, r.failure.as_deref().unwrap_or("-"), r.through);
+                        done.lock().unwrap().push((m, seed, a, r));
+                    }
+                    Err(e) => fail(&format!("{} seed {seed}: {e}", missions[m].label)),
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|r| (r.0, r.1, r.2));
+    let table = |pick: &dyn Fn(usize) -> bool| -> Vec<(String, Vec<lab::Round>)> {
+        arms.iter().enumerate().map(|(a, arm)| (arm.0.clone(), done.iter().filter(|r| r.2 == a && pick(r.0)).map(|r| r.3.clone()).collect())).collect()
+    };
+    for (m, mission) in missions.iter().enumerate() {
+        println!("== {}\n{}", mission.label, lab::report(&table(&|x| x == m)));
+    }
+    if missions.len() > 1 {
+        println!("== all\n{}", lab::report(&table(&|_| true)));
+    }
+}
+
 /// `rrlab campaign`: plays each mission of each campaign in watch mode, the player's man under the
 /// AI and every team on its plan, to the mission's end or `--seconds`, and prints a row a mission
 /// with why it did not win (see `campaign_run`). `--game-dir` reads an install (its campaigns are
@@ -730,12 +962,13 @@ fn campaign(args: &[String]) {
     use rogue_reborn::campaign_run as run;
     let fail = |problem: &str| -> ! {
         eprintln!("rrlab campaign: {problem}");
-        eprintln!("usage: rrlab campaign [--game-dir DIR] [--campaign NAME]... [--only MISSION]... [--difficulty easy|medium|hard] [--ai original|elite] [--cheats \"WORDS\"] [--go auto|none] [--seconds S] [--seeds N] [--jobs N] [--out FILE.json] [--check]");
+        eprintln!("usage: rrlab campaign [--game-dir DIR] [--campaign NAME]... [--only MISSION]... [--difficulty easy|medium|hard] [--ai original|elite] [--cheats \"WORDS\"] [--go auto|none] [--no-late-finish] [--orders FILE] [--seconds S] [--seeds N] [--jobs N] [--out FILE.json] [--check]");
         std::process::exit(2);
     };
     let a = run::parse_args(args).unwrap_or_else(|e| fail(&e));
     let cheats = run::cheat_line(&a.cheats).unwrap_or_else(|e| fail(&e));
-    let o = run::Options { difficulty: a.difficulty, ai: a.ai, cheats, seconds: a.seconds, go: a.go };
+    let o = run::Options { difficulty: a.difficulty, ai: a.ai, cheats, seconds: a.seconds, go: a.go, late_finish: a.late_finish,
+        orders: a.orders.as_ref().map(|f| std::fs::read_to_string(f).unwrap_or_else(|e| fail(&format!("{}: {e}", f.display())))) };
     let root = a.game_dir.as_ref().map(|d| std::path::absolute(d).unwrap_or_else(|_| d.clone()));
     let names: Vec<String> = match &root {
         Some(r) if a.campaigns.is_empty() => rogue_reborn::gamedata::campaign_names(r),
@@ -919,6 +1152,18 @@ fn main() {
         score(&args[1..]);
         return;
     }
+    if args.first().is_some_and(|a| a == "entries") {
+        entries(&args[1..]);
+        return;
+    }
+    if args.first().is_some_and(|a| a == "pairs") {
+        pairs(&args[1..]);
+        return;
+    }
+    if args.first().is_some_and(|a| a == "search") {
+        search(&args[1..]);
+        return;
+    }
     if args.first().is_some_and(|a| a == "campaign") {
         campaign(&args[1..]);
         return;
@@ -934,6 +1179,9 @@ fn main() {
     let mut bake = false;
     let mut audit = false;
     let mut census = false;
+    let mut reach = false;
+    let mut game_dir: Option<String> = None;
+    let mut jobs = 4usize;
     let mut census_maps: Vec<String> = Vec::new();
     let mut out: Option<String> = None;
     let mut detail: Vec<String> = Vec::new();
@@ -957,6 +1205,9 @@ fn main() {
             "--tactical-survey" => survey = true,
             "--tactical-bake" => bake = true,
             "--map-audit" => audit = true,
+            "--floor-reach" => reach = true,
+            "--game-dir" => game_dir = Some(it.next().unwrap_or_else(|| usage("--game-dir expects a folder"))),
+            "--jobs" => jobs = it.next().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or_else(|| usage("--jobs expects a positive integer")),
             "--census" => { census = true; audit = true; }
             "--census-map" => {
                 census = true;
@@ -1025,6 +1276,10 @@ fn main() {
     }
     if bake {
         tactical_bake(&only);
+        return;
+    }
+    if reach {
+        floor_reach(game_dir.as_deref(), &only, jobs, out.as_deref());
         return;
     }
     if audit {

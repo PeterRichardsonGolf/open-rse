@@ -989,6 +989,34 @@ fn planned_kits<'a>(start: &'a crate::plan::Start, game: &Game) -> Vec<(usize, &
     out
 }
 
+// A plan with one team is that team's plan: its men run it in watch mode as the teams of a larger plan run theirs.
+// Needs the game's data.
+#[test]
+fn a_plan_of_one_team_is_run_too() {
+    // (CL11's man waits for Alpha where he starts, the others walk at once)
+    for (name, walks) in [("cl11", false), ("rm06", true), ("rm11", true)] {
+        let Some(file) = crate::mission::find(Path::new(name), crate::mission::Difficulty::Medium) else {
+            eprintln!("SKIPPED: no mission file for {name}");
+            continue;
+        };
+        let start = crate::mission::insertion_of(&file, crate::plan::StartRule::live(mix_seed(1))).expect("the mission has a plan");
+        assert!(!start.several_teams(), "{name} has one team");
+        let steps = start.teams[0].orders.len();
+        let m = Mission { label: name.into(), file };
+        let mut game = live_mission_game(&m, 1, Ai::Original, elite_switches("", false).unwrap(), crate::mission::Difficulty::Medium).unwrap();
+        let slot = game.slot;
+        game.squad.observe(&mut game.sim, slot);
+        let from = game.sim.players[slot].player.pos;
+        for _ in 0..(8.0 / crate::sim::TICK) as usize {
+            game.squad.tick(&mut game.sim, slot, crate::sim::Input::default());
+        }
+        let at = game.sim.players[slot].player.pos;
+        let team = game.squad.teams().find(|t| t.team.number == start.team).expect("the player's team");
+        assert!(steps > 1 && team.team.current().is_some(), "{name}: {steps} steps, he is on {:?}", team.team.current());
+        assert_eq!((at[0] - from[0]).hypot(at[2] - from[2]) > 100.0, walks, "{name}: he is at {at:?}");
+    }
+}
+
 // `rrlab campaign` plays the game a game played alone deals: every operative carries the kit,
 // grenades and armour his plan gives him, read from the game's files, not the built-in gun.
 // Needs the game's data.

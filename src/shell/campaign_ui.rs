@@ -59,6 +59,65 @@ const NAME_LABEL: (f32, f32) = (195.0, 90.0);
 const NAME_TEXT_AT: (f32, f32) = (3.0, 1.0);
 const NAME_TEXT_WIDTH: f32 = 172.0;
 const CARET_FLIP_MS: f32 = 250.0;
+/// How long one of a mission's pictures shows before the next, on a page that takes turns with them
+const PICTURE_MS: f32 = 5000.0;
+
+/// The pictures of a box on a page that places what it paints: `back` comes up over `front`,
+/// which the campaign page fades. None is the widget's own bitmap
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pictures {
+    /// The picked mission's briefing pictures, and which comes next
+    names: Vec<String>,
+    next: usize,
+    front: Option<String>,
+    back: Option<String>,
+    /// When `back` came up, and when the next one does
+    changed: f32,
+    due: f32,
+}
+
+impl Pictures {
+    /// These names take turns, the first at the next step
+    pub(super) fn load(&mut self, names: Vec<String>, now: f32) {
+        (self.names, self.next, self.due) = (names, 0, now);
+    }
+
+    /// The first turn is a whole turn's time from now
+    pub(super) fn wait(&mut self, now: f32) {
+        self.due = now + PICTURE_MS / 1000.0;
+    }
+
+    /// A pick on CUSTOM MISSION: these names take turns, one up at once (the second when there are
+    /// two or more); the next turn stays due when it was
+    pub(super) fn pick(&mut self, names: Vec<String>, now: f32) {
+        let due = self.due;
+        (self.names, self.next, self.due) = (names, 1, now);
+        self.advance(now);
+        self.due = due;
+    }
+
+    /// The next of the pictures when its time has come
+    pub(super) fn advance(&mut self, now: f32) {
+        if self.names.is_empty() || now < self.due {
+            return;
+        }
+        self.front = self.back.take().or_else(|| Some("blank_picture".to_string()));
+        self.back = Some(self.names[self.next % self.names.len()].clone());
+        (self.next, self.changed, self.due) = (self.next + 1, now, now + PICTURE_MS / 1000.0);
+    }
+
+    /// The picture that has come up last
+    pub(super) fn shown(&self) -> Option<&str> {
+        self.back.as_deref()
+    }
+}
+
+/// The pictures a briefing file (`brf`, its name in text/briefing) lists, those the game has
+pub(super) fn briefing_pictures(assets: &super::assets::Assets, brf: &str) -> Vec<String> {
+    let text = assets.dp.find(&format!("text/briefing/{brf}")).and_then(|p| std::fs::read(p).ok());
+    let listed = text.and_then(|b| super::brief_pages::parse_brf(&String::from_utf8_lossy(&b))).map(|b| b.pictures).unwrap_or_default();
+    listed.iter().map(|n| super::brief_pages::stem(n)).filter(|n| assets.bitmap_path(n).is_some()).collect()
+}
 
 /// What the name box is for: a new campaign (the difficulty is chosen here) or a branch (the
 /// source campaign's difficulty is kept)
@@ -81,6 +140,8 @@ pub struct CampPlay {
     pub file: Option<SaveFile>,
     /// PRACTICE: the mission outside the campaign, nothing saved
     pub practice: bool,
+    /// LONE WOLF and TERRORIST HUNT: the mission file played, outside the campaign as PRACTICE is
+    pub one_shot: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -97,6 +158,9 @@ pub struct CampScreen {
     pub naming: Option<Naming>,
     /// The difficulty a new campaign is made at: 0 recruit, 1 veteran, 2 elite
     pub difficulty: u32,
+    pub pictures: Pictures,
+    /// The pack's one-shot mission files (lower case): those mission.lst has a record of and the data a file of
+    pub one_shots: Vec<String>,
 }
 
 /// What the selected MISSIONS row lets the buttons do: the one rule, `campaign_save::rights`
@@ -117,6 +181,15 @@ impl CampScreen {
     pub fn rights(&self) -> Rights {
         save::rights(self.row, self.rows.len(), self.list.len(), false)
     }
+}
+
+/// How a campaign's mission is entered
+enum Entry {
+    Campaign,
+    /// Outside the campaign: nothing saved
+    Practice,
+    /// LONE WOLF and TERRORIST HUNT: outside the campaign too, on the mission file `file` and for `men` men
+    OneShot { file: String, men: usize },
 }
 
 /// The roster a new campaign starts with: one entry for each place of the roster as built (actor files,
@@ -149,7 +222,7 @@ pub(super) fn fit_menus(menus: &mut super::Menus) {
 }
 
 impl Shell {
-    fn camp_user_dir(&self) -> Option<PathBuf> {
+    pub(super) fn camp_user_dir(&self) -> Option<PathBuf> {
         self.camp_dir.clone().or_else(|| crate::gamedata::user_data_dir_for(|n| std::env::var_os(n)))
     }
 
@@ -161,6 +234,63 @@ impl Shell {
     fn camp_word(&self, key: &str) -> String {
         let key = self.menus.screen(SCREEN).and_then(|s| s.texts.get(key)).map_or(key.to_string(), |k| k.clone());
         self.tables.text(&key)
+    }
+
+    /// Whether the page's file places what it paints: a page of a game without packs, which also
+    /// takes turns with a mission's pictures and keeps its campaign buttons shown in name entry
+    pub(super) fn camp_placed(&self) -> bool {
+        self.menus.screen(SCREEN).is_some_and(|s| !s.places.is_empty())
+    }
+
+    /// The file's place for `role`, else `else_at`
+    fn camp_place(&self, role: &str, else_at: (f32, f32)) -> (f32, f32) {
+        self.menus.screen(SCREEN).and_then(|s| s.places.get(role)).map_or(else_at, |&[x, y]| (x as f32, y as f32))
+    }
+
+    /// The picked mission's pictures, to take turns from the next paint on
+    fn camp_load_pictures(&mut self) {
+        if !self.camp_placed() {
+            return;
+        }
+        let brf = self.camp.as_ref().and_then(|c| c.list.get(c.selected_mission()?)).map(|(_, b)| b.clone());
+        let mut names = brf.map(|b| briefing_pictures(&self.assets, &b)).unwrap_or_default();
+        if names.is_empty() {
+            names.push("empty_picture".to_string());
+        }
+        let now = self.time;
+        if let Some(c) = self.camp.as_mut() {
+            c.pictures.load(names, now);
+        }
+    }
+
+    /// The next of the pictures when its time has come; none in name entry
+    pub(super) fn camp_tick(&mut self) {
+        if self.screen != SCREEN {
+            return;
+        }
+        let now = self.time;
+        if let Some(c) = self.camp.as_mut().filter(|c| c.naming.is_none()) {
+            c.pictures.advance(now);
+        }
+    }
+
+    /// One of the box's two pictures in its widget's place: the front one, or the back one fading
+    /// in over the widget's time
+    pub(super) fn draw_camp_picture(&self, out: &mut Vec<Draw>, w: &Widget, name: &str) {
+        if let Some(p) = self.camp.as_ref().map(|c| &c.pictures) {
+            self.draw_pictures(out, w, name, p);
+        }
+    }
+
+    pub(super) fn draw_pictures(&self, out: &mut Vec<Draw>, w: &Widget, name: &str, p: &Pictures) {
+        let (shown, alpha) = match w.fade_ms.filter(|ms| *ms > 0) {
+            Some(ms) => (&p.back, ((self.time - p.changed) * 1000.0 / ms as f32).clamp(0.0, 1.0)),
+            None => (&p.front, 1.0),
+        };
+        // nothing has come up yet: the back one has not faded in
+        let alpha = if w.fade_ms.is_some() && p.back.is_none() { 0.0 } else { alpha };
+        let name = shown.as_deref().unwrap_or(name);
+        out.push(Draw::Bitmap { name: name.to_string(), frame: 0, frames: 1, x: w.x as f32, y: w.y as f32, src: None, size: None, alpha });
     }
 
     /// Opening the screen: the packs, the pack the settings name (or the one being played, coming
@@ -184,9 +314,14 @@ impl Shell {
         self.enter_campaign(&name);
         // The pack's own list, whatever listed mod the search path puts before it
         let text = crate::gamedata::campaign_list(&self.assets.dp.root, &name).and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let list = content::campaign_missions(&text);
+        // LONE WOLF and TERRORIST HUNT play the file of the row's name with their type
+        let one_shots: Vec<String> = list.iter().flat_map(|(m, _)| ["lwf", "tht"].map(|ext| Path::new(m).with_extension(ext).to_string_lossy().to_lowercase()))
+            .filter(|f| super::content::record_brief(&text, f).is_some() && self.assets.dp.find(&format!("mission/{f}")).is_some()).collect();
         if let Some(c) = self.camp.as_mut() {
             c.pack = pack;
-            c.list = content::campaign_missions(&text);
+            c.list = list;
+            c.one_shots = one_shots;
         }
         self.camp_load_campaigns(select.as_deref());
     }
@@ -217,10 +352,19 @@ impl Shell {
         let list = c.list.clone();
         let mut rows: Vec<(String, usize)> = reached.into_iter().map(|at| (self.camp_mission_name(&list[at].1), at)).collect();
         rows.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        // Such a page lists a title with a colon as its first word and what follows the colon
+        if self.camp_placed() {
+            for (title, _) in &mut rows {
+                if let Some((head, tail)) = title.split_once(':') {
+                    *title = format!("{}{tail}", head.split(' ').next().unwrap_or(head));
+                }
+            }
+        }
         if let Some(c) = self.camp.as_mut() {
             c.row = mission.and_then(|m| rows.iter().position(|(_, at)| *at == m)).or(rows.len().checked_sub(1)).unwrap_or(0);
             c.rows = rows;
         }
+        self.camp_load_pictures();
     }
 
     /// The name a mission has in the list: its briefing's first key, as the game's texts say it
@@ -273,8 +417,9 @@ impl Shell {
         let Some(c) = self.camp.as_ref() else { return true };
         let naming = c.naming.as_ref();
         match (w.kind, w.id) {
-            // LONE WOLF and TERRORIST HUNT are never offered in this program's build; no other game's value is
-            // set, so they stay off there too
+            // A page that places what it paints keeps its campaign buttons shown in name entry, dark;
+            // Black Ops's never offers LONE WOLF and TERRORIST HUNT
+            (Kind::TextButton | Kind::Button, RESUME..=TERRORIST_HUNT) if self.camp_placed() => true,
             (Kind::TextButton | Kind::Button, LONE_WOLF | TERRORIST_HUNT) => false,
             (Kind::TextButton | Kind::Button, RESUME..=TERRORIST_HUNT) => naming.is_none(),
             (Kind::TextButton | Kind::Button, id) if RADIO.contains(&id) => naming.is_some(),
@@ -292,6 +437,9 @@ impl Shell {
         }
         let Some(c) = self.camp.as_ref() else { return false };
         let rights = c.rights();
+        if w.id <= TERRORIST_HUNT && c.naming.is_some() && self.camp_placed() {
+            return true;
+        }
         match w.id {
             // A branch keeps the source's difficulty: the radio is shown and dark
             id if RADIO.contains(&id) => c.naming.as_ref().is_some_and(|n| n.branch),
@@ -299,7 +447,7 @@ impl Shell {
             RESUME => !rights.resume,
             BRANCH | VIEW_RESULTS => !rights.older,
             PRACTICE => !rights.practice,
-            LONE_WOLF | TERRORIST_HUNT => !rights.lone_wolf_hunt,
+            LONE_WOLF | TERRORIST_HUNT => !rights.lone_wolf_hunt || self.camp_one_shot(w.id).is_none(),
             _ => false,
         }
     }
@@ -377,6 +525,7 @@ impl Shell {
             MISSIONS_LIST => {
                 if let Some(c) = self.camp.as_mut().filter(|c| at < c.rows.len()) {
                     c.row = at;
+                    self.camp_load_pictures();
                 }
             }
             _ => {}
@@ -386,14 +535,49 @@ impl Shell {
 
     // ------------------------------------------------------------------ the buttons
 
-    fn camp_not_built(&mut self, id: i64, w_key: Option<&str>) {
-        let _ = id;
-        let name = w_key.map(|k| self.tables.text(k)).unwrap_or_default();
-        self.message = Some(format!("{name}: NOT IN THIS BUILD YET"));
+    /// The file LONE WOLF or TERRORIST HUNT (button `id`) plays for the selected row, and how many men it takes
+    fn camp_one_shot_of(&self, id: i64) -> (&'static str, usize) {
+        if id == LONE_WOLF { ("lwf", 1) } else { ("tht", super::roster_page::MOST_ON_ROSTER) }
+    }
+
+    fn camp_one_shot(&self, id: i64) -> Option<String> {
+        let c = self.camp.as_ref()?;
+        let (file, _) = c.list.get(c.selected_mission()?)?;
+        let one = Path::new(file).with_extension(self.camp_one_shot_of(id).0).to_string_lossy().to_lowercase();
+        c.one_shots.contains(&one).then_some(one)
+    }
+
+    /// LONE WOLF and TERRORIST HUNT: the row's file of that type, outside the campaign as PRACTICE is, for one man
+    /// or for eight
+    fn camp_play_one_shot(&mut self, id: i64) {
+        let men = self.camp_one_shot_of(id).1;
+        let (Some(file), Some(c)) = (self.camp_one_shot(id), self.camp.as_ref()) else { return };
+        let (Some(k), Some(at)) = (c.selected_campaign().cloned(), c.selected_mission()) else { return };
+        if c.rights().lone_wolf_hunt {
+            self.camp_enter_mission(k, at, Entry::OneShot { file, men }, None);
+        }
+    }
+
+    /// RETRY PLAN after a one-shot: the button's way again, on the row whose file it is
+    pub(super) fn camp_one_shot_again(&mut self, file: &str) {
+        let Some((stem, ext)) = file.rsplit_once('.') else { return };
+        let Some(c) = self.camp.as_ref() else { return };
+        let of = |at: usize| c.list.get(at).is_some_and(|(m, _)| Path::new(m).file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(stem)));
+        let Some(row) = c.rows.iter().position(|(_, at)| of(*at)) else { return };
+        let id = if ext.eq_ignore_ascii_case("lwf") { LONE_WOLF } else { TERRORIST_HUNT };
+        self.camp_pick_row(MISSIONS_LIST, row);
+        self.camp_play_one_shot(id);
+    }
+
+    /// The briefing of the mission called `name`: for a one-shot from the campaign page by the mission list that
+    /// gave its button, else by the data path's
+    pub(super) fn brief_of(&self, name: &str) -> Option<PathBuf> {
+        let lst = self.camp_play.as_ref().filter(|p| p.one_shot.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(name)))
+            .and_then(|p| crate::gamedata::campaign_list(&self.assets.dp.root, &p.pack));
+        super::content::brief_file_in(&self.assets.dp, name, lst.as_deref())
     }
 
     pub(super) fn camp_action(&mut self, id: i64) {
-        let key = self.menus.screen(SCREEN).and_then(|s| s.widgets.iter().find(|w| w.id == id && w.kind.is_button())).and_then(|w| w.text_key.clone());
         match id {
             RESUME => self.camp_resume(),
             NEW => self.camp_open_naming(false),
@@ -411,7 +595,7 @@ impl Shell {
             VIEW_RESULTS => self.camp_view_results(),
             LONE_WOLF | TERRORIST_HUNT => {
                 self.forget_milestone();
-                self.camp_not_built(id, key.as_deref())
+                self.camp_play_one_shot(id)
             }
             id if RADIO.contains(&id) => {
                 if let Some(c) = self.camp.as_mut() {
@@ -420,6 +604,10 @@ impl Shell {
             }
             ENTER => self.camp_enter_name(),
             CANCEL => {
+                // with no campaign to go back to, such a page goes to the main menu
+                if self.camp_placed() && self.camp.as_ref().is_some_and(|c| c.campaigns.is_empty()) {
+                    return self.goto("main_menu");
+                }
                 if let Some(c) = self.camp.as_mut() {
                     c.naming = None;
                 }
@@ -535,7 +723,7 @@ impl Shell {
         let (Some(k), Some((file, _)), Some(roots), Some(pack)) = (c.selected_campaign().cloned(), c.list.get(c.row).cloned(), self.camp_roots(), c.packs.get(c.pack).cloned()) else { return };
         let Some(record) = save::read_sav(&roots, &k, &file).ok().and_then(|f| f.results).and_then(|r| save::Results::parse(&r).ok()) else { return };
         let stem = Path::new(&file).file_stem().map_or_else(|| file.clone(), |s| s.to_string_lossy().into_owned());
-        let (mission, location, date) = self.briefing(&stem).unwrap_or_default();
+        let (mission, location, date) = self.briefing(&stem, false).unwrap_or_default();
         let outcome = if record.aborted { super::debrief::Outcome::Aborted } else if record.won { super::debrief::Outcome::Success } else { super::debrief::Outcome::Failure };
         let d = super::debrief::Debrief {
             outcome,
@@ -591,18 +779,19 @@ impl Shell {
         let Some(c) = self.camp.as_ref() else { return };
         let (Some(k), Some(at)) = (c.selected_campaign().cloned(), c.selected_mission()) else { return };
         if c.rights().practice {
-            self.camp_enter_mission(k, at, true, None);
+            self.camp_enter_mission(k, at, Entry::Practice, None);
         }
     }
 
     /// Mission `at` of the pack's list for the campaign: its saved roster, then its planning pages
     /// flagged as a campaign's; a mission with no plan goes to the game as it is
     fn camp_start(&mut self, camp: Campaign, at: usize) {
-        self.camp_enter_mission(camp, at, false, None);
+        self.camp_enter_mission(camp, at, Entry::Campaign, None);
     }
 
     /// `given`: a plan file to go to action from at once, in place of the planning pages (the launcher's squad)
-    fn camp_enter_mission(&mut self, camp: Campaign, at: usize, practice: bool, given: Option<&Path>) {
+    fn camp_enter_mission(&mut self, camp: Campaign, at: usize, entry: Entry, given: Option<&Path>) {
+        let practice = !matches!(entry, Entry::Campaign);
         let (Some(roots), Some(c)) = (self.camp_roots(), self.camp.as_ref()) else { return };
         let (Some((file, _)), Some(pack)) = (c.list.get(at).cloned(), c.packs.get(c.pack).cloned()) else { return };
         let mut saved = None;
@@ -613,7 +802,21 @@ impl Shell {
             };
             saved = Some(read);
         }
-        let stem = Path::new(&file).file_stem().map_or_else(|| file.clone(), |s| s.to_string_lossy().into_owned());
+        // A one-shot mission's men start from the kits its record names
+        let kits = match &entry {
+            Entry::OneShot { file, .. } => crate::gamedata::campaign_list(&self.assets.dp.root, &self.camp.as_ref().and_then(|c| c.packs.get(c.pack).cloned()).unwrap_or_default())
+                .and_then(|p| std::fs::read(p).ok()).and_then(|b| super::content::record_kits(&String::from_utf8_lossy(&b), file)),
+            _ => None,
+        };
+        let one_shot = match &entry {
+            Entry::OneShot { file, .. } => Some(file.clone()),
+            _ => None,
+        };
+        let (stem, men) = match entry {
+            Entry::OneShot { file, men } => (file, men),
+            // PRACTICE takes the campaign's eight too
+            _ => (Path::new(&file).file_stem().map_or_else(|| file.clone(), |s| s.to_string_lossy().into_owned()), super::roster_page::MOST_ON_ROSTER),
+        };
         // The campaign's difficulty is the settings' one, for a campaign mission and for a practice alike; the
         // custom mission screen keeps its own choice. Any value above 1 is HARD.
         let diff = DIFFICULTIES.get(camp.record.difficulty.min(2) as usize).map_or("medium", |d| d.1);
@@ -621,10 +824,12 @@ impl Shell {
         let plan = roots.user.join(&camp.record.folder).join("mileston.pln");
         let (slots, _) = super::roster_page::slots(&self.assets.dp);
         self.camp_saved = saved.as_ref().map(|s| super::roster_page::by_position(&slots, &s.roster));
-        self.camp_play = Some(CampPlay { pack, roots, campaign: camp, mission: file, file: saved, practice });
+        self.camp_play = Some(CampPlay { pack, roots, campaign: camp, mission: file, file: saved, practice, one_shot });
         self.planner = None;
         self.roster_ops = std::cell::OnceCell::new();
         let planned = self.enter_planning(&stem, difficulty, (!practice).then_some(plan.as_path()));
+        self.roster_limit = men;
+        self.record_kits = kits;
         if let Some(given) = given {
             return self.camp_action_from(&stem, difficulty, given);
         }
@@ -638,6 +843,9 @@ impl Shell {
     /// with the mission's file for a campaign mission (a practice has none, so nothing continues from it)
     pub(super) fn camp_return_state(&self) -> String {
         let Some(p) = self.camp_play.as_ref() else { return SCREEN.to_string() };
+        if let Some(file) = &p.one_shot {
+            return format!("{SCREEN}:one:{}:{}:{file}", p.pack, p.campaign.record.folder);
+        }
         let at = format!("{SCREEN}:at:{}:{}", p.pack, p.campaign.record.folder);
         if p.practice { at } else { format!("{at}:{}", p.mission) }
     }
@@ -664,7 +872,7 @@ impl Shell {
         self.camp_pick_row(MISSIONS_LIST, row);
         if ok {
             self.forget_milestone();
-            self.camp_enter_mission(k, at, true, None);
+            self.camp_enter_mission(k, at, Entry::Practice, None);
         }
     }
 
@@ -675,7 +883,7 @@ impl Shell {
         let Some(c) = self.camp.as_ref() else { return };
         let (Some(k), Some(at)) = (c.selected_campaign().cloned(), c.list.iter().position(|(m, _)| m.eq_ignore_ascii_case(mission))) else { return };
         self.camp_watch = watch;
-        self.camp_enter_mission(k, at, false, Some(plan));
+        self.camp_enter_mission(k, at, Entry::Campaign, Some(plan));
         self.camp_watch = false;
     }
 
@@ -690,6 +898,7 @@ impl Shell {
         match loaded {
             Ok(loaded) => {
                 self.planner = Some(loaded);
+                self.plan_worked = None;
                 self.plan_replaced();
                 // On a planning page, so the game comes back to this campaign mission (`return_state`)
                 if self.menus.screen(PLANNING_PAGES[0]).is_some() {
@@ -760,7 +969,7 @@ impl Shell {
             }
         }
         let folder = play.roots.user.join(&play.campaign.record.folder);
-        if let Err(e) = std::fs::create_dir_all(&folder).and_then(|()| std::fs::copy(milestone, folder.join("mileston.pln")).map(|_| ())) {
+        if let Err(e) = std::fs::create_dir_all(&folder).and_then(|()| std::fs::copy(milestone, folder.join("mileston.pln")).and_then(|_| crate::plan::orders_file::carry(milestone, &folder.join("mileston.pln")))) {
             self.message = Some(format!("could not keep the plan in the campaign: {e}"));
             return false;
         }
@@ -776,12 +985,13 @@ impl Shell {
 
     /// A difficulty radio: its picture's frame (dark 3; held down 1; else checked 1, unchecked 0) one line
     /// down in its button, its label 19 in; the label's colour is the dark one (the normal halved), the
-    /// held or checked one (pressed), or the lit one when the pointer or focus is on it
+    /// held one (pressed), the lit one under the pointer, the checked one (pressed). A focus moved by the pad
+    /// or keys leaves the word as it is and outlines it, as the planning screens outline their focused row
     pub(super) fn draw_camp_radio(&self, out: &mut Vec<Draw>, i: usize, w: &Widget, active: bool) {
         let (x, y) = (w.x as f32, w.y as f32);
         let dark = self.disabled(w);
         let held = active && self.pressed == Some(i) && contains(rect_of(w, &self.assets, &self.tables), self.pointer);
-        let lit = active && self.focus == Some(i);
+        let lit = active && !self.steered && contains(rect_of(w, &self.assets, &self.tables), self.pointer);
         let checked = self.camp_checked(w);
         let frame = if dark { 3 } else if held || checked { 1 } else { 0 };
         if let Some(b) = &w.bitmap {
@@ -802,7 +1012,12 @@ impl Shell {
             self.tables.colour(w.colour_normal.as_deref())
         };
         let ty = y + ((w.h as f32 - self.assets.text_height(font)) / 2.0).round();
-        self.text(out, font, w.char_gap, &self.text_of(w), x + RADIO_LABEL_AT, ty, colour);
+        let text = self.text_of(w);
+        self.text(out, font, w.char_gap, &text, x + RADIO_LABEL_AT, ty, colour);
+        if active && !dark && self.steered && self.focus == Some(i) {
+            let size = [self.assets.text_width(font, w.char_gap, &text), self.assets.text_height(font)];
+            out.push(Draw::Outline { rect: [x + RADIO_LABEL_AT, ty, size[0], size[1]], colour: self.tables.colour(Some("RCS_PMK_LIST_TITLE_TEXT")) });
+        }
     }
 
     /// The pictures and the labels, under the widgets
@@ -810,24 +1025,41 @@ impl Shell {
         let Some(c) = self.camp.as_ref() else { return };
         let naming = c.naming.is_some();
         let pic = |out: &mut Vec<Draw>, (name, x, y): (&str, f32, f32)| self.bitmap(out, name, 0, 1, x, y);
+        let placed = self.camp_placed();
         self.bitmap(out, BACKGROUND, 0, 1, 0.0, 0.0);
-        pic(out, GAME_FRAME);
-        pic(out, CAMPAIGN_FRAME);
-        pic(out, if naming { NAME_DIALOGUE } else { IMAGE_BOX });
+        if placed {
+            let at = |name: &'static str, role: &str| {
+                let (x, y) = self.camp_place(role, (0.0, 0.0));
+                (name, x, y)
+            };
+            pic(out, at("sp_camp_list", "frame"));
+            pic(out, if naming { at("sp_newcamp_dialogue", "dialogue") } else { at("sp_image_box", "box") });
+        } else {
+            pic(out, GAME_FRAME);
+            pic(out, CAMPAIGN_FRAME);
+            pic(out, if naming { NAME_DIALOGUE } else { IMAGE_BOX });
+        }
         let t = &self.tables;
         let title = self.camp_word("single_player");
-        self.text(out, "IMPACT24_A", Some(TITLE_GAP), &title, TITLE_SHADOW.0, TITLE_SHADOW.1, t.colour(Some("RSC_SP_TITLE_TWO")));
-        self.text(out, "IMPACT24_A", Some(TITLE_GAP), &title, TITLE_AT.0, TITLE_AT.1, t.colour(Some("RSC_SP_TITLE_ONE")));
+        // the shadow stands as far from the face on either game's page
+        let face = self.camp_place("title", TITLE_AT);
+        let shadow = (face.0 + TITLE_SHADOW.0 - TITLE_AT.0, face.1 + TITLE_SHADOW.1 - TITLE_AT.1);
+        self.text(out, "IMPACT24_A", Some(TITLE_GAP), &title, shadow.0, shadow.1, t.colour(Some("RSC_SP_TITLE_TWO")));
+        self.text(out, "IMPACT24_A", Some(TITLE_GAP), &title, face.0, face.1, t.colour(Some("RSC_SP_TITLE_ONE")));
         let centred = |out: &mut Vec<Draw>, font: &str, gap: Option<usize>, text: &str, at: (f32, f32), colour: &str| {
             let (w, h) = (self.assets.text_width(font, gap, text), self.assets.text_height(font));
             self.text(out, font, gap, text, (at.0 - (w / 2.0).floor()).round(), (at.1 - (h / 2.0).floor()).round(), t.colour(Some(colour)));
         };
-        centred(out, "IMPACT14_A", Some(HEADER_GAP), &self.camp_word("mods"), GAME_HEADER, "RSC_SP_HEADER_ONE");
-        centred(out, "IMPACT14_A", Some(HEADER_GAP), &self.camp_word("campaign"), CAMPAIGN_HEADER, "RSC_SP_HEADER_ONE");
+        // a game without packs has no GAME list, and no header for one
+        if self.menus.screen(SCREEN).is_some_and(|s| s.texts.contains_key("mods")) {
+            centred(out, "IMPACT14_A", Some(HEADER_GAP), &self.camp_word("mods"), GAME_HEADER, "RSC_SP_HEADER_ONE");
+        }
+        centred(out, "IMPACT14_A", Some(HEADER_GAP), &self.camp_word("campaign"), self.camp_place("header", CAMPAIGN_HEADER), "RSC_SP_HEADER_ONE");
         if naming {
-            self.text(out, "OCRB12", None, &self.camp_word("campaign_name"), NAME_LABEL.0, NAME_LABEL.1, t.colour(Some("RSC_SP_CAMPAIGN_TEXT")));
+            let label = self.camp_place("name_label", NAME_LABEL);
+            self.text(out, "OCRB12", None, &self.camp_word("campaign_name"), label.0, label.1, t.colour(Some("RSC_SP_CAMPAIGN_TEXT")));
         } else {
-            centred(out, "OCRB12", None, &self.camp_word("missions"), MISSIONS_HEADER, "RSC_SP_HEADER_TWO");
+            centred(out, "OCRB12", None, &self.camp_word("missions"), self.camp_place("missions", MISSIONS_HEADER), "RSC_SP_HEADER_TWO");
         }
     }
 

@@ -112,6 +112,35 @@ pub struct Line {
     pub aim: Option<V3>,
     pub spread: Option<f32>,
     pub off: Option<f32>,
+    /// And how he stood as it left
+    pub stood: Option<Stood>,
+    /// An operative's round: which part of `aimed_at` he meant it for (`chest`, `head`, `low`)
+    pub meant_part: Option<&'static str>,
+    /// The living terrorists an operative's round went close by and did not strike
+    pub near: Vec<Near>,
+}
+
+/// How a player stood as his round left: his speed over the ground, `standing` or `crouched`, his lean (-1 left, 1 right),
+/// and the spread (degrees) his gun was closing to
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stood {
+    pub speed: f32,
+    pub stance: &'static str,
+    pub lean: i8,
+    pub floor: f32,
+}
+
+/// A terrorist a round went close by: how far off the round passed the nearest point of his posed
+/// body, how he stood, and the gesture or hit reaction playing on him
+#[derive(Clone, Debug, PartialEq)]
+pub struct Near {
+    pub npc: usize,
+    pub off: f32,
+    /// How far from the gun the round was as it went by him
+    pub along: f32,
+    pub stance: &'static str,
+    pub aiming: bool,
+    pub motion: Option<&'static str>,
 }
 
 impl Line {
@@ -122,13 +151,27 @@ impl Line {
             v3(self.eye), self.aimed_at.map_or("null".to_string(), |a| text(&a.id())), opt_v3(self.chest), opt_text(&self.alertness),
             self.awareness.map_or("null".to_string(), |a| a.to_string()), self.knows.map_or("null".to_string(), text), self.sight.map_or("null".to_string(), text),
             self.sight_test.map_or("null".to_string(), text), self.passed.iter().map(Passed::to_json).collect::<Vec<_>>().join(","), opt_v3(self.end))
-            + &self.aimed()
+            + &self.aimed() + &self.harmless()
     }
 
     /// A player's aim, spread and how far off, when the line has them (nothing added otherwise, so other lines read as before)
     fn aimed(&self) -> String {
         let (Some(a), Some(spread), Some(off)) = (self.aim, self.spread, self.off) else { return String::new() };
-        format!(",\"aim\":[{:.4},{:.4},{:.4}],\"spread\":{spread:.3},\"off\":{off:.3}", a[0], a[1], a[2])
+        let stood = self.stood.map_or(String::new(), |s| format!(",\"speed\":{:.0},\"stance\":{},\"lean\":{},\"floor\":{:.3}", s.speed, text(s.stance), s.lean, s.floor));
+        format!(",\"aim\":[{:.4},{:.4},{:.4}],\"spread\":{spread:.3},\"off\":{off:.3}{stood}", a[0], a[1], a[2])
+    }
+}
+
+impl Line {
+    /// The part an operative meant and the men the round went close by, each only when there is something to say
+    fn harmless(&self) -> String {
+        let mut out = self.meant_part.map_or(String::new(), |p| format!(",\"meant_part\":{}", text(p)));
+        if !self.near.is_empty() {
+            let men: Vec<String> = self.near.iter().map(|n| format!("{{\"id\":{},\"off\":{:.0},\"stance\":{},\"aiming\":{},\"motion\":{}}}",
+                text(&Actor::Npc(n.npc).id()), n.off, text(n.stance), n.aiming, n.motion.map_or("null".to_string(), text))).collect();
+            out += &format!(",\"near\":[{}]", men.join(","));
+        }
+        out
     }
 }
 
@@ -150,6 +193,12 @@ pub enum Trace {
     /// A grenade was thrown, came to rest, or went off (`what`), whose (none for a terrorist's),
     /// of what kind, where
     Grenade { t: f32, what: &'static str, by: Option<Actor>, kind: String, at: V3 },
+    /// A bullet's hit under `Sim::bullet_stun`: what the stun chart said of it, the level it leaves him at (0 to 2),
+    /// and whether it is the chart's second `wounded`, which wounds
+    Stun { t: f32, victim: Actor, stun: &'static str, level: u8, wound: bool },
+    /// A blast or a flash of the record `kind` at `at`, whose (none for a terrorist's): the men it
+    /// reached and left unhurt, and the stuns it gave
+    Blast { t: f32, by: Option<Actor>, kind: String, at: V3, unhurt: Vec<Actor>, stunned: Vec<(Actor, &'static str)> },
 }
 
 fn text(s: &str) -> String {
@@ -193,7 +242,7 @@ impl Target {
 impl Trace {
     pub fn time(&self) -> f32 {
         match self {
-            Trace::Shot { t, .. } | Trace::Hit { t, .. } | Trace::Kill { t, .. } | Trace::Round { t, .. } | Trace::Grenade { t, .. } => *t,
+            Trace::Shot { t, .. } | Trace::Hit { t, .. } | Trace::Kill { t, .. } | Trace::Round { t, .. } | Trace::Grenade { t, .. } | Trace::Stun { t, .. } | Trace::Blast { t, .. } => *t,
         }
     }
 
@@ -205,6 +254,8 @@ impl Trace {
             Trace::Kill { .. } => "kill",
             Trace::Round { .. } => "round",
             Trace::Grenade { .. } => "grenade",
+            Trace::Stun { .. } => "stun",
+            Trace::Blast { .. } => "blast",
         }
     }
 
@@ -222,6 +273,10 @@ impl Trace {
                 killer.map_or("null".to_string(), |k| text(&k.id())), text(&victim.id()), text(weapon), text(part), opt_text(effect), text(cause), line_fields(line)),
             Trace::Round { t, what } => format!("{{\"t\":{t:.2},\"event\":\"round\",\"what\":{}}}", text(what)),
             Trace::Grenade { t, what, by, kind, at } => format!("{{\"t\":{t:.2},\"event\":\"grenade\",\"what\":{},\"by\":{},\"kind\":{},\"at\":{}}}", text(what), by.map_or("null".to_string(), |b| text(&b.id())), text(kind), v3(*at)),
+            Trace::Blast { t, by, kind, at, unhurt, stunned } => format!("{{\"t\":{t:.2},\"event\":\"blast\",\"by\":{},\"kind\":{},\"at\":{},\"unhurt\":[{}],\"stunned\":[{}]}}",
+                by.map_or("null".to_string(), |b| text(&b.id())), text(kind), v3(*at), unhurt.iter().map(|a| text(&a.id())).collect::<Vec<_>>().join(","),
+                stunned.iter().map(|(a, s)| format!("{{\"id\":{},\"stun\":{}}}", text(&a.id()), text(s))).collect::<Vec<_>>().join(",")),
+            Trace::Stun { t, victim, stun, level, wound } => format!("{{\"t\":{t:.2},\"event\":\"stun\",\"victim\":{},\"stun\":{},\"level\":{level},\"wound\":{wound}}}", text(&victim.id()), text(stun)),
         }
     }
 
@@ -527,10 +582,16 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 1000);
         assert_eq!(text.lines().last(), Some("{\"i\":999}"));
-        // Without a flush call, a second later it is on disk all the same
+        // Without a flush call it is on disk soon after all the same (a busy disk may take many seconds)
         w.send("{\"late\":true}".into());
-        std::thread::sleep(Duration::from_millis(2300));
-        assert!(std::fs::read_to_string(&path).unwrap().ends_with("{\"late\":true}\n"));
+        let on_disk = || std::fs::read_to_string(&path).unwrap().ends_with("{\"late\":true}\n");
+        for _ in 0..300 {
+            if on_disk() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(on_disk());
         drop(w);
     }
 

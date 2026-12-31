@@ -6,7 +6,7 @@
 //! A single-player feature: it is not in the checksum and not on the wire.
 
 use super::*;
-use crate::equipment::{ChargeKind, ItemDef, ItemKind};
+use crate::equipment::{ChargeKind, DropKind, ItemDef, ItemKind};
 use crate::action_bar::{ActionBar, ActionId};
 use crate::gadget::{self, Blip, GadgetEvent, Hold, Placed, Target};
 
@@ -22,11 +22,17 @@ pub const OBJECT_USE_ANGLE: f32 = 0.78707;
 const SWITCH_BOMB_MAX: f32 = 5.0;
 
 /// How far a placed charge sits off the surface it is on, so that it is in the air of the room
-const OFF_SURFACE: f32 = 4.0;
+pub(super) const OFF_SURFACE: f32 = 4.0;
 const UNLOCK_NOTICE: f32 = 1.5;
 
 /// How far all round a heartbeat sensor finds people, in map units (a distance the original fixes)
 pub const SENSE_RANGE: f32 = 1000.0;
+/// How far it finds them within `SENSE_CONE` of the way it faces (a distance the original fixes)
+pub const SENSE_FAR: f32 = 3000.0;
+/// The cosine of the half angle, 30 degrees, of the cone it reaches farther in (fixed by the original)
+const SENSE_CONE: f32 = 0.866_025_4;
+/// Seconds a man who went down is still found (fixed by the original)
+const SENSE_DOWN: f32 = 0.5;
 
 impl Sim {
     /// Gives a player the gadgets of a kit, replacing what they had
@@ -48,6 +54,9 @@ impl Sim {
     /// The inventory's item key: takes out the next gadget, putting a grenade away first, or
     /// after the last puts the gadget away. Returns whether one is in hand now.
     pub fn select_gadget(&mut self, slot: usize) -> bool {
+        if self.in_a_fall(slot) {
+            return false;
+        }
         let Some(p) = self.players.get_mut(slot) else { return false };
         if p.throw.is_none() {
             p.equipped_grenade = false;
@@ -56,9 +65,14 @@ impl Sim {
         self.gadgets.loadout(slot).select_next()
     }
 
+    /// Whether man `slot` is in a fall or landing from one, when he does nothing else
+    fn in_a_fall(&self, slot: usize) -> bool {
+        self.players.get(slot).is_some_and(|p| p.plunge.holds(self.time))
+    }
+
     /// The gun's or the grenade's key: the gadget goes away
     pub fn put_away_gadget(&mut self, slot: usize) {
-        if self.gadgets.in_hand(slot) {
+        if self.gadgets.in_hand(slot) && !self.in_a_fall(slot) {
             self.gadgets.loadout(slot).put_away();
             self.gadgets.set_hold(slot, None);
         }
@@ -72,6 +86,7 @@ impl Sim {
         for &slot in slots {
             let Some(p) = self.players.get_mut(slot) else { continue };
             p.charge_from = None;
+            p.throw_guard = None;
             if p.throw.is_some_and(|t| !t.thrown) {
                 p.throw = None;
             }
@@ -82,7 +97,11 @@ impl Sim {
             let mine: Vec<usize> = self.gadgets.placed.iter().enumerate().filter(|(_, c)| c.by == slot && c.door.is_some_and(|d| doors.contains(&d))).map(|(i, _)| i).collect();
             for &i in mine.iter().rev() {
                 let c = self.gadgets.placed.remove(i);
-                self.gadgets.loadout(slot).give_back(crate::equipment::ItemKind::Charge(c.kind));
+                // By the original's rules its count has not dropped: its record is free again
+                match self.gadgets.loadout(slot).items.iter_mut().find(|item| item.out == Some(c.id)) {
+                    Some(item) => item.out = None,
+                    None => self.gadgets.loadout(slot).give_back(crate::equipment::ItemKind::Charge(c.kind)),
+                }
             }
         }
     }
@@ -100,8 +119,22 @@ impl Sim {
         self.usable_door_target(self.eye(slot), self.gaze(slot), DOOR_REACH)
     }
 
+    /// The mission object a use press of `slot` works, and how far it is
+    pub(super) fn object_to_use(&self, slot: usize, eye: V3, look: V3) -> Option<(usize, f32)> {
+        if !self.charge_rules {
+            return self.object_ahead(eye, look);
+        }
+        match self.use_target(Some(slot), eye, look)? {
+            UseTarget::Object(i) => Some((i, dist3(eye, self.gadgets.objects[i].pos))),
+            UseTarget::Door(_) => None,
+        }
+    }
+
     /// Locks the door ahead, which a lockpick then opens
     pub fn lock_door_ahead(&mut self, slot: usize) -> Option<usize> {
+        if self.in_a_fall(slot) {
+            return None;
+        }
         let Some(i) = self.door_ahead(slot) else {
             self.announce(slot, "NO DOOR IN REACH", 1.5);
             return None;
@@ -115,10 +148,14 @@ impl Sim {
         Some(i)
     }
 
-    /// The other leaves sharing a double door's doorway with door `i`
+    /// The other leaves of a double door with door `i`. Under `double_doors`, the doors of its room whose leaf boxes
+    /// meet its own as they stand shut; before, those in its doorway
     pub fn linked_leaves(&self, i: usize) -> Vec<usize> {
+        if self.double_doors {
+            return super::door_use::linked(&self.doors, &self.door_states, i);
+        }
         let Some(portal) = self.doors.get(i).and_then(|d| d.portal) else { return Vec::new() };
-        (0..self.doors.len()).filter(|&k| k != i && self.doors[k].portal == Some(portal)).collect()
+        (0..self.doors.len()).filter(|&k| k != i && self.doors[k].portal == Some(portal) && !self.door_gone(k)).collect()
     }
 
     /// Locks every door whose map record carries the locked flag (0x8), under `locked_doors`
@@ -165,6 +202,7 @@ impl Sim {
                     DoorStateKind::Open => {
                         if let Some(s) = self.door_states.get_mut(i) {
                             s.head(true);
+                            super::door_use::leaves!(self).make_busy(i);
                         }
                     }
                 }
@@ -182,8 +220,34 @@ impl Sim {
         matches!(self.gadgets.hold_of(slot), Some(Hold { target: Target::Lock(_) | Target::Object(_), .. }))
     }
 
+    /// Whether the line from `eye` to the middle of `o`'s model meets the object before any face of the level. The line goes
+    /// through the room's own grid cell by cell and ends in the first cell where it meets anything, so a face in an earlier
+    /// cell than the object's hides it whatever number the object gives
+    pub(super) fn object_in_sight(&self, o: &gadget::MissionObject, eye: V3) -> bool {
+        // Without the shapes' rule the line goes to the object's origin, and only the level's faces stand in its way
+        let to = if self.object_shapes { o.middle() } else { o.pos };
+        let far = dist3(eye, to);
+        if far <= 1e-4 {
+            return true;
+        }
+        let dir = [(to[0] - eye[0]) / far, (to[1] - eye[1]) / far, (to[2] - eye[2]) / far];
+        let face = self.world.raycast_hit(eye, dir, far);
+        if o.body.is_none() || !self.object_shapes {
+            return face.is_none_or(|h| h.dist >= far - 1.0);
+        }
+        match (o.met_at(eye, dir), face) {
+            (None, _) => false,
+            (Some(gadget::Met::At(n) | gadget::Met::End(n)), None) => n <= far,
+            (Some(gadget::Met::At(n)), Some(face)) => n < face.dist,
+            (Some(gadget::Met::End(n)), Some(face)) => n < face.dist && self.sht.as_ref().is_some_and(|sht| {
+                let room = sht.rooms.iter().find(|r| face.room.is_some() && crate::map::object_room(&r.name) == face.room);
+                room.and_then(|r| r.cell_from(eye, dir, o.pos)).is_some_and(|begins| begins <= face.dist)
+            }),
+        }
+    }
+
     /// Nearest active, undone mission objective object within 125 units (3D) and 0.78707 rad flat
-    /// of `(eye, look)` with a clear line of sight
+    /// of `(eye, look)` that the use key's line meets first (`object_in_sight`)
     pub(super) fn object_ahead(&self, eye: V3, look: V3) -> Option<(usize, f32)> {
         let look_len = look[0].hypot(look[2]);
         let mut best: Option<(usize, f32)> = None;
@@ -203,11 +267,8 @@ impl Sim {
                     continue;
                 }
             }
-            if dist > 1e-4 {
-                let dir = [(o.pos[0] - eye[0]) / dist, (o.pos[1] - eye[1]) / dist, (o.pos[2] - eye[2]) / dist];
-                if self.world.raycast_hit(eye, dir, dist).is_some_and(|h| h.dist < dist - 1.0) {
-                    continue;
-                }
+            if dist > 1e-4 && !self.object_in_sight(o, eye) {
+                continue;
             }
             if best.is_none_or(|(_, b)| dist < b) {
                 best = Some((i, dist));
@@ -228,7 +289,7 @@ impl Sim {
         let electronics = self.players.get(slot).map_or(crate::actor::DEFAULT_SKILL, |p| p.electronics);
         let has_kit = self.gadgets.loadout_of(slot).is_some_and(|l| l.count(ItemKind::LockpickKit) > 0);
         let duration = gadget::pick_seconds(electronics, has_kit);
-        self.gadgets.set_hold(slot, Some(Hold { target: Target::Lock(door), elapsed: 0.0, duration }));
+        self.gadgets.set_hold(slot, Some(Hold { target: Target::Lock(door), elapsed: -self.put_away_wait(slot), duration }));
         if let Some(p) = self.players.get_mut(slot) {
             p.use_holding = from_use;
         }
@@ -245,13 +306,23 @@ impl Sim {
         let has_elec = self.gadgets.loadout_of(slot).is_some_and(|l| l.count(ItemKind::ElectronicsKit) > 0);
         let duration = o.work_seconds(demo, elec, has_demo, has_elec);
         if duration <= 0.0 {
-            self.finish_object_work(slot, oi, ev);
+            self.finish_object_work(Some(slot), oi, ev);
             return;
         }
-        self.gadgets.set_hold(slot, Some(Hold { target: Target::Object(oi), elapsed: 0.0, duration }));
+        self.gadgets.set_hold(slot, Some(Hold { target: Target::Object(oi), elapsed: -self.put_away_wait(slot), duration }));
         if let Some(p) = self.players.get_mut(slot) {
             p.use_holding = from_use;
         }
+    }
+
+    /// How long work just begun waits under the load rule for `slot`'s gun to be put away: its time and its bar stand
+    /// still till then (`Hold::elapsed` below none)
+    fn put_away_wait(&self, slot: usize) -> f32 {
+        if !self.load_pace {
+            return 0.0;
+        }
+        let crouched = self.players.get(slot).is_some_and(|p| p.player.crouched);
+        super::arms::away_seconds(super::arms::hand_of(self, slot), super::arms::Stance { crouched, terrorist: false }, self.motion_clock)
     }
 
     /// Whether the player's own lockpick on `door` is cancelled by walking too far while moving
@@ -263,7 +334,8 @@ impl Sim {
         }
         let Some(d) = self.doors.get(door) else { return true };
         let eye = self.eye(slot);
-        let pt = d.origin;
+        // Under the load rule to the middle of the leaf as it stands, not to the hinge
+        let pt = if self.load_pace { d.center(self.door_states[door].open) } else { d.origin };
         if moving {
             let d2 = (pt[0] - eye[0]).powi(2) + (pt[1] - eye[1]).powi(2) + (pt[2] - eye[2]).powi(2);
             d2 >= PICK_CANCEL_DIST * PICK_CANCEL_DIST
@@ -294,6 +366,9 @@ impl Sim {
     }
 
     fn advance_use_hold(&mut self, slot: usize, held: bool, moving: bool, dt: f32, ev: &mut Vec<Event>) -> bool {
+        // The work's time stands while his gun is put away or drawn
+        let drawing = self.load_pace && self.players.get(slot).is_some_and(|p| p.arms.draw_until > self.time);
+        let dt = if drawing { 0.0 } else { dt };
         match self.gadgets.hold_of(slot).map(|h| h.target.clone()) {
             Some(Target::Lock(door)) => {
                 if !held || !self.gadgets.locked.contains(&door) || self.gadgets.blown.contains(&door) || self.lockpick_cancelled(slot, door, moving) {
@@ -317,7 +392,7 @@ impl Sim {
                 let mut hold = self.gadgets.hold_of(slot).cloned().unwrap();
                 if hold.advance(dt) {
                     self.gadgets.set_hold(slot, None);
-                    self.finish_object_work(slot, oi, ev);
+                    self.finish_object_work(Some(slot), oi, ev);
                     return false;
                 }
                 self.gadgets.set_hold(slot, Some(hold));
@@ -329,8 +404,8 @@ impl Sim {
 
     /// Completes working mission object `oi`: marks it done, activates linked objects (or schedules
     /// a 0..5 s detonation when a Switch links to an undone Disarm Bomb), plays completed sound,
-    /// and notifies victory conditions
-    fn finish_object_work(&mut self, slot: usize, oi: usize, ev: &mut Vec<Event>) {
+    /// and notifies victory conditions. `slot` is the man who worked it; none when a plate did
+    pub(super) fn finish_object_work(&mut self, slot: Option<usize>, oi: usize, ev: &mut Vec<Event>) {
         let now = self.time;
         let (object, action, text, linked, done_sound, pos) = {
             let o = &mut self.gadgets.objects[oi];
@@ -338,8 +413,10 @@ impl Sim {
             (o.name.clone(), o.action.clone(), o.done_text(), o.linked.clone(), o.done_sound.clone(), o.pos)
         };
         let is_switch = action.eq_ignore_ascii_case("switch");
-        self.gadgets.bar_done = Some((slot, ActionId::of_object(&action), now));
-        ev.push(Event::Log(format!("t={now:.2} {action}: {object} done by player {slot}")));
+        if let Some(slot) = slot {
+            self.gadgets.bar_done = Some((slot, ActionId::of_object(&action), now));
+        }
+        ev.push(Event::Log(format!("t={now:.2} {action}: {object} done by {}", slot.map_or_else(|| "a plate".to_string(), |s| format!("player {s}")))));
         self.objective_event(&object);
         for other in linked {
             let mut scheduled_bomb = false;
@@ -360,10 +437,12 @@ impl Sim {
             }
         }
         if let Some(sound) = done_sound {
-            ev.push(Event::Sound { name: sound, at: Some(pos), gain: 1.0, by: Some(SoundBy::Player(slot)) });
+            ev.push(Event::Sound { name: sound, at: Some(pos), gain: 1.0, by: slot.map(SoundBy::Player) });
         }
-        self.gadgets.events.push(GadgetEvent::ObjectDone { object, action, by: slot });
-        self.announce(slot, text, 2.0);
+        if let Some(slot) = slot {
+            self.gadgets.events.push(GadgetEvent::ObjectDone { object, action, by: slot });
+            self.announce(slot, text, 2.0);
+        }
     }
 
     /// Fires any Switch-triggered bombs whose random 0..5 s fuse has elapsed
@@ -386,13 +465,23 @@ impl Sim {
             if self.gadgets.objects.iter().any(|o| o.name.eq_ignore_ascii_case(&name) && o.done) {
                 continue;
             }
+            let mut destroyed = crate::gadget::Destroyed::default();
             for o in self.gadgets.objects.iter_mut().filter(|o| o.name.eq_ignore_ascii_case(&name)) {
                 o.done = true;
+                destroyed = o.destroyed.clone();
             }
-            ev.push(Event::Log(format!("t={now:.2} bomb {name} detonated by switch")));
+            ev.push(Event::Log(format!("t={now:.2} bomb {name} detonated by switch: {}", destroyed.effect)));
             self.objective_event(&name);
             let by = Occupant { slot: usize::MAX, joined: 0 };
-            self.blast(pos, by, None, "C4", None, ev);
+            // Recordings from before devices broke have a C4's blast for every bomb
+            if !self.objects_break {
+                self.blast(pos, by, None, "C4", None, None, ev);
+                continue;
+            }
+            if let Some(name) = destroyed.sound {
+                ev.push(Event::Sound { name, at: Some(pos), gain: 1.0, by: None });
+            }
+            self.effect_blast(&destroyed.effect, pos, by, ev);
         }
     }
 
@@ -407,9 +496,11 @@ impl Sim {
                 self.play_door_sound(d, crate::door::UNLOCK_SOUND.to_string(), SoundBy::Player(slot), ev);
             }
             self.gadgets.locked.retain(|x| *x != d);
+            self.door_notes.push(self.time, d, &self.door_states[d], crate::sim::doornote::DoorBy::Slot(slot), "unlock");
             if !self.gadgets.jammed.contains(&d) && !self.gadgets.blown.contains(&d) {
-                self.door_states[d].head(true);
-                if self.door_sounds && let Some(name) = self.door_start_sound(d, true) {
+                // Under `double_doors` the pick opens each leaf with a press of its own
+                let opening = if self.double_doors { super::door_use::leaves!(self).toggle(d) } else { self.door_states[d].head(true); Some(true) };
+                if self.door_sounds && let Some(name) = opening.and_then(|opening| self.door_start_sound(d, opening)) {
                     self.play_door_sound(d, name, SoundBy::Player(slot), ev);
                 }
             }
@@ -442,49 +533,65 @@ impl Sim {
         let Some(p) = self.players.get(slot) else { return Vec::new() };
         let yaw = dequantize(p.look.0).to_radians();
         let (s, c) = yaw.sin_cos();
-        let targets: Vec<(V3, bool)> = self.npcs.iter().filter(|n| !n.health.is_dead()).map(|n| ([n.pos[0], n.floor, n.pos[2]], n.mind.is_some())).collect();
+        let targets: Vec<(V3, bool)> = self.npcs.iter().filter(|n| n.in_play() && !n.health.is_dead()).map(|n| ([n.pos[0], n.floor, n.pos[2]], n.mind.is_some())).collect();
         gadget::blips(p.player.pos, [-s, c], [c, s], &targets, gadget::SENSOR_RANGE)
     }
 
-    /// The characters (indices into `npcs`) the heartbeat sensors of `slot` find, which the map
-    /// marks. Sensors: the one in the player's hand (a sensor carried while another item or the
-    /// gun is out does not sense) and the remote ones the player put down. A living character
-    /// within `SENSE_RANGE` of one, all round, is found, unless the room it is in is one the
-    /// mission hides from sensors. Looked at afresh each time: nothing is remembered.
+    /// The characters (indices into `npcs`) the heartbeat sensors of `slot`'s side find, which its maps
+    /// mark. Sensors: the one in the hand of any man of the side, the player or not (a sensor
+    /// carried while another item or the gun is out does not sense), and the remote ones the side
+    /// put down. A character is found within `SENSE_RANGE` of one, all round, or within `SENSE_FAR`
+    /// the way it faces: a man's sensor the way he looks, one put down always toward +z. One who
+    /// went down is found `SENSE_DOWN` seconds more; one in a room the mission hides from sensors
+    /// is not. Looked at afresh each time: nothing is remembered.
     ///
-    /// The original also reaches farther in a narrow cone ahead of a sensor and lets a jammer
-    /// hide people; neither is made until how they work is known, so neither is here.
+    /// A jammer hides only the people of its own side from the other's sensors, so it hides nobody here.
     pub fn sensed(&self, slot: usize) -> Vec<usize> {
-        let mut sources: Vec<V3> = self.gadgets.pucks.iter().filter(|p| p.by == slot).map(|p| p.pos).collect();
-        if self.gadgets.loadout_of(slot).and_then(|l| l.kind()) == Some(ItemKind::HeartbeatSensor) {
-            if let Some(p) = self.players.get(slot).filter(|p| p.active) {
-                sources.push(p.player.pos);
-            }
-        }
-        if sources.is_empty() {
-            return Vec::new();
-        }
-        let reach = SENSE_RANGE * SENSE_RANGE;
+        let found = self.sensors_of(slot);
         (0..self.npcs.len()).filter(|&i| {
             let n = &self.npcs[i];
-            if n.health.is_dead() {
-                return false;
-            }
-            let at = [n.pos[0], n.floor, n.pos[2]];
-            if !sources.iter().any(|s| (0..3).map(|k| (s[k] - at[k]).powi(2)).sum::<f32>() < reach) {
-                return false;
-            }
-            // Every room is sensed in unless the mission flags it: a character no room can be
-            // found for is sensed
-            self.level.rooms.locate([at[0], at[1] + 50.0, at[2]], None).is_none_or(|r| !self.gadgets.quiet_rooms.contains(&(r as u32)))
+            let gone = matches!(n.health.state, crate::combat::NpcState::Dead { start, .. } if self.time - start >= SENSE_DOWN);
+            n.in_play() && !gone && self.sensed_at(&found, [n.pos[0], n.floor, n.pos[2]])
         }).collect()
+    }
+
+    /// The decoys (indices into the devices put down) the heartbeat sensors of `slot`'s side find: each is a person to them
+    pub fn sensed_decoys(&self, slot: usize) -> Vec<usize> {
+        let found = self.sensors_of(slot);
+        self.gadgets.pucks.iter().enumerate().filter(|(_, p)| p.kind == DropKind::Decoy && self.sensed_at(&found, p.pos)).map(|(i, _)| i).collect()
+    }
+
+    /// The heartbeat sensors of `slot`'s side: where each is and which way it faces
+    fn sensors_of(&self, slot: usize) -> Vec<(V3, V3)> {
+        let Some(side) = self.players.get(slot).map(|p| p.side) else { return Vec::new() };
+        let ours = |i: usize| self.players.get(i).is_some_and(|p| p.side == side);
+        let mut sources: Vec<(V3, V3)> = self.gadgets.pucks.iter().filter(|p| p.kind == DropKind::Sensor && ours(p.by)).map(|p| (p.pos, [0.0, 0.0, 1.0])).collect();
+        sources.extend((0..self.players.len()).filter(|&i| {
+            let p = &self.players[i];
+            ours(i) && p.active && p.respawn_at.is_none() && self.gadgets.loadout_of(i).and_then(|l| l.kind()) == Some(ItemKind::HeartbeatSensor)
+        }).map(|i| (self.players[i].player.pos, self.gaze(i))));
+        sources
+    }
+
+    /// Whether one of the sensors `sources` finds a person at `at`
+    fn sensed_at(&self, sources: &[(V3, V3)], at: V3) -> bool {
+        let finds = |(from, faces): &(V3, V3), at: V3| {
+            let d: V3 = std::array::from_fn(|k| at[k] - from[k]);
+            let far = d.iter().map(|x| x * x).sum::<f32>();
+            far < SENSE_RANGE * SENSE_RANGE
+                || (far < SENSE_FAR * SENSE_FAR && (0..3).map(|k| d[k] * faces[k]).sum::<f32>() > SENSE_CONE * far.sqrt())
+        };
+        // Every room is sensed in unless the mission flags it: a character no room can be
+        // found for is sensed
+        sources.iter().any(|s| finds(s, at))
+            && self.level.rooms().locate([at[0], at[1] + 50.0, at[2]], None).is_none_or(|r| !self.gadgets.quiet_rooms.contains(&(r as u32)))
     }
 
     /// Puts a remote heartbeat sensor down at the player's feet (for the lab command: the item's
     /// own way of being put down is not built)
     pub fn put_puck(&mut self, slot: usize) {
-        if let Some(p) = self.players.get(slot) {
-            self.gadgets.pucks.push(gadget::Puck { pos: p.player.pos, by: slot });
+        if let Some(p) = self.players.get(slot).filter(|_| !self.in_a_fall(slot)) {
+            self.gadgets.pucks.push(crate::gadget::Puck::sensor(p.player.pos, slot));
         }
     }
 
@@ -492,7 +599,7 @@ impl Sim {
     pub fn quiet_room_here(&mut self, slot: usize) {
         let Some(p) = self.players.get(slot) else { return };
         let at = p.player.pos;
-        if let Some(r) = self.level.rooms.locate([at[0], at[1] + 50.0, at[2]], None) {
+        if let Some(r) = self.level.rooms().locate([at[0], at[1] + 50.0, at[2]], None) {
             if !self.gadgets.quiet_rooms.contains(&(r as u32)) {
                 self.gadgets.quiet_rooms.push(r as u32);
             }
@@ -666,11 +773,22 @@ impl Sim {
             sensor: (kind == Some(ItemKind::HeartbeatSensor)).then(|| self.heartbeats(slot)),
             reticle: l.in_hand().map(|i| i.def.reticle.clone()),
             range: if kind == Some(ItemKind::Binoculars) {
-                self.world.raycast_hit(self.eye(slot), self.gaze(slot), crate::reticle::RANGE_FINDER_LIMIT).map(|h| h.dist)
+                self.range_ahead(slot)
             } else {
                 None
             },
         }
+    }
+
+    /// How far what `slot` looks at is: a wall, a door or an object of the level, or a person
+    fn range_ahead(&self, slot: usize) -> Option<f32> {
+        let (eye, way) = (self.eye(slot), self.gaze(slot));
+        let wall = self.world.raycast_hit(eye, way, crate::reticle::RANGE_FINDER_LIMIT).map(|h| h.dist);
+        let players = (0..self.players.len())
+            .filter(|&i| i != slot && self.players[i].active && self.players[i].respawn_at.is_none())
+            .filter_map(|i| self.body_hit(i, 0.0, eye, way).map(|h| h.0));
+        let npcs = self.characters.iter().flat_map(|c| self.npcs.iter().filter_map(move |n| c.raycast(n, self.time, self.fall_clock(), eye, way).map(|h| h.distance)));
+        wall.into_iter().chain(players).chain(npcs).min_by(f32::total_cmp)
     }
 
     /// What the fire button would start now with the item in hand: the target and the seconds
@@ -704,10 +822,21 @@ impl Sim {
                     let back = unit3([eye[0] - c[0], 0.0, eye[2] - c[2]]);
                     // Ours (how the original seats it is not known): its face is the leaf's, turned
                     // to the player's side
-                    let n = self.doors[i].normal();
+                    let mut n = self.doors[i].normal();
+                    // A door that takes damage may stand open: its leaf's face is where the leaf is
+                    if self.door_destroyed {
+                        let (leaf, open) = (&self.doors[i], self.door_states[i].open);
+                        let (o, tip) = (leaf.carry(c, open), leaf.carry([c[0] + n[0], c[1] + n[1], c[2] + n[2]], open));
+                        n = unit3([tip[0] - o[0], tip[1] - o[1], tip[2] - o[2]]);
+                    }
                     let n = if n[0] * back[0] + n[2] * back[2] < 0.0 { [-n[0], -n[1], -n[2]] } else { n };
-                    // Out from the leaf's middle along its face, so a steep approach does not leave it in the leaf
-                    ([c[0] + n[0] * OFF_SURFACE * 2.0, c[1] + n[1] * OFF_SURFACE * 2.0, c[2] + n[2] * OFF_SURFACE * 2.0], n, Some(i))
+                    // Out from the leaf's middle along its face, so a steep approach does not leave it in the leaf;
+                    // past half the leaf's thickness with doors that take damage
+                    let out = match self.door_breaking.get(i).filter(|_| self.door_destroyed) {
+                        Some(b) => b.half_thin + super::door_break::CHARGE_OFF_LEAF,
+                        None => OFF_SURFACE * 2.0,
+                    };
+                    ([c[0] + n[0] * out, c[1] + n[1] * out, c[2] + n[2] * out], n, Some(i))
                 } else {
                     let hit = self.world.raycast_hit(eye, look, gadget::PLACE_REACH)?;
                     // A mine lies on the floor
@@ -722,26 +851,45 @@ impl Sim {
         }
     }
 
+    /// One more tick of the job fire is held on. Done or lost, the next one takes a new press (`charge_rules`)
+    fn held_job(&mut self, slot: usize, moving: bool, dt: f32, ev: &mut Vec<Event>) {
+        let at_work = self.gadgets.hold_of(slot).is_some();
+        let goes_on = self.advance_use_hold(slot, true, moving, dt, ev);
+        if self.charge_rules && at_work && !goes_on {
+            self.gadgets.trigger(slot).used = true;
+        }
+    }
+
     /// One tick of the player's gadget: with the fire button held, a kit works on the object by
     /// them, a lockpick on the door ahead, a charge goes down where it is aimed; let go and the
     /// work is lost. Charges and mines put down are looked after too.
     pub fn gadget_tick(&mut self, slot: usize, fire: bool, dt: f32, ev: &mut Vec<Event>) {
-        self.placed_update(ev);
+        if !self.charge_rules {
+            self.placed_update(ev);
+        }
         let alive = self.players.get(slot).is_some_and(|p| p.active && p.respawn_at.is_none());
         let kind = self.gadgets.loadout_of(slot).and_then(|l| l.kind());
+        // A stunned man works no device: it is as if the button were let go
+        // Nor does one in a fall or landing from it: the button held here has not been through the tick's input
+        let fire = fire && !self.held_by_stun(Actor::Player(slot)) && !self.in_a_fall(slot);
+        // A button held for the gun is still held
+        if !fire && !self.players.get(slot).is_some_and(|p| p.gun_trigger) {
+            self.release_fire(slot);
+        }
         if self.locked_doors || self.mission_objects {
             if self.players.get(slot).is_some_and(|p| p.use_holding) {
                 return;
             }
             if self.locked_doors && kind == Some(ItemKind::LockpickKit) {
                 if alive && fire {
-                    if !self.is_picking(slot) {
-                        if let Some(i) = self.door_ahead(slot).filter(|i| self.gadgets.locked.contains(i) && !self.gadgets.blown.contains(i)) {
+                    if !self.is_picking(slot) && !self.gadgets.trigger(slot).used {
+                        let ahead = if self.charge_rules { self.door_to_use(slot, self.eye(slot), self.gaze(slot)) } else { self.door_ahead(slot) };
+                        if let Some(i) = ahead.filter(|i| self.gadgets.locked.contains(i) && !self.gadgets.blown.contains(i)) {
                             self.start_lockpick_by(slot, i, false, ev);
                         }
                     }
                     let moving = self.players.get(slot).is_some_and(|p| p.moved_speed > 0.0);
-                    self.advance_use_hold(slot, true, moving, dt, ev);
+                    self.held_job(slot, moving, dt, ev);
                 } else if self.is_picking(slot) {
                     self.gadgets.set_hold(slot, None);
                 }
@@ -750,27 +898,41 @@ impl Sim {
             if self.mission_objects && matches!(kind, Some(ItemKind::DemolitionsKit | ItemKind::ElectronicsKit)) {
                 if alive && fire {
                     let cur_obj = matches!(self.gadgets.hold_of(slot), Some(Hold { target: Target::Object(_), .. }));
-                    if !cur_obj {
+                    if !cur_obj && !self.gadgets.trigger(slot).used {
                         let eye = self.eye(slot);
                         let look = self.gaze(slot);
-                        if let Some((oi, _)) = self.object_ahead(eye, look) {
+                        if let Some((oi, _)) = self.object_to_use(slot, eye, look) {
                             if self.gadgets.objects[oi].matching_kit() == kind {
                                 self.start_object_work(slot, oi, false, ev);
                             }
                         }
                     }
                     let moving = self.players.get(slot).is_some_and(|p| p.moved_speed > 0.0);
-                    self.advance_use_hold(slot, true, moving, dt, ev);
+                    self.held_job(slot, moving, dt, ev);
                 } else if matches!(self.gadgets.hold_of(slot), Some(Hold { target: Target::Object(_), .. })) {
                     self.gadgets.set_hold(slot, None);
                 }
                 return;
             }
         }
+        if let Some(ItemKind::Charge(charge)) = kind.filter(|_| self.charge_rules) {
+            if alive && fire {
+                self.charge_tick(slot, charge, dt, ev);
+            }
+            return;
+        }
+        if let Some(drop) = self.gadgets.loadout_of(slot).and_then(|l| l.in_hand()).and_then(|i| i.def.drop_kind()).filter(|_| self.charge_rules) {
+            if alive && fire {
+                self.drop_tick(slot, drop, dt, ev);
+            }
+            return;
+        }
         let aimed = if alive && fire { kind.and_then(|k| self.gadget_target(slot, k)) } else { None };
         let before = self.gadgets.hold_of(slot).cloned();
         let mut hold = match (aimed, before) {
             (None, _) => None,
+            // On a door that moves meanwhile the charge goes where it is aimed now
+            (Some((t @ Target::Place { door: Some(_), .. }, _)), Some(h)) if self.door_destroyed && h.target.same(&t) => Some(Hold { target: t, ..h }),
             (Some((t, _)), Some(h)) if h.target.same(&t) => Some(h),
             (Some((t, seconds)), _) => Some(Hold { target: t, elapsed: 0.0, duration: seconds }),
         };
@@ -790,6 +952,9 @@ impl Sim {
             Target::Lock(_) => ActionId::Lock,
             Target::Place { kind: ChargeKind::C4, .. } => ActionId::C4,
             Target::Place { .. } => ActionId::Charge,
+            Target::Drop { kind: DropKind::Sensor, .. } => ActionId::Sensor,
+            Target::Drop { kind: DropKind::Jammer, .. } => ActionId::Jammer,
+            Target::Drop { kind: DropKind::Decoy, .. } => ActionId::Decoy,
         }
     }
 
@@ -802,7 +967,7 @@ impl Sim {
         if let Some(from) = p.charge_from.filter(|_| p.equipped_grenade) {
             return Some(ActionBar { id: ActionId::of_grenade(&p.gear.def().name), fill: ((self.time - from) / crate::grenade::CHARGE_SECONDS).clamp(0.0, 1.0) });
         }
-        if let Some(h) = self.gadgets.hold_of(slot) {
+        if let Some(h) = self.gadgets.hold_of(slot).filter(|h| h.elapsed >= 0.0 && self.hold_in_hand(slot, h)) {
             return Some(ActionBar { id: self.hold_action(&h.target), fill: h.progress() });
         }
         if let Some(until) = p.reload_until {
@@ -871,8 +1036,16 @@ impl Sim {
         }
     }
 
+    /// One of what man `slot` holds is gone. Out of them, the gun comes back
+    fn use_one_up(&mut self, slot: usize) {
+        self.gadgets.loadout(slot).spend();
+        if self.gadgets.loadout_of(slot).and_then(|l| l.in_hand()).is_some_and(|i| i.left == 0) {
+            self.gadgets.loadout(slot).put_away();
+        }
+    }
+
     /// The work is done
-    fn finish(&mut self, slot: usize, target: Target, ev: &mut Vec<Event>) {
+    pub(super) fn finish(&mut self, slot: usize, target: Target, ev: &mut Vec<Event>) {
         let now = self.time;
         self.gadgets.bar_done = Some((slot, self.hold_action(&target), now));
         match target {
@@ -886,6 +1059,7 @@ impl Sim {
             }
             Target::Lock(door) => {
                 self.gadgets.locked.retain(|d| *d != door);
+                self.door_notes.push(self.time, door, &self.door_states[door], crate::sim::doornote::DoorBy::Slot(slot), "unlock");
                 if self.door_sounds {
                     self.play_door_sound(door, crate::door::UNLOCK_SOUND.to_string(), SoundBy::Player(slot), ev);
                 }
@@ -893,13 +1067,38 @@ impl Sim {
                 self.gadgets.events.push(GadgetEvent::DoorUnlocked { door, by: slot });
                 self.announce(slot, "LOCK PICKED", UNLOCK_NOTICE);
             }
+            Target::Drop { kind, pos, normal, model } => {
+                self.use_one_up(slot);
+                let way = if self.objects_fall { gadget::device_way(self.gaze(slot), normal) } else { normal };
+                self.gadgets.pucks.push(gadget::Puck { kind, pos, normal, way, made: now, by: slot, model, points: gadget::DEVICE_POINTS, fall: None });
+                ev.push(Event::Log(format!("t={now:.2} remote {kind:?} put down at ({:.0}, {:.0}, {:.0}) by player {slot}", pos[0], pos[1], pos[2])));
+            }
             Target::Place { kind, pos, facing, normal, door, record, model } => {
-                self.gadgets.loadout(slot).spend();
-                // Out of them, the gun comes back
-                if self.gadgets.loadout_of(slot).and_then(|l| l.in_hand()).is_some_and(|i| i.left == 0) {
-                    self.gadgets.loadout(slot).put_away();
+                let id = if self.charge_rules {
+                    self.gadgets.devices += 1;
+                    self.gadgets.devices
+                } else {
+                    0
+                };
+                // By the original's rules the count drops when the device goes off, a mine's when it is set
+                if self.charge_rules && kind != ChargeKind::Proximity {
+                    let l = self.gadgets.loadout(slot);
+                    if let Some(item) = l.selected.and_then(|s| l.items.get_mut(s)) {
+                        item.out = Some(id);
+                    }
+                } else {
+                    self.use_one_up(slot);
                 }
-                self.gadgets.placed.push(Placed { kind, pos, facing, normal, door, by: slot, record, model });
+                if self.charge_rules && kind == ChargeKind::Proximity {
+                    ev.push(Event::Sound { name: crate::sound::MINE_SOUND.to_string(), at: Some(pos), gain: 1.0, by: Some(SoundBy::Player(slot)) });
+                }
+                // A door that takes damage carries what is on it (older recordings left it where it was put); by the
+                // original's rules it always does
+                let leaf = door.filter(|_| self.door_destroyed || self.charge_rules).map(|i| {
+                    let (leaf, open) = (&self.doors[i], self.door_states[i].open);
+                    (leaf.unplace(pos, open), leaf.unplace([pos[0] + normal[0], pos[1] + normal[1], pos[2] + normal[2]], open))
+                });
+                self.gadgets.placed.push(Placed { kind, pos, facing, normal, door, by: slot, record, model, leaf, id, set_at: now });
                 self.tally_count(slot, |m| &mut m.charges);
                 ev.push(Event::Log(format!("t={now:.2} {kind:?} placed at ({:.0}, {:.0}, {:.0}) by player {slot}", pos[0], pos[1], pos[2])));
                 self.gadgets.events.push(GadgetEvent::Placed { kind, pos, by: slot });
@@ -908,38 +1107,76 @@ impl Sim {
         }
     }
 
-    /// Mines and claymores go off at those who come in reach
+    /// The charges on the doors go where their leaves are now. One on a leaf that is gone stays where the leaf was.
+    pub(super) fn charges_follow_leaves(&mut self) {
+        for c in &mut self.gadgets.placed {
+            let (Some(i), Some((at, tip))) = (c.door, c.leaf) else { continue };
+            let Some(s) = self.door_states.get(i).filter(|s| !s.gone) else { continue };
+            c.pos = self.doors[i].place(at, s.open);
+            let tip = self.doors[i].place(tip, s.open);
+            c.normal = unit3([tip[0] - c.pos[0], tip[1] - c.pos[1], tip[2] - c.pos[2]]);
+        }
+    }
+
+    /// The mines, once a tick (`charge_rules`). One at a time: the next one goes on the next tick, if its man still stands
+    pub(super) fn mines_tick(&mut self, ev: &mut Vec<Event>) {
+        if !self.charge_rules {
+            return;
+        }
+        if let Some(i) = (0..self.gadgets.placed.len()).find(|&i| self.mine_tripped(&self.gadgets.placed[i])) {
+            self.set_off(i, ev);
+        }
+    }
+
+    /// Mines and claymores go off at those who come in reach, by the older rules
     fn placed_update(&mut self, ev: &mut Vec<Event>) {
         if self.gadgets.placed.is_empty() {
             return;
         }
-        let tripped: Vec<usize> = self.gadgets.placed.iter().enumerate()
-            .filter(|(_, c)| self.npcs.iter().any(|n| !n.health.is_dead() && c.trips([n.pos[0], n.floor, n.pos[2]])))
-            .map(|(i, _)| i).collect();
-        for i in tripped.into_iter().rev() {
-            self.set_off(i, ev);
+        // Every one that is tripped goes off, though the first kills the man who tripped them all. A blast may take
+        // other charges with it, so each is found again as itself, not by its place in the list
+        let tripped: Vec<_> = self.gadgets.placed.iter().filter(|c| c.door.is_none())
+            .filter(|c| self.npcs.iter().any(|n| n.in_play() && !n.health.is_dead() && c.trips([n.pos[0], n.floor, n.pos[2]])))
+            .map(super::device_break::Found::charge).collect();
+        for found in tripped.into_iter().rev() {
+            if let Some(i) = self.gadgets.placed.iter().position(|c| c.door.is_none() && super::device_break::Found::charge(c) == found) {
+                self.set_off(i, ev);
+            }
         }
     }
 
     /// The remote's button: every charge `slot` has put down goes off
     pub fn detonate(&mut self, slot: usize, ev: &mut Vec<Event>) -> usize {
-        let mine: Vec<usize> = self.gadgets.placed.iter().enumerate().filter(|(_, c)| c.by == slot).map(|(i, _)| i).collect();
-        for &i in mine.iter().rev() {
+        if self.in_a_fall(slot) {
+            return 0;
+        }
+        // By the original's rules there is no remote: it is a press of fire with the charge in hand
+        if self.charge_rules {
+            return usize::from(self.charge_fire(slot, ev));
+        }
+        let mine = self.gadgets.placed.iter().filter(|c| c.by == slot).count();
+        // Looked for again each time: a charge may set off others
+        while let Some(i) = self.gadgets.placed.iter().rposition(|c| c.by == slot) {
             self.set_off(i, ev);
         }
-        if mine.is_empty() {
+        if mine == 0 {
             self.announce(slot, "NOTHING TO DETONATE", 1.0);
         }
-        mine.len()
+        mine
     }
 
     /// A placed charge goes off: its explosion class from `ecm.txt` at its place, and a breaching
     /// charge on a door blows the door open
-    fn set_off(&mut self, index: usize, ev: &mut Vec<Event>) {
+    pub(super) fn set_off(&mut self, index: usize, ev: &mut Vec<Event>) {
         let c = self.gadgets.placed.remove(index);
+        self.gadgets.loadout(c.by).device_gone(c.id);
         let by = Occupant { slot: c.by, joined: self.players.get(c.by).map_or(0, |p| p.joined) };
         let side = self.players.get(c.by).and_then(|p| p.side);
-        if let Some(i) = c.door {
+        let (from, axis) = self.charge_blast(&c);
+        // A door that takes damage is the blast's to judge
+        let rule = self.door_destroyed && self.ecm.explosion(&c.record).is_some();
+        let shut = c.door.filter(|&i| rule && !self.door_gone(i) && !self.door_states[i].opening);
+        if let Some(i) = c.door.filter(|_| !rule) {
             let was = self.gadgets.blown.contains(&i);
             self.blow_door(i);
             if !was && self.gadgets.blown.contains(&i) {
@@ -950,7 +1187,13 @@ impl Sim {
                 self.play_door_sound(i, name, SoundBy::Player(c.by), ev);
             }
         }
-        self.blast(c.pos, by, side, &c.record, None, ev);
+        // Its own door is blown away: it keeps no one from the blast. Another charge may go off with this one.
+        let before = std::mem::replace(&mut self.charge_door, c.door);
+        self.blast(from, by, side, &c.record, Some(axis), None, ev);
+        self.charge_door = before;
+        if shut.is_some_and(|i| self.door_gone(i) || self.door_states[i].opening) {
+            self.tally_count(c.by, |m| &mut m.doors);
+        }
         self.gadgets.events.push(GadgetEvent::Detonated { kind: c.kind, pos: c.pos, door: c.door });
     }
 
@@ -959,6 +1202,7 @@ impl Sim {
         if self.locked_doors && self.gadgets.jammed.contains(&i) {
             return;
         }
+        self.door_notes.push(self.time, i, &self.door_states[i], crate::sim::doornote::DoorBy::Blast(None), "open");
         let s = &mut self.door_states[i];
         s.open = 1.0;
         s.head(true);
@@ -972,11 +1216,13 @@ impl Sim {
 
 #[cfg(test)]
 mod tests {
+    use crate::sim::doornote::DoorBy;
     use super::*;
     use crate::collision::Params;
     use crate::door::Motion;
     use crate::equipment::parse_item;
     use crate::gadget::{MissionObject, parse_objects};
+    use crate::sim::characters::Characters;
 
     const HB: &str = "ST_EQP_HBSENSOR\n\"HeartbeatSensor\"\nSpecial\n20\n\"a.rsb\"\n\"b.rsb\"\n\"original cross\"\n";
     const DEMO: &str = "ST_EQP_DEMOLITIONS_KIT\n\"Demolitions Kit\"\nSpecial\n30\n\"a.rsb\"\n\"b.rsb\"\n\"none\"\n";
@@ -1006,6 +1252,7 @@ mod tests {
             axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Swing { angle: std::f32::consts::FRAC_PI_2 },
             seconds: 0.5, open_sound: "none".into(), close_sound: "none".into(), portal: None, rooms: vec![], center_local: [0.0, 100.0, 0.0], thin_axis: 2, ray_body: crate::door::RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         };
         sim.doors.push(door);
         sim.door_states.push(DoorState::default());
@@ -1023,8 +1270,160 @@ mod tests {
         ev
     }
 
+    /// How far a placed charge is from where it is on the leaf at `closed`'s place, as the door stands now, and how far
+    /// its face is turned from the leaf's
+    fn off_its_leaf(sim: &Sim, was: &Placed) -> (f32, f32) {
+        let (door, open, now) = (&sim.doors[0], sim.door_states[0].open, &sim.gadgets.placed[0]);
+        let on = door.carry(was.pos, open);
+        let tip = door.carry([0, 1, 2].map(|k| was.pos[k] + was.normal[k]), open);
+        (dist3(on, now.pos), dist3([0, 1, 2].map(|k| tip[k] - on[k]), now.normal))
+    }
+
+    /// A charge on a door is the leaf's: it goes where the leaf goes, whoever put it there
+    #[test]
+    fn a_charge_goes_with_the_leaf_it_is_on() {
+        for (rule, ai) in [(true, false), (true, true), (false, false)] {
+            let mut sim = room(&[item(BREACH, 1)]);
+            sim.door_destroyed = rule;
+            sim.door_breaking = vec![crate::door::Breaking::default()];
+            sim.players[0].ai_played = ai;
+            sim.gadgets.loadout(0).select_kind(ItemKind::Charge(ChargeKind::Breaching));
+            run(&mut sim, true, gadget::PLACE_SECONDS + 0.1);
+            let was = sim.gadgets.placed[0].clone();
+            assert_eq!(was.door, Some(0));
+            sim.door_states[0].head(true);
+            for seconds in [0.25, 1.0] {
+                run(&mut sim, false, seconds);
+                let (off, turned) = off_its_leaf(&sim, &was);
+                if rule {
+                    assert!(off < 0.1 && turned < 0.01, "ai {ai}, {} open: {off} off, turned {turned}", sim.door_states[0].open);
+                } else {
+                    assert_eq!(sim.gadgets.placed[0], was, "an older recording's stays");
+                }
+            }
+            // Its blast is where it is now, and faces the leaf as it stands
+            let (from, axis) = sim.charge_blast(&sim.gadgets.placed[0]);
+            if rule {
+                assert!(dist3(from, was.pos) > 4.0 && (0..3).map(|k| axis[k] * was.normal[k]).sum::<f32>().abs() < 0.01, "{from:?} {axis:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_charge_put_on_a_moving_leaf_is_seated_where_the_leaf_is_when_the_work_is_done() {
+        let mut sim = room(&[item(BREACH, 1)]);
+        sim.door_destroyed = true;
+        sim.door_breaking = vec![crate::door::Breaking::default()];
+        sim.gadgets.loadout(0).select_kind(ItemKind::Charge(ChargeKind::Breaching));
+        run(&mut sim, true, gadget::PLACE_SECONDS * 0.5);
+        sim.door_states[0] = DoorState { open: 0.2, opening: true, aim: Some(0.2), ..DoorState::default() };
+        run(&mut sim, true, gadget::PLACE_SECONDS);
+        let (c, open) = (&sim.gadgets.placed[0], sim.door_states[0].open);
+        assert!(open > 0.0);
+        // Its face is the leaf's as the leaf stands, not the one the work was begun on
+        let on_leaf = |at: V3| sim.doors[0].unplace(at, open);
+        let (at, tip) = (on_leaf(c.pos), on_leaf([0, 1, 2].map(|k| c.pos[k] + c.normal[k])));
+        let (shut, middle) = (sim.doors[0].normal(), on_leaf(sim.doors[0].center(open)));
+        let out = |v: V3| (0..3).map(|k| v[k] * shut[k]).sum::<f32>().abs();
+        assert!(out([0, 1, 2].map(|k| tip[k] - at[k])) > 0.99, "{:?} facing {:?} on the leaf {open} open", c.pos, c.normal);
+        assert!(out([0, 1, 2].map(|k| at[k] - middle[k])) > 1.0, "{:?} is in the leaf", c.pos);
+    }
+
     fn bomb(at: V3) -> MissionObject {
-        MissionObject { action: "Disarm Bomb".into(), name: "bomb".into(), model: "b.mso".into(), pos: at, turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done: false, minimum: None, skill: Some(crate::mission::MsoSkill::Demolitions), active: true, done_sound: None }
+        MissionObject { action: "Disarm Bomb".into(), name: "bomb".into(), model: "b.mso".into(), pos: at, turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done: false, minimum: None, skill: Some(crate::mission::MsoSkill::Demolitions), active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None }
+    }
+
+    /// M51 with its gun to disarm, and the place of the gun; none without the game's files
+    fn bt05_gun() -> Option<(Sim, V3)> {
+        let map = std::path::Path::new("data/map/bt05/bt05.map");
+        let mission = std::path::Path::new("data/mission/BT05_HRCMed.mdf");
+        if !map.exists() || !mission.exists() {
+            return None;
+        }
+        let setup = crate::net::proto::Setup { map: map.display().to_string(), mission: None, respawn: false, ..crate::net::lab::demo_setup() };
+        let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+        sim.load_ladder_walls();
+        sim.gadgets.objects = gadget::read_objects(mission);
+        sim.object_shapes = true;
+        let at = sim.gadgets.objects.iter().find(|o| o.name == "DisarmGun").unwrap().pos;
+        Some((sim, at))
+    }
+
+    // The gun's own faces in the level stand before it. The key finds it all the same, from a standing man's eye
+    #[test]
+    fn on_bt05_the_use_key_finds_the_gun_behind_its_own_faces() {
+        let Some((sim, at)) = bt05_gun() else { return };
+        let body = sim.gadgets.objects.iter().find(|o| o.name == "DisarmGun").unwrap().body.clone().unwrap();
+        assert_eq!(body.shape, gadget::Shape::Cylinder);
+        assert!((body.lo[0] + 2.0).abs() < 0.01 && (body.hi[0] - 4.576).abs() < 0.01 && body.lo[1].abs() < 0.01 && (body.hi[1] - 10.0).abs() < 0.01, "{:?} {:?}", body.lo, body.hi);
+        let feet = [30559.07, 32950.9, 31423.6];
+        let found = |up: f32| {
+            let eye = [feet[0], feet[1] + up, feet[2]];
+            sim.object_ahead(eye, [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]]).is_some()
+        };
+        assert!(found(150.0), "standing");
+        assert!(!found(110.0), "from lower the faces are in the way");
+    }
+
+    // The use key's line starts at the head of a man the game plays, and at the eye of the man the player plays
+    #[test]
+    fn on_bt05_an_ai_mans_use_line_starts_at_his_head() {
+        let Some((mut sim, at)) = bt05_gun() else { return };
+        let feet = [30559.07, 32950.9, 31423.6];
+        let me = sim.add_player(feet).unwrap();
+        sim.players[me].player.pos = feet;
+        (sim.mission_objects, sim.charge_rules, sim.original_brain, sim.fight_on_the_move) = (true, true, true, true);
+        let eye = [feet[0], feet[1] + 110.0, feet[2]];
+        let look = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]];
+        let gun = sim.gadgets.objects.iter().position(|o| o.name == "DisarmGun").unwrap();
+        for (ai, elite, rule, finds) in [(false, false, true, false), (true, false, true, true), (true, true, true, false), (true, false, false, false)] {
+            (sim.players[me].ai_played, sim.players[me].elite_played, sim.fight_on_the_move) = (ai, elite, rule);
+            assert_eq!(sim.use_target(Some(me), eye, look) == Some(UseTarget::Object(gun)), finds, "ai {ai} elite {elite} rule {rule}");
+        }
+    }
+
+    // Seen over its end the gun counts as nearer than anything, but only from the part of the room it is in
+    #[test]
+    fn a_face_in_an_earlier_cell_of_the_rooms_grid_hides_an_object() {
+        let room = crate::sht::Room { bounds: [0.0, 0.0, 0.0, 400.0, 200.0, 400.0], cells: [2, 1, 2], ..Default::default() };
+        let (eye, east) = ([100.0, 100.0, 100.0], [1.0, 0.0, 0.0]);
+        assert_eq!(room.cell_from(eye, east, [150.0, 100.0, 100.0]), Some(0.0));
+        assert_eq!(room.cell_from(eye, east, [250.0, 100.0, 100.0]), Some(100.0));
+        assert_eq!(room.cell_from(eye, east, [250.0, 100.0, 300.0]), None, "the line does not cross that cell");
+        assert_eq!(room.cell_from(eye, east, [450.0, 100.0, 100.0]), None, "outside the room");
+        assert_eq!(crate::sht::Room::default().cell_from(eye, east, [150.0, 100.0, 100.0]), None, "no grid");
+    }
+
+    #[test]
+    fn without_bit_20_the_use_key_looks_to_an_objects_origin() {
+        let mut sim = room(&[]);
+        // A body the line never meets, its origin in the open
+        let body = gadget::Body { shape: gadget::Shape::Never, lo: [-10.0, 0.0, -10.0], hi: [10.0, 30.0, 10.0], faces: Vec::new() };
+        sim.gadgets.objects = vec![MissionObject { body: Some(body), ..bomb([0.0, 100.0, -300.0]) }];
+        let eye = [0.0, 100.0, -370.0];
+        assert!(sim.object_ahead(eye, [0.0, 0.0, 1.0]).is_some(), "an older recording takes it");
+        sim.object_shapes = true;
+        assert!(sim.object_ahead(eye, [0.0, 0.0, 1.0]).is_none(), "by its shape it is not met");
+    }
+
+    #[test]
+    fn the_use_keys_line_meets_an_object_by_its_shape() {
+        let object = |shape, turn| MissionObject { turn, body: Some(gadget::Body { shape, lo: [-10.0, 0.0, -20.0], hi: [10.0, 30.0, 20.0], faces: vec![[[0.0, 0.0, -20.0], [0.0, 30.0, 0.0], [0.0, 0.0, 20.0]]] }), ..bomb([100.0, 0.0, 0.0]) };
+        let upright = [0.0, 0.0, 0.0, 1.0];
+        let (half, east) = (std::f32::consts::FRAC_1_SQRT_2, [1.0, 0.0, 0.0]);
+        let met = |shape, turn, up: f32| object(shape, turn).met_at([0.0, up, 0.0], east);
+        let near = |a: Option<gadget::Met>, b: f32| assert!(matches!(a, Some(gadget::Met::At(a)) if (a - b).abs() < 0.01), "{a:?}, not {b}");
+        near(met(gadget::Shape::Box, upright, 15.0), 90.0);
+        near(met(gadget::Shape::Box, [0.0, half, 0.0, half], 15.0), 80.0);
+        assert_eq!(met(gadget::Shape::Box, upright, 40.0), None);
+        near(met(gadget::Shape::Faces, upright, 15.0), 100.0);
+        near(met(gadget::Shape::Cylinder, upright, 15.0), 100.0);
+        assert_eq!(met(gadget::Shape::Never, upright, 15.0), None);
+        // Coming down it crosses the top, 2.5 from its middle, before it is nearest to the axis
+        let d = [0.6, -0.8, 0.0];
+        let end = object(gadget::Shape::Cylinder, upright).met_at([50.0, 100.0, 0.0], d);
+        assert!(matches!(end, Some(gadget::Met::End(n)) if (n + 2.5).abs() < 0.01), "{end:?}");
+        assert_eq!(object(gadget::Shape::Cylinder, upright).met_at([0.0, 80.0, 0.0], d), None, "it comes down before the object");
     }
 
     #[test]
@@ -1069,8 +1468,9 @@ mod tests {
 
     /// The demo room's one room made wide enough to hold characters a thousand units away
     fn widen(sim: &mut Sim) {
-        let map = Rc::make_mut(&mut sim.level);
+        let mut map = crate::demo::map();
         map.rooms.rooms[0].sherman_levels[0].tm_with_aabb[0].aabb = [-9000.0, 0.0, -9000.0, 9000.0, 300.0, 9000.0];
+        sim.level = Rc::new(map);
     }
 
     #[test]
@@ -1084,18 +1484,69 @@ mod tests {
             n.health.state = crate::combat::NpcState::Dead { motion: "x", start: 0.0 };
             n
         };
-        // 0 and 1 within 1000 (ahead and behind: all round), 2 just past it, 3 far ahead (the
-        // 3000-unit cone is not used), 4 a hostage, 5 dead
-        sim.npcs = vec![person(at(900.0, 0.0), true), person(at(-900.0, 0.0), true), person(at(1001.0, 0.0), true), person(at(2500.0, 0.0), true), person(at(0.0, 600.0), false), dead];
+        sim.time = 10.0;
+        // 0 and 1 within 1000 (ahead and behind: all round), 2 just past it behind, 3 far behind,
+        // 4 a hostage, 5 dead
+        sim.npcs = vec![person(at(900.0, 0.0), true), person(at(-900.0, 0.0), true), person(at(-1001.0, 0.0), true), person(at(-2500.0, 0.0), true), person(at(0.0, 600.0), false), dead];
         assert!(sim.sensed(0).is_empty(), "the sensor carried, not in hand");
         sim.select_gadget(0);
         assert_eq!(sim.sensed(0), vec![0, 1, 4]);
         // Moving one in or out of the range changes the next look: no memory
-        sim.npcs[2].pos = at(999.0, 0.0);
-        sim.npcs[0].pos = at(1200.0, 0.0);
+        sim.npcs[2].pos = at(-999.0, 0.0);
+        sim.npcs[0].pos = at(-1200.0, 0.0);
         assert_eq!(sim.sensed(0), vec![1, 2, 4]);
         // Our round panel's range is its own
         assert_ne!(SENSE_RANGE, crate::gadget::SENSOR_RANGE);
+    }
+
+    #[test]
+    fn the_sensor_reaches_farther_the_way_the_man_looks() {
+        let mut sim = room(&[item(HB, 1)]);
+        widen(&mut sim);
+        sim.select_gadget(0);
+        let me = sim.players[0].player.pos;
+        // `far` units off, `deg` degrees aside of straight ahead
+        let off = |far: f32, deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            [me[0] + far * s, 0.0, me[2] + far * c]
+        };
+        sim.npcs = vec![person(off(2900.0, 0.0), true), person(off(3100.0, 0.0), true), person(off(2000.0, 29.0), true), person(off(2000.0, 31.0), true), person(off(2000.0, -29.0), false), person(off(2000.0, 180.0), true)];
+        assert_eq!(sim.sensed(0), vec![0, 2, 4]);
+        // Looking the other way finds those behind; looking steeply down finds none far off
+        sim.players[0].look.0 = crate::sim::quantize(dequantize(sim.players[0].look.0) + 180.0);
+        assert_eq!(sim.sensed(0), vec![5]);
+        sim.players[0].look.1 = crate::sim::quantize(-60.0);
+        assert!(sim.sensed(0).is_empty());
+    }
+
+    #[test]
+    fn a_man_just_down_is_sensed_half_a_second_more() {
+        let mut sim = room(&[item(HB, 1)]);
+        sim.select_gadget(0);
+        let mut man = person([0.0, 0.0, 0.0], true);
+        man.health.state = crate::combat::NpcState::Dead { motion: "x", start: 10.0 };
+        sim.npcs = vec![man];
+        sim.time = 10.4;
+        assert_eq!(sim.sensed(0), vec![0]);
+        sim.time = 10.6;
+        assert!(sim.sensed(0).is_empty());
+    }
+
+    #[test]
+    fn what_one_mans_sensor_finds_his_side_knows() {
+        let mut sim = room(&[]);
+        widen(&mut sim);
+        let mate = sim.add_player([0.0, 0.0, 5000.0]).expect("a second man");
+        sim.give_items(mate, &[item(HB, 1)]);
+        sim.npcs = vec![person([0.0, 0.0, 5500.0], true)];
+        assert!(sim.sensed(0).is_empty(), "his sensor is not in his hand");
+        sim.select_gadget(mate);
+        assert_eq!(sim.sensed(0), vec![0]);
+        // A man of the other side keeps his finds to his own
+        sim.players[0].side = Some(Side::Blue);
+        sim.players[mate].side = Some(Side::Gold);
+        assert!(sim.sensed(0).is_empty());
+        assert_eq!(sim.sensed(mate), vec![0]);
     }
 
     #[test]
@@ -1118,7 +1569,7 @@ mod tests {
         sim.npcs = vec![person([0.0, 0.0, 0.0], true)];
         sim.select_gadget(0);
         assert_eq!(sim.sensed(0), vec![0]);
-        let room_of = sim.level.rooms.locate([0.0, 50.0, 0.0], None).expect("the demo room") as u32;
+        let room_of = sim.level.rooms().locate([0.0, 50.0, 0.0], None).expect("the demo room") as u32;
         sim.gadgets.quiet_rooms = vec![room_of];
         assert!(sim.sensed(0).is_empty());
         sim.gadgets.quiet_rooms = vec![room_of + 1];
@@ -1138,13 +1589,22 @@ mod tests {
     fn a_placed_puck_senses_without_the_sensor_in_hand() {
         let mut sim = room(&[]);
         widen(&mut sim);
-        // 3000 from the player, 500 from the puck
+        // Both 3000 or more from the player; 500 and 2850 from the puck, which reaches farther toward +z however the
+        // man who put it down looks
         sim.npcs = vec![person([0.0, 0.0, 2650.0], true), person([0.0, 0.0, 5000.0], true)];
         assert!(sim.sensed(0).is_empty());
-        sim.gadgets.pucks.push(crate::gadget::Puck { pos: [0.0, 0.0, 2150.0], by: 0 });
-        assert_eq!(sim.sensed(0), vec![0]);
-        // Another player's puck is not this player's
-        sim.gadgets.pucks[0].by = 1;
+        sim.gadgets.pucks.push(crate::gadget::Puck::sensor([0.0, 0.0, 2150.0], 0));
+        sim.players[0].look.0 = crate::sim::quantize(90.0);
+        assert_eq!(sim.sensed(0), vec![0, 1]);
+        // One 2000 behind it is not found
+        sim.npcs.push(person([0.0, 0.0, 2150.0 - 2000.0], true));
+        assert_eq!(sim.sensed(0), vec![0, 1]);
+        // One a man of the other side put down is not his
+        let foe = sim.add_player([0.0, 0.0, -300.0]).expect("a second man");
+        sim.gadgets.pucks[0].by = foe;
+        assert_eq!(sim.sensed(0), vec![0, 1]);
+        sim.players[0].side = Some(Side::Blue);
+        sim.players[foe].side = Some(Side::Gold);
         assert!(sim.sensed(0).is_empty());
     }
 
@@ -1298,7 +1758,7 @@ mod tests {
         let mut npc = Npc::default();
         npc.pos = [0.0, 0.0, 1000.0];
         sim.npcs = vec![npc];
-        sim.gadgets.placed.push(Placed { kind: ChargeKind::Claymore, pos: [0.0, 0.0, 0.0], facing: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0], door: None, by: 0, record: "claymore".into(), model: None });
+        sim.gadgets.placed.push(Placed { kind: ChargeKind::Claymore, pos: [0.0, 0.0, 0.0], facing: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0], door: None, by: 0, record: "claymore".into(), model: None, leaf: None, id: 0, set_at: 0.0 });
         let ev = run(&mut sim, false, 0.2);
         assert_eq!(sim.gadgets.placed.len(), 1, "he is 10 m out, beyond its reach");
         assert!(!ev.iter().any(|e| matches!(e, Event::Blast { .. })));
@@ -1320,6 +1780,13 @@ mod tests {
         assert_eq!(v.reticle.as_deref(), Some("binocular"));
         let range = v.range.expect("the demo room's wall is ahead");
         assert!(range > 0.0 && range < crate::reticle::RANGE_FINDER_LIMIT, "{range}");
+        // A man standing in the way is what the range is to
+        let (eye, way) = (sim.eye(0), sim.gaze(0));
+        let mate = sim.add_player([eye[0] + way[0] * 100.0, sim.players[0].player.pos[1], eye[2] + way[2] * 100.0]).expect("a second man");
+        let near = sim.gadget_view(0).range.expect("the man ahead");
+        assert!(near < 100.0 && near > 40.0, "{near}");
+        sim.players[mate].active = false;
+        assert_eq!(sim.gadget_view(0).range, Some(range));
     }
 
     // With the gun handling rule the scope presses are an input's own, so a recording, a scene and a host's game all take them at the tick
@@ -1941,6 +2408,79 @@ mod tests {
     }
 
     #[test]
+    fn a_players_walk_off_from_a_lock_is_measured_to_the_middle_of_the_leaf_under_the_load_rule() {
+        let mut sim = room(&[]);
+        sim.locked_doors = true;
+        sim.doors[0].center_local = [80.0, 100.0, 0.0];
+        let door = sim.doors[0].clone();
+        let middle = door.center(0.0);
+        let along = [middle[0] - door.origin[0], middle[2] - door.origin[2]];
+        let half = along[0].hypot(along[1]);
+        assert!(half > 15.0, "the leaf's middle is off its hinge: {half}");
+        // 340 from the middle, further along the leaf: over 350 from the hinge
+        let up = sim.eye(0)[1] - sim.players[0].player.pos[1];
+        let out = (340.0f32.powi(2) - (up - middle[1]).powi(2)).sqrt();
+        sim.players[0].player.pos = [middle[0] + along[0] / half * out, 0.0, middle[2] + along[1] / half * out];
+        for on in [false, true] {
+            sim.load_pace = on;
+            assert_eq!(sim.lockpick_cancelled(0, 0, true), !on, "rule {on}");
+        }
+    }
+
+    #[test]
+    fn work_waits_under_the_load_rule_till_the_gun_is_put_away() {
+        let Some(motion) = crate::sim::characters::load_motion("h_w1_up") else {
+            eprintln!("SKIPPED: no game data");
+            return;
+        };
+        let away = motion.frames as f32 / crate::motion::OLD_MOTION_FPS;
+        let press = Input { use_key: true, ..Input::default() };
+        for (on, ai) in [(true, false), (true, true), (false, false)] {
+            let mut sim = room(&[]);
+            sim.locked_doors = true;
+            sim.load_pace = on;
+            sim.players[0].ai_played = ai;
+            sim.players[0].electronics = 100.0;
+            sim.gadgets.locked.push(0);
+            let mut ticks = 0;
+            while sim.gadgets.locked.contains(&0) && ticks < 1000 {
+                sim.tick(&[press], TICK);
+                ticks += 1;
+                if ticks as f32 * TICK < away - TICK {
+                    assert_eq!(sim.action_bar(0).is_none(), on, "rule {on}, ai {ai}: the bar at tick {ticks}");
+                    assert_eq!(sim.gadgets.hold_of(0).is_some_and(|h| h.progress() == 0.0), on, "rule {on}, ai {ai}: the time at tick {ticks}");
+                }
+            }
+            let want = gadget::pick_seconds(100.0, false) + if on { away } else { 0.0 };
+            assert!((ticks as f32 * TICK - want).abs() <= 2.0 * TICK, "rule {on}, ai {ai}: open after {} s, not {want}", ticks as f32 * TICK);
+        }
+        // The lockpick kit in hand: no gun to put away
+        let mut sim = room(&[item(LOCK, 1)]);
+        sim.locked_doors = true;
+        sim.load_pace = true;
+        sim.gadgets.locked.push(0);
+        sim.gadgets.loadout(0).select_kind(ItemKind::LockpickKit);
+        run(&mut sim, true, 2.0 * TICK);
+        assert!(sim.gadgets.hold_of(0).is_some_and(|h| h.progress() > 0.0) && sim.action_bar(0).is_some());
+    }
+
+    #[test]
+    fn work_on_a_lock_stands_still_while_the_gun_is_drawn_under_the_load_rule() {
+        for on in [false, true] {
+            let mut sim = room(&[]);
+            sim.locked_doors = true;
+            sim.load_pace = on;
+            sim.gadgets.locked.push(0);
+            sim.tick(&[Input { use_key: true, ..Input::default() }], TICK);
+            let before = sim.gadgets.hold_of(0).unwrap().elapsed;
+            sim.players[0].arms.draw_until = sim.time + 1.0;
+            sim.tick(&[Input { use_key: true, ..Input::default() }], TICK);
+            let after = sim.gadgets.hold_of(0).unwrap().elapsed;
+            assert_eq!(after == before, on, "rule {on}: {before} to {after}");
+        }
+    }
+
+    #[test]
     fn lockpick_cancels_past_distance_while_moving_and_past_angle_while_standing() {
         // Moving cancel: 3D eye-to-origin distance < 350 stays, >= 350 cancels
         let mut sim = room(&[]);
@@ -2047,8 +2587,7 @@ mod tests {
             minimum: Some(4.0),
             skill: Some(MsoSkill::Electronics),
             active: true,
-            done_sound: Some("bomb.wav".into()),
-        };
+            done_sound: Some("bomb.wav".into()), destroyed: Default::default(), mso_type: None, body: None };
 
         // Skill + carried kit durations: Electronics 100 -> 5 s (2.5 with kit), Electronics 50 -> 6 s (3.0 with kit)
         let kb0 = make_kb([0.0, 160.0, -250.0]);
@@ -2132,8 +2671,7 @@ mod tests {
             action: "Switch".into(), name: "Sw".into(), model: "sw.mso".into(),
             pos: [0.0, ey, -280.0], turn: [0.0, 0.0, 0.0, 1.0],
             linked: vec!["Panel".into(), "LiveBomb".into()],
-            done: false, minimum: Some(2.0), skill: Some(MsoSkill::Electronics), active: true, done_sound: None,
-        };
+            done: false, minimum: Some(2.0), skill: Some(MsoSkill::Electronics), active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None };
         sw.gadgets.objects = vec![inactive, b, switch];
         // Press use: nearest is Sw (70 away) -> Switch takes 0 s, activates Panel and queues LiveBomb in 0..5 s
         sw.tick(&[Input { use_key: true, ..Input::default() }], TICK);
@@ -2147,5 +2685,643 @@ mod tests {
             sw.tick(&[Input::default()], TICK);
         }
         assert!(sw.pending_bombs.is_empty() && sw.gadgets.objects[1].done, "bomb detonated after random 0..5 s");
+    }
+
+    /// A Switch's bomb goes off by the effect word of its own file: nothing for "none", its own explosion for another, and in
+    /// a recording from before the rule always the blast of a C4
+    #[test]
+    fn a_switchs_bomb_does_what_its_own_file_says() {
+        let blasts = |effect: &str, rule: bool| {
+            let mut sim = room(&[]);
+            sim.objects_break = rule;
+            let mut b = bomb([0.0, 0.0, -100.0]);
+            b.destroyed = crate::gadget::Destroyed { effect: effect.into(), sound: Some("crash.wav".into()) };
+            sim.gadgets.objects = vec![b];
+            sim.pending_bombs = vec![("bomb".into(), [0.0, 0.0, -100.0], 0.0)];
+            let mut ev = Vec::new();
+            sim.tick_pending_bombs(&mut ev);
+            assert!(sim.gadgets.objects[0].done);
+            let heard = ev.iter().any(|e| matches!(e, Event::Sound { name, .. } if name == "crash.wav"));
+            let seen: Vec<(f32, f32)> = ev.iter().filter_map(|e| match e { Event::Blast { point, scale, .. } => Some((point[1], *scale)), _ => None }).collect();
+            (seen, heard)
+        };
+        assert_eq!(blasts("none", true), (vec![], true));
+        assert_eq!(blasts("electrical explosion", true), (vec![], true));
+        let (large, heard) = blasts("large explosion", true);
+        assert_eq!((large.len(), large[0].1, heard), (1, 2.0, true));
+        let (old, heard) = blasts("none", false);
+        assert_eq!((old.len(), old[0].1, heard), (1, 1.0, false));
+    }
+
+    fn noted(sim: &mut Sim) -> Vec<(DoorBy, &'static str, &'static str)> {
+        std::mem::take(&mut sim.door_notes.list).iter().map(|n| (n.by, n.action, n.before)).collect()
+    }
+
+    #[test]
+    fn a_door_told_to_open_close_or_refused_is_noted_with_who_and_how_it_stood() {
+        let mut sim = room(&[]);
+        sim.door_notes.on = true;
+        let press = |sim: &mut Sim| {
+            sim.tick(&[Input { use_key: true, ..Input::default() }], TICK);
+            sim.tick(&[Input::default()], TICK);
+        };
+        press(&mut sim);
+        press(&mut sim);
+        assert_eq!(noted(&mut sim), [(DoorBy::Slot(0), "open", "shut"), (DoorBy::Slot(0), "close", "opening")]);
+        sim.gadgets.locked.push(0);
+        press(&mut sim);
+        assert_eq!(noted(&mut sim).iter().map(|n| n.1).collect::<Vec<_>>(), ["locked"]);
+        sim.blow_door(0);
+        assert_eq!(noted(&mut sim).iter().map(|n| (n.0, n.1)).collect::<Vec<_>>(), [(DoorBy::Blast(None), "open")]);
+    }
+
+    #[test]
+    fn a_picked_lock_is_noted_as_an_unlock() {
+        let mut sim = room(&[]);
+        sim.door_notes.on = true;
+        sim.locked_doors = true;
+        sim.players[0].electronics = 100.0;
+        sim.gadgets.locked.push(0);
+        for _ in 0..(4.2 / TICK).round() as usize {
+            sim.tick(&[Input { use_key: true, ..Input::default() }], TICK);
+        }
+        let said = noted(&mut sim);
+        assert!(said.iter().any(|n| n.0 == DoorBy::Slot(0) && n.1 == "unlock"), "{said:?}");
+    }
+
+    #[test]
+    fn noting_doors_changes_nothing_in_the_game_and_nothing_is_kept_unless_asked() {
+        let play = |on: bool| {
+            let mut sim = room(&[]);
+            sim.door_notes.on = on;
+            for k in 0..40 {
+                sim.tick(&[Input { use_key: k % 4 == 0, ..Input::default() }], TICK);
+            }
+            (sim.checksum(), sim.door_notes.list.len())
+        };
+        let ((with, kept), (without, none)) = (play(true), play(false));
+        assert_eq!(with, without);
+        assert!(kept > 0 && none == 0, "{kept} {none}");
+    }
+
+    #[test]
+    fn a_doors_line_names_the_door_the_man_and_his_kind() {
+        let mut sim = room(&[]);
+        sim.npcs.push(crate::sim::characters::Npc::default());
+        let n = |by| crate::sim::doornote::DoorNote { t: 1.0, door: 0, by, action: "open", before: "shut" };
+        let note = crate::sim::doornote::tally_note(&sim, 0, &n(DoorBy::Slot(0)));
+        assert_eq!((note.event, note.name.as_str(), note.by.as_str(), note.what.as_str(), note.fields.as_str(), note.periodic, note.counts),
+            ("door", "d", "player p0", "open", "\"action\":\"open\",\"before\":\"shut\"", false, true));
+        assert_eq!(crate::sim::doornote::tally_note(&sim, 3, &n(DoorBy::Slot(0))).by, "operative p0");
+        assert_eq!(crate::sim::doornote::tally_note(&sim, 0, &n(DoorBy::Npc(0))).by, "hostage n0");
+        assert_eq!(crate::sim::doornote::tally_note(&sim, 0, &n(DoorBy::Blast(None))).by, "blast");
+    }
+
+    // Charges set and fired as the original's are (`Sim::charge_rules`)
+
+    /// `room` with the door's leaf in the world too, so a ray meets it: from x -50 to 50, 0 to 200 high, 10 thick about z -250,
+    /// its face 95 ahead of the player
+    fn walled(items: &[(Rc<ItemDef>, u32)]) -> Sim {
+        let level = Rc::new(crate::demo::map());
+        let world = CollisionWorld::floor_with_moving_door(0.0, 2000.0, &[], ([-50.0, 0.0, -255.0], [50.0, 200.0, -245.0]), Motion::Swing { angle: std::f32::consts::FRAC_PI_2 });
+        let doors: Vec<Door> = world.doors().cloned().collect();
+        let config = Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(level, world, config, None, Vec::new());
+        sim.add_player([0.0, 0.0, -350.0]);
+        sim.give_items(0, items);
+        sim.god = true;
+        sim.door_states = vec![DoorState::default(); doors.len()];
+        sim.doors = doors;
+        sim.door_breaking = vec![crate::door::Breaking { half_thin: 5.0, ..Default::default() }];
+        sim.charge_rules = true;
+        sim.players[0].demolitions = 100.0;
+        // Past the mission's first five seconds
+        sim.time = 10.0;
+        sim
+    }
+
+    fn take(sim: &mut Sim, kind: ChargeKind) {
+        sim.gadgets.loadout(0).select_kind(ItemKind::Charge(kind));
+    }
+
+    fn left(sim: &Sim, kind: ChargeKind) -> u32 {
+        sim.gadgets.loadout_of(0).unwrap().count(ItemKind::Charge(kind))
+    }
+
+    fn placed_kinds(sim: &Sim) -> Vec<ChargeKind> {
+        sim.gadgets.placed.iter().map(|c| c.kind).collect()
+    }
+
+    /// Lets go of fire, then holds it
+    fn again(sim: &mut Sim, seconds: f32) -> Vec<Event> {
+        let mut ev = run(sim, false, 0.1);
+        ev.extend(run(sim, true, seconds));
+        ev
+    }
+
+    /// Whether a press of the use key from `feet`, looking along +z, moves the door of `sim`
+    fn press_moves(sim: &mut Sim, feet: V3) -> bool {
+        sim.players[0].player.pos = feet;
+        let was = sim.door_states[0].opening;
+        let mut ev = Vec::new();
+        sim.use_door(0, [0.0, 0.0, -1.0], &mut ev);
+        sim.door_states[0].opening != was
+    }
+
+    #[test]
+    fn the_use_key_reaches_a_door_within_125_of_the_eye_and_no_farther() {
+        assert!(press_moves(&mut walled(&[]), [0.0, 0.0, -350.0]), "100 ahead of its middle, 65 below the eye or less");
+        assert!(!press_moves(&mut walled(&[]), [0.0, 0.0, -400.0]), "150 off");
+        let mut older = walled(&[]);
+        older.charge_rules = false;
+        assert!(press_moves(&mut older, [0.0, 0.0, -400.0]), "an older recording reaches it");
+    }
+
+    #[test]
+    fn someone_in_between_hides_an_object_from_the_use_key_and_never_a_door() {
+        let mut sim = walled(&[]);
+        sim.mission_objects = true;
+        sim.add_player([0.0, 0.0, -300.0]);
+        assert!(press_moves(&mut sim, [0.0, 0.0, -350.0]));
+        let (eye, look) = (sim.eye(0), [0.0, 0.0, 1.0]);
+        sim.gadgets.objects = vec![bomb([0.0, eye[1] - 20.0, -262.0])];
+        assert_eq!(sim.use_target(Some(0), eye, look), None);
+        sim.players[1].player.pos = [300.0, 0.0, -300.0];
+        assert_eq!(sim.use_target(Some(0), eye, look), Some(UseTarget::Object(0)));
+    }
+
+    #[test]
+    fn a_door_jammed_by_the_mission_is_no_use_target() {
+        let mut sim = walled(&[]);
+        sim.locked_doors = true;
+        sim.gadgets.jammed.push(0);
+        sim.players[0].player.pos = [0.0, 0.0, -350.0];
+        assert_eq!(sim.use_target(Some(0), sim.eye(0), [0.0, 0.0, 1.0]), None);
+    }
+
+    #[test]
+    fn a_leaf_sealed_for_good_is_no_use_target() {
+        let mut sim = walled(&[]);
+        sim.portal_lines = true;
+        sim.players[0].player.pos = [0.0, 0.0, -350.0];
+        assert_eq!(sim.use_target(Some(0), sim.eye(0), [0.0, 0.0, 1.0]), Some(UseTarget::Door(0)));
+        sim.doors[0].name = "12_adoorsealed01".into();
+        assert!(sim.door_sealed(0));
+        assert_eq!(sim.use_target(Some(0), sim.eye(0), [0.0, 0.0, 1.0]), None);
+    }
+
+    #[test]
+    fn a_kit_held_on_past_a_finished_job_starts_no_other_until_fire_is_let_go() {
+        let mut sim = walled(&[item(DEMO, 1)]);
+        sim.mission_objects = true;
+        sim.players[0].player.pos = [0.0, 0.0, -350.0];
+        let at = sim.eye(0)[1];
+        sim.gadgets.objects = vec![bomb([0.0, at, -290.0]), bomb([20.0, at, -280.0])];
+        sim.gadgets.loadout(0).select_kind(ItemKind::DemolitionsKit);
+        run(&mut sim, true, 6.5);
+        assert!(sim.gadgets.objects[0].done && sim.gadgets.hold_of(0).is_none(), "{:?}", sim.gadgets.hold_of(0));
+        run(&mut sim, true, 7.0);
+        assert!(!sim.gadgets.objects[1].done, "still held from the first");
+        again(&mut sim, 6.5);
+        assert!(sim.gadgets.objects[1].done);
+    }
+
+    #[test]
+    fn the_nearest_of_door_and_object_is_the_use_keys_and_a_hidden_nearest_leaves_none() {
+        let mut sim = walled(&[]);
+        sim.mission_objects = true;
+        sim.players[0].player.pos = [0.0, 0.0, -350.0];
+        let (eye, look) = (sim.eye(0), [0.0, 0.0, 1.0]);
+        assert_eq!(sim.use_target(Some(0), eye, look), Some(UseTarget::Door(0)));
+        sim.gadgets.objects = vec![bomb([30.0, eye[1], -290.0])];
+        assert_eq!(sim.use_target(Some(0), eye, look), Some(UseTarget::Object(0)), "nearer than the door's middle");
+        sim.gadgets.objects[0].done = true;
+        assert_eq!(sim.use_target(Some(0), eye, look), Some(UseTarget::Door(0)), "done, it no longer counts");
+        // Just behind the leaf and level with the eye it is nearer than the leaf's middle, and the leaf hides it
+        sim.gadgets.objects = vec![bomb([0.0, eye[1], -240.0])];
+        let (door, object) = (dist3(eye, sim.doors[0].center(0.0)), dist3(eye, [0.0, eye[1], -240.0]));
+        if object < door {
+            assert_eq!(sim.use_target(Some(0), eye, look), None);
+        } else {
+            sim.players[0].player.pos[1] = 60.0;
+            let eye = sim.eye(0);
+            sim.gadgets.objects = vec![bomb([0.0, eye[1], -240.0])];
+            assert!(dist3(eye, [0.0, eye[1], -240.0]) < dist3(eye, sim.doors[0].center(0.0)));
+            assert_eq!(sim.use_target(Some(0), eye, look), None);
+        }
+    }
+
+    const MINE: &str = "ST_EQP_PROXIMITY_MINE\n\"Proximity Mine\"\n\"Remote Charge\"\n20\n\"a.rsb\"\n\"b.rsb\"\n\"c.rsb\"\n\"grenade\"\n\"claymore.qob\"\n\"claymore\"";
+
+    #[test]
+    fn a_record_has_one_device_out_and_fire_with_it_in_hand_sets_off_that_one_alone() {
+        let mut sim = walled(&[item(C4, 2), item(BREACH, 2)]);
+        take(&mut sim, ChargeKind::C4);
+        run(&mut sim, true, 1.2);
+        assert_eq!(placed_kinds(&sim), [ChargeKind::C4]);
+        take(&mut sim, ChargeKind::Breaching);
+        again(&mut sim, 4.2);
+        assert_eq!(placed_kinds(&sim), [ChargeKind::C4, ChargeKind::Breaching], "another record sets its own");
+        take(&mut sim, ChargeKind::C4);
+        again(&mut sim, 0.1);
+        assert_eq!(placed_kinds(&sim), [ChargeKind::Breaching], "the C4 alone");
+    }
+
+    #[test]
+    fn fire_must_be_let_go_between_sets_and_fires_and_letting_go_drops_the_time_held() {
+        let mut sim = walled(&[item(MINE, 3)]);
+        take(&mut sim, ChargeKind::Proximity);
+        run(&mut sim, true, 3.5);
+        assert_eq!(sim.gadgets.placed.len(), 1, "held on: no second one");
+        // Not to go off under him meanwhile
+        sim.gadgets.placed[0].set_at = f32::INFINITY;
+        again(&mut sim, 1.2);
+        assert_eq!(sim.gadgets.placed.len(), 2, "let go and held again");
+        again(&mut sim, 0.6);
+        again(&mut sim, 0.6);
+        assert_eq!(sim.gadgets.placed.len(), 2, "two halves are not a whole");
+        let mut sim = walled(&[item(BREACH, 1)]);
+        take(&mut sim, ChargeKind::Breaching);
+        run(&mut sim, true, 4.2);
+        run(&mut sim, true, 1.0);
+        assert_eq!(sim.gadgets.placed.len(), 1, "held on: not set off");
+        again(&mut sim, 0.1);
+        assert!(sim.gadgets.placed.is_empty(), "a new press sets it off");
+    }
+
+    #[test]
+    fn c4_and_claymores_wait_four_seconds_between_fires_and_a_breaching_charge_does_not() {
+        let mut sim = walled(&[item(C4, 3)]);
+        sim.time = 0.0;
+        take(&mut sim, ChargeKind::C4);
+        run(&mut sim, true, 1.2);
+        again(&mut sim, 0.1);
+        assert_eq!(sim.gadgets.placed.len(), 1, "the mission is not 5 seconds old");
+        sim.time = 5.1;
+        again(&mut sim, 0.1);
+        assert!(sim.gadgets.placed.is_empty());
+        again(&mut sim, 1.2);
+        again(&mut sim, 0.1);
+        assert_eq!(sim.gadgets.placed.len(), 1, "within 4 seconds of the last fire");
+        run(&mut sim, false, 3.0);
+        again(&mut sim, 0.1);
+        assert!(sim.gadgets.placed.is_empty());
+        let mut sim = walled(&[item(BREACH, 1)]);
+        sim.time = 0.0;
+        take(&mut sim, ChargeKind::Breaching);
+        run(&mut sim, true, 4.1);
+        again(&mut sim, 0.1);
+        assert!(sim.gadgets.placed.is_empty(), "a breaching charge has no wait");
+    }
+
+    const REMOTE: &str = "ST_EQP_SA_HBSENSOR\n\"RemoteHeartbeatSensor\"\n\"DropItem\"\n10\n\"a.rsb\"\n\"b.rsb\"\n\"c.rsb\"\n\"grenade\"\n\"remhbsensor.sob\"";
+    const JAMMER: &str = "ST_EQP_SA_HBSENSOR_JAMMER\n\"RemoteHeartbeatSensorJammer\"\n\"DropItem\"\n10\n\"a.rsb\"\n\"b.rsb\"\n\"c.rsb\"\n\"grenade\"\n\"remhbjammer.sob\"";
+    const DECOY: &str = "ST_EQP_FALSE_HBPUCK\n\"RemoteFakeHeartbeatPuck\"\n\"DropItem\"\n10\n\"a.rsb\"\n\"b.rsb\"\n\"c.rsb\"\n\"none\"\n\"hbpuck.sob\"";
+
+    #[test]
+    fn fire_held_puts_a_remote_sensor_a_jammer_or_a_decoy_on_the_floor_and_uses_one_up() {
+        for (text, kind, model, action) in [(REMOTE, DropKind::Sensor, "remhbsensor.sob", ActionId::Sensor), (JAMMER, DropKind::Jammer, "remhbjammer.sob", ActionId::Jammer), (DECOY, DropKind::Decoy, "hbpuck.sob", ActionId::Decoy)] {
+            let mut sim = walled(&[item(text, 2)]);
+            sim.gadgets.loadout(0).select_kind(ItemKind::Drop);
+            run(&mut sim, true, 0.9);
+            assert!(sim.gadgets.pucks.is_empty(), "not a second yet");
+            assert_eq!(sim.action_bar(0).map(|b| b.id), Some(action));
+            run(&mut sim, true, 0.3);
+            let p = &sim.gadgets.pucks[0];
+            assert_eq!((p.kind, p.model.as_deref(), p.by), (kind, Some(model), 0));
+            assert!(p.pos[1].abs() < 1.0 && p.normal[1] > 0.99, "on the floor: {p:?}");
+            assert_eq!(sim.gadgets.loadout_of(0).unwrap().count(ItemKind::Drop), 1, "used up at once");
+            run(&mut sim, true, 3.0);
+            assert_eq!(sim.gadgets.pucks.len(), 1, "held on: no second one");
+            again(&mut sim, 1.2);
+            assert_eq!(sim.gadgets.pucks.len(), 2);
+            assert_eq!(sim.gadgets.loadout_of(0).unwrap().count(ItemKind::Drop), 0);
+            // It stays, and nothing sets it off
+            again(&mut sim, 5.0);
+            assert_eq!(sim.gadgets.pucks.len(), 2);
+        }
+    }
+
+    #[test]
+    fn letting_go_or_the_older_rules_put_no_remote_device_down() {
+        let mut sim = walled(&[item(REMOTE, 1)]);
+        sim.gadgets.loadout(0).select_kind(ItemKind::Drop);
+        run(&mut sim, true, 0.6);
+        again(&mut sim, 0.6);
+        assert!(sim.gadgets.pucks.is_empty(), "two halves are not a whole");
+        sim.charge_rules = false;
+        run(&mut sim, true, 3.0);
+        assert!(sim.gadgets.pucks.is_empty(), "an older recording");
+    }
+
+    #[test]
+    fn a_jammer_or_a_decoy_put_down_senses_nobody() {
+        let mut sim = room(&[]);
+        widen(&mut sim);
+        sim.npcs = vec![person([0.0, 0.0, 2650.0], true)];
+        sim.gadgets.pucks.push(crate::gadget::Puck::sensor([0.0, 0.0, 2150.0], 0));
+        assert_eq!(sim.sensed(0), vec![0]);
+        for kind in [DropKind::Jammer, DropKind::Decoy] {
+            sim.gadgets.pucks[0].kind = kind;
+            assert!(sim.sensed(0).is_empty(), "{kind:?}");
+        }
+    }
+
+    /// Where a device's model's +y and +z point
+    fn stands(p: &crate::gadget::Puck) -> (V3, V3) {
+        let m = crate::gadget::turned_matrix([0.0; 3], p.turn());
+        ([m[4], m[5], m[6]], [m[8], m[9], m[10]])
+    }
+
+    #[test]
+    fn a_remote_device_put_down_stands_upright_with_its_front_where_the_man_looks() {
+        // The man looks down at the floor, turned: straight on, askew, and back along -z
+        for yaw in [0.0f32, 0.7, std::f32::consts::PI, -2.3] {
+            for fall_rule in [true, false] {
+                let mut sim = walled(&[item(DECOY, 1)]);
+                sim.objects_fall = fall_rule;
+                sim.players[0].look = (crate::sim::quantize(yaw.to_degrees()), crate::sim::quantize(-35.0));
+                sim.gadgets.loadout(0).select_kind(ItemKind::Drop);
+                run(&mut sim, true, 1.3);
+                let look = sim.gaze(0);
+                let flat = unit3([look[0], 0.0, look[2]]);
+                let p = &sim.gadgets.pucks[0];
+                assert!(p.pos[1].abs() < 1e-3, "on the floor, with no lift: {p:?}");
+                let (up, front) = stands(p);
+                let (want_up, want_front) = if fall_rule { ([0.0, 1.0, 0.0], flat) } else { ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]) };
+                assert!(dist3(up, want_up) < 1e-3 && dist3(front, want_front) < 1e-3, "yaw {yaw} rule {fall_rule}: up {up:?} front {front:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn on_a_slope_a_devices_front_lies_in_the_slope_and_with_no_way_left_it_is_the_worlds_z() {
+        let normal = [0.0, 0.8, 0.6];
+        let v = crate::gadget::device_way([0.6, 0.0, 0.8], normal);
+        assert!((v[0] * normal[0] + v[1] * normal[1] + v[2] * normal[2]).abs() < 1e-3 && (dist3(v, [0.0; 3]) - 1.0).abs() < 1e-3, "{v:?}");
+        assert!(v[0] > 0.0, "{v:?}");
+        assert_eq!(crate::gadget::device_way([0.0, -1.0, 0.0], [0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]);
+    }
+
+    /// A device of `kind` put down now at `pos` by the player
+    fn put(sim: &mut Sim, kind: ChargeKind, pos: V3) {
+        let set_at = sim.time;
+        sim.gadgets.placed.push(Placed { kind, pos, facing: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0], door: None, by: 0, record: "claymore".to_string(), model: None, leaf: None, id: 0, set_at });
+    }
+
+    #[test]
+    fn a_mine_goes_off_for_any_living_person_near_it_once_it_is_three_and_a_half_seconds_old() {
+        let mut sim = walled(&[]);
+        // The man who put it down counts as any other
+        put(&mut sim, ChargeKind::Proximity, [0.0, 0.0, -450.0]);
+        run(&mut sim, false, 3.3);
+        assert_eq!(sim.gadgets.placed.len(), 1, "not armed yet");
+        run(&mut sim, false, 0.4);
+        assert!(sim.gadgets.placed.is_empty(), "armed: it goes off");
+        // 300 from him, in all three directions
+        put(&mut sim, ChargeKind::Proximity, [0.0, 0.0, -652.0]);
+        run(&mut sim, false, 4.0);
+        assert_eq!(sim.gadgets.placed.len(), 1, "302 away");
+        sim.gadgets.placed[0].pos[2] = -648.0;
+        run(&mut sim, false, 0.1);
+        assert!(sim.gadgets.placed.is_empty(), "298 away");
+        // The dead do not
+        sim.players[0].respawn_at = Some(f32::INFINITY);
+        put(&mut sim, ChargeKind::Proximity, [0.0, 0.0, -450.0]);
+        run(&mut sim, false, 4.0);
+        assert_eq!(sim.gadgets.placed.len(), 1, "a dead man");
+    }
+
+    /// However many men work a gadget in it
+    #[test]
+    fn one_mine_goes_off_in_a_tick() {
+        let mut sim = walled(&[]);
+        for x in [0.0, 40.0, 80.0] {
+            put(&mut sim, ChargeKind::Proximity, [x, 0.0, -650.0]);
+            sim.gadgets.placed.last_mut().unwrap().set_at = -10.0;
+        }
+        sim.players[0].player.pos = [0.0, 0.0, -450.0];
+        sim.god = true;
+        let mut ev = Vec::new();
+        for left in [2, 1, 0] {
+            sim.gadget_tick(0, false, TICK, &mut ev);
+            sim.gadget_tick(0, false, TICK, &mut ev);
+            sim.tick(&[Input::default()], TICK);
+            assert_eq!(sim.gadgets.placed.len(), left);
+        }
+    }
+
+    #[test]
+    fn a_mine_needs_a_clear_line_from_the_mans_eyes_and_a_claymore_never_goes_off_by_itself() {
+        let mut sim = walled(&[]);
+        // The leaf at -250 is between them
+        put(&mut sim, ChargeKind::Proximity, [0.0, 0.0, -180.0]);
+        run(&mut sim, false, 5.0);
+        assert_eq!(sim.gadgets.placed.len(), 1, "behind the leaf");
+        sim.players[0].player.pos = [0.0, 0.0, -100.0];
+        run(&mut sim, false, 0.1);
+        assert!(sim.gadgets.placed.is_empty(), "on its side");
+        put(&mut sim, ChargeKind::Claymore, [0.0, 0.0, -180.0]);
+        let mut man = Npc::default();
+        man.pos = [0.0, 0.0, 60.0];
+        sim.npcs.push(man);
+        run(&mut sim, false, 5.0);
+        assert_eq!(sim.gadgets.placed.len(), 1);
+    }
+
+    #[test]
+    fn a_mine_is_never_set_off_by_hand() {
+        let mut sim = walled(&[item(MINE, 1)]);
+        sim.gadgets.loadout(0).select_kind(ItemKind::Charge(ChargeKind::Proximity));
+        run(&mut sim, true, 1.2);
+        // Not to go off under him meanwhile
+        sim.gadgets.placed[0].set_at = f32::INFINITY;
+        take(&mut sim, ChargeKind::Proximity);
+        run(&mut sim, false, 6.0);
+        again(&mut sim, 0.1);
+        let mut ev = Vec::new();
+        assert_eq!(sim.detonate(0, &mut ev), 0);
+        assert_eq!(sim.gadgets.placed.len(), 1);
+    }
+
+    #[test]
+    fn the_count_drops_when_the_device_goes_off_and_a_mines_when_it_is_set() {
+        let mut sim = walled(&[item(C4, 2), item(MINE, 2)]);
+        take(&mut sim, ChargeKind::C4);
+        run(&mut sim, true, 1.2);
+        assert_eq!(left(&sim, ChargeKind::C4), 2, "set, not yet gone off");
+        // Set off by something else than its owner
+        let mut ev = Vec::new();
+        sim.set_off(0, &mut ev);
+        assert_eq!(left(&sim, ChargeKind::C4), 1);
+        take(&mut sim, ChargeKind::Proximity);
+        let ev = again(&mut sim, 1.2);
+        assert_eq!(left(&sim, ChargeKind::Proximity), 1, "a mine's at once");
+        assert!(ev.iter().any(|e| matches!(e, Event::Sound { name, .. } if name == "C_pmine.wav")), "{ev:?}");
+        let mut ev = Vec::new();
+        sim.set_off(0, &mut ev);
+        assert_eq!(left(&sim, ChargeKind::Proximity), 1, "not twice");
+    }
+
+    #[test]
+    fn a_breaching_charge_needs_the_door_within_125_and_a_tick_off_it_clears_nothing() {
+        for (z, sets) in [(-385.0, false), (-375.0, true)] {
+            let mut sim = walled(&[item(BREACH, 1)]);
+            sim.players[0].player.pos[2] = z;
+            take(&mut sim, ChargeKind::Breaching);
+            run(&mut sim, true, 4.5);
+            assert_eq!(!sim.gadgets.placed.is_empty(), sets, "at {z}");
+        }
+        let mut sim = walled(&[item(BREACH, 1)]);
+        take(&mut sim, ChargeKind::Breaching);
+        run(&mut sim, true, 2.0);
+        sim.players[0].player.pos[0] = 500.0;
+        run(&mut sim, true, 3.0);
+        assert!(sim.gadgets.placed.is_empty(), "no time passes off the door");
+        sim.players[0].player.pos[0] = 0.0;
+        run(&mut sim, true, 2.1);
+        assert_eq!(sim.gadgets.placed.len(), 1, "what was held before counts");
+    }
+
+    #[test]
+    fn a_breaching_charge_takes_four_seconds_over_the_demolitions_skill() {
+        for (skill, seconds) in [(100.0, 4.0), (50.0, 8.0)] {
+            let mut sim = walled(&[item(BREACH, 1)]);
+            sim.players[0].demolitions = skill;
+            take(&mut sim, ChargeKind::Breaching);
+            run(&mut sim, true, seconds * 0.5);
+            let bar = sim.action_bar(0).unwrap();
+            assert!((bar.fill - 0.5).abs() < 0.02, "{skill}: {}", bar.fill);
+            run(&mut sim, true, seconds * 0.5 - 0.1);
+            assert!(sim.gadgets.placed.is_empty(), "{skill}: early");
+            run(&mut sim, true, 0.2);
+            assert_eq!(sim.gadgets.placed.len(), 1, "{skill}");
+        }
+    }
+
+    #[test]
+    fn a_breaching_charge_sits_past_half_the_leaf_on_the_side_looked_from_and_goes_with_it() {
+        let mut sim = walled(&[item(BREACH, 1)]);
+        take(&mut sim, ChargeKind::Breaching);
+        run(&mut sim, true, 4.1);
+        let was = sim.gadgets.placed[0].clone();
+        assert!(dist3(was.pos, [0.0, 100.0, -258.0]) < 1e-3 && dist3(was.normal, [0.0, 0.0, -1.0]) < 1e-3, "{was:?}");
+        // With doors that take no damage too
+        assert!(!sim.door_destroyed && was.leaf.is_some());
+        sim.door_states[0].head(true);
+        run(&mut sim, false, 1.5);
+        let (off, turned) = off_its_leaf(&sim, &was);
+        assert!(off < 0.1 && turned < 0.01 && dist3(sim.gadgets.placed[0].pos, was.pos) > 50.0, "{off} {turned}");
+    }
+
+    #[test]
+    fn a_man_in_a_fall_or_landing_from_one_works_no_gadget() {
+        let held = |sim: &mut Sim| sim.players[0].plunge.landed = Some((sim.time, sim.time + 100.0));
+        let mut sim = walled(&[item(C4, 1)]);
+        take(&mut sim, ChargeKind::C4);
+        held(&mut sim);
+        run(&mut sim, true, 1.2);
+        assert!(sim.gadgets.placed.is_empty() && sim.gadgets.hold_of(0).is_none(), "set down in a landing");
+        // The keys that go round the tick's input are refused too
+        sim.put_puck(0);
+        assert!(sim.gadgets.pucks.is_empty());
+        sim.put_away_gadget(0);
+        assert!(sim.gadgets.in_hand(0));
+        sim.players[0].plunge.landed = None;
+        run(&mut sim, true, 1.2);
+        assert_eq!(sim.gadgets.placed.len(), 1);
+        run(&mut sim, false, 2.0);
+        held(&mut sim);
+        assert_eq!(sim.detonate(0, &mut Vec::new()), 0);
+        assert_eq!(sim.gadgets.placed.len(), 1);
+    }
+
+    #[test]
+    fn c4_goes_on_the_ground_30_ahead_wherever_he_looks() {
+        let mut sim = walled(&[item(C4, 1)]);
+        take(&mut sim, ChargeKind::C4);
+        sim.players[0].look.1 = crate::sim::quantize(20.0);
+        run(&mut sim, true, 1.2);
+        let c = sim.gadgets.placed[0].clone();
+        assert!(dist3(c.pos, [0.0, 0.0, -320.0]) < 0.5, "{:?}", c.pos);
+        assert!(dist3(c.normal, [0.0, 1.0, 0.0]) < 1e-3);
+        // Its forward is his look along the face
+        assert!(dist3(c.facing, [0.0, 0.0, 1.0]) < 1e-3, "{:?}", c.facing);
+        // Nothing under him within 250: nothing is set and no time is held
+        let mut sim = walled(&[item(C4, 1)]);
+        take(&mut sim, ChargeKind::C4);
+        sim.players[0].player.pos[1] = 100.0;
+        let mut ev = Vec::new();
+        for _ in 0..(3.0 / TICK) as usize {
+            sim.gadget_tick(0, true, TICK, &mut ev);
+        }
+        assert!(sim.gadgets.placed.is_empty() && sim.gadgets.hold_of(0).is_none());
+    }
+
+    #[test]
+    fn a_face_takes_a_charge_by_its_slope_or_its_ground_flag() {
+        assert!(gadget::ground_holds(1.0, false) && gadget::ground_holds(0.775398, false));
+        assert!(!gadget::ground_holds(0.7753, false) && !gadget::ground_holds(0.0, false));
+        assert!(gadget::ground_holds(0.2, true));
+    }
+
+    #[test]
+    fn a_charge_on_the_ground_takes_a_second_without_the_motion_and_its_length_with_it() {
+        let mut sim = walled(&[item(C4, 1)]);
+        take(&mut sim, ChargeKind::C4);
+        run(&mut sim, true, 0.9);
+        assert!(sim.gadgets.placed.is_empty());
+        run(&mut sim, true, 0.2);
+        assert_eq!(sim.gadgets.placed.len(), 1);
+        let Some(chars) = Characters::load(std::path::Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+        let frames = chars.player.set_charge.as_ref().expect("tac_dn").frames as f32;
+        let seconds = frames * 0.03;
+        let mut sim = walled(&[item(C4, 1)]);
+        sim.characters = Some(chars);
+        take(&mut sim, ChargeKind::C4);
+        assert!(sim.setting_motion(0).is_none());
+        run(&mut sim, true, seconds * 0.5);
+        let (motion, frame) = sim.setting_motion(0).expect("he plays it");
+        assert_eq!(motion.name, "tac_dn");
+        assert!((frame - frames * 0.5).abs() <= 2.0, "{frame} of {frames}");
+        assert!((sim.action_bar(0).unwrap().fill - 0.5).abs() < 0.05);
+        run(&mut sim, true, seconds * 0.5 - 0.1);
+        assert!(sim.gadgets.placed.is_empty(), "early");
+        run(&mut sim, true, 0.2);
+        assert_eq!(sim.gadgets.placed.len(), 1);
+        assert!(sim.setting_motion(0).is_none());
+    }
+
+    #[test]
+    fn the_detonate_key_is_a_press_of_fire_with_the_charge_in_hand() {
+        let mut sim = walled(&[item(C4, 1), item(BREACH, 1)]);
+        take(&mut sim, ChargeKind::C4);
+        run(&mut sim, true, 1.2);
+        take(&mut sim, ChargeKind::Breaching);
+        again(&mut sim, 4.2);
+        run(&mut sim, false, 0.1);
+        let mut ev = Vec::new();
+        sim.put_away_gadget(0);
+        assert_eq!(sim.detonate(0, &mut ev), 0, "nothing in hand");
+        assert_eq!(sim.gadgets.placed.len(), 2);
+        take(&mut sim, ChargeKind::Breaching);
+        assert_eq!(sim.detonate(0, &mut ev), 1);
+        assert_eq!(placed_kinds(&sim), [ChargeKind::C4]);
+    }
+
+    #[test]
+    fn an_ai_man_and_the_players_set_and_fire_alike() {
+        let results: Vec<(Vec<Placed>, u32)> = [false, true].into_iter().map(|ai| {
+            let mut sim = walled(&[item(BREACH, 2)]);
+            sim.players[0].ai_played = ai;
+            take(&mut sim, ChargeKind::Breaching);
+            run(&mut sim, true, 4.1);
+            let placed = sim.gadgets.placed.clone();
+            again(&mut sim, 0.1);
+            assert!(sim.gadgets.placed.is_empty(), "ai {ai}");
+            (placed, left(&sim, ChargeKind::Breaching))
+        }).collect();
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0].0.len(), 1);
     }
 }

@@ -38,18 +38,29 @@ pub const MESH_ROOTS: [&str; 3] = ["sim/tactical/mesh.rs", "sim/tactical/probe.r
 /// The files `mesh_sources` neither hashes nor follows, because what the mesh takes from them is
 /// in the cache's key as data: the walk grid's builder (the key holds the grid's fingerprint), and
 /// the game's state (`Sim`), which only holds the world, level, doors, ladders and visibility the
-/// mesh reads (their own files are followed where the mesh's code names them)
-pub const MESH_INPUTS: [&str; 2] = ["net/tactics/mod.rs", "sim/mod.rs"];
+/// mesh reads (their own files are followed where the mesh's code names them). Nor the men's walk in
+/// file, their team's pace and their posts, which the characters' own files name and no mesh is built
+/// by: through them the whole of the squad's play would count
+pub const MESH_INPUTS: [&str; 6] = ["net/tactics/mod.rs", "sim/mod.rs", "sim/squad/follow.rs", "sim/pace.rs", "sim/terrorist/team.rs", "sim/terrorist/post.rs"];
+
+/// Where the squad's walk grid is built and kept, for its own table (src/sim/nav/store.rs): the
+/// files are found from these as the mesh's are, `MESH_INPUTS` left out alike
+pub const GRID_ROOTS: [&str; 2] = ["sim/nav.rs", "sim/nav/store.rs"];
 
 /// The library's files (under `src`, as `a/b.rs`) whose code the squad's nav mesh is built by,
-/// sorted: its cache (src/sim/tactical/cache.rs) is keyed by their hash (`mesh_code`), so a mesh
-/// is never read by a build whose code for it changed. They are found, not listed: `MESH_ROOTS`,
+/// sorted: a change of their hash (`mesh_code`) has a test in src/sim/tactical/cache.rs ask for
+/// the meshes to be compared again. They are found, not listed: `MESH_ROOTS`,
 /// then every file the code of a file found names (a path from `crate::`, `super::`, `self::` or
 /// one of its own child modules, `use` lists included; not its tests), but `MESH_INPUTS`. A file
 /// whose code is only reached through a value's methods, named by no path, is not found.
 pub fn mesh_sources(src: &std::path::Path) -> Vec<String> {
+    sources_from(src, &MESH_ROOTS)
+}
+
+/// `mesh_sources` from other roots
+pub fn sources_from(src: &std::path::Path, roots: &[&str]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    let mut todo: Vec<String> = MESH_ROOTS.iter().map(|f| f.to_string()).collect();
+    let mut todo: Vec<String> = roots.iter().map(|f| f.to_string()).collect();
     while let Some(file) = todo.pop() {
         if found.contains(&file) {
             continue;
@@ -272,11 +283,23 @@ fn named_paths(file: &str, text: &[u8]) -> Vec<Vec<String>> {
     paths
 }
 
-/// FNV-1a over each of `mesh_sources`' names and texts, in order
+/// FNV-1a over each of `mesh_sources`' names and code, in order: its comments, texts, test
+/// modules and blanks apart, so that only a change of what runs counts
 pub fn mesh_code(src: &std::path::Path) -> u64 {
-    let files: Vec<(String, Vec<u8>)> = mesh_sources(src).into_iter().map(|f| {
-        let text = std::fs::read(src.join(&f)).unwrap_or_default();
-        (f, text)
+    code_hash(src, mesh_sources(src))
+}
+
+/// The hash of the grid's code (`GRID_ROOTS`)
+pub fn grid_code(src: &std::path::Path) -> u64 {
+    code_hash(src, sources_from(src, &GRID_ROOTS))
+}
+
+/// The hash of the code of `files` under `src`, comments, strings and test modules left out
+fn code_hash(src: &std::path::Path, files: Vec<String>) -> u64 {
+    let files: Vec<(String, Vec<u8>)> = files.into_iter().map(|f| {
+        let code = code_only(&std::fs::read(src.join(&f)).unwrap_or_default());
+        let words: Vec<&[u8]> = code.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).collect();
+        (f, words.join(&b' '))
     }).collect();
     let parts: Vec<&[u8]> = files.iter().flat_map(|(f, t)| [f.as_bytes(), t.as_slice()]).collect();
     fnv(&parts)
@@ -316,7 +339,7 @@ mod tests {
         // The mesh's own files, and those their code calls on: the floors' rays (combat.rs) and
         // the rooms' sides (map.rs) among them
         for f in ["sim/tactical/mesh.rs", "sim/tactical/probe.rs", "sim/tactical/cache.rs", "sim/nav.rs", "collision.rs",
-            "visibility.rs", "door.rs", "combat.rs", "map.rs", "ladder.rs", "glass.rs", "cxp.rs"] {
+            "visibility.rs", "door.rs", "combat.rs", "map.rs", "ladder.rs", "glass.rs", "cxp.rs", "level.rs"] {
             assert!(files.iter().any(|x| x == f), "{f} is not hashed: {files:?}");
         }
         // Not the whole game: what the key holds as data, the squad's play, the menus
@@ -352,6 +375,20 @@ mod tests {
         let want = ["map", "map::Map", "map::rooms::Room", "map::rooms::Rooms", "sim::tactical::probe", "sim::tactical::mesh::child::go",
             "combat::ray_triangle", "sim::tactical::mesh::here", "sim::up"];
         assert_eq!(paths, want);
+    }
+
+    #[test]
+    fn a_comment_or_a_test_changed_is_no_change_of_the_mesh_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(MESH_ROOTS[0]);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let hash = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            mesh_code(tmp.path())
+        };
+        let plain = hash("fn a() -> u32 {\n    1\n}\n");
+        assert_eq!(plain, hash("/// Says what it does\nfn a() -> u32 {\n    1 // and why\n}\n#[cfg(test)]\nmod tests {\n    fn b() {}\n}\n"));
+        assert_ne!(plain, hash("fn a() -> u32 {\n    2\n}\n"));
     }
 
     #[test]

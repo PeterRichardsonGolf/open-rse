@@ -1,13 +1,15 @@
-//! Where an elite member aims at a terrorist (ours): the middle of his body and of his head as his
+//! par+: elite_aim. Where an elite member aims at a terrorist (ours): the middle of his body and of his head as his
 //! model stands now, found by shooting at it, not worked out from a height. A man kneeling, squatting,
 //! cowering or sitting, or one scaled by his actor's height, has a body lower than a standing man's
 //! and a head that may not show at all; a height taken from the player's stand put the round over
 //! him. Without a model to shoot at (no game data) it is the height the stance gives, as before.
+//! While a gesture or the reaction to a hit plays, and while he kneels with his gun up, his body is off
+//! the column he stands on, and the points are the bones of the pose he is in.
 
-use crate::combat::{self, BodyPart};
+use crate::combat::{self, BodyPart, NpcState};
 use crate::mission::Stance;
 use crate::sim::Sim;
-use crate::sim::characters::Characters;
+use crate::sim::characters::{Characters, Npc};
 use crate::sim::terrorist::kneels;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -41,7 +43,7 @@ fn ways() -> [V3; WAYS] {
     })
 }
 
-/// Where a terrorist is aimed at, as heights above his floor
+/// Where a terrorist is aimed at: heights above his floor, and how far beside his place
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::sim::squad) struct Mark {
     /// The middle of his body (the torso and the belly), where the round goes by default
@@ -50,12 +52,44 @@ pub(in crate::sim::squad) struct Mark {
     pub head: Option<f32>,
     /// A lower part of him, for when cover hides the rest
     pub low: f32,
+    /// How far the chest, the head and the lower part are beside his place, along x and z: none
+    /// but while a gesture or a reaction plays
+    pub aside: [[f32; 2]; 3],
+}
+
+impl Mark {
+    fn point(&self, n: &Npc, part: usize, height: f32) -> V3 {
+        [n.pos[0] + self.aside[part][0], n.floor + height, n.pos[2] + self.aside[part][1]]
+    }
+
+    /// The middle of his body, in the level
+    pub fn chest_at(&self, n: &Npc) -> V3 {
+        self.point(n, 0, self.chest)
+    }
+
+    /// The middle of his head, if there is one to aim at
+    pub fn head_at(&self, n: &Npc) -> Option<V3> {
+        self.head.map(|y| self.point(n, 1, y))
+    }
+
+    /// Which of the three `aim` is nearest (the top of his head counts as his head)
+    pub fn part_of(&self, n: &Npc, aim: V3) -> &'static str {
+        let parts = [("chest", Some(self.chest_at(n))), ("head", self.head_at(n)), ("low", Some(self.low_at(n)))];
+        parts.iter().filter_map(|&(name, at)| at.map(|at| (name, crate::sim::dist3(at, aim)))).min_by(|a, b| a.1.total_cmp(&b.1)).map_or("chest", |p| p.0)
+    }
+
+    /// The lower part of him
+    pub fn low_at(&self, n: &Npc) -> V3 {
+        self.point(n, 2, self.low)
+    }
 }
 
 /// What a member's measuring remembers: the mark of each terrorist by who he is and how he stands
 #[derive(Default)]
 pub(in crate::sim::squad) struct Marks {
     kept: RefCell<HashMap<(usize, Option<Stance>, u32, bool), (f32, Mark)>>,
+    /// The mark of a posed body (`posed`), for the tick it was posed in
+    posed: RefCell<HashMap<usize, (u32, Mark)>>,
     /// For a test to show what the heights alone did: every mark by the height the stance gives
     #[cfg(test)]
     pub by_height_only: std::cell::Cell<bool>,
@@ -65,6 +99,18 @@ impl Marks {
     /// The mark of terrorist `i`: measured when none is kept or the kept one is stale
     pub fn of(&self, sim: &Sim, i: usize) -> Mark {
         let n = &sim.npcs[i];
+        if off_the_column(n) {
+            let now = sim.time.to_bits();
+            if let Some(&(at, mark)) = self.posed.borrow().get(&i) {
+                if at == now {
+                    return mark;
+                }
+            }
+            if let Some(mark) = posed(sim, i) {
+                self.posed.borrow_mut().insert(i, (now, mark));
+                return mark;
+            }
+        }
         let key = (i, n.stance, n.scale[1].to_bits(), n.aiming);
         if let Some(&(at, mark)) = self.kept.borrow().get(&key) {
             if sim.time - at < FRESH {
@@ -81,12 +127,44 @@ impl Marks {
     }
 }
 
+/// Whether he is in a pose whose head or chest is not found on the column he stands on: a gesture or
+/// the reaction to a hit carries his body about, and on his knees with his gun up his head is beside
+/// the column and his chest below the mark a measure finds
+fn off_the_column(n: &Npc) -> bool {
+    let idle = matches!(n.health.state, NpcState::Idle) && !n.walking;
+    let kneeling_aim = n.aiming && kneels(n.stance);
+    idle && (n.gesture.is_some() || kneeling_aim) || matches!(n.health.state, NpcState::Reacting { .. })
+}
+
+/// The mark of terrorist `i` in a pose off the column (`off_the_column`): the bones of his chest and
+/// head as he is posed now, and half way from his hips to his chest. None without a skeleton to pose
+fn posed(sim: &Sim, i: usize) -> Option<Mark> {
+    let n = &sim.npcs[i];
+    #[cfg(test)]
+    POSED.with(|p| p.set(p.get() + 1));
+    let chars = sim.characters.as_ref()?;
+    let skeleton = &chars.body(n).1?.skeleton;
+    let bones = chars.bones(n, sim.time, sim.fall_clock(), Characters::idle_frame(n, sim.time))?;
+    let place = chars.placement(n);
+    let at = |name: &str| Some(place.to_world(bones.get(skeleton.bones.iter().position(|b| b.name == name)?)?.pos));
+    let (chest, head, hips) = (at("Chest")?, at("Head")?, at("Hips")?);
+    let low: V3 = [0, 1, 2].map(|k| (chest[k] + hips[k]) / 2.0);
+    let aside = |p: V3| [p[0] - n.pos[0], p[2] - n.pos[2]];
+    Some(Mark { chest: chest[1] - n.floor, head: Some(head[1] - n.floor), low: low[1] - n.floor, aside: [aside(chest), aside(head), aside(low)] })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bodies posed for a mark on this thread
+    pub(super) static POSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The mark by the height the stance gives (the player's stand or crouch), his actor's scale
 /// taken for the head: the way it was worked out before it was measured
 fn by_height(sim: &Sim, i: usize) -> Mark {
     let n = &sim.npcs[i];
     let height = sim.world.params().body_height(kneels(n.stance));
-    Mark { chest: 0.65 * height, head: Some(super::super::HEAD_AT * height * n.scale[1]), low: 0.3 * height }
+    Mark { chest: 0.65 * height, head: Some(super::super::HEAD_AT * height * n.scale[1]), low: 0.3 * height, aside: [[0.0; 2]; 3] }
 }
 
 /// The mark of terrorist `i` found by shooting at his body, level, at every `STEP` from his floor
@@ -153,7 +231,7 @@ fn measure_by(sim: &Sim, i: usize, fast: bool) -> Option<Mark> {
         _ => middle(&[BodyPart::Head]),
     };
     let low = if strike(old.low).iter().any(Option::is_some) { old.low } else { struck[struck.len() / 6].0 };
-    Some(Mark { chest, head, low })
+    Some(Mark { chest, head, low, aside: [[0.0; 2]; 3] })
 }
 
 #[cfg(test)]

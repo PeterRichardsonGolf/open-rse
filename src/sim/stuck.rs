@@ -27,7 +27,7 @@ impl super::Sim {
         let faces = self.world.body_overlap(feet, params.body_height(low), params.radius);
         if !faces.is_empty() {
             let mut names: Vec<String> = faces.iter().map(|f| {
-                let m = f.material.and_then(|m| self.level.materials.materials.get(m)).map_or("?", |m| m.filename.as_str());
+                let m = f.material.and_then(|m| crate::level::Level::picture(&*self.level, m)).unwrap_or("?");
                 format!("{m} (room {}{})", f.room.map_or("none".to_string(), |r| r.to_string()), if f.culled { ", culled now" } else { "" })
             }).collect();
             names.sort();

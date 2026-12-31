@@ -4,11 +4,12 @@
 //! two frames of its end it lays a `bloodpool` decal once per body, and only with gore on at that
 //! moment. Where the pool lies and how big it is follow the zone of the hit that killed the body
 //! (the table below): a point on a bone or between two, moved a little at random, and the decal is
-//! projected down onto the floor polygons within 30 units as a static mesh: it never grows. A
-//! hit to the chest or the head lays a second pool, mirrored about the first's bone point.
+//! projected down onto the floor polygons within 30 units. It grows about its middle to its full
+//! size over radius / 4 seconds. A hit to the chest or the head lays a second pool, mirrored about
+//! the first's bone point.
 //!
 //! What this code does instead: a flat square at that point on the floor under the body,
-//! at the character's floor height (no projection onto stairs or slopes), full size when laid, the
+//! at the character's floor height (no projection onto stairs or slopes), the
 //! random offset taken from the dead body's own state so every machine lays it the same.
 //! A body with no zone (killed some other way than by a hit) gets no pool.
 
@@ -76,6 +77,9 @@ pub fn offsets(npc: usize, start: f32, zone: u8, jitter: f32) -> (f32, f32) {
 /// Frames at which the original starts the pool: when the animation is within 2 frames of its end
 pub const FRAMES_BEFORE_END: f32 = 2.0;
 
+/// What a pool's half side gains a second (its radius over its grow time, radius / 4 seconds)
+pub const POOL_GROWTH: f32 = 4.0;
+
 /// A pool of blood on the floor
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pool {
@@ -90,9 +94,9 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// The half side it has at `now`: all of it from the moment it is laid
+    /// The half side it has at `now`: from nothing when it is laid to its radius, over radius / 4 seconds
     pub fn half_side(&self, now: f32) -> f32 {
-        if now >= self.born { self.radius } else { 0.0 }
+        if now < self.born { 0.0 } else { self.radius.min((now - self.born) * POOL_GROWTH) }
     }
 }
 
@@ -129,7 +133,7 @@ impl Pools {
             self.pools.clear();
             self.seen = vec![false; npcs.len()];
         }
-        for (i, npc) in npcs.iter().enumerate() {
+        for (i, npc) in npcs.iter().enumerate().filter(|(_, n)| n.in_play()) {
             let NpcState::Dead { motion, start } = npc.health.state else {
                 if self.seen[i] {
                     self.seen[i] = false;
@@ -187,6 +191,12 @@ mod tests {
 
     fn at_100_200(_: &Npc, _: f32, _: &[&str]) -> Option<V3> {
         Some([100.0, 5.0, 200.0])
+    }
+
+    #[test]
+    fn a_pool_grows_to_its_size_over_a_quarter_of_its_radius_in_seconds() {
+        let pool = Pool { pos: [0.0; 3], radius: 20.0, born: 10.0, npc: 0 };
+        assert_eq!([pool.half_side(9.0), pool.half_side(10.0), pool.half_side(12.5), pool.half_side(15.0), pool.half_side(99.0)], [0.0, 0.0, 10.0, 20.0, 20.0]);
     }
 
     #[test]
@@ -268,10 +278,9 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_appears_at_full_size_when_laid() {
+    fn a_grown_pool_lies_flat_at_its_full_size() {
         let pool = Pool { pos: [0.0; 3], radius: 25.0, born: 10.0, npc: 0 };
         assert_eq!(pool.half_side(9.0), 0.0);
-        assert_eq!(pool.half_side(10.0), 25.0);
         assert_eq!(pool.half_side(100.0), 25.0);
         let c = Pools::corners(&pool, 100.0, 0.5);
         assert!(c.iter().all(|p| (p[1] - 0.5).abs() < 1e-6));

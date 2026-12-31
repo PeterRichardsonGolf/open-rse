@@ -59,7 +59,7 @@ pub fn tgw_in_column(f: &StripFacts, t: &Tables, m: &dyn Measure) -> Vec<Draw> {
 /// The action words, with the go code's letter after them
 fn action_words(team: &super::TeamFacts, t: &Tables) -> String {
     let key = |k: &Option<String>| k.as_deref().map(|k| t.text(k)).unwrap_or_default();
-    format!("{}{}", key(&team.action_key), key(&team.suffix_key))
+    format!("{}{}{}", key(&team.action_key), key(&team.suffix_key), team.tail.as_deref().unwrap_or(""))
 }
 
 /// The text with characters taken off its end until it fits the width
@@ -92,7 +92,7 @@ mod tests {
     use crate::strip::TeamFacts;
 
     fn team(action: Option<&str>, lights: &[u8]) -> TeamFacts {
-        TeamFacts { flash: true, states: vec![0], suffix_key: None, title_key: "TGW_TEAM_1".into(), action_key: action.map(str::to_string), lights: lights.to_vec() }
+        TeamFacts { flash: true, states: vec![0], suffix_key: None, tail: None, title_key: "TGW_TEAM_1".into(), action_key: action.map(str::to_string), lights: lights.to_vec() }
     }
 
     fn four() -> StripFacts {

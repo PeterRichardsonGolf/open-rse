@@ -17,6 +17,7 @@ use crate::net::bot::{Bot, CHEST, Skill, angle_between, horizontal, length, sub,
 use crate::net::client::{Frame, Seen};
 use crate::ladder::End;
 use crate::net::tactics::{LadderMove, Navigation, Navigator, Reason};
+use crate::sim::area_path;
 use crate::sim::terrorist::kneels;
 use crate::gesture::TapKind;
 use crate::telemetry::{AiEvent, GAP_AT};
@@ -30,15 +31,24 @@ use crate::sim::tactical::{Tactical, TacticalState};
 
 pub mod team;
 pub mod search;
+mod houses;
+mod danger;
+mod roads;
 mod search_run;
+pub use search_run::TeamSpy;
+#[cfg(test)]
+pub(super) use search_run::terrorist_up;
+mod late;
 mod elite;
-mod follow;
+pub(super) mod follow;
 
-pub use elite::{ELITE_SCAN_EVERY, RAINBOW_AI_NAMES, RainbowAi, Switches, TeamSettings, elite_sight_factor};
+pub use elite::{Crossing, ELITE_SCAN_EVERY, EntryCensus, RAINBOW_AI_NAMES, RainbowAi, Switches, TeamSettings, elite_sight_factor};
 pub use search::SearchScope;
 
 type V3 = [f32; 3];
 
+/// How far a man's goal may move before his way round a vehicle is found afresh
+const NEW_GOAL: f32 = 300.0;
 /// Single file: how far behind the one ahead of it a member keeps, how far it may be before it
 /// moves up, and how far before it runs (a walk or a run to match the one ahead until then)
 pub(super) const GAP: f32 = 100.0;
@@ -119,6 +129,10 @@ const BURST_ROUNDS: u32 = 3;
 const BURST_REST: f32 = 0.35;
 /// How near the line of fire a friend may stand before it holds its fire
 const FRIEND_RADIUS: f32 = 45.0;
+
+/// A member stepping aside for a clear shot that has not come this far in `ASIDE_STOPPED` seconds is stopped by something
+const ASIDE_ON: f32 = 10.0;
+const ASIDE_STOPPED: f32 = 0.5;
 /// How far it hears a shot, and how long it faces one
 const HEARING: f32 = 3000.0;
 const LISTEN_FOR: f32 = 2.0;
@@ -171,6 +185,9 @@ pub enum Command {
     TeamSnipeHere,
     TeamCover,
     TeamDefend,
+    /// The ACTIONS orders on a mission object, by its type (1 Deactivate Security .. 7 Disarm Gun): the
+    /// team's leader, or in the player's own team its second man, goes and works it
+    TeamObject(u8),
     /// Whether the team keeps to the player or runs its plan
     TeamFollow,
     /// The original's observer mode: the player's team goes on under the AI while the view watches;
@@ -201,6 +218,14 @@ pub enum Command {
     /// player is not in, or every team (`SearchScope`; the plain ones above are the player's own team's)
     TeamsSearch(SearchScope, bool),
     TeamsSearchStop(SearchScope),
+}
+
+/// The mission action orders' names and console lines, by the object's type less one
+const OBJECT_NAMES: [&str; 7] = ["teamdeactivate", "teamdownload", "teamcamera", "teamexplosives", "teambug", "teamdisarmbomb", "teamdisarmgun"];
+const OBJECT_LINES: [&str; 7] = ["team deactivate", "team download", "team camera", "team explosives", "team bug", "team disarmbomb", "team disarmgun"];
+
+fn object_at(n: u8) -> usize {
+    usize::from(n.clamp(1, 7)) - 1
 }
 
 /// The search orders' names, by scope (`SearchScope::index`): search, search carefully, stop
@@ -242,6 +267,13 @@ impl Command {
             "snipehere" | "teamsnipehere" => Some(Command::TeamSnipeHere),
             "cover" | "teamcover" => Some(Command::TeamCover),
             "defend" | "teamdefend" => Some(Command::TeamDefend),
+            "deactivate" | "teamdeactivate" => Some(Command::TeamObject(1)),
+            "download" | "teamdownload" => Some(Command::TeamObject(2)),
+            "camera" | "teamcamera" => Some(Command::TeamObject(3)),
+            "explosives" | "teamexplosives" => Some(Command::TeamObject(4)),
+            "bug" | "teambug" => Some(Command::TeamObject(5)),
+            "disarmbomb" | "teamdisarmbomb" => Some(Command::TeamObject(6)),
+            "disarmgun" | "teamdisarmgun" => Some(Command::TeamObject(7)),
             "follow" | "teamfollow" => Some(Command::TeamFollow),
             "observe" | "teamobserve" => Some(Command::Observe),
             "roe" | "teamroe" => Some(Command::TeamRoe),
@@ -341,6 +373,7 @@ impl Command {
             Command::TeamSnipeHere => "teamsnipehere",
             Command::TeamCover => "teamcover",
             Command::TeamDefend => "teamdefend",
+            Command::TeamObject(n) => OBJECT_NAMES[object_at(n)],
             Command::TeamFollow => "teamfollow",
             Command::Observe => "teamobserve",
             Command::TeamRoe => "teamroe",
@@ -382,6 +415,7 @@ impl Command {
             Command::TeamSnipeHere => "team snipehere",
             Command::TeamCover => "team cover",
             Command::TeamDefend => "team defend",
+            Command::TeamObject(n) => OBJECT_LINES[object_at(n)],
             Command::TeamFollow => "team follow",
             Command::Observe => "team observe",
             Command::TeamRoe => "team roe",
@@ -438,7 +472,8 @@ struct Held {
     seen_at: f32,
 }
 
-struct Sighting {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Sighting {
     npc: usize,
     /// Where a member aims at him: his chest, or his head when only that is seen
     /// (`aim_at_clear_part`)
@@ -452,22 +487,45 @@ struct Sighting {
 /// One of the player's teammates
 pub struct Member {
     pub slot: usize,
+    /// Where he was last sent, and how near it counts as there
+    sent: Option<(V3, f32)>,
     pub doing: Doing,
     gunner: Bot,
     nav: Option<Navigator>,
+    /// par+: the doorways a plan's walk keeps off for now, where a man fell
+    keep_off: Vec<crate::sim::tactical::doorway::Doorway>,
     hp: f32,
     hit_at: f32,
     /// When it last lost health after it had a first reading of it: a team on recon fires only then
     hurt_at: f32,
     target: Option<Held>,
+    /// The part of him the aim is at (`chest`, `head`, `low`), for the record of his rounds
+    part: &'static str,
     /// The terrorists seen at the last scan, which is not made every tick
     seen: Vec<usize>,
     pursuit: Option<V3>,
+    /// The corners still to walk round a vehicle it ran into
+    round: Vec<V3>,
+    /// Where he was going when he met it
+    round_for: V3,
     /// No route is asked for before this time, after one was not found
     path_wait: f32,
+    /// The way by the level's own file (`area_path`), walked where the grid has none
+    way: Option<LevelWay>,
+    /// Neither the grid nor the level's file had a way: until it is asked again he steps on as he faces
+    lost: bool,
+    /// The place of the walk grid he steps back to from one it cannot take him on (none when none was found), and until
+    /// when that answer is held to
+    onto: Option<(Option<V3>, f32)>,
+    /// Where he last stood stuck, meaning to move, for `STUCK_AFTER` seconds
+    walled: Option<V3>,
+    /// Since when he has been at an end of a ladder with no room to get off (`gives_the_ladder_up`)
+    no_room_since: Option<f32>,
     /// Since when the member has had no way to where it is told to go (the navigator found none, or its
     /// way is by a shut door the search leaves to its entry), if it has not
     blocked_since: Option<f32>,
+    /// The way it steps aside from friends in its line of fire
+    aside: Option<Aside>,
     no_direct_until: f32,
     backing: bool,
     still_since: f32,
@@ -480,6 +538,10 @@ pub struct Member {
     look_rest: f32,
     /// Whether it stood near the one it follows last tick (`near_follow`)
     close: bool,
+    /// What it keeps of following by the original's team rules (`follow::step`)
+    fol: follow::State,
+    /// Whether it follows the man in front as of the last tick (not sent to a point or a spot, not holding, not searching)
+    on_follow: bool,
     /// With `smooth_turns`: the heading it walks by, eased toward its route's, and the last way its
     /// route gave with the time (bridging the planner's pause)
     smooth: Option<f32>,
@@ -505,6 +567,11 @@ pub struct Member {
     on_target_since: f32,
     /// Whether its trigger was down at the last tick, which a single-shot gun needs let go
     pressed: bool,
+    /// His trigger while it is down (`Sim::held_auto`), and the earliest he may pull it again
+    pulled: Option<crate::sim::terrorist::Pull>,
+    next_pull: f32,
+    /// The terrorist that trigger was pulled on
+    pulled_on: usize,
     /// A grenade it was told to look at, and until when (the original's look at a grenade)
     grenade_look: Option<(V3, f32)>,
     /// The terrorists it sees, in the order it first saw them (kept while they stay in sight)
@@ -513,12 +580,126 @@ pub struct Member {
     pub glance: Option<(&'static str, f32)>,
     /// Locked door on which this leader already tried an ASSAULT+BLITZ shotgun breach
     shotgun_breached: Option<usize>,
+    /// His team's orders let him shoot at who he sees; under orders not to, he is in no fight and goes on with his plan
+    may_fight: bool,
+    /// His gun ran empty in a fight: he leaves it to reload in cover
+    refuge: Option<Refuge>,
+    /// The last three cover points he took, which he does not take again
+    cover_history: [Option<crate::sim::original_ai::CoverId>; 3],
+    /// Under `Sim::fight_on_the_move`: whether a step that runs has had him run
+    /// Under `Sim::fight_on_the_move`, the tick its man is let go: it gives no key at all
+    blank: bool,
+    /// Under `Sim::fight_on_the_move`, where its man was last seen and when, until it has looked there
+    lost_at: Option<(V3, f32)>,
+    ran: bool,
+}
+
+/// Where a man whose gun ran empty in a fight goes to reload, by the original's rules
+#[derive(Clone, Copy, Debug)]
+struct Refuge {
+    /// Until when he runs there at the latest
+    until: f32,
+    /// The cover point, and where he stands for it: where he is when there is none
+    point: Option<crate::sim::original_ai::CoverId>,
+    at: V3,
+    crouch: bool,
+    /// What he faces there
+    face: V3,
+    /// The gun he wants in hand, until he has it
+    gun: Option<usize>,
+    /// There, he waits until then, and fights again as soon as he sees someone
+    there: Option<f32>,
 }
 
 impl Member {
-    /// Whether its route search found no way to where it is told to go, and none since
+    /// Lets his held trigger go (`Sim::held_auto`) if anything ended the hold: it was not down in the tick before
+    /// (his man lost, a friend in the way, a ladder, a throw, down, another's to play), he has a new man, his gun is set
+    /// another way or is being reloaded, or `stunned`. The next pull waits from the release.
+    fn end_hold(&mut self, sim: &Sim, stunned: bool) {
+        let Some(t) = self.pulled else { return };
+        let (now, p) = (sim.time, &sim.players[self.slot]);
+        let set_to = p.arms.mode().or_else(|| sim.fire_select.then_some(p.arms.bare)).unwrap_or(crate::weapon::Mode::Auto);
+        let same_man = self.target.is_some_and(|m| m.npc == self.pulled_on);
+        let free = !stunned && p.reload_until.is_none() && p.climbing.is_none() && p.ladder.is_none() && !p.equipped_grenade;
+        if !(t.down_till(now, TICK) && same_man && set_to == t.mode && free) {
+            self.pulled = None;
+            let (assault, ..) = self.stats.unwrap_or((50.0, 50.0, 50.0));
+            self.next_pull = now.min(t.last + TICK) + crate::sim::original_ai::pull_wait(assault);
+        }
+    }
+
+    /// Whether its route search found no way to where it is told to go, neither by the grid nor by the level's file, and none since
     pub(super) fn no_way(&self) -> bool {
-        self.blocked_since.is_some()
+        self.blocked_since.is_some() || self.lost
+    }
+
+    /// The point it had no way to is given up: the way to the next one is looked for afresh
+    fn give_up_way(&mut self) {
+        (self.blocked_since, self.lost, self.path_wait) = (None, false, 0.0);
+    }
+
+    /// Whether he is on the run to a place to reload, out of the fight and off his plan
+    pub(super) fn takes_refuge(&self) -> bool {
+        self.refuge.is_some_and(|r| r.there.is_none())
+    }
+
+    /// A man in a fight whose gun is empty leaves it for the nearest cover point that covers him from the one he fights, at a
+    /// run, and crouches there as the point says, his back to the way he came; with no such point he crouches where he stands,
+    /// facing him. He takes out his other gun when it can serve. Out of the fight he reloads as any man who is not
+    /// fighting. There he waits a little, and fights as soon as he sees someone. `fights`: he may shoot at his target; `silent`: his
+    /// team is to be silent; `mates`: the points the others of his team have
+    fn step_refuge(&mut self, sim: &Sim, fights: bool, silent: bool, mates: &[crate::sim::original_ai::CoverId], now: f32) {
+        use crate::sim::original_ai as ai;
+        let p = &sim.players[self.slot];
+        let feet = p.player.pos;
+        if let Some(r) = self.refuge.as_mut() {
+            r.gun = r.gun.filter(|&g| g != p.arms.current);
+            let (dist, no_way) = (dist3(feet, r.at), self.blocked_since.is_some() || self.lost);
+            if r.there.is_none() && (r.point.is_none() || dist <= ai::COVER_ARRIVE || no_way) {
+                r.there = Some(now + ai::COVER_WAIT);
+                if r.point.is_some() {
+                    let back = horizontal(self.gunner.facing().0 + 180.0);
+                    r.face = [feet[0] + back[0] * SIGHT, sim.eye(self.slot)[1], feet[2] + back[2] * SIGHT];
+                }
+                // Where he came to stand is his place
+                r.at = feet;
+                (self.blocked_since, self.lost, self.path_wait) = (None, false, 0.0);
+            }
+            if now >= r.there.unwrap_or(r.until) {
+                self.refuge = None;
+                (self.blocked_since, self.lost, self.path_wait) = (None, false, 0.0);
+            }
+        }
+        let dry = p.ammo == 0 && !p.equipped_grenade && p.throw.is_none() && p.ladder.is_none();
+        let Some(foe) = self.target.filter(|_| fights && dry && !self.takes_refuge()) else { return };
+        let threat = foe.aim;
+        let found = sim.sht.as_ref().and_then(|sht| {
+            let floor = sim.npcs.get(foe.npc).map_or(threat, |n| n.pos);
+            let ask = ai::CoverAsk { actor: feet, area: ai::area_of(sht, feet)?, p: floor, max: ai::COVER_REACH_EMPTY, same_room: false, history: self.cover_history };
+            let taken = |id| {
+                mates.contains(&id) || sim.players.iter().enumerate().any(|(k, o)| k != self.slot && o.active && o.hp > 0.0 && o.cover_held == Some(id))
+                    || sim.npcs.iter().any(|n| !n.health.is_dead() && n.mind.as_ref().is_some_and(|m| m.cover_point == Some(id) || m.running().is_some_and(|r| r.point == Some(id))))
+            };
+            let id = ai::find_cover(sht, &ask, taken)?;
+            ai::cover_point(sht, id).map(|c| (id, c.at, c.crouch))
+        });
+        if let Some((id, ..)) = found {
+            self.cover_history = [Some(id), self.cover_history[0], self.cover_history[1]];
+        }
+        let held = &p.arms.held;
+        // (a loud gun is of no use to a silent team: he would only put it away again, over and over, and never reload)
+        let loud = |h: &crate::sim::arms::Held| silent && p.reserve > 0 && !h.weapon.suppressed;
+        let gun = if p.reload_until.is_some() {
+            None
+        } else if p.arms.current != 0 {
+            held.first().filter(|h| h.reserve > 0 && h.weapon.hold != "sniper" && !loud(h)).map(|_| 0)
+        } else {
+            held.get(1).filter(|h| h.ammo > 0 && (h.reserve > 0 || p.reserve == 0)).map(|_| 1)
+        };
+        let (point, at, crouch) = found.map_or((None, feet, true), |(id, at, crouch)| (Some(id), at, crouch));
+        self.refuge = Some(Refuge { until: now + ai::COVER_LIFE, point, at, crouch, face: threat, gun, there: None });
+        // His way there is looked for afresh
+        (self.blocked_since, self.lost, self.path_wait, self.way) = (None, false, 0.0, None);
     }
 
     fn skill(slot: usize) -> Skill {
@@ -545,18 +726,32 @@ impl Member {
         let mut gunner = Bot::gunner(skill, 0x5ca1_ab1e ^ (slot as u64 + 1) * 0x9e37);
         gunner.face_now(yaw, 0.0);
         Member {
+            sent: None,
+            blank: false,
+            lost_at: None,
+            ran: false,
             slot,
             doing: Doing::Waiting,
             gunner,
             nav: nav.map(Navigator::new),
+            keep_off: Vec::new(),
             hp: f32::INFINITY,
             hit_at: f32::NEG_INFINITY,
             hurt_at: f32::NEG_INFINITY,
             target: None,
+            part: "chest",
             seen: Vec::new(),
             pursuit: None,
+            round: Vec::new(),
+            round_for: [0.0; 3],
             path_wait: 0.0,
+            way: None,
+            lost: false,
+            onto: None,
+            walled: None,
+            no_room_since: None,
             blocked_since: None,
+            aside: None,
             no_direct_until: 0.0,
             backing: false,
             still_since: now,
@@ -565,6 +760,8 @@ impl Member {
             look: None,
             look_rest: 0.0,
             close: false,
+            fol: follow::State::default(),
+            on_follow: false,
             smooth: None,
             raw_way: None,
             last_way: None,
@@ -580,10 +777,16 @@ impl Member {
             stats: None,
             on_target_since: now,
             pressed: false,
+            pulled: None,
+            next_pull: 0.0,
+            pulled_on: 0,
             grenade_look: None,
             order: Vec::new(),
             glance: None,
             shotgun_breached: None,
+            may_fight: true,
+            refuge: None,
+            cover_history: [None; 3],
         }
     }
 
@@ -618,8 +821,10 @@ struct Pace {
 impl Pace {
     fn of(sim: &Sim, p: &PlayerState) -> Pace {
         let moving = p.moved_speed > 20.0;
-        let speed = |m| movement::pace(m, p.player.crouched, p.wounds, p.leg_wounds);
-        let walking = moving && p.moved_speed < (speed(movement::Movement::Walk) + speed(movement::Movement::Run)) / 2.0;
+        let load = sim.load_pace.then(|| sim.carried_by(p));
+        let speed = |m| movement::loaded_pace(m, p.player.crouched, load, p.wounds, p.leg_wounds, sim.stock_ai_leftovers && p.fatigued) * crate::motion::scale(sim.motion_clock);
+        // A runner held to his team's pace goes a share of his own speed, and is a runner still
+        let walking = moving && p.moved_speed < p.pace.share() * (speed(movement::Movement::Walk) + speed(movement::Movement::Run)) / 2.0;
         // One on a ladder is followed to the end of it that it is going to: up on the floor
         // beyond the top, or down at the foot, and the follower queues for it
         let at = match p.ladder.and_then(|on| sim.ladders.get(on.index).map(|l| (l, on.going_up))) {
@@ -635,6 +840,39 @@ impl Pace {
     }
 }
 
+/// Whether an order's answer says it was not taken
+pub fn refused_answer(text: &str) -> bool {
+    matches!(text, "Can't go there" | "No team" | "No one there" | "No door" | "No flashbangs" | "No frags" | "No waypoint" | "Search is off" | "Can't search here" | "Not searching")
+}
+
+/// The input of a man a step has do something: `walk` is what his own walk would have had him press, `gait` the
+/// run and crouch his team's gait gives him if he leads it, `crouched` whether he crouches now
+fn script_input(sc: &team::Script, walk: &Input, gait: Option<(bool, bool)>, crouched: bool) -> Input {
+    let mut input = Input { run: true, grenade: sc.grenade, fire: sc.fire, gun: sc.gun, use_key: sc.use_key, peek_left: sc.lean < 0, peek_right: sc.lean > 0, back: sc.back, forward: sc.ahead, crouch: sc.as_he_is && crouched, ..Input::default() };
+    if sc.keep_pace {
+        (input.run, input.crouch) = gait.unwrap_or((walk.run, walk.crouch));
+    }
+    input.set_look(sc.yaw, sc.pitch);
+    input
+}
+
+/// A way by the level's own file: the points still ahead, where it goes, and when it is given up
+struct LevelWay {
+    points: std::collections::VecDeque<V3>,
+    goal: V3,
+    until: f32,
+}
+
+/// How long a way by the level's file is walked before it is asked for again
+const LEVEL_WAY_LASTS: f32 = 20.0;
+
+/// How far off a place of the walk grid may be for a man it cannot take on to step back to it
+const BACK_REACH: f32 = 150.0;
+/// How near that place counts as there
+const BACK_THERE: f32 = 5.0;
+/// How long he holds to it before another is looked for
+const BACK_LASTS: f32 = 1.0;
+
 /// What a member's route says for this tick
 struct Route {
     /// The way it walks, if it does
@@ -645,11 +883,13 @@ struct Route {
     direct: bool,
     /// The way's next point is up a ledge: higher than a step
     up: bool,
+    /// Its next point is not walked straight to: a ladder in reach on the way there is climbed
+    climb: bool,
 }
 
 impl Route {
     fn none() -> Route {
-        Route { heading: None, look: None, door: None, direct: false, up: false }
+        Route { heading: None, look: None, door: None, direct: false, up: false, climb: false }
     }
 }
 
@@ -657,6 +897,10 @@ impl Route {
 struct Thought {
     /// One input for each player slot; the player's is for the caller to fill
     inputs: Vec<Input>,
+    /// Members on a move of their own, whom the team's pace does not hold (`Sim::team_pace`): elite only
+    free: Vec<usize>,
+    /// Members who go by the follow step this tick, who alone are free of that pace for being far behind
+    follows: Vec<usize>,
     /// Members put somewhere else
     moves: Vec<(usize, V3)>,
     /// Doors set moving to an opening, as (slot, door, opening): elite only
@@ -700,10 +944,27 @@ pub struct StartFile {
     pub seen: Vec<(usize, V3, f32)>,
 }
 
+/// The choices of the `team_search_help` setting, as the console takes them and as the menus show them
+pub const SEARCH_HELP: [&str; 3] = ["off", "rough", "exact"];
+pub const SEARCH_HELP_NAMES: [&str; 3] = ["Off", "Rough area", "Rough area, then exact spot"];
+
+/// What a `team_search_help` choice gives a search: whether it is told rough areas (`search_hint`), and whether it knows
+/// where the last terrorists are (`search_known`)
+pub fn search_help(choice: &str) -> (bool, bool) {
+    (choice != "off", choice == "exact")
+}
+
 pub struct Squad {
     nav: Option<Rc<Navigation>>,
+    /// Whom each man of the side sees, by his slot, as his last look found them (`knows`)
+    views: Vec<(usize, Vec<(usize, bool)>)>,
+    /// Those who went down while the side knew them
+    fallen: Vec<(usize, bool)>,
     members: Vec<Member>,
     order: Order,
+    /// The point of the last finished go or stack that was logged: a plan's leg may give the same
+    /// one again every tick. For the log only.
+    done_said: Option<V3>,
     /// The way the squad faces, from which the arcs are taken: where the player looks, or when
     /// holding or sent, where they looked at the order
     front: f32,
@@ -714,7 +975,6 @@ pub struct Squad {
     /// The player watches (the original's observer mode): his team runs on under the AI, among the
     /// other teams, and this one stands in for it with no one in it
     observing: bool,
-    observer_radio: Option<u32>,
     /// The player's slot, for every team (the other teams think without it): a stuck member is not
     /// put back where the player sees it go or come (`Sim::safe_put_back`)
     viewer: usize,
@@ -730,9 +990,21 @@ pub struct Squad {
     pub team: team::TeamState,
     /// How near the leader comes to the point of a Go order a plan leg gave, when the leg says (`None`: `POINT_ARRIVE`)
     pub(crate) go_reach: Option<f32>,
+    /// Under `Sim::fight_on_the_move`, the point a step's leg sends the first man to and how near it needs him
+    pub(crate) go_within: Option<(V3, f32)>,
+    /// The leader of a plan leg walks straight at the leg's point this tick, nothing standing in his way, over a ledge that
+    /// crosses it (`true`) or not; `None`: he goes by his route
+    pub(crate) go_straight: Option<bool>,
     /// The other teams of the mission, which no one leads: each runs its own plan. Only the
     /// squad the player is in has them.
     others: Vec<Squad>,
+    /// Of one of the other teams: the player who leads it, in a game of several (`Squad::lead`)
+    /// par+: splitscreen
+    led: Option<usize>,
+    /// Which of several players gives the order being carried out
+    asking: Option<usize>,
+    /// What those players do this tick
+    led_inputs: Vec<(usize, Input)>,
     /// When each go code (Alpha to Delta) was last given: for all teams, as the original's are
     go_codes: [f32; 4],
     /// The order to change a team's mode or speed is held off until this time (a second after the last)
@@ -754,6 +1026,8 @@ pub struct Squad {
     pub room_entry: bool,
     /// What the team said to the player's orders, for the caller to play (see `take_said`)
     said: Vec<Said>,
+    /// The same in a game several play, with the slot of the player it is for (see `take_told`)
+    told: Vec<(usize, Said)>,
     /// The word of the last order, in the original's capitals, and when it stops being shown
     caption: Option<(String, f32)>,
     /// The player's message that order set, and when it ends: the HUD shows the word instead
@@ -784,13 +1058,26 @@ pub struct Squad {
     pub wait_arcs: bool,
     /// Whether a Snipe order needs no point to aim at (the `snipe_anywhere` setting; ours)
     pub snipe_anywhere: bool,
+    /// Whether the teammates walk through each other (the `team_walk_through` setting; the player's own squad holds it for all)
+    walk_through: bool,
     /// Whether a searching team is given rough areas to clear first, once its first full recheck
-    /// found nothing or an area cannot be reached, with terrorists still up (the `team_search_hint`
-    /// setting). Ours; off, it searches as before.
+    /// found nothing or an area cannot be reached, with terrorists still up (`team_search_help` rough or
+    /// exact). Off, it searches without it.
     pub search_hint: bool,
     /// Whether, with two or fewer terrorists up, a searching team knows where each of them is (the
-    /// `team_search_known` setting). Ours; off, it searches as before.
+    /// `team_search_help` setting at exact). Off, it searches without it.
     pub search_known: bool,
+    /// Whether the teams go on by themselves once all their plans are over, while the game is only watched (the
+    /// `watch_late_finish` setting); off, they stand where their plans end.
+    pub late_finish: bool,
+    /// When the late finish next looks at what the teams do, and whether it has begun
+    late_next: Option<f32>,
+    late_on: bool,
+    /// What this team is sent to do in the late finish, and until when; and what was given up, until when
+    late_errand: Option<(late::Errand, f32)>,
+    late_given_up: Vec<(late::Errand, f32)>,
+    /// Where its leader last got on from, and when
+    late_from: Option<(V3, f32)>,
     /// The maps, built the first tick `tactical_on` is (or at the mission's load): the player's
     /// squad only
     tactical: Option<TacticalState>,
@@ -835,6 +1122,8 @@ pub struct Squad {
     sweep: Option<search::SweepMap>,
     /// What this tick's search has for the player's screen, once
     notice: Option<String>,
+    /// Why an order of the player's was called off this tick, for the message line
+    called_off: Option<String>,
     /// For the tests: the members' sight sweeps no sector, so that a search is only done by walking
     #[cfg(test)]
     search_blind: bool,
@@ -931,7 +1220,7 @@ fn state_kind(line: &team::TeamLine, held: Option<bool>) -> Option<u8> {
 /// player's own changes of place do not)
 fn ends_search(command: Command) -> bool {
     matches!(command, Command::Hold | Command::Regroup | Command::FallIn | Command::Go | Command::TeamFlash | Command::TeamFrag | Command::TeamBreach | Command::TeamSnipe | Command::TeamSnipeHere
-        | Command::TeamCover | Command::TeamDefend | Command::TeamFollow)
+        | Command::TeamCover | Command::TeamDefend | Command::TeamObject(_) | Command::TeamFollow)
 }
 
 impl Squad {
@@ -950,10 +1239,10 @@ impl Squad {
         if let Some(nav) = &nav {
             nav.search_slots(3);
         }
-        Squad { nav: nav.map(Rc::new), members: Vec::new(), order: Order::Follow, front: 0.0, hurry_until: 0.0, ticks: 0, relocated: 0, observing: false, observer_radio: None, viewer: usize::MAX, events: Vec::new(), names: Vec::new(), cards: Vec::new(), selected: Vec::new(), team: team::TeamState::default(), go_reach: None, others: Vec::new(), go_codes: [f32::NEG_INFINITY; 4], roe_ready: 0.0, scripts: Vec::new(), spots: Vec::new(), pending: Vec::new(), sights: Vec::new(), room_entry: false, said: Vec::new(), caption: None, order_message: None, hold_control: false, snipers_hold: false, sexes: Vec::new(), pitches: Vec::new(), barks: Barks::default(), thinking: None, start_file: None,
-            tactical_on: false, wait_arcs: false, snipe_anywhere: false, search_hint: false, search_known: false, tactical: None, sightings: None, sensing: false, sensed: Vec::new(), last_places: Vec::new(), builds: 0, upkeep: None,
+        Squad { nav: nav.map(Rc::new), views: Vec::new(), fallen: Vec::new(), members: Vec::new(), order: Order::Follow, done_said: None, front: 0.0, hurry_until: 0.0, ticks: 0, relocated: 0, observing: false, viewer: usize::MAX, events: Vec::new(), names: Vec::new(), cards: Vec::new(), selected: Vec::new(), team: team::TeamState::default(), go_reach: None, go_within: None, go_straight: None, led: None, asking: None, led_inputs: Vec::new(), others: Vec::new(), go_codes: [f32::NEG_INFINITY; 4], roe_ready: 0.0, scripts: Vec::new(), spots: Vec::new(), pending: Vec::new(), sights: Vec::new(), room_entry: false, said: Vec::new(), told: Vec::new(), caption: None, order_message: None, hold_control: false, snipers_hold: false, sexes: Vec::new(), pitches: Vec::new(), barks: Barks::default(), thinking: None, start_file: None,
+            tactical_on: false, wait_arcs: false, snipe_anywhere: false, walk_through: false, search_hint: false, search_known: false, late_finish: false, late_next: None, late_on: false, late_errand: None, late_given_up: Vec::new(), late_from: None, tactical: None, sightings: None, sensing: false, sensed: Vec::new(), last_places: Vec::new(), builds: 0, upkeep: None,
             planner: Planner::new(), lines: Lines::new(), planning: None,
-            ai: RainbowAi::Original, switches: Switches::default(), seed: 0, elite: None, stats: Vec::new(), watch: Watch::default(), sweep: None, notice: None,
+            ai: RainbowAi::Original, switches: Switches::default(), seed: 0, elite: None, stats: Vec::new(), watch: Watch::default(), sweep: None, notice: None, called_off: None,
             #[cfg(test)]
             search_blind: false,
             #[cfg(test)]
@@ -1014,9 +1303,85 @@ impl Squad {
         self.sightings.as_ref()
     }
 
+    /// The characters (indices into `Sim::npcs`) the side knows of, which its maps mark, each with whether a man sees it
+    /// in full (else only a glimpse, or a heartbeat sensor): whoever any man of any team has in sight
+    /// now, and whoever went down while known
+    pub fn known(&self) -> Vec<(usize, bool)> {
+        let mut out: Vec<(usize, bool)> = Vec::new();
+        for &(i, full) in self.fallen.iter().chain(self.views.iter().flat_map(|(_, v)| v)) {
+            match out.iter_mut().find(|k| k.0 == i) {
+                Some(k) => k.1 |= full,
+                None => out.push((i, full)),
+            }
+        }
+        out.sort_unstable_by_key(|k| k.0);
+        out
+    }
+
+    /// On recon, while the team may not fire, each of its men who carries a heartbeat sensor has it in hand; else it is put away.
+    /// The man who throws or sets the charge in a room step keeps his hands for that, and a pane in the way takes the gun.
+    /// `player` is the man played, whose hands are his own
+    fn hold_sensors(&self, sim: &mut Sim, player: Option<usize>) {
+        use crate::equipment::ItemKind::HeartbeatSensor;
+        let recon = self.team.mode == crate::plan::RoeMode::Recon && sim.time >= self.watch.free_until;
+        let busy = self.team.room_step().and_then(|r| r.thrower);
+        for slot in self.members.iter().map(|m| m.slot).filter(|&s| Some(s) != player) {
+            let p = &sim.players[slot];
+            let wanted = recon && busy != Some(slot) && p.pane_met.is_none() && p.hp > 0.0;
+            let free = p.throw.is_none() && !p.equipped_grenade && !p.plunge.holds(sim.time);
+            match sim.gadgets.loadout_of(slot).and_then(|l| l.kind()) {
+                None if wanted && free => {
+                    sim.gadgets.loadout(slot).select_kind(HeartbeatSensor);
+                }
+                Some(HeartbeatSensor) if !wanted => sim.put_away_gadget(slot),
+                _ => {}
+            }
+        }
+    }
+
+    /// Keeps `known` for this tick: each man of the side, the player's (`human`) too, looks in his turn. For the
+    /// maps only: nothing anyone does follows from it
+    fn note_known(&mut self, sim: &Sim, human: usize) {
+        let down = |i: usize| sim.npcs.get(i).is_some_and(|n| n.health.is_dead());
+        let sensed = sim.sensed(human).into_iter().map(|i| (i, false));
+        let gone: Vec<(usize, bool)> = self.known().into_iter().chain(sensed).filter(|k| down(k.0) && !self.fallen.iter().any(|f| f.0 == k.0)).collect();
+        for k in gone {
+            if !self.fallen.iter().any(|f| f.0 == k.0) {
+                self.fallen.push(k);
+            }
+        }
+        // An elite team is always on its guard
+        let alert = |t: &Squad| if t.ai == RainbowAi::Elite { crate::mission::Alertness::Alert } else { t.watch.alert };
+        let mut men: Vec<(usize, crate::mission::Alertness)> = self.teams().flat_map(|t| t.members.iter().map(move |m| (m.slot, alert(t)))).collect();
+        if !men.iter().any(|m| m.0 == human) {
+            men.push((human, alert(self)));
+        }
+        for t in &self.others {
+            if let Some(slot) = t.led.filter(|&s| !men.iter().any(|m| m.0 == s)) {
+                men.push((slot, alert(t)));
+            }
+        }
+        self.views.retain(|v| men.iter().any(|m| m.0 == v.0));
+        for (k, (slot, alert)) in men.into_iter().enumerate() {
+            if (self.ticks + k as u64) % SCAN_EVERY != 0 {
+                continue;
+            }
+            let sees = knows(sim, slot, alert);
+            match self.views.iter_mut().find(|v| v.0 == slot) {
+                Some(v) => v.1 = sees,
+                None => self.views.push((slot, sees)),
+            }
+        }
+    }
+
     /// Every team's record, by the team's number, the player's team first
     pub fn team_sightings(&self) -> impl Iterator<Item = (u32, &SightingStore)> {
         self.teams().filter_map(|t| t.sightings.as_ref().map(|s| (t.team.number, s)))
+    }
+
+    /// Whether the squad's walk grid was read from the cache, and how long it took to have it (ms): for reports only
+    pub fn walk_grid_made(&self) -> Option<(bool, f64)> {
+        self.nav.as_ref().map(|n| (n.grid_read, n.built_ms))
     }
 
     /// Build the tactical maps over the squad's walk grid, the cover scan starting nearest player
@@ -1057,7 +1422,7 @@ impl Squad {
         let Some(st) = self.tactical.as_ref() else { return (paths, lines) };
         let t = timed.then(std::time::Instant::now);
         if !self.planner.idle() {
-            let mut shut = vec![false; sim.level.portals.portals.len()];
+            let mut shut = vec![false; sim.level.portals().len()];
             for (d, door) in sim.doors.iter().enumerate() {
                 if let Some(p) = door.portal.filter(|_| crate::door::counts_shut(&sim.door_states[d])) {
                     shut[p] = true;
@@ -1110,6 +1475,11 @@ impl Squad {
         self.pitches.iter().find(|(s, _)| *s == slot).and_then(|(_, p)| *p)
     }
 
+    /// The Stealth of the operative in `slot`, of whichever team he is, if his actor's was given
+    pub fn stealth_of(&self, slot: usize) -> Option<f32> {
+        self.stats.iter().chain(self.others.iter().flat_map(|t| &t.stats)).find(|(s, _)| *s == slot).map(|(_, st)| st.stealth)
+    }
+
     /// Every line the team has said since the last call, due or not
     pub fn take_said(&mut self) -> Vec<Said> {
         std::mem::take(&mut self.said)
@@ -1122,8 +1492,13 @@ impl Squad {
         due
     }
 
+    /// The team whose team-only lines are heard: the team of the man viewed, so it follows every change
+    /// of the man watched. The stand-in team of a watcher has no number of a real team.
     fn heard_room_team(&self) -> u32 {
-        self.observer_radio.unwrap_or(self.team.number)
+        if !self.observing {
+            return self.team.number;
+        }
+        self.others.iter().find(|t| t.has(self.viewer)).map_or(self.team.number, |t| t.team.number)
     }
 
     /// One deferred clear call when the radio is quiet.
@@ -1131,7 +1506,15 @@ impl Squad {
         if !idle {
             return None;
         }
-        self.team_numbered_mut(self.heard_room_team())?.team.room_calls.pop_front()
+        // A call waits for a quiet radio, and only then is it asked whose team is heard: another team's is dropped
+        let heard = self.heard_room_team();
+        if self.team.number != heard {
+            self.team.room_calls.clear();
+        }
+        for t in self.others.iter_mut().filter(|t| t.team.number != heard) {
+            t.team.room_calls.clear();
+        }
+        self.team_numbered_mut(heard)?.team.room_calls.pop_front()
     }
 
     /// The word of the last order (FLASHBANG ROOM, GO CODE ALPHA...), while it is still shown at `now`
@@ -1217,8 +1600,8 @@ impl Squad {
     /// The slots of the player's team, the player's and the members', in slot order
     pub fn team_slots(&self, human: usize) -> Vec<usize> {
         // Watching, the team is the one of the operative watched
-        if let Some(t) = self.others.iter().find(|t| self.observing && t.members.iter().any(|m| m.slot == human)) {
-            let mut slots: Vec<usize> = t.members.iter().map(|m| m.slot).collect();
+        if let Some(t) = self.others.iter().find(|t| self.observing && t.has(human)) {
+            let mut slots: Vec<usize> = t.members.iter().map(|m| m.slot).chain(t.led).collect();
             slots.sort_unstable();
             return slots;
         }
@@ -1230,7 +1613,7 @@ impl Squad {
     /// The slots of the members of each other team, by team number, in each team's file
     pub fn other_team_slots(&self, human: usize) -> Vec<(u32, Vec<usize>)> {
         let watched = self.watched_at(human);
-        self.others.iter().enumerate().filter(|(k, _)| Some(*k) != watched).map(|(_, t)| t).map(|t| (t.team.number, t.members.iter().map(|m| m.slot).collect())).collect()
+        self.others.iter().enumerate().filter(|(k, _)| Some(*k) != watched).map(|(_, t)| t).map(|t| (t.team.number, t.led.into_iter().chain(t.members.iter().map(|m| m.slot)).collect())).collect()
     }
 
     /// Whether every operative of the team, the player's too, is down
@@ -1242,7 +1625,7 @@ impl Squad {
     /// anyone. When none of their team is up, the leader of the next team with someone up. Nothing
     /// happens while the player stands.
     pub fn hand_over(&mut self, sim: &mut Sim, human: usize) -> Option<usize> {
-        if self.observing || alive(sim, human) {
+        if self.observing || alive(sim, human) || (sim.rainbow_deaths && !sim.may_leave(human)) {
             return None;
         }
         // The whole team is down: control goes to the next team with someone up, as the team key does
@@ -1255,11 +1638,20 @@ impl Squad {
         if ended(sim) {
             return None;
         }
+        // From a man who is down it is the takeover his death brings
+        if sim.rainbow_deaths && !alive(sim, human) {
+            return self.hand_over(sim, human);
+        }
         self.change(sim, human, "switch")
     }
 
     fn change(&mut self, sim: &mut Sim, human: usize, why: &'static str) -> Option<usize> {
-        let to = next_living(&self.team_slots(human), human, |s| alive(sim, s))?;
+        // After a man who fell the next up the team's file, which he led, and never one before him
+        let to = if sim.rainbow_deaths && !alive(sim, human) {
+            self.members.iter().map(|m| m.slot).find(|&s| alive(sim, s))?
+        } else {
+            next_living(&self.team_slots(human), human, |s| alive(sim, s))?
+        };
         // Whoever the player takes over, the team's search ends first: nothing of it goes with them
         self.end_search(sim, "takeover");
         let k = self.members.iter().position(|m| m.slot == to)?;
@@ -1369,6 +1761,11 @@ impl Squad {
         slots
     }
 
+    /// The man in `slot`, who is in the game already, joins the end of the team's file
+    pub fn take_in(&mut self, sim: &Sim, slot: usize) {
+        self.members.push(Member::new(slot, self.nav.as_deref(), sim.time, dequantize(sim.players[slot].look.0)));
+    }
+
     /// Put the team beside the player again, behind them where there is room: each member on
     /// floor at their level, clear of walls and of one another, with the way to the player open.
     /// They stand facing as the player does, and forget where they were going.
@@ -1422,7 +1819,12 @@ impl Squad {
         if !self.observing {
             return None;
         }
-        self.others.iter().position(|t| t.members.iter().any(|m| m.slot == human))
+        self.others.iter().position(|t| t.has(human))
+    }
+
+    /// Whether `slot` is a man of this team, the player who leads it too
+    fn has(&self, slot: usize) -> bool {
+        self.led == Some(slot) || self.members.iter().any(|m| m.slot == slot)
     }
 
     /// The squad the player's view is of: the team of the operative watched while watching, else this
@@ -1459,7 +1861,7 @@ impl Squad {
     /// player's own team is nobody's then), the ones with a scope are as they are. Any other order
     /// is none.
     fn observer_search(&self, human: usize, command: Command) -> Option<Command> {
-        let watched = || self.others.iter().find(|t| t.members.iter().any(|m| m.slot == human)).map(|t| t.team.number);
+        let watched = || self.others.iter().find(|t| t.has(human)).map(|t| t.team.number);
         match command {
             Command::TeamSearch => Some(Command::TeamsSearch(SearchScope::Team(watched()?), false)),
             Command::TeamSearchCareful => Some(Command::TeamsSearch(SearchScope::Team(watched()?), true)),
@@ -1491,7 +1893,11 @@ impl Squad {
                 Command::TeamsSearch(..) | Command::TeamsSearchStop(..) | Command::GoCode(_) | Command::TeamStatus | Command::TeamHoldControl
                 | Command::TeamSniperControl | Command::Observe | Command::Next | Command::TeamPrev | Command::TeamNext => command,
                 Command::Hold | Command::Regroup | Command::FallIn | Command::TeamFlash | Command::TeamFrag | Command::TeamBreach | Command::TeamSnipe | Command::TeamSnipeHere
-                | Command::TeamCover | Command::TeamDefend | Command::TeamRoe | Command::TeamSpeed | Command::TeamSkip => {
+                | Command::TeamCover | Command::TeamDefend | Command::TeamObject(_) | Command::TeamRoe | Command::TeamSpeed | Command::TeamSkip => {
+                    return self.watched_team_order(sim, human, command, aim, tap);
+                }
+                // Of a man only watched they are none; one who leads the team has them as he has them alone
+                Command::Go | Command::Smart | Command::Select | Command::TeamFollow if self.led_by(human).is_some() => {
                     return self.watched_team_order(sim, human, command, aim, tap);
                 }
                 _ => return "none",
@@ -1541,6 +1947,7 @@ impl Squad {
             Command::TeamSnipeHere => self.order_step(sim, human, &look, team::OrderKind::SnipeHere),
             Command::TeamCover => self.order_step(sim, human, &look, team::OrderKind::Cover),
             Command::TeamDefend => self.order_step(sim, human, &look, team::OrderKind::Defend),
+            Command::TeamObject(n) => self.order_object(sim, human, n),
             // The observer key is the frame's (`observe`): given here it does nothing
             Command::Observe => "none",
             Command::TeamFollow => {
@@ -1636,7 +2043,7 @@ impl Squad {
             let picked = if command == Command::FallIn { "nothing" } else { picked };
             self.events.push(AiEvent::LbTap { t: sim.time, tap_kind: kind.name(), picked });
         }
-        let refused = matches!(text, "Can't go there" | "No team" | "No one there" | "No door" | "No flashbangs" | "No frags" | "No waypoint" | "Search is off" | "Can't search here" | "Not searching");
+        let refused = refused_answer(text);
         let why = match text {
             "No waypoint" => "the plan has no point left to go on to",
             "No team" => "no teammate on his feet to order",
@@ -1694,6 +2101,7 @@ impl Squad {
                 Command::TeamSnipe | Command::TeamSnipeHere => (Some("SNIPE".into()), Some(Line::Snipe)),
                 Command::TeamCover => (Some("COVER".into()), Some(Line::Cover)),
                 Command::TeamDefend => (Some("DEFEND".into()), Some(Line::Defend)),
+                Command::TeamObject(_) => (None, None),
                 Command::TeamFollow if self.team.follow => (Some("FOLLOW ME".into()), Some(Line::Follow)),
                 Command::TeamFollow => (Some("RUN PLAN".into()), Some(Line::Go)),
                 // The one-second hold-off between changes says "Wait": nothing is changed, nothing said
@@ -1763,8 +2171,9 @@ impl Squad {
         teams.sort_by_key(|t| t.team.number);
         let mut said = Vec::new();
         for t in teams {
-            let Some(&leader) = t.up(sim).first() else { continue };
-            let line = t.line(sim, None);
+            // A player who is all his team has left speaks for it
+            let Some(leader) = t.up(sim).first().copied().or(t.led.filter(|&s| alive(sim, s))) else { continue };
+            let line = t.line(sim, t.led);
             let slots: Vec<usize> = t.members.iter().map(|m| m.slot).collect();
             let held = sim.hostages_held(t.team.number, &slots);
             let held = (!held.is_empty()).then(|| held.iter().any(|&n| sim.npcs[n].primary));
@@ -1819,6 +2228,12 @@ impl Squad {
                 self.said.push(Said { line: Line::Kind(voice::K_TANGO_DOWN + k), speaker: by, roll, then: None, due: 0.0, idle: false });
             }
         }
+        // An operative the AI plays who shoots a teammate down owns up to it, once: the man goes down once
+        for &(by, down) in &sim.friend_downs {
+            if let Some(kind) = voice::kind_of("mur").filter(|_| by != down && sim.players.get(by).is_some_and(|p| p.ai_played)) {
+                self.said.push(Said { line: Line::Kind(kind), speaker: by, roll, then: None, due: 0.0, idle: false });
+            }
+        }
         let hostages = sim.npcs.iter().enumerate().filter(|(i, n)| n.health.is_dead() && sim.is_hostage(*i)).count();
         let seen = self.barks.down.replace(hostages);
         let Some(was_hostages) = seen else { return };
@@ -1835,12 +2250,22 @@ impl Squad {
         self.hurry_until = sim.time + 8.0;
     }
 
+    /// Logs that the `order` to `point` is done, once for the point
+    pub(crate) fn say_done(&mut self, now: f32, order: &'static str, point: V3) {
+        if self.done_said != Some(point) {
+            self.done_said = Some(point);
+            self.events.push(AiEvent::Order { t: now, order, done: true, refused: false, why: String::new() });
+        }
+    }
+
     /// The first member goes to `point` and holds there, and the rest follow it
     fn send_to(&mut self, sim: &Sim, human: usize, point: V3) {
         self.cancel_orders();
         let feet = sim.players[human].player.pos;
         self.front = yaw_of(sub(point, feet));
+        self.done_said = None;
         self.order = Order::Go { point, reached: false };
+        self.team.note_player_sent();
     }
 
     /// Stack the team up at `door`: the first member to `point`, on the player's side of it, and the
@@ -1848,7 +2273,9 @@ impl Squad {
     fn stack_at(&mut self, sim: &Sim, door: usize, point: V3) -> &'static str {
         self.cancel_orders();
         self.front = yaw_of(sub(sim.doors[door].center(0.0), point));
+        self.done_said = None;
         self.order = Order::Stack { door, point, reached: false };
+        self.team.note_player_sent();
         "Team: Stack Up"
     }
 
@@ -1893,7 +2320,7 @@ impl Squad {
             Err(GoFail::NoRoute) => return Smart::Unreachable("floor"),
         }
         // A door ahead that is open is no place to stack: the way through it is the floor beyond
-        match sim.usable_door(look.eye, look.dir) {
+        match sim.door_looked_at(look.eye, look.dir) {
             Some(door) if !sim.smart_aim || door_shut(sim, door) => self.stack_up(sim, door, feet),
             _ => Smart::Nothing,
         }
@@ -1957,15 +2384,37 @@ impl Squad {
         now - self.team.hurt_at < RETURN_FIRE
     }
 
+    /// Tells the sim where each of the team counts as being, for the step back (`body_clearance`)
+    pub(crate) fn tell_sent(&self, sim: &mut Sim) {
+        for (k, m) in self.members.iter().enumerate() {
+            // His place of cover, post or stack; else where his orders or the man he follows have him
+            let mut places: Vec<(V3, f32)> = self.spots.iter().filter(|s| s.slot == m.slot).map(|s| (s.at, team::SPOT_ARRIVE)).collect();
+            places.extend(m.refuge.map(|r| (r.at, team::SPOT_ARRIVE)));
+            places.extend(self.elite_places(k));
+            if places.is_empty() {
+                places.extend(m.sent);
+            }
+            sim.sent_to(m.slot, crate::sim::clearance::Told { places, aims: m.target.is_some() });
+        }
+    }
+
     /// Give each member its input for this tick, and say who is put somewhere else
     fn think(&mut self, sim: &Sim, human: usize) -> Thought {
         let now = sim.time;
         self.ticks += 1;
+        self.team.leader_waits = false;
         self.note_hurt(sim, human);
+        // A bullet's stun kicked their aim at the last tick: each gunner starts from where it now points
+        for m in &mut self.members {
+            m.gunner.take_kick(sim, m.slot);
+        }
+        if let Some(st) = self.elite.as_mut() {
+            st.take_kicks(sim);
+        }
         if self.ai == RainbowAi::Elite {
             return self.think_elite(sim, human);
         }
-        let mut thought = Thought { inputs: vec![Input::default(); sim.players.len()], moves: Vec::new(), door_aims: Vec::new() };
+        let mut thought = Thought { inputs: vec![Input::default(); sim.players.len()], free: Vec::new(), follows: Vec::new(), moves: Vec::new(), door_aims: Vec::new() };
         let leader = sim.players.get(human).filter(|p| p.active && p.respawn_at.is_none());
         if let (Some(p), Order::Follow) = (leader, self.order) {
             self.front = dequantize(p.look.0);
@@ -1973,10 +2422,20 @@ impl Squad {
         let brain = sim.original_brain;
         let mut members = std::mem::take(&mut self.members);
         let up: Vec<usize> = (0..members.len()).filter(|&k| alive(sim, members[k].slot)).collect();
+        // The man played leads the file, unless the team goes to a point
+        let human_leads = leader.is_some() && !matches!(self.order, Order::Go { .. } | Order::Stack { .. });
         for (k, m) in members.iter_mut().enumerate() {
             if !up.contains(&k) {
                 m.doing = Doing::Down;
                 m.glance = None;
+                // Up again he has no one in his sights, and takes aim as anew
+                if sim.held_auto {
+                    (m.target, m.pressed) = (None, false);
+                }
+                // Nor does anything of the fight he was in go with him
+                if sim.fight_on_the_move {
+                    (m.target, m.lost_at, m.look, m.ran, m.blank, m.fol.forward) = (None, None, None, false, false, false);
+                }
             }
         }
         // By the original's rules a member reads its stats (50 where the plan gives none) and
@@ -2012,15 +2471,20 @@ impl Squad {
             m.hp = st.hp;
             let eye = sim.eye(m.slot);
             let all_round = now - m.hit_at < RETURN_FIRE;
-            let turn = (self.ticks + k as u64) % SCAN_EVERY == 0 || (m.target.is_some() && (self.ticks + k as u64) % 2 == 0);
+            // By the original's rules every man looks every tick
+            let rule = brain && sim.fight_on_the_move;
+            m.blank = false;
+            let turn = rule || (self.ticks + k as u64) % SCAN_EVERY == 0 || (m.target.is_some() && (self.ticks + k as u64) % 2 == 0);
             let seen: Vec<Sighting> = if turn {
-                let found = if brain {
-                    let (found, glimpse) = scan_by_alert(sim, m.slot, eye, m.gunner.facing().0, all_round, self.watch.alert);
+                let mut found = if brain {
+                    let (found, glimpse) = scan_by_alert(sim, m.slot, eye, m.gunner.facing(), all_round, self.watch.alert);
                     glimpsed |= glimpse;
                     found
                 } else {
-                    scan(sim, eye, m.gunner.facing().0, all_round)
+                    scan(sim, m.slot, eye, m.gunner.facing().0, all_round)
                 };
+                // Who sits behind armor his rounds do nothing to is no one to fight
+                found.retain(|s| !sim.behind_armor(m.slot, s.npc, eye, s.aim));
                 let seen: Vec<usize> = found.iter().map(|s| s.npc).collect();
                 if sim.fight_log.is_some() {
                     self.sights.extend(seen.iter().filter(|i| !m.seen.contains(i)).map(|&i| (m.slot, i, true)));
@@ -2029,12 +2493,13 @@ impl Squad {
                 m.seen = seen;
                 found
             } else {
-                m.seen.iter().filter_map(|&i| sighting_to(sim, eye, i, sight_cap(sim))).filter_map(|s| in_reach(sim, eye, s)).collect()
+                m.seen.iter().filter_map(|&i| sighting_to(sim, eye, i, sight_cap(sim))).filter_map(|s| in_reach(sim, m.slot, eye, s)).collect()
             };
             if self.sensing {
                 self.sensed.extend(seen.iter().map(|s| (m.slot, s.npc, [s.aim[0], s.floor, s.aim[2]])));
             }
             let held_before = m.target.map(|t| t.npc);
+            let seen_before = m.target.map(|t| t.seen_at);
             let pick = if brain {
                 // The original keeps the target it has while it sees it; else takes the first it
                 // saw that no teammate has, and only when all are taken, the last of them
@@ -2059,6 +2524,33 @@ impl Squad {
                 Some(s) => {
                     taken.push(s.npc);
                     m.target = Some(Held { npc: s.npc, aim: s.aim, seen_at: now });
+                    m.part = part_at(sim, s.npc, s.aim);
+                    m.lost_at = None;
+                }
+                // Under `Sim::fight_on_the_move` he goes on with a man who has become a glimpse, while his gun is on him
+                None if brain && sim.fight_on_the_move && m.target.and_then(|t| still_glimpsed(sim, m, eye, t.npc, self.watch.alert)).is_some() => {
+                    if let Some(t) = m.target.and_then(|t| still_glimpsed(sim, m, eye, t.npc, self.watch.alert)) {
+                        m.target = Some(Held { npc: t.npc, aim: t.aim, seen_at: now });
+                        m.part = part_at(sim, t.npc, t.aim);
+                    }
+                }
+                // Under the rule a man out of sight is held for the one tick the line broke in, aimed at where he is
+                // now; in the next he is let go. A man who fell or gave up is let go at once
+                None if rule => {
+                    if let Some(t) = m.target {
+                        match sighting_to(sim, eye, t.npc, sight_cap(sim)).filter(|_| now - t.seen_at < 1.5 * TICK) {
+                            Some(s) => {
+                                m.lost_at = Some((t.aim, t.seen_at));
+                                m.target = Some(Held { aim: s.aim, ..t });
+                                m.part = part_at(sim, s.npc, s.aim);
+                            }
+                            None => {
+                                m.target = None;
+                                m.gunner.stand_down();
+                                m.blank = true;
+                            }
+                        }
+                    }
                 }
                 None if m.target.is_some_and(|t| now - t.seen_at > LOSE_AFTER) => {
                     m.target = None;
@@ -2066,9 +2558,19 @@ impl Squad {
                 }
                 None => {}
             }
-            if brain && m.target.map(|t| t.npc) != held_before {
+            // Found again after a tick without him, he is a new man to the gun: the reaction wait and the pull start anew
+            let again = rule && seen_before.is_some_and(|at| now - at > 1.5 * TICK) && m.target.is_some_and(|t| t.seen_at == now);
+            if again {
+                m.pulled_on = usize::MAX;
+            }
+            if brain && (again || m.target.map(|t| t.npc) != held_before) {
                 m.on_target_since = now;
             }
+        }
+
+        // A man who has an enemy this tick is off his work this tick: the use key comes up before it is pressed
+        if sim.fight_on_the_move && brain {
+            self.scripts.retain(|s| !(s.as_he_is && members.iter().any(|m| m.slot == s.slot && m.target.is_some())));
         }
 
         // By the original's rules the team shares one alertness: a member that sees a terrorist in
@@ -2115,8 +2617,20 @@ impl Squad {
             let slot = members[k].slot;
             let feet = sim.players[slot].player.pos;
             let eye = sim.eye(slot);
+            // With the team rules a man takes on a terrorist only when his team's mode lets him shoot; else he goes on with his plan
+            let quiet = sim.players[slot].arms.weapon().is_some_and(|w| w.suppressed);
+            let may_fire = !brain || crate::sim::original_ai::may_fire_roe(self.team.mode, quiet, weapons_free);
+            if brain && !self.snipe_shooter(slot) && !self.scripts.iter().any(|s| s.slot == slot) {
+                let silent = matches!(self.team.mode, crate::plan::RoeMode::SilentEngage | crate::plan::RoeMode::Recon);
+                let mates: Vec<_> = members.iter().enumerate().filter(|&(j, _)| j != k).filter_map(|(_, m)| m.refuge?.point).collect();
+                members[k].step_refuge(sim, may_fire, silent, &mates, now);
+            } else {
+                members[k].refuge = None;
+            }
+            let refuge = members[k].refuge;
+            members[k].may_fight = may_fire;
             // A member a step puts at a spot of its own goes there, and faces what the step says
-            let spot = self.spots.iter().find(|s| s.slot == slot).copied();
+            let spot = refuge.map(|r| team::Spot { slot, at: r.at, face: r.face, pitch: false }).or_else(|| self.spots.iter().find(|s| s.slot == slot).copied());
             let pace = if let Some(s) = spot {
                 Some(Pace::at_point(s.at, yaw_of(sub(s.face, s.at))))
             } else if rank == 0 {
@@ -2135,12 +2649,49 @@ impl Squad {
                 _ => false,
             });
             let follower = up.get(rank + 1).map(|&f| (sim.players[members[f].slot].player.pos, members[f].stuck));
+            // By the original's team rules a member that follows a man (not one sent to a point or a spot, not one
+            // holding, not in a room search, and not up a ladder or behind a man on one) goes by the follow step:
+            // it stands near the man, walks to the spot beside him, or walks his trail
+            let front = if rank > 0 { members[up[rank - 1]].slot } else { human };
+            let follows = brain && !hold && spot.is_none() && self.team.search.is_none() && pace.is_some_and(|p| !p.point)
+                && sim.players[slot].ladder.is_none() && sim.players.get(front).is_some_and(|p| p.ladder.is_none());
+            if brain && sim.players.get(front).is_some_and(|p| p.ladder.is_some()) {
+                members[k].fol.trail.break_walk();
+            }
+            members[k].on_follow = !hold && spot.is_none() && self.team.search.is_none() && pace.is_some_and(|p| !p.point);
+            let fstep = if follows {
+                let front_side = if rank == 0 || (rank == 1 && !human_leads) { 0 } else { members[up[rank - 1]].fol.side };
+                let front_way = if rank > 0 { members[up[rank - 1]].fol.way } else { None };
+                let place = rank + usize::from(human_leads);
+                // A man of the team has his keys for this tick already; the player's are read from the last
+                let front_held = (rank > 0).then(|| { let i = &thought.inputs[front]; i.forward || i.back || i.left || i.right });
+                let ctx = follow::Ctx {
+                    sim, feet, front, man: follow::Man::player(sim, front, front_held), front_side, front_way,
+                    level: follow::team_level(self.team.mode, self.team.speed),
+                    speed: self.team.speed,
+                    place,
+                    count: up.len() + usize::from(human_leads),
+                    // (not while the route has just found no way: then the straight one is all there is)
+                    no_straight: now < members[k].no_direct_until && now >= members[k].path_wait,
+                    followed_hostage: false,
+                };
+                thought.follows.push(slot);
+                Some(follow::step(&mut members[k].fol, &ctx))
+            } else {
+                None
+            };
             let m = &mut members[k];
             m.gunner.advance();
 
             let (d, dy) = pace.map_or((0.0, 0.0), |p| (flat(feet, p.at), (feet[1] - p.at[1]).abs()));
-            let arrive = if spot.is_some() { team::SPOT_ARRIVE } else if pace.is_some_and(|p| p.point) { if rank == 0 { self.go_reach.unwrap_or(POINT_ARRIVE) } else { POINT_ARRIVE } } else { WAIT_WITHIN };
-            let near = near_follow(sim, m, pace, spot.is_some(), d, dy, arrive);
+            // A step's leg that needs him nearer than the order's own reach is walked to the end
+            let leg_reach = self.go_within.filter(|&(at, _)| pace.is_some_and(|p| p.at == at)).map_or(f32::INFINITY, |(_, within)| within);
+            let arrive = if spot.is_some() { team::SPOT_ARRIVE } else if pace.is_some_and(|p| p.point) { if rank == 0 { self.go_reach.unwrap_or(POINT_ARRIVE).min(leg_reach) } else { POINT_ARRIVE } } else { WAIT_WITHIN };
+            m.sent = pace.map(|p| (p.at, arrive));
+            let near = match fstep {
+                Some(f) => f == follow::Step::Stand,
+                None => near_follow(sim, m, pace, spot.is_some(), d, dy, arrive),
+            };
             // Left far behind the one it follows, which is told of once for each time
             let following = !hold && pace.is_some_and(|p| !p.point);
             if following && d > GAP_AT && !m.gap {
@@ -2154,14 +2705,40 @@ impl Squad {
             }
             // It waits for one far behind it only once it has caught up with the one it follows, and
             // not for one that is stuck, which is put right by its own means
-            let straggled = !hold && spot.is_none() && d <= RUN_BEYOND && follower.is_some_and(|(at, stuck)| flat(feet, at) > STRAGGLER && stuck < 2);
-            let held = m.target;
+            // (a plan's leader on his way waits for nobody: a regroup, a door or a post gathers his men)
+            let straggled = fstep.is_none() && !(rank == 0 && self.go_reach.is_some()) && !hold && spot.is_none() && d <= RUN_BEYOND && follower.is_some_and(|(at, stuck)| flat(feet, at) > STRAGGLER && stuck < 2);
+            // Under the rule he looks to where he lost his man, when that is outside his view
+            if let Some((at, seen_at)) = m.lost_at.filter(|_| brain && sim.fight_on_the_move && m.target.is_none() && !m.blank) {
+                let half = if sim.operative_sight {
+                    crate::sim::terrorist::view_through(alert, sim.sight, if sim.weapon_zooms { sim.magnification(slot) } else { 1.0 }).0.to_degrees()
+                } else {
+                    FIELD
+                };
+                let facing = m.gunner.facing().0;
+                if now - seen_at >= LOOK_FRESH || start_look(sim, m, self.seed, facing, half, false, at, now - seen_at, true) {
+                    m.lost_at = None;
+                }
+            }
+            let stands_to_look = m.look.is_some_and(|l| l.stands && now <= l.until);
+            let held = m.target.filter(|_| may_fire && !m.takes_refuge());
             let engaged = held.is_some();
             // By the original's rules a member with a target stands and fights wherever it is
             let fight_here = engaged && (brain || pace.is_none_or(|p| p.point || d <= LEASH));
             // Told to look at a grenade, it crouches and faces it where it stands
             let looking = m.grenade_look.filter(|&(_, until)| brain && now < until).map(|(at, _)| at);
-            let stay = hold || near || straggled || fight_here || looking.is_some();
+            let stay = hold || near || straggled || fight_here || looking.is_some() || stands_to_look || m.blank;
+            if rank == 0 {
+                self.team.leader_waits = straggled && !near && !fight_here && looking.is_none();
+            }
+            // Where the follow step walks it by its own keys, and where by the route
+            let walk = match fstep {
+                Some(follow::Step::Walk { target, keys, run, press }) if !stay => Some((target, keys, run, press)),
+                _ => None,
+            };
+            let goal = match fstep {
+                Some(follow::Step::Path { goal }) => Some(goal),
+                _ => None,
+            };
             if pace.is_some_and(|p| p.moving) {
                 m.still_since = now;
             }
@@ -2172,11 +2749,18 @@ impl Squad {
             // At a spot of a step's it stands, as the original's stack does
             // With the original's team rules he takes the posture of the man in front and no other
             input.crouch = !hold && spot.is_none() && (pace.is_some_and(|p| p.crouched) || (!brain && near && pace_still && !engaged));
+            // A hold ends here and nowhere else (`Member::end_hold`)
+            let stunned = sim.held_auto && (now < sim.players[slot].stunned_until || sim.held_by_stun(crate::sim::Actor::Player(slot)));
+            if brain {
+                m.end_hold(sim, stunned);
+            }
             if let Some(h) = held.filter(|_| looking.is_none()) {
-                let mut shot = m.gunner.shoot_at(sim, slot, h.npc, h.aim);
+                // By the original's rules he fires only once his gun has come round right onto the target
+                let on_it = brain && m.gunner.aim_straight(eye, h.aim, crate::sim::original_ai::TURN_CAP);
+                let mut shot = if brain { Input::default() } else { m.gunner.shoot_at(sim, slot, h.npc, h.aim) };
                 // With a friend in the line it holds its fire, and steps aside for a clear shot
                 let blocked = friend_blocking(sim, slot, eye, h.aim);
-                if let Some(side) = blocked {
+                if let Some(side) = keep_aside(&mut m.aside, blocked, feet, now) {
                     shot.fire = false;
                     (input.right, input.left) = (side > 0.0, side <= 0.0);
                     dodging = true;
@@ -2193,16 +2777,39 @@ impl Squad {
                     let p = &sim.players[slot];
                     let across = p.aim.angle * dist;
                     let closing = (p.aim.since / (p.arms.gun().close * 0.5).max(1e-3)).min(1.0);
-                    let left = 1.0 - closing;
+                    // Held in full auto, the share left stays as it was at the pull
+                    let left2 = m.pulled.filter(|p| p.mode == crate::weapon::Mode::Auto).map_or((1.0 - closing) * (1.0 - closing), |p| p.term);
                     let zoom = if sim.weapon_zooms { sim.magnification(slot) } else { 1.0 };
                     let delay = crate::sim::original_ai::reaction_delay(crate::sim::original_ai::aim_skill(assault, sniper, zoom), alert);
                     let auto = mode.is_none_or(|g| g == crate::weapon::Mode::Auto);
-                    let gate = p.aim.started && crate::sim::original_ai::may_fire_now(across, left * left, control, now - m.on_target_since, delay, auto, m.pressed);
-                    shot.fire = blocked.is_none() && gate && m.gunner.is_aimed_at(eye, h.aim) && can_hit(sim, eye, h.aim, dist);
+                    // A full auto stops the moment he loses sight of his man, and a stunned body fires nothing
+                    // (under the rule the gun fires on in the tick the line breaks, and the man is let go in the next)
+                    let stops = sim.held_auto && (stunned || (auto && h.seen_at < now && !sim.fight_on_the_move));
+                    let gate = p.aim.started && crate::sim::original_ai::may_fire_now(across, left2, control, now - m.on_target_since, delay, auto, m.pressed);
+                    let gate = if !sim.held_auto {
+                        gate
+                    } else {
+                        use crate::weapon::Mode;
+                        match m.pulled {
+                            // Full auto stays down until the spread across at him is too wide
+                            Some(t) if t.mode == Mode::Auto => across <= crate::sim::original_ai::FIRE_DISTANCE_ERROR && p.ammo > 0 && p.reload_until.is_none(),
+                            // A burst stays down until its rounds are gone, a single shot for its one tick
+                            Some(t) => t.mode == Mode::Burst && p.arms.burst > 0,
+                            None => gate && now >= m.next_pull && now >= p.next_shot,
+                        }
+                    };
+                    // Under the rule the gate does not ask whether the shot's line is clear
+                    shot.fire = blocked.is_none() && !stops && gate && on_it && (sim.fight_on_the_move || can_hit(sim, slot, eye, h.aim, Some(crate::sim::Actor::Npc(h.npc))));
+                    if sim.held_auto && shot.fire && m.pulled.is_none() && p.ammo > 0 && p.reload_until.is_none() {
+                        let mode = mode.unwrap_or(crate::weapon::Mode::Auto);
+                        // (down till now: the end of this tick says whether it is down in it)
+                        m.pulled = Some(crate::sim::terrorist::Pull { term: left2, mode, rounds: 0, last: now - TICK, restarted: false });
+                        m.pulled_on = h.npc;
+                    }
                 } else {
                     // It fires only at what its bullet reaches, and only with the spread at the target
                     // tight, checked for every shot
-                    shot.fire = shot.fire && can_hit(sim, eye, h.aim, dist) && sim.players[slot].aim.angle * dist <= FIRE_SPREAD;
+                    shot.fire = shot.fire && can_hit(sim, slot, eye, h.aim, Some(crate::sim::Actor::Npc(h.npc))) && sim.players[slot].aim.angle * dist <= FIRE_SPREAD;
                     // A gun set to single shots or bursts fires with each pull: the trigger is let go
                     // every other tick, as a hand does
                     let pulls = mode.is_some_and(|m| m != crate::weapon::Mode::Auto);
@@ -2225,10 +2832,9 @@ impl Squad {
                     }
                 }
                 input.fire = if brain {
-                    // The team's rules of engagement: they gate the trigger, not the old "recon
+                    // The team's rules of engagement gate the fight itself (`may_fire`), not the old "recon
                     // fires when fired upon"
-                    let quiet = sim.players[slot].arms.weapon().is_some_and(|w| w.suppressed);
-                    shot.fire && crate::sim::original_ai::may_fire_roe(self.team.mode, quiet, weapons_free)
+                    shot.fire
                 } else {
                     shot.fire && (!recon || fired_upon)
                 };
@@ -2241,11 +2847,14 @@ impl Squad {
             // waits, as the member's gun would, until it is off)
             let on_ladder = sim.players[slot].ladder;
             let mut route = Route::none();
-            if !stay && on_ladder.is_none() {
+            if !stay && on_ladder.is_none() && walk.is_none() {
                 if let Some(p) = pace {
-                    let goal = p.at;
+                    let goal = goal.unwrap_or(p.at);
                     let my_turn = (self.ticks + k as u64) % up.len() as u64 == 0;
-                    route = m.route(sim, self.nav.as_deref(), goal, my_turn, now);
+                    route = match self.go_straight.filter(|_| rank == 0 && p.point && now >= m.no_direct_until) {
+                        Some(up) => m.straight_at(sim, goal, up),
+                        None => m.route(sim, self.nav.as_deref(), goal, my_turn, now),
+                    };
                 }
             } else if let Some(n) = m.nav.as_mut() {
                 m.blocked_since = None;
@@ -2273,19 +2882,21 @@ impl Squad {
             }
             let hurry = now < self.hurry_until;
             let walking = pace.is_some_and(|p| p.walking) && d <= RUN_BEYOND && !hurry;
+            let by_step = fstep.is_some();
             // The rear guard backs up toward the one ahead while close, facing the way it came
-            m.backing = !sim.smooth_turns && rank == 2 && route.direct && route.heading.is_some() && !engaged && if m.backing { d < BACK_EXIT } else { d < BACK_ENTER };
+            m.backing = !by_step && !sim.smooth_turns && rank == 2 && route.direct && route.heading.is_some() && !engaged && if m.backing { d < BACK_EXIT } else { d < BACK_ENTER };
             input.run = (!walking || m.backing) && !dodging;
-            // A leader on its plan keeps the gait its team's speed gives
-            if let (0, Some(gait), Some(_)) = (rank, gait, route.heading) {
-                if brain {
-                    let (run, crouch) = crate::sim::original_ai::gait_original(self.team.mode, self.team.speed);
-                    input.run = run && !dodging;
-                    input.crouch = crouch;
-                } else {
-                    input.run = gait == team::Gait::Run && !dodging;
-                    input.crouch = gait == team::Gait::Crouch;
+            if let Some(f) = fstep {
+                match f {
+                    follow::Step::Walk { run, .. } => input.run = run && !dodging,
+                    follow::Step::Path { .. } => input.run = !dodging,
+                    follow::Step::Stand => {}
                 }
+            }
+            // A leader on its plan keeps the gait its team's mode and speed give
+            if let (0, Some((run, crouch)), Some(_), false) = (rank, gait.filter(|_| refuge.is_none()), route.heading, by_step) {
+                input.run = run && !dodging;
+                input.crouch = crouch;
             }
 
             // At the end of a ladder its way climbs: it faces the ladder and presses use
@@ -2297,12 +2908,25 @@ impl Squad {
                 }
             } else {
                 let facing = m.gunner.facing().0;
-                let heard_look = if sim.heard_look { m.look_turn(now, eye) } else { None };
+                let heard_look = if sim.heard_look || sim.fight_on_the_move { m.look_turn(now, eye) } else { None };
+                // The way the follow step faces; with `smooth_turns` eased toward as a route's heading is
+                let walk_want = walk.map(|(_, keys, _, _)| yaw_of([keys.face[0], 0.0, keys.face[1]]));
+                let walk_yaw = walk_want.map(|want| {
+                    if !sim.smooth_turns {
+                        return want;
+                    }
+                    let cur = m.smooth.unwrap_or(facing);
+                    let eased = (cur + angle_between(cur, want) * (super::TICK / (SMOOTH_TAU + super::TICK))).rem_euclid(360.0);
+                    m.smooth = Some(eased);
+                    eased
+                });
                 let (yaw, pitch) = match (route.heading, route.look) {
                     _ if looking.is_some() => {
                         let d = sub(looking.unwrap_or(eye), eye);
                         (yaw_of(d), crate::net::bot::pitch_of(d))
                     }
+                    _ if m.blank => (facing, 0.0),
+                    _ if walk_yaw.is_some() => (walk_yaw.unwrap_or(facing), 0.0),
                     (Some(heading), _) if m.backing => (heading + 180.0, 0.0),
                     (Some(heading), _) => (heading, 0.0),
                     (None, Some(look)) if mounting.is_some() => (yaw_of(sub(look, eye)), 0.0),
@@ -2322,7 +2946,20 @@ impl Squad {
                         None => (wait_yaw(sim, self.wait_arcs, feet, rank, self.front, facing), 0.0),
                     },
                 };
+                // The follow step's keys are held once he has turned to face as it says
+                let faces = match walk_want.filter(|_| sim.smooth_turns) {
+                    Some(want) => angle_between(facing, want).abs() < WALK_TURN,
+                    None => angle_between(facing, yaw).abs() <= crate::sim::original_ai::TURN_CAP * TICK,
+                };
                 m.gunner.turn(yaw, pitch, if brain { crate::sim::original_ai::TURN_CAP } else { TURN });
+                if let (Some((target, keys, _, _)), true, true) = (walk, faces, looking.is_none()) {
+                    // Still turning (`smooth_turns`), the step's keys would take him off his way: he holds those that walk along it
+                    if walk_want.is_some_and(|want| angle_between(facing, want).abs() > crate::sim::original_ai::TURN_CAP * TICK) {
+                        walk_keys(&mut input, facing, yaw_of(sub(target, feet)));
+                    } else {
+                        (input.forward, input.back, input.right, input.left) = (keys.forward, keys.back, keys.right, keys.left);
+                    }
+                }
                 if let Some(heading) = route.heading {
                     let want = if m.backing { heading + 180.0 } else { heading };
                     // (its route's own heading when it walks by the route: the eased one lags it, and a member
@@ -2340,7 +2977,7 @@ impl Squad {
             } else if route.door.is_some_and(barred_door) {
                 m.blocked_since.get_or_insert(now);
             }
-            let picking = sim.locked_doors && sim.is_picking(slot);
+            let picking = sim.locked_doors && sim.is_picking(slot) && !engaged;
             if picking {
                 if let Some(n) = m.nav.as_mut() {
                     n.keep_door_wait(now);
@@ -2374,7 +3011,7 @@ impl Squad {
                     let (yaw, pitch) = m.gunner.facing();
                     let f = movement::forward(yaw, pitch);
                     if sim.usable_door(eye, [f[0], f[1], -f[2]]) == Some(k) {
-                        if is_locked || m.nav.as_mut().is_some_and(|n| n.press_door(k, now)) {
+                        if if is_locked { !engaged } else { m.nav.as_mut().is_some_and(|n| n.press_door(k, now)) } {
                             input.use_key = true;
                         }
                     }
@@ -2387,43 +3024,96 @@ impl Squad {
             if route.up && route.heading.is_some_and(|heading| angle_between(m.gunner.facing().0, heading).abs() < LADDER_FACE) && sim.ledge_in_front(slot) {
                 input.use_key = true;
             }
+            // On the level's own way he takes the ladder that stands across it
+            if brain && route.climb && mounting.is_none() && sim.ladder_target(slot).is_some() {
+                input.use_key = true;
+            }
             if let Some(LadderMove::Mount { index, busy, .. }) = mounting {
                 let to = sim.ladders.get(index).map(|l| yaw_of(sub(l.mid, feet)));
                 let facing = to.is_some_and(|yaw| angle_between(m.gunner.facing().0, yaw).abs() < LADDER_FACE);
-                if !busy && facing && now - m.ladder_press >= LADDER_PRESS && sim.ladder_target(slot).is_some_and(|t| t.0 == index) {
+                // A wall strip is taken whichever way he looks, as soon as it is in reach; the rest once he faces it
+                let strip = sim.ladders.get(index).is_some_and(|l| l.strip.is_some());
+                let ready = strip && !sim.players[slot].was_use || facing && (now - m.ladder_press >= LADDER_PRESS || sim.ladder_motions && !sim.players[slot].was_use);
+                if !busy && ready && sim.ladder_target(slot).is_some_and(|t| t.0 == index) {
                     input.use_key = true;
                     m.ladder_press = now;
                 }
             }
-            if let Some(on) = on_ladder {
-                // Up or down, looking where it was; no gun, no sideways, no crouching
-                input = Input { run: true, forward: on.going_up, back: !on.going_up, ..Input::default() };
+            if let Some(LadderMove::Mount { index, up, .. }) = mounting {
+                press_on_to_the_ladder(sim, slot, index, up, m.gunner.facing().0, &mut input);
             }
-            m.doing = if engaged { Doing::Fighting } else if route.heading.is_some() { Doing::Following } else { Doing::Waiting };
-            if engaged || route.heading.is_some() {
+            if let Some(on) = on_ladder {
+                // Up or down, facing the ladder from the moment he gets on, at the top as at the foot, as in the original; no gun, no sideways, no crouching
+                if let Some(l) = sim.ladders.get(on.index) {
+                    m.gunner.face_now(crate::ladder::face_yaw(l.out), 0.0);
+                }
+                // Under `ladder_motions` a team on hold leaves its man where he is on it
+                let goes = !(sim.ladder_motions && self.order == Order::Hold);
+                input = Input { run: true, forward: on.going_up && goes, back: !on.going_up && goes, ..Input::default() };
+                if gives_the_ladder_up(sim, slot, &mut m.no_room_since, now, &mut input)
+                    && let Some(nav) = m.nav.as_mut()
+                {
+                    nav.abandon(sim, now);
+                }
+            } else {
+                m.no_room_since = None;
+            }
+            // Under `Sim::fight_on_the_move` he walks at the man he fights, but from a step's spot or a sniper's post
+            // (not once he has waited out a look at where he lost one: from inside it he turns and fires)
+            let at_him = held.filter(|_| sim.fight_on_the_move && brain && !m.look.is_some_and(|l| l.stands && now <= l.until) && spot.is_none() && refuge.is_none() && looking.is_none() && on_ladder.is_none()
+                && !self.snipe_shooter(slot) && !self.scripts.iter().any(|s| s.slot == slot));
+            m.ran |= refuge.is_some();
+            let go = at_him.and_then(|h| sim.npcs.get(h.npc)).is_some_and(|n| {
+                let at = [n.pos[0], n.floor, n.pos[2]];
+                // The step goes the way he faces, which is not yet the line to his man while he turns: both need floor
+                let (sin, cos) = m.gunner.facing().0.to_radians().sin_cos();
+                let ahead = [feet[0] - sin * dist3(feet, at), at[1], feet[2] + cos * dist3(feet, at)];
+                crate::sim::fight::walks_at(dist3(feet, at), m.fol.forward) && sim.way_to_enemy(feet, at) && sim.way_to_enemy(feet, ahead)
+            });
+            if go && !dodging {
+                (input.forward, input.back, input.left, input.right) = (true, false, false, false);
+                // The team's first runs at Blitz or in recon; the others once a step has had them run
+                let first = rank == 0 && !human_leads;
+                input.run = if first { self.team.speed == crate::plan::RoeSpeed::Blitz || self.team.mode == crate::plan::RoeMode::Recon } else { m.ran };
+            }
+            let climbs = walk.is_some_and(|(_, _, _, press)| press) && sim.ledge_in_front(slot);
+            input.use_key |= climbs && !engaged;
+            let moving_by_step = walk.is_some() && !engaged;
+            m.doing = if engaged { Doing::Fighting } else if route.heading.is_some() || moving_by_step { Doing::Following } else { Doing::Waiting };
+            if engaged || route.heading.is_some() || moving_by_step {
                 m.glance = None;
             }
             let (look_yaw, look_pitch) = m.gunner.facing();
             input.set_look(look_yaw, look_pitch);
-            // Infiltrating or on recon, a member whose gun is not suppressed takes out the other if
-            // that one is and has rounds
-            if brain && matches!(self.team.mode, crate::plan::RoeMode::SilentEngage | crate::plan::RoeMode::Recon) {
-                let p = &sim.players[slot];
-                let quiet = |w: &crate::weapon::Weapon| w.suppressed;
-                if !p.arms.weapon().is_some_and(quiet) && p.throw.is_none() {
-                    let other = (p.arms.current + 1) % p.arms.held.len().max(1);
-                    if p.arms.held.len() > 1 && p.arms.held.get(other).is_some_and(|h| h.weapon.suppressed && h.ammo + h.reserve > 0) {
-                        input.gun = true;
-                    }
-                }
+            let sensor = brain && sim.gadgets.loadout_of(slot).and_then(|l| l.kind()) == Some(crate::equipment::ItemKind::HeartbeatSensor);
+            // The gun his team's rules of engagement call for
+            if brain && !sensor && sim.players[slot].throw.is_none() {
+                let silent = matches!(self.team.mode, crate::plan::RoeMode::SilentEngage | crate::plan::RoeMode::Recon);
+                input.gun |= match refuge.and_then(|r| r.gun) {
+                    Some(_) => true,
+                    None => other_gun_wanted(&sim.players[slot], silent, self.snipe_shooter(slot)),
+                };
             }
-            if brain {
-                reload_original(sim, slot, engaged, &mut input);
+            if sensor {
+                // The gun is looked after once it is back in hand
+            } else if brain {
+                reload_original(sim, slot, m.target.is_some() && refuge.is_none(), self.snipe_shooter(slot), &mut input);
             } else {
                 m.gunner.top_up(sim, slot, &mut input);
             }
             if looking.is_some() {
                 input.crouch = true;
+            }
+            if let Some(r) = refuge.filter(|r| (r.point.is_none() || r.there.is_some()) && !(engaged && sim.players[slot].ammo > 0)) {
+                input.crouch = r.crouch;
+            }
+
+            // A whole pane of glass met on his way: with a loaded gun in hand he fires the way he faces instead of walking on, and
+            // again each time his next step meets it
+            if brain && !engaged && on_ladder.is_none() && (route.heading.is_some() || moving_by_step) && pane_in_the_way(sim, slot) {
+                input.fire = true;
+                input.use_key = false;
+                (input.forward, input.back, input.left, input.right) = (false, false, false, false);
             }
 
             // Stuck: it means to move, and has not
@@ -2441,6 +3131,9 @@ impl Squad {
                 m.check = (now, feet);
                 if m.stuck == STUCK_AFTER && d > STUCK_FAR {
                     self.events.push(AiEvent::MemberStuck { t: now, slot, at: feet, secs: m.stuck as f32, put_back: false });
+                }
+                if m.stuck >= STUCK_AFTER {
+                    m.walled = Some(feet);
                 }
                 if m.stuck >= 3 {
                     m.no_direct_until = now + 3.0;
@@ -2471,8 +3164,7 @@ impl Squad {
             // Throwing a grenade, it does nothing else
             if let Some(sc) = self.scripts.iter().find(|sc| sc.slot == slot) {
                 m.gunner.face_now(sc.yaw, sc.pitch);
-                input = Input { run: true, grenade: sc.grenade, fire: sc.fire, gun: sc.gun, use_key: sc.use_key, ..Input::default() };
-                input.set_look(sc.yaw, sc.pitch);
+                input = script_input(sc, &input, gait.filter(|_| rank == 0 && refuge.is_none()), sim.players[slot].player.crouched);
             }
             // Under `fire_select` his brain presses the fire mode key until the gun is in the mode it wants
             if sim.fire_select && slot != human {
@@ -2481,17 +3173,35 @@ impl Squad {
                     (input.firemode, input.fire) = (true, false);
                 }
             }
+            if brain {
+                // What the next tick's follow step reads of this one: the keys held, a run, a use press, and the way walked
+                let f = &mut m.fol;
+                // (the run byte is set by the walk's key helpers, which run once he has turned to his way, and by the route
+                // fallback, which sets it at once)
+                let held = input.forward || input.back || input.left || input.right;
+                let ran = match walk { Some((_, _, run, _)) => run && held, None => goal.is_some() && !stay };
+                (f.forward, f.back, f.ran, f.pressed) = (input.forward, input.back, ran, input.use_key);
+                f.way = match walk {
+                    Some((target, _, _, _)) => Some(yaw_of(sub(target, feet))),
+                    _ => route.heading,
+                };
+            }
+            // The trigger of a hold stayed down only if nothing after its gate took it up (a ladder, a throw, the fire
+            // mode key)
+            if let Some(t) = m.pulled.as_mut().filter(|_| input.fire) {
+                t.last = now;
+            }
             thought.inputs[slot] = input;
         }
         if reached {
             match self.order {
                 Order::Go { point, .. } => {
                     self.order = Order::Go { point, reached: true };
-                    self.events.push(AiEvent::Order { t: now, order: "go", done: true, refused: false, why: String::new() });
+                    self.say_done(now, "go", point);
                 }
                 Order::Stack { door, point, .. } => {
                     self.order = Order::Stack { door, point, reached: true };
-                    self.events.push(AiEvent::Order { t: now, order: "stack", done: true, refused: false, why: String::new() });
+                    self.say_done(now, "stack", point);
                 }
                 _ => {}
             }
@@ -2506,13 +3216,189 @@ impl Squad {
     /// takeovers and the plan's steps of this tick have had their say.
     fn publish_escort(&self, sim: &mut Sim, human: usize) {
         sim.escort_known = true;
+        let own = (!self.observing).then_some(human);
+        sim.pace_played = own.into_iter().chain(self.others.iter().filter_map(|t| t.led)).collect();
         sim.escort_teams = self.teams().enumerate().map(|(n, t)| {
-            let lead = (n == 0 && !self.observing).then_some(human);
+            let lead = if n == 0 { own } else { t.led };
             crate::sim::rules::EscortTeam { number: t.team.number, escort: t.team.mode == crate::plan::RoeMode::Escort, members: lead.into_iter().chain(t.members.iter().map(|m| m.slot)).collect() }
         }).collect();
     }
 
+    /// The squad of a game several play: no team is its own, and each of the others may have a player who leads it
+    /// par+: splitscreen
+    pub fn for_players(nav: Option<Navigation>) -> Squad {
+        let mut squad = Squad::new(nav);
+        squad.observing = true;
+        squad.team.number = u32::MAX;
+        squad
+    }
+
+    /// The player in `slot` leads team `number`, which follows him. False without such a team
+    pub fn lead(&mut self, sim: &mut Sim, number: u32, slot: usize) -> bool {
+        let Some(t) = self.others.iter_mut().find(|t| t.team.number == number && t.led.is_none()) else { return false };
+        t.set_follow(true);
+        t.order = Order::Follow;
+        t.selected.clear();
+        t.be_led(sim, slot);
+        true
+    }
+
+    /// The player in `slot` is this team's leader from now on, whatever it does
+    fn be_led(&mut self, sim: &mut Sim, slot: usize) {
+        self.members.retain(|m| m.slot != slot);
+        self.selected.retain(|&s| s != slot);
+        self.led = Some(slot);
+        if self.order == Order::Follow {
+            self.front = dequantize(sim.players[slot].look.0);
+        }
+        sim.make_own(usize::MAX, slot);
+        sim.players[slot].cover_held = None;
+    }
+
+    /// The man its player leads this team with is the AI's again, last in the file
+    fn be_left(&mut self, sim: &mut Sim) {
+        let Some(slot) = self.led.take() else { return };
+        let man = Member::new(slot, self.nav.as_deref(), sim.time, dequantize(sim.players[slot].look.0));
+        self.members.push(man);
+        sim.make_own(slot, usize::MAX);
+    }
+
+    /// The team the player in `slot` leads
+    pub fn led_by(&self, slot: usize) -> Option<u32> {
+        self.others.iter().find(|t| t.led == Some(slot)).map(|t| t.team.number)
+    }
+
+    /// An order from the player in `slot`, to the team he leads (a go code and a search by scope reach every team they name)
+    pub fn command_by(&mut self, sim: &mut Sim, slot: usize, command: Command, aim: Option<(f32, f32)>, tap: Option<TapKind>) -> &'static str {
+        let Some(own) = self.led_by(slot) else { return "none" };
+        let of = |scope| if scope == SearchScope::Own { SearchScope::Team(own) } else { scope };
+        let command = match command {
+            Command::TeamsSearch(scope, careful) => Command::TeamsSearch(of(scope), careful),
+            Command::TeamsSearchStop(scope) => Command::TeamsSearchStop(of(scope)),
+            other => other,
+        };
+        self.asking = Some(slot);
+        let text = self.command_aimed(sim, slot, command, aim, tap);
+        self.asking = None;
+        // Its word is his team's alone, and what is said to it is for him
+        if let Some(t) = self.others.iter_mut().find(|t| t.led == Some(slot)) {
+            t.caption = self.caption.take().or(t.caption.take());
+            t.order_message = self.order_message.take().or(t.order_message.take());
+        }
+        self.told.extend(std::mem::take(&mut self.said).into_iter().map(|s| (slot, s)));
+        text
+    }
+
+    /// What the players who lead a team hear on the radio by `now`, and who does: the answers to his own orders, and the calls of
+    /// his own team's men
+    pub fn take_told(&mut self, now: f32) -> Vec<(usize, Said)> {
+        for s in std::mem::take(&mut self.said) {
+            if let Some(slot) = self.others.iter().find(|t| t.has(s.speaker)).and_then(|t| t.led) {
+                self.told.push((slot, s));
+            }
+        }
+        for t in &mut self.others {
+            // The room calls wait for a quiet radio, which is the player's own
+            let calls = std::mem::take(&mut t.team.room_calls);
+            if let Some(slot) = t.led {
+                self.told.extend(calls.into_iter().map(|s| (slot, Said { idle: true, ..s })));
+            }
+        }
+        let (due, later) = std::mem::take(&mut self.told).into_iter().partition(|(_, s)| s.due <= now);
+        self.told = later;
+        due
+    }
+
+    /// Whether the player in `slot` is down with no man left to go on as
+    pub fn left_out(&self, sim: &Sim, slot: usize) -> bool {
+        self.led_by(slot).is_some() && !alive(sim, slot) && sim.may_leave(slot) && self.next_man(sim, slot).is_none()
+    }
+
+    /// The player in `slot` has fallen and goes on as another man: who, if there is one
+    ///
+    /// The next living man of his team's file; with none left, the first man up of the first team, by number, that no player leads.
+    pub fn go_on(&mut self, sim: &mut Sim, slot: usize) -> Option<usize> {
+        let (from, at, to) = self.next_man(sim, slot)?;
+        // As on any takeover, nothing of the team's search goes with the player
+        self.others[at].end_search(sim, "takeover");
+        let number = self.others[at].team.number;
+        if from == at {
+            // His own team carries on with what he had it do
+            self.others[at].be_left(sim);
+            self.others[at].be_led(sim, to);
+        } else {
+            self.hand_back(sim, from);
+            self.lead(sim, number, to);
+        }
+        self.events.push(AiEvent::Takeover { t: sim.time, from: slot, to, why: "death", team: number });
+        sim.players[to].message = (self.caption(sim, to), sim.time + CAPTION);
+        Some(to)
+    }
+
+    /// The team of the player in `slot`, who is down, and whom he would go on as: his team and him
+    fn next_man(&self, sim: &Sim, slot: usize) -> Option<(usize, usize, usize)> {
+        if ended(sim) || alive(sim, slot) || !sim.may_leave(slot) {
+            return None;
+        }
+        let from = self.others.iter().position(|t| t.led == Some(slot))?;
+        let up = |t: &Squad| t.members.iter().map(|m| m.slot).find(|&s| alive(sim, s));
+        if let Some(to) = up(&self.others[from]) {
+            return Some((from, from, to));
+        }
+        let (at, to) = self.others.iter().enumerate().filter(|(_, t)| t.led.is_none()).filter_map(|(k, t)| Some((k, up(t)?))).min_by_key(|&(k, _)| self.others[k].team.number)?;
+        Some((from, at, to))
+    }
+
+    /// The name of the man the player in `slot`, who is down, would go on as
+    pub fn goes_on_as(&self, sim: &Sim, slot: usize) -> Option<String> {
+        self.next_man(sim, slot).map(|(_, _, to)| self.name_of(to))
+    }
+
+    /// The man in `slot`, whose player never came, goes at the head of team `number`
+    pub fn join_ahead(&mut self, sim: &Sim, number: u32, slot: usize) {
+        if let Some(t) = self.others.iter_mut().find(|t| t.team.number == number) {
+            t.take_in(sim, slot);
+            t.members.rotate_right(1);
+        }
+    }
+
+    /// The man of the player who leads team `k` is the AI's, last in the team's file, and the team runs its plan
+    fn hand_back(&mut self, sim: &mut Sim, k: usize) {
+        let t = &mut self.others[k];
+        t.be_left(sim);
+        t.set_follow(false);
+        t.selected.clear();
+        // What he had it wait for or hold ends with him; a search goes on to its end
+        if t.team.search.is_none() {
+            t.cancel_orders();
+            t.order = Order::Follow;
+        }
+    }
+
+    /// The player in `slot` has left the game: his team goes on under the AI, the man he played with it
+    pub fn leave(&mut self, sim: &mut Sim, slot: usize) {
+        if let Some(k) = self.others.iter().position(|t| t.led == Some(slot)) {
+            self.hand_back(sim, k);
+        }
+    }
+
+    fn put_led_inputs(&self, inputs: &mut [Input]) {
+        for (slot, i) in &self.led_inputs {
+            if let Some(input) = inputs.get_mut(*slot).filter(|_| self.led_by(*slot).is_some()) {
+                *input = *i;
+            }
+        }
+    }
+
+    /// A tick of a game several play, each with what he does. One who leads no team stands still
+    pub fn tick_led(&mut self, sim: &mut Sim, inputs: &[(usize, Input)]) -> Vec<Event> {
+        self.led_inputs = inputs.to_vec();
+        let viewer = self.others.iter().find_map(|t| t.led).unwrap_or(self.viewer);
+        self.tick(sim, viewer, Input::default())
+    }
+
     pub fn tick(&mut self, sim: &mut Sim, human: usize, human_input: Input) -> Vec<Event> {
+        sim.meant.clear();
         // How every team stands as the game's first tick begins, before anyone moves
         let files = std::iter::once(&mut self.start_file).chain(self.others.iter_mut().map(|t| &mut t.start_file));
         for file in files.flatten().filter(|f| f.seen.is_empty()) {
@@ -2523,7 +3409,7 @@ impl Squad {
             if let Some(t) = &mut self.thinking {
                 *t = std::time::Duration::ZERO;
             }
-            return sim.tick(&[], TICK);
+            return sim.tick_seats(&[], TICK);
         }
         // The cheat word that turns the brains off: the teammates do nothing, and the man played
         // plays on
@@ -2532,9 +3418,11 @@ impl Squad {
             if let Some(input) = inputs.get_mut(human).filter(|_| !self.observing) {
                 *input = human_input;
             }
+            self.put_led_inputs(&mut inputs);
             self.publish_escort(sim, human);
-            return sim.tick(&inputs, TICK);
+            return sim.tick_seats(&inputs, TICK);
         }
+        self.note_known(sim, human);
         // The decisions are timed in two spans, either side of the game's tick and the sightings' logging
         let clock = self.thinking.is_some().then(std::time::Instant::now);
         let told = self.events.len();
@@ -2562,19 +3450,22 @@ impl Squad {
                 t.sightings.get_or_insert_with(SightingStore::new);
             }
         }
+        self.finish_late(sim);
         // The teams' searches, before the plans run: what each has seen or walked, and its next
         // order. The mission's memory is only there once a search was ordered.
+        // A search a plan started needs the memory too
+        if self.teams().any(|t| t.team.search.as_ref().is_some_and(|s| s.from_plan())) {
+            self.keep_sweep(sim);
+        }
         if let Some(mut sweep) = self.sweep.take() {
             sweep.begin_tick();
             // A team whose search has ended holds no sector and no doorway
             let searching: Vec<u32> = self.teams().filter(|t| t.team.search.is_some()).map(|t| t.team.number).collect();
             sweep.keep_only(&searching);
-            if !self.observing {
-                self.mark_walked(sim, human, &mut sweep);
-            }
+            self.mark_walked(sim, (!self.observing).then_some(human), &mut sweep);
             self.run_search(sim, (!self.observing).then_some(human), &mut sweep);
             for t in &mut self.others {
-                t.run_search(sim, None, &mut sweep);
+                t.run_search(sim, t.led, &mut sweep);
             }
             self.sweep = Some(sweep);
             // What the searches have for the player: every team's message of this tick, every team's
@@ -2585,7 +3476,7 @@ impl Squad {
                 p.message = (told.join(" / "), sim.time + CAPTION);
             }
             let now = sim.time;
-            for t in &mut self.others {
+            for t in self.others.iter_mut().filter(|t| t.led.is_none()) {
                 if let Some((word, until)) = t.caption.take() {
                     self.caption = Some(match self.caption.take().filter(|(_, u)| *u >= now + ORDER_SHOWN - 1e-3) {
                         Some((mine, _)) => (format!("{mine} / {word}"), until),
@@ -2603,31 +3494,61 @@ impl Squad {
         }
         // Watching, no team is the player's: the stand-in thinks as the other teams do
         let player = (!self.observing).then_some(human);
+        if sim.original_brain {
+            self.hold_sensors(sim, player);
+        }
+        self.judge_waits(sim, player);
         self.run_team(sim, player, codes);
         self.viewer = human;
         let radio_team = self.heard_room_team();
         let mut thought = self.think(sim, player.unwrap_or(usize::MAX));
-        self.room_clear_calls(sim, player.is_none());
-        if self.team.number != radio_team {
-            self.team.room_calls.clear();
+        self.tell_sent(sim);
+        for m in &self.members {
+            sim.players[m.slot].cover_held = m.refuge.and_then(|r| r.point);
         }
+        self.room_clear_calls(sim, player.is_none());
         // The other teams run their plans, and each gives its members' inputs
         for t in &mut self.others {
-            t.viewer = human;
+            t.viewer = t.led.unwrap_or(human);
+            t.go_codes = codes;
             t.snipers_hold = self.snipers_hold;
-            t.run_team(sim, None, codes);
-            let mine = t.think(sim, usize::MAX);
-            t.room_clear_calls(sim, true);
-            if t.team.number != radio_team {
-                t.team.room_calls.clear();
+            if sim.original_brain {
+                t.hold_sensors(sim, t.led);
             }
+            t.run_team(sim, t.led, codes);
+            let called_off = t.called_off.take();
+            if let (Some(why), Some(p)) = (&called_off, t.led.and_then(|s| sim.players.get_mut(s))) {
+                p.message = (why.clone(), sim.time + CAPTION);
+            } else if let Some(why) = called_off {
+                // Another team's is told by its name
+                let who = search_run::scope_name(SearchScope::Team(t.team.number)).unwrap_or_default();
+                team::also_tell(&mut self.called_off, format!("{who}: {why}"));
+            }
+            let mine = t.think(sim, t.led.unwrap_or(usize::MAX));
+            t.room_clear_calls(sim, t.led.is_none());
+            t.tell_sent(sim);
             for m in &t.members {
                 thought.inputs[m.slot] = mine.inputs[m.slot];
+                sim.players[m.slot].cover_held = m.refuge.and_then(|r| r.point);
             }
             thought.moves.extend(mine.moves);
+            thought.free.extend(mine.free);
+            thought.follows.extend(mine.follows);
             thought.door_aims.extend(mine.door_aims);
             self.events.append(&mut t.events);
+            // "Make way" and "can't do that" are for the speaker's own team
+            if t.led.is_none() && t.team.number != radio_team {
+                t.said.retain(|s| s.line != Line::Cant && voice::kind_of("mkwy").map(Line::Kind) != Some(s.line));
+            }
             self.said.append(&mut t.said);
+        }
+        // par+: rainbow_ai. Why an order came to nothing, on the message line; watching shows it too
+        if let (Some(why), Some(p)) = (self.called_off.take(), sim.players.get_mut(human)) {
+            p.message = (why, sim.time + CAPTION);
+        }
+        for (slot, p) in sim.players.iter_mut().enumerate() {
+            p.pace.free = thought.free.contains(&slot);
+            p.pace.follows = thought.follows.contains(&slot);
         }
         for (slot, spot) in std::mem::take(&mut thought.moves) {
             self.relocated += 1;
@@ -2640,6 +3561,7 @@ impl Squad {
         if let Some(input) = thought.inputs.get_mut(human).filter(|_| !self.observing) {
             *input = human_input;
         }
+        self.put_led_inputs(&mut thought.inputs);
         #[cfg(test)]
         {
             self.inputs = thought.inputs.clone();
@@ -2654,7 +3576,7 @@ impl Squad {
             for sq in std::iter::once(&*self).chain(self.others.iter()) {
                 for m in &sq.members {
                     if self.observing || m.slot != human {
-                        ai_zooms.push((m.slot, sq.snipe_raised(m.slot)));
+                        ai_zooms.push((m.slot, sq.snipe_raised(m.slot) || sq.held_under_fire(m.slot)));
                     }
                 }
             }
@@ -2687,8 +3609,8 @@ impl Squad {
                     }
                 }
             }
-            if !self.observing {
-                if let Some(p) = sim.players.get_mut(human) {
+            for slot in (!self.observing).then_some(human).into_iter().chain(self.others.iter().filter_map(|t| t.led)) {
+                if let Some(p) = sim.players.get_mut(slot) {
                     set(p, None);
                 }
             }
@@ -2702,13 +3624,19 @@ impl Squad {
                 }
             }
         }
+        // Which men an elite team plays, whose guns are handled their own way (set with the marks below)
+        for p in &mut sim.players {
+            p.elite_played = false;
+        }
         // The man the player plays has none of the marks of an AI's: they would stay on one taken over.
         // While the player watches, he is among the members below and gets them back.
-        if let Some(p) = sim.players.get_mut(human) {
-            (p.flash_proof, p.passes_friends, p.spares_friends, p.ai_played) = (false, false, false, false);
+        for slot in std::iter::once(human).chain(self.others.iter().filter_map(|t| t.led)) {
+            let Some(p) = sim.players.get_mut(slot) else { continue };
+            (p.flash_proof, p.passes_friends, p.spares_friends, p.ai_played, p.elite_played, p.aim_target) = (false, false, false, false, false, false);
             // The most senior man for passing people (`Sim::human_collision`); while watching, a member below
             p.people.rank = crate::sim::people::PLAYER_RANK;
         }
+        sim.mates_walk_through = self.walk_through;
         // An elite team keeps its operatives unstunned by a flash, unless its `stun` part is left out
         for (t, sq) in std::iter::once(&*self).chain(self.others.iter()).enumerate() {
             let proof = sq.ai == RainbowAi::Elite && sq.switches.stun;
@@ -2719,13 +3647,15 @@ impl Squad {
             let spares = passes && !(sim.gun_handling && sim.friendly_fire);
             // Each man's seniority in his team (`Sim::human_collision`): the man the player plays goes first,
             // then the members by their place in the file
-            let ahead = u32::from(t == 0 && !self.observing);
+            let ahead = u32::from(if t == 0 { !self.observing } else { sq.led.is_some() });
             for (k, m) in sq.members.iter().enumerate() {
                 if let Some(p) = sim.players.get_mut(m.slot) {
                     p.flash_proof = proof;
                     p.passes_friends = passes;
                     p.spares_friends = spares;
                     p.ai_played = true;
+                    p.elite_played = sq.ai == RainbowAi::Elite;
+                    p.aim_target = m.target.is_some();
                     p.people.rank = crate::sim::people::RAINBOW_RANK_BASE + ahead + k as u32;
                 }
             }
@@ -2738,7 +3668,13 @@ impl Squad {
         }
         let before = clock.map(|c| c.elapsed());
         self.publish_escort(sim, human);
-        events.extend(sim.tick(&thought.inputs, TICK));
+        // Whom each member means to hit, for the record of the tick's rounds
+        if sim.keeping() {
+            sim.meant = self.teams().flat_map(|s| s.members.iter()).filter_map(|m| m.target.map(|t| (m.slot, t.npc, m.part))).collect();
+        }
+        events.extend(sim.tick_seats(&thought.inputs, TICK));
+        // par+: rainbow_ai. A man who fell this tick says nothing
+        self.said.retain(|s| s.line != Line::Cant || alive(sim, s.speaker));
         // The men's yields and collision-offs of the tick go to the event log with the teams' own events
         self.events.append(&mut sim.people_events);
         // Stamped with the tick the game has just played, as the terrorists' own are
@@ -2758,24 +3694,26 @@ impl Squad {
             }
             upkeep += t.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         }
+        let shots = std::cell::OnceCell::new();
         if self.ai == RainbowAi::Elite {
-            self.elite_after_tick(sim, human, &events);
+            self.elite_after_tick(sim, human, &events, &shots);
         } else {
             self.hear(sim, human, &events);
         }
         for t in &mut self.others {
             if t.ai == RainbowAi::Elite {
-                t.elite_after_tick(sim, usize::MAX, &events);
+                t.elite_after_tick(sim, t.led.unwrap_or(usize::MAX), &events, &shots);
             } else {
-                t.hear(sim, usize::MAX, &events);
+                t.hear(sim, t.led.unwrap_or(usize::MAX), &events);
             }
         }
+        self.waits_hear(sim, (!self.observing).then_some(human), &events);
         // Who was shot at or fell, the records aged, the teams' radio, and what changed told
         if keep {
             let t = self.thinking.is_some().then(std::time::Instant::now);
             self.sense_hits(sim, human, &events);
             for team in &mut self.others {
-                team.sense_hits(sim, usize::MAX, &events);
+                team.sense_hits(sim, team.led.unwrap_or(usize::MAX), &events);
             }
             self.keep_records(sim);
             upkeep += t.map_or(std::time::Duration::ZERO, |t| t.elapsed());
@@ -2850,7 +3788,7 @@ impl Squad {
     }
 
     fn switch_team_because(&mut self, sim: &mut Sim, human: usize, dir: i32, why: &'static str) -> Option<usize> {
-        if ended(sim) {
+        if ended(sim) || (sim.rainbow_deaths && !alive(sim, human) && !sim.may_leave(human)) {
             return None;
         }
         let mut numbers: Vec<u32> = self.teams().map(|t| t.team.number).collect();
@@ -2904,12 +3842,9 @@ impl Squad {
     /// the AI, the operative he had at its head, and no team is his; who is watched comes back (that
     /// same operative). Watching ends: the player takes the leader of the team watched (`human` is
     /// the operative watched), else of the first team, by number, with someone up; that team keeps
-    /// to him again, and who he is now comes back. Nothing when the mission is over, or with no one
-    /// up to watch or take.
+    /// to him again, and who he is now comes back. Works after the mission's end too. Nothing with no
+    /// one up to watch or take.
     pub fn observe(&mut self, sim: &mut Sim, human: usize) -> Option<usize> {
-        if ended(sim) {
-            return None;
-        }
         if !self.observing {
             if !alive(sim, human) {
                 return None;
@@ -2928,7 +3863,7 @@ impl Squad {
             let number = mine.team.number;
             self.others.push(mine);
             self.observing = true;
-            self.observer_radio = Some(number);
+            self.viewer = human;
             self.selected.clear();
             self.note_team_number(sim, number, "Observe", "on", String::new());
             sim.make_own(human, usize::MAX);
@@ -2948,7 +3883,6 @@ impl Squad {
         let mut team = self.others.remove(at);
         self.swap_team(&mut team);
         self.observing = false;
-        self.observer_radio = None;
         self.set_follow(true);
         self.order = if self.order == Order::Hold { Order::Hold } else { Order::Follow };
         self.front = dequantize(sim.players[to].look.0);
@@ -2956,6 +3890,16 @@ impl Squad {
         self.events.push(AiEvent::Takeover { t: sim.time, from: human, to, why: "observer", team: self.team.number });
         sim.make_own(to, to);
         sim.players[to].message = (self.caption(sim, to), sim.time + CAPTION);
+        Some(to)
+    }
+
+    /// The observer key's watching as a mission's start (WATCH MODE): the man viewed is the leader of the
+    /// first team, by number, with someone up, whoever's team the plan made the player's.
+    pub fn watch_from_start(&mut self, sim: &mut Sim, human: usize) -> Option<usize> {
+        self.observe(sim, human)?;
+        let first = self.others.iter().filter(|t| t.members.iter().any(|m| alive(sim, m.slot))).min_by_key(|t| t.team.number)?;
+        let to = first.members.iter().map(|m| m.slot).find(|&s| alive(sim, s))?;
+        self.viewer = to;
         Some(to)
     }
 
@@ -2976,10 +3920,32 @@ impl Squad {
         teams.get(next)?.members.iter().map(|m| m.slot).find(|&s| alive(sim, s))
     }
 
+    /// Who the view goes to from the man `watched`, who is down, while watching: `death_view::WATCH_ON_SECONDS` after he went
+    /// down the next of his team who is up, round its end, else the leader of the next team with someone up. None before
+    /// that, while he stands, with no one up, or by an older scene's rules. No one's control changes.
+    pub fn watch_on(&self, sim: &Sim, watched: usize) -> Option<usize> {
+        if !self.observing || !sim.rainbow_deaths || sim.down_for(watched)? <= crate::death_view::WATCH_ON_SECONDS {
+            return None;
+        }
+        let his = self.others.iter().find(|t| t.members.iter().any(|m| m.slot == watched))?;
+        // From his own place in the file on, and round its end
+        let team: Vec<usize> = his.members.iter().map(|m| m.slot).collect();
+        let place = team.iter().position(|&s| s == watched)?;
+        team[place + 1..].iter().chain(&team[..place]).copied().find(|&s| alive(sim, s)).or_else(|| {
+            let mut teams: Vec<&Squad> = self.others.iter().filter(|t| t.members.iter().any(|m| alive(sim, m.slot))).collect();
+            teams.sort_by_key(|t| t.team.number);
+            let next = teams.iter().find(|t| t.team.number > his.team.number).or(teams.first())?;
+            next.members.iter().map(|m| m.slot).find(|&s| alive(sim, s))
+        })
+    }
+
     /// Trade what makes a team one, its operatives, order and plan, with another squad's
     fn swap_team(&mut self, other: &mut Squad) {
+        self.drop_asks();
+        other.drop_asks();
         std::mem::swap(&mut self.members, &mut other.members);
         std::mem::swap(&mut self.order, &mut other.order);
+        std::mem::swap(&mut self.done_said, &mut other.done_said);
         std::mem::swap(&mut self.front, &mut other.front);
         std::mem::swap(&mut self.hurry_until, &mut other.hurry_until);
         std::mem::swap(&mut self.team, &mut other.team);
@@ -3086,12 +4052,13 @@ impl Squad {
         let stats_of = |slot: usize| self.stats.iter().find(|(s, _)| *s == slot).map_or_else(crate::sim::brain::skill::Stats::default, |(_, s)| *s);
         for (k, sq) in std::iter::once(self).chain(self.others.iter()).enumerate() {
             let alert = sim.original_brain.then_some(sq.watch.alert);
-            let leader = if k == 0 { Some(human) } else { sq.up(sim).first().copied() };
+            let leader = if k == 0 { Some(human) } else { sq.led.or_else(|| sq.up(sim).first().copied()) };
             let leadership = leader.map_or_else(crate::sim::brain::skill::Stats::default, stats_of).leadership;
-            let slots = sq.members.iter().map(|m| m.slot).chain((k == 0).then_some(human));
+            let slots = sq.members.iter().map(|m| m.slot).chain(if k == 0 { Some(human) } else { sq.led });
             for slot in slots {
                 let st = stats_of(slot);
                 if let Some(p) = sim.players.get_mut(slot) {
+                    p.female = self.sex_of(slot) == Sex::Female;
                     p.operative = Some(crate::sim::original_ai::Operative { stealth: st.stealth, self_control: st.self_control, team: sq.team.number, alert, leadership });
                 }
             }
@@ -3131,7 +4098,7 @@ impl Squad {
                 let team = &self.team;
                 for m in self.members.iter_mut().filter(|m| alive(sim, m.slot) && flat(sim.players[m.slot].player.pos, at) < HEARING) {
                     let (clearing, facing) = (Squad::clearing_off_slot(team, sim, m.slot), m.gunner.facing().0);
-                    start_look(sim, m, self.seed, facing, FIELD, clearing, at, 0.0);
+                    start_look(sim, m, self.seed, facing, FIELD, clearing, at, 0.0, false);
                     if self.sensing && !friendly {
                         heard.push((m.slot, at));
                     }
@@ -3172,20 +4139,130 @@ impl Squad {
 }
 
 impl Member {
+    /// It walks straight at `goal`, over the ledge that crosses the way (`up`), whatever route it was on
+    fn straight_at(&mut self, sim: &Sim, goal: V3, up: bool) -> Route {
+        if let (Some(n), Some(_)) = (self.nav.as_mut(), self.pursuit) {
+            n.interrupt();
+        }
+        self.pursuit = None;
+        self.blocked_since = None;
+        let route = Route { heading: Some(yaw_of(sub(goal, sim.players[self.slot].player.pos))), look: None, door: None, direct: true, up, climb: false };
+        self.round_vehicle(sim, goal, route)
+    }
+
+    /// Asks the level's file for a way to `goal`
+    fn find_level_way(&mut self, sim: &Sim, goal: V3, now: f32) {
+        let feet = sim.players[self.slot].player.pos;
+        self.way = sim.sht.as_ref().and_then(|sht| area_path::find(sht, feet, goal))
+            .map(|points| LevelWay { points: points.into(), goal, until: now + LEVEL_WAY_LASTS });
+        self.lost = sim.sht.is_some() && self.way.is_none();
+    }
+
+    /// The heading back to the walk grid for a man it cannot take on where he stands (nearer a wall than its places keep),
+    /// with no way by the level's file either: the nearest place of it he can walk straight to. Only his own case looks
+    fn back_onto_grid(&mut self, sim: &Sim, nav: &Navigation, now: f32) -> Option<f32> {
+        if !self.lost {
+            return None;
+        }
+        let feet = sim.players[self.slot].player.pos;
+        if self.onto.is_none_or(|(at, until)| now >= until || at.is_some_and(|at| flat(at, feet) < BACK_THERE)) {
+            self.onto = None;
+            let rooms = sim.standing_rooms(feet, None).0;
+            if nav.grid.attached(&sim.world, feet, &rooms) {
+                return None;
+            }
+            let up = sim.world.params().step_up;
+            let mut near: Vec<(f32, V3)> = nav.grid.points().map(|(_, at, _)| (flat(at, feet), at)).filter(|&(d, at)| (BACK_THERE..=BACK_REACH).contains(&d) && (at[1] - feet[1]).abs() <= up).collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let walks = |at: V3| direct_clear(sim, feet, at) && sim.sht.as_ref().is_none_or(|sht| crate::sim::sweep::push(sht, feet, at, crate::sim::sweep::RADIUS, sim.world.params().height).is_none());
+            self.onto = Some((near.into_iter().map(|n| n.1).find(|&at| walks(at)), now + BACK_LASTS));
+        }
+        self.onto.and_then(|(at, _)| at).map(|at| yaw_of(sub(at, feet)))
+    }
+
+    /// The next step of its way by the level's file, while it has one that still goes to `goal`. The pause in going straight
+    /// there after it got stuck (`no_direct_until`) is no reason to drop it: it is then the way round
+    fn by_level_way(&mut self, sim: &Sim, goal: V3, now: f32) -> Option<Route> {
+        let p = &sim.players[self.slot];
+        let feet = p.player.pos;
+        let way = self.way.as_mut()?;
+        if now >= way.until || flat(way.goal, goal) >= PURSUIT_MOVED || (way.goal[1] - goal[1]).abs() >= 100.0 {
+            self.way = None;
+            return None;
+        }
+        while way.points.front().is_some_and(|&at| flat(at, feet) <= team::LEG_NEAR && (at[1] - feet[1]).abs() < 100.0) {
+            way.points.pop_front();
+        }
+        let Some(&at) = way.points.front() else {
+            self.way = None;
+            return None;
+        };
+        self.blocked_since = None;
+        let door = p.door_met.filter(|&k| team::door_is_shut(sim, k));
+        let straight = team::leg_way(sim, feet, at);
+        Some(Route { heading: Some(yaw_of(sub(at, feet))), look: None, door, direct: true, up: straight == Some(true), climb: straight.is_none() })
+    }
+
     /// Where it walks this tick to get to `goal`: straight there when that is clear, else by
     /// the route the navigator finds (it asks for one when it is this member's turn, so that
     /// the searches of the squad do not all come in one tick)
     fn route(&mut self, sim: &Sim, nav: Option<&Navigation>, goal: V3, my_turn: bool, now: f32) -> Route {
+        let route = self.route_clear(sim, nav, goal, my_turn, now);
+        self.round_vehicle(sim, goal, route)
+    }
+
+    /// Round a vehicle it ran into, by its corners
+    fn round_vehicle(&mut self, sim: &Sim, goal: V3, mut route: Route) -> Route {
+        let p = &sim.players[self.slot];
+        let feet = p.player.pos;
+        // The way round was for another goal: he goes straight for this one until he meets it again
+        if flat(goal, self.round_for) > NEW_GOAL {
+            self.round.clear();
+        }
+        if let Some(car) = p.vehicle_met.filter(|_| self.round.is_empty() && p.door_met.is_none()) {
+            self.round_for = goal;
+            self.round = super::vehicle::corners_round(&sim.world.blockers, sim.sht.as_ref(), car, feet, goal);
+        }
+        while self.round.first().is_some_and(|&c| flat(c, feet) <= team::LEG_NEAR) {
+            self.round.remove(0);
+        }
+        if let Some(&corner) = self.round.first().filter(|_| route.heading.is_some()) {
+            route.heading = Some(yaw_of(sub(corner, feet)));
+        }
+        route
+    }
+
+    fn route_clear(&mut self, sim: &Sim, nav: Option<&Navigation>, goal: V3, my_turn: bool, now: f32) -> Route {
         let feet = sim.players[self.slot].player.pos;
-        let straight = Route { heading: Some(yaw_of(sub(goal, feet))), look: None, door: None, direct: true, up: false };
-        if now >= self.no_direct_until && direct_clear(sim, feet, goal) {
+        let straight = Route { heading: Some(yaw_of(sub(goal, feet))), look: None, door: None, direct: true, up: false, climb: false };
+        // (so near the goal the route finder calls it reached and gives no way: nothing but the straight one takes him there)
+        let last_steps = flat(feet, goal) < crate::net::tactics::ARRIVE;
+        // par+: rainbow_ai
+        // A straight way, or the level file's, never takes him through a doorway he keeps off
+        let shut = self.keep_off.iter().any(|d| crosses(d, feet, goal));
+        if !shut && (now >= self.no_direct_until || last_steps) && direct_clear(sim, feet, goal) {
             if let (Some(n), Some(_)) = (self.nav.as_mut(), self.pursuit) {
                 n.interrupt();
             }
             self.pursuit = None;
+            self.way = None;
             return straight;
         }
-        let (Some(map), Some(n)) = (nav, self.nav.as_mut()) else { return Route { direct: false, up: goal[1] - feet[1] > sim.world.params().step_up, ..straight } };
+        if !shut && let Some(route) = self.by_level_way(sim, goal, now) {
+            return route;
+        }
+        // A follower with no way to the point steps on as he faces and leaves that point for the next one, looking for a way
+        // each tick
+        if self.lost && self.on_follow && now < self.path_wait {
+            self.find_level_way(sim, goal, now);
+            if let Some(route) = self.by_level_way(sim, goal, now) {
+                return route;
+            }
+            self.fol.trail.points.pop_front();
+            self.fol.routed = None;
+            return Route { heading: Some(self.gunner.facing().0), look: None, door: None, direct: true, up: false, climb: false };
+        }
+        let (Some(map), Some(n)) = (nav, self.nav.as_mut()) else { return if shut { Route::none() } else { Route { direct: false, up: goal[1] - feet[1] > sim.world.params().step_up, ..straight } } };
         if now < self.path_wait {
             // Waiting for a new way, it goes on along the last one for a moment rather than stand
             if let (true, Some((at, heading))) = (sim.smooth_turns, self.last_way) {
@@ -3207,21 +4284,48 @@ impl Member {
         match n.steer(map, sim, self.slot, &Frame::default(), now, self.slot, Some(want)) {
             // Up a ledge only where the grid has a way up one at the feet: on stairs every way up
             // is a walk, however far up the next point is
-            Some(s) => Route { heading: s.toward.map(|t| yaw_of(sub(t, feet))), look: Some(s.look), door: s.use_door, direct: false, up: s.toward.is_some_and(|t| t[1] - feet[1] > sim.world.params().step_up) && map.grid.ledge_way_near(feet) },
+            Some(s) => Route { heading: s.toward.map(|t| yaw_of(sub(t, feet))), look: Some(s.look), door: s.use_door, direct: false, up: s.toward.is_some_and(|t| t[1] - feet[1] > sim.world.params().step_up) && map.grid.ledge_way_near(feet), climb: false },
             None => {
                 // Where it was going, or no way found: either way a new route comes next
                 if n.reason != Reason::DestinationReached {
                     self.path_wait = now + 1.0;
                 }
-                if n.reason == Reason::NoRoute {
-                    self.blocked_since.get_or_insert(now);
+                let no_route = n.reason == Reason::NoRoute;
+                let mut look = false;
+                // The grid has no way, or no place at his feet or at the goal: the level's own file may have one
+                if matches!(n.reason, Reason::NoRoute | Reason::StartDetached | Reason::GoalDetached | Reason::Unreachable) {
+                    look = true;
                 }
                 n.interrupt();
                 self.pursuit = None;
+                if look && !shut {
+                    self.find_level_way(sim, goal, now);
+                }
+                // With no way but a doorway kept off he waits, and does not give the point up. From beside such a
+                // doorway the straight line misses it, so any doorway kept off counts
+                if no_route && self.keep_off.is_empty() && self.way.is_none() {
+                    self.blocked_since.get_or_insert(now);
+                }
                 Route::none()
             }
         }
     }
+}
+
+/// Whether the straight line from `a` to `b` goes through the doorway, between its jambs
+fn crosses(d: &crate::sim::tactical::doorway::Doorway, a: V3, b: V3) -> bool {
+    let (x, y) = (d.depth(a), d.depth(b));
+    if (x <= 0.0) == (y <= 0.0) {
+        return false;
+    }
+    let at: V3 = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * x / (x - y));
+    d.across(at).abs() <= d.width * 0.5
+}
+
+/// Whether the man `slot` has run into a whole pane of glass, and no door, with a loaded gun in hand to shoot it out
+fn pane_in_the_way(sim: &Sim, slot: usize) -> bool {
+    let p = &sim.players[slot];
+    p.pane_met.is_some() && p.door_met.is_none() && p.ammo > 0 && !p.equipped_grenade && p.throw.is_none() && p.reload_until.is_none()
 }
 
 /// The next of `team` (slots in order) after `from` that is up, wrapping round, if it is not `from`
@@ -3308,7 +4412,7 @@ fn contact_event(team: u32, e: StoreEvent, store: &SightingStore, last: &[(u32, 
 /// Whether a member is in the game and on its feet
 /// Whether the mission has been won or lost, and play is over
 fn ended(sim: &Sim) -> bool {
-    sim.rules.as_ref().is_some_and(|r| r.ended.is_some())
+    sim.play_over()
 }
 
 /// Whether a member is near enough to the one it follows to stand: within `arrive` of it, and
@@ -3344,6 +4448,32 @@ fn walk_keys(input: &mut Input, look: f32, heading: f32) {
     input.right = left < -0.38;
 }
 
+/// A member whose landing the level has blocked for as long as a navigator's stuck man is given does not press on
+/// there: whether he gives that way up now, his `input` turned to climb back
+pub(crate) fn gives_the_ladder_up(sim: &Sim, slot: usize, since: &mut Option<f32>, now: f32, input: &mut Input) -> bool {
+    if !(input.forward || input.back) || sim.ladder_no_room(Actor::Player(slot)).is_none() {
+        *since = None;
+        return false;
+    }
+    if now - *since.get_or_insert(now) < 3.0 * crate::net::tactics::STALLED {
+        return false;
+    }
+    *since = None;
+    std::mem::swap(&mut input.forward, &mut input.back);
+    true
+}
+
+/// A man refused his ladder because another touches his way to the point of getting on (`Sim::ladder_refused`) goes
+/// on walking at it: he walks into the other man, and they are got apart as any two men who meet are
+pub(super) fn press_on_to_the_ladder(sim: &Sim, slot: usize, index: usize, up: bool, facing: f32, input: &mut Input) {
+    let feet = sim.players[slot].player.pos;
+    let end = if up { End::Bottom } else { End::Top };
+    if let Some(to) = sim.ladder_refused(crate::eventlog::Actor::Player(slot), index, end, feet) {
+        input.run = false;
+        walk_keys(input, facing, yaw_of(sub(to, feet)));
+    }
+}
+
 /// Where a member waiting faces: the squad's front, the side with more room, the rear, and
 /// then round again turned a little
 fn arc_yaw(sim: &Sim, feet: V3, rank: usize, front: f32) -> f32 {
@@ -3368,6 +4498,9 @@ struct HeardLook {
     at: V3,
     turn_from: f32,
     until: f32,
+    /// A look to where his man was lost (`Sim::fight_on_the_move`): he stands for it, and an enemy who shows once
+    /// he has turned is fought from inside it
+    stands: bool,
 }
 
 impl Member {
@@ -3389,9 +4522,9 @@ fn look_draw(seed: u64, sim: &Sim, slot: usize, salt: u64) -> f32 {
 /// no target and no look, its rest is over, it is not on a ladder or off its sector in a room
 /// clear (`clearing`), the point is fresh, and it is not already inside the view's `half_angle`
 /// (degrees) as `facing` has it. Whether it did start one.
-fn start_look(sim: &Sim, m: &mut Member, seed: u64, facing: f32, half_angle: f32, clearing: bool, at: V3, age: f32) -> bool {
+fn start_look(sim: &Sim, m: &mut Member, seed: u64, facing: f32, half_angle: f32, clearing: bool, at: V3, age: f32, stands: bool) -> bool {
     let now = sim.time;
-    if !sim.heard_look || m.target.is_some() || m.look.is_some() || now < m.look_rest || clearing || age >= LOOK_FRESH || sim.players[m.slot].ladder.is_some() {
+    if !(sim.heard_look || stands) || m.target.is_some() || m.look.is_some() || now < m.look_rest || clearing || age >= LOOK_FRESH || sim.players[m.slot].ladder.is_some() {
         return false;
     }
     if angle_between(facing, yaw_of(sub(at, sim.eye(m.slot)))).abs() <= half_angle {
@@ -3399,19 +4532,19 @@ fn start_look(sim: &Sim, m: &mut Member, seed: u64, facing: f32, half_angle: f32
     }
     let assault = m.stats.map_or(50.0, |s| s.0);
     let delay = crate::sim::original_ai::look_delay(assault, look_draw(seed, sim, m.slot, 0));
-    m.look = Some(HeardLook { at, turn_from: now + delay, until: now - age + LOOK_LIFE + delay });
+    m.look = Some(HeardLook { at, turn_from: now + delay, until: now - age + LOOK_LIFE + delay, stands });
     true
 }
 
 /// Ends the looks that are over (or whose member has a target, or fell), each resting a draw
 /// between `LOOK_REST` before its next
 fn end_looks(sim: &Sim, members: &mut [Member], seed: u64) {
-    if !sim.heard_look {
+    if !sim.heard_look && !sim.fight_on_the_move {
         return;
     }
     let now = sim.time;
     for m in members {
-        if m.look.is_some_and(|l| now > l.until || m.target.is_some() || !alive(sim, m.slot)) {
+        if m.look.is_some_and(|l| now > l.until || (m.target.is_some() && !(l.stands && now >= l.turn_from)) || !alive(sim, m.slot)) {
             m.look = None;
             m.look_rest = now + LOOK_REST.0 + (LOOK_REST.1 - LOOK_REST.0) * look_draw(seed, sim, m.slot, 0x5eed_100c);
         }
@@ -3438,7 +4571,7 @@ fn look_at_grenades(sim: &Sim, watch: &mut Watch, members: &mut [Member], up: &[
             let at = [g[0], g[1] + 10.0, g[2]];
             let d = sub(at, eye);
             let dist = length(d);
-            dist <= SIGHT && angle_between(members[k].gunner.facing().0, yaw_of(d)).abs() <= FIELD && sim.bot_sight_reach(eye, at) >= dist - 30.0
+            dist <= SIGHT && angle_between(members[k].gunner.facing().0, yaw_of(d)).abs() <= FIELD && sim.man_in_sight(members[k].slot, eye, at, None, 30.0)
         });
         if seen {
             watch.grenades.push(g);
@@ -3450,9 +4583,10 @@ fn look_at_grenades(sim: &Sim, watch: &mut Watch, members: &mut [Member], up: &[
 }
 
 /// The original's reload for a member: not engaging, it reloads when the magazine is nearly empty
-/// and it has a spare; engaging, only an empty gun reloads, crouched where it stands, and with no
-/// spare it takes out a secondary that has rounds, else holds
-fn reload_original(sim: &Sim, slot: usize, engaged: bool, input: &mut Input) {
+/// and it has a spare; engaging, with an empty gun it takes out the other one if that is loaded and
+/// has spare rounds, else it reloads, crouched where it stands. At a sniper's post (`sniping`) it
+/// reloads, and elsewhere the rifle stays away
+fn reload_original(sim: &Sim, slot: usize, engaged: bool, sniping: bool, input: &mut Input) {
     let p = &sim.players[slot];
     if p.reload_until.is_some() {
         input.crouch |= engaged && p.ammo == 0;
@@ -3468,36 +4602,35 @@ fn reload_original(sim: &Sim, slot: usize, engaged: bool, input: &mut Input) {
             input.reload = true;
         }
     } else if p.ammo == 0 {
-        if spare {
+        let other = p.arms.held.get(1 - p.arms.current.min(1)).filter(|h| h.ammo > 0);
+        let put_away = p.arms.current != 0 && other.is_some_and(|h| h.weapon.hold == "sniper");
+        if spare && (sniping || put_away || other.is_none_or(|h| h.reserve == 0)) {
             input.crouch = true;
             input.reload = true;
-        } else if p.arms.held.len() > 1 {
-            let other = (p.arms.current + 1) % p.arms.held.len();
-            if p.arms.held.get(other).is_some_and(|h| h.ammo > 0) {
-                input.gun = true;
-            }
+        } else if other.is_some() {
+            input.gun = true;
         }
     }
 }
 
 /// The terrorists a member at `eye`, facing `facing`, sees: alive, within its sight and field
 /// of view (or all round), and with nothing in between
-fn scan(sim: &Sim, eye: V3, facing: f32, all_round: bool) -> Vec<Sighting> {
+fn scan(sim: &Sim, slot: usize, eye: V3, facing: f32, all_round: bool) -> Vec<Sighting> {
     (0..sim.npcs.len()).filter_map(|i| sighting(sim, eye, i)).filter_map(|s| {
         let d = sub(s.aim, eye);
         if !(all_round || angle_between(facing, yaw_of(d)).abs() <= FIELD) {
             return None;
         }
         aim_at_clear_part(sim, s, |part| {
-            let dist = dist3(part, eye);
-            sim.bot_sight_reach(eye, part) >= dist - 30.0 && can_hit(sim, eye, part, dist)
+            let of = Some(crate::sim::Actor::Npc(s.npc));
+            sim.man_in_sight(slot, eye, part, of, 30.0) && can_hit(sim, slot, eye, part, of)
         })
     }).collect()
 }
 
 /// How far a member's look may find anyone: `SIGHT`, or with `Sim::operative_sight` as far as the
 /// reach the mission and the team's alertness give, which has no fixed ceiling
-fn sight_cap(sim: &Sim) -> f32 {
+pub(crate) fn sight_cap(sim: &Sim) -> f32 {
     if sim.operative_sight { f32::INFINITY } else { SIGHT }
 }
 
@@ -3513,36 +4646,73 @@ enum Zone {
 /// alertness (`reach_share` of `SIGHT`), and glimpses beyond it, out to `GLIMPSE_SHARE` times that.
 /// With `Sim::operative_sight` it sees as the original's operatives do instead: out to the
 /// mission's sight at the team's alertness, scaled by how the member stands and moves and by how
-/// visible each terrorist is, in the alertness's cone.
+/// visible each terrorist is, in the alertness's cone. A scope he looks through carries that further, in a
+/// narrower cone (`terrorist::view_through`); one just hit, who looks all round, does so with the bare eye.
 /// Returns the sighted terrorists, and whether any was only glimpsed.
-fn scan_by_alert(sim: &Sim, slot: usize, eye: V3, facing: f32, all_round: bool, alert: crate::mission::Alertness) -> (Vec<Sighting>, bool) {
+fn scan_by_alert(sim: &Sim, slot: usize, eye: V3, (facing, pitch): (f32, f32), all_round: bool, alert: crate::mission::Alertness) -> (Vec<Sighting>, bool) {
     if !sim.operative_sight {
-        return scan_with_reach(sim, eye, facing, all_round, SIGHT * crate::sim::original_ai::reach_share(alert));
+        return scan_with_reach(sim, slot, eye, facing, all_round, SIGHT * crate::sim::original_ai::reach_share(alert));
     }
+    // The cone tilts with his gun: who aims up a wall at a window sees into it
+    let (level, tilt) = (horizontal(facing), pitch.to_radians());
+    let look = [level[0] * tilt.cos(), tilt.sin(), level[2] * tilt.cos()];
+    scan_zoned(sim, slot, eye, f32::INFINITY, zone_by_alert(sim, slot, eye, look, all_round, alert))
+}
+
+/// How the man in `slot`, eyes at `eye`, looking along `look` or `all_round`, sees whoever stands somewhere, by the
+/// original's rules at his team's alertness: `scan_by_alert`
+fn zone_by_alert(sim: &Sim, slot: usize, eye: V3, look: V3, all_round: bool, alert: crate::mission::Alertness) -> impl Fn(&Sighting) -> Zone {
     use crate::sim::original_ai::GLIMPSE_SHARE;
     let p = &sim.players[slot];
     let pace = Pace::of(sim, p);
     let factor = crate::sim::brain::perceive::viewer_factor(p.player.crouched, pace.moving && !pace.walking, sim.operative_stunned(slot));
-    let (half, range) = crate::sim::terrorist::view_of(alert, sim.sight);
+    let bare = crate::sim::terrorist::view_of(alert, sim.sight).1 * factor;
+    let (half, range) = crate::sim::terrorist::view_through(alert, sim.sight, if sim.weapon_zooms { sim.magnification(slot) } else { 1.0 });
     let range = range * factor;
-    // The terrorists' yaw runs the other way round to the players'
-    let yaw = -facing;
-    scan_zoned(sim, eye, f32::INFINITY, |s| {
+    move |s| {
         let n = &sim.npcs[s.npc];
         let visible = crate::sim::terrorist::visibility(kneels(n.stance), n.walking);
         let (full, glimpse) = if all_round {
-            (s.dist <= range * visible, s.dist <= range * visible * GLIMPSE_SHARE)
+            (s.dist <= bare * visible, s.dist <= bare * visible * GLIMPSE_SHARE)
         } else {
-            (crate::sim::terrorist::sees(half, range, eye, yaw, s.aim, visible), crate::sim::terrorist::sees(half, range, eye, yaw, s.aim, visible * GLIMPSE_SHARE))
+            (crate::sim::terrorist::sees_along(half, range, eye, look, s.aim, visible), crate::sim::terrorist::sees_along(half, range, eye, look, s.aim, visible * GLIMPSE_SHARE))
         };
         if full { Zone::Full } else if glimpse { Zone::Glimpse } else { Zone::Out }
-    })
+    }
+}
+
+/// The characters the man in `slot` has in sight now, terrorists and hostages, each with whether he sees it in full or only
+/// glimpses it, by the original's rules at his team's alertness
+fn knows(sim: &Sim, slot: usize, alert: crate::mission::Alertness) -> Vec<(usize, bool)> {
+    if sim.players.get(slot).is_none_or(|p| !p.active || p.hp <= 0.0 || p.respawn_at.is_some()) {
+        return Vec::new();
+    }
+    let eye = sim.eye(slot);
+    let zone = zone_by_alert(sim, slot, eye, sim.gaze(slot), false, alert);
+    let in_line = |part: V3, i: usize| sim.man_in_sight(slot, eye, part, Some(crate::sim::Actor::Npc(i)), 30.0);
+    (0..sim.npcs.len()).filter(|&i| sim.npcs[i].in_play() && !sim.npcs[i].health.is_dead()).filter_map(|i| {
+        let s = person_at(sim, eye, i, f32::INFINITY)?;
+        let place = zone(&s);
+        (place != Zone::Out && (in_line(s.aim, i) || in_line(head_of(sim, i), i))).then_some((i, place == Zone::Full))
+    }).collect()
+}
+
+/// The terrorist `npc` as the man `m`, eyes at `eye`, only glimpses him now: in his aim cone, in the line of sight, and
+/// within a glimpse of his team's alertness
+fn still_glimpsed(sim: &Sim, m: &Member, eye: V3, npc: usize, alert: crate::mission::Alertness) -> Option<Sighting> {
+    let s = sighting_to(sim, eye, npc, sight_cap(sim))?;
+    if !eyes_on(sim, m.slot, eye, npc) {
+        return None;
+    }
+    let on = crate::sim::terrorist::facing(m.gunner.facing().0, yaw_of(sub(s.aim, eye)));
+    let seen = !sim.operative_sight || zone_by_alert(sim, m.slot, eye, sim.gaze(m.slot), false, alert)(&s) != Zone::Out;
+    (on && seen).then_some(s)
 }
 
 /// `scan_by_alert` for a reach given
-fn scan_with_reach(sim: &Sim, eye: V3, facing: f32, all_round: bool, reach: f32) -> (Vec<Sighting>, bool) {
+fn scan_with_reach(sim: &Sim, slot: usize, eye: V3, facing: f32, all_round: bool, reach: f32) -> (Vec<Sighting>, bool) {
     use crate::sim::original_ai::GLIMPSE_SHARE;
-    scan_zoned(sim, eye, SIGHT, |s| {
+    scan_zoned(sim, slot, eye, SIGHT, |s| {
         let d = sub(s.aim, eye);
         if !(all_round || angle_between(facing, yaw_of(d)).abs() <= FIELD) || s.dist > reach * GLIMPSE_SHARE {
             Zone::Out
@@ -3556,15 +4726,23 @@ fn scan_with_reach(sim: &Sim, eye: V3, facing: f32, all_round: bool, reach: f32)
 
 /// The terrorists within `cap` that `zone` puts in full sight or a glimpse and that are in the
 /// line of sight: those in full are sighted, and whether any was only glimpsed is returned too
-fn scan_zoned(sim: &Sim, eye: V3, cap: f32, zone: impl Fn(&Sighting) -> Zone) -> (Vec<Sighting>, bool) {
+fn scan_zoned(sim: &Sim, watcher: usize, eye: V3, cap: f32, zone: impl Fn(&Sighting) -> Zone) -> (Vec<Sighting>, bool) {
     let mut glimpsed = false;
     let found = (0..sim.npcs.len()).filter_map(|i| sighting_to(sim, eye, i, cap)).filter_map(|s| {
         let place = zone(&s);
         if place == Zone::Out {
             return None;
         }
+        // Under `Sim::fight_on_the_move` sight is one ray, eye to eye, and the aim stays on the chest
+        if sim.fight_on_the_move && sim.original_brain {
+            if !eyes_on(sim, watcher, eye, s.npc) {
+                return None;
+            }
+            glimpsed |= place == Zone::Glimpse;
+            return (place == Zone::Full).then_some(s);
+        }
         // Seen when the chest is in sight, or with `aim_at_seen_part` the head
-        let in_sight = |part: V3| sim.bot_sight_reach(eye, part) >= dist3(part, eye) - 30.0;
+        let in_sight = |part: V3| sim.man_in_sight(watcher, eye, part, Some(crate::sim::Actor::Npc(s.npc)), 30.0);
         let (chest_at, chest) = (s.aim, in_sight(s.aim));
         if !chest && !(sim.aim_at_seen_part && in_sight(head_of(sim, s.npc))) {
             return None;
@@ -3573,7 +4751,7 @@ fn scan_zoned(sim: &Sim, eye: V3, cap: f32, zone: impl Fn(&Sighting) -> Zone) ->
             glimpsed = true;
             return None;
         }
-        aim_at_clear_part(sim, s, |part| (if part == chest_at { chest } else { in_sight(part) }) && can_hit(sim, eye, part, dist3(part, eye)))
+        aim_at_clear_part(sim, s, |part| (if part == chest_at { chest } else { in_sight(part) }) && can_hit(sim, watcher, eye, part, Some(crate::sim::Actor::Npc(s.npc))))
     }).collect();
     (found, glimpsed)
 }
@@ -3590,19 +4768,49 @@ fn draw(seed: u64, tick: u32, slot: usize) -> f32 {
     (x >> 40) as f32 / (1u64 << 24) as f32
 }
 
+/// Whether the man in `slot`, eyes at `eye`, sees terrorist `i` by the one ray to that man's eyes
+fn eyes_on(sim: &Sim, slot: usize, eye: V3, i: usize) -> bool {
+    let to = sim.npc_eye(&sim.npcs[i]);
+    sim.man_in_sight(slot, eye, to, Some(crate::sim::Actor::Npc(i)), 1.0) && !sim.third_man(eye, to, crate::sim::Actor::Player(slot), crate::sim::Actor::Npc(i))
+}
+
 /// Whether a shot fired from `eye` reaches `aim`, `dist` away, as a player's bullet is stopped:
 /// by every closed door and wall of the level, not just those of the rooms about. Glass does
 /// not stop it: the bullet breaks it and goes on, so a target seen through a pane is one to fire at.
-fn can_hit(sim: &Sim, eye: V3, aim: V3, dist: f32) -> bool {
-    sim.shot_reach(eye, aim) >= dist - 30.0
+/// Leaves do not stop it either (`leaves`), but they hide: none fires at one he cannot see.
+/// By `viewer_ray` the shot is the man's own too: from his start room, to the man `of` (none: a place).
+fn can_hit(sim: &Sim, slot: usize, eye: V3, aim: V3, of: Option<crate::sim::Actor>) -> bool {
+    // Under `Sim::round_rooms` the man's own round is the whole test, and leaves hide the man from it as before
+    if sim.round_rooms_on() {
+        return sim.round_reaches_man(crate::sim::Shooter::Player(slot), eye, aim, of) && (!sim.world.leaves || sim.own_look_at(crate::sim::Shooter::Player(slot), eye, aim, of) == Some(true));
+    }
+    line_open(sim, eye, aim) && sim.round_reaches_man(crate::sim::Shooter::Player(slot), eye, aim, of)
+}
+
+/// `can_hit` but for the start room of the man's own shot
+fn line_open(sim: &Sim, eye: V3, aim: V3) -> bool {
+    let near = dist3(aim, eye) - 30.0;
+    sim.shot_reach(eye, aim) >= near && (!sim.world.leaves || sim.bot_sight_reach(eye, aim) >= near)
 }
 
 /// The height of a head above a man's feet, as a share of his height: where a terrorist takes a
 /// player's head to be, so that both sides aim at the same place
 const HEAD_AT: f32 = 0.94;
 
-/// Where terrorist `i`'s head is, as he stands or kneels
+/// Where terrorist `i`'s head and chest are as his body is posed (`Characters::aim_points`), with `aim_at_seen_part`; by
+/// the rule before it a man is aimed at by his height alone
+fn posed_points(sim: &Sim, i: usize) -> Option<(V3, V3)> {
+    if !sim.aim_at_seen_part {
+        return None;
+    }
+    sim.characters.as_ref()?.aim_points(sim.npcs.get(i)?, sim.time, sim.fall_clock())
+}
+
+/// Where terrorist `i`'s head is, as he is posed; with no body to pose, by the height he stands or kneels at
 fn head_of(sim: &Sim, i: usize) -> V3 {
+    if let Some((head, _)) = posed_points(sim, i) {
+        return head;
+    }
     let n = &sim.npcs[i];
     // A terrorist is drawn, and hit, at his own height: his actor's height scale
     let height = sim.world.params().body_height(kneels(n.stance)) * n.scale[1];
@@ -3624,27 +4832,63 @@ fn aim_at_clear_part(sim: &Sim, s: Sighting, clear: impl Fn(V3) -> bool) -> Opti
     clear(head).then_some(Sighting { aim: head, ..s })
 }
 
+/// Which part of terrorist `i` a look's `aim` is: his head, where the look went on to it, else his chest
+fn part_at(sim: &Sim, i: usize, aim: V3) -> &'static str {
+    if sim.aim_at_seen_part && aim == head_of(sim, i) { "head" } else { "chest" }
+}
+
 /// A sighting `s` kept between looks from `eye` while a shot reaches it (`can_hit`): at the chest,
 /// else (with `aim_at_seen_part`) at the head
-fn in_reach(sim: &Sim, eye: V3, s: Sighting) -> Option<Sighting> {
-    aim_at_clear_part(sim, s, |part| can_hit(sim, eye, part, dist3(part, eye)))
+fn in_reach(sim: &Sim, slot: usize, eye: V3, s: Sighting) -> Option<Sighting> {
+    aim_at_clear_part(sim, s, |part| can_hit(sim, slot, eye, part, Some(crate::sim::Actor::Npc(s.npc))))
 }
 
 /// Terrorist `i` as a target from `eye`, if it is alive, has not given up, and is in range
-fn sighting(sim: &Sim, eye: V3, i: usize) -> Option<Sighting> {
+pub(super) fn sighting(sim: &Sim, eye: V3, i: usize) -> Option<Sighting> {
     sighting_to(sim, eye, i, SIGHT)
 }
 
 /// `sighting` for a farthest distance given
 fn sighting_to(sim: &Sim, eye: V3, i: usize, cap: f32) -> Option<Sighting> {
     let n = sim.npcs.get(i)?;
-    if n.mind.is_none() || n.health.is_dead() || n.surrendered() {
+    if n.mind.is_none() || !n.in_play() || n.health.is_dead() || n.surrendered() {
         return None;
     }
+    person_at(sim, eye, i, cap)
+}
+
+/// Where a look from `eye` finds character `i`, within `cap`, whoever and however he is
+fn person_at(sim: &Sim, eye: V3, i: usize, cap: f32) -> Option<Sighting> {
+    let n = sim.npcs.get(i)?;
     let height = sim.world.params().body_height(kneels(n.stance));
-    let aim = [n.pos[0], n.floor + 0.65 * height, n.pos[2]];
+    let by_height = [n.pos[0], n.floor + 0.65 * height, n.pos[2]];
+    if dist3(by_height, eye) > cap + height {
+        return None;
+    }
+    let aim = posed_points(sim, i).map_or(by_height, |(_, chest)| chest);
     let dist = dist3(aim, eye);
     (dist <= cap && dist > 1.0).then_some(Sighting { npc: i, aim, dist, floor: n.floor })
+}
+
+/// Whether a team's man takes out his other gun, at a sniper's post (`sniping`) or not. Told to be `silent`, and not at a post, he
+/// changes a loud gun for a suppressed one that has rounds. A sniper's rifle in the first place is put away anywhere but at his post.
+/// And he goes back to his first gun, while it is loaded and both have spare rounds, when he need not be silent or it is suppressed;
+/// to a sniper's rifle at his post only
+fn other_gun_wanted(p: &crate::sim::PlayerState, silent: bool, sniping: bool) -> bool {
+    let arms = &p.arms;
+    let (Some(first), Some(second), Some(now)) = (arms.held.first(), arms.held.get(1), arms.held.get(arms.current)) else { return false };
+    let rifle = first.weapon.hold == "sniper";
+    let first_fits = first.reserve > 0 && (sniping || !rifle);
+    if silent && !sniping && !now.weapon.suppressed {
+        let (other, fits) = if arms.current == 0 { (second, second.reserve > 0) } else { (first, first_fits) };
+        if other.weapon.suppressed && fits && (other.ammo > 0 || p.reserve > 0) {
+            return true;
+        }
+    }
+    if arms.current == 0 {
+        return rifle && !sniping && second.reserve > 0;
+    }
+    first_fits && first.ammo > 0 && p.reserve > 0 && (rifle || !silent || first.weapon.suppressed)
 }
 
 /// Whether another player stands in the line of fire from `eye` to `aim`, and if so on which
@@ -3666,14 +4910,46 @@ fn friend_blocking(sim: &Sim, me: usize, eye: V3, aim: V3) -> Option<f32> {
     })
 }
 
+/// A way aside being taken from friends in the line of fire
+#[derive(Clone, Copy, Debug)]
+struct Aside {
+    /// The side the friend stood on that he steps away from, as `friend_blocking` has it
+    side: f32,
+    /// Where he last got on, and when
+    at: V3,
+    since: f32,
+}
+
+/// The side to step away from with friends in the line of fire (`blocked`, of `friend_blocking`): that of the first of them, kept
+/// until the line is clear. Between two friends he goes on past the second and not back to the first, for ever between them. Only
+/// where he gets no further does he try the other way
+fn keep_aside(aside: &mut Option<Aside>, blocked: Option<f32>, feet: V3, now: f32) -> Option<f32> {
+    let Some(side) = blocked else {
+        *aside = None;
+        return None;
+    };
+    let a = aside.get_or_insert(Aside { side, at: feet, since: now });
+    if flat(feet, a.at) > ASIDE_ON {
+        (a.at, a.since) = (feet, now);
+    } else if now - a.since > ASIDE_STOPPED {
+        *a = Aside { side: -a.side, at: feet, since: now };
+    }
+    Some(a.side)
+}
+
 /// Whether a member at `feet` can walk straight to `goal`: nothing solid in the way at the knee
 /// or the waist, and floor all along it at about the height of the two ends
-fn direct_clear(sim: &Sim, feet: V3, goal: V3) -> bool {
+pub(super) fn direct_clear(sim: &Sim, feet: V3, goal: V3) -> bool {
+    direct_clear_within(sim, feet, goal, 1200.0)
+}
+
+/// `direct_clear` for a way no longer than `reach`
+pub(super) fn direct_clear_within(sim: &Sim, feet: V3, goal: V3, reach: f32) -> bool {
     let d = flat(feet, goal);
     if d < 1.0 {
         return true;
     }
-    if d > 1200.0 || (goal[1] - feet[1]).abs() > 60.0 {
+    if d > reach || (goal[1] - feet[1]).abs() > 60.0 {
         return false;
     }
     let dir = [(goal[0] - feet[0]) / d, 0.0, (goal[2] - feet[2]) / d];
@@ -3700,7 +4976,7 @@ fn seen_by(sim: &Sim, human: usize, spot: V3) -> bool {
     let chest = [spot[0], spot[1] + CHEST, spot[2]];
     let d = sub(chest, eye);
     let dist = length(d);
-    dist < 5000.0 && angle_between(dequantize(p.look.0), yaw_of(d)).abs() < 75.0 && sim.bot_sight_reach(eye, chest) >= dist - 30.0
+    dist < 5000.0 && angle_between(dequantize(p.look.0), yaw_of(d)).abs() < 75.0 && sim.man_in_sight(human, eye, chest, None, 30.0)
 }
 
 /// A checked place behind or beside `pace` to put a stuck member: on floor, with a clear line to
@@ -4037,7 +5313,7 @@ pub fn frame_of(sim: &Sim) -> Frame {
         peek: p.peek,
         joined: p.joined,
     }).collect();
-    let grenades = sim.thrown.iter().map(|t| (t.owner as u8, t.grenade.pos, t.grenade.spin, crate::equipment::GrenadeDef::wire_kind(t.def.as_deref()))).collect();
+    let grenades = crate::net::proto::thrown_of(sim).into_iter().map(|t| (t.owner, t.pos, t.spin, t.kind, t.round, t.id)).collect();
     Frame { time: sim.time, players, grenades, ..Frame::default() }
 }
 
@@ -4048,8 +5324,26 @@ pub const MAX_TEAM: usize = MAX_PLAYERS - 1;
 mod diag;
 
 #[cfg(test)]
-mod tests {
+#[path = "squad/shotlog/tests.rs"]
+mod shotlog_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn no_man_fires_at_one_behind_leaves_though_his_bullet_would_reach_him() {
+        let level = std::rc::Rc::new(crate::demo::map());
+        let world = crate::collision::tests::leaf_world(0);
+        let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(level, world, config, None, Vec::new());
+        sim.bullet_sight = true;
+        sim.world.leaves = true;
+        for (z, fires) in [(15.0, true), (35.0, false)] {
+            let (eye, aim) = ([200.0, 15.0, z], [400.0, 15.0, z]);
+            assert_eq!(can_hit(&sim, 0, eye, aim, None), fires, "z {z}");
+        }
+    }
 
     #[test]
     fn an_order_with_a_word_knows_the_message_it_set_while_the_word_shows() {
@@ -4080,11 +5374,54 @@ mod tests {
         sim.god = true;
         // The squads' tests go by the rules they were made with; those of the gun handling rule turn it on themselves
         sim.gun_handling = false;
+        sim.held_auto = false;
+        // and put their terrorists in one team, each to stand where he is put
+        sim.team_follow = false;
+        // Nor is a team held to its slowest man's pace; those of that rule turn it on themselves
+        sim.team_pace = false;
         assert_eq!(sim.add_player(crate::demo::player_spawns(1)[0]), Some(HUMAN));
         let mut squad = Squad::new(Some(Navigation::for_map(&sim, "demo", None)));
         let spawns = crate::demo::player_spawns(MAX_PLAYERS);
         assert_eq!(squad.enlist(&mut sim, HUMAN, &spawns, count).len(), count);
         (sim, squad)
+    }
+
+    #[test]
+    fn the_sim_is_told_the_man_played_for_the_teams_pace_and_none_while_watching() {
+        let (mut sim, mut squad) = room(2);
+        for watching in [false, true] {
+            squad.observing = watching;
+            squad.tick(&mut sim, HUMAN, Input::default());
+            assert_eq!(sim.pace_played, if watching { vec![] } else { vec![HUMAN] });
+        }
+    }
+
+    #[test]
+    fn a_runner_held_to_a_walk_by_his_teams_pace_is_still_followed_and_seen_as_a_runner() {
+        let (mut sim, _) = room(1);
+        let p = &sim.players[HUMAN];
+        let speed = |m| movement::loaded_pace(m, false, None, p.wounds, p.leg_wounds, false);
+        let (walk, run) = (speed(movement::Movement::Walk), speed(movement::Movement::Run));
+        sim.load_pace = false;
+        let p = &mut sim.players[HUMAN];
+        p.pace.cap = Some(walk);
+        p.moved_speed = p.pace.walk(run, true);
+        assert!(!Pace::of(&sim, &sim.players[HUMAN]).walking);
+        sim.players[HUMAN].pace = Default::default();
+        assert!(Pace::of(&sim, &sim.players[HUMAN]).walking, "one who goes that fast by himself walks");
+    }
+
+    #[test]
+    fn the_sim_is_told_who_goes_by_the_follow_step_this_tick() {
+        let (mut sim, mut squad) = room(2);
+        // The follow step is the original brain's
+        sim.original_brain = true;
+        for (order, follows) in [(Order::Follow, true), (Order::Hold, false)] {
+            squad.order = order;
+            squad.tick(&mut sim, HUMAN, Input::default());
+            assert_eq!([1, 2].map(|s| sim.players[s].pace.follows), [follows; 2]);
+            assert!(!sim.players[HUMAN].pace.follows);
+        }
     }
 
     // A report: "grenades don't show when thrown": with a team the game draws what moves from
@@ -4094,9 +5431,9 @@ mod tests {
         let (mut sim, _squad) = room(2);
         let by = sim.occupant(HUMAN);
         let g = crate::grenade::Grenade { pos: [10.0, 120.0, -30.0], vel: [0.0; 3], fuse: 2.0, spin: 33.0, at_rest: false };
-        sim.thrown.push(crate::sim::Thrown { grenade: g, owner: HUMAN, by, side: None, def: None, room: None });
+        sim.thrown.push(crate::sim::Thrown { grenade: g, owner: HUMAN, by, side: None, def: None, room: None, flying: Default::default() });
         let frame = frame_of(&sim);
-        assert_eq!(frame.grenades, vec![(HUMAN as u8, [10.0, 120.0, -30.0], 33.0, 0)]);
+        assert_eq!(frame.grenades, vec![(HUMAN as u8, [10.0, 120.0, -30.0], 33.0, 0, None, 0)]);
     }
 
     /// What the player does to run toward `to`
@@ -4121,6 +5458,198 @@ mod tests {
         }
     }
 
+    /// A man of the team 800 from a terrorist whose gun is on safe, under `original_brain` and `rule`
+    /// (`Sim::fight_on_the_move`), seeing as the mission's sight of `sight` has it
+    fn facing_one(rule: bool, sight: f32) -> (Sim, Squad) {
+        let (mut sim, squad) = room(1);
+        (sim.original_brain, sim.operative_sight, sim.fight_on_the_move, sim.sight) = (true, true, rule, sight);
+        let mut npc = terrorist_at([0.0, 0.0, 450.0]);
+        npc.mind.as_mut().unwrap().fire = Some(crate::weapon::Mode::Safety);
+        npc.mind.as_mut().unwrap().sight = 1.0;
+        sim.npcs = vec![npc];
+        (sim, squad)
+    }
+
+    fn from_him(sim: &Sim, squad: &Squad) -> f32 {
+        let at = sim.players[squad.members()[0].slot].player.pos;
+        flat(at, sim.npcs[0].pos)
+    }
+
+    #[test]
+    fn a_man_of_the_team_walks_at_the_enemy_he_fights() {
+        for rule in [true, false] {
+            let (mut sim, mut squad) = facing_one(rule, 3000.0);
+            run(&mut sim, &mut squad, 10.0, stand, |_, _| {});
+            assert_eq!(from_him(&sim, &squad) < 220.0, rule, "{}", from_him(&sim, &squad));
+        }
+    }
+
+    // The floor a step ahead is that of the area his enemy stands in, past the first link on the line to him
+    #[test]
+    fn the_way_to_an_enemy_needs_floor_ahead_in_the_enemys_area() {
+        let (mut sim, _) = facing_one(true, 3000.0);
+        sim.sht = Some(crate::sim::sweep::tests::level(100.0, vec![]));
+        let way = |sim: &Sim, from: f32, to: f32| sim.way_to_enemy([from, 0.0, 500.0], [to, 0.0, 500.0]);
+        assert!(way(&sim, 100.0, 800.0), "both in one area");
+        assert!(!way(&sim, 100.0, 1800.0), "the point ahead is not in the area past the link");
+        assert!(!way(&sim, 990.0, 1800.0), "that area's floor there is more than a step up");
+        sim.sht = Some(crate::sim::sweep::tests::level(0.0, vec![]));
+        assert!(way(&sim, 990.0, 1800.0), "a step short of the link, the point ahead is past it");
+    }
+
+    // The forward key of any think counts, a plan leg's too: who walks goes on, at him, from 500 down
+    #[test]
+    fn a_man_of_the_team_on_his_way_walks_at_an_enemy_nearer_than_500() {
+        let (mut sim, mut squad) = facing_one(true, 3000.0);
+        let seen_at = sim.npcs[0].pos;
+        sim.npcs[0].pos = [1.0e6, seen_at[1], 1.0e6];
+        let slot = squad.members()[0].slot;
+        let from = sim.players[slot].player.pos;
+        squad.order = Order::Go { point: [from[0], from[1], from[2] + 600.0], reached: false };
+        run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+        let at = sim.players[slot].player.pos;
+        assert!(at[2] - from[2] > 50.0, "on his way {from:?} {at:?} {:?}", squad.order);
+        sim.npcs[0].pos = [at[0] + 350.0, seen_at[1], at[2] + 200.0];
+        run(&mut sim, &mut squad, 2.0, stand, |_, _| {});
+        assert!(from_him(&sim, &squad) < 220.0, "{}", from_him(&sim, &squad));
+    }
+
+    // The walk ends once the man is lost: he has him for the one tick the line broke in
+    #[test]
+    fn a_man_of_the_team_does_not_walk_at_an_enemy_he_has_lost() {
+        let (mut sim, mut squad) = facing_one(true, 3000.0);
+        run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+        let d = from_him(&sim, &squad);
+        sim.sight = d / 10.0;
+        run(&mut sim, &mut squad, LOSE_AFTER * 0.8, stand, |_, _| {});
+        assert!(squad.members()[0].target().is_none(), "let go");
+        assert!(d - from_him(&sim, &squad) < 30.0, "walked {}", d - from_him(&sim, &squad));
+    }
+
+    // He goes on with a man who has become a glimpse, and never starts on one he only glimpses
+    #[test]
+    fn a_man_of_the_team_keeps_a_glimpsed_enemy_and_does_not_start_on_one() {
+        for rule in [true, false] {
+            let (mut sim, mut squad) = facing_one(rule, 3000.0);
+            run(&mut sim, &mut squad, 0.3, stand, |_, _| {});
+            assert_eq!(squad.members()[0].target(), Some(0));
+            let d = from_him(&sim, &squad);
+            sim.sight = d / 1.5;
+            run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+            assert_eq!(squad.members()[0].target().is_some(), rule, "{rule}");
+        }
+        let (mut sim, mut squad) = facing_one(true, 500.0);
+        run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+        assert_eq!(squad.members()[0].target(), None);
+    }
+
+    // The tick the line to his man breaks he keeps him; in the next he has let him go, and that think does nothing
+    #[test]
+    fn a_man_of_the_team_holds_a_lost_man_for_one_tick() {
+        let (mut sim, mut squad) = facing_one(true, 3000.0);
+        run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+        assert_eq!(squad.members()[0].target(), Some(0));
+        sim.sight = 1.0;
+        run(&mut sim, &mut squad, TICK, stand, |_, _| {});
+        assert_eq!(squad.members()[0].target(), Some(0), "the tick the line breaks");
+        run(&mut sim, &mut squad, TICK, stand, |_, _| {});
+        assert_eq!(squad.members()[0].target(), None, "the next");
+        assert!(squad.members[0].blank);
+        let (mut sim, mut squad) = facing_one(false, 3000.0);
+        run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+        sim.sight = 1.0;
+        run(&mut sim, &mut squad, LOSE_AFTER * 0.8, stand, |_, _| {});
+        assert_eq!(squad.members()[0].target(), Some(0), "without the rule he is remembered a while");
+    }
+
+    #[test]
+    fn a_man_of_the_team_looks_to_where_he_lost_a_man_outside_his_view() {
+        for turned in [true, false] {
+            let (mut sim, mut squad) = facing_one(true, 3000.0);
+            sim.heard_look = true;
+            run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+            sim.sight = 1.0;
+            if turned {
+                let yaw = squad.members[0].gunner.facing().0;
+                squad.members[0].gunner.face_now(yaw + 180.0, 0.0);
+            }
+            run(&mut sim, &mut squad, 3.0 * TICK, stand, |_, _| {});
+            assert_eq!(squad.members[0].look.is_some_and(|l| l.stands), turned, "turned {turned}");
+            run(&mut sim, &mut squad, 1.5, stand, |_, _| {});
+            if turned {
+                let slot = squad.members()[0].slot;
+                let to = sub(sim.npcs[0].pos, sim.players[slot].player.pos);
+                let off = angle_between(squad.members[0].gunner.facing().0, yaw_of(to)).abs();
+                assert!(off < 5.0, "{off}");
+            }
+        }
+    }
+
+    // The look at where he lost his man is this rule's own: it does not hang on the look at a shot heard
+    #[test]
+    fn a_man_of_the_team_looks_to_where_he_lost_a_man_with_the_heard_look_off() {
+        let (mut sim, mut squad) = facing_one(true, 3000.0);
+        sim.heard_look = false;
+        run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+        sim.sight = 1.0;
+        let yaw = squad.members[0].gunner.facing().0;
+        squad.members[0].gunner.face_now(yaw + 180.0, 0.0);
+        run(&mut sim, &mut squad, 1.5, stand, |_, _| {});
+        let slot = squad.members()[0].slot;
+        let to = sub(sim.npcs[0].pos, sim.players[slot].player.pos);
+        let off = angle_between(squad.members[0].gunner.facing().0, yaw_of(to)).abs();
+        assert!(off < 5.0, "{off}");
+    }
+
+    // A man who goes down leaves nothing of his fight behind
+    #[test]
+    fn a_man_who_goes_down_forgets_the_man_he_lost_and_his_run() {
+        let (mut sim, mut squad) = facing_one(true, 3000.0);
+        run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+        let slot = squad.members()[0].slot;
+        (squad.members[0].lost_at, squad.members[0].ran) = (Some(([0.0, 0.0, 0.0], sim.time)), true);
+        sim.players[slot].respawn_at = Some(sim.time + 100.0);
+        run(&mut sim, &mut squad, TICK, stand, |_, _| {});
+        let m = &squad.members[0];
+        assert!(m.lost_at.is_none() && !m.ran && m.look.is_none(), "{:?} {}", m.lost_at, m.ran);
+    }
+
+    // He does not step while he still faces off his man where that way leads off the floor
+    #[test]
+    fn a_man_of_the_team_looks_at_the_floor_along_the_way_he_faces() {
+        let (mut sim, mut squad) = facing_one(true, 3000.0);
+        sim.sht = Some(crate::sim::sweep::tests::level(0.0, vec![]));
+        let slot = squad.members()[0].slot;
+        sim.players[slot].player.pos = [20.0, 0.0, 5.0];
+        sim.npcs[0].pos = [420.0, 0.0, 5.0];
+        sim.npcs[0].floor = 0.0;
+        let to = sub(sim.npcs[0].pos, sim.players[slot].player.pos);
+        assert!(sim.way_to_enemy(sim.players[slot].player.pos, sim.npcs[0].pos), "the straight line is good");
+        squad.members[0].gunner.face_now(yaw_of(to) + 25.0, 0.0);
+        let mut off = squad.members[0].gunner.facing().0;
+        if sim.way_to_enemy(sim.players[slot].player.pos, [20.0 - off.to_radians().sin() * 400.0, 0.0, 5.0 + off.to_radians().cos() * 400.0]) {
+            off = yaw_of(to) - 25.0;
+            squad.members[0].gunner.face_now(off, 0.0);
+        }
+        squad.members[0].fol.forward = true;
+        run(&mut sim, &mut squad, TICK, stand, |_, _| {});
+        assert_eq!(squad.members()[0].target(), Some(0), "at {:?} facing {} to {}", sim.players[slot].player.pos, off, yaw_of(to));
+        assert!(!squad.members[0].fol.forward, "stepped while facing {}", squad.members[0].gunner.facing().0);
+    }
+
+    // Sight is one ray from eye to eye: a third man on it breaks it
+    #[test]
+    fn a_man_of_the_team_does_not_see_through_another_man() {
+        for rule in [true, false] {
+            let (mut sim, mut squad) = facing_one(rule, 3000.0);
+            let mut between = terrorist_at([0.0, 0.0, 250.0]);
+            between.mind = None;
+            sim.npcs.push(between);
+            run(&mut sim, &mut squad, 2.0 * TICK * SCAN_EVERY as f32, stand, |_, _| {});
+            assert_eq!(squad.members()[0].target().is_none(), rule, "{rule}");
+        }
+    }
+
     /// How far each living member is from the one it follows, the player first in the file
     fn gaps(sim: &Sim, squad: &Squad) -> Vec<f32> {
         let mut ahead = sim.players[HUMAN].player.pos;
@@ -4133,7 +5662,7 @@ mod tests {
         out
     }
 
-    pub(super) fn terrorist_at(at: V3) -> Npc {
+    pub(crate) fn terrorist_at(at: V3) -> Npc {
         Npc { pos: at, floor: at[1], yaw: 0.0, stance: Some(Stance::Stand), mind: Some(Mind::new(Alertness::Bored, 0.4, 0.3, 4000.0, MP5K, 30, 3)), ..Npc::default() }
     }
 
@@ -4164,6 +5693,269 @@ mod tests {
             let at = sim.players[*slot].player.pos;
             assert!(flat(at, spot) < 1.0 && (at[1] - spot[1]).abs() < 1.0, "{at:?} is not on {spot:?}");
         }
+    }
+
+    // On rm08 a team stood for good at a spot the walking grid has no place at: its followers walk by the level file's way there
+    #[test]
+    fn a_member_where_the_grid_has_no_place_walks_by_the_level_files_way() {
+        let Some((mut sim, _)) = level("rm08") else { return };
+        let map = map_file("rm08");
+        let read = crate::map::read(Path::new(&map)).unwrap();
+        sim.sht = Some(crate::sht::read_with_planes(Path::new(&map), &read).unwrap());
+        sim.npcs.clear();
+        sim.players[HUMAN].player.pos = [34595.637, 31982.0, 32996.918];
+        let mut nav = Navigation::for_map(&sim, &map, None);
+        nav.grid = crate::sim::nav::Grid::new(&sim.world, &sim.level, &sim.visibility, &[]);
+        let mut squad = Squad::new(Some(nav));
+        let slot = squad.enlist_at(&mut sim, HUMAN, &[[34448.0, 31992.0, 32364.0]], 1)[0];
+        sim.players[slot].player.pos = [34448.0, 31982.0, 32364.0];
+        let from = flat(sim.players[slot].player.pos, sim.players[HUMAN].player.pos);
+        run(&mut sim, &mut squad, 8.0, stand, |_, _| {});
+        let off = flat(sim.players[slot].player.pos, sim.players[HUMAN].player.pos);
+        assert!(off < 250.0, "he is {off} off, from {from}: {:?}", sim.players[slot].player.pos);
+    }
+
+    // Beside a wall's end no way starts, straight or by the nodes: he steps on as he faces, and takes the next point, until one does
+    #[test]
+    fn a_follower_beside_a_walls_end_steps_out_and_follows_on() {
+        let Some((mut sim, _)) = level("rm08") else { return };
+        let map = map_file("rm08");
+        let read = crate::map::read(Path::new(&map)).unwrap();
+        sim.sht = Some(crate::sht::read_with_planes(Path::new(&map), &read).unwrap());
+        sim.npcs.clear();
+        sim.original_brain = true;
+        sim.players[HUMAN].player.pos = [35302.938, 32142.0, 34996.785];
+        let mut nav = Navigation::for_map(&sim, &map, None);
+        nav.grid = crate::sim::nav::Grid::new(&sim.world, &sim.level, &sim.visibility, &[]);
+        let mut squad = Squad::new(Some(nav));
+        let slot = squad.enlist_at(&mut sim, HUMAN, &[[34978.0, 31992.0, 35044.0]], 1)[0];
+        sim.players[slot].player.pos = [34978.0, 31982.0, 35044.0];
+        run(&mut sim, &mut squad, 12.0, stand, |_, _| {});
+        let off = flat(sim.players[slot].player.pos, sim.players[HUMAN].player.pos);
+        assert!(off < 250.0, "he is {off} off: {:?}", sim.players[slot].player.pos);
+    }
+
+    // A leader sent to the point where his own man stands, on a door's sill: the man steps aside and the leader gets there
+    #[test]
+    fn on_bt08_a_man_on_his_leaders_point_in_a_doorway_steps_aside() {
+        let Some((mut sim, _)) = level("bt08") else { return };
+        let map = map_file("bt08");
+        let read = crate::map::read(Path::new(&map)).unwrap();
+        sim.sht = Some(crate::sht::read_with_planes(Path::new(&map), &read).unwrap());
+        sim.npcs.clear();
+        sim.original_brain = true;
+        sim.human_collision = true;
+        sim.player_bodies = true;
+        sim.wall_strips = true;
+        sim.area_floors = true;
+        sim.plan_execution = true;
+        let nav = Navigation::for_map(&sim, &map, None);
+        let mut squad = Squad::new(Some(nav));
+        squad.set_plan(0, &[], true);
+        let mut t = squad.sibling();
+        assert_eq!(t.raise_team(&mut sim, &[[37842.89, 33287.0, 30755.57], [37890.0, 33287.0, 30699.81]], 0.0).len(), 2);
+        t.set_plan(1, &[crate::plan::Step::MoveTo { at: [37892.0, 33357.0, 30707.0], flag: 0 }], false);
+        squad.add_team(t);
+        let (l, f) = (squad.others[0].members[0].slot, squad.others[0].members[1].slot);
+        run(&mut sim, &mut squad, 0.1, stand, |_, _| {});
+        sim.players[l].player.pos = [37842.89, 33277.0, 30755.57];
+        sim.players[f].player.pos = [37890.0, 33277.0, 30699.81];
+        let mut aside = 0.0f32;
+        run(&mut sim, &mut squad, 3.0, stand, |sim, _| aside = aside.max(flat(sim.players[f].player.pos, [37890.0, 0.0, 30699.81])));
+        assert!(aside > crate::sim::sweep::RADIUS, "he moved {aside} out of the way");
+        let off = flat(sim.players[l].player.pos, [37892.0, 0.0, 30707.0]);
+        assert!(off <= 42.0, "he is {off} off");
+    }
+
+    // A leg over a window's sill with the glass whole: the leader's body meets the pane, he shoots it out and goes on
+    #[test]
+    fn on_m02_a_leader_shoots_out_the_window_in_his_way() {
+        shoots_out_the_window(RainbowAi::Original);
+    }
+
+    #[test]
+    fn on_m02_an_elite_leader_shoots_out_the_window_in_his_way() {
+        shoots_out_the_window(RainbowAi::Elite);
+    }
+
+    /// With a friend behind the glass he holds his fire, and goes on with his way
+    #[test]
+    fn on_m02_an_elite_leader_walks_on_at_a_window_he_may_not_shoot_out() {
+        let Some((mut sim, mut squad, l, pane)) = at_the_window(RainbowAi::Elite) else { return };
+        let mut met = 0;
+        for _ in 0..(2.0 / TICK) as usize {
+            sim.players[HUMAN].player.pos = [34880.0, 32287.0, 35540.0];
+            run(&mut sim, &mut squad, TICK, stand, |_, _| {});
+            if sim.players[l].pane_met.is_some() {
+                met += 1;
+                let input = squad.others[0].think_elite(&sim, usize::MAX).inputs[l];
+                assert!(!input.fire && input.forward, "{input:?}");
+            }
+        }
+        assert!(met > 0 && sim.broken_at[pane].is_none(), "met {met} times");
+    }
+
+    fn shoots_out_the_window(ai: RainbowAi) {
+        let Some((mut sim, mut squad, l, pane)) = at_the_window(ai) else { return };
+        run(&mut sim, &mut squad, 12.0, stand, |_, _| {});
+        assert!(sim.broken_at[pane].is_some(), "the glass is whole, and he stands at {:?}", sim.players[l].player.pos);
+        assert!(sim.players[l].player.pos[2] > 35530.0, "he is through: {:?}", sim.players[l].player.pos);
+    }
+
+    /// A lone leader on the sill of a window of m02 whose way leads through it: his slot, and the window's pane
+    fn at_the_window(ai: RainbowAi) -> Option<(Sim, Squad, usize, usize)> {
+        let Some(mut sim) = bare_level("m02", [34900.0, 32167.0, 35380.0]) else { return None };
+        let map = map_file("m02");
+        sim.original_brain = true;
+        sim.wall_strips = true;
+        sim.area_floors = true;
+        sim.plan_execution = true;
+        let nav = Navigation::for_map(&sim, &map, None);
+        let mut squad = Squad::new(Some(nav));
+        squad.set_plan(0, &[], true);
+        let mut t = squad.sibling();
+        assert_eq!(t.raise_team(&mut sim, &[[34885.477, 32287.0, 35467.0]], 0.0).len(), 1);
+        t.set_plan(1, &[crate::plan::Step::MoveTo { at: [34867.0, 32227.6, 35608.6], flag: 0 }], false);
+        squad.add_team(t);
+        let l = squad.others[0].members[0].slot;
+        squad.set_ai(ai, 3);
+        squad.others[0].set_ai(ai, 3);
+        run(&mut sim, &mut squad, 0.1, stand, |_, _| {});
+        sim.players[l].player.pos = [34885.477, 32277.0, 35467.0];
+        let pane = sim.panes.iter().position(|p| p.name == "104_glassa06").expect("the window's pane");
+        assert!(sim.broken_at[pane].is_none());
+        Some((sim, squad, l, pane))
+    }
+
+    /// Where a lone leader who starts at `from` on the level `name` with the plan points `to` stands after `seconds`
+    fn walks_the_plan(name: &str, from: V3, to: &[V3], seconds: f32) -> Option<V3> {
+        crate::ledge::TEST_TRAVEL.with(|t| t.set(Some(crate::ledge::Travel { frames: 76.0, forward: 1.07, up: 1.157 })));
+        let mut sim = bare_level(name, from)?;
+        (sim.original_brain, sim.wall_strips, sim.area_floors, sim.plan_execution) = (true, true, true, true);
+        (sim.ledge_climb, sim.ledge_measure, sim.climb_first) = (true, true, true);
+        let nav = Navigation::for_map(&sim, &map_file(name), None);
+        let mut squad = Squad::new(Some(nav));
+        squad.set_plan(0, &[], true);
+        let mut t = squad.sibling();
+        assert_eq!(t.raise_team(&mut sim, &[from], 0.0).len(), 1);
+        t.set_plan(1, &to.iter().map(|&at| crate::plan::Step::MoveTo { at, flag: 0 }).collect::<Vec<_>>(), false);
+        squad.add_team(t);
+        let l = squad.others[0].members[0].slot;
+        // (the player stands out of the way)
+        sim.players[HUMAN].player.pos[1] += 3000.0;
+        run(&mut sim, &mut squad, seconds, stand, |_, _| {});
+        crate::ledge::TEST_TRAVEL.with(|t| t.set(None));
+        Some(sim.players[l].player.pos)
+    }
+
+    // The open side of the castle tower's stair: two hidden walls stand on one line there, the stair's outer face and
+    // above it a guard that keeps men on the stair from falling off. The plan's leg goes over the side. The man climbs it
+    // once and stands on the stair
+    const CASTLE: &str = "mods/Ghost Recon Demo Map/map/gr_castle/gr_castle_dawn.map";
+    const STAIR_FOOT: V3 = [28511.9, 32592.9, 29023.9];
+    const STAIR_SIDE: V3 = [28471.2, 32747.5, 28600.5];
+    const STAIR_ON: V3 = [28600.9, 32816.2, 28673.2];
+
+    /// The castle with the player at `at`, the original's walls and climb, if the level is here. The climb's travel is
+    /// the real motion's
+    fn castle(at: V3) -> Option<Sim> {
+        let model = "data/character/team_hrt/blue_M_a.CRP";
+        if !Path::new(CASTLE).exists() || !Path::new(model).exists() {
+            return None;
+        }
+        let setup = crate::net::proto::Setup { map: CASTLE.to_string(), model: model.to_string(), mission: None, respawn: false, ..crate::net::lab::demo_setup() };
+        let mut sim = crate::net::setup::build_sim(&setup).expect("the level loads");
+        sim.god = true;
+        let read = crate::map::read(Path::new(CASTLE)).unwrap();
+        sim.sht = Some(crate::sht::read_with_planes(Path::new(CASTLE), &read).unwrap());
+        assert_eq!(sim.add_player(at), Some(HUMAN));
+        (sim.original_brain, sim.wall_strips, sim.area_floors, sim.plan_execution) = (true, true, true, true);
+        (sim.ledge_climb, sim.ledge_measure, sim.climb_first, sim.climb_front) = (true, true, true, true);
+        Some(sim)
+    }
+
+    /// Counts the climbs of `slot` and notes the lowest its feet come once the first is over
+    #[derive(Default)]
+    struct Climbs {
+        count: usize,
+        climbing: bool,
+        lowest_after: Option<f32>,
+    }
+
+    impl Climbs {
+        fn see(&mut self, sim: &Sim, slot: usize) {
+            let p = &sim.players[slot];
+            let climbing = p.climbing.is_some();
+            if climbing && !self.climbing {
+                self.count += 1;
+            }
+            self.climbing = climbing;
+            if !climbing && self.count > 0 {
+                let y = p.player.pos[1];
+                self.lowest_after = Some(self.lowest_after.map_or(y, |l| l.min(y)));
+            }
+        }
+    }
+
+    #[test]
+    fn on_the_castle_a_leader_climbs_the_side_of_the_tower_stair_once() {
+        let Some(mut sim) = castle(STAIR_FOOT) else { return };
+        let nav = Navigation::for_map(&sim, CASTLE, None);
+        let mut squad = Squad::new(Some(nav));
+        squad.set_plan(0, &[], true);
+        let mut t = squad.sibling();
+        assert_eq!(t.raise_team(&mut sim, &[STAIR_FOOT], 0.0).len(), 1);
+        t.set_plan(1, &[STAIR_SIDE, STAIR_ON].map(|at| crate::plan::Step::MoveTo { at, flag: 0 }), false);
+        squad.add_team(t);
+        let l = squad.others[0].members[0].slot;
+        sim.players[HUMAN].player.pos[1] += 3000.0;
+        let mut climbs = Climbs::default();
+        let mut gave_up = false;
+        run(&mut sim, &mut squad, 12.0, stand, |sim, squad| {
+            climbs.see(sim, l);
+            gave_up |= squad.others[0].members[0].no_direct_until > 0.0;
+        });
+        let at = sim.players[l].player.pos;
+        assert_eq!(climbs.count, 1, "climbs; he ends at {at:?}");
+        assert!(climbs.lowest_after.is_some_and(|y| y > 32650.0), "he fell back to {:?}", climbs.lowest_after);
+        assert!(!gave_up, "the straight walk was turned off");
+        assert!(squad.others[0].team.current().is_none(), "the leg is not done: {at:?}");
+    }
+
+    // The player's man climbs the same side by the same move
+    #[test]
+    fn on_the_castle_the_players_man_climbs_the_side_of_the_tower_stair_onto_it() {
+        let from = [28485.0, 32591.5, 28731.0];
+        let Some(mut sim) = castle(from) else { return };
+        let yaw = (-(STAIR_SIDE[0] - STAIR_FOOT[0])).atan2(STAIR_SIDE[2] - STAIR_FOOT[2]).to_degrees();
+        sim.players[HUMAN].look.0 = crate::sim::quantize(yaw);
+        let look = sim.players[HUMAN].look;
+        let idle = Input { yaw: look.0, pitch: look.1, ..Input::default() };
+        sim.tick(&[idle], TICK);
+        sim.tick(&[Input { use_key: true, ..idle }], TICK);
+        assert!(sim.players[HUMAN].climbing.is_some(), "no climb from {:?}", sim.players[HUMAN].player.pos);
+        for _ in 0..(5.0 / TICK) as usize {
+            sim.tick(&[idle], TICK);
+        }
+        let at = sim.players[HUMAN].player.pos;
+        assert!(sim.players[HUMAN].climbing.is_none() && at[1] > 32700.0, "he is at {at:?}");
+    }
+
+    // The next point of the plan is up over the ship's side, a wall a man climbs: the corner point he steers at lies up there too, and he
+    // climbs the wall to it. With the point's floor looked for near its own height alone he stopped at the wall for good
+    #[test]
+    fn on_rm02_a_leader_climbs_the_side_his_corner_goes_over() {
+        let Some(at) = walks_the_plan("rm02", [33033.0, 32834.0, 32911.0], &[[32927.0, 32841.0, 32997.0], [35477.0, 33027.0, 30927.0]], 14.0) else { return };
+        assert!(at[2] < 32700.0, "he stands at {at:?}");
+    }
+
+    // The dock's edge is in reach before him and a door stands 185 off at his side, farther than the original's use key
+    // reaches: he climbs. His press worked the door, was held after that, and he stood at the edge for good
+    #[test]
+    fn on_cl14_a_leader_climbs_onto_the_dock_and_leaves_the_door_beside_it() {
+        let to = [[30617.0, 32857.0, 29287.0], [30737.0, 32857.0, 29287.0], [31087.0, 32857.0, 29337.0]];
+        let Some(at) = walks_the_plan("cl14", [30598.0, 32737.0, 29000.0], &to, 3.0) else { return };
+        assert!(at[1] > 32780.0, "he stands at {at:?}");
     }
 
     #[test]
@@ -4198,6 +5990,287 @@ mod tests {
         assert!(!sim.players[one].player.crouched, "he crouched though the player stands");
     }
 
+    /// The room with the player standing at (0, 0) looking +z and `count` members, the first `behind` units behind him, by the
+    /// original's team rules
+    fn follow_room(count: usize, behind: f32) -> (Sim, Squad, usize) {
+        let (mut sim, squad) = room(count);
+        sim.original_brain = true;
+        let y = sim.players[HUMAN].player.pos[1];
+        sim.players[HUMAN].player.pos = [0.0, y, 0.0];
+        sim.players[HUMAN].look.0 = crate::sim::quantize(0.0);
+        let one = squad.members()[0].slot;
+        sim.players[one].player.pos = [0.0, y, -behind];
+        (sim, squad, one)
+    }
+
+    // The original's follower walks to the spot beside the man in front (his view side, 120 for the first behind the
+    // leader), not up the line behind him
+    #[test]
+    fn with_the_original_ai_member_1_walks_toward_a_spot_120_aside_of_the_player() {
+        let (mut sim, mut squad, one) = follow_room(1, 280.0);
+        run(&mut sim, &mut squad, 3.0, stand, |_, _| {});
+        let at = sim.players[one].player.pos;
+        assert!(at[0] < -40.0, "he walked up the line behind the player: {at:?}");
+    }
+
+    // With smooth turns he walks while he still turns: along his way all the time, not the way his step's keys take him once he
+    // has turned
+    #[test]
+    fn a_follower_still_turning_walks_along_his_way() {
+        for (off, mode) in [(80.0f32, 0u8), (-80.0, 0), (80.0, 3), (-80.0, 5)] {
+            let (mut sim, mut squad, one) = follow_room(1, 380.0);
+            sim.smooth_turns = true;
+            let feet = sim.players[one].player.pos;
+            let m = &mut squad.members[0];
+            (m.fol.following, m.fol.mode) = (Some(HUMAN), mode);
+            let follow::Step::Walk { target, keys, .. } = follow::step(&mut m.fol.clone(), &fctx(&sim, feet)) else { panic!("he does not walk") };
+            m.gunner.face_now(yaw_of([keys.face[0], 0.0, keys.face[1]]) + off, 0.0);
+            run(&mut sim, &mut squad, 0.25, stand, |_, _| {});
+            let gone = sub(sim.players[one].player.pos, feet);
+            let wide = angle_between(yaw_of([gone[0], 0.0, gone[2]]), yaw_of(sub(target, feet))).abs();
+            assert!(length(gone) > 5.0 && wide < 30.0, "{off} mode {mode}: he went {gone:?}, {wide} degrees off his way");
+        }
+    }
+
+    // He stops where he first comes within 120 across of the man in front, not on his spot
+    #[test]
+    fn a_follower_stops_where_he_first_comes_within_120_of_the_man_in_front() {
+        // He comes from the far side of the man, where the circle round the man is reached before the one round his spot
+        let (mut sim, mut squad, one) = follow_room(1, 0.0);
+        let y = sim.players[HUMAN].player.pos[1];
+        sim.players[one].player.pos = [300.0, y, 0.0];
+        run(&mut sim, &mut squad, 8.0, stand, |_, _| {});
+        let at = sim.players[one].player.pos;
+        let d = flat(at, sim.players[HUMAN].player.pos);
+        assert!(d < 120.0 && d > 100.0, "he stands {d} from the player at {at:?}");
+        assert!(at[0] > -110.0, "he went on to the spot: {at:?}");
+    }
+
+    // A follower beyond 400 from the man in front runs, nearer he walks
+    #[test]
+    fn a_follower_far_behind_runs_and_near_walks() {
+        let fastest = |behind: f32| {
+            let (mut sim, mut squad, one) = follow_room(1, behind);
+            let y = sim.players[HUMAN].player.pos[1];
+            sim.players[HUMAN].player.pos = [0.0, y, 300.0];
+            sim.players[one].player.pos = [0.0, y, 300.0 - behind];
+            let mut best = 0.0f32;
+            run(&mut sim, &mut squad, 0.6, stand, |sim, _| if sim.time > 0.05 { best = best.max(sim.players[one].moved_speed) });
+            best
+        };
+        let (far, near) = (fastest(490.0), fastest(300.0));
+        assert!(far > near * 1.2, "far {far}, near {near}");
+        assert!(near > 20.0, "near {near}");
+    }
+
+    fn fctx(sim: &Sim, feet: V3) -> follow::Ctx<'_> {
+        follow::Ctx { sim, feet, front: HUMAN, man: follow::Man::player(sim, HUMAN, None), front_side: 0, front_way: None, level: 2, speed: crate::plan::RoeSpeed::Normal, place: 1, count: 2, no_straight: false, followed_hostage: false }
+    }
+
+    // Stuck on the straight way a while ago, he keeps to the route there: with the straight way asked again each tick he turned
+    // back and forth between the two, and got nowhere
+    #[test]
+    fn a_follower_stuck_on_the_straight_way_keeps_to_the_route() {
+        let (sim, _squad, one) = follow_room(1, 300.0);
+        let feet = sim.players[one].player.pos;
+        let step = |no_straight: bool| {
+            let mut st = follow::State { following: Some(HUMAN), ..Default::default() };
+            follow::step(&mut st, &follow::Ctx { no_straight, ..fctx(&sim, feet) })
+        };
+        assert!(matches!(step(false), follow::Step::Walk { .. }));
+        assert_eq!(step(true), follow::Step::Path { goal: sim.players[HUMAN].player.pos });
+    }
+
+    // A follower whose man in front is not the one he followed follows him from now on, and does no more that tick
+    #[test]
+    fn a_follower_given_a_new_man_in_front_stands_that_tick() {
+        let (sim, _squad, one) = follow_room(1, 300.0);
+        let feet = sim.players[one].player.pos;
+        let mut st = follow::State::default();
+        st.following = Some(one);
+        assert_eq!(follow::step(&mut st, &fctx(&sim, feet)), follow::Step::Stand);
+        assert_eq!(st.following, Some(HUMAN));
+        assert!(matches!(follow::step(&mut st, &fctx(&sim, feet)), follow::Step::Walk { .. }));
+    }
+
+    // With the way open the list holds the man's own position, so that when he turns a corner next tick the follower goes to
+    // where he was
+    #[test]
+    fn an_open_tick_leaves_the_list_holding_the_mans_position() {
+        let (sim, _squad, one) = follow_room(1, 300.0);
+        let feet = sim.players[one].player.pos;
+        let mut st = follow::State::default();
+        follow::step(&mut st, &fctx(&sim, feet));
+        follow::step(&mut st, &fctx(&sim, feet));
+        assert_eq!(st.trail.points.iter().copied().collect::<Vec<_>>(), vec![sim.players[HUMAN].player.pos]);
+    }
+
+    // Which way he goes is decided by the traced tests alone: with the man far off and the way clear and level he walks to the
+    // spot beside him, running
+    #[test]
+    fn a_follower_far_off_in_the_open_still_walks_to_the_spot_beside_the_man() {
+        for behind in [450.0f32, 490.0] {
+            let (sim, _squad, one) = follow_room(1, behind);
+            let feet = sim.players[one].player.pos;
+            let mut st = follow::State::default();
+            st.following = Some(HUMAN);
+            let step = follow::step(&mut st, &fctx(&sim, feet));
+            let follow::Step::Walk { target, run, .. } = step else { panic!("{behind}: {step:?}") };
+            assert!(target[0].abs() > 100.0 && target[2].abs() < 1.0, "{behind}: {target:?}");
+            assert!(run, "{behind}");
+        }
+    }
+
+    // The formation mode is picked again every 2 s of the follower's own clock, not every second or every 3
+    #[test]
+    fn the_formation_mode_is_picked_every_2_s_by_the_follow_step() {
+        let (sim, _squad, one) = follow_room(1, 300.0);
+        let feet = sim.players[one].player.pos;
+        let mut st = follow::State::default();
+        st.following = Some(HUMAN);
+        let mut picks = Vec::new();
+        let mut mode = st.mode;
+        for _ in 0..(5.0 / TICK) as usize {
+            follow::step(&mut st, &fctx(&sim, feet));
+            if st.mode != mode {
+                picks.push(st.clock);
+                mode = st.mode;
+            }
+        }
+        assert!(picks.len() >= 2, "{picks:?}");
+        assert!(picks[0] >= 2.0 - 1e-3 && picks[0] <= 2.0 + 1.5 * TICK, "{picks:?}");
+        assert!((picks[1] - picks[0] - 2.0).abs() <= 1.5 * TICK, "{picks:?}");
+    }
+
+    // Through the step itself: with a height between them the follower goes to the first point the man left, not to the man
+    #[test]
+    fn through_the_follow_step_a_follower_goes_for_the_breadcrumb_not_the_man() {
+        let (mut sim, _squad, one) = follow_room(1, 100.0);
+        let feet = sim.players[one].player.pos;
+        let mut st = follow::State::default();
+        st.following = Some(HUMAN);
+        let y = feet[1] + 200.0;
+        let mut last = follow::Step::Stand;
+        sim.players[HUMAN].player.on_ground = true;
+        for k in 0..100 {
+            sim.players[HUMAN].player.pos = [0.0, y, 5.0 * k as f32];
+            last = follow::step(&mut st, &fctx(&sim, feet));
+        }
+        // (the way is summed before each tick's walk is added: the point is a tick's walk past the spacing)
+        assert_eq!(last, follow::Step::Path { goal: [0.0, y, 65.0] });
+    }
+
+    // A follower whose straight way to the man's trail is blocked takes the route, and keeps to it until he is at the point: a
+    // few steps along it the straight way may look open again, over a stair's rail that no body gets over, and he went back for it
+    #[test]
+    fn a_follower_on_the_route_to_a_point_keeps_to_it_when_the_straight_way_opens() {
+        let Some(mut sim) = bare_level("m03", [33680.297, 32867.0, 33477.0]) else { return };
+        let point = [32063.17, 32815.723, 32620.486];
+        let (blocked, open) = ([32344.246, 32943.965, 35558.92], [32382.088, 32949.01, 35553.75]);
+        assert!(team::leg_way(&sim, blocked, point).is_none() && team::leg_way(&sim, open, point).is_some(), "the place this was seen at");
+        sim.players[HUMAN].player.pos = [33680.297, 32867.0, 33477.0];
+        sim.players[HUMAN].player.on_ground = true;
+        let mut st = follow::State::default();
+        st.following = Some(HUMAN);
+        st.trail.points.push_back(point);
+        assert_eq!(follow::step(&mut st, &fctx(&sim, blocked)), follow::Step::Path { goal: point });
+        assert_eq!(follow::step(&mut st, &fctx(&sim, open)), follow::Step::Path { goal: point }, "still by the route");
+        // For the next point of the trail he looks afresh
+        let next = [point[0] + 100.0, point[1], point[2]];
+        st.trail.points = [next].into();
+        assert!(team::leg_way(&sim, open, next).is_some());
+        assert!(matches!(follow::step(&mut st, &fctx(&sim, open)), follow::Step::Walk { .. }));
+    }
+
+    // The man's keys of this tick, when the team has them already, decide the close test: he lets go of his keys this tick and
+    // the follower, 200 off, no longer holds at 225
+    #[test]
+    fn a_follower_reads_the_keys_the_man_in_front_holds_this_tick() {
+        let (mut sim, _squad, one) = follow_room(1, 200.0);
+        let feet = sim.players[one].player.pos;
+        sim.players[HUMAN].move_held = true;
+        let mut st = follow::State::default();
+        st.following = Some(HUMAN);
+        st.close = true;
+        let mut c = fctx(&sim, feet);
+        c.man = follow::Man::player(&sim, HUMAN, Some(false));
+        assert_ne!(follow::step(&mut st, &c), follow::Step::Stand);
+        st.close = true;
+        c.man = follow::Man::player(&sim, HUMAN, None);
+        assert_eq!(follow::step(&mut st, &c), follow::Step::Stand);
+    }
+
+    // A follower sent by the route (no clear line to the man, a height between them) has set the run byte when he starts, with
+    // no key held yet, and the man behind him takes his spot by the way he walks
+    #[test]
+    fn a_follower_sent_by_the_route_keeps_the_run_he_set() {
+        let (mut sim, mut squad, one) = follow_room(1, 300.0);
+        sim.players[HUMAN].player.pos[1] += 200.0;
+        squad.members[0].fol.following = Some(HUMAN);
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        let f = &squad.members[0].fol;
+        assert!(f.ran, "the route's run was not kept ({one})");
+    }
+
+    // Walking to his spot, he has turned to his way before he holds a key, and the way is the one the man behind him reads
+    #[test]
+    fn a_follower_turning_to_his_way_gives_it_to_the_man_behind_him() {
+        let (mut sim, mut squad, one) = follow_room(1, 300.0);
+        sim.players[HUMAN].move_held = false;
+        let feet = sim.players[one].player.pos;
+        squad.members[0].fol.following = Some(HUMAN);
+        squad.members[0].gunner.turn(yaw_of(sub(sim.players[HUMAN].player.pos, feet)) + 180.0, 0.0, 1.0e6);
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        let f = &squad.members[0].fol;
+        assert!(!f.forward && !f.back, "he already walks");
+        assert!(f.way.is_some(), "the man behind him has no way to take his spot by");
+    }
+
+    // The leader of a plan, near its point, waits for a man far behind him (until that man is told stuck), with the brain on too
+    #[test]
+    fn with_the_original_ai_a_leader_near_his_point_waits_for_a_man_far_behind() {
+        let went = |brain: bool| {
+            let (mut sim, mut squad) = room(2);
+            sim.original_brain = brain;
+            let y = sim.players[HUMAN].player.pos[1];
+            let (first, second) = (squad.members()[0].slot, squad.members()[1].slot);
+            sim.players[first].player.pos = [100.0, y, 0.0];
+            squad.order = Order::Go { point: [250.0, y, 0.0], reached: false };
+            for _ in 0..(0.5 / TICK) as usize {
+                sim.players[second].player.pos = [-300.0, y, 0.0];
+                let input = stand(&sim);
+                squad.tick(&mut sim, HUMAN, input);
+            }
+            flat(sim.players[first].player.pos, [100.0, y, 0.0])
+        };
+        assert!(went(false) < 10.0, "he went on without the brain: {}", went(false));
+        assert!(went(true) < 10.0, "he went on to his point: {}", went(true));
+    }
+
+    // Each formation mode, held as the follow step holds it, carries the follower toward the target: facing 27 degrees off
+    // and stepping to the other side, or backward
+    #[test]
+    fn each_formation_mode_travels_toward_its_target() {
+        for mode in 1..=5u8 {
+            let (mut sim, _squad, one) = follow_room(1, 300.0);
+            let start = sim.players[one].player.pos;
+            let keys = follow::formation_walk(mode, [0.0, 1.0]);
+            for _ in 0..40 {
+                let mut inputs = vec![Input::default(); sim.players.len()];
+                let mut input = Input { forward: keys.forward, back: keys.back, right: keys.right, left: keys.left, run: keys.run, ..Input::default() };
+                input.set_look(yaw_of([keys.face[0], 0.0, keys.face[1]]), 0.0);
+                inputs[one] = input;
+                sim.tick(&inputs, TICK);
+            }
+            let at = sim.players[one].player.pos;
+            let (dx, dz) = (at[0] - start[0], at[2] - start[2]);
+            let along = dz / dx.hypot(dz);
+            assert!(dz > 20.0 && along > 0.99, "mode {mode} went {dx:.1} {dz:.1}");
+        }
+    }
+
     #[test]
     fn members_keep_in_file_behind_a_player_who_runs_laps_of_the_room() {
         let (mut sim, mut squad) = room(3);
@@ -4212,6 +6285,41 @@ mod tests {
         let gaps = gaps(&sim, &squad);
         assert_eq!(gaps.len(), 3);
         assert!(gaps.iter().all(|&g| g <= WAIT_WITHIN + 30.0), "at rest {gaps:?}");
+    }
+
+    // By the original's team rules a member keeps near the man in front: it halts within 120 of him or of its spot beside
+    // him (120 aside of the man in front for the first, 240 for the second, 360 for the third), and runs the laps no
+    // further than the staggered file the original keeps (the first 387 to 742 behind)
+    #[test]
+    fn with_the_original_ai_members_keep_in_file_behind_a_player_who_runs_laps_of_the_room() {
+        let (mut sim, mut squad) = room(3);
+        sim.original_brain = true;
+        let mut worst = 0.0f32;
+        run(&mut sim, &mut squad, 12.0, lap(&LAP), |sim, squad| {
+            if sim.time > 4.0 {
+                worst = worst.max(gaps(sim, squad).into_iter().fold(0.0, f32::max));
+            }
+        });
+        assert!(worst < 900.0, "a member fell {worst} behind the one it follows");
+        run(&mut sim, &mut squad, 8.0, stand, |_, _| {});
+        let gaps = gaps(&sim, &squad);
+        assert_eq!(gaps.len(), 3);
+        assert!(gaps.iter().enumerate().all(|(k, &g)| g <= 120.0 * (k as f32 + 2.0) + 1.0), "at rest {gaps:?}");
+    }
+
+    #[test]
+    fn with_the_original_ai_a_member_who_falls_closes_the_file_up() {
+        let (mut sim, mut squad) = room(3);
+        sim.original_brain = true;
+        run(&mut sim, &mut squad, 2.0, stand, |_, _| {});
+        let down = squad.members()[1].slot;
+        sim.players[down].hp = 0.0;
+        sim.players[down].respawn_at = Some(f32::MAX);
+        run(&mut sim, &mut squad, 10.0, lap(&LAP), |_, _| {});
+        run(&mut sim, &mut squad, 8.0, stand, |_, _| {});
+        let gaps = gaps(&sim, &squad);
+        assert_eq!(gaps.len(), 2, "{gaps:?}");
+        assert!(gaps.iter().enumerate().all(|(k, &g)| g <= 120.0 * (k as f32 + 2.0) + 1.0), "{gaps:?}");
     }
 
     #[test]
@@ -4248,6 +6356,23 @@ mod tests {
     }
 
     #[test]
+    fn with_the_original_ai_regroup_brings_the_team_in_to_halts_within_120_of_the_man_in_front_or_his_spot() {
+        let (mut sim, mut squad) = room(3);
+        sim.original_brain = true;
+        run(&mut sim, &mut squad, 3.0, stand, |_, _| {});
+        assert_eq!(squad.command(&mut sim, HUMAN, Command::Hold), "Team holds");
+        let at: Vec<V3> = squad.members().iter().map(|m| sim.players[m.slot].player.pos).collect();
+        run(&mut sim, &mut squad, 5.0, lap(&[[0.0, 0.0, 300.0]]), |_, _| {});
+        for (m, before) in squad.members().iter().zip(&at) {
+            assert!(flat(sim.players[m.slot].player.pos, *before) < 60.0, "member {} left its place", m.slot);
+        }
+        assert_eq!(squad.command(&mut sim, HUMAN, Command::Regroup), "Fall in");
+        run(&mut sim, &mut squad, 8.0, stand, |_, _| {});
+        let gaps = gaps(&sim, &squad);
+        assert!(gaps.iter().enumerate().all(|(k, &g)| g <= 120.0 * (k as f32 + 2.0) + 1.0), "{gaps:?}");
+    }
+
+    #[test]
     fn hold_again_sends_the_team_on() {
         let (mut sim, mut squad) = room(2);
         assert_eq!(squad.command(&mut sim, HUMAN, Command::Hold), "Team holds");
@@ -4274,8 +6399,33 @@ mod tests {
         let held = sim.players[first].player.pos;
         run(&mut sim, &mut squad, 4.0, |_| east, |_, _| {});
         assert!(flat(sim.players[first].player.pos, held) < 30.0, "it did not hold");
+        // A plan's leg gives the same point again: still the one go
+        for _ in 0..30 {
+            squad.order = Order::Go { point, reached: false };
+            run(&mut sim, &mut squad, TICK, |_| east, |_, _| {});
+        }
+        // Come to the point, it is said once, however long he stands there
+        let done = squad.events.iter().filter(|e| matches!(e, AiEvent::Order { order: "go", done: true, .. })).count();
+        assert_eq!(done, 1, "the finished go was logged {done} times");
         let behind: Vec<f32> = squad.members()[1..].iter().zip(squad.members()).map(|(m, ahead)| flat(sim.players[m.slot].player.pos, sim.players[ahead.slot].player.pos)).collect();
         assert!(behind.iter().all(|&g| g <= WAIT_WITHIN + 30.0), "{behind:?}");
+    }
+
+    #[test]
+    fn with_the_original_ai_go_sends_the_first_member_to_the_point_and_the_rest_halt_near_the_man_in_front() {
+        let (mut sim, mut squad) = room(3);
+        sim.original_brain = true;
+        let mut east = Input { run: true, ..Input::default() };
+        east.set_look(270.0, 0.0);
+        squad.tick(&mut sim, HUMAN, east);
+        assert_eq!(squad.command(&mut sim, HUMAN, Command::Go), "Moving out");
+        let Order::Go { point, reached: false } = squad.order() else { panic!("{:?}", squad.order()) };
+        run(&mut sim, &mut squad, 15.0, |_| east, |_, _| {});
+        let first = squad.members()[0].slot;
+        assert!(flat(sim.players[first].player.pos, point) <= POINT_ARRIVE + 30.0, "{:?}", sim.players[first].player.pos);
+        // The second halts within 120 of the first or of his spot 120 aside, the third of the second's 240 aside
+        let behind: Vec<f32> = squad.members()[1..].iter().zip(squad.members()).map(|(m, ahead)| flat(sim.players[m.slot].player.pos, sim.players[ahead.slot].player.pos)).collect();
+        assert!(behind.iter().enumerate().all(|(k, &g)| g <= 120.0 * (k as f32 + 2.0) + 1.0), "{behind:?}");
     }
 
     #[test]
@@ -4443,6 +6593,118 @@ mod tests {
         events.iter().any(|e| matches!(e, Event::Shot { player, .. } if *player == slot))
     }
 
+    /// When a lone member of the original AI fires at a man 500 units ahead, in `seconds`
+    fn members_rounds(ai: RainbowAi, rule: bool, seconds: f32) -> Vec<f32> {
+        let (mut sim, mut squad) = brain_room(1, 100.0, 50.0);
+        sim.held_auto = rule;
+        squad.set_ai(ai, 7);
+        let slot = squad.members()[0].slot;
+        // A gun that spreads widely: with the rule off he lets the trigger go after every round of it
+        let text = "ST_EQP_TEST\n\"inv.rsb\"\n\"act.rsb\"\n30\n800\n1\t1\t1\t1\n\"s.wav\"\n\"3.wav\"\n\"b.wav\"\n\"r.wav\"\n\"m.wav\"\n\"sh.wav\"\n\"long arm\"\n\"subgun\"\n\"long arm\"\n\"rsw_test.qob\"\n0.00\t-55.00\t11.00\n\"9mmP(FMJ)\"\n5.70\n7.23\n18.12\n25.86\n44.49\n0.75\n2.5\n1.37\n0.18\n1\n1.25\n0\n23\n\"original cross\"\n";
+        sim.arm(slot, &[(std::rc::Rc::new(crate::weapon::parse(text).unwrap()), 4)]);
+        sim.npcs.push(terrorist_at([0.0, 0.0, 500.0]));
+        sim.npcs[0].health.hp = 1.0e6;
+        let mut times = Vec::new();
+        for _ in 0..(seconds / TICK) as usize {
+            if shot_by(&squad.tick(&mut sim, HUMAN, Input::default()), slot) {
+                times.push(sim.time);
+            }
+        }
+        times
+    }
+
+    // An operative of the original AI holds his full auto down as a terrorist does; an elite one fires as before
+    #[test]
+    fn an_original_ai_operative_holds_his_full_auto_down() {
+        let held = members_rounds(RainbowAi::Original, true, 6.0);
+        let before = members_rounds(RainbowAi::Original, false, 6.0);
+        assert!(held.len() >= 10 && held.windows(2).take(4).all(|w| w[1] - w[0] <= 0.1), "{held:?}");
+        assert!(before.windows(2).take(4).all(|w| w[1] - w[0] > 0.2), "the rule off {before:?}");
+        assert_eq!(members_rounds(RainbowAi::Elite, true, 6.0), members_rounds(RainbowAi::Elite, false, 6.0));
+    }
+
+    /// A lone member of the original AI, his Assault 0, just after he starts holding his trigger on a man 500 units ahead
+    fn holding_member() -> (Sim, Squad, usize) {
+        let (mut sim, mut squad) = brain_room(1, 0.0, 50.0);
+        sim.held_auto = true;
+        let slot = squad.members()[0].slot;
+        let text = "ST_EQP_TEST\n\"inv.rsb\"\n\"act.rsb\"\n30\n800\n1\t1\t1\t1\n\"s.wav\"\n\"3.wav\"\n\"b.wav\"\n\"r.wav\"\n\"m.wav\"\n\"sh.wav\"\n\"long arm\"\n\"subgun\"\n\"long arm\"\n\"rsw_test.qob\"\n0.00\t-55.00\t11.00\n\"9mmP(FMJ)\"\n5.70\n7.23\n18.12\n25.86\n44.49\n0.75\n2.5\n1.37\n0.18\n1\n1.25\n0\n23\n\"original cross\"\n";
+        sim.arm(slot, &[(std::rc::Rc::new(crate::weapon::parse(text).unwrap()), 4)]);
+        sim.npcs.push(terrorist_at([0.0, 0.0, 500.0]));
+        sim.npcs[0].health.hp = 1.0e6;
+        let mut first = None;
+        for _ in 0..(5.0 / TICK) as usize {
+            if shot_by(&squad.tick(&mut sim, HUMAN, Input::default()), slot) {
+                first.get_or_insert(sim.time);
+            }
+            // (soon after: the man's flinch under the hits takes the gun off him a moment later)
+            if first.is_some_and(|t| sim.time >= t + 0.1) {
+                assert!(squad.members[0].pulled.is_some(), "he holds it down");
+                return (sim, squad, slot);
+            }
+        }
+        panic!("he never fired");
+    }
+
+    /// When he fires in the next `seconds`, from now
+    fn member_shots(sim: &mut Sim, squad: &mut Squad, slot: usize, seconds: f32) -> Vec<f32> {
+        let from = sim.time;
+        let mut times = Vec::new();
+        for _ in 0..(seconds / TICK).round() as usize {
+            if shot_by(&squad.tick(sim, HUMAN, Input::default()), slot) {
+                times.push(sim.time - from);
+            }
+        }
+        times
+    }
+
+    #[test]
+    fn a_member_lets_go_when_he_loses_his_target() {
+        let (mut sim, mut squad, slot) = holding_member();
+        sim.npcs[0].pos = [0.0, 0.0, 1.0e6];
+        sim.npcs[0].floor = 0.0;
+        // (the tick he is gone in still has the sighting of the one before)
+        squad.tick(&mut sim, HUMAN, Input::default());
+        assert!(member_shots(&mut sim, &mut squad, slot, 0.5).is_empty());
+    }
+
+    #[test]
+    fn a_member_takes_a_new_target_with_a_new_pull() {
+        let (mut sim, mut squad, slot) = holding_member();
+        sim.npcs.push(terrorist_at([0.0, 0.0, 480.0]));
+        sim.npcs[1].health.hp = 1.0e6;
+        sim.npcs[0].pos = [0.0, 0.0, 1.0e6];
+        let times = member_shots(&mut sim, &mut squad, slot, 4.0);
+        assert!(times.first().is_some_and(|&t| t >= 1.0), "his reaction comes first: {times:?}");
+    }
+
+    #[test]
+    fn a_member_down_and_up_again_takes_aim_afresh() {
+        let (mut sim, mut squad, slot) = holding_member();
+        sim.players[slot].respawn_at = Some(sim.time + 100.0);
+        member_shots(&mut sim, &mut squad, slot, 0.2);
+        sim.players[slot].respawn_at = None;
+        let times = member_shots(&mut sim, &mut squad, slot, 4.0);
+        assert!(times.first().is_some_and(|&t| t >= 1.0), "his reaction comes first: {times:?}");
+    }
+
+    // The one place a hold ends: a gun set another way, a stunned body, a tick the trigger was not down in
+    #[test]
+    fn a_members_hold_ends_with_whatever_ends_it() {
+        let held = |spoil: fn(&mut Sim, &mut Squad), stunned: bool| {
+            let (mut sim, mut squad, _) = holding_member();
+            spoil(&mut sim, &mut squad);
+            squad.members[0].end_hold(&sim, stunned);
+            squad.members[0].pulled.is_some()
+        };
+        assert!(held(|_, _| {}, false), "it stands while nothing ends it");
+        assert!(!held(|_, _| {}, true));
+        assert!(!held(|_, squad| squad.members[0].pulled_on += 1, false), "another man is another pull");
+        assert!(!held(|_, squad| squad.members[0].pulled.as_mut().unwrap().mode = crate::weapon::Mode::Single, false));
+        assert!(!held(|sim, _| sim.time += 2.0 * TICK, false));
+        assert!(!held(|sim, squad| sim.players[squad.members[0].slot].reload_until = Some(sim.time + 1.0), false));
+    }
+
     /// Seconds from a lone member's taking a target 500 units ahead to its first shot
     fn first_shot_after_target(assault: f32) -> f32 {
         let (mut sim, mut squad) = brain_room(1, assault, 50.0);
@@ -4493,6 +6755,29 @@ mod tests {
         let cap = crate::sim::original_ai::TURN_CAP * TICK;
         assert!(turned > 150.0, "it turned round: {turned}");
         assert!(widest <= cap + 0.01 && widest >= cap - 0.5, "the widest turn in a tick was {widest}, the cap {cap}");
+    }
+
+    #[test]
+    fn with_the_original_ai_a_member_pulls_the_trigger_only_with_his_gun_right_on_the_target() {
+        let (mut sim, mut squad) = brain_room(1, 100.0, 50.0);
+        let slot = squad.members()[0].slot;
+        sim.npcs.push(terrorist_at([0.0, 0.0, 500.0]));
+        sim.npcs[0].health.hp = 1.0e6;
+        let (mut pulls, mut widest) = (0, 0.0f32);
+        for _ in 0..(3.0 / TICK) as usize {
+            let eye = sim.eye(slot);
+            let input = stand(&sim);
+            squad.tick(&mut sim, HUMAN, input);
+            if !squad.inputs[slot].fire {
+                continue;
+            }
+            let d = sub(squad.members[0].target.expect("a pull with no target").aim, eye);
+            let (yaw, pitch) = squad.members()[0].gunner.facing();
+            let off = angle_between(yaw, yaw_of(d)).abs().max((pitch - crate::net::bot::pitch_of(d)).abs());
+            (pulls, widest) = (pulls + 1, widest.max(off));
+        }
+        assert!(pulls > 5, "he fires: {pulls}");
+        assert!(widest < 0.05, "he fired {widest} degrees off his target");
     }
 
     #[test]
@@ -4655,15 +6940,16 @@ mod tests {
         let (mut sim, mut squad) = brain_room(2, 100.0, 50.0);
         // The first seen is the farther one: the original's pick is by the order seen, not by distance
         sim.npcs.push(terrorist_at([100.0, 0.0, 500.0]));
-        sim.npcs.push(terrorist_at([-100.0, 0.0, 300.0]));
+        // (to the other side: the file stands aslant, and a man of it on the line to a man breaks it)
+        sim.npcs.push(terrorist_at([300.0, 0.0, 300.0]));
         for n in &mut sim.npcs {
             n.health.hp = 1.0e6;
         }
         run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
         let targets: Vec<Option<usize>> = squad.members().iter().map(Member::target).collect();
-        // The second member looks first (its scan falls on an earlier tick) and takes the first it saw,
-        // though the other is nearer; the first takes the one that is left
-        assert_eq!(targets, [Some(1), Some(0)], "{targets:?}");
+        // Every man looks every tick, the first in file first: it takes the first it saw, though the other is nearer,
+        // and the second takes the one that is left
+        assert_eq!(targets, [Some(0), Some(1)], "{targets:?}");
     }
 
     #[test]
@@ -4776,7 +7062,7 @@ mod tests {
     // The team's alert, its hearing and its rules of engagement, by the original's rules
 
     /// A terrorist that cannot see anyone, so it never aims on its own
-    fn blind_terrorist_at(at: V3) -> crate::sim::characters::Npc {
+    pub(super) fn blind_terrorist_at(at: V3) -> crate::sim::characters::Npc {
         let mut n = terrorist_at(at);
         n.mind = Some(crate::sim::terrorist::Mind::new(crate::mission::Alertness::Bored, 0.4, 0.3, 1.0, crate::sim::aim::MP5K, 30, 3));
         n.health.hp = 1.0e6;
@@ -4808,12 +7094,70 @@ mod tests {
         let facing = yaw_of(sub(seen.aim, eye));
         // Full sight to the reach, a glimpse from there to 1.75 times it, nothing past that
         let d = seen.dist;
-        let (full, glimpse) = scan_with_reach(&sim, eye, facing, false, d * 1.1);
+        let (full, glimpse) = scan_with_reach(&sim, HUMAN, eye, facing, false, d * 1.1);
         assert!(full.len() == 1 && !glimpse);
-        let (full, glimpse) = scan_with_reach(&sim, eye, facing, false, d * 0.8);
+        let (full, glimpse) = scan_with_reach(&sim, HUMAN, eye, facing, false, d * 0.8);
         assert!(full.is_empty() && glimpse);
-        let (full, glimpse) = scan_with_reach(&sim, eye, facing, false, d * 0.5);
+        let (full, glimpse) = scan_with_reach(&sim, HUMAN, eye, facing, false, d * 0.5);
         assert!(full.is_empty() && !glimpse);
+    }
+
+    /// The first member turned to look straight at character 0, and how far off its chest is
+    fn turned_to_the_first(sim: &mut Sim, slot: usize) -> f32 {
+        let eye = sim.eye(slot);
+        let d = sub(person_at(sim, eye, 0, f32::INFINITY).unwrap().aim, eye);
+        sim.players[slot].look = (crate::sim::quantize(yaw_of(d)), 0);
+        d.iter().map(|x| x * x).sum::<f32>().sqrt()
+    }
+
+    #[test]
+    fn a_man_knows_whom_he_sees_in_full_and_whom_he_only_glimpses() {
+        use crate::mission::Alertness::Alert;
+        let (mut sim, squad) = brain_room(1, 100.0, 50.0);
+        let slot = squad.members()[0].slot;
+        sim.npcs.push(blind_terrorist_at([0.0, 0.0, 500.0]));
+        sim.npcs.push(Npc { pos: [40.0, 0.0, 500.0], floor: 0.0, terrorist: false, ..Default::default() });
+        let far = turned_to_the_first(&mut sim, slot);
+        sim.sight = far * 1.2;
+        assert_eq!(knows(&sim, slot, Alert), [(0, true), (1, true)], "a hostage as well as a terrorist");
+        sim.sight = far * 0.8;
+        assert_eq!(knows(&sim, slot, Alert), [(0, false), (1, false)]);
+        sim.sight = far * 0.4;
+        assert!(knows(&sim, slot, Alert).is_empty());
+        // One who has given up is still known; one behind his back is not, nor is anyone to a man who is down
+        sim.sight = far * 1.2;
+        sim.npcs[0].mind.as_mut().unwrap().spent = Some(crate::sim::terrorist::Spent::Surrendered);
+        assert_eq!(knows(&sim, slot, Alert).len(), 2);
+        let ahead = sim.players[slot].look.0;
+        sim.players[slot].look.0 = ahead.wrapping_add(1 << 15);
+        assert!(knows(&sim, slot, Alert).is_empty());
+        sim.players[slot].look.0 = ahead;
+        sim.players[slot].hp = 0.0;
+        assert!(knows(&sim, slot, Alert).is_empty());
+    }
+
+    #[test]
+    fn the_side_knows_whom_any_man_sees_now_and_keeps_those_who_went_down() {
+        let (mut sim, mut squad) = brain_room(2, 100.0, 50.0);
+        sim.npcs.push(blind_terrorist_at([0.0, 0.0, 500.0]));
+        sim.npcs.push(blind_terrorist_at([60.0, 0.0, 500.0]));
+        sim.npcs.push(blind_terrorist_at([0.0, 0.0, 90_000.0]));
+        assert!(squad.known().is_empty());
+        let slot = squad.members()[1].slot;
+        turned_to_the_first(&mut sim, slot);
+        for _ in 0..SCAN_EVERY {
+            squad.note_known(&sim, HUMAN);
+            squad.ticks += 1;
+        }
+        assert_eq!(squad.known(), [(0, true), (1, true)]);
+        // The first goes down, and both are out of everyone's sight
+        sim.npcs[0].health.state = crate::combat::NpcState::Dead { motion: "x", start: sim.time };
+        sim.npcs[1].pos[2] = 90_000.0;
+        for _ in 0..2 * SCAN_EVERY {
+            squad.note_known(&sim, HUMAN);
+            squad.ticks += 1;
+        }
+        assert_eq!(squad.known(), [(0, true)]);
     }
 
     /// A one-member team's look at a terrorist 500 units on, as the rule `operative_sight` sees it:
@@ -4829,8 +7173,106 @@ mod tests {
         let eye = sim.eye(slot);
         let seen = sighting(&sim, eye, 0).unwrap();
         let facing = yaw_of(sub(seen.aim, eye)) + turned;
-        let (full, glimpse) = scan_by_alert(&sim, slot, eye, facing, false, crate::mission::Alertness::Alert);
+        let (full, glimpse) = scan_by_alert(&sim, slot, eye, (facing, 0.0), false, crate::mission::Alertness::Alert);
         (seen.dist, full.len(), glimpse)
+    }
+
+    #[test]
+    fn a_man_who_aims_up_sees_whom_he_aims_at_and_no_longer_what_is_level() {
+        let (mut sim, squad) = brain_room(1, 100.0, 50.0);
+        sim.operative_sight = true;
+        let slot = squad.members()[0].slot;
+        let eye = sim.eye(slot);
+        // One some 25 degrees up, under the ceiling; a bored man sees 31 degrees round his gun
+        sim.npcs.push(terrorist_at([eye[0], eye[1] - 120.0 + 110.0, eye[2] + 250.0]));
+        let aim = sighting_to(&sim, eye, 0, f32::INFINITY).expect("his chest").aim;
+        let d = sub(aim, eye);
+        let seen = |pitch: f32| scan_by_alert(&sim, slot, eye, (yaw_of(d), pitch), false, crate::mission::Alertness::Bored).0.len();
+        let up = crate::net::bot::pitch_of(d);
+        assert!(up > 20.0 && length(d) > crate::sim::terrorist::CLOSE, "{up} degrees up, {} away", length(d));
+        assert_eq!(seen(up + 20.0), 1, "he aims a little over him");
+        assert_eq!(seen(up - 35.0), 0, "with his gun 35 degrees lower he does not see him");
+    }
+
+    /// Looking through a scope carries a man's sight as many times further as it magnifies, in a cone as much
+    /// narrower. Needs the game's data.
+    #[test]
+    fn a_man_looking_through_his_scope_sees_as_much_further_in_a_narrower_cone() {
+        let path = std::path::Path::new("data/kit/pw_psg1.wpn");
+        if !path.exists() {
+            eprintln!("SKIPPED: no game data in data/kit");
+            return;
+        }
+        let (mut sim, squad) = brain_room(1, 100.0, 50.0);
+        sim.operative_sight = true;
+        sim.weapon_zooms = true;
+        sim.npcs.push(blind_terrorist_at([0.0, 0.0, 500.0]));
+        let slot = squad.members()[0].slot;
+        sim.arm(slot, &[(std::rc::Rc::new(crate::weapon::read(path).unwrap()), 2)]);
+        let look = |sim: &Sim, turned: f32| {
+            let eye = sim.eye(slot);
+            let facing = yaw_of(sub(sighting(sim, eye, 0).unwrap().aim, eye)) + turned;
+            scan_by_alert(sim, slot, eye, (facing, 0.0), false, crate::mission::Alertness::Alert).0.len()
+        };
+        // The mission's sight ends well short of him
+        sim.sight = sighting(&sim, sim.eye(slot), 0).unwrap().dist / 4.0;
+        assert_eq!(look(&sim, 0.0), 0, "out of his bare sight");
+        for _ in 0..(5.0 / TICK) as usize {
+            sim.step_ai_zoom(slot, true);
+            sim.tick(&[], TICK);
+        }
+        let zoom = sim.magnification(slot);
+        assert!(zoom > 5.0, "the scope is up: {zoom}");
+        assert_eq!(look(&sim, 0.0), 1, "seen through the scope");
+        assert_eq!(look(&sim, 30.0), 0, "but only where it points");
+        sim.sight *= 8.0;
+        assert_eq!(look(&sim, 30.0), 0, "however near he is");
+        for _ in 0..(5.0 / TICK) as usize {
+            sim.step_ai_zoom(slot, false);
+            sim.tick(&[], TICK);
+        }
+        assert_eq!(look(&sim, 30.0), 1, "the bare eye takes him in there");
+    }
+
+    /// The spread of a man standing still, tick by tick over two seconds from when `begin` is done to him
+    fn spread_after(reopens: bool, begin: impl Fn(&mut Sim, usize)) -> Vec<f32> {
+        let (mut sim, squad) = brain_room(1, 100.0, 50.0);
+        // (by `spread_by_gait` a reload and a zoom start it afresh anyway)
+        (sim.aim_reopens, sim.weapon_zooms, sim.spread_by_gait) = (reopens, true, false);
+        let slot = squad.members()[0].slot;
+        let psg1 = std::path::Path::new("data/kit/pw_psg1.wpn");
+        if psg1.exists() {
+            sim.arm(slot, &[(std::rc::Rc::new(crate::weapon::read(psg1).unwrap()), 2)]);
+        }
+        let still = vec![Input::default(); slot + 1];
+        for _ in 0..(4.0 / TICK) as usize {
+            sim.tick(&still, TICK);
+        }
+        begin(&mut sim, slot);
+        (0..(2.0 / TICK) as usize).map(|_| { sim.tick(&still, TICK); sim.players[slot].aim.angle }).collect()
+    }
+
+    #[test]
+    fn a_man_who_reloads_has_his_spread_wide_open_until_he_is_done() {
+        let begin = |sim: &mut Sim, slot: usize| sim.players[slot].reload_until = Some(sim.time + 1.0);
+        let during = |reopens: bool| spread_after(reopens, begin)[(0.9 / TICK) as usize];
+        assert!(during(true) > during(false) * 5.0, "{} against {}", during(true), during(false));
+        let after = spread_after(true, begin);
+        assert!(after[(1.2 / TICK) as usize] < after[(0.9 / TICK) as usize], "and it closes from then on");
+    }
+
+    // Needs the game's data
+    #[test]
+    fn a_man_whose_scope_moves_has_his_spread_wide_open_until_it_is_still() {
+        if !std::path::Path::new("data/kit/pw_psg1.wpn").exists() {
+            eprintln!("SKIPPED: no game data in data/kit");
+            return;
+        }
+        let begin = |sim: &mut Sim, slot: usize| sim.step_ai_zoom(slot, true);
+        let (on, off) = (spread_after(true, begin), spread_after(false, begin));
+        let soon = (0.2 / TICK) as usize;
+        assert!(on[soon] > off[soon] * 5.0, "{} against {}", on[soon], off[soon]);
+        assert!(on.last().unwrap() < &(on[soon] / 5.0), "and it closes once the scope is still: {:?}", on.last());
     }
 
     #[test]
@@ -4874,7 +7316,7 @@ mod tests {
         let d = sighting(&sim, eye, 0).unwrap().dist;
         sim.sight = d * 1.1;
         let facing = yaw_of(sub(sighting(&sim, eye, 0).unwrap().aim, eye));
-        let look = |sim: &Sim| scan_by_alert(sim, slot, eye, facing, false, crate::mission::Alertness::Alert).0.len();
+        let look = |sim: &Sim| scan_by_alert(sim, slot, eye, (facing, 0.0), false, crate::mission::Alertness::Alert).0.len();
         assert_eq!(look(&sim), 1);
         // Running, 0.7 of the reach is short of him
         sim.players[slot].moved_speed = 1000.0;
@@ -4893,12 +7335,12 @@ mod tests {
         sim.npcs.push(blind_terrorist_at([0.0, 0.0, 300.0]));
         let eye = sim.eye(squad.members()[0].slot);
         assert!(sighting(&sim, eye, 0).is_some());
-        assert_eq!(scan(&sim, eye, 0.0, true).len(), 1);
+        assert_eq!(scan(&sim, 0, eye, 0.0, true).len(), 1);
         // Given up, it is no one's target
         sim.npcs[0].mind.as_mut().unwrap().spent = Some(crate::sim::terrorist::Spent::Surrendered);
         assert!(sighting(&sim, eye, 0).is_none());
-        assert!(scan(&sim, eye, 0.0, true).is_empty());
-        assert!(scan_with_reach(&sim, eye, 0.0, true, SIGHT).0.is_empty());
+        assert!(scan(&sim, 0, eye, 0.0, true).is_empty());
+        assert!(scan_with_reach(&sim, HUMAN, eye, 0.0, true, SIGHT).0.is_empty());
     }
 
     #[test]
@@ -4955,6 +7397,60 @@ mod tests {
             run(&mut sim, &mut squad, 0.4, stand, |_, _| {});
             assert!(!quiet(&squad), "rule {rule}: kept past 5 s");
         }
+    }
+
+    // On recon a man who carries a heartbeat sensor has it in hand, until his team may fire; a charge he was given to set stays out
+    #[test]
+    fn a_recon_teams_man_holds_his_heartbeat_sensor_until_weapons_are_free() {
+        use crate::equipment::{ChargeKind, ItemKind, parse_item};
+        use crate::plan::RoeMode;
+        const SENSOR: &str = "ST_EQP_HBSENSOR\n\"HeartbeatSensor\"\nSpecial\n20\n\"a.rsb\"\n\"b.rsb\"\n\"original cross\"\n";
+        const CHARGE: &str = "ST_EQP_BREACHING_CHARGE\n\"BreachingCharge\"\n\"Remote Charge\"\n30\n\"a.rsb\"\n\"b.rsb\"\n\"c.rsb\"\n\"grenade\"\n\"breach_charge.qob\"\n\"Breaching Charge\"";
+        let (mut sim, mut squad) = brain_room(1, 100.0, 50.0);
+        let slot = squad.members()[0].slot;
+        sim.give_items(slot, &[SENSOR, CHARGE].map(|text| (std::rc::Rc::new(parse_item(text).unwrap()), 1)));
+        let held = |sim: &Sim| sim.gadgets.loadout_of(slot).unwrap().kind();
+        let run = |sim: &mut Sim, squad: &mut Squad| {
+            for _ in 0..10 {
+                let input = stand(sim);
+                squad.tick(sim, HUMAN, input);
+            }
+        };
+        run(&mut sim, &mut squad);
+        assert_eq!(held(&sim), None, "a team that may fire has its guns out");
+        squad.team.mode = RoeMode::Recon;
+        // Falling or landing he takes nothing out
+        sim.players[slot].plunge.landed = Some((sim.time, sim.time + 100.0));
+        run(&mut sim, &mut squad);
+        assert_eq!(held(&sim), None);
+        sim.players[slot].plunge.landed = None;
+        run(&mut sim, &mut squad);
+        assert_eq!(held(&sim), Some(ItemKind::HeartbeatSensor));
+        // Aimed at: the gun, and he shoots
+        sim.npcs.push(blind_terrorist_at([0.0, 0.0, 500.0]));
+        let mut shots = 0;
+        for _ in 0..(1.5 / TICK) as usize {
+            sim.npcs[0].mind.as_mut().unwrap().target = Some(slot);
+            let input = stand(&sim);
+            shots += shots_between(&squad.tick(&mut sim, HUMAN, input), slot);
+        }
+        assert_eq!(held(&sim), None);
+        assert!(shots > 0, "the gun is out and fires");
+        // The window over, the sensor comes out again; in another mode it goes away
+        sim.npcs.clear();
+        for _ in 0..(11.0 / TICK) as usize {
+            let input = stand(&sim);
+            squad.tick(&mut sim, HUMAN, input);
+        }
+        assert_eq!(held(&sim), Some(ItemKind::HeartbeatSensor));
+        squad.team.mode = RoeMode::SilentEngage;
+        run(&mut sim, &mut squad);
+        assert_eq!(held(&sim), None);
+        // Another item in his hand is left there
+        squad.team.mode = RoeMode::Recon;
+        sim.gadgets.loadout(slot).select_kind(ItemKind::Charge(ChargeKind::Breaching));
+        run(&mut sim, &mut squad);
+        assert_eq!(held(&sim), Some(ItemKind::Charge(ChargeKind::Breaching)));
     }
 
     #[test]
@@ -5030,6 +7526,143 @@ mod tests {
         assert!(n > 0 && held == 0, "{n} shots, gun {held}");
     }
 
+    // Back from a silent leg he takes his own gun again, if it has rounds in it and spare ones
+    #[test]
+    fn a_member_takes_his_first_gun_back_once_he_need_not_be_silent() {
+        use crate::plan::RoeMode;
+        let held = |mags: u32, sniper: bool| {
+            let (mut sim, mut squad) = brain_room(1, 100.0, 50.0);
+            squad.team.mode = RoeMode::SilentEngage;
+            let slot = squad.members()[0].slot;
+            let mut guns = silent_guns(&[false, true]);
+            guns[0].1 = mags;
+            if sniper {
+                std::rc::Rc::get_mut(&mut guns[0].0).unwrap().hold = "sniper".into();
+            }
+            sim.arm(slot, &guns);
+            let mut seen = Vec::new();
+            for mode in [RoeMode::SilentEngage, RoeMode::Engage] {
+                squad.team.mode = mode;
+                for _ in 0..(3.0 / TICK) as usize {
+                    let input = stand(&sim);
+                    squad.tick(&mut sim, HUMAN, input);
+                }
+                seen.push(sim.players[slot].arms.current);
+            }
+            seen
+        };
+        assert_eq!(held(4, false), [1, 0]);
+        assert_eq!(held(0, false), [1, 1], "no spare magazine for it");
+        assert_eq!(held(4, true), [1, 1], "a sniper's rifle is for his post");
+    }
+
+    // With a sniper's rifle in the first place he carries the other gun but at his post, as long as it has spare rounds
+    #[test]
+    fn a_snipers_rifle_is_in_hand_at_his_post_only() {
+        let (mut sim, squad) = brain_room(1, 100.0, 50.0);
+        let slot = squad.members()[0].slot;
+        let mut guns = silent_guns(&[false, true]);
+        std::rc::Rc::get_mut(&mut guns[0].0).unwrap().hold = "sniper".into();
+        sim.arm(slot, &guns);
+        let p = &mut sim.players[slot];
+        for silent in [false, true] {
+            p.arms.current = 0;
+            assert!(!other_gun_wanted(p, silent, true), "at his post it stays out, silent {silent}");
+            assert!(other_gun_wanted(p, silent, false), "elsewhere it is put away, silent {silent}");
+            p.arms.current = 1;
+            assert!(other_gun_wanted(p, silent, true), "at his post it comes out, silent {silent}");
+            assert!(!other_gun_wanted(p, silent, false), "elsewhere it stays away, silent {silent}");
+        }
+        p.arms.current = 0;
+        p.arms.held[1].reserve = 0;
+        assert!(!other_gun_wanted(p, false, false), "the other gun has no spare rounds: he keeps the rifle");
+        (p.arms.current, p.reserve) = (1, 0);
+        assert!(!other_gun_wanted(p, false, true), "nor does he change from a gun without spare rounds");
+    }
+
+    // In a fight with an empty gun: the other one if it is loaded, else he reloads. A sniper at his post reloads
+    #[test]
+    fn a_member_with_an_empty_gun_in_a_fight_takes_the_other_or_reloads() {
+        let does = |current: usize, other_loaded: bool, sniper: bool, sniping: bool| {
+            let (mut sim, squad) = brain_room(1, 100.0, 50.0);
+            let slot = squad.members()[0].slot;
+            let mut guns = silent_guns(&[false, false]);
+            if sniper {
+                std::rc::Rc::get_mut(&mut guns[0].0).unwrap().hold = "sniper".into();
+            }
+            sim.arm(slot, &guns);
+            let arms = &mut sim.players[slot].arms;
+            arms.current = current;
+            arms.held[1 - current].ammo = if other_loaded { 5 } else { 0 };
+            sim.players[slot].ammo = 0;
+            assert!(sim.players[slot].reserve > 0);
+            let mut input = Input::default();
+            reload_original(&sim, slot, true, sniping, &mut input);
+            (input.gun, input.reload)
+        };
+        assert_eq!(does(0, true, false, false), (true, false));
+        assert_eq!(does(0, false, false, false), (false, true));
+        assert_eq!(does(0, true, true, true), (false, true), "a sniper at his post");
+        assert_eq!(does(1, true, false, false), (true, false));
+        assert_eq!(does(1, true, true, false), (false, true), "the rifle is for his post");
+    }
+
+    // Halfway up a stair with the man in front in plain view at its top he walks to him: the stair is no wall. The route's own map
+    // sent him over the stair's open side, to the ground below, and there he stayed
+    #[test]
+    fn a_follower_on_a_stair_walks_straight_to_the_man_he_sees_at_its_top() {
+        let at = [34780.008, 32767.0, 43616.668];
+        let Some(mut sim) = bare_level("bt07", at) else { return };
+        sim.players[HUMAN].player.pos = at;
+        sim.players[HUMAN].player.on_ground = true;
+        let feet = [34798.89, 32703.156, 43842.734];
+        assert_eq!(team::leg_way(&sim, feet, at), Some(false), "the place this was seen at");
+        assert!(!direct_clear_within(&sim, feet, at, f32::INFINITY));
+        let mut st = follow::State::default();
+        st.following = Some(HUMAN);
+        let step = follow::step(&mut st, &fctx(&sim, feet));
+        assert!(matches!(step, follow::Step::Walk { .. }), "{step:?}");
+    }
+
+    /// A lone member of the original's rules with two guns, the second in hand and empty, before a terrorist who never falls:
+    /// which gun he has out 16 s later, what is in it, and how often he fired in the last half of it
+    fn after_running_empty(mode: crate::plan::RoeMode, quiet: &[bool], first_ammo: u32, spares: [u32; 2]) -> (usize, u32, usize) {
+        let (mut sim, mut squad) = brain_room(1, 100.0, 50.0);
+        squad.team.mode = mode;
+        let slot = squad.members()[0].slot;
+        sim.arm(slot, &silent_guns(quiet));
+        let p = &mut sim.players[slot];
+        p.switch_gun(0.0, false);
+        assert_eq!(p.arms.current, 1);
+        (p.arms.held[0].ammo, p.arms.held[0].reserve) = (first_ammo, spares[0]);
+        (p.ammo, p.reserve) = (0, spares[1]);
+        sim.npcs.push(blind_terrorist_at([0.0, 0.0, 500.0]));
+        let mut shots = 0;
+        for k in 0..(16.0 / TICK) as usize {
+            let input = stand(&sim);
+            let fired = shots_between(&squad.tick(&mut sim, HUMAN, input), slot);
+            shots += if k as f32 * TICK > 8.0 { fired } else { 0 };
+        }
+        (sim.players[slot].arms.current, sim.players[slot].ammo, shots)
+    }
+
+    // With his silenced pistol empty, his loud rifle loaded and silence ordered, he took out the rifle and put it away again
+    // for good, and neither fired nor reloaded
+    #[test]
+    fn a_man_ordered_to_be_silent_reloads_his_empty_silenced_gun_though_the_loud_one_is_loaded() {
+        let (current, _, shots) = after_running_empty(crate::plan::RoeMode::SilentEngage, &[false, true], 27, [90, 90]);
+        assert!(shots > 0, "he never fires again, gun {current} in hand");
+        assert_eq!(current, 1, "with the silenced gun");
+    }
+
+    // With no round and no spare left for the gun in hand he takes the other one, empty too but with spares, and reloads it
+    #[test]
+    fn a_man_whose_gun_is_spent_takes_the_empty_one_that_has_spares_and_reloads_it() {
+        let (current, _, shots) = after_running_empty(crate::plan::RoeMode::Engage, &[false, false], 0, [90, 0]);
+        assert_eq!(current, 0);
+        assert!(shots > 0, "he never fires again");
+    }
+
     #[test]
     fn with_the_brain_off_members_fire_in_bursts_as_before() {
         let (mut sim, mut squad) = room(1);
@@ -5090,7 +7723,7 @@ mod tests {
             let mut npc = terrorist_at([b[0], b[1] - 120.0, b[2]]);
             npc.floor = b[1] - 120.0;
             sim.npcs.push(npc);
-            assert!(scan(&sim, a, 0.0, true).is_empty(), "a member at {a:?} sees a terrorist at {b:?} through a closed door");
+            assert!(scan(&sim, 0, a, 0.0, true).is_empty(), "a member at {a:?} sees a terrorist at {b:?} through a closed door");
         }
         assert!(closed > 0, "some door is shut to bullets");
     }
@@ -5139,7 +7772,7 @@ mod tests {
         sim.npcs.push(npc);
         let feet = [37417.0, 33109.0, 35695.0];
         sim.players[HUMAN].player = Player::new(feet);
-        sim.players[HUMAN].current_room = sim.level.rooms.locate([feet[0], feet[1] + 50.0, feet[2]], None);
+        sim.players[HUMAN].current_room = sim.level.rooms().locate([feet[0], feet[1] + 50.0, feet[2]], None);
         let mut walled = 0;
         for up in [0.3, 0.65] {
             let aim = [feet[0], feet[1] + up * sim.world.params().body_height(false), feet[2]];
@@ -5174,6 +7807,25 @@ mod tests {
         // Past the target is no friend in the way
         sim.players[HUMAN].player = Player::new([eye[0], 0.0, eye[2] + 700.0]);
         assert!(!friend_blocking(&sim, me, eye, aim).is_some());
+    }
+
+    // Between two friends near his line he stepped from the one to the other and back for good, and never fired (Razor Ice)
+    #[test]
+    fn a_member_between_two_friends_steps_past_one_of_them() {
+        let friends = [-44.0f32, 35.0];
+        let blocked = |x: f32| friends.iter().map(|f| x - f).find(|d| d.abs() < FRIEND_RADIUS);
+        let step = |wall: f32| {
+            let (mut x, mut aside, mut now) = (0.0f32, None, 0.0f32);
+            while let Some(side) = keep_aside(&mut aside, blocked(x), [x, 0.0, 0.0], now) {
+                x = (x + side.signum() * 2.0).min(wall);
+                now += TICK;
+                assert!(now < 10.0, "still between them, at {x}");
+            }
+            x
+        };
+        assert!(step(1000.0) >= 80.0, "past the second");
+        // With a wall beyond the second he turns, and goes by the first
+        assert!(step(60.0) <= -89.0, "the other way");
     }
 
     #[test]
@@ -5360,7 +8012,9 @@ mod tests {
         let Some((mut sim, _)) = level("BT03") else { return };
         sim.portal_lines = true;
         sim.eye_rooms = true;
-        sim.load_ladder_walls(std::path::Path::new(&map_file("BT03")));
+        sim.load_ladder_walls();
+        // The hit is told by the flinch, which a bullet that neither stuns nor wounds does not give under this rule
+        sim.bullet_stun = false;
         let feet = [30513.0, 32787.0, 30046.0];
         sim.players[HUMAN].player = Player::new(feet);
         let Some(i) = sim.npcs.iter().position(|n| !n.health.is_dead()) else { return };
@@ -5396,11 +8050,152 @@ mod tests {
         let setup = crate::net::proto::Setup { map: map.to_string(), model: model.to_string(), mission: Some(mission.display().to_string()), respawn: false, ..crate::net::lab::demo_setup() };
         let mut sim = crate::net::setup::build_sim(&setup).ok()?;
         sim.god = true;
+        // As `room`: not held to the pace of the team's slowest man
+        sim.team_pace = false;
         let spawns = crate::levels::find_mission_spawns(Path::new(map));
         let p = *spawns.first()?;
         let floor = sim.world.ground_at(p[0], p[2], p[1] + 100.0).unwrap_or(p[1]);
         assert_eq!(sim.add_player([p[0], floor, p[2]]), Some(HUMAN));
         Some((sim, spawns))
+    }
+
+    /// A level with its walking map and no mission, the player at `at`, if the data is here
+    fn bare_level(name: &str, at: V3) -> Option<Sim> {
+        let map = &map_file(name);
+        let model = "data/character/team_hrt/blue_M_a.CRP";
+        if !Path::new(map).exists() || !Path::new(model).exists() {
+            return None;
+        }
+        let setup = crate::net::proto::Setup { map: map.to_string(), model: model.to_string(), mission: None, respawn: false, ..crate::net::lab::demo_setup() };
+        let mut sim = crate::net::setup::build_sim(&setup).expect("the level loads");
+        sim.god = true;
+        let read = crate::map::read(Path::new(map)).unwrap();
+        sim.sht = Some(crate::sht::read_with_planes(Path::new(map), &read).unwrap());
+        assert_eq!(sim.add_player(at), Some(HUMAN));
+        Some(sim)
+    }
+
+    /// What keeps `eye` from seeing the point `to`, or "clear": the first faces a shot would meet on the way (their
+    /// picture, how far along, and what kind of face), whether the sight walk stops it too, smoke and vehicles
+    fn what_stops(sim: &Sim, eye: V3, to: V3) -> String {
+        if sim.sees_clear(eye, to) {
+            return "clear".to_string();
+        }
+        let length = dist3(eye, to);
+        let dir = [0, 1, 2].map(|k| (to[k] - eye[k]) / length);
+        let picture = |m: Option<usize>| m.and_then(|m| sim.level.picture(m)).unwrap_or("-").to_string();
+        let mut out = Vec::new();
+        let mut gone = 0.0;
+        for _ in 0..3 {
+            let from = [0, 1, 2].map(|k| eye[k] + dir[k] * gone);
+            let Some(hit) = sim.world.shot_hit(from, dir, length - gone - 1.0) else { break };
+            out.push(format!("shot: {} at {:.0} (room {:?} door {:?} pane {:?} object {})", picture(hit.material), gone + hit.dist, hit.room, hit.door, hit.pane, hit.object));
+            gone += hit.dist + 1.0;
+            if gone >= length - 1.0 {
+                break;
+            }
+        }
+        let params = sim.world.params();
+        let mine = sim.line_rooms([eye[0], eye[1] - params.eye_height, eye[2]], None);
+        let theirs = sim.line_rooms([to[0], to[1] - 0.65 * params.body_height(false), to[2]], None);
+        if !sim.sight_clear(eye, &mine, to, &theirs) {
+            let mut rooms = [mine, theirs].concat();
+            rooms.extend(sim.rooms_crossing(eye, to));
+            match sim.world.sight_hit_in(eye, dir, length, &rooms) {
+                Some(hit) => out.push(format!("sight: {} at {:.0}", picture(hit.material), hit.dist)),
+                None => out.push("sight: the walk from room to room".to_string()),
+            }
+        }
+        if let Some(d) = sim.smoke_between(eye, to) {
+            out.push(format!("smoke at {d:.0}"));
+        }
+        if let Some(d) = sim.vehicle_hides(eye, to) {
+            out.push(format!("vehicle at {d:.0}"));
+        }
+        out.join(", ")
+    }
+
+    /// Proof by hand (--ignored, game data): what of a man each of a set of places sees, on the level's own geometry,
+    /// and what stops each line that is not clear. `RR_RAY_MAP` is the level's file, `RR_RAY_MAN` the man's feet as
+    /// `x,y,z`, `RR_RAY_FROM` the viewers' feet split by `;`, each its name, an at sign, the seconds, a colon and `x,y,z`, `RR_RAY_EYE` more eyes as
+    /// `name:x,y,z`, `RR_RAY_CAM` the over-the-shoulder camera's `back,up,side`. Every man stands.
+    #[test]
+    #[ignore]
+    fn which_parts_of_a_man_each_place_sees() {
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        let point = |text: &str| -> V3 {
+            let v: Vec<f32> = text.split(',').map(|n| n.trim().parse().expect("a number")).collect();
+            [v[0], v[1], v[2]]
+        };
+        let named = |text: String| -> Vec<(String, V3)> {
+            let each = text.split(';').filter(|f| !f.trim().is_empty());
+            each.map(|f| f.split_once(':').map(|(name, at)| (name.to_string(), point(at))).expect("name:x,y,z")).collect()
+        };
+        let map = env("RR_RAY_MAP");
+        let setup = crate::net::proto::Setup { map: map.clone(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), mission: None, respawn: false, ..crate::net::lab::demo_setup() };
+        let mut sim = crate::net::setup::build_sim(&setup).expect("the level loads");
+        let read = crate::map::read(Path::new(&map)).unwrap();
+        sim.sht = Some(crate::sht::read_with_planes(Path::new(&map), &read).unwrap());
+        let man = point(&env("RR_RAY_MAN"));
+        let params = sim.world.params();
+        let height = params.body_height(false);
+        let part = |share: f32| [man[0], man[1] + share * height, man[2]];
+        let parts = [("chest", 0.65), ("head", HEAD_AT), ("low", 0.3), ("top", 1.0)];
+        // Every part, and the head's height a little to each side of the line: a head shows at an edge before its middle does
+        let report = |name: &str, eye: V3| {
+            println!("{name} eye {:.0},{:.0},{:.0}, {:.0} away", eye[0], eye[1], eye[2], dist3(eye, man));
+            for (label, share) in parts {
+                println!("    {label}: {}", what_stops(&sim, eye, part(share)));
+            }
+            let (dx, dz) = (man[0] - eye[0], man[2] - eye[2]);
+            let flat = (dx * dx + dz * dz).sqrt().max(1.0);
+            for (label, off) in [("head, one side", 20.0), ("head, other side", -20.0)] {
+                let to = part(HEAD_AT);
+                println!("    {label}: {}", what_stops(&sim, eye, [to[0] - dz / flat * off, to[1], to[2] + dx / flat * off]));
+            }
+        };
+        let eye_of = |feet: V3| [feet[0], feet[1] + params.eye(false), feet[2]];
+        let from = named(env("RR_RAY_FROM"));
+        let cam = point(&env("RR_RAY_CAM"));
+        let tuning = crate::cam3p::Params { back: cam[0], up: cam[1], side: cam[2] };
+        let who = |name: &str| name.split('@').next().unwrap_or(name).to_string();
+        let time = |name: &str| name.split('@').nth(1).and_then(|t| t.parse::<f32>().ok()).unwrap_or(0.0);
+        for (i, (name, feet)) in from.iter().enumerate() {
+            let eye = eye_of(*feet);
+            report(name, eye);
+            // What a watcher of this man saw from behind him: looking the way he walks, and turned to the man
+            let next = from[i + 1..].iter().find(|(n, p)| who(n) == who(name) && dist3(*p, *feet) > 1.0);
+            let last = from[..i].iter().rev().find(|(n, p)| who(n) == who(name) && dist3(*p, *feet) > 1.0);
+            let walk = next.map(|(_, p)| [p[0] - feet[0], p[2] - feet[2]]).or(last.map(|(_, p)| [feet[0] - p[0], feet[2] - p[2]]));
+            let looks = [("walking", walk), ("turned to him", Some([man[0] - feet[0], man[2] - feet[2]]))];
+            for (label, way) in looks {
+                let Some([dx, dz]) = way else { continue };
+                for (side, shoulder) in [("right", 1.0), ("left", -1.0)] {
+                    let state = crate::cam3p::State { shoulder, ..crate::cam3p::State::new() };
+                    let pose = crate::cam3p::place(&sim, eye, (-dx).atan2(dz).to_degrees(), 0.0, (0.0, 0.0), &tuning, &state, 0.0).0;
+                    report(&format!("{name} camera over the {side} shoulder, {label}"), pose.eye);
+                }
+            }
+        }
+        for (name, eye) in named(env("RR_RAY_EYE")) {
+            report(&name, eye);
+        }
+        // Between the logged places, a tenth of a second at a time: when each height of him first showed to each man
+        for (i, (name, feet)) in from.iter().enumerate() {
+            if from[..i].iter().any(|(n, _)| who(n) == who(name)) {
+                continue;
+            }
+            let way: Vec<(f32, V3)> = from.iter().filter(|(n, _)| who(n) == who(name)).map(|(n, p)| (time(n), *p)).collect();
+            for share in [0.65, 0.86, 0.87, 0.88, 0.89, 0.9, HEAD_AT, 1.0] {
+                let first = way.windows(2).find_map(|w| {
+                    (0..10).map(|k| k as f32 / 10.0).find_map(|f| {
+                        let at = [0, 1, 2].map(|k| w[0].1[k] + (w[1].1[k] - w[0].1[k]) * f);
+                        sim.sees_clear(eye_of(at), part(share)).then(|| (w[0].0 + (w[1].0 - w[0].0) * f, dist3(eye_of(at), man)))
+                    })
+                });
+                println!("{} first sees {share} of his height: {first:?} (seconds, units)", who(name));
+            }
+        }
     }
 
     /// Audit (by hand, --ignored, game data): from each level's mission spawns, how much of the
@@ -5431,7 +8226,119 @@ mod tests {
 
     #[test]
     fn on_rm05_three_members_follow_a_player_through_the_level_and_none_stays_stuck() {
+        rm05_follow(false);
+    }
+
+    #[test]
+    fn with_the_original_ai_on_rm05_three_members_follow_a_player_through_the_level_and_none_stays_stuck() {
+        rm05_follow(true);
+    }
+
+    // Each of Castle's doors, both ways: a man of the team goes through it after his player, and is left on neither side
+    // of its leaf
+    #[test]
+    fn a_man_of_the_team_follows_his_player_through_castles_doors() {
+        let Some(install) = std::env::var_os("RR_LATER_GAME").map(std::path::PathBuf::from) else {
+            eprintln!("SKIPPED: no RR_LATER_GAME install");
+            return;
+        };
+        let map = std::path::Path::new("Mods/Origmiss/Map/MP06_Castle/mp_castle.map");
+        if !install.join(map).is_file() {
+            eprintln!("SKIPPED: no {}", map.display());
+            return;
+        }
+        let level: std::rc::Rc<dyn crate::level::Level> = std::rc::Rc::new(crate::rse::level::LaterLevel::open(&install, map).unwrap());
+        let mut failed = Vec::new();
+        for i in 0..level.doors().len() {
+            for side in [1.0f32, -1.0] {
+                let world = crate::collision::CollisionWorld::from_level(level.as_ref(), crate::collision::Params::default());
+                let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+                let mut sim = Sim::new(level.clone(), world, config, None, Vec::new());
+                (sim.double_doors, sim.door_sounds, sim.animated_doors) = (true, true, true);
+                sim.god = true;
+                let (middle, normal) = (sim.doors[i].center(0.0), sim.doors[i].normal());
+                let at = |sim: &Sim, d: f32| {
+                    let p = [middle[0] + normal[0] * d, middle[1], middle[2] + normal[2] * d];
+                    [p[0], sim.world.ground_at(p[0], p[2], p[1]).expect("a floor by the door"), p[2]]
+                };
+                let (from, beyond) = (at(&sim, 120.0 * side), at(&sim, -300.0 * side));
+                sim.add_player(from);
+                let mut squad = Squad::new(Some(Navigation::for_map(&sim, "mp_castle.map", Some(from))));
+                let spot = at(&sim, 220.0 * side);
+                let slot = squad.enlist(&mut sim, HUMAN, &[spot], 1)[0];
+                sim.players[HUMAN].player = Player::new(beyond);
+                let past = |sim: &Sim| {
+                    let p = sim.players[slot].player.pos;
+                    -((p[0] - middle[0]) * normal[0] + (p[2] - middle[2]) * normal[2]) * side
+                };
+                for _ in 0..(15.0 / TICK) as usize {
+                    squad.tick(&mut sim, HUMAN, Input::default());
+                }
+                let (went, open) = (past(&sim), sim.door_states[i].open);
+                eprintln!("DOORS teammate {} side {side}: open {open} past {went:.0} at {:?}", sim.doors[i].name, sim.players[slot].player.pos);
+                if !(open > 0.0 && went > 0.0) {
+                    failed.push((i, side, open, went));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn a_man_of_the_team_gets_past_an_open_leaf_that_narrows_his_doorway() {
+        let (_, _, narrowed) = crate::sim::later_doors_tests::narrowed_doorways();
+        let mut stranded = Vec::new();
+        for d in &narrowed {
+            for side in [1.0f32, -1.0] {
+                let mut sim = crate::sim::later_doors_tests::sim_of(&d.level);
+                let tangent = [d.normal[2], 0.0, -d.normal[0]];
+                // As far out on a side as there is floor, `out` at most
+                let at = |sim: &Sim, out: f32| {
+                    (0..10).find_map(|short| {
+                        let out = out * (1.0 - short as f32 / 10.0);
+                        let p = [0, 1, 2].map(|k| d.middle[k] + tangent[k] * d.across + d.normal[k] * out);
+                        Some([p[0], sim.world.ground_at(p[0], p[2], p[1])?, p[2]])
+                    }).expect("a floor by the door")
+                };
+                let from = at(&sim, 100.0 * side);
+                let map = d.name.split(' ').next().unwrap();
+                // (The way grid is made with the doors as a level starts them: shut)
+                let nav = Navigation::for_map(&sim, &format!("{map}.map"), Some(from));
+                // The one he follows waits beyond the leaf, far enough that he has to go there: the nearest such
+                // place of the grid on the same floor
+                let beyond = nav.patches.iter().map(|p| p.at)
+                    .filter(|p| (p[1] - from[1]).abs() < 50.0 && (0..3).map(|k| (p[k] - d.middle[k]) * d.normal[k]).sum::<f32>() * side < -100.0 && flat(*p, from) > 600.0)
+                    .min_by(|a, b| flat(*a, from).total_cmp(&flat(*b, from)))
+                    .expect("a floor beyond the door");
+                sim.add_player(beyond);
+                let mut squad = Squad::new(Some(nav));
+                for k in 0..sim.doors.len() {
+                    sim.door_states[k] = crate::door::DoorState { open: 1.0, opening: true, ..sim.door_states[k] };
+                    sim.world.set_door_open(k, 1.0);
+                }
+                let spot = at(&sim, 130.0 * side);
+                let slot = squad.enlist(&mut sim, HUMAN, &[spot], 1)[0];
+                let (mut p, mut jumps) = (sim.players[slot].player.pos, 0);
+                for _ in 0..(20.0 / TICK) as usize {
+                    squad.tick(&mut sim, HUMAN, Input::default());
+                    let at = sim.players[slot].player.pos;
+                    // (A man stranded is set down elsewhere: every step of the way is to be walked)
+                    jumps += usize::from(flat(at, p) >= 30.0);
+                    p = at;
+                }
+                let past = (0..3).map(|k| (p[k] - d.middle[k]) * d.normal[k]).sum::<f32>() * side;
+                eprintln!("DOORS teammate {} side {side}: past {:.0} at {p:.0?} jumps {jumps}", d.name, -past);
+                if past > -50.0 || jumps > 0 {
+                    stranded.push((d.name.clone(), side));
+                }
+            }
+        }
+        assert!(stranded.is_empty(), "{stranded:?}");
+    }
+
+    fn rm05_follow(brain: bool) {
         let Some((mut sim, spawns)) = rm05() else { return };
+        sim.original_brain = brain;
         sim.npcs.retain(|n| n.mind.is_none());
         let map = "data/map/rm05/rm05.map";
         let mut squad = Squad::new(Some(Navigation::for_map(&sim, map, None)));
@@ -5509,7 +8416,13 @@ mod tests {
         last: Vec<(f32, V3)>,
         pub flips: Vec<usize>,
         pub spins: Vec<usize>,
+        /// The flips within three ticks of the member's formation mode changing or of the man in front turning more than a
+        /// degree (the spot beside him turns with his view): these are counted in `flips` too
+        pub explained: Vec<usize>,
         since: Vec<(u32, f32)>,
+        mode: Vec<u8>,
+        front: Vec<f32>,
+        cause_age: Vec<u32>,
     }
 
     impl Turns {
@@ -5520,14 +8433,28 @@ mod tests {
                 self.flips = vec![0; up.len()];
                 self.spins = vec![0; up.len()];
                 self.since = vec![(99, 0.0); up.len()];
+                self.explained = vec![0; up.len()];
+                self.mode = up.iter().map(|m| m.fol.mode).collect();
+                self.front = (0..up.len()).map(|k| if k == 0 { dequantize(sim.players[HUMAN].look.0) } else { up[k - 1].gunner.facing().0 }).collect();
+                self.cause_age = vec![99; up.len()];
             }
             for (k, m) in up.iter().enumerate() {
                 let (yaw, at) = (m.gunner.facing().0, sim.players[m.slot].player.pos);
                 let turn = angle_between(self.last[k].0, yaw);
+                let front = if k == 0 { dequantize(sim.players[HUMAN].look.0) } else { up[k - 1].gunner.facing().0 };
+                if m.fol.mode != self.mode[k] || angle_between(self.front[k], front).abs() > 1.0 {
+                    self.cause_age[k] = 0;
+                } else {
+                    self.cause_age[k] += 1;
+                }
+                (self.mode[k], self.front[k]) = (m.fol.mode, front);
                 if turn.abs() > 0.5 {
                     let (age, before) = self.since[k];
                     if age <= 3 && before * turn < 0.0 {
                         self.flips[k] += 1;
+                        if self.cause_age[k] <= 3 {
+                            self.explained[k] += 1;
+                        }
                     }
                     self.since[k] = (0, turn);
                 } else {
@@ -5589,12 +8516,24 @@ mod tests {
 
     #[test]
     fn on_cl04_a_file_following_a_walking_leader_does_not_flip_left_and_right() {
+        cl04_flips(false);
+    }
+
+    #[test]
+    fn with_the_original_ai_on_cl04_a_file_following_a_walking_leader_does_not_flip_left_and_right() {
+        cl04_flips(true);
+    }
+
+    fn cl04_flips(brain: bool) {
         let run_it = |smooth: bool| {
             let (mut sim, spawns) = level("cl04")?;
+            sim.original_brain = brain;
             sim.npcs.retain(|n| n.mind.is_none());
             sim.heard_look = true;
             sim.steady_follow = true;
             sim.smooth_turns = smooth;
+            // The case as it was set up: at the pace ours moved at before `Sim::motion_clock`
+            sim.motion_clock = false;
             let map = "data/map/cl04/cl04.map";
             let mut squad = Squad::new(Some(Navigation::for_map(&sim, map, None)));
             assert_eq!(squad.enlist(&mut sim, HUMAN, &spawns, 3).len(), 3);
@@ -5612,7 +8551,11 @@ mod tests {
         };
         let (Some(old), Some(new)) = (run_it(false), run_it(true)) else { return };
         println!("cl04: spins {:?} -> {:?}, flips {:?} -> {:?}", old.spins, new.spins, old.flips, new.flips);
-        assert!(new.flips.iter().sum::<usize>() * 2 <= old.flips.iter().sum::<usize>(), "{:?} {:?}", old.flips, new.flips);
+        // By the original's team rules the spot beside the man in front turns with his view and the formation mode changes every
+        // 2 s: the flips that follow either are the rule's own; the others must halve as they did
+        let unexplained: usize = new.flips.iter().sum::<usize>() - if brain { new.explained.iter().sum::<usize>() } else { 0 };
+        println!("cl04: flips explained by a mode or front change {:?}, unexplained {unexplained}", new.explained);
+        assert!(unexplained * 2 <= old.flips.iter().sum::<usize>(), "{:?} {:?} (explained {:?})", old.flips, new.flips, new.explained);
         assert!(new.spins.iter().sum::<usize>() * 2 <= old.spins.iter().sum::<usize>(), "{:?} {:?}", old.spins, new.spins);
     }
 
@@ -6029,6 +8972,7 @@ mod tests {
             rooms: Vec::new(),
             center_local: [0.0, 160.0, 0.0],
             thin_axis: 2, ray_body: crate::door::RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         });
         sim.door_states.push(crate::door::DoorState::default());
     }
@@ -6169,6 +9113,20 @@ mod tests {
         assert_eq!(squad.selected(&sim), [squad.members()[1].slot]);
     }
 
+    // Stuck a while he no longer tries the straight way for a few seconds: the way by the level's file is the one he then needs
+    #[test]
+    fn a_way_by_the_levels_file_is_kept_while_the_straight_way_is_not_tried() {
+        let (sim, mut squad) = room(1);
+        let feet = sim.players[squad.members()[0].slot].player.pos;
+        let (corner, goal) = ([feet[0] + 200.0, feet[1], feet[2]], [feet[0] + 200.0, feet[1], feet[2] + 300.0]);
+        let m = &mut squad.members[0];
+        m.way = Some(LevelWay { points: vec![corner, goal].into(), goal, until: 10.0 });
+        m.no_direct_until = 4.0;
+        let route = m.by_level_way(&sim, goal, 1.0).expect("he keeps the way");
+        assert_eq!(route.heading, Some(yaw_of(sub(corner, feet))));
+        assert!(m.by_level_way(&sim, goal, 10.0).is_none(), "its time is up");
+    }
+
     #[test]
     fn the_crosshair_over_a_crouching_teammates_head_is_not_on_him() {
         let (mut sim, mut squad) = room(3);
@@ -6177,12 +9135,13 @@ mod tests {
         squad.put_member(&mut sim, 2, [feet[0] + 400.0, 0.0, feet[2]], 0.0);
         squad.put_member(&mut sim, 1, [feet[0], 0.0, feet[2] + 250.0], 0.0);
         let slot = squad.members()[1].slot;
-        // Level with the player's eye, which is above a crouching body's 125 by more than a body's width
+        // A little up from the player's eye: past him it is above a crouching body's 125 by more than a body's width
+        let up = 5.0;
         sim.players[slot].player.crouched = true;
-        assert_eq!(squad.command_aimed(&mut sim, HUMAN, Command::Select, Some((0.0, 0.0)), None), "No one there");
+        assert_eq!(squad.command_aimed(&mut sim, HUMAN, Command::Select, Some((0.0, up)), None), "No one there");
         // Standing, the same look is on him
         sim.players[slot].player.crouched = false;
-        assert_eq!(squad.command_aimed(&mut sim, HUMAN, Command::Select, Some((0.0, 0.0)), None), "Selected");
+        assert_eq!(squad.command_aimed(&mut sim, HUMAN, Command::Select, Some((0.0, up)), None), "Selected");
     }
 
     // A recording from before `Rules::smart_aim` (version 21 and older) replays its taps as then
@@ -6323,8 +9282,10 @@ mod tests {
     }
 
     #[test]
-    fn on_cl01_the_team_climbs_the_ladder_after_the_player_one_at_a_time() {
+    fn on_cl01_the_team_climbs_the_ladder_after_the_player_one_at_a_time_before_the_ladder_motions_and_together_under_them() {
+        for rule in [false, true] {
         let Some((mut sim, index, map)) = cl01_ladder() else { return };
+        sim.ladder_motions &= rule;
         let (top, yaw) = (sim.ladders[index].top, { let l = &sim.ladders[index]; l.out[0].atan2(-l.out[1]).to_degrees() });
         let mut squad = Squad::new(Some(Navigation::for_squad(&sim, map, Some(sim.players[HUMAN].player.pos))));
         let human_at = sim.players[HUMAN].player.pos;
@@ -6356,12 +9317,86 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(most_on, 1, "one at a time");
+        // Under `ladder_motions` nothing reserves a ladder: only a man in the way holds another
+        assert!(if rule { most_on > 1 } else { most_on == 1 }, "rule {rule}: {most_on} on it at once");
         assert!(on_roof_at.iter().all(|t| !t.is_nan()), "everyone got up: {on_roof_at:?} {:?}", (0..4).map(|s| sim.players[s].player.pos).collect::<Vec<_>>());
-        // The player first, then each member in file, each after the one before
-        assert!(on_roof_at.windows(2).all(|w| w[0] < w[1]), "{on_roof_at:?}");
-        let climb = (top - sim.ladders[index].bottom) / ladder_speed();
-        assert!(on_roof_at[1] - on_roof_at[0] > climb * 0.8, "the second waited for the first: {on_roof_at:?}");
+        // The player first
+        assert!(on_roof_at[1..].iter().all(|&t| t > on_roof_at[0]), "{on_roof_at:?}");
+        if !rule {
+            // Each member in file, each after the one before
+            assert!(on_roof_at.windows(2).all(|w| w[0] < w[1]), "{on_roof_at:?}");
+            let climb = (top - sim.ladders[index].bottom) / ladder_speed();
+            assert!(on_roof_at[1] - on_roof_at[0] > climb * 0.8, "the second waited for the first: {on_roof_at:?}");
+        }
+        }
+    }
+
+    // Two men by the foot, clear of each other, each in the other's way to the point of getting on. Nothing reserves the ladder
+    // and nothing queues them: a man refused goes on walking at it, so they meet, one gives way and both get up
+    #[test]
+    fn two_men_in_each_others_way_at_the_foot_of_a_ladder_both_get_up() {
+        // With teammates walking through each other (the setting) they hold each other no more than they block each other
+        for (ai, through) in [(RainbowAi::Original, false), (RainbowAi::Original, true), (RainbowAi::Elite, false), (RainbowAi::Elite, true)] {
+            let Some((mut sim, index, map)) = cl01_ladder() else { return };
+            if !sim.ladder_motions {
+                return;
+            }
+            // Men meet as they do in a live game
+            (sim.human_collision, sim.player_bodies) = (true, true);
+            let l = sim.ladders[index].clone();
+            let spot = l.mount_spot(End::Bottom);
+            let beside = |d: f32| {
+                let (x, z) = (spot[0] - l.out[1] * d, spot[2] + l.out[0] * d);
+                [x, sim.world.ground_at(x, z, spot[1] + 61.0).expect("floor beside the foot"), z]
+            };
+            let (near, far) = (beside(30.0), beside(-44.0));
+            let at = l.exit(End::Top, 0.0);
+            let roof = sim.world.ground_at(at[0], at[2], at[1] + 61.0).expect("floor on the roof");
+            let mut squad = Squad::new(Some(Navigation::for_squad(&sim, map, Some(sim.players[HUMAN].player.pos))));
+            squad.set_ai(ai, 1);
+            squad.walk_through = through;
+            let members = squad.enlist_at(&mut sim, HUMAN, &[], 2);
+            assert_eq!(members.len(), 2);
+            sim.players[HUMAN].player = Player::new([at[0], roof, at[2]]);
+            sim.players[members[0]].player = Player::new(near);
+            sim.players[members[1]].player = Player::new(far);
+            for _ in 0..(60.0 / TICK) as usize {
+                squad.tick(&mut sim, HUMAN, Input::default());
+                if members.iter().all(|&s| sim.players[s].ladder.is_none() && sim.players[s].player.pos[1] > l.top - 10.0) {
+                    break;
+                }
+            }
+            let ends: Vec<_> = members.iter().map(|&s| (sim.players[s].player.pos, sim.players[s].ladder)).collect();
+            assert!(ends.iter().all(|(p, on)| on.is_none() && p[1] > l.top - 10.0), "{ai:?}, walking through {through}: {ends:?}, from {near:?} and {far:?}");
+        }
+    }
+
+    #[test]
+    fn a_man_of_the_team_looks_at_the_ladder_he_is_on_up_and_down_under_either_ai() {
+        for ai in [RainbowAi::Original, RainbowAi::Elite] {
+            for (end, going_up) in [(End::Bottom, true), (End::Top, false)] {
+                let Some((mut sim, index, map)) = cl01_ladder() else { return };
+                let mut squad = Squad::new(Some(Navigation::for_squad(&sim, map, Some(sim.players[HUMAN].player.pos))));
+                squad.set_ai(ai, 1);
+                let slot = squad.enlist_at(&mut sim, HUMAN, &[], 1)[0];
+                let wall = crate::ladder::face_yaw(sim.ladders[index].out);
+                let l = &sim.ladders[index];
+                let y = (l.top + l.bottom) * 0.5;
+                let at = l.stand(y, 0.0);
+                // He came to it looking away from it, as from the roof
+                let man = squad.members.iter_mut().find(|m| m.slot == slot).unwrap();
+                man.gunner.face_now(wall + 180.0, 30.0);
+                sim.players[slot].player.pos = at;
+                sim.players[slot].ladder = Some(crate::ladder::OnLadder { index, phase: crate::ladder::Phase::On { y }, lateral: 0.0, going_up });
+                for _ in 0..3 {
+                    squad.tick(&mut sim, HUMAN, Input::default());
+                    assert!(sim.players[slot].ladder.is_some());
+                    let (yaw, pitch) = sim.players[slot].look;
+                    let (yaw, pitch) = Input { yaw, pitch, ..Input::default() }.look();
+                    assert!(angle_between(yaw, wall).abs() < 1.0 && pitch.abs() < 1.0, "{ai:?} from the {end:?}: looks {yaw} {pitch}, the ladder is at {wall}");
+                }
+            }
+        }
     }
 
     /// cl01 as `cl01_ladder` has it, with the ladders the level's flagged wall strips (the vine
@@ -6376,7 +9411,7 @@ mod tests {
         let mut sim = crate::net::setup::build_sim(&setup).ok()?;
         sim.god = true;
         sim.npcs.clear();
-        sim.load_ladder_walls(Path::new(map));
+        sim.load_ladder_walls();
         sim.set_ladder_walls(true);
         let index = sim.ladders.iter().position(|l| l.width > 500.0)?;
         let foot = sim.ladders[index].exit(End::Bottom, 0.0);
@@ -6455,10 +9490,10 @@ mod tests {
         };
         // The bake: the level built, then the live ladders
         let mut baked = build();
-        baked.use_live_ladders(Path::new(map), &[]);
+        baked.use_live_ladders(&[]);
         // A live game: the strips loaded when the level starts, the rule set when the team is raised
         let mut live = build();
-        live.load_ladder_walls(Path::new(map));
+        live.load_ladder_walls();
         live.set_ladder_walls(crate::recording::live_ladder_walls(&[]));
         assert_eq!(grid(&baked), grid(&live));
         // The level as the net's setup leaves it has the lines' ladders, and another grid
@@ -6466,14 +9501,67 @@ mod tests {
         // A card that turns the rule off gets the lines' grid in both (with the level's `.sht`
         // loaded in both, which the grid's ledge ways are swept on)
         let mut off = build();
-        off.use_live_ladders(Path::new(map), &["ladder_walls".to_string()]);
+        off.use_live_ladders(&["ladder_walls".to_string()]);
         let mut live_off = build();
-        live_off.load_ladder_walls(Path::new(map));
+        live_off.load_ladder_walls();
         live_off.set_ladder_walls(crate::recording::live_ladder_walls(&["ladder_walls".to_string()]));
         assert_eq!(grid(&off), grid(&live_off));
         let mut lines = build();
         lines.sht = crate::sht::read_with_planes(Path::new(map), &lines.level).ok();
         assert_eq!(grid(&off), grid(&lines));
+    }
+
+    /// A man walking along a wall strip's top to the place where he would get on it gets on as soon as the strip is in
+    /// reach, whichever way he faces, and does not walk on along its edge
+    #[test]
+    fn a_man_on_his_way_to_a_strip_presses_use_as_soon_as_it_is_in_reach() {
+        let Some((mut sim, index, map)) = cl01_trellis() else { return };
+        let l = sim.ladders[index].clone();
+        let foot = sim.players[HUMAN].player.pos;
+        // 200 to the side of the strip's middle, and a step out of its reach
+        let roof = [l.mid[0] + 200.0, l.top_floor, l.mid[2] - 70.0 * l.out[1]];
+        let lead = Squad::new(Some(Navigation::for_squad(&sim, map, Some(foot))));
+        let mut team = lead.sibling();
+        let slots = team.raise_team(&mut sim, &[roof], 0.0);
+        team.set_plan(2, &[crate::plan::steps::parse_step(&format!("MoveTo {} {} {} 0", foot[0], foot[1], foot[2]))], false);
+        let mut squad = lead;
+        squad.add_team(team);
+        let mut on_at = None;
+        run(&mut sim, &mut squad, 20.0, stand, |sim, _| {
+            let p = &sim.players[slots[0]];
+            if p.ladder.is_some() && on_at.is_none() {
+                on_at = Some((p.player.pos[0] - l.mid[0]).abs());
+            }
+        });
+        // (he comes into reach near the middle; 13 to the side when he walked on to the place first)
+        assert!(on_at.is_some_and(|at| at > 20.0), "{on_at:?} to the side of the middle");
+    }
+
+    #[test]
+    fn a_plan_leg_takes_a_team_down_cl01s_trellis() {
+        let Some((mut sim, index, map)) = cl01_trellis() else { return };
+        let l = &sim.ladders[index];
+        let foot = sim.players[HUMAN].player.pos;
+        let top = l.top_floor;
+        // On the roof just behind the lip, sent to the foot of the trellis
+        let roof = [l.mid[0], top, l.mid[2] - 71.5 * l.out[1]];
+        let lead = Squad::new(Some(Navigation::for_squad(&sim, map, Some(foot))));
+        let mut team = lead.sibling();
+        let slots = team.raise_team(&mut sim, &[roof], 0.0);
+        let step = crate::plan::steps::parse_step(&format!("MoveTo {} {} {} 0", foot[0], foot[1], foot[2]));
+        team.set_plan(2, &[step], false);
+        let mut squad = lead;
+        squad.add_team(team);
+        // The player stands clear of the trellis's foot: a man there holds a climber above him
+        let out = sim.ladders[index].out;
+        sim.players[HUMAN].player.pos = [foot[0] + 150.0 * out[0], foot[1], foot[2] + 150.0 * out[1]];
+        let man = slots[0];
+        assert!(sim.players[man].player.pos[1] > foot[1] + 300.0, "he starts up on the roof");
+        let mut climbed = false;
+        run(&mut sim, &mut squad, 60.0, stand, |sim, _| climbed |= sim.players[man].ladder.is_some());
+        let at = sim.players[man].player.pos;
+        assert!(climbed, "he took the ladder");
+        assert!((at[1] - foot[1]).abs() < 60.0 && flat(at, foot) < 150.0, "he ends at its foot: {at:?} against {foot:?}");
     }
 
     #[test]
@@ -6515,8 +9603,10 @@ mod tests {
     }
 
     #[test]
-    fn on_cl01_the_team_climbs_the_trellis_after_the_player_one_at_a_time() {
+    fn on_cl01_the_team_climbs_the_trellis_after_the_player_one_at_a_time_before_the_ladder_motions_and_together_under_them() {
+        for rule in [false, true] {
         let Some((mut sim, index, map)) = cl01_trellis() else { return };
+        sim.ladder_motions &= rule;
         let (top, yaw) = (sim.ladders[index].top_floor, { let l = &sim.ladders[index]; l.out[0].atan2(-l.out[1]).to_degrees() });
         let mut squad = Squad::new(Some(Navigation::for_squad(&sim, map, Some(sim.players[HUMAN].player.pos))));
         let members = squad.enlist_at(&mut sim, HUMAN, &[], 3);
@@ -6546,10 +9636,13 @@ mod tests {
         }
         assert!(on_roof_at.iter().all(|t| !t.is_nan()), "everyone got up: {on_roof_at:?} {:?}", (0..4).map(|s| sim.players[s].player.pos).collect::<Vec<_>>());
         eprintln!("trellis: most on it at once {most_on}, on the roof at {on_roof_at:?}");
-        // One at a time: a follower waits behind the one ahead until he is off, so each is on the
-        // roof after the one before and never two are on the wall at once
-        assert_eq!(most_on, 1, "one at a time");
-        assert!(on_roof_at.windows(2).all(|w| w[0] < w[1]), "{on_roof_at:?}");
+        if !rule {
+            // One at a time: a follower waits behind the one ahead until he is off, so each is on the roof after the one
+            // before and never two are on the wall at once
+            assert_eq!(most_on, 1, "one at a time");
+            assert!(on_roof_at.windows(2).all(|w| w[0] < w[1]), "{on_roof_at:?}");
+        }
+        }
     }
 
     #[test]
@@ -6575,8 +9668,10 @@ mod tests {
     }
 
     #[test]
-    fn on_cl01_the_team_follows_the_player_down_the_ladder_from_the_top_one_at_a_time() {
+    fn on_cl01_the_team_follows_the_player_down_the_ladder_from_the_top() {
+        for rule in [false, true] {
         let Some((mut sim, index, map)) = cl01_ladder() else { return };
+        sim.ladder_motions &= rule;
         let l = sim.ladders[index].clone();
         // The player on the roof, back from the lip, facing the drop
         let at = l.exit(End::Top, 0.0);
@@ -6595,7 +9690,9 @@ mod tests {
         press.use_key = true;
         squad.tick(&mut sim, HUMAN, press);
         assert!(sim.players[HUMAN].ladder.is_some());
-        let down = Input { back: true, ..face };
+        // His view is left square to the wall as he gets off, so back still held walks him clear of the ladder's foot
+        let mut down = Input { back: true, ..face };
+        down.set_look(sim.held_yaw(HUMAN).unwrap_or(yaw), 0.0);
         let (mut most_on, mut down_at) = (0, vec![f32::NAN; 4]);
         for _ in 0..(150.0 / TICK) as usize {
             squad.tick(&mut sim, HUMAN, down);
@@ -6609,14 +9706,17 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(most_on, 1, "one at a time");
+        assert!(rule || most_on == 1, "one at a time before the rule: {most_on}");
         assert!(down_at.iter().all(|t| !t.is_nan()), "everyone got down: {down_at:?} {:?}", (0..4).map(|s| sim.players[s].player.pos).collect::<Vec<_>>());
-        assert!(down_at.windows(2).all(|w| w[0] < w[1]), "{down_at:?}");
+        assert!(rule || down_at.windows(2).all(|w| w[0] < w[1]), "{down_at:?}");
+        }
     }
 
     #[test]
     fn a_member_waits_for_a_ladder_someone_is_on_but_gives_up_waiting_after_a_while_and_is_not_called_stuck() {
         let Some((mut sim, index, map)) = cl01_ladder() else { return };
+        // Before `ladder_motions`; under it nothing is waited for
+        sim.ladder_motions = false;
         let mut squad = Squad::new(Some(Navigation::for_squad(&sim, map, Some(sim.players[HUMAN].player.pos))));
         assert_eq!(squad.enlist_at(&mut sim, HUMAN, &[], 1).len(), 1);
         let yaw = { let l = &sim.ladders[index]; l.out[0].atan2(-l.out[1]).to_degrees() };
@@ -7239,6 +10339,258 @@ mod tests {
         (sim, squad)
     }
 
+    /// Two players, in slots 0 and 1, each at the head of a team of two; a third team of two that no one leads
+    fn two_players_teams() -> (Sim, Squad) {
+        let (mut sim, mut squad) = room(0);
+        (sim.respawn, sim.god) = (false, false);
+        let spots = crate::demo::player_spawns(MAX_PLAYERS);
+        assert_eq!(sim.add_player(spots[7]), Some(1));
+        let nav = squad.nav.take();
+        let mut squad = Squad::for_players(None);
+        squad.nav = nav;
+        for (number, at) in [(1, [8, 9]), (2, [14, 15]), (3, [11, 12])] {
+            let mut t = squad.sibling();
+            assert_eq!(t.raise_team(&mut sim, &at.map(|k: usize| spots[k]), 0.0).len(), 2);
+            t.set_plan(number, &[], false);
+            squad.add_team(t);
+        }
+        assert!(squad.lead(&mut sim, 1, 0) && squad.lead(&mut sim, 2, 1));
+        (sim, squad)
+    }
+
+    /// Runs them, each player walking the way he faces: the first to yaw 90, the second to yaw 270, side by side and apart
+    fn walk_apart(sim: &mut Sim, squad: &mut Squad, seconds: f32) {
+        for _ in 0..(seconds / TICK) as usize {
+            let inputs = [(0, 90.0), (1, 270.0)].map(|(slot, yaw)| {
+                let mut i = Input { forward: true, ..Input::default() };
+                i.set_look(yaw, 0.0);
+                (slot, i)
+            });
+            squad.tick_led(sim, &inputs);
+        }
+    }
+
+    #[test]
+    fn each_team_follows_the_player_who_leads_it() {
+        let (mut sim, mut squad) = two_players_teams();
+        let from: Vec<V3> = sim.players.iter().map(|p| p.player.pos).collect();
+        walk_apart(&mut sim, &mut squad, 5.0);
+        let at = |s: usize| sim.players[s].player.pos;
+        assert!((0..2).all(|s| flat(at(s), from[s]) > 100.0), "both players walk, the second as far as the wall");
+        assert!(flat(at(0), at(1)) > flat(from[0], from[1]) + 300.0, "and apart: {:?} {:?}", at(0), at(1));
+        for (number, leader, other) in [(1, 0, 1), (2, 1, 0)] {
+            for m in squad.team_numbered(number).unwrap().members() {
+                assert!(flat(at(m.slot), at(leader)) < flat(at(m.slot), at(other)), "{number}: man {} is with the other player", m.slot);
+            }
+        }
+        for m in squad.team_numbered(3).unwrap().members() {
+            assert!(flat(at(m.slot), from[m.slot]) < 100.0, "no one leads the third team: man {} goes nowhere", m.slot);
+        }
+    }
+
+    #[test]
+    fn a_man_a_player_leads_with_has_none_of_the_ais_marks() {
+        let (mut sim, mut squad) = two_players_teams();
+        squad.set_ai(RainbowAi::Elite, 1);
+        walk_apart(&mut sim, &mut squad, 0.1);
+        for slot in 0..2 {
+            let p = &sim.players[slot];
+            assert!(p.own && !p.ai_played && !p.elite_played && !p.flash_proof, "player {slot}");
+            assert_eq!(p.people.rank, crate::sim::people::PLAYER_RANK);
+        }
+        let men: Vec<usize> = squad.others.iter().flat_map(|t| t.members.iter().map(|m| m.slot)).collect();
+        assert!(men.iter().all(|&m| sim.players[m].ai_played), "his men are the AI's");
+        assert_eq!((squad.led_by(0), squad.led_by(1), squad.led_by(men[0])), (Some(1), Some(2), None));
+        assert!(!squad.lead(&mut sim, 1, 1), "one player to a team");
+    }
+
+    #[test]
+    fn an_order_goes_to_the_team_of_the_one_who_gives_it() {
+        let (mut sim, mut squad) = two_players_teams();
+        walk_apart(&mut sim, &mut squad, 0.1);
+        let order = |s: &Squad, n| s.team_numbered(n).unwrap().order;
+        assert_eq!(squad.command_by(&mut sim, 1, Command::Hold, None, None), "Team holds");
+        assert_eq!((order(&squad, 1), order(&squad, 2)), (Order::Follow, Order::Hold));
+        assert!(sim.players[1].message.0.contains("Team holds") && sim.players[0].message.0.is_empty(), "told to him alone");
+        // Both in one tick
+        squad.command_by(&mut sim, 0, Command::Hold, None, None);
+        squad.command_by(&mut sim, 1, Command::Hold, None, None);
+        assert_eq!((order(&squad, 1), order(&squad, 2)), (Order::Hold, Order::Follow));
+    }
+
+    #[test]
+    fn a_go_code_reaches_every_team() {
+        let (mut sim, mut squad) = two_players_teams();
+        walk_apart(&mut sim, &mut squad, 0.1);
+        squad.command_by(&mut sim, 1, Command::GoCode(1), None, None);
+        assert_eq!(squad.go_codes()[1], sim.time);
+        let given = sim.time;
+        walk_apart(&mut sim, &mut squad, 0.1);
+        assert!(squad.others.iter().all(|t| t.go_codes[1] == given), "a hold at a door hears it too");
+    }
+
+    #[test]
+    fn a_leading_player_has_every_order_a_man_alone_has() {
+        let (mut sim, mut squad) = two_players_teams();
+        walk_apart(&mut sim, &mut squad, 0.1);
+        for command in [Command::Go, Command::Smart, Command::Select] {
+            assert_ne!(squad.command_by(&mut sim, 1, command, None, None), "none", "{command:?}");
+        }
+        assert_eq!(squad.command_by(&mut sim, 1, Command::TeamFollow, None, None), "Team: Run plan");
+        assert_eq!([1, 2].map(|n| squad.team_numbered(n).unwrap().team.follow), [true, false]);
+        // On the floor before him: they go there
+        assert_eq!(squad.command_by(&mut sim, 1, Command::Go, Some((270.0, -35.0)), None), "Moving out");
+        assert!(matches!(squad.team_numbered(2).unwrap().order, Order::Go { .. }));
+        assert_eq!(squad.team_numbered(1).unwrap().order, Order::Follow);
+    }
+
+    #[test]
+    fn a_search_for_all_leaves_the_teams_other_players_lead() {
+        let (mut sim, mut squad) = two_players_teams();
+        sim.team_search = true;
+        walk_apart(&mut sim, &mut squad, 0.1);
+        let searching = |s: &Squad| [1, 2, 3].map(|n| s.team_numbered(n).unwrap().team.search.is_some());
+        squad.command_by(&mut sim, 1, Command::TeamsSearch(SearchScope::All, false), None, None);
+        assert_eq!(searching(&squad), [false, true, true]);
+        squad.command_by(&mut sim, 0, Command::TeamsSearch(SearchScope::Own, false), None, None);
+        squad.command_by(&mut sim, 1, Command::TeamsSearchStop(SearchScope::AllAi), None, None);
+        assert_eq!(searching(&squad), [true, true, false], "his own is not one of the others");
+    }
+
+    #[test]
+    fn his_teams_order_stands_when_he_goes_on_as_its_next_man() {
+        let (mut sim, mut squad) = two_players_teams();
+        sim.rainbow_deaths = true;
+        walk_apart(&mut sim, &mut squad, 0.1);
+        let men = men_of(&squad, 1);
+        squad.command_by(&mut sim, 0, Command::TeamFollow, None, None);
+        squad.command_by(&mut sim, 0, Command::Hold, None, None);
+        fall(&mut sim, &mut squad, &[0]);
+        assert_eq!(squad.go_on(&mut sim, 0), Some(men[0]));
+        let t = squad.team_numbered(1).unwrap();
+        assert_eq!((t.order, t.team.follow), (Order::Hold, false));
+    }
+
+    #[test]
+    fn a_team_told_to_hold_goes_on_with_its_plan_once_its_player_has_left() {
+        let (mut sim, mut squad) = two_players_teams();
+        walk_apart(&mut sim, &mut squad, 0.1);
+        squad.command_by(&mut sim, 1, Command::Hold, None, None);
+        squad.leave(&mut sim, 1);
+        assert_eq!(squad.team_numbered(2).unwrap().order, Order::Follow);
+    }
+
+    #[test]
+    fn a_grenade_the_ai_had_drawn_back_is_put_away_as_he_takes_the_man_over() {
+        let (mut sim, mut squad) = two_players_teams();
+        (sim.rainbow_deaths, sim.men_go_on) = (true, true);
+        let man = men_of(&squad, 1)[0];
+        fall(&mut sim, &mut squad, &[0]);
+        (sim.players[man].equipped_grenade, sim.players[man].grenades_left) = (true, 2);
+        sim.players[man].charge_from = Some(sim.time);
+        sim.players[man].cover_held = Some(Default::default());
+        assert_eq!(squad.go_on(&mut sim, 0), Some(man));
+        assert_eq!((sim.players[man].charge_from, sim.players[man].cover_held.is_some()), (None, false));
+        for _ in 0..(3.0 / TICK) as usize {
+            squad.tick_led(&mut sim, &[]);
+        }
+        assert_eq!(sim.players[man].grenades_left, 2);
+    }
+
+    #[test]
+    fn a_player_counts_among_the_men_of_his_team_and_answers_for_it_when_alone() {
+        let (mut sim, mut squad) = two_players_teams();
+        walk_apart(&mut sim, &mut squad, 0.1);
+        let up = |s: &Squad, sim: &Sim| s.team_lines(sim, 0).iter().map(|l| (l.number, l.player, l.up, l.total)).collect::<Vec<_>>();
+        assert_eq!(up(&squad, &sim), [(1, true, 3, 3), (2, false, 3, 3), (3, false, 2, 2)]);
+        let two = men_of(&squad, 2);
+        fall(&mut sim, &mut squad, &two);
+        assert_eq!(up(&squad, &sim)[1], (2, false, 1, 3));
+        squad.command_by(&mut sim, 0, Command::TeamStatus, None, None);
+        assert!(squad.told.iter().any(|(to, s)| *to == 0 && s.speaker == 1), "the player who is his team's last man answers");
+    }
+
+    #[test]
+    fn one_who_leads_no_team_orders_nobody() {
+        let (mut sim, mut squad) = two_players_teams();
+        walk_apart(&mut sim, &mut squad, 0.1);
+        let man = squad.team_numbered(1).unwrap().members[0].slot;
+        for command in [Command::Hold, Command::GoCode(0)] {
+            assert_eq!(squad.command_by(&mut sim, man, command, None, None), "none");
+        }
+        assert!(squad.others.iter().all(|t| t.order == Order::Follow));
+    }
+
+    /// Puts `men` down and lets their falls end
+    fn fall(sim: &mut Sim, squad: &mut Squad, men: &[usize]) {
+        men.iter().for_each(|&m| sim.put_down(m));
+        for _ in 0..(6.0 / TICK) as usize {
+            squad.tick_led(sim, &[]);
+        }
+    }
+
+    fn men_of(squad: &Squad, number: u32) -> Vec<usize> {
+        squad.team_numbered(number).unwrap().members.iter().map(|m| m.slot).collect()
+    }
+
+    #[test]
+    fn he_goes_on_as_the_next_man_of_his_team() {
+        let (mut sim, mut squad) = two_players_teams();
+        sim.rainbow_deaths = true;
+        let men = men_of(&squad, 1);
+        assert_eq!(squad.go_on(&mut sim, 0), None, "he stands");
+        sim.put_down(0);
+        squad.tick_led(&mut sim, &[]);
+        assert_eq!(squad.go_on(&mut sim, 0), None, "his fall is not over");
+        fall(&mut sim, &mut squad, &[]);
+        assert_eq!(squad.go_on(&mut sim, 0), Some(men[0]));
+        assert_eq!((squad.led_by(men[0]), squad.led_by(0)), (Some(1), None));
+        assert_eq!(men_of(&squad, 1), [men[1], 0], "the fallen man is last in the file");
+        assert!(sim.players[men[0]].own && !sim.players[0].own);
+        // And he moves as the player has him move
+        let from = sim.players[men[0]].player.pos;
+        for _ in 0..(1.0 / TICK) as usize {
+            let i = Input { forward: true, yaw: sim.players[men[0]].look.0, ..Input::default() };
+            squad.tick_led(&mut sim, &[(men[0], i)]);
+        }
+        assert!(flat(sim.players[men[0]].player.pos, from) > 50.0);
+    }
+
+    #[test]
+    fn a_team_whose_player_left_goes_on_under_the_ai_with_his_man() {
+        let (mut sim, mut squad) = two_players_teams();
+        walk_apart(&mut sim, &mut squad, 0.1);
+        let men = men_of(&squad, 2);
+        squad.leave(&mut sim, 1);
+        assert_eq!((squad.led_by(1), men_of(&squad, 2)), (None, [men, vec![1]].concat()));
+        walk_apart(&mut sim, &mut squad, 0.1);
+        assert!(sim.players[1].ai_played && !sim.players[1].own);
+        assert!(!squad.team_numbered(2).unwrap().team.follow, "it runs its plan");
+    }
+
+    #[test]
+    fn with_his_team_gone_he_leads_one_nobody_picked_and_two_never_share_it() {
+        let (mut sim, mut squad) = two_players_teams();
+        sim.rainbow_deaths = true;
+        let (one, two, three) = (men_of(&squad, 1), men_of(&squad, 2), men_of(&squad, 3));
+        fall(&mut sim, &mut squad, &[vec![0, 1], one, two].concat());
+        assert_eq!(squad.go_on(&mut sim, 1), Some(three[0]));
+        assert_eq!(squad.led_by(three[0]), Some(3));
+        assert!(squad.team_numbered(3).unwrap().team.follow, "it follows him now");
+        assert_eq!(squad.go_on(&mut sim, 0), None, "a team another player leads is not his: he watches");
+        assert_eq!(men_of(&squad, 3), [three[1]]);
+    }
+
+    #[test]
+    fn each_leading_player_sets_his_own_pace() {
+        let (mut sim, mut squad) = two_players_teams();
+        walk_apart(&mut sim, &mut squad, 0.1);
+        let teams: Vec<Vec<usize>> = sim.escort_teams.iter().map(|t| t.members.clone()).collect();
+        for slot in 0..2 {
+            assert!(teams.iter().any(|t| t.first() == Some(&slot) && t.len() == 3), "{slot} heads his file: {teams:?}");
+        }
+    }
+
     // Watching, the player's own body runs on under the AI in his slot: its foley is not his own
     // (no unplaced sound, the reload of anyone else, no night-vision click)
     #[test]
@@ -7295,6 +10647,55 @@ mod tests {
         assert_eq!(squad.others[0].team.number, 1);
         assert_eq!(squad.others[0].members()[0].slot, HUMAN);
         assert!(matches!(squad.events.last(), Some(AiEvent::Takeover { from, to, why: "observer", .. }) if *from == b && *to == b));
+    }
+
+    #[test]
+    fn the_observer_key_works_after_the_mission_has_ended() {
+        let (mut sim, mut squad) = two_teams_with_plans();
+        end_the_mission(&mut sim);
+        assert!(sim.play_over());
+        assert_eq!(squad.observe(&mut sim, HUMAN), Some(HUMAN));
+        assert_eq!(squad.observe(&mut sim, HUMAN), Some(HUMAN));
+        assert!(!squad.observing());
+    }
+
+    #[test]
+    fn the_team_only_lines_heard_are_those_of_the_team_of_the_man_viewed() {
+        let (mut sim, mut squad) = two_teams_with_plans();
+        assert_eq!(squad.observe(&mut sim, HUMAN), Some(HUMAN));
+        let b = squad.watch_team(&sim, HUMAN, 1).expect("the other team");
+        let input = stand(&sim);
+        squad.tick(&mut sim, b, input);
+        let call = |speaker| Said { line: Line::Kind(voice::K_CLEAR), speaker, roll: 0, then: None, due: 0.0, idle: false };
+        for t in &mut squad.others {
+            let speaker = t.members[0].slot;
+            t.team.room_calls.push_back(call(speaker));
+        }
+        // Calls wait while the radio is busy, whoever is viewed
+        let input = stand(&sim);
+        squad.tick(&mut sim, b, input);
+        assert!(squad.take_clear_when_idle(false).is_none());
+        let said = squad.take_clear_when_idle(true).expect("the viewed team's call");
+        assert_eq!(said.speaker, b);
+        // The other team's was tested against the man viewed when the radio was quiet, and dropped
+        assert!(squad.others.iter().all(|t| t.team.room_calls.is_empty()));
+    }
+
+    #[test]
+    fn watching_from_the_start_views_the_first_team_with_a_leader_not_the_players() {
+        let (mut sim, mut squad) = room(2);
+        squad.set_plan(2, &[], true);
+        let spots: Vec<V3> = crate::demo::player_spawns(MAX_PLAYERS).into_iter().skip(4).take(2).collect();
+        let mut other = squad.sibling();
+        let others = other.raise_team(&mut sim, &spots, 0.0);
+        other.set_plan(0, &[], false);
+        squad.add_team(other);
+        run(&mut sim, &mut squad, 0.2, stand, |_, _| {});
+        assert_eq!(squad.watch_from_start(&mut sim, HUMAN), Some(others[0]));
+        assert!(squad.observing());
+        // The team viewed has its plan and the stand-in none: the HUD's plan marker reads the viewed team's
+        assert_eq!(squad.viewed(others[0]).team.number, 0);
+        assert_ne!(squad.team.number, 0);
     }
 
     /// The team the squad's own orders reach while watching: the one of the operative watched
@@ -7394,7 +10795,7 @@ mod tests {
     }
 
     #[test]
-    fn the_observer_key_does_nothing_for_a_fallen_player_or_after_the_mission() {
+    fn the_observer_key_does_nothing_for_a_fallen_player() {
         let (mut sim, mut squad) = two_teams_with_plans();
         sim.players[HUMAN].hp = 0.0;
         assert_eq!(squad.observe(&mut sim, HUMAN), None);
@@ -7405,7 +10806,7 @@ mod tests {
     fn a_climber_up_the_outside_of_a_tower_is_drawn_from_the_ladders_room_at_every_height() {
         // rm13's tower ladder is a wall strip of room 93; the ground under the climber is outdoors
         let Some((mut sim, _)) = level("rm13") else { return };
-        sim.load_ladder_walls(std::path::Path::new("data/map/rm13/rm13.map"));
+        sim.load_ladder_walls();
         let strips = sim.strip_ladders.clone().unwrap_or_default();
         let l = strips.iter().find(|l| l.name.starts_with("wall93_")).expect("the tower's ladder");
         let mut y = l.bottom;
@@ -7426,12 +10827,45 @@ mod tests {
         assert!((short - full * 0.92).abs() < 0.01, "the head is where his drawn body has it: {short} of {full}");
     }
 
+    /// A man who sinks forward in a gesture as he kneels is aimed at where his body is: a round at the chest or at the
+    /// head strikes him, in every frame of it, standing or kneeling. By his height alone the rounds went over him
+    #[test]
+    fn a_terrorist_is_aimed_at_where_his_body_is_posed() {
+        let Some((mut sim, _)) = level("rm10") else { return };
+        let Some(i) = sim.npcs.iter().position(|n| n.mind.is_some()) else { panic!("rm10 has terrorists") };
+        sim.aim_at_seen_part = true;
+        (sim.npcs[i].walking, sim.npcs[i].aiming) = (false, false);
+        for (stance, gesture) in [(Stance::Kneel, Some("tic_3")), (Stance::Kneel, None), (Stance::Stand, None)] {
+            sim.npcs[i].stance = Some(stance);
+            for k in 0..60 {
+                sim.time = 10.0 + k as f32 / 15.0;
+                sim.npcs[i].gesture = gesture.map(|m| (m, 10.0));
+                let head = head_of(&sim, i);
+                let n = &sim.npcs[i];
+                let feet = [n.pos[0], n.floor, n.pos[2]];
+                for turn in 0..8 {
+                    let (z, x) = (turn as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                    let eye = [feet[0] + 400.0 * x, feet[1] + 150.0, feet[2] + 400.0 * z];
+                    let chest = sighting(&sim, eye, i).unwrap().aim;
+                    for (name, at) in [("chest", chest), ("head", head)] {
+                        let d = dist3(at, eye);
+                        let dir = sub(at, eye).map(|v| v / d);
+                        let hit = sim.characters.as_ref().unwrap().raycast(&sim.npcs[i], sim.time, sim.fall_clock(), eye, dir);
+                        assert!(hit.is_some(), "{stance:?} {gesture:?} at {:.2} s from {turn}: the {name} at {at:?} over {feet:?}", sim.time);
+                    }
+                }
+            }
+        }
+    }
+
     // Standing to fight, reloading and the look at a grenade, by the original's rules
 
     /// A member far from the one it follows, facing a terrorist that cannot be killed or see it
     fn far_fighter(brain: bool) -> (Sim, Squad, usize) {
         let (mut sim, mut squad) = brain_room(1, 100.0, 50.0);
         sim.original_brain = brain;
+        // He is far enough to walk at the terrorist (`Sim::fight_on_the_move`); this is about leaving the leader
+        sim.fight_on_the_move = false;
         let slot = squad.members()[0].slot;
         sim.players[HUMAN].player = Player::new([-450.0, 0.0, -450.0]);
         sim.players[slot].player = Player::new([450.0, 0.0, -450.0]);
@@ -7571,7 +11005,7 @@ mod tests {
             let slots: Vec<usize> = squad.members().iter().map(|m| m.slot).collect();
             let at = [0.0, 0.0, 100.0];
             let by = crate::sim::Occupant { slot: usize::MAX, joined: 0 };
-            sim.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade { pos: at, vel: [0.0; 3], fuse: 5.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: None, room: None });
+            sim.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade { pos: at, vel: [0.0; 3], fuse: 5.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: None, room: None, flying: Default::default() });
             let to = |sim: &Sim, slot: usize| yaw_of(sub(at, sim.eye(slot)));
             let (a, b) = (to(&sim, slots[0]), to(&sim, slots[1]));
             squad.members[0].gunner.face_now(a, 0.0);
@@ -7605,11 +11039,12 @@ mod tests {
     /// his head. The team's AI `ai`, the original's brain or not, `aim_at_seen_part` as `rule`;
     /// ticked for `seconds`. Gives the members' rounds, their hits on him, and whom each member
     /// first took as a target. None without the level's files.
-    fn rm10_chairs(ai: RainbowAi, brain: bool, rule: bool, seconds: f32) -> Option<(usize, usize, Vec<Option<usize>>, usize)> {
+    fn rm10_chairs(ai: RainbowAi, brain: bool, rule: bool, on_the_move: bool, seconds: f32) -> Option<(usize, usize, Vec<Option<usize>>, usize)> {
         let (mut sim, _) = level("rm10")?;
         sim.npcs.retain(|n| n.mind.is_none());
         sim.original_brain = brain;
         sim.aim_at_seen_part = rule;
+        sim.fight_on_the_move = on_the_move;
         sim.players[HUMAN].player = Player::new([33037.0, 32767.0, 29804.0]);
         let mut squad = Squad::new(Some(Navigation::for_map(&sim, "data/map/rm10/rm10.map", None)));
         let spots = [[33214.0, 32767.0, 29603.0], [33261.0, 32767.0, 29726.0]];
@@ -7637,9 +11072,9 @@ mod tests {
             let eye = sim.eye(slot);
             let d = dist3(eye, chest);
             let dir = sub(chest, eye).map(|v| v / d);
-            let stop = sim.world.shot_hit(eye, dir, d).and_then(|h| h.material).map(|m| sim.level.materials.materials[m].filename.clone());
+            let stop = sim.world.shot_hit(eye, dir, d).and_then(|h| h.material).map(|m| sim.level.drawn().materials.materials[m].filename.clone());
             assert_eq!(stop.as_deref(), Some("chair_metal_simp_1.tga"), "member {slot}'s line to the chest");
-            assert!(can_hit(&sim, eye, head, dist3(eye, head)), "member {slot}'s line to the head");
+            assert!(can_hit(&sim, slot, eye, head, None), "member {slot}'s line to the head");
         }
         let (mut shots, mut hits) = (0, 0);
         let mut first: Vec<Option<usize>> = vec![None; slots.len()];
@@ -7670,7 +11105,7 @@ mod tests {
     fn on_rm10_a_member_fires_at_a_terrorist_whose_chest_is_behind_the_chair_backs() {
         // With the original's brain, as a live game has it, and without
         for brain in [false, true] {
-            let Some((shots, hits, first, him)) = rm10_chairs(RainbowAi::Elite, brain, true, 4.0) else { return };
+            let Some((shots, hits, first, him)) = rm10_chairs(RainbowAi::Elite, brain, true, false, 10.0) else { return };
             assert!(first.iter().any(|t| *t == Some(him)), "no member took him for a target (brain {brain})");
             assert!(shots > 0, "the members held their fire (brain {brain})");
             assert!(hits > 0, "{shots} rounds and none reached him (brain {brain})");
@@ -7682,12 +11117,12 @@ mod tests {
     /// their fire. The head's aim changes whom they fight not at all.
     #[test]
     fn on_rm10_without_aim_at_seen_part_the_elite_members_take_him_and_hold_their_fire() {
-        let Some((shots, _, first, him)) = rm10_chairs(RainbowAi::Elite, false, false, 4.0) else { return };
+        let Some((shots, _, first, him)) = rm10_chairs(RainbowAi::Elite, false, false, false, 4.0) else { return };
         assert!(first.iter().any(|t| *t == Some(him)), "no member took him for a target");
         assert_eq!(shots, 0, "the members fired");
         // With the rule the first member's rounds may drop him before the second takes anyone; the
         // ones who take a target take him, as without it
-        let Some((_, _, with_rule, _)) = rm10_chairs(RainbowAi::Elite, false, true, 4.0) else { return };
+        let Some((_, _, with_rule, _)) = rm10_chairs(RainbowAi::Elite, false, true, false, 4.0) else { return };
         assert_eq!(with_rule[0], first[0], "the rule changed whom the first member took");
         assert!(with_rule.iter().chain(&first).flatten().all(|&t| t == him), "{with_rule:?} {first:?}");
     }
@@ -7698,13 +11133,21 @@ mod tests {
     #[test]
     fn on_rm10_the_original_team_ai_fires_at_the_head_it_sees_over_the_chair_backs() {
         for brain in [false, true] {
-            let Some((shots, hits, first, him)) = rm10_chairs(RainbowAi::Original, brain, true, 6.0) else { return };
+            let Some((shots, hits, first, him)) = rm10_chairs(RainbowAi::Original, brain, true, false, 6.0) else { return };
             assert!(first.iter().any(|t| *t == Some(him)), "no member took him for a target (brain {brain})");
             assert!(shots > 0, "the members held their fire (brain {brain})");
             assert!(hits > 0, "{shots} rounds and none reached him (brain {brain})");
-            let Some((shots, _, first, _)) = rm10_chairs(RainbowAi::Original, brain, false, 6.0) else { return };
+            let Some((shots, _, first, _)) = rm10_chairs(RainbowAi::Original, brain, false, false, 6.0) else { return };
             assert_eq!((shots, first.iter().flatten().count()), (0, 0), "without the rule he was not seen (brain {brain})");
         }
+    }
+
+    // The original's fire gate does not ask whether the shot's line is clear, and its aim stays on the chest
+    #[test]
+    fn on_rm10_the_original_ai_fires_at_the_chest_though_its_bullets_stop_in_the_chair() {
+        let Some((shots, _, first, him)) = rm10_chairs(RainbowAi::Original, true, true, true, 6.0) else { return };
+        assert!(first.iter().any(|t| *t == Some(him)), "no member took him for a target");
+        assert!(shots > 0, "the members held their fire");
     }
 
     /// A terrorist whose chest a member's shot reaches is seen and aimed at as before: the rule

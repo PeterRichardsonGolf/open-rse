@@ -17,6 +17,20 @@ fn norm(a: V3) -> Option<V3> {
     (l > 1e-6).then(|| [a[0] / l, a[1] / l, a[2] / l])
 }
 
+/// Whether something solid of the level is between a light and a point, a little short of the point, by the level's grid
+pub fn shaded(world: &crate::collision::CollisionWorld) -> impl Fn(V3, V3) -> bool + '_ {
+    |from, to| {
+        let d = sub(to, from);
+        let dist = dot(d, d).sqrt();
+        dist > 4.0 && world.raycast(from, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 4.0).is_some()
+    }
+}
+
+/// How far a ray goes from a point along a unit direction before the level stops it, by the level's grid
+pub fn reach(world: &crate::collision::CollisionWorld) -> impl Fn(V3, V3, f32) -> Option<f32> + '_ {
+    |from, along, longest| world.raycast(from, along, longest)
+}
+
 /// How far the light reaches, in map units
 pub const RADIUS: f32 = 1000.0;
 /// Seconds until it is out: about as long as the fragments are in flight

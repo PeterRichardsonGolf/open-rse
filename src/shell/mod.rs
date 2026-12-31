@@ -7,9 +7,16 @@
 //! (`shell_gl.rs`). Comments say where a choice is judged from the retail screenshots.
 
 pub mod assets;
+mod bind;
 pub mod brief_pages;
 pub mod campaign_ui;
 pub mod content;
+mod custom_page;
+mod help_window;
+pub mod pointer;
+mod custom_locks;
+mod planning_load;
+pub use planning_load::LoadScreen;
 pub mod debrief;
 pub mod kit_page;
 pub mod layout;
@@ -22,6 +29,7 @@ pub mod plan_doorway;
 pub mod plan_edit_ui;
 pub mod plan_roster;
 pub mod plan_route;
+pub mod plan_stairs;
 pub mod plan_pages;
 pub mod rewards;
 pub mod roster_page;
@@ -64,6 +72,8 @@ pub enum Draw {
     /// picks a part of the frame (x, y, w, h in the frame's pixels); `size` stretches it
     Bitmap { name: String, frame: u32, frames: u32, x: f32, y: f32, src: Option<[f32; 4]>, size: Option<[f32; 2]>, alpha: f32 },
     Text { font: String, gap: Option<usize>, text: String, x: f32, y: f32, colour: Rgb },
+    /// A line of text whose glyphs are `unit` times their size, its top left at x, y
+    Named { font: String, text: String, x: f32, y: f32, unit: f32, colour: Rgb },
     Fill { rect: [f32; 4], colour: Rgb },
     Outline { rect: [f32; 4], colour: Rgb },
     /// Black over what is drawn already, this opaque
@@ -72,7 +82,7 @@ pub enum Draw {
     Line { a: [f32; 2], b: [f32; 2], colour: Rgb },
     /// The PLAN map's 3D view: the named rooms of the planned level, each its own textured model,
     /// through `matrix` (the level to GL's clip space, column major) over `rect`
-    Level3d { rect: [f32; 4], matrix: [f32; 16], rooms: Vec<String> },
+    Level3d { rect: [f32; 4], matrix: [f32; 16], rooms: Vec<String>, objects: Vec<plan_map::PlanObject> },
     /// Triangles of a texture (from the game's texture folder), each corner a point on the grid
     /// and its place in the texture: x, y, u, v
     Tris { texture: String, tris: Vec<[[f32; 4]; 3]> },
@@ -91,8 +101,8 @@ pub const DEBUG_NOTICE_AT: [f32; 2] = [6.0, 4.0];
 /// eight frames, its tip at the top left
 pub const CURSOR: (&str, u32) = ("animatedarrow", 8);
 
-/// The arrow's frames a second (an approximation: the glow's pace was not measured)
-pub const CURSOR_FPS: f32 = 10.0;
+/// The arrow's frames a second: its eight go round once a second
+pub const CURSOR_FPS: f32 = CURSOR.1 as f32;
 
 /// How much of the game shows through under the quick menu: the original's view behind it is all
 /// but black in the retail shot, its haze's dots over that (measured from the shot)
@@ -106,8 +116,12 @@ pub enum Effect {
     /// A voice (`sound/<language>/<file>`) played once; it stops the one playing, and None stops it
     /// alone (the briefing's advisors speak while their brief shows)
     Voice(Option<String>),
+    /// The test sound of the sound slider whose left arrow is this control (`sound::test_sound`)
+    TestSound(i64),
     /// A CD track (music/trackNN), looped or once
     Music { track: u32, looped: bool },
+    /// The CD track stops
+    MusicStop,
     /// Start the game with these words on its command line
     Start(Vec<String>),
     /// Set a console setting: the line as the console takes it
@@ -155,7 +169,7 @@ impl Prompt {
 /// What the start prompt's answer leads to
 const START: &str = "start";
 /// What may follow a restored state's last `@`: the planning window open on it
-const RESTORE_AFTER: [&str; 4] = ["question", "view", "edit", "files"];
+const RESTORE_AFTER: [&str; 5] = ["question", "view", "edit", "files", "kits"];
 /// The prompt's optional never-show box, as menus.toml names it
 const NEVER_SHOW_BOX: &str = "never_show_box";
 
@@ -188,7 +202,7 @@ pub enum Cvar {
 
 /// Which of our console settings each original option sets (the original's own registry values
 /// have no reader here yet); the rest of the original's options are drawn and do nothing
-pub const WIRED: [(&str, i64, &str); 34] = [
+pub const WIRED: [(&str, i64, &str); 46] = [
     // (page, the control's id, the cvar): a toggle's id, or a slider's left arrow's id
     ("game", 55, "sensitivity"),
     // The MODS page's four DISABLE DEFAULT boxes
@@ -223,26 +237,32 @@ pub const WIRED: [(&str, i64, &str); 34] = [
     ("graphics", 28, "show_tooltips"),
     // The original's rows wired here: BULLET HOLES (BulletNumber, 20 a level),
     // DETAIL LEVEL (its presets, see `DETAIL_PRESETS`), PREFERRED RATE OF FIRE (a gun's start mode),
-    // ALWAYS RUN, USE ACTION GAMMA, and PROJECTED TEXTURES (the pool of blood)
+    // ALWAYS RUN, USE ACTION GAMMA, PROJECTED TEXTURES (the pool of blood) and SHOW WEATHER FX; MOUSE
+    // LOOK, INVERT MOUSE, UNLIMITED PRACTICE, PREFERRED MAP ZOOM and PREFERRED ACTION DISPLAY
     ("advanced", 73, "bullet_holes"),
     ("graphics", 100, "detail_level"),
     ("game", 94, "rate_of_fire"),
     ("game", 6, "always_run"),
+    ("game", 0, "auto_targeting"),
     ("graphics", 27, "use_action_gamma"),
     ("advanced", 36, "projected_textures"),
+    ("advanced", 30, "show_weatherfx"),
+    ("advanced", 33, "mip_skip"),
+    ("advanced", 99, "texture_filtering"),
+    ("advanced", 32, "lod_skip"),
+    ("advanced", 37, "retain_gun_models"),
+    ("graphics", 98, "video_resolution"),
+    ("game", 2, "mouse_look"),
+    ("game", 3, "invert_mouse"),
+    ("game", 5, "unlimited_practice"),
+    ("game", 93, "map_zoom"),
+    ("game", 95, "action_display"),
 ];
 
 /// The original's rows this engine keeps the value of but does not act on: the row stays in the
-/// disabled look (see `inert`) and shows what is kept, which DETAIL LEVEL's presets write. The
-/// engine has no weather, no character LOD, no mip levels and no filter modes; what the gun
-/// models' row hides is not read.
-pub const STORED: [(&str, i64, &str); 5] = [
-    ("advanced", 30, "show_weatherfx"),
-    ("advanced", 32, "lod_skip"),
-    ("advanced", 33, "mip_skip"),
-    ("advanced", 37, "retain_gun_models"),
-    ("advanced", 99, "texture_filtering"),
-];
+/// disabled look (see `inert`) and shows what is kept, which DETAIL LEVEL's presets write.
+/// None now.
+pub const STORED: [(&str, i64, &str); 0] = [];
 
 /// What each DETAIL LEVEL (low, medium, high) writes, as the original's presets do: the setting, then its value at each level. BulletNumber's 30, 100 and
 /// 250 are rounded down to the slider's step by the ADVANCED page's refresh, which `detail_preset`
@@ -264,6 +284,12 @@ pub const DETAIL_PRESETS: [(&str, [f32; 3]); 14] = [
     ("texture_filtering", [1.0; 3]),
     ("antialiased_fonts", [1.0; 3]),
 ];
+
+/// The switch that is turned with `name`, to the same side: MORE HUNT TERRORISTS brings the fire teams with it, as so many
+/// need more room than the levels' own starting places have. Its own row still turns it alone
+pub fn turned_with(name: &str) -> Option<&'static str> {
+    (name == "hunt_uncapped").then_some("hunt_teams")
+}
 
 /// The settings a DETAIL LEVEL (0 low, 1 medium, 2 high) writes, with their values
 pub fn detail_preset(level: usize) -> Vec<(&'static str, f32)> {
@@ -348,7 +374,7 @@ pub const ORIGINAL_DROPDOWNS: &[(i64, &str)] = &[
     (93, "PreferredMapZoom"), (94, "PreferredRateOfFire"), (95, "PreferredActionDisplay"),
     (98, "VideoResolution"), (99, "TextureFiltering"), (100, "DetailLevel"),
 ];
-pub const MAP_ZOOMS: [f32; 5] = [2.5, 5.0, 10.0, 20.0, 40.0];
+pub const MAP_ZOOMS: [f32; 5] = crate::map_view::ZOOM_CHOICES;
 
 /// The scale a setting the original's sliders set follows: the original's own where it is the
 /// same thing (mouse look against its default, the 3D world's gamma, the action music's volume as
@@ -415,10 +441,12 @@ pub const EXTRA_TABS: [(&str, &str, &[(&str, &str)]); 3] = [
         ("aim_fov_scale", "AIM ZOOM"),
         ("aim_time", "AIM TIME"),
         ("pad_dpad_zoom", "D-PAD ZOOM WHILE AIMING"),
-        ("", ""),
         ("hud_style", "HUD"),
         ("sensor_panel", "SENSOR SCREEN"),
         ("hud_scale", "HUD SIZE"),
+        ("hud_strip", "ORIGINAL HUD STRIP"),
+        ("hud_strip_scale", "STRIP SIZE"),
+        ("hud_strip_opacity", "STRIP OPACITY"),
         ("hud_panels", "HUD PANELS"),
         ("hud_waypoints", "PLAN WAYPOINTS"),
         ("hud_waypoint_action", "WAYPOINT ACTIONS"),
@@ -426,8 +454,6 @@ pub const EXTRA_TABS: [(&str, &str, &[(&str, &str)]); 3] = [
         ("hud_max_aspect", "HUD WIDTH"),
         ("menu_scale", "IN-GAME MENU SIZE"),
         ("quick_restart", "RESTART IN PAUSE MENU"),
-        ("prompt_execute", "ASK BEFORE ACTION PHASE"),
-        ("prompt_default_plan", "ASK ABOUT HQ'S PLAN"),
         ("require_insertion_point", "START IN INSERTION ZONE"),
         ("hud_dev", "FRAME RATE"),
     ]),
@@ -437,16 +463,21 @@ pub const EXTRA_TABS: [(&str, &str, &[(&str, &str)]); 3] = [
         ("death_fall_speed", "FASTER TERRORIST FALLS"),
         ("handling", "GUN HANDLING"),
         ("rainbow_ai", "TEAM AI"),
+        // par+: elite_balance
+        ("elite_balance", "TERRORISTS BY DIFFICULTY"),
+        ("map_plans", "SAME-MAP PLANS"),
         ("hunt_safe_distance", "HUNT SAFE DISTANCE"),
         ("language", "LANGUAGE"),
         ("reticle_set", "RETICLES"),
         ("zoom_hold", "HOLD TO ZOOM"),
-        ("smoke_cloud", "SMOKE CLOUDS"),
+        ("smoke_cloud", "SMOKE BLOCKS SIGHT"),
+        ("doors_stop_blasts", "SHUT DOORS STOP BLASTS"),
+        ("fluid_doors", "FLUID DOOR OPENING"),
         ("effective_flashes", "EFFECTIVE FLASHES"),
+        ("footsteps_heard", "TERRORISTS HEAR FOOTSTEPS"),
         ("friendly_fire", "FRIENDLY FIRE"),
-        ("sp_feed", "CALLS AND MESSAGES WHEN OPERATIVES FALL"),
-        ("team_room_entry", "TEAM CLEARS THE ROOM AFTER A BANG"),
         ("hunt_uncapped", "MORE HUNT TERRORISTS (UP TO 120)"),
+        ("hunt_teams", "TERRORISTS START IN FIRE TEAMS"),
         ("start_prompt", "PROMPT FOR GAME START"),
     ]),
     ("effects", "EFFECTS+", &[
@@ -454,25 +485,40 @@ pub const EXTRA_TABS: [(&str, &str, &[(&str, &str)]); 3] = [
         ("flash_wash", "FLASHBANG DARK AND WASH"),
         ("blast_whiteout", "BLAST WHITE-OUT AND RINGING"),
         ("fx_extras", "EXTRA BLAST AND IMPACT DEBRIS"),
-        ("man_down_call", "TEAMMATE CALLS MAN DOWN"),
+        ("man_down", "WHEN OPERATIVES FALL"),
         ("casings", "SPENT CASINGS"),
         ("near_miss_whiz", "BULLET WHIZ"),
         ("corpse_wounds", "WOUNDS ON THE DEAD"),
         ("fog_distance", "FOG DISTANCE"),
+        ("plan_3d_routes", "3D PLAN VIEW SHOWS ALL ROUTES"),
+        ("leaf_concealment", "SHOOT THROUGH LEAVES"),
+        ("body_clearance", "KEEP MEN OUT OF WALLS"),
+        ("camera_follow", "THIRD-PERSON CAMERA"),
+        // Here for room: GAMEPLAY+ holds no more rows than it has frames
+        ("team_room_entry", "TEAM CLEARS THE ROOM AFTER A BANG"),
+        // Here for room too: the strip's three rows took their places on VIEW
+        ("prompt_execute", "ASK BEFORE ACTION PHASE"),
+        ("prompt_default_plan", "ASK ABOUT HQ'S PLAN"),
+        ("plan_names", "PLAN NAMES AND BACKUPS"),
     ]),
 ];
 
-/// The additions on the SOUND and GAME pages, in their empty rows (par+: rate_of_fire, sound): the page, the
+/// The additions on the SOUND and JOYSTICK pages, in their empty rows (par+: rate_of_fire, sound, pad_pointer): the page, the
 /// row (counted from its first, MASTER SOUND), the cvar and its line. A row without a line is a
 /// control set into one of the original's rows: the menu music volume's slider beside MENU MUSIC.
-pub const PAGE_EXTRAS: [(&str, i32, &str, &str); 6] = [
+pub const PAGE_EXTRAS: [(&str, i32, &str, &str); 7] = [
     ("sound", 6, "room_echo_level", "ROOM ECHO LEVEL"),
     ("sound", 8, "music_mission", "MISSION MUSIC"),
     ("sound", 9, "menu_music_volume", ""),
     ("sound", 10, "sound_soft_edge", "SOUNDS EASE OUT AT THEIR EDGE"),
     ("sound", 12, "sound_doppler", "DOPPLER SHIFT"),
     ("sound", 13, "room_reverb_fade", "ROOM ECHO FADES BETWEEN ROOMS"),
+    // par+: pad_pointer
+    ("joystick", 1, pointer::CVAR, "RIGHT STICK MOVES A POINTER IN MENUS"),
 ];
+
+/// The pixels between the bullet holes' number and the slider's left arrow
+const HOLE_COUNT_GAP: f32 = 4.0;
 
 /// The lowest a dropdown's open list may reach on the grid: just inside the options panel's frame
 const DROPDOWN_BOTTOM: f32 = 448.0;
@@ -502,6 +548,23 @@ enum Look {
     Disabled,
 }
 
+/// Whether the menus put a button's word at its left; it is centred otherwise
+fn words_left(w: &Widget) -> bool {
+    w.text_offset.first() == Some(&0)
+}
+
+/// A button strip's frame, the first that fits: disabled, the fourth picture; held with the pointer on
+/// it, the second; under the pointer, the third (a check box shows its mark there); at rest the first,
+/// a lit check box the second
+fn button_frame(look: Look, check_box: bool, on: bool) -> u32 {
+    match look {
+        Look::Disabled => 3,
+        Look::Pressed => 1,
+        Look::Highlighted if !check_box => 2,
+        _ => on as u32,
+    }
+}
+
 /// The options window, open over a screen
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
@@ -526,12 +589,58 @@ struct Slider {
     right: usize,
 }
 
+/// The tops of EXECUTE's filled boxes: MISSION DETAILS and the objectives' text box
+const EXEC_FILLED_Y: [i32; 2] = [65, 268];
+
 /// The planning pages in the order the original's bottom bar steps through them
+
+/// Planning's tracks, the first to the last, and the two BRIEFING's forward plays
+const BRIEFING_TRACKS: (u32, u32) = (7, 8);
+
+/// What BRIEFING's back arrow asks about
+const CANCEL_MISSION: &str = "planning_cancel";
+
 pub const PLANNING_PAGES: [&str; 7] = ["planning_briefing", "planning_intel", "planning_roster", "planning_kit", "planning_team", "planning_plan", plan_pages::EXECUTE];
 
 /// Where a screen is among the planning pages
 fn planning_page(screen: &str) -> Option<usize> {
     PLANNING_PAGES.iter().position(|p| *p == screen)
+}
+
+/// The start of the state the launcher's PLAN opens the menus on: `launcher_plan:MISSION:DIFFICULTY:TERRORISTS or -:0
+/// or 1 (watch):PLAN FILE`
+pub const LAUNCHER_PLAN: &str = "launcher_plan:";
+
+/// A planning the launcher's PLAN opened
+#[derive(Clone, Debug, PartialEq)]
+pub struct LauncherPlan {
+    pub mission: String,
+    pub difficulty: crate::mission::Difficulty,
+    /// The terrorists chosen in the launcher, for a mission that takes a count
+    pub terrorists: Option<u32>,
+    /// WATCH ticked in the launcher
+    pub watch: bool,
+    /// The plan handed over; planning's edited plan goes back into it
+    pub file: PathBuf,
+}
+
+impl LauncherPlan {
+    /// The state that opens it: the file last, as its path may hold the separator
+    pub fn state(&self) -> String {
+        let level = format!("{:?}", self.difficulty).to_lowercase();
+        let terrorists = self.terrorists.map_or_else(|| "-".to_string(), |n| n.to_string());
+        format!("{LAUNCHER_PLAN}{}:{level}:{terrorists}:{}:{}", self.mission, u8::from(self.watch), self.file.display())
+    }
+
+    fn parse(state: &str) -> Option<LauncherPlan> {
+        let mut parts = state.strip_prefix(LAUNCHER_PLAN)?.splitn(5, ':');
+        let mission = parts.next()?.to_string();
+        let difficulty = crate::mission::Difficulty::parse(parts.next()?)?;
+        let terrorists = parts.next()?.parse().ok();
+        let watch = parts.next()? == "1";
+        let file = PathBuf::from(parts.next()?);
+        Some(LauncherPlan { mission, difficulty, terrorists, watch, file })
+    }
 }
 
 pub struct Shell {
@@ -543,10 +652,28 @@ pub struct Shell {
     pub screen: String,
     /// The plan the planning pages share, once a mission's pages are entered
     pub planner: Option<crate::plan::planner::Planner>,
+    /// The most operatives the planned mission takes on its ROSTER page
+    pub(super) roster_limit: usize,
+    /// The planning pages are a training course's
+    pub(super) training_play: bool,
+    /// ROSTER's ADD not yet dimmed by a pick in the list
+    pub(super) roster_add_lit: bool,
+    /// Planning's music: the generator its tracks are drawn with, and BRIEFING's track played last
+    music_seed: u64,
+    /// The CD track last asked to play and not stopped since, and the one stopped last
+    pub(crate) cd_playing: Option<u32>,
+    pub(crate) cd_last: Option<u32>,
+    /// The picked course's pictures on a training page that places what it paints, and the course
+    course_pictures: campaign_ui::Pictures,
+    course_shown: Option<(usize, usize)>,
     /// The BRIEFING and INTEL pages' own state for this planning session
     pub brief: brief_pages::Pages,
     /// The mission's default plan (HQ's), which the question after INTEL loads on YES
     pub hq_default: Option<PathBuf>,
+    /// The planning the launcher asked for: leaving it ends the menus
+    pub launcher_plan: Option<LauncherPlan>,
+    /// He has been told that the plan cannot be given back: leaving again leaves without it
+    plan_loss_told: bool,
     /// Where the milestone plan is written (our user data folder when None)
     pub plan_root: Option<PathBuf>,
     /// The kit page's lists, read from the kit files the first time the page is drawn
@@ -561,6 +688,12 @@ pub struct Shell {
     pub kit_window: Option<kit_page::UserKitWindow>,
     /// The EXECUTE page: WATCH MODE ticked, and what the focus is on among its boxes
     pub exec_watch: bool,
+    /// The first row the EXECUTE page's objectives box shows
+    exec_top: usize,
+    /// The pointer's button is down
+    mouse_down: bool,
+    /// The part of a row the pad pointer's edge scroll has not yet made a whole one
+    pointer_rest: f32,
     /// The PLAN page's map (read from the level when the page is first shown), the team the page
     /// has selected, whether the left panel and the map controls are open (commands 4 and 5), and
     /// the map size's switch (command 3)
@@ -569,6 +702,8 @@ pub struct Shell {
     /// The PLAN page has not been opened yet in this planning session (its first open selects the
     /// team's first waypoint)
     pub plan_first_open: bool,
+    /// What this planning's recon signs are drawn by
+    pub plan_recon_seed: u64,
     /// A proof or check run (hidden window): the restore states may use their proof-only steps
     pub proof_mode: bool,
     /// The way finder for the map's route points (made from the level when first wanted; the
@@ -579,6 +714,8 @@ pub struct Shell {
     pub plan_map_focus: bool,
     pub plan_team: usize,
     pub plan_left: bool,
+    /// The orders file of the plan the pages hold
+    pub plan_carried: crate::plan::orders_file::Carried,
     pub plan_controls: bool,
     /// The PLAN page's ROSTER tab: the member picked in each team's list, and the focused row
     pub plan_roster_pick: [usize; 4],
@@ -595,11 +732,17 @@ pub struct Shell {
     pad_hold: Option<i64>,
     /// The map button the mouse's press holds, until its release
     mouse_hold: Option<i64>,
+    /// The kit page's outline button the mouse holds down, by its rectangle
+    kit_held: Option<[f32; 4]>,
     /// The planning map's keys held down (rotate, move, zoom, tilt)
     plan_keys: plan_map::Held,
     pub exec_focus: Option<plan_pages::Part>,
     /// The LOAD/SAVE MISSION PLAN window, while it is open
     pub plan_win: Option<plan_pages::PlanWindow>,
+    /// The player's saved plan being worked on, by name (`plan_names`); none: a new one, or not the player's own
+    pub plan_worked: Option<String>,
+    /// The setting `plan_names` for this shell alone; none: as the process has it
+    pub plan_names: Option<bool>,
     /// The EXECUTE page's sweeping lamp
     pub lamp: plan_pages::Lamp,
     /// The operatives the roster page offers, read from the actor files when first wanted
@@ -628,6 +771,17 @@ pub struct Shell {
     pub campaign: Option<String>,
     /// The CAMPAIGN screen's lists and name entry, while it is open
     pub camp: Option<campaign_ui::CampScreen>,
+    /// CUSTOM MISSION's locked levels and cheat keys
+    pub locks: custom_locks::Locks,
+    ratings: custom_locks::Ratings,
+    /// Puts the loading screen before planning on the display, when there is one to put it on
+    pub load_screen: Option<planning_load::LoadScreen>,
+    /// A headless run or a card's: the player's own files are neither read, written nor deleted
+    pub hands_off: bool,
+    /// Return (or the pad's confirm) is down since it last acted
+    return_down: bool,
+    /// The help window's text, wrapped once for each opening
+    help_lines: std::cell::OnceCell<Vec<String>>,
     /// Where the campaign files are written (the user data folder when None)
     pub camp_dir: Option<PathBuf>,
     /// The campaign mission being planned or played, and its saved roster
@@ -635,10 +789,14 @@ pub struct Shell {
     /// A launcher's campaign play state asked for watch mode (`campaign:watch:`), for the start it makes
     pub camp_watch: bool,
     pub camp_saved: Option<Vec<crate::campaign_save::RosterEntry>>,
+    /// A one-shot mission's five kit files, as its record names them; none for any other mission
+    pub(super) record_kits: Option<[String; 5]>,
     /// The pack and campaign folder the campaign screen opens on when a game or planning sends the shell back to it
     pub camp_back: Option<(String, String)>,
     /// The results are of a game started from a campaign mission (`Some(true)`) or a practice of one (`Some(false)`)
     pub results_campaign: Option<bool>,
+    /// The results shown are of a course played from its plan file
+    pub results_plan_course: bool,
     /// The results window shown over the campaign screen by VIEW RESULTS, and whether the record says it was won
     pub results_view: Option<bool>,
     pub results_row: Option<usize>,
@@ -667,6 +825,18 @@ pub struct Shell {
     pub cm_level: usize,
     pub cm_difficulty: usize,
     pub terrorists: u32,
+    /// Where CUSTOM MISSION's choices are kept from one start of the program to the next; none: not kept
+    pub cm_store: Option<PathBuf>,
+    /// The type, level, difficulty and terrorists the game came back to CUSTOM MISSION with
+    cm_back: Option<[usize; 4]>,
+    /// CUSTOM MISSION's picture box
+    cm_pictures: campaign_ui::Pictures,
+    /// The levels' own limits, read when first wanted
+    cm_caps: std::cell::OnceCell<crate::custom_levels::Caps>,
+    /// The help window is up: the focus it came from
+    help_from: Option<Option<usize>>,
+    /// The mod last picked in either list of the MODS page
+    help_mod: Option<String>,
     pub tr_group: usize,
     pub tr_course: usize,
     /// Each list's first row shown, by the list's place in its screen
@@ -754,13 +924,13 @@ fn contains(r: [f32; 4], p: [f32; 2]) -> bool {
 
 impl Shell {
     /// The shell of the game in `root` (the folder with data/, and mods/ when there are), from
-    /// its menus file (`Menus::file_for`: the extractor's cache for the game's program first, then
-    /// data/menus.toml)
+    /// its menus file (`Menus::file_for`: a readable one a person made in the cache for the game's
+    /// program, else data/menus.toml, else the one the engine made by itself)
     pub fn open(root: &Path) -> Result<Shell, String> {
         let dp = DataPath::open(root);
-        let menus = Menus::read(&Menus::file_for(root)).map_err(|e| format!("{e} (make it with tools/menus_extract.py from the game's own program file)"))?;
+        let menus = Menus::read(&Menus::file_for(root)).map_err(|e| format!("{e} (rr --make-menus makes it from the game's own program file)"))?;
         if menus.screen("options").is_some_and(|o| o.pages.is_empty()) {
-            eprintln!("data/menus.toml has no options pages: it was made by an older tools/menus_extract.py, so the options window shows every page at once; make it again");
+            eprintln!("data/menus.toml has no options pages: it is an older one, so the options window shows every page at once; make it again with rr --make-menus");
         }
         Ok(Shell::new(menus, dp))
     }
@@ -768,6 +938,7 @@ impl Shell {
     pub fn new(mut menus: Menus, dp: DataPath) -> Shell {
         plan_pages::add_execute_page(&mut menus);
         brief_pages::add_buttons(&mut menus);
+        bind::fit(&mut menus);
         campaign_ui::fit_menus(&mut menus);
         let tables = Tables::load(&dp);
         let content = Content::load(&dp, &tables.strings);
@@ -779,8 +950,18 @@ impl Shell {
             assets,
             screen: "main_menu".to_string(),
             planner: None,
+            roster_limit: roster_page::MOST_ON_ROSTER,
+            training_play: false,
+            roster_add_lit: true,
+            music_seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64) | 1,
+            cd_playing: None,
+            cd_last: None,
+            course_pictures: Default::default(),
+            course_shown: None,
             brief: brief_pages::Pages::default(),
             hq_default: None,
+            launcher_plan: None,
+            plan_loss_told: false,
             plan_root: None,
             kit_cat: std::cell::OnceCell::new(),
             kit_selected: 0,
@@ -788,9 +969,13 @@ impl Shell {
             kit_focus: None,
             kit_window: None,
             exec_watch: false,
+            exec_top: 0,
+            mouse_down: false,
+            pointer_rest: 0.0,
             plan_map: None,
             plan_map_tried: false,
             plan_first_open: true,
+            plan_recon_seed: 0,
             steered: false,
             proof_mode: false,
             plan_router: None,
@@ -798,6 +983,7 @@ impl Shell {
             plan_map_focus: false,
             plan_team: 0,
             plan_left: true,
+            plan_carried: Default::default(),
             plan_controls: true,
             plan_roster_pick: [0; 4],
             plan_roster_focus: None,
@@ -809,9 +995,12 @@ impl Shell {
             plan_controls_top: false,
             pad_hold: None,
             mouse_hold: None,
+            kit_held: None,
             plan_keys: plan_map::Held::default(),
             exec_focus: None,
             plan_win: None,
+            plan_worked: None,
+            plan_names: None,
             lamp: plan_pages::Lamp::default(),
             roster_ops: std::cell::OnceCell::new(),
             roster_sel: 0,
@@ -835,6 +1024,12 @@ impl Shell {
             cm_level: 0,
             cm_difficulty: 0,
             terrorists: TERRORISTS.2,
+            cm_store: None,
+            cm_back: None,
+            cm_pictures: Default::default(),
+            cm_caps: std::cell::OnceCell::new(),
+            help_from: None,
+            help_mod: None,
             tr_group: 0,
             tr_course: 0,
             scroll: HashMap::new(),
@@ -850,11 +1045,19 @@ impl Shell {
             campaign: None,
             camp: None,
             camp_dir: None,
+            locks: Default::default(),
+            ratings: Default::default(),
+            load_screen: None,
+            hands_off: false,
+            return_down: false,
+            help_lines: Default::default(),
             camp_play: None,
             camp_watch: false,
             camp_saved: None,
+            record_kits: None,
             camp_back: None,
             results_campaign: None,
+            results_plan_course: false,
             results_view: None,
             results_row: None,
             reloaded: 0,
@@ -889,6 +1092,8 @@ impl Shell {
     // ------------------------------------------------------------------ screens
 
     pub fn goto(&mut self, screen: &str) {
+        // A game without the custom mission screen comes back to its campaign page
+        let screen = if screen == "custom_mission" && self.menus.screen(screen).is_none() { campaign_ui::SCREEN } else { screen };
         // The credits opened for the launcher end the program when they end (the launcher shows again)
         if self.credits_end_quits && self.screen == "credits" && screen == "main_menu" {
             self.effects.push(Effect::Quit);
@@ -896,6 +1101,13 @@ impl Shell {
         }
         if self.menus.screen(screen).is_none() {
             self.message = Some(format!("{screen}: not in menus.toml"));
+            return;
+        }
+        // The launcher's planning left, by whatever way: the plan goes back and the menus end
+        if self.launcher_plan.is_some() && planning_page(screen).is_none() && planning_page(&self.screen).is_some() {
+            if self.keep_launcher_plan() {
+                self.effects.push(Effect::Quit);
+            }
             return;
         }
         // The main menu turns every campaign mod on again, whatever campaign was played
@@ -915,13 +1127,31 @@ impl Shell {
             self.camp_play = None;
             self.camp_saved = None;
         }
+        // Leaving the planning pages ends the session: the next START is a new one
+        if planning_page(screen).is_none() && planning_page(&from).is_some() {
+            self.planner = None;
+            self.training_play = false;
+            // Back in the menus: their track again (the main menu starts its own below)
+            if screen != "main_menu" {
+                self.play_menu_music();
+            }
+        }
+        // Planning has its own tracks: one of them by chance, over and over
+        if planning_page(screen).is_some() && planning_page(&from).is_none() {
+            let track = crate::music::planning_track(&mut self.music_seed);
+            self.cd_play(track, true);
+        }
         self.brief_left(&from);
+        if from == "custom_mission" && screen != from {
+            self.keep_custom_choices();
+        }
         self.panel = self.menus.screen(screen).and_then(|s| s.default_panel.clone()).unwrap_or_default();
         self.screen_time = 0.0;
         self.focus = None;
         self.pressed = None;
         self.options = None;
         self.prompt = None;
+        self.help_from = None;
         self.game_options = false;
         (self.placed, self.origin) = self.place(screen);
         if screen == "planning_plan" {
@@ -929,17 +1159,27 @@ impl Shell {
             self.apply_plan_view_shift();
         }
         match screen {
-            // Main menu: CD track 02, looped
-            "main_menu" => self.effects.push(Effect::Music { track: self.music_of("main_menu").unwrap_or(2), looped: true }),
+            // Main menu: CD track 02, looped; it goes on from the pages that leave it playing
+            "main_menu" => {
+                if self.cd_playing != Some(self.menu_track()) {
+                    self.play_menu_music();
+                }
+            }
+            "custom_mission" => self.cm_opened(),
+            "training" => self.course_shown = None,
             campaign_ui::SCREEN => self.camp_enter(),
             "planning_plan" => self.plan_page_opened(),
-            "planning_briefing" => self.brief_shown(0),
+            // BRIEFING stops the music each time it is shown
+            "planning_briefing" => {
+                self.cd_stop();
+                self.brief_shown(0)
+            }
             "planning_intel" => self.brief_shown(1),
             // Credits: track 06 for the whole sequence
             "credits" => {
                 self.slide = 0;
                 self.slide_time = 0.0;
-                self.effects.push(Effect::Music { track: self.music_of("credits").unwrap_or(6), looped: true });
+                self.cd_play(self.music_of("credits").unwrap_or(6), true);
             }
             _ => {}
         }
@@ -950,9 +1190,11 @@ impl Shell {
         self.plan_focus = None;
         self.plan_roster_focus = None;
         self.exec_focus = None;
+        self.exec_top = 0;
         // The page shows its team again, so its WATCH MODE box does too (the original leaves it ticked)
         if screen == plan_pages::EXECUTE {
-            self.exec_watch = false;
+            // The launcher's planning shows its WATCH box as the launcher has it
+            self.exec_watch = self.launcher_plan.as_ref().is_some_and(|p| p.watch);
         }
         self.plan_win = None;
         self.lamp = plan_pages::Lamp::default();
@@ -964,6 +1206,7 @@ impl Shell {
         // The roster page starts on its list's row
         if screen == "planning_roster" {
             self.roster_tile = None;
+            self.roster_add_lit = true;
         }
         // The team page starts with the left list on a member on no team, else on none
         if screen == "planning_team" {
@@ -990,6 +1233,7 @@ impl Shell {
         self.content = Content::load(&dp, &self.tables.strings);
         self.assets = Assets::new(dp);
         self.kit_cat = std::cell::OnceCell::new();
+        self.cm_caps = std::cell::OnceCell::new();
         self.roster_ops = std::cell::OnceCell::new();
         self.options_widgets = self.build_options_widgets();
         self.reloaded += 1;
@@ -1040,19 +1284,69 @@ impl Shell {
         crate::gamedata::campaign_names(&self.assets.dp.root)
     }
 
+    fn menu_track(&self) -> u32 {
+        self.music_of("main_menu").unwrap_or(2)
+    }
+
+    /// The sound layer did not start the track asked for, so it is not one that plays
+    pub fn cd_refused(&mut self, track: u32) {
+        if self.cd_playing == Some(track) {
+            self.cd_playing = None;
+        }
+    }
+
+    /// Whether the music options let a CD track be heard
+    fn music_audible(&self) -> bool {
+        ["music", "menu_music"].iter().all(|c| !matches!(self.cvars.get(*c), Some(Cvar::Bool(false))))
+    }
+
+    fn play_menu_music(&mut self) {
+        self.cd_play(self.menu_track(), true);
+    }
+
+    fn cd_play(&mut self, track: u32, looped: bool) {
+        // A track the music options keep silent is not one the player has had
+        self.cd_playing = self.music_audible().then_some(track);
+        self.effects.push(Effect::Music { track, looped });
+    }
+
+    fn cd_stop(&mut self) {
+        self.cd_last = self.cd_playing.take();
+        self.effects.push(Effect::MusicStop);
+    }
+
+    /// Track 7 or 8, once: by chance while no track was stopped before, else never the one stopped
+    /// last (after a track below the two the second, after one above them the first)
+    fn cd_game_track(&mut self) {
+        let (a, b) = BRIEFING_TRACKS;
+        let track = match self.cd_last {
+            Some(last) if last < a => b,
+            Some(last) if last == a => b,
+            Some(_) => a,
+            None => [a, b][self.music_roll(2) as usize],
+        };
+        self.cd_play(track, false);
+    }
+
+    /// A number below `n`, by chance
+    fn music_roll(&mut self, n: u32) -> u32 {
+        ((crate::util::next_rng(&mut self.music_seed) >> 32) % u64::from(n)) as u32
+    }
+
     fn music_of(&self, screen: &str) -> Option<u32> {
         self.menus.screen(screen).and_then(|s| s.music).map(|(t, _)| t)
     }
 
     /// Back to a screen the game was started from, with its choices: what `return_state` wrote
     pub fn restore(&mut self, state: &str) {
-        // A trailing `@question` (EXECUTE's question open) or `@files` / `@files=NAME` (the plan
-        // files' window open, the name typed) goes with any planning page
+        // A trailing `@question` (EXECUTE's question open), `@files` / `@files=NAME` (the plan files'
+        // window open, the name typed) goes with any planning page, `@kits` (the user kits' window) with KIT
         // Only those words: an `@` in a file's path (a campaign play state's plan) is part of the path
         let (state, after) = state.rsplit_once('@').filter(|(_, a)| RESTORE_AFTER.contains(&a.split_once('=').map_or(*a, |(k, _)| k))).map_or((state, None), |(s, a)| (s.trim_end_matches(':'), Some(a)));
         self.restore_page(state);
         match after.map(|a| a.split_once('=').unwrap_or((a, ""))) {
             Some(("question", _)) => self.exec_proceed(),
+            Some(("kits", _)) => self.kit_open_window(true),
             Some(("view", v)) => self.plan_map_view(v),
             Some(("edit", v)) => self.plan_map_script(v),
             Some(("files", name)) => {
@@ -1064,15 +1358,19 @@ impl Shell {
     }
 
     fn restore_page(&mut self, state: &str) {
+        if let Some(handed) = LauncherPlan::parse(state) {
+            return self.enter_launcher_plan(handed);
+        }
         let parts: Vec<&str> = state.split(':').collect();
         let n = |i: usize| parts.get(i).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         match parts.first().copied() {
             Some("custom_mission") => {
-                self.cm_type = n(1).min(mission_types().len().saturating_sub(1));
-                self.cm_level = n(2);
-                self.cm_difficulty = n(3).min(2);
-                self.terrorists = (n(4) as u32).clamp(TERRORISTS.0, self.most_terrorists());
+                self.cm_back = Some([n(1), n(2), n(3), n(4)]);
                 self.goto("custom_mission");
+                // `...:plan`: START pressed, RETRY PLAN's way back
+                if parts.get(5) == Some(&"plan") {
+                    self.start_chosen();
+                }
             }
             // `campaign` (the screen as it opens), `campaign:new` or `campaign:new:NAME` (name entry, the name typed), `campaign:branch[:NAME]` (a branch's)
             Some(campaign_ui::SCREEN) => {
@@ -1080,7 +1378,7 @@ impl Shell {
                 // the mission's planning entered as RESUME does, `campaign:practice:PACK:FOLDER:MISSION` its practice,
                 // `campaign:play:PACK:FOLDER:MISSION:<plan file>` the mission entered as RESUME does and played from that plan,
                 // `campaign:watch:...` the same started in watch mode
-                if matches!(parts.get(1).copied(), Some("at" | "plan" | "practice" | "play" | "watch")) {
+                if matches!(parts.get(1).copied(), Some("at" | "one" | "oneplan" | "plan" | "practice" | "play" | "watch")) {
                     if let (Some(pack), Some(folder)) = (parts.get(2), parts.get(3)) {
                         self.camp_back = Some((pack.to_string(), folder.to_string()));
                     }
@@ -1090,10 +1388,12 @@ impl Shell {
                 let target = (parts.get(2), parts.get(3));
                 let named = |s: &Self| matches!(target, (Some(pack), Some(folder)) if s.camp_is(pack, folder));
                 match (parts.get(1).copied(), parts.get(4)) {
-                    (Some("plan" | "practice" | "play" | "watch"), Some(_)) if !named(self) => {
+                    (Some("oneplan" | "plan" | "practice" | "play" | "watch"), Some(_)) if !named(self) => {
                         self.message = Some(format!("the campaign {} of {} is not there", parts.get(3).unwrap_or(&""), parts.get(2).unwrap_or(&"")));
                     }
                     (Some("plan"), Some(mission)) => self.camp_plan(mission),
+                    // `campaign:one:PACK:FOLDER:FILE` is the screen a one-shot came from, `campaign:oneplan:...` RETRY PLAN
+                    (Some("oneplan"), Some(file)) => self.camp_one_shot_again(file),
                     // `campaign:practice:PACK:FOLDER:MISSION`: that mission practised, as PRACTICE does
                     (Some("practice"), Some(mission)) => self.camp_practice_of(mission),
                     // The plan file's path may hold the separator itself
@@ -1112,6 +1412,9 @@ impl Shell {
                 self.tr_group = n(1);
                 self.tr_course = n(2);
                 self.goto("training");
+                if parts.get(3) == Some(&"plan") {
+                    self.start_training();
+                }
             }
             // A planning page with the mission whose plan it shows (`planning_kit:cl01_hrc:hard`)
             Some(page) if planning_page(page).is_some() && self.menus.screen(page).is_some() => {
@@ -1209,11 +1512,15 @@ impl Shell {
 
     /// The screen and its choices, to come back to after the game
     pub fn return_state(&self) -> String {
+        if let Some(handed) = self.launcher_plan.as_ref().filter(|_| planning_page(&self.screen).is_some()) {
+            return handed.state();
+        }
         match self.screen.as_str() {
             "custom_mission" => format!("custom_mission:{}:{}:{}:{}", self.cm_type, self.cm_level, self.cm_difficulty, self.terrorists),
             "training" => format!("training:{}:{}", self.tr_group, self.tr_course),
             // The planning pages are entered from the custom mission, which the game returns to
             page if planning_page(page).is_some() && self.camp_play.is_some() => self.camp_return_state(),
+            page if planning_page(page).is_some() && self.training_play => format!("training:{}:{}", self.tr_group, self.tr_course),
             page if planning_page(page).is_some() => format!("custom_mission:{}:{}:{}:{}", self.cm_type, self.cm_level, self.cm_difficulty, self.terrorists),
             other => other.to_string(),
         }
@@ -1254,7 +1561,9 @@ impl Shell {
     }
 
     fn widgets(&self) -> &[Widget] {
-        if self.options.is_some() {
+        if let Some(p) = self.prompt.as_ref().filter(|_| self.helping()) {
+            &p.widgets
+        } else if self.options.is_some() {
             &self.options_widgets
         } else if let Some(p) = &self.prompt {
             &p.widgets
@@ -1416,9 +1725,14 @@ impl Shell {
             }
         }
         self.prompt = Some(prompt);
+        self.help_from = None;
         self.pressed = None;
-        // Nothing lit, as the quick menu opens (Return is YES all the same)
+        // Nothing lit, as the quick menu opens (Return is YES all the same). CLEAR's question, which
+        // deletes a file, is lit on NO
         self.focus = None;
+        if then == custom_locks::CLEAR_THEN {
+            self.focus = self.widgets().iter().position(|w| w.id == PROMPT_NO && w.kind.is_button());
+        }
         true
     }
 
@@ -1442,6 +1756,10 @@ impl Shell {
             "restart" => Effect::Retry,
             _ => Effect::Quit,
         };
+        // EXIT from the launcher's planning gives the plan back first
+        if effect == Effect::Quit && planning_page(&self.screen).is_some() && !self.keep_launcher_plan() {
+            return;
+        }
         self.leave_quick_menu();
         self.effects.push(effect);
     }
@@ -1449,6 +1767,9 @@ impl Shell {
     /// A button of the prompt: YES does what it asked; NO is the quick menu's button 4, RETURN
     /// TO MISSION, as the quick menu re-sends it
     fn activate_prompt(&mut self, id: i64) {
+        if self.helping() {
+            return self.close_help();
+        }
         let Some(mut p) = self.prompt.take() else { return };
         // The never-show box is ticked or cleared; the window stays
         if let Some(on) = p.never_show.as_mut().filter(|_| p.widgets.iter().any(|w| w.id == id && w.optional.as_deref() == Some(NEVER_SHOW_BOX))) {
@@ -1469,12 +1790,16 @@ impl Shell {
             // INTEL's question: either answer keeps the box's say; yes loads HQ's plan, no loads none
             PROMPT_YES | PROMPT_NO if p.then == brief_pages::HQ_PLAN => self.hq_answered(id == PROMPT_YES, p.never_show.unwrap_or(false)),
             PROMPT_YES if p.then == plan_pages::DELETE => self.plan_win_delete(),
+            PROMPT_YES if p.then == plan_pages::REPLACE => self.plan_win_replace(),
             // XX's question: yes deletes the team's waypoints; either answer shows the map again
+            PROMPT_YES | PROMPT_NO if p.then == plan_edit_ui::DELETE_ONE => self.plan_map_delete_answered(id == PROMPT_YES),
             PROMPT_YES | PROMPT_NO if p.then == plan_edit_ui::DELETE_ALL => self.plan_map_delete_all_answered(id == PROMPT_YES),
+            PROMPT_YES if p.then == custom_locks::CLEAR_THEN => self.ratings_clear(),
             // An OK window only closes
             PROMPT_YES if p.then == campaign_ui::DELETE => self.camp_delete(),
             PROMPT_YES if p.then == "ok" || p.then == campaign_ui::TAKEN => {}
             PROMPT_YES if p.then == "planning_main_menu" => self.goto("main_menu"),
+            PROMPT_YES if p.then == CANCEL_MISSION => self.leave_planning(),
             PROMPT_YES => self.answer(&p.then),
             // Over the results, NO goes back to them; over the quick menu, to the mission
             PROMPT_NO if self.screen != "quick_menu" => {}
@@ -1500,7 +1825,7 @@ impl Shell {
         let h = self.assets.text_height(font).max(1.0);
         let k = w.text_key.as_deref()?;
         let said = k.strip_prefix('@').map_or_else(|| self.tables.text(k), str::to_string);
-        let lines = self.wrap(font, &said, width);
+        let lines = self.list_lines(w, font, &said, width);
         let visible = ((area_h - inset_y).max(h) / h).floor().max(1.0) as usize;
         let max = lines.len().saturating_sub(visible);
         (max > 0).then_some((idx, [w.x as f32, w.y as f32, width, area_h], max))
@@ -1519,8 +1844,20 @@ impl Shell {
         self.assets.bitmap_size(name).map_or(14.0, |(_, h)| (h / 4) as f32)
     }
 
+    /// CLEAR's question is up, which only what has the focus answers
+    fn asks_clear(&self) -> bool {
+        self.message.is_none() && self.options.is_none() && self.prompt.as_ref().is_some_and(|p| p.then == custom_locks::CLEAR_THEN)
+    }
+
     /// Return: the prompt's YES whatever has the focus (its handler), else what has the focus
     pub fn enter(&mut self) {
+        let held = std::mem::replace(&mut self.return_down, true);
+        if self.asks_clear() {
+            if !held && self.focus.is_some() {
+                self.confirm();
+            }
+            return;
+        }
         if self.message.is_none() && self.options.is_none() {
             if let Some(yes) = self.prompt.as_ref().and_then(|p| p.keys.get("return").copied()) {
                 self.effects.push(Effect::Sound("I_Select.wav".to_string()));
@@ -1540,6 +1877,10 @@ impl Shell {
     fn build_options_widgets(&self) -> Vec<Widget> {
         let Some(o) = self.menus.screen("options") else { return Vec::new() };
         let mut ws = o.widgets.clone();
+        // VIDEO RESOLUTION lists the display's sizes, which the menu's own table has no words for
+        if let (Some(w), Some(Cvar::Name { choices, .. })) = (ws.iter_mut().find(|w| w.id == 98 && w.page.as_deref() == Some("graphics")), self.cvars.get("video_resolution")) {
+            w.item_keys = choices.iter().map(|c| format!("@{c}")).collect();
+        }
         // Our tabs follow the original's: the same button, the same 32 between tabs, below the last
         let tabs: Vec<&Widget> = ws.iter().filter(|w| o.pages.iter().any(|p| p.tab == Some(w.id))).collect();
         let (Some(first), Some(last)) = (tabs.first().cloned().cloned(), tabs.last().cloned().cloned()) else { return ws };
@@ -1646,6 +1987,10 @@ impl Shell {
     /// Settings the options window shows: rebuild our tabs with them
     pub fn set_cvars(&mut self, cvars: HashMap<String, Cvar>) {
         self.cvars = cvars;
+        // The main menu may have asked for its track before the settings were read
+        if !self.music_audible() {
+            self.cd_playing = None;
+        }
         self.options_widgets = self.build_options_widgets();
         self.sync_disable_default();
     }
@@ -1686,6 +2031,9 @@ impl Shell {
     }
 
     fn visible(&self, w: &Widget) -> bool {
+        if self.help_widget(w) {
+            return true;
+        }
         if !self.camp_visible(w) || !self.plan_visible(w) {
             return false;
         }
@@ -1856,24 +2204,18 @@ impl Shell {
         first_tab.or_else(|| f.iter().find(|(i, _)| ws[*i].kind == Kind::List).map(|(i, _)| *i)).or_else(|| f.first().map(|(i, _)| *i))
     }
 
-    /// The most the terrorists' stepper goes to: the original's 30, or with our `hunt_uncapped`
-    /// setting on, `mission::HUNT_MOST`
-    pub fn most_terrorists(&self) -> u32 {
-        match self.cvars.get("hunt_uncapped") {
-            Some(Cvar::Bool(true)) => crate::mission::HUNT_MOST as u32,
-            _ => TERRORISTS.1,
-        }
-    }
-
-    /// Whether the custom mission type picked takes a number of terrorists (none picked: no)
     pub(super) fn cm_takes_terrorists(&self) -> bool {
         mission_types().get(self.cm_type).is_some_and(|t| t.terrorists)
     }
 
     fn disabled(&self, w: &Widget) -> bool {
+        if self.help_widget(w) {
+            return false;
+        }
         // The terrorists' stepper works for the types that take a number of terrorists
         (self.screen == "custom_mission" && self.options.is_none() && (3..=6).contains(&w.id) && w.kind.is_button() && !self.cm_takes_terrorists())
             || self.inert(w)
+            || self.lock_disabled(w)
             || self.camp_disabled(w)
             || self.results_disabled(w)
             || self.mods_disabled(w)
@@ -1889,6 +2231,13 @@ impl Shell {
             return;
         }
         self.tip_by = Some(TipBy::Focus);
+        // The help window: up and down scroll its text
+        if self.helping() {
+            if matches!(dir, Dir::Up | Dir::Down) {
+                self.prompt_scroll(if dir == Dir::Up { -1 } else { 1 });
+            }
+            return;
+        }
         if let Some((d, at)) = self.options.as_ref().and_then(|o| o.open) {
             let n = self.options_widgets[d].item_keys.len();
             let at = match dir {
@@ -2000,6 +2349,7 @@ impl Shell {
         let w = self.list_widget(i);
         match (self.screen.as_str(), w.id) {
             (campaign_ui::SCREEN, id) => self.camp_rows(id),
+            (custom_locks::RATINGS, id) => self.ratings_rows(id),
             ("custom_mission", 7) => mission_types().iter().map(|t| self.tables.text(&t.key)).collect(),
             ("custom_mission", 8) => self.content.levels.get(self.cm_type).map(|l| l.iter().map(|e| e.name.clone()).collect()).unwrap_or_default(),
             ("custom_mission", 9) => DIFFICULTIES.iter().map(|(k, _)| self.tables.text(k)).collect(),
@@ -2024,6 +2374,7 @@ impl Shell {
         let w = self.list_widget(i);
         match (self.screen.as_str(), w.id) {
             (campaign_ui::SCREEN, id) => self.camp_pick(id),
+            (custom_locks::RATINGS, custom_locks::FILES) => self.ratings_pick(),
             ("custom_mission", 7) => self.cm_type,
             ("custom_mission", 8) => self.cm_level,
             ("custom_mission", 9) => self.cm_difficulty,
@@ -2048,21 +2399,32 @@ impl Shell {
         }
         match (self.screen.as_str(), id) {
             (campaign_ui::SCREEN, id) => self.camp_pick_row(id, at),
+            (custom_locks::RATINGS, custom_locks::FILES) => self.ratings_pick_at(at),
             ("custom_mission", 7) => {
                 if at != self.cm_type {
                     self.cm_type = at;
                     self.cm_level = 0;
+                    self.locks_refilled();
+                    self.cm_bring_down();
+                    self.cm_say_type();
+                    self.cm_new_pictures();
                 }
             }
-            ("custom_mission", 8) => self.cm_level = at,
+            ("custom_mission", 8) => {
+                self.cm_level = at;
+                self.cm_bring_down();
+                self.cm_new_pictures();
+            }
             ("custom_mission", 9) => self.cm_difficulty = at,
             ("training", 3) => {
+                self.course_shown = None;
                 if at != self.tr_group {
                     self.tr_group = at;
                     self.tr_course = 0;
                 }
             }
-            ("training", 4) => self.tr_course = at,
+            // Picking a course shows its first picture at once
+            ("training", 4) => (self.tr_course, self.course_shown) = (at, None),
             ("planning_kit", 11 | 15) => {
                 if let Some(o) = self.kit_open.as_mut() {
                     if o.pick != at {
@@ -2118,12 +2480,18 @@ impl Shell {
         if self.message.take().is_some() || self.reveal_results() {
             return;
         }
+        if self.screen == "credits" && self.options.is_none() {
+            return self.next_credit();
+        }
+        if self.helping() {
+            return self.help_exit();
+        }
         if let Some((d, at)) = self.options.as_ref().and_then(|o| o.open) {
             self.pick_dropdown(d, at);
             return;
         }
         // A prompt with nothing lit: the pad's confirm is Return (YES, or a notice's OK)
-        if self.focus.is_none() && self.options.is_none() && self.message.is_none() && self.prompt.as_ref().is_some_and(|p| p.keys.contains_key("return")) {
+        if self.focus.is_none() && !self.asks_clear() && self.options.is_none() && self.message.is_none() && self.prompt.as_ref().is_some_and(|p| p.keys.contains_key("return")) {
             return self.enter();
         }
         if self.plan_win_open() {
@@ -2157,6 +2525,9 @@ impl Shell {
         if self.message.take().is_some() || self.reveal_results() {
             return;
         }
+        if self.helping() {
+            return self.help_exit();
+        }
         if let Some(o) = self.options.as_mut() {
             if o.open.take().is_none() {
                 self.close_options();
@@ -2182,6 +2553,10 @@ impl Shell {
             self.effects.push(Effect::Sound("I_Select.wav".to_string()));
             return;
         }
+        if self.screen == custom_locks::RATINGS {
+            self.effects.push(Effect::Sound("I_Select.wav".to_string()));
+            return self.close_ratings();
+        }
         if self.screen == "results" {
             self.effects.push(Effect::Sound("I_Select.wav".to_string()));
             return self.results_back();
@@ -2197,10 +2572,10 @@ impl Shell {
         if self.kit_active() && self.kit_back() {
             return;
         }
-        // A planning page: back to the custom mission or the campaign screen it was entered from
+        // A planning page: the SELECTION window, as its menu button opens it
         if planning_page(&self.screen).is_some() {
             self.effects.push(Effect::Sound("I_Select.wav".to_string()));
-            return self.goto(if self.camp_play.is_some() { campaign_ui::SCREEN } else { "custom_mission" });
+            return self.open_planning_select();
         }
         match self.screen.as_str() {
             "main_menu" | IN_GAME => {}
@@ -2214,6 +2589,9 @@ impl Shell {
     /// A bumper: the options window's previous or next tab
     pub fn tab(&mut self, by: i32) {
         self.steered = true;
+        if self.helping() {
+            return;
+        }
         // The kit page's window has the bumpers; with a list open they scroll its description
         if self.screen == "planning_kit" && (self.kit_window.is_some() || (self.kit_active() && self.kit_scroll_description(-(by as f32)))) {
             return;
@@ -2221,10 +2599,12 @@ impl Shell {
         if self.plan_win_open() || self.choice.is_some() {
             return;
         }
-        // On a planning page the bumpers are the bottom bar's arrows
-        if let Some(at) = planning_page(&self.screen) {
-            self.tip_by = Some(TipBy::Focus);
-            self.planning_step(at, by);
+        // On a planning page the bumpers are the bottom bar's arrows, with no window or question over it
+        if let Some(at) = planning_page(&self.screen).filter(|_| self.options.is_none()) {
+            if self.prompt.is_none() && self.message.is_none() {
+                self.tip_by = Some(TipBy::Focus);
+                self.planning_step(at, by);
+            }
             return;
         }
         let Some(o) = self.options.as_ref() else { return };
@@ -2262,7 +2642,8 @@ impl Shell {
 
     fn activate(&mut self, i: usize) {
         let w = self.widgets()[i].clone();
-        if self.disabled(&w) {
+        // The help window's one button always acts: the options' rules below are the page's
+        if !self.helping() && self.disabled(&w) {
             return;
         }
         if let Some(s) = &w.sound {
@@ -2270,7 +2651,7 @@ impl Shell {
         } else if w.kind.is_button() {
             self.effects.push(Effect::Sound("I_Select.wav".to_string()));
         }
-        if self.options.is_some() {
+        if self.options.is_some() && !self.helping() {
             return self.activate_option(i, &w);
         }
         if self.prompt.is_some() {
@@ -2285,6 +2666,11 @@ impl Shell {
             return;
         }
         match self.screen.as_str() {
+            // The WATCH MODE box, and each team's two counters, which lead that team
+            "planning_execute" if w.id == plan_pages::WATCH_ID => self.exec_set(plan_pages::Part::Watch),
+            "planning_execute" if (plan_pages::CODES_ID..plan_pages::OBJECTIVES_ID).contains(&w.id) => {
+                self.exec_set(plan_pages::Part::Team((w.id - plan_pages::CODES_ID) as usize % roster_page::TEAMS))
+            }
             "quick_menu" => self.quick_action(w.id),
             "results" => self.results_action(w.id),
             "main_menu" => {
@@ -2335,6 +2721,7 @@ impl Shell {
                 _ => {}
             },
             "credits" => self.goto("main_menu"),
+            custom_locks::RATINGS => self.ratings_action(w.id),
             campaign_ui::SCREEN => self.camp_action(w.id),
             // The planning page's tabs open their panels
             "planning_kit" => self.kit_action(w.id),
@@ -2396,7 +2783,17 @@ impl Shell {
                 Some(c) => {
                     self.cvars.insert(c.clone(), Cvar::Bool(on));
                     self.effects.push(Effect::Cvar(format!("{c} {}", on as u8)));
+                    if let Some(with) = turned_with(&c) {
+                        self.cvars.insert(with.to_string(), Cvar::Bool(on));
+                        self.effects.push(Effect::Cvar(format!("{with} {}", on as u8)));
+                    }
                     self.sync_disable_default();
+                    // ACTION MUSIC turned on plays at once; MENU MUSIC turned off stops the track
+                    match (c.as_str(), on) {
+                        ("music", true) => self.cd_game_track(),
+                        ("menu_music", false) => self.cd_stop(),
+                        _ => {}
+                    }
                 }
                 None => {
                     if let Some(o) = self.options.as_mut() {
@@ -2410,6 +2807,10 @@ impl Shell {
             let by = if s.left == i { -1 } else { 1 };
             let level = self.level(&s);
             self.set_level(&s, level + by);
+            let left = self.options_widgets[s.left].id;
+            if self.options_widgets[s.left].page.as_deref() == Some("sound") && crate::sound::test_sound(left).is_some() {
+                self.effects.push(Effect::TestSound(left));
+            }
         }
     }
 
@@ -2496,6 +2897,14 @@ impl Shell {
     }
 
     fn start_custom(&mut self) {
+        if !self.cm_locked() {
+            self.start_chosen();
+        }
+    }
+
+    /// The level picked, started whether it is locked or not (the game's way back to its planning)
+    fn start_chosen(&mut self) {
+        self.keep_custom_choices();
         let Some(e) = self.content.levels.get(self.cm_type).and_then(|l| l.get(self.cm_level)) else { return };
         let mut words = vec!["--mission".to_string(), e.mission.clone(), "--difficulty".to_string(), DIFFICULTIES[self.cm_difficulty].1.to_string()];
         if self.cm_takes_terrorists() {
@@ -2505,6 +2914,11 @@ impl Shell {
         let difficulty = crate::mission::Difficulty::parse(DIFFICULTIES[self.cm_difficulty].1).unwrap_or_default();
         let mission = e.mission.clone();
         if self.enter_planning(&mission, difficulty, None) {
+            // The limit goes by the file picked: another type's file of the same name has its own line
+            if let Some(t) = mission_types().get(self.cm_type) {
+                let base = crate::mission::typed_name(&mission).map_or(mission.as_str(), |(stem, _)| stem);
+                self.roster_limit = self.listed_operatives(&format!("{base}.{}", t.ext));
+            }
             return self.goto(PLANNING_PAGES[0]);
         }
         self.effects.push(Effect::Start(words));
@@ -2551,6 +2965,10 @@ impl Shell {
                 return;
             }
         }
+        // BRIEFING's forward plays one of its two tracks once
+        if by > 0 && at == 0 {
+            self.cd_game_track();
+        }
         if by > 0 {
             match PLANNING_PAGES.get(at + 1).filter(|next| self.menus.screen(next).is_some()) {
                 Some(next) => self.goto(next),
@@ -2559,6 +2977,29 @@ impl Shell {
             }
         } else if let Some(prev) = at.checked_sub(1).and_then(|p| PLANNING_PAGES.get(p)) {
             self.goto(prev);
+        } else if !self.show_prompt("prompt", "PMBW_CANCEL_PROMPT", CANCEL_MISSION, false) {
+            self.leave_planning();
+        }
+    }
+
+    /// The screen the planning pages were entered from
+    fn leave_planning(&mut self) {
+        let to = match () {
+            _ if self.camp_play.is_some() => campaign_ui::SCREEN,
+            _ if self.training_play => "training",
+            _ => "custom_mission",
+        };
+        self.goto(to);
+    }
+
+    /// F1: the help window of a planning page with nothing over it
+    pub fn f1_help(&mut self) {
+        if self.mods_open() && self.prompt.is_none() && self.message.is_none() && self.options.as_ref().is_some_and(|o| o.open.is_none()) {
+            return self.open_mod_help();
+        }
+        let clear = self.options.is_none() && self.prompt.is_none() && self.choice.is_none() && self.message.is_none() && self.plan_win.is_none() && self.kit_window.is_none();
+        if clear && planning_page(&self.screen).is_some() {
+            self.open_plan_help();
         }
     }
 
@@ -2567,38 +3008,150 @@ impl Shell {
     /// has no plan.
     pub fn enter_planning(&mut self, mission: &str, difficulty: crate::mission::Difficulty, campaign: Option<&Path>) -> bool {
         if !self.planner.as_ref().is_some_and(|p| p.mission == mission && p.difficulty == difficulty) {
+            let texts = self.planning_load_texts(mission);
+            self.show_loading("LOAD_PP_INITIATE", &texts);
             let full = crate::plan::planner::Planner::enter(mission, difficulty, campaign);
+            self.show_loading("LOAD_PP_ESTABLISH", &texts);
             // A custom mission's planning starts with nothing of the plan: HQ's plan comes only from
             // the question's YES (or LOAD). A campaign's copy is loaded as it was.
-            self.hq_default = full.as_ref().filter(|_| campaign.is_none()).map(|p| p.source.clone());
-            self.planner = if campaign.is_some() { full } else { full.map(crate::plan::planner::Planner::blanked) };
-            // The page's left panel is open for each planning session
-            self.plan_left = true;
-            self.brief = brief_pages::Pages::default();
-            (self.plan_map, self.plan_map_tried, self.plan_team) = (None, false, 0);
-            self.plan_first_open = true;
-            (self.plan_router, self.plan_router_tried) = (None, false);
-            // A campaign mission's file says who can be offered; a custom mission offers everyone
-            self.roster_mods = campaign.and_then(|_| self.assets.dp.find(&format!("mission/{mission}.mis"))).and_then(|p| std::fs::read(p).ok()).map(|b| {
-                let text = String::from_utf8_lossy(&b);
-                // The weeks since the last mission count even in a file with no modifiers
-                roster_page::Modifiers { weeks: roster_page::parse_weeks(&text), ..roster_page::parse_modifiers(&text).unwrap_or_default() }
-            });
-            self.roster_tile = None;
-            (self.team_left, self.team_box) = (None, None);
-            if let Some(ops) = self.roster_ops.get_mut() {
-                roster_page::start_state(ops, self.camp_saved.as_deref(), self.roster_mods.as_ref());
+            let hq = full.as_ref().filter(|_| campaign.is_none()).map(|p| p.source.clone());
+            let planner = if campaign.is_some() { full } else { full.map(crate::plan::planner::Planner::blanked) };
+            // With no default plan the pages still open, on the mission alone, and no question of HQ's plan
+            let planner = planner.or_else(|| crate::plan::planner::Planner::from_mission(mission, difficulty));
+            self.start_planning(planner, hq, campaign.map(|_| mission));
+            // A custom mission's own limit; training and the campaign take the eight
+            if campaign.is_none() {
+                self.roster_limit = self.operatives_of(mission, difficulty);
             }
+            self.show_loading("LOAD_PP_VERIFY", &texts);
+            self.end_loading();
+            self.say_launcher_orders();
         }
         self.planner.is_some()
     }
 
+    /// The most operatives MaxOperatives gives the mission's file (the eight without a line)
+    fn operatives_of(&self, mission: &str, difficulty: crate::mission::Difficulty) -> usize {
+        // A lone wolf beside a campaign mission is for one man, whatever way it is entered
+        if crate::mission::typed_name(mission).is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("lwf")) {
+            return 1;
+        }
+        let file = crate::mission::named(mission, difficulty).and_then(|f| crate::mission::definition(&f));
+        let name = file.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+        name.map_or(roster_page::MOST_ON_ROSTER, |n| self.listed_operatives(&n))
+    }
+
+    fn listed_operatives(&self, file: &str) -> usize {
+        crate::custom_levels::Caps::load(&self.assets.dp).listed_operatives(file).unwrap_or(roster_page::MOST_ON_ROSTER)
+    }
+
+    /// A planning session on `planner`, everything of the last one let go; `campaign_mission` is a campaign mission's name
+    fn start_planning(&mut self, planner: Option<crate::plan::planner::Planner>, hq: Option<PathBuf>, campaign_mission: Option<&str>) {
+        // A plan taken with nothing in it takes no orders either
+        let taken = planner.as_ref().filter(|p| p.plan.teams.iter().any(|t| !t.orders.is_empty()));
+        self.plan_carried = taken.map(|p| crate::plan::orders_file::Carried::load(&p.source)).unwrap_or_default();
+        (self.planner, self.hq_default) = (planner, hq);
+        self.record_kits = None;
+        self.roster_limit = roster_page::MOST_ON_ROSTER;
+        self.plan_worked = None;
+        // The page's left panel is open for each planning session
+        self.plan_left = true;
+        self.brief = brief_pages::Pages::default();
+        (self.plan_map, self.plan_map_tried, self.plan_team) = (None, false, 0);
+        self.plan_first_open = true;
+        self.plan_recon_seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        (self.plan_router, self.plan_router_tried) = (None, false);
+        // A campaign mission's file says who can be offered; a custom mission offers everyone
+        self.roster_mods = campaign_mission.and_then(|mission| self.assets.dp.find(&format!("mission/{mission}.mis"))).and_then(|p| std::fs::read(p).ok()).map(|b| {
+            let text = String::from_utf8_lossy(&b);
+            // The weeks since the last mission count even in a file with no modifiers
+            roster_page::Modifiers { weeks: roster_page::parse_weeks(&text), ..roster_page::parse_modifiers(&text).unwrap_or_default() }
+        });
+        self.roster_tile = None;
+        (self.team_left, self.team_box) = (None, None);
+        if let Some(ops) = self.roster_ops.get_mut() {
+            roster_page::start_state(ops, self.camp_saved.as_deref(), self.roster_mods.as_ref());
+        }
+    }
+
     /// Going to action from the planning pages: the plan is written as the milestone plan under
     /// `root` (our user data folder) and the game starts from it
+    /// The launcher's planning: the plan as it is now goes back into the file handed over, when it was changed
+    /// False when it could not be written: the player is told, in a window, and may leave all the same the next time
+    pub fn keep_launcher_plan(&mut self) -> bool {
+        let (Some(handed), Some(planner)) = (self.launcher_plan.as_ref(), self.planner.as_ref()) else { return true };
+        if crate::plan::read(&handed.file).is_ok_and(|p| p == planner.plan) {
+            return true;
+        }
+        let Err(e) = self.plan_carried.save(&planner.plan, &handed.file, true) else {
+            self.plan_loss_told = false;
+            return true;
+        };
+        let said = format!("Could not keep the plan: {e:#}. Leave again to go without the changes.");
+        eprintln!("{said}");
+        if std::mem::replace(&mut self.plan_loss_told, true) {
+            return true;
+        }
+        if !self.show_prompt("prompt", &format!("@{said}"), "ok", false) {
+            self.message = Some(said);
+        }
+        false
+    }
+
+    /// Says once, as a plan is opened, that it has orders these pages do not show
+    pub(super) fn say_launcher_orders(&mut self) {
+        let Some(planner) = self.planner.as_ref() else { return };
+        let n = self.plan_carried.hidden(&planner.plan);
+        if n > 0 {
+            self.message = Some(plan_edit_ui::launcher_orders_words(n));
+        }
+    }
+
+    /// The launcher's PLAN: the mission's planning with the plan handed over, from its first page
+    fn enter_launcher_plan(&mut self, handed: LauncherPlan) {
+        let texts = self.planning_load_texts(&handed.mission);
+        self.show_loading("LOAD_PP_INITIATE", &texts);
+        let loaded = crate::plan::planner::Planner::load(&handed.mission, handed.difficulty, &handed.file);
+        self.show_loading("LOAD_PP_ESTABLISH", &texts);
+        let planner = match loaded {
+            Ok(p) => p,
+            // Nothing to plan with: back to the launcher
+            Err(e) => {
+                eprintln!("no plan for the planning pages: {e:#}");
+                self.end_loading();
+                self.effects.push(Effect::Quit);
+                return;
+            }
+        };
+        let hq = crate::mission::named(&handed.mission, handed.difficulty).and_then(|f| crate::mission::default_plan(&f));
+        self.start_planning(Some(planner), hq, None);
+        self.show_loading("LOAD_PP_VERIFY", &texts);
+        self.end_loading();
+        // The question after INTEL would put HQ's plan over the handed one
+        self.brief.hq_asked = true;
+        self.terrorists = handed.terrorists.unwrap_or(self.terrorists);
+        self.launcher_plan = Some(handed);
+        self.goto(PLANNING_PAGES[0]);
+        self.say_launcher_orders();
+    }
+
     pub fn go_to_action(&mut self, root: &Path) -> bool {
         let Some(planner) = self.planner.as_ref() else { return false };
         match planner.write_milestone(root) {
             Ok(path) => {
+                // The orders the pages do not show go with the milestone plan and the copy of it
+                if self.plan_carried != Default::default() {
+                    if let Err(e) = self.plan_carried.save(&planner.plan, &path, true) {
+                        self.message = Some(format!("{e:#}"));
+                        return false;
+                    }
+                    if crate::plan::last_played::keep(&path, root).is_err() {
+                        let _ = std::fs::remove_file(crate::plan::last_played::path(root));
+                    }
+                } else {
+                    crate::plan::orders_file::remove_beside(&path);
+                    crate::plan::orders_file::remove_beside(&crate::plan::last_played::path(root));
+                }
                 let mut words = planner.start_words(&path);
                 // A campaign mission whose save or plan copy could not be written does not start (the message says why)
                 if !self.camp_action_start(&path) {
@@ -2607,6 +3160,9 @@ impl Shell {
                 // WATCH MODE ticked: the mission starts in the original's observer mode
                 if self.exec_watch {
                     words.push("--observe".to_string());
+                }
+                if !self.keep_launcher_plan() {
+                    return false;
                 }
                 self.effects.push(Effect::Start(words));
                 true
@@ -2618,9 +3174,23 @@ impl Shell {
         }
     }
 
+    /// Whether `mission` is a training course the mission list gives as a plan file
+    pub fn plan_course(&self, mission: &str) -> bool {
+        self.content.training.iter().any(|g| g.courses.iter().zip(&g.planned).any(|(e, planned)| !planned && e.mission.eq_ignore_ascii_case(mission)))
+    }
+
     fn start_training(&mut self) {
-        let Some(e) = self.content.training.get(self.tr_group).and_then(|g| g.courses.get(self.tr_course)) else { return };
-        self.effects.push(Effect::Start(vec!["--mission".to_string(), e.mission.clone()]));
+        let Some(g) = self.content.training.get(self.tr_group) else { return };
+        let Some(e) = g.courses.get(self.tr_course) else { return };
+        let mission = e.mission.clone();
+        // A course listed as a mission opens planning first
+        if g.planned.get(self.tr_course) == Some(&true) && self.enter_planning(&mission, Default::default(), None) {
+            self.training_play = true;
+            // Training takes the eight, whatever MaxOperatives lists (it is the custom missions' file)
+            self.roster_limit = roster_page::MOST_ON_ROSTER;
+            return self.goto(PLANNING_PAGES[0]);
+        }
+        self.effects.push(Effect::Start(vec!["--mission".to_string(), mission]));
     }
 
     // ------------------------------------------------------------------ the pointer
@@ -2666,6 +3236,7 @@ impl Shell {
     }
 
     pub fn press(&mut self) {
+        self.mouse_down = true;
         if self.message.is_some() || self.reveal_results() {
             return;
         }
@@ -2717,7 +3288,9 @@ impl Shell {
             let row = ((self.pointer[1] - r[1] - hl.min(inset)) / LIST_ROW).floor();
             if row >= 0.0 {
                 let at = top + row as usize;
-                if at < self.list_len(i) {
+                // Under the ratings' last shown row there is nothing
+                let under = self.screen == custom_locks::RATINGS && row as usize >= self.list_visible(&w);
+                if at < self.list_len(i) && !under {
                     self.pick_in_list(i, at);
                 }
             }
@@ -2732,6 +3305,8 @@ impl Shell {
     }
 
     pub fn release(&mut self) {
+        let was_down = std::mem::replace(&mut self.mouse_down, false);
+        self.kit_held = None;
         // The mouse's release ends a held map button, whatever is on top of the page now
         if self.mouse_hold.is_some() {
             self.plan_map_mouse_up();
@@ -2740,6 +3315,13 @@ impl Shell {
             return;
         }
         if self.message.take().is_some() {
+            return;
+        }
+        // A click in the credits goes on to the next picture
+        if self.screen == "credits" && self.options.is_none() {
+            if was_down {
+                self.next_credit();
+            }
             return;
         }
         if self.plan_win_open() {
@@ -2783,6 +3365,9 @@ impl Shell {
         if self.brief_active() && self.brief_wheel(by) {
             return;
         }
+        if self.execute_active() && self.exec_wheel(by) {
+            return;
+        }
         if self.roster_active() && self.roster_wheel(by) {
             return;
         }
@@ -2820,19 +3405,26 @@ impl Shell {
         self.update_tip();
         self.plan_map_tick(dt);
         self.brief_tick();
+        self.camp_tick();
+        self.cm_tick();
+        self.course_tick();
         if self.screen == "credits" && self.options.is_none() {
             let slides = self.credit_slides();
             self.slide_time += dt;
             if let Some(s) = slides.get(self.slide) {
                 if self.slide_time * 1000.0 >= s.ms as f32 {
-                    self.slide_time = 0.0;
-                    self.slide += 1;
-                    // After the last slide: back to the main menu (RETURN_TO_MAIN_MENU)
-                    if self.slide >= slides.len() {
-                        self.goto("main_menu");
-                    }
+                    self.next_credit();
                 }
             }
+        }
+    }
+
+    /// The credits' next picture; after the last one, back to the main menu
+    fn next_credit(&mut self) {
+        self.slide_time = 0.0;
+        self.slide += 1;
+        if self.slide >= self.credit_slides().len() {
+            self.goto("main_menu");
         }
     }
 
@@ -2862,6 +3454,13 @@ impl Shell {
 
     /// A widget's tip, if it has one
     fn tip_text(&self, w: &Widget) -> Option<String> {
+        // A label whose text is wider than its place tips the whole of it
+        if w.kind == Kind::Label && w.w > 0 {
+            let (shown, text) = self.label_shown(w);
+            if self.assets.text_width(shown.font.as_deref().unwrap_or("DEFAULT"), shown.char_gap, &text) > shown.w as f32 {
+                return Some(text);
+            }
+        }
         let k = self.mods_tip(w).or(w.tooltip_key.as_deref())?;
         let text = k.strip_prefix('@').map_or_else(|| self.tables.text(k), str::to_string);
         (!text.trim().is_empty()).then_some(text)
@@ -2919,7 +3518,7 @@ impl Shell {
             .map(|(_, w)| {
                 let r = rect_of(w, &self.assets, &self.tables);
                 let text = self.text_of(w);
-                if w.button_type == 1 && !text.is_empty() {
+                if w.button_type == 1 && words_left(w) && !text.is_empty() {
                     // A check box's line is drawn beside it (see draw_button)
                     let font = w.font.as_deref().unwrap_or("DEFAULT");
                     let right = r[0] + 25.0 + self.assets.text_width(font, w.char_gap, &text);
@@ -2991,6 +3590,20 @@ impl Shell {
         }
     }
 
+    /// The look of a button that is no widget (a window's, the kit page's): its rectangle, whether
+    /// it takes a press, and whether it is the one pointed at or focused
+    fn own_look(&self, rect: [f32; 4], usable: bool, lit: bool) -> Look {
+        if !usable {
+            Look::Disabled
+        } else if self.mouse_down && contains(rect, self.pointer) {
+            Look::Pressed
+        } else if lit {
+            Look::Highlighted
+        } else {
+            Look::Normal
+        }
+    }
+
     fn text(&self, out: &mut Vec<Draw>, font: &str, gap: Option<usize>, text: &str, x: f32, y: f32, colour: Rgb) {
         if !text.is_empty() {
             out.push(Draw::Text { font: font.to_string(), gap, text: text.to_string(), x, y, colour });
@@ -3029,6 +3642,7 @@ impl Shell {
             let plan_page = self.options.is_none() && matches!(self.screen.as_str(), "planning_roster" | "planning_team");
             if plan_page || (matches!(self.screen.as_str(), plan_pages::EXECUTE | "planning_plan") && self.options.is_none()) || (self.brief_screen().is_some() && self.options.is_none()) {
                 self.draw_plan_grid(&mut out);
+                self.draw_box_fills(&mut out);
                 if matches!(self.screen.as_str(), "planning_team" | plan_pages::EXECUTE) {
                     self.draw_team_under(&mut out);
                 }
@@ -3078,8 +3692,8 @@ impl Shell {
             }
             self.draw_widgets(&mut out, &c.widgets, false, self.prompt.is_none());
         }
-        if let Some(p) = &self.prompt {
-            if p.then == plan_pages::ACTION || p.then == brief_pages::HQ_PLAN {
+        if let Some(p) = self.prompt.as_ref().filter(|_| !self.helping()) {
+            if planning_page(&self.screen).is_some() {
                 self.draw_haze(&mut out);
             }
             if self.camp_asking() {
@@ -3094,6 +3708,7 @@ impl Shell {
             self.draw_widgets(&mut out, &self.options_widgets, true, true);
             self.draw_dropdown_open(&mut out);
         }
+        self.draw_help(&mut out);
         if let Some(m) = &self.message {
             // A note in the version line's font and colour, over the bottom of the screen
             let w = self.assets.text_width("IMPACT14_A", None, m);
@@ -3179,6 +3794,14 @@ impl Shell {
         let mut order: Vec<usize> = (0..widgets.len()).filter(|i| self.visible(&widgets[*i])).collect();
         order.sort_by_key(|i| widgets[*i].layer);
         let sliders = if options { self.sliders() } else { Vec::new() };
+        // EXECUTE's boxes are filled under its pictures
+        if self.screen == plan_pages::EXECUTE && !options {
+            // (the emblem's box and WATCH MODE's are outlines alone: the grid shows in them)
+            for w in order.iter().map(|i| &widgets[*i]).filter(|w| w.kind == Kind::Frame && EXEC_FILLED_Y.contains(&w.y)) {
+                let rect = [w.x as f32, w.y as f32, w.w as f32, w.h as f32];
+                out.push(Draw::Fill { rect, colour: self.tables.colour(Some("RSC_PME_RECT_FILL")) });
+            }
+        }
         for i in order {
             let w = &widgets[i];
             let (x, y) = (w.x as f32, w.y as f32);
@@ -3193,6 +3816,16 @@ impl Shell {
                     let name = swapped.as_ref().unwrap_or(name);
                     // BRIEFING and INTEL draw their pictures themselves
                     if self.brief_screen().is_some() && self.options.is_none() && !options && (matches!(name.as_str(), "empty_picture" | "blank_picture") || matches!(name.as_str(), "pmw_brf_rcn" | "pmw_brf_map" | "pmw_brf_sat" | "pmw_int_rcn" | "pmw_int_map" | "pmw_int_sat")) {
+                        continue;
+                    }
+                    // A campaign page that places what it paints takes turns with the pictures
+                    if matches!(name.as_str(), "empty_picture" | "blank_picture") && self.screen == campaign_ui::SCREEN && !options && self.camp_placed() {
+                        self.draw_camp_picture(out, w, name);
+                        continue;
+                    }
+                    // CUSTOM MISSION's two: the level's pictures, the new one fading in over the last
+                    if self.screen == "custom_mission" && !options && (name == "empty_picture" || name == "blank_picture") {
+                        self.draw_pictures(out, w, name, &self.cm_pictures);
                         continue;
                     }
                     // The preview window's picture: the chosen mission's briefing picture
@@ -3217,7 +3850,9 @@ impl Shell {
                     out.push(Draw::Bitmap { name: name.clone(), frame, frames: w.frames, x, y, src: None, size: None, alpha });
                 }
                 Kind::Frame if self.brief_frame_hidden(w) && !options => {}
-                Kind::Frame => out.push(Draw::Outline { rect: [x, y, w.w as f32, w.h as f32], colour: self.tables.colour(Some("RSC_OW_RECT_BORDER")) }),
+                // EXECUTE's boxes have a border of their own colour
+                Kind::Frame if self.screen == plan_pages::EXECUTE && !options => out.push(Draw::Outline { rect: [x, y, w.w as f32, w.h as f32], colour: self.tables.colour(Some("RSC_PME_RECT_BORDER")) }),
+                Kind::Frame => out.push(Draw::Outline { rect: [x, y, w.w as f32, w.h as f32], colour: self.tables.colour(Some(self.roster_frame_colour(w).filter(|_| !options).unwrap_or("RSC_OW_RECT_BORDER"))) }),
                 Kind::Label => self.draw_label(out, w),
                 Kind::Button | Kind::TextButton => self.draw_button(out, i, w, active),
                 Kind::List => self.draw_list(out, i, w),
@@ -3225,17 +3860,32 @@ impl Shell {
                 _ => {}
             }
         }
+        for s in &sliders {
+            self.draw_hole_count(out, &widgets[s.left]);
+        }
     }
 
-    fn draw_label(&self, out: &mut Vec<Draw>, w: &Widget) {
-        let fixed = self.plan_label_fix(w).or_else(|| self.orders_label(w));
-        let w = fixed.as_ref().unwrap_or(w);
-        // Its own art behind the text, when it has some
-        if let Some(b) = &w.bitmap {
-            self.bitmap(out, b, w.frame, w.frames, w.x as f32, w.y as f32);
+    /// BULLET HOLES' slider with the number of holes it keeps just left of its left arrow (par+: launcher_options):
+    /// its notch alone does not say it. Nothing of the page moves for it
+    fn draw_hole_count(&self, out: &mut Vec<Draw>, left: &Widget) {
+        if !self.visible(left) || self.cvar_of(left).as_deref() != Some("bullet_holes") {
+            return;
         }
-        let font = w.font.as_deref().unwrap_or("DEFAULT");
-        let mut text = self.text_of(w);
+        let Some(Cvar::Float { value, .. }) = self.cvars.get("bullet_holes") else { return };
+        let text = format!("{value:.0}");
+        let font = "DEFAULT";
+        let [x, y, _, h] = rect_of(left, &self.assets, &self.tables);
+        let at_x = (x - HOLE_COUNT_GAP - self.assets.text_width(font, None, &text)).round();
+        let at_y = y + ((h - self.assets.text_height(font)) / 2.0).round();
+        // In its row's label's colour
+        let label = self.options_widgets.iter().find(|w| w.kind == Kind::Label && w.page == left.page && w.y.abs_diff(left.y) <= 2);
+        self.text(out, font, None, &text, at_x, at_y, self.tables.colour(label.and_then(|w| w.colour.as_deref())));
+    }
+
+    /// A label as it is shown: its widget with the page's own changes, and its text
+    fn label_shown<'a>(&self, w: &'a Widget) -> (std::borrow::Cow<'a, Widget>, String) {
+        let w = self.plan_label_fix(w).or_else(|| self.orders_label(w)).map_or(std::borrow::Cow::Borrowed(w), std::borrow::Cow::Owned);
+        let mut text = self.text_of(&w);
         // The kit page's titles: the extractor does not keep these labels' keys
         if self.screen == "planning_kit" && text.is_empty() {
             text = match w.y {
@@ -3246,25 +3896,43 @@ impl Shell {
                 _ => String::new(),
             };
         }
-        let (mut x, mut y) = (w.x as f32, w.y as f32);
-        let mut colour = self.tables.colour(w.colour.as_deref());
-        if self.screen == "main_menu" && self.options.is_none() && text.is_empty() && w.colour.as_deref() == Some("RSC_MM_TEXT_VERSION") {
-            // The version line sits at the bottom: y = 480 - its height
+        if self.version_line(&w, &text) {
             text = VERSION_LINE.to_string();
-            y = GRID[1] - self.assets.text_height(font);
         }
         if let Some(o) = self.options.as_ref().filter(|_| text.is_empty() && w.w > 0) {
             // The page's title: the text of its tab
             text = self.page_title(&o.page);
         }
-        if self.screen == "custom_mission" && self.options.is_none() && text.is_empty() && w.w > 0 {
+        if self.cm_count_label(&w) && text.is_empty() {
             // The number of terrorists between the stepper's buttons
             text = self.terrorists.min(self.most_terrorists()).to_string();
-            if !self.cm_takes_terrorists() {
-                colour = self.tables.colour(Some("RSC_CMW_TEXT_OTHER_DISABLED"));
-            }
         }
-        if self.screen == "custom_mission" && self.options.is_none() && w.text_key.as_deref() == Some("CMW_TERRORISTS_LABEL") && !self.cm_takes_terrorists() {
+        (w, text)
+    }
+
+    fn version_line(&self, w: &Widget, text: &str) -> bool {
+        self.screen == "main_menu" && self.options.is_none() && text.is_empty() && w.colour.as_deref() == Some("RSC_MM_TEXT_VERSION")
+    }
+
+    fn cm_count_label(&self, w: &Widget) -> bool {
+        self.screen == "custom_mission" && self.options.is_none() && w.w > 0 && w.text_key.is_none()
+    }
+
+    fn draw_label(&self, out: &mut Vec<Draw>, w: &Widget) {
+        let (w, text) = self.label_shown(w);
+        let w = w.as_ref();
+        // Its own art behind the text, when it has some
+        if let Some(b) = &w.bitmap {
+            self.bitmap(out, b, w.frame, w.frames, w.x as f32, w.y as f32);
+        }
+        let font = w.font.as_deref().unwrap_or("DEFAULT");
+        let (mut x, mut y) = (w.x as f32, w.y as f32);
+        let mut colour = self.tables.colour(w.colour.as_deref());
+        // The version line sits at the bottom: y = 480 - its height
+        if self.version_line(w, &self.text_of(w)) {
+            y = GRID[1] - self.assets.text_height(font);
+        }
+        if (self.cm_count_label(w) || self.screen == "custom_mission" && self.options.is_none() && w.text_key.as_deref() == Some("CMW_TERRORISTS_LABEL")) && !self.cm_takes_terrorists() {
             colour = self.tables.colour(Some("RSC_CMW_TEXT_OTHER_DISABLED"));
         }
         if w.w > 0 && w.h > 0 {
@@ -3300,24 +3968,13 @@ impl Shell {
         let font = w.font.as_deref().unwrap_or(self.plan_font(w));
         let toggle = w.button_type == 1;
         let on = toggle && self.toggled(w);
-        // The strips: normal, highlighted, pressed, disabled; a check box: off, on, pressed,
-        // disabled (judged from the art; the shots show these frames)
-        let frame = match (toggle, look) {
-            // The ORDERS tab's buttons as the original paints its buttons: disabled shows the
-            // fourth picture whether lit or not
-            (true, Look::Disabled) if fixed.is_some() => 3,
-            // A check box that sets nothing shows what the original stores, dimmed
-            (true, Look::Disabled) => on as u32,
-            (_, Look::Disabled) => 3,
-            (true, Look::Pressed) => 2,
-            (true, _) => on as u32,
-            (false, Look::Normal) => 0,
-            (false, Look::Highlighted) => 1,
-            (false, Look::Pressed) => 2,
-        };
+        // A check box that sets nothing shows its stored value, dimmed. The ORDERS tab's
+        // buttons show the fourth picture whether lit or not
+        let dimmed = toggle && look == Look::Disabled && fixed.is_none() && self.inert(w);
+        let frame = if dimmed { on as u32 } else { button_frame(look, toggle, on) };
         let size = w.bitmap.as_deref().and_then(|b| self.assets.bitmap_size(b));
         if let Some(b) = &w.bitmap {
-            let alpha = if toggle && look == Look::Disabled && fixed.is_none() { 0.5 } else { 1.0 };
+            let alpha = if dimmed { 0.5 } else { 1.0 };
             let b = self.plan_arrow_art(w).unwrap_or_else(|| b.clone());
             out.push(Draw::Bitmap { name: b, frame: frame.min(w.frames.saturating_sub(1)), frames: w.frames, x, y, src: None, size: None, alpha });
         }
@@ -3336,7 +3993,7 @@ impl Shell {
         let (tx, ty) = match (toggle, size) {
             // A check box's line starts in the column the window's labels start in (206 for a box
             // at 181: judged from the labels' x in the toml and the shots)
-            (true, Some((_, bh))) if !self.brief_button(w) && fixed.is_none() => (x + 25.0, (y + ((bh / w.frames.max(1)) as f32 - th) / 2.0).round()),
+            (true, Some((_, bh))) if words_left(w) => (x + 25.0, (y + ((bh / w.frames.max(1)) as f32 - th) / 2.0).round()),
             (_, Some((bw, bh))) => {
                 let fh = (bh / w.frames.max(1)) as f32;
                 let tw = self.assets.text_width(font, w.char_gap, &text);
@@ -3373,6 +4030,12 @@ impl Shell {
         if self.screen == "planning_kit" && matches!(w.id, 12 | 16) {
             return self.draw_kit_description(out, i, w);
         }
+        if self.screen == plan_pages::EXECUTE && self.options.is_none() && w.id == plan_pages::OBJECTIVES_ID {
+            return self.draw_exec_objectives(out, w);
+        }
+        if self.screen == custom_locks::RATINGS && w.id == custom_locks::RECORDS {
+            return self.draw_records(out, w);
+        }
         let recon_fixed = self.recon_list(w);
         let w = recon_fixed.as_ref().unwrap_or(w);
         let (x, y) = (w.x as f32, w.y as f32);
@@ -3392,10 +4055,14 @@ impl Shell {
                 let area_h = w.list_area.get(1).copied().filter(|&v| v > 0).unwrap_or(w.h as i64) as f32;
                 // Its own text colour where the toml has one (the prompt's), else the custom
                 // mission's notes' (judged from the retail look)
-                let colour = self.tables.colour(Some(w.list_colours.first().map_or("RSC_CMW_TEXT_OTHER", String::as_str)));
+                let colour = if self.screen == "custom_mission" && self.options.is_none() && self.prompt.is_none() && w.id == custom_locks::NOTE {
+                    self.tables.colour(Some(self.note_colour(w)))
+                } else {
+                    self.tables.colour(Some(w.list_colours.first().map_or("RSC_CMW_TEXT_OTHER", String::as_str)))
+                };
                 let h = self.assets.text_height(font).max(1.0);
                 let said = k.strip_prefix('@').map_or_else(|| self.tables.text(k), str::to_string);
-                let lines = self.wrap(font, &said, width);
+                let lines = self.list_lines(w, font, &said, width);
                 let visible = if area_h > 0.0 { ((area_h - inset[1]).max(h) / h).floor().max(1.0) as usize } else { lines.len().max(1) };
                 let prompt_match = self.prompt.as_ref().filter(|p| p.widgets.get(i).is_some_and(|pw| pw.id == w.id && pw.x == w.x && pw.y == w.y));
                 let kept = self.scroll.get(&(self.scroll_screen(), i)).copied().unwrap_or(0);
@@ -3424,6 +4091,8 @@ impl Shell {
         let (normal, selected) = match (self.screen.as_str(), w.list_colours.as_slice()) {
             // The kit page's lists name their own colours
             ("planning_kit" | "planning_roster" | "planning_intel", [n, h, ..]) => (self.tables.colour(Some(n)), self.tables.colour(Some(h))),
+            // The ratings window's list names its own
+            (custom_locks::RATINGS, [n, h, ..]) => (self.tables.colour(Some(n)), self.tables.colour(Some(h))),
             // The MODS page's lists name theirs too
             (_, [n, h, ..]) if self.mods_list(i).is_some() => (self.tables.colour(Some(n)), self.tables.colour(Some(h))),
             _ => self.list_colours(),
@@ -3444,7 +4113,10 @@ impl Shell {
                 out.push(Draw::Bitmap { name: hl.clone(), frame: 0, frames: 1, x: x + hx, y: y + hy + ry, src: Some([0.0, strip_row as f32 * row_h, hl_size.0 as f32, row_h]), size: None, alpha: 1.0 });
             }
             let colour = self.roster_row_colour(i, n, lit).or_else(|| self.brief_row_colour(i, n, lit)).unwrap_or(if lit { selected } else { normal });
-            self.list_text(out, font, text, x + inset[0], y + inset[1] + ry, colour);
+            let indent = if self.screen == "planning_roster" && w.id == 24 { self.roster_row_indent(n) } else { 0.0 };
+            // The ratings window's two lists stand side by side: a long text ends at its list's edge
+            let cut = (self.screen == custom_locks::RATINGS).then(|| self.fitted(font, text, w.w as f32 - inset[0]));
+            self.list_text(out, font, cut.as_deref().unwrap_or(text), x + inset[0] + indent, y + inset[1] + ry, colour);
         }
         // The scroll bar, shown only when the rows do not all fit
         if let Some(bar) = self.list_bar(i, w) {
@@ -3470,9 +4142,24 @@ impl Shell {
         }
     }
 
+    /// As much of `text` as `width` holds
+    fn fitted(&self, font: &str, text: &str, width: f32) -> String {
+        let mut said = text.to_string();
+        while self.assets.text_width(font, None, &said) > width && said.pop().is_some() {}
+        said
+    }
+
     fn wrap(&self, font: &str, text: &str, width: f32) -> Vec<String> {
+        self.wrap_to(font, text, width, usize::MAX)
+    }
+
+    /// As `wrap`, no further than the word that begins a line past `most`
+    fn wrap_to(&self, font: &str, text: &str, width: f32, most: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         for word in text.split_whitespace() {
+            if lines.len() > most {
+                break;
+            }
             match lines.last_mut() {
                 Some(l) if self.assets.text_width(font, None, &format!("{l} {word}")) <= width => {
                     l.push(' ');
@@ -3486,12 +4173,29 @@ impl Shell {
 
     fn preview(&self) -> Option<String> {
         let e = match self.screen.as_str() {
-            "custom_mission" => self.content.levels.get(self.cm_type).and_then(|l| l.get(self.cm_level)),
             "training" => self.content.training.get(self.tr_group).and_then(|g| g.courses.get(self.tr_course)),
             campaign_ui::SCREEN => return self.camp_preview(),
             _ => None,
         }?;
         e.picture.clone().filter(|p| self.assets.bitmap_path(p).is_some())
+    }
+
+    /// The picked course's pictures take turns, on a training page that places what it paints
+    fn course_tick(&mut self) {
+        if self.screen != "training" || self.menus.screen("training").is_none_or(|s| s.places.is_empty()) {
+            return;
+        }
+        let picked = (self.tr_group, self.tr_course);
+        if self.course_shown != Some(picked) {
+            let course = self.content.training.get(picked.0).and_then(|g| g.courses.get(picked.1));
+            let brief = course.and_then(|c| content::brief_file(&self.assets.dp, &c.mission));
+            let brief = brief.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+            let names = brief.map(|n| campaign_ui::briefing_pictures(&self.assets, &n)).unwrap_or_default();
+            self.course_pictures = Default::default();
+            self.course_pictures.load(names, self.time);
+            self.course_shown = Some(picked);
+        }
+        self.course_pictures.advance(self.time);
     }
 
     /// What the training screen paints itself: its title with a shadow, and the
@@ -3501,18 +4205,34 @@ impl Shell {
             return;
         }
         let t = &self.tables;
-        // The course's picture, at 402, 213
-        if let Some(p) = self.preview() {
-            self.bitmap(out, &p, 0, 1, 402.0, 213.0);
+        let places = self.menus.screen("training").map(|s| &s.places);
+        let placed = |role: &str| places.and_then(|p| p.get(role)).map(|&[x, y]| (x as f32, y as f32));
+        // The course's picture: where the file places it, taking turns with the course's others;
+        // else at 402, 213
+        match placed("preview") {
+            Some((x, y)) => {
+                if let Some(p) = self.course_pictures.shown() {
+                    self.bitmap(out, p, 0, 1, x, y);
+                }
+            }
+            None => {
+                if let Some(p) = self.preview() {
+                    self.bitmap(out, &p, 0, 1, 402.0, 213.0);
+                }
+            }
         }
         let title = t.text("TRAIN_TITLE");
-        self.text(out, "IMPACT24_A", Some(10), &title, 28.0, 21.0, t.colour(Some("RSC_TM_COLOR_SHADOW")));
-        self.text(out, "IMPACT24_A", Some(10), &title, 27.0, 20.0, t.colour(Some("RSC_TM_TITLE")));
-        for (key, cy, gap, colour) in [("TRAIN_SKILL_SETS", 72.0, Some(2), "RSC_TM_CAMPAIGN_TITLE"), ("TRAIN_COURSES", 194.0, None, "RSC_TM_CAMPAIGN_TITLE_HIGHLIGHT")] {
+        let (x, y) = placed("title").unwrap_or((27.0, 20.0));
+        // the shadow a pixel right and down
+        self.text(out, "IMPACT24_A", Some(10), &title, x + 1.0, y + 1.0, t.colour(Some("RSC_TM_COLOR_SHADOW")));
+        self.text(out, "IMPACT24_A", Some(10), &title, x, y, t.colour(Some("RSC_TM_TITLE")));
+        // SKILL SETS is lettered as the titles are, COURSES as the lists are
+        for (key, role, at, font, gap, colour) in [("TRAIN_SKILL_SETS", "skill_sets", (281.0, 72.0), "IMPACT14_A", Some(2), "RSC_TM_CAMPAIGN_TITLE"), ("TRAIN_COURSES", "courses", (281.0, 194.0), "OCRB12", None, "RSC_TM_CAMPAIGN_TITLE_HIGHLIGHT")] {
+            let (cx, cy) = placed(role).unwrap_or(at);
             let text = t.text(key);
-            let w = self.assets.text_width("IMPACT14_A", gap, &text);
-            let h = self.assets.text_height("IMPACT14_A");
-            self.text(out, "IMPACT14_A", gap, &text, (281.0 - (w / 2.0).floor()).round(), (cy - (h / 2.0).floor()).round(), t.colour(Some(colour)));
+            let w = self.assets.text_width(font, gap, &text);
+            let h = self.assets.text_height(font);
+            self.text(out, font, gap, &text, (cx - (w / 2.0).floor()).round(), (cy - (h / 2.0).floor()).round(), t.colour(Some(colour)));
         }
     }
 
@@ -3536,9 +4256,9 @@ impl Shell {
         let off = self.disabled(w);
         let colour = if lit { ts.get(1).copied().unwrap_or([248, 192, 0]) } else { ts.first().copied().unwrap_or([230, 230, 230]) };
         let colour = if off { colour.map(|c| c / 2) } else { colour };
-        // VIDEO RESOLUTION's choices are the display's modes, which the original asks the display
-        // for: it shows the resolution the original stores, and sets nothing here
-        let stored = (w.id == 98).then(|| self.registry.get("VideoResolution").and_then(|v| v.as_str()).map(str::to_string)).flatten();
+        // VIDEO RESOLUTION's choices are the display's modes (see `build_options_widgets`); before
+        // the display is asked it shows the resolution the original stores
+        let stored = (w.id == 98 && self.cvar_of(w).is_none()).then(|| self.registry.get("VideoResolution").and_then(|v| v.as_str()).map(str::to_string)).flatten();
         let text = stored.or_else(|| items.get(self.pick_of(w)).cloned());
         if let Some(text) = text {
             let th = self.assets.text_height(font);
@@ -3549,7 +4269,7 @@ impl Shell {
         }
         if let Some(a) = &w.arrow_bitmap {
             let (aw, _) = self.assets.bitmap_size(a).unwrap_or((16, 52));
-            let frame = if off { 3 } else if lit { 1 } else { 0 };
+            let frame = button_frame(self.own_look(r, !off, lit), false, false);
             self.bitmap(out, a, frame, 4, r[0] + r[2] - aw as f32 - 1.0, r[1] + 1.0);
         }
     }

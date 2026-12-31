@@ -8,6 +8,7 @@
 //! The mapping is plain arithmetic on `PadState`, so it is tested without a device.
 
 use super::focus::{Action, Dir};
+use crate::pad::pointer::{Area, Ev, Frame, Pointer};
 use crate::pad::{Btn, PadState};
 
 /// A stick or a trigger counts as pressed past `ON` and as let go under `OFF`
@@ -80,6 +81,9 @@ pub struct PadNav {
     fresh_scroll: bool,
     /// The right stick is pushed across (a turn was given for the push)
     turning: bool,
+    /// The sticks and RT are read by the page itself, and the d-pad does not repeat
+    split: bool,
+    last: Option<PadState>,
 }
 
 impl PadNav {
@@ -122,6 +126,7 @@ impl PadNav {
     pub fn step(&mut self, s: &PadState) -> Vec<Action> {
         let mut out = Vec::new();
         self.fresh_move = false;
+        self.last = Some(s.clone());
         let was = self.buttons;
         self.buttons = s.buttons;
         let pressed = |b: Btn| s.buttons & b.bit() != 0 && was & b.bit() == 0;
@@ -148,13 +153,13 @@ impl PadNav {
         if lt && !self.lt {
             out.push(Action::LT);
         }
-        if rt && !self.rt {
+        if rt && !self.rt && !self.split {
             out.push(Action::RT);
         }
         (self.lt, self.rt) = (lt, rt);
         // A direction: the d-pad, else the left stick (past ON, held until under OFF)
         let dpad = dpad_of(s.buttons);
-        self.stick = stick_dir(self.stick, s.lx, s.ly);
+        self.stick = if self.split { None } else { stick_dir(self.stick, s.lx, s.ly) };
         let dir = dpad.or(self.stick);
         match dir {
             Some(d) if self.held != Some(d) => {
@@ -162,19 +167,19 @@ impl PadNav {
                 out.push(Action::Move(d));
                 self.next_at = s.now + FIRST_REPEAT;
             }
-            Some(d) if s.now >= self.next_at => {
+            Some(d) if s.now >= self.next_at && !self.split => {
                 out.push(Action::Move(d));
                 self.next_at = s.now + REPEAT;
             }
             _ => {}
         }
         self.held = dir;
-        let scrolling = s.ry.abs() > SCROLL_DEAD;
+        let scrolling = !self.split && s.ry.abs() > SCROLL_DEAD;
         if scrolling {
             out.push(Action::Scroll(s.ry));
         }
         // The right stick across turns one step a push: past ON, again only after it has come back under OFF
-        let turn = if self.turning { s.rx.abs() > OFF } else { s.rx.abs() >= ON };
+        let turn = !self.split && if self.turning { s.rx.abs() > OFF } else { s.rx.abs() >= ON };
         if turn && !self.turning {
             out.push(Action::Turn(if s.rx < 0.0 { -1 } else { 1 }));
         }
@@ -205,11 +210,28 @@ fn stick_dir(held: Option<Dir>, x: f32, y: f32) -> Option<Dir> {
     }
 }
 
+/// What the pointer goes over this frame: the window, where the ring is and the lists with more, in points
+#[derive(Clone, Debug)]
+pub struct Menu {
+    pub screen: [f32; 4],
+    pub origin: Option<[f32; 2]>,
+    pub areas: Vec<Area>,
+}
+
 /// The pad reader: opens a pad when one is plugged in and gives its actions. Built without the
 /// `pad` feature, or with no pad, it gives none.
 #[derive(Default)]
 pub struct PadReader {
     nav: PadNav,
+    /// The right stick's pointer, what it goes over (none: no pointer here) and what it has done since last taken
+    pointer: Pointer,
+    menu: Option<Menu>,
+    events: Vec<Ev>,
+    /// The actions of the frame whose button hid the pointer: given the frame after, so the pages have put the ring
+    /// back first
+    held_back: Vec<Action>,
+    /// The pad's clock at the last step
+    at: Option<f64>,
     #[cfg(feature = "pad")]
     reader: Option<crate::pad::sdl::SdlPad>,
     #[cfg(feature = "pad")]
@@ -233,6 +255,16 @@ impl PadReader {
         {
             None
         }
+    }
+
+    /// Lets the pad go, for another reader of it
+    pub fn close(&mut self) {
+        #[cfg(feature = "pad")]
+        {
+            (self.reader, self.retry, self.settled) = (None, None, false);
+        }
+        self.quarantine = true;
+        self.lose_pad();
     }
 
     /// Whether what the last poll brought holds a direction that was just pressed (not one held and repeating)
@@ -270,8 +302,52 @@ impl PadReader {
     }
 
     /// The actions of one frame of pad state, as a read of the device gives them (a test's pad)
+    /// Leave the sticks and RT to the page (the PLAN page), or give them back
+    pub fn set_split(&mut self, on: bool) {
+        self.nav.split = on;
+    }
+
+    /// The pad as last read
+    pub fn state(&self) -> Option<PadState> {
+        self.nav.last.clone()
+    }
+
     pub fn step_state(&mut self, s: &PadState) -> Vec<Action> {
-        self.nav.step(s)
+        let mut s = s.clone();
+        // A hitch is not a long push
+        let dt = self.at.replace(s.now).map_or(0.0, |t| (s.now - t).clamp(0.0, 0.1) as f32);
+        let menu = self.menu.as_ref().map(|m| Frame { dt, screen: m.screen, origin: m.origin, areas: &m.areas });
+        let events = self.pointer.step(&mut s, menu.as_ref());
+        let hid = events.iter().any(|e| matches!(e, Ev::Hide(_)));
+        self.events.extend(events);
+        let mut out = std::mem::take(&mut self.held_back);
+        let now = self.nav.step(&s);
+        if hid {
+            self.held_back = now;
+        } else {
+            out.extend(now);
+        }
+        out
+    }
+
+    /// Where the pointer goes this frame (none: there is none)
+    pub fn set_menu(&mut self, menu: Option<Menu>) {
+        self.menu = menu;
+    }
+
+    /// Where the pointer is, while it shows
+    pub fn pointer_at(&self) -> Option<[f32; 2]> {
+        self.pointer.shown()
+    }
+
+    /// What the pointer has done since the last call
+    pub fn take_pointer(&mut self) -> Vec<Ev> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The mouse moved: it wins
+    pub fn mouse_moved(&mut self) {
+        self.events.extend(self.pointer.mouse_moved());
     }
 
     /// Whether the pad's A is down now
@@ -289,6 +365,8 @@ impl PadReader {
     pub fn lose_pad(&mut self) {
         self.nav = PadNav::default();
         self.lost = true;
+        self.mouse_moved();
+        self.held_back.clear();
     }
 
     /// Whether the pad was lost since the last call (its held buttons dropped)
@@ -339,7 +417,7 @@ impl PadReader {
                         self.nav.resync(&state);
                         return Vec::new();
                     }
-                    self.nav.step(&state)
+                    self.step_state(&state)
                 }
                 None => {
                     // Unplugged: what it held is dropped, so a button down when it went does not stay down

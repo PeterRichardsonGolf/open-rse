@@ -23,22 +23,25 @@ fn is_plan_left_widget(w: &Widget) -> bool {
     matches!(w.panel.as_deref(), Some("orders" | "recon" | "roster")) || (w.kind.is_button() && (12..=18).contains(&w.id))
 }
 
+/// The setting that keeps every route, marker and sign in the planning map's 3D view
+const ROUTES_3D_CVAR: &str = "plan_3d_routes";
+
 /// The label that shows the selected waypoint's number, and the font it is drawn in
 const NUMBER_LABEL: [f32; 4] = [238.0, 362.0, 42.0, 25.0];
 const NUMBER_FONT: &str = "IMPACT18";
 
 /// What the map draws of a level: the rooms' floors, the planning levels in the map's order and
 /// the mission's zones, each on the first planning level of the room its middle is in
-pub fn build_scene(map: &crate::map::Map, path: &std::path::Path, layout: &crate::mission::Layout) -> Scene {
-    let listed: Vec<_> = map.planning_levels.levels.iter().map(|l| (l.level_number, l.floor_height, l.room_names.clone())).collect();
+pub fn build_scene(map: &dyn crate::level::Level, layout: &crate::mission::Layout) -> Scene {
+    let listed: Vec<_> = map.planning_levels().levels.iter().map(|l| (l.level_number, l.floor_height, l.room_names.clone())).collect();
     let extra_locked: Vec<String> = layout.door_states.iter()
         .filter(|(_, k)| matches!(k, crate::mission::DoorStateKind::Locked | crate::mission::DoorStateKind::Jammed))
         .map(|(n, _)| n.clone())
         .collect();
-    let mut scene = Scene::new(crate::map_view::room_plans_with_locks(map, path, &extra_locked), &listed);
+    let mut scene = Scene::new(crate::map_view::room_plans_with_locks(map, &extra_locked), &listed);
     // Every zone of the mission is a map zone. Each is drawn on the first planning level of the floor under its
     // centre (the floor a point stands on, highest of the rooms that hold it), or on none when no floor is there
-    let sht = crate::sht::read_with_planes(path, map).ok();
+    let sht = map.planed_graph();
     let level_of = |z: &crate::mission::Zone| -> Option<usize> {
         let (room, area) = sht.as_ref()?.area_of(z.center())?;
         let key = *sht.as_ref()?.rooms[room].areas[area].levels.first()?;
@@ -47,10 +50,167 @@ pub fn build_scene(map: &crate::map::Map, path: &std::path::Path, layout: &crate
     let zone = |z: &crate::mission::Zone| plan_map::Zone { level: level_of(z), min: [z.min[0], z.min[2]], max: [z.max[0], z.max[2]] };
     let insertions: Vec<_> = layout.insertions.iter().map(zone).collect();
     let extraction = layout.extraction.as_ref().map(zone);
+    scene.not_in_3d = map.rooms().rooms.iter().flat_map(|r| {
+        let at = scene.rooms.iter().position(|p| p.name == r.section_name);
+        r.unknown_list.iter().filter_map(move |&n| Some((at?, f32::from_bits(n))))
+    }).collect();
     scene.first_insertion = insertions.first().cloned();
     scene.insertions = insertions;
     scene.extraction = extraction;
     scene
+}
+
+
+/// Everything of a mission's planning map that is read from files: plain data, so a thread can
+/// read it for a page that must not wait
+pub struct PlanParts {
+    pub info: plan_map::MapInfo,
+    pub sizes: Option<[f32; 6]>,
+    pub layout: crate::mission::Layout,
+    pub mission_teams: Vec<crate::mission::Team>,
+    pub mtd: crate::mission::MissionText,
+    pub scene: Scene,
+    /// The level, none when it does not read
+    pub level: Option<crate::map::Map>,
+    pub map_path: Option<std::path::PathBuf>,
+    pub map_num: String,
+    pub marks: plan_map::Marks,
+    /// The mission's objects with their models, for the 3D view
+    pub object_models: Vec<plan_map::PlanObject>,
+    /// The mission's victory conditions (empty when they do not read: the game says so at the start)
+    pub conditions: crate::objectives::VicCond,
+}
+
+/// The level's file for a plan on `dir`/`map_file`. A plan may name a level the game does not have, as one plan shared by a
+/// mission's times of day does: then it is the level the mission itself is played on (`definition`, its file's text)
+fn plan_level(dp: &crate::datapath::DataPath, definition: Option<&str>, dir: &str, map_file: &str) -> Option<std::path::PathBuf> {
+    dp.find(&format!("map/{dir}/{map_file}")).or_else(|| {
+        let (map_file, dir) = definition.and_then(crate::mission::level_named)?;
+        dp.find(&format!("map/{dir}/{map_file}"))
+    })
+}
+
+/// Read the planning map of `mission` on the level `dir`/`map_file`
+pub fn read_plan_parts(dp: &crate::datapath::DataPath, mission: &str, difficulty: crate::mission::Difficulty, dir: &str, map_file: &str) -> PlanParts {
+    // The mission's file, searched across the active mods and data/
+    let mission_file = crate::mission::named_over(&crate::mission::mission_dirs(&dp.roots), mission, difficulty)
+        .or_else(|| crate::mission::named(mission, difficulty));
+    let def_file = mission_file.as_deref().and_then(crate::mission::definition);
+    // The mission's definition file (the .mis or .hrc the difficulty file belongs to) holds
+    // the "Plan map info"
+    let text = def_file.as_deref()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let info = text.as_deref().and_then(plan_map::parse_info).unwrap_or_default();
+    let sizes = text.as_deref().and_then(plan_map::parse_sizes);
+    // The zones and objective objects are in the difficulty file's own lines, or else in the definition's
+    let layout = mission_file.as_deref().map(|f| {
+        let mut own = crate::mission::layout(f);
+        if let Some(d) = def_file.as_deref().filter(|d| *d != f) {
+            let need_zones = own.insertions.is_empty() && own.extraction.is_none();
+            let need_objects = own.objects.is_empty();
+            let need_landmarks = own.landmarks.is_empty();
+            let need_vehicles = own.vehicles.is_empty();
+            if need_zones || need_objects || need_landmarks || need_vehicles {
+                let def = crate::mission::layout(d);
+                if need_zones {
+                    own.insertions = def.insertions;
+                    own.insertion = def.insertion;
+                    own.extraction = def.extraction;
+                    own.extraction_required = def.extraction_required;
+                }
+                if need_objects {
+                    own.objects = def.objects;
+                }
+                if need_landmarks {
+                    own.landmarks = def.landmarks;
+                }
+                if need_vehicles {
+                    own.vehicles = def.vehicles;
+                }
+            }
+        }
+        own
+    }).unwrap_or_default();
+    // The objects' models: each object file (`data/actor`) names the one drawn before the objective is done
+    let object_models = mission_file.as_deref().into_iter().chain(def_file.as_deref()).find_map(|path| {
+        let text = crate::gamedata::read(path).ok()?;
+        let objects = crate::gadget::parse_objects(&String::from_utf8_lossy(&text));
+        (!objects.is_empty()).then(|| objects.into_iter().map(|o| {
+            let model = crate::mission::beside(path, "actor", &o.model).and_then(|p| std::fs::read(p).ok()).and_then(|b| crate::mso::read(&b).ok())
+                .map(|m| m.model_before).filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("none"));
+            plan_map::PlanObject { model, at: o.pos, turn: o.turn }
+        }).collect::<Vec<_>>())
+    }).unwrap_or_default();
+    let mission_teams = mission_file.as_deref().and_then(|f| crate::mission::read(f).ok()).unwrap_or_default();
+    let mtd = {
+        let eligible = def_file.as_deref().or(mission_file.as_deref()).is_some_and(crate::mission::mtd_eligible);
+        if eligible {
+            let candidates = [
+                mission_file.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()),
+                def_file.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()),
+            ];
+            candidates.into_iter().flatten().find_map(|stem| {
+                let path = crate::langpath::find_with(&format!("text/mission/english/{stem}.mtd"), |r| dp.find(r))?;
+                let bytes = std::fs::read(path).ok()?;
+                Some(crate::mission::parse_mtd(&String::from_utf8_lossy(&bytes)))
+            }).unwrap_or_default()
+        } else {
+            Default::default()
+        }
+    };
+    let built = plan_level(dp, text.as_deref(), dir, map_file).and_then(|path| {
+        let map = crate::map::read(&path).inspect_err(|e| eprintln!("the plan map could not read the level: {e:#}")).ok()?;
+        let scene = build_scene(&map, &layout);
+        Some((scene, map, path))
+    });
+    let (scene, level, map_path) = built.map_or((Scene::default(), None, None), |(s, m, p)| (s, Some(m), Some(p)));
+    let mut marks = plan_map::Marks::default();
+    let model = |name: &str| -> plan_map::MarkModel {
+        dp.find(&format!("model/{name}")).and_then(|p| crate::map::read_model(&p).inspect_err(|e| eprintln!("{name}: the plan map's marker could not be read: {e:#}")).ok())
+            .map(|m| plan_map::mark_model(&m)).unwrap_or_default()
+    };
+    marks.link = model(plan_map::LINK_MODEL);
+    marks.arcs = plan_map::ARC_MODELS.map(model);
+    marks.focus = model(plan_map::FOCUS_MODEL);
+    marks.breach_icon = model(plan_map::BREACH_ICON_MODEL);
+    marks.flash_icon = model(plan_map::FLASH_ICON_MODEL);
+    marks.frag_icon = model(plan_map::FRAG_ICON_MODEL);
+    marks.icons = plan_map::ICON_MODELS.map(|name| dp.find(&format!("model/{name}"))
+        .and_then(|p| crate::map::read_model(&p).inspect_err(|e| eprintln!("{name}: the plan map's icon could not be read: {e:#}")).ok())
+        .map(|m| plan_map::icon_model(&m)).unwrap_or_default());
+    for (t, team) in plan_map::TEAM_WORD.iter().enumerate() {
+        for (k, kind) in plan_map::WAYPOINT_KIND.iter().enumerate() {
+            marks.waypoint[t][k] = model(&format!("{team}_{kind}.qob"));
+        }
+    }
+    marks.recon_ter = plan_map::RECON_TER_MODELS.map(model);
+    marks.recon_hos = plan_map::RECON_HOS_MODELS.map(model);
+    marks.recon_lm = plan_map::RECON_LM_MODELS.map(model);
+    marks.vehicle = plan_map::VEHICLE_MODELS.map(model);
+    let conditions = mission_file.as_deref().and_then(|f| crate::mission::conditions(f).ok()).unwrap_or_default();
+    PlanParts { conditions, info, sizes, layout, mission_teams, mtd, scene, level, map_path, map_num: dir.to_string(), marks, object_models }
+}
+
+impl PlanParts {
+    /// The map as the planning screen holds it, over the level read
+    pub fn into_map(self) -> PlanMap {
+        let mut map = PlanMap::new(&self.info, self.scene);
+        let level: Option<std::sync::Arc<dyn crate::level::Level>> = self.level.map(|l| std::sync::Arc::new(l) as _);
+        if let Some(l) = level.as_ref() {
+            map.doorways = super::plan_doorway::doorways(l.as_ref(), &crate::door::doors(l.as_ref()));
+            map.sht = l.planed_graph().map(std::sync::Arc::new);
+        }
+        map.level = level;
+        map.map_num = self.map_num;
+        map.map_path = self.map_path;
+        map.marks = self.marks;
+        map.recon_groups = plan_map::build_recon_groups(&self.mission_teams, &self.layout, &self.mtd);
+        map.sizes = self.sizes;
+        map.object_models = self.object_models;
+        map.objects = self.layout.objects.iter().map(|o| (super::plan_orders::object_type(&o.action), o.name.clone(), o.at)).collect();
+        map
+    }
 }
 
 /// A team's route as the map draws it: where it starts, then the plan's moves in order, those the
@@ -71,6 +231,7 @@ pub fn route_of(plan: &Plan, team: usize) -> Route {
         Action::BreachDoor => Some(plan_map::RoomAction::Breach),
         Action::Grenade(crate::plan::Grenade::Flashbang) => Some(plan_map::RoomAction::Flash),
         Action::Grenade(crate::plan::Grenade::FragGrenade) => Some(plan_map::RoomAction::Frag),
+        Action::Object(..) => Some(plan_map::RoomAction::Object),
         _ => None,
     }).collect();
     Route { start: t.starts.first().map(|s| s.0), points, marks, posts, room_actions }
@@ -203,104 +364,13 @@ impl Shell {
         self.plan_map_tried = true;
         let Some(planner) = self.planner.as_ref() else { return };
         let plan = &planner.plan;
-        // The mission's file, searched across the active mods and data/
-        let mission_file = self.assets.dp.roots.iter()
-            .find_map(|r| crate::util::find_path(r, "mission").and_then(|dir| crate::mission::named_in(&dir, &planner.mission, planner.difficulty)))
-            .or_else(|| crate::mission::named(&planner.mission, planner.difficulty));
-        let def_file = mission_file.as_deref().and_then(crate::mission::definition);
-        // The mission's definition file (the .mis or .hrc the difficulty file belongs to) holds
-        // the "Plan map info"
-        let text = def_file.as_deref()
-            .and_then(|p| std::fs::read(p).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned());
-        let info = text.as_deref().and_then(plan_map::parse_info).unwrap_or_default();
-        let sizes = text.as_deref().and_then(plan_map::parse_sizes);
-        // The zones and objective objects are in the difficulty file's own lines, or else in the definition's
-        let layout = mission_file.as_deref().map(|f| {
-            let mut own = crate::mission::layout(f);
-            if let Some(d) = def_file.as_deref().filter(|d| *d != f) {
-                let need_zones = own.insertions.is_empty() && own.extraction.is_none();
-                let need_objects = own.objects.is_empty();
-                let need_landmarks = own.landmarks.is_empty();
-                let need_vehicles = own.vehicles.is_empty();
-                if need_zones || need_objects || need_landmarks || need_vehicles {
-                    let def = crate::mission::layout(d);
-                    if need_zones {
-                        own.insertions = def.insertions;
-                        own.insertion = def.insertion;
-                        own.extraction = def.extraction;
-                        own.extraction_required = def.extraction_required;
-                    }
-                    if need_objects {
-                        own.objects = def.objects;
-                    }
-                    if need_landmarks {
-                        own.landmarks = def.landmarks;
-                    }
-                    if need_vehicles {
-                        own.vehicles = def.vehicles;
-                    }
-                }
-            }
-            own
-        }).unwrap_or_default();
-        let mission_teams = mission_file.as_deref().and_then(|f| crate::mission::read(f).ok()).unwrap_or_default();
-        let mtd = {
-            let eligible = def_file.as_deref().or(mission_file.as_deref()).is_some_and(crate::mission::mtd_eligible);
-            if eligible {
-                let candidates = [
-                    mission_file.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()),
-                    def_file.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()),
-                ];
-                candidates.into_iter().flatten().find_map(|stem| {
-                    let path = crate::langpath::find_with(&format!("text/mission/english/{stem}.mtd"), |r| self.assets.dp.find(r))?;
-                    let bytes = std::fs::read(path).ok()?;
-                    Some(crate::mission::parse_mtd(&String::from_utf8_lossy(&bytes)))
-                }).unwrap_or_default()
-            } else {
-                Default::default()
-            }
-        };
-        let built = self.assets.dp.find(&format!("map/{}/{}", plan.dir, plan.map)).and_then(|path| {
-            let map = crate::map::read(&path).inspect_err(|e| eprintln!("the plan map could not read the level: {e:#}")).ok()?;
-            let scene = build_scene(&map, &path, &layout);
-            Some((scene, std::sync::Arc::new(map), path))
-        });
-        let (scene, level, map_path) = built.map_or((Scene::default(), None, None), |(s, m, p)| (s, Some(m), Some(p)));
-        let mut map = PlanMap::new(&info, scene);
-        if let Some(l) = level.as_ref() {
-            map.doorways = super::plan_doorway::doorways(l, &crate::door::doors(l));
-            map.sht = map_path.as_ref().and_then(|p| crate::sht::read_with_planes(p, l).ok()).map(std::sync::Arc::new);
-        }
-        map.level = level;
-        map.map_num = plan.dir.clone();
-        map.map_path = map_path;
-        let model = |name: &str| -> plan_map::MarkModel {
-            self.assets.dp.find(&format!("model/{name}")).and_then(|p| crate::map::read_model(&p).inspect_err(|e| eprintln!("{name}: the plan map's marker could not be read: {e:#}")).ok())
-                .map(|m| plan_map::mark_model(&m)).unwrap_or_default()
-        };
-        map.marks.link = model(plan_map::LINK_MODEL);
-        map.marks.arcs = plan_map::ARC_MODELS.map(model);
-        map.marks.focus = model(plan_map::FOCUS_MODEL);
-        map.marks.breach_icon = model(plan_map::BREACH_ICON_MODEL);
-        map.marks.flash_icon = model(plan_map::FLASH_ICON_MODEL);
-        map.marks.frag_icon = model(plan_map::FRAG_ICON_MODEL);
-        map.marks.icons = plan_map::ICON_MODELS.map(|name| self.assets.dp.find(&format!("model/{name}"))
-            .and_then(|p| crate::map::read_model(&p).inspect_err(|e| eprintln!("{name}: the plan map's icon could not be read: {e:#}")).ok())
-            .map(|m| plan_map::icon_model(&m)).unwrap_or_default());
-        for (t, team) in plan_map::TEAM_WORD.iter().enumerate() {
-            for (k, kind) in plan_map::WAYPOINT_KIND.iter().enumerate() {
-                map.marks.waypoint[t][k] = model(&format!("{team}_{kind}.qob"));
-            }
-        }
-        map.marks.recon_ter = plan_map::RECON_TER_MODELS.map(model);
-        map.marks.recon_hos = plan_map::RECON_HOS_MODELS.map(model);
-        map.marks.recon_lm = plan_map::RECON_LM_MODELS.map(model);
-        map.marks.vehicle = plan_map::VEHICLE_MODELS.map(model);
-        map.recon_groups = plan_map::build_recon_groups(&mission_teams, &layout, &mtd);
+        let parts = read_plan_parts(&self.assets.dp, &planner.mission, planner.difficulty, &plan.dir, &plan.map);
+        // The game's planning map puts each team's sign at one of its places, drawn when the planning opened
+        let (teams, layout, mtd) = (parts.mission_teams.clone(), parts.layout.clone(), parts.mtd.clone());
+        let mut map = parts.into_map();
+        let sht = map.sht.clone();
+        map.recon_groups = plan_map::build_recon_groups_drawn(&teams, &layout, &mtd, self.plan_recon_seed, |p| sht.as_ref().is_none_or(|s| s.area_of(p).is_some()));
         map.recon_shown = [self.plan_recon_on[0], self.plan_recon_on[1], self.plan_recon_on[2]];
-        map.sizes = sizes;
-        map.objects = layout.objects.iter().map(|o| (super::plan_orders::object_type(&o.action), o.name.clone(), o.at)).collect();
         self.plan_map = Some(map);
         self.plan_select_after_load();
     }
@@ -314,6 +384,7 @@ impl Shell {
         self.plan_team = 0;
         let last = self.planner.as_ref().and_then(|p| route_of(&p.plan, 0).points.len().checked_sub(1));
         let Some(map) = self.plan_map.as_mut() else { return };
+        map.level_pick.clear();
         map.selected = [None; 4];
         map.remembered = [None; 4];
         map.display[0] = true;
@@ -574,7 +645,10 @@ impl Shell {
         use crate::binds::Input as I;
         match input {
             I::Mouse1 => self.release(),
-            I::Space | I::PadA | I::Enter | I::KpEnter => self.confirm_up(),
+            I::Space | I::PadA | I::Enter | I::KpEnter => {
+                self.return_down = false;
+                self.confirm_up();
+            }
             _ => {}
         }
     }
@@ -723,7 +797,10 @@ impl Shell {
                 *r = route_of(&p.plan, k);
             }
         }
-        out.extend(map.draws_in(frame, &routes, self.plan_team, &self.tables));
+        // The pad or the keys are on the map: show the point their buttons act on
+        let point = self.plan_map_focus && self.focus.is_none() && self.steered && self.plan_edit_open();
+        let every_route = matches!(self.cvars.get(ROUTES_3D_CVAR), Some(super::Cvar::Bool(true)));
+        out.extend(map.draws_pointing(frame, &routes, self.plan_team, &self.tables, point, every_route));
     }
 
     /// The selected waypoint's number in its box on the map controls, over their artwork
@@ -819,6 +896,21 @@ mod tests {
         assert!(plan_next(&plan));
     }
 
+    #[test]
+    fn a_plan_that_names_a_missing_level_shows_the_missions_own() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("map/fort")).unwrap();
+        for f in ["fort_dawn.map", "fort_day.map"] {
+            std::fs::write(d.path().join("map/fort").join(f), "").unwrap();
+        }
+        let dp = crate::datapath::DataPath::from_parts(vec![d.path().to_path_buf()], Vec::new(), d.path().to_path_buf());
+        let dawn = "\"fort_dawn.map\"\t// Map Filename\r\n\"fort\"\t// Map Directory\r\n";
+        let of = |definition, map| plan_level(&dp, definition, "fort", map).and_then(|p| Some(p.file_name()?.to_str()?.to_string()));
+        assert_eq!(of(Some(dawn), "fort.map").as_deref(), Some("fort_dawn.map"));
+        assert_eq!(of(Some(dawn), "fort_day.map").as_deref(), Some("fort_day.map"), "a level the plan names and the game has");
+        assert_eq!(of(None, "fort.map"), None);
+    }
+
     // CL01: four planning levels in the file's order (1, 2, 3, 4 at 32767 / 33107 / 33336.8 /
     // 33677) listing 12 / 1 / 14 / 15 rooms, the hunt's one insertion zone on level 1
     // Delete All's zone is the mission's first insertion box in its order, on its own level: a first
@@ -836,7 +928,7 @@ mod tests {
         // A box far outside the level: no room and no floor under it
         let lost = crate::mission::Zone::new([-9.0e6, 0.0, -9.0e6], [-9.0e6 + 10.0, 0.0, -9.0e6 + 10.0]);
         layout.insertions.insert(0, lost);
-        let scene = build_scene(&map, path, &layout);
+        let scene = build_scene(&map, &layout);
         assert_eq!(scene.insertions.len(), 2, "every zone the mission defines is a map zone");
         assert_eq!(scene.insertions[0].level, None, "a zone with no floor under it is drawn on no floor");
         assert_eq!(scene.first_insertion, scene.insertions.first().cloned(), "the first zone stays the mission's first");
@@ -844,6 +936,20 @@ mod tests {
         assert_eq!(scene.insertions[1].centre(), [(real.min[0] + real.max[0]) / 2.0, (real.min[2] + real.max[2]) / 2.0]);
         // The click test takes every zone, on any floor
         assert!(crate::shell::plan_edit_ui::in_a_zone(&scene.insertions, [-9.0e6 + 5.0, 99_999.0, -9.0e6 + 5.0]));
+    }
+
+    // Three rooms of the installed levels list a planning level they are kept out of in the 3D view
+    #[test]
+    fn a_levels_file_names_the_rooms_its_3d_view_leaves_out() {
+        for (dir, room, levels) in [("bt03", "102", &[1.0][..]), ("bt05", "900", &[1.0]), ("bt06", "280", &[2.0, 4.0])] {
+            let Some(path) = crate::util::find_named(std::path::Path::new("data/map"), dir).and_then(|d| crate::util::find_named(&d, &format!("{dir}.map"))) else { continue };
+            let map = crate::map::read(&path).expect("the level loads");
+            let scene = build_scene(&map, &crate::mission::Layout::default());
+            let mut keys: Vec<f32> = scene.not_in_3d.iter().filter(|(r, k)| scene.rooms[*r].name == room && scene.levels.iter().any(|l| l.key == *k)).map(|(_, k)| *k).collect();
+            // (the file may give a level more than once)
+            keys.dedup();
+            assert_eq!(keys, levels, "{dir}");
+        }
     }
 
     #[test]
@@ -854,7 +960,7 @@ mod tests {
             return;
         }
         let map = crate::map::read(path).expect("cl01 loads");
-        let scene = build_scene(&map, path, &crate::mission::layout(tht));
+        let scene = build_scene(&map, &crate::mission::layout(tht));
         assert_eq!(scene.levels.iter().map(|l| l.key).collect::<Vec<_>>(), [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(scene.levels.iter().map(|l| l.rooms.len()).collect::<Vec<_>>(), [12, 1, 14, 15]);
         assert!((scene.levels[0].height - 32767.0).abs() < 1.0 && (scene.levels[2].height - 33336.8).abs() < 1.0);
@@ -862,5 +968,99 @@ mod tests {
         assert_eq!(scene.insertions[0].level, Some(0));
         // Every room the lists name has outlines on its level
         assert!(scene.levels[0].rooms.iter().any(|&r| scene.rooms[r].floors.iter().any(|f| f.level == 1.0 && !f.walls.is_empty() && !f.tris.is_empty())));
+    }
+}
+
+/// Counts over the installed game, printed: not a check
+#[cfg(test)]
+mod measure {
+    use super::*;
+
+    /// Rooms that list a planning level in their second list, over every installed level
+    #[test]
+    #[ignore]
+    fn rooms_with_a_second_level_list() {
+        let mut maps = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from("data")];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("map")) {
+                    maps.push(p);
+                }
+            }
+        }
+        let (mut read, mut rooms, mut listed, mut shown) = (0, 0, 0, 0);
+        // The data holds some levels twice, under names that differ in case only
+        let mut seen = std::collections::HashSet::new();
+        maps.retain(|p| seen.insert(p.to_string_lossy().to_ascii_lowercase()));
+        for path in maps {
+            let Ok(map) = crate::map::read(&path) else {
+                println!("UNREAD {}", path.display());
+                continue;
+            };
+            read += 1;
+            let levels: Vec<f32> = map.planning_levels.levels.iter().map(|l| l.level_number).collect();
+            for r in &map.rooms.rooms {
+                rooms += 1;
+                listed += usize::from(!r.unknown_list.is_empty());
+                if r.unknown_list.iter().any(|&n| levels.iter().any(|&k| k == n as f32 || k == f32::from_bits(n))) {
+                    shown += 1;
+                    println!("SHOWN {} {} {:?} {:?}", path.display(), r.section_name, r.floors, r.unknown_list);
+                }
+            }
+        }
+        println!("N1 levels {read} rooms {rooms} with a list {listed} listing a planning level {shown}");
+    }
+
+    /// The shipped plans' waypoints whose level changes from the highest floor at or under them to their room's
+    #[test]
+    #[ignore]
+    fn the_shipped_waypoints_that_change_level() {
+        let (mut total, mut changed, mut none) = (std::collections::BTreeMap::new(), 0, 0);
+        let mut maps: std::collections::BTreeMap<std::path::PathBuf, PlanMap> = Default::default();
+        for path in crate::plan::orders::tests::installed() {
+            let Ok(plan) = crate::plan::read(&path) else { continue };
+            let Some(file) = crate::util::find_named(std::path::Path::new("data/map"), &plan.dir).and_then(|d| crate::util::find_named(&d, &plan.map)) else {
+                println!("NOLEVEL {} {}", path.display(), plan.dir);
+                continue;
+            };
+            if !maps.contains_key(&file) {
+                let Ok(map) = crate::map::read(&file) else { continue };
+                let mut m = PlanMap::new(&Default::default(), build_scene(&map, &Default::default()));
+                m.sht = crate::level::Level::planed_graph(&map).map(std::sync::Arc::new);
+                maps.insert(file.clone(), m);
+            }
+            let m = &maps[&file];
+            let name = path.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
+            let entry: &mut (usize, usize, usize) = total.entry(name).or_default();
+            for team in 0..4 {
+                let points = route_of(&plan, team).points;
+                for (i, level) in m.record_levels(team, &points).into_iter().enumerate().filter(|(i, _)| points[*i].1) {
+                    entry.0 += 1;
+                    if level.is_none() {
+                        entry.2 += 1;
+                        none += 1;
+                        println!("NOROOM {} {:?}", path.display(), points[i].0);
+                    } else if level != m.level_by_height(points[i].0) {
+                        entry.1 += 1;
+                        changed += 1;
+                        // Which of the two levels' room lists has the room the point stands in
+                        let sht = m.sht.as_ref().unwrap();
+                        let room = &sht.rooms[sht.area_of(points[i].0).unwrap().0].name;
+                        let lists = |l: Option<usize>| l.is_some_and(|l| m.scene.levels[l].rooms.iter().any(|&r| m.scene.rooms[r].name.eq_ignore_ascii_case(room)));
+                        println!("LISTED old {} new {}", lists(m.level_by_height(points[i].0)), lists(level));
+                    }
+                }
+            }
+        }
+        for (name, (n, c, x)) in &total {
+            if *c > 0 || *x > 0 {
+                println!("D6 {name}: {c} of {n} change, {x} with no room");
+            }
+        }
+        println!("D6 TOTAL plans {} waypoints {} change {changed} no room {none}", total.len(), total.values().map(|v| v.0).sum::<usize>());
     }
 }

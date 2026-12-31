@@ -57,6 +57,17 @@ impl Ink<'_> {
         cx.p.galley(rect.min, galley, colour);
     }
 
+    /// Body text wrapped to `rect`'s width, all of it, moved up by `top` and cut to `rect`; its whole height
+    pub fn body_scrolled(&self, rect: Rect, size: f32, text: &str, colour: Color32, top: f32) -> f32 {
+        let cx = self.cx;
+        let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(self.body_font(size), colour));
+        job.wrap = egui::text::TextWrapping { max_width: rect.width(), ..Default::default() };
+        let galley = cx.p.layout_job(job);
+        let height = galley.size().y;
+        cx.p.with_clip_rect(rect).galley(rect.min - egui::vec2(0.0, top), galley, colour);
+        height
+    }
+
     /// Body text wrapped to `rect`'s width less `pad` each side, at most `rows` rows, each row centred, the block centred
     /// in `rect` up and down
     pub fn body_centred(&self, rect: Rect, pad: f32, size: f32, rows: usize, text: &str, colour: Color32) {
@@ -94,6 +105,7 @@ impl Ink<'_> {
     /// The one focus ring: 2u FOCUS, 3u outside the element
     pub fn ring(&self, r: Rect) {
         let u = self.cx.u;
+        crate::launcher::mouse::ringed(&self.cx.ctx, r);
         self.cx.p.rect_stroke(r.expand(3.0 * u), RADIUS * u, Stroke::new((2.0 * u).max(1.5), FOCUS), StrokeKind::Outside);
     }
 

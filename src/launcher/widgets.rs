@@ -196,6 +196,7 @@ pub fn scrollbar(ink: &Ink, ui: &egui::Ui, id: Id, list: Rect, track: Rect, show
         *top -= take_wheel(ui);
     }
     *top = top.clamp(0.0, max);
+    crate::launcher::mouse::scrolls(ui.ctx(), list, *top > 0.0, *top < max);
     // The thumb follows the pointer from where it was taken: its travel is the track less the thumb
     let thumb = thumb_rect(track, shown, total, *top, u);
     let resp = ui.interact(thumb, id.with("thumb"), Sense::drag());
@@ -217,6 +218,12 @@ pub fn scrollbar(ink: &Ink, ui: &egui::Ui, id: Id, list: Rect, track: Rect, show
 }
 
 // ---------------------------------------------------------------------------- tabs and buttons
+
+/// How wide a tab must be to hold its words and its count between its margins
+pub fn tab_need(ink: &Ink, label: &str, count: Option<usize>) -> f32 {
+    let count = count.map_or(0.0, |n| ink.text_w(TAB_COUNT, &n.to_string()) + TAB_PAD * ink.cx.u);
+    ink.text_w(TAB_LABEL, label) + count + 2.0 * TAB_PAD * ink.cx.u
+}
 
 /// A tab (48u in the pages' form): SELECTED when on with a 4u ACCENT foot, PANEL off; its label at the left, a DIM
 /// count at the right. The pages switch tabs with LB / RB; a click reports here
@@ -561,6 +568,12 @@ pub fn row_items(ink: &Ink, g: &mut Glyphs, set: Set, row: Rect, tertiary: Optio
 /// handles the items' own buttons itself
 #[allow(clippy::too_many_arguments)]
 pub fn action_row(ink: &Ink, g: &mut Glyphs, set: Set, ui: &egui::Ui, id: Id, row: Rect, tertiary: Option<(Action, &str)>, secondaries: &[(Action, &str)], primary: Option<(Action, &str, bool)>, acts: &[Action], focus: &mut Option<usize>) -> Option<Action> {
+    action_row_keyed(ink, g, set, ui, id, row, tertiary, secondaries, primary, acts, focus, true)
+}
+
+/// As `action_row`; with `primary_key` off the primary shows no key, for when its button does something else
+#[allow(clippy::too_many_arguments)]
+pub fn action_row_keyed(ink: &Ink, g: &mut Glyphs, set: Set, ui: &egui::Ui, id: Id, row: Rect, tertiary: Option<(Action, &str)>, secondaries: &[(Action, &str)], primary: Option<(Action, &str, bool)>, acts: &[Action], focus: &mut Option<usize>, primary_key: bool) -> Option<Action> {
     let u = ink.cx.u;
     let items = row_items(ink, g, set, row, tertiary, secondaries, primary);
     if items.is_empty() {
@@ -587,8 +600,8 @@ pub fn action_row(ink: &Ink, g: &mut Glyphs, set: Set, ui: &egui::Ui, id: Id, ro
         }
         if it.primary {
             ink.round(it.rect, RADIUS, if it.on { ACCENT } else { RAISED });
-            let kw = row_keys(ink, g, set, Pos2::new(it.rect.left() + PRIMARY_PAD * u, key_top(it.rect, u)), it.act, it.on, true);
-            ink.say_in(PRIMARY_TEXT, it.rect, Align::Min, PRIMARY_PAD * u + kw + PRIMARY_GAP * u, &it.label, if it.on { ON_ACCENT } else { DIM });
+            let kw = if primary_key { row_keys(ink, g, set, Pos2::new(it.rect.left() + PRIMARY_PAD * u, key_top(it.rect, u)), it.act, it.on, true) + PRIMARY_GAP * u } else { 0.0 };
+            ink.say_in(PRIMARY_TEXT, it.rect, Align::Min, PRIMARY_PAD * u + kw, &it.label, if it.on { ON_ACCENT } else { DIM });
         } else {
             let kw = row_keys(ink, g, set, Pos2::new(it.rect.left(), key_top(it.rect, u)), it.act, false, true);
             let x = it.rect.left() + kw + if kw > 0.0 { SECONDARY_GAP * u } else { 0.0 };
@@ -827,6 +840,7 @@ impl HelpOverlay {
             self.part -= whole;
             let last = rows.len().saturating_sub(1) as isize;
             self.top = (self.top as isize + moves + whole as isize).clamp(0, last) as usize;
+            crate::launcher::mouse::scrolls(&cx.ctx, panel, self.top > 0, (self.top as isize) < last);
             // Drawn: the panel, the title, the text from the top row (a line taller than the room is cut), EXIT
             cx.p.rect_filled(panel, RADIUS * u, PANEL);
             edge(ink, panel, MENU_EDGE);
@@ -855,19 +869,35 @@ impl HelpOverlay {
 
 // ---------------------------------------------------------------------------- the yes / no question
 
+/// The size of a button of a panel's foot: its prompt and its word
+pub fn button_size(ink: &Ink, g: &mut Glyphs, set: Set, act: Action, word: &str) -> Vec2 {
+    let u = ink.cx.u;
+    let kw = prompts::width(ink, g, set, act, binding(act).label);
+    let gap = if kw > 0.0 { PRIMARY_GAP * u } else { 0.0 };
+    Vec2::new(kw + gap + ink.text_w(PRIMARY_TEXT, word) + 2.0 * PRIMARY_PAD * u, SPACE[4] * u)
+}
+
+/// A button of a panel's foot at `r`: ACCENT when `primary`, else RAISED, outlined under the mouse
+#[allow(clippy::too_many_arguments)]
+pub fn draw_button(ink: &Ink, g: &mut Glyphs, set: Set, r: Rect, act: Action, word: &str, primary: bool, hovered: bool) {
+    let u = ink.cx.u;
+    ink.round(r, RADIUS, if primary { ACCENT } else { RAISED });
+    let kw = prompts::draw(ink, g, set, Pos2::new(r.left() + PRIMARY_PAD * u, key_top(r, u)), act, binding(act).label, primary);
+    let gap = if kw > 0.0 { PRIMARY_GAP * u } else { 0.0 };
+    ink.say_in(PRIMARY_TEXT, r, Align::Min, PRIMARY_PAD * u + kw + gap, word, if primary { ON_ACCENT } else { TEXT });
+    if hovered {
+        edge(ink, r, HOVER);
+    }
+}
+
 /// Where a yes / no question is drawn: its panel centred in the window, its words wrapped to the pages' content band, and
 /// its YES and NO buttons at the panel's foot, right, sized to their prompts and words
-pub fn yes_no_rects(ink: &Ink, g: &mut Glyphs, set: Set, text: &str, words: [&str; 2]) -> (Rect, Rect, Rect) {
+pub fn yes_no_rects(ink: &Ink, g: &mut Glyphs, set: Set, text: &str, words: [&str; 2], no_by: Action) -> (Rect, Rect, Rect) {
     let u = ink.cx.u;
     let window = ink.cx.ctx.content_rect();
     let band = ink.cx.rect(&page_grid([window.width(), window.height()]).content);
     let pad = SPACE[2] * u;
-    let button = |g: &mut Glyphs, act: Action, word: &str| {
-        let kw = prompts::width(ink, g, set, act, binding(act).label);
-        let gap = if kw > 0.0 { PRIMARY_GAP * u } else { 0.0 };
-        Vec2::new(kw + gap + ink.text_w(PRIMARY_TEXT, word) + 2.0 * PRIMARY_PAD * u, SPACE[4] * u)
-    };
-    let (yes, no) = (button(g, Action::Confirm, words[0]), button(g, Action::Back, words[1]));
+    let (yes, no) = (button_size(ink, g, set, Action::Confirm, words[0]), button_size(ink, g, set, no_by, words[1]));
     let text = ink.body_galley(HELP_TEXT, text, TEXT, (band.width() - 2.0 * pad).max(u)).size();
     let w = text.x.max(yes.x + SPACE[1] * u + no.x) + 2.0 * pad;
     let panel = Rect::from_center_size(window.center(), Vec2::new(w, pad + text.y + pad + yes.y + pad));
@@ -877,19 +907,27 @@ pub fn yes_no_rects(ink: &Ink, g: &mut Glyphs, set: Set, text: &str, words: [&st
 }
 
 /// A question over the page, answered yes or no: A (Enter) or a click on YES is yes, B (Esc) or a click on NO is no.
-/// `words` are YES's and NO's words. Drawn on a layer of its own that keeps the mouse from the page under it. None while
+/// `words` are YES's and NO's words; `no_by` is NO's button, Back as a rule. Drawn on a layer of its own that keeps the mouse from the page under it. None while
 /// it is unanswered
 #[allow(clippy::too_many_arguments)]
-pub fn yes_no(ink: &Ink, g: &mut Glyphs, set: Set, ui: &egui::Ui, text: &str, words: [&str; 2], acts: &[Action]) -> Option<bool> {
+pub fn yes_no(ink: &Ink, g: &mut Glyphs, set: Set, ui: &egui::Ui, text: &str, words: [&str; 2], no_by: Action, acts: &[Action]) -> Option<bool> {
+    yes_no_keyed(ink, g, set, ui, text, words, [Action::Confirm, no_by], None, acts)
+}
+
+/// As `yes_no`, with `by` the buttons' own keys; `lit` a ring on the button A presses (true: YES's), for a question
+/// whose ring starts on NO
+#[allow(clippy::too_many_arguments)]
+pub fn yes_no_keyed(ink: &Ink, g: &mut Glyphs, set: Set, ui: &egui::Ui, text: &str, words: [&str; 2], by: [Action; 2], lit: Option<bool>, acts: &[Action]) -> Option<bool> {
+    let [yes_by, no_by] = by;
     for a in acts {
         match a {
-            Action::Confirm => return Some(true),
-            Action::Back => return Some(false),
+            a if *a == yes_by => return Some(true),
+            a if *a == no_by => return Some(false),
             _ => {}
         }
     }
     let u = ink.cx.u;
-    let (panel, yes, no) = yes_no_rects(ink, g, set, text, words);
+    let (panel, yes, no) = yes_no_rects(ink, g, set, text, words, no_by);
     let id = Id::new("launcher-yes-no");
     overlay(ink, ui, id, panel, |aui, ink| {
         let y = aui.interact(yes, id.with("yes"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
@@ -905,14 +943,11 @@ pub fn yes_no(ink: &Ink, g: &mut Glyphs, set: Set, ui: &egui::Ui, text: &str, wo
         edge(ink, panel, MENU_EDGE);
         let gl = ink.body_galley(HELP_TEXT, text, TEXT, panel.width() - 2.0 * pad);
         ink.cx.p.galley(Pos2::new(panel.left() + pad, panel.top() + pad), gl, TEXT);
-        for (r, act, word, primary, resp) in [(yes, Action::Confirm, words[0], true, &y), (no, Action::Back, words[1], false, &n)] {
-            ink.round(r, RADIUS, if primary { ACCENT } else { RAISED });
-            let kw = prompts::draw(ink, g, set, Pos2::new(r.left() + PRIMARY_PAD * u, key_top(r, u)), act, binding(act).label, primary);
-            let gap = if kw > 0.0 { PRIMARY_GAP * u } else { 0.0 };
-            ink.say_in(PRIMARY_TEXT, r, Align::Min, PRIMARY_PAD * u + kw + gap, word, if primary { ON_ACCENT } else { TEXT });
-            if resp.hovered() {
-                edge(ink, r, HOVER);
-            }
+        for (r, act, word, primary, resp) in [(yes, yes_by, words[0], lit != Some(false), &y), (no, no_by, words[1], lit == Some(false), &n)] {
+            draw_button(ink, g, set, r, act, word, primary, resp.hovered());
+        }
+        if let Some(lit) = lit {
+            ink.ring(if lit { yes } else { no });
         }
         None
     })
@@ -1594,31 +1629,31 @@ mod tests {
         let words = ["YES", "NO"];
         let ctx = egui::Context::default();
         // Nothing pressed: no answer, the question drawn
-        let (none, shapes) = frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, &[]));
+        let (none, shapes) = frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, Action::Back, &[]));
         assert_eq!(none, None);
         assert!(shapes > 0, "nothing drawn");
         // The pad: A yes, B no
-        assert_eq!(frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Xbox, ui, "Quit?", words, &[Action::Confirm])).0, Some(true));
-        assert_eq!(frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Xbox, ui, "Quit?", words, &[Action::Back])).0, Some(false));
+        assert_eq!(frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Xbox, ui, "Quit?", words, Action::Back, &[Action::Confirm])).0, Some(true));
+        assert_eq!(frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Xbox, ui, "Quit?", words, Action::Back, &[Action::Back])).0, Some(false));
         // The keys: Enter yes, Esc no
-        assert_eq!(frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, &key_actions(&[key(Key::Enter)]))).0, Some(true));
-        assert_eq!(frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, &key_actions(&[key(Key::Escape)]))).0, Some(false));
+        assert_eq!(frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, Action::Back, &key_actions(&[key(Key::Enter)]))).0, Some(true));
+        assert_eq!(frame(&ctx, vec![], |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, Action::Back, &key_actions(&[key(Key::Escape)]))).0, Some(false));
         // The mouse: a click on each button
         let (yes, no) = frame(&ctx, vec![], |ink, _| {
-            let (_, y, n) = yes_no_rects(ink, &mut g, Set::Keys, "Quit?", words);
+            let (_, y, n) = yes_no_rects(ink, &mut g, Set::Keys, "Quit?", words, Action::Back);
             (y.center(), n.center())
         })
         .0;
         assert_ne!(yes, no);
         for (at, want) in [(yes, true), (no, false)] {
             let ctx = egui::Context::default();
-            let got = click(&ctx, at, |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, &[]));
+            let got = click(&ctx, at, |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, Action::Back, &[]));
             assert_eq!(got.last().copied().flatten(), Some(want), "a click at {at:?}");
             assert!(got[..2].iter().all(Option::is_none), "answered before the click was over");
         }
         // A click beside the buttons answers nothing
         let ctx = egui::Context::default();
-        let got = click(&ctx, pos2(4.0, 4.0), |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, &[]));
+        let got = click(&ctx, pos2(4.0, 4.0), |ink, ui| yes_no(ink, &mut g, Set::Keys, ui, "Quit?", words, Action::Back, &[]));
         assert!(got.iter().all(Option::is_none));
     }
 }

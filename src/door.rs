@@ -20,6 +20,7 @@
 //!   with the door's model. rm02's doors slide along their own width (local x), BT02's shoji
 //!   panels in room 415 along local z, and cl16's blast doors rise straight up.
 
+use crate::level::Level;
 use crate::map::{self, DynamicObjectKind, Map};
 
 /// Bit of a door record's flags that marks an automatic door driven by touchplates
@@ -241,6 +242,75 @@ pub struct Door {
     /// The sound an animated object plays looping at its place from the start of the mission (the
     /// record's fourth sound name, when it is not "NONE"); empty for none, and for every door
     pub loop_sound: String,
+    /// What the level's model and record say of the leaf
+    pub leaf: std::sync::Arc<Leaf>,
+}
+
+/// What the level's model and record say of a door's leaf, read with the door
+#[derive(Clone, Debug, Default)]
+pub struct Leaf {
+    /// The model's faces in the door's own space, with the material of each
+    pub triangles: Vec<([V3; 3], usize)>,
+    /// The box round the model in the door's own space
+    pub bounds: (V3, V3),
+    /// The box round its small fittings (see `knob`)
+    pub knob: Option<(V3, V3)>,
+    pub breaking: Breaking,
+    /// A swinging door whose record's axis points down
+    pub turned_down: bool,
+    /// The keys of a later game's door, which it goes by in place of `Door::motion`; none for Rogue Spear's and
+    /// Black Ops' doors
+    pub track: Option<Track>,
+}
+
+/// The clip of a later game's door: whole poses in the world, at times given as shares of the clip's time
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Track {
+    /// Where the leaf's origin is
+    pub places: Vec<(f32, V3)>,
+    /// How the leaf is turned from the model's own axes: unit quaternions x, y, z, w in the engine's axes
+    pub turns: Vec<(f32, [f32; 4])>,
+    /// The sound it makes coming to rest; empty for none
+    pub rest_sound: String,
+}
+
+/// The two keys round `share` of a track's time, and how far it is from the first to the second; none with no keys.
+/// Before the first key and after the last, that key
+fn around<T: Copy>(keys: &[(f32, T)], share: f32) -> Option<(T, T, f32)> {
+    let next = keys.iter().position(|k| k.0 >= share).unwrap_or(keys.len().checked_sub(1)?);
+    let (a, b) = (keys[next.saturating_sub(1)], keys[next]);
+    let span = b.0 - a.0;
+    Some((a.1, b.1, if span > 0.0 { ((share - a.0) / span).clamp(0.0, 1.0) } else { 1.0 }))
+}
+
+/// The turn `by` of the way from the unit quaternion `a` to `b`, the shorter way round
+fn slerp(a: [f32; 4], mut b: [f32; 4], by: f32) -> [f32; 4] {
+    let mut dot: f32 = a.iter().zip(b).map(|(a, b)| a * b).sum();
+    if dot < 0.0 {
+        (b, dot) = (b.map(|x| -x), -dot);
+    }
+    let angle = dot.min(1.0).acos();
+    let (from, to) = if angle > 1e-4 { (((1.0 - by) * angle).sin() / angle.sin(), (by * angle).sin() / angle.sin()) } else { (1.0 - by, by) };
+    let q: [f32; 4] = std::array::from_fn(|i| a[i] * from + b[i] * to);
+    let size = q.iter().map(|x| x * x).sum::<f32>().sqrt().max(f32::MIN_POSITIVE);
+    q.map(|x| x / size)
+}
+
+impl Track {
+    /// The leaf's axes and origin `share` of the way through the clip; `axes` and `origin` where the clip has no key
+    /// of the kind
+    pub fn pose(&self, share: f32, axes: [V3; 3], origin: V3) -> ([V3; 3], V3) {
+        let origin = around(&self.places, share).map_or(origin, |(a, b, by)| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * by));
+        let axes = around(&self.turns, share).map_or(axes, |(a, b, by)| {
+            let [x, y, z, w] = slerp(a, b, by);
+            [
+                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
+                [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
+                [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
+            ]
+        });
+        (axes, origin)
+    }
 }
 
 impl Door {
@@ -279,8 +349,23 @@ impl Door {
         }
     }
 
+    /// Where the leaf, `open` of the way, has taken a point that is at `p` in the world with the door shut: for what the leaf
+    /// carries and the level lists where it stands, such as a glass door's pane
+    pub fn carry(&self, p: V3, open: f32) -> V3 {
+        let from = [0, 1, 2].map(|k| p[k] - self.origin[k]);
+        let own = self.axes.map(|a| {
+            let size = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+            (from[0] * a[0] + from[1] * a[1] + from[2] * a[2]) / size.max(f32::MIN_POSITIVE)
+        });
+        self.place(own, open)
+    }
+
     /// A point of the door's own space in the world, with the door `open` of the way (0 to 1)
     pub fn place(&self, p: V3, open: f32) -> V3 {
+        if let Some(track) = &self.leaf.track {
+            let ([ax, ay, az], origin) = track.pose(open, self.axes, self.origin);
+            return std::array::from_fn(|i| origin[i] + ax[i] * p[0] + ay[i] * p[1] + az[i] * p[2]);
+        }
         let (mut x, mut y, mut z) = (p[0], p[1], p[2]);
         let mut shift = [0.0; 3];
         match self.motion {
@@ -307,9 +392,21 @@ impl Door {
         std::array::from_fn(|i| self.origin[i] + at[i] + shift[i])
     }
 
+    /// A swinging door turns the other way from now on
+    pub fn turn_back(&mut self) {
+        if let Motion::Swing { angle } = &mut self.motion {
+            *angle = -*angle;
+        }
+    }
+
     /// The point of the door's own space that `place` puts at `p` in the world with the door
     /// `open` of the way: what sticks to the leaf is kept there, and moves with it
     pub fn unplace(&self, p: V3, open: f32) -> V3 {
+        if let Some(track) = &self.leaf.track {
+            let (axes, origin) = track.pose(open, self.axes, self.origin);
+            let from: V3 = std::array::from_fn(|i| p[i] - origin[i]);
+            return axes.map(|a| from[0] * a[0] + from[1] * a[1] + from[2] * a[2]);
+        }
         let shift = match self.motion {
             Motion::Slide { dir, distance } => [dir[0] * distance * open, dir[1] * distance * open, dir[2] * distance * open],
             Motion::Swing { .. } | Motion::Spin { .. } | Motion::Loop { .. } => [0.0; 3],
@@ -357,8 +454,118 @@ pub fn moves_by(animation_type: &str) -> bool {
     AnimType::of(animation_type) != AnimType::None
 }
 
+/// What a leaf is made of, for a hand frag's blast (`Sim::frag_doors`; par+: handling)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafStuff {
+    Metal,
+    Wood,
+}
+
+/// What said so: the surface file's code for the leaf's picture, the picture's name, or neither
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StuffFrom {
+    Code,
+    Name,
+    Neither,
+}
+
+/// The codes of the surface files that are metal, the thin, thick, wet and steel kinds too
+const METAL_CODES: [&str; 5] = ["met", "thn", "thk", "mwt", "ste"];
+
+/// What a leaf whose picture is `picture`, of the surface `code`, is made of: by the code, else by the name where the
+/// surface file gives the picture none; wood where neither says metal or wood
+pub fn leaf_stuff_of(code: Option<u32>, picture: Option<&str>) -> (LeafStuff, StuffFrom) {
+    let is = |name: &str| code.is_some() && code == crate::stp::material(name);
+    if METAL_CODES.iter().any(|c| is(c)) {
+        return (LeafStuff::Metal, StuffFrom::Code);
+    }
+    if is("wod") {
+        return (LeafStuff::Wood, StuffFrom::Code);
+    }
+    match picture.filter(|_| code.is_none()).map(crate::impact::Surface::classify) {
+        Some(crate::impact::Surface::Metal) => (LeafStuff::Metal, StuffFrom::Name),
+        Some(crate::impact::Surface::Wood) => (LeafStuff::Wood, StuffFrom::Name),
+        _ => (LeafStuff::Wood, StuffFrom::Neither),
+    }
+}
+
+/// The material of a leaf's largest faces: the one that covers most of it
+pub fn main_material(leaf: &Leaf) -> Option<usize> {
+    let mut areas: std::collections::BTreeMap<usize, f32> = Default::default();
+    for &([a, b, c], material) in &leaf.triangles {
+        let (u, v): (V3, V3) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        *areas.entry(material).or_default() += n.iter().map(|x| x * x).sum::<f32>().sqrt();
+    }
+    areas.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|m| m.0)
+}
+
 /// Every door in the level
-pub fn doors(level: &Map) -> Vec<Door> {
+pub fn doors(level: &dyn Level) -> Vec<Door> {
+    level.doors()
+}
+
+/// The swinging doors of `doors` whose record's axis points down
+pub fn turned_down(level: &dyn Level) -> Vec<usize> {
+    level.doors().iter().enumerate().filter(|(_, d)| d.leaf.turned_down).map(|(i, _)| i).collect()
+}
+
+/// Puts `door`, its leaf's middle and thickness known, in the portal its shut leaf stands in: its middle near the
+/// opening's. A pair of leaves sharing a doorway is matched by `pair_leaves`, by the opening this gives: the one the
+/// leaf stands in, its middle off the opening's or not. A repeating animation is no doorway's leaf: it fills no
+/// portal, shut or open
+pub(crate) fn doorway(portals: &[map::Portal], door: &mut Door) -> Option<usize> {
+    if door.anim.is_some() {
+        return None;
+    }
+    let center = door.center(0.0);
+    let middle = |p: &map::Portal| {
+        let n = p.coordinates.len().max(1) as f32;
+        [
+            p.coordinates.iter().map(|v| v.x).sum::<f32>() / n,
+            p.coordinates.iter().map(|v| v.y).sum::<f32>() / n,
+            p.coordinates.iter().map(|v| v.z).sum::<f32>() / n,
+        ]
+    };
+    let dist = |c: V3| ((c[0] - center[0]).powi(2) + (c[1] - center[1]).powi(2) + (c[2] - center[2]).powi(2)).sqrt();
+    let nearest = portals.iter().enumerate().map(|(i, p)| (i, dist(middle(p)))).min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((i, _)) = nearest.filter(|&(_, d)| d <= PORTAL_MATCH) {
+        door.portal = Some(i);
+        door.rooms = vec![portals[i].room, portals[i].opposite_room];
+    }
+    portals.iter().enumerate()
+        .filter(|(_, p)| in_opening(&p.coordinates.iter().map(|v| [v.x, v.y, v.z]).collect::<Vec<V3>>(), center))
+        .map(|(i, p)| (i, dist(middle(p))))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+/// A pair of leaves that share a doorway (cl01's balcony doors) each fill half of it, their middles off the
+/// opening's: two or more leaves standing in the same opening are in it. A single leaf in a wide opening is not
+/// taken for its door. `openings` is what `doorway` gave for each.
+pub(crate) fn pair_leaves(portals: &[map::Portal], doors: &mut [Door], openings: &[Option<usize>]) {
+    let unmatched: Vec<Option<usize>> = doors.iter().zip(openings).map(|(d, o)| o.filter(|_| d.portal.is_none())).collect();
+    for k in 0..doors.len() {
+        let Some(i) = unmatched[k] else { continue };
+        if unmatched.iter().filter(|&&o| o == Some(i)).count() >= 2 {
+            doors[k].portal = Some(i);
+            doors[k].rooms = vec![portals[i].room, portals[i].opposite_room];
+        }
+    }
+}
+
+/// What a model's faces and vertices say of a leaf, for a level that keeps the rest itself
+pub(crate) fn model_leaf(object: &map::Object) -> Leaf {
+    read_leaf(object)
+}
+
+/// The middle of a leaf's model and the local axis across its thinnest side
+pub(crate) fn middle_and_thin(leaf: &Leaf) -> (V3, usize) {
+    leaf_center(leaf.bounds)
+}
+
+/// The doors of a `.map`
+pub(crate) fn read_doors(level: &Map) -> Vec<Door> {
     let mut out: Vec<Door> = Vec::new();
     // For each door, the opening its closed leaf stands in, if any
     let mut openings: Vec<Option<usize>> = Vec::new();
@@ -447,52 +654,19 @@ pub fn doors(level: &Map) -> Vec<Door> {
             // An object's loop sound is its record's fourth name; a door's is not played (the open
             // question in the notes)
             loop_sound: if object && !common.sounds[3].is_empty() && !common.sounds[3].eq_ignore_ascii_case("none") { common.sounds[3].clone() } else { String::new() },
+            leaf: Default::default(),
         };
+        let mut leaf = read_leaf(&level.geometries.objects[model_index]);
 
-        // The portal in the doorway is the one the closed leaf stands in: its middle near the
-        // opening's (a pair of leaves sharing a doorway is matched below)
-        (door.center_local, door.thin_axis) = leaf_center(level, &door);
-        let center = door.center(0.0);
-        let middle = |p: &map::Portal| {
-            let n = p.coordinates.len().max(1) as f32;
-            [
-                p.coordinates.iter().map(|v| v.x).sum::<f32>() / n,
-                p.coordinates.iter().map(|v| v.y).sum::<f32>() / n,
-                p.coordinates.iter().map(|v| v.z).sum::<f32>() / n,
-            ]
-        };
-        let dist = |c: V3| ((c[0] - center[0]).powi(2) + (c[1] - center[1]).powi(2) + (c[2] - center[2]).powi(2)).sqrt();
-        let nearest = level.portals.portals.iter().enumerate()
-            .map(|(i, p)| (i, dist(middle(p))))
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        // A repeating animation is no doorway's leaf: it fills no portal, shut or open
-        let repeating = door.anim.is_some();
-        if let Some((i, _)) = nearest.filter(|&(_, d)| d <= PORTAL_MATCH && !repeating) {
-            let p = &level.portals.portals[i];
-            door.portal = Some(i);
-            door.rooms = vec![p.room, p.opposite_room];
-        }
+        (door.center_local, door.thin_axis) = leaf_center(leaf.bounds);
+        let within = doorway(&level.portals.portals, &mut door);
+        leaf.turned_down = matches!(door.motion, Motion::Swing { .. }) && unit[1] < 0.0;
+        leaf.breaking = read_breaking(level, &door, leaf.bounds);
+        door.leaf = std::sync::Arc::new(leaf);
         out.push(door);
-        // The doorway whose opening this leaf stands in, when its middle is off the opening's
-        let within = level.portals.portals.iter().enumerate()
-            .filter(|(_, p)| in_opening(&p.coordinates.iter().map(|v| [v.x, v.y, v.z]).collect::<Vec<V3>>(), center))
-            .map(|(i, p)| (i, dist(middle(p))))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i);
-        openings.push(within.filter(|_| !repeating));
+        openings.push(within);
     }
-    // A pair of leaves that share a doorway (cl01's balcony doors) each fill half of it, their
-    // middles off the opening's: two or more leaves standing in the same opening are in it. A
-    // single leaf in a wide opening is not taken for its door.
-    let unmatched: Vec<Option<usize>> = out.iter().zip(&openings).map(|(d, o)| o.filter(|_| d.portal.is_none())).collect();
-    for k in 0..out.len() {
-        let Some(i) = unmatched[k] else { continue };
-        if unmatched.iter().filter(|&&o| o == Some(i)).count() >= 2 {
-            let p = &level.portals.portals[i];
-            out[k].portal = Some(i);
-            out[k].rooms = vec![p.room, p.opposite_room];
-        }
-    }
+    pair_leaves(&level.portals.portals, &mut out, &openings);
     out
 }
 
@@ -555,7 +729,12 @@ impl Touchplate {
 }
 
 /// Every touchplate in the level, with attachment names resolved to indices in `doors`
-pub fn touchplates(level: &Map, doors: &[Door]) -> Vec<Touchplate> {
+pub fn touchplates(level: &dyn Level, doors: &[Door]) -> Vec<Touchplate> {
+    level.touchplates(doors)
+}
+
+/// The touchplates of a `.map`
+pub(crate) fn read_touchplates(level: &Map, doors: &[Door]) -> Vec<Touchplate> {
     let mut out = Vec::new();
     for d in &level.dynamic_objects.dynamic_objects {
         let DynamicObjectKind::Touchplate { coordinates: c, attachments, .. } = &d.kind else { continue };
@@ -589,8 +768,12 @@ pub fn touchplates(level: &Map, doors: &[Door]) -> Vec<Touchplate> {
 /// The latch of a door: the box, in the door's own space, round the small fittings of its model
 /// (a knob, a handle), which a shotgun blast breaches the door at. The leaf's big panels are not
 /// it. None for a leaf with no such fitting.
-pub fn knob(level: &Map, door: &Door) -> Option<(V3, V3)> {
-    let object = &level.geometries.objects[door.model_index];
+pub fn knob(door: &Door) -> Option<(V3, V3)> {
+    door.leaf.knob
+}
+
+/// `knob` of a leaf's model
+fn read_knob(object: &map::Object) -> Option<(V3, V3)> {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for od in &object.object_datas {
         let (mut glo, mut ghi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -674,8 +857,16 @@ fn in_opening(opening: &[V3], p: V3) -> bool {
 }
 
 /// The box round the leaf's model in the door's own space (least and greatest corners)
-pub fn leaf_box(level: &Map, door: &Door) -> (V3, V3) {
-    let object = &level.geometries.objects[door.model_index];
+pub fn leaf_box(door: &Door) -> (V3, V3) {
+    door.leaf.bounds
+}
+
+/// What a leaf's model says of it
+fn read_leaf(object: &map::Object) -> Leaf {
+    Leaf { triangles: read_triangles(object), bounds: read_bounds(object), knob: read_knob(object), ..Leaf::default() }
+}
+
+fn read_bounds(object: &map::Object) -> (V3, V3) {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for v in &object.vertices {
         for (a, x) in [v.x, v.y, v.z].into_iter().enumerate() {
@@ -708,15 +899,17 @@ pub fn in_front_of_leaf(door: &Door, open: f32, leaf: (V3, V3), eye: V3, p: V3) 
 
 /// The middle of the leaf, in the door's own space, and the local axis across its thinnest side
 /// (ours: taken as the leaf's thickness, see `Door::thin_axis`)
-fn leaf_center(level: &Map, door: &Door) -> (V3, usize) {
-    let (lo, hi) = leaf_box(level, door);
+fn leaf_center((lo, hi): (V3, V3)) -> (V3, usize) {
     let thin = (0..3).min_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap_or(2);
     ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0], thin)
 }
 
 /// The door leaf as triangles in the door's own space, with the MAP material of each
-pub fn leaf_triangles(level: &Map, door: &Door) -> Vec<([V3; 3], usize)> {
-    let object = &level.geometries.objects[door.model_index];
+pub fn leaf_triangles(door: &Door) -> Vec<([V3; 3], usize)> {
+    door.leaf.triangles.clone()
+}
+
+fn read_triangles(object: &map::Object) -> Vec<([V3; 3], usize)> {
     let mut out = Vec::new();
     for od in &object.object_datas {
         for &(i0, i1, i2) in &od.faces.face_indices {
@@ -796,14 +989,14 @@ pub fn covers(leaf: &[[V3; 3]], opening: &[V3], slack: f32) -> bool {
 
 /// For each portal, whether the doors in it, shut, cover its opening. A portal with no door in
 /// it counts as covered.
-pub fn covered_portals(level: &Map, doors: &[Door]) -> Vec<bool> {
-    let mut leaves: Vec<Vec<[V3; 3]>> = vec![Vec::new(); level.portals.portals.len()];
+pub fn covered_portals(level: &dyn Level, doors: &[Door]) -> Vec<bool> {
+    let mut leaves: Vec<Vec<[V3; 3]>> = vec![Vec::new(); level.portals().len()];
     for d in doors {
         if let Some(p) = d.portal {
-            leaves[p].extend(leaf_triangles(level, d).into_iter().map(|(t, _)| t.map(|v| d.place(v, 0.0))));
+            leaves[p].extend(leaf_triangles(d).into_iter().map(|(t, _)| t.map(|v| d.place(v, 0.0))));
         }
     }
-    level.portals.portals.iter().zip(leaves).map(|(portal, leaf)| {
+    level.portals().iter().zip(leaves).map(|(portal, leaf)| {
         let opening: Vec<V3> = portal.coordinates.iter().map(|v| [v.x, v.y, v.z]).collect();
         leaf.is_empty() || covers(&leaf, &opening, COVER_SLACK)
     }).collect()
@@ -860,6 +1053,69 @@ pub fn crack_amount(door: &Door) -> f32 {
     }
 }
 
+/// What a door takes before it gives, by its record's toughness word. A door is never weaker than
+/// heavy, so light and medium ones count as heavy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Toughness {
+    #[default]
+    Heavy,
+    ExtraHeavy,
+    /// Any other word: kicked open, never destroyed
+    Indestructible,
+}
+
+impl Toughness {
+    pub fn of(word: &str) -> Toughness {
+        match word {
+            "light" | "medium" | "heavy" => Toughness::Heavy,
+            "extraheavy" => Toughness::ExtraHeavy,
+            _ => Toughness::Indestructible,
+        }
+    }
+
+    /// The door's own points, which only blasts take, and its lock's, which bullets take too
+    pub fn points(self) -> (i32, i32) {
+        match self {
+            Toughness::Heavy => (70, 60),
+            Toughness::ExtraHeavy | Toughness::Indestructible => (150, 100),
+        }
+    }
+}
+
+/// What a door's record says of it being broken
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Breaking {
+    pub toughness: Toughness,
+    /// The models of the pieces it throws, in the record's order; none for a door that only vanishes
+    pub debris: Vec<String>,
+    /// The least and most a piece's model is scaled
+    pub scale: (f32, f32),
+    /// The sound a bullet striking the leaf makes; empty for none
+    pub hit_sound: String,
+    /// Half the leaf's thinnest side
+    pub half_thin: f32,
+}
+
+/// `door`'s breaking, from its record; the default (a heavy door with no pieces) for a door with none
+pub fn breaking(door: &Door) -> Breaking {
+    door.leaf.breaking.clone()
+}
+
+fn read_breaking(level: &Map, door: &Door, (lo, hi): (V3, V3)) -> Breaking {
+    let found = level.dynamic_objects.dynamic_objects.iter().find_map(|d| match &d.kind {
+        DynamicObjectKind::RepeatableTouchplate { common, attachments, unknown2, .. } if d.section_name == door.name => Some((common, attachments, unknown2)),
+        _ => None,
+    });
+    let Some((common, attachments, unknown2)) = found else { return Breaking::default() };
+    Breaking {
+        toughness: Toughness::of(&common.destruction_category),
+        debris: attachments.clone(),
+        scale: (unknown2[0], unknown2[1]),
+        hit_sound: Some(common.sounds[0].clone()).filter(|s| !s.eq_ignore_ascii_case("none")).unwrap_or_default(),
+        half_thin: (hi[door.thin_axis] - lo[door.thin_axis]) / 2.0,
+    }
+}
+
 /// How open a door is, and which way it is going
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DoorState {
@@ -881,6 +1137,14 @@ pub struct DoorState {
     /// gone (none: not yet counting)
     pub blocked: bool,
     pub wait: Option<f32>,
+    /// The seconds a leaf that was just pressed still takes no other press (`Sim::double_doors`)
+    pub busy: f32,
+    /// The leaf is destroyed: there is no leaf any more, and its doorway stays open
+    pub gone: bool,
+    /// Opening or closing at twice its speed, until it gets there
+    pub fast: bool,
+    /// The door's points and its lock's, once a hit has taken from them
+    pub points: Option<(i32, i32)>,
 }
 
 /// A man's body to a door's leaf: a vertical cylinder of this radius and this height above his
@@ -891,6 +1155,42 @@ pub const ACTOR_HEIGHT: f32 = 158.0;
 pub const BLOCK_ARC: f32 = 1.570796;
 /// How long a leaf waits, after the man who held it is gone, before it moves on
 pub const BLOCK_WAIT: f32 = 0.4;
+/// How long a leaf that was pressed takes no other press
+pub const BUSY_SECONDS: f32 = 1.0;
+/// A turning leaf turned this far or farther, in radians, is held by no one
+pub const HELD_UNDER: f32 = 0.523333;
+/// The way a turning leaf's middle moves is taken over this share of a second of its turning
+pub const WAY_SECONDS: f32 = 0.025;
+/// How far a leaf's model box is grown on every side when leaves are linked
+pub const LINK_MARGIN: f32 = 5.0;
+/// How long a later game's moving leaf waits on a man it would touch before it turns round (its own rule)
+pub const LATER_BLOCK_SECONDS: f32 = 5.0;
+
+/// Whether the model boxes of two leaves, as they stand shut and grown by `LINK_MARGIN`, overlap as turned boxes
+/// (touching counts)
+pub fn leaves_overlap(a: &Door, b: &Door) -> bool {
+    let sub = |p: V3, q: V3| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let dot = |p: V3, q: V3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let cross = |p: V3, q: V3| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+    // A box as its middle and its three half sides in the world
+    let turned_box = |d: &Door| {
+        let (lo, hi) = d.leaf.bounds;
+        let mid: V3 = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
+        let middle = d.place(mid, 0.0);
+        let half: [V3; 3] = std::array::from_fn(|k| {
+            let mut p = mid;
+            p[k] = hi[k] + LINK_MARGIN;
+            sub(d.place(p, 0.0), middle)
+        });
+        (middle, half)
+    };
+    let ((ca, ha), (cb, hb)) = (turned_box(a), turned_box(b));
+    let across = ha.iter().flat_map(|&p| hb.iter().map(move |&q| cross(p, q)));
+    ha.iter().chain(&hb).copied().chain(across).all(|n| {
+        let reach: f32 = ha.iter().chain(&hb).map(|&h| dot(h, n).abs()).sum();
+        dot(sub(ca, cb), n).abs() <= reach
+    })
+}
 
 impl DoorState {
     /// Where the door is moving to: its aim, else all the way open or shut
@@ -919,8 +1219,13 @@ impl DoorState {
         if self.open == target {
             return false;
         }
-        let step = dt / door.seconds.max(0.05);
+        // A later game's clip is played in its own time, however short
+        let seconds = if door.leaf.track.is_some() { door.seconds.max(f32::MIN_POSITIVE) } else { door.seconds.max(0.05) };
+        let step = dt / seconds * if self.fast { 2.0 } else { 1.0 };
         self.open = if target > self.open { (self.open + step).min(target) } else { (self.open - step).max(target) };
+        if self.open == target {
+            self.fast = false;
+        }
         true
     }
 
@@ -1028,6 +1333,16 @@ impl DoorState {
         self.open < 1.0 && self.target() < 1.0
     }
 
+    /// Whether it has come to rest where it was aimed, part open: it counts as opening and moves no further
+    pub fn resting_ajar(&self) -> bool {
+        self.aim.is_some_and(|a| self.open == a && a > 0.0 && a < 1.0)
+    }
+
+    /// Whether it is on its way open, or open: not one that rests part open
+    pub fn heading_open(&self) -> bool {
+        self.opening && !self.resting_ajar()
+    }
+
     /// Fully closed: nothing can pass or be seen through
     pub fn closed(&self) -> bool {
         self.open <= 0.0 && !self.opening
@@ -1037,6 +1352,31 @@ impl DoorState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // k02's double door between rooms 114 and 117: with its records' axes kept both leaves open to the same side of the
+    // doorway, as a pair does; taken as if both pointed up, one of them opens to the other side
+    #[test]
+    fn on_k02_both_leaves_of_a_double_door_open_to_the_same_side() {
+        let path = std::path::Path::new("data/map/k02/k02.map");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let level = map::read(path).expect("k02 loads");
+        let (mut all, down) = (doors(&level), turned_down(&level));
+        let at = |all: &[Door], name: &str| all.iter().position(|d| d.name.eq_ignore_ascii_case(name)).expect("the leaf is there");
+        let (a, b) = (at(&all, "114_doorknob"), at(&all, "114_doorknob01"));
+        // How far the open leaf's middle is from the doorway, along its normal, by the shut leaf's face
+        let n = all[a].normal();
+        let side = |d: &Door| { let (o, c) = (d.center(1.0), d.center(0.0)); (o[0] - c[0]) * n[0] + (o[2] - c[2]) * n[2] };
+        assert!(side(&all[a]) * side(&all[b]) < 0.0, "{} {}", side(&all[a]), side(&all[b]));
+        assert!(down.contains(&a) != down.contains(&b), "one of the two axes points down");
+        for i in &down {
+            all[*i].turn_back();
+        }
+        assert!(side(&all[a]) * side(&all[b]) > 0.0, "{} {}", side(&all[a]), side(&all[b]));
+        assert_eq!(down.len(), 59, "k02's doors with their axis down");
+    }
     use std::path::Path;
 
     fn load(path: &str) -> Option<Map> {
@@ -1056,6 +1396,7 @@ mod tests {
             open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2,
             ray_body: RayBody::None, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false,
             anim: Some(Anim { repeat, speed, amount, object, at_start }), loop_sound: String::new(),
+            leaf: Default::default(),
         }
     }
 
@@ -1360,6 +1701,7 @@ mod tests {
         let door = |axes: [V3; 3], motion: Motion| Door {
             name: "d".into(), model: "d".into(), model_index: 0, origin: [0.0; 3], axes, motion, seconds: 0.5,
             open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         };
         let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         // Hinge on Y, the leaf along z: it faces along x
@@ -1414,7 +1756,7 @@ mod tests {
         // A leaf 100 wide (x), 200 high (y), 4 thick (z) round the plane z = 0, shut, axes as the world's
         let door = Door { name: String::new(), model: String::new(), model_index: 0, origin: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 100.0 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(),
-            portal: None, rooms: vec![], center_local: [50.0, 100.0, 0.0], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new() };
+            portal: None, rooms: vec![], center_local: [50.0, 100.0, 0.0], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(), leaf: Default::default() };
         let leaf = ([0.0, 0.0, -2.0], [100.0, 200.0, 2.0]);
         let eye = [50.0, 160.0, -300.0];
         // A puff on the near face, and one halfway to the eye: in front
@@ -1434,7 +1776,7 @@ mod tests {
     fn a_shut_door_seen_through_does_not_block_drawing() {
         assert_eq!(blocked_for_drawing(&[true, true, true], &[true, true, false], &[false, true, true]), [true, false, false]);
         let door = |portal: Option<usize>| Door { name: String::new(), model: String::new(), model_index: 0, origin: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            motion: Motion::Swing { angle: 1.0 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new() };
+            motion: Motion::Swing { angle: 1.0 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(), leaf: Default::default() };
         // A pair in portal 1, one leaf seen through; an opaque door in portal 0; one in no portal
         let doors = [door(Some(1)), door(Some(1)), door(Some(0)), door(None)];
         assert_eq!(see_through_portals(3, &doors, &[false, true, false, true]), [false, true, false]);
@@ -1477,6 +1819,7 @@ mod tests {
             axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Swing { angle: std::f32::consts::FRAC_PI_2 },
             seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         };
         // Closed, the free end (120 along z) is where it says
         assert_eq!(door.place([0.0, 0.0, 120.0], 0.0), [100.0, 0.0, 320.0]);
@@ -1495,6 +1838,7 @@ mod tests {
         let swing = |axes| Door {
             name: "d".into(), model: "d".into(), model_index: 0, origin: [100.0, 5.0, 200.0], axes,
             motion: Motion::Swing { angle: 1.7 }, seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         };
         let upright = swing([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
         let on_its_side = swing([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]);
@@ -1518,6 +1862,7 @@ mod tests {
             axes: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Swing { angle: -std::f32::consts::FRAC_PI_2 },
             seconds: 0.5, open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         };
         assert_eq!(door.hinge(), 0);
         // The free end stays at the hinge's height and the hinge stays put
@@ -1603,6 +1948,7 @@ mod tests {
             axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Swing { angle: 1.0 }, seconds: 0.5,
             open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         };
         let mut s = DoorState { open: 0.0, opening: true, ..DoorState::default() };
         assert!(s.advance(&door, 0.25) && (s.open - 0.5).abs() < 1e-6);
@@ -1621,6 +1967,7 @@ mod tests {
             axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Swing { angle }, seconds: 0.5,
             open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: 2, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         }
     }
 
@@ -1824,7 +2171,7 @@ mod tests {
             let across = moved[0] * n[0] + moved[1] * n[1] + moved[2] * n[2];
             assert!(across.abs() < 0.01, "{name} leaves its wall by {across}");
             // The face is across the leaf's thinnest side (12.5 units)
-            let leaf: Vec<V3> = leaf_triangles(&map, d).into_iter().flat_map(|(t, _)| t).map(|p| d.place(p, 0.0)).collect();
+            let leaf: Vec<V3> = leaf_triangles(d).into_iter().flat_map(|(t, _)| t).map(|p| d.place(p, 0.0)).collect();
             let depth = leaf.iter().map(|p| p[0] * n[0] + p[1] * n[1] + p[2] * n[2]).fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
             assert!(depth.1 - depth.0 < 13.0, "{name} is {} thick along {n:?}", depth.1 - depth.0);
         }
@@ -1837,6 +2184,7 @@ mod tests {
             name: "d".into(), model: "d".into(), model_index: 0, origin: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             motion: Motion::Slide { dir, distance: 100.0 }, seconds: 0.5,
             open_sound: String::new(), close_sound: String::new(), portal: None, rooms: vec![], center_local: [0.0; 3], thin_axis: thin, ray_body: RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         };
         // Laid along x (thin along z), sliding along x, like rm02's: it faces along z and runs along x
         assert_eq!(door(2, [1.0, 0.0, 0.0]).normal(), [0.0, 0.0, 1.0]);
@@ -1934,7 +2282,7 @@ mod tests {
             let Ok(cxp) = crate::cxp::TextureProperties::load() else { continue };
             let texture = |m: usize| level.materials.materials.get(m).map(|m| m.filename.clone()).unwrap_or_default();
             for d in doors(&level) {
-                let faces = leaf_triangles(&level, &d);
+                let faces = leaf_triangles(&d);
                 let mut materials: Vec<usize> = faces.iter().map(|(_, m)| *m).collect();
                 materials.sort();
                 materials.dedup();

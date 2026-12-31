@@ -32,6 +32,7 @@ fn usage(problem: &str) -> ! {
     eprintln!("       rrbot --connect HOST:PORT --fight [--skill easy|normal|hard] [--seconds N, 0 for as long as the server runs] [--trace]");
     eprintln!("             [--side blue|gold]   (the side to ask for in a team game)");
     eprintln!("             [--name NAME]        (the name to ask for; BOT, numbered, without one)");
+    eprintln!("             [--party N --place N] (a seat of a split-screen hunt)");
     eprintln!("             [--behavior legacy|navigate] [--bot-seed N]");
     eprintln!("             [--sim-latency MS] [--sim-jitter MS] [--sim-loss PERCENT] [--quiet]");
     std::process::exit(if problem.is_empty() { 0 } else { 2 });
@@ -44,6 +45,8 @@ fn main() {
     let mut side = None;
     let mut behavior = Behavior::Navigate;
     let mut bot_seed = None;
+    // Its place in a split-screen party: the game's seat it takes
+    let (mut party, mut place) = (None, 0u8);
     // Bots are "BOT", and the server numbers them: "BOT 2", "BOT 3"
     let mut name = "BOT".to_string();
     let mut it = std::env::args().skip(1);
@@ -55,6 +58,8 @@ fn main() {
             "--name" => name = value("--name"),
             "--behavior" => behavior = Behavior::named(&value("--behavior")).unwrap_or_else(|| usage("--behavior expects legacy or navigate")),
             "--bot-seed" => bot_seed = Some(value("--bot-seed").parse::<u64>().unwrap_or_else(|_| usage("--bot-seed expects an integer"))),
+            "--party" => party = Some(value("--party").parse::<u32>().unwrap_or_else(|_| usage("--party expects a number"))),
+            "--place" => place = value("--place").parse().unwrap_or_else(|_| usage("--place expects a number")),
             "--keys" => keys = value("--keys").to_ascii_uppercase(),
             "--seconds" => {
                 seconds = value("--seconds").parse().unwrap_or_else(|_| usage("--seconds expects a number"));
@@ -91,6 +96,10 @@ fn main() {
     let mut client = Client::new(to_server, token, build);
     client.ask_side(side);
     client.set_name(&name);
+    if let Some(party) = party {
+        client.come_with(rogue_reborn::net::proto::PartyPlace { party, place });
+        client.set_couch();
+    }
 
     // Join: ask until the server says yes or no
     let start = Instant::now();

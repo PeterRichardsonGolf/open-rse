@@ -564,7 +564,7 @@ mod tests {
             let points: Vec<V3> = grid.points().map(|(_, at, _)| at).collect();
             let mut rng = Lcg(0x5eed ^ name.len() as u64);
             // Some doorways shut, the same for both
-            let shut: Vec<bool> = (0..sim.level.portals.portals.len()).map(|_| rng.next() % 3 == 0).collect();
+            let shut: Vec<bool> = (0..sim.level.portals().len()).map(|_| rng.next() % 3 == 0).collect();
             let requests: Vec<PathRequest> = (0..30).map(|k| {
                 let (a, b) = (points[rng.next() as usize % points.len()], points[rng.next() as usize % points.len()]);
                 PathRequest { id: 0, from: a, to: b, by: k }
@@ -613,7 +613,7 @@ mod tests {
             let mesh = NavMesh::with_probes(&grid, &sim);
             let points: Vec<V3> = grid.points().map(|(_, at, _)| at).collect();
             let mut rng = Lcg(0x600 ^ name.len() as u64);
-            let shut: Vec<bool> = (0..sim.level.portals.portals.len()).map(|_| rng.next() % 3 == 0).collect();
+            let shut: Vec<bool> = (0..sim.level.portals().len()).map(|_| rng.next() % 3 == 0).collect();
             let mut feet = || {
                 let p = points[rng.next() as usize % points.len()];
                 let off = (rng.next() % 3) as f32 * 9.7;
@@ -980,8 +980,8 @@ mod tests {
             println!("{name}: 3000 lines: {clear} clear, {ruled} ruled out by the rooms, {} wrongly; rooms {:.1} us a line, ray {:.1} us",
                 wrong.len(), rooms_time.as_secs_f64() * 1e6 / 3000.0, ray_time.as_secs_f64() * 1e6 / 3000.0);
             // Each room by number, with whether it is open to the sky
-            let open = |n: u32| (0..sim.level.rooms.rooms.len()).find(|&i| sim.visibility.number_of(i) == Some(n))
-                .map(|i| sim.level.rooms.rooms[i].flash_space == crate::map::FlashSpace::Open);
+            let open = |n: u32| (0..sim.level.rooms().rooms.len()).find(|&i| sim.visibility.number_of(i) == Some(n))
+                .map(|i| sim.level.rooms().rooms[i].flash_space == crate::map::FlashSpace::Open);
             for &(a, b) in wrong.iter().take(10) {
                 let (from, to) = (sim.visibility.rooms_holding(&sim.level, a, None), sim.visibility.rooms_holding(&sim.level, b, None));
                 let reached = sim.visibility.rooms_along(&from, &[], a, b, &[]);

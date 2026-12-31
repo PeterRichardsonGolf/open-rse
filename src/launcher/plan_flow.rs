@@ -9,6 +9,7 @@ use eframe::egui;
 use super::focus::{Action, Dir};
 use super::ops_gear::OpsGear;
 use super::plan_pick::{Kind, PlanEntry};
+use crate::plan::orders::PlanDoc;
 use crate::plan::Plan;
 
 /// What the plan list is asked to do by a key or a button
@@ -48,13 +49,17 @@ impl PlanFlow {
 
     /// The list for the mission and difficulty `key`: built by `build` when `key` is not the one held, or when the
     /// plan folders changed (`mark_stale`), in which case the choice stays on the same file when it is still there.
-    /// Another mission takes the pick and the men it brought off the roster; the player's own roster stays
-    pub fn refresh(&mut self, key: &str, build: impl FnOnce() -> Vec<PlanEntry>, og: Option<&mut OpsGear>) {
+    /// The same mission at another difficulty keeps the choice the same way. Another mission takes the pick and the men it
+    /// brought off the roster; the player's own roster stays. The name of the choice when its file is no longer listed for
+    /// the same mission
+    pub fn refresh(&mut self, key: &str, build: impl FnOnce() -> Vec<PlanEntry>, og: Option<&mut OpsGear>) -> Option<String> {
         let same = self.key.as_deref() == Some(key);
         if same && !self.stale {
-            return;
+            return None;
         }
-        let chosen = (same && self.pick > 0).then(|| self.list.get(self.pick).and_then(|e| e.path.clone())).flatten();
+        let mission = |k: &str| k.rsplit_once('/').map_or(k.to_string(), |(m, _)| m.to_string());
+        let same_mission = self.key.as_deref().map(mission) == Some(mission(key));
+        let chosen = (same_mission && self.pick > 0).then(|| self.list.get(self.pick).and_then(|e| Some((e.name.clone(), e.path.clone()?)))).flatten();
         // The ring stays on its file too: a press read with the new list acts on the plan the ring was shown on
         // (the ring on the mission's own plan, the first row, stays there)
         let ringed = same.then(|| self.list.get(self.cursor).map(|e| e.path.clone())).flatten();
@@ -68,17 +73,36 @@ impl PlanFlow {
         } else {
             Vec::new()
         };
+        // Start fresh is no file: it is kept while the mission is the same
+        let fresh = same_mission.then(|| self.list.get(self.pick).filter(|e| e.kind == Kind::Fresh).cloned()).flatten();
         self.list = build();
         self.generation += 1;
         self.key = Some(key.to_string());
         self.stale = false;
-        let kept = chosen.and_then(|p| self.list.iter().position(|e| e.path.as_ref() == Some(&p)));
-        match kept {
+        let mut kept = chosen.as_ref().and_then(|(_, p)| self.list.iter().position(|e| e.path.as_ref() == Some(p)));
+        if let Some(fresh) = fresh {
+            self.list.push(fresh);
+            kept = Some(self.list.len() - 1);
+        }
+        let mut dropped = chosen.filter(|_| kept.is_none()).map(|(name, _)| name);
+        // A mission or difficulty come to anew: the player's own changes are chosen when there are any
+        let draft = self.list.iter().position(|e| e.kind == Kind::Draft).filter(|_| !same);
+        let mut og = og;
+        match kept.filter(|_| draft.is_none()) {
             Some(at) => self.pick = at,
             None => {
                 self.pick = 0;
-                if let Some(og) = og {
+                if let Some(og) = og.as_deref_mut() {
                     og.leave_pick_roster();
+                }
+            }
+        }
+        if let Some(at) = draft {
+            (self.pick, dropped) = (at, None);
+            // The squad built here stays; an empty roster takes the plan's men
+            if let (Some(og), Ok(plan)) = (og, &self.list[at].plan) {
+                if og.members() == 0 {
+                    og.load_roster(plan.members.clone());
                 }
             }
         }
@@ -89,6 +113,7 @@ impl PlanFlow {
             Some(None) if self.cursor == 0 => 0,
             _ => self.pick,
         };
+        dropped
     }
 
     /// The plan folders may have changed (the game ran, or the window came back): look again at the next `refresh`
@@ -97,25 +122,55 @@ impl PlanFlow {
         self.generation += 1;
     }
 
-    /// Chooses row `at`: its men go on the roster (not again when it is already the choice: the player's changes stay)
-    pub fn select(&mut self, at: usize, og: &mut OpsGear) -> Result<(), String> {
+    /// The draft's row put in the list and chosen: an edit was made
+    pub fn choose_draft(&mut self, entry: PlanEntry) {
+        let had = self.list.iter().any(|e| e.kind == Kind::Draft);
+        let at = put_draft(&mut self.list, entry);
+        if !had && self.cursor >= at {
+            self.cursor += 1;
+        }
+        (self.pick, self.cursor) = (at, at);
+    }
+
+    /// Chooses row `at`: its men go on the roster (when it is already the choice, only on an empty one: the player's changes
+    /// stay). Whether anything changed
+    pub fn select(&mut self, at: usize, og: &mut OpsGear) -> Result<bool, String> {
         let entry = self.list.get(at).ok_or_else(|| "No such plan".to_string())?;
         if let Err(why) = &entry.plan {
             if !entry.usable() {
                 return Err(format!("{} cannot be used: {why}", entry.name));
             }
         }
-        if at == self.pick {
-            return Ok(());
+        // The mission's own plan with no men has none to put on an empty roster
+        let none = entry.kind == Kind::Default && entry.plan.as_ref().map_or(true, |p| p.members.is_empty());
+        if at == self.pick && (none || og.members() > 0) {
+            return Ok(false);
         }
+        self.take(at, og)
+    }
+
+    /// `select` whether or not row `at` is already the choice
+    pub fn take(&mut self, at: usize, og: &mut OpsGear) -> Result<bool, String> {
+        let entry = self.list.get(at).ok_or_else(|| "No such plan".to_string())?;
         match (&entry.kind, &entry.plan) {
-            (Kind::Default, _) => og.drop_pick_roster(),
+            (Kind::Default, Ok(plan)) if !plan.members.is_empty() => og.load_roster(plan.members.clone()),
+            (Kind::Default | Kind::Fresh, _) => og.drop_pick_roster(),
+            // Its routes and orders are the player's; the squad stays as it is
+            (Kind::Draft, Ok(_)) if og.members() > 0 => {}
             (_, Ok(plan)) => og.load_roster(plan.members.clone()),
             (_, Err(why)) => return Err(why.clone()),
         }
         self.pick = at;
         self.cursor = at;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Start fresh chosen: the empty `plan` is the choice, the men a plan brought leave
+    pub fn start_fresh(&mut self, plan: Plan, og: &mut OpsGear) {
+        self.list.retain(|e| e.kind != Kind::Fresh);
+        self.list.push(PlanEntry { kind: Kind::Fresh, name: "Start fresh".to_string(), path: None, modified: None, plan: Ok(plan) });
+        og.drop_pick_roster();
+        (self.pick, self.cursor) = (self.list.len() - 1, self.list.len() - 1);
     }
 
     /// Which teams the plan PLAY will use can start: the chosen plan's, else the mission's own; None while no list is
@@ -154,6 +209,27 @@ impl PlanFlow {
         super::launch_plan::squad_for_free(picked, default, &members, size, level, &words, free)
     }
 
+    /// The PLAN tab's plan `doc` with the squad on it, as PLAY hands it to the game
+    pub fn squad_doc(&self, doc: &PlanDoc, og: Option<&OpsGear>, free: Option<&[crate::mission::Zone]>) -> Result<PlanDoc, String> {
+        // No squad screens built yet: the plan's own men
+        let Some(og) = og else { return Ok(doc.clone()) };
+        let members = og.plan_members();
+        let words = |team: usize| og.no_start_words(team);
+        let plan = super::launch_plan::squad_for_free(Some(doc.plain_plan()), || None, &members, og.team_size, og.level_cap(), &words, free)?;
+        let mut out = doc.clone();
+        if let Some(plan) = plan {
+            out.base = plan;
+        }
+        Ok(out)
+    }
+
+    /// `squad_doc` for the game's planning, which takes a team the plan has no start for
+    pub fn planning_doc(&self, doc: &PlanDoc, og: &OpsGear, free: Option<&[crate::mission::Zone]>) -> Result<PlanDoc, String> {
+        let mut out = doc.clone();
+        out.base = super::launch_plan::with_base_for_planning(doc.plain_plan(), &og.plan_members(), og.team_size, og.level_cap(), free)?;
+        Ok(out)
+    }
+
     /// Does what the list was asked; a word for the player when something did not go
     pub fn apply(&mut self, nav: Nav, og: &mut OpsGear) -> Option<String> {
         match nav {
@@ -164,6 +240,21 @@ impl PlanFlow {
             }
             Nav::Pick => self.select(self.cursor, og).err(),
             Nav::Leave => None,
+        }
+    }
+}
+
+/// Puts the draft's row in `list`, after the mission's own plan, over the one already there; where it is
+pub fn put_draft(list: &mut Vec<PlanEntry>, entry: PlanEntry) -> usize {
+    match list.iter().position(|e| e.kind == Kind::Draft) {
+        Some(at) => {
+            list[at] = entry;
+            at
+        }
+        None => {
+            let at = list.len().min(1);
+            list.insert(at, entry);
+            at
         }
     }
 }
@@ -254,6 +345,18 @@ mod tests {
     }
 
     #[test]
+    fn a_free_start_given_to_a_team_with_an_empty_route_is_kept() {
+        let (_d, mut og) = bare(&[("A", "ASSAULT")]);
+        let mut base = plan(&[man("One", 0, 0)], "MoveTo 0 0 0 0");
+        base.teams.push(Team { number: 1, ..Default::default() });
+        og.load_roster(vec![man("One", 0, 0), man("Two", 1, 0)]);
+        let doc = PlanDoc::from_plan(base);
+        let zone = crate::mission::Zone::new([0.0, 0.0, 0.0], [100.0, 0.0, 100.0]);
+        let out = PlanFlow::default().squad_doc(&doc, Some(&og), Some(&[zone])).unwrap();
+        assert!(!out.plain_plan().teams.iter().find(|t| t.number == 1).unwrap().starts.is_empty(), "Red starts somewhere");
+    }
+
+    #[test]
     fn the_teams_play_can_start_are_the_chosen_plans() {
         let (_d, mut og) = bare(&[("A", "ASSAULT")]);
         let mut f = PlanFlow::default();
@@ -296,13 +399,30 @@ mod tests {
     }
 
     #[test]
-    fn another_mission_or_difficulty_drops_the_pick_and_the_men_it_brought() {
+    fn another_mission_drops_the_pick_and_the_men_it_brought() {
         let (_d, mut og) = bare(&[("A", "ASSAULT")]);
         let mut f = flow_on(&mut og);
         f.select(1, &mut og).unwrap();
-        f.refresh("M/Hard", list, Some(&mut og));
+        f.refresh("N/Medium", list, Some(&mut og));
         assert_eq!(f.pick, 0);
         assert_eq!(og.members(), 0, "the unedited pick roster left with the pick");
+    }
+
+    #[test]
+    fn another_difficulty_keeps_the_pick_while_its_file_is_listed() {
+        let (_d, mut og) = bare(&[("A", "ASSAULT")]);
+        let mut f = flow_on(&mut og);
+        f.select(1, &mut og).unwrap();
+        let other = || {
+            let mut l = list();
+            l.insert(1, entry(Kind::Saved, "newer", "newer.pln", Ok(plan(&[man("N", 0, 0)], "r"))));
+            l
+        };
+        f.refresh("M/Hard", other, Some(&mut og));
+        assert_eq!(f.list[f.pick].name, "mine");
+        assert_eq!((f.cursor, og.members()), (f.pick, 2), "its men stay with it");
+        f.refresh("M/Easy", || list().into_iter().take(1).collect(), Some(&mut og));
+        assert_eq!((f.pick, og.members()), (0, 0), "no such file at this difficulty: the choice and its men go");
     }
 
     #[test]
@@ -322,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn choosing_the_mission_default_takes_the_picks_men_off_and_choosing_the_same_row_again_keeps_the_edits() {
+    fn choosing_the_mission_default_puts_its_men_on_and_choosing_the_same_row_again_keeps_the_edits() {
         let (_d, mut og) = bare(&[("A", "ASSAULT")]);
         let mut f = flow_on(&mut og);
         f.select(1, &mut og).unwrap();
@@ -331,12 +451,12 @@ mod tests {
         assert_eq!(og.members(), 1, "the same row again does not reload the men");
         f.select(0, &mut og).unwrap();
         assert_eq!(f.pick, 0);
-        assert_eq!(og.members(), 1, "an edited roster is the player's and stays");
+        assert_eq!(og.plan_members()[0].name, "Own", "its own men (the launcher asks first over an edited roster)");
         let (_d2, mut og2) = bare(&[("A", "ASSAULT")]);
         let mut f2 = flow_on(&mut og2);
         f2.select(1, &mut og2).unwrap();
         f2.select(0, &mut og2).unwrap();
-        assert_eq!(og2.members(), 0, "an unedited pick roster goes with the pick");
+        assert_eq!(og2.plan_members()[0].name, "Own", "the default's man replaces the pick's");
     }
 
     #[test]
@@ -471,5 +591,22 @@ mod tests {
         f.refresh("M/Medium", || again, Some(&mut og));
         assert_eq!(f.list[f.pick].name, "mine");
         assert_eq!(f.cursor, 0, "the ring left the mission's own plan");
+    }
+
+    #[test]
+    fn play_hands_over_the_tabs_routes_and_orders_with_the_squad() {
+        let plan = crate::plan::parse("a.map\nA\nA.THT\n0\nA.THT\n\n1\n\n0\n1\n1 2 3 0\nBeginPlan\nMoveTo 1 2 3 0\nEndPlan\n").unwrap();
+        let mut doc = PlanDoc::from_plan(plan);
+        doc.edit(0, |p| {
+            p[0].at = [8.0, 2.0, 3.0];
+            p[0].orders.push(crate::plan::orders::Kept::Unknown { raw: "{\"kind\":\"dance\"}".into(), must: false });
+        });
+        let (_d, mut og) = bare(&[("A", "ASSAULT")]);
+        og.load_roster(vec![man("One", 0, 0), man("Two", 0, 1)]);
+        let got = PlanFlow::default().squad_doc(&doc, Some(&og), None).unwrap();
+        assert_eq!(got.routes, doc.routes);
+        assert_eq!(got.base.members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+        assert!(got.plain_plan().teams[0].steps.iter().any(|l| l.starts_with("MoveTo 8 ")), "{:?}", got.plain_plan().teams[0].steps);
+        assert_eq!(PlanFlow::default().squad_doc(&doc, None, None).unwrap(), doc, "no squad screens: the plan as it is");
     }
 }

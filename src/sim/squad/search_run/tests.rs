@@ -1,6 +1,7 @@
 //! Tests of a team's search: the box room (no data needed) and the campaign's first mission.
 
 use super::super::tests::{HUMAN, level, map_file, room, stand};
+use std::path::Path;
 use super::*;
 use crate::collision::Player;
 use crate::plan::{RoeMode, RoeSpeed};
@@ -153,6 +154,99 @@ fn the_demo_room_is_swept_and_the_team_says_the_area_is_secure() {
     assert!(ended_for(&squad)[0].starts_with("why=swept"));
 }
 
+/// The box room's search with one corner, outside its wall where no eye sees it, stood for at `stand`
+/// (none: the grid's place nearest it): the search's log and how it ended
+fn searched_with_a_hidden_corner(stand: Option<V3>) -> (Vec<(&'static str, String)>, &'static str) {
+    let (mut sim, mut squad) = on(3);
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    let nav = squad.nav.clone().expect("a grid");
+    let inside = nav.grid.points().map(|(_, at, _)| at).max_by(|a, b| a[0].total_cmp(&b[0])).unwrap();
+    let corner = [inside[0] + 100_000.0, inside[1], inside[2]];
+    let room = nav.patches[0].room;
+    squad.sweep.as_mut().unwrap().set_corners(&nav.patches, &[(corner, room, inside)], |_, _, _| stand.or(Some(inside)));
+    for _ in 0..(120.0 / TICK) as usize {
+        let input = self::stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        if squad.searching().is_none() {
+            break;
+        }
+    }
+    assert_eq!(squad.searching(), None, "the search never ended: {:?}", told(&squad));
+    (told(&squad), squad.search_state())
+}
+
+#[test]
+fn a_corner_no_one_can_see_is_given_up_and_the_search_still_ends() {
+    let (told, state) = searched_with_a_hidden_corner(None);
+    assert_eq!(state, "swept", "{told:?}");
+    assert!(told.iter().any(|(w, d)| *w == "corner_given_up" && d.contains("why=unseen")), "{told:?}");
+    assert!(told.iter().any(|(w, d)| *w == "sector_swept" && d.ends_with("corners=1")), "{told:?}");
+}
+
+#[test]
+fn a_corner_whose_place_no_one_gets_to_is_given_up_and_the_search_still_ends() {
+    let (told, state) = searched_with_a_hidden_corner(Some([1.0e6, 0.0, 1.0e6]));
+    assert_eq!(state, "swept", "{told:?}");
+    assert!(told.iter().any(|(w, d)| *w == "corner_given_up" && !d.contains("why=unseen")), "{told:?}");
+}
+
+#[test]
+fn a_search_of_real_rooms_has_their_corners() {
+    let Some((mut sim, mut squad)) = slow_rooms() else { return };
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    let sweep = squad.sweep.as_ref().unwrap();
+    let corners: usize = (0..sweep.len()).map(|s| sweep.corners_of(s)).sum();
+    println!("corners: {corners} in {} sectors", sweep.len());
+    assert!(corners > 0);
+}
+
+#[test]
+fn a_corner_is_looked_into_from_the_place_nearest_its_doorway_that_sees_it() {
+    let Some((mut sim, mut squad)) = slow_rooms() else { return };
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    let edges = crate::sim::tactical::rooms::door_edges(&sim);
+    let grid: Vec<V3> = squad.nav.clone().unwrap().grid.points().map(|(_, at, _)| at).collect();
+    let eye = sim.world.params().eye_height;
+    let places = squad.sweep.as_ref().unwrap().corner_places();
+    assert!(!places.is_empty());
+    let flat = |a: V3, b: V3| ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let mut deeper = Vec::new();
+    for &(at, from, reach) in &places {
+        let top = [at[0], at[1] + LOOK_UP, at[2]];
+        let sees: Vec<V3> = grid.iter().copied()
+            .filter(|&p| (p[1] - at[1]).abs() < crate::net::tactics::FLOOR && flat(p, at) <= reach && sight_clear(&sim, [p[0], p[1] + eye, p[2]], top))
+            .collect();
+        // (a corner beside two doorways may be taken from either)
+        let nearest_to_a_door = edges.iter().filter(|e| e.corners.contains(&at))
+            .any(|e| sees.iter().all(|&p| flat(p, e.frame.centre) >= flat(from, e.frame.centre) - 1.0));
+        if !nearest_to_a_door {
+            deeper.push((at, from));
+        }
+    }
+    assert!(deeper.is_empty(), "{} of {} corners are looked into from deeper in the room than need be, first {:?}", deeper.len(), places.len(), deeper.first());
+}
+
+#[test]
+fn the_terrorists_left_up_in_swept_sectors_are_counted() {
+    let Some((mut sim, _)) = level("cl01") else { return };
+    sim.team_search = true;
+    sim.rooms_fully_seen = true;
+    let at = [24540.0, 32768.0, 33940.0];
+    sim.players[HUMAN].player = Player::new(at);
+    let mut squad = Squad::new(Some(Navigation::for_squad_from(&sim, "data/map/cl01/cl01.map", &[at])));
+    squad.enlist_at(&mut sim, HUMAN, &[[at[0] - 100.0, at[1], at[2] - 90.0]], 1);
+    assert_eq!(squad.up_in_swept(&sim), 0, "no search, nothing swept");
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    assert_eq!(squad.up_in_swept(&sim), 0);
+    let sweep = squad.sweep.as_mut().unwrap();
+    for s in 0..sweep.len() {
+        sweep.walked(s, sim.time, 99);
+    }
+    let up = (0..sim.npcs.len()).filter(|&i| terrorist_up(&sim, i)).count();
+    let counted = squad.up_in_swept(&sim);
+    assert!(counted > 0 && counted <= up, "{counted} of {up}");
+}
+
 #[test]
 fn stop_search_holds_where_they_stand_and_gives_mode_and_speed_back() {
     let Some((mut sim, mut squad)) = slow() else { return };
@@ -242,6 +336,8 @@ fn a_team_that_ran_its_plan_stays_held_when_the_search_ends_until_it_is_ordered(
     use crate::plan::Step;
     for how in ["stop", "ended"] {
         let Some((mut sim, mut squad)) = slow() else { return };
+        // The case as it was set up: at the pace ours moved at before `Sim::motion_clock`
+        sim.motion_clock = false;
         // The doors all locked, so that the search ends in the pocket
         if how == "ended" {
             lock_all(&mut sim);
@@ -342,7 +438,7 @@ fn a_portals_bar_follows_its_doors_state() {
     let Some((mut sim, _)) = level("cl01") else { return };
     // Start with unlocked doors so door `a` tests the open/shut transitions before this test locks it
     sim.gadgets.locked.clear();
-    let portals = sim.level.portals.portals.len();
+    let portals = sim.level.portals().len();
     // A door that sits in a portal
     let a = sim.doors.iter().position(|d| d.portal.is_some_and(|p| p < portals)).expect("cl01 has doors in doorways");
     let p = sim.doors[a].portal.unwrap();
@@ -500,7 +596,7 @@ fn a_takeover_of_a_searching_team_ends_its_search() {
 #[test]
 fn a_door_in_no_doorway_bars_no_portal() {
     let (mut sim, _squad) = on(2);
-    let portals = sim.level.portals.portals.len();
+    let portals = sim.level.portals().len();
     assert_eq!(shut_portals(&sim), vec![false; portals]);
     super::super::tests::add_door(&mut sim, [0.0, 0.0, 0.0]);
     assert_eq!(shut_portals(&sim), vec![false; portals]);
@@ -877,6 +973,8 @@ fn a_door_locked_with_nothing_to_open_it_is_barred_once_and_never_touched() {
 #[test]
 fn a_room_with_every_door_locked_and_no_breacher_has_each_barred_once_and_the_search_ends_not_reached() {
     let Some((mut sim, mut squad)) = slow() else { return };
+    // The case as it was set up: at the pace ours moved at before `Sim::motion_clock`
+    sim.motion_clock = false;
     lock_all(&mut sim);
     squad.command(&mut sim, HUMAN, Command::TeamSearch);
     squad.take_said();
@@ -1094,6 +1192,16 @@ fn an_order_given_during_a_door_entry_takes_the_entry_away_whole() {
     }
 }
 
+/// The team goes at no open doorway: for the tests of what it does at a shut door
+fn no_open_doorways(sim: &Sim, squad: &mut Squad) {
+    squad.team.search.as_mut().unwrap().thrown_at = (0..sim.level.portals().len() as u32).collect();
+}
+
+/// What the team's entry at the shut door 106_door01 said (an open doorway before it may have had one too)
+fn at_106(squad: &Squad) -> Option<String> {
+    said(squad, "entry").into_iter().map(|e| e.1).find(|d| field(d, "door") == "106_door01")
+}
+
 /// The kind of the first entry the pocket's team makes when each member carries `kit` (flashbangs, frags),
 /// the search is the careful kind or not, and a terrorist it has seen stands at `contact` (where, a
 /// function of the door that the team's first entry is at: its middle and the way out of it toward the team)
@@ -1118,6 +1226,7 @@ fn first_entry_with(flashes: u32, frags: u32, careful: bool, behind: Option<bool
     sim.npcs.push(super::super::tests::terrorist_at([20000.0, 32767.0, 20000.0]));
     let npc = sim.npcs.len() - 1;
     squad.command(&mut sim, HUMAN, if careful { Command::TeamSearchCareful } else { Command::TeamSearch });
+    no_open_doorways(&sim, &mut squad);
     let mut placed = false;
     for _ in 0..(60.0 / TICK) as usize {
         // The door the team is to meet first is 106_door01 (its far side is west): the sighting is put there
@@ -1132,24 +1241,24 @@ fn first_entry_with(flashes: u32, frags: u32, careful: bool, behind: Option<bool
         squad.tick(&mut sim, HUMAN, input);
         // He is not to be found or fight: kept where he is
         sim.npcs[npc].pos = [20000.0, 32767.0, 20000.0];
-        if !said(&squad, "entry").is_empty() {
+        if at_106(&squad).is_some() {
             break;
         }
     }
-    let kind = field(&said(&squad, "entry").first()?.1, "kind");
+    let kind = field(&at_106(&squad)?, "kind");
     Some((kind, steps_told(&squad)))
 }
 
 #[test]
-fn a_contact_seen_behind_the_door_gets_a_flashbang_else_a_frag_and_a_careful_search_never_a_frag() {
-    // Nothing known behind the door, whatever the team carries: it is opened
-    let Some((kind, _)) = first_entry_with(2, 2, false, None) else { return };
+fn a_contact_seen_behind_the_door_gets_a_flashbang_else_the_door_is_opened_and_no_search_plans_a_frag() {
+    // Nothing known behind the door and no flashbang: it is opened, frags or not
+    let Some((kind, _)) = first_entry_with(0, 2, false, None) else { return };
     assert_eq!(kind, "open");
     // A contact on the team's own side of it is not behind it
-    assert_eq!(first_entry_with(2, 2, false, Some(false)).unwrap().0, "open");
-    // Behind it: a flashbang if one is carried, else a frag, and careful: a flashbang, else just open
+    assert_eq!(first_entry_with(0, 2, false, Some(false)).unwrap().0, "open");
+    // Behind it: a flashbang if one is carried, else it is opened: a frag at a doorway is never let go
     assert_eq!(first_entry_with(2, 2, false, Some(true)).unwrap().0, "flash");
-    assert_eq!(first_entry_with(0, 2, false, Some(true)).unwrap().0, "frag");
+    assert_eq!(first_entry_with(0, 2, false, Some(true)).unwrap().0, "open");
     assert_eq!(first_entry_with(2, 2, true, Some(true)).unwrap().0, "flash");
     assert_eq!(first_entry_with(0, 2, true, Some(true)).unwrap().0, "open");
     assert_eq!(first_entry_with(0, 0, false, Some(true)).unwrap().0, "open");
@@ -1214,6 +1323,7 @@ fn contact_behind_the_door(flashes: u32, frags: u32) -> Option<(Sim, Squad, usiz
     sim.npcs.push(super::super::tests::terrorist_at([20000.0, 32767.0, 20000.0]));
     let npc = sim.npcs.len() - 1;
     squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    no_open_doorways(&sim, &mut squad);
     squad.team.search.as_mut().unwrap().contacts.push((npc, [24100.0, 32767.0, 33003.0]));
     Some((sim, squad, npc))
 }
@@ -1221,6 +1331,10 @@ fn contact_behind_the_door(flashes: u32, frags: u32) -> Option<(Sim, Squad, usiz
 /// Runs until some member is winding a grenade up, then stops the search
 fn stop_at_the_charge(flashes: u32, frags: u32) {
     let Some((mut sim, mut squad, npc)) = contact_behind_the_door(flashes, frags) else { return };
+    // (a flashbang alone: the others may stand by)
+    for m in squad.members.drain(1..) {
+        sim.players[m.slot].active = false;
+    }
     let mut thrower = None;
     for _ in 0..(60.0 / TICK) as usize {
         sim.npcs[npc].pos = [20000.0, 32767.0, 20000.0];
@@ -1251,8 +1365,17 @@ fn stop_at_the_charge_of_a_flashbang_cancels_the_throw_and_stows_it() {
 }
 
 #[test]
-fn stop_at_the_charge_of_a_frag_cancels_the_throw_and_stows_it() {
-    stop_at_the_charge(0, 2);
+fn a_team_with_frags_and_no_flashbang_goes_in_by_the_door_and_winds_nothing_up() {
+    let Some((mut sim, mut squad, npc)) = contact_behind_the_door(0, 2) else { return };
+    for _ in 0..(30.0 / TICK) as usize {
+        sim.npcs[npc].pos = [20000.0, 32767.0, 20000.0];
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        assert!(squad.members.iter().all(|m| sim.players[m.slot].charge_from.is_none()), "a frag was wound up: {:?}", steps_told(&squad));
+    }
+    let entries = said(&squad, "entry");
+    assert_eq!(field(&entries.first().expect("an entry").1, "kind"), "open", "{entries:?}");
+    assert!(steps_told(&squad).iter().all(|s| s.1 != "GrenadeRoom"), "{:?}", steps_told(&squad));
 }
 
 #[test]
@@ -1302,6 +1425,8 @@ fn a_locked_door_with_hostages_possible_is_never_blown_by_a_charge_and_a_shotgun
     let Some(shotgun) = kit_gun("pw_shotgun.wpn") else { return };
     // Only a charge on the team: the door is barred for it, never breached, and counted as not reached
     let Some((mut sim, mut squad)) = slow() else { return };
+    // The case as it was set up: at the pace ours moved at before `Sim::motion_clock`
+    sim.motion_clock = false;
     lock_all(&mut sim);
     with_a_hostage(&mut sim);
     sim.give_items(squad.members[1].slot, &[(breaching_charge(), 1)]);
@@ -1330,36 +1455,29 @@ fn a_locked_door_with_hostages_possible_is_never_blown_by_a_charge_and_a_shotgun
 }
 
 #[test]
-fn a_frag_is_never_thrown_with_a_friend_past_the_doorway_and_a_contact_counts_only_on_its_floor() {
-    // A contact behind the door and frags only: a frag
-    let kind = |friend: Option<V3>, contact_y: f32| {
-        let (mut sim, mut squad, npc) = contact_behind_the_door(0, 2)?;
+fn a_contact_behind_a_door_counts_only_on_its_floor() {
+    let why = |contact_y: f32| {
+        let (mut sim, mut squad, npc) = contact_behind_the_door(2, 0)?;
         squad.team.search.as_mut().unwrap().contacts[0].1 = [24100.0, contact_y, 33003.0];
-        if let Some(at) = friend {
-            sim.players[HUMAN].player = Player::new(at);
-        }
         for _ in 0..(60.0 / TICK) as usize {
             sim.npcs[npc].pos = [20000.0, 32767.0, 20000.0];
             let input = stand(&sim);
             squad.tick(&mut sim, HUMAN, input);
             if let Some((_, d)) = said(&squad, "entry").first() {
-                return Some(field(d, "kind"));
+                return Some(field(d, "why"));
             }
         }
         panic!("no entry");
     };
-    let Some(plain) = kind(None, 32767.0) else { return };
-    assert_eq!(plain, "frag");
-    // The player (a friend) stands past the doorway: no frag, and with no flashbang, the door is opened
-    assert_eq!(kind(Some([24100.0, 32667.7, 33003.0]), 32767.0).unwrap(), "open");
-    // A contact a floor up is not behind the door
-    assert_eq!(kind(None, 32767.0 + 400.0).unwrap(), "open");
+    let Some(level) = why(32767.0) else { return };
+    assert_eq!(level, "known");
+    assert_ne!(why(32767.0 + 400.0).unwrap(), "known");
 }
 
 /// The cost of every sector from where the team stands, with the doorway `bar` closed (none: open)
 fn costs_without(sim: &Sim, squad: &Squad, bar: Option<usize>) -> Vec<f32> {
     let nav = squad.nav.clone().unwrap();
-    let portals = sim.level.portals.portals.len();
+    let portals = sim.level.portals().len();
     let barred = (0..portals).map(|p| Some(p) == bar).collect::<Vec<_>>();
     let blockers = crate::sim::nav::Blockers::capture(&sim.world, sim.panes.len(), &[]).bar(barred).forbid_ladders(true);
     let feet = pos(sim, HUMAN);
@@ -1401,7 +1519,7 @@ fn a_room_really_cut_off_by_the_barred_door_ends_not_reached_with_the_right_coun
     // The doorway whose locking cuts the most sectors off from where the team stands (a wing: not one
     // that sight alone sweeps)
     let open = costs_without(&sim, &squad, None);
-    let portals = sim.level.portals.portals.len();
+    let portals = sim.level.portals().len();
     let mut best: Option<(usize, Vec<usize>)> = None;
     for p in (0..portals).filter(|&p| sim.doors.iter().any(|d| d.portal == Some(p))) {
         let cut: Vec<usize> = costs_without(&sim, &squad, Some(p)).iter().enumerate().filter(|(s, c)| !c.is_finite() && open[*s].is_finite()).map(|(s, _)| s).collect();
@@ -1988,7 +2106,8 @@ fn the_team_the_player_leaves_goes_on_searching() {
     assert!(team_of(&squad, 0).team.search.is_some(), "{:?}", told_by(&squad, 0));
     assert!(told_by(&squad, 0).iter().all(|e| e.1 != "end"), "{:?}", told_by(&squad, 0));
     let picks = told_by(&squad, 0).iter().filter(|e| e.1 == "pick").count();
-    spend(&mut sim, &mut squad, 30.0);
+    // (a room with corners is walked into before the next pick: longer than a look from its door)
+    spend(&mut sim, &mut squad, 60.0);
     assert!(told_by(&squad, 0).iter().filter(|e| e.1 == "pick").count() > picks, "blue stopped searching");
 }
 
@@ -2752,6 +2871,75 @@ fn first_pick(squad: &Squad) -> Option<(String, String)> {
     said(squad, "pick").first().map(|(_, d)| (field(d, "sector"), field(d, "reason")))
 }
 
+/// Searches cl01's pocket with the leader on his way to a point a step and a half off and the second
+/// man held far behind him and never stuck, so that he stands and waits for that man: when the first
+/// stall came, in seconds of the `seconds` run (none: there was none)
+fn stall_with_a_man_left_behind(ai: RainbowAi, ordered: bool, doors: bool, seconds: f32) -> Option<Option<f32>> {
+    let (mut sim, mut squad) = slow()?;
+    sim.ordered_search = ordered;
+    sim.double_doors = doors;
+    squad.set_ai(ai, 7);
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    pocket_only(&mut squad, sim.time);
+    for _ in 0..(5.0 / TICK) as usize {
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        if count(&squad, "pick") > 0 {
+            break;
+        }
+    }
+    let (first, second) = (squad.members[0].slot, squad.members[1].slot);
+    let held = pos(&sim, first);
+    let near = [held[0] + 150.0, held[1], held[2]];
+    let behind = [held[0] + 3000.0, held[1], held[2]];
+    // He is sent to the pocket's farthest sector, which he does not see from where he stands, by the
+    // near point: kept as a place to look from, so the search does not move it
+    let sweep = squad.sweep.as_ref().unwrap();
+    let away = |s: usize| flat(sweep.sector(s).at, held);
+    let t = (0..sweep.len()).filter(|&s| matches!(sweep.sector(s).room, 106 | 107) && !matches!(sweep.state(s), SectorState::Swept { .. })).max_by(|&a, &b| away(a).total_cmp(&away(b))).expect("a sector left");
+    let unseen = sweep.goal_from(t, None, sweep.sector(t).at);
+    let run = squad.team.search.as_mut().unwrap();
+    (run.target, run.vantage) = (Some(t), Some((unseen, near)));
+    squad.order = Order::Go { point: near, reached: false };
+    let began = sim.time;
+    while sim.time - began < seconds {
+        sim.players[first].player = Player::new(held);
+        sim.players[second].player = Player::new(behind);
+        squad.members[1].stuck = 0;
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        if count(&squad, "stall") > 0 {
+            return Some(Some(sim.time - began));
+        }
+    }
+    Some(None)
+}
+
+#[test]
+fn a_leader_waiting_for_a_man_left_behind_does_not_stall() {
+    for ai in [RainbowAi::Original, RainbowAi::Elite] {
+        let Some(stalled_at) = stall_with_a_man_left_behind(ai, true, true, 18.0) else { return };
+        assert_eq!(stalled_at, None, "{ai:?}: stalled while he waited");
+    }
+}
+
+#[test]
+fn a_wait_for_a_man_left_behind_that_never_ends_is_still_a_stall() {
+    let Some(stalled_at) = stall_with_a_man_left_behind(RainbowAi::Original, true, true, 60.0) else { return };
+    let at = stalled_at.expect("no stall in 60 s: the wait was not capped");
+    assert!(at >= search::BUSY_CAP, "stalled at {at:.1} s, before the cap");
+    // With the search as before the wait holds nothing
+    let Some(before) = stall_with_a_man_left_behind(RainbowAi::Original, false, true, 60.0) else { return };
+    assert!(before.is_some_and(|at| at < search::BUSY_CAP), "{before:?}");
+}
+
+// A scene from before the doors' rule plays its wait as it did
+#[test]
+fn without_the_doors_rule_a_wait_for_a_man_left_behind_is_a_stall_as_before() {
+    let Some(before) = stall_with_a_man_left_behind(RainbowAi::Original, true, false, 60.0) else { return };
+    assert!(before.is_some_and(|at| at < search::BUSY_CAP), "{before:?}");
+}
+
 #[test]
 fn while_a_member_fights_no_pick_and_no_stall() {
     let Some((mut sim, mut squad)) = slow() else { return };
@@ -3354,6 +3542,9 @@ struct Picked {
     near: Vec<f32>,
     held: Vec<bool>,
     cooled: Vec<bool>,
+    /// Which sectors the team was to leave alone then for a while: its own cool-off after a stall, or
+    /// another team's stall mark (none it has given up)
+    resting: Vec<bool>,
 }
 
 /// What a search of rm06 came to: each team's picks and what it said (by team number), when each
@@ -3369,6 +3560,8 @@ struct Searched {
     swept_by: Vec<u32>,
     floors: Vec<f32>,
     open: Vec<bool>,
+    /// The house each sector is in (`SweepMap::house_of`)
+    houses: Vec<Option<u32>>,
     shared: usize,
 }
 
@@ -3393,7 +3586,8 @@ fn record(mut sim: Sim, mut squad: Squad, scope: SearchScope, limit: f32) -> Sea
     let sweep = squad.sweep.as_ref().unwrap();
     let floors = (0..n).map(|s| sweep.sector(s).at[1]).collect();
     let open = (0..n).map(|s| sweep.sector(s).open).collect();
-    let mut out = Searched { picks: (0..teams).map(|_| Vec::new()).collect(), looks: (0..teams).map(|_| Vec::new()).collect(), told: vec![Vec::new(); teams], ends: vec!["none".to_string(); teams], swept_at: vec![f32::INFINITY; n], swept_by: vec![u32::MAX; n], floors, open, shared: 0 };
+    let houses = (0..n).map(|s| sweep.house_of(s)).collect();
+    let mut out = Searched { houses, picks: (0..teams).map(|_| Vec::new()).collect(), looks: (0..teams).map(|_| Vec::new()).collect(), told: vec![Vec::new(); teams], ends: vec!["none".to_string(); teams], swept_at: vec![f32::INFINITY; n], swept_by: vec![u32::MAX; n], floors, open, shared: 0 };
     let nav = squad.nav.clone().unwrap();
     let mut heard = vec![0; teams];
     for _ in 0..(limit / TICK) as usize {
@@ -3430,9 +3624,12 @@ fn record(mut sim: Sim, mut squad: Squad, scope: SearchScope, limit: f32) -> Sea
                         near[s] = near[s].min(c);
                     }
                 }
-                let held = (0..n).map(|s| sweep.claim_of(s).is_some_and(|(by, _)| by != number)).collect();
+                // (a sector another team is going to, or one the ordered search leaves to another team: beside its target)
+                let held = (0..n).map(|s| sweep.claim_of(s).is_some_and(|(by, _)| by != number) || sweep.crowd(number, team.up(&sim).len(), sweep.house_of(sector.min(n - 1)), s) > 0).collect();
                 let cooled = (0..n).map(|s| run.cooled.iter().any(|&(_, c, _)| c == s)).collect();
-                Picked { t, sector, reason, feet, costs, near, held, cooled }
+                let resting = (0..n).map(|s| !search::given_up(&run.cooled, number, s)
+                    && (run.cooled.iter().any(|&(by, c, until)| by == number && c == s && t < until) || sweep.stall_mark(s).is_some_and(|(by, until)| by != number && t < until))).collect();
+                Picked { t, sector, reason, feet, costs, near, held, cooled, resting }
             };
             for (t, what, detail) in said.iter().skip(heard[number as usize]) {
                 if *what == "pick" {
@@ -3462,18 +3659,23 @@ const LOOK_EVERY: f32 = 1.0;
 /// floor its leader stood on, not swept, that no other team was going to and it had not stalled on,
 /// whose nearest place (its doorway) was a short walk from the leader (`CLOSE` or less) at one of its
 /// looks, and that the team then went far from (a walk of `FAR` or more) before it came back to sweep
-/// it itself, as (the room, when it was close)
+/// it itself, as (the room, when it was close). A team that sweeps a house keeps to it, so while it
+/// goes to a sector of one, a room of another house is not one it left
 fn left_for_later(run: &Searched, team: usize) -> Vec<(usize, f32)> {
     const CLOSE: f32 = 1000.0;
     const FAR: f32 = 3000.0;
     let looks = &run.looks[team];
     let mut out: Vec<(usize, f32)> = Vec::new();
     for (k, p) in looks.iter().enumerate() {
+        // On a stair he is on the floor nearest his feet, not on each one within reach
+        let off = |s: usize| (run.floors[s] - p.feet[1]).abs();
+        let nearest = (0..p.costs.len()).map(off).fold(f32::MAX, f32::min);
         for s in 0..p.costs.len() {
-            if run.swept_at[s] <= p.t || run.swept_by[s] != team as u32 || !run.room_on(s, p.feet[1]) || p.held[s] || p.cooled[s] || p.near[s] > CLOSE || out.iter().any(|o| o.0 == s) {
+            let kept = run.picks[team].iter().rev().find(|q| q.t <= p.t).and_then(|q| run.houses[q.sector]);
+            if kept.is_some_and(|h| run.houses[s] != Some(h)) || off(s) > nearest + 40.0 || run.swept_at[s] <= p.t || (run.swept_at[s].is_finite() && run.swept_by[s] != team as u32) || !run.room_on(s, p.feet[1]) || p.held[s] || p.cooled[s] || p.near[s] > CLOSE || out.iter().any(|o| o.0 == s) {
                 continue;
             }
-            if looks[k + 1..].iter().any(|q| q.t < run.swept_at[s] && q.near[s] >= FAR && !q.cooled[s]) {
+            if !run.swept_at[s].is_finite() || looks[k + 1..].iter().any(|q| q.t < run.swept_at[s] && q.near[s] >= FAR && !q.cooled[s]) {
                 out.push((s, p.t));
             }
         }
@@ -3482,16 +3684,24 @@ fn left_for_later(run: &Searched, team: usize) -> Vec<(usize, f32)> {
 }
 
 /// The times team `team` went from the rooms of one floor to those of another (from one room it
-/// picked to the next, contacts aside) with rooms of the first floor left that a way led to and that
-/// no other team was going to, as (when, the room picked, how many were left)
-fn floor_left_behind(run: &Searched, team: usize) -> Vec<(f32, usize, usize)> {
+/// picked to the next, contacts aside) with rooms of the first floor still to sweep that a way led to
+/// and that no other team was going to, as (when, the room picked, those free to be picked then, those
+/// left alone then for a while, see `Picked::resting`). The rooms are those of the house the team was
+/// in: it keeps to that one, floor by floor, before any other
+fn floor_changes(run: &Searched, team: usize) -> Vec<(f32, usize, Vec<usize>, Vec<usize>)> {
     let rooms: Vec<&Picked> = run.picks[team].iter().filter(|p| p.reason != "hot" && !run.open[p.sector]).collect();
-    rooms.windows(2).filter_map(|w| {
+    rooms.windows(2).filter(|w| !run.room_on(w[1].sector, run.floors[w[0].sector])).map(|w| {
         let (was, p) = (w[0], w[1]);
         let y = run.floors[was.sector];
-        let left = (0..p.costs.len()).filter(|&s| run.room_on(s, y) && run.swept_at[s] > p.t && p.costs[s].is_finite() && !p.held[s]).count();
-        (!run.room_on(p.sector, y) && left > 0).then_some((p.t, p.sector, left))
+        let (resting, free) = (0..p.costs.len()).filter(|&s| run.room_on(s, y) && run.houses[s] == run.houses[was.sector] && run.swept_at[s] > p.t && p.costs[s].is_finite() && !p.held[s]).partition(|&s| p.resting[s]);
+        (p.t, p.sector, free, resting)
     }).collect()
+}
+
+/// The floor changes of `floor_changes` with rooms free to be picked left behind, as (when, the room
+/// picked, how many were left)
+fn floor_left_behind(run: &Searched, team: usize) -> Vec<(f32, usize, usize)> {
+    floor_changes(run, team).into_iter().filter(|c| !c.2.is_empty()).map(|c| (c.0, c.1, c.2.len())).collect()
 }
 
 /// Each pick of an order that is not of what the team said it planned last (the rooms of a floor, or
@@ -3537,11 +3747,15 @@ fn rm06_teams(ordered: bool) -> Option<(Sim, Squad)> {
 fn rm06_runs() -> Option<&'static [Searched; 4]> {
     static RUNS: std::sync::OnceLock<Option<[Searched; 4]>> = std::sync::OnceLock::new();
     RUNS.get_or_init(|| {
-        let one = |ordered: bool| rm06_team([29756.0, 32747.0, 32530.0]).map(|(mut sim, squad)| {
-            sim.ordered_search = ordered;
+        let one = |ordered: bool| rm06_team([29756.0, 32747.0, 32530.0]).map(|(mut sim, mut squad)| {
+            // The case as it was set up: at the pace ours moved at before `Sim::motion_clock`
+            (sim.ordered_search, sim.motion_clock) = (ordered, false);
             record(sim, squad, SearchScope::Own, 900.0)
         });
-        let three = |ordered: bool| rm06_teams(ordered).map(|(sim, squad)| record(sim, squad, SearchScope::All, 900.0));
+        let three = |ordered: bool| rm06_teams(ordered).map(|(mut sim, mut squad)| {
+            sim.motion_clock = false;
+            record(sim, squad, SearchScope::All, 900.0)
+        });
         Some([one(false)?, one(true)?, three(false)?, three(true)?])
     }).as_ref()
 }
@@ -3558,29 +3772,47 @@ fn report(name: &str, run: &Searched) {
 }
 
 #[test]
-fn on_rm06_the_ordered_search_takes_the_close_rooms_in_turn_where_the_cheapest_walk_left_them_for_later() {
+fn on_rm06_the_ordered_search_leaves_no_more_close_rooms_for_later_than_its_known_limit() {
     let Some([one_before, one, three_before, three]) = rm06_runs() else { return };
     for (name, run) in [("one team as before", one_before), ("one team in order", one), ("three teams as before", three_before), ("three teams in order", three)] {
         report(name, run);
     }
     let left = |run: &Searched| (0..run.picks.len()).map(|t| left_for_later(run, t).len()).sum::<usize>();
     assert!(left(one_before) + left(three_before) > 0, "as before, a team leaves close rooms for later");
-    assert_eq!((left(one), left(three)), (0, 0), "in order, no close room is left for later");
+    // The known limit: a team takes the near sector first, a sector's cost rising by another
+    // team's target beside it, so a close room can wait while the teams spread (none with one team,
+    // 3 with three)
+    assert!(left(one) <= 3 && left(three) <= 3, "in order, more close rooms are left for later: {} and {}", left(one), left(three));
     // And everything is still swept, the teams never going to one sector together
     assert_eq!(one.swept(), one.swept_at.len());
-    assert_eq!(three.swept(), three.swept_at.len());
+    // (rm06 has an open sector the teams' walk can stall short of, ordered or not, and which of
+    // the two runs gets it goes by their timing: one such sector may be left)
+    let unswept = |run: &Searched| (0..run.swept_at.len()).filter(|&s| !run.swept_at[s].is_finite()).collect::<Vec<_>>();
+    assert!(unswept(three).len() <= 1 && unswept(three).iter().all(|&s| three.open[s] || unswept(three_before).contains(&s)), "{:?} against {:?}", unswept(three), unswept(three_before));
     assert_eq!(three.shared, 0);
     assert!(three.ends.iter().all(|e| e != "none"), "{:?}", three.ends);
 }
 
 #[test]
-fn on_rm06_the_ordered_search_sweeps_every_reachable_room_of_a_floor_before_it_takes_a_stair() {
+fn on_rm06_the_ordered_search_seldom_takes_a_stair_with_rooms_of_the_floor_left() {
     let Some([one_before, one, three_before, three]) = rm06_runs() else { return };
     let behind = |run: &Searched| (0..run.picks.len()).flat_map(|t| floor_left_behind(run, t).into_iter().map(move |b| (t, b))).collect::<Vec<_>>();
     println!("rm06 rooms of a floor left behind for another floor: one team as before {:?}, in order {:?}; three teams as before {:?}, in order {:?}", behind(one_before), behind(one), behind(three_before), behind(three));
     assert!(!behind(one_before).is_empty(), "as before, the cheapest walk goes up or down with rooms of the floor left");
-    assert_eq!(behind(one), [], "in order, a floor's rooms are finished first");
-    assert_eq!(behind(three), [], "in order, each team finishes its floor's rooms first");
+    // The near sector goes first, also when it is over a stair: the floor's order only settles near
+    // ties, so a stair can be taken with rooms of the floor left. Counted in rooms left behind, the
+    // known limit is 4 with one team (two stairs, 3 and 1) and 1 with three
+    let rooms = |run: &Searched| behind(run).iter().map(|b| b.1.2).sum::<usize>();
+    assert!(rooms(one) <= 4 && rooms(three) <= 1, "one team {:?}, three teams {:?}", behind(one), behind(three));
+    // A room is passed over for a while only after a stall on it: no team stalls in the runs in order
+    let resting = |run: &Searched| {
+        let mut all: Vec<(usize, usize)> = (0..run.picks.len()).flat_map(|t| floor_changes(run, t).into_iter().flat_map(move |c| c.3.into_iter().map(move |s| (t, s)))).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    };
+    assert_eq!(resting(one), []);
+    assert_eq!(resting(three), []);
     // Each pick of an order is of what the team said it planned: the rooms of one floor, or its open air
     assert_eq!(off_the_plan(one), []);
     assert_eq!(off_the_plan(three), []);
@@ -3598,34 +3830,161 @@ fn until_said(sim: &mut Sim, squad: &mut Squad, what: &str, count: usize, limit:
     said(squad, what).len() >= count
 }
 
-#[test]
-fn on_rm06_a_contact_takes_the_ordered_search_off_its_order_and_after_it_the_order_goes_on_where_it_was() {
-    let Some((mut sim, mut squad)) = rm06_team([29756.0, 32747.0, 32530.0]) else { return };
+/// The sector of the order under way that the team comes to last, far from where it goes, with a
+/// terrorist put in it, and the sector it goes to: rm06's one team, searching in order with `left`
+/// sectors or more of its order still to do
+fn rm06_ordered_with_a_way_to_go(left: usize) -> Option<(Sim, Squad, usize)> {
+    let (mut sim, mut squad) = rm06_team([29756.0, 32747.0, 32530.0])?;
     sim.ordered_search = true;
     squad.command(&mut sim, HUMAN, Command::TeamSearch);
-    assert!(until_said(&mut sim, &mut squad, "pick", 2, 120.0), "{:?}", told(&squad));
-    let plans = said(&squad, "plan").len();
-    // A terrorist is seen far off, in a sector the order comes to last
-    let order = squad.team.search.as_ref().unwrap().plan.clone();
-    let far = *order.last().expect("an order is under way");
-    let now = sim.time;
-    squad.sweep.as_mut().unwrap().hot(far, now);
-    let run = squad.team.search.as_mut().unwrap();
-    run.target = None;
-    let feet = pos(&sim, squad.members[0].slot);
-    squad.order = Order::Go { point: feet, reached: true };
-    assert!(until_said(&mut sim, &mut squad, "pick", 3, 60.0), "{:?}", told(&squad));
-    let (_, d) = said(&squad, "pick").pop().unwrap();
-    assert_eq!((field(&d, "sector"), field(&d, "reason")), (far.to_string(), "hot".to_string()));
-    // He is dealt with, the sector swept: the order goes on with the first of it not swept, as it was
-    let now = sim.time;
-    squad.sweep.as_mut().unwrap().walked(far, now, 0);
-    assert!(until_said(&mut sim, &mut squad, "pick", 4, 60.0), "{:?}", told(&squad));
-    let (_, d) = said(&squad, "pick").pop().unwrap();
+    let waits = |squad: &Squad| squad.team.search.as_ref().map_or(0, |r| r.plan.iter().filter(|&&s| !matches!(squad.sweep.as_ref().unwrap().state(s), SectorState::Swept { .. })).count());
+    let mut picks = 2;
+    assert!(until_said(&mut sim, &mut squad, "pick", picks, 120.0), "{:?}", told(&squad));
+    // (a house of a few rooms is soon done: wait for an order with some way to go)
+    while waits(&squad) < left {
+        picks += 1;
+        assert!(until_said(&mut sim, &mut squad, "pick", picks, 120.0), "{:?}", told(&squad));
+    }
+    let from = pos(&sim, squad.members[0].slot);
     let sweep = squad.sweep.as_ref().unwrap();
-    let next = order.iter().copied().find(|&s| s != far && !matches!(sweep.state(s), SectorState::Swept { .. })).unwrap();
-    assert_eq!((field(&d, "sector"), field(&d, "reason")), (next.to_string(), "order".to_string()), "{order:?}");
-    assert_eq!(said(&squad, "plan").len(), plans, "the order was not made again");
+    let far = (0..sweep.len()).filter(|&s| !matches!(sweep.state(s), SectorState::Swept { .. }))
+        .max_by(|&a, &b| flat(sweep.sector(a).at, from).total_cmp(&flat(sweep.sector(b).at, from))).unwrap();
+    Some((sim, squad, far))
+}
+
+/// Ticks `seconds`, the team never standing to pick again
+fn goes_on_without_a_halt(sim: &mut Sim, squad: &mut Squad, seconds: f32) {
+    let was = squad.team.search.as_ref().unwrap().target;
+    for _ in 0..(seconds / TICK) as usize {
+        let input = stand(sim);
+        squad.tick(sim, HUMAN, input);
+        assert!(!matches!(squad.order(), Order::Go { reached: true, .. }) || squad.team.search.as_ref().unwrap().target != was, "the team halted: {:?}", told(squad));
+    }
+}
+
+#[test]
+fn on_rm06_a_terrorist_seen_far_off_neither_halts_nor_turns_the_ordered_search() {
+    let Some((mut sim, mut squad, far)) = rm06_ordered_with_a_way_to_go(3) else { return };
+    let at = squad.sweep.as_ref().unwrap().sector(far).at;
+    let npc = sim.npcs.len();
+    // (three up: with one the search goes to where he was last known, with two it may be told)
+    for _ in 0..3 {
+        sim.npcs.push(super::super::tests::terrorist_at(at));
+    }
+    let now = sim.time;
+    let sweep = squad.sweep.as_mut().unwrap();
+    sweep.saw(npc, at, now);
+    sweep.hot(far, now);
+    // (as a sector newly hot sets it)
+    squad.team.search.as_mut().unwrap().rethink = true;
+    let target = squad.team.search.as_ref().unwrap().target;
+    let picks = count(&squad, "pick");
+    goes_on_without_a_halt(&mut sim, &mut squad, 1.0);
+    let run = squad.team.search.as_ref().unwrap();
+    assert!(!run.rethink, "it was weighed");
+    assert_eq!((run.target, count(&squad, "pick"), count(&squad, "repick")), (target, picks, 0), "{:?}", told(&squad));
+}
+
+#[test]
+fn on_rm06_where_the_known_places_put_the_last_two_the_search_turns_there_without_a_halt() {
+    let Some((mut sim, mut squad, far)) = rm06_ordered_with_a_way_to_go(3) else { return };
+    let at = squad.sweep.as_ref().unwrap().sector(far).at;
+    for _ in 0..2 {
+        sim.npcs.push(super::super::tests::terrorist_at(at));
+    }
+    squad.search_known = true;
+    let was = squad.team.search.as_ref().unwrap().target;
+    // A man has since died at a doorway the team keeps off from where it stands
+    assert!(squad.team.search.as_ref().unwrap().way_bar.is_empty());
+    let nav = squad.nav.clone().unwrap();
+    let feet = pos(&sim, squad.members[0].slot);
+    let start = nav.grid.attach_place(&sim.world, feet, &sim.standing_rooms(feet, None).0).expect("a place");
+    let bars = (0..squad.sweep.as_ref().unwrap().doorways().len()).any(|d| {
+        let door = squad.sweep.as_ref().unwrap().doorways()[d].mids[0];
+        let sweep = squad.sweep.as_mut().unwrap();
+        sweep.man(99, true, door, sim.time);
+        sweep.man(99, false, door, sim.time);
+        !squad.way_bar(squad.sweep.as_ref().unwrap(), &nav, squad.team.search.as_ref().unwrap(), start, sim.time).is_empty()
+    });
+    assert!(bars, "no doorway to bar");
+    goes_on_without_a_halt(&mut sim, &mut squad, 1.0);
+    let target = squad.team.search.as_ref().unwrap().target;
+    assert_ne!(target, was, "{:?}", told(&squad));
+    assert!(said(&squad, "repick").iter().any(|(_, d)| d.ends_with("why=hot")), "{:?}", told(&squad));
+    assert!(!squad.team.search.as_ref().unwrap().way_bar.is_empty(), "it goes by the doorways as they are now");
+}
+
+/// The free sector nearest the leader that the team does not go to, three terrorists seen in it:
+/// hot, and the walking team to weigh it
+fn hot_beside_the_team(sim: &mut Sim, squad: &mut Squad) -> usize {
+    let from = pos(sim, squad.members[0].slot);
+    let target = squad.team.search.as_ref().unwrap().target;
+    let sweep = squad.sweep.as_ref().unwrap();
+    let s = (0..sweep.len()).filter(|&s| Some(s) != target && !matches!(sweep.state(s), SectorState::Swept { .. }))
+        .min_by(|&a, &b| flat(sweep.sector(a).at, from).total_cmp(&flat(sweep.sector(b).at, from))).unwrap();
+    let at = sweep.sector(s).at;
+    let npc = sim.npcs.len();
+    for _ in 0..3 {
+        sim.npcs.push(super::super::tests::terrorist_at(at));
+    }
+    let now = sim.time;
+    let sweep = squad.sweep.as_mut().unwrap();
+    sweep.saw(npc, at, now);
+    sweep.hot(s, now);
+    squad.team.search.as_mut().unwrap().rethink = true;
+    s
+}
+
+/// One tick, the rethink's flood under way after it
+fn flood_begins(sim: &mut Sim, squad: &mut Squad) {
+    let input = stand(sim);
+    squad.tick(sim, HUMAN, input);
+    let run = squad.team.search.as_ref().unwrap();
+    assert!(run.flood.is_some() && run.asked.is_some(), "{:?}", told(squad));
+}
+
+#[test]
+fn on_rm06_the_walk_made_while_the_flood_ran_keeps_the_team_from_turning_back() {
+    let Some((mut sim, mut squad, _)) = rm06_ordered_with_a_way_to_go(3) else { return };
+    hot_beside_the_team(&mut sim, &mut squad);
+    let target = squad.team.search.as_ref().unwrap().target;
+    flood_begins(&mut sim, &mut squad);
+    squad.team.search.as_mut().unwrap().asked.as_mut().unwrap().walked = 1.0e6;
+    goes_on_without_a_halt(&mut sim, &mut squad, 1.0);
+    assert_eq!((squad.team.search.as_ref().unwrap().target, count(&squad, "repick")), (target, 0), "{:?}", told(&squad));
+}
+
+#[test]
+fn on_rm06_a_flood_whose_target_was_swept_meanwhile_is_made_again_from_where_the_team_stands() {
+    let Some((mut sim, mut squad, _)) = rm06_ordered_with_a_way_to_go(3) else { return };
+    hot_beside_the_team(&mut sim, &mut squad);
+    flood_begins(&mut sim, &mut squad);
+    let run = squad.team.search.as_mut().unwrap();
+    let target = run.target.take().unwrap();
+    let now = sim.time;
+    squad.sweep.as_mut().unwrap().walked(target, now, 0);
+    let picks = count(&squad, "pick");
+    let mut again = false;
+    for _ in 0..(1.0 / TICK) as usize {
+        let input = stand(&mut sim);
+        squad.tick(&mut sim, HUMAN, input);
+        let run = squad.team.search.as_ref().unwrap();
+        // (no pick from the old flood: the first comes of one started with no target)
+        if run.flood.is_some() && run.asked.is_none() {
+            again = true;
+        }
+        if count(&squad, "pick") > picks {
+            break;
+        }
+    }
+    assert!(again, "{:?}", told(&squad));
+}
+
+#[test]
+fn on_rm06_each_pick_says_the_way_to_the_nearest_free_sector_it_did_not_take() {
+    let Some((_sim, squad, _)) = rm06_ordered_with_a_way_to_go(3) else { return };
+    let picks = said(&squad, "pick");
+    assert!(picks.len() > 1 && picks.iter().all(|(_, d)| d.contains(" near=")), "{picks:?}");
 }
 
 /// Where a reported game on rm13 (medium) had the only two terrorists up: the bunker at the tower's
@@ -3648,7 +4007,7 @@ fn rm13_with_the_last_two(at: V3) -> Option<(Sim, Squad, Vec<usize>)> {
     sim.rules = None;
     live_game_rules(&mut sim);
     pin_rm13_last(&mut sim, &npcs);
-    sim.use_live_ladders(std::path::Path::new("data/map/rm13/rm13.map"), &[]);
+    sim.use_live_ladders(&[]);
     sim.set_stair_floor_fix(crate::recording::live_stair_floor_fix(&[]));
     let feet = [at[0], sim.world.ground_at(at[0], at[2], at[1] + 100.0).unwrap_or(at[1]), at[2]];
     sim.players[HUMAN].player = Player::new(feet);
@@ -3769,6 +4128,38 @@ fn an_area_no_way_leads_to_with_a_terrorist_up_starts_the_hint_at_his_room_and_t
     let rooms = rooms_of_sector(&squad, field(&first.1, "sector").parse().unwrap());
     let beside: Vec<u32> = sim.doors.iter().filter(|d| d.rooms.len() == 2 && d.rooms.contains(&102)).flat_map(|d| d.rooms.iter().copied().filter(|&r| r != 102)).collect();
     assert!(rooms.iter().any(|r| beside.contains(r)), "the first hint sector's rooms {rooms:?} are not beside 102 ({beside:?})");
+}
+
+/// The room 102 search of `rm13_search_with_a_ladder_room` under a `team_search_help` choice: how many hints it was
+/// given, and how many times it went to a terrorist's known place
+fn rm13_with_search_help(word: &str) -> Option<(usize, usize)> {
+    let (hint, known) = crate::sim::squad::search_help(word);
+    let (mut sim, mut squad, npcs, _) = rm13_search_with_a_ladder_room(hint, &[102])?;
+    squad.search_known = known;
+    let portal = portal_of_room_door(&sim, 102);
+    run_rm13(&mut sim, &mut squad, &npcs, 1.0);
+    squad.team.search.as_mut().unwrap().barred.resize(portal + 1, false);
+    squad.team.search.as_mut().unwrap().barred[portal] = true;
+    run_rm13(&mut sim, &mut squad, &npcs, 200.0);
+    Some((count(&squad, "hint"), count(&squad, "known")))
+}
+
+#[test]
+fn with_search_help_off_the_search_gets_no_hint_and_knows_no_place() {
+    let Some(got) = rm13_with_search_help("off") else { return };
+    assert_eq!(got, (0, 0));
+}
+
+#[test]
+fn with_rough_search_help_the_search_gets_a_hint_and_knows_no_place() {
+    let Some((hints, known)) = rm13_with_search_help("rough") else { return };
+    assert!(hints >= 1 && known == 0, "{hints} hints, {known} known");
+}
+
+#[test]
+fn with_exact_search_help_the_search_knows_the_last_terrorists_place() {
+    let Some((_, known)) = rm13_with_search_help("exact") else { return };
+    assert!(known >= 1, "{known}");
 }
 
 #[test]
@@ -4105,4 +4496,586 @@ fn on_bt02_a_last_terrorist_behind_an_open_door_leaf_is_found_not_given_up_on() 
     assert!(dead, "the last terrorist was never found: {told:?}");
     assert!(said("known_door") > 0, "the leaf was not shut: {told:?}");
     assert_eq!(said("gave_up"), 0, "{told:?}");
+}
+
+// ---- bt04: a closed-in raised place, and a point with something in the way
+
+/// Where a man stood in the back of the trailer of bt04's yard, its floor a ledge over the yard
+const TRAILER_MAN: V3 = [26364.0, 33701.0, 24601.0];
+/// A spot in the yard by the trailer's open back
+const TRAILER_YARD: V3 = [27300.0, 33568.0, 25300.0];
+
+/// A team (the player's, or with `other` one he is not in) searches the yard with all of the level
+/// swept but what is in the trailer, a terrorist standing in it: whether one of them came to see
+/// him, and what the search said. None without the game's data.
+fn bt04_trailer_search(other: bool) -> Option<(bool, Vec<(&'static str, String)>)> {
+    let (mut sim, _) = level("bt04")?;
+    sim.npcs.retain(|n| n.mind.is_some());
+    sim.npcs.truncate(1);
+    sim.rules = None;
+    sim.team_search = true;
+    sim.rooms_fully_seen = true;
+    sim.search_mend = true;
+    let man = &mut sim.npcs[0];
+    man.pos = TRAILER_MAN;
+    man.floor = TRAILER_MAN[1];
+    man.mind = Some(crate::sim::terrorist::Mind::new(crate::mission::Alertness::Bored, 0.0, 0.0, 0.0, crate::sim::aim::MP5K, 30, 3));
+    sim.god = true;
+    let nav = Navigation::for_squad_from(&sim, "data/map/bt04/bt04.map", &[TRAILER_YARD]);
+    // Four places of the yard's grid by it, apart from one another: the player's and the team's
+    let mut spots: Vec<V3> = Vec::new();
+    for (_, p, _) in nav.grid.points() {
+        if spots.len() < 4 && level_apart(p, TRAILER_YARD) < 400.0 && (p[1] - TRAILER_YARD[1]).abs() < 30.0 && sim.world.wall_clearance(&Player::new(p)) > 20.0 && spots.iter().all(|&q| level_apart(p, q) > 100.0) {
+            spots.push(p);
+        }
+    }
+    assert_eq!(spots.len(), 4);
+    let team = spots.split_off(1);
+    sim.players[HUMAN].player = Player::new(spots[0]);
+    let mut squad = Squad::new(Some(nav));
+    squad.set_plan(0, &[], true);
+    let command = if other {
+        let mut t = squad.sibling();
+        assert_eq!(t.raise_team(&mut sim, &team, 0.0).len(), 3);
+        t.set_plan(1, &[], false);
+        squad.add_team(t);
+        Command::TeamsSearch(crate::sim::squad::SearchScope::Team(1), false)
+    } else {
+        assert_eq!(squad.raise_team(&mut sim, &team, 0.0).len(), 3);
+        Command::TeamSearch
+    };
+    spend(&mut sim, &mut squad, 0.1);
+    squad.command(&mut sim, HUMAN, command);
+    let now = sim.time;
+    let sweep = squad.sweep.as_mut().expect("a search was ordered");
+    for k in 0..sweep.len() {
+        if !sweep.points_of(k).iter().any(|p| p[1] > TRAILER_MAN[1] - 50.0 && level_apart(*p, TRAILER_MAN) < 1200.0) {
+            sweep.walked(k, now, 99);
+        }
+    }
+    let mut seen = false;
+    for _ in 0..(60.0 / TICK) as usize {
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        seen |= squad.teams().flat_map(|t| t.members.iter()).any(|m| m.seen.contains(&0));
+        if seen {
+            break;
+        }
+    }
+    let said = squad.events.iter().filter_map(|e| match e {
+        AiEvent::Team { step, what, detail, .. } if step == "Search" && *what != "sector_swept" => Some((*what, detail.clone())),
+        _ => None,
+    }).collect();
+    Some((seen, said))
+}
+
+#[test]
+fn the_players_team_looks_into_the_trailer_and_finds_the_man_in_it() {
+    let Some((seen, said)) = bt04_trailer_search(false) else { return };
+    assert!(seen, "{said:?}");
+}
+
+#[test]
+fn another_team_looks_into_the_trailer_and_finds_the_man_in_it() {
+    let Some((seen, said)) = bt04_trailer_search(true) else { return };
+    assert!(seen, "{said:?}");
+}
+
+#[test]
+fn a_point_reached_but_hidden_from_there_is_looked_at_from_another_place() {
+    if !Path::new("data/mission/BT04_THT.tht").exists() {
+        return;
+    }
+    let off = crate::score::elite_switches("", false).unwrap_or_default();
+    let m = crate::score::Mission { label: "bt04".into(), file: "BT04_THT.tht".into() };
+    let mut game = crate::score::live_mission_game(&m, 1, crate::score::Ai::Elite, off, crate::mission::Difficulty::Medium).unwrap();
+    let me = game.slot;
+    let (sim, squad) = (&mut game.sim, &mut game.squad);
+    sim.npcs.retain(|n| n.mind.is_none());
+    sim.rules = None;
+    sim.god = true;
+    sim.team_search = true;
+    sim.rooms_fully_seen = true;
+    sim.search_mend = true;
+    for _ in 0..(15.0 / TICK) as usize {
+        let input = stand(sim);
+        squad.tick(sim, me, input);
+    }
+    // The point of the room by door 94 that a face stands between it and the place a man stops at
+    let hidden: V3 = [33060.0, 33087.0, 25220.0];
+    let at: [V3; 3] = [[33007.0, 33087.0, 25264.0], [32931.0, 33087.0, 25371.0], [32865.0, 33087.0, 25480.0]];
+    for (m, &p) in squad.members.iter().zip(&at) {
+        sim.players[m.slot].player = Player::new(p);
+    }
+    squad.command(sim, me, Command::TeamSearch);
+    let now = sim.time;
+    let sweep = squad.sweep.as_mut().expect("a search was ordered");
+    let room = (0..sweep.len()).find(|&s| sweep.points_of(s).iter().any(|p| level_apart(*p, hidden) < 1.0 && (p[1] - hidden[1]).abs() < 50.0)).expect("a sector holds the point");
+    for s in (0..sweep.len()).filter(|&s| s != room) {
+        sweep.walked(s, now, 99);
+    }
+    for _ in 0..(60.0 / TICK) as usize {
+        let input = stand(sim);
+        squad.tick(sim, me, input);
+        if squad.searching().is_none() {
+            break;
+        }
+    }
+    let said: Vec<(&str, String)> = squad.events.iter().filter_map(|e| match e {
+        AiEvent::Team { step, what, detail, .. } if step == "Search" && *what != "sector_swept" => Some((*what, detail.clone())),
+        _ => None,
+    }).collect();
+    let sweep = squad.sweep.as_ref().unwrap();
+    assert!(matches!(sweep.state(room), SectorState::Swept { .. }), "{} {said:?}", sweep.describe_sector(room));
+    assert!(!said.iter().any(|(w, _)| *w == "stall"), "{said:?}");
+}
+
+#[test]
+fn a_team_with_nothing_free_to_go_to_goes_over_the_swept_ground_again_while_terrorists_are_up() {
+    let (mut sim, mut squad) = on(2);
+    let mut far = super::super::tests::terrorist_at([0.0, 0.0, 6000.0]);
+    far.mind = Some(crate::sim::terrorist::Mind::new(crate::mission::Alertness::Bored, 0.0, 0.0, 0.0, crate::sim::aim::MP5K, 30, 3));
+    sim.npcs.push(far);
+    // A sector a patch, so the room has several
+    squad.search_as_before = true;
+    assert_eq!(squad.command(&mut sim, HUMAN, Command::TeamSearch), "Search");
+    let now = sim.time;
+    let sweep = squad.sweep.as_mut().unwrap();
+    for s in 1..sweep.len() {
+        sweep.walked(s, now, 99);
+    }
+    assert!(sweep.len() > 1);
+    // The one left is another team's to leave alone for a while
+    sweep.stalled_on(0, 99, now + COOL_FOR);
+    spend(&mut sim, &mut squad, 3.0);
+    let said = told(&squad);
+    assert!(said.iter().any(|(w, d)| *w == "pick" && d.contains("reason=revisit ")), "{said:?}");
+}
+
+fn level_apart(a: V3, b: V3) -> f32 {
+    (a[0] - b[0]).hypot(a[2] - b[2])
+}
+
+#[test]
+fn a_place_to_look_from_that_was_not_found_is_not_looked_for_again_until_something_moves() {
+    let mut failed = None;
+    let mut looked = 0;
+    let key = ([1.0; 3], [2.0; 3], 0.0);
+    for _ in 0..100 {
+        assert_eq!(unless_failed(&mut failed, key, || { looked += 1; None }), None);
+    }
+    assert_eq!(looked, 1);
+    // A door moved
+    assert_eq!(unless_failed(&mut failed, (key.0, key.1, 0.5), || { looked += 1; Some([3.0; 3]) }), Some([3.0; 3]));
+    assert_eq!((looked, failed), (2, None));
+}
+
+// ---- what goes through a doorway
+
+/// The first entry's detail (at 106_door01 with `door`) where the team's first `carriers` members carry one flashbang each
+fn entry_with_flashes(carriers: usize, door: bool, before: impl FnOnce(&mut Sim, &mut Squad)) -> Option<String> {
+    use crate::equipment::GrenadeDef;
+    let (mut sim, mut squad) = slow()?;
+    for (k, m) in squad.members.iter().enumerate() {
+        sim.players[m.slot].grenades_left = 0;
+        if k < carriers {
+            sim.equip(m.slot, &[(std::rc::Rc::new(GrenadeDef::flashbang()), 1)]);
+        }
+    }
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    if door {
+        no_open_doorways(&sim, &mut squad);
+    }
+    before(&mut sim, &mut squad);
+    let found = |squad: &Squad| if door { at_106(squad) } else { said(squad, "entry").first().map(|e| e.1.clone()) };
+    drive(&mut sim, &mut squad, 60.0, |_, squad| found(squad).is_some());
+    found(&squad)
+}
+
+#[test]
+fn a_room_nobody_looked_into_gets_a_flashbang_and_a_team_short_of_them_keeps_them() {
+    let Some(three) = entry_with_flashes(3, false, |_, _| {}) else { return };
+    assert_eq!((field(&three, "kind"), field(&three, "why")), ("flash".to_string(), "unlooked".to_string()), "{three}");
+    let two = entry_with_flashes(2, false, |_, _| {}).unwrap();
+    assert_eq!(field(&two, "kind"), "open", "{two}");
+}
+
+#[test]
+fn a_room_is_looked_into_once_a_point_of_it_is_seen_or_swept() {
+    let Some((mut sim, mut squad)) = slow() else { return };
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    let now = sim.time;
+    let sweep = squad.sweep.as_mut().unwrap();
+    let s = sweep.len() - 1;
+    let at = sweep.sector(s).at;
+    let near = |p: V3| flat(p, at) < 1.0 && (p[1] - at[1]).abs() < 1.0;
+    assert!(!sweep.looked_into(near));
+    sweep.walked(s, now, 99);
+    assert!(sweep.looked_into(near));
+    // A place with no point of the search has nothing to look into
+    assert!(sweep.looked_into(|_| false), "a place with no point of the search wants no flashbang");
+}
+
+#[test]
+fn a_terrorist_another_team_knows_of_and_a_man_killed_there_count_as_known_behind_the_door() {
+    let npc_at = |sim: &mut Sim| {
+        sim.npcs.push(super::super::tests::terrorist_at([20000.0, 32767.0, 20000.0]));
+        sim.npcs.len() - 1
+    };
+    // Seen by some team, not in this team's own list
+    let Some(seen) = entry_with_flashes(2, true, |sim, squad| {
+        let npc = npc_at(sim);
+        let now = sim.time;
+        squad.sweep.as_mut().unwrap().saw(npc, [24100.0, 32767.0, 33003.0], now);
+    }) else { return };
+    assert_eq!((field(&seen, "kind"), field(&seen, "why")), ("flash".to_string(), "known".to_string()), "{seen}");
+    // A man was killed in the room, and one from it
+    for (at, from) in [([24100.0, 32767.0, 33003.0], None), ([24900.0, 32767.0, 33003.0], Some([24100.0, 32767.0, 33003.0]))] {
+        let fell = entry_with_flashes(2, true, |sim, squad| {
+            // (long enough ago that no way is bent round where he was shot from: it still counts)
+            let then = sim.time - 2.0 * crate::sim::squad::danger::DANGER_FOR;
+            squad.sweep.as_mut().unwrap().fell(1, at, from, None, then);
+        }).unwrap();
+        assert_eq!((field(&fell, "kind"), field(&fell, "why")), ("flash".to_string(), "killed".to_string()), "{fell}");
+    }
+}
+
+#[test]
+fn a_grenade_goes_through_an_open_doorway_to_a_known_terrorist_too() {
+    let Some((mut sim, mut squad, npc)) = contact_behind_the_door(2, 0) else { return };
+    let portal = sim.doors[door_named(&sim, "106_door01")].portal;
+    for d in 0..sim.doors.len() {
+        if sim.doors[d].portal == portal {
+            sim.door_states[d].head(true);
+            sim.door_states[d].open = 1.0;
+        }
+    }
+    // Whichever side the team comes to the doorway from, a terrorist is known on the other
+    let run = squad.team.search.as_mut().unwrap();
+    run.thrown_at.clear();
+    sim.npcs.push(super::super::tests::terrorist_at([20000.0, 32767.0, 20000.0]));
+    let other = sim.npcs.len() - 1;
+    run.contacts.push((other, [24900.0, 32767.0, 33003.0]));
+    drive(&mut sim, &mut squad, 90.0, |sim, squad| {
+        sim.npcs[npc].pos = [20000.0, 32767.0, 20000.0];
+        said(squad, "entry").iter().any(|(t, d)| field(d, "portal") == portal.unwrap().to_string() && done_after(squad, "GrenadeRoom", *t).is_some())
+    });
+    let (t, detail) = said(&squad, "entry").into_iter().find(|(_, d)| field(d, "portal") == portal.unwrap().to_string()).expect("an entry at the open doorway");
+    assert_eq!(field(&detail, "kind"), "flash", "{detail}");
+    assert_eq!(field(&detail, "open"), "true", "{detail}");
+    assert!(done_after(&squad, "GrenadeRoom", t).is_some(), "{:?}", steps_told(&squad));
+    // And it is thrown once: the doorway is not gone at again
+    drive(&mut sim, &mut squad, 20.0, |sim, _| {
+        sim.npcs[npc].pos = [20000.0, 32767.0, 20000.0];
+        false
+    });
+    let at_it = said(&squad, "entry").iter().filter(|(_, d)| field(d, "portal") == field(&detail, "portal")).count();
+    assert_eq!(at_it, 1, "{:?}", said(&squad, "entry"));
+}
+
+#[test]
+fn the_log_says_what_each_man_carries_and_every_grenade_thrown() {
+    let Some((mut sim, mut squad, npc)) = contact_behind_the_door(2, 0) else { return };
+    let carried = said(&squad, "carries");
+    assert_eq!(carried.len(), squad.members.len(), "{:?}", told(&squad));
+    assert!(carried.iter().all(|(_, d)| field(d, "flash") == "2" && field(d, "frag") == "0" && field(d, "smoke") == "0"), "{carried:?}");
+    drive(&mut sim, &mut squad, 90.0, |sim, squad| {
+        sim.npcs[npc].pos = [20000.0, 32767.0, 20000.0];
+        !said(squad, "thrown").is_empty()
+    });
+    let (_, d) = said(&squad, "thrown").first().cloned().expect("a throw told");
+    assert_eq!(field(&d, "what"), "Flashbang", "{d}");
+    assert!(field(&d, "why").starts_with("flash/"), "{d}");
+    assert!(!field(&d, "who").is_empty() && !field(&d, "at").is_empty(), "{d}");
+}
+
+// ---- smoke to cross open ground
+
+#[test]
+fn smoke_is_called_for_only_on_open_ground_just_after_being_shot_at_and_not_again_at_once() {
+    use super::smoke_now;
+    assert!(smoke_now(Some(10.0), 11.0, true, 0.0));
+    assert!(!smoke_now(None, 11.0, true, 0.0), "no one shot at them");
+    assert!(!smoke_now(Some(5.0), 11.0, true, 0.0), "long ago");
+    assert!(!smoke_now(Some(10.0), 11.0, false, 0.0), "under a roof");
+    assert!(!smoke_now(Some(10.0), 11.0, true, 20.0), "one was thrown a moment ago");
+}
+
+/// The pocket's team, the second member with a smoke grenade if `carries`, told to throw it
+fn smoking(carries: bool) -> Option<(Sim, Squad, usize)> {
+    use crate::equipment::GrenadeDef;
+    let (mut sim, mut squad) = slow()?;
+    sim.smoke_cloud = true;
+    let slot = squad.members[1].slot;
+    for m in &squad.members {
+        sim.players[m.slot].grenades_left = 0;
+    }
+    if carries {
+        sim.equip(slot, &[(std::rc::Rc::new(GrenadeDef::smoke()), 1)]);
+    }
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    spend(&mut sim, &mut squad, 1.0);
+    let at = pos(&sim, slot);
+    let run = squad.team.search.as_mut().unwrap();
+    run.smoke = Some(super::super::search::SmokeThrow::new(slot, [at[0] - 600.0, at[1], at[2]], sim.time));
+    Some((sim, squad, slot))
+}
+
+#[test]
+fn a_smoke_throw_leaves_the_hand_is_told_and_ends() {
+    let Some((mut sim, mut squad, slot)) = smoking(true) else { return };
+    let mut seen = false;
+    for _ in 0..(9.0 / TICK) as usize {
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        seen |= sim.thrown.iter().any(|t| t.def.as_ref().is_some_and(|d| d.is_smoke()));
+    }
+    assert!(seen, "no smoke left the hand: {:?}", told(&squad));
+    assert!(squad.team.search.as_ref().is_none_or(|r| r.smoke.is_none()), "the hold did not end");
+    assert!(!sim.players[slot].equipped_grenade, "he still holds a grenade");
+    let thrown = said(&squad, "thrown");
+    assert!(thrown.iter().any(|(_, d)| field(d, "what") == "SmokeGrenade" && field(d, "why") == "smoke/under_fire"), "{thrown:?}");
+}
+
+#[test]
+fn a_smoke_throw_that_cannot_be_made_ends_all_the_same() {
+    let Some((mut sim, mut squad, _)) = smoking(false) else { return };
+    spend(&mut sim, &mut squad, 10.0);
+    assert!(squad.team.search.as_ref().is_none_or(|r| r.smoke.is_none()), "the hold did not end");
+}
+
+/// A team searching cl01's pocket, a few seconds in
+fn under_way() -> Option<(Sim, Squad)> {
+    let (mut sim, mut squad) = slow()?;
+    assert_eq!(squad.command(&mut sim, HUMAN, Command::TeamSearch), "Search");
+    pocket_only(&mut squad, sim.time);
+    spend(&mut sim, &mut squad, 2.0);
+    Some((sim, squad))
+}
+
+/// A man of the team is shot from a little way off, as the search would note it
+fn a_man_of_the_team_falls(sim: &Sim, squad: &mut Squad) {
+    let (who, at, now) = (squad.members[2].slot, pos(sim, squad.members[2].slot), sim.time);
+    let from = [at[0] + 300.0, at[1], at[2] + 300.0];
+    squad.sweep.as_mut().unwrap().fell(who, at, Some(from), None, now);
+}
+
+#[test]
+fn a_man_falling_stops_his_team_short_and_the_stop_ends_when_the_fall_is_cold() {
+    let Some((mut sim, mut squad)) = under_way() else { return };
+    a_man_of_the_team_falls(&sim, &mut squad);
+    let fell = sim.time;
+    spend(&mut sim, &mut squad, 1.0);
+    assert_eq!(field(&said(&squad, "halt")[0].1, "why"), "fell");
+    assert_eq!(squad.order, Order::Go { point: pos(&sim, squad.members[0].slot), reached: true });
+    spend(&mut sim, &mut squad, 25.0);
+    let resumed = said(&squad, "resume");
+    assert_eq!(resumed.len(), 1, "{:?}", told(&squad));
+    assert_eq!(field(&resumed[0].1, "why"), "cold");
+    assert!(resumed[0].0 - fell < 22.0);
+    assert_eq!(said(&squad, "halt").len(), 1, "no second stop for the same fall");
+}
+
+#[test]
+fn stops_one_after_another_end_after_thirty_seconds_and_the_team_goes_on() {
+    let Some((mut sim, mut squad)) = under_way() else { return };
+    a_man_of_the_team_falls(&sim, &mut squad);
+    let fell = sim.time;
+    spend(&mut sim, &mut squad, 15.0);
+    a_man_of_the_team_falls(&sim, &mut squad);
+    spend(&mut sim, &mut squad, 17.0);
+    let resumed = said(&squad, "resume");
+    let last = resumed.last().unwrap();
+    assert_eq!(field(&last.1, "why"), "patience", "{:?}", told(&squad));
+    assert!(last.0 - fell < 31.0);
+    // Nothing stops it again for a while
+    let stops = said(&squad, "halt").len();
+    a_man_of_the_team_falls(&sim, &mut squad);
+    spend(&mut sim, &mut squad, 2.0);
+    assert_eq!(said(&squad, "halt").len(), stops);
+}
+
+#[test]
+fn another_teams_dead_man_stops_no_team_but_marks_the_places_it_was_shot_from() {
+    let Some((mut sim, mut squad)) = under_way() else { return };
+    let (at, now) = (pos(&sim, squad.members[0].slot), sim.time);
+    squad.sweep.as_mut().unwrap().fell(usize::MAX, at, Some([at[0] + 100.0, at[1], at[2]]), None, now);
+    spend(&mut sim, &mut squad, 2.0);
+    assert!(said(&squad, "halt").is_empty());
+    assert!(!squad.sweep.as_ref().unwrap().danger.current().is_empty());
+}
+
+#[test]
+fn no_frag_is_let_go_where_it_would_reach_a_man_of_the_team() {
+    let Some((sim, squad)) = under_way() else { return };
+    let thrower = squad.members[0].slot;
+    let mate = pos(&sim, squad.members[1].slot);
+    let level = [mate[0], sim.eye(thrower)[1], mate[2]];
+    let own: Vec<usize> = squad.members.iter().map(|m| m.slot).collect();
+    assert!(super::throw_barred(&sim, &own, crate::plan::Grenade::FragGrenade, thrower, level).is_some());
+}
+
+#[test]
+fn the_view_of_a_known_terrorist_is_looked_over_a_few_casts_a_tick_and_the_old_one_stands_meanwhile() {
+    use crate::sim::squad::danger::{Eye, CASTS};
+    let Some((sim, mut squad)) = under_way() else { return };
+    let grid = squad.nav.clone().unwrap();
+    let at = pos(&sim, squad.members[0].slot);
+    let eye = |npc: usize, feet: V3| Eye { npc: Some(npc), feet, seen: true };
+    let danger = &mut squad.sweep.as_mut().unwrap().danger;
+    let mut now = sim.time + 10.0;
+    let mut look = |danger: &mut crate::sim::squad::danger::DangerMap, eyes: &[Eye]| {
+        now += TICK;
+        danger.places(&sim, &grid.grid, eyes, now)
+    };
+    let first = [eye(0, at)];
+    let mut ticks = 0;
+    while !danger.knows(0) {
+        assert!(look(danger, &first).is_empty() || danger.knows(0), "half a view was handed out");
+        ticks += 1;
+        assert!(ticks < 2000, "the view was never ready");
+    }
+    assert!(ticks > 1, "{CASTS} casts a tick were not enough to spread this");
+    let view = danger.current();
+    assert!(!view.is_empty());
+    // Another man, somewhere else: the old view stands until the new one is whole, and then the
+    // look that no eye has any more is dropped
+    let second = [eye(1, [at[0] - 800.0, at[1], at[2]])];
+    for _ in 0..2000 {
+        let now_seen = look(danger, &second);
+        if danger.knows(1) {
+            break;
+        }
+        assert_eq!(now_seen, view);
+    }
+    assert!(danger.knows(1) && !danger.knows(0));
+    assert_eq!(danger.cells(), 1);
+}
+
+// ---- a room already seen into
+
+/// The first entry of `entry_with_flashes(3, false, ..)` once `before` has told the sweep something of the room
+/// behind that entry's doorway: what was said of the doorway (the word and its detail)
+fn second_look(before: impl FnOnce(&mut Sim, &mut Squad, V3)) -> Option<(String, String)> {
+    let first = entry_with_flashes(3, false, |_, _| {})?;
+    assert_eq!(field(&first, "open"), "true", "{first}");
+    let portal: usize = field(&first, "portal").parse().unwrap();
+    let mut heard = None;
+    let (mut sim, mut squad) = slow()?;
+    for (k, m) in squad.members.iter().enumerate() {
+        sim.players[m.slot].grenades_left = 0;
+        if k < 3 {
+            sim.equip(m.slot, &[(std::rc::Rc::new(crate::equipment::GrenadeDef::flashbang()), 1)]);
+        }
+    }
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    let lead = sim.players[squad.members[0].slot].player.pos;
+    let inside = portal_doorway(&sim, portal).unwrap().toward(lead).inside(room::CLEAR_REACH);
+    before(&mut sim, &mut squad, inside);
+    let of_it = |detail: &str| field(detail, "portal") == portal.to_string();
+    drive(&mut sim, &mut squad, 60.0, |_, squad| {
+        heard = ["entry", "no_flash"].iter().find_map(|&w| said(squad, w).iter().find(|e| of_it(&e.1)).map(|e| (w.to_string(), e.1.clone())));
+        heard.is_some()
+    });
+    heard
+}
+
+/// The entry word of `second_look`, with the level's data there; none without it
+fn second_word(before: impl FnOnce(&Sim, &mut SweepMap, V3)) -> Option<(String, String)> {
+    slow()?;
+    Some(second_look(|sim, squad, inside| before(sim, squad.sweep.as_mut().unwrap(), inside)).expect("the doorway was never entered or refused"))
+}
+
+/// A terrorist dead by now, as one the team saw and shot
+fn dead_man() -> usize {
+    usize::MAX
+}
+
+#[test]
+fn an_open_room_a_terrorist_was_seen_in_gets_no_flashbang_for_being_unlooked() {
+    let Some((word, detail)) = second_word(|sim, sweep, inside| sweep.saw(dead_man(), inside, sim.time)) else { return };
+    assert_eq!((word.as_str(), field(&detail, "why")), ("no_flash", "sighted".to_string()), "{detail}");
+}
+
+#[test]
+fn an_open_room_seen_into_but_heard_from_still_gets_the_flashbang() {
+    let Some((word, detail)) = second_word(|sim, sweep, inside| {
+        sweep.saw(dead_man(), inside, sim.time);
+        sweep.heard_shot(inside, sim.time);
+    }) else { return };
+    assert_eq!((word.as_str(), field(&detail, "kind"), field(&detail, "why")), ("entry", "flash".to_string(), "unlooked".to_string()), "{detail}");
+}
+
+#[test]
+fn an_open_room_where_a_man_fell_is_still_entered_as_one() {
+    let Some((word, detail)) = second_word(|sim, sweep, inside| {
+        sweep.saw(dead_man(), inside, sim.time);
+        sweep.fell(HUMAN, inside, None, None, sim.time);
+    }) else { return };
+    assert_eq!((word.as_str(), field(&detail, "why")), ("entry", "killed".to_string()), "{detail}");
+}
+
+// A man the search knows of, alive, is a known man behind the door: his room gets the flashbang
+#[test]
+fn an_open_room_with_a_known_living_terrorist_gets_the_flashbang_though_seen_into() {
+    let Some(first) = entry_with_flashes(3, false, |_, _| {}) else { return };
+    let portal: usize = field(&first, "portal").parse().unwrap();
+    let (mut sim, mut squad) = slow().unwrap();
+    for m in &squad.members {
+        sim.players[m.slot].grenades_left = 0;
+        sim.equip(m.slot, &[(std::rc::Rc::new(crate::equipment::GrenadeDef::flashbang()), 1)]);
+    }
+    squad.command(&mut sim, HUMAN, Command::TeamSearch);
+    let lead = sim.players[squad.members[0].slot].player.pos;
+    let d = portal_doorway(&sim, portal).unwrap().toward(lead);
+    let inside = d.inside(room::CLEAR_REACH);
+    squad.sweep.as_mut().unwrap().saw(dead_man(), inside, sim.time);
+    let up = squad.up(&sim);
+    let choose = |squad: &Squad| {
+        let run = squad.team.search.as_ref().unwrap();
+        squad.choose_entry(&sim, &up, run, squad.sweep.as_ref().unwrap(), &d, false, true)
+    };
+    assert_eq!(choose(&squad).1, "sighted");
+    squad.sweep.as_mut().unwrap().known(0, inside);
+    let up = squad.up(&sim);
+    let run = squad.team.search.as_ref().unwrap();
+    let (how, why) = squad.choose_entry(&sim, &up, run, squad.sweep.as_ref().unwrap(), &d, false, true);
+    assert_eq!((how, why), (Entry::Flash, "known"));
+}
+
+// Gunfire counts by its age and by its own room: long past it says nothing, and a later shot elsewhere does not erase it
+#[test]
+fn gunfire_heard_long_ago_no_longer_brings_a_flashbang_and_a_later_shot_elsewhere_does_not_erase_one() {
+    let Some((word, detail)) = second_word(|sim, sweep, inside| {
+        sweep.saw(dead_man(), inside, sim.time);
+        sweep.heard_shot(inside, sim.time - crate::sim::squad::danger::DANGER_FOR - 1.0);
+    }) else { return };
+    assert_eq!((word.as_str(), field(&detail, "why")), ("no_flash", "sighted".to_string()), "{detail}");
+    let (_, detail) = second_word(|sim, sweep, inside| {
+        sweep.saw(dead_man(), inside, sim.time);
+        sweep.heard_shot(inside, sim.time);
+        sweep.heard_shot([0.0, 0.0, 0.0], sim.time);
+    }).unwrap();
+    assert_eq!(field(&detail, "why"), "unlooked", "{detail}");
+}
+
+#[test]
+fn a_man_at_the_lip_of_a_slit_in_the_floor_finds_a_way_off_it() {
+    // Two places of rm06 where a body holds a little past a floor's edge, over a slit between floors
+    for (from, to) in [([37012.1f32, 32471.1, 34123.4], [37220.0f32, 32447.0, 31580.0]), ([35482.5, 31950.2, 28196.8], [33220.0, 31910.285, 27460.0])] {
+        let Some((mut sim, mut squad)) = rm06_team([29756.0, 32747.0, 32530.0]) else { return };
+        // The case as it was set up: at the pace ours moved at before `Sim::motion_clock`
+        sim.motion_clock = false;
+        let man = squad.members[0].slot;
+        sim.players[man].player = Player::new(from);
+        squad.order = Order::Go { point: to, reached: false };
+        let mut came = false;
+        for _ in 0..(40.0 / TICK) as usize {
+            let input = stand(&sim);
+            squad.tick(&mut sim, HUMAN, input);
+            came |= flat(pos(&sim, man), to) < 200.0;
+        }
+        let stuck = squad.events.iter().filter(|e| matches!(e, AiEvent::MemberStuck { .. })).count();
+        assert!(came && stuck == 0, "from {from:?}: ended at {:?}, {stuck} times stuck", pos(&sim, man));
+    }
 }

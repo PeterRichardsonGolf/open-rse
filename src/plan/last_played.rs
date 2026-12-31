@@ -34,7 +34,7 @@ pub fn keep(milestone: &Path, data_dir: &Path) -> io::Result<()> {
         };
         let done = f.write_all(&bytes).and_then(|()| f.sync_all());
         drop(f);
-        let done = done.and_then(|()| std::fs::rename(&part, &copy));
+        let done = done.and_then(|()| std::fs::rename(&part, &copy)).and_then(|()| super::orders_file::carry(milestone, &copy));
         if done.is_err() {
             let _ = std::fs::remove_file(&part);
         }
@@ -51,6 +51,7 @@ pub fn forget(data_dir: &Path) {
         let _ = keep(&milestone, data_dir);
     }
     let _ = std::fs::remove_file(&milestone);
+    super::orders_file::remove_beside(&milestone);
 }
 
 #[cfg(test)]
@@ -94,5 +95,20 @@ mod tests {
         std::fs::write(&copy, b"the older plan").unwrap();
         assert!(keep(&crate::plan::write::milestone_in(dir.path()), dir.path()).is_err());
         assert_eq!(std::fs::read(&copy).unwrap(), b"the older plan");
+    }
+
+    #[test]
+    fn the_copy_has_the_milestone_plans_orders_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let milestone = crate::plan::write::milestone_in(dir.path());
+        std::fs::create_dir_all(milestone.parent().unwrap()).unwrap();
+        std::fs::write(&milestone, "plan").unwrap();
+        std::fs::write(crate::plan::orders_file::path_of(&milestone), "orders").unwrap();
+        keep(&milestone, dir.path()).unwrap();
+        let orders = crate::plan::orders_file::path_of(&path(dir.path()));
+        assert_eq!(std::fs::read_to_string(&orders).unwrap(), "orders");
+        std::fs::remove_file(crate::plan::orders_file::path_of(&milestone)).unwrap();
+        keep(&milestone, dir.path()).unwrap();
+        assert!(!orders.exists(), "a plan with no orders has none left from before");
     }
 }

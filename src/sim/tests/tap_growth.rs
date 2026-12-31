@@ -87,3 +87,28 @@ fn a_terrorists_rounds_open_its_spread_as_the_gun_has_it_under_the_rule() {
     assert!(off.iter().any(|&a| f32::from_bits(a) > 0.0), "the terrorist never aimed");
     assert_eq!(spreads(true), off);
 }
+
+// What the crosshair opens by (`Sim::spread_and_rest`): how much wider the spread is than the gun's of the same man standing still
+#[test]
+fn the_opening_is_none_at_rest_and_the_same_for_every_man_and_grows_as_he_moves_or_fires() {
+    for modern in [false, true] {
+        let mut sim = armed(modern, true);
+        // An operative's own part of the spread, wider than the player's
+        sim.players[1].spread_base = Some(3.0);
+        for _ in 0..240 {
+            sim.tick(&[Input::default(); 2], TICK);
+        }
+        for slot in 0..2 {
+            assert!(sim.players[slot].aim.angle > 0.0);
+            assert_eq!(sim.spread_and_rest(slot), [sim.players[slot].aim.angle; 2], "slot {slot} at rest");
+        }
+        let run = Input { forward: true, run: true, ..Input::default() };
+        for _ in 0..30 {
+            sim.tick(&[run; 2], TICK);
+        }
+        for slot in 0..2 {
+            let [now, rest] = sim.spread_and_rest(slot);
+            assert!(now == sim.players[slot].aim.angle && now > 2.0 * rest, "slot {slot}: {now} {rest}");
+        }
+    }
+}

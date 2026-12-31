@@ -120,6 +120,12 @@ pub fn pattern(name: &str) -> Option<String> {
     (words.len() > 1).then(|| words[..words.len() - 1].join(" "))
 }
 
+/// A uniform's name where its weight stands beside it: without its last word when that is the weight
+pub fn beside_weight(name: &str, weight: &str) -> String {
+    let last = name.split_whitespace().next_back().is_some_and(|w| w.eq_ignore_ascii_case(weight));
+    pattern(name).filter(|_| last).unwrap_or_else(|| name.to_string())
+}
+
 // ---------------------------------------------------------------------------- turnaround shots
 
 /// A uniform's turnaround: this many shots, one each 360 / ANGLES degrees (par+: launcher_uniform, PLAN 06 Task 5)
@@ -228,7 +234,7 @@ pub fn shot_command(crp: &std::path::Path, n: usize, file: &std::path::Path, gam
     }
     let words = [
         "--demo", "--npcs", "1", "--hide-rooms", SHOT_HIDE_ROOMS, "--yaw", SHOT_VIEW_YAW, "--pitch", "0", "--pos", SHOT_EYE,
-        "--exec", SHOT_FOV, "--no-hud", "--no-sky", "--no-sound",
+        "--exec", SHOT_FOV, "--no-hud", "--no-sky", "--no-sound", SHOT_FREE,
     ];
     v.extend(words.iter().map(|w| w.to_string()));
     v.extend([
@@ -248,6 +254,8 @@ const SHOT_VIEW_YAW: &str = "180";
 const SHOT_EYE: &str = "0,92,-260";
 const SHOT_FOV: &str = "fov 50";
 const SHOT_DRAWN: u32 = 2;
+/// The view stays at the shot's own place: a player's would go to a standing man's eye
+const SHOT_FREE: &str = "--free-fly";
 
 /// A program's file name on this platform (`rrlab`, `rrlab.exe`)
 pub fn exe_name(stem: &str) -> String {
@@ -267,14 +275,20 @@ pub fn shot_from(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     Ok(crop_middle(rgb, w, h, SHOT_W, SHOT_H))
 }
 
-/// What a uniform's shots were drawn from: a short hash of its model file's bytes. Kept beside the shots
-/// (`<uniform>.stamp`), written last; another model (a mod's, or the file changed in place) makes them again
+/// What a uniform's shots were drawn from: a short hash of its model file's bytes and of the shot's camera. Kept beside
+/// the shots (`<uniform>.stamp`), written last; another model (a mod's, or the file changed in place) or another camera
+/// makes them again
 pub fn stamp(model: &[u8]) -> String {
-    short_hash(model)
+    let mut all = model.to_vec();
+    for word in [SHOT_HIDE_ROOMS, SHOT_VIEW_YAW, SHOT_EYE, SHOT_FOV, SHOT_FREE] {
+        all.push(0);
+        all.extend_from_slice(word.as_bytes());
+    }
+    short_hash(&all)
 }
 
 /// The first sixteen hex digits of a SHA-256: a folder's or a stamp's name
-fn short_hash(data: &[u8]) -> String {
+pub fn short_hash(data: &[u8]) -> String {
     crate::sha256::hex(data)[..STAMP_DIGITS].to_string()
 }
 
@@ -330,6 +344,21 @@ pub fn crop_middle(rgb: &[u8], iw: u32, ih: u32, w: u32, h: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Without it the player stands on the demo room's floor and the eye is his, not the place asked for: the man was
+    // drawn low in the shot and his feet were cut off
+    #[test]
+    fn a_shot_is_seen_from_the_place_asked_for_not_from_a_standing_mans_eye() {
+        let v = shot_command(std::path::Path::new("a.crp"), 0, std::path::Path::new("o.png"), None);
+        assert!(v.iter().any(|w| w == "--free-fly"), "{v:?}");
+    }
+
+    #[test]
+    fn shots_made_with_another_camera_are_made_again() {
+        assert_ne!(stamp(b"model"), short_hash(b"model"), "a stamp of the model alone, as the cut-off shots have");
+        assert_eq!(stamp(b"model"), stamp(b"model"));
+        assert_ne!(stamp(b"model"), stamp(b"other"));
+    }
 
     #[test]
     fn the_cache_key_changes_when_a_kit_file_changes() {
@@ -513,6 +542,14 @@ mod tests {
         let mut px = vec![13, 13, 13, 255, 0, 14, 0, 255, 200, 10, 10, 255];
         clear_black(&mut px);
         assert_eq!(px, vec![13, 13, 13, 0, 0, 14, 0, 255, 200, 10, 10, 255]);
+    }
+
+    #[test]
+    fn a_name_beside_its_weight_does_not_say_it_again() {
+        assert_eq!(beside_weight("GREY LIGHT", "light"), "GREY");
+        assert_eq!(beside_weight("WOODLAND", "medium"), "WOODLAND");
+        assert_eq!(beside_weight("DESERT STORM", "heavy"), "DESERT STORM");
+        assert_eq!(beside_weight("LIGHT", "light"), "LIGHT", "a name of one word stays");
     }
 
     #[test]

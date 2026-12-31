@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use crate::crp::Crp;
 use crate::dmp::{Dmp, Kind, Light};
 use crate::motion::quat_rotate;
-use crate::map::{Map, object_room};
+use crate::map::object_room;
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -56,6 +56,21 @@ fn level_light(light: &Light, p: [f32; 3], n: [f32; 3]) -> f32 {
 
 /// The original's ActionGammaValue when none is set
 pub const DEFAULT_GAMMA: f32 = 0.9;
+
+/// The lights of the level at `map` (its `.dmp` file) through the gamma table of `gamma`; a level without the file has
+/// none
+pub fn of_level(map: &std::path::Path, gamma: f32) -> Lighting {
+    let file = map.with_extension("dmp");
+    let dmp = if crate::gamedata::resolve(&file).is_some() {
+        crate::dmp::read(&file).unwrap_or_else(|e| {
+            eprintln!("{e:#}");
+            Dmp::none()
+        })
+    } else {
+        Dmp::none()
+    };
+    Lighting::new(dmp, gamma_table(gamma))
+}
 
 /// The gamma table of the original, for every 8-bit value: `trunc(255 * (i / 255)^(1 / gamma))`.
 /// Below 1 it darkens, above 1 it brightens, 1 changes nothing.
@@ -207,6 +222,12 @@ impl Lighting {
         self.rooms.get(&room).map(Vec::as_slice).unwrap_or_default()
     }
 
+    /// The colour of each corner (its place and unit normal) of a model standing in `room`
+    pub fn object_colors(&self, room: Option<u32>, corners: &[([f32; 3], [f32; 3])]) -> Vec<[f32; 3]> {
+        let lights: Vec<&Light> = room.map(|r| self.lights_of(r)).unwrap_or_default().iter().collect();
+        corners.iter().map(|&(p, n)| self.corner(&lights, p, n)).collect()
+    }
+
     /// The two lights of `room` that reach `chest` the most. The original gives each part of a room
     /// its two lights from a table we do not have; this choice is ours.
     fn nearest_two(&self, room: Option<u32>, chest: [f32; 3]) -> Vec<LightId> {
@@ -233,11 +254,11 @@ impl Lighting {
 
     /// The light for a character in `room` with its chest at `chest`, its lights at full strength
     pub fn character(&self, room: Option<u32>, chest: [f32; 3]) -> CharacterLight {
-        if !self.dynamic.get() {
-            return self.unlit();
-        }
         let picks = self.nearest_two(room, chest);
         let first = picks.first().map(|&id| (self.light(id).position, self.light(id).range));
+        if !self.dynamic.get() {
+            return self.unlit(first);
+        }
         let lights = picks.iter().map(|&id| (self.light(id).clone(), 1.0)).collect();
         self.assemble(lights, [0.0; 3], chest, first)
     }
@@ -245,11 +266,11 @@ impl Lighting {
     /// The same for the character `key` names, fading from the lights it had to these over a
     /// quarter second. Call `begin_frame` once a frame first.
     pub fn character_keyed(&self, key: u32, room: Option<u32>, chest: [f32; 3]) -> CharacterLight {
-        if !self.dynamic.get() {
-            return self.unlit();
-        }
         let target = self.nearest_two(room, chest);
         let first = target.first().map(|&id| (self.light(id).position, self.light(id).range));
+        if !self.dynamic.get() {
+            return self.unlit(first);
+        }
         let mut fades = self.fades.borrow_mut();
         let fresh = !fades.contains_key(&key);
         let fade = fades.entry(key).or_default();
@@ -263,9 +284,10 @@ impl Lighting {
         self.assemble(lights, fade.boost, chest, first)
     }
 
-    /// With dynamic lighting off: a flat 0.5 and no lights
-    fn unlit(&self) -> CharacterLight {
-        CharacterLight { ambient: [0.5; 3], lights: Vec::new(), tint: [0.5; 3], muzzle: None, first_light: None }
+    /// With dynamic lighting off: a flat 0.5 and no lights, a flashing gun's neither. The foot shadow still
+    /// falls from the room's lamp (`first_light`)
+    fn unlit(&self, first_light: Option<([f32; 3], f32)>) -> CharacterLight {
+        CharacterLight { ambient: [0.5; 3], lights: Vec::new(), tint: [0.5; 3], muzzle: None, first_light, flat: true }
     }
 
     /// The character's light from lights and how strong each is (1 for a full light). Each light
@@ -296,7 +318,7 @@ impl Lighting {
                 tint[k] += 0.5 * reach * l.diffuse[k];
             }
         }
-        CharacterLight { ambient, lights, tint: tint.map(|c| c.min(1.0)), muzzle: None, first_light }
+        CharacterLight { ambient, lights, tint: tint.map(|c| c.min(1.0)), muzzle: None, first_light, flat: false }
     }
 }
 
@@ -311,6 +333,8 @@ pub struct CharacterLight {
     muzzle: Option<[f32; 3]>,
     /// Where the character's first light is, and its range, in the level's space whatever `local` does
     pub first_light: Option<([f32; 3], f32)>,
+    /// Dynamic lighting is off: no light falls on him
+    flat: bool,
 }
 
 impl CharacterLight {
@@ -330,11 +354,14 @@ impl CharacterLight {
             ..l.clone()
         }).collect();
         let muzzle = self.muzzle.map(|m| turn(sub(m, feet)).map(|v| v / size));
-        CharacterLight { ambient: self.ambient, lights, tint: self.tint, muzzle, first_light: self.first_light }
+        CharacterLight { ambient: self.ambient, lights, tint: self.tint, muzzle, first_light: self.first_light, flat: self.flat }
     }
 
     /// The same light with a muzzle flash at `point`
     pub fn with_muzzle(mut self, point: [f32; 3]) -> CharacterLight {
+        if self.flat {
+            return self;
+        }
         self.muzzle = Some(point);
         self.tint = self.flash_tint();
         self
@@ -393,10 +420,21 @@ impl CharacterLight {
 /// The color of each corner of each face of each part of each object of a level, in the order of
 /// the faces: `colors[object][part][face]`. A door's leaf is one model that every door of its kind
 /// shares, set where each stands by its own matrix, so each door has its own colors:
-/// `doors[door][part][face]`, in the order of `door::doors`.
+/// `doors[door][part][face]`, in the order of `door::doors`; the objects with records of their own likewise,
+/// `objects[object][whole, broken][part][face]`, in the order of `Level::map_objects`.
 pub struct Baked {
     pub colors: Vec<Vec<Vec<[[f32; 3]; 3]>>>,
     pub doors: Vec<Vec<Vec<[[f32; 3]; 3]>>>,
+    pub objects: Vec<[Vec<Vec<[[f32; 3]; 3]>>; 2]>,
+}
+
+/// Where a corner of a model and its normal stand in the world
+type Place<'a> = &'a dyn Fn([f32; 3], [f32; 3]) -> ([f32; 3], [f32; 3]);
+
+/// A corner and its normal of a model standing at the column-major matrix `m`: the normal goes by the turn alone
+fn stood(m: &crate::mapobject::Matrix, p: [f32; 3], n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let column: [[f32; 3]; 3] = std::array::from_fn(|k| unit([m[k * 4], m[k * 4 + 1], m[k * 4 + 2]]));
+    (crate::mapobject::placed(m, p), unit(std::array::from_fn(|k| column[0][k] * n[0] + column[1][k] * n[1] + column[2][k] * n[2])))
 }
 
 fn center(vertices: &[crate::map::Vertex]) -> [f32; 3] {
@@ -442,7 +480,7 @@ impl Lighting {
     /// One object's corners lit by `lights`. A door's leaf is modelled in its own space, and is lit
     /// where its door puts it shut, with its normals turned the same way. A glowing material's
     /// corners (`glow`, see `self_lit`) are its glow through the table instead.
-    fn bake_object(&self, object: &crate::map::Object, lights: &[&Light], door: Option<&crate::door::Door>, glow: &[Option<f32>]) -> Vec<Vec<[[f32; 3]; 3]>> {
+    fn bake_object(&self, object: &crate::map::Object, lights: &[&Light], place: Option<Place>, glow: &[Option<f32>]) -> Vec<Vec<[[f32; 3]; 3]>> {
         object.object_datas.iter().map(|od| {
             if let Some(e) = glow.get(od.material as usize).copied().flatten() {
                 return vec![[[quantize(e, &self.table); 3]; 3]; od.faces.face_indices.len()];
@@ -455,10 +493,7 @@ impl Lighting {
                     let n = od.texture_vertices.normals.get(t as usize).map(|n| unit([n.x, n.y, n.z]))
                         .filter(|n| dot(*n, *n) > 0.5)
                         .unwrap_or_else(|| od.faces.normals.get(f).map_or([0.0; 3], |n| [n.x, n.y, n.z]));
-                    let (p, n) = match door {
-                        Some(d) => (d.place(p, 0.0), unit(std::array::from_fn(|k| d.axes[0][k] * n[0] + d.axes[1][k] * n[1] + d.axes[2][k] * n[2]))),
-                        None => (p, n),
-                    };
+                    let (p, n) = place.map_or((p, n), |place| place(p, n));
                     self.corner(lights, p, n)
                 };
                 [corner(v0, t0), corner(v1, t1), corner(v2, t2)]
@@ -468,14 +503,14 @@ impl Lighting {
 
     /// Light every corner of the level once. An object takes the lights of the room its name
     /// starts with; the door of the next room near a portal takes a room's point and spot lights too.
-    pub fn bake(&self, map: &Map) -> Baked {
-        let objects = &map.geometries.objects;
-        let glow = self_lit(&map.materials.materials);
-        let doors = crate::door::doors(map);
+    pub fn bake(&self, level: &dyn crate::level::Level) -> Baked {
+        let objects = level.drawn().objects;
+        let glow = self_lit(&level.drawn().materials.materials);
+        let doors = crate::door::doors(level);
         let mut next_door: HashMap<usize, Vec<&Light>> = HashMap::new();
         for light in self.rooms.values().flatten().filter(|l| l.kind != Kind::Directional) {
             let Some(room) = object_room(&light.room) else { continue };
-            for portal in map.portals.portals.iter().filter(|p| p.room == room && !p.coordinates.is_empty()) {
+            for portal in level.portals().iter().filter(|p| p.room == room && !p.coordinates.is_empty()) {
                 let n = portal.coordinates.len() as f32;
                 let at = portal.coordinates.iter().fold([0.0; 3], |s, v| [s[0] + v.x / n, s[1] + v.y / n, s[2] + v.z / n]);
                 for (i, o) in objects.iter().enumerate() {
@@ -503,9 +538,39 @@ impl Lighting {
             for &r in d.rooms.iter().filter(|&&r| Some(r) != own) {
                 lights.extend(self.lights_of(r).iter().filter(|l| l.kind != Kind::Directional));
             }
-            self.bake_object(&objects[d.model_index], &lights, Some(d), &glow)
+            let shut = |p: [f32; 3], n: [f32; 3]| (d.place(p, 0.0), unit(std::array::from_fn(|k| d.axes[0][k] * n[0] + d.axes[1][k] * n[1] + d.axes[2][k] * n[2])));
+            self.bake_object(&objects[d.model_index], &lights, Some(&shut), &glow)
         }).collect();
-        Baked { colors, doors }
+        // An object with a record of its own takes the lamps of its room where it stands, and broken where the
+        // broken one does; one with a door in its name takes a portal's as a door's leaf does
+        let own_objects = level.map_objects().iter().map(|o| {
+            let own = o.room.map(|r| self.lights_of(r)).unwrap_or_default();
+            let lit = |model: Option<usize>, at: &crate::mapobject::Matrix| {
+                let Some(object) = model.map(|i| &objects[i]) else { return Vec::new() };
+                let mut lights: Vec<&Light> = own.iter().collect();
+                if o.name.to_lowercase().contains("door") {
+                    let middle = crate::mapobject::placed(at, center(&object.vertices));
+                    for light in self.rooms.values().flatten().filter(|l| l.kind != Kind::Directional) {
+                        let Some(room) = object_room(&light.room) else { continue };
+                        let near = level.portals().iter().any(|p| {
+                            let n = p.coordinates.len() as f32;
+                            p.room == room && Some(p.opposite_room) == o.room && !p.coordinates.is_empty() && {
+                                let at = p.coordinates.iter().fold([0.0; 3], |s, v| [s[0] + v.x / n, s[1] + v.y / n, s[2] + v.z / n]);
+                                let d = sub(middle, at);
+                                dot(d, d) < 100.0 * 100.0
+                            }
+                        });
+                        if near {
+                            lights.push(light);
+                        }
+                    }
+                }
+                let place = |p: [f32; 3], n: [f32; 3]| stood(at, p, n);
+                self.bake_object(object, &lights, Some(&place), &glow)
+            };
+            [lit(o.model, &o.at), o.broken_at.as_ref().map_or_else(Vec::new, |at| lit(o.broken_model.or(o.model), at))]
+        }).collect();
+        Baked { colors, doors, objects: own_objects }
     }
 }
 
@@ -524,6 +589,18 @@ mod tests {
 
     fn lighting(ambient: [f32; 3], lights: Vec<Light>) -> Lighting {
         Lighting::new(dmp(ambient, lights), gamma_table(1.0))
+    }
+
+    #[test]
+    fn a_models_corners_take_the_ambient_and_every_light_of_its_room_with_no_floor() {
+        let mut l = light(Kind::Point);
+        l.diffuse = [0.4; 3];
+        let lit = lighting([0.1; 3], vec![l.clone(), l]);
+        let (up, down) = (([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), ([0.0, 0.0, 0.0], [0.0, -1.0, 0.0]));
+        let got = lit.object_colors(Some(1), &[up, down]);
+        assert!(got[0][0] > 0.4, "both of the room's lights: {got:?}");
+        assert!((got[1][0] - 0.1).abs() < 0.01, "turned away, the ambient alone: {got:?}");
+        assert!((lit.object_colors(None, &[up])[0][0] - 0.1).abs() < 0.01, "no room, the ambient alone");
     }
 
     #[test]
@@ -656,6 +733,26 @@ mod tests {
     }
 
     #[test]
+    fn an_object_of_the_map_is_lit_where_its_record_puts_it_by_its_rooms_lamps() {
+        let (map, dmp_file) = (std::path::Path::new("data/map/bt08/bt08.map"), std::path::Path::new("data/map/bt08/bt08.dmp"));
+        let (Ok(level), Ok(lights)) = (crate::map::read(map), crate::dmp::read(dmp_file)) else { return };
+        let lit = Lighting::new(lights, gamma_table(DEFAULT_GAMMA));
+        let baked = lit.bake(&level);
+        let objects = crate::mapobject::read(&level);
+        assert_eq!(baked.objects.len(), objects.len());
+        let k = objects.iter().position(|o| o.name.eq_ignore_ascii_case("108_dyn_ordi6")).unwrap();
+        let object = &level.geometries.objects[objects[k].model.unwrap()];
+        let od = &object.object_datas[0];
+        let (v, t) = (od.faces.face_indices[0].0, od.faces.texture_indices[0].0);
+        let p = &object.vertices[v as usize];
+        let n = &od.texture_vertices.normals[t as usize];
+        let (p, n) = stood(&objects[k].at, [p.x, p.y, p.z], unit([n.x, n.y, n.z]));
+        let own: Vec<&Light> = lit.lights_of(108).iter().collect();
+        assert_eq!(baked.objects[k][0][0][0][0], lit.corner(&own, p, n));
+        assert!(!baked.objects[k][1].is_empty(), "its broken model is lit as well");
+    }
+
+    #[test]
     fn a_point_light_adds_no_cosine_factor() {
         let l = light(Kind::Point);
         let flat = level_light(&l, [0.0; 3], [0.0, 1.0, 0.0]);
@@ -721,7 +818,7 @@ mod tests {
     #[test]
     fn a_point_light_on_a_character_does_not_fade_with_distance() {
         let l = light(Kind::Point);
-        let c = CharacterLight { ambient: [0.0; 3], lights: vec![l], tint: [0.0; 3], muzzle: None, first_light: None };
+        let c = CharacterLight { ambient: [0.0; 3], lights: vec![l], tint: [0.0; 3], muzzle: None, first_light: None, flat: false };
         // Near the edge of its range and straight under it, and slanted: the cosine alone
         let under = c.at([0.0, -95.0, 0.0], [0.0, 1.0, 0.0]);
         assert!((under[0] - 1.0).abs() < 1e-5 && (under[1] - 0.5).abs() < 1e-5, "{under:?}");
@@ -745,7 +842,15 @@ mod tests {
         let lit = lighting([0.1; 3], vec![light(Kind::Point)]);
         lit.begin_frame(0.016, false);
         let c = lit.character_keyed(7, Some(1), [0.0, 80.0, 0.0]);
-        assert!(c.lights.is_empty() && c.first_light.is_none());
+        assert!(c.lights.is_empty());
+        // The foot shadows keep their lamp, and a flashing gun lights no one
+        lit.begin_frame(0.016, true);
+        let on = lit.character_keyed(7, Some(1), [0.0, 80.0, 0.0]);
+        lit.begin_frame(0.016, false);
+        assert!(c.first_light.is_some());
+        assert_eq!(c.first_light, on.first_light);
+        assert_eq!(lit.character(Some(1), [0.0, 80.0, 0.0]).first_light, on.first_light);
+        assert_eq!(c.clone().with_muzzle([0.0, 0.0, 10.0]).at([0.0; 3], [0.0, 0.0, 1.0]), [0.5; 3]);
         assert_eq!((c.ambient, c.tint), ([0.5; 3], [0.5; 3]));
         assert_eq!(c.at([0.0; 3], [0.0, 1.0, 0.0]), [0.5; 3]);
     }
@@ -823,7 +928,7 @@ mod tests {
 
     #[test]
     fn a_muzzle_light_adds_the_cosine_of_its_angle_and_clamps() {
-        let still = CharacterLight { ambient: [0.2; 3], lights: vec![], tint: [0.2; 3], muzzle: None, first_light: None };
+        let still = CharacterLight { ambient: [0.2; 3], lights: vec![], tint: [0.2; 3], muzzle: None, first_light: None, flat: false };
         let lit = still.clone().with_muzzle([0.0, 0.0, 10.0]);
         let o = [0.0; 3];
         assert_eq!(still.at(o, [0.0, 0.0, 1.0]), [0.2; 3]);
@@ -845,7 +950,7 @@ mod tests {
             blend: false,
         };
         let model = Crp { name: String::new(), vertices: vec![[0.0; 3]; 3], parts: vec![part], groups: vec![] };
-        let lit = CharacterLight { ambient: [0.0; 3], lights: vec![light(Kind::Directional)], tint: [0.0; 3], muzzle: None, first_light: None };
+        let lit = CharacterLight { ambient: [0.0; 3], lights: vec![light(Kind::Directional)], tint: [0.0; 3], muzzle: None, first_light: None, flat: false };
         let verts = [[0.0; 3]; 3];
         let mut out = Vec::new();
         // The light shines down, so only the corner facing up is lit

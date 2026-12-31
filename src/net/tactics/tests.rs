@@ -22,7 +22,8 @@ fn rm06_seed_99_does_not_repeat_the_intact_window_route() {
     let report = reports.iter().find(|r| r.behavior == crate::net::bot::Behavior::Navigate).unwrap();
     assert!(report.blocked < 8.0, "blocked={:.2}, patches={:.1}, rooms={:.1}", report.blocked, report.patches, report.rooms);
     // With the original's step-up of 61 (it was 45) the places link in fewer patches: 42 here
-    assert!(report.patches > 40.0, "patches={:.1}, rooms={:.1}", report.patches, report.rooms);
+    // (37.5 at the faster motion clock)
+    assert!(report.patches > 35.0, "patches={:.1}, rooms={:.1}", report.patches, report.rooms);
 }
 
 #[test]
@@ -241,6 +242,7 @@ fn test_door(origin: V3) -> crate::door::Door {
         motion: crate::door::Motion::Slide { dir: [1.0, 0.0, 0.0], distance: 100.0 },
         seconds: 0.5, open_sound: "none".to_string(), close_sound: "none".to_string(),
         portal: None, rooms: Vec::new(), center_local: [0.0; 3], thin_axis: 2, ray_body: crate::door::RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+        leaf: Default::default(),
     }
 }
 
@@ -358,6 +360,8 @@ fn clients_stay_on_the_rm11_floor_during_exploration() {
 #[test]
 fn a_nearer_open_door_wins_a_press_aimed_at_a_farther_closed_door() {
     let mut sim = build_sim(&demo_setup()).unwrap();
+    // The use key's old reach, which older recordings keep
+    sim.charge_rules = false;
     sim.add_player([0.0; 3]);
     sim.doors = vec![test_door([20.0, sim.eye(0)[1], 50.0]), test_door([0.0, sim.eye(0)[1], 135.0])];
     sim.door_states = vec![crate::door::DoorState { open: 1.0, opening: true, ..Default::default() }, crate::door::DoorState::default()];
@@ -1127,4 +1131,79 @@ fn a_bot_walks_through_a_cl16_automatic_doorway_without_pressing_use() {
         if flat(at, to) < 60.0 && (at[1] - to[1]).abs() < 45.0 { reached = true; break; }
     }
     assert!(reached && opened && presses == 0, "at={:?}, to={to:?}, opened={opened}, presses={presses}, {}", sim.players[0].player.pos, bot.trace());
+}
+
+// The squad's grid is kept when it is first made and read after; one made again for a man off it, mid-game, is not
+#[test]
+fn the_squads_grid_is_kept_and_read_at_the_next_load() {
+    let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let files = || std::fs::read_dir(dir.path()).unwrap().count();
+    let mut first = Navigation::for_squad_kept(&sim, "demo", &[], Some(dir.path()));
+    assert!(!first.grid_read && files() == 1, "read {} of {} files", first.grid_read, files());
+    let again = Navigation::for_squad_kept(&sim, "demo", &[], Some(dir.path()));
+    assert!(again.grid_read, "built again");
+    let plain = Navigation::for_squad_from(&sim, "demo", &[]);
+    assert_eq!(again.grid.fingerprint(), plain.grid.fingerprint());
+    assert_eq!(again.patches.len(), plain.patches.len());
+    let spot = first.grid.at(0);
+    first.extend(&sim, spot);
+    assert!(!first.grid_read && files() == 1, "a grid made mid-game is kept");
+}
+
+#[test]
+fn a_door_at_rest_part_open_is_used_on_the_way_through_it() {
+    for open in [0.1, 0.5, 0.9] {
+        for charge_rules in [false, true] {
+            let mut sim = build_sim(&demo_setup()).unwrap();
+            sim.charge_rules = charge_rules;
+            sim.add_player([0.0, 0.0, 60.0]);
+            sim.doors = vec![test_door([0.0, 100.0, 150.0])];
+            sim.door_states = vec![crate::door::DoorState { open, opening: true, aim: Some(open), ..Default::default() }];
+            let map = Navigation::for_map(&sim, "demo", None);
+            let mut nav = Navigator::new(&map);
+            nav.door = Some((0, 0.0));
+            nav.path.push_back(([0.0, 0.0, 300.0], None));
+            let steering = nav.steer(&map, &sim, 0, &Frame::default(), 0.0, 42, None).expect("on the way");
+            assert_eq!(steering.use_door, Some(0), "{open}, charge rules {charge_rules}");
+        }
+    }
+}
+
+// A man refused his mount is not merely waiting: the watchdog of a stuck member runs on him, and gives the way up
+#[test]
+fn a_member_refused_a_ladder_mount_is_not_excused_from_being_stuck() {
+    if crate::ladder::LadderMotions::get(false).is_none() {
+        return;
+    }
+    let mut sim = build_sim(&crate::net::proto::Setup { map: "demo".into(), ..demo_setup() }).unwrap();
+    let nav = Navigation::for_map(&sim, "demo", None);
+    sim.world.add_wall(-100.0, 300.0, 490.0);
+    sim.world.add_room_floor(1, 300.0, -100.0, 250.0);
+    let wall = crate::sht::Wall { flags: 0, bottom: 0.0, top: 300.0, from: [-50.0, -100.0], to: [50.0, -100.0], normal: [0.0, -1.0] };
+    let world = &sim.world;
+    let ladder = crate::ladder::Ladder::from_wall("test", &wall, world.params().height, crate::ladder::StripMotions::fallback(), true, |x, z, y| world.ground_at(x, z, y)).unwrap();
+    sim.set_strip_ladders(Some(vec![ladder.clone()]));
+    sim.set_ladder_walls(true);
+    sim.ladder_motions = true;
+    let spot = ladder.mount_spot(crate::ladder::End::Top);
+    let behind = |d: f32| [ladder.mid[0] - ladder.out[0] * d, 300.0, ladder.mid[2] - ladder.out[1] * d];
+    for at in [spot, behind(106.0)] {
+        sim.add_player(at);
+        let n = sim.players.len() - 1;
+        sim.players[n].player.pos = at;
+    }
+    let me = sim.players.len() - 2;
+    let next = ladder.exit(crate::ladder::End::Bottom, 0.0);
+    let mut n = Navigator::new(&nav);
+    n.path = VecDeque::from([(next, None)]);
+    let mut gave_up = false;
+    for tick in 0..(60.0 / crate::sim::TICK) as usize {
+        let now = tick as f32 * crate::sim::TICK;
+        if n.at_ladder(&sim, me, spot, next, (0, false), now).is_none() {
+            gave_up = true;
+            break;
+        }
+    }
+    assert!(gave_up, "he stands before the ladder for ever");
 }

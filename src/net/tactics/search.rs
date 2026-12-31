@@ -221,6 +221,9 @@ impl Job {
                 .collect::<Vec<_>>(),
         )
         .bar(nav.barred.clone())
+        .bar_links(nav.barred_links.clone())
+        .costly(nav.costly.clone())
+        .crowded(nav.crowded.clone())
         .forbid_ladders(nav.no_ladders)
     }
 

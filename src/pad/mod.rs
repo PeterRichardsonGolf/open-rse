@@ -9,6 +9,7 @@ pub mod detect;
 pub mod gyro;
 pub mod lizard;
 pub mod math;
+pub mod pointer;
 pub mod steam;
 pub mod trackpad;
 
@@ -156,6 +157,8 @@ pub enum PadOut {
     Key(Input, bool),
     /// The view turns, in cursor units as the mouse's (right and down are positive)
     Look(f32, f32),
+    /// The d-pad's tap at a door: a notch open (1) or shut (-1) (`Mapper::door`)
+    Door(i8, usize),
 }
 
 /// Tuning
@@ -218,6 +221,11 @@ pub struct Mapper {
     /// Modern handling: the aim blend (0 to 1) the stick's slowing while aiming is eased in with (`fov::eased_scale`), in place
     /// of its whole at the press; none keeps the whole at the press
     pub aim_ease: Option<f32>,
+    /// A door is ahead for the hand (the setting `fluid_doors`): the d-pad's up and down, read as they go down, tap as
+    /// `PadOut::Door`
+    pub door: Option<usize>,
+    /// Which of the timed presses now down found a door ahead as they went down
+    at_door: [Option<usize>; TIMED.len()],
     /// The lean a stick click made while aiming: -1 left, 0 none, 1 right
     lean: i8,
     /// Stick clicks down now that were taken as a lean, not as their own buttons
@@ -367,12 +375,19 @@ impl Mapper {
         }
         if let Some(n) = TIMED.iter().position(|t| t.0 == b).filter(|_| self.cfg.timed) {
             match (down, self.timed[n]) {
-                (true, _) => self.timed[n] = XHold::Waiting(0.0),
+                (true, _) => {
+                    self.timed[n] = XHold::Waiting(0.0);
+                    self.at_door[n] = self.door.filter(|_| matches!(b, Btn::DUp | Btn::DDown));
+                }
                 // A tap: pressed and let go together
                 (false, XHold::Waiting(_)) => {
                     self.timed[n] = XHold::Up;
-                    out.push(PadOut::Key(b.input(), true));
-                    out.push(PadOut::Key(b.input(), false));
+                    if let Some(door) = self.at_door[n] {
+                        out.push(PadOut::Door(if b == Btn::DUp { 1 } else { -1 }, door));
+                    } else {
+                        out.push(PadOut::Key(b.input(), true));
+                        out.push(PadOut::Key(b.input(), false));
+                    }
                 }
                 (false, _) => self.timed[n] = XHold::Up,
             }
@@ -819,6 +834,37 @@ mod tests {
             out.extend(keys(&m.update(&PadState::default(), DT, false)));
             assert_eq!(out, [(hold, true), (hold, false)], "{btn:?} hold");
         }
+    }
+
+    #[test]
+    fn at_a_door_the_dpads_up_and_down_tap_as_notches_and_hold_as_ever() {
+        for (btn, notch, tap, hold) in [(Btn::DUp, 1, Input::PadDUp, Input::PadDUpHold), (Btn::DDown, -1, Input::PadDDown, Input::PadDDownHold)] {
+            let mut m = Mapper::new(MapperCfg::default());
+            let down = PadState { buttons: btn.bit(), ..PadState::default() };
+            let up = PadState::default();
+            m.door = Some(3);
+            // Read as it goes down: the press keeps its meaning though the door is gone when it comes up
+            assert!(m.update(&down, DT, false).is_empty());
+            m.door = None;
+            assert!(matches!(m.update(&up, DT, false)[..], [PadOut::Door(n, 3)] if n == notch), "{btn:?}");
+            // Down away from a door, up at one: the button's own
+            m.update(&down, DT, false);
+            m.door = Some(3);
+            assert_eq!(keys(&m.update(&up, DT, false)), [(tap, true), (tap, false)], "{btn:?}");
+            // A hold at a door is the hold
+            let mut out = Vec::new();
+            for _ in 0..((DPAD_HOLD_SECONDS + 0.1) / DT) as usize {
+                out.extend(m.update(&down, DT, false));
+            }
+            out.extend(m.update(&up, DT, false));
+            assert_eq!(keys(&out), [(hold, true), (hold, false)], "{btn:?}");
+            assert!(!out.iter().any(|o| matches!(o, PadOut::Door(..))));
+        }
+        // Left and right are never the door's
+        let mut m = Mapper::new(MapperCfg::default());
+        m.door = Some(3);
+        m.update(&PadState { buttons: Btn::DLeft.bit(), ..PadState::default() }, DT, false);
+        assert_eq!(keys(&m.update(&PadState::default(), DT, false)), [(Input::PadDLeft, true), (Input::PadDLeft, false)]);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use std::rc::Rc;
 
-use crate::equipment::{ChargeKind, ItemDef, ItemKind};
+use crate::equipment::{ChargeKind, DropKind, ItemDef, ItemKind};
 
 pub type V3 = [f32; 3];
 
@@ -25,17 +25,40 @@ pub const OBJECT_REACH: f32 = 180.0;
 pub const PLACE_REACH: f32 = 250.0;
 /// Seconds to put a charge down
 pub const PLACE_SECONDS: f32 = 1.5;
+/// How far along the look from the eye a breaching charge's door leaf is looked for
+pub const BREACH_REACH: f32 = 125.0;
+/// Seconds a breaching charge takes at a Demolitions of 100: less skill takes as much longer
+pub const BREACH_SECONDS: f32 = 4.0;
+/// Seconds that must have passed since a man's last C4 or claymore fire for the next
+pub const FIRE_WAIT: f32 = 4.0;
+/// The mission clock a man's last such fire counts as at the start
+pub const FIRST_FIRE_FROM: f32 = 1.0;
+/// The ground a charge or mine goes on is looked for straight down from this far ahead of the eye
+pub const GROUND_AHEAD: f32 = 30.0;
+/// And this far down
+pub const GROUND_DOWN: f32 = 250.0;
+/// The least a face's normal points up for it to take one
+pub const GROUND_NORMAL_Y: f32 = 0.775398;
+/// The seconds it takes while no motion plays
+pub const NO_MOTION_SECONDS: f32 = 1.0;
 pub use crate::door::{PICK_SECONDS, pick_seconds};
 /// A claymore's reach and its half-angle in degrees, and a proximity mine's reach, in map units
 pub const CLAYMORE_REACH: f32 = 500.0;
 pub const CLAYMORE_HALF_ANGLE: f32 = 60.0;
 pub const PROXIMITY_REACH: f32 = 250.0;
+/// By the original's rules: how near a person sets a mine off, in all three directions, how old it must be by then, in
+/// seconds, and how much of the line from his eyes to it must be clear
+pub const MINE_REACH: f32 = 300.0;
+pub const MINE_ARMS: f32 = 3.5;
+pub const MINE_LINE: f32 = 0.9;
 
 /// One kind of item carried, and how many are left (a sensor or a kit is not used up)
 #[derive(Clone, Debug)]
 pub struct Item {
     pub def: Rc<ItemDef>,
     pub left: u32,
+    /// The device of this record that is out, not yet gone off (`Placed::id`)
+    pub out: Option<u32>,
 }
 
 /// Normal view angle in radians used for zoom transitions
@@ -127,7 +150,7 @@ impl Default for Loadout {
 
 impl Loadout {
     pub fn new(items: &[(Rc<ItemDef>, u32)]) -> Loadout {
-        Loadout { items: items.iter().map(|(def, n)| Item { def: def.clone(), left: *n }).collect(), ..Loadout::default() }
+        Loadout { items: items.iter().map(|(def, n)| Item { def: def.clone(), left: *n, out: None }).collect(), ..Loadout::default() }
     }
 
     /// The item in hand
@@ -159,6 +182,18 @@ impl Loadout {
         self.selected = self.items.iter().position(|i| i.def.kind == kind && i.left > 0);
         self.sync_item_zoom();
         self.selected.is_some()
+    }
+
+    /// Has the item at `at` in hand, or none, as the server says
+    pub fn take_out(&mut self, at: Option<usize>) {
+        let at = at.filter(|&k| k < self.items.len());
+        if self.selected != at {
+            self.selected = at;
+            match at {
+                Some(_) => self.sync_item_zoom(),
+                None => self.reset_zoom(),
+            }
+        }
     }
 
     /// Puts the item away
@@ -250,6 +285,16 @@ impl Loadout {
     pub fn spend(&mut self) {
         if let Some(i) = self.selected.and_then(|s| self.items.get_mut(s)) {
             i.left = i.left.saturating_sub(1);
+        }
+    }
+
+    /// The device `id` has gone off: its record's count drops by one and it has none out
+    pub fn device_gone(&mut self, id: u32) {
+        let Some(i) = self.items.iter().position(|i| i.out == Some(id)) else { return };
+        self.items[i].out = None;
+        self.items[i].left = self.items[i].left.saturating_sub(1);
+        if self.items[i].left == 0 && self.selected == Some(i) {
+            self.put_away();
         }
     }
 
@@ -443,6 +488,14 @@ pub fn blips(origin: V3, forward: [f32; 2], right: [f32; 2], targets: &[(V3, boo
     out
 }
 
+/// What the destruction of an objective object does, from its `.mso`: the effect word ("large explosion", "none") and the
+/// sound heard
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Destroyed {
+    pub effect: String,
+    pub sound: Option<String>,
+}
+
 /// An objective object of a mission (`.mdf`'s "Mission Objective Objects"), with the work done
 #[derive(Clone, Debug, PartialEq)]
 pub struct MissionObject {
@@ -468,9 +521,142 @@ pub struct MissionObject {
     pub active: bool,
     /// Sound played when this object is completed (`.mso` `Objective completed sound`)
     pub done_sound: Option<String>,
+    /// What destroying it does
+    pub destroyed: Destroyed,
+    /// The kind its `.mso` names ("Deactivate Security"), which an order to work it asks for; none when the
+    /// file is not there
+    pub mso_type: Option<String>,
+    /// What the use key's line meets of it; none when its files are not there
+    pub body: Option<Body>,
+}
+
+/// The shape the use key's line meets, by the `.mso`'s 3D collision word
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    /// The model's box, turned as the object is
+    Box,
+    /// An upright cylinder on the object's place: half the larger side of the model's box wide, as high as the box
+    Cylinder,
+    /// The model's own faces
+    Faces,
+    /// Nothing: the key never finds it
+    Never,
+}
+
+/// An objective object's body: its shape and its model's box and faces, in the model's own space
+#[derive(Clone, Debug, PartialEq)]
+pub struct Body {
+    pub shape: Shape,
+    pub lo: V3,
+    pub hi: V3,
+    pub faces: Vec<[V3; 3]>,
+}
+
+/// Where the use key's line meets an object
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Met {
+    /// This far along
+    At(f32),
+    /// Over a cylinder's end, which counts as this far along
+    End(f32),
+}
+
+/// The use key's line meets the top or the base of a cylinder this much nearer than that end's middle is to where it meets it
+const CYLINDER_END: f32 = 5.0;
+
+impl Body {
+    /// From an object's `.mso` file: its 3D collision word, and the box and faces of its model, read by `model`
+    fn read(mso: &[u8], model: impl Fn(&str) -> Option<crate::map::Model>) -> Option<Body> {
+        let file = crate::mso::read(mso).ok()?;
+        let shape = match file.collision_3d.to_ascii_lowercase().as_str() {
+            "box" => Shape::Box,
+            "sphere" | "cylinder" => Shape::Cylinder,
+            "polygon" => Shape::Faces,
+            _ => Shape::Never,
+        };
+        let model = model(&file.model_before)?;
+        let mut faces = Vec::new();
+        for object in &model.geometries.objects {
+            let at = |i: u32| object.vertices.get(i as usize).map(|v| [v.x, v.y, v.z]);
+            for f in object.object_datas.iter().flat_map(|d| &d.faces.face_indices) {
+                if let (Some(a), Some(b), Some(c)) = (at(f.0.into()), at(f.1.into()), at(f.2.into())) {
+                    faces.push([a, b, c]);
+                }
+            }
+        }
+        let corners = || faces.iter().flatten();
+        let end = |k: usize, pick: fn(f32, f32) -> f32| corners().map(|v| v[k]).reduce(pick);
+        let (lo, hi) = ([end(0, f32::min)?, end(1, f32::min)?, end(2, f32::min)?], [end(0, f32::max)?, end(1, f32::max)?, end(2, f32::max)?]);
+        Some(Body { shape, lo, hi, faces })
+    }
+}
+
+/// `v` turned as the quaternion `q` says, or back
+fn turned(q: [f32; 4], v: V3, back: bool) -> V3 {
+    let [x, y, z, w] = q;
+    let m = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
+        [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
+        [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ];
+    std::array::from_fn(|k| if back { (0..3).map(|j| m[k][j] * v[j]).sum() } else { (0..3).map(|j| m[j][k] * v[j]).sum() })
 }
 
 impl MissionObject {
+    /// Where the use key's line is aimed: the middle of the model's box, else the object's place
+    pub fn middle(&self) -> V3 {
+        let Some(b) = &self.body else { return self.pos };
+        let m = turned(self.turn, std::array::from_fn(|k| (b.lo[k] + b.hi[k]) * 0.5), false);
+        std::array::from_fn(|k| self.pos[k] + m[k])
+    }
+
+    /// How far along the line from `eye` toward `dir` (a unit vector) its body is met. Over the top or under the base of a
+    /// cylinder the number is not that distance but `CYLINDER_END` less than from there to the middle of that end: it then
+    /// counts as nearer than a face in front of it
+    pub fn met_at(&self, eye: V3, dir: V3) -> Option<Met> {
+        let b = self.body.as_ref()?;
+        let from: V3 = std::array::from_fn(|k| eye[k] - self.pos[k]);
+        match b.shape {
+            Shape::Never => None,
+            Shape::Box => {
+                let (o, d) = (turned(self.turn, from, true), turned(self.turn, dir, true));
+                let (mut near, mut far) = (f32::MIN, f32::MAX);
+                for k in 0..3 {
+                    if d[k].abs() < 1e-6 {
+                        if o[k] < b.lo[k] || o[k] > b.hi[k] {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let (a, c) = ((b.lo[k] - o[k]) / d[k], (b.hi[k] - o[k]) / d[k]);
+                    (near, far) = (near.max(a.min(c)), far.min(a.max(c)));
+                }
+                (near <= far && far >= 0.0).then_some(Met::At(near))
+            }
+            Shape::Faces => {
+                let (o, d) = (turned(self.turn, from, true), turned(self.turn, dir, true));
+                b.faces.iter().filter_map(|f| crate::combat::ray_triangle(o, d, f[0], f[1], f[2])).filter(|t| *t >= 0.0).min_by(f32::total_cmp).map(Met::At)
+            }
+            Shape::Cylinder => {
+                let radius = (b.hi[0] - b.lo[0]).max(b.hi[2] - b.lo[2]) * 0.5;
+                let height = b.hi[1] - b.lo[1];
+                let across = dir[0] * dir[0] + dir[2] * dir[2];
+                if across < 1e-6 || from[0] * dir[0] + from[1] * dir[1] + from[2] * dir[2] > 0.0 {
+                    return None;
+                }
+                let t = -(from[0] * dir[0] + from[2] * dir[2]) / across;
+                let y = from[1] + dir[1] * t;
+                let gap = |t: f32| (from[0] + dir[0] * t).hypot(from[2] + dir[2] * t);
+                if (0.0..=height).contains(&y) {
+                    return (gap(t) <= radius).then_some(Met::At(t));
+                }
+                let end = if y > height { height } else { 0.0 };
+                let gap = gap((end - from[1]) / dir[1]);
+                (gap <= radius).then_some(Met::End(gap - CYLINDER_END))
+            }
+        }
+    }
+
     /// The kit matching this object's `.mso` skill (for halving work time and FIRE-with-kit use)
     pub fn matching_kit(&self) -> Option<ItemKind> {
         match self.skill {
@@ -568,7 +754,7 @@ pub fn parse_objects(text: &str) -> Vec<MissionObject> {
             };
             let obj_name = quoted(name);
             let active = !obj_name.contains("~Manipulate");
-            out.push(MissionObject { action: quoted(action), name: obj_name, model: quoted(model), pos: [x, y, z], turn, linked, done: false, minimum: None, skill: None, active, done_sound: None });
+            out.push(MissionObject { action: quoted(action), name: obj_name, model: quoted(model), pos: [x, y, z], turn, linked, done: false, minimum: None, skill: None, active, done_sound: None, destroyed: Default::default(), mso_type: None, body: None });
         }
         return out;
     }
@@ -583,8 +769,14 @@ pub fn read_objects(path: &std::path::Path) -> Vec<MissionObject> {
     for o in &mut objects {
         if let Some(text) = crate::mission::beside(path, "actor", &o.model)
             .and_then(|p| std::fs::read(p).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
         {
+            if let Ok(file) = crate::mso::read(&text) {
+                let silent = ["none", "none.wav"].iter().any(|n| file.sound_destroyed.eq_ignore_ascii_case(n));
+                o.mso_type = Some(file.objective);
+                o.destroyed = Destroyed { effect: file.destroy_action, sound: (!silent && !file.sound_destroyed.is_empty()).then_some(file.sound_destroyed) };
+            }
+            o.body = Body::read(&text, |file| crate::map::read_model(&crate::mission::beside(path, "model", file)?).ok());
+            let text = String::from_utf8_lossy(&text).into_owned();
             o.minimum = crate::mission::mso_seconds(&text);
             o.skill = crate::mission::mso_skill(&text);
             o.done_sound = crate::mission::mso_done_sound(&text);
@@ -603,6 +795,8 @@ pub enum Target {
     /// A charge going down, the face it goes on (pointing out of it), and the model its item file
     /// names
     Place { kind: ChargeKind, pos: V3, facing: V3, normal: V3, door: Option<usize>, record: String, model: Option<String> },
+    /// A remote sensor, a jammer or a decoy going down on the floor
+    Drop { kind: DropKind, pos: V3, normal: V3, model: Option<String> },
 }
 
 /// A timed action under way: the fire button held on a target
@@ -639,6 +833,11 @@ impl Hold {
     }
 }
 
+/// Whether a charge can be put on a face below: its normal's height, or its group's flag for ground however steep
+pub fn ground_holds(normal_y: f32, any_slope: bool) -> bool {
+    any_slope || normal_y >= GROUND_NORMAL_Y
+}
+
 /// A charge or a mine put down
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
@@ -654,6 +853,12 @@ pub struct Placed {
     pub record: String,
     /// The model its item file names, in `data/model` ("breach_charge.qob", "c4.rob")
     pub model: Option<String>,
+    /// On a door it moves with: its place and the tip of its `normal` in the leaf's own space
+    pub leaf: Option<(V3, V3)>,
+    /// Its number, by which its record knows it (`Item::out`); 0 by the older rules
+    pub id: u32,
+    /// The game's clock when it was put down
+    pub set_at: f32,
 }
 
 impl Placed {
@@ -691,12 +896,137 @@ pub enum GadgetEvent {
     Detonated { kind: ChargeKind, pos: V3, door: Option<usize> },
 }
 
-/// A remote heartbeat sensor put down on the floor: it senses on its own, for the side of the
-/// player who put it down
+/// A remote sensor, a remote jammer or a decoy put down on the floor for the rest of the mission, for the side of
+/// the man who put it down
 #[derive(Clone, Debug, PartialEq)]
 pub struct Puck {
+    pub kind: DropKind,
     pub pos: V3,
+    /// Which way the surface under it faces
+    pub normal: V3,
+    /// When it was put down, in the game's seconds
+    pub made: f32,
+    /// Which way its model's +z points: `device_way`, or under the older rules the surface's normal
+    pub way: V3,
     pub by: usize,
+    /// The model its item file names; none for one the lab command put down, which is not drawn
+    pub model: Option<String>,
+    /// The damage it still takes before it is destroyed
+    pub points: i32,
+    /// Set while it is coming down, what it stood on gone
+    pub fall: Option<Fall>,
+}
+
+/// A thing coming down: its speed (down is less than nothing) and where the point that comes to rest is
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fall {
+    pub speed: f32,
+    pub foot: [f32; 3],
+    /// Set till the next tick for one that does not step in the tick its fall starts
+    pub wait: bool,
+}
+
+/// The damage a remote device takes: a number the original fixes
+pub const DEVICE_POINTS: i32 = 30;
+/// No part of a way larger than this: there is no way
+const NO_WAY: f32 = 0.0001;
+
+impl Puck {
+    /// A remote sensor on a level floor, with no model
+    pub fn sensor(pos: V3, by: usize) -> Puck {
+        Puck { kind: DropKind::Sensor, pos, normal: [0.0, 1.0, 0.0], way: [0.0, 0.0, 1.0], made: 0.0, by, model: None, points: DEVICE_POINTS, fall: None }
+    }
+
+    /// How its model is turned: from +z to `way`. Straight back it turns about the upright, so it stays upright
+    pub fn turn(&self) -> [f32; 4] {
+        if 1.0 + self.way[2] < 1e-6 {
+            return [0.0, 1.0, 0.0, 0.0];
+        }
+        turn_from_z(self.way)
+    }
+}
+
+/// The way a remote device's model points (its +z) when a man looking along `look` puts it on a face with `normal`:
+/// his look laid flat in the face, and the world's +z when nothing is left of it
+pub fn device_way(look: V3, normal: V3) -> V3 {
+    let d = look[0] * normal[0] + look[1] * normal[1] + look[2] * normal[2];
+    let flat: V3 = std::array::from_fn(|k| look[k] - normal[k] * d);
+    if flat.iter().all(|v| v.abs() <= NO_WAY) {
+        return [0.0, 0.0, 1.0];
+    }
+    unit(flat).unwrap_or([0.0, 0.0, 1.0])
+}
+
+/// The turn from +z to the unit way `to`, by the shortest way (x, y, z, w)
+pub fn turn_from_z([x, y, z]: [f32; 3]) -> [f32; 4] {
+    let w = 1.0 + z;
+    // Straight back has no shortest way: any half turn does
+    if w < 1e-6 {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let q = [-y, x, 0.0, w];
+    let len = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    q.map(|v| v / len)
+}
+
+/// Where a charge was put down: which way it faces on the ground, and the face it went on
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seat {
+    pub facing: [f32; 3],
+    pub normal: [f32; 3],
+    /// A breaching charge, flat on a door
+    pub on_door: bool,
+}
+
+/// The column-major matrix that turns by the unit quaternion `q` (x, y, z, w) and then moves to `pos`
+pub fn turned_matrix(pos: [f32; 3], q: [f32; 4]) -> [f32; 16] {
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let [x, y, z, w] = if n > 1e-6 { q.map(|v| v / n) } else { [0.0, 0.0, 0.0, 1.0] };
+    [
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w), 0.0,
+        2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w), 0.0,
+        2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y), 0.0,
+        pos[0], pos[1], pos[2], 1.0,
+    ]
+}
+
+/// The column-major matrix a charge's model is drawn by, and struck by: from its own space to its place
+pub fn seat_matrix(pos: [f32; 3], seat: &Seat, lo: [f32; 3], hi: [f32; 3]) -> [f32; 16] {
+    let world_up = [0.0, 1.0, 0.0];
+    let (x, y, z) = if seat.on_door {
+        let z = unit([seat.normal[0], 0.0, seat.normal[2]]).unwrap_or([0.0, 0.0, 1.0]);
+        let x = unit(cross(world_up, z)).unwrap_or([1.0, 0.0, 0.0]);
+        (x, cross(z, x), z)
+    } else {
+        let y = unit(seat.normal).unwrap_or(world_up);
+        // The front along the face: the way it was put down, or, on a wall, straight up the wall
+        let f = seat.facing;
+        let along = |v: [f32; 3]| { let d = v[0] * y[0] + v[1] * y[1] + v[2] * y[2]; [v[0] - d * y[0], v[1] - d * y[1], v[2] - d * y[2]] };
+        let z = unit(along(f)).or_else(|| unit(along(world_up))).unwrap_or([0.0, 0.0, 1.0]);
+        (cross(y, z), y, z)
+    };
+    let outside = (0..3).any(|a| lo[a] > 0.0 || hi[a] < 0.0);
+    let anchor = if outside { [(lo[0] + hi[0]) / 2.0, lo[1], (lo[2] + hi[2]) / 2.0] } else { [0.0; 3] };
+    let t: [f32; 3] = std::array::from_fn(|i| pos[i] - (x[i] * anchor[0] + y[i] * anchor[1] + z[i] * anchor[2]));
+    [x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, t[0], t[1], t[2], 1.0]
+}
+
+fn unit(v: [f32; 3]) -> Option<[f32; 3]> {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (l > 1e-4).then(|| v.map(|x| x / l))
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// What a man's fire button has done with his charges
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Trigger {
+    /// He has set or fired one and not yet let go
+    pub used: bool,
+    /// The mission clock at his last C4 or claymore fire
+    pub fired_at: Option<f32>,
 }
 
 /// Everything the gadgets keep in a game
@@ -722,6 +1052,10 @@ pub struct Gadgets {
     /// The last timed action to run to its end (not cancelled), for the action bar's moment of
     /// completion: the slot, the action and when. Not in the checksum.
     pub bar_done: Option<(usize, crate::action_bar::ActionId, f32)>,
+    /// Each man's fire button, by slot
+    pub triggers: Vec<Trigger>,
+    /// The number of the last device put down
+    pub devices: u32,
 }
 
 impl Gadgets {
@@ -736,7 +1070,23 @@ impl Gadgets {
         self.loadouts.get(slot)
     }
 
+    pub fn trigger(&mut self, slot: usize) -> &mut Trigger {
+        if self.triggers.len() <= slot {
+            self.triggers.resize(slot + 1, Trigger::default());
+        }
+        &mut self.triggers[slot]
+    }
+
     /// The timed action of `slot`, for the progress bar
+    /// The night vision key of the man in `slot`
+    pub fn night_key(&mut self, slot: usize) {
+        // Nothing while he works on an object or a door
+        if matches!(self.hold_of(slot), Some(Hold { target: Target::Object(_) | Target::Lock(_), .. })) {
+            return;
+        }
+        self.loadout(slot).toggle_night();
+    }
+
     pub fn hold_of(&self, slot: usize) -> Option<&Hold> {
         self.holds.get(slot)?.as_ref()
     }
@@ -779,7 +1129,7 @@ impl Gadgets {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GadgetView {
     pub night: bool,
-    /// How far night vision's fade has got, 0 to 1 (see `night_fade_step`): the player's view
+    /// How far night vision's fade has got, 0 to 1 (see `flash::Sight`): the player's view
     /// sets it, the gadgets do not know
     pub night_fade: f32,
     /// How much the view is magnified (1 for none)
@@ -790,9 +1140,8 @@ pub struct GadgetView {
     pub sensor: Option<Vec<Blip>>,
     /// The reticle the item in hand names (its file's reticle type), none with the gun out
     pub reticle: Option<String>,
-    /// With the binoculars in hand: centimetres from the eye to what the view's middle rests on,
-    /// none when nothing is within the range finder's reach. Ours: a ray through the level from the
-    /// eye; where the original takes its range from is not known.
+    /// With the binoculars in hand: centimetres from the eye to the level, object or person the view's
+    /// middle rests on, none when nothing is within the range finder's reach
     pub range: Option<f32>,
 }
 
@@ -807,18 +1156,22 @@ pub enum KitPreset {
     C4,
     Claymore,
     Mine,
+    /// The devices put down on the floor: a remote sensor, a remote jammer, a decoy
+    Remote,
+    Jammer,
+    Decoy,
     Binoc,
     /// One of each of the above
     All,
 }
 
 impl KitPreset {
-    pub const ALL: [KitPreset; 10] = [KitPreset::Sensor, KitPreset::Demo, KitPreset::Elec, KitPreset::Lock, KitPreset::Breach, KitPreset::C4, KitPreset::Claymore, KitPreset::Mine, KitPreset::Binoc, KitPreset::All];
+    pub const ALL: [KitPreset; 13] = [KitPreset::Sensor, KitPreset::Demo, KitPreset::Elec, KitPreset::Lock, KitPreset::Breach, KitPreset::C4, KitPreset::Claymore, KitPreset::Mine, KitPreset::Remote, KitPreset::Jammer, KitPreset::Decoy, KitPreset::Binoc, KitPreset::All];
 
     pub fn name(self) -> &'static str {
         match self {
             KitPreset::Sensor => "sensor", KitPreset::Demo => "demo", KitPreset::Elec => "elec", KitPreset::Lock => "lock", KitPreset::Breach => "breach",
-            KitPreset::C4 => "c4", KitPreset::Claymore => "claymore", KitPreset::Mine => "mine", KitPreset::Binoc => "binoc", KitPreset::All => "all",
+            KitPreset::C4 => "c4", KitPreset::Claymore => "claymore", KitPreset::Mine => "mine", KitPreset::Remote => "remote", KitPreset::Jammer => "jammer", KitPreset::Decoy => "decoy", KitPreset::Binoc => "binoc", KitPreset::All => "all",
         }
     }
 
@@ -838,23 +1191,20 @@ impl KitPreset {
             KitPreset::C4 => vec![one("ex_c4.eq", 2)],
             KitPreset::Claymore => vec![one("ex_claymore.eq", 2)],
             KitPreset::Mine => vec![one("ex_proximitymine.eq", 2)],
+            KitPreset::Remote => vec![one("ex_sahbsensor.eq", 2)],
+            KitPreset::Jammer => vec![one("ex_sahbsensorjammer.eq", 2)],
+            KitPreset::Decoy => vec![one("ex_falsehbpuck.eq", 2)],
             KitPreset::Binoc => vec![one("ex_binoculars.eq", 1)],
             KitPreset::All => ["ex_hbsensor.eq", "ex_demokit.eq", "ex_eleckit.eq", "ex_lockkit.eq", "ex_binoculars.eq"].iter().map(|f| one(f, 1))
-                .chain([one("ex_breach.eq", 2), one("ex_c4.eq", 2), one("ex_claymore.eq", 2), one("ex_proximitymine.eq", 2)]).collect(),
+                .chain([one("ex_breach.eq", 2), one("ex_c4.eq", 2), one("ex_claymore.eq", 2), one("ex_proximitymine.eq", 2), one("ex_sahbsensor.eq", 2), one("ex_sahbsensorjammer.eq", 2), one("ex_falsehbpuck.eq", 2)]).collect(),
         }
     }
 }
 
-/// How long night vision takes to fade in when it goes on, and out when it goes off, in seconds
+/// How long the green takes to come up when night vision goes on, and the normal picture to come up
+/// from black when it goes off, in seconds
 /// (the original's setting, 1.0)
 pub const NIGHT_FADE_SECONDS: f32 = 1.0;
-
-/// How far the night-vision fade has got after `dt` more seconds: from 0 (off) to 1 (all the way
-/// on) in `NIGHT_FADE_SECONDS`, in a straight line, and back down the same way when `on` ends
-pub fn night_fade_step(progress: f32, on: bool, dt: f32) -> f32 {
-    let step = dt / NIGHT_FADE_SECONDS;
-    (if on { progress + step } else { progress - step }).clamp(0.0, 1.0)
-}
 
 /// The night-vision picture's colour filter at `progress` of the fade (1 when it is all the way
 /// on): the frame is multiplied by it, so only the green channel is left, and the green is
@@ -876,6 +1226,19 @@ pub fn night_pixel(rgb: [f32; 3]) -> [f32; 3] {
 mod tests {
     use super::*;
     use crate::equipment::parse_item;
+
+    #[test]
+    fn the_night_vision_key_does_nothing_while_he_works_on_an_object_or_a_door() {
+        let mut g = Gadgets::default();
+        for target in [Target::Object(0), Target::Lock(0)] {
+            g.set_hold(0, Some(Hold { target, elapsed: 0.0, duration: 5.0 }));
+            g.night_key(0);
+            assert!(!g.night(0));
+        }
+        g.set_hold(0, None);
+        g.night_key(0);
+        assert!(g.night(0));
+    }
 
     fn item(text: &str) -> Rc<ItemDef> {
         Rc::new(parse_item(text).unwrap())
@@ -1060,28 +1423,6 @@ mod tests {
     }
 
     #[test]
-    fn the_night_vision_fade_takes_one_second_each_way_in_a_straight_line() {
-        let mut p = 0.0;
-        for _ in 0..5 {
-            p = night_fade_step(p, true, 0.1);
-        }
-        assert!((p - 0.5).abs() < 1e-5, "{p}");
-        assert_eq!(night_tint(p), [0.0, p, 0.0]);
-        // Half a second more is all the way, and it stays there
-        for _ in 0..5 {
-            p = night_fade_step(p, true, 0.1);
-        }
-        assert!((p - 1.0).abs() < 1e-5);
-        assert_eq!(night_fade_step(p, true, 5.0), 1.0);
-        // Off: the same way back, and no lower than none
-        let q = night_fade_step(1.0, false, 0.25);
-        assert!((q - 0.75).abs() < 1e-5);
-        assert_eq!(night_fade_step(0.1, false, 1.0), 0.0);
-        // A turn round half way goes back from where it is
-        assert!((night_fade_step(0.5, false, 0.2) - 0.3).abs() < 1e-5);
-    }
-
-    #[test]
     fn night_vision_toggles() {
         let mut l = Loadout::default();
         assert!(!l.night);
@@ -1158,6 +1499,7 @@ mod tests {
         // Not the table's 6 s for every bomb: CL10's drum bomb takes 8, and its switch is linked to it
         let cl10 = read_objects(std::path::Path::new("data/mission/CL10_HRCMED.mdf"));
         assert_eq!(cl10.iter().find(|o| o.name == "bomb").map(|o| o.minimum), Some(Some(8.0)));
+        assert_eq!(cl10.iter().find(|o| o.name == "bomb").and_then(|o| o.mso_type.as_deref()), Some("Disarm Bomb"), "the kind its .mso names, which an ACTIONS order asks for");
         assert_eq!(cl10.iter().find(|o| o.name == "switch").unwrap().linked, ["bomb"]);
     }
 
@@ -1187,7 +1529,7 @@ mod tests {
 
     #[test]
     fn a_claymore_trips_in_its_cone_and_a_mine_in_its_ring() {
-        let clay = Placed { kind: ChargeKind::Claymore, pos: [0.0, 0.0, 0.0], facing: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0], door: None, by: 0, record: "claymore".to_string(), model: None };
+        let clay = Placed { kind: ChargeKind::Claymore, pos: [0.0, 0.0, 0.0], facing: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0], door: None, by: 0, record: "claymore".to_string(), model: None, leaf: None, id: 0, set_at: 0.0 };
         assert!(clay.trips([0.0, 0.0, 300.0]));
         assert!(clay.trips([250.0, 0.0, 300.0]), "within 60 degrees");
         assert!(!clay.trips([0.0, 0.0, -300.0]), "behind it");

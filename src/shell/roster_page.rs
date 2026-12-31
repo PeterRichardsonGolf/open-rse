@@ -23,9 +23,9 @@ pub const TEAMS: usize = 4;
 
 /// The most operatives a mission roster holds: at the original's team size (`team_size` 4) the
 /// level's cap (eight, its MaxOperatives count, LONE WOLF's one); at a larger one (an addition) four
-/// teams of that size
+/// teams of that size. A mission for one man stays one man's
 pub fn roster_cap(team_size: usize, level_cap: usize) -> usize {
-    if team_size <= MOST_ON_TEAM { level_cap } else { TEAMS * team_size }
+    if team_size <= MOST_ON_TEAM || level_cap == 1 { level_cap } else { TEAMS * team_size }
 }
 
 /// The roster the planning pages take: `roster_cap` of the `team_size` setting and the eight
@@ -33,10 +33,10 @@ pub fn roster_room() -> usize {
     roster_cap(crate::plan::team_size(), MOST_ON_ROSTER)
 }
 
-/// The roster the planning pages take for `plan`: `roster_room`, or more when the plan's teams are larger than the
-/// setting's (`plan::size_for`) or it holds more men
-pub fn roster_room_of(plan: &Plan) -> usize {
-    roster_cap(crate::plan::size_for(plan), MOST_ON_ROSTER).max(plan.members.len())
+/// The roster the planning pages take for `plan` in a mission of limit `limit`: `roster_cap` of its team size, or
+/// more when it holds more men
+pub fn roster_room_of(plan: &Plan, limit: usize) -> usize {
+    roster_cap(crate::plan::size_for(plan), limit).max(plan.members.len())
 }
 
 /// The four teams' string keys, colour keys and art names, by team number
@@ -146,11 +146,13 @@ pub fn plan_name(actor_name: &str) -> String {
 /// An operative from the text of his actor file and the text of the profile it names
 pub fn parse_operative(file: &str, actor: &str, profile: &str) -> Operative {
     let mut o = Operative { actor: file.to_string(), ..Operative::default() };
+    // The picture a plan names is the third line, after the name and the small face
+    if let Some((v, _)) = labelled(actor).get(2).filter(|(v, _)| v.to_ascii_lowercase().ends_with(".bmp")) {
+        o.face = v.clone();
+    }
     for (v, label) in labelled(actor) {
         if label.starts_with("actor name") {
             o.name = plan_name(&v);
-        } else if label.contains("new team window") {
-            o.face = v;
         } else if label.starts_with("headshot") {
             o.headshot = stem(&v);
         } else if label.starts_with("nationality flag") {
@@ -592,6 +594,10 @@ pub fn promote(plan: &mut Plan, member: usize) -> bool {
         order.swap(at, at - 1);
     }
     set_team_order(plan, team, &order);
+    // The player is the man at the head of his team
+    if plan.avatar().is_some_and(|a| a.team == team) {
+        super::plan_pages::lead_team(plan, team as usize);
+    }
     true
 }
 
@@ -832,6 +838,8 @@ pub fn box_origin(team: usize) -> [f32; 2] {
 pub const BOX_HEAD: f32 = 25.0;
 pub const BOX_ROW: f32 = 36.0;
 pub const BOX_WIDTH: f32 = 154.0;
+/// The foot strip under a team box's four rows
+pub const BOX_FOOT: f32 = 4.0;
 
 /// The row of the nth member of a team
 pub fn member_rect(team: usize, n: usize) -> [f32; 4] {
@@ -875,6 +883,15 @@ pub enum Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The plan's picture is the third line of the actor file whatever its comment says: Price's and Weber's lack the "New"
+    #[test]
+    fn a_members_plan_picture_is_his_files_third_line() {
+        for new in ["New ", ""] {
+            let act = format!("\"Edward Price\"\t// Actor Name\r\n\"pricef.bmp\"\t// Graphic of team member that appears in Team Window\r\n\"pricem.bmp\"\t// Graphic of team member that appears in {new}Team Window\r\n\"pricel.bmp\"\t// graphic of team member if a leader in action widget\r\n100\t// Health\r\n");
+            assert_eq!(parse_operative("Price.act", &act, "").face, "pricem.bmp", "{new:?}");
+        }
+    }
 
     fn op(name: &str, actor: &str, specialty: &str) -> Operative {
         Operative { name: name.into(), actor: actor.into(), face: format!("{}m.bmp", actor.trim_end_matches(".act").to_ascii_lowercase()), specialty: specialty.into(), ..Operative::default() }
@@ -1213,6 +1230,22 @@ mod tests {
     }
 
     #[test]
+    fn a_promotion_keeps_the_player_on_the_man_at_the_head_of_his_team() {
+        let mut plan = plan_of(3);
+        for k in 0..2 {
+            assert!(add_to_team(&mut plan, k, 0));
+        }
+        assert!(add_to_team(&mut plan, 2, 1));
+        plan.members[0].avatar = true;
+        assert!(promote(&mut plan, 1));
+        assert_eq!(plan.members.iter().map(|m| m.avatar).collect::<Vec<_>>(), [false, true, false]);
+        // Another team's promotion leaves the player where he is
+        assert!(add_to_team(&mut plan, 0, 1));
+        promote(&mut plan, 0);
+        assert!(plan.members[1].avatar && !plan.members[0].avatar);
+    }
+
+    #[test]
     fn promoting_moves_a_member_up_one_place_and_the_first_leads() {
         let mut plan = plan_of(4);
         for k in 0..4 {
@@ -1388,8 +1421,8 @@ mod tests {
         // A plan file's 24 (made at six), read with the setting at four
         let plan = Plan { members: (0..24).map(|k| crate::plan::Member { name: format!("M{k}"), team: (k / 6) as i32, slot: (k % 6) as i32, ..crate::plan::Member::default() }).collect(), ..Plan::default() };
         assert_eq!(crate::plan::team_size(), crate::plan::TEAM_SIZE);
-        assert_eq!(roster_room_of(&plan), 24);
-        assert_eq!(roster_room_of(&plan_of(3)), MOST_ON_ROSTER);
+        assert_eq!(roster_room_of(&plan, MOST_ON_ROSTER), 24);
+        assert_eq!(roster_room_of(&plan_of(3), MOST_ON_ROSTER), MOST_ON_ROSTER);
     }
 
     #[test]

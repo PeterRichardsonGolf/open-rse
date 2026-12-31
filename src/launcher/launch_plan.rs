@@ -4,6 +4,11 @@
 
 use crate::plan::Plan;
 use crate::plan::Member;
+use crate::mission::Difficulty;
+use super::keep_file;
+use crate::plan::orders::{Kept, PlanDoc};
+use crate::plan::orders_file;
+use std::path::{Path, PathBuf};
 
 /// Whether `members` can be seated by the plan `base`: no more men than the roster and its teams hold, every man on a
 /// team of the four, and a start for every team with men in the team's first definition (the one the game starts from).
@@ -25,6 +30,17 @@ pub fn fit_said(base: &Plan, members: &[Member], size: usize, level: Option<usiz
 
 /// `fit_said`, a team with men and no start fitted when `free` (the mission's zones) can start it
 pub fn fit_free(base: &Plan, members: &[Member], size: usize, level: Option<usize>, no_start: &dyn Fn(usize) -> String, free: Option<&[crate::mission::Zone]>) -> Result<(), String> {
+    let men = fit_counts(members, size, level)?;
+    for (team, n) in men.iter().enumerate() {
+        if *n > 0 && !can_start(base, team) && !free.is_some_and(|z| !z.is_empty()) {
+            return Err(no_start(team));
+        }
+    }
+    Ok(())
+}
+
+/// The men each team takes of `members`, refused when the squad or a team holds more than it may
+fn fit_counts(members: &[Member], size: usize, level: Option<usize>) -> Result<[usize; crate::shell::roster_page::TEAMS], String> {
     use crate::shell::roster_page::{roster_cap, MOST_ON_ROSTER, TEAMS};
     // The level's own cap (MaxOperatives, LONE WOLF's one) holds at any size
     let most = level.map_or(roster_cap(size, MOST_ON_ROSTER), |c| c.min(size * TEAMS));
@@ -42,11 +58,27 @@ pub fn fit_free(base: &Plan, members: &[Member], size: usize, level: Option<usiz
         if *n > size {
             return Err(format!("A team holds at most {size} men, team {} has {n}", team + 1));
         }
-        if *n > 0 && !can_start(base, team) && !free.is_some_and(|z| !z.is_empty()) {
-            return Err(no_start(team));
+    }
+    Ok(men)
+}
+
+/// The plan the game's planning is handed: `with_base_free`, but a team with men and no start goes as it is, there to
+/// be planned (PLAY still refuses it)
+pub fn with_base_for_planning(mut base: Plan, members: &[Member], size: usize, level: Option<usize>, free: Option<&[crate::mission::Zone]>) -> Result<Plan, String> {
+    if let Some(zones) = free {
+        give_free_starts(&mut base, members, zones);
+    }
+    let men = fit_counts(members, size, level)?;
+    for (team, n) in men.iter().enumerate() {
+        if *n > 0 && !base.teams.iter().any(|t| t.number as usize == team) {
+            base.teams.push(crate::plan::Team { number: team as u32, ..Default::default() });
         }
     }
-    Ok(())
+    base.members = members.to_vec();
+    if let Some(team) = crate::shell::plan_pages::player_team(&base) {
+        crate::shell::plan_pages::lead_team(&mut base, team);
+    }
+    Ok(base)
 }
 
 /// Whether the plan `base` can start `team`: the team's first definition (the one the game starts from) has a start
@@ -74,10 +106,7 @@ pub fn with_base_said(base: Plan, members: &[Member], size: usize, level: Option
 /// first zone); None when there is no zone. The point is the zone's centre at its floor, the heading 0, no route.
 /// The launcher's own feature (`launcher_free_start`), not a rule of the game
 pub fn free_start(base: &Plan, _team: usize, zones: &[crate::mission::Zone]) -> Option<([f32; 3], i32)> {
-    let taken = |z: &crate::mission::Zone| base.teams.iter().any(|t| t.starts.iter().any(|(at, _)| z.contains(*at)));
-    let zone = zones.iter().find(|z| !taken(z)).or(zones.first())?;
-    let c = zone.center();
-    Some(([c[0], zone.min[1], c[2]], 0))
+    crate::plan::maps::free_start(base, zones)
 }
 
 /// Gives each team that has men in `members` and no start in `base` one from `free_start`, in team order, no route.
@@ -171,6 +200,9 @@ pub fn record_last_played(plan: &Plan, data: &std::path::Path) -> Result<(), Str
         let _ = std::fs::remove_file(&part);
         format!("{}: {e}", last.display())
     })?;
+    // An orders file left by an earlier game's plan is not this one's
+    orders_file::remove_beside(&last);
+    orders_file::remove_beside(&crate::plan::last_played::path(data));
     // The copy, which outlives the game's menus deleting the milestone plan: written from the plan itself, so it
     // never hangs on the milestone plan still being there. One that cannot be put in place is taken away, so it
     // never names an older plan
@@ -183,9 +215,19 @@ pub fn record_last_played(plan: &Plan, data: &std::path::Path) -> Result<(), Str
     })
 }
 
-/// The mission's own plan at `difficulty` (None when it names none), as `rr` would start it
+/// A plan with nothing in it for an added hunt `file`
+fn empty_plan(file: &std::path::Path) -> Option<Plan> {
+    let lone = crate::mission::extra_hunt_source(file)?;
+    let text = String::from_utf8_lossy(&std::fs::read(lone).ok()?).into_owned();
+    let (map, dir, _) = crate::shell::content::mission_header(&text)?;
+    Some(Plan { map, dir, mission: file.file_name()?.to_string_lossy().into_owned(), ..Plan::default() })
+}
+
+/// The mission's own plan at `difficulty` (None when it names none), as `rr` would start it; an
+/// added hunt with none has an empty one, for its squad
 pub fn base_for(mission: &str, difficulty: crate::mission::Difficulty) -> Option<Plan> {
     crate::plan::planner::Planner::enter(mission, difficulty, None).map(|p| p.plan)
+        .or_else(|| empty_plan(&crate::mission::named(mission, difficulty)?))
 }
 
 /// Writes the squad's plan for `mission` into `dir` (the launcher's own folder) under a name of this launch's own, so
@@ -222,6 +264,381 @@ fn write_new(plan: &Plan, dir: &std::path::Path, stem: &str, ext: &str) -> Resul
     }
 }
 
+// ---- the PLAN tab's files
+
+/// How long after the last edit the draft is written, in seconds
+pub const DRAFT_WAIT: f64 = 0.6;
+/// The longest name a plan is saved under, in characters: what the game's own name box holds with the file's `.pln`
+pub const MOST_NAME: usize = crate::shell::plan_pages::NAME_MAX - ".pln".len();
+/// Said when PLAY is stopped
+pub const CANNOT_SAVE: &str = "Your plan could not be saved, so the mission would use the old one. Free some disk space and try again.";
+
+const LEVELS: [Difficulty; 3] = [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard];
+
+/// Where the draft of a mission at a difficulty is kept under the launcher's data folder
+pub fn draft_path(data: &Path, mission: &str, difficulty: Difficulty) -> PathBuf {
+    let level = format!("{difficulty:?}").to_lowercase();
+    data.join("plan-drafts").join(format!("{}_{level}.pln", mission.to_ascii_lowercase()))
+}
+
+/// The file beside a draft that names the saved plan it is worked on from
+fn current_file(draft: &Path) -> PathBuf {
+    draft.with_extension("saved")
+}
+
+fn read_current(draft: &Path) -> Option<Current> {
+    let text = keep_file::read(&current_file(draft)).ok()?;
+    let (mark, name) = text.lines().next()?.split_once(' ')?;
+    Some(Current { name: plan_name(name)?.to_string(), mark: u64::from_str_radix(mark, 16).ok()? })
+}
+
+/// The plan of one mission and difficulty as the PLAN tab has it, kept on disk as it changes
+#[derive(Debug)]
+pub struct Draft {
+    pub doc: PlanDoc,
+    /// The saved plan it is worked on from, kept beside it (`current_file`)
+    pub current: Option<Current>,
+    file: PathBuf,
+    /// When it was last changed, while that is not on disk yet
+    changed: Option<f64>,
+    /// What could not be read when it was opened
+    pub problem: Option<String>,
+}
+
+impl Draft {
+    /// The draft kept for the mission, else the plan `from` gives (none: nothing to plan with)
+    pub fn open(data: &Path, mission: &str, difficulty: Difficulty, from: impl FnOnce() -> Option<PlanDoc>) -> Option<Draft> {
+        let file = draft_path(data, mission, difficulty);
+        let mut problem = None;
+        if file.is_file() {
+            match orders_file::load(&file) {
+                Ok(loaded) => {
+                    let problem = loaded.problem.map(|e| format!("{e:?}"));
+                    return Some(Draft { doc: loaded.doc, current: read_current(&file), file, changed: None, problem });
+                }
+                // Kept beside, never written over
+                Err(e) => {
+                    let orders = orders_file::path_of(&file);
+                    for f in [&file, &orders].into_iter().filter(|f| f.is_file()) {
+                        if let Err(e) = keep_file::set_aside(f) {
+                            eprintln!("{}: {e}", f.display());
+                        }
+                    }
+                    problem = Some(format!("{e:#}"));
+                }
+            }
+        }
+        Some(Draft { doc: from()?, current: None, file, changed: None, problem })
+    }
+
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// The plan is now `doc`, changed at `now` (seconds, any steady count)
+    pub fn set(&mut self, doc: PlanDoc, now: f64) {
+        self.doc = doc;
+        self.changed = Some(now);
+    }
+
+    /// Writes the draft once `DRAFT_WAIT` has passed since the last change; call every frame
+    pub fn tick(&mut self, now: f64) -> Result<(), String> {
+        if self.changed.is_none_or(|at| now - at < DRAFT_WAIT) {
+            return Ok(());
+        }
+        // One that fails is tried again after the same wait
+        self.flush().inspect_err(|_| self.changed = Some(now))
+    }
+
+    /// Writes what is not on disk yet: before a tab change, PLAY, another mission and exit
+    pub fn flush(&mut self) -> Result<(), String> {
+        if self.changed.is_none() {
+            return Ok(());
+        }
+        let dir = self.file.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        orders_file::save(&self.doc, &self.file).map_err(|e| format!("{e:#}"))?;
+        let beside = current_file(&self.file);
+        match &self.current {
+            Some(c) => keep_file::write(&beside, &format!("{:016x} {}\n", c.mark, c.name)),
+            None => std::fs::remove_file(&beside).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+        }.map_err(|e| format!("{}: {e}", beside.display()))?;
+        self.changed = None;
+        Ok(())
+    }
+
+    /// What is not on disk is not to be written
+    pub fn discard(&mut self) {
+        self.changed = None;
+    }
+
+    /// `flush` for PLAY: the words to stop it with when the draft cannot be written
+    pub fn before_play(&mut self) -> Result<(), &'static str> {
+        self.flush().map_err(|e| {
+            eprintln!("the draft was not written: {e}");
+            CANNOT_SAVE
+        })
+    }
+}
+
+/// Another mission taking its place, or the program ending: what is not on disk is written
+impl Drop for Draft {
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            eprintln!("the draft was not written: {e}");
+        }
+    }
+}
+
+/// The other difficulties this mission has a draft for
+pub fn other_drafts(data: &Path, mission: &str, difficulty: Difficulty) -> Vec<Difficulty> {
+    LEVELS.into_iter().filter(|&l| l != difficulty && draft_path(data, mission, l).is_file()).collect()
+}
+
+/// The offer made when the difficulty changes; `name` is the game's word for the other one
+pub fn use_here_words(name: &str) -> String {
+    format!("Use your {name} plan here too.")
+}
+
+/// `doc` with the routes and orders of `from`: the plan of another difficulty used here, or a
+/// saved one opened
+pub fn take_routes(doc: &PlanDoc, from: &PlanDoc) -> PlanDoc {
+    let mut out = doc.clone();
+    out.routes = from.routes.clone();
+    out.lost = from.lost.clone();
+    out.next = doc.next.max(from.next);
+    // A team the other plan has no route for has none here either
+    for team in doc.routes.iter().map(|r| r.team).chain(doc.base.teams.iter().map(|t| t.number)) {
+        if out.route(team).is_none() {
+            out.edit(team, |_| ());
+        }
+    }
+    out
+}
+
+/// Keeps the plan file the game's planning left at `file`, and its orders file, beside the draft under
+/// a name no file has; that name
+pub fn keep_returned(file: &Path, data: &Path, mission: &str, difficulty: Difficulty) -> std::io::Result<String> {
+    let draft = draft_path(data, mission, difficulty);
+    let stem = draft.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let dir = draft.parent().unwrap_or(data);
+    std::fs::create_dir_all(dir)?;
+    let mut n = 1u32;
+    loop {
+        let name = if n == 1 { format!("{stem}-returned.pln") } else { format!("{stem}-returned{n}.pln") };
+        let to = dir.join(&name);
+        if !to.exists() && !orders_file::path_of(&to).exists() {
+            std::fs::copy(file, &to)?;
+            orders_file::carry(file, &to).or_else(|_| std::fs::copy(orders_file::path_of(file), orders_file::path_of(&to)).map(|_| ()))?;
+            return Ok(name);
+        }
+        n += 1;
+    }
+}
+
+/// Where the player's saved plans are
+pub fn saved_dir(data: &Path) -> PathBuf {
+    data.join("plan")
+}
+
+/// The names the game's and the launcher's own plan files have
+const OWN_NAMES: [&str; 3] = ["mileston", "multiplayer", "last-played"];
+
+/// A name a plan can be saved under, as typed
+fn plan_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let fits = !name.is_empty() && name.chars().count() <= MOST_NAME && !name.starts_with('.');
+    let plain = !name.contains(|c: char| c == '/' || c == '\\' || c.is_control());
+    (fits && plain && !OWN_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))).then_some(name)
+}
+
+fn saved_file(data: &Path, name: &str) -> PathBuf {
+    saved_dir(data).join(format!("{name}.pln"))
+}
+
+/// The name the save-as field starts with: the map's, the mission's type, and the first number no plan has. A name too long
+/// loses the end of the mission's
+pub fn ready_name(data: &Path, mission_title: &str, kind: &str) -> String {
+    let title: String = mission_title.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '-' } else { c }).collect();
+    let title = title.trim().trim_start_matches('.');
+    free_name(data, without_code(title), kind, 1)
+}
+
+/// A map's title without the code it starts with ("GRMP06 Castle"); a code alone stays
+fn without_code(title: &str) -> &str {
+    let Some((code, name)) = title.split_once(' ') else { return title };
+    let digits = code.trim_start_matches(|c: char| c.is_ascii_uppercase());
+    let is_code = digits.len() < code.len() && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit());
+    if is_code && !name.trim().is_empty() { name.trim() } else { title }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    BadName,
+    /// A plan has that name: ask `replace_question`
+    Exists,
+    Write(String),
+}
+
+pub fn replace_question(name: &str) -> String {
+    format!("Replace {name}?")
+}
+
+/// The saved plan the player is working on, and `mark` of what it holds
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Current {
+    pub name: String,
+    pub mark: u64,
+}
+
+/// What tells one plan from another as a file holds them: the teams' points and orders, whoever the men are
+pub fn mark(doc: &PlanDoc) -> u64 {
+    let mut plan = doc.plain_plan();
+    plan.members.clear();
+    let orders: Vec<_> = doc.routes.iter().flat_map(|r| r.points.iter().filter(|p| !p.route).map(|p| (r.team, &p.orders))).collect();
+    crate::buildid::fnv(&[crate::plan::write::plan_text(&plan).as_bytes(), format!("{orders:?}{:?}", doc.lost).as_bytes()])
+}
+
+/// The name of the player's own saved plan at `path`; none when it is another folder's or one the launcher or the game
+/// writes itself
+pub fn saved_name(data: &Path, path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let name = plan_name(stem).filter(|n| *n == stem)?;
+    let own = saved_file(data, name).canonicalize().ok()?;
+    (own == path.canonicalize().ok()?).then(|| name.to_string())
+}
+
+/// Whether `path` is a saved plan of the player's that may be deleted: a real file, by that name, right in the folder
+/// plans are saved to, and that folder no link
+pub fn can_delete(data: &Path, path: &Path) -> bool {
+    let dir = saved_dir(data);
+    saved_name(data, path).is_some()
+        && path.parent() == Some(dir.as_path())
+        && std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir())
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// Deletes the saved plan at `path` with the orders kept beside it, when it may be (`can_delete`)
+pub fn delete_saved(data: &Path, path: &Path) -> Result<(), String> {
+    if !can_delete(data, path) {
+        return Err(format!("{} is not a saved plan of yours", path.display()));
+    }
+    std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    orders_file::remove_beside(path);
+    Ok(())
+}
+
+/// The name "Save as new" offers for a copy of the plan `name`: the next number no plan has
+pub fn next_name(data: &Path, name: &str) -> String {
+    let (base, last) = name.rsplit_once(' ').and_then(|(b, n)| Some((b, n.parse::<u32>().ok()?))).unwrap_or((name, 1));
+    free_name(data, base, "", last.saturating_add(1))
+}
+
+/// `base` and `kind` with the first number from `n` on that no plan has. A name too long loses the end of `base`
+fn free_name(data: &Path, base: &str, kind: &str, mut n: u32) -> String {
+    loop {
+        let number = if kind.is_empty() { format!(" {n}") } else { format!(" {kind} {n}") };
+        let room = MOST_NAME.saturating_sub(number.chars().count());
+        let name = format!("{}{number}", base.chars().take(room).collect::<String>().trim_end());
+        if !saved_file(data, name.trim()).exists() {
+            return name.trim().to_string();
+        }
+        n += 1;
+    }
+}
+
+/// Where the version of the saved plan `name` before its last save is kept: apart from the plans, so no list shows it
+pub fn backup_of(data: &Path, name: &str) -> PathBuf {
+    data.join("plan-backups").join(format!("{name}.pln"))
+}
+
+/// Keeps the saved plan at `file` as it is now, with its orders (`backup_of`)
+pub(crate) fn keep_last(file: &Path, data: &Path, name: &str) -> std::io::Result<()> {
+    let to = backup_of(data, name);
+    std::fs::create_dir_all(to.parent().unwrap_or(data))?;
+    std::fs::copy(file, &to)?;
+    // Orders that do not read are kept as they are
+    orders_file::carry(file, &to).or_else(|_| std::fs::copy(orders_file::path_of(file), orders_file::path_of(&to)).map(|_| ()))
+}
+
+/// Saves `doc` under the player's `name`, over a plan of that name only with `replace`, its last version kept
+pub fn save_as(doc: &PlanDoc, data: &Path, name: &str, replace: bool) -> Result<PathBuf, SaveError> {
+    let name = plan_name(name).ok_or(SaveError::BadName)?;
+    let file = saved_file(data, name);
+    let failed = |e: String| SaveError::Write(e);
+    if file.exists() {
+        if !replace {
+            return Err(SaveError::Exists);
+        }
+        keep_last(&file, data, name).map_err(|e| failed(format!("{}: {e}", backup_of(data, name).display())))?;
+    } else {
+        // An orders file left without its plan is not this plan's
+        let orders = orders_file::path_of(&file);
+        if orders.is_file() {
+            keep_file::set_aside(&orders).map_err(|e| failed(e.to_string()))?;
+        }
+    }
+    std::fs::create_dir_all(saved_dir(data)).map_err(|e| failed(e.to_string()))?;
+    orders_file::save(doc, &file).map_err(|e| failed(format!("{e:#}")))?;
+    Ok(file)
+}
+
+/// What PLAY says first of orders of a newer version the plan makes no sense without
+pub fn skipped_words(doc: &PlanDoc, names: [&str; 4]) -> Vec<String> {
+    let must = |k: &Kept| matches!(k, Kept::Unknown { must: true, .. });
+    doc.routes.iter().filter(|r| r.points.iter().any(|p| p.orders.iter().any(must))).map(|r| {
+        let team = names.get(r.team as usize).copied().unwrap_or("?");
+        format!("This plan has an order this version cannot do. {team} will skip it.")
+    }).collect()
+}
+
+/// `write_launched` for a plan of the PLAN tab, with its orders file
+pub fn write_launched_doc(doc: &PlanDoc, data: &Path, mission: &str) -> Result<PathBuf, String> {
+    let file = write_launched(&doc.plain_plan(), data, mission)?;
+    if doc.needs_orders_file() {
+        orders_file::save(doc, &file).map_err(|e| {
+            remove_launched(&file);
+            format!("{e:#}")
+        })?;
+    }
+    Ok(file)
+}
+
+/// Takes away a launch's own plan file and its orders file
+pub fn remove_launched(file: &Path) {
+    let _ = std::fs::remove_file(file);
+    orders_file::remove_beside(file);
+}
+
+/// `record_last_played` for a plan of the PLAN tab, with its orders file
+pub fn record_last_played_doc(doc: &PlanDoc, data: &Path) -> Result<(), String> {
+    record_last_played(&doc.plain_plan(), data)?;
+    if doc.needs_orders_file() {
+        for file in [crate::plan::write::milestone_in(data), crate::plan::last_played::path(data)] {
+            orders_file::save(doc, &file).map_err(|e| format!("{e:#}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// What comes back from the planning pages on `handed`, which they were given at `file`: the plan
+/// as it was left, or none when nothing changed
+pub fn returned(handed: &PlanDoc, file: &Path) -> Result<Option<PlanDoc>, String> {
+    let loaded = orders_file::load(file).map_err(|e| format!("{e:#}"))?;
+    if let Some(why) = loaded.problem {
+        return Err(format!("its orders file: {why:?}"));
+    }
+    let left = loaded.doc;
+    // The handed plan as a file holds it
+    let was = crate::plan::parse(&crate::plan::write::plan_text(&handed.plain_plan())).map_err(|e| format!("{e:#}"))?;
+    let lines = crate::plan::write::plan_text(&left.plain_plan()) != crate::plan::write::plan_text(&was);
+    let said = |d: &PlanDoc| {
+        let orders: Vec<_> = d.routes.iter().flat_map(|r| r.points.iter().filter(|p| !p.route).map(|p| (r.team, p.orders.clone()))).collect();
+        (orders, d.lost.clone())
+    };
+    Ok((lines || said(&left) != said(handed)).then_some(left))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +661,40 @@ mod tests {
 
     fn start_of(plan: &Plan, team: u32) -> Option<Vec<([f32; 3], i32)>> {
         plan.teams.iter().find(|t| t.number == team).map(|t| t.starts.clone())
+    }
+
+    #[test]
+    fn only_the_players_own_saved_plan_file_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, other) = (dir.path().join("data"), dir.path().join("game"));
+        std::fs::create_dir_all(saved_dir(&data)).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let outside = other.join("Shipped.pln");
+        std::fs::write(&outside, "x").unwrap();
+        assert!(delete_saved(&data, &outside).is_err() && outside.is_file(), "a plan of the game's or a mod's");
+        #[cfg(unix)]
+        {
+            let link = saved_dir(&data).join("Linked.pln");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(delete_saved(&data, &link).is_err() && outside.is_file() && link.exists(), "a link");
+        }
+        let own = saved_dir(&data).join("Mine.pln");
+        std::fs::write(&own, "x").unwrap();
+        let dotted = saved_dir(&data).join("..").join("plan").join("Mine.pln");
+        assert!(delete_saved(&data, &dotted).is_err() && own.is_file());
+        assert_eq!(delete_saved(&data, &own), Ok(()));
+        assert!(!own.exists());
+    }
+
+    #[test]
+    fn a_hunt_of_our_own_with_no_plan_starts_the_squad_from_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let lone = dir.path().join("a_lwf.lwf");
+        std::fs::write(&lone, "\"a.map\"\t// Map Filename\n\"A\"\n\"NAME\"\n\"NONE\"\n").unwrap();
+        let plan = empty_plan(&dir.path().join("a_lwf_tht.tht")).expect("a plan to put the squad in");
+        assert_eq!((plan.map.as_str(), plan.dir.as_str(), plan.mission.as_str()), ("a.map", "A", "a_lwf_tht.tht"));
+        assert!(plan.teams.is_empty() && plan.members.is_empty());
+        assert_eq!(empty_plan(&lone), None, "a mission of the game's with no plan stays refused");
     }
 
     #[test]
@@ -578,4 +1029,241 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(last.parent().unwrap()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert_eq!(left, ["mileston.pln"], "{left:?}");
     }
+
+    // ---- the PLAN tab's files
+
+    use crate::plan::orders::{Order, Target, Trigger, What, Who};
+
+    fn search() -> Kept {
+        Kept::Known(Order { what: What::Search, target: Target::None, start: Trigger::Now, end: None, who: Who::Team })
+    }
+
+    /// The test plan as the PLAN tab holds it, with a search at its point
+    fn doc(orders: bool) -> PlanDoc {
+        let mut doc = PlanDoc::from_plan(base());
+        if orders {
+            doc.edit(0, |p| p[0].orders.push(search()));
+        }
+        doc
+    }
+
+    fn moved(x: f32) -> PlanDoc {
+        let mut d = doc(true);
+        d.edit(0, |p| p[0].at = [x, 2.0, 3.0]);
+        d
+    }
+
+    fn kept_at(file: &Path) -> f32 {
+        crate::plan::orders_file::load(file).unwrap().doc.route(0).unwrap()[0].at[0]
+    }
+
+    #[test]
+    fn a_draft_is_written_a_moment_after_the_last_change_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let file = draft_path(data, "CL01", Difficulty::Hard);
+        assert_ne!(file, draft_path(data, "CL01", Difficulty::Medium));
+        assert!(!file.starts_with(saved_dir(data)), "no saved plan of the list");
+        let mut d = Draft::open(data, "CL01", Difficulty::Hard, || Some(doc(false))).unwrap();
+        d.tick(100.0).unwrap();
+        assert!(!file.exists(), "nothing changed, nothing written");
+        d.set(moved(5.0), 10.0);
+        d.set(moved(6.0), 10.5);
+        d.tick(11.0).unwrap();
+        assert!(!file.exists(), "0.6 s from the last change, not the first");
+        d.tick(11.2).unwrap();
+        assert_eq!(kept_at(&file), 6.0);
+        assert!(crate::plan::orders_file::path_of(&file).exists());
+        let back = Draft::open(data, "CL01", Difficulty::Hard, || panic!("the draft is there")).unwrap();
+        assert_eq!((back.doc.route(0), &back.problem), (d.doc.route(0), &None));
+        assert!(Draft::open(data, "CL02", Difficulty::Hard, || None).is_none());
+    }
+
+    #[test]
+    fn a_draft_is_written_when_it_is_left_however_it_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = draft_path(dir.path(), "CL01", Difficulty::Easy);
+        let mut d = Draft::open(dir.path(), "CL01", Difficulty::Easy, || Some(doc(false))).unwrap();
+        d.set(moved(7.0), 0.0);
+        d.flush().unwrap();
+        assert_eq!(kept_at(&file), 7.0);
+        d.set(moved(8.0), 1.0);
+        // Another mission takes its place, or the program ends
+        drop(d);
+        assert_eq!(kept_at(&file), 8.0);
+    }
+
+    #[test]
+    fn play_stops_with_the_designs_words_when_the_draft_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::write(&data, "a file, so no folder can be made").unwrap();
+        let mut d = Draft::open(&data, "CL01", Difficulty::Easy, || Some(doc(false))).unwrap();
+        assert_eq!(d.before_play(), Ok(()), "unchanged: the plan it came from is what would play");
+        d.set(moved(7.0), 0.0);
+        assert_eq!(d.before_play(), Err(CANNOT_SAVE));
+        assert!(d.tick(5.0).is_err(), "still to be written");
+        assert!(d.tick(5.1).is_ok(), "and tried again only after the wait");
+        std::fs::remove_file(&data).unwrap();
+        assert_eq!(d.before_play(), Ok(()));
+    }
+
+    #[test]
+    fn a_draft_that_cannot_be_read_is_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = draft_path(dir.path(), "CL01", Difficulty::Easy);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "nonsense").unwrap();
+        let d = Draft::open(dir.path(), "CL01", Difficulty::Easy, || Some(doc(false))).unwrap();
+        assert!(d.problem.is_some());
+        assert_eq!(d.doc, doc(false));
+        let aside = file.with_file_name(format!("{}.old", file.file_name().unwrap().to_string_lossy()));
+        assert_eq!(std::fs::read_to_string(aside).unwrap(), "nonsense");
+    }
+
+    #[test]
+    fn another_difficultys_plan_can_be_used_here() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(other_drafts(dir.path(), "CL01", Difficulty::Hard), []);
+        let mut d = Draft::open(dir.path(), "CL01", Difficulty::Medium, || Some(doc(false))).unwrap();
+        d.set(moved(9.0), 0.0);
+        d.flush().unwrap();
+        assert_eq!(other_drafts(dir.path(), "CL01", Difficulty::Hard), [Difficulty::Medium]);
+        assert_eq!(other_drafts(dir.path(), "CL01", Difficulty::Medium), []);
+        assert_eq!(use_here_words("Veteran"), "Use your Veteran plan here too.");
+        let mut here = doc(false);
+        here.edit(3, |p| p.push(here_point()));
+        let got = take_routes(&here, &d.doc);
+        assert_eq!(got.route(0), d.doc.route(0));
+        assert!(got.route(3).is_none_or(|r| r.is_empty()));
+        assert_eq!(got.base, here.base);
+        assert!(got.next >= d.doc.next);
+    }
+
+    fn here_point() -> crate::plan::orders::PlanPoint {
+        crate::plan::orders::PlanPoint::from_plain(&crate::plan::write::Point::go([4.0; 3], crate::plan::RoeMode::Engage, crate::plan::RoeSpeed::Normal), 0)
+    }
+
+    #[test]
+    fn save_as_asks_before_writing_over_a_plan_and_keeps_to_the_plan_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        assert_eq!(ready_name(data, "Embassy", "Terrorist Hunt"), "Embassy Terrorist Hunt 1");
+        let file = save_as(&doc(true), data, " Embassy 1 ", false).unwrap();
+        assert_eq!(file, saved_dir(data).join("Embassy 1.pln"));
+        assert!(crate::plan::orders_file::path_of(&file).exists());
+        assert_eq!(ready_name(data, "Embassy", ""), "Embassy 2");
+        assert_eq!(save_as(&moved(5.0), data, "Embassy 1", false), Err(SaveError::Exists));
+        assert_eq!(kept_at(&file), 1.0);
+        assert_eq!(save_as(&moved(5.0), data, "Embassy 1", true), Ok(file.clone()));
+        assert_eq!(kept_at(&file), 5.0);
+        assert_eq!(replace_question("Embassy night entry"), "Replace Embassy night entry?");
+        for bad in ["", "   ", "a/b", "..", ".hidden", "a\\b", "a\nb", "mileston", "Multiplayer", "last-played", &"x".repeat(47)] {
+            assert_eq!(save_as(&doc(false), data, bad, true), Err(SaveError::BadName), "{bad:?}");
+        }
+        assert!(save_as(&doc(false), data, &"é".repeat(46), false).is_ok(), "46 characters, not bytes");
+        assert_eq!(ready_name(data, &"m".repeat(60), "").chars().count(), 46);
+        assert_eq!(ready_name(data, &"m".repeat(60), "Terrorist Hunt"), format!("{} Terrorist Hunt 1", "m".repeat(29)), "a long title is cut, not the type");
+        // A plan gone, its orders file left: it is not taken as the new plan's, nor removed
+        std::fs::remove_file(&file).unwrap();
+        let left = std::fs::read(crate::plan::orders_file::path_of(&file)).unwrap();
+        save_as(&doc(false), data, "Embassy 1", false).unwrap();
+        assert!(!crate::plan::orders_file::path_of(&file).exists());
+        assert_eq!(std::fs::read(saved_dir(data).join("Embassy 1.orders.json.old")).unwrap(), left);
+    }
+
+    #[test]
+    fn a_ready_name_leaves_out_the_maps_code_and_a_copys_name_counts_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        assert_eq!(ready_name(data, "GRMP06 Castle (Dawn)", "Terrorist Hunt"), "Castle (Dawn) Terrorist Hunt 1");
+        assert_eq!(ready_name(data, "M16", "Mission"), "M16 Mission 1", "a code alone is the name");
+        assert_eq!(ready_name(data, "Zone 51 Hangar", ""), "Zone 51 Hangar 1", "a word is no code");
+        save_as(&doc(false), data, "Castle 1", false).unwrap();
+        save_as(&doc(false), data, "Night", false).unwrap();
+        save_as(&doc(false), data, "Castle 2", false).unwrap();
+        assert_eq!(next_name(data, "Castle 1"), "Castle 3");
+        assert_eq!(next_name(data, "Night"), "Night 2");
+        let long = "m".repeat(46);
+        assert_eq!(next_name(data, &long), format!("{} 2", "m".repeat(44)));
+    }
+
+    #[test]
+    fn a_plan_saved_over_leaves_its_last_version_apart_from_the_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let file = save_as(&doc(true), data, "Night", false).unwrap();
+        let kept = backup_of(data, "Night");
+        assert!(!kept.exists(), "nothing was there before");
+        save_as(&moved(5.0), data, "Night", true).unwrap();
+        assert_eq!((kept_at(&file), kept_at(&kept)), (5.0, 1.0));
+        assert_eq!(crate::plan::orders_file::load(&kept).unwrap().doc.route(0).unwrap()[0].orders, [search()], "with its orders");
+        assert_eq!(std::fs::read_dir(saved_dir(data)).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pln")).count(), 1);
+        save_as(&doc(false), data, "Night", true).unwrap();
+        assert_eq!((kept_at(&file), kept_at(&kept)), (1.0, 5.0));
+        save_as(&moved(6.0), data, "Night", true).unwrap();
+        assert_eq!((kept_at(&file), kept_at(&kept)), (6.0, 1.0));
+        assert!(!crate::plan::orders_file::path_of(&kept).exists(), "that version had none");
+    }
+
+    #[test]
+    fn a_plan_whose_last_version_cannot_be_kept_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let file = save_as(&doc(false), data, "Night", false).unwrap();
+        std::fs::write(data.join("plan-backups"), "in the way").unwrap();
+        assert!(matches!(save_as(&moved(5.0), data, "Night", true), Err(SaveError::Write(_))));
+        assert_eq!(kept_at(&file), 1.0);
+    }
+
+    #[test]
+    fn play_says_first_what_it_will_skip() {
+        let mut d = doc(false);
+        assert_eq!(skipped_words(&d, ["Blue", "Red", "Green", "Gold"]), [""; 0]);
+        d.edit(0, |p| p[0].orders = vec![Kept::Unknown { raw: "{}".into(), must: false }, Kept::Unknown { raw: "{}".into(), must: true }]);
+        assert_eq!(skipped_words(&d, ["Blue", "Red", "Green", "Gold"]), ["This plan has an order this version cannot do. Blue will skip it."]);
+    }
+
+    #[test]
+    fn a_launch_of_the_tabs_plan_writes_its_orders_and_the_last_played_copy_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let file = write_launched_doc(&doc(true), data, "A").unwrap();
+        let orders = crate::plan::orders_file::path_of(&file);
+        assert!(file.starts_with(data.join("launch-plans")) && orders.exists());
+        assert_ne!(write_launched_doc(&doc(true), data, "A").unwrap(), file, "each launch its own");
+        remove_launched(&file);
+        assert!(!file.exists() && !orders.exists());
+        let milestone = crate::plan::write::milestone_in(data);
+        let copy = crate::plan::last_played::path(data);
+        record_last_played_doc(&doc(true), data).unwrap();
+        for f in [&milestone, &copy] {
+            assert_eq!(crate::plan::orders_file::load(f).unwrap().doc.route(0).unwrap()[0].orders, [search()], "{}", f.display());
+        }
+        // A later game without the tab's orders leaves none behind
+        record_last_played(&base(), data).unwrap();
+        assert!(!crate::plan::orders_file::path_of(&milestone).exists() && !crate::plan::orders_file::path_of(&copy).exists());
+    }
+
+    #[test]
+    fn what_the_games_planning_left_comes_back_with_its_orders_only_when_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        for orders in [false, true] {
+            let handed = doc(orders);
+            let file = write_launched_doc(&handed, dir.path(), "A").unwrap();
+            assert_eq!(returned(&handed, &file), Ok(None), "{orders}");
+            let mut left = handed.clone();
+            left.edit(0, |p| p[0].speed = crate::plan::RoeSpeed::Blitz);
+            crate::plan::orders_file::save(&left, &file).unwrap();
+            let back = returned(&handed, &file).unwrap().expect("changed");
+            assert_eq!(back.route(0).unwrap()[0].speed, crate::plan::RoeSpeed::Blitz);
+            assert_eq!(back.route(0).unwrap()[0].orders.len(), usize::from(orders));
+        }
+        // Only the orders changed
+        let file = write_launched_doc(&doc(true), dir.path(), "A").unwrap();
+        crate::plan::orders_file::save(&doc(false), &file).unwrap();
+        assert!(returned(&doc(true), &file).unwrap().is_some());
+        assert!(returned(&doc(true), &dir.path().join("none.pln")).is_err());
+    }
+
 }

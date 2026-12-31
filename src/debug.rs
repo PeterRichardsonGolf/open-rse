@@ -1,14 +1,13 @@
 //! The F2 debug dump (and the F4 clip, which is one every frame): a screenshot and a text report of where you are.
 
 use std::path::Path;
-use rogue_reborn::map;
 
 // What F2 records. Positions are in MAP space (the camera's Z is negated), except
 // the `--pos` in the repro command, which takes the camera's own coordinates.
 pub struct DebugReport<'a> {
     pub map_path: &'a Path,
     pub map_num: &'a str,
-    pub level: &'a map::Map,
+    pub level: &'a dyn rogue_reborn::level::Level,
     pub eye: [f32; 3],
     pub feet: [f32; 3],
     pub yaw: f32,
@@ -46,6 +45,8 @@ pub struct DebugReport<'a> {
     pub terrorists: &'a [String],
     /// Each team of the mission: the step it is at, who is up, its rules
     pub teams: &'a [String],
+    /// Each mission vehicle: where it is, how fast, what it is doing
+    pub vehicles: &'a [String],
     /// Every actor: id, kind, team and side, what drives it, where, its state, weapon, target, plan step
     pub roster: &'a [String],
     /// The round's kills so far, oldest first
@@ -55,10 +56,16 @@ pub struct DebugReport<'a> {
     pub hud: &'a [String],
     /// The game's latest log lines (shots, hits, doors, what terrorists turn to)
     pub log: &'a [String],
+    /// The last presses of the team order keys and what became of each
+    pub order_keys: &'a [String],
     /// The rules in force and every saved setting's value (see `settinglog`)
     pub settings: &'a [String],
     /// The last second's frames and the last hitches in plain words, from `hitch`
     pub frame_timing: &'a [String],
+    /// The voices playing now and the sounds started in the last seconds
+    pub sounds: &'a [String],
+    /// The session's folder (`sessions/<time>-<pid>`), where its events file is
+    pub session: Option<&'a str>,
 }
 
 // The seconds since the epoch, to name dumps and clips by
@@ -87,8 +94,8 @@ pub fn dump_line_shown(said: &Option<(String, f32)>, now: f32) -> Option<&str> {
 /// Write `<stem>.png` and `<stem>.txt` (by default debug/dump-<time>); returns the path without
 /// extension. Every F2 writes its files here: the game's, the menus' and the later-map viewer's.
 pub fn write_dump_files(text: &str, rgb: &[u8], width: u32, height: u32, stem: Option<String>) -> anyhow::Result<String> {
-    std::fs::create_dir_all("debug")?;
-    let stem = stem.unwrap_or_else(|| format!("debug/dump-{}", stamp()));
+    std::fs::create_dir_all(rogue_reborn::portable::debug_dir())?;
+    let stem = stem.unwrap_or_else(|| rogue_reborn::telemetry::unique_stem(&format!("{}/dump-{}{}", rogue_reborn::portable::debug_dir(), stamp(), crate::split::mark_suffix())));
     rogue_reborn::png::write_png(Path::new(&format!("{stem}.png")), width, height, rgb)?;
     std::fs::write(format!("{stem}.txt"), text)?;
     Ok(stem)
@@ -99,11 +106,14 @@ pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, st
     use std::fmt::Write as _;
 
     let rooms_at = |p: [f32; 3]| -> Vec<&str> {
-        r.level.rooms.rooms.iter().filter(|room| room.contains(p, 50.0)).map(|room| room.section_name.as_str()).collect()
+        r.level.rooms().rooms.iter().filter(|room| room.contains(p, 50.0)).map(|room| room.section_name.as_str()).collect()
     };
     let in_rooms = rooms_at(r.feet);
     let mut t = String::new();
     writeln!(t, "map: {} ({})", r.map_path.display(), r.map_num)?;
+    if let Some(session) = r.session {
+        writeln!(t, "session: {session}")?;
+    }
     writeln!(t, "args: {}", std::env::args().skip(1).collect::<Vec<_>>().join(" "))?;
     writeln!(t, "mode: {}{}", if r.first_person { "first person" } else { "free fly" }, if r.third_person { ", third person view" } else { "" })?;
     writeln!(t, "toggles: textured={} room_colors={} portals={} collisions={}", r.textured, r.room_debug, r.show_portals, r.show_collisions)?;
@@ -140,7 +150,7 @@ pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, st
 
     // Portals touching those rooms
     let numbers: Vec<u32> = r.room.and_then(|n| n.parse().ok()).into_iter().collect();
-    let portals: Vec<String> = r.level.portals.portals.iter()
+    let portals: Vec<String> = r.level.portals().iter()
         .filter(|p| numbers.contains(&p.room) || numbers.contains(&p.opposite_room))
         .map(|p| format!("{} ({} -> {})", p.name, p.room, p.opposite_room))
         .collect();
@@ -183,6 +193,12 @@ pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, st
             writeln!(t, "  {line}")?;
         }
     }
+    if !r.vehicles.is_empty() {
+        writeln!(t, "\nvehicles:")?;
+        for line in r.vehicles {
+            writeln!(t, "  {line}")?;
+        }
+    }
     writeln!(t, "\nroster ({} actors; p = operative by player slot, n = character by number):", r.roster.len())?;
     for line in r.roster {
         writeln!(t, "  {line}")?;
@@ -194,6 +210,19 @@ pub fn write_debug_dump(r: &DebugReport, rgb: &[u8], width: u32, height: u32, st
     if !r.hud.is_empty() {
         writeln!(t, "\nhud:")?;
         for line in r.hud {
+            writeln!(t, "  {line}")?;
+        }
+    }
+    if !r.sounds.is_empty() {
+        writeln!(t, "\nsounds:")?;
+        for line in r.sounds {
+            writeln!(t, "  {line}")?;
+        }
+    }
+    if !r.order_keys.is_empty() {
+        writeln!(t)?;
+        writeln!(t, "order keys (the last ten):")?;
+        for line in r.order_keys {
             writeln!(t, "  {line}")?;
         }
     }

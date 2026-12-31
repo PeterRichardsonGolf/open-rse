@@ -1,14 +1,16 @@
 //! The 3D view's size levels: where the view goes in the window around the panel along the bottom.
 //!
-//! There are nine levels. Level 9 is the whole window with no panel; level 8, the one a mission
-//! starts at, is the window less the panel; the levels below it are smaller windows centred in the
-//! area above the panel.
+//! Level 8, the one a mission starts at, is the window less the panel; the levels below it are
+//! smaller windows centred in the area above the panel. Level 9 is the whole window with no panel,
+//! the small map and the ammo in its corners, and one step more takes those two away.
 
 /// The level a mission starts at
 pub const DEFAULT_LEVEL: u8 = 8;
 /// The smallest and the largest level
 pub const MIN_LEVEL: u8 = 1;
-pub const MAX_LEVEL: u8 = 9;
+pub const MAX_LEVEL: u8 = 10;
+/// The level whose view is the whole window with the map and the ammo in its corners
+pub const FULL_LEVEL: u8 = 9;
 
 /// A step of the view size: one level up or down, or straight to a level
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,12 +46,22 @@ fn share(level: u8) -> f64 {
     0.2 + 0.8 * (level as f64 * 0.125)
 }
 
+/// The level a mission starts at with PREFERRED ACTION DISPLAY's `choice`: a step bigger for each
+pub fn start_level(choice: usize) -> u8 {
+    DEFAULT_LEVEL + choice.min((MAX_LEVEL - DEFAULT_LEVEL) as usize) as u8
+}
+
+/// Whether the map and the ammo stand in the view's corners at `level`
+pub fn corners_shown(level: u8) -> bool {
+    level == FULL_LEVEL
+}
+
 /// The view's rectangle (x, y, width, height; pixels, y down) at `level` in a window of `size`
 /// with a panel `panel_h` pixels tall along its bottom. Levels 1 to 8 are centred in the window less
-/// the panel; level 9 is the whole window.
+/// the panel; past them it is the whole window.
 pub fn view_rect(level: u8, size: [i32; 2], panel_h: i32) -> [i32; 4] {
     let level = level.clamp(MIN_LEVEL, MAX_LEVEL);
-    if level == MAX_LEVEL {
+    if level >= FULL_LEVEL {
         return [0, 0, size[0], size[1]];
     }
     let area = [size[0], (size[1] - panel_h).max(1)];
@@ -61,7 +73,7 @@ pub fn view_rect(level: u8, size: [i32; 2], panel_h: i32) -> [i32; 4] {
 
 /// Whether the panel is shown at `level`
 pub fn panel_shown(level: u8) -> bool {
-    level.clamp(MIN_LEVEL, MAX_LEVEL) != MAX_LEVEL
+    level < FULL_LEVEL
 }
 
 /// The tangent of half the picture's height in angle and the picture's width over its height, for
@@ -127,8 +139,16 @@ mod tests {
     fn level_9_is_the_whole_window_and_hides_the_panel() {
         assert_eq!(view_rect(9, [1920, 1080], 122), [0, 0, 1920, 1080]);
         assert_eq!(view_rect(9, [640, 480], 122), [0, 0, 640, 480]);
-        assert!(!panel_shown(9));
+        assert!(!panel_shown(9) && !panel_shown(10));
         assert!((1..=8).all(panel_shown));
+        assert_eq!(view_rect(10, [640, 480], 122), [0, 0, 640, 480]);
+        assert_eq!([7, 8, 9, 10].map(corners_shown), [false, false, true, false], "one step past it the view stands alone");
+    }
+
+    #[test]
+    fn the_action_display_starts_the_view_a_step_bigger_for_each_choice() {
+        assert_eq!([0, 1, 2].map(start_level), [8, 9, 10]);
+        assert_eq!(start_level(7), 10);
     }
 
     #[test]
@@ -216,21 +236,25 @@ mod tests {
     }
 
     #[test]
-    fn viewsize_steps_between_1_and_9_and_stops() {
+    fn viewsize_steps_between_1_and_10_and_stops() {
         assert_eq!(step_level(8, Step::Bigger), 9);
-        assert_eq!(step_level(9, Step::Bigger), 9);
+        assert_eq!(step_level(9, Step::Bigger), 10);
+        assert_eq!(step_level(10, Step::Bigger), 10);
+        assert_eq!(step_level(10, Step::Smaller), 9);
         assert_eq!(step_level(8, Step::Smaller), 7);
         assert_eq!(step_level(1, Step::Smaller), 1);
         assert_eq!(step_level(4, Step::To(6)), 6);
         assert_eq!(step_level(4, Step::To(0)), 1);
-        assert_eq!(step_level(4, Step::To(12)), 9);
+        assert_eq!(step_level(4, Step::To(12)), 10);
     }
 
     #[test]
-    fn view_level_zero_is_level_one_and_ten_is_rejected() {
+    fn view_level_zero_is_level_one_and_nine_is_the_view_alone() {
         assert_eq!(level_of_setting(0), 1);
         assert_eq!(level_of_setting(7), DEFAULT_LEVEL);
         assert_eq!(level_of_setting(8), 9);
+        assert_eq!(level_of_setting(9), 10);
+        assert_eq!(setting_of_level(10), 9);
         assert_eq!(setting_of_level(1), 0);
         assert_eq!(setting_of_level(9), 8);
         assert_eq!(setting_of_level(DEFAULT_LEVEL), 7);

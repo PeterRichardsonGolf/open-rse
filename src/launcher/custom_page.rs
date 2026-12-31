@@ -45,12 +45,7 @@ pub enum Kind {
     Seg(Vec<String>),
     Slider { least: u32, most: u32 },
     Hex,
-    /// Shown, not changed: why
-    Greyed(&'static str),
 }
-
-/// Why the moving lines' gap and outline wait
-pub const GREYED: &str = "The game draws the moving lines from the spread itself, with no gap or outline yet";
 
 const OFF_ON: [&str; 2] = ["OFF", "ON"];
 
@@ -77,10 +72,11 @@ pub fn hex(c: [u8; 3]) -> String {
     format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
 
-/// Six hex digits as a colour
+/// Six hex digits, with or without a #, as a colour
 pub fn parse_hex(t: &str) -> Option<[u8; 3]> {
-    let t = t.trim().trim_start_matches('#');
-    if t.len() != 6 {
+    let t = t.trim();
+    let t = t.strip_prefix('#').unwrap_or(t);
+    if t.len() != 6 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let v = u32::from_str_radix(t, 16).ok()?;
@@ -118,15 +114,14 @@ impl Field {
         match self {
             CentreKind => Kind::Seg(words(&["NONE", "DOT", "PLUS"])),
             Outline => Kind::Seg(words(&["OFF", "1 PX", "2 PX", "3 PX"])),
-            InnerOn | MovingOn | OwnSize => Kind::Seg(words(&OFF_ON)),
+            InnerOn | MovingOn | MovingOutline | OwnSize => Kind::Seg(words(&OFF_ON)),
             FrameKind => Kind::Seg(words(&["NONE", "RING", "SQUARE"])),
             Palette => Kind::Seg(palette.iter().map(|(w, _)| w.clone()).collect()),
-            CentreSize | InnerLength | InnerGap | MovingLength | FrameSize => size,
+            CentreSize | InnerLength | InnerGap | MovingLength | MovingGap | FrameSize => size,
             InnerThickness | MovingThickness | FrameThickness => thick,
             InnerOpacity | MovingOpacity | Opacity => op,
             Red | Green | Blue => Kind::Slider { least: 0, most: 255 },
             Hex => Kind::Hex,
-            MovingGap | MovingOutline => Kind::Greyed(GREYED),
         }
     }
 
@@ -146,7 +141,9 @@ impl Field {
             MovingLength => m.moving.length as u32,
             MovingThickness => m.moving.thickness as u32,
             MovingOpacity => m.moving.opacity as u32,
-            MovingGap | MovingOutline | Hex => 0,
+            MovingGap => m.moving.gap as u32,
+            MovingOutline => m.moving_outline as u32,
+            Hex => 0,
             FrameKind => m.frame as u32,
             FrameSize => m.frame_size as u32,
             FrameThickness => m.frame_thickness as u32,
@@ -181,7 +178,9 @@ impl Field {
             MovingLength => m.moving.length = b,
             MovingThickness => m.moving.thickness = b,
             MovingOpacity => m.moving.opacity = b,
-            MovingGap | MovingOutline | Hex => {}
+            MovingGap => m.moving.gap = b,
+            MovingOutline => m.moving_outline = v > 0,
+            Hex => {}
             FrameKind => m.frame = [Frame::None, Frame::Ring, Frame::Square][v.min(2) as usize],
             FrameSize => m.frame_size = b,
             FrameThickness => m.frame_thickness = b,
@@ -214,7 +213,7 @@ impl Field {
                 })
             }
             Kind::Slider { least, most } => Some(if up { (now + 1).min(most) } else { now.saturating_sub(1).max(least) }),
-            Kind::Hex | Kind::Greyed(_) => None,
+            Kind::Hex => None,
         }
     }
 }
@@ -264,6 +263,20 @@ impl Keys {
         let mut k = Keys { kind, text: String::new(), at: 0 };
         k.typed(text);
         k
+    }
+
+    /// A paste: a colour takes the place of the one there, and only when the whole of it is one (`parse_hex`), else
+    /// nothing changes and false is given; a name or a code is typed
+    pub fn pasted(&mut self, t: &str) -> bool {
+        if self.kind != KeyKind::Hex {
+            self.typed(t);
+            return true;
+        }
+        let colour = parse_hex(t);
+        if let Some(c) = colour {
+            self.text = hex(c);
+        }
+        colour.is_some()
     }
 
     /// Characters typed (from the keyboard or a paste): the ones the keys have, in capitals, up to the most
@@ -501,6 +514,8 @@ pub fn new_name(slots: &[Slot]) -> String {
 
 /// The words of CUSTOM and the maker (the launcher's own)
 pub const SIX_KEPT: &str = "Six crosshairs are kept: delete one to make another.";
+/// Said when the kept crosshair in use is deleted
+pub const DELETED_USED: &str = "The crosshair in use was deleted: Stock is used now.";
 const NEW_WORD: &str = "NEW CROSSHAIR";
 const NEW_LINE: &str = "Make one, or paste a share code";
 const KEPT_NOTE: &str = "kept. Each is kept as its name and its share code.";
@@ -518,7 +533,8 @@ const KEYS_TYPE: &str = "Type";
 const KEYS_DELETE: &str = "Delete";
 const KEYS_DONE: &str = "Done";
 const KEYS_CANCEL: &str = "Cancel";
-const ASK_DELETE: &str = "Delete it? A deletes, B keeps it.";
+const KEEP_WORD: &str = "Keep";
+const ASK_DELETE: &str = "Delete it?";
 
 use std::path::PathBuf;
 
@@ -564,18 +580,20 @@ impl super::Launcher {
         self.xpage.slots.clone().unwrap_or_default()
     }
 
-    /// Keeps `slots` in the file at once
-    fn keep_slots(&mut self, slots: Vec<Slot>) {
+    /// Keeps `slots` in the file at once; false, and the slots as they were, when the file could not take them
+    pub(super) fn keep_slots(&mut self, slots: Vec<Slot>) -> bool {
         let result = self.custom_file().ok_or_else(|| "no user data folder (HOME is not set)".to_string()).and_then(|f| {
-            if let Some(d) = f.parent() {
-                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&f, custom::slots_text(&slots)).map_err(|e| e.to_string())
+            // The lines this launcher cannot read stay in the file; a file that cannot be read is left as it is
+            crate::launcher::keep_file::save(&f, |old| custom::slots_text(&slots) + &custom::unread_slots(old)).map_err(|e| e.to_string())
         });
-        if let Err(e) = result {
-            self.crosshair_note = Some(format!("Could not keep the crosshair: {e}."));
+        match result {
+            Ok(()) => self.xpage.slots = Some(slots),
+            Err(e) => {
+                self.crosshair_note = Some(format!("Could not keep the crosshair: {e}."));
+                return false;
+            }
         }
-        self.xpage.slots = Some(slots);
+        true
     }
 
     /// The colours offered (Kenney and Custom): read once each time the page is entered
@@ -607,22 +625,38 @@ impl super::Launcher {
         self.custom_slots().get(k).map(|s| (s.name.clone(), s.model))
     }
 
-    /// Writes the Custom set from `m` and uses it
-    pub(super) fn use_custom(&mut self, m: &Model) {
+    /// The kept crosshair the Custom set was made from (whether it is the set in use is another matter)
+    pub(super) fn used_slot(&mut self) -> Option<usize> {
+        let slots = self.custom_slots();
+        crosshair::used_slot(&self.our_sets()?, &slots)
+    }
+
+    /// Writes the Custom set from `m`, the kept crosshair `slot`, and uses it
+    pub(super) fn use_custom(&mut self, m: &Model, slot: Option<usize>) {
         let Some(list) = self.set_list(crosshair::STOCK) else {
             self.crosshair_note = Some("The game's reticle list (kit/reticules.txt) was not found.".to_string());
             return;
         };
-        let (Some(user), Some(bake)) = (self.user.clone(), self.kenney_bake()) else {
+        let (Some(ours), Some(bake)) = (self.our_sets(), self.kenney_bake()) else {
             self.crosshair_note = Some("Could not make the crosshair: no user data folder, or the screen's size is still being read.".to_string());
             return;
         };
-        match crosshair::write_custom_set(&user, &list, m, bake) {
+        let mut save = self.set_saver(crosshair::CUSTOM_SET);
+        match crosshair::write_custom_set(&ours, &list, m, bake, &mut save) {
             Ok(()) => {
-                self.textures.retain(|k, _| !k.contains(&format!("rets/{}/", crosshair::CUSTOM_SET)));
-                self.choose_set(crosshair::CUSTOM_SET);
+                if let Some((k, s)) = slot.and_then(|k| self.custom_slots().get(k).cloned().map(|s| (k, s))) {
+                    crosshair::keep_used_slot(&ours, k, &s.name);
+                }
+                self.now_uses(crosshair::CUSTOM_SET);
             }
-            Err(e) => self.crosshair_note = Some(format!("Could not make the crosshair: {e:#}")),
+            Err(e) => self.crosshair_note = Some(format!("Could not make the crosshair: {e:#}.")),
+        }
+    }
+
+    /// Uses the crosshair last made or changed in the maker, when it is not in use yet: the maker was left
+    pub(super) fn use_made(&mut self) {
+        if let Some((k, m)) = self.xpage.made.take() {
+            self.use_custom(&m, Some(k));
         }
     }
 
@@ -641,6 +675,7 @@ impl super::Launcher {
                 slots.push(Slot { name, model: Model { colour: self.crosshair_palette().first().map_or([255, 255, 255], |p| p.1), ..Model::default() } });
                 let k = slots.len() - 1;
                 self.keep_slots(slots.clone());
+                self.xpage.made = Some((k, slots[k].model));
                 k
             }
         };
@@ -659,10 +694,12 @@ impl super::Launcher {
             MOut::Changed => keep = true,
             MOut::Close => {
                 self.xpage.custom_row = m.slot;
+                self.use_made();
                 return true;
             }
             MOut::Use => {
-                self.use_custom(&m.model);
+                self.xpage.made = None;
+                self.use_custom(&m.model, Some(m.slot));
             }
             MOut::Edit(k) => {
                 if let Some(s) = slots.get(k) {
@@ -681,8 +718,12 @@ impl super::Launcher {
                 return true;
             }
             MOut::Rename(name) => {
+                let used = self.used_slot();
                 if let Some(s) = slots.get_mut(m.slot) {
                     s.name = custom::clean_name(&name);
+                    if let Some(ours) = self.our_sets().filter(|_| used == Some(m.slot)) {
+                        crosshair::keep_used_slot(&ours, m.slot, &s.name);
+                    }
                 }
                 self.keep_slots(slots);
                 self.xpage.maker = Some(m);
@@ -712,16 +753,38 @@ impl super::Launcher {
                 Err(e) => m.note = Some(e.words().to_string()),
             },
             MOut::Delete => {
+                let used = self.used_slot();
+                self.xpage.made = None;
                 if m.slot < slots.len() {
                     slots.remove(m.slot);
                 }
-                self.keep_slots(slots.clone());
+                // Still in the file, it is still a slot: nothing else changes
+                if !self.keep_slots(slots.clone()) {
+                    self.xpage.maker = Some(m);
+                    return true;
+                }
+                let mut said = None;
+                match used {
+                    // The one in use: the game would go on with a crosshair that is on no list
+                    Some(k) if k == m.slot && self.uses(crosshair::CUSTOM_SET) => {
+                        self.choose_set(crosshair::STOCK);
+                        said = Some(DELETED_USED.to_string()).filter(|_| self.crosshair_note.is_none());
+                    }
+                    // One before it: its place is one less
+                    Some(k) if k > m.slot => {
+                        if let Some((ours, s)) = self.our_sets().zip(slots.get(k - 1)) {
+                            crosshair::keep_used_slot(&ours, k - 1, &s.name);
+                        }
+                    }
+                    _ => {}
+                }
+                self.xpage.custom_note = said.clone();
                 self.xpage.custom_row = m.slot.min(slots.len());
                 if slots.is_empty() {
                     return true;
                 }
                 let k = m.slot.min(slots.len() - 1);
-                self.xpage.maker = Some(Maker { tab: m.tab, ..Maker::new(k, slots[k].model) });
+                self.xpage.maker = Some(Maker { tab: m.tab, note: said, ..Maker::new(k, slots[k].model) });
                 return true;
             }
             MOut::Sight(step) => {
@@ -734,6 +797,7 @@ impl super::Launcher {
             if let Some(s) = slots.get_mut(m.slot) {
                 s.model = m.model;
             }
+            self.xpage.made = Some((m.slot, m.model));
             self.keep_slots(slots);
         }
         self.xpage.maker = Some(m);
@@ -749,23 +813,25 @@ impl super::Launcher {
         let slots = self.custom_slots();
         let l = xl::custom_list(b, slots.len());
         let ring_on = |row: usize, st: &super::crosshair_page::State| focused && st.zone == XZone::Picker && st.custom_row == row && st.maker.is_none();
-        let in_use = if self.reticle_set == crosshair::CUSTOM_SET { self.user.as_deref().and_then(crosshair::kept_custom) } else { None };
+        let in_use = self.used_slot().filter(|_| self.uses(crosshair::CUSTOM_SET));
         for (k, s) in slots.iter().enumerate() {
             let r = rect(&l.rows[k]);
             let resp = ui.interact(r, egui::Id::new(("xh-custom", k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            if resp.hovered() {
+            // The words on the row take the pointer from it: it is still the row the pointer is on
+            let over = ui.rect_contains_pointer(r);
+            if over {
                 self.xpage.hover = Some(Target::Custom(k));
             }
             if resp.clicked() {
                 out.push(XOut::Use(Target::Custom(k)));
             }
-            let using = in_use == Some(s.model);
+            let using = in_use == Some(k);
             let ring = ring_on(k, &self.xpage);
             ink.round(r, RADIUS, if using { SELECTED } else { PANEL });
             if using {
                 ink.fill(Rect::from_min_max(Pos2::new(r.left(), r.bottom() - FOOT * u), r.max), ACCENT);
             }
-            if resp.hovered() && !using {
+            if over && !using {
                 ink.cx.p.rect_stroke(r, RADIUS * u, Stroke::new(1.0, HOVER), StrokeKind::Inside);
             }
             let thumb = Rect::from_min_size(r.min + Vec2::new(12.0 * u, 10.0 * u), Vec2::splat(56.0 * u));
@@ -776,13 +842,21 @@ impl super::Launcher {
             ink.cx.p.galley(Pos2::new(r.left() + 84.0 * u, r.top() + 40.0 * u), gl, DIM);
             if ring {
                 ink.ring(r);
+            }
+            if ring || over {
                 let mut x = r.right() - PAD * u;
-                for (act, word) in [(Action::Y, MORE_WORD), (Action::X, EDIT_WORD)] {
+                for (act, word, o) in [(Action::Y, MORE_WORD, XOut::MakerMenu(k)), (Action::X, EDIT_WORD, XOut::OpenMaker(Some(k)))] {
+                    let right = x;
                     let gl = ink.body_galley(NOTE_TEXT, word, TEXT, f32::INFINITY);
                     x -= gl.size().x;
                     ink.cx.p.galley(Pos2::new(x, r.center().y - gl.size().y / 2.0), gl, TEXT);
                     x -= 8.0 * u + prompts::width(ink, g, set, act, super::super::input::binding(act).label);
                     prompts::draw(ink, g, set, Pos2::new(x, r.center().y - prompts::KEYCAP_H * u / 2.0), act, super::super::input::binding(act).label, false);
+                    let hit = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(right, r.bottom()));
+                    self.xpage.hits.push((word, hit));
+                    if ui.interact(hit, egui::Id::new(("xh-custom-word", k, word)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        out.push(o);
+                    }
                     x -= 2.0 * PAD * u;
                 }
             }
@@ -803,6 +877,7 @@ impl super::Launcher {
         if ring_on(slots.len(), &self.xpage) {
             ink.ring(r);
         }
+        self.bloom_control(ui, ink, rect(&l.bloom), ring_on(slots.len() + 1, &self.xpage), out);
         let note = format!("{} of {} {KEPT_NOTE}", slots.len(), custom::SLOTS);
         ink.body(rect(&l.note), NOTE_TEXT, 1, &note, DIM);
     }
@@ -924,8 +999,7 @@ impl super::Launcher {
         let px_of = |half_units: u32| half_units as f32 * 0.5 * scale;
         for (k, f) in fields.iter().enumerate() {
             let r = rect(&mr.rows[k]);
-            let greyed = matches!(f.kind(&palette), Kind::Greyed(_));
-            ink.say_in(SMALL_TEXT, r, Align::Min, 0.0, f.label(), if greyed { DIM } else { BODY });
+            ink.say_in(SMALL_TEXT, r, Align::Min, 0.0, f.label(), BODY);
             let cx0 = whole.left() + mr.control_x;
             let ring = focused && !popup && m.zone == MZone::Rows && m.row == k;
             let now = f.get(&m.model, &palette);
@@ -1031,12 +1105,6 @@ impl super::Launcher {
                     ink.cx.p.galley(Pos2::new(sw.right() + 24.0 * u + w, r.center().y - gl.size().y / 2.0), gl, BODY);
                     field
                 }
-                Kind::Greyed(why) => {
-                    let gl = ink.body_galley(VALUE_TEXT, why, DIM, r.right() - cx0);
-                    let h = gl.size().y;
-                    ink.cx.p.galley(Pos2::new(cx0, r.center().y - h / 2.0), gl, DIM);
-                    Rect::from_min_max(Pos2::new(cx0, r.top()), r.max)
-                }
             };
             if ring {
                 ink.ring(control.expand(2.0 * u));
@@ -1091,6 +1159,14 @@ impl super::Launcher {
                 let gl = ink.body_galley(NOTE_TEXT, word, BODY, f32::INFINITY);
                 let gw = gl.size().x;
                 ink.cx.p.galley(Pos2::new(x + w + 6.0 * u, py + prompts::KEYCAP_H * u / 2.0 - gl.size().y / 2.0), gl, BODY);
+                let hit = Rect::from_min_size(Pos2::new(x, py), Vec2::new(w + 6.0 * u + gw, prompts::KEYCAP_H * u));
+                self.xpage.hits.push((word, hit));
+                if ui.interact(hit, egui::Id::new(("xh-m-keys-word", word)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    if let Some(mm) = self.xpage.maker.as_mut() {
+                        let o = maker_act(mm, act, &palette, slots.len());
+                        send(out, o);
+                    }
+                }
                 x += w + gw + 20.0 * u;
             }
             // The keyboard types straight in: its letters, Backspace, Enter (done) and Esc (cancel)
@@ -1110,7 +1186,9 @@ impl super::Launcher {
             if let Some(mm) = self.xpage.maker.as_mut() {
                 if let Some(kk) = mm.keys.as_mut() {
                     kk.typed(&text);
-                    kk.typed(&paste);
+                    if !paste.is_empty() {
+                        mm.note = (!kk.pasted(&paste)).then(|| HEX_SHORT.to_string());
+                    }
                     if back {
                         kk.text.pop();
                     }
@@ -1131,10 +1209,12 @@ impl super::Launcher {
             for (i, word) in MENU.iter().enumerate() {
                 let r = Rect::from_min_size(Pos2::new(pr.left() + KEY_GAP * u, pr.top() + KEY_GAP * u + i as f32 * MENU_ROW * u), Vec2::new(pr.width() - 2.0 * KEY_GAP * u, MENU_ROW * u));
                 let resp = ui.interact(r, egui::Id::new(("xh-m-menu-row", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                self.xpage.hits.push((word, r));
                 if resp.clicked() {
                     if let Some(mm) = self.xpage.maker.as_mut() {
+                        // DELETE clicked again after it asked: yes
+                        mm.confirm_delete &= i + 1 == MENU.len();
                         mm.menu = Some(i);
-                        mm.confirm_delete = false;
                         let o = maker_act(mm, Action::Confirm, &palette, slots.len());
                         send(out, o);
                     }
@@ -1150,7 +1230,23 @@ impl super::Launcher {
             }
             if m.confirm_delete {
                 let r = Rect::from_min_size(Pos2::new(pr.left() + KEY_GAP * u, pr.bottom() - KEY_GAP * u - MENU_ROW * u), Vec2::new(pr.width() - 2.0 * KEY_GAP * u, MENU_ROW * u));
-                ink.body(r, NOTE_TEXT, 1, ASK_DELETE, ACCENT);
+                let gl = ink.body_galley(NOTE_TEXT, ASK_DELETE, ACCENT, f32::INFINITY);
+                let mut x = r.left() + PAD * u + gl.size().x + PAD * u;
+                ink.cx.p.galley(Pos2::new(r.left() + PAD * u, r.center().y - gl.size().y / 2.0), gl, ACCENT);
+                for (act, word) in [(Action::Confirm, KEYS_DELETE), (Action::Back, KEEP_WORD)] {
+                    let w = prompts::draw(ink, g, set, Pos2::new(x, r.center().y - prompts::KEYCAP_H * u / 2.0), act, super::super::input::binding(act).label, false);
+                    let gl = ink.body_galley(NOTE_TEXT, word, TEXT, f32::INFINITY);
+                    let hit = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(w + 6.0 * u + gl.size().x, r.height()));
+                    ink.cx.p.galley(Pos2::new(x + w + 6.0 * u, r.center().y - gl.size().y / 2.0), gl, TEXT);
+                    self.xpage.hits.push((word, hit));
+                    if ui.interact(hit, egui::Id::new(("xh-m-ask", word)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        if let Some(mm) = self.xpage.maker.as_mut() {
+                            let o = maker_act(mm, act, &palette, slots.len());
+                            send(out, o);
+                        }
+                    }
+                    x = hit.right() + PAD * u;
+                }
             }
         }
     }
@@ -1187,7 +1283,10 @@ impl super::Launcher {
         }
         let set = self.prompt_set();
         let start = prompts::word(set, Action::Start);
-        format!("Left / right steps the value, up / down the rows. {start} uses it; until then {} stays in use.", crosshair::set_label(&self.reticle_set))
+        if self.xpage.made.is_some() {
+            return format!("Left / right steps the value, up / down the rows. {start} uses it now, leaving the maker does too.");
+        }
+        format!("Left / right steps the value, up / down the rows. {start} uses it; {} is in use.", crosshair::set_label(&self.reticle_set))
     }
 }
 
@@ -1221,12 +1320,15 @@ mod tests {
         m.row = 2;
         m.model.inner.thickness = 1;
         assert_eq!(maker_act(&mut m, Action::Move(Dir::Left), &pal(), 1), MOut::Stay);
-        // Every tab ends with EACH SIGHT'S OWN SIZE; the moving lines' gap is shown, never changed
+        // Every tab ends with EACH SIGHT'S OWN SIZE; the moving lines' gap and outline are changed as any other
         assert!((0..TABS.len()).all(|t| rows(t).last() == Some(&Field::OwnSize)));
         m.tab = 2;
         m.row = rows(2).iter().position(|f| *f == Field::MovingGap).unwrap();
-        assert_eq!(maker_act(&mut m, Action::Move(Dir::Right), &pal(), 1), MOut::Stay);
-        assert!(matches!(Field::MovingGap.kind(&pal()), Kind::Greyed(_)));
+        assert_eq!(maker_act(&mut m, Action::Move(Dir::Right), &pal(), 1), MOut::Changed);
+        maker_act(&mut m, Action::Move(Dir::Down), &pal(), 1);
+        assert_eq!(rows(2)[m.row], Field::MovingOutline);
+        assert_eq!(maker_act(&mut m, Action::Confirm, &pal(), 1), MOut::Changed);
+        assert_eq!((m.model.moving.gap, m.model.moving_outline), (1, true));
         // LB past the first tab stays; RB past the last stays
         m.tab = 0;
         maker_act(&mut m, Action::LB, &pal(), 1);

@@ -43,17 +43,22 @@ pub struct Handling {
     /// Par+ (handling, rule `Rules::tap_growth`): on, a let-go trigger leaves the growth a shot opens the spread by
     /// (`Aim::growth`, lessened by each shot of a held trigger) to climb back to its full value as the spread closes
     pub keep_growth: bool,
+    /// The angle the spread closes to, to one of its size
+    pub closed: f32,
 }
 
 impl Handling {
     /// The gun's file as it is, every factor 1: as the original plays
-    pub const ORIGINAL: Handling = Handling { moving: [1.0; 5], crouched: 1.0, recoil: 1.0, close: 1.0, turn: 1.0, wounded: 1.0, keep_growth: false };
+    pub const ORIGINAL: Handling = Handling { moving: [1.0; 5], crouched: 1.0, recoil: 1.0, close: 1.0, turn: 1.0, wounded: 1.0, keep_growth: false, closed: CLOSED };
 
     /// Ours, not the original's, tuned with the owner: a gun handled as in newer tactical
     /// shooters, where walking and running cost less accuracy, each shot opens the spread by half
     /// as much and it closes in 0.6 of the time, and turning and a wound widen it by half as much;
     /// the slow walk (shuffle) takes 0.5, the owner's choice (2026-12-08)
-    pub const MODERN: Handling = Handling { moving: [1.0, 0.5, 0.5, 0.45, 0.4], crouched: 1.0, recoil: 0.5, close: 0.6, turn: 0.5, wounded: 0.5, keep_growth: true };
+    pub const MODERN: Handling = Handling { moving: [1.0, 0.5, 0.5, 0.45, 0.4], crouched: 1.0, recoil: 0.5, close: 0.6, turn: 0.5, wounded: 0.5, keep_growth: true, closed: CLOSED };
+
+    /// A grenade in the hand (`GRENADE`)
+    pub const HAND: Handling = Handling { closed: HAND_CLOSED, ..Handling::ORIGINAL };
 
     /// `MODERN` without its kept growth: how a game played before that rule has it
     pub const MODERN_RESET: Handling = Handling { keep_growth: false, ..Handling::MODERN };
@@ -86,13 +91,151 @@ pub enum Pace {
     Run,
 }
 
+impl Pace {
+    /// The gun's factor for a way of moving as the original numbers them: 4 still; ahead, 0 running and 2 walking; back,
+    /// 7 running and 6 walking; to a side, 9 and 11 running and 8 and 10 walking
+    pub fn of_way(way: u8) -> Pace {
+        match way {
+            0 => Pace::Run,
+            1 | 7 | 9 | 11 => Pace::WalkFast,
+            2 | 6 => Pace::Walk,
+            4 => Pace::Stopped,
+            _ => Pace::Shuffle,
+        }
+    }
+}
+
+/// What a lean's start or end opens a spread by, beyond where a fresh start puts it (rad)
+const LEAN_JOLT: f32 = 0.02;
+
+/// The angle a spread closes to, to one of its size
+const CLOSED: f32 = 0.00083;
+/// The same for a grenade in the hand
+const HAND_CLOSED: f32 = 0.000833;
+
 /// The spread (radians) a gun settles at for a shooter of `skill` moving as `pace`, standing or
 /// `crouched`, whole or `wounded`: what `Aim::step` closes to, read without stepping one
 pub fn settled(gun: &Gun, h: &Handling, skill: f32, pace: Pace, crouched: bool, wounded: bool) -> f32 {
-    let p = pace as usize;
-    let size = (6.0 - 5.0 * skill) * (gun.moving[p] * h.moving[p]) * if crouched { gun.crouched * h.crouched } else { 1.0 } * if wounded { 1.0 + 2.0 * h.wounded } else { 1.0 };
-    size * 0.00083
+    settled_by(gun, h, Aim::skill_part(skill), pace, crouched, wounded)
 }
+
+/// `settled` with the skill's part of the spread given as it is, as `Aim::step_by` takes it
+pub fn settled_by(gun: &Gun, h: &Handling, base: f32, pace: Pace, crouched: bool, wounded: bool) -> f32 {
+    let p = pace as usize;
+    let size = base * (gun.moving[p] * h.moving[p]) * if crouched { gun.crouched * h.crouched } else { 1.0 } * if wounded { 1.0 + 2.0 * h.wounded } else { 1.0 };
+    size * h.closed
+}
+
+/// The spread a grenade in a man's hand leaves in, by his Grenades skill (out of 1)
+pub fn grenade_angle(skill: f32, pace: Pace, crouched: bool, wounded: bool, stunned: bool) -> f32 {
+    let settled = settled(&GRENADE, &Handling::HAND, skill, pace, crouched, wounded);
+    if stunned {
+        // Stunned, the factor is eight times, and it is held as wide as when it has just changed
+        (settled / HAND_CLOSED * STUNNED * 0.02).min(WIDEST)
+    } else {
+        settled.min(WIDEST)
+    }
+}
+
+/// A grenade in hand, as a gun's numbers: times the skill's part for each way of moving and for a crouch, no shot to
+/// open it, closed over half a second
+pub const GRENADE: Gun = Gun { moving: [1.0, 1.2, 2.0, 6.0, 10.0], crouched: 0.7, recoil: 1.0, close: 1.0 };
+/// How many times as wide a stunned man's grenade spreads
+pub const STUNNED: f32 = 8.0;
+
+/// What the spread by speed goes by on a tick (`Aim::step_by_speed`)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Motion {
+    /// The speed over the ground, as a share of a whole standing man's run
+    pub speed: f32,
+    /// The way of moving, kept with the spread for whoever reads it
+    pub pace: Pace,
+    pub crouched: bool,
+    pub wounded: bool,
+    pub stunned: bool,
+    /// A burst or a full auto is going: the spread does not narrow
+    pub held: bool,
+    /// A reload or a gun being drawn: the spread is where it closes to
+    pub fresh: bool,
+    pub yaw: u16,
+    pub pitch: u16,
+    /// Where only a sprint blooms (`Sim::bloom_on_sprint`), his own walk and sprint, as shares of a whole run like
+    /// `speed`
+    pub own: Option<Paces>,
+}
+
+/// A man's own paces on his feet, with his load and wounds, as shares of a whole unloaded man's run
+#[derive(Clone, Copy, Debug)]
+pub struct Paces {
+    pub walk: f32,
+    pub sprint: f32,
+}
+
+/// Where the spread of `gun` closes to for a man moving as `m` has it
+pub fn floor_of(gun: &Gun, h: &Handling, base: f32, m: &Motion) -> f32 {
+    match m.own {
+        Some(own) => floor_on_sprint(gun, h, base, own, m),
+        None => floor_by_speed(gun, h, base, m.speed, m.crouched, m.wounded, m.stunned),
+    }
+}
+
+/// How much over his own walk a speed is still a walk: what a tick's measured speed may round to
+const WALK_MARGIN: f32 = 1.02;
+
+/// The floor where only a sprint blooms. Up to his walk the spread goes from the gun's standing number to the smaller
+/// of its shuffle number and the handling's share of its walk number, closed as a settled spread is: never wider than
+/// the original handling has any way of moving. From his walk to his sprint it rises evenly to where the spread by
+/// speed (`floor_by_speed`) has a man going at his sprint. Crouched there is no sprint
+fn floor_on_sprint(gun: &Gun, h: &Handling, base: f32, own: Paces, m: &Motion) -> f32 {
+    let stun = if m.stunned { STUNNED } else { 1.0 };
+    let still = gun.moving[0];
+    let walking = gun.moving[1].min(gun.moving[2] * h.moving[2]).max(still);
+    let number = still + (walking - still) * (m.speed / own.walk.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+    let stance = if m.crouched { gun.crouched * h.crouched } else { 1.0 };
+    let wound = if m.wounded { 1.0 + 2.0 * h.wounded } else { 1.0 };
+    let slow = (base * number * stance * wound * h.closed * stun).min(WIDEST);
+    let from = own.walk * WALK_MARGIN;
+    if m.crouched || own.sprint <= from {
+        return slow;
+    }
+    let share = ((m.speed - from) / (own.sprint - from)).clamp(0.0, 1.0);
+    slow + (floor_by_speed(gun, h, base, own.sprint.max(m.speed), false, m.wounded, m.stunned) - slow) * share
+}
+
+/// The spread (radians) a gun closes to under the spread by speed, for a man going at `speed` (`Motion::speed`). Of the
+/// handling's own movement factors only the standing one is read
+pub fn floor_by_speed(gun: &Gun, h: &Handling, base: f32, speed: f32, crouched: bool, wounded: bool, stunned: bool) -> f32 {
+    let stun = if stunned { STUNNED } else { 1.0 };
+    let stance = if crouched { gun.crouched * h.crouched } else { 1.0 };
+    let wound = if wounded { 1.0 + 2.0 * h.wounded } else { 1.0 };
+    // The gun's five numbers, still to running, read as points a quarter of a run apart, none below the one before it:
+    // no gun is tighter for going faster
+    let mut points = gun.moving;
+    for k in 1..points.len() {
+        points[k] = points[k].max(points[k - 1]);
+    }
+    let at = speed.clamp(0.0, 1.0) * (points.len() - 1) as f32;
+    let low = (at as usize).min(points.len() - 2);
+    let moving = points[low] + (points[low + 1] - points[low]) * (at - low as f32);
+    let widened = base * stance * wound * stun * (moving - gun.moving[0]).max(0.0) * SPREAD_PER_MOVING;
+    (settled_by(gun, h, base, Pace::Stopped, crouched, wounded) * stun + widened).min(WIDEST)
+}
+
+/// Spread by speed: how much wider (radians) each point of a gun's movement number over its standing one makes it
+const SPREAD_PER_MOVING: f32 = 0.006;
+/// The time constant (seconds) the spread widens with
+const WIDEN_SECONDS: f32 = 0.15;
+/// How many time constants of narrowing there are in the time a gun's spread takes to close
+const NARROWING: f32 = 4.0;
+/// The shortest time (seconds) a spread takes to close
+const SHORTEST_CLOSE: f32 = 0.05;
+/// What turning at a radian a second, and standing up from a crouch, add to the spread for each point of the gun's standing number
+const SPREAD_PER_TURN: f32 = 0.002;
+const SPREAD_PER_RISE: f32 = 0.004;
+/// The time constant (seconds) the rate of turning is smoothed over
+const TURN_SECONDS: f32 = 0.1;
+/// This near where it closes to (radians), the spread is there: nothing waits on the last of it
+const ARRIVED: f32 = 1e-5;
 
 /// A shooter's spread
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -111,6 +254,13 @@ pub struct Aim {
     pub started: bool,
     /// Which way they faced, as an `Input`'s yaw, last time: how fast they turn widens it
     pub look: u16,
+    /// By speed (`Aim::step_by_speed`): how far up or down they looked last time, as an `Input`'s pitch, how fast they have
+    /// been turning, smoothed (radians a second), and whether the spread is a grenade's, not the gun's
+    pub pitch: u16,
+    pub turn: f32,
+    pub hand: bool,
+    /// Where only a sprint blooms: where his movement alone has the spread, closing and widening as it does
+    pub moved: f32,
 }
 
 impl Aim {
@@ -135,11 +285,11 @@ impl Aim {
         // How much over 1 the first shot opens it, bent by the handling (as the file has it at 1)
         let recoil = if h.recoil == 1.0 { gun.recoil } else { 1.0 + (gun.recoil - 1.0) * h.recoil };
         if !self.started || pace != self.pace || crouched != self.crouched {
-            *self = Aim { from: (size * 0.02).max(self.angle).min(WIDEST), to: size * 0.00083, since: 0.0, growth: recoil, pace, crouched, started: true, ..*self };
+            *self = Aim { from: (size * 0.02).max(self.angle).min(WIDEST), to: size * h.closed, since: 0.0, growth: recoil, pace, crouched, started: true, ..*self };
             self.angle = self.from;
             return;
         }
-        self.to = size * 0.00083;
+        self.to = size * h.closed;
         if trigger {
             self.angle = (self.angle * (1.0 + 0.01 * h.turn * turn * turn)).min(WIDEST);
             self.from = self.angle;
@@ -158,6 +308,79 @@ impl Aim {
         }
         let left = 1.0 - self.since / time;
         self.angle = (((self.from - self.to) * left * left + self.to) * (1.0 + h.turn * turn * turn)).min(WIDEST);
+    }
+
+    /// A tick of the spread by speed: toward where it closes to (`floor_by_speed`), widening and narrowing smoothly
+    pub fn step_by_speed(&mut self, gun: &Gun, h: &Handling, base: f32, m: Motion, dt: f32) {
+        let recoil = if h.recoil == 1.0 { gun.recoil } else { 1.0 + (gun.recoil - 1.0) * h.recoil };
+        let restart = !self.started || self.hand;
+        let radians = |now: u16, was: u16| now.wrapping_sub(was) as i16 as f32 * std::f32::consts::TAU / 65536.0;
+        let rate = if restart { 0.0 } else { radians(m.yaw, self.look).hypot(radians(m.pitch, self.pitch)) / dt.max(1e-6) };
+        self.turn = if restart { 0.0 } else { self.turn + (rate - self.turn) * (1.0 - (-dt / TURN_SECONDS).exp()) };
+        let still = gun.moving[0] * h.moving[0];
+        let floor = floor_of(gun, h, base, &m);
+        let to = (floor + base * still * SPREAD_PER_TURN * self.turn).min(WIDEST);
+        // Where only a sprint blooms, standing up opens it no wider than where it settles
+        let stood = self.crouched && !m.crouched && m.own.is_none();
+        let changed = m.pace != self.pace || m.crouched != self.crouched;
+        // Where only a sprint blooms, a reload and a draw close the spread over time, not at once, and a held
+        // trigger keeps only what the shots added
+        let own = m.own.is_some();
+        (self.look, self.pitch, self.pace, self.crouched, self.to) = (m.yaw, m.pitch, m.pace, m.crouched, to);
+        if restart || (m.fresh && !own) {
+            (self.angle, self.from, self.since, self.growth, self.started, self.hand, self.moved) = (to, to, 0.0, recoil, true, false, to);
+            return;
+        }
+        if m.fresh {
+            (self.since, self.growth) = (0.0, recoil);
+        }
+        let held = m.held && !m.fresh;
+        if stood {
+            self.angle = (self.angle + base * (1.0 - gun.crouched * h.crouched) * still * SPREAD_PER_RISE).min(WIDEST);
+        }
+        if changed {
+            self.since = 0.0;
+        }
+        let close = (gun.close * h.close * 0.5).max(SHORTEST_CLOSE);
+        let (widen, narrow) = (1.0 - (-dt / WIDEN_SECONDS).exp(), (-NARROWING * dt / close).exp());
+        let was = if self.moved > 0.0 { self.moved } else { to };
+        self.moved = if was < to { was + (to - was) * widen } else { to + (was - to) * narrow };
+        if self.angle < to {
+            self.angle += (to - self.angle) * widen;
+            self.from = self.angle;
+        } else if !held {
+            self.angle = to + (self.angle - to) * narrow;
+        } else if own && self.moved < was {
+            // What the shots added stays, as a share over where the movement has it
+            self.angle = (self.angle * self.moved / was).max(to);
+            self.from = self.angle;
+        }
+        if !held {
+            self.since = (self.since + dt).min(close);
+            // Kept, the first shot's growth comes back at an even rate whatever the man does
+            self.growth = if h.keep_growth { (self.growth + (recoil - 1.0) * dt / close).min(recoil) } else { recoil };
+        }
+        if (self.angle - to).abs() < ARRIVED {
+            self.angle = to;
+        }
+    }
+
+    /// How much of the spread's closing is left, from 1 just opened to 0 closed
+    pub fn settle(&self, gun: &Gun, h: &Handling) -> f32 {
+        let left = 1.0 - (self.since / (gun.close * h.close * 0.5)).clamp(0.0, 1.0);
+        left * left
+    }
+
+    /// The next step opens the spread as a new stance does: to its widest, to close from there
+    pub fn reopen(&mut self) {
+        self.started = false;
+    }
+
+    /// A lean begun or ended: the spread just started afresh stands `LEAN_JOLT` wider than its fresh start. `closed`,
+    /// its handling's (`Handling::closed`)
+    pub fn jolt(&mut self, closed: f32) {
+        self.angle = self.angle.max(self.to / closed * 0.02 + LEAN_JOLT).min(WIDEST);
+        self.from = self.angle;
     }
 
     /// The spread as it would be had the skill's part been `factor` times what it was all along: what it is, what it
@@ -216,6 +439,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_grenade_in_hand_spreads_by_the_grenades_skill_stance_wounds_and_motion() {
+        let still = |skill| grenade_angle(skill, Pace::Stopped, false, false, false);
+        assert!((still(1.0) - 0.000833).abs() < 1e-7 && (still(0.0) - 6.0 * 0.000833).abs() < 1e-7, "{} {}", still(1.0), still(0.0));
+        let at = |pace| grenade_angle(0.5, pace, false, false, false) / still(0.5);
+        for (pace, times) in [(Pace::Shuffle, 1.2), (Pace::Walk, 2.0), (Pace::WalkFast, 6.0), (Pace::Run, 10.0)] {
+            assert!((at(pace) - times).abs() < 1e-4, "{pace:?} {}", at(pace));
+        }
+        assert!((grenade_angle(0.5, Pace::Stopped, true, false, false) / still(0.5) - 0.7).abs() < 1e-4);
+        assert!((grenade_angle(0.5, Pace::Stopped, false, true, false) / still(0.5) - 3.0).abs() < 1e-4);
+        // Stunned: eight times the factor, and held open as when it has just changed (0.02 of it)
+        assert_eq!(grenade_angle(0.5, Pace::Stopped, false, false, true), WIDEST);
+        assert_eq!(grenade_angle(0.0, Pace::Run, false, true, false), WIDEST.min(6.0 * 10.0 * 3.0 * 0.000833));
     }
 
     const PACES: [Pace; 5] = [Pace::Stopped, Pace::Shuffle, Pace::Walk, Pace::WalkFast, Pace::Run];

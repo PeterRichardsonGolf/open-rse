@@ -160,7 +160,7 @@ pub fn key_table() -> Vec<KeyRow> {
         row("Options", &[Action::Options], "Click OPTIONS"),
         row("Move", &[Action::Move(Dir::Up), Action::Move(Dir::Down), Action::Move(Dir::Left), Action::Move(Dir::Right)], "Point"),
         row("Scroll", &[Action::Scroll(-1.0), Action::Scroll(1.0)], "Wheel"),
-        row("Turn the uniform shown", &[Action::Turn(-1), Action::Turn(1)], "Drag the figure"),
+        row("Turn the uniform, change ammunition", &[Action::Turn(-1), Action::Turn(1)], "Drag the figure"),
     ]
 }
 

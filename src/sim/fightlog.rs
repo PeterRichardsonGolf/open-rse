@@ -46,6 +46,8 @@ pub enum FightEvent {
     Shot { tick: u32, shooter: Actor, eye: V3, dir: V3, line: Option<Box<Line>> },
     /// A bullet struck a person: the part, and what it did (`Injured`, `Killed`, ...)
     Hit { tick: u32, shooter: Actor, victim: Actor, part: String, result: String, line: Option<Box<Line>> },
+    /// A bullet's hit under `Sim::bullet_stun` (see `Trace::Stun`)
+    Stun { tick: u32, victim: Actor, stun: &'static str, level: u8, wound: bool },
     /// What an AI's own sight said of someone, when it changed. A terrorist's of a player: `seen`,
     /// `glimpsed`, `blocked` or `out of view`; a teammate's of a terrorist: `seen` or `lost`.
     Sighting { tick: u32, by: Actor, of: Actor, sight: &'static str },
@@ -77,7 +79,7 @@ pub enum FightEvent {
 impl FightEvent {
     pub fn tick(&self) -> u32 {
         match self {
-            FightEvent::Shot { tick, .. } | FightEvent::Hit { tick, .. } | FightEvent::Sighting { tick, .. } | FightEvent::Los { tick, .. } | FightEvent::Open { tick, .. }
+            FightEvent::Shot { tick, .. } | FightEvent::Hit { tick, .. } | FightEvent::Stun { tick, .. } | FightEvent::Sighting { tick, .. } | FightEvent::Los { tick, .. } | FightEvent::Open { tick, .. }
             | FightEvent::Order { tick, .. } | FightEvent::Room { tick, .. } | FightEvent::Eyes { tick, .. } | FightEvent::Team { tick, .. } | FightEvent::Death { tick, .. } => *tick,
         }
     }
@@ -93,6 +95,8 @@ impl FightEvent {
                 "{{\"tick\":{tick},\"event\":\"shot\",\"shooter\":\"{}\",\"eye\":{},\"dir\":{},\"line\":{}}}", shooter.id(), v3(eye), v3(dir), line(l)),
             FightEvent::Hit { tick, shooter, victim, part, result, line: l } => format!(
                 "{{\"tick\":{tick},\"event\":\"hit\",\"shooter\":\"{}\",\"victim\":\"{}\",\"part\":{part:?},\"result\":{result:?},\"line\":{}}}", shooter.id(), victim.id(), line(l)),
+            FightEvent::Stun { tick, victim, stun, level, wound } => format!(
+                "{{\"tick\":{tick},\"event\":\"stun\",\"victim\":\"{}\",\"stun\":{stun:?},\"level\":{level},\"wound\":{wound}}}", victim.id()),
             FightEvent::Sighting { tick, by, of, sight } => format!(
                 "{{\"tick\":{tick},\"event\":\"sighting\",\"by\":\"{}\",\"of\":\"{}\",\"sight\":{sight:?}}}", by.id(), of.id()),
             FightEvent::Los { tick, by, of, clear } => format!(
@@ -195,7 +199,8 @@ impl FightLog {
             Trace::Hit { shooter, victim, part, result, line, .. } => {
                 self.events.push(FightEvent::Hit { tick, shooter: *shooter, victim: *victim, part: part.clone(), result: result.clone(), line: line.clone() })
             }
-            Trace::Kill { .. } | Trace::Round { .. } | Trace::Grenade { .. } => {}
+            Trace::Stun { victim, stun, level, wound, .. } => self.events.push(FightEvent::Stun { tick, victim: *victim, stun, level: *level, wound: *wound }),
+            Trace::Kill { .. } | Trace::Round { .. } | Trace::Grenade { .. } | Trace::Blast { .. } => {}
         }
     }
 

@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use super::debrief::{after_first_word, objective_texts};
+use super::debrief::{objective_texts, shown_name};
 use super::layout::{Kind, Menus};
 use super::{Draw, Effect, Shell, Widget};
 
@@ -33,8 +33,7 @@ const BIG: &str = "IMPACT14_A";
 const DETAILS_FONT: &str = "OCRA14_A";
 /// The objectives box's empty row under its header: its height is not known, only where the first
 /// objective stands under the header, measured on the original's frames (five less than a row of text)
-const GAP: &str = "GAP";
-const GAP_LESS: f32 = 5.0;
+pub(super) const GAP: &str = "GAP";
 /// The three details lines' tops (name, location, date and time) and the label's box height
 const DETAILS: [f32; 3] = [50.0, 69.0, 88.0];
 const DETAILS_X: f32 = 419.0;
@@ -42,6 +41,8 @@ const LABEL_H: f32 = 16.0;
 /// The OBJECTIVES box and the text box (the pages' two lists without rows of their own)
 const OBJECTIVES_ID: i64 = 16;
 const TEXT_ID: i64 = 17;
+/// The look counts that make a row of the right stick's scroll: ten rows a second with the stick held right down
+pub const STICK_ROW: f32 = 125.0;
 /// The pictures' places: the middle one, the globe, the weather map, the forecast icon
 const SLOTS: [[f32; 2]; 4] = [[187.0, 124.0], [416.0, 124.0], [416.0, 212.0], [547.0, 212.0]];
 /// What each shows before it is set, by page
@@ -217,9 +218,16 @@ impl Intel {
         intel
     }
 
-    pub fn load(dp: &crate::datapath::DataPath, mission: &str) -> Intel {
-        let read = |stem: &str| dp.find_in(&["text/intel"], stem, "int").and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
-        Intel::from_texts(read(mission).as_deref(), read("common").as_deref())
+    /// The files of `mission`: its own `.int`, the earlier campaign missions' from the newest down (empty names left
+    /// out), then `common.int`
+    pub fn load(dp: &crate::datapath::DataPath, mission: &str, earlier: &[String]) -> Intel {
+        let read = |name: &str| {
+            let stem = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            dp.find_in(&["text/intel"], &stem, "int").and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        let before: Vec<String> = earlier.iter().rev().filter(|n| !n.is_empty()).filter_map(|n| read(n)).collect();
+        let before: Vec<&str> = before.iter().map(String::as_str).collect();
+        Intel::from_chain(read(mission).as_deref(), &before, read("common").as_deref())
     }
 }
 
@@ -266,6 +274,8 @@ pub struct Pages {
     /// The first row of the objectives and of the text shown
     pub obj_top: usize,
     pub text_top: usize,
+    /// The right stick's travel not yet come to a row
+    stick_rest: f32,
 }
 
 /// The brief buttons beyond the first (the toml has the one): the same button in the rows above it
@@ -288,16 +298,7 @@ pub fn role_key(i: usize) -> Option<&'static str> {
 
 /// What a rectangle's rows do: how many rows from `top` fit whole in `area` high
 fn fit(heights: &[f32], top: usize, area: f32) -> usize {
-    let mut used = 0.0;
-    let mut n = 0;
-    for h in heights.iter().skip(top) {
-        if used + h > area {
-            break;
-        }
-        used += h;
-        n += 1;
-    }
-    n
+    heights.iter().skip(top).enumerate().take_while(|(k, h)| (*k + 1) as f32 * **h <= area).count()
 }
 
 /// The first row such that every row from it on fits (the farthest a box scrolls)
@@ -324,6 +325,15 @@ impl Shell {
         self.planner.as_ref().map(|p| (p.mission.clone(), p.difficulty))
     }
 
+    /// The intel files of the campaign missions before the one planned; none outside a campaign
+    fn campaign_earlier_intel(&self) -> Vec<String> {
+        let Some(play) = self.camp_play.as_ref() else { return Vec::new() };
+        crate::gamedata::campaign_list(&self.assets.dp.root, &play.pack)
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|t| super::content::earlier_intel(&String::from_utf8_lossy(&t), &play.mission))
+            .unwrap_or_default()
+    }
+
     /// The mission's files, read when the pages are first shown
     pub(super) fn brief_load(&mut self) {
         if self.brief.loaded {
@@ -331,9 +341,9 @@ impl Shell {
         }
         self.brief.loaded = true;
         let Some((mission, _)) = self.brief_mission() else { return };
-        let text = self.assets.dp.find_in(&["text/briefing"], &mission, "brf").and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let text = self.brief_of(&mission).and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
         self.brief.brf = text.as_deref().and_then(parse_brf);
-        self.brief.intel = Intel::load(&self.assets.dp, &mission);
+        self.brief.intel = Intel::load(&self.assets.dp, &mission, &self.campaign_earlier_intel());
     }
 
     /// A page comes up: BRIEFING on its first brief the first time, INTEL on its category
@@ -466,11 +476,6 @@ impl Shell {
         }
     }
 
-    /// A brief or category button of the two pages
-    pub(super) fn brief_button(&self, w: &Widget) -> bool {
-        self.brief_screen().is_some() && w.kind == Kind::TextButton && w.id >= 11
-    }
-
     /// The strips right of the objectives box and of the text box are drawn only when the box scrolls
     /// (b02 and j01 show none, c01 shows the text box's)
     pub(super) fn brief_frame_hidden(&self, w: &Widget) -> bool {
@@ -575,6 +580,7 @@ impl Shell {
         if let (Some(path), Some(p)) = (self.hq_file(), self.planner.as_ref()) {
             if let Ok(loaded) = crate::plan::planner::Planner::load(&p.mission, p.difficulty, &path) {
                 self.planner = Some(loaded);
+                self.plan_worked = None;
                 self.plan_replaced();
             }
         }
@@ -616,14 +622,23 @@ impl Shell {
 
     /// Text wrapped to a width, its line breaks kept (an empty line stays a gap)
     pub(super) fn wrap_lines(&self, font: &str, text: &str, width: f32) -> Vec<String> {
+        self.wrap_first(font, text, width, usize::MAX)
+    }
+
+    /// The first `most` rows of `wrap_lines`, wrapping no more of the text than they take
+    pub(super) fn wrap_first(&self, font: &str, text: &str, width: f32, most: usize) -> Vec<String> {
         let mut out = Vec::new();
         for line in text.replace('\r', "").split('\n') {
+            if out.len() >= most {
+                break;
+            }
             if line.trim().is_empty() {
                 out.push(String::new());
             } else {
-                out.extend(self.wrap(font, line.trim_end(), width));
+                out.extend(self.wrap_to(font, line.trim_end(), width, most - out.len()));
             }
         }
+        out.truncate(most);
         out
     }
 
@@ -645,14 +660,11 @@ impl Shell {
     }
 
     fn row_h(&self, font: &str) -> f32 {
-        if font == GAP {
-            (self.assets.text_height(FONT) - GAP_LESS).max(0.0)
-        } else {
-            self.assets.text_height(font)
-        }
+        // An empty row has no height of its own
+        self.assets.text_height(if font == GAP { FONT } else { font })
     }
 
-    fn row_heights(&self, rows: &[(&str, String)]) -> Vec<f32> {
+    pub(super) fn row_heights(&self, rows: &[(&str, String)]) -> Vec<f32> {
         rows.iter().map(|(f, _)| self.row_h(f)).collect()
     }
 
@@ -663,19 +675,15 @@ impl Shell {
         let inset = [w.list_text_inset.first().copied().unwrap_or(0) as f32, w.list_text_inset.get(1).copied().unwrap_or(0) as f32];
         let top = top.min(most_top(&heights, area));
         out.push(Draw::Clip(Some([w.x as f32, w.y as f32, w.w as f32, w.h as f32])));
-        let mut y = w.y as f32 + inset[1];
-        for ((font, text, colour), h) in rows.iter().zip(&heights).skip(top) {
-            if y + h > w.y as f32 + inset[1] + area {
-                break;
-            }
+        // Each row at its number from the top times its own height, drawn when all of it fits
+        for (k, ((font, text, colour), h)) in rows.iter().zip(&heights).skip(top).take(fit(&heights, top, area)).enumerate() {
             if !text.is_empty() {
-                self.text(out, font, None, text, w.x as f32 + inset[0], y, *colour);
+                self.text(out, font, None, text, w.x as f32 + inset[0], w.y as f32 + inset[1] + k as f32 * h, *colour);
             }
-            y += h;
         }
         out.push(Draw::Clip(None));
         // The bar shows only when the rows do not all fit
-        let key = if self.brief_screen().is_none() { super::scrollbar::Key::History } else if w.id == OBJECTIVES_ID { super::scrollbar::Key::BriefObj } else { super::scrollbar::Key::BriefText };
+        let key = if self.screen == super::plan_pages::EXECUTE { super::scrollbar::Key::ExecObj } else if self.brief_screen().is_none() { super::scrollbar::Key::History } else if w.id == OBJECTIVES_ID { super::scrollbar::Key::BriefObj } else { super::scrollbar::Key::BriefText };
         if let Some(bar) = self.box_bar(key, w, &heights, top) {
             self.draw_scrollbar(out, &bar);
         }
@@ -726,6 +734,31 @@ impl Shell {
         *top = if by > 0.0 { top.saturating_sub(1) } else { (*top + 1).min(most) };
     }
 
+    /// The pad's right stick, in the look's counts (down above 0): it scrolls the page's text boxes a row at a
+    /// time. The bumpers stay the pages' own.
+    pub fn stick_scroll(&mut self, dy: f32) {
+        let exec = self.execute_active();
+        if !self.brief_active() && !exec {
+            self.brief.stick_rest = 0.0;
+            return;
+        }
+        if dy * self.brief.stick_rest < 0.0 {
+            self.brief.stick_rest = 0.0;
+        }
+        self.brief.stick_rest += dy;
+        while self.brief.stick_rest.abs() >= STICK_ROW {
+            let by = self.brief.stick_rest.signum();
+            self.brief.stick_rest -= by * STICK_ROW;
+            if exec {
+                self.exec_scroll(-by);
+                continue;
+            }
+            for id in [OBJECTIVES_ID, TEXT_ID] {
+                self.brief_scroll(id, -by);
+            }
+        }
+    }
+
     /// The wheel over a box scrolls it
     pub(super) fn brief_wheel(&mut self, by: f32) -> bool {
         for id in [OBJECTIVES_ID, TEXT_ID] {
@@ -773,10 +806,10 @@ impl Shell {
                 self.bitmap(out, &name, 0, 1, PORTRAIT[0], PORTRAIT[1]);
             }
         }
-        // The mission's name without its first word, its place, its date and time, in capitals
+        // The mission's name without its first word (a course's whole), its place, its date and time, in capitals
         if let Some(brf) = &self.brief.brf {
             let say = |k: usize| t.text(&brf.keys[k]);
-            let lines = [after_first_word(&say(0)).to_uppercase(), say(1).to_uppercase(), format!("{} {}", say(2), say(3)).trim().to_uppercase()];
+            let lines = [shown_name(&say(0), self.training_play).to_uppercase(), say(1).to_uppercase(), format!("{} {}", say(2), say(3)).trim().to_uppercase()];
             let h = self.assets.text_height(DETAILS_FONT);
             for (line, y) in lines.iter().zip(DETAILS) {
                 self.text(out, DETAILS_FONT, Some(1), line, DETAILS_X, y + ((LABEL_H - h) / 2.0).round(), t.colour(Some("RSC_DEFAULT_TEXT")));
@@ -899,5 +932,8 @@ mod tests {
         assert_eq!(most_top(&h, 35.0), 5);
         assert_eq!(most_top(&h, 80.0), 0);
         assert_eq!(most_top(&[], 80.0), 0);
+        // A row stands at its number from the top times its own height, so a taller first row takes no room
+        // from those under it
+        assert_eq!(fit(&[20.0, 10.0, 10.0, 10.0], 0, 35.0), 3);
     }
 }

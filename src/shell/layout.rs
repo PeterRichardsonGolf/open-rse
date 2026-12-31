@@ -7,6 +7,13 @@ use std::path::{Path, PathBuf};
 
 use super::toml::{self, Value};
 
+/// The menus file a person had made in the cache (tools/menus_extract.py, or `rr --make-menus` when
+/// the game folder cannot be written): read before the game folder's, as it is kept under its
+/// program's hash
+pub const CACHE_FILE: &str = "menus.toml";
+/// The one the engine made there by itself: read only when there is no other
+pub const OWN_CACHE_FILE: &str = "menus-auto.toml";
+
 /// The extractor's cache folder: `open-rse` under `$XDG_CACHE_HOME`, else `~/.cache`, else
 /// `%LOCALAPPDATA%` (the folder tools/menus_extract.py writes to)
 pub fn menus_cache_dir() -> Option<PathBuf> {
@@ -14,6 +21,9 @@ pub fn menus_cache_dir() -> Option<PathBuf> {
 }
 
 pub fn menus_cache_dir_for(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(base) = crate::portable::base(&var, "XDG_CACHE_HOME", "cache") {
+        return Some(base.join("open-rse"));
+    }
     let dir = |name: &str| var(name).map(PathBuf::from).filter(|d| d.is_absolute());
     let base = dir("XDG_CACHE_HOME").or_else(|| dir("HOME").map(|h| h.join(".cache"))).or_else(|| dir("LOCALAPPDATA"))?;
     Some(base.join("open-rse"))
@@ -75,6 +85,8 @@ pub struct Widget {
     pub tooltip_key: Option<String>,
     /// Buttons: 0 push, 1 toggle
     pub button_type: i64,
+    /// Where the word of a button goes, when the menus say: a first value of 0 puts it at the left
+    pub text_offset: Vec<i64>,
     pub colour: Option<String>,
     pub colour2: Option<String>,
     pub colour_normal: Option<String>,
@@ -100,6 +112,8 @@ pub struct Widget {
     pub item_keys: Vec<String>,
     pub arrow_bitmap: Option<String>,
     pub dropdown_colours: Vec<String>,
+    /// An edit box's colours, its words' first
+    pub colours: Vec<String>,
     pub dropdown_text_colours: Vec<String>,
     /// The options window's page the widget is on ("game", "sound", ... or "all")
     pub page: Option<String>,
@@ -205,6 +219,7 @@ fn widget(v: &Value) -> Widget {
         text: s(v, "text"),
         tooltip_key: s(v, "tooltip_key"),
         button_type: i(v, "type", 0),
+        text_offset: ints(v, "text_offset"),
         colour: s(v, "colour"),
         colour2: s(v, "colour2"),
         colour_normal: s(v, "colour_normal"),
@@ -227,6 +242,7 @@ fn widget(v: &Value) -> Widget {
         item_keys: strs(v, "item_keys"),
         arrow_bitmap: s(v, "arrow_bitmap"),
         dropdown_colours: strs(v, "dropdown_colours"),
+        colours: strs(v, "colours"),
         dropdown_text_colours: strs(v, "dropdown_text_colours"),
         page: s(v, "page"),
         optional: s(v, "optional"),
@@ -318,12 +334,30 @@ impl Menus {
 
     /// `file_for` with the cache folder given
     pub fn file_in(root: &Path, cache: Option<&Path>) -> PathBuf {
-        crate::exe_tables::cached_file(root, cache, "menus.toml").unwrap_or_else(|| root.join("data/menus.toml"))
+        let cached = |name| crate::exe_tables::cached_file(root, cache, name);
+        let readable = |file: &PathBuf| Menus::read(file).is_ok();
+        let local = Menus::local_file(root);
+        cached(CACHE_FILE)
+            .filter(readable)
+            .or_else(|| Some(local.clone()).filter(readable))
+            .or_else(|| cached(OWN_CACHE_FILE).filter(readable))
+            .unwrap_or(local)
     }
 
+    /// The game folder's own menus file, in any letter case
+    pub fn local_file(root: &Path) -> PathBuf {
+        let file = Path::new("data/menus.toml");
+        crate::gamedata::resolve_in(&[root.to_path_buf()], file).unwrap_or_else(|| root.join(file))
+    }
+
+    /// An empty or broken file is an error
     pub fn read(path: &Path) -> Result<Menus, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Menus::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let menus = Menus::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        match menus.screens.is_empty() {
+            true => Err(format!("{}: it has no screen", path.display())),
+            false => Ok(menus),
+        }
     }
 
     pub fn screen(&self, name: &str) -> Option<&Screen> {
@@ -385,10 +419,21 @@ mod tests {
     #[test]
     fn the_generated_file_reads_when_it_is_there() {
         let Ok(m) = Menus::read(&Menus::file_for(Path::new("."))) else { return };
-        for name in ["main_menu", "custom_mission", "training", "options", "credits"] {
+        // Rogue Spear's menus name no custom mission, and it has no such screen
+        let custom = m.screen("main_menu").is_some_and(|s| s.widgets.iter().any(|w| w.text_key.as_deref() == Some("MMW_CUSTOM_MISSION")));
+        let own = if custom { "custom_mission" } else { "campaign" };
+        for name in ["main_menu", own, "training", "options", "credits"] {
             assert!(m.screen(name).is_some_and(|s| !s.widgets.is_empty()), "{name}");
         }
         assert_eq!(m.screen("main_menu").unwrap().widgets.iter().filter(|w| w.kind.is_button()).count(), 8);
+    }
+
+    const ONE_SCREEN: &str = "[screens.main_menu]\n";
+
+    fn put(file: PathBuf, text: &str) -> PathBuf {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        file
     }
 
     #[test]
@@ -400,34 +445,53 @@ mod tests {
         assert_eq!(Menus::file_in(root.path(), Some(cache.path())), root.path().join("data/menus.toml"));
         assert_eq!(Menus::file_in(root.path(), None), root.path().join("data/menus.toml"));
         // another program's menus do not count
-        let other = cache.path().join(crate::sha256::hex(b"other"));
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("menus.toml"), "").unwrap();
+        put(cache.path().join(crate::sha256::hex(b"other")).join("menus.toml"), ONE_SCREEN);
         assert_eq!(Menus::file_in(root.path(), Some(cache.path())), root.path().join("data/menus.toml"));
         // this program's do, even with a data/menus.toml beside them
-        let mine = cache.path().join("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        std::fs::create_dir_all(&mine).unwrap();
-        std::fs::write(mine.join("menus.toml"), "").unwrap();
-        std::fs::create_dir_all(root.path().join("data")).unwrap();
-        std::fs::write(root.path().join("data/menus.toml"), "").unwrap();
-        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), mine.join("menus.toml"));
+        let mine = put(cache.path().join(crate::sha256::hex(b"abc")).join("menus.toml"), ONE_SCREEN);
+        put(root.path().join("data/menus.toml"), ONE_SCREEN);
+        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), mine);
     }
 
     #[test]
-    fn a_menus_file_cached_under_any_program_of_the_folder_is_found() {
+    fn only_the_entry_of_the_folders_own_program_counts() {
         let root = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("RogueSpear.exe"), b"base").unwrap();
         std::fs::write(root.path().join("UrbanOperations.exe"), b"urban").unwrap();
-        let folder = cache.path().join(crate::sha256::hex(b"urban"));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("menus.toml"), "").unwrap();
-        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), folder.join("menus.toml"));
-        // the program of the install is looked up before the others
-        let own = cache.path().join(crate::sha256::hex(b"base"));
-        std::fs::create_dir_all(&own).unwrap();
-        std::fs::write(own.join("menus.toml"), "").unwrap();
-        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), own.join("menus.toml"));
+        for name in ["menus.toml", "menus-auto.toml"] {
+            put(cache.path().join(crate::sha256::hex(b"urban")).join(name), ONE_SCREEN);
+        }
+        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), root.path().join("data/menus.toml"));
+    }
+
+    #[test]
+    fn a_file_in_the_game_folder_goes_before_the_one_the_engine_made_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("game.exe"), b"abc").unwrap();
+        let own = put(cache.path().join(crate::sha256::hex(b"abc")).join("menus-auto.toml"), ONE_SCREEN);
+        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), own);
+        // an empty or broken one counts as none
+        for broken in ["", "[screens.a\n"] {
+            put(root.path().join("data/menus.toml"), broken);
+            assert_eq!(Menus::file_in(root.path(), Some(cache.path())), own, "{broken:?}");
+        }
+        let there = put(root.path().join("data/menus.toml"), ONE_SCREEN);
+        assert_eq!(Menus::file_in(root.path(), Some(cache.path())), there);
+    }
+
+    #[test]
+    fn the_menus_file_is_found_in_any_letter_case() {
+        let root = tempfile::tempdir().unwrap();
+        let there = put(root.path().join("DATA/MENUS.TOML"), ONE_SCREEN);
+        assert_eq!(Menus::file_in(root.path(), None), there);
+    }
+
+    #[test]
+    fn a_menus_file_with_no_screen_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Menus::read(&put(dir.path().join("menus.toml"), "")).is_err());
     }
 
     #[test]

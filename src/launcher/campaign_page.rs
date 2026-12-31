@@ -620,7 +620,19 @@ impl super::Launcher {
     /// A pack's data path (its own mods on), read once
     pub(super) fn campaign_dp(&mut self, pack: &str) -> DataPath {
         let root = self.root.clone();
-        self.campaign.dps.entry(pack.to_string()).or_insert_with(|| DataPath::made_for(&root, Play::Campaign(pack))).clone()
+        let disable_default = self.dp.disable_default;
+        self.campaign.dps.entry(pack.to_string()).or_insert_with(|| {
+            let mut dp = DataPath::made_for(&root, Play::Campaign(pack));
+            dp.disable_default = disable_default;
+            dp
+        }).clone()
+    }
+
+    /// The mods changed: the packs' files are looked for again
+    pub(super) fn campaign_forget_files(&mut self) {
+        self.campaign.dps.clear();
+        self.campaign.briefs.clear();
+        self.campaign.wells.clear();
     }
 
     /// A campaign mission's briefing (`brf` its briefing file), read once
@@ -703,7 +715,7 @@ impl super::Launcher {
                 }
             }
         }
-        let addons = self.rr.parent().unwrap_or(std::path::Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let set = self.prompt_set();
         let face = self.face.take().unwrap_or_else(|| Typeface::new(self.dp.clone()));
         let mut glyphs = self.glyphs.take().unwrap_or_else(|| Glyphs::new(&addons));
@@ -725,6 +737,7 @@ impl super::Launcher {
         if out == Out::Stay && !entry_up {
             out = drawn;
         }
+        self.campaign_ask_proof();
         // The pictures change on time: wake for the next one and while one fades
         ctx.request_repaint_after(std::time::Duration::from_millis(REPAINT_MS));
         match pressed {
@@ -793,30 +806,42 @@ impl super::Launcher {
         rp::start_state(&mut og.ops, Some(&saved), mods.as_ref());
         // The campaign's squad is made here: no man of another flow is carried in
         og.load_roster(Vec::new());
+        let mark = og.revision;
+        self.campaign_ask = Default::default();
+        self.campaign_ask.mark = mark;
         self.campaign_session = Some(s);
+        self.campaign_base = self.campaign_base_plan();
         self.go(Screen::Flow(Page::Briefing));
     }
 
-    /// Leaving the campaign mission's flow: its roster states go, and the roster and kit screens read the menus' set
-    /// again (made anew on their next use), everyone offered well as a custom mission offers
+    /// Leaving the campaign mission's flow: its roster states go, and the roster and kit screens have the custom missions'
+    /// squad and kits again, as they were when the flow was entered
     pub(super) fn campaign_leave_flow(&mut self) {
         if self.campaign_session.take().is_some() {
-            self.opsgear = None;
+            self.campaign_base = None;
+            self.campaign_ask = Default::default();
+            self.custom_gear_back();
             self.gear();
         }
+    }
+
+    /// The plan the flow's campaign mission starts from: the campaign's copy of the last one played, or the mission's own
+    pub(super) fn campaign_base_plan(&mut self) -> Option<crate::plan::Plan> {
+        let s = self.campaign_session.clone()?;
+        let dp = self.campaign_dp(&s.pack);
+        let user = self.user.clone().unwrap_or_default();
+        let milestone = crate::campaign_save::SaveRoots::for_pack(&self.root, &s.pack, &user).user.join(&s.folder).join("mileston.pln");
+        super::super::campaign::base_plan(&dp, &s.stem(), s.level(), &milestone)
     }
 
     /// The squad PLAY starts a campaign mission with: rr's state for the mission and the plan it plays (the mission's
     /// own, or the campaign's copy of the last one played, with the roster built on OPERATORS and GEAR)
     pub(super) fn campaign_squad(&mut self) -> Result<(LaunchSpec, super::Planned), String> {
         let s = self.campaign_session.clone().ok_or_else(|| "No campaign mission is chosen".to_string())?;
-        let dp = self.campaign_dp(&s.pack);
-        let user = self.user.clone().unwrap_or_default();
-        let milestone = crate::campaign_save::SaveRoots::for_pack(&self.root, &s.pack, &user).user.join(&s.folder).join("mileston.pln");
         let members = self.opsgear.as_ref().map(|og| og.plan.members.clone()).unwrap_or_default();
         let size = self.opsgear.as_ref().map_or(crate::plan::TEAM_SIZE, |og| og.team_size);
         let free = self.options.free_start.then(|| super::super::launch_plan::zones_for(&s.stem(), s.level()));
-        let plan = super::super::campaign::squad_free(super::super::campaign::base_plan(&dp, &s.stem(), s.level(), &milestone), &members, size, free.as_deref())?;
+        let plan = super::super::campaign::squad_free(self.campaign_ask.chosen.clone().or_else(|| self.campaign_base_plan()), &members, size, free.as_deref())?;
         let data = self.data_dir().ok_or_else(|| "No folder to keep the squad's plan in".to_string())?;
         let spec = LaunchSpec {
             mission: s.stem(),
@@ -828,7 +853,7 @@ impl super::Launcher {
             exit_after: self.options.return_to_launcher, results_stats: self.options.results_stats,
             ..Default::default()
         };
-        Ok((spec, super::Planned { plan, data }))
+        Ok((spec, super::Planned { plan, data, doc: None, edit: None }))
     }
 
     /// PLAY in a campaign mission's flow: rr plays the mission from the squad's plan on its own campaign path (one start
@@ -1166,6 +1191,10 @@ impl super::Launcher {
             if resp.hovered() && on {
                 cx.p.rect_stroke(r, RADIUS * u, Stroke::new(u.max(1.0), HOVER), StrokeKind::Inside);
             }
+            if on && crate::launcher::mouse::adopts(ui.ctx(), r) {
+                self.campaign.zone = Zone::Campaigns;
+                self.campaign.left = n + k;
+            }
             if self.campaign.zone == Zone::Campaigns && self.campaign.left == n + k {
                 ink.ring(r);
             }
@@ -1337,7 +1366,7 @@ impl super::Launcher {
 
         // ---- the roster strip
         self.gear();
-        let addons = self.rr.parent().unwrap_or(std::path::Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let device = self.device;
         let og = self.opsgear.as_mut().expect("made above");
         og.mission_cell = None;

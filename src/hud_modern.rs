@@ -12,6 +12,7 @@ use crate::plan::{RoeMode, RoeSpeed};
 use crate::sim::squad::{Order, Squad};
 use crate::sim::squad::team::TeamLine;
 use crate::sim::{PLAYER_HP, PlayerState, Sim};
+use crate::team_view::TeamView;
 use crate::weapon::Weapon;
 
 /// The height of the layout space, in units
@@ -59,8 +60,6 @@ pub const COLUMN_HALF: f32 = 68.0;
 pub const CAP_L: f32 = 15.0 / 1.8;
 pub const CAP_M: f32 = 22.0 / 1.8;
 pub const CAP_C: f32 = 34.0 / 1.8;
-/// The performance panel's numbers: capitals 18 pixels tall at 1080
-pub const CAP_V: f32 = 18.0 / 1.8;
 /// Baseline to baseline of the lines of words
 pub const PITCH: f32 = 13.0;
 /// The spacing scale: inside a group, between the parts of a line, and between blocks
@@ -100,8 +99,9 @@ pub const DEFAULT_MAX_ASPECT: f32 = 16.0 / 9.0;
 pub const HUD_SIZES: (f32, f32) = (0.75, 1.75);
 /// One step of that slider
 pub const HUD_SIZE_STEP: f32 = 0.05;
-/// The range `hud_max_aspect` takes: 0 puts the side blocks at the window's real corners
-pub const MAX_ASPECT_RANGE: (f32, f32) = (0.0, 6.0);
+/// The range `hud_max_aspect` takes: from 16:9 (narrower only pulls the blocks off the
+/// edges of a common screen) to wider than any screen, which is the window's real corners
+pub const MAX_ASPECT_RANGE: (f32, f32) = (DEFAULT_MAX_ASPECT, 6.0);
 /// Fewer rounds than this show as low
 pub const LOW_AMMO: u32 = 3;
 /// The text column of the top left, in from the anchor area's left: after the dot
@@ -282,6 +282,14 @@ pub fn wrap_words(text: &str, width: &dyn Fn(&str) -> f32, room: f32, most: usiz
         i += n;
     }
     lines
+}
+
+/// The messages as the top centre shows them, `room` wide by `width`: each cut at a word, but one of `whole` broken into lines
+pub fn fit_messages(lines: &[(String, f32)], whole: &[String], width: &dyn Fn(&str) -> f32, room: f32) -> Vec<(String, f32)> {
+    lines.iter().flat_map(|(t, a)| {
+        let out = if whole.contains(t) { wrap_words(t, width, room, STATUS_MAX) } else { vec![cut_to_words(t, width, room)] };
+        out.into_iter().map(move |l| (l, *a))
+    }).collect()
 }
 
 /// The game's small glyph for a grenade, by its simulation name (the chip beside the gun)
@@ -480,12 +488,12 @@ impl ModernLayout {
     }
 
     /// Where the test run's card must stand clear of the HUD, in units from the window's top left:
-    /// its left and right limits, the lowest its top may be at the top right (below the readout when
-    /// `dev_lines` of it are shown) and top left (below `mission_lines` of status and the objective),
+    /// its left and right limits, the lowest its top may be at the top right (below the readout,
+    /// whose bottom `readout` is, when it is shown) and top left (below `mission_lines` of status and the objective),
     /// and the highest its bottom may be at the bottom right (above `others` other teams) and
     /// bottom left (above the weapon's picture)
-    pub fn card_clearance(&self, others: usize, dev_lines: usize, mission_lines: usize) -> CardClearance {
-        let below = if dev_lines > 0 { T3 + PITCH * (dev_lines as f32 - 1.0) } else { T2 };
+    pub fn card_clearance(&self, others: usize, readout: Option<f32>, mission_lines: usize) -> CardClearance {
+        let below = readout.unwrap_or(T2);
         CardClearance {
             left: self.left() + MARGIN,
             right: self.right() - MARGIN,
@@ -571,8 +579,8 @@ const PLAN_COMPLETE: &str = "TEAM_ACTION_PLANCOMPLETE";
 
 /// What a team's box says it is doing: the go code word at a post or wait, the string table's text for
 /// a finished plan (a team the player holds says HOLDING first), else the squad's caption
-fn state_word(l: &TeamLine) -> String {
-    if let Some(w) = posted_word(l) {
+pub fn state_word(l: &TeamLine) -> String {
+    if let Some(w) = held_word(l).or_else(|| posted_word(l)) {
         return w;
     }
     if l.caption.is_some_and(|(key, _)| key == PLAN_COMPLETE) && l.action == "WAITING" {
@@ -583,9 +591,8 @@ fn state_word(l: &TeamLine) -> String {
     l.action.clone()
 }
 
-/// The other teams' blocks, from the squad's status lines (the player's own team is left out) and
-/// each team's members' health by team number
-pub fn other_teams(lines: &[TeamLine], healths: &[(u32, Vec<Health>)]) -> Vec<TeamBlock> {
+#[cfg(test)]
+fn other_teams(lines: &[TeamLine], healths: &[(u32, Vec<Health>)]) -> Vec<TeamBlock> {
     lines.iter().filter(|l| !l.player).map(|l| TeamBlock {
         number: l.number,
         name: team_name(l.number as usize),
@@ -602,7 +609,7 @@ pub fn flash_blocks(blocks: &mut [TeamBlock], flashes: &mut crate::strip::Flashe
     for b in blocks.iter() {
         if let Some(slot) = teams.get_mut(b.number as usize) {
             let states: Vec<u8> = b.members.iter().map(|&h| crate::strip::light_frame(h)).collect();
-            *slot = Some(crate::strip::TeamFacts { flash: false, states, title_key: String::new(), action_key: None, suffix_key: None, lights: Vec::new() });
+            *slot = Some(crate::strip::TeamFacts { flash: false, states, title_key: String::new(), action_key: None, suffix_key: None, tail: None, lights: Vec::new() });
         }
     }
     flashes.update(now, &mut teams);
@@ -628,10 +635,15 @@ fn posted_word(line: &TeamLine) -> Option<String> {
     coded_word(line).filter(|w| w.split('-').next() == line.action.split('-').next())
 }
 
+/// A meeting point, time or quiet of a team that is at that step now (one held says so instead)
+fn held_word(line: &TeamLine) -> Option<String> {
+    line.hold.clone().filter(|_| line.step != "hold" && line.step != "out")
+}
+
 /// The go code the view's own team waits for, with its word: the player leads the team to its
 /// waits in person, so its next step counts too. None while the team is held.
 pub fn own_code(lines: &[TeamLine]) -> Option<String> {
-    lines.iter().find(|l| l.player).filter(|l| l.step != "hold" && l.step != "out").and_then(coded_word)
+    lines.iter().find(|l| l.player).filter(|l| l.step != "hold" && l.step != "out").and_then(|l| l.hold.clone().or_else(|| coded_word(l)))
 }
 
 /// What the squad's order is called
@@ -731,6 +743,8 @@ pub struct Facts {
     pub panels: bool,
     /// The messages at the top centre, the newest last, each with its alpha (it fades at its end)
     pub status: Vec<(String, f32)>,
+    /// Those of the messages that are shown whole (`StatusStack::whole`)
+    pub status_whole: Vec<String>,
     /// The caption under the crosshair
     pub caption: Option<String>,
     /// The waypoint, when there is one
@@ -779,11 +793,15 @@ impl Facts {
 
     /// What the panels show for the player in slot `me`, their team `team` (slots) and its squad
     pub fn gather(sim: &Sim, me: usize, team: &[usize], squad: Option<&Squad>, default_gun: Option<&Weapon>) -> Facts {
-        let p = &sim.players[me];
         // The team the view is of: the player's own, or the team of the man watched
-        let view = squad.map(|s| s.viewed(me));
-        let lines = squad.map_or_else(Vec::new, |s| s.team_lines(sim, me));
-        let operator = squad.map(|s| s.name_of(me)).filter(|n| !n.starts_with("Member ")).unwrap_or_else(|| "You".to_string());
+        let view = squad.map(|s| TeamView::of(sim, s, me));
+        Facts::of_view(sim, me, team, view.as_ref(), default_gun)
+    }
+
+    /// `gather`, from what is told of the teams
+    pub fn of_view(sim: &Sim, me: usize, team: &[usize], view: Option<&TeamView>, default_gun: Option<&Weapon>) -> Facts {
+        let p = &sim.players[me];
+        let operator = view.and_then(|v| v.operator.clone()).unwrap_or_else(|| "You".to_string());
         let gadget = sim.gadgets.loadout_of(me).and_then(|l| l.in_hand());
         let in_hand = if let Some(i) = gadget {
             // A gadget out: its name and picture, and how many of it for what is used up
@@ -803,16 +821,19 @@ impl Facts {
         Facts {
             operator,
             health: Health::of_player(p),
-            roe: roe_text(view.map(|s| s.mode())),
-            speed: speed_text(view.map(|s| s.speed())),
+            roe: roe_text(view.and_then(|v| v.mode)),
+            speed: speed_text(view.and_then(|v| v.speed)),
             // The teammates, not the player: the player has the dot at the top left
             team: team.iter().filter(|&&s| s != me).map(|&s| Health::of_player(&sim.players[s])).collect(),
-            // The word of the last order for a while, then the go code waited for, then the standing order
-            order: squad.map_or("HOLDING".to_string(), |s| {
-                s.order_caption(sim.time).map(str::to_string).or_else(|| own_code(&lines)).unwrap_or_else(|| order_text(s.viewed(me).order()).to_string())
-            }),
-            snipers_hold: squad.is_some_and(|s| !s.sniper_control()),
-            others: other_teams(&lines, &squad.map_or_else(Vec::new, |s| s.other_team_slots(me).into_iter().map(|(n, slots)| (n, slots.iter().map(|&k| Health::of_player(&sim.players[k])).collect())).collect::<Vec<_>>())),
+            order: view.map_or("HOLDING".to_string(), |v| v.order.clone()),
+            snipers_hold: view.is_some_and(|v| v.snipers_hold),
+            others: view.map_or_else(Vec::new, |v| v.others.iter().map(|t| TeamBlock {
+                number: t.number,
+                name: team_name(t.number as usize),
+                members: t.men.iter().filter_map(|&k| sim.players.get(k)).map(Health::of_player).collect(),
+                state: t.state.clone(),
+                flash: false,
+            }).collect()),
             grenade: if p.equipped_grenade || gadget.is_some() { None } else { grenade_of(p) },
             kit: crate::strip::kit_cells(sim, me, default_gun),
             in_hand,
@@ -826,9 +847,10 @@ impl Facts {
                 },
             },
             objective: None,
-            own_team: view.map_or(0, |s| s.team.number),
+            own_team: view.map_or(0, |v| v.number),
             panels: true,
             status: Vec::new(),
+            status_whole: Vec::new(),
             caption: None,
             waypoint: None,
             context: None,
@@ -837,10 +859,10 @@ impl Facts {
     }
 }
 
-/// The first quoted name ending in `.rsb` in an item's file (`.wpn` or `.eq`): the picture of it
-/// the inventory shows (the weapon's second line, the item's fifth)
+/// The file of the picture the inventory shows of an item, from its own file (`.wpn` or `.eq`): the
+/// first picture named there
 pub fn inventory_picture(text: &str) -> Option<String> {
-    text.lines().filter_map(|line| line.split('"').nth(1).map(str::to_string)).find(|name| name.to_ascii_lowercase().ends_with(".rsb"))
+    crate::strip::pictures_in(text).0.map(|stem| format!("{stem}.rsb"))
 }
 
 /// The inventory picture of the item whose simulation name is `name`, among the `.eq` files in
@@ -1207,11 +1229,42 @@ impl ModernLayout {
     }
 }
 
-/// The dev readout's first baseline at the top right, in units: under `below` (the order box's or the
-/// small map's bottom, corners' y) with its capitals clear of it
-pub fn readout_first(_layout: &ModernLayout, panels: bool, below: f32) -> f32 {
-    let under = below + PAD + CAP_L;
-    if panels { under } else { under.max(T3) }
+/// The rows of the full readout that always show: rate, limit or average, and the next two (par+: hud_dev)
+pub const READOUT_ROWS_KEPT: usize = 4;
+
+/// The frame rate readout's box (corners, units), its text's left and right edges and its rows' baselines
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadoutBox {
+    pub boxed: [f32; 4],
+    pub left: f32,
+    pub right: f32,
+    pub bases: Vec<f32>,
+}
+
+impl ModernLayout {
+    /// The readout's place under `below` (the order box's, its SNIPERS row's or the small map's bottom) for a mode of
+    /// `rows` rows, with `others` other teams' boxes at the bottom right
+    pub fn readout_box(&self, mode: crate::perf_panel::Mode, rows: usize, panels: bool, below: f32, others: usize) -> ReadoutBox {
+        use crate::perf_panel::Mode;
+        let (mut n, pitch) = match mode {
+            Mode::Off => (0, PITCH),
+            Mode::Fps => (1, PITCH),
+            Mode::Compact => (2, MISSION_PITCH),
+            Mode::Full => (rows, PITCH),
+        };
+        let top = below + BOX_GAP;
+        let first = top + PAD + CAP_L;
+        let bottom = |n: usize| first + n.saturating_sub(1) as f32 * pitch + PAD;
+        // Full leaves rows out from the end to stay a gap above the highest other team's box, but not the first four
+        if mode == Mode::Full && others > 0 {
+            let highest = if panels { self.bottom() - (others - 1) as f32 * TEAM_BOX_PITCH - TEAM_H } else { self.other_team(others - 1)[1] };
+            while n > READOUT_ROWS_KEPT && bottom(n) > highest - BOX_GAP {
+                n -= 1;
+            }
+        }
+        let bases = (0..n).map(|i| first + i as f32 * pitch).collect();
+        ReadoutBox { boxed: [self.right() - self.panel_w(), top, self.units_wide(), bottom(n)], left: self.right() - self.panel_w() + PAD, right: self.right() - PAD, bases }
+    }
 }
 
 /// The bare top left's mission rows: the baseline of each by its label, and the objective's. The
@@ -1626,6 +1679,8 @@ pub enum StatusKind {
     Fall,
     /// A chat line
     Chat,
+    /// A mission's text, shown whole on as many lines as it takes
+    Text,
 }
 
 /// Two pushes of the same words this close together are one event said twice (the player's own
@@ -1684,6 +1739,11 @@ impl StatusStack {
         }
     }
 
+    /// The texts among the messages that are shown whole (`StatusKind::Text`)
+    pub fn whole(&self) -> Vec<String> {
+        self.lines.iter().filter(|l| l.kind == StatusKind::Text).map(|l| l.text.clone()).collect()
+    }
+
     /// The message that stays while it is true, or none
     pub fn set_live(&mut self, text: Option<String>) {
         self.live = text.filter(|t| !t.is_empty());
@@ -1728,13 +1788,6 @@ pub fn status_room(layout: &ModernLayout, boxes: Option<&PanelBoxes>) -> f32 {
         Some(b) => 2.0 * ((c - b.operator[2]).min(b.team[0] - c) - CHIP_GAP),
         None => layout.right() - layout.left() - 2.0 * (MARGIN + 2.0 * COLUMN_HALF + CHIP_GAP),
     }
-}
-
-/// The width the performance panel may take at the top right, in units: the right half of the
-/// anchor area less the margin and a gap, so it never runs over the mission box at a large HUD size
-/// on a narrow window
-pub fn readout_room(layout: &ModernLayout) -> f32 {
-    layout.right() - layout.centre() - MARGIN - CHIP_GAP
 }
 
 /// What of the modern HUD is drawn: all of it for the player's own view, and only the messages at
@@ -1909,8 +1962,8 @@ mod tests {
                     assert!(!meet(corners, *o), "{w}x{h}: map over another team {o:?}");
                 }
                 // The readout starts under the map, or under the grown box when there is no map
-                assert!(readout_first(&l, true, corners[3]) - CAP_L >= corners[3], "{w}x{h}: readout under the map");
-                assert!(readout_first(&l, true, b.team[3]) - CAP_L >= b.team[3], "{w}x{h}: readout under the box");
+                assert!(l.readout_box(crate::perf_panel::Mode::Compact, 2, true, corners[3], 0).boxed[1] >= corners[3], "{w}x{h}: readout under the map");
+                assert!(l.readout_box(crate::perf_panel::Mode::Compact, 2, true, b.team[3], 0).boxed[1] >= b.team[3], "{w}x{h}: readout under the box");
             }
         }
     }
@@ -2046,14 +2099,14 @@ mod tests {
     #[test]
     fn the_cards_clearances_sit_beyond_the_huds_blocks() {
         let l = layout(2560.0, 1080.0, DEFAULT_MAX_ASPECT);
-        let c = l.card_clearance(3, 0, 3);
+        let c = l.card_clearance(3, None, 3);
         assert!((c.left - (l.left() + MARGIN)).abs() < 1e-3 && (c.right - (l.right() - MARGIN)).abs() < 1e-3);
         assert!((c.top_right - (T2 + 8.0)).abs() < 1e-3, "8 units below the order line");
         assert!((c.bottom_right - (l.other_team(2)[1] - 8.0)).abs() < 1e-3, "8 units above the top of the stack");
         assert!(c.bottom_left < l.rect(Panel::Weapon)[1], "above the picture row");
         assert!(c.top_left > l.rect(Panel::Mission)[1], "below the mission lines");
         // The dev readout pushes the top right down, a line at a time
-        assert!((l.card_clearance(0, 2, 0).top_right - (T3 + PITCH + 8.0)).abs() < 1e-3);
+        assert!((l.card_clearance(0, Some(100.0), 0).top_right - 108.0).abs() < 1e-3);
     }
 
     #[test]
@@ -2232,7 +2285,7 @@ mod tests {
     fn a_team_at_a_post_or_a_wait_shows_its_go_codes_letter() {
         use crate::plan::RoeSpeed;
         let line = |player: bool, step: &str, action: &str, caption: Option<(&'static str, Option<u8>)>| TeamLine {
-            number: 1, player, up: 2, total: 2, step: step.into(), action: action.into(), caption,
+            number: 1, player, up: 2, total: 2, step: step.into(), action: action.into(), caption, hold: None,
             mode: RoeMode::Engage, speed: RoeSpeed::Normal, left: 1, at: None,
         };
         let other = |step: &str, action: &str, caption| other_teams(&[line(false, step, action, caption)], &[])[0].state.clone();
@@ -2252,7 +2305,7 @@ mod tests {
 
     fn test_line(number: u32, player: bool, step: &str, action: &str, caption: Option<(&'static str, Option<u8>)>) -> TeamLine {
         TeamLine {
-            number, player, up: 2, total: 2, step: step.into(), action: action.into(), caption,
+            number, player, up: 2, total: 2, step: step.into(), action: action.into(), caption, hold: None,
             mode: RoeMode::Engage, speed: crate::plan::RoeSpeed::Normal, left: 1, at: None,
         }
     }
@@ -2347,6 +2400,16 @@ mod tests {
         let eq = "ST_EQP_FLASHBANG\t// Position\r\n\"Flashbang\"\t\t// Simulation name\r\nGrenade\r\n5\r\n\"ex_flash_inv.rsb\"\t// Bitmap\r\n";
         assert_eq!(inventory_picture(eq).as_deref(), Some("ex_flash_inv.rsb"));
         assert_eq!(inventory_picture("nothing here\r\n"), None);
+    }
+
+    #[test]
+    fn a_picture_a_mods_gun_names_as_a_bmp_is_its_rsb() {
+        let wpn = "ST_EQP_MP5SD6\r\n\"pw_mp5sd6_inv.bmp\"\r\n\"act_inv_assault.bmp\"\r\n30\r\n";
+        assert_eq!(inventory_picture(wpn).as_deref(), Some("pw_mp5sd6_inv.rsb"));
+        let named = "\"AKS74U\"\r\n\"LWM_ak74su_inv.BMP\"\r\n\"act_inv_assault.rsb\"\r\n30\r\n";
+        assert_eq!(inventory_picture(named).as_deref(), Some("LWM_ak74su_inv.rsb"), "not the slot icon after it");
+        assert_eq!(crate::strip::pictures_in(wpn), (Some("pw_mp5sd6_inv".to_string()), Some("act_inv_assault".to_string())));
+        assert_eq!(crate::strip::pictures_in(named), (Some("LWM_ak74su_inv".to_string()), Some("act_inv_assault".to_string())));
     }
 
     // ---- the panels, the waypoint and the status lines
@@ -2556,6 +2619,18 @@ mod tests {
         assert!((long.boxed[2] - narrow.boxed[2] - (120.0 - space)).abs() < 1e-3);
         // The name then has exactly its two pads
         assert!(((long.gun_right - long.gun_left) - 120.0 - 2.0 * PAD).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_missions_text_is_shown_whole_on_more_lines_and_other_messages_are_cut() {
+        let width = |t: &str| t.chars().count() as f32;
+        let mut s = StatusStack::default();
+        s.push_kind("one two three four five", 9.0, 0.0, StatusKind::Text);
+        s.push_kind("six seven eight nine ten", 9.0, 0.0, StatusKind::Said);
+        assert_eq!(s.whole(), ["one two three four five"]);
+        let shown = s.shown(1.0);
+        let out: Vec<String> = fit_messages(&shown, &s.whole(), &width, 10.0).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(out, ["one two", "three four", "five", "six seven"]);
     }
 
     #[test]
@@ -2787,7 +2862,7 @@ mod tests {
             }
             // The kill feed's start (the lag meter's) and the test card's top left stand under it
             assert!(l.clear_of_top() >= g.boxed[3], "{w}x{h}");
-            assert!(l.card_clearance(0, 0, 4).top_left >= l.mission_grid(b.operator[2], 4, 1).boxed[3], "{w}x{h}");
+            assert!(l.card_clearance(0, None, 4).top_left >= l.mission_grid(b.operator[2], 4, 1).boxed[3], "{w}x{h}");
         }
     }
 
@@ -3092,13 +3167,128 @@ mod tests {
                 let rp = rounds_pick(s, &|i| digit_ink(&fonts[i]));
                 let group = (width(rp.font, "30") * rp.scale).round() / s + 4.0 + tw(Role::M, "x 5");
                 assert!(group <= (grid.gun_right - PAD) - (l.left() + PAD + STRIP[0] + STRIP_CLEAR), "rounds {group} at {ctx}");
-                // The performance panel, right-aligned on the margin, clear of the mission box
-                let facts = crate::perf_panel::Facts { sample: Some(crate::perf_panel::Sample { fps: 144.0, avg_ms: 6.9, slowest_ms: 13.06, draw_ms: 2.5 }), cap: Some(144.0), floor: Some(12), online: Some(crate::perf_panel::online_text("Connected", 8)), ..Default::default() };
-                let rows = crate::perf_panel::rows(&facts);
-                let tw_l = |t: &str| tw(Role::L, t);
-                let geo = crate::perf_panel::geometry(&rows, &tw_l, &tw_l, &tw_l, GROUP, readout_room(&l));
-                assert!(geo.width <= readout_room(&l) + 1e-3, "panel {} in room {} at {ctx}", geo.width, readout_room(&l));
-                assert!(l.right() - MARGIN - geo.width > b.operator[2], "panel at {ctx}");
+            }
+        }
+    }
+
+    /// Every row Full can have at once
+    fn every_fact() -> crate::perf_panel::Facts {
+        use crate::perf_panel::{Facts, Rooms, Sample};
+        Facts {
+            sample: Some(Sample { fps: 1000.0, avg_ms: 41.0, slowest_ms: 41.0, held_ms: 41.0, draw_ms: 41.0 }), steady: false, cap: Some(59.9), floor: None,
+            online: Some(("CONNECTING", 16)), rooms: Some(Rooms { current: vec!["12".into(), "14".into()], drawn: None }), clock: Some(("RECORDING", "62:05".into())),
+        }
+    }
+
+    #[test]
+    fn the_readouts_box_has_the_order_boxs_edges_and_stands_a_box_gap_under_what_is_above_it() {
+        use crate::perf_panel::Mode;
+        for aspect in [DEFAULT_MAX_ASPECT, 0.0] {
+            for (w, h) in SIZE_WINDOWS {
+                for size in hud_sizes() {
+                    let l = ModernLayout::new(w, h, size, aspect);
+                    let ctx = format!("{w}x{h} size {size} aspect {aspect}");
+                    let mut b = l.panel_boxes(0.0, 0.0, false, 0);
+                    let map = l.small_map(b.team);
+                    let order = b.team[3];
+                    b.add_sniper_row();
+                    for below in [order, b.team[3], map[1] + map[3]] {
+                        let r = l.readout_box(Mode::Compact, 2, true, below, 0);
+                        assert_eq!((r.boxed[0], r.boxed[2]), (b.team[0], b.team[2]), "{ctx}");
+                        assert_eq!(r.boxed[1], below + BOX_GAP, "{ctx}");
+                        assert_eq!((r.left, r.right), (l.right() - l.panel_w() + PAD, l.right() - PAD), "{ctx}");
+                        let first = below + BOX_GAP + PAD + CAP_L;
+                        assert_eq!(r.bases, [first, first + MISSION_PITCH], "{ctx}");
+                        assert!((r.boxed[3] - r.boxed[1] - (2.0 * PAD + CAP_L + MISSION_PITCH)).abs() < 1e-3, "{ctx}");
+                        let full = l.readout_box(Mode::Full, 5, true, below, 0);
+                        assert_eq!(full.bases, std::array::from_fn::<f32, 5, _>(|i| first + i as f32 * PITCH), "{ctx}");
+                        assert_eq!(l.readout_box(Mode::Fps, 1, true, below, 0).bases, [first], "{ctx}");
+                    }
+                    assert!(l.readout_box(Mode::Off, 0, true, order, 0).bases.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_readout_ends_above_the_other_teams_boxes_and_full_drops_rows_from_the_end() {
+        use crate::perf_panel::{lines, Mode};
+        let all = lines(Mode::Full, &every_fact()).len();
+        assert_eq!(all, 11);
+        for (w, h) in SIZE_WINDOWS.into_iter().chain([(3440.0, 1440.0), (1680.0, 1050.0)]) {
+            for size in hud_sizes() {
+                let l = ModernLayout::new(w, h, size, DEFAULT_MAX_ASPECT);
+                let ctx = format!("{w}x{h} size {size}");
+                for panels in [true, false] {
+                    let mut b = l.panel_boxes(0.0, 0.0, false, 3);
+                    // With panels off the order line's block is the bare one
+                    if !panels {
+                        let r = l.rect(Panel::Team);
+                        b.team = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+                    }
+                    let map = l.small_map(b.team);
+                    b.add_sniper_row();
+                    let top = if panels { b.others[2][1] } else { l.other_team(2)[1] };
+                    let map_below = map[1] + map[3] + SNIPER_ROW;
+                    let compact = l.readout_box(Mode::Compact, 2, panels, map_below, 3);
+                    // On a window wider than the anchor area the order box, and so the small map, reach the window's
+                    // edge and are wider: at the largest sizes the box's foot may then pass the top box, the text not
+                    if l.left() == 0.0 {
+                        assert!(compact.boxed[3] <= top - BOX_GAP, "compact {panels} {ctx}");
+                    }
+                    assert!(compact.bases[1] < top, "compact's text {panels} {ctx}");
+                    let sniper = l.readout_box(Mode::Full, 11, panels, b.team[3], 3);
+                    assert_eq!(sniper.bases.len(), 11, "all rows with the sniper row, {ctx}");
+                    for rows in [9, 11] {
+                        let full = l.readout_box(Mode::Full, rows, panels, map_below, 3);
+                        assert!(full.bases.len() >= 4, "{ctx}");
+                        assert!(full.boxed[3] <= top - BOX_GAP || full.bases.len() == 4, "{ctx}");
+                        // No more dropped than must be
+                        if full.bases.len() < rows {
+                            assert!(full.boxed[3] + PITCH > top - BOX_GAP, "{ctx}");
+                        }
+                    }
+                }
+            }
+        }
+        // The case the design names: nine rows under the SNIPERS row and the small map at HUD size 1.6
+        let l = ModernLayout::new(1920.0, 1080.0, 1.6, DEFAULT_MAX_ASPECT);
+        let mut b = l.panel_boxes(0.0, 0.0, false, 0);
+        b.add_sniper_row();
+        let map = l.small_map(b.team);
+        assert!(l.readout_box(Mode::Full, 9, true, map[1] + map[3], 3).bases.len() < 9);
+    }
+
+    #[test]
+    fn the_readouts_texts_fit_between_the_pads_at_every_hud_size_with_the_games_fonts() {
+        use crate::perf_panel::{lines, pieces, Facts, Mode, Sample};
+        let dir = std::path::Path::new("data/font");
+        if !dir.is_dir() {
+            return;
+        }
+        let fonts: Vec<crate::ui::font::Font> = FONTS.iter().map(|n| crate::ui::font::Font::read(dir, n).unwrap()).collect();
+        let tight = Facts { sample: Some(Sample { fps: 1000.0, avg_ms: 41.0, slowest_ms: 41.0, held_ms: 41.0, draw_ms: 41.0 }), ..every_fact() };
+        for (w, h) in SIZE_WINDOWS {
+            for size in hud_sizes() {
+                let l = ModernLayout::new(w, h, size, DEFAULT_MAX_ASPECT);
+                let p = pick_for(Role::L, l.scale);
+                let width = |t: &str| fonts[p.font].width(t) * p.scale / l.scale;
+                let ctx = format!("{w}x{h} size {size}");
+                for mode in [Mode::Fps, Mode::Compact, Mode::Full] {
+                    let rows = lines(mode, &tight);
+                    let r = l.readout_box(mode, rows.len(), true, TOP_H, 0);
+                    let drawn = pieces(&rows, r.left, r.right, GROUP, GROUP, &width);
+                    for (row, line) in rows.iter().enumerate() {
+                        let mut spans: Vec<(f32, f32, &str)> = drawn.iter().filter(|d| d.row == row).map(|d| (d.x, d.x + width(&d.text), d.text.as_str())).collect();
+                        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        assert!(spans.first().is_some_and(|s| s.0 >= r.left - 1e-3) && spans.last().is_some_and(|s| s.1 <= r.right + 1e-3), "{mode:?} {line:?} {ctx}: {spans:?} in {} to {}", r.left, r.right);
+                        assert!(spans.windows(2).all(|s| s[0].1 <= s[1].0 + 1e-3), "{mode:?} {line:?} overlaps at {ctx}: {spans:?}");
+                        // Only the floor's NONE (a level with no floors) may be cut, on the narrowest panel
+                        let said: String = spans.iter().map(|s| s.2).collect();
+                        let may_be_cut = line.value == "NONE" && line.label == "PLANNING FLOOR" && l.panel_w() < PANEL_W43;
+                        assert!(may_be_cut || !said.contains(".."), "{said} at {ctx}");
+                    }
+                }
             }
         }
     }

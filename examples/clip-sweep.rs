@@ -149,7 +149,7 @@ fn dead(chars: &Characters, map: &str) -> anyhow::Result<()> {
     // As a live game reads a fallen body's floor: among its own room's sections
     let floor_names = |feet: V3, p: V3| rogue_reborn::sim::fall_floor_names(&level, &world, feet, p);
     let faces = |a: V3, b: V3, r: f32, h: f32| world.mover_push(a, b, r, h);
-    let ground = characters::FallGround { world: &world, in_room: &in_room, floor_names: &floor_names, push: &faces, as_original: false, rooms: None };
+    let ground = characters::FallGround { world: &world, in_room: &in_room, floor_names: &floor_names, push: &faces, as_original: false, whole: false, rooms: None };
     // The host's fall speed for terrorists (the sweep's bodies are terrorists): CLIP_FALLS, 1 unless set
     let falls: f32 = std::env::var("CLIP_FALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
     for &at in &near {
@@ -265,9 +265,9 @@ fn alive(map: &str) -> anyhow::Result<()> {
         return Ok(());
     };
     let setup = Setup {
-        map: map.to_string(), model: MODEL.to_string(), idle: "up_none_cyc".to_string(),
+        seats: Vec::new(), map: map.to_string(), model: MODEL.to_string(), idle: "up_none_cyc".to_string(),
         magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0, seed: 7, culling: true, pvp: false,
-        friendly_fire: true, respawn: false, climb: false, lean_move: false, smoke_cloud: false, cam3p: false, corpse_settle: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false,
+        friendly_fire: true, respawn: false, climb: false, lean_move: false, smoke_cloud: false, doors_stop_blasts: false, footsteps_heard: true, elite_balance: None, leaf_concealment: false, body_clearance: false, fluid_doors: false, cam3p: false, corpse_settle: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false,
         difficulty: Difficulty::Medium, bases: [Vec::new(), Vec::new()], uniforms: UNIFORMS.map(String::from), base_pairs: Vec::new(),
         doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
     };

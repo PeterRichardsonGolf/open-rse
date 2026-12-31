@@ -43,7 +43,7 @@ impl Fit {
     /// (the smaller of the two ratios, as a screen keeps a mode's shape)
     pub fn for_mode(framebuffer: [i32; 2], mode: [u32; 2]) -> Fit {
         let (w, h) = (framebuffer[0] as f32, framebuffer[1] as f32);
-        let scale = (w / mode[0].max(1) as f32).min(h / mode[1].max(1) as f32).max(1e-3);
+        let scale = rogue_reborn::strip::layout::mode_unit(framebuffer, mode);
         Fit { scale, offset: [((w - GRID[0] * scale) / 2.0).floor(), ((h - GRID[1] * scale) / 2.0).floor()] }
     }
 
@@ -53,6 +53,13 @@ impl Fit {
         let scale = Fit::for_mode(framebuffer, mode).scale;
         let (w, h) = (framebuffer[0] as f32, framebuffer[1] as f32);
         Fit { scale, offset: [((w - Fit::PANEL_UNITS[0] * scale) / 2.0).floor(), (h - Fit::PANEL_UNITS[1] * scale).floor()] }
+    }
+
+    /// The same, but at the framebuffer's left edge: where the small map stands when the view takes
+    /// the whole window
+    pub fn panel_at_left(framebuffer: [i32; 2], mode: [u32; 2]) -> Fit {
+        let fit = Fit::panel(framebuffer, mode);
+        Fit { offset: [0.0, fit.offset[1]], ..fit }
     }
 
     /// The grid as the original puts a screen of its own size on a bigger display: a pixel a unit,
@@ -101,7 +108,7 @@ pub enum Quad {
     /// Textured triangles (`Draw::Tris`), each corner in framebuffer pixels and its u, v
     Tris { texture: String, tris: Vec<[[f32; 4]; 3]>, alpha: f32 },
     /// The PLAN map's 3D view (`Draw::Level3d`) in this GL viewport (x, y from the bottom edge, w, h)
-    Level3d { viewport: [i32; 4], matrix: [f32; 16], rooms: Vec<String> },
+    Level3d { viewport: [i32; 4], matrix: [f32; 16], rooms: Vec<String>, objects: Vec<rogue_reborn::shell::plan_map::PlanObject> },
 }
 
 /// A texture a quad shows: a bitmap's or a font's, by name
@@ -166,6 +173,82 @@ pub fn circle_points(radius: f32) -> Vec<[i32; 2]> {
     points
 }
 
+/// The fragment shader that brings a drawn picture down (or up) to the screen: each screen pixel is
+/// the mean of what of the picture it covers, taken at four by four points. A pixel that covers one
+/// of the picture's alone keeps its colour, so whole multiples stay sharp, and between them no line
+/// or stroke drops out.
+const AVERAGE: &str = "#version 120
+uniform sampler2D picture;
+uniform vec2 pixel;
+void main() {
+    vec3 sum = vec3(0.0);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            vec2 at = (vec2(float(i), float(j)) + 0.5) / 4.0 - 0.5;
+            sum += texture2D(picture, gl_TexCoord[0].st + at * pixel).rgb;
+        }
+    }
+    gl_FragColor = vec4(sum / 16.0, gl_Color.a);
+}
+";
+
+/// The program of `AVERAGE`; None where the driver has no shaders or will not take it
+pub fn average_program() -> Option<u32> {
+    if !gl::CreateShader::is_loaded() {
+        return None;
+    }
+    unsafe {
+        let shader = gl::CreateShader(gl::FRAGMENT_SHADER);
+        let (source, length) = (AVERAGE.as_ptr().cast::<gl::types::GLchar>(), AVERAGE.len() as i32);
+        gl::ShaderSource(shader, 1, &source, &length);
+        gl::CompileShader(shader);
+        let program = gl::CreateProgram();
+        gl::AttachShader(program, shader);
+        gl::LinkProgram(program);
+        gl::DeleteShader(shader);
+        let mut linked = 0;
+        gl::GetProgramiv(program, gl::LINK_STATUS, &mut linked);
+        if linked == 0 {
+            eprintln!("strip: no averaging shader, the picture is smoothed");
+            gl::DeleteProgram(program);
+            return None;
+        }
+        Some(program)
+    }
+}
+
+/// Parts of a picture onto the screen: each a rectangle of framebuffer pixels (x, y, w, h; y
+/// down) and the part of the texture it shows, all this solid, through `program` where there is one
+pub fn draw_picture(tex: u32, program: Option<u32>, parts: &[([f32; 4], [f32; 4])], solid: f32, framebuffer: [i32; 2]) {
+    unsafe {
+        glViewport(0, 0, framebuffer[0], framebuffer[1]);
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        ortho_2d(0.0, framebuffer[0].max(1) as f32, framebuffer[1].max(1) as f32, 0.0);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    }
+    // The picture is on the first texture unit, which the program reads
+    let pixel = program.map(|program| unsafe {
+        gl::UseProgram(program);
+        gl::GetUniformLocation(program, c"pixel".as_ptr())
+    });
+    for (rect, uv) in parts {
+        if let Some(pixel) = pixel {
+            // How much of the texture one screen pixel covers
+            unsafe { gl::Uniform2f(pixel, (uv[2] - uv[0]) / rect[2].max(1.0), (uv[3] - uv[1]) / rect[3].max(1.0)) };
+        }
+        quad(Some(tex), *rect, *uv, [1.0, 1.0, 1.0, solid]);
+    }
+    if pixel.is_some() {
+        unsafe { gl::UseProgram(0) };
+    }
+}
+
 /// A rectangle of the grid as GL's scissor: in framebuffer pixels, from the bottom edge up
 pub fn scissor(fit: Fit, framebuffer: [i32; 2], r: [f32; 4]) -> [i32; 4] {
     let [x, y, w, h] = fit.rect(r);
@@ -205,19 +288,24 @@ pub fn quads(draws: &[Draw], fit: Fit, framebuffer: [i32; 2], art: &mut dyn Art)
                 let uv = [sx / tw, top / th, (sx + sw) / tw, (top + sh) / th];
                 out.push(Quad::Rect { tex: Some(Tex::Bitmap(name.clone())), rect: fit.rect([*x, *y, dw, dh]), uv, colour: [1.0, 1.0, 1.0, alpha * opacity] });
             }
-            Draw::Text { font, gap, text, x, y, colour } => {
+            Draw::Text { .. } | Draw::Named { .. } => {
+                let (font, gap, text, x, y, unit, colour) = match d {
+                    Draw::Text { font, gap, text, x, y, colour } => (font, *gap, text, *x, *y, 1.0, colour),
+                    Draw::Named { font, text, x, y, unit, colour } => (font, None, text, *x, *y, *unit, colour),
+                    _ => continue,
+                };
                 let Some(f) = art.font(font) else { continue };
                 let c = with_alpha(rgb(*colour), opacity);
                 let [cw, ch] = [f.cell[0] as f32, f.cell[1] as f32];
                 let total = (f.coverage.len() / f.cell[0].max(1)) as f32;
-                let mut pen = *x;
+                let mut pen = x;
                 for (cell, left, width, _) in f.layout(text) {
                     if width > 0 && cell > 0 {
                         let uv = [left as f32 / cw, cell as f32 * ch / total, (left + width) as f32 / cw, (cell as f32 + 1.0) * ch / total];
-                        out.push(Quad::Rect { tex: Some(Tex::Font(font.clone())), rect: fit.rect([pen, *y, width as f32, ch]), uv, colour: c });
+                        out.push(Quad::Rect { tex: Some(Tex::Font(font.clone())), rect: fit.rect([pen, y, width as f32 * unit, ch * unit]), uv, colour: c });
                     }
                     // Each glyph is as wide as its ink (a space as its cell's line), then the gap
-                    pen += width as f32 + gap.unwrap_or(f.kerning) as f32;
+                    pen += (width as f32 + gap.unwrap_or(f.kerning) as f32) * unit;
                 }
             }
             Draw::Fill { rect, colour } => out.push(flat(*rect, with_alpha(rgb(*colour), opacity))),
@@ -249,7 +337,7 @@ pub fn quads(draws: &[Draw], fit: Fit, framebuffer: [i32; 2], art: &mut dyn Art)
                 }
             }
             Draw::Clip(r) => out.push(Quad::Scissor(r.map(|r| scissor(fit, framebuffer, r)))),
-            Draw::Level3d { rect, matrix, rooms } => out.push(Quad::Level3d { viewport: scissor(fit, framebuffer, *rect), matrix: *matrix, rooms: rooms.clone() }),
+            Draw::Level3d { rect, matrix, rooms, objects } => out.push(Quad::Level3d { viewport: scissor(fit, framebuffer, *rect), matrix: *matrix, rooms: rooms.clone(), objects: objects.clone() }),
             Draw::Opacity(a) => opacity = a.clamp(0.0, 1.0),
         }
     }
@@ -263,7 +351,7 @@ struct Texture {
 
 /// Precomputed lighting and draw tables for the PLAN map's 3D level, built once per level and gamma
 struct ShellLevel {
-    map: std::sync::Arc<rogue_reborn::map::Map>,
+    map: std::sync::Arc<dyn rogue_reborn::level::Level>,
     map_num: String,
     gamma_bits: u32,
     baked: rogue_reborn::lighting::Baked,
@@ -453,43 +541,37 @@ impl ShellGl {
     fn take_level(&mut self, shell: &Shell) {
         let gamma = level_gamma(shell);
         let gamma_bits = gamma.to_bits();
-        let now = shell.plan_map.as_ref().and_then(|m| m.level.clone().map(|l| (l, m.map_num.clone(), m.map_path.clone())));
+        let now = shell.plan_map.as_ref().and_then(|m| m.level.clone().map(|l| (l, m.map_num.clone())));
         let same = match (&self.level, &now) {
-            (Some(a), Some((b, _, _))) => std::sync::Arc::ptr_eq(&a.map, b) && a.gamma_bits == gamma_bits,
+            (Some(a), Some((b, _))) => std::ptr::addr_eq(std::sync::Arc::as_ptr(&a.map), std::sync::Arc::as_ptr(b)) && a.gamma_bits == gamma_bits,
             (None, None) => true,
             _ => false,
         };
         if !same {
             let new_map = match (&self.level, &now) {
-                (Some(a), Some((b, _, _))) => !std::sync::Arc::ptr_eq(&a.map, b),
+                (Some(a), Some((b, _))) => !std::ptr::addr_eq(std::sync::Arc::as_ptr(&a.map), std::sync::Arc::as_ptr(b)),
                 _ => true,
             };
             if new_map {
                 self.clear_level_textures();
             }
-            self.level = now.map(|(map, map_num, map_path)| {
-                let dmp = map_path.as_deref()
-                    .and_then(|p| {
-                        let file = p.with_extension("dmp");
-                        rogue_reborn::gamedata::resolve(&file).or_else(|| {
-                            let dir = file.parent()?;
-                            let name = file.file_name()?.to_str()?;
-                            rogue_reborn::util::find_named(dir, name)
-                        })
-                    })
+            self.level = now.map(|(map, map_num)| {
+                let file = map.source().map.with_extension("dmp");
+                let dmp = rogue_reborn::gamedata::resolve(&file)
+                    .or_else(|| rogue_reborn::util::find_named(file.parent()?, file.file_name()?.to_str()?))
                     .and_then(|p| rogue_reborn::dmp::read(&p).inspect_err(|e| eprintln!("shell: {}: {e:#}", p.display())).ok())
                     .unwrap_or_else(rogue_reborn::dmp::Dmp::none);
-                let baked = rogue_reborn::lighting::Lighting::new(dmp, rogue_reborn::lighting::gamma_table(gamma)).bake(&map);
-                let sprite_blends = map.materials.materials.iter().map(|m| crate::render::level::sprite_blend(m, &map_num)).collect();
-                let coplanar_layers = map.geometries.objects.iter().map(rogue_reborn::coplanar::layers).collect();
-                let doors = rogue_reborn::door::doors(&map);
-                let door_leaf = (0..map.geometries.objects.len()).map(|i| doors.iter().any(|d| d.model_index == i)).collect();
+                let baked = rogue_reborn::lighting::Lighting::new(dmp, rogue_reborn::lighting::gamma_table(gamma)).bake(map.as_ref());
+                let sprite_blends = map.drawn().materials.materials.iter().map(|m| crate::render::level::sprite_blend(m, &map_num)).collect();
+                let coplanar_layers = map.drawn().objects.iter().map(rogue_reborn::coplanar::layers).collect();
+                let doors = rogue_reborn::door::doors(&*map);
+                let door_leaf = (0..map.drawn().objects.len()).map(|i| doors.iter().any(|d| d.model_index == i)).collect();
                 let see_through_doors = doors.iter().map(|d| {
-                    map.geometries.objects[d.model_index].object_datas.iter()
-                        .any(|od| map.materials.materials.get(od.material as usize).is_some_and(|m| crate::textures::alpha_blended(&m.filename)))
+                    map.drawn().objects[d.model_index].object_datas.iter()
+                        .any(|od| map.drawn().materials.materials.get(od.material as usize).is_some_and(|m| crate::textures::alpha_blended(&m.filename)))
                 }).collect();
-                let panes = rogue_reborn::glass::panes(&map);
-                let pane_objects = (0..map.geometries.objects.len()).map(|i| panes.iter().any(|g| g.object == i)).collect();
+                let panes = rogue_reborn::glass::panes(&*map);
+                let pane_objects = (0..map.drawn().objects.len()).map(|i| panes.iter().any(|g| g.object == i)).collect();
                 Rc::new(ShellLevel { map, map_num, gamma_bits, baked, sprite_blends, coplanar_layers, doors, door_leaf, see_through_doors, panes, pane_objects })
             });
         }
@@ -497,7 +579,7 @@ impl ShellGl {
 
     /// The 3D view: each named room's geometry, sub-objects, closed doors and panes, baked-lit and
     /// textured with two-pass soft sprites and coplanar layering, through `matrix` in `viewport`
-    fn draw_level(&mut self, viewport: [i32; 4], matrix: &[f32; 16], rooms: &[String]) {
+    fn draw_level(&mut self, viewport: [i32; 4], matrix: &[f32; 16], rooms: &[String], objects: &[rogue_reborn::shell::plan_map::PlanObject]) {
         let Some(sl) = self.level.clone() else { return };
         let level = &sl.map;
         let room_nums: Vec<u32> = rooms.iter().filter_map(|r| r.parse::<u32>().ok()).collect();
@@ -509,7 +591,7 @@ impl ShellGl {
             .filter(|(_, d)| d.rooms.iter().any(|r| room_nums.contains(r)) || rogue_reborn::map::object_room(&d.name).is_some_and(|n| room_nums.contains(&n)))
             .map(|(i, _)| i)
             .collect();
-        let items: Vec<(usize, Option<usize>)> = level.geometries.objects.iter().enumerate()
+        let items: Vec<(usize, Option<usize>)> = level.drawn().objects.iter().enumerate()
             .filter(|(i, o)| !sl.pane_objects[*i] && !sl.door_leaf[*i] && object_shown(o))
             .map(|(i, _)| (i, None))
             .chain(shown_doors.iter().filter(|&&d| !sl.see_through_doors[d]).map(|&d| (sl.doors[d].model_index, Some(d))))
@@ -528,7 +610,7 @@ impl ShellGl {
             // Opaque and cut-out faces first, then soft sprites blended over them
             for pass in 0..2 {
                 for &(object_index, door) in &items {
-                    let object = &level.geometries.objects[object_index];
+                    let object = &level.drawn().objects[object_index];
                     if let Some(d) = door {
                         glPushMatrix();
                         glMultMatrixf(sl.doors[d].matrix(0.0).as_ptr());
@@ -540,7 +622,7 @@ impl ShellGl {
                         if blend.is_some() != (pass == 1) {
                             continue;
                         }
-                        let Some(tex) = crate::textures::ensure_texture(&level.materials, mat_index, &sl.map_num, &mut self.level_textures) else { continue };
+                        let Some(tex) = crate::textures::ensure_texture(&level.drawn().materials, mat_index, &sl.map_num, &mut self.level_textures) else { continue };
                         let count = od.faces.face_indices.len().min(od.faces.texture_indices.len());
                         if count == 0 {
                             continue;
@@ -562,7 +644,7 @@ impl ShellGl {
                         }
                         // Only faces turned to the eye (wound as the game's world view draws them),
                         // so room ceilings are culled from above
-                        if level.materials.materials.get(mat_index).is_some_and(|m| m.two_sided) {
+                        if level.drawn().materials.materials.get(mat_index).is_some_and(|m| m.two_sided) {
                             glDisable(GL_CULL_FACE);
                         } else {
                             glEnable(GL_CULL_FACE);
@@ -619,15 +701,8 @@ impl ShellGl {
             glDisable(GL_ALPHA_TEST);
             glDepthMask(0);
             for pane in sl.panes.iter().filter(|p| rogue_reborn::map::object_room(&p.name).is_some_and(|n| room_nums.contains(&n))) {
-                let door = sl.doors.iter().position(|d| d.attachments.contains(&pane.object));
-                if let Some(d) = door {
-                    glPushMatrix();
-                    glMultMatrixf(sl.doors[d].matrix(0.0).as_ptr());
-                }
-                crate::render::draw::draw_glass(&level.materials, pane.material, &sl.map_num, &mut self.level_textures, true, pane.opacity, pane.tris.iter().map(|t| (t.p, t.uv)));
-                if door.is_some() {
-                    glPopMatrix();
-                }
+                // Every pane is listed where it stands, a door's with the door shut, as the doors are drawn here
+                crate::render::draw::draw_glass(&level.drawn().materials, pane.material, &sl.map_num, &mut self.level_textures, true, pane.opacity, pane.tris.iter().map(|t| (t.p, t.uv)));
             }
             // See-through door leaves (e.g. alpha-blended paper doors): solid frame first, then blended
             let see_through: Vec<usize> = shown_doors.into_iter().filter(|&d| sl.see_through_doors[d]).collect();
@@ -646,14 +721,14 @@ impl ShellGl {
                         glAlphaFunc(GL_LEQUAL, crate::render::world::SOLID_ALPHA);
                     }
                     for &d in &see_through {
-                        let object = &level.geometries.objects[sl.doors[d].model_index];
+                        let object = &level.drawn().objects[sl.doors[d].model_index];
                         glPushMatrix();
                         glMultMatrixf(sl.doors[d].matrix(0.0).as_ptr());
                         for (od_index, od) in object.object_datas.iter().enumerate() {
                             let mat_index = od.material as usize;
-                            let Some(tex) = crate::textures::ensure_texture(&level.materials, mat_index, &sl.map_num, &mut self.level_textures) else { continue };
+                            let Some(tex) = crate::textures::ensure_texture(&level.drawn().materials, mat_index, &sl.map_num, &mut self.level_textures) else { continue };
                             glBindTexture(GL_TEXTURE_2D, tex);
-                            if level.materials.materials.get(mat_index).is_some_and(|m| m.two_sided) {
+                            if level.drawn().materials.materials.get(mat_index).is_some_and(|m| m.two_sided) {
                                 glDisable(GL_CULL_FACE);
                             } else {
                                 glEnable(GL_CULL_FACE);
@@ -691,6 +766,14 @@ impl ShellGl {
             glDisable(GL_POLYGON_OFFSET_FILL);
             glDisable(GL_CULL_FACE);
             glFrontFace(GL_CCW);
+            // The selected waypoint's mission object, among the rooms
+            glDisable(GL_BLEND);
+            glDepthMask(1);
+            for o in objects {
+                if let Some(file) = &o.model {
+                    crate::render::gadgets::draw_plan_object(file, &sl.map_num, o.at, o.turn);
+                }
+            }
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_ALPHA_TEST);
             glDisable(GL_BLEND);
@@ -772,8 +855,8 @@ impl ShellGl {
                     glScissor(*x, *y, *w, *h);
                 },
                 Quad::Scissor(None) => unsafe { glDisable(GL_SCISSOR_TEST) },
-                Quad::Level3d { viewport, matrix, rooms } => {
-                    self.draw_level(*viewport, matrix, rooms);
+                Quad::Level3d { viewport, matrix, rooms, objects } => {
+                    self.draw_level(*viewport, matrix, rooms, objects);
                     unsafe {
                         glViewport(0, 0, framebuffer[0], framebuffer[1]);
                         glMatrixMode(GL_PROJECTION);

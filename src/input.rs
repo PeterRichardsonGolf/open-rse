@@ -10,7 +10,7 @@ use rogue_reborn::testrun::Handled;
 use crate::args::Args;
 use crate::camera::Camera;
 use crate::capture::CLIP_SECONDS;
-use crate::keys::{button_input, key_input_mods};
+use crate::keys::{button_input, key_input};
 use crate::opengl::*;
 use crate::overlay::Overlay;
 use crate::scene::Scene;
@@ -118,6 +118,21 @@ pub(crate) fn is_dump_press(bound: Option<Target>, down: bool) -> bool {
 }
 
 impl Controls<'_> {
+    // The order a key is bound to, with the key's name, for the record of the order keys (see `OrderPresses`)
+    fn order_bound(&self, input: Input) -> Option<(&'static str, &'static str)> {
+        match self.console.bindings().get(input) {
+            Some(Target::Client(ClientCommand::Squad(order))) => Some((input.name(), order.name())),
+            _ => None,
+        }
+    }
+
+    // A press of an order key that goes no further, recorded with why
+    fn order_dropped(&mut self, input: Input, why: &'static str) {
+        if let Some((key, order)) = self.order_bound(input) {
+            self.toggles.order_presses.dropped(key, order, why);
+        }
+    }
+
     // A key or button went down or up during play. While watching a teammate, the fire and walk
     // keys switch to the next or previous teammate instead.
     pub fn key(&mut self, input: Input, down: bool) {
@@ -125,7 +140,18 @@ impl Controls<'_> {
         if self.console.bindings().get(input) == Some(Target::Hold(rogue_reborn::binds::Action::Attack)) {
             self.toggles.attack_input(input, down);
         }
+        // A split screen's hunt is over: play again, or no more
+        if down && crate::split::window().is_some()
+            && let Some((client, _)) = self.session.net.as_mut()
+            && let Some(command) = crate::split::after_hunt(&client.round, input)
+        {
+            client.ask_once(command);
+            return;
+        }
         if for_menu(input, down, self.toggles.menu_open) {
+            if down {
+                self.order_dropped(input, "the quick menu is open");
+            }
             self.toggles.dump_requested |= is_dump_press(self.console.bindings().get(input), down);
             self.pressed.menu_keys.push((input, down));
             return;
@@ -139,6 +165,7 @@ impl Controls<'_> {
             if let Some(up) = crate::state::pad_zoom_step(self.toggles.pad_dpad_zoom, self.pressed.zoom_down.is_some(), input) {
                 self.pressed.zoom_edge(if up { rogue_reborn::sim::ZOOM_IN } else { rogue_reborn::sim::ZOOM_OUT });
                 self.pressed.zoom_stepped = true;
+                self.order_dropped(input, "the d-pad stepped the zoom, with aim held");
                 return;
             }
         }
@@ -167,6 +194,18 @@ impl Controls<'_> {
             }
         }
         if self.console.bindings().get(input) == Some(Target::Client(ClientCommand::Use)) {
+            // At a door with `fluid_doors` a key's press waits: held, the wheel and the mouse move the door; let go
+            // without that, it is the press
+            if Source::of(input).is_none() {
+                if down {
+                    if self.pressed.door.use_down(input) {
+                        return;
+                    }
+                } else if let Some(tap) = self.pressed.door.use_up(input) {
+                    self.pressed.use_key |= tap;
+                    return;
+                }
+            }
             if down {
                 if !self.pressed.use_held.contains(&input) {
                     self.pressed.use_held.push(input);
@@ -198,8 +237,17 @@ impl Controls<'_> {
         if rogue_reborn::death_view::ends_the_wait(self.console.bindings().get(input), input) {
             self.pressed.takeover = true;
         }
+        let order = self.order_bound(input);
+        let held = self.console.held(input);
         let mut out = Vec::new();
         let client = self.console.press(self.toggles, input, &mut out);
+        if let Some((key, order)) = order {
+            match client {
+                Some(ClientCommand::Squad(_)) => self.toggles.order_presses.pressed(key, order),
+                _ if held => self.toggles.order_presses.dropped(key, order, "the key was taken as still held: its release was never seen"),
+                _ => self.toggles.order_presses.dropped(key, order, "the binding gave no order"),
+            }
+        }
         // A setting a key changes is logged as the key's (see `settinglog`)
         crate::settinglog::look(self.console, self.toggles, "bind");
         self.finish(out, client);
@@ -291,6 +339,10 @@ impl Controls<'_> {
             ClientCommand::Kit(kit, team) => pressed.kit = Some((kit, team)),
             ClientCommand::Item => pressed.item = true,
             ClientCommand::Night => pressed.night = true,
+            ClientCommand::AutoAim => pressed.auto_aim = true,
+            ClientCommand::Pause | ClientCommand::Speed(_) | ClientCommand::Status | ClientCommand::Reticle => {
+                pressed.status |= toggles.game_key(command, session.net.is_some(), session.playback.is_some())
+            }
             ClientCommand::Zoom => pressed.zoom_edge(rogue_reborn::sim::ZOOM_STEP),
             ClientCommand::ZoomIn => {
                 pressed.zoom_stepped |= pressed.zoom_down.is_some();
@@ -317,7 +369,7 @@ impl Controls<'_> {
             // While watching a teammate, it switches between their eyes and a view from behind.
             // The player's own view setting stays as it was.
             ClientCommand::View if pview.watch.in_round() => pview.watch_mode |= pview.watch.watching(),
-            ClientCommand::View => toggles.third_person = !toggles.third_person,
+            ClientCommand::View => toggles.view_key(session.playback.is_some()),
             // Switches between free-fly and the player's body. The body drops in where the view is.
             ClientCommand::FreeFly if session.playback.is_none() && session.net.is_none() => toggles.first_person = !toggles.first_person,
             ClientCommand::FreeFly => {}
@@ -331,7 +383,7 @@ impl Controls<'_> {
                 window.set_should_close(true);
             }
             ClientCommand::Clip if toggles.clip.is_none() => {
-                let dir = format!("debug/clip-{}", crate::debug::stamp());
+                let dir = format!("{}/clip-{}", rogue_reborn::portable::debug_dir(), crate::debug::stamp());
                 out.push(format!("recording {CLIP_SECONDS} seconds to {dir}"));
                 toggles.clip = Some((std::time::Instant::now(), dir, 0));
             }
@@ -392,16 +444,15 @@ thread_local! {
     static HELD: std::cell::RefCell<std::collections::HashMap<glfw::Key, Input>> = Default::default();
 }
 
-/// The input a key event means. A press takes the mapping from the modifiers and remembers it; a repeat and
-/// the release use what the press was taken for, whatever Num Lock or Control did since, so nothing sticks.
-/// Only a key with no entry (its press was missed) falls back to the modifiers.
-fn held_input(held: &mut std::collections::HashMap<glfw::Key, Input>, key: glfw::Key, action: glfw::Action, mods: glfw::Modifiers) -> Option<Input> {
+/// The input a key event means: GLFW names the physical key, so Num Lock and the modifiers change nothing. A press
+/// is remembered; a repeat and the release use what it was taken for, so nothing sticks.
+fn held_input(held: &mut std::collections::HashMap<glfw::Key, Input>, key: glfw::Key, action: glfw::Action) -> Option<Input> {
     match action {
-        glfw::Action::Release => held.remove(&key).or_else(|| key_input_mods(key, mods)),
+        glfw::Action::Release => held.remove(&key).or_else(|| key_input(key)),
         // A repeat with no press seen is a key held since before the window (the menus' key): not the game's
         glfw::Action::Repeat => held.get(&key).copied(),
         glfw::Action::Press => {
-            let input = key_input_mods(key, mods)?;
+            let input = key_input(key)?;
             held.insert(key, input);
             Some(input)
         }
@@ -415,7 +466,7 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
     glfw.poll_events();
 
     // Between rounds the lobby shows
-    let showing = c.session.net.as_ref().is_some_and(|(client, _)| client.status == Status::Connected && client.round.phase.screen());
+    let showing = c.session.net.as_ref().is_some_and(|(client, _)| client.status == Status::Connected && client.round.phase.screen()) && crate::split::window().is_none();
     if overlay.gate.show(showing) {
         hand_off(overlay, c);
         scene.casings.clear();
@@ -426,6 +477,20 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
     let first = overlay.handover.first_frame(&buttons_down(c.window));
     for (_, event) in glfw::flush_messages(events) {
         match event {
+            // The mark key alone is the keyboard's in a split screen: every window marks the moment
+            WindowEvent::Key(key, _, glfw::Action::Press, _) if crate::split::window().is_some() && key_input(key).is_some_and(|i| is_dump_press(c.console.bindings().get(i), true)) => {
+                if let Some((_, folder)) = crate::split::window() {
+                    crate::split::Marks::ask(folder);
+                }
+            }
+            // A split screen's window is its controller's: the mouse and the keys are not its own, and nothing is let go when
+            // the focus, which only one window has, moves
+            WindowEvent::Key(..) | WindowEvent::MouseButton(..) | WindowEvent::Char(_) | WindowEvent::Scroll(..) | WindowEvent::CursorPos(..) | WindowEvent::CursorEnter(_) | WindowEvent::Focus(_) if crate::split::window().is_some() => {}
+            WindowEvent::Key(key, _, glfw::Action::Press, _) if first => {
+                if let Some(input) = key_input(key) {
+                    c.order_dropped(input, "pressed before the game's first frame");
+                }
+            }
             WindowEvent::Key(..) | WindowEvent::MouseButton(..) | WindowEvent::Char(_) | WindowEvent::Scroll(..) if first => {}
             WindowEvent::Focus(_) => hand_off(overlay, c),
             // The pointer coming over the window grabs it afresh (see grab_cursor)
@@ -448,10 +513,10 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
                     }
                 }
             }
-            WindowEvent::Key(key, _, action, mods) => {
+            WindowEvent::Key(key, _, action, _) => {
                 // The keyboard and mouse take over from the pad (the aim assist is for the pad)
                 c.toggles.pad_active = false;
-                let input = HELD.with(|h| held_input(&mut h.borrow_mut(), key, action, mods));
+                let input = HELD.with(|h| held_input(&mut h.borrow_mut(), key, action));
                 if let Some(input) = input {
                     route(Event::Key(input, action), base_speed, overlay, c);
                 }
@@ -463,7 +528,10 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
             }
             WindowEvent::Char(ch) => route(Event::Char(ch), base_speed, overlay, c),
             WindowEvent::Scroll(_, y) => route(Event::Wheel(y as f32), base_speed, overlay, c),
-            WindowEvent::CursorPos(x, y) if c.toggles.menu_open => overlay.menu_pointer = Some((x, y)),
+            WindowEvent::CursorPos(x, y) if c.toggles.menu_open => {
+                overlay.pad.mouse_moved();
+                overlay.menu_pointer = Some((x, y));
+            }
             WindowEvent::CursorPos(..) if overlay.gate.showing() || c.prompt.is_open() => {}
             WindowEvent::CursorPos(xpos, ypos) => {
                 // A scripted run (--walk) or a replay is not steered by a real mouse
@@ -473,10 +541,13 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
                     if dx != 0.0 || dy != 0.0 {
                         c.toggles.pad_active = false;
                     }
-                    if args.cinematic && c.toggles.first_person && c.toggles.third_person && c.console.down(Action::Speed) {
+                    // With use held at a door the mouse moves the door and the view stands still
+                    if c.pressed.door.mouse(dy) {
+                    } else if args.cinematic && c.toggles.first_person && c.toggles.third_person && c.console.down(Action::Speed) {
                         c.toggles.orbit.0 -= dx * 0.2;
                         c.toggles.orbit.1 = (c.toggles.orbit.1 - dy * 0.1).clamp(-60.0, 60.0);
                     } else {
+                        let [dx, dy] = mouse_turn([dx, dy], c.toggles.mouse_look, c.toggles.invert_mouse);
                         turn_view(c, dx, dy);
                     }
                 }
@@ -493,6 +564,8 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
     // Running stands the player up straight: a lean the pad toggled is dropped (a held Q or E is the player's own)
     let aiming = c.console.down(Action::Walk);
     overlay.pad.set_aim_ease(c.toggles.modern_view.then_some(c.pview.aim));
+    let elsewhere = c.toggles.menu_open || c.prompt.is_open() || overlay.gate.showing() || c.testrun.note_open();
+    overlay.pad.set_door(c.pressed.door.at.pad.filter(|_| !c.pressed.door.zoomed && !elsewhere));
     let mut outs = overlay.pad.poll(aiming);
     // A pad button already down at the first frame is the menus': it counts after it is let go
     if first {
@@ -514,6 +587,11 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
                 turn_view(c, dx, dy);
             }
             PadOut::Look(..) => {}
+            PadOut::Door(way, door) => {
+                if !elsewhere {
+                    c.pressed.door.pad_notch(way > 0, door);
+                }
+            }
         }
     }
     c.tick_gestures();
@@ -529,6 +607,15 @@ fn turn_view(c: &mut Controls, dx: f32, dy: f32) {
     } else {
         look(&mut c.pview.camera, dx, dy, sensitivity);
     }
+}
+
+/// How far the mouse's move `by` turns the view: not at all without MOUSE LOOK, and up and down
+/// the other way round with INVERT MOUSE
+fn mouse_turn(by: [f32; 2], look: bool, invert: bool) -> [f32; 2] {
+    if !look {
+        return [0.0; 2];
+    }
+    [by[0], if invert { -by[1] } else { by[1] }]
 }
 
 pub(crate) fn look(camera: &mut Camera, dx: f32, dy: f32, sensitivity: f32) {
@@ -548,6 +635,9 @@ fn route(event: Event, base_speed: f32, overlay: &mut Overlay, c: &mut Controls)
                 let noted = c.testrun.note_open();
                 let (down, repeat) = (*action != glfw::Action::Release, *action == glfw::Action::Repeat);
                 if c.testrun.key(*input, down, repeat) != Handled::Pass {
+                    if down && !repeat {
+                        c.order_dropped(*input, "the test run took the key");
+                    }
                     // Keys held for the game are let go when the box opens, and again when it closes
                     if noted != c.testrun.note_open() {
                         hand_off(overlay, c);
@@ -573,6 +663,9 @@ fn route(event: Event, base_speed: f32, overlay: &mut Overlay, c: &mut Controls)
     // The quick menu, open, has every key but the console's (its own keys: the shell's)
     if c.toggles.menu_open && !c.prompt.is_open() && input != Input::Grave {
         c.toggles.dump_requested |= is_dump_press(c.console.bindings().get(input), action == glfw::Action::Press);
+        if action == glfw::Action::Press {
+            c.order_dropped(input, "the quick menu is open");
+        }
         return c.pressed.menu_keys.push((input, action != glfw::Action::Release));
     }
     if action == glfw::Action::Release {
@@ -601,6 +694,9 @@ fn route(event: Event, base_speed: f32, overlay: &mut Overlay, c: &mut Controls)
         Input::Escape if press && !(lobby && overlay.chat.clear()) => c.key(Input::Escape, true),
         Input::Escape => {}
         _ if c.prompt.is_open() => {
+            if press {
+                c.order_dropped(input, "the console is open");
+            }
             if let Some(line) = c.prompt.key(input) {
                 c.enter(&line);
             }
@@ -612,6 +708,7 @@ fn route(event: Event, base_speed: f32, overlay: &mut Overlay, c: &mut Controls)
             Input::Enter | Input::KpEnter if press => overlay.typed.extend(overlay.chat.send()),
             Input::Backspace => overlay.chat.erase(),
             _ if press && !input.types_text() && matches!(c.console.bindings().get(input), Some(Target::Client(ClientCommand::Dump | ClientCommand::Clip | ClientCommand::Restart))) => c.key(input, true),
+            _ if press => c.order_dropped(input, "the lobby is showing"),
             _ => {}
         },
         // The mission's end leads to its debriefing (quick_menu.rs), whose buttons retry or go on
@@ -664,7 +761,8 @@ fn wheel(y: f32, base_speed: f32, overlay: &mut Overlay, c: &mut Controls) {
         overlay.wheel += y;
     } else {
         let input = if y > 0.0 { Input::WheelUp } else if y < 0.0 { Input::WheelDown } else { return };
-        if c.console.bindings().get(input).is_some() {
+        if c.pressed.door.wheel(y) {
+        } else if c.console.bindings().get(input).is_some() {
             c.key(input, true);
         } else if !c.toggles.first_person {
             let dir = c.pview.camera.get_forward();
@@ -683,6 +781,7 @@ pub fn hand_off(overlay: &mut Overlay, c: &mut Controls) {
     // Releases that go to another window never arrive, so forget what was held
     HELD.with(|h| h.borrow_mut().clear());
     c.console.let_go();
+    c.toggles.order_presses.let_go("the keys went elsewhere (focus, console, lobby or menu)");
     c.testrun.let_go();
     c.toggles.attack_held.clear();
     c.pressed.hand_off(c.toggles.zoom_hold);
@@ -708,6 +807,11 @@ pub fn hand_off(overlay: &mut Overlay, c: &mut Controls) {
 // again for the mode the window already has is ignored, so the cursor stayed on screen until a
 // click: the mode is set to the free cursor first, so each request grabs afresh.
 pub fn grab_cursor(window: &mut glfw::PWindow, grab: bool) {
+    // In a split screen's window the pointer, which no one there uses, is only hidden
+    if crate::split::window().is_some() {
+        window.set_cursor_mode(CursorMode::Hidden);
+        return;
+    }
     if grab {
         window.set_cursor_mode(CursorMode::Normal);
         window.set_cursor_mode(CursorMode::Disabled);
@@ -895,6 +999,25 @@ mod tests {
     }
 
     #[test]
+    fn invert_mouse_looks_down_where_the_mouse_looked_up() {
+        let turned = |invert: bool| {
+            let mut camera = Camera::new();
+            let [dx, dy] = mouse_turn([30.0, -20.0], true, invert);
+            look(&mut camera, dx, dy, 0.1);
+            (camera.yaw, camera.pitch)
+        };
+        assert_eq!(turned(false), (-3.0, 2.0));
+        assert_eq!(turned(true), (-3.0, -2.0), "up and down only");
+    }
+
+    #[test]
+    fn without_mouse_look_the_mouse_does_not_turn_the_view() {
+        assert_eq!(mouse_turn([30.0, -20.0], false, false), [0.0, 0.0]);
+        assert_eq!(mouse_turn([30.0, -20.0], false, true), [0.0, 0.0]);
+        assert_eq!(mouse_turn([30.0, -20.0], true, false), [30.0, -20.0]);
+    }
+
+    #[test]
     fn twice_the_sensitivity_turns_twice_as_far() {
         let (mut slow, mut fast) = (Camera::new(), Camera::new());
         look(&mut slow, 30.0, -20.0, 0.1);
@@ -906,23 +1029,22 @@ mod tests {
     }
 
     #[test]
-    fn a_release_or_repeat_keeps_what_its_press_was_taken_for() {
-        use glfw::{Action, Key, Modifiers};
+    fn numpad_9_and_3_are_defend_and_breach_whatever_num_lock_says() {
+        use glfw::{Action, Key};
         let mut held = std::collections::HashMap::new();
-        // Pressed with Num Lock off, released with it on
-        assert_eq!(held_input(&mut held, Key::Kp9, Action::Press, Modifiers::empty()), Some(Input::PageUp));
-        assert_eq!(held_input(&mut held, Key::Kp9, Action::Release, Modifiers::NumLock), Some(Input::PageUp));
-        // A repeat of a key whose press was never seen (held from the menus) is nothing
-        assert_eq!(held_input(&mut held, Key::Kp9, Action::Repeat, Modifiers::empty()), None);
+        for (key, input) in [(Key::Kp9, Input::Kp9), (Key::Kp3, Input::Kp3), (Key::PageUp, Input::PageUp), (Key::PageDown, Input::PageDown)] {
+            assert_eq!(held_input(&mut held, key, Action::Press), Some(input), "{key:?}");
+            assert_eq!(held_input(&mut held, key, Action::Repeat), Some(input));
+            assert_eq!(held_input(&mut held, key, Action::Release), Some(input));
+        }
         assert!(held.is_empty());
-        // Pressed with Control, released without
-        assert_eq!(held_input(&mut held, Key::Kp9, Action::Press, Modifiers::Control), Some(Input::Kp9));
-        assert_eq!(held_input(&mut held, Key::Kp9, Action::Release, Modifiers::empty()), Some(Input::Kp9));
-        // A repeat after the modifiers change is the same input, and the release still matches
-        assert_eq!(held_input(&mut held, Key::Kp9, Action::Press, Modifiers::empty()), Some(Input::PageUp));
-        assert_eq!(held_input(&mut held, Key::Kp9, Action::Repeat, Modifiers::Control), Some(Input::PageUp));
-        assert_eq!(held_input(&mut held, Key::Kp9, Action::Repeat, Modifiers::NumLock), Some(Input::PageUp));
-        assert_eq!(held_input(&mut held, Key::Kp9, Action::Release, Modifiers::NumLock), Some(Input::PageUp));
+    }
+
+    #[test]
+    fn a_repeat_with_no_press_seen_is_nothing() {
+        use glfw::{Action, Key};
+        let mut held = std::collections::HashMap::new();
+        assert_eq!(held_input(&mut held, Key::Kp9, Action::Repeat), None);
         assert!(held.is_empty());
     }
 }

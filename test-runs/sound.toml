@@ -81,7 +81,7 @@ level = "rm05"
 team = 3
 free_play = true
 keep_level = true
-steps = ["terrorists none", "console sp_feed 1", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 22300,32067,28700 240 aware", "terrorist 22350,32067,28750 240 aware", "terrorist 22200,32067,28650 240 aware", "terrorist 22400,32067,28800 240 aware", "wait 15"]
+steps = ["terrorists none", "console man_down lines", "pos 22494,32067,28395 240", "team 3", "wait 1", "terrorist 22300,32067,28700 240 aware", "terrorist 22350,32067,28750 240 aware", "terrorist 22200,32067,28650 240 aware", "terrorist 22400,32067,28800 240 aware", "wait 15"]
 
 [[test]]
 id = "soundtrack"

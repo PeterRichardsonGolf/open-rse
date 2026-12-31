@@ -191,7 +191,7 @@ fn texels_state(path: PathBuf, w: u32, h: u32, texels: &[u8]) -> TextureState {
 /// by the lookup and the decode it draws with (`textures::ensure_texture`)
 pub fn check_material(map_num: &str, material: &str) -> TextureState {
     let Some(path) = texpath::resolve_texture_path(map_num, material) else { return TextureState::NotFound };
-    let key = texpath::properties().get(material).and_then(|p| p.color_key);
+    let key = texpath::color_key_of(material);
     match rsb::read(&path) {
         Err(e) => TextureState::Unreadable(path, format!("{e:#}")),
         Ok(tex) => {

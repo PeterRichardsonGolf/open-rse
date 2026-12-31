@@ -18,6 +18,7 @@ use super::super::ops_layout as lay;
 use super::super::prompts::{self, Glyphs};
 use super::super::settings::{self, Kind, Row, Store, Value};
 use super::super::tokens::{ACCENT, BG, BODY, DIM, LINE, PANEL, RADIUS, RAISED, SELECTED, TEXT};
+use super::super::widgets;
 use crate::mission::Difficulty;
 
 /// The page's two columns: the groups, the chosen group's rows
@@ -54,8 +55,15 @@ pub struct State {
     pub hold: bool,
     /// The first row drawn: a group with more rows than the page holds scrolls to keep the ring's row in view
     pub first: usize,
+    /// How far the rows are scrolled, in points, as the scroll bar keeps it
+    pub slide: f32,
     /// How many groups the page has (the launcher's, then the game's pages); none set: the launcher's
     pub groups: usize,
+    /// The first group listed, how far the list is scrolled as its bar keeps it, and the group it last followed: a
+    /// list longer than the page scrolls to keep the chosen group in view
+    pub group_first: usize,
+    pub group_slide: f32,
+    pub group_followed: Option<usize>,
     /// A number being typed into a row's value box: the row and the text so far
     pub typing: Option<(usize, String)>,
 }
@@ -127,7 +135,7 @@ pub fn act(st: &mut State, group: usize, a: Action, rows: &[Row]) -> Out {
             // A greyed row: the foot says why it does not change
             // A greyed row: the foot says why it does not change (its own reason)
             Some(r) if r.inert => st.note = Some(r.help.clone()),
-            Some(r) if matches!(r.kind, Kind::Range { .. }) => st.adjusting = !st.adjusting,
+            Some(r) if matches!(r.kind, Kind::Range { .. }) || r.long() => st.adjusting = !st.adjusting,
             Some(r) if r.kind == Kind::Action => return Out::Run(st.row),
             Some(r) => {
                 if let Some(v) = r.stepped(true) {
@@ -186,7 +194,7 @@ pub(super) const TOGGLE_W: f32 = 88.0;
 const SEGMENT_PAD: f32 = 20.0;
 const SEGMENT_GAP: f32 = 4.0;
 const TRACK_W: f32 = 280.0;
-const VALUE_W: f32 = 72.0;
+const VALUE_W: f32 = 88.0;
 const KNOB: f32 = 6.0;
 pub(super) const FOOT: f32 = 3.0;
 const TAG_PAD: f32 = 4.0;
@@ -195,6 +203,9 @@ const UNDER_GROUPS: f32 = 16.0;
 /// The space between the launcher's groups and the game's pages
 const GAME_GAP: f32 = 16.0;
 const PROMPT_GAP: f32 = 8.0;
+/// The rows' scroll bar, in the margin at their right, and its gap from them
+const BAR_GAP: f32 = 8.0;
+const BAR_W: f32 = 8.0;
 const ITEM_GAP: f32 = 32.0;
 
 /// What "Game controls" starts rr on: its menus' options window, on its controller page (`joystick`, the page the
@@ -219,6 +230,9 @@ const NOT_SAVED: &str = "not saved, the setting stays as it was";
 const NOT_A_NUMBER: &str = "not a number, nothing changed";
 /// The game's DETAIL LEVEL list, which writes its preset each time it is picked
 const DETAIL_LEVEL: &str = "detail_level";
+/// Starting a team the plan has no start for: changes which plans are greyed or offered
+const FREE_START: &str = "launcher_free_start";
+const MAP_PLANS: &str = "map_plans";
 /// The key table's column words
 const TABLE_HEADS: [&str; 4] = ["ACTION", "PAD", "KEYBOARD", "MOUSE"];
 
@@ -268,7 +282,7 @@ impl super::Launcher {
                 (Kind::Choice(words), false) => words.iter().position(|x| x == w).and_then(|k| row.labels.get(k)).cloned().unwrap_or_else(|| w.clone()),
                 _ => self.choice_label(w),
             },
-            Value::Num(n) => number_text(row, *n),
+            Value::Num(n) => settings::shown_number(row, *n),
         }
     }
 
@@ -281,24 +295,49 @@ impl super::Launcher {
             return;
         }
         self.opage.note = None;
-        match r.store {
+        let saved = match r.store {
             Store::Launcher => {
                 let before = self.options;
                 if settings::apply_launcher(&mut self.options, &r) {
                     // Not kept: the row goes back to what the file holds, and the foot says so
                     let kept = self.options_file().map_or(Ok(()), |p| super::super::options::save(&p, &self.options));
-                    if let Err(e) = kept {
-                        self.options = before;
-                        self.opage.note = Some(format!("{}: {NOT_SAVED} ({e}).", r.title_key_or_text));
+                    match kept {
+                        Ok(()) => true,
+                        Err(e) => {
+                            self.options = before;
+                            self.opage.note = Some(format!("{}: {NOT_SAVED} ({e}).", r.title_key_or_text));
+                            false
+                        }
                     }
+                } else {
+                    false
                 }
             }
             Store::Rr(_) => {
                 let result = self.config.clone().and_then(|p| settings::write_row(&p, row, &r.value()));
-                if let Err(e) = result {
-                    self.opage.note = Some(e);
+                match result {
+                    Err(e) => {
+                        self.opage.note = Some(e);
+                        false
+                    }
+                    Ok(_) => {
+                        // A DISABLE DEFAULT box: the kit lists change with it
+                        if crate::shell::mods_page::BOX_CVARS.contains(&row.key) {
+                            self.mods_reread();
+                        }
+                        // MENU MUSIC and its volume: the launcher's own music follows at once
+                        self.menu_music = super::menu_music_level(&self.config);
+                        true
+                    }
                 }
             }
+        };
+        if saved && row.key == "pad_pointer" {
+            self.pad_pointer = r.value() == settings::Value::Bool(true);
+        }
+        if saved && (r.key == FREE_START || matches!(r.store, Store::Rr(FREE_START | MAP_PLANS))) {
+            self.plan_flow.mark_stale();
+            self.plan_failed = None;
         }
     }
 
@@ -308,14 +347,14 @@ impl super::Launcher {
         let Some((k, text)) = self.opage.typing.take() else { return };
         let Screen::Options(group) = self.screen else { return };
         let Some(row) = self.setting_rows(group).get(k).cloned() else { return };
-        match text.trim().parse::<f32>() {
-            Ok(n) if n.is_finite() => self.apply_setting(&row, Value::Num(n)),
-            _ => self.opage.note = Some(format!("{}: {NOT_A_NUMBER}", text.trim())),
+        match settings::typed_number(&row, &text) {
+            Some(n) => self.apply_setting(&row, Value::Num(n)),
+            None => self.opage.note = Some(format!("{}: {NOT_A_NUMBER}", text.trim())),
         }
     }
 
     /// "Game controls": rr on its own options window at its controller page, with the launcher's start options
-    fn play_game_controls(&mut self, ctx: &egui::Context) {
+    pub(super) fn play_game_controls(&mut self, ctx: &egui::Context) {
         let spec = super::super::run::LaunchSpec { shell_return: Some(GAME_CONTROLS.to_string()), game_dir: self.game_dir.clone(), fullscreen: self.options.fullscreen, exit_after: self.options.return_to_launcher, ..Default::default() };
         self.launch(ctx, spec, None, None);
     }
@@ -447,7 +486,7 @@ impl super::Launcher {
                 return;
             }
         }
-        let addons = self.rr.parent().unwrap_or(std::path::Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let set = self.prompt_set();
         let face = self.face.take().unwrap_or_else(|| Typeface::new(self.dp.clone()));
         let mut glyphs = self.glyphs.take().unwrap_or_else(|| Glyphs::new(&addons));
@@ -497,6 +536,9 @@ impl super::Launcher {
             Out::Mods(a) => self.mods_act(a),
             Out::Library(a) => self.library_act(a),
             Out::Group(g) => {
+                if g != settings::CROSSHAIR {
+                    self.use_made();
+                }
                 self.screen = Screen::Options(g);
                 self.opage.row = 0;
                 self.opage.first = 0;
@@ -571,10 +613,38 @@ impl super::Launcher {
         // The groups, a row each; a click shows one
         self.opage.group_rects.clear();
         let names = self.group_names();
+        // As many groups as fit above the step keys and the foot; the wheel and the bar scroll them
+        let group_pitch = (GROUP_H + GROUP_GAP) * u;
+        let list_top = whole.top() + GROUPS_TOP * u;
+        let list_bottom = foot_top - (2.0 * UNDER_GROUPS + prompts::KEYCAP_H) * u;
+        let fit = (((list_bottom - list_top - (GAME_GAP - GROUP_GAP) * u) / group_pitch).floor() as usize).max(1);
+        let most = names.len().saturating_sub(fit);
+        if self.opage.group_followed != Some(group) {
+            self.opage.group_followed = Some(group);
+            self.opage.group_first = self.opage.group_first.clamp(group.saturating_sub(fit - 1), group);
+            self.opage.group_slide = self.opage.group_first as f32 * group_pitch;
+        }
+        if most > 0 {
+            let area = Rect::from_min_max(Pos2::new(left + GROUPS_X * u, list_top), Pos2::new(left + (GROUPS_X + GROUPS_W) * u, list_bottom));
+            let shown = fit as f32 * group_pitch;
+            let bar = Rect::from_min_size(Pos2::new(area.right() + BAR_GAP * u, list_top), Vec2::new(BAR_W * u, shown - GROUP_GAP * u));
+            let mut slide = self.opage.group_slide;
+            widgets::scrollbar(ink, ui, egui::Id::new("options-group-bar"), area, bar, shown, names.len() as f32 * group_pitch, &mut slide, &[]);
+            self.opage.group_slide = slide;
+            self.opage.group_first = (slide / group_pitch).round() as usize;
+        }
+        self.opage.group_first = self.opage.group_first.min(most);
+        let mut keys_under = list_top;
         for (k, name) in names.iter().enumerate() {
+            if k < self.opage.group_first || k >= self.opage.group_first + fit {
+                self.opage.group_rects.push(Rect::NOTHING);
+                continue;
+            }
             // The game's pages stand apart from the launcher's own groups
             let apart = if k >= settings::GROUPS.len() { GAME_GAP } else { 0.0 };
-            let r = Rect::from_min_size(Pos2::new(left + GROUPS_X * u, whole.top() + (GROUPS_TOP + k as f32 * (GROUP_H + GROUP_GAP) + apart) * u), Vec2::new(GROUPS_W * u, GROUP_H * u));
+            let at = (k - self.opage.group_first) as f32;
+            let r = Rect::from_min_size(Pos2::new(left + GROUPS_X * u, list_top + at * group_pitch + apart * u), Vec2::new(GROUPS_W * u, GROUP_H * u));
+            keys_under = r.bottom();
             self.opage.group_rects.push(r);
             let resp = ui.interact(r, egui::Id::new(("options-group", k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             if resp.clicked() {
@@ -592,7 +662,7 @@ impl super::Launcher {
             }
         }
         // LB RB "Previous / next group" under them; each picture clicks
-        let keys_top = self.opage.group_rects.last().map_or(whole.top(), |r| r.bottom()) + UNDER_GROUPS * u;
+        let keys_top = keys_under + UNDER_GROUPS * u;
         let mut x = left + GROUPS_X * u;
         for (act, step) in [(Action::LB, -1i32), (Action::RB, 1)] {
             let w = prompts::draw(ink, g, set, Pos2::new(x, keys_top), act, input::binding(act).label, false);
@@ -646,16 +716,18 @@ impl super::Launcher {
         let fit = (((foot_top - rows_top + ROW_GAP * u) / pitch).floor() as usize).max(1);
         let most = rows.len().saturating_sub(fit);
         let rows_area = Rect::from_min_max(Pos2::new(x0, rows_top), Pos2::new(right, foot_top));
-        let mut wheeled = false;
-        if ui.rect_contains_pointer(rows_area) && rows.len() > fit {
-            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-            if wheel.abs() >= pitch / 2.0 {
-                self.opage.first = (if wheel > 0.0 { self.opage.first.saturating_sub(1) } else { self.opage.first + 1 }).min(most);
-                wheeled = true;
-            }
+        let mut slide = self.opage.slide;
+        if (slide / pitch).round() as usize != self.opage.first {
+            slide = self.opage.first as f32 * pitch;
         }
-        if wheeled {
-            // The wheel moves the rows; the ring stays on a row in view
+        let shown = fit as f32 * pitch;
+        let track = Rect::from_min_size(Pos2::new(right + BAR_GAP * u, rows_top), Vec2::new(BAR_W * u, shown - ROW_GAP * u));
+        widgets::scrollbar(ink, ui, egui::Id::new(("options-bar", group)), rows_area, track, shown, rows.len() as f32 * pitch, &mut slide, &[]);
+        self.opage.slide = slide;
+        let to = ((slide / pitch).round() as usize).min(most);
+        if to != self.opage.first {
+            self.opage.first = to;
+            // The wheel and the bar move the rows; the ring stays on a row in view
             self.opage.row = self.opage.row.clamp(self.opage.first, (self.opage.first + fit - 1).min(rows.len().saturating_sub(1)));
         } else if self.opage.zone == Zone::Rows && self.opage.row < self.opage.first {
             self.opage.first = self.opage.row;
@@ -673,6 +745,10 @@ impl super::Launcher {
             let at = (k - self.opage.first) as f32;
             let r = Rect::from_min_max(Pos2::new(x0, rows_top + at * pitch), Pos2::new(right, rows_top + at * pitch + ROW_H * u));
             self.opage.row_rects.push(r);
+            if crate::launcher::mouse::adopts(ui.ctx(), r) {
+                self.opage.zone = Zone::Rows;
+                self.opage.row = k;
+            }
             let focused = self.opage.zone == Zone::Rows && self.opage.row == k;
             let resp = ui.interact(r, egui::Id::new(("options-row", group, k)), Sense::click());
             if resp.clicked() {
@@ -826,6 +902,7 @@ impl super::Launcher {
         let value = row.value();
         let segments: Vec<(String, Value, f32)> = match &row.kind {
             Kind::Toggle => [false, true].into_iter().map(|b| (if b { "ON" } else { "OFF" }.to_string(), Value::Bool(b), TOGGLE_W * u)).collect(),
+            Kind::Choice(_) if row.long() => return self.long_choice(ui, ink, row, (group, k), Pos2::new(right, top), focused, out),
             Kind::Choice(words) => words
                 .iter()
                 .enumerate()
@@ -876,11 +953,11 @@ impl super::Launcher {
                         self.options_take_typed();
                     }
                 } else {
-                    ink.say_in(CONTROL_TEXT, vr, Align::Center, 0.0, &number_text(row, n), TEXT);
+                    ink.say_in(CONTROL_TEXT, vr, Align::Center, 0.0, &settings::shown_number(row, n), TEXT);
                     if ui.interact(vr, egui::Id::new(("options-value", group, k)), Sense::click()).on_hover_cursor(CursorIcon::Text).clicked() {
                         self.opage.zone = Zone::Rows;
                         self.opage.row = k;
-                        self.opage.typing = Some((k, number_text(row, n)));
+                        self.opage.typing = Some((k, settings::shown_number(row, n)));
                     }
                 }
                 return (Vec::new(), whole, Some(track));
@@ -909,6 +986,43 @@ impl super::Launcher {
             x += w + SEGMENT_GAP * u;
         }
         let whole = Rect::from_min_max(Pos2::new(right - total, top), Pos2::new(right, top + h));
+        (parts, whole, None)
+    }
+
+    /// A choice of many words (`Row::long`), its right top corner at `corner`: the word now in a box as wide as the widest,
+    /// an arrow at each side that steps to the word before or after. A click on the word steps on, as A and Right do
+    #[allow(clippy::too_many_arguments)]
+    fn long_choice(&mut self, ui: &mut egui::Ui, ink: &Ink, row: &Row, (group, k): (usize, usize), corner: Pos2, focused: bool, out: &mut Vec<Out>) -> (Vec<(Rect, Value)>, Rect, Option<Rect>) {
+        let u = ink.cx.u;
+        let (h, gap) = (CONTROL_H * u, SEGMENT_GAP * u);
+        let Kind::Choice(words) = &row.kind else { return (Vec::new(), Rect::from_min_size(corner, Vec2::ZERO), None) };
+        let label = |w: &String| self.value_label(row, &Value::Word(w.clone())).to_uppercase();
+        let widest = words.iter().map(|w| ink.text_w(CONTROL_TEXT, &label(w))).fold(0.0, f32::max) + 2.0 * SEGMENT_PAD * u;
+        let whole = Rect::from_min_max(Pos2::new(corner.x - widest - 2.0 * (h + gap), corner.y), Pos2::new(corner.x, corner.y + h));
+        let word = Rect::from_min_size(Pos2::new(whole.left() + h + gap, whole.top()), Vec2::new(widest, h));
+        let shown = self.value_label(row, &row.value()).to_uppercase();
+        let adjusting = focused && self.opage.adjusting;
+        ink.round(word, RADIUS, SELECTED);
+        ink.fill(Rect::from_min_max(Pos2::new(word.left(), word.bottom() - FOOT * u), word.max), ACCENT);
+        ink.say_in(CONTROL_TEXT, word, Align::Center, 0.0, &shown, if adjusting { ACCENT } else { TEXT });
+        let mut parts = Vec::new();
+        let ends = [(Rect::from_min_size(whole.min, Vec2::splat(h)), false), (Rect::from_min_size(Pos2::new(whole.right() - h, whole.top()), Vec2::splat(h)), true)];
+        for (r, up) in ends {
+            let Some(v) = row.stepped(up) else { continue };
+            let resp = ui.interact(r, egui::Id::new(("options-step", group, k, up)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            ink.round(r, RADIUS, RAISED);
+            // The arrow, pointing away from the word
+            let (c, s) = (r.center(), KNOB * u * if up { 1.0 } else { -1.0 });
+            let tip = vec![Pos2::new(c.x + s, c.y), Pos2::new(c.x - s / 2.0, c.y - s), Pos2::new(c.x - s / 2.0, c.y + s)];
+            ink.cx.p.add(egui::Shape::convex_polygon(tip, if resp.hovered() { TEXT } else { BODY }, Stroke::NONE));
+            let on_word = up && ui.interact(word, egui::Id::new(("options-word", group, k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked();
+            if resp.clicked() || on_word {
+                self.opage.zone = Zone::Rows;
+                self.opage.row = k;
+                out.push(Out::Set(k, v.clone()));
+            }
+            parts.push((r, v));
+        }
         (parts, whole, None)
     }
 }
@@ -977,14 +1091,6 @@ const TABLE_HEAD: f32 = 28.0;
 const TABLE_ROW: f32 = 36.0;
 const TABLE_PAD: f32 = 12.0;
 const TABLE_COLS: [f32; 4] = [0.0, 0.46, 0.6, 0.75];
-
-/// A number as a range row shows it: whole for whole steps, else two places
-fn number_text(row: &Row, n: f32) -> String {
-    match row.kind {
-        Kind::Range { step, .. } if step >= 1.0 => format!("{n:.0}"),
-        _ => format!("{n:.2}"),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1225,11 +1331,29 @@ mod tests {
         let mut l = opts(dir.path());
         l.open_options(flow::FIRST_GROUP);
         step(&mut l, &ctx, vec![], vec![]);
-        ring_on(&mut l, &ctx, "menu_music");
+        ring_on(&mut l, &ctx, "watch_default");
         pad(&mut l, &ctx, Action::Start);
         key(&mut l, &ctx, egui::Key::F);
-        assert!(!l.options.menu_music, "Start or F turned Menu music");
+        assert!(!l.options.watch_default, "Start or F turned Watch mode");
         assert!(l.running.is_none());
+    }
+
+    #[test]
+    fn the_sound_pages_menu_music_and_its_volume_are_the_launchers_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = opts(dir.path());
+        let file = dir.path().join("config.cfg");
+        l.config = Ok(file);
+        l.reread_men();
+        assert_eq!(l.menu_music, Some(1.0), "the game's own start: on, at full");
+        let row = |key, kind, origin| Row::new(key, key, "", kind, settings::Origin::Original(origin), Store::Rr(key));
+        let volume = row("menu_music_volume", settings::Kind::Range { min: 0.0, max: 1.0, step: 0.05 }, Value::Num(1.0));
+        l.apply_setting(&volume, Value::Num(0.25));
+        assert_eq!(l.menu_music, Some(0.25), "the volume is heard at once");
+        let on = row("menu_music", settings::Kind::Toggle, Value::Bool(true));
+        l.apply_setting(&on, Value::Bool(false));
+        assert_eq!(l.menu_music, None, "off is off here too");
+        assert!(settings::group_rows(settings::PLAY, &l.options, &|_| None).iter().all(|r| !r.key.contains("music")), "one switch, not two");
     }
 
     #[test]
@@ -1316,5 +1440,56 @@ mod tests {
         pad(&mut l, &ctx, Action::Confirm);
         assert!(l.options.return_to_launcher, "the row still says what the next start will use");
         assert!(l.opage.note.as_deref().is_some_and(|n| n.contains("not saved")), "{:?}", l.opage.note);
+    }
+
+    #[test]
+    fn switching_map_plans_marks_the_plan_list_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = opts(dir.path());
+        let key = l.plan_key("M");
+        l.plan_flow.refresh(&key, Vec::new, None);
+        let rows = settings::group_rows(settings::PLAY, &l.options, &|_| None);
+        let row = rows.iter().find(|r| r.key == "map_plans").expect("a map_plans row");
+        l.apply_setting(row, Value::Bool(false));
+        assert!(!l.plan_flow.current(&key), "switching map_plans must mark the plan list stale");
+    }
+
+    #[test]
+    fn switching_free_start_marks_the_plan_list_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = opts(dir.path());
+        let key = l.plan_key("M");
+        l.plan_flow.refresh(&key, Vec::new, None);
+        assert!(l.plan_flow.current(&key));
+        let before = l.plan_flow.generation;
+
+        // Another setting leaves the plan list current
+        let other = settings::Row::new("unlock_all_levels", "Unlock every level", "", settings::Kind::Toggle, settings::Origin::Original(Value::Bool(false)), settings::Store::Launcher);
+        l.apply_setting(&other, Value::Bool(true));
+        assert!(l.plan_flow.current(&key), "an unrelated setting should keep the plan list");
+        assert_eq!(l.plan_flow.generation, before);
+
+        // Switching launcher_free_start marks the plan list stale and clears any cached read failure
+        let row = settings::Row::new("launcher_free_start", "Start a team the plan has no start for", "", settings::Kind::Toggle, settings::Origin::Original(Value::Bool(false)), settings::Store::Rr("launcher_free_start"));
+        l.plan_failed = Some(key.clone());
+        l.apply_setting(&row, Value::Bool(true));
+        assert!(!l.plan_flow.current(&key), "switching launcher_free_start must mark the plan list stale");
+        assert!(l.plan_flow.generation > before);
+        assert_eq!(l.plan_failed, None);
+
+        // Switching it back off marks it stale again
+        l.plan_flow.refresh(&key, Vec::new, None);
+        assert!(l.plan_flow.current(&key));
+        let mut on_row = row.clone();
+        on_row.set(Value::Bool(true)).unwrap();
+        l.apply_setting(&on_row, Value::Bool(false));
+        assert!(!l.plan_flow.current(&key), "switching launcher_free_start off must mark the plan list stale");
+
+        // A failed write leaves the plan list alone
+        l.plan_flow.refresh(&key, Vec::new, None);
+        std::fs::remove_file(dir.path().join("scratch/rr.cfg")).unwrap();
+        std::fs::create_dir_all(dir.path().join("scratch/rr.cfg")).unwrap();
+        l.apply_setting(&row, Value::Bool(true));
+        assert!(l.plan_flow.current(&key), "a failed write must not mark the plan list stale");
     }
 }

@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::Instant;
 
 use crate::collision::CollisionWorld;
 use crate::net::client::Frame;
 use crate::plan::Start;
 use crate::sim::nav::Grid;
+use crate::sim::nav::store;
 #[cfg(test)]
 use crate::sim::nav::PathError;
 use crate::sim::Sim;
@@ -22,9 +24,9 @@ const PATCH: f32 = 800.0;
 pub const FLOOR: f32 = 180.0;
 // A door's open leaf can occupy a grid point. Pass within the body's radius instead of
 // requiring the body's center to touch that point.
-const ARRIVE: f32 = 24.0;
+pub(crate) const ARRIVE: f32 = 24.0;
 /// Height tolerance for waypoint arrival, including the ordinary stair step.
-const ARRIVE_Y: f32 = 48.0;
+pub(crate) const ARRIVE_Y: f32 = 48.0;
 /// Radius within which an observed open leaf affects a route.
 const LEAF_SIGHT: f32 = 300.0;
 /// How open a leaf must be before the bot walks past it.
@@ -57,7 +59,7 @@ const REVERSE_COST: f32 = 20.0;
 const VARIETY: f32 = 0.025;
 const CANDIDATES: usize = 8;
 /// Replan after this interval without getting closer by PROGRESS units.
-const STALLED: f32 = 2.0;
+pub(crate) const STALLED: f32 = 2.0;
 const PROGRESS: f32 = 8.0;
 /// Actual displacement needed to clear the retry count after a replan.
 const RECOVERED: f32 = 40.0;
@@ -85,7 +87,11 @@ pub struct Navigation {
     pub patches: Vec<Patch>,
     patch_ids: BTreeMap<(u32, i32, i32, i32), usize>,
     pub built_ms: f64,
+    /// Whether the grid was read from the cache rather than built: for reports only
+    pub grid_read: bool,
     seeds: Vec<V3>,
+    /// Where this game's teams start, kept apart for the squad's grid (`Grid::for_squad_with`)
+    own: Vec<V3>,
     climbs: bool,
 }
 
@@ -95,18 +101,24 @@ fn key(room: u32, at: V3) -> (u32, i32, i32, i32) {
 
 impl Navigation {
     pub fn for_map(sim: &Sim, map: &str, start: Option<V3>) -> Self {
-        Self::build(sim, map, start.as_slice(), false)
+        Self::build(sim, map, start.as_slice(), false, None)
     }
 
     /// As `for_map`, with ladders: the squad climbs them (see `Navigator::ladder`), and the
     /// bots, which cannot, are left without them
     pub fn for_squad(sim: &Sim, map: &str, start: Option<V3>) -> Self {
-        Self::build(sim, map, start.as_slice(), true)
+        Self::build(sim, map, start.as_slice(), true, store::dir().as_deref())
     }
 
     /// As `for_squad`, with a grid reaching every one of `starts`: where each team of a plan begins
     pub fn for_squad_from(sim: &Sim, map: &str, starts: &[V3]) -> Self {
-        Self::build(sim, map, starts, true)
+        Self::for_squad_kept(sim, map, starts, store::dir().as_deref())
+    }
+
+    /// `for_squad_from` with the folder the grid is kept in (`sim::nav::store`), or none to build
+    /// it without one
+    pub fn for_squad_kept(sim: &Sim, map: &str, starts: &[V3], keep: Option<&Path>) -> Self {
+        Self::build(sim, map, starts, true, keep)
     }
 
     /// The squad's grid for a mission played alone: as `for_squad_from`, reaching the player's
@@ -153,26 +165,34 @@ impl Navigation {
         Some(([at[0], (at[1] + eye) - eye, at[2]], from_plan))
     }
 
-    fn build(sim: &Sim, map: &str, start: &[V3], climbs: bool) -> Self {
+    fn build(sim: &Sim, map: &str, start: &[V3], climbs: bool, keep: Option<&Path>) -> Self {
         let began = Instant::now();
         let starts = if map == "demo" { crate::demo::player_spawns(crate::sim::MAX_PLAYERS) }
             else { crate::levels::find_mission_spawns(std::path::Path::new(map)) };
         let seeds = starts.into_iter().chain(sim.bases.iter().flatten().copied())
             .chain(sim.base_pairs.iter().flatten().flatten().copied());
         let mut seeds: Vec<_> = seeds.filter_map(|p| sim.world.ground_at(p[0], p[2], p[1] + sim.world.params().step_up).map(|y| [p[0], y, p[2]])).collect();
-        seeds.extend(start.iter().copied());
-        seeds.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
-        seeds.dedup();
-        let mut map = Self::from_seeds(sim, seeds, began, climbs);
+        let mut own = start.to_vec();
+        // The squad's grid keeps the level's own places apart from where this game's teams
+        // start; a bot's grid takes them all together, as it always has
+        if !climbs {
+            seeds.append(&mut own);
+        }
+        for list in [&mut seeds, &mut own] {
+            list.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
+            list.dedup();
+        }
+        let mut map = Self::from_seeds(sim, seeds, own, began, climbs, keep);
         map.map_id = map.id;
         map
     }
 
     fn extend(&mut self, sim: &Sim, start: V3) {
         let began = Instant::now();
-        let mut seeds = self.seeds.clone();
-        seeds.push(start);
-        let next = Self::from_seeds(sim, seeds, began, self.climbs);
+        let (mut seeds, mut own) = (self.seeds.clone(), self.own.clone());
+        if self.climbs { own.push(start) } else { seeds.push(start) }
+        // (Not kept: made for where one man stands now, which no load asks for)
+        let next = Self::from_seeds(sim, seeds, own, began, self.climbs, None);
         self.adopt(next);
         self.built_ms = began.elapsed().as_secs_f64() * 1000.0;
     }
@@ -207,12 +227,14 @@ impl Navigation {
         (!self.grid.attached(&sim.world, p.player.pos, &sim.standing_rooms(p.player.pos, None).0)).then_some(p.player.pos)
     }
 
-    fn from_seeds(sim: &Sim, seeds: Vec<V3>, began: Instant, climbs: bool) -> Self {
-        let starts: Vec<_> = seeds.iter().copied().map(|p| {
-                let rooms = sim.standing_rooms(p, None).0;
-                (p, rooms)
-            }).collect();
-        let grid = Grid::with_ladders(&sim.world, &sim.level, &sim.visibility, &starts, if climbs { &sim.ladders } else { &[] }, climbs, sim.sht.as_ref().filter(|_| climbs));
+    fn from_seeds(sim: &Sim, seeds: Vec<V3>, own: Vec<V3>, began: Instant, climbs: bool, keep: Option<&Path>) -> Self {
+        let in_rooms = |points: &[V3]| points.iter().map(|&p| (p, sim.standing_rooms(p, None).0)).collect::<Vec<_>>();
+        let starts = in_rooms(&seeds);
+        let (grid, grid_read) = if climbs {
+            store::squad_grid_in(keep, &sim.world, &sim.level, &sim.visibility, &starts, &in_rooms(&own), &sim.ladders, sim.sht.as_ref())
+        } else {
+            (Grid::new(&sim.world, &sim.level, &sim.visibility, &starts), false)
+        };
         let mut by_patch = BTreeMap::new();
         for (node, at, room) in grid.points() {
             let k = key(room, at);
@@ -224,7 +246,7 @@ impl Navigation {
         }
         let patch_ids = by_patch.keys().copied().enumerate().map(|(i, k)| (k, i)).collect();
         let patches = by_patch.into_values().map(|p| p.0).collect();
-        Self { searches: search::Pool::new(), id: NEXT_GRID.fetch_add(1, Ordering::Relaxed), map_id: 0, extensions: 0, grid, patches, patch_ids, seeds, built_ms: began.elapsed().as_secs_f64() * 1000.0, climbs }
+        Self { searches: search::Pool::new(), id: NEXT_GRID.fetch_add(1, Ordering::Relaxed), map_id: 0, extensions: 0, grid, patches, patch_ids, seeds, own, built_ms: began.elapsed().as_secs_f64() * 1000.0, climbs, grid_read }
     }
 
     pub fn patch_at(&self, sim: &Sim, feet: V3) -> Option<usize> {
@@ -255,7 +277,7 @@ impl Navigation {
 
     pub fn estimated_bytes(&self) -> usize {
         self.grid.estimated_bytes() + self.searches.retained_bytes() + self.patches.capacity() * std::mem::size_of::<Patch>()
-            + self.patch_ids.len() * 64 + self.seeds.capacity() * std::mem::size_of::<V3>()
+            + self.patch_ids.len() * 64 + (self.seeds.capacity() + self.own.capacity()) * std::mem::size_of::<V3>()
     }
 }
 
@@ -362,6 +384,8 @@ pub struct Navigator {
     pub goal: Option<usize>,
     previous: Option<usize>,
     here: Option<usize>,
+    /// The way he was on when a door on it stood open and he asked for one past its leaf
+    through_door: VecDeque<(V3, Option<u32>)>,
     path: VecDeque<(V3, Option<u32>)>,
     progress: (f32, f32),
     retries: u8,
@@ -396,6 +420,33 @@ pub struct Navigator {
     barred: Vec<bool>,
     /// Whether its ways never climb a ladder (a team's search is not sent over ladders yet)
     no_ladders: bool,
+    /// Grid links its ways never cross (a team's search keeps it off a doorway), none if empty
+    barred_links: std::collections::HashSet<(u32, u32)>,
+    /// Grid places its ways cost more over (a team's search keeps out of a terrorist's view)
+    costly: std::sync::Arc<std::collections::HashSet<u32>>,
+    /// ... and a little more over: ground another team is on
+    crowded: std::sync::Arc<std::collections::HashSet<u32>>,
+}
+
+/// The nearest place man `me` can step to that is out of the way of the leaf of door `k`, with the way through the open door
+/// free from there: not in behind the leaf
+fn beside_leaf(sim: &Sim, me: usize, k: usize) -> Option<V3> {
+    let feet = sim.players[me].player.pos;
+    let at = sim.doors[k].center(0.0);
+    let away = (feet[0] - at[0]).atan2(feet[2] - at[2]);
+    [0.0f32, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0].into_iter().filter_map(|angle| {
+        let yaw = away + angle.to_radians();
+        let by = [yaw.sin() * DOOR_RETREAT_STEP, yaw.cos() * DOOR_RETREAT_STEP];
+        let mut body = sim.players[me].player;
+        for step in 1..=(DOOR_RETREAT_MAX / DOOR_RETREAT_STEP) as usize {
+            sim.world.step(&mut body, by, crate::sim::TICK);
+            if !body.on_ground || (body.pos[1] - feet[1]).abs() > sim.world.params().step_up { return None; }
+            if flat(body.pos, at) < DOOR_REACH && sim.world.door_sweep_clear(&body, k) && sim.world.open_door_path_clear(body.pos, [at[0], feet[1], at[2]], k) {
+                return Some((step, body.pos));
+            }
+        }
+        None
+    }).min_by_key(|(step, _)| *step).map(|(_, place)| place)
 }
 
 impl Navigator {
@@ -432,6 +483,9 @@ impl Navigator {
 
     pub fn next_point(&self) -> Option<V3> { self.path.front().map(|p| p.0) }
 
+    /// The points of the way being walked that are still to come
+    pub fn way_ahead(&self) -> impl Iterator<Item = V3> + '_ { self.path.iter().map(|p| p.0) }
+
     pub fn recovery_finished(&self, now: f32) -> bool {
         self.recover_until.is_some_and(|until| now >= until)
     }
@@ -440,11 +494,11 @@ impl Navigator {
         let n = map.patches.len();
         let skill = crate::net::bot::Skill::normal();
         Self { pending: None, ahead: None, map_id: map.map_id, build_id: map.id, patch_count: n, has_grid: map.grid.len() != 0, visited: vec![None; n], cooldown: vec![0.0; n], completed: vec![None; n], goal: None, previous: None,
-            here: None, path: VecDeque::new(), progress: (0.0, f32::INFINITY), retries: 0, replan_at: None,
+            here: None, through_door: VecDeque::new(), path: VecDeque::new(), progress: (0.0, f32::INFINITY), retries: 0, replan_at: None,
             next_search: 0.0, door: None, door_wait: None, pressed: -DOOR_PRESS, pursuit: None, yielding: None,
             door_attempts: Vec::new(), avoided_doors: Vec::new(), relaxed_doors: false, recover_until: None,
             yielded_until: 0.0, reason: Reason::Starting, fallback: false, sight: skill.sight, field: skill.field,
-            replans: 0, blocked_seconds: 0.0, max_search_ms: 0.0, waiting_seconds: 0.0, failed_door: vec![None; n], ladder: None, ladder_wait: None, barred: Vec::new(), no_ladders: false }
+            replans: 0, blocked_seconds: 0.0, max_search_ms: 0.0, waiting_seconds: 0.0, failed_door: vec![None; n], ladder: None, ladder_wait: None, barred: Vec::new(), no_ladders: false, barred_links: Default::default(), costly: Default::default(), crowded: Default::default() }
     }
 
     pub fn sync(&mut self, map: &Navigation) {
@@ -506,6 +560,36 @@ impl Navigator {
         }
     }
 
+    /// Never cross the grid links in `links` from now on; none if empty. A way being walked or looked
+    /// for is looked for again when a link is newly barred, a climb aside.
+    pub fn bar_links(&mut self, links: &std::collections::HashSet<(u32, u32)>) {
+        if self.barred_links == *links {
+            return;
+        }
+        let newly = links.iter().any(|l| !self.barred_links.contains(l));
+        self.barred_links = links.clone();
+        if newly && self.ladder.is_none() && self.ladder_wait.is_none() {
+            self.interrupt();
+        }
+    }
+
+    /// The places its ways cost more over from the next way it looks for; `look` gives up the way
+    /// being walked so that one is looked for now, a climb aside
+    pub fn costly_places(&mut self, places: &std::sync::Arc<std::collections::HashSet<u32>>, look: bool) {
+        self.costly = places.clone();
+        if look && self.ladder.is_none() && self.ladder_wait.is_none() {
+            self.interrupt();
+        }
+    }
+
+    /// As `costly_places`, for the ground other teams are on
+    pub fn crowded_places(&mut self, places: &std::sync::Arc<std::collections::HashSet<u32>>, look: bool) {
+        self.crowded = places.clone();
+        if look && self.ladder.is_none() && self.ladder_wait.is_none() {
+            self.interrupt();
+        }
+    }
+
     /// Keep the door-wait timer alive while actively picking a locked door
     pub fn keep_door_wait(&mut self, now: f32) {
         if let Some(w) = self.door_wait.as_mut() {
@@ -546,7 +630,8 @@ impl Navigator {
         sim.doors.iter().enumerate().filter_map(|(k, d)| {
             let at = d.center(sim.door_states[k].open);
             let distance = (0..3).map(|c| (at[c] - eye[c]).powi(2)).sum::<f32>().sqrt();
-            (distance < LEAF_SIGHT && sim.door_states[k].open >= DOOR_OPEN
+            // A later game's open leaf bars no way: he shuts it when he comes to it (`door_use::leaf_to_shut`)
+            (d.leaf.track.is_none() && distance < LEAF_SIGHT && sim.door_states[k].open >= DOOR_OPEN
                 && sim.bot_sight_reach(eye, at) >= distance - DOOR_FACE).then_some(k)
         }).collect()
     }
@@ -604,7 +689,7 @@ impl Navigator {
         self.door_attempts.retain(|p| p.until > now && !released.contains(&p.door));
     }
 
-    fn abandon(&mut self, sim: &Sim, now: f32) {
+    pub(crate) fn abandon(&mut self, sim: &Sim, now: f32) {
         let door = self.door.map(|(k, _)| k).or_else(|| self.door_wait.as_ref().map(|w| w.door));
         if let Some(goal) = self.goal.take() {
             self.cooldown[goal] = now + FAILED_AGAIN;
@@ -757,10 +842,21 @@ impl Navigator {
             let yaw = crate::sim::dequantize(sim.players[me].look.0).to_radians();
             return Some(Steering { toward: None, look: [feet[0]-100.0*yaw.sin(),feet[1]+sim.world.params().eye_height,feet[2]+100.0*yaw.cos()], use_door: None });
         }
+        // No way is found from where he stepped out of the leaf's way: the one he was on still leads through the door
+        let old = std::mem::take(&mut self.through_door);
+        if self.path.is_empty() && self.reason == Reason::StartDetached && !old.is_empty() {
+            self.path = old;
+            self.door = None;
+            self.fallback = false;
+            self.progress = (now, f32::INFINITY);
+            self.reason = Reason::Exploring;
+        }
         if self.path.is_empty() { return None; }
         if self.door.is_some_and(|(k, _)| sim.door_states[k].open >= DOOR_OPEN) {
             let to = self.path.back()?.0;
+            let old = self.path.clone();
             self.request(map, feet, now, preference, Some(to));
+            self.through_door = old;
             self.reason = Reason::DoorOpened;
             return None;
         }
@@ -817,8 +913,22 @@ impl Navigator {
                 } else {
                     self.door = Some((k, now));
                     self.wait_for_door(k, feet, now);
+                    // Out of the use key's reach he walks on to the door; within it he works it, and steps out of the leaf's
+                    // way once it moves
+                    if sim.charge_rules && !sim.door_states[k].heading_open() {
+                        let eye = sim.eye(me);
+                        let away = (0..3).map(|c| (at[c] - eye[c]).powi(2)).sum::<f32>().sqrt().max(1.0);
+                        let reached = sim.usable_door(eye, [0, 1, 2].map(|c| (at[c] - eye[c]) / away)) == Some(k);
+                        self.reason = Reason::OpeningDoor;
+                        self.progress = (now, f32::INFINITY);
+                        return Some(Steering { toward: (!reached).then_some([at[0], feet[1], at[2]]), look: at, use_door: Some(k) });
+                    }
                     if !sim.world.door_sweep_clear(&sim.players[me].player, k) {
                         let away = (feet[0] - at[0]).atan2(feet[2] - at[2]);
+                        if sim.charge_rules && let Some(place) = beside_leaf(sim, me, k) {
+                            self.reason = Reason::SteppingClear;
+                            return Some(Steering { toward: Some(place), look: place, use_door: None });
+                        }
                         for distance in [DOOR_RETREAT, DOOR_RETREAT * 2.0, DOOR_RETREAT_MAX] {
                             for angle in [0.0f32, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0] {
                                 let yaw = away + angle.to_radians();
@@ -844,7 +954,7 @@ impl Navigator {
                     }
                     self.reason = Reason::OpeningDoor;
                     self.progress = (now, f32::INFINITY);
-                    return Some(Steering { toward: None, look: at, use_door: (!sim.door_states[k].opening).then_some(k) });
+                    return Some(Steering { toward: None, look: at, use_door: (!sim.door_states[k].heading_open()).then_some(k) });
                 }
             }
         } else if portal.is_some() && distance < ARRIVE && (feet[1] - next[1]).abs() < ARRIVE_Y {
@@ -918,9 +1028,13 @@ impl Navigator {
                 return None;
             }
             self.reason = Reason::Exploring;
+            // On his way to a wall strip he presses use as soon as it is in reach, and does not walk on past its edge
+            if l.strip.is_some() && !sim.ladder_busy(index, me) && l.reachable(feet, [0.0; 2]).is_some_and(|(end, _)| (end == crate::ladder::End::Bottom) == up) {
+                self.ladder = Some(LadderMove::Mount { index, up, busy: false });
+            }
             return Some(Steering { toward: Some(stand), look: stand, use_door: None });
         }
-        let busy = if sim.ladder_busy(index, me) {
+        let busy = if !sim.ladder_motions && sim.ladder_busy(index, me) {
             let since = *self.ladder_wait.get_or_insert(now);
             now - since < LADDER_WAIT
         } else {
@@ -928,8 +1042,14 @@ impl Navigator {
             false
         };
         self.ladder = Some(LadderMove::Mount { index, up, busy });
-        // Waiting is not being stuck
-        self.progress = (now, f32::INFINITY);
+        // Waiting is not being stuck; being refused the mount is: the watchdog of a stuck member runs on it
+        let end = if up { crate::ladder::End::Bottom } else { crate::ladder::End::Top };
+        if sim.ladder_refused(crate::eventlog::Actor::Player(me), index, end, feet).is_none() {
+            self.progress = (now, f32::INFINITY);
+        } else if now - self.progress.0 >= 3.0 * STALLED {
+            self.abandon(sim, now);
+            return None;
+        }
         Some(Steering { toward: None, look, use_door: None })
     }
 }

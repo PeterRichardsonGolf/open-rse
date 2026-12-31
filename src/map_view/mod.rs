@@ -3,7 +3,7 @@
 //! one window (`map_draws`). Pure: the strip and the full-screen map draw it.
 //!
 //! The map is centred on the watched character and turns with him, so that he always faces up. It
-//! shows only the floors he is on. Its scale is the saved option `PreferredMapZoom`, in world
+//! shows only the floors he is on. Its scale starts at the option PREFERRED MAP ZOOM (`map_zoom`), in world
 //! units to a pixel of the small map's width; a bigger window shows the same stretch of the world.
 //! Every colour is a `RSC_MAP_*` key of the game's colour table.
 
@@ -11,22 +11,21 @@ pub mod marks;
 pub mod project;
 pub mod wire;
 
-use std::collections::HashMap;
 
 use crate::map::Map;
 use crate::shell::Draw;
 use crate::shell::tables::{Rgb, Tables};
-use crate::winreg::RegValue;
 
-pub use marks::{Kind, Mark, ZoneKind, marks, marks_watching};
+pub use marks::{Kind, Mark, MissionMarks, ZoneKind, known_to, map_name, marks, marks_watching, name_at_scale};
 pub use wire::{FloorPlan, RoomPlan, Segment, Wire, baked, room_plans, room_plans_with_locks, walls_of_level, wire};
 
 type V3 = [f32; 3];
 
-/// The scale when the player has never saved one: world units to a pixel of the small map
+/// The scale when the player has never chosen one: world units to a pixel of the small map
 pub const DEFAULT_ZOOM: f32 = 10.0;
-/// The saved scale's name among the original's settings
-pub const ZOOM_SETTING: &str = "PreferredMapZoom";
+/// PREFERRED MAP ZOOM's five scales, closest first, and the place of its default among them
+pub const ZOOM_CHOICES: [f32; 5] = [2.5, 5.0, DEFAULT_ZOOM, 20.0, 40.0];
+pub const NORMAL_ZOOM: usize = 2;
 /// Zooming in shows this much of the world as before, zooming out this much; there is no limit
 /// either way, and the step is not saved
 pub const ZOOM_IN: f32 = 0.75;
@@ -45,6 +44,9 @@ pub const SMALLEST_RING: f32 = 3.0;
 pub const BORDER_SELECTED: u32 = 3;
 pub const BORDER: u32 = 1;
 pub const BORDER_SHADOW: u32 = 1;
+
+/// The font of the names beside the men's marks
+pub const NAME_FONT: &str = "DEFAULT";
 
 /// Whether the walls are drawn. They are the lines of the level's `.sht` (`walls_of_level`), which
 /// are the original's map line for line; a level without one has them made from its geometry, as
@@ -106,17 +108,19 @@ pub struct MapView {
     pub team: u32,
     /// The selected window has the thicker border
     pub selected: bool,
+    /// Screen pixels to a pixel of the original's map, as this window is drawn
+    pub pixel: f32,
 }
 
 impl MapView {
-    /// A view at the given scale (see `saved_zoom`), not yet following anyone
+    /// A view at the given scale (see `start_zoom`), not yet following anyone
     pub fn new(zoom: f32) -> MapView {
-        MapView { centre: [0.0; 2], zoom, turn: 0.0, levels: Vec::new(), team: 0, selected: false }
+        MapView { centre: [0.0; 2], zoom, turn: 0.0, levels: Vec::new(), team: 0, selected: false, pixel: 1.0 }
     }
 
-    /// The scale the player saved in the original's settings, or the default
-    pub fn saved_zoom(settings: &HashMap<String, RegValue>) -> f32 {
-        settings.get(ZOOM_SETTING).and_then(RegValue::as_f32).filter(|z| z.is_finite() && *z > 0.0).unwrap_or(DEFAULT_ZOOM)
+    /// The scale a mission starts at for the setting `choice` (PREFERRED MAP ZOOM)
+    pub fn start_zoom(choice: usize) -> f32 {
+        ZOOM_CHOICES.get(choice).copied().unwrap_or(DEFAULT_ZOOM)
     }
 
     pub fn zoom_in(&mut self) {
@@ -129,7 +133,7 @@ impl MapView {
 
     /// Centre on the watched character's feet, turn so that the way he faces (a world x, z
     /// direction) is up, and show the floors he is on
-    pub fn follow(&mut self, feet: V3, facing: [f32; 2], map: &Map) {
+    pub fn follow(&mut self, feet: V3, facing: [f32; 2], map: &dyn crate::level::Level) {
         self.centre = [feet[0], feet[2]];
         self.turn = MapView::turn_for(facing);
         self.levels = levels_at(map, feet);
@@ -148,10 +152,10 @@ pub fn on_levels(a: &[f32], b: &[f32]) -> bool {
 
 /// The planning levels a point is on: those of the room level it stands in (a stair can be on
 /// two), or else the planning level at its height
-pub fn levels_at(map: &Map, p: V3) -> Vec<f32> {
+pub fn levels_at(map: &dyn crate::level::Level, p: V3) -> Vec<f32> {
     // Feet stand on the bottom of a level's volume; a little slack keeps them in
     const SLACK: f32 = 2.0;
-    if let Some(room) = map.rooms.locate(p, None).map(|i| &map.rooms.rooms[i]) {
+    if let Some(room) = map.rooms().locate(p, None).map(|i| &map.rooms().rooms[i]) {
         let nearest = room.sherman_levels.iter()
             .map(|l| (l, l.tm_with_aabb.iter().map(|b| b.outside(p)).fold(f32::MAX, f32::min)))
             .filter(|(_, d)| *d <= SLACK)
@@ -160,7 +164,7 @@ pub fn levels_at(map: &Map, p: V3) -> Vec<f32> {
             return level.floors.clone();
         }
     }
-    map.planning_levels.level_at(p[1]).map(|l| vec![l.level_number]).unwrap_or_default()
+    map.planning_levels().level_at(p[1]).map(|l| vec![l.level_number]).unwrap_or_default()
 }
 
 /// The colour of a key of the game's colour table
@@ -291,17 +295,19 @@ pub fn map_draws_over(view: &MapView, rect: [f32; 4], wires: &[Wire], marks: &[M
     for m in marks {
         let (at, facing, c) = match m {
             Mark::Operator { at, facing, team, down, .. } => (*at, *facing, team_colour(t, *team, *down)),
-            Mark::Character { at, facing, kind, down } => (*at, *facing, colour(t, match (kind, down) {
-                (Kind::Enemy, false) => "RSC_MAP_ENEMY",
-                (Kind::Enemy, true) => "RSC_MAP_ENEMYDOWN",
-                (Kind::Neutral, false) => "RSC_MAP_NEUTRAL",
-                (Kind::Neutral, true) => "RSC_MAP_NEUTRALDOWN",
-            })),
+            Mark::Character { at, facing, kind, down, .. } => (*at, *facing, character_colour(t, *kind, *down)),
             _ => continue,
         };
         pen.plus(at, c);
         pen.ring(at, c);
         pen.line(at, [at[0] + facing[0] * BODY_RADIUS, at[1] + facing[1] * BODY_RADIUS], c);
+    }
+    for m in marks {
+        match m {
+            Mark::Operator { at, team, down, label: Some(name), .. } => pen.name(*at, name, team_colour(t, *team, *down)),
+            Mark::Character { at, kind, down, label: Some(name), .. } => pen.name(*at, name, character_colour(t, *kind, *down)),
+            _ => {}
+        }
     }
     for m in marks {
         if let Mark::Mine { at } = m {
@@ -325,6 +331,18 @@ pub fn map_draws_over(view: &MapView, rect: [f32; 4], wires: &[Wire], marks: &[M
     }
     out.push(Draw::Clip(None));
     out
+}
+
+/// The colour of a terrorist's, a hostage's or a decoy's mark
+fn character_colour(t: &Tables, kind: Kind, down: bool) -> Rgb {
+    colour(t, match (kind, down) {
+        (Kind::Enemy, false) => "RSC_MAP_ENEMY",
+        (Kind::Enemy, true) => "RSC_MAP_ENEMYDOWN",
+        (Kind::Neutral, false) => "RSC_MAP_NEUTRAL",
+        (Kind::Neutral, true) => "RSC_MAP_NEUTRALDOWN",
+        (Kind::Ally, false) => "RSC_MAP_ALLY",
+        (Kind::Ally, true) => "RSC_MAP_ALLYDOWN",
+    })
 }
 
 /// Draws into one window, keeping inside it
@@ -371,6 +389,18 @@ impl Pen<'_> {
             return;
         }
         self.out.push(Draw::Fill { rect: [self.rect[0] + p[0] - 1.0, self.rect[1] + p[1] - 1.0, 3.0, 3.0], colour });
+    }
+
+    /// A man's name, its top left one past the ring's radius in pixels from his point, that many world units along
+    /// both of the world's axes
+    fn name(&mut self, world: [f32; 2], name: &str, colour: Rgb) {
+        // By the original's pixels, however large this window draws them
+        let unit = self.view.pixel;
+        let upp = self.view.units_per_pixel(self.rect[2]) * unit;
+        let off = 1.0 + (BODY_RADIUS / upp).trunc();
+        let p = self.at([world[0] + off, world[1] + off]);
+        let text = name_at_scale(name, upp);
+        self.out.push(Draw::Named { font: NAME_FONT.to_string(), text, x: self.rect[0] + p[0], y: self.rect[1] + p[1], unit, colour });
     }
 
     /// The ring of a body's radius round a mark, when it is big enough to see and the whole of

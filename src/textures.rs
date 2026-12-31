@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
-use rogue_reborn::{cxp, map, rsb, tga};
+use rogue_reborn::{cxp, map, rsb, texture_options, tga};
 pub use rogue_reborn::texpath::{is_tga, resolve_texture_in, resolve_texture_over, resolve_texture_path, level_texels, frame_name, properties};
 use crate::opengl::*;
 
@@ -19,10 +19,19 @@ fn read_character_texture(dir: &Path, material: &str) -> Option<u32> {
     let path = rogue_reborn::sim::characters::texture_file(dir, material)?;
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga")) {
         let t = tga::read(&path).ok()?;
-        upload_world_rgba_to_gl(t.width, t.height, &t.rgba)
+        upload_textured(material, t.width, t.height, &t.rgba, |_| None)
     } else {
-        upload_world_rsb_to_gl(&rsb::read(&path).ok()?)
+        let t = rsb::read(&path).ok()?;
+        upload_textured(material, t.width, t.height, &t.to_rgba8(), |_| None)
     }
+}
+
+// The texture of a material, with the smaller levels its properties ask for and halved under MIP SKIP
+fn upload_textured(material: &str, width: u32, height: u32, rgba: &[u8], named: impl Fn(&str) -> Option<(u32, u32, Vec<u8>)>) -> Option<u32> {
+    let props = properties();
+    let p = props.of_material(material);
+    let levels = texture_options::levels_of((width, height), rgba, p, texture_options::mip_skip(), named);
+    upload_world_levels_to_gl(&levels, p.is_some_and(|p| p.mipmap.is_some()))
 }
 
 pub fn ensure_texture(
@@ -44,10 +53,12 @@ pub fn ensure_texture(
     // A texture that is missing or unreadable is remembered too: looking for it lists two
     // directories, and doing that for every face group every frame took 30 ms on rm12
     let began = std::time::Instant::now();
-    let key = properties().get(filename).and_then(|p| p.color_key);
-    let tex_id = resolve_texture_path(map_num, filename)
-        .and_then(|resolved| rsb::read(&resolved).ok())
-        .and_then(|rsb_tex| upload_world_rgba_to_gl(rsb_tex.width, rsb_tex.height, &level_texels(&rsb_tex, key)));
+    let key = rogue_reborn::texpath::color_key_of(filename);
+    let texels = |name: &str| {
+        let t = rsb::read(&rogue_reborn::texpath::drawn_texture_path(map_num, name)?).ok()?;
+        Some((t.width, t.height, level_texels(&t, key)))
+    };
+    let tex_id = texels(filename).and_then(|(w, h, px)| upload_textured(filename, w, h, &px, texels));
     rogue_reborn::hitch::note(rogue_reborn::hitch::Phase::Loads, began.elapsed());
     cache.insert(filename.clone(), tex_id);
     tex_id
@@ -129,7 +140,7 @@ pub fn alpha_blended(material: &str) -> bool {
 // opposed to pixels that are nearly all solid or clear (a wheel's face). Soft sprites are
 // blended; the others are cut out, since a blended sprite does not write depth.
 pub fn has_soft_alpha(map_num: &str, material_filename: &str) -> bool {
-    let Some(tex) = resolve_texture_path(map_num, material_filename).and_then(|p| rsb::read(&p).ok()) else { return false };
+    let Some(tex) = rogue_reborn::texpath::drawn_texture_path(map_num, material_filename).and_then(|p| rsb::read(&p).ok()) else { return false };
     let seen: Vec<u8> = tex.to_rgba8().into_iter().skip(3).step_by(4).filter(|&a| a > 15).collect();
     seen.iter().filter(|&&a| a < 240).count() * 2 > seen.len()
 }
@@ -335,9 +346,33 @@ mod tests {
     /// texture is not found)
     fn solid_share(map_num: &str, material: &str) -> Option<f32> {
         let tex = resolve_texture_path(map_num, material).and_then(|p| rsb::read(&p).ok())?;
-        let key = properties().get(material).and_then(|p| p.color_key);
+        let key = rogue_reborn::texpath::color_key_of(material);
         let alpha: Vec<u8> = level_texels(&tex, key).into_iter().skip(3).step_by(4).collect();
         Some(alpha.iter().filter(|&&a| a > 128).count() as f32 / alpha.len().max(1) as f32)
+    }
+
+    // Marks on BT09 (2026-12-28), on the stairs' top landing: a strip of sky between the stairs' wall and the hallway's
+    // pillar, where a wood panel stands whose picture the map's data lacks
+    #[test]
+    fn a_picture_a_map_lacks_is_drawn_from_another_map_that_has_it() {
+        use rogue_reborn::texpath::drawn_texture_path;
+        if resolve_texture_path("rm11", "wallpanel_ornate_2wood.bmp").is_none() || !Path::new("data/map/BT09").exists() {
+            eprintln!("skipping: no RM11 or BT09");
+            return;
+        }
+        assert_eq!(resolve_texture_path("BT09", "wallpanel_ornate_2wood.bmp"), None);
+        let lent = drawn_texture_path("BT09", "wallpanel_ornate_2wood.bmp").expect("the panel's picture");
+        assert!(lent.file_name().is_some_and(|n| n.eq_ignore_ascii_case("wallpanel_ornate_2wood.rsb")), "{lent:?}");
+        assert_eq!(drawn_texture_path("BT09", "11_irongate.bmp"), resolve_texture_path("BT09", "11_irongate.bmp"), "its own first");
+        assert_eq!(drawn_texture_path("BT09", "NULL"), None);
+    }
+
+    // A mark on BT09 (2026-12-28), at the stairs' railing: the map names the picture 11_irongate.bmp and the texture
+    // properties list it as 11_irongate.tga, so the black between the bars was drawn solid. Bullets went through already.
+    #[test]
+    fn bt09s_railing_is_clear_between_its_bars() {
+        let Some(share) = solid_share("BT09", "11_irongate.bmp") else { return };
+        assert!(share < 0.5, "{share} of it is solid");
     }
 
     // Marks on CL08 (2026-12-11), outside the terminal and the hangar: the face in the

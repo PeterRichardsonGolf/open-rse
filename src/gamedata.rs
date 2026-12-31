@@ -147,6 +147,35 @@ pub fn root() -> Option<PathBuf> {
     install().root.clone()
 }
 
+/// The mods of `mods` that both sides of a network game need, in order; `roots`: their folders, the first
+/// `mods.len()` of the folders searched. A mod whose ModsContents.txt MULTIPLAYER line says SERVER-SIDE or
+/// CLIENT-SIDE is one side's own, any case; any other, or no such line, is needed by both
+pub fn shared_mods(mods: &[String], roots: &[PathBuf]) -> Vec<String> {
+    let one_side = |dir: &PathBuf| {
+        let text = resolve_here(&dir.join("ModsContents.txt")).and_then(|f| std::fs::read(f).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let kind = text.and_then(|t| contents_field(&t, "MULTIPLAYER"));
+        kind.is_some_and(|k| k.eq_ignore_ascii_case("SERVER-SIDE") || k.eq_ignore_ascii_case("CLIENT-SIDE"))
+    };
+    mods.iter().zip(roots).filter(|(_, dir)| !one_side(dir)).map(|(name, _)| name.clone()).collect()
+}
+
+/// A field of a ModsContents.txt: the quoted text after its key at the start of a line
+pub fn contents_field(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix(key).filter(|r| r.starts_with([' ', '\t']))?;
+        let rest = rest.trim();
+        let inner = rest.strip_prefix('"')?;
+        Some(inner.split('"').next().unwrap_or("").to_string()).filter(|v| !v.is_empty())
+    })
+}
+
+/// `shared_mods` of the game as it is read now
+pub fn network_mods() -> Vec<String> {
+    let view = install();
+    shared_mods(&view.mods, &view.roots)
+}
+
 /// The folders a data/ path is looked for in, the first first
 pub fn search_path() -> Vec<PathBuf> {
     install().roots.clone()
@@ -453,7 +482,7 @@ fn resolve_dirs(dirs: &[PathBuf], over: &Overlay, rel: &Path) -> Option<PathBuf>
     let alt = language_fonts(rel, over.language);
     let mut all: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
     if let Some(set) = &over.reticles {
-        all.insert(all.len().saturating_sub(1), set.dir.as_path());
+        all.insert(set_place(over, all.len()), set.dir.as_path());
     }
     let data = all.len().saturating_sub(1);
     all.iter().enumerate().find_map(|(i, dir)| {
@@ -482,9 +511,16 @@ struct Overlay {
     language: usize,
     // The chosen reticle set's data folder, which sits over data's own files and under every mod
     reticles: Option<Source>,
+    // The set is one the launcher made: it sits over the mods too, as it was made from the list they give
+    ours: bool,
 }
 
-static OVERLAY: RwLock<Overlay> = RwLock::new(Overlay { language: 0, reticles: None });
+// Where the chosen set goes among `n` folders, the first searched first and data's own last
+fn set_place(over: &Overlay, n: usize) -> usize {
+    if over.ours { 0 } else { n.saturating_sub(1) }
+}
+
+static OVERLAY: RwLock<Overlay> = RwLock::new(Overlay { language: 0, reticles: None, ours: false });
 
 // Counts the changes to the choices, for what caches what it read (see changes)
 static CHANGES: AtomicU64 = AtomicU64::new(0);
@@ -525,9 +561,17 @@ pub fn language() -> usize {
 /// Reads the game with this reticle set of the install from now on (its name as `reticle_sets`
 /// gives it), or its own files with None
 pub fn set_reticle_set(name: Option<&str>) {
-    let source = name.and_then(|name| reticle_source_with(&sets_root(), our_sets_root().as_deref(), name));
-    OVERLAY.write().unwrap_or_else(|e| e.into_inner()).reticles = source;
+    let chosen = reticle_overlay(&root_or_here(), our_sets_root().as_deref(), name);
+    let mut over = OVERLAY.write().unwrap_or_else(|e| e.into_inner());
+    (over.reticles, over.ours) = (chosen.reticles, chosen.ours);
+    drop(over);
     CHANGES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The file of what the chosen set adds to its list (`reticle::Extras`): only a set the launcher made has any, so
+/// Stock and the sets of an install are drawn from their lists alone
+pub fn reticle_extras_file() -> Option<PathBuf> {
+    extras_of(&overlay())
 }
 
 /// How many times the language or the reticle set has been set: a reader that keeps what it read
@@ -615,7 +659,7 @@ pub fn reticle_choices() -> &'static [&'static str] {
     static KEPT: Mutex<Vec<&'static [&'static str]>> = Mutex::new(Vec::new());
     // Only a new install or set of mods can change the sets on offer, not the player's own choice
     *CHOICES.get_at(INSTALLS.load(Ordering::Relaxed), || {
-        let sets = reticle_sets_with(&sets_root(), our_sets_root().as_deref());
+        let sets = reticle_sets_with(&root_or_here(), our_sets_root().as_deref());
         let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(same) = kept.iter().find(|k| k.len() == sets.len() + 1 && k[1..].iter().zip(&sets).all(|(a, b)| a == b)) {
             return *same;
@@ -624,12 +668,6 @@ pub fn reticle_choices() -> &'static [&'static str] {
         kept.push(list);
         list
     })
-}
-
-// Where the `rets` folder is looked for: the chosen install, or the current folder when the
-// game's data is there (see find_install)
-fn sets_root() -> PathBuf {
-    root().unwrap_or_default()
 }
 
 // A reticle set's data folder as a source, when the install has the set
@@ -665,39 +703,77 @@ pub fn set_mods_config_for_test(dir: PathBuf) {
     TEST_MODS_CONFIG.with(|c| *c.borrow_mut() = Some(dir));
 }
 
-/// The engine's user data folder: `rogue-reborn` under `$XDG_DATA_HOME`, or `~/.local/share`
+/// The engine's user data folder: `rogue-reborn` under `$XDG_DATA_HOME`, or `~/.local/share`, or (on Windows, whose
+/// desktop sets no `HOME`) `%LOCALAPPDATA%`
 /// (results, sessions and the launcher's files live there)
 pub fn user_data_dir_for(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(base) = crate::portable::base(&var, "XDG_DATA_HOME", "data") {
+        return Some(base.join("rogue-reborn"));
+    }
     let dir = |name: &str| var(name).map(PathBuf::from).filter(|d| d.is_absolute());
-    let base = match dir("XDG_DATA_HOME") {
-        Some(d) => d,
-        None => dir("HOME")?.join(".local").join("share"),
-    };
+    let base = dir("XDG_DATA_HOME").or_else(|| dir("HOME").map(|h| h.join(".local").join("share"))).or_else(|| dir("LOCALAPPDATA"))?;
     Some(base.join("rogue-reborn"))
 }
 
+/// The end of the name of a set the launcher makes, as the setting has it ("Kenney (launcher)"): such a name is looked for
+/// in the launcher's own folder only, so no set of the install's stands in for it
+pub const OUR_SET_MARK: &str = " (launcher)";
+
+/// The setting's name of the launcher's set `set` ("Kenney")
+pub fn our_set_name(set: &str) -> String {
+    format!("{set}{OUR_SET_MARK}")
+}
+
+/// The launcher's set a setting's name is, without its mark; None for any other set
+pub fn our_set(name: &str) -> Option<&str> {
+    name.strip_suffix(OUR_SET_MARK).filter(|s| !s.is_empty())
+}
+
+/// The folder the launcher's sets for the install in `install` are in, laid out as an install, under our data folder
+/// `data`: one for each install, as a set is made from the install's own list of sights
+pub fn our_sets_for(data: &Path, install: &Path) -> PathBuf {
+    data.join("crosshairs").join(crate::datapath::install_key(install))
+}
+
 /// The install's reticle sets and then those of `extra` (laid out as an install), a name in both
-/// listed once (the install's)
+/// listed once (the install's), and last the launcher's for this install, each by its marked name (`our_set_name`)
 pub fn reticle_sets_with(root: &Path, extra: Option<&Path>) -> Vec<String> {
     let mut names = reticle_sets(root);
+    names.retain(|n| our_set(n).is_none());
     for name in extra.map(reticle_sets).unwrap_or_default() {
         if !names.iter().any(|n| same_name(n, &name)) {
             names.push(name);
         }
     }
+    names.extend(extra.map(|e| reticle_sets(&our_sets_for(e, root))).unwrap_or_default().iter().map(|n| our_set_name(n)));
     names
 }
 
-/// A reticle set by name, from the install, else from the engine's data folder `extra`
+/// A reticle set by name: one with the launcher's mark from the launcher's folder for this install alone, any other from
+/// the install, else from the engine's data folder `extra`
 fn reticle_source_with(root: &Path, extra: Option<&Path>, name: &str) -> Option<Source> {
+    if let Some(ours) = our_set(name) {
+        return reticle_source(&our_sets_for(extra?, root), ours);
+    }
     reticle_source(root, name).or_else(|| extra.and_then(|o| reticle_source(o, name)))
+}
+
+// What the reticle setting `name` lays over the install in `root`, `data` being our data folder
+fn reticle_overlay(root: &Path, data: Option<&Path>, name: Option<&str>) -> Overlay {
+    let reticles = name.and_then(|name| reticle_source_with(root, data, name));
+    Overlay { language: 0, ours: reticles.is_some() && name.and_then(our_set).is_some(), reticles }
+}
+
+// The extras file of the set chosen, one the launcher made
+fn extras_of(over: &Overlay) -> Option<PathBuf> {
+    over.reticles.as_ref().filter(|_| over.ours).and_then(|set| resolve_here(&set.dir.join(crate::reticle::EXTRAS_FILE)))
 }
 
 // The sources with the reticle set among them: over data (the last), under the mods
 fn layers<'a>(sources: &'a [Source], over: &'a Overlay) -> Vec<&'a Source> {
     let mut all: Vec<&Source> = sources.iter().collect();
     if let Some(set) = &over.reticles {
-        all.insert(all.len().saturating_sub(1), set);
+        all.insert(set_place(over, all.len()), set);
     }
     all
 }
@@ -762,6 +838,13 @@ pub fn list_every(dir: impl AsRef<Path>) -> Vec<PathBuf> {
     let files = list_in(&layers(&install().sources, &overlay()), dir, false);
     warn_if_slow(start, "listing", dir);
     files
+}
+
+/// As `list_every`, looking in these folders laid out like data/ (the first searched first) instead
+/// of the install's: for a reader to be tried on its own set of layers
+pub fn list_every_from(dirs: &[PathBuf], dir: impl AsRef<Path>) -> Vec<PathBuf> {
+    let sources = with_folders(dirs.to_vec());
+    list_in(&sources.iter().collect::<Vec<_>>(), dir.as_ref(), false)
 }
 
 fn list_in(sources: &[&Source], dir: &Path, hide_repeats: bool) -> Vec<PathBuf> {
@@ -1109,6 +1192,26 @@ pub fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(test)]
+mod network_mods_tests {
+    use super::*;
+
+    #[test]
+    fn a_mod_one_side_alone_needs_is_not_compared() {
+        let game = tempfile::tempdir().unwrap();
+        let kinds = [("Both", Some("Server-Client")), ("Served", Some("server-side")), ("Seen", Some("CLIENT-SIDE")), ("Silent", None)];
+        let (names, roots): (Vec<String>, Vec<PathBuf>) = kinds.iter().map(|(name, kind)| {
+            let dir = game.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(k) = kind {
+                std::fs::write(dir.join("modscontents.txt"), format!("NAME\t\"{name}\"\nMULTIPLAYER\t\t\"{k}\"\n")).unwrap();
+            }
+            (name.to_string(), dir)
+        }).unzip();
+        assert_eq!(shared_mods(&names, &roots), ["Both", "Silent"]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1126,6 +1229,20 @@ mod tests {
             }
         }
         Some(dir)
+    }
+
+    /// A program started from the Windows desktop has no HOME: plans, saves, sessions and marks still get a folder
+    #[test]
+    fn the_user_data_folder_is_found_with_no_home_as_on_windows() {
+        let root = std::env::temp_dir();
+        let at = |set: &[(&str, &str)]| {
+            let set: Vec<(String, std::ffi::OsString)> = set.iter().map(|(k, d)| (k.to_string(), root.join(d).into_os_string())).collect();
+            user_data_dir_for(|name| set.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+        };
+        assert_eq!(at(&[("LOCALAPPDATA", "local")]), Some(root.join("local").join("rogue-reborn")));
+        assert_eq!(at(&[("LOCALAPPDATA", "local"), ("HOME", "home")]), Some(root.join("home").join(".local").join("share").join("rogue-reborn")));
+        assert_eq!(at(&[("LOCALAPPDATA", "local"), ("XDG_DATA_HOME", "xdg")]), Some(root.join("xdg").join("rogue-reborn")));
+        assert_eq!(at(&[]), None);
     }
 
     #[test]
@@ -1657,7 +1774,7 @@ mod tests {
 
     // The overlay a language and a reticle set make, set the way the settings would
     fn chosen(root: &Path, language: usize, set: Option<&str>) -> Overlay {
-        Overlay { language, reticles: set.and_then(|name| reticle_source(root, name)) }
+        Overlay { language, reticles: set.and_then(|name| reticle_source(root, name)), ours: false }
     }
 
     fn read_over(root: &Path, over: &Overlay, path: &str) -> Option<String> {
@@ -1752,6 +1869,48 @@ mod tests {
         assert_eq!(std::fs::read_to_string(kenney.dir.join("kit/reticules.txt")).unwrap(), "kenney");
         assert!(reticle_source_with(root, Some(ours.path()), "Dot - Red").is_some());
         assert!(reticle_source_with(root, None, "Kenney").is_none());
+    }
+
+    // An install with a set called Kenney, and a mod with a list of its own, hid the crosshair the launcher made
+    #[test]
+    fn no_set_and_no_mod_of_the_install_hides_a_set_the_launcher_made() {
+        let dir = install(&[("data/kit/reticules.txt", "game"), ("data/texture/a.rsb", "game"), ("rets/Kenney/data/kit/reticules.txt", "theirs"),
+            ("rets/Kenney (launcher)/data/kit/reticules.txt", "theirs too"), ("mods/Gun Pack/kit/reticules.txt", "mod")]);
+        std::fs::write(dir.path().join("ModsSettings.txt"), "\"\\mods\\Gun Pack\"\n").unwrap();
+        let (root, data) = (dir.path(), tempfile::tempdir().unwrap());
+        let ours = our_sets_for(data.path(), root).join("rets/Kenney/data/kit");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::write(ours.join("reticules.txt"), "ours").unwrap();
+        // An older launcher's set, in the folder all installs shared
+        std::fs::create_dir_all(data.path().join("rets/Custom/data/kit")).unwrap();
+        std::fs::write(data.path().join("rets/Custom/data/kit/reticules.txt"), "old custom").unwrap();
+        assert_eq!(reticle_sets_with(root, Some(data.path())), ["Kenney", "Custom", "Kenney (launcher)"]);
+        let read = |name: &str| {
+            let over = reticle_overlay(root, Some(data.path()), Some(name));
+            let by_path = read_over(root, &over, "data/kit/reticules.txt");
+            let by_dirs = resolve_dirs(&sources_of(root), &over, Path::new("kit/reticules.txt")).map(|p| std::fs::read_to_string(p).unwrap());
+            assert_eq!(by_path, by_dirs, "{name}");
+            by_path.unwrap()
+        };
+        assert_eq!(read(&our_set_name("Kenney")), "ours");
+        assert_eq!((read("Kenney"), read("Custom")), ("mod".to_string(), "mod".to_string()), "the others stay under the mods");
+        std::fs::remove_file(root.join("ModsSettings.txt")).unwrap();
+        assert_eq!((read(&our_set_name("Kenney")), read("Kenney"), read("Custom")), ("ours".to_string(), "theirs".to_string(), "old custom".to_string()), "an old saved name still reads");
+        // Another install has none of it
+        let other = install(&[("data/kit/reticules.txt", "other")]);
+        assert_eq!(reticle_sets_with(other.path(), Some(data.path())), ["Custom"]);
+    }
+
+    #[test]
+    fn only_a_set_the_launcher_made_has_extras() {
+        let dir = install(&[("data/kit/reticules.txt", "game"), ("data/kit/reticules-rr.txt", "stray"), ("rets/Dot/data/kit/reticules-rr.txt", "theirs")]);
+        let (root, data) = (dir.path(), tempfile::tempdir().unwrap());
+        let ours = our_sets_for(data.path(), root).join("rets/Kenney/data/kit");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::write(ours.join("reticules-rr.txt"), "ours").unwrap();
+        let read = |name: Option<&str>| extras_of(&reticle_overlay(root, Some(data.path()), name)).map(|p| std::fs::read_to_string(p).unwrap());
+        assert_eq!(read(Some(&our_set_name("Kenney"))).as_deref(), Some("ours"));
+        assert_eq!((read(Some("Dot")), read(None)), (None, None));
     }
 
     #[test]

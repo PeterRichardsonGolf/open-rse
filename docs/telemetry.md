@@ -109,10 +109,17 @@ shooter came to fire it, so that "how did he see me" can be answered from the re
 ### `roster`: every actor, once a second of game time
 
 ```json
-{"t":0.27,"event":"roster","me":"p0","actors":[ {row}, {row}, ... ]}
+{"t":0.27,"event":"roster","full":true,"me":"p0","actors":[ {row}, {row}, ... ]}
+{"t":1.27,"event":"roster","me":"p0","actors":[{"id":"n4","pos":[26952,32767,33010]},{"id":"p2","pos":[24036,32668,31865],"target":null}],"gone":["n9"]}
 ```
 
-A row of a living actor:
+A `"full":true` event holds every row whole: the first one, one every 30 seconds of game time, and the
+first after the clock goes back (a restart). In the others a row holds `id`, `pos` and only the fields
+that changed since that actor's last row; a field that stopped applying is `null`; `gone` lists actors
+no longer there. To rebuild a full row, lay each event's fields over the actor's last ones. `live.json`,
+the F2 dump and logs from older builds have whole rows every time.
+
+A full row of a living actor:
 
 ```json
 {"id":"n4","kind":"terrorist","team":4,"side":"enemy","ai":"plan","state":"alive","pos":[26940,32767,32991],"room":102,"hp":100,
@@ -145,6 +152,9 @@ A dead actor's row is short: `id`, `kind`, `team`, `side`, `ai`, `state:"dead"`,
 These were there before and are still written: `member_death`, `first_contact`, `member_stuck`, `order`,
 `member_gap`, `team_step`, `lb_tap`, and `takeover`.
 
+- `death_view` is the view of a man who is down, played or watched, once as his fall begins and once as he lies:
+  `{"t":..,"event":"death_view","member":0,"motion":"thdu_1","room":310,"view":"first_person","by":"played","lies":false}`.
+  `motion` is the fall he plays, `room` the room the view is drawn from.
 - `takeover` is a team switch or a takeover: `{"t":..,"event":"takeover","from":0,"to":1,"why":"death","team":1}`.
   `why` is `death` (the player fell and the next living operative took over) or `switch` (the player
   chose to); `team` is the team the player is on afterwards. A switch to another team has `from` and `to`
@@ -169,6 +179,33 @@ These were there before and are still written: `member_death`, `first_contact`, 
   decided (`close`). A game played alone has none.
 - `mission_end`: `{"t":..,"event":"mission_end","outcome":"complete","seconds":1,"terrorists_left":0,"hostages_out":0,"hostages_dead":0,"failure":null}`;
   `outcome` is `complete` or `failed`, and `failure` is the string-table id of the condition that failed it.
+
+### Sounds, doors, repeats and marks
+
+```json
+{"t":12.40,"event":"sound","name":"data/sound/door_open.wav","by":"n4","state":"start","distance":812,"loop":false}
+{"t":12.55,"event":"sound","name":"data/sound/mp10.wav","by":"p2","state":"refused","why":"no free voice","distance":300,"loop":false,"count":6}
+{"t":13.02,"event":"door","name":"415_door04","by":"terrorist n4","action":"open","before":"shut"}
+{"t":14.10,"event":"repeating","what":"door","name":"300_door5","by":"terrorist n55","count":11}
+{"t":20.00,"event":"mark","stem":"debug/dump-1766300000"}
+{"t":20.02,"event":"mark_saved","stem":"debug/dump-1766300000","ok":["png","txt"],"failed":[]}
+```
+
+- `sound`: a sound's `state` is `start`, `stop` (a loop's end) or `refused`, with `why`: `out of reach`,
+  `no free voice`, `file missing`, `sound off` (or `voice taken` on a stop). `by` is `pN`, `nN`,
+  `object K`, `room`, `radio`, `menu`, `music` or `bullet`. `distance` is from the listener. Gunfire and
+  footsteps too far to hear are folded into one name, `out of reach gunfire and footsteps`.
+- `door`: a door was told to `open`, `close`, `stop`, `unlock` or `aim` (a turn to a chosen angle).
+  `by` is `player pN`, `operative pN`, `terrorist nN`, `hostage nN`, `plate NAME` (with `on`, who stands
+  on it) or `blast` (`blast pN` for a player's breach); `before` is `shut`, `open`, `opening` or `closing`.
+- The same `sound` or `door` line again within a second is one line with `count`; `t` is the first.
+- `repeating`: the same thing from the same source more than 10 times in 2 seconds, said once, and again
+  only after 5 quiet seconds. Gunfire and footsteps never raise it. `rrlab`'s campaign run watches doors
+  and the game's sound requests the same way and lists what repeated in each mission.
+- `mark`: a mark or an F2 dump was asked for; `stem` is the dump's file name without its ending. Two in
+  one second get `-2`, `-3`. `mark_saved` says which of its files were written and which failed. The
+  dump's `session:` line names the folder that holds `events.jsonl`, and its `sounds:` section the voices
+  playing and the sounds of the last 10 seconds.
 
 ## The F2 dump and `live.json`
 

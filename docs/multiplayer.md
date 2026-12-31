@@ -42,6 +42,48 @@ player who dies comes back after 3.7 seconds at the spawn point farthest from th
 ends the game. A dedicated server, `rrsrv --level citystreet_large --teams --rounds`, starts each
 round when everyone is ready. See [Lobby](#lobby-done) for the lobby.
 
+### Several players of one PC
+
+The players of one PC come as one party: each connects by itself with `--party N` (the same number
+for all of them) and `--place N` (its own place, from 0). A server refuses a second player for a
+place that is taken. In a team game a party stays together: a player whose party is in goes on its
+side, whatever they ask for. A party that plays alone may split into sides as its players like. A
+player who joins without a party is a party of one.
+
+A server can wait for a number of players before the game moves (`Server::wait_for`), so that the
+first ones in are not shot while the others still load. It waits for one player's longest loading
+time and then goes on with those who came. A recording starts where the game does.
+
+### Split screen
+
+Up to four players on one PC, one screen and one controller each, in a terrorist hunt. In the launcher:
+HOME, MULTIPLAYER, SPLIT SCREEN. The first player picks the mission, the plan and the gear; the others
+press A on the PLAYERS page and pick a team. By hand:
+
+```
+rr --couch --hunt cl01_tht --difficulty medium --terrorists 30 --plan FILE --seat 0=PAD --seat 1=PAD
+```
+
+`--seat TEAM=PAD` is one player: a team of the plan (0 to 3) and the controller's identity. The starter
+runs a hidden `rrsrv` (`--plan FILE --seats 0,1`) that listens on this PC only, and one `rr` for each
+player. Two players have the screen's upper and lower half, three and four a quarter each. Each window has
+its own copy of the settings, so nothing changed in it is kept.
+
+- **Start:** every man stands where the plan puts his team's leader, with the whole kit of the plan. The
+  game waits until everyone has loaded.
+- **Dying:** once the fall is over, the use button brings the man back at his start place, as often as he
+  likes.
+- **Pause:** Start opens the quick menu and stops the game for all; only the player who stopped it goes on
+  with it. A controller that is lost stops it too, until it is back. Should that player's window close, the
+  game goes on. In an ordinary network game nobody can stop the game.
+- **The end:** when the last terrorist is down, each window shows every player's results; A plays again
+  (the terrorists are placed anew), B goes back to the launcher. ABORT MISSION, MAIN MENU and EXIT in the
+  quick menu end the hunt for all.
+- **F2** on the keyboard marks the moment in every window; the pictures' names end in the player's number.
+
+For tests: `RR_SPLIT_SCREEN=WxH` sets the screen's size and `RR_SPLIT_ARGS` adds words to each window's
+command line (`{n}` is the player's number).
+
 ### Teams and rounds
 
 - `--teams` puts players on two sides, Blue and Gold, from a pair of the level's bases
@@ -49,8 +91,9 @@ round when everyone is ready. See [Lobby](#lobby-done) for the lobby.
   side. A player goes to the smaller side if theirs has more.
 - Friendly fire is on, as in competitive play. `--no-friendly-fire` turns it off.
 - Our additions to the original's rules start off: `--climb` (the use key pulls a player onto a
-  ledge), `--lean-move` (walking while leaning) and `--smoke-cloud` (a smoke grenade's cloud)
-  turn each on for everyone.
+  ledge), `--lean-move` (walking while leaning), `--smoke-cloud` (a smoke grenade's cloud) and
+  `--doors-stop-blasts` (a shut door shields those behind it from blasts and flashes) turn each
+  on for everyone.
 - `--rounds` plays in rounds with one life each: Team Survival with `--teams`, last one standing
   without. `--round-time SECONDS` sets the length (3 minutes by default, 0 for no limit).
 - `--name` on `rr` and `rrbot` asks for a name. Without one a player is "PLAYER n".
@@ -572,8 +615,10 @@ results screen (debrief), then the lobby again.
   base's next place, and a respawn, where allowed, is in their own base.
 - **Friendly fire** (`Setup::friendly_fire`, `rrsrv --no-friendly-fire`): on by default. Off,
   neither bullets nor grenades hurt one's own side; one's own grenade still hurts oneself.
-- **Additions** (`Setup::climb`, `lean_move`, `smoke_cloud`; `rrsrv --climb --lean-move
-  --smoke-cloud`): off by default, as the original has none of them. The setup carries them, so
+- **Additions** (`Setup::climb`, `lean_move`, `smoke_cloud`, `doors_stop_blasts`; `rrsrv --climb
+  --lean-move --smoke-cloud --doors-stop-blasts`; `footsteps_heard`, `--footsteps-heard`, is the server's
+  alone and is not sent to clients, and so is
+  `leaf_concealment`, `--leaf-concealment`): off by default, as the original has none of them. The setup carries them, so
   every client predicts with the server's rules.
 - **The setup** carries the bases' starting places and each side's uniform, so every client,
   and a recording played back, has them. `rrsrv --teams` starts a team game, from
@@ -684,7 +729,7 @@ place, look and stance, and a dead player's input does nothing on the server.
 `rr --host` starts a Team Survival game and joins it as the host. It takes `--level` (or
 `--map` or `--demo`), `--port`, `--round-time`, `--base-pair`, `--seed`, `--no-friendly-fire`
 and `--max-players` (8 unless given), and passes them to an `rrsrv` it starts beside itself
-(`net::host`). The host's own `climb`, `lean_move` and `smoke_cloud` settings (its saved config,
+(`net::host`). The host's own `climb`, `lean_move`, `smoke_cloud`, `doors_stop_blasts` and `footsteps_heard` settings (its saved config,
 or `--exec` lines) go with them; changed during the game, they apply from the next game it hosts. `scripts/team-test.sh --host` does the same with seven bots.
 
 - **The screen** (`lobby.rs`) shows in the lobby and the countdown, in place of the level. It

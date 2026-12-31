@@ -19,6 +19,11 @@ const SLOT_WORDS: [&str; 5] = ["PRIMARY", "SECONDARY", "ITEM 1", "ITEM 2", "UNIF
 /// The UNIFORM slot's place among the five
 const UNIFORM: usize = 4;
 const SLOTS: [Slot; 5] = [Slot::Primary, Slot::Secondary, Slot::Item1, Slot::Item2, Slot::Uniform];
+/// The height of the primary's picture, and the width of the secondary's, in units
+const PRIMARY_WELL_H: f32 = 98.0;
+const SECONDARY_WELL_W: f32 = 115.0;
+/// Between the secondary's name, calibre line and segments, in units
+const AMMO_GAP: f32 = 6.0;
 /// How far a notch of scroll moves the tiles, in points
 const SCROLL_STEP: f32 = 30.0;
 
@@ -42,6 +47,43 @@ enum Give {
     KitTeam,
     KitRoster,
     SaveKit,
+    /// The ammunition lit, to the man's team and to every team
+    AmmoTeam,
+    AmmoRoster,
+}
+
+/// The ammunition segments of a weapon slot, on the screen; with too many to fit, a stepper's left arrow, word and
+/// right arrow
+pub(super) struct AmmoRow {
+    pub size: u32,
+    pub boxes: Vec<Rect>,
+    pub stepper: bool,
+}
+
+/// The segments' height, and what a segment has at least and at its sides, in units
+const AMMO_H: f32 = 28.0;
+const AMMO_LEAST: f32 = 56.0;
+const AMMO_SIDE: f32 = 12.0;
+const AMMO_SIDE_SMALL: f32 = 6.0;
+
+/// The segments from `at` in `room`: the words `wide` (their widths at 12), else smaller and closer as `narrow`, else
+/// the stepper
+pub(super) fn ammo_row(at: Pos2, room: f32, u: f32, wide: &[f32], narrow: &[f32]) -> AmmoRow {
+    let h = AMMO_H * u;
+    for (size, words, side, least) in [(12, wide, AMMO_SIDE, AMMO_LEAST), (10, narrow, AMMO_SIDE_SMALL, 0.0)] {
+        let widths: Vec<f32> = words.iter().map(|w| (w + 2.0 * side * u).max(least * u)).collect();
+        if widths.iter().sum::<f32>() <= room {
+            let mut x = at.x;
+            let boxes = widths.iter().map(|&w| {
+                let r = Rect::from_min_size(Pos2::new(x, at.y), egui::vec2(w, h));
+                x += w;
+                r
+            }).collect();
+            return AmmoRow { size, boxes, stepper: false };
+        }
+    }
+    let part = |x: f32, w: f32| Rect::from_min_size(Pos2::new(x, at.y), egui::vec2(w, h));
+    AmmoRow { size: 10, boxes: vec![part(at.x, h), part(at.x + h, room - 2.0 * h), part(at.x + room - h, h)], stepper: true }
 }
 
 impl OpsGear {
@@ -99,10 +141,61 @@ impl OpsGear {
 
     /// What the picker has now, which decides where the focus can go
     pub(super) fn gear_shape(&self, tile_count: usize) -> GearShape {
+        let kinds = [self.kinds_of(0), self.kinds_of(1)];
+        let kind_now = std::array::from_fn(|s| self.plan.members.get(self.member).and_then(|m| gear_model::kind_of(m, s, &kinds[s])).unwrap_or(0));
+        let kinds = [kinds[0].len(), kinds[1].len()];
         match self.slot_now() {
-            slot @ (0 | 1) => GearShape { tabs: true, tab_count: 1 + gear_model::class_tabs(&self.entries[slot]).len(), tile_count, cols: TILE_COLS, chips: 4, buttons: self.cmp_row_acts().len(), auto_kit: self.auto_kit },
-            UNIFORM => GearShape { tabs: true, tab_count: self.uniform_tabs().len(), tile_count, cols: lay::UNI_COLS, chips: 3, buttons: self.cmp_row_acts().len(), auto_kit: self.auto_kit },
-            _ => GearShape { tabs: false, tab_count: 0, tile_count, cols: TILE_COLS, chips: 1, buttons: self.cmp_row_acts().len(), auto_kit: self.auto_kit },
+            slot @ (0 | 1) => GearShape { tabs: true, tab_count: 1 + gear_model::class_tabs(&self.entries[slot]).len(), tile_count, cols: TILE_COLS, chips: 4, buttons: self.cmp_row_acts().len(), auto_kit: self.auto_kit, kinds, kind_now },
+            UNIFORM => GearShape { tabs: true, tab_count: self.uniform_tabs().len(), tile_count, cols: lay::UNI_COLS, chips: 3, buttons: self.cmp_row_acts().len(), auto_kit: self.auto_kit, kinds, kind_now },
+            _ => GearShape { tabs: false, tab_count: 0, tile_count, cols: TILE_COLS, chips: 1, buttons: self.cmp_row_acts().len(), auto_kit: self.auto_kit, kinds, kind_now },
+        }
+    }
+
+    /// The kinds of ammunition the man's weapon in `slot` takes; none for an item's slot
+    pub(super) fn kinds_of(&self, slot: usize) -> Vec<gear_model::Kind> {
+        self.plan.members.get(self.member).map(|m| gear_model::kinds(m, slot, &self.cat, &self.tables)).unwrap_or_default()
+    }
+
+    /// Chooses kind `k` of his weapon in `slot`
+    pub(super) fn choose_kind(&mut self, slot: usize, k: usize) {
+        let kinds = self.kinds_of(slot);
+        let Some(kind) = kinds.get(k) else { return };
+        let m = self.member;
+        if gear_model::set_kind(&mut self.plan.members[m], slot, k, &self.cat, &self.tables) {
+            let weapon = self.slot_item_name(slot, &gear_model::file_of(&self.plan.members[m], slot));
+            self.note = Some(format!("{} in the {weapon}", kind.word));
+        }
+    }
+
+    /// The kind after (`by` 1) or before (-1) the one he carries, round at the ends
+    fn turn_kind(&mut self, slot: usize, by: i32) {
+        let kinds = self.kinds_of(slot);
+        let n = kinds.len() as i32;
+        if n < 2 {
+            return;
+        }
+        let k = match gear_model::kind_of(&self.plan.members[self.member], slot, &kinds) {
+            Some(k) => (k as i32 + by).rem_euclid(n),
+            None if by > 0 => 0,
+            None => n - 1,
+        };
+        self.choose_kind(slot, k as usize);
+    }
+
+    /// Each man's kind of ammunition in `slot`, by its word, as it is before a change of weapon
+    fn kind_words(&self, slot: usize) -> Vec<Option<String>> {
+        self.plan.members.iter().map(|m| gear_model::word_of(m, slot, &self.cat, &self.tables)).collect()
+    }
+
+    /// With the option on, the men `men` names take again the kind they had (`words`) where the weapon has it
+    fn keep_kinds(&mut self, men: &[usize], slot: usize, words: &[Option<String>]) {
+        if !self.keep_ammo {
+            return;
+        }
+        for &k in men {
+            if let (Some(m), Some(Some(w))) = (self.plan.members.get_mut(k), words.get(k)) {
+                gear_model::set_kind_word(m, slot, w, &self.cat, &self.tables);
+            }
         }
     }
 
@@ -352,13 +445,22 @@ impl OpsGear {
         if slot == UNIFORM { uniform_key(&t.label) } else { tile_key(slot, &t.file) }
     }
 
-    /// Gives what tile `t` holds to the others of the man's team (`all`: of every team), slot for slot
+    /// Gives what tile `t` holds to the man's team (`all`: every team), slot for slot. A tile he has not in that slot
+    /// is his too; one he has goes to the others only, as he carries it
     fn give_tile(&mut self, t: &Tile, all: bool) {
         let slot = self.slot_now();
         let me = self.member;
-        let Some(team) = self.plan.members.get(me).map(|m| m.team) else { return };
-        let to: Vec<usize> = (0..self.plan.members.len()).filter(|k| *k != me && (all || self.plan.members[*k].team == team)).collect();
-        let g = gear_model::give_file(&mut self.plan.members, &to, slot, &t.file, &self.cat);
+        let Some(mine) = self.plan.members.get(me).map(|m| m.team) else { return };
+        let team = (!all).then_some(mine);
+        let g = if gear_model::file_of(&self.plan.members[me], slot).eq_ignore_ascii_case(&t.file) {
+            gear_model::give_checked(&mut self.plan.members, me, team, Part::SLOTS[slot], &self.cat)
+        } else {
+            let to: Vec<usize> = (0..self.plan.members.len()).filter(|k| team.is_none_or(|t| self.plan.members[*k].team == t)).collect();
+            let words = self.kind_words(slot);
+            let g = gear_model::give_file(&mut self.plan.members, &to, slot, &t.file, &self.cat);
+            self.keep_kinds(&g.to, slot, &words);
+            g
+        };
         if let Some(n) = self.given_note(&t.label, &g) {
             self.note = Some(n);
         }
@@ -370,7 +472,18 @@ impl OpsGear {
         let root = self.kit_root();
         let used = |n: usize| root.as_ref().is_some_and(|r| super::kit_io::is_used(r, n));
         let names: [String; lay::TEAMS] = std::array::from_fn(|t| self.team_word(t));
-        dnd::gear_rule(p, t, &self.plan, &takes, &used, &SLOT_WORDS, &names)
+        // Why man `m`'s weapon in `slot` cannot take the ammunition `word`
+        let refusal = |m: usize, slot: usize, word: &str| {
+            let man = self.plan.members.get(m)?;
+            let kinds = gear_model::kinds(man, slot, &self.cat, &self.tables);
+            let name = Self::surname(&man.name);
+            if kinds.is_empty() {
+                return Some(format!("{name} has no {} weapon", SLOT_WORDS[slot].to_ascii_lowercase()));
+            }
+            let takes = kinds.iter().any(|k| k.word.eq_ignore_ascii_case(word));
+            (!takes).then(|| format!("{name}'s {} does not take {word}", self.slot_item_name(slot, &gear_model::file_of(man, slot))))
+        };
+        dnd::gear_rule(p, t, &self.plan, &takes, &used, &SLOT_WORDS, &names, &refusal)
     }
 
     /// A drop of one of GEAR's payloads on `t`: done, or why not in the note
@@ -395,16 +508,35 @@ impl OpsGear {
             dnd::Effect::Equip { slot, file } => {
                 let rows = [Choice { file: file.clone(), ..Choice::default() }];
                 let m = self.member;
+                let words = self.kind_words(slot);
                 kit_page::assign(&mut self.plan.members[m], &self.cat, SLOTS[slot], 0, &rows);
+                self.keep_kinds(&[m], slot, &words);
                 self.note = Some(format!("{} equipped", self.slot_item_name(slot, &file)));
                 self.synced = None;
             }
             dnd::Effect::Give { men, slot, file } => {
-                let g = gear_model::give_file(&mut self.plan.members, &men, slot, &file, &self.cat);
+                // What the man kitted has himself goes as he carries it, with his magazines and ammunition
+                let me = self.member;
+                let g = if me < len && gear_model::file_of(&self.plan.members[me], slot).eq_ignore_ascii_case(&file) {
+                    gear_model::give_part(&mut self.plan.members, me, &men, Part::SLOTS[slot], &self.cat)
+                } else {
+                    let words = self.kind_words(slot);
+                    let g = gear_model::give_file(&mut self.plan.members, &men, slot, &file, &self.cat);
+                    self.keep_kinds(&g.to, slot, &words);
+                    g
+                };
                 let what = self.slot_item_name(slot, &file);
                 if let Some(n) = self.given_note(&what, &g) {
                     self.note = Some(n);
                 }
+            }
+            dnd::Effect::Kind { men, of, team, slot, word } => {
+                let got = gear_model::give_kind(&mut self.plan.members, &men, slot, &word, &self.cat, &self.tables);
+                let whom = match team {
+                    Some(t) => format!("{} of {of} in {}", got.len(), self.team_word(t)),
+                    None => got.first().map(|&k| Self::surname(&self.plan.members[k].name)).unwrap_or_default(),
+                };
+                self.note = Some(format!("{word} to {whom}"));
             }
             dnd::Effect::LoadKit { kit, men } => {
                 let word = super::ops_gear::kit_slot_label(kit);
@@ -452,7 +584,7 @@ impl OpsGear {
         // The loadout slots that take it: a thin outline; the one under the pointer: the slot being dropped on
         for (i, r) in lay::gear(size).slots.iter().enumerate() {
             let t = dnd::Target::Slot(i);
-            let carried = matches!(p, dnd::Payload::Slot { slot, .. } if *slot == i);
+            let carried = matches!(p, dnd::Payload::Slot { slot, .. } | dnd::Payload::Kind { slot, .. } if *slot == i);
             if target == Some(t) || carried {
                 fg.p.rect_stroke(fg.rect(r), DRAG_RADIUS * u, egui::Stroke::new(DRAG_FROM_W * u, super::tokens::FOCUS), egui::StrokeKind::Inside);
             }
@@ -469,6 +601,13 @@ impl OpsGear {
             let r = fg.rect(&r).expand(DRAG_LIT_W * u);
             fg.p.rect_stroke(r, DRAG_RADIUS * u, egui::Stroke::new(DRAG_LIT_W * u, ACCENT), egui::StrokeKind::Inside);
         }
+        // A man or team the ammunition cannot go to
+        if let (Some(r), Some(dnd::Drop::No(why)), dnd::Payload::Kind { .. }) = (lit, answer, p) {
+            if !why.is_empty() {
+                fg.p.rect_stroke(fg.rect(&r).expand(DRAG_LIT_W * u), DRAG_RADIUS * u, egui::Stroke::new(DRAG_LIT_W * u, LINE), egui::StrokeKind::Inside);
+                fg.ctx.set_cursor_icon(CursorIcon::NotAllowed);
+            }
+        }
         // The ghost: the item's picture in a dark well, its corner under the pointer
         if let Some(at) = pos {
             let pic = match p {
@@ -480,6 +619,10 @@ impl OpsGear {
                         _ => &self.cat.uniforms,
                     };
                     kit_page::Catalogue::find(list, file).map(|i| i.picture.clone())
+                }
+                dnd::Payload::Kind { slot, word } => {
+                    let kind = self.kinds_of(*slot).into_iter().find(|k| k.word.eq_ignore_ascii_case(word));
+                    kind.and_then(|k| self.kind_picture(*slot, &k.name))
                 }
                 _ => None,
             };
@@ -519,8 +662,16 @@ impl OpsGear {
             dnd::Payload::Item { slot, file } | dnd::Payload::Slot { slot, file } => self.slot_item_name(*slot, file),
             dnd::Payload::Kit(n) => format!("Kit {}", super::ops_gear::kit_slot_label(*n)),
             dnd::Payload::Loadout(m) => self.plan.members.get(*m).map(|x| format!("{}'s kit", Self::surname(&x.name))).unwrap_or_default(),
+            dnd::Payload::Kind { word, .. } => word.clone(),
             _ => String::new(),
         }
+    }
+
+    /// The picture of the round of kind `name` of his weapon in `slot`
+    fn kind_picture(&self, slot: usize, name: &str) -> Option<String> {
+        let list = if slot == 0 { &self.cat.primary } else { &self.cat.secondary };
+        let file = self.plan.members.get(self.member).map(|m| gear_model::file_of(m, slot))?;
+        self.cat.ammo(kit_page::Catalogue::find(list, &file), name).map(|a| a.picture)
     }
 
     /// The drop box's two lines: what goes to whom, and what the other kind of target would do
@@ -530,6 +681,8 @@ impl OpsGear {
         match (e, target) {
             (dnd::Effect::Equip { .. }, _) => (format!("Drop: equip {what}"), String::new()),
             (dnd::Effect::CopyKit { to, .. }, _) => (format!("Drop: {what} to {}", name(*to)), String::new()),
+            (dnd::Effect::Kind { team: Some(t), .. }, _) => (format!("Drop: {what} to {}", self.team_word(*t)), "Every man who takes it".to_string()),
+            (dnd::Effect::Kind { men, .. }, Some(dnd::Target::Cell { team, .. })) => (format!("Drop: {what} to {}", men.first().map(|m| name(*m)).unwrap_or_default()), format!("On {}: the whole team", self.team_word(team))),
             (dnd::Effect::Give { .. } | dnd::Effect::LoadKit { .. }, Some(dnd::Target::Team(t))) => (format!("Drop: {what} to {}", self.team_word(t)), "Every man of the team".to_string()),
             (dnd::Effect::Give { men, .. } | dnd::Effect::LoadKit { men, .. }, Some(dnd::Target::Cell { team, .. })) => {
                 (format!("Drop: {what} to {}", men.first().map(|m| name(*m)).unwrap_or_default()), format!("On {}: the whole team", self.team_word(team)))
@@ -919,15 +1072,25 @@ impl OpsGear {
     pub(super) fn kit_lines(&self, n: usize) -> Option<Vec<(String, String)>> {
         let text = std::fs::read(self.kit_root()?.join(kit_page::user_kit_file(n))).ok()?;
         let w = kit_page::words(&String::from_utf8_lossy(&text));
-        let [uniform, primary, _, secondary, _, item1, item2] = w.get(..7)?.to_vec().try_into().ok()?;
+        let [uniform, primary, ammo, secondary, ammo2, item1, item2] = w.get(..7)?.to_vec().try_into().ok()?;
         let name = |list: &[kit_page::Item], file: &str| kit_page::Catalogue::find(list, file).map_or_else(|| file.to_string(), |i| self.tables.text(&i.token));
         Some(vec![
-            ("PRIMARY".to_string(), name(&self.cat.primary, &primary)),
-            ("SECONDARY".to_string(), name(&self.cat.secondary, &secondary)),
+            ("PRIMARY".to_string(), self.with_kind(0, name(&self.cat.primary, &primary), &primary, &ammo)),
+            ("SECONDARY".to_string(), self.with_kind(1, name(&self.cat.secondary, &secondary), &secondary, &ammo2)),
             ("ITEM 1".to_string(), name(&self.cat.special, &item1)),
             ("ITEM 2".to_string(), name(&self.cat.special, &item2)),
             ("UNIFORM".to_string(), name(&self.cat.uniforms, &uniform)),
         ])
+    }
+
+    /// A weapon's name with the kind of ammunition after it
+    fn with_kind(&self, slot: usize, name: String, file: &str, ammo: &str) -> String {
+        let mut man = crate::plan::Member { weapons: vec![String::new(); 2], ammo: vec![String::new(); 2], ..Default::default() };
+        (man.weapons[slot], man.ammo[slot]) = (file.to_string(), ammo.to_string());
+        match gear_model::word_of(&man, slot, &self.cat, &self.tables) {
+            Some(word) => format!("{name}  {word}"),
+            None => name,
+        }
     }
 
     /// Stars or unstars saved kit `n`
@@ -990,6 +1153,29 @@ impl OpsGear {
         }
     }
 
+    /// For a headless picture: the man kitted takes, when his primary has fewer than `kinds` kinds of ammunition, the
+    /// first of the list that has them; with three the ring goes to the third
+    pub(super) fn proof_ammo(&mut self, kinds: usize) {
+        if self.plan.members.is_empty() {
+            return;
+        }
+        // The secondary too, with a choice, so both slots show theirs
+        for (slot, kinds) in [(1, 2), (0, kinds)] {
+            self.gf.slot = slot;
+            if self.kinds_of(slot).len() < kinds {
+                if let Some(t) = self.entries[slot].iter().find(|e| e.ammo.len() >= kinds).and_then(|e| self.tile_for_file(slot, &e.item.file)) {
+                    self.equip(&t);
+                    self.note = None;
+                }
+            }
+        }
+        self.sync_tab();
+        if kinds > 2 {
+            self.gf.zone = GearZone::Ammo;
+            self.gf.ammo = 2;
+        }
+    }
+
     /// For a headless picture: the primary picker on ALL, the tile after his weapon lit, it and his weapon starred (not
     /// kept); `hover` a tile two on under a still pointer, else that tile's menu open
     pub(super) fn proof_gear_tiles(&mut self, hover: bool) {
@@ -1031,7 +1217,9 @@ impl OpsGear {
         let slot = self.slot_now();
         let rows = [Choice { file: tile.file.clone(), ..Choice::default() }];
         let m = self.member;
+        let words = self.kind_words(slot);
         kit_page::assign(&mut self.plan.members[m], &self.cat, SLOTS[slot], 0, &rows);
+        self.keep_kinds(&[m], slot, &words);
         self.note = Some(format!("{} equipped", tile.label));
     }
 
@@ -1062,6 +1250,13 @@ impl OpsGear {
         let all_n = gear_model::others_on_roster(&self.plan.members, self.member);
         let tw = team.map(|t| self.team_word(t)).unwrap_or_default();
         let mut v = Vec::new();
+        // With the ring on the ammunition, the kind lit can be given alone
+        if self.gf.zone == GearZone::Ammo {
+            if team.is_some() {
+                v.push(("This ammunition to the team".to_string(), Give::AmmoTeam));
+            }
+            v.push(("This ammunition to all teams".to_string(), Give::AmmoRoster));
+        }
         if team.is_some() {
             v.push((format!("{} {}: to {tw} team ({team_n} others)", SLOT_WORDS[slot], name.to_ascii_uppercase()), Give::SlotTeam));
         }
@@ -1084,6 +1279,19 @@ impl OpsGear {
             Give::SlotRoster => (gear_model::give_checked(&mut self.plan.members, m, None, part, &self.cat), item),
             Give::KitTeam => (gear_model::give_checked(&mut self.plan.members, m, Some(team), Part::All, &self.cat), "whole kit".to_string()),
             Give::KitRoster => (gear_model::give_checked(&mut self.plan.members, m, None, Part::All, &self.cat), "whole kit".to_string()),
+            Give::AmmoTeam | Give::AmmoRoster => {
+                self.give = None;
+                let Some(kind) = self.kinds_of(slot).into_iter().nth(self.gf.ammo) else { return };
+                let all = what == Give::AmmoRoster;
+                let men: Vec<usize> = (0..self.plan.members.len()).filter(|&k| all || self.plan.members[k].team == team).collect();
+                let got = gear_model::give_kind(&mut self.plan.members, &men, slot, &kind.word, &self.cat, &self.tables);
+                let whom = match (all, usize::try_from(team)) {
+                    (false, Ok(t)) => format!("in {}", self.team_word(t)),
+                    _ => "in all teams".to_string(),
+                };
+                self.note = Some(format!("{} to {} of {} {whom}", kind.word, got.len(), men.len()));
+                return;
+            }
             Give::SaveKit => {
                 self.give = None;
                 self.kits = Some(KitMenu { save: true, sel: self.kit_cursor, confirm: None });
@@ -1188,11 +1396,31 @@ impl OpsGear {
             self.sync_tab();
         }
         let slot = self.slot_now();
+        self.follow_ammo();
         let tiles = if have { self.tiles(slot) } else { Vec::new() };
         let shape = self.gear_shape(tiles.len());
         // A slot with fewer compare buttons keeps the ring on one it has
         self.gf.button = self.gf.button.min(shape.buttons.max(1) - 1);
         (have, tiles, shape)
+    }
+
+    /// The ring on a weapon's ammunition stays on the same man, slot and weapon; under another it goes to his kind, or
+    /// to the slot when there is no choice
+    fn follow_ammo(&mut self) {
+        if self.gf.zone != GearZone::Ammo {
+            self.ammo_at = None;
+            return;
+        }
+        let slot = self.slot_now();
+        let kinds = self.kinds_of(slot);
+        let Some(man) = self.plan.members.get(self.member) else { return };
+        let at = (self.member, slot, gear_model::file_of(man, slot));
+        if kinds.len() < 2 {
+            self.gf.zone = GearZone::Slots;
+        } else if self.ammo_at.as_ref().is_some_and(|a| *a != at) {
+            self.gf.ammo = gear_model::kind_of(man, slot, &kinds).unwrap_or(0);
+        }
+        self.ammo_at = Some(at);
     }
 
     fn gear_action(&mut self, a: Action, shape: GearShape, tiles: &[Tile]) -> Out {
@@ -1260,9 +1488,10 @@ impl OpsGear {
             Action::Move(d) => {
                 let before = (self.gf.zone, self.gf.slot);
                 self.gf.step(d, shape);
-                if self.gf.zone == GearZone::Slots && self.gf.slot != before.1 {
+                if matches!(self.gf.zone, GearZone::Slots | GearZone::Ammo) && self.gf.slot != before.1 {
                     self.sync_tab();
                 }
+                self.follow_ammo();
                 if self.gf.slot != before.1 {
                     self.pin = None;
                 }
@@ -1306,6 +1535,7 @@ impl OpsGear {
                     }
                 }
                 GearZone::Sort => self.filter_confirm(),
+                GearZone::Ammo => self.choose_kind(self.slot_now(), self.gf.ammo),
             },
             Action::Back => {
                 if self.gf.zone == GearZone::Slots {
@@ -1315,10 +1545,12 @@ impl OpsGear {
             }
             // A tap of X: the slot to his team; A held on a slot: the give menu (the whole kit, all teams, save)
             Action::X if have => self.apply_give(Give::SlotTeam),
-            Action::Menu if have && self.gf.zone == GearZone::Slots => self.give = Some(GiveMenu { sel: 0 }),
+            Action::Menu if have && matches!(self.gf.zone, GearZone::Slots | GearZone::Ammo) => self.give = Some(GiveMenu { sel: 0 }),
             // Hold X: what he has in the slot to every man of every team
             // The right stick across, A and D: the UNIFORM showcase turns a step
             Action::Turn(by) if self.slot_now() == UNIFORM => self.uni_angle = uniform::turn(self.uni_angle, by),
+            // On a weapon slot they step through its ammunition
+            Action::Turn(by) if have && self.slot_now() < 2 => self.turn_kind(self.slot_now(), by),
             Action::GiveAll if have => self.apply_give(Give::SlotRoster),
             // Hold A on a tile: its menu, at the tile
             Action::Menu if have && self.gf.zone == GearZone::Tiles && self.gf.tile < tiles.len() => self.open_tile_menu(self.gf.tile, Pos2::new(f32::NAN, f32::NAN)),
@@ -1349,6 +1581,8 @@ impl OpsGear {
             }
             Action::Start if self.can_play() => return Out::Play,
             Action::Start => self.note = Some(self.why_not_play()),
+            // With the ring on the compare, the description scrolls
+            Action::Scroll(v) if self.gf.zone == GearZone::Compare => self.desc_at.1 += v * SCROLL_STEP,
             Action::Scroll(v) => {
                 self.tile_scroll += v * SCROLL_STEP;
                 self.tile_follow = false;
@@ -1393,6 +1627,11 @@ impl OpsGear {
         if opened || sort_opened || self.drag.is_some() {
             acts.clear();
         }
+        let (rest, o) = self.watch_acts(&cx.ctx, acts);
+        acts = rest;
+        if o != Out::Stay {
+            out = o;
+        }
         // AUTO and its proposal's answers (A, X, B) come first while no menu holds the keys
         if !self.overlay_open() {
             let (rest, o) = self.auto_actions(std::mem::take(&mut acts));
@@ -1410,7 +1649,10 @@ impl OpsGear {
                 menu_acts.push(a);
                 continue;
             }
+            // Up with nothing above it on the page goes to the header's Watch toggle
+            let top = (a == Action::Move(focus::Dir::Up) && self.give_pick.is_none() && !self.overlay_open()).then_some(self.gf);
             let o = self.gear_action(a, shape, &tiles);
+            self.watch_ring |= top == Some(self.gf);
             if o != Out::Stay {
                 out = o;
             }
@@ -1450,7 +1692,7 @@ impl OpsGear {
         let spent = self.drag_spent;
         let clicked = clicked.filter(|_| !spent);
         self.strip_auto(clicked);
-        self.drag_frame(cx, size);
+        self.drag_frame(cx, size, Page::Gear);
         if let Some(StripOut::Cell(t, p)) = clicked {
             self.gf.zone = GearZone::Bar;
             self.gf.cell = focus::cell_at(t, p, self.team_size);
@@ -1553,20 +1795,30 @@ impl OpsGear {
                 cx.p.rect_stroke(r, 0.0, egui::Stroke::new(2.0 * u, ACCENT), egui::StrokeKind::Inside);
             }
             self.say(cx, 10, Pos2::new(r.left() + 10.0 * u, r.top() + 8.0 * u), Align::Min, SLOT_WORDS[i], DIM);
-            let (name, picture, l1, l2) = match i {
+            let kinds = self.kinds_of(i);
+            let lit = gear_model::kind_of(&m, i, &kinds);
+            let (name, picture) = slots.face(i);
+            let (l1, l2) = match i {
                 0 | 1 => {
                     let w = if i == 0 { &slots.primary } else { &slots.secondary };
                     let mags = w.magazines.split_once('x').map(|(n, r)| format!("{n} MAGS x {r}")).unwrap_or_default();
-                    (w.name.to_ascii_uppercase(), w.picture.clone(), w.ammo.clone(), mags)
+                    // With a choice below, the line holds the calibre alone; a kind the weapon does not take shows whole
+                    let line = match lit.filter(|_| kinds.len() > 1) {
+                        Some(k) => kinds[k].calibre.clone(),
+                        None => w.ammo.clone(),
+                    };
+                    (line, mags)
                 }
                 2 | 3 => {
                     let it = &slots.items[i - 2];
-                    (it.name.to_ascii_uppercase(), it.picture.clone(), if it.count.is_empty() { String::new() } else { format!("x {}", it.count) }, String::new())
+                    (if it.count.is_empty() { String::new() } else { format!("x {}", it.count) }, String::new())
                 }
-                _ => (slots.uniform.name.to_ascii_uppercase(), slots.uniform.picture.clone(), String::new(), String::new()),
+                _ => (String::new(), String::new()),
             };
-            let well_w = match i { 0 => 239.0, 1 => 115.0, _ => 112.0 } * u;
-            let well = Rect::from_min_size(Pos2::new(r.left() + 10.0 * u, r.top() + 22.0 * u), egui::vec2(well_w, r.height() - 30.0 * u));
+            let well_w = match i { 0 => 239.0, 1 => SECONDARY_WELL_W, _ => 112.0 } * u;
+            // The primary's picture keeps its height; the segments have the slot's foot
+            let well_h = if i == 0 { PRIMARY_WELL_H * u } else { r.height() - 30.0 * u };
+            let well = Rect::from_min_size(Pos2::new(r.left() + 10.0 * u, r.top() + 22.0 * u), egui::vec2(well_w, well_h));
             // The weapons' and items' pictures sit on the panel, their black made clear; the uniform keeps its black well
             let tex = if i < UNIFORM {
                 picture.and_then(|p| self.tex_clear(&cx.ctx, &p))
@@ -1577,19 +1829,19 @@ impl OpsGear {
             if let Some(t) = tex {
                 self.picture_in(cx, &t, well, 0.0_f32.max(if i < 2 { u } else { 0.0 }));
             }
+            let row = (kinds.len() > 1).then(|| self.ammo_boxes(cx, l, i, &kinds));
             if i == 0 {
-                // PRIMARY: its words at the slot's right, over its big picture
+                // PRIMARY: the name on the label's line, at the slot's right, with all the room right of the label
                 let tx = r.right() - 12.0 * u;
-                let room = tx - well.right() - 12.0 * u;
-                let name = lay::fit(&name, room, |t| self.text_w(cx, 16, t));
-                let ny = r.top() + 28.0 * u;
+                let name = lay::fit(&name, tx - r.left() - 22.0 * u - self.text_w(cx, 10, SLOT_WORDS[i]), |t| self.text_w(cx, 16, t));
+                let ny = r.top() + 6.0 * u;
                 self.say(cx, 16, Pos2::new(tx, ny), Align::Max, &name, TEXT);
-                if !l1.is_empty() {
-                    let l1 = lay::fit(&l1, room, |t| self.text_w(cx, 10, t));
-                    self.say(cx, 10, Pos2::new(tx, ny + 26.0 * u), Align::Max, &l1, DIM);
-                }
-                if !l2.is_empty() {
-                    self.say(cx, 10, Pos2::new(tx, ny + 42.0 * u), Align::Max, &l2, DIM);
+                let room = tx - well.right() - 12.0 * u;
+                let mut y = ny + 26.0 * u;
+                for line in [l1, l2].into_iter().filter(|t| !t.is_empty()) {
+                    let line = lay::fit(&line, room, |t| self.text_w(cx, 10, t));
+                    self.say(cx, 10, Pos2::new(tx, y), Align::Max, &line, DIM);
+                    y += 16.0 * u;
                 }
             } else {
                 // The other slots: the name beside the picture, its ammunition and magazines (or count) on one line under
@@ -1599,8 +1851,11 @@ impl OpsGear {
                 let name = lay::fit(&name, room, |t| self.text_w(cx, 16, t));
                 let sub = [l1, l2].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("   ");
                 let (nh, sh) = (self.face.height(&cx.ctx, 16, u), self.face.height(&cx.ctx, 10, u));
-                let gap = 8.0 * u;
-                let block = if sub.is_empty() { nh } else { nh + gap + sh };
+                let gap = if row.is_some() { AMMO_GAP * u } else { 8.0 * u };
+                let mut block = if sub.is_empty() { nh } else { nh + gap + sh };
+                if row.is_some() {
+                    block += gap + AMMO_H * u;
+                }
                 let ny = r.center().y - block / 2.0;
                 self.say(cx, 16, Pos2::new(tx, ny), Align::Min, &name, TEXT);
                 if !sub.is_empty() {
@@ -1611,10 +1866,19 @@ impl OpsGear {
             let resp = ui.interact(r, egui::Id::new(("slot", i)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
             // A slot dragged onto a face or a team name gives what it holds
             self.gear_drag_start(&resp, dnd::Payload::Slot { slot: i, file: gear_model::file_of(&m, i) });
+            // The segments lie over the slot: a click or a drag on one is its own
+            if let Some(row) = &row {
+                self.draw_ammo(ui, cx, i, &kinds, lit, row);
+            }
             if resp.secondary_clicked() {
                 self.right_click_slot(i);
             }
             if resp.clicked() {
+                self.gf.slot = i;
+                self.gf.zone = GearZone::Slots;
+                self.sync_tab();
+            }
+            if crate::launcher::mouse::adopts(ui.ctx(), r) && !self.overlay_open() {
                 self.gf.slot = i;
                 self.gf.zone = GearZone::Slots;
                 self.sync_tab();
@@ -1800,6 +2064,10 @@ impl OpsGear {
                 widgets::star(&self.ink(&gcx), star, UNI_STAR_R, fav);
             }
             let on_star = pointer.is_some_and(|p| Rect::from_center_size(star, egui::vec2(UNI_STAR_HIT * u, UNI_STAR_HIT * u)).contains(p));
+            if crate::launcher::mouse::adopts(ui.ctx(), hit) && !self.overlay_open() {
+                self.gf.tile = n;
+                self.gf.zone = GearZone::Tiles;
+            }
             if resp.clicked() {
                 self.gf.tile = n;
                 self.gf.zone = GearZone::Tiles;
@@ -1857,12 +2125,18 @@ impl OpsGear {
     /// A picture of the game's on the panel, its black ground made clear, cut to what is not that ground, centred in
     /// `area` and no larger than `most` points a pixel
     fn draw_clear(&mut self, cx: &Cx, picture: &str, area: Rect, most: f32) {
+        self.cut_picture(cx, picture, false, area, most, Color32::WHITE);
+    }
+
+    /// The same in `tint`, at the area's left edge when `left`
+    pub(super) fn cut_picture(&mut self, cx: &Cx, picture: &str, left: bool, area: Rect, most: f32, tint: Color32) {
         let Some(tex) = self.tex_clear(&cx.ctx, picture) else { return };
         let Some(&(b, w, h)) = self.figures.get(&picture.to_ascii_lowercase()) else { return };
         let r = uniform::fit_in(b, [area.left(), area.top(), area.width(), area.height()], most);
+        let x = if left { area.left() } else { r[0] };
         let (w, h) = (w.max(1) as f32, h.max(1) as f32);
         let uv = Rect::from_min_max(Pos2::new(b[0] as f32 / w, b[1] as f32 / h), Pos2::new(b[2] as f32 / w, b[3] as f32 / h));
-        cx.p.image(tex.id(), Rect::from_min_size(Pos2::new(r[0], r[1]), egui::vec2(r[2], r[3])), uv, Color32::WHITE);
+        cx.p.image(tex.id(), Rect::from_min_size(Pos2::new(x, r[1]), egui::vec2(r[2], r[3])), uv, tint);
     }
 
     /// The open tile menu: drawn at its place (at the tile for the pad), `acts` the frame's, its own while it is open
@@ -1893,6 +2167,154 @@ impl OpsGear {
         }
     }
 
+    /// Where the ammunition of the weapon in `slot` (0, 1) is chosen
+    pub(super) fn ammo_boxes(&self, cx: &Cx, l: &lay::Gear, slot: usize, kinds: &[gear_model::Kind]) -> AmmoRow {
+        let u = l.shared.u;
+        let r = cx.rect(&l.slots[slot]);
+        let (at, room) = if slot == 0 {
+            (Pos2::new(r.left() + 10.0 * u, r.bottom() - (8.0 + AMMO_H) * u), r.width() - 20.0 * u)
+        } else {
+            // Beside the picture, under the name and the calibre's line, the three centred in the slot
+            let tx = r.left() + (10.0 + SECONDARY_WELL_W + 12.0) * u;
+            let (nh, sh) = (self.face.height(&cx.ctx, 16, u), self.face.height(&cx.ctx, 10, u));
+            let block = nh + sh + (2.0 * AMMO_GAP + AMMO_H) * u;
+            (Pos2::new(tx, r.center().y + block / 2.0 - AMMO_H * u), r.right() - 12.0 * u - tx)
+        };
+        let widths = |size| kinds.iter().map(|k| self.text_w(cx, size, &k.word)).collect::<Vec<_>>();
+        ammo_row(at, room, u, &widths(12), &widths(10))
+    }
+
+    /// The segments, or the stepper, of a weapon slot: `lit` the kind he carries
+    fn draw_ammo(&mut self, ui: &egui::Ui, cx: &Cx, slot: usize, kinds: &[gear_model::Kind], lit: Option<usize>, row: &AmmoRow) {
+        let u = cx.u;
+        let Some(track) = row.boxes.iter().copied().reduce(Rect::union) else { return };
+        cx.p.rect_filled(track, super::tokens::RADIUS * u, BG);
+        cx.p.rect_stroke(track, super::tokens::RADIUS * u, egui::Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        let ringed = (self.gf.zone == GearZone::Ammo && self.gf.slot == slot && !self.overlay_open()).then_some(self.gf.ammo);
+        // The round's picture is loaded for the drag to carry
+        for k in kinds {
+            if let Some(p) = self.kind_picture(slot, &k.name) {
+                self.tex_clear(&cx.ctx, &p);
+            }
+        }
+        for (b, &r) in row.boxes.iter().enumerate() {
+            // The stepper's middle is the kind he carries; its arrows step
+            let kind = if row.stepper { lit.filter(|_| b == 1) } else { Some(b) };
+            let step = row.stepper && b != 1;
+            let resp = ui.interact(r, egui::Id::new(("ammo", slot, b)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+            if !row.stepper && lit == Some(b) {
+                cx.p.rect_filled(r, super::tokens::RADIUS * u, RAISED);
+                cx.p.rect_filled(Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 3.0 * u), r.max), 0.0, ACCENT);
+            }
+            if resp.hovered() {
+                cx.p.rect_stroke(r, super::tokens::RADIUS * u, egui::Stroke::new(1.0, super::tokens::HOVER), egui::StrokeKind::Inside);
+            }
+            let (word, colour) = if step {
+                (if b == 0 { "<" } else { ">" }.to_string(), TEXT)
+            } else if row.stepper {
+                let at = format!("  {} / {}", lit.map_or("-".to_string(), |k| (k + 1).to_string()), kinds.len());
+                let name = lit.map_or("-", |k| kinds[k].word.as_str());
+                let name = lay::fit(name, r.width() - self.text_w(cx, row.size, &at), |t| self.text_w(cx, row.size, t));
+                (name + &at, TEXT)
+            } else {
+                (kinds[b].word.clone(), if lit == Some(b) { TEXT } else { DIM })
+            };
+            self.say_in(cx, row.size, r, Align::Center, 0.0, &word, colour);
+            if let Some(k) = kind {
+                self.gear_drag_start(&resp, dnd::Payload::Kind { slot, word: kinds[k].word.clone() });
+            }
+            if resp.secondary_clicked() {
+                self.right_click_slot(slot);
+            }
+            if resp.clicked() && !self.overlay_open() {
+                if self.gf.slot != slot {
+                    self.gf.slot = slot;
+                    self.sync_tab();
+                }
+                match kind {
+                    Some(k) if !row.stepper => self.choose_kind(slot, k),
+                    _ if step => self.turn_kind(slot, if b == 0 { -1 } else { 1 }),
+                    _ => {}
+                }
+            }
+            let ring_here = if row.stepper { ringed.is_some() && b == 1 } else { ringed == Some(b) };
+            if ring_here {
+                self.ring(cx, r);
+            }
+        }
+    }
+
+    /// The damage chart of the data folders and mods read now
+    fn gun_chart(&mut self) -> Option<std::rc::Rc<crate::gfcm::Gunfire>> {
+        if self.chart.as_ref().is_none_or(|c| c.0 != self.dp.roots) {
+            self.chart = Some((self.dp.roots.clone(), gear_model::read_chart(&self.dp.roots).map(std::rc::Rc::new)));
+        }
+        self.chart.as_ref().and_then(|c| c.1.clone())
+    }
+
+    /// The compare's panel as the weapon's kinds of ammunition side by side; how many rows of its table it used
+    fn draw_kinds(&mut self, cx: &Cx, l: &lay::Gear, slot: usize, kinds: &[gear_model::Kind]) -> usize {
+        let u = l.shared.u;
+        let c = &l.cmp;
+        let file = self.equipped(slot);
+        let entry = self.entries[slot].iter().find(|e| e.item.file.eq_ignore_ascii_case(&file)).cloned();
+        let his = gear_model::kind_of(&self.plan.members[self.member], slot, kinds);
+        let ringed = (self.gf.zone == GearZone::Ammo).then_some(self.gf.ammo);
+        let shown = gear_model::kind_columns(kinds.len(), his, ringed);
+        let chart = self.gun_chart();
+        let weapon = entry.as_ref().and_then(|e| e.weapon.as_ref());
+        let names: Vec<String> = shown.iter().map(|&k| kinds[k].name.clone()).collect();
+        let table = gear_model::kind_table(&names, weapon.is_some_and(|w| w.suppressed), self.modern_handling, weapon.and_then(|w| w.shells.as_deref()), chart.as_deref());
+        let labels = table.iter().map(|r| self.text_w(cx, 12, r.0)).fold(0.0, f32::max) + 16.0 * u;
+        let (left, head) = (cx.rect(&c.rows[0]).left(), cx.rect(&c.labels[0]));
+        let cell = table.iter().flat_map(|r| &r.1).map(|v| self.text_w(cx, 16, v)).fold(0.0, f32::max) + 8.0 * u;
+        // Where the labels leave the values no room, each label goes over its own values
+        let stacked = gear_model::kinds_stacked(cx.rect(&c.rows[0]).width(), labels, cell, shown.len());
+        let labels = if stacked { 0.0 } else { labels };
+        let width = (cx.rect(&c.rows[0]).width() - labels) / shown.len().max(1) as f32;
+        let at = cx.rect(&c.names[0]).left_top();
+        if !stacked {
+            self.say(cx, 10, head.left_top(), Align::Min, "AMMUNITION", DIM);
+        }
+        if let Some(e) = entry.as_ref().filter(|_| !stacked) {
+            let name = lay::fit(&e.name.to_ascii_uppercase(), labels - 8.0 * u, |t| self.text_w(cx, 16, t));
+            self.say(cx, 16, at, Align::Min, &name, TEXT);
+        }
+        if let Some(k) = shown.first().filter(|_| !stacked) {
+            self.say(cx, 12, Pos2::new(at.x, at.y + 20.0 * u), Align::Min, &kinds[*k].calibre, DIM);
+        }
+        let size = if stacked { 10 } else if shown.iter().all(|&k| self.text_w(cx, 16, &kinds[k].word) <= width - 8.0 * u) { 16 } else { 12 };
+        let well = cx.rect(&c.wells[0]);
+        for (n, &k) in shown.iter().enumerate() {
+            let x = left + labels + n as f32 * width;
+            if his == Some(k) {
+                self.say(cx, 10, Pos2::new(x, head.top()), Align::Min, "EQUIPPED", ACCENT);
+            } else if ringed == Some(k) {
+                self.say(cx, 10, Pos2::new(x, head.top()), Align::Min, "SELECTED", FOCUS);
+            }
+            if let Some(t) = self.kind_picture(slot, &kinds[k].name).and_then(|p| self.tex_clear(&cx.ctx, &p)) {
+                let px = t.size_vec2();
+                // Whole times its size where that fits, else as small as its column
+                let fits = ((width - 8.0 * u) / px.x).min(well.height() / px.y);
+                let scale = if fits >= 1.0 { fits.floor() } else { fits };
+                let r = Rect::from_min_size(Pos2::new(x, (well.center().y - px.y * scale / 2.0).round()), px * scale);
+                cx.p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            }
+            let word = lay::fit(&kinds[k].word, width - 8.0 * u, |t| self.text_w(cx, size, t));
+            self.say(cx, size, Pos2::new(x, at.y), Align::Min, &word, TEXT);
+        }
+        for ((label, cells), r) in table.iter().zip(&c.rows) {
+            let rr = cx.rect(r);
+            cx.p.hline(rr.x_range(), rr.bottom() - 1.0, egui::Stroke::new(1.0, LINE));
+            let (label_at, value_at, value_size) = if stacked { (rr.top() + u, rr.top() + 14.0 * u, 12) } else { (rr.top() + 10.0 * u, rr.top() + 8.0 * u, 16) };
+            self.say(cx, if stacked { 10 } else { 12 }, Pos2::new(rr.left(), label_at), Align::Min, label, DIM);
+            for (n, cell) in cells.iter().enumerate() {
+                self.say(cx, value_size, Pos2::new(rr.left() + labels + n as f32 * width, value_at), Align::Min, cell, TEXT);
+            }
+        }
+        table.len()
+    }
+
     fn draw_compare(&mut self, ui: &egui::Ui, cx: &Cx, l: &lay::Gear, tiles: &[Tile]) -> Out {
         let u = l.shared.u;
         let slot = self.slot_now();
@@ -1903,6 +2325,18 @@ impl OpsGear {
         self.fill(cx, cx.rect(&l.compare), PANEL);
         let equipped_file = self.equipped(slot);
         let selected = tiles.get(self.gf.tile.min(tiles.len().saturating_sub(1))).cloned();
+        // With the ring on the ammunition, or the weapon he has lit and nothing pinned (it would be beside itself), the
+        // weapon's kinds take the panel
+        let kinds = if slot < 2 { self.kinds_of(slot) } else { Vec::new() };
+        let own = self.pin.is_none() && selected.as_ref().is_some_and(|t| t.file.eq_ignore_ascii_case(&equipped_file));
+        if !kinds.is_empty() && (self.gf.zone == GearZone::Ammo || own) {
+            let used = self.draw_kinds(cx, l, slot, &kinds);
+            if let Some(t) = &selected.filter(|_| own).or_else(|| self.tile_for_file(slot, &equipped_file)) {
+                let up = c.rows.len().saturating_sub(used) as f32 * c.rows[0].h;
+                self.draw_desc(ui, cx, l, c.desc.y - up, &t.desc);
+            }
+            return self.draw_cmp_row(ui, cx, cx.rect(&c.row), tiles, true);
+        }
         let left_file = self.pin.clone().unwrap_or_else(|| equipped_file.clone());
         let left_word = if self.pin.is_some() { "PINNED" } else { "EQUIPPED" };
         let left = self.tile_for_file(slot, &left_file);
@@ -1963,10 +2397,24 @@ impl OpsGear {
             }
         }
         if let Some(t) = &selected {
-            let text = self.cat.description(&t.desc);
-            self.body(cx, cx.rect(&c.desc), 14.0, 5, &text, BODY);
+            self.draw_desc(ui, cx, l, c.desc.y, &t.desc);
         }
         self.draw_cmp_row(ui, cx, cx.rect(&c.row), tiles, true)
+    }
+
+    /// The description of the file `desc` from `y` down to the action rows, scrolled when longer
+    fn draw_desc(&mut self, ui: &egui::Ui, cx: &Cx, l: &lay::Gear, y: f32, desc: &str) {
+        let c = &l.cmp;
+        if self.desc_at.0 != desc {
+            self.desc_at = (desc.to_string(), 0.0);
+        }
+        // OPTIONS and Help have a row of their own over the others
+        let foot = c.row.y - c.row.h - (ROW_STACK + 8.0) * l.shared.u;
+        let area = cx.rect(&lay::R::new(c.desc.x, y, c.desc.w, foot - y));
+        let text = self.cat.description(desc);
+        let mut top = self.desc_at.1;
+        self.text_scroll(ui, cx, "gear-desc", area, 14.0, &text, BODY, &mut top);
+        self.desc_at.1 = top;
     }
 
     /// The compare panel's action row (every slot): OPTIONS at its left end, Help, Give to team and All teams beside
@@ -2012,7 +2460,9 @@ impl OpsGear {
                 let (tertiary, mids, primary) = parts(keep);
                 let base = if k == 0 { 0 } else { top.len() };
                 let mut focus = ring.and_then(|b| b.checked_sub(base)).filter(|b| *b < keep.len());
-                if let Some(a) = widgets::action_row(&ink, &mut g, self.prompt_set, ui, egui::Id::new(("gear-row", k)), r, tertiary, &mids, primary, &[], &mut focus) {
+                // On the ammunition, A chooses a kind: EQUIP shows no key
+                let keyed = self.gf.zone != GearZone::Ammo;
+                if let Some(a) = widgets::action_row_keyed(&ink, &mut g, self.prompt_set, ui, egui::Id::new(("gear-row", k)), r, tertiary, &mids, primary, &[], &mut focus, keyed) {
                     used = Some(a);
                 }
             }
@@ -2171,6 +2621,10 @@ impl OpsGear {
                 widgets::star(&self.ink(&gcx), star, UNI_STAR_R, fav);
             }
             let on_star = pointer.is_some_and(|p| Rect::from_center_size(star, egui::vec2(UNI_STAR_HIT * u, UNI_STAR_HIT * u)).contains(p));
+            if crate::launcher::mouse::adopts(ui.ctx(), hit) && !self.overlay_open() {
+                self.gf.tile = n;
+                self.gf.zone = GearZone::Tiles;
+            }
             if resp.clicked() {
                 self.gf.tile = n;
                 self.gf.zone = GearZone::Tiles;
@@ -2592,6 +3046,277 @@ mod flow_tests {
     }
 
     #[test]
+    fn a_give_of_a_weapon_he_does_not_carry_reaches_him_too() {
+        let (_d, mut og) = gear();
+        og.sync_tab();
+        let t = og.tile_for_file(0, "pw_b.wpn").unwrap();
+        og.give_tile(&t, false);
+        let primaries = |og: &OpsGear| og.plan.members.iter().map(|m| m.weapons.first().cloned().unwrap_or_default()).collect::<Vec<_>>();
+        assert_eq!(primaries(&og)[..3], ["pw_b.wpn", "pw_b.wpn", "pw_b.wpn"], "his team, and he with them");
+        assert!(primaries(&og)[3..].iter().all(|w| w != "pw_b.wpn"));
+        assert_eq!(og.note.as_deref(), Some("pw_b.wpn given to 3 men"));
+        let t = og.tile_for_file(0, "pw_a.wpn").unwrap();
+        og.give_tile(&t, true);
+        assert!(primaries(&og).iter().all(|w| w == "pw_a.wpn"), "{:?}", primaries(&og));
+        assert_eq!(og.note.as_deref(), Some("pw_a.wpn given to 5 men"));
+    }
+
+    #[test]
+    fn a_give_of_the_weapon_he_carries_hands_the_others_his_own() {
+        let (_d, mut og) = gear();
+        og.sync_tab();
+        og.plan.members[0].magazines[0] = 9;
+        og.plan.members[0].ammo = vec!["Slug".to_string(), String::new()];
+        let t = og.tile_for_file(0, "pw_a.wpn").unwrap();
+        og.give_tile(&t, false);
+        for k in 1..3 {
+            let m = &og.plan.members[k];
+            assert_eq!((m.weapons[0].as_str(), m.magazines[0], m.ammo[0].as_str()), ("pw_a.wpn", 9, "Slug"), "man {k}");
+        }
+        assert_eq!(og.note.as_deref(), Some("pw_a.wpn given to 2 men"), "the others only");
+        og.give_tile(&t, true);
+        assert_eq!(og.plan.members[4].ammo[0], "Slug");
+        assert_eq!(og.note.as_deref(), Some("pw_a.wpn given to 4 men"));
+    }
+
+    #[test]
+    fn a_give_of_a_uniform_counts_him_when_he_does_not_wear_it() {
+        let (_d, mut og) = uniform_gear();
+        let t = og.tile_for_file(4, "heavy_black.eq").or_else(|| og.tile_for_file(4, "medium_black.eq")).unwrap();
+        og.give_tile(&t, true);
+        assert!(og.plan.members.iter().all(|m| m.equipment[0].0 == t.file), "every man, the one selected with them");
+        assert_eq!(og.note, Some(format!("{} given to 5 men", t.label)));
+        og.give_tile(&t, true);
+        assert_eq!(og.note, Some(format!("{} given to 4 men", t.label)), "he wears it now");
+        let t = og.tile_for_file(4, "light_grey.eq").unwrap();
+        og.give_tile(&t, false);
+        assert_eq!(og.note, Some(format!("{} given to 3 men", t.label)));
+        assert_eq!(og.plan.members[0].equipment[0].0, "light_grey.eq");
+    }
+
+    #[test]
+    fn a_give_from_a_tile_names_a_man_who_could_not_take_it() {
+        let (_d, mut og) = gear();
+        og.cat.special.push(Item { token: "ex_primmags.eq".to_string(), file: "ex_primmags.eq".to_string(), count: 3, ..Item::default() });
+        for k in [0, 2] {
+            og.plan.members[k].weapons[0] = "pw_a.wpn".to_string();
+        }
+        og.plan.members[1].weapons[0] = "none.wpn".to_string();
+        og.gf.slot = 2;
+        og.sync_tab();
+        let t = og.tile_for_file(2, "ex_primmags.eq").unwrap();
+        og.give_tile(&t, false);
+        assert_eq!(og.note.as_deref(), Some("ex_primmags.eq given to 2 men; B could not take it"));
+        assert_eq!(og.plan.members[0].equipment[1].0, "ex_primmags.eq");
+    }
+
+    /// `gear()` with ammunition: every man has the three-shell shotgun and the .45, the first the SMG
+    fn ammo_gear() -> (tempfile::TempDir, OpsGear) {
+        let (d, mut og) = gear();
+        og.cat = gear_model::tests::ammo_install(d.path()).1;
+        for (k, m) in og.plan.members.iter_mut().enumerate() {
+            let primary = if k == 0 { ("smg.wpn", "9x19mm(FMJ)") } else { ("sg.wpn", "12-ga. 00 Buckshot") };
+            m.weapons = vec![primary.0.to_string(), "p45.wpn".to_string()];
+            m.ammo = vec![primary.1.to_string(), ".45 ACP (FMJ)".to_string()];
+            m.magazines = vec![9, 8];
+        }
+        (d, og)
+    }
+
+    fn act(og: &mut OpsGear, a: Action) {
+        let (_, tiles, shape) = og.gear_view();
+        og.gear_action(a, shape, &tiles);
+    }
+
+    fn kinds_on(og: &OpsGear, slot: usize) -> Vec<&str> {
+        og.plan.members.iter().map(|m| m.ammo[slot].as_str()).collect()
+    }
+
+    #[test]
+    fn a_click_a_turn_and_a_ringed_a_choose_the_kind_alone() {
+        let (_d, mut og) = ammo_gear();
+        og.choose_kind(0, 1);
+        assert_eq!(kinds_on(&og, 0)[0], "9x19mm(JHP)");
+        assert_eq!(og.note.as_deref(), Some("JHP in the smg"));
+        assert_eq!(og.plan.members[0].magazines, [9, 8]);
+        assert_eq!(kinds_on(&og, 1)[0], ".45 ACP (FMJ)");
+        // A and D, round at the ends
+        act(&mut og, Action::Turn(1));
+        assert_eq!(kinds_on(&og, 0)[0], "9x19mm(FMJ)");
+        act(&mut og, Action::Turn(-1));
+        assert_eq!(kinds_on(&og, 0)[0], "9x19mm(JHP)");
+        // Down into the ring, left, A
+        act(&mut og, Action::Move(focus::Dir::Down));
+        assert_eq!((og.gf.zone, og.gf.ammo), (GearZone::Ammo, 1));
+        act(&mut og, Action::Move(focus::Dir::Left));
+        assert_eq!(kinds_on(&og, 0)[0], "9x19mm(JHP)", "moving chooses nothing");
+        act(&mut og, Action::Confirm);
+        assert_eq!((kinds_on(&og, 0)[0], og.gf.zone), ("9x19mm(FMJ)", GearZone::Ammo));
+        assert_eq!(og.plan_members()[0].ammo[0], "9x19mm(FMJ)", "the men the mission starts with");
+        act(&mut og, Action::Back);
+        assert_eq!((og.gf.zone, og.gf.slot), (GearZone::Slots, 0));
+    }
+
+    #[test]
+    fn x_from_the_ammunition_gives_the_slot_with_its_kind() {
+        let (_d, mut og) = ammo_gear();
+        og.plan.members[0].ammo[0] = "9x19mm(JHP)".to_string();
+        act(&mut og, Action::Move(focus::Dir::Down));
+        act(&mut og, Action::X);
+        assert_eq!(kinds_on(&og, 0), ["9x19mm(JHP)", "9x19mm(JHP)", "9x19mm(JHP)", "12-ga. 00 Buckshot", "12-ga. 00 Buckshot"]);
+        act(&mut og, Action::GiveAll);
+        assert_eq!(kinds_on(&og, 0), ["9x19mm(JHP)"; 5]);
+    }
+
+    #[test]
+    fn the_ring_goes_to_the_next_mans_kind_or_back_to_the_slot() {
+        let (_d, mut og) = ammo_gear();
+        og.plan.members[1].ammo[0] = "12-ga. Slug".to_string();
+        act(&mut og, Action::Move(focus::Dir::Down));
+        act(&mut og, Action::RT);
+        og.gear_view();
+        assert_eq!((og.member, og.gf.zone, og.gf.ammo), (1, GearZone::Ammo, 2));
+        og.plan.members[1].weapons[0] = "one.wpn".to_string();
+        og.gear_view();
+        assert_eq!(og.gf.zone, GearZone::Slots);
+    }
+
+    #[test]
+    fn a_turn_on_the_uniform_or_under_the_give_menu_changes_no_kind() {
+        let (_d, mut og) = ammo_gear();
+        og.gf.slot = UNIFORM;
+        act(&mut og, Action::Turn(1));
+        assert_ne!(og.uni_angle, 0);
+        og.gf.slot = 0;
+        og.give = Some(GiveMenu { sel: 0 });
+        act(&mut og, Action::Turn(1));
+        assert_eq!(kinds_on(&og, 0)[0], "9x19mm(FMJ)");
+    }
+
+    #[test]
+    fn the_give_menu_on_the_ammunition_gives_the_kind_alone() {
+        let (_d, mut og) = ammo_gear();
+        act(&mut og, Action::Move(focus::Dir::Down));
+        act(&mut og, Action::Move(focus::Dir::Right));
+        act(&mut og, Action::Menu);
+        let labels: Vec<String> = og.give_entries().into_iter().map(|e| e.0).collect();
+        assert_eq!(&labels[..2], ["This ammunition to the team", "This ammunition to all teams"]);
+        // The ringed kind, to the team: the shotguns do not take it
+        act(&mut og, Action::Confirm);
+        assert_eq!(og.note.clone(), Some(format!("JHP to 1 of 3 in {}", og.team_word(0))));
+        assert_eq!(kinds_on(&og, 0), ["9x19mm(JHP)", "12-ga. 00 Buckshot", "12-ga. 00 Buckshot", "12-ga. 00 Buckshot", "12-ga. 00 Buckshot"]);
+        assert_eq!(og.plan.members[1].weapons[0], "sg.wpn");
+        // From a slot the menu has no such rows
+        og.gf.zone = GearZone::Slots;
+        assert!(og.give_entries().iter().all(|e| !e.0.starts_with("This ammunition")));
+    }
+
+    #[test]
+    fn a_dragged_kind_reaches_the_man_or_the_team_that_can_take_it() {
+        let (_d, mut og) = ammo_gear();
+        let jhp = dnd::Payload::Kind { slot: 1, word: "JHP".to_string() };
+        og.gear_drop(&jhp, &dnd::Target::Cell { team: 0, place: 1 });
+        assert_eq!(kinds_on(&og, 1), [".45 ACP (FMJ)", ".45 ACP (JHP)", ".45 ACP (FMJ)", ".45 ACP (FMJ)", ".45 ACP (FMJ)"]);
+        assert_eq!(og.note.as_deref(), Some("JHP to B"));
+        og.gear_drop(&jhp, &dnd::Target::Team(1));
+        assert_eq!(og.note.clone(), Some(format!("JHP to 2 of 2 in {}", og.team_word(1))));
+        // A man whose gun does not take it
+        og.gear_drop(&dnd::Payload::Kind { slot: 0, word: "Slug".to_string() }, &dnd::Target::Cell { team: 0, place: 0 });
+        assert_eq!(og.note.as_deref(), Some("A's smg does not take Slug"));
+        assert_eq!(kinds_on(&og, 0)[0], "9x19mm(FMJ)");
+    }
+
+    #[test]
+    fn a_dragged_slot_and_the_tile_of_his_weapon_carry_his_kind() {
+        let (_d, mut og) = ammo_gear();
+        og.plan.members[0].ammo[0] = "9x19mm(JHP)".to_string();
+        og.gear_drop(&dnd::Payload::Slot { slot: 0, file: "smg.wpn".to_string() }, &dnd::Target::Cell { team: 0, place: 1 });
+        assert_eq!((kinds_on(&og, 0)[1], og.plan.members[1].magazines[0]), ("9x19mm(JHP)", 9));
+        let t = Tile { file: "smg.wpn".to_string(), label: "SMG".to_string(), ..Tile::default() };
+        og.give_tile(&t, false);
+        assert_eq!(kinds_on(&og, 0)[2], "9x19mm(JHP)");
+    }
+
+    #[test]
+    fn a_new_weapon_takes_its_first_kind_unless_keep_ammo_is_on() {
+        let smg2 = Tile { file: "smg2.wpn".to_string(), label: "SMG 2".to_string(), ..Tile::default() };
+        let smg = Tile { file: "smg.wpn".to_string(), label: "SMG".to_string(), ..Tile::default() };
+        for (keep, want) in [(false, "9x19mm(FMJ)"), (true, "9x19mm(JHP)")] {
+            let start = || {
+                let (d, mut og) = ammo_gear();
+                og.keep_ammo = keep;
+                og.plan.members[0].ammo[0] = "9x19mm(JHP)".to_string();
+                og.plan.members[1].weapons[0] = "smg2.wpn".to_string();
+                og.plan.members[1].ammo[0] = "9x19mm(JHP)".to_string();
+                (d, og)
+            };
+            // EQUIP, and again with the weapon he already has
+            for tile in [&smg2, &smg] {
+                let (_d, mut og) = start();
+                og.equip(tile);
+                assert_eq!(kinds_on(&og, 0)[0], want, "equip {} {keep}", tile.label);
+            }
+            // A dragged tile, on the slot and on a man
+            let (_d, mut og) = start();
+            let item = dnd::Payload::Item { slot: 0, file: "smg2.wpn".to_string() };
+            og.gear_drop(&item, &dnd::Target::Slot(0));
+            assert_eq!(kinds_on(&og, 0)[0], want, "dragged to the slot {keep}");
+            let (_d, mut og) = start();
+            og.plan.members[0].weapons[0] = "one.wpn".to_string();
+            og.gear_drop(&dnd::Payload::Item { slot: 0, file: "smg.wpn".to_string() }, &dnd::Target::Cell { team: 0, place: 1 });
+            assert_eq!(kinds_on(&og, 0)[1], want, "dragged to a man {keep}");
+            // A tile's give
+            let (_d, mut og) = start();
+            og.plan.members[0].weapons[0] = "one.wpn".to_string();
+            og.give_tile(&smg, false);
+            assert_eq!(kinds_on(&og, 0)[1], want, "a tile's give {keep}");
+        }
+    }
+
+    #[test]
+    fn a_saved_kit_names_its_kinds_and_loads_them_back() {
+        let (d, mut og) = ammo_gear();
+        og.kit_dir = Some(d.path().to_path_buf());
+        og.keep_ammo = false;
+        og.plan.members[0].ammo[0] = "9x19mm(JHP)".to_string();
+        og.apply_kit(true, 1);
+        let lines = og.kit_lines(1).unwrap();
+        assert_eq!((lines[0].1.as_str(), lines[1].1.as_str()), ("smg  JHP", "p45  FMJ"));
+        og.plan.members[0].ammo[0] = "9x19mm(FMJ)".to_string();
+        og.apply_kit(false, 1);
+        assert_eq!(kinds_on(&og, 0)[0], "9x19mm(JHP)");
+    }
+
+    #[test]
+    fn the_segments_lie_in_their_slot_and_the_column_stays_above_the_roster() {
+        for size in [[1600.0, 900.0], [1024.0, 640.0]] {
+            let l = lay::gear(size);
+            let u = l.shared.u;
+            let row = ammo_row(Pos2::new(l.slots[0].x + 10.0 * u, l.slots[0].bottom() - 36.0 * u), l.slots[0].w - 20.0 * u, u, &[30.0 * u; 3], &[25.0 * u; 3]);
+            assert!(!row.stepper && row.boxes.len() == 3);
+            assert!(row.boxes.iter().all(|b| b.right() <= l.slots[0].right() && b.bottom() <= l.slots[0].bottom()));
+            assert!(l.kit_hints[0].bottom() <= lay::strip(size, 4, [2; lay::TEAMS]).rule_y, "{size:?}");
+        }
+        // Six long names: the stepper
+        let row = ammo_row(Pos2::ZERO, 300.0, 1.0, &[90.0; 6], &[75.0; 6]);
+        assert!(row.stepper);
+        assert_eq!(row.boxes.iter().map(|b| b.width()).collect::<Vec<_>>(), [28.0, 244.0, 28.0]);
+        let smaller = ammo_row(Pos2::ZERO, 300.0, 1.0, &[90.0; 3], &[75.0; 3]);
+        assert_eq!((smaller.stepper, smaller.size), (false, 10));
+    }
+
+    #[test]
+    fn a_scroll_on_the_compare_moves_the_description_and_elsewhere_the_tiles() {
+        let (_d, mut og) = gear();
+        og.gf.zone = GearZone::Compare;
+        press(&mut og, Action::Scroll(1.0));
+        assert!(og.desc_at.1 > 0.0 && og.tile_scroll == 0.0);
+        og.gf.zone = GearZone::Tiles;
+        press(&mut og, Action::Scroll(1.0));
+        assert!(og.tile_scroll > 0.0);
+    }
+
+    #[test]
     fn x_gives_the_slot_to_the_team_and_the_whole_kit_to_the_roster() {
         let (_d, mut og) = gear();
         og.sync_tab();
@@ -2864,7 +3589,7 @@ mod flow_tests {
     fn the_uniform_slot_has_weight_tabs_and_its_tiles_follow_them() {
         let (_d, mut og) = uniform_gear();
         let (tiles, s) = shape(&og);
-        assert_eq!(s, GearShape { tabs: true, tab_count: 5, tile_count: 2, cols: 4, chips: 3, buttons: og.cmp_acts().len(), auto_kit: false }, "ALL, LIGHT, MEDIUM, HEAVY, GHILLIE");
+        assert_eq!(s, GearShape { tabs: true, tab_count: 5, tile_count: 2, cols: 4, chips: 3, buttons: og.cmp_acts().len(), auto_kit: false, kinds: [0; 2], kind_now: [0; 2] }, "ALL, LIGHT, MEDIUM, HEAVY, GHILLIE");
         assert_eq!(og.class_tab, 2, "the tab of the uniform he wears");
         assert_eq!(names(&tiles), ["Grey Medium", "Black Medium"]);
         assert_eq!(og.gf.tile, 0, "lit on what he wears");
@@ -3000,9 +3725,9 @@ mod flow_tests {
         };
         pick(&mut og, 1);
         assert_eq!((og.plan.members[1].weapons[0].as_str(), og.plan.members[2].weapons[0].as_str()), ("pw_b.wpn", "pw_b.wpn"), "the tile, not what he carries, to his team");
-        assert_eq!(og.plan.members[0].weapons[0], "pw_a.wpn", "his own kit is his");
+        assert_eq!(og.plan.members[0].weapons[0], "pw_b.wpn", "he had it not: it is his too");
         assert_ne!(og.plan.members[3].weapons[0], "pw_b.wpn", "another team keeps its own");
-        assert_eq!(og.note.as_deref(), Some("pw_b.wpn given to 2 men"));
+        assert_eq!(og.note.as_deref(), Some("pw_b.wpn given to 3 men"));
         pick(&mut og, 2);
         assert!(og.plan.members[1..].iter().all(|m| m.weapons[0] == "pw_b.wpn"), "every team");
         pick(&mut og, 4);
@@ -3177,7 +3902,7 @@ mod flow_tests {
         press(&mut og, Action::X);
         let blue: Vec<&str> = rp::team_members(&og.plan, 0).into_iter().skip(1).map(|m| og.plan.members[m].weapons[0].as_str()).collect();
         assert_eq!(blue, ["pw_b.wpn", "pw_b.wpn"], "X on a tile gives that tile");
-        assert_eq!(og.plan.members[og.member].weapons[0], "pw_a.wpn", "his own stays");
+        assert_eq!(og.plan.members[og.member].weapons[0], "pw_b.wpn", "a weapon he had not is his too");
         // The tile menu's one-man give: the strip takes the pick, A on a face gives it to him
         let n = og.tile_menu_items(og.gf.tile).iter().position(|i| i.label == "Give to one man").expect("the one-man give");
         og.open_tile_menu(og.gf.tile, Pos2::ZERO);

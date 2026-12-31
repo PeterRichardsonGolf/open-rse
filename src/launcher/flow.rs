@@ -23,7 +23,7 @@ pub enum Screen {
 
 impl Screen {
     /// Every screen, OPTIONS on its first group
-    pub const ALL: [Screen; 12] = [
+    pub const ALL: [Screen; 14] = [
         Screen::Home,
         Screen::Campaign,
         Screen::Training,
@@ -36,6 +36,8 @@ impl Screen {
         Screen::Flow(Page::Briefing),
         Screen::Flow(Page::Operators),
         Screen::Flow(Page::Gear),
+        Screen::Flow(Page::Plan),
+        Screen::Flow(Page::Players),
     ];
 
     /// Whether it is a page of the mission flow
@@ -55,6 +57,8 @@ pub enum Origin {
     Home,
     Campaign,
     Training,
+    /// MULTIPLAYER's split screen
+    Multiplayer,
 }
 
 /// A question over the page, answered yes or no
@@ -68,14 +72,22 @@ pub enum Ask {
     SwitchType(Mode),
     /// Leave the changed mission and close the launcher (the window's close button)?
     CancelAndQuit,
+    /// Quitting with a plan's draft that cannot be written: try again, or quit without saving
+    DraftUnsaved,
     /// START's question when the squad last played was not kept: start with what is left (the words say what)?
     StartFallback(String),
+    /// PLAY's words for orders this version cannot do; yes starts
+    PlaySkipping(String),
     /// A string table's question (`key`); yes goes to `yes`, when it names a screen
     Text { key: String, yes: Option<Screen> },
+    /// Read another game folder, the squad built here dropped with this one's lists?
+    ChangeFolder(std::path::PathBuf),
     /// Delete the rating file?
     ClearRatings(std::path::PathBuf),
     /// Delete the replay file?
     DeleteReplay(std::path::PathBuf),
+    /// Delete one of the player's saved plans?
+    DeletePlan { path: std::path::PathBuf, name: String },
     /// Delete the player's campaign (its pack, its folder, its record's file, its name and difficulty, `named` the words
     /// that say which campaign it is)? The game's SPM_PROMPT_TEXT, then those words
     DeleteCampaign { pack: String, folder: String, stem: String, name: String, named: String },
@@ -88,7 +100,7 @@ impl Ask {
             Ask::Quit => "PROMPT_EXIT_TO_SYSTEM",
             Ask::CancelMission { .. } | Ask::SwitchType(_) => "PMBW_CANCEL_PROMPT",
             // The game's cancel question says nothing of quitting: the launcher's own words say both
-            Ask::StartFallback(_) | Ask::CancelAndQuit | Ask::ClearRatings(_) => "",
+            Ask::StartFallback(_) | Ask::PlaySkipping(_) | Ask::CancelAndQuit | Ask::DraftUnsaved | Ask::ClearRatings(_) | Ask::ChangeFolder(_) | Ask::DeletePlan { .. } => "",
             Ask::DeleteReplay(_) => "REP_PROMPT",
             Ask::Text { key, .. } => key,
             Ask::DeleteCampaign { .. } => "SPM_PROMPT_TEXT",
@@ -100,8 +112,11 @@ impl Ask {
         match self {
             Ask::Quit => "Quit the launcher?",
             Ask::CancelAndQuit => "Leave the changed mission and quit the launcher?",
-            Ask::StartFallback(words) => words,
+            Ask::DraftUnsaved => "Your plan could not be saved. Free some disk space, then try again.",
+            Ask::StartFallback(words) | Ask::PlaySkipping(words) => words,
             Ask::ClearRatings(_) => "Delete this mission's ratings?",
+            Ask::DeletePlan { .. } => "Delete this saved plan?",
+            Ask::ChangeFolder(_) => "Change the game folder? The squad built here is dropped.",
             Ask::DeleteCampaign { .. } => "Delete this campaign?",
             other => own_word(other.key()).unwrap_or(""),
         }
@@ -192,6 +207,7 @@ fn origin_screen(origin: Origin) -> Screen {
         Origin::Home => Screen::Home,
         Origin::Campaign => Screen::Campaign,
         Origin::Training => Screen::Training,
+        Origin::Multiplayer => Screen::Multiplayer,
     }
 }
 
@@ -207,6 +223,8 @@ pub fn back(screen: Screen, origin: Origin, dirty: bool) -> Back {
         Screen::Flow(Page::Briefing) => Screen::Flow(Page::Mission),
         Screen::Flow(Page::Operators) => Screen::Flow(Page::Briefing),
         Screen::Flow(Page::Gear) => Screen::Flow(Page::Operators),
+        // (with a PLAN tab the page itself goes there)
+        Screen::Flow(Page::Plan | Page::Players) => Screen::Flow(Page::Gear),
     };
     leave(screen, to, dirty)
 }
@@ -228,8 +246,9 @@ pub fn answer(ask: &Ask, yes: bool) -> Option<Back> {
     match ask {
         Ask::Quit => Some(Back::Quit),
         Ask::CancelMission { to } => Some(Back::To(*to)),
-        Ask::SwitchType(_) | Ask::StartFallback(_) | Ask::ClearRatings(_) | Ask::DeleteReplay(_) | Ask::DeleteCampaign { .. } => None,
+        Ask::SwitchType(_) | Ask::StartFallback(_) | Ask::PlaySkipping(_) | Ask::ClearRatings(_) | Ask::ChangeFolder(_) | Ask::DeleteReplay(_) | Ask::DeletePlan { .. } | Ask::DeleteCampaign { .. } => None,
         Ask::CancelAndQuit => Some(Back::Quit),
+        Ask::DraftUnsaved => Some(Back::Quit),
         Ask::Text { yes, .. } => yes.map(Back::To),
     }
 }
@@ -263,7 +282,7 @@ pub fn entry(home_row: usize) -> Option<Entry> {
 mod tests {
     use super::*;
 
-    const ORIGINS: [Origin; 3] = [Origin::Home, Origin::Campaign, Origin::Training];
+    const ORIGINS: [Origin; 4] = [Origin::Home, Origin::Campaign, Origin::Training, Origin::Multiplayer];
 
     /// Section 2's list, written out: where Back goes from each screen with nothing changed
     fn spec_target(s: Screen, o: Origin) -> Back {
@@ -273,10 +292,12 @@ mod tests {
                 Origin::Home => Screen::Home,
                 Origin::Campaign => Screen::Campaign,
                 Origin::Training => Screen::Training,
+                Origin::Multiplayer => Screen::Multiplayer,
             }),
             Screen::Flow(Page::Briefing) => Back::To(Screen::Flow(Page::Mission)),
             Screen::Flow(Page::Operators) => Back::To(Screen::Flow(Page::Briefing)),
             Screen::Flow(Page::Gear) => Back::To(Screen::Flow(Page::Operators)),
+            Screen::Flow(Page::Plan | Page::Players) => Back::To(Screen::Flow(Page::Gear)),
             Screen::Ratings => Back::To(Screen::Flow(Page::Mission)),
             _ => Back::To(Screen::Home),
         }

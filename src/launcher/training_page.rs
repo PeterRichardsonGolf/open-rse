@@ -154,7 +154,7 @@ impl super::Launcher {
                 out = o;
             }
         }
-        let addons = self.rr.parent().unwrap_or(std::path::Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let set = self.prompt_set();
         let face = self.face.take().unwrap_or_else(|| Typeface::new(self.dp.clone()));
         let mut glyphs = self.glyphs.take().unwrap_or_else(|| Glyphs::new(&addons));
@@ -236,8 +236,8 @@ impl super::Launcher {
     }
 
     /// The course `id` with a mission file: the mission flow on it, entered from TRAINING at BRIEFING (until BRIEFING has
-    /// its page: OPERATORS), the roster taking the game's eight (four places a team). CUSTOM MISSION goes back to the
-    /// type and pick it had
+    /// its page: OPERATORS), on the courses' own roster, which takes the game's eight (four places a team). CUSTOM MISSION
+    /// goes back to the type, pick and squad it had
     pub(super) fn enter_course(&mut self, id: &str) {
         if self.mode != Mode::Training {
             self.before_training = Some((self.mode, self.set, self.picked.clone()));
@@ -246,7 +246,7 @@ impl super::Launcher {
         self.set = self.training.set;
         self.picked = Some(id.to_string());
         self.filter.clear();
-        self.gear().team_size = lay::PLACES;
+        self.roster_for_mode();
         self.go(Screen::Flow(Tab::Briefing));
     }
 
@@ -388,6 +388,7 @@ mod tests {
     use super::super::super::catalog::{MissionRef, Mode};
     use super::super::super::focus::{Action, Dir};
     use super::super::super::ops_gear::Page as Tab;
+    use super::super::super::plan_pick;
     use super::super::{Launcher, Origin, Screen};
     use super::*;
     use eframe::egui;
@@ -473,6 +474,48 @@ mod tests {
         l.go(Screen::Flow(Tab::Mission));
         l.go_back();
         assert_eq!(l.screen, Screen::Training);
+    }
+
+    #[test]
+    fn a_course_has_a_roster_of_its_own_and_the_custom_one_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = on_training(dir.path(), &ctx);
+        l.men = 6;
+        let man = |name: &str, slot| crate::plan::Member { name: name.into(), team: 0, slot, ..Default::default() };
+        let og = l.gear();
+        og.set_team_size(6);
+        og.load_roster((0..6).map(|i| man(&format!("M{i}"), i)).collect());
+        // They came with a plan chosen for the custom mission
+        l.picked = Some("A_ASL".into());
+        l.catalog.custom = vec![(l.mode, vec![MissionRef { id: "A_ASL".into(), title: "A".into(), mode: l.mode, picture: None, viewer: None }])];
+        l.textures.insert("rr:a_asl".to_string(), None);
+        let key = l.plan_key("A_ASL");
+        let entry = |kind, path: Option<&str>| plan_pick::PlanEntry { kind, name: "p".into(), path: path.map(Into::into), modified: None, plan: Ok(Default::default()) };
+        l.plan_flow.refresh(&key, || vec![entry(plan_pick::Kind::Default, None), entry(plan_pick::Kind::Saved, Some("mine.pln"))], None);
+        l.plan_flow.pick = 1;
+        l.training.course = 1;
+        l.enter_course("M1");
+        step(&mut l, &ctx, vec![]);
+        assert_eq!((l.gear().members(), l.gear().team_size), (0, 4), "the course's roster is empty, four places a team");
+        assert!(!l.dirty(), "entering is no change of the player's");
+        l.gear().plan.members = vec![man("Trainee", 0)];
+        l.gear().revision += 1;
+        // The MISSION page of the course does not widen it, and a second course keeps the courses' squad
+        l.go(Screen::Flow(Tab::Mission));
+        step(&mut l, &ctx, vec![]);
+        assert_eq!((l.gear().members(), l.gear().team_size), (1, 4));
+        l.go(Screen::Training);
+        l.enter_course("R1");
+        assert_eq!(l.gear().members(), 1);
+        // CUSTOM MISSION: the squad built there, whole
+        l.go(Screen::Home);
+        l.open_screen(Screen::Flow(Tab::Mission));
+        assert_ne!(l.mode, Mode::Training);
+        assert_eq!(l.plan_flow.list.get(l.plan_flow.pick).and_then(|e| e.path.clone()), Some("mine.pln".into()), "the plan chosen there too");
+        step(&mut l, &ctx, vec![]);
+        assert_eq!((l.gear().members(), l.gear().team_size), (6, 6));
+        assert!(!l.dirty());
     }
 
     #[test]

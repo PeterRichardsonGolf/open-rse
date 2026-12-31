@@ -11,6 +11,8 @@ use crate::view::PlayerView;
 pub struct TickPass {
     pub me: usize,
     pub base_speed: f32,
+    /// The mission is played on HARD
+    pub hard: bool,
 }
 
 // What a frame's clock and ticks leave for the rest of the frame
@@ -40,6 +42,7 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
     let real_dt = raw_dt.min(0.05);
     timing.last_step = Instant::now();
     let fast = timing.fast.max(1);
+    // `pause`, alone, stops the game just as the quick menu does.
     // The quick menu is open, alone: the game stands still, as the original pauses it under its
     // menu (the clock held, the sounds stopped). Nothing ticks or moves.
     if timing.paused {
@@ -48,7 +51,9 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
         shown.set_look(pview.camera.yaw, pview.camera.pitch);
         return FrameTicks { me, raw_dt, step_dt: 0.0, events: Vec::new(), shown, ticks: 0 };
     }
-    let step_dt = if timing.fixed_step { sim::TICK } else { real_dt } * fast as f32;
+    // The speed changes how many ticks come in a second, never the length of a tick
+    let speed = toggles.speed_now(session.net.is_some());
+    let step_dt = if timing.fixed_step { sim::TICK } else { real_dt } * fast as f32 * speed;
     // The smart-command button's gestures read the game's clock
     toggles.gestures.clock += step_dt as f64;
     // Alone, the settings say; a recording plays back with the rules it was made under, and one
@@ -77,6 +82,7 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
             let c = toggles.start_modes().codes();
             log.header.start_modes = Some([c[0], c[1], c[2], c[3], toggles.start_global() as u8]);
             log.header.rule_flags = rogue_reborn::recording::RuleFlags::of(&scene_effective(rules, hunt_roe));
+            log.header.free_doors = rules.free_doors;
         }
         rules.apply(sim);
         if let Some(squad) = squad.as_mut() {
@@ -135,13 +141,14 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
     }
 
     // The player takes over the next living member of the team: the view goes to them first, so
-    // that what they do this frame is from where the new one stands. The squad-next key is ours
-    // (the original has no such key): it takes over at once, even while a fallen operative's body
-    // is still going down, when the original's takeover waits for the fall to end.
+    // that what they do this frame is from where the new one stands. The squad-next key is an
+    // addition (the original has no such key): from a man who stands it takes over at once, from a fallen one when the takeover key
+    // does.
     if let Some(change @ (Command::Next | Command::TeamNext | Command::TeamPrev | Command::Observe)) = pressed.squad {
         pressed.squad = None;
+        let had_squad = squad.is_some();
         // The observer key (the original's): the player's team goes on under the AI and the view
-        // watches, from behind, or the player takes the leader of the team watched. While
+        // watches, or the player takes the leader of the team watched. While
         // watching, the team keys change the team watched and no one's control.
         let watching = squad.as_ref().is_some_and(|s| s.observing());
         let switched = squad.as_mut().and_then(|squad| match change {
@@ -153,13 +160,13 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
             Command::TeamPrev => squad.switch_team(sim, me, -1),
             _ => squad.switch(sim, me),
         });
+        toggles.order_presses.taken(change.name(), match () {
+            _ if !had_squad => "dropped: there is no squad in this game",
+            _ if switched.is_some() => "given to the squad",
+            _ => "dropped: there is no one to change to",
+        });
         if change == Command::Observe && switched.is_some() {
-            let now = squad.as_ref().is_some_and(|s| s.observing());
-            pview.observer_toggled = Some(now);
-            // Watching begins in the view from behind (the original's); leaving it keeps the view
-            if now {
-                toggles.third_person = true;
-            }
+            after_observer_key(toggles, pview, squad.as_ref().is_some_and(|s| s.observing()));
         }
         if let Some(to) = switched {
             sim.set_assist(me, 0.0);
@@ -178,41 +185,53 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
     // The over-the-shoulder camera, when the player has it on and the host (if any) allows it: one
     // camera for the man the player plays, one taken over and one watched
     pview.watching = squad.as_ref().is_some_and(|s| s.observing());
-    toggles.cam3p_active = rogue_reborn::cam3p::active(toggles.cam3p_modern, session.joined.as_ref().map(|s| s.cam3p)) && toggles.first_person && toggles.third_person;
+    // The fixed camera is a replay's only
+    toggles.fixed_camera &= session.playback.is_some();
+    crate::view::fixed_step(sim, &pview.camera, toggles, me);
+    toggles.cam3p_active = rogue_reborn::cam3p::active(toggles.cam3p_modern, session.joined.as_ref().map(|s| s.cam3p)) && toggles.first_person && toggles.behind() && !toggles.fixed_view();
     if toggles.cam3p_active {
         crate::view::cam3p_step(sim, &pview.camera, toggles, me, pview.aim, pview.watching, step_dt);
     }
 
     // The kit's gadgets, alone only: the item key takes one out, the gun and grenade keys put it away
     let alone = session.net.is_none() && session.playback.is_none();
+    // Watching, the keys are the watcher's: the man watched works his own kit
+    let own_kit = alone && !pview.watching;
     let mut gadget_events: Vec<sim::Event> = Vec::new();
+    // Toggle Auto Aim: the man the player plays, and whoever he takes over, until the level starts over. A replay's
+    // aim is as it was recorded
+    if std::mem::take(&mut pressed.auto_aim)
+        && session.playback.is_none()
+        && session.scene_replay.is_none()
+        && let Some((on, line)) = sim::autoaim::key_press(toggles.auto_targeting, toggles.auto_aim_key, pass.hard, session.net.is_none())
+    {
+        toggles.auto_aim_key = Some(on);
+        sim.announce_to(me, line);
+    }
     if alone {
-        if pressed.gun || pressed.grenade {
-            sim.put_away_gadget(me);
+        let (item, detonate) = (std::mem::take(&mut pressed.item), std::mem::take(&mut pressed.detonate));
+        if own_kit {
+            sim.item_keys(me, pressed.gun || pressed.grenade, item, detonate, &mut gadget_events);
         }
-        if std::mem::take(&mut pressed.item) {
-            sim.select_gadget(me);
-        }
-        if std::mem::take(&mut pressed.night) {
-            sim.gadgets.loadout(me).toggle_night();
-        }
+        night_press(sim, me, pressed, own_kit);
         // Without gun handling the scope presses are worked here as they were; with it each waits for the tick that takes it (below)
         if !sim.gun_handling {
             let observing = squad.as_ref().is_some_and(|s| s.observing());
             apply_zoom_actions(sim, me, pressed, observing);
         }
-        if std::mem::take(&mut pressed.detonate) {
-            sim.detonate(me, &mut gadget_events);
-        }
-        if std::mem::take(&mut pressed.lock_door) {
+        if std::mem::take(&mut pressed.lock_door) && own_kit {
             sim.lock_door_ahead(me);
         }
-        if std::mem::take(&mut pressed.puck) {
+        if std::mem::take(&mut pressed.puck) && own_kit {
             sim.put_puck(me);
         }
-        if std::mem::take(&mut pressed.quiet_room) {
+        if std::mem::take(&mut pressed.quiet_room) && own_kit {
             sim.quiet_room_here(me);
         }
+        toggles.zoom_factor = sim.magnification(me);
+    } else if session.playback.is_none() && !sim.seats.is_empty() {
+        // In a game with seats night vision and the view's zoom are his own screen's
+        night_press(sim, me, pressed, true);
         toggles.zoom_factor = sim.magnification(me);
     }
 
@@ -220,6 +239,11 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
     // waits here, in the order it came, for a tick to take it. While watching, or playing a recording or a scene (which bring their own),
     // an edge made now is no one's. Without gun handling the edges are the flags `apply_zoom_actions` took.
     forget_zoom_edges(pressed, sim.gun_handling, session.playback.is_some() || session.scene_replay.is_some(), squad.as_ref().is_some_and(|s| s.observing()));
+    // The hand on a door (`fluid_doors`): only for the man the player plays, in his own view, in a game not a replay
+    let hand = rogue_reborn::sim::door_hand::hand_allowed(session.net.is_some(), toggles.fluid_doors) && session.playback.is_none() && session.scene_replay.is_none() && toggles.first_person && !toggles.map.is_open()
+        && !squad.as_ref().is_some_and(|s| s.observing());
+    let at = if hand { sim.door_hand(me) } else { Default::default() };
+    pressed.door.frame(at, (hand && sim.hand_stands(me)).then_some(me), toggles.zoom_factor > 1.0 || console.down(Action::Walk));
     // The game runs in fixed ticks, however fast the frames come
     let moving = [Action::Forward, Action::Back, Action::MoveLeft, Action::MoveRight].into_iter().any(|a| console.down(a));
     let mut input = sim::Input {
@@ -254,19 +278,31 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
     // An order to the teammates takes effect before the ticks it comes with
     let (aim, tap) = (pressed.squad_aim.take(), pressed.squad_tap.take());
     if let Some(order) = pressed.squad.take() {
-        if let Some(squad) = squad.as_mut() {
-            squad.command_aimed(sim, me, order, aim, tap);
-        }
+        let outcome = match squad.as_mut() {
+            // In a hunt with seats the server runs the teams
+            None if !sim.seats.is_empty() && session.net.is_some() => {
+                let (client, _) = session.net.as_mut().expect("a server's game");
+                client.lobby(rogue_reborn::net::proto::LobbyCommand::Order(order, aim, tap));
+                "sent to the server"
+            }
+            Some(squad) => {
+                let said = squad.command_aimed(sim, me, order, aim, tap);
+                // "none" while watching: the man watched has no team to take it
+                order_outcome(said, squad.observing() && !matches!(order, Command::TeamObject(_)))
+            }
+            None => "dropped: there is no squad in this game",
+        };
+        toggles.order_presses.taken(order.name(), outcome);
     }
     timing.tick_budget += step_dt;
     let mut events: Vec<sim::Event> = Vec::new();
-    // When the player's operative has fallen, the next living member of the team takes over once
-    // the body is down, at a key (see death_view.rs); a recording keeps it as the team key that
+    // When the player's operative has fallen, the next living member of the team takes over at a key, once
+    // the body is down and long enough (see `Sim::may_leave`); a recording keeps it as the team key that
     // does the same
     let key = std::mem::take(&mut pressed.takeover);
-    if let (true, Some(fallen), Some(squad)) = (key, fallen_at(sim, me), squad.as_mut()) {
+    if let (true, true, Some(squad)) = (key, sim.fall_over_at(me).is_some(), squad.as_mut()) {
         let own_team = squad.team_slots(me);
-        let to = death_view::takes_over(sim.time, fallen, key).then(|| squad.hand_over(sim, me)).flatten();
+        let to = sim.may_leave(me).then(|| squad.hand_over(sim, me)).flatten();
         if let Some(to) = to {
             if let Some(log) = session.scene_log.as_mut() {
                 log.order(if own_team.contains(&to) { Command::Next } else { Command::TeamNext });
@@ -286,7 +322,7 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
         }
     }
     let mut ticks = 0;
-    while timing.tick_budget >= sim::TICK && ticks < 5.max(fast) {
+    while timing.tick_budget >= sim::TICK && ticks < tick_limit(fast, speed) {
         // What the player does comes from the keys, or from the recording
         let mut tick_input = match (session.playback.as_mut(), session.scene_replay.as_mut()) {
             (Some(pb), _) => match pb.next_input() {
@@ -315,6 +351,13 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
                     } else {
                         input.zoom = edge;
                     }
+                    input.auto = sim::autoaim::for_frame(sim::autoaim::Source {
+                        on: sim::autoaim::seat_on(toggles.auto_targeting, toggles.auto_aim_key),
+                        alone: session.net.is_none(),
+                        hard: pass.hard,
+                        observing: squad.as_ref().is_some_and(|s| s.observing()),
+                        fov: toggles.world_fov(pview.aim),
+                    });
                     input.assist = sim::assist::for_frame(sim::assist::Source {
                         live_alone: session.net.is_none(),
                         pad_active: toggles.pad_fires(),
@@ -324,6 +367,11 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
                         fov_set: toggles.fov,
                     });
                 }
+                input.door = pressed.door.take();
+                // On a server the items are its to work
+                if session.net.is_some() {
+                    (input.item, input.detonate) = (std::mem::take(&mut pressed.item), std::mem::take(&mut pressed.detonate));
+                }
                 if let Some(log) = session.scene_log.as_mut() {
                     log.tick(input);
                 }
@@ -331,7 +379,7 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
             }
         };
         // A gadget in hand takes the fire button: it works the gadget, and the gun stays quiet
-        let gadget_fire = alone && sim.gadgets.in_hand(me) && std::mem::take(&mut tick_input.fire);
+        let gadget_fire = own_kit && sim.gadgets.in_hand(me) && std::mem::take(&mut tick_input.fire);
         pview.prev_feet = sim.players[me].player.pos;
         // The aim assist, playing alone on a pad: narrower as the view narrows when aiming
         if !sim.gun_handling {
@@ -362,9 +410,25 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
             },
         });
         if alone {
-            sim.gadget_tick(me, gadget_fire, sim::TICK, &mut events);
+            if own_kit {
+                sim.gadget_tick(me, gadget_fire, sim::TICK, &mut events);
+            }
             // The grunt of a hit man a player controls: a sound only, after the tick has heard its noises
             events.extend(sim.hit_grunts());
+        }
+        // The server has had the player go on as another man: his view and what he does are that man's from here
+        if let Some(to) = session.net.as_ref().map(|(client, _)| client.slot()).filter(|&to| to != me && to < sim.players.len()) {
+            sim.reset_zoom(me);
+            pview.follow(sim, to);
+            me = to;
+            input = sim::Input { crouch: pview.crouch_wanted, ..sim::Input::default() };
+            input.set_look(pview.camera.yaw, pview.camera.pitch);
+        }
+        // Watching, the view goes on by itself from a man who has been down for long enough
+        if let Some(to) = squad.as_ref().and_then(|s| s.watch_on(sim, me)) {
+            sim.set_assist(me, 0.0);
+            pview.follow(sim, to);
+            me = to;
         }
         if let Some(rec) = session.recorder.as_mut() {
             rec.after_tick(&tick_input, sim);
@@ -392,6 +456,8 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
         }
         (input.reload, input.gun, input.grenade, input.firemode, input.toggle_culling) = (false, false, false, false, false);
         input.zoom = 0;
+        input.door = 0;
+        (input.item, input.detonate) = (false, false);
         timing.tick_budget -= sim::TICK;
         ticks += 1;
     }
@@ -412,9 +478,22 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
     FrameTicks { me, raw_dt, step_dt, events, shown, ticks: ticks as u32 }
 }
 
+// What the observer key does to the player's own view, watching (`now`) or not: the view stays as it is (only the view key
+// changes it), and the strip goes back to the member page
+pub(crate) fn after_observer_key(toggles: &mut Toggles, pview: &mut PlayerView, now: bool) {
+    pview.observer_toggled = Some(now);
+    toggles.action_page = 0;
+}
+
+// The night vision key: the player's own man's goggles, never those of a man watched
+pub(crate) fn night_press(sim: &mut sim::Sim, me: usize, pressed: &mut Pressed, own_kit: bool) {
+    if std::mem::take(&mut pressed.night) && own_kit {
+        sim.gadgets.night_key(me);
+    }
+}
+
 // Watching (the original's observer mode), the player's look input turns neither the view nor an
-// aim: the view's heading is the one of the operative watched, whom the AI turns. Where the camera
-// stands to watch him is not known yet, so the third-person view behind him is what shows.
+// aim: the view's heading is the one of the operative watched, whom the AI turns.
 fn follow_watched_look(squad: Option<&Squad>, sim: &sim::Sim, me: usize, pview: &mut PlayerView) {
     if squad.is_some_and(|s| s.observing()) {
         let (yaw, pitch) = sim.players[me].look;
@@ -425,7 +504,7 @@ fn follow_watched_look(squad: Option<&Squad>, sim: &sim::Sim, me: usize, pview: 
 // The elite rules the settings give now, for a test scene's log to keep (the parts `push` and
 // `clearwait`, and whether the guns handle as modern, whatever makes them so)
 pub fn live_elite_rules(toggles: &Toggles) -> rogue_reborn::testrun_replay::EliteRules {
-    let parts = Switches::parse(toggles.elite_off).unwrap_or(Switches::ALL);
+    let parts = Switches::parse(toggles.elite_off).unwrap_or(Switches::STARTING);
     rogue_reborn::testrun_replay::EliteRules { push: parts.push, modern_handling: toggles.modern_handling(), clearwait: parts.clearwait, fire: Some(parts.fire), elite: Some(RainbowAi::of(toggles.rainbow_ai).unwrap_or_default() == RainbowAi::Elite), friendly_fire: Some(toggles.friendly_fire), friends: Some(parts.friends) }
 }
 
@@ -442,7 +521,7 @@ fn live_rules(toggles: &Toggles, squad: Option<&Squad>, rules_off: &[String]) ->
 fn team_ai(toggles: &Toggles) -> (RainbowAi, Switches) {
     let ai = RainbowAi::of(toggles.rainbow_ai).unwrap_or_default();
     // The console refuses a bad list, so a bad one here can only be one a script wrote straight in
-    let switches = Switches { player_senses: toggles.elite_player_senses, ..Switches::parse(toggles.elite_off).unwrap_or(Switches::ALL) };
+    let switches = Switches { player_senses: toggles.elite_player_senses, ..Switches::parse(toggles.elite_off).unwrap_or(Switches::STARTING) };
     (ai, switches)
 }
 
@@ -463,7 +542,70 @@ fn scene_effective(mut rules: rogue_reborn::recording::Rules, hunt_roe: bool) ->
     rules.terrorist_pace &= rules.area_floors;
     rules.tap_growth &= rules.area_floors;
     rules.bullet_sight &= rules.area_floors;
+    rules.open_leaves &= rules.area_floors;
+    rules.swing_axis &= rules.area_floors;
+    rules.wall_strips &= rules.area_floors;
+    rules.eye_heights &= rules.area_floors;
     rules.sound_layers &= rules.area_floors;
+    rules.aim_reopens &= rules.area_floors;
+    rules.shot_through_glass &= rules.area_floors;
+    rules.door_destroyed &= rules.area_floors;
+    rules.blast_rules &= rules.area_floors;
+    rules.launched_rounds &= rules.blast_rules;
+    rules.doors_stop_blasts &= rules.blast_rules;
+    rules.footsteps_heard |= !rules.area_floors;
+    rules.rainbow_deaths &= rules.area_floors;
+    rules.object_shapes &= rules.area_floors;
+    rules.link_floor &= rules.area_floors;
+    rules.hostage_ladders &= rules.wall_strips;
+    rules.vehicles &= rules.area_floors;
+    rules.vehicle_damage &= rules.vehicles;
+    rules.climb_first &= rules.area_floors;
+    rules.charge_rules &= rules.area_floors;
+    rules.follow_floor &= rules.area_floors;
+    rules.objects_break &= rules.area_floors;
+    rules.map_objects &= rules.area_floors;
+    rules.objects_fall &= rules.area_floors;
+    rules.hunt_teams &= rules.area_floors;
+    rules.hunt_hidden &= rules.hunt_teams;
+    rules.stock_ai_leftovers &= rules.area_floors;
+    rules.hostage_fright &= rules.area_floors;
+    rules.bullet_stun &= rules.area_floors && rules.stun_reaction;
+    rules.hostage_backs_out &= rules.area_floors;
+    rules.climb_front &= rules.area_floors;
+    rules.hostage_surrender &= rules.area_floors && rules.hostage_enemy;
+    rules.shared_targets &= rules.area_floors;
+    rules.team_pace &= rules.area_floors;
+    rules.ladder_motions &= rules.area_floors;
+    rules.motion_clock &= rules.area_floors;
+    rules.hostage_returns &= rules.area_floors && rules.hostage_fright;
+    rules.shown_parts &= rules.area_floors && rules.rainbow_ai_elite;
+    rules.idle_life &= rules.area_floors;
+    rules.elite_balance = rules.elite_balance.filter(|_| rules.area_floors && rules.rainbow_ai_elite);
+    rules.double_doors &= rules.area_floors;
+    rules.held_auto &= rules.area_floors;
+    rules.fight_on_the_move &= rules.area_floors;
+    rules.spread_by_gait &= rules.area_floors;
+    rules.terrorist_crossfire &= rules.area_floors;
+    rules.squeeze_out &= rules.wall_strips;
+    rules.viewer_ray &= rules.area_floors;
+    rules.quiet_rifles &= rules.area_floors;
+    rules.real_frags &= rules.area_floors;
+    rules.frag_doors &= rules.real_frags;
+    rules.frag_fragments &= rules.real_frags;
+    rules.terrorist_posts &= rules.area_floors;
+    rules.team_follow &= rules.area_floors;
+    rules.falls_hurt &= rules.area_floors;
+    rules.stock_ai_rest &= rules.area_floors;
+    rules.round_rooms &= rules.area_floors;
+    rules.timed_goals &= rules.area_floors;
+    rules.mission_verdicts &= rules.area_floors;
+    rules.small_sounds &= rules.area_floors;
+    rules.bloom_by_speed &= rules.area_floors;
+    rules.bloom_on_sprint &= rules.bloom_by_speed;
+    rules.load_pace &= rules.area_floors;
+    rules.chosen_ammo &= rules.area_floors;
+    rules.file_starts &= rules.area_floors;
     rules
 }
 
@@ -477,6 +619,8 @@ struct SceneRules {
     flags: rogue_reborn::recording::RuleFlags,
     /// Whether its hunt's terrorists ran their teams' drawn rules of engagement (`testrun_replay::Header::hunt_rule`)
     hunt_roe: bool,
+    /// Whether the player's hand had the doors free (`testrun_replay::Header::free_doors`)
+    free_doors: bool,
     /// What its guns started in (`testrun_replay::Header::start_modes`), when it was recorded with it
     starts: Option<(rogue_reborn::sim::arms::StartModes, rogue_reborn::sim::arms::StartPref)>,
 }
@@ -490,7 +634,7 @@ impl SceneRules {
 
 fn scene_rules(toggles: &Toggles, session: &Session) -> Option<SceneRules> {
     let r = session.scene_replay.as_ref()?;
-    Some(SceneRules { elite: rogue_reborn::testrun_replay::EliteRules::for_replay(r.header.elite, toggles.handling == "modern"), version: r.header.rules, flags: r.header.rule_flags, hunt_roe: r.header.hunt_rule(), starts: header_starts(&r.header) })
+    Some(SceneRules { elite: rogue_reborn::testrun_replay::EliteRules::for_replay(r.header.elite, toggles.handling == "modern"), version: r.header.rules, flags: r.header.rule_flags, hunt_roe: r.header.hunt_rule(), free_doors: r.header.free_doors, starts: header_starts(&r.header) })
 }
 
 /// What a scene's guns started in, as its header keeps it
@@ -521,7 +665,26 @@ pub(crate) fn rules_for_tick(toggles: &Toggles, squad: Option<&Squad>, session: 
     if let Some((rows, global)) = recorded_starts(session) {
         (live.start_modes, live.start_global) = (rows, global);
     }
+    // As the terrorists were started, whatever the setting says now
+    (live.hunt_teams, live.hunt_hidden) = (session.spawned_hunt_teams, session.spawned_hunt_hidden);
+    as_spawned(&mut live, session.spawned_hunt_roe);
+    let live = by_difficulty(live, toggles, scene, session);
     frame_rules(session.playback.as_ref(), session.recorder.as_mut(), live, scene)
+}
+
+/// The live rules with the terrorists' numbers for the difficulty they were started at, where the setting `elite_balance`
+/// (a scene played again: its flag) and the elite team have them
+/// par+: elite_balance
+fn by_difficulty(live: rogue_reborn::recording::Rules, toggles: &Toggles, scene: Option<SceneRules>, session: &Session) -> rogue_reborn::recording::Rules {
+    let setting = scene.map_or(toggles.elite_balance, |s| if s.flags.has(rogue_reborn::recording::RuleFlags::ELITE_BALANCE) { "all" } else { "off" });
+    live.with_elite_balance(setting, session.spawned_difficulty, &session.rules_off)
+}
+
+/// The live rules as the terrorists were started: without their teams' drawn rules of engagement (`hunt_roe` off, a
+/// card's doing), with neither hostages engaged on sight nor shared targets, as a scene's file has it
+fn as_spawned(live: &mut rogue_reborn::recording::Rules, hunt_roe: bool) {
+    live.hostage_surrender &= hunt_roe;
+    live.shared_targets &= hunt_roe;
 }
 
 /// The live rules with the scene's handling in place of the setting's
@@ -530,6 +693,8 @@ fn scene_live(mut live: rogue_reborn::recording::Rules, scene: Option<SceneRules
         live.modern_handling = s.elite.modern_handling;
         // The friendly fire a scene was made under, when it kept it, whatever the setting is now
         live.friendly_fire = s.elite.friendly_fire.unwrap_or(live.friendly_fire);
+        // and whether the player had the doors free (the elite team frees them of itself, `Rules::apply`)
+        live.free_doors = s.free_doors;
         // and the start modes it was played with, whatever the settings say now
         if let Some((rows, global)) = s.starts {
             live.start_modes = rows;
@@ -553,7 +718,6 @@ fn scene_escort(mut rules: rogue_reborn::recording::Rules, scene: Option<SceneRu
     if let Some(s) = scene {
         rules.escort_sight &= rogue_reborn::recording::escort_sight_in(s.version);
         rules.team_zones &= rogue_reborn::recording::team_zones_in(s.version);
-        rules.no_surrender &= rogue_reborn::recording::no_surrender_in(s.version);
         rules.body_rooms &= rogue_reborn::recording::body_rooms_in(s.version);
         rules.closed_head_aim &= rogue_reborn::recording::closed_head_aim_in(s.version);
         // As the scene's terrorists were made (`Session::spawned_hunt_roe`), whatever the card says now
@@ -584,8 +748,77 @@ fn scene_escort(mut rules: rogue_reborn::recording::Rules, scene: Option<SceneRu
         // And a single round's opening by its own bit
         rules.tap_growth = s.flags.has(rogue_reborn::recording::RuleFlags::TAP_GROWTH) && rules.area_floors;
         rules.bullet_sight = s.flags.has(rogue_reborn::recording::RuleFlags::BULLET_SIGHT) && rules.area_floors;
+        rules.open_leaves = s.flags.has(rogue_reborn::recording::RuleFlags::OPEN_LEAVES) && rules.area_floors;
+        rules.swing_axis = s.flags.has(rogue_reborn::recording::RuleFlags::SWING_AXIS) && rules.area_floors;
+        rules.wall_strips = s.flags.has(rogue_reborn::recording::RuleFlags::WALL_STRIPS) && rules.area_floors;
+        rules.eye_heights = s.flags.has(rogue_reborn::recording::RuleFlags::EYE_HEIGHTS) && rules.area_floors;
         rules.sound_layers = s.flags.has(rogue_reborn::recording::RuleFlags::SOUND_LAYERS) && rules.area_floors;
+        rules.aim_reopens = s.flags.has(rogue_reborn::recording::RuleFlags::AIM_REOPENS) && rules.area_floors;
+        rules.shot_through_glass = s.flags.has(rogue_reborn::recording::RuleFlags::SHOT_THROUGH_GLASS) && rules.area_floors;
+        rules.door_destroyed = s.flags.has(rogue_reborn::recording::RuleFlags::DOOR_DESTROYED) && rules.area_floors;
+        rules.blast_rules = s.flags.has(rogue_reborn::recording::RuleFlags::BLAST_RULES) && rules.area_floors;
+        rules.launched_rounds = s.flags.has(rogue_reborn::recording::RuleFlags::LAUNCHED_ROUNDS) && rules.blast_rules;
+        rules.doors_stop_blasts = s.flags.has(rogue_reborn::recording::RuleFlags::DOORS_STOP_BLASTS) && rules.blast_rules;
+        rules.debris_detail = s.flags.debris_detail();
+        rules.rainbow_deaths = s.flags.has(rogue_reborn::recording::RuleFlags::RAINBOW_DEATHS) && rules.area_floors;
+        rules.object_shapes = s.flags.has(rogue_reborn::recording::RuleFlags::OBJECT_SHAPES) && rules.area_floors;
+        rules.link_floor = s.flags.has(rogue_reborn::recording::RuleFlags::LINK_FLOOR) && rules.area_floors;
+        rules.hostage_ladders = s.flags.has(rogue_reborn::recording::RuleFlags::HOSTAGE_LADDERS) && rules.wall_strips;
+        rules.play_on = s.flags.has(rogue_reborn::recording::RuleFlags::PLAY_ON);
+        rules.vehicles = s.flags.has(rogue_reborn::recording::RuleFlags::VEHICLES) && rules.area_floors;
+        rules.vehicle_damage = s.flags.has(rogue_reborn::recording::RuleFlags::VEHICLE_DAMAGE) && rules.vehicles;
+        rules.climb_first = s.flags.has(rogue_reborn::recording::RuleFlags::CLIMB_FIRST);
+        rules.charge_rules = s.flags.has(rogue_reborn::recording::RuleFlags::CHARGE_RULES);
+        rules.follow_floor = s.flags.has(rogue_reborn::recording::RuleFlags::FOLLOW_FLOOR) && rules.area_floors;
+        rules.objects_break = s.flags.has(rogue_reborn::recording::RuleFlags::OBJECTS_BREAK);
+        rules.map_objects = s.flags.has(rogue_reborn::recording::RuleFlags::MAP_OBJECTS);
+        rules.load_pace = s.flags.has(rogue_reborn::recording::RuleFlags::LOAD_PACE);
+        rules.chosen_ammo = s.flags.has(rogue_reborn::recording::RuleFlags::CHOSEN_AMMO);
+        rules.file_starts = s.flags.has(rogue_reborn::recording::RuleFlags::FILE_STARTS);
+        rules.objects_fall = s.flags.has(rogue_reborn::recording::RuleFlags::OBJECTS_FALL);
+        rules.stock_ai_leftovers = s.flags.has(rogue_reborn::recording::RuleFlags::STOCK_AI_LEFTOVERS);
+        rules.hostage_fright = s.flags.has(rogue_reborn::recording::RuleFlags::HOSTAGE_FRIGHT);
+        rules.bullet_stun = s.flags.has(rogue_reborn::recording::RuleFlags::BULLET_STUN);
+        rules.hostage_backs_out = s.flags.has(rogue_reborn::recording::RuleFlags::HOSTAGE_BACKS_OUT);
+        rules.climb_front = s.flags.has(rogue_reborn::recording::RuleFlags::CLIMB_FRONT);
+        rules.hostage_surrender = s.version >= rogue_reborn::recording::HOSTAGE_SURRENDER_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::HOSTAGE_SURRENDER) && rules.area_floors && rules.hostage_enemy;
+        rules.shared_targets = s.version >= rogue_reborn::recording::SHARED_TARGETS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::SHARED_TARGETS) && rules.area_floors;
+        rules.team_pace = s.version >= rogue_reborn::recording::TEAM_PACE_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::TEAM_PACE) && rules.area_floors;
+        rules.ladder_motions = s.version >= rogue_reborn::recording::LADDER_MOTIONS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::LADDER_MOTIONS) && rules.area_floors;
+        rules.motion_clock = s.version >= rogue_reborn::recording::MOTION_CLOCK_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::MOTION_CLOCK) && rules.area_floors;
+        rules.hostage_returns = s.version >= rogue_reborn::recording::HOSTAGE_RETURNS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::HOSTAGE_RETURNS) && rules.area_floors && rules.hostage_fright;
+        rules.held_auto = s.version >= rogue_reborn::recording::HELD_AUTO_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::HELD_AUTO) && rules.area_floors;
+        rules.fight_on_the_move = s.version >= rogue_reborn::recording::FIGHT_ON_THE_MOVE_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::FIGHT_ON_THE_MOVE) && rules.area_floors;
+        rules.team_follow = s.version >= rogue_reborn::recording::TEAM_FOLLOW_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::TEAM_FOLLOW) && rules.area_floors;
+        rules.terrorist_posts = s.version >= rogue_reborn::recording::TERRORIST_POSTS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::TERRORIST_POSTS) && rules.area_floors;
+        rules.spread_by_gait = s.version >= rogue_reborn::recording::SPREAD_BY_GAIT_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::SPREAD_BY_GAIT) && rules.area_floors;
+        rules.terrorist_crossfire = s.version >= rogue_reborn::recording::TERRORIST_CROSSFIRE_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::TERRORIST_CROSSFIRE) && rules.area_floors;
+        rules.squeeze_out = s.version >= rogue_reborn::recording::SQUEEZE_OUT_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::SQUEEZE_OUT) && rules.wall_strips;
+        rules.viewer_ray = s.version >= rogue_reborn::recording::VIEWER_RAY_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::VIEWER_RAY) && rules.area_floors;
+        rules.quiet_rifles = s.version >= rogue_reborn::recording::QUIET_RIFLES_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::QUIET_RIFLES) && rules.area_floors;
+        rules.real_frags = s.version >= rogue_reborn::recording::REAL_FRAGS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::REAL_FRAGS) && rules.area_floors;
+        rules.frag_doors = s.version >= rogue_reborn::recording::FRAG_DOORS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::FRAG_DOORS) && rules.real_frags;
+        rules.frag_fragments = s.version >= rogue_reborn::recording::FRAG_FRAGMENTS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::FRAG_FRAGMENTS) && rules.real_frags;
+        rules.body_clearance = s.version >= rogue_reborn::recording::BODY_CLEARANCE_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::BODY_CLEARANCE);
+        rules.leaf_concealment = s.version >= rogue_reborn::recording::LEAF_CONCEALMENT_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::LEAF_CONCEALMENT);
+        // Terrorists give up of their own accord before version 93, and again with that rule
+        rules.no_surrender = rogue_reborn::recording::no_surrender_in(s.version) && !rules.hostage_surrender;
+        rules.shown_parts = s.flags.has(rogue_reborn::recording::RuleFlags::SHOWN_PARTS) && rules.area_floors && rules.rainbow_ai_elite;
+        rules.double_doors = s.flags.has(rogue_reborn::recording::RuleFlags::DOUBLE_DOORS);
+        rules.idle_life = s.flags.has(rogue_reborn::recording::RuleFlags::IDLE_LIFE) && rules.area_floors;
+        rules.falls_hurt = s.version >= rogue_reborn::recording::FALLS_HURT_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::FALLS_HURT) && rules.area_floors;
+        rules.stock_ai_rest = s.version >= rogue_reborn::recording::STOCK_AI_REST_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::STOCK_AI_REST) && rules.area_floors;
+        rules.round_rooms = s.version >= rogue_reborn::recording::ROUND_ROOMS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::ROUND_ROOMS) && rules.area_floors;
+        rules.timed_goals = s.version >= rogue_reborn::recording::TIMED_GOALS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::TIMED_GOALS) && rules.area_floors;
+        rules.mission_verdicts = s.version >= rogue_reborn::recording::MISSION_VERDICTS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::MISSION_VERDICTS) && rules.area_floors;
+        rules.bloom_by_speed = s.version >= rogue_reborn::recording::BLOOM_BY_SPEED_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::BLOOM_BY_SPEED) && rules.area_floors;
+        rules.bloom_on_sprint = s.version >= rogue_reborn::recording::BLOOM_ON_SPRINT_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::BLOOM_ON_SPRINT) && rules.bloom_by_speed;
+        rules.small_sounds = s.version >= rogue_reborn::recording::SMALL_SOUNDS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::SMALL_SOUNDS) && rules.area_floors;
+        rules.footsteps_heard = !s.flags.has(rogue_reborn::recording::RuleFlags::FOOTSTEPS_UNHEARD) || !rules.area_floors;
+        rules.hunt_teams = s.flags.has(rogue_reborn::recording::RuleFlags::HUNT_TEAMS);
+        rules.hunt_hidden = s.version >= rogue_reborn::recording::HUNT_HIDDEN_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::HUNT_HIDDEN) && rules.hunt_teams;
     }
+    rules.elite_balance = rules.elite_balance.filter(|_| rules.area_floors && rules.rainbow_ai_elite);
     rules
 }
 
@@ -595,7 +828,10 @@ fn scene_escort(mut rules: rogue_reborn::recording::Rules, scene: Option<SceneRu
 /// handling the sim holds. The saved settings are logged apart, as saved.
 pub fn rules_in_force(toggles: &Toggles, squad: Option<&Squad>, session: &Session, sim: &sim::Sim) -> crate::settinglog::Pairs {
     let scene = scene_rules(toggles, session);
-    let live = scene_live(live_rules(toggles, squad, &session.rules_off), scene);
+    let mut live = scene_live(live_rules(toggles, squad, &session.rules_off), scene);
+    (live.hunt_teams, live.hunt_hidden) = (session.spawned_hunt_teams, session.spawned_hunt_hidden);
+    as_spawned(&mut live, session.spawned_hunt_roe);
+    let live = by_difficulty(live, toggles, scene, session);
     let rules = scene_escort(rogue_reborn::recording::Rules::in_force(session.playback.as_ref(), session.recorder.as_ref(), live), scene);
     let (ai, switches) = team_ai(toggles);
     let switches = scene.map_or(switches, |s| s.switches(switches));
@@ -605,14 +841,17 @@ pub fn rules_in_force(toggles: &Toggles, squad: Option<&Squad>, session: &Sessio
 // The settings that shape the team (`Squad::take_settings`), as the settings give them now
 fn team_settings(toggles: &Toggles) -> rogue_reborn::sim::squad::TeamSettings {
     let (ai, switches) = team_ai(toggles);
+    let (search_hint, search_known) = rogue_reborn::sim::squad::search_help(toggles.team_search_help);
     rogue_reborn::sim::squad::TeamSettings {
         ai,
         switches,
         tactical_maps: toggles.wants_tactical_maps(),
         wait_arcs: toggles.team_wait_arcs,
         snipe_anywhere: toggles.snipe_anywhere,
-        search_hint: toggles.team_search_hint,
-        search_known: toggles.team_search_known,
+        search_hint,
+        search_known,
+        late_finish: toggles.watch_late_finish,
+        walk_through: toggles.team_walk_through,
     }
 }
 
@@ -632,6 +871,11 @@ fn set_team_for_frame(squad: &mut Squad, toggles: &Toggles, scene: Option<SceneR
 
 fn set_team_ai(squad: &mut Squad, toggles: &Toggles, seed: u64) {
     squad.take_settings(&team_settings(toggles), seed);
+}
+
+/// The most ticks one frame takes: more with the game run faster, so that none are dropped for it
+fn tick_limit(fast: u32, speed: f32) -> u32 {
+    (5.max(fast) as f32 * speed.max(1.0)) as u32
 }
 
 // Whether the player on foot runs: while +speed is held, or after a pad's click of it until the
@@ -666,9 +910,27 @@ fn apply_zoom_actions(sim: &mut sim::Sim, me: usize, pressed: &mut Pressed, obse
     }
 }
 
+/// What the log says became of an order's key, by the squad's answer `said`; `no_team` while watching a man with no team
+/// to take it
+fn order_outcome(said: &str, no_team: bool) -> &'static str {
+    if said == "none" && no_team {
+        "dropped: no team takes it while watching"
+    } else if crate::sim::squad::refused_answer(said) {
+        "refused by the squad"
+    } else {
+        "given to the squad"
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{apply_zoom_actions, forget_zoom_edges, frame_rules, live_rules, running, scene_effective, scene_escort, scene_live, kept_starts, set_team_ai, set_team_for_frame, team_ai, SceneRules};
+    #[test]
+    fn an_order_the_squad_refuses_is_not_logged_as_given() {
+        assert_eq!(super::order_outcome("No door", false), "refused by the squad");
+        assert_eq!(super::order_outcome("Team: Breach Door", false), "given to the squad");
+    }
+
+    use super::{apply_zoom_actions, as_spawned, forget_zoom_edges, frame_rules, live_rules, running, scene_effective, scene_escort, scene_live, kept_starts, set_team_ai, set_team_for_frame, team_ai, SceneRules};
     use crate::args::Args;
     use crate::state::{Pressed, Toggles};
     use rogue_reborn::sim::squad::{RainbowAi, Squad};
@@ -677,6 +939,47 @@ mod tests {
         let mut sim = rogue_reborn::net::setup::build_sim(&rogue_reborn::net::lab::demo_setup()).unwrap();
         let slot = sim.add_player([0.0, 0.0, -350.0]).unwrap();
         (sim, slot)
+    }
+
+    #[test]
+    fn a_faster_game_takes_more_ticks_a_frame_and_none_are_dropped_for_it() {
+        assert_eq!((super::tick_limit(1, 1.0), super::tick_limit(1, 0.5), super::tick_limit(1, 4.0), super::tick_limit(8, 2.0)), (5, 5, 20, 16));
+    }
+
+    #[test]
+    fn each_search_help_choice_gives_the_team_what_the_two_switches_gave() {
+        let mut toggles = crate::state::Toggles::new(&crate::args::Args::default(), 0);
+        for (choice, want) in [("off", (false, false)), ("rough", (true, false)), ("exact", (true, true))] {
+            toggles.team_search_help = choice;
+            let got = super::team_settings(&toggles);
+            assert_eq!((got.search_hint, got.search_known), want, "{choice}");
+        }
+    }
+
+    #[test]
+    fn the_observer_key_keeps_the_view_and_goes_back_to_the_member_page() {
+        for third in [false, true] {
+            let mut toggles = Toggles::new(&Args::default(), 0);
+            toggles.third_person = third;
+            toggles.action_page = 1;
+            let mut pview = crate::view::PlayerView::new(crate::camera::Camera::new(), 165.0, [0.0; 3]);
+            super::after_observer_key(&mut toggles, &mut pview, true);
+            assert_eq!(toggles.third_person, third, "the view is the player's");
+            assert_eq!(toggles.action_page, 0, "the member page");
+            assert_eq!(pview.observer_toggled, Some(true));
+        }
+    }
+
+    #[test]
+    fn the_night_vision_key_changes_nobodys_goggles_while_watching() {
+        let (mut sim, me) = demo_squad_sim();
+        let mut pressed = Pressed::default();
+        pressed.night = true;
+        super::night_press(&mut sim, me, &mut pressed, false);
+        assert!(!sim.gadgets.night(me) && !pressed.night, "watching: the press is spent and does nothing");
+        pressed.night = true;
+        super::night_press(&mut sim, me, &mut pressed, true);
+        assert!(sim.gadgets.night(me), "his own key in play");
     }
 
     #[test]
@@ -708,7 +1011,7 @@ mod tests {
         let mut toggles = Toggles::new(&Args::default(), 0);
         toggles.rainbow_ai = "original";
         let elite = EliteRules { push: true, modern_handling: false, clearwait: true, fire: Some(true), elite: Some(true), friendly_fire: None, friends: None };
-        let scene = Some(SceneRules { elite, version: rogue_reborn::recording::VERSION, hunt_roe: true, flags: Default::default(), starts: None });
+        let scene = Some(SceneRules { free_doors: false, elite, version: rogue_reborn::recording::VERSION, hunt_roe: true, flags: Default::default(), starts: None });
         let mut squad = Squad::new(None);
         set_team_for_frame(&mut squad, &toggles, scene, 9);
         assert_eq!(squad.elite_view().map(|e| e.built_at()), Some(0));
@@ -797,7 +1100,7 @@ mod tests {
         // The settings say original handling and every elite part on; the scene was made with
         // modern handling, no push, and before the escort rule
         let toggles = Toggles::new(&Args::default(), 0);
-        let scene = Some(SceneRules { elite: EliteRules { push: false, modern_handling: true, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None }, version: rogue_reborn::recording::ESCORT_SIGHT_FROM - 1, hunt_roe: false, flags: Default::default(), starts: None });
+        let scene = Some(SceneRules { free_doors: false, elite: EliteRules { push: false, modern_handling: true, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None }, version: rogue_reborn::recording::ESCORT_SIGHT_FROM - 1, hunt_roe: false, flags: Default::default(), starts: None });
         let rules = scene_escort(scene_live(live_rules(&toggles, None, &[]), scene), scene);
         assert!(!toggles.modern_handling() && rules.modern_handling);
         assert!(live_rules(&toggles, None, &[]).escort_sight && !rules.escort_sight);
@@ -815,11 +1118,11 @@ mod tests {
         use rogue_reborn::recording::{CLOSED_HEAD_AIM_FROM, Header, Recorder, Rules};
         use rogue_reborn::testrun_replay::EliteRules;
         let toggles = Toggles::new(&Args::default(), 0);
-        let scene = Some(SceneRules { elite: EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None }, version: CLOSED_HEAD_AIM_FROM - 1, hunt_roe: false, flags: Default::default(), starts: None });
+        let scene = Some(SceneRules { free_doors: false, elite: EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None }, version: CLOSED_HEAD_AIM_FROM - 1, hunt_roe: false, flags: Default::default(), starts: None });
         let live = scene_live(live_rules(&toggles, None, &[]), scene);
         assert!(live.closed_head_aim && live.hunt_roe && live.hostage_enemy && live.hunt_holds && live.advance_retarget && live.radio_lines && live.grenade_location && live.walk_sweep && live.area_floors && live.human_collision);
         let header = Header {
-            build: String::new(), map: "demo".to_string(), npcs: u32::MAX, cap_counts_player: false, own_spawn: None, camera: [0.0; 3],
+            build: String::new(), map: "demo".to_string(), later: None, npcs: u32::MAX, cap_counts_player: false, own_spawn: None, camera: [0.0; 3],
             yaw: 0.0, pitch: 0.0, seed: 1, magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, culling: true,
             doors_open: None, model: String::new(), no_models: true, model_yaw: None, actor: None, mission: None, god: false,
             difficulty: rogue_reborn::mission::Difficulty::Medium, rules: Rules::default(), terrorists: None, hunt: Default::default(),
@@ -842,7 +1145,7 @@ mod tests {
         let elite = EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None };
         for (kept, card_off) in [(false, false), (true, true)] {
             let flags = rogue_reborn::recording::RuleFlags::live(&if kept { Vec::new() } else { vec!["hunt_roe".to_string()] });
-            let scene = Some(SceneRules { elite, version: rogue_reborn::recording::VERSION, hunt_roe: kept, flags, starts: None });
+            let scene = Some(SceneRules { free_doors: false, elite, version: rogue_reborn::recording::VERSION, hunt_roe: kept, flags, starts: None });
             let off = if card_off { vec!["hunt_roe".to_string()] } else { Vec::new() };
             let live = scene_live(live_rules(&toggles, None, &off), scene);
             assert_eq!(live.hunt_roe, !card_off);
@@ -877,12 +1180,36 @@ mod tests {
         let elite = EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None };
         for set in [false, true] {
             let flags = RuleFlags::from_bits(if set { RuleFlags::HUMAN_COLLISION } else { 0 }).unwrap();
-            let scene = Some(SceneRules { elite, version: VERSION, hunt_roe: true, flags, starts: None });
+            let scene = Some(SceneRules { free_doors: false, elite, version: VERSION, hunt_roe: true, flags, starts: None });
             let live = scene_live(live_rules(&toggles, None, &[]), scene);
             assert!(live.human_collision);
             let rules = frame_rules(None, None, live, scene);
             assert_eq!((rules.human_collision, rules.area_floors, rules.storable()), (set, true, true), "bit set {set}");
         }
+    }
+
+    #[test]
+    fn a_scene_older_than_a_rules_version_does_not_play_it() {
+        use rogue_reborn::recording::{RuleFlags, HOSTAGE_SURRENDER_FROM, SHARED_TARGETS_FROM};
+        use rogue_reborn::testrun_replay::EliteRules;
+        let toggles = Toggles::new(&Args::default(), 0);
+        let elite = EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None };
+        let flags = RuleFlags::from_bits(RuleFlags::HOSTAGE_SURRENDER | RuleFlags::SHARED_TARGETS).unwrap();
+        for (version, want) in [(HOSTAGE_SURRENDER_FROM - 1, (false, false)), (SHARED_TARGETS_FROM - 1, (true, false)), (SHARED_TARGETS_FROM, (true, true))] {
+            let scene = Some(SceneRules { free_doors: false, elite, version, hunt_roe: true, flags, starts: None });
+            let rules = frame_rules(None, None, scene_live(live_rules(&toggles, None, &[]), scene), scene);
+            assert_eq!((rules.hostage_surrender, rules.shared_targets), want, "version {version}");
+        }
+    }
+
+    #[test]
+    fn terrorists_started_without_their_rules_of_engagement_neither_engage_hostages_nor_share_targets() {
+        let toggles = Toggles::new(&Args::default(), 0);
+        let mut live = live_rules(&toggles, None, &[]);
+        as_spawned(&mut live, true);
+        assert!(live.hostage_surrender && live.shared_targets);
+        as_spawned(&mut live, false);
+        assert!(!live.hostage_surrender && !live.shared_targets);
     }
 
     /// A scene keeps gun handling as bit 3 of its rule flags: one without it is played again with the live pad's assist and presses, as it
@@ -895,7 +1222,7 @@ mod tests {
         let elite = EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None };
         for set in [false, true] {
             let flags = RuleFlags::from_bits(RuleFlags::HUMAN_COLLISION | if set { RuleFlags::GUN_HANDLING } else { 0 }).unwrap();
-            let scene = Some(SceneRules { elite, version: VERSION, hunt_roe: true, flags, starts: None });
+            let scene = Some(SceneRules { free_doors: false, elite, version: VERSION, hunt_roe: true, flags, starts: None });
             let live = scene_live(live_rules(&toggles, None, &[]), scene);
             assert!(live.gun_handling);
             assert_eq!(frame_rules(None, None, live, scene).gun_handling, set, "bit set {set}");
@@ -910,7 +1237,7 @@ mod tests {
         let mut toggles = Toggles::new(&Args::default(), 0);
         toggles.friendly_fire = true;
         let elite = EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: Some(false), friends: Some(false) };
-        let scene = Some(SceneRules { elite, version: rogue_reborn::recording::VERSION, hunt_roe: true, flags: Default::default(), starts: None });
+        let scene = Some(SceneRules { free_doors: false, elite, version: rogue_reborn::recording::VERSION, hunt_roe: true, flags: Default::default(), starts: None });
         let live = scene_live(live_rules(&toggles, None, &[]), scene);
         assert!(!live.friendly_fire, "the scene's own, not the setting now");
         assert!(!scene.unwrap().switches(rogue_reborn::sim::squad::Switches::ALL).friends);
@@ -936,7 +1263,7 @@ mod tests {
         let elite = EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None };
         for set in [false, true] {
             let flags = RuleFlags::from_bits(if set { RuleFlags::TERRORIST_PACE } else { 0 }).unwrap();
-            let scene = Some(SceneRules { elite, version: VERSION, hunt_roe: true, flags, starts: None });
+            let scene = Some(SceneRules { free_doors: false, elite, version: VERSION, hunt_roe: true, flags, starts: None });
             let live = scene_live(live_rules(&toggles, None, &[]), scene);
             assert!(live.terrorist_pace);
             assert_eq!(frame_rules(None, None, live, scene).terrorist_pace, set, "bit set {set}");
@@ -944,12 +1271,28 @@ mod tests {
     }
 
 
+    /// A scene keeps the setting of the footsteps as bit 36 of its rule flags, whatever the setting is now
+    #[test]
+    fn a_scene_played_again_has_the_footsteps_by_its_own_rule_flag() {
+        use rogue_reborn::recording::{RuleFlags, VERSION};
+        use rogue_reborn::testrun_replay::EliteRules;
+        let mut toggles = Toggles::new(&Args::default(), 0);
+        let elite = EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None };
+        for (unheard, now) in [(false, false), (true, true)] {
+            toggles.footsteps_heard = now;
+            let flags = RuleFlags::from_bits(if unheard { RuleFlags::FOOTSTEPS_UNHEARD } else { 0 }).unwrap();
+            let scene = Some(SceneRules { free_doors: false, elite, version: VERSION, hunt_roe: true, flags, starts: None });
+            let live = scene_live(live_rules(&toggles, None, &[]), scene);
+            assert_eq!(frame_rules(None, None, live, scene).footsteps_heard, !unheard, "unheard {unheard}");
+        }
+    }
+
     #[test]
     fn a_scene_states_the_rule_flags_it_really_had() {
         use rogue_reborn::recording::RuleFlags;
         let live = rogue_reborn::recording::Rules::live(&Default::default(), true, &[]);
         assert!(live.fire_select && live.human_collision);
-        assert_eq!(RuleFlags::of(&scene_effective(live, true)).bits(), RuleFlags::HUMAN_COLLISION | RuleFlags::FIRE_SELECTION | RuleFlags::TERRORIST_PACE | RuleFlags::GUN_HANDLING | RuleFlags::TAP_GROWTH | RuleFlags::BULLET_SIGHT | RuleFlags::SOUND_LAYERS);
+        assert_eq!(RuleFlags::of(&scene_effective(live, true)).bits(), RuleFlags::MISSION_VERDICTS | RuleFlags::BLOOM_ON_SPRINT | RuleFlags::SMALL_SOUNDS | RuleFlags::TIMED_GOALS | RuleFlags::FRAG_FRAGMENTS | RuleFlags::FRAG_DOORS | RuleFlags::FALLS_HURT | RuleFlags::STOCK_AI_REST | RuleFlags::ROUND_ROOMS | RuleFlags::BLOOM_BY_SPEED | RuleFlags::MOTION_CLOCK | RuleFlags::LADDER_MOTIONS | RuleFlags::VIEWER_RAY | RuleFlags::SQUEEZE_OUT | RuleFlags::TEAM_FOLLOW | RuleFlags::TERRORIST_POSTS | RuleFlags::TEAM_PACE | RuleFlags::HOSTAGE_RETURNS | RuleFlags::TERRORIST_CROSSFIRE | RuleFlags::REAL_FRAGS | RuleFlags::QUIET_RIFLES | RuleFlags::SPREAD_BY_GAIT | RuleFlags::HELD_AUTO | RuleFlags::FIGHT_ON_THE_MOVE | RuleFlags::FOOTSTEPS_UNHEARD | RuleFlags::IDLE_LIFE | RuleFlags::HUMAN_COLLISION | RuleFlags::FIRE_SELECTION | RuleFlags::TERRORIST_PACE | RuleFlags::GUN_HANDLING | RuleFlags::TAP_GROWTH | RuleFlags::BULLET_SIGHT | RuleFlags::OPEN_LEAVES | RuleFlags::SWING_AXIS | RuleFlags::WALL_STRIPS | RuleFlags::EYE_HEIGHTS | RuleFlags::SOUND_LAYERS | RuleFlags::AIM_REOPENS | RuleFlags::SHOT_THROUGH_GLASS | RuleFlags::DOOR_DESTROYED | RuleFlags::BLAST_RULES | RuleFlags::LAUNCHED_ROUNDS | RuleFlags::RAINBOW_DEATHS | RuleFlags::OBJECT_SHAPES | RuleFlags::LINK_FLOOR | RuleFlags::HOSTAGE_LADDERS | RuleFlags::VEHICLES | RuleFlags::VEHICLE_DAMAGE | RuleFlags::CLIMB_FIRST | RuleFlags::CHARGE_RULES | RuleFlags::FOLLOW_FLOOR | RuleFlags::OBJECTS_BREAK | RuleFlags::MAP_OBJECTS | RuleFlags::LOAD_PACE | RuleFlags::CHOSEN_AMMO | RuleFlags::FILE_STARTS | RuleFlags::OBJECTS_FALL | RuleFlags::STOCK_AI_LEFTOVERS | RuleFlags::HOSTAGE_FRIGHT | RuleFlags::BULLET_STUN | RuleFlags::HOSTAGE_BACKS_OUT | RuleFlags::CLIMB_FRONT | RuleFlags::CLIMB_FRONT | RuleFlags::HOSTAGE_SURRENDER | RuleFlags::SHARED_TARGETS | RuleFlags::SHOWN_PARTS | RuleFlags::DOUBLE_DOORS);
         // A card that turns the hunt's rules of engagement off has neither
         let off = scene_effective(live, false);
         assert!(!off.hunt_roe && !off.fire_select && !off.human_collision && !off.terrorist_pace && !off.gun_handling);
@@ -962,7 +1305,7 @@ mod tests {
         use rogue_reborn::testrun_replay::EliteRules;
         let toggles = Toggles::new(&Args::default(), 0);
         let elite = EliteRules { push: false, modern_handling: false, clearwait: false, fire: None, elite: None, friendly_fire: None, friends: None };
-        let scene = Some(SceneRules { elite, version: rogue_reborn::recording::HUNT_HOLDS_FROM, hunt_roe: true, flags: Default::default(), starts: None });
+        let scene = Some(SceneRules { free_doors: false, elite, version: rogue_reborn::recording::HUNT_HOLDS_FROM, hunt_roe: true, flags: Default::default(), starts: None });
         let live = scene_live(live_rules(&toggles, None, &[]), scene);
         assert!(live.radio_lines);
         let rules = frame_rules(None, None, live, scene);
@@ -1020,6 +1363,17 @@ mod tests {
         assert!(sim.fear_and_stealth);
         live_rules(&toggles, None, &["fear_and_stealth".to_string()]).apply(&mut sim);
         assert!(!sim.fear_and_stealth);
+    }
+
+    #[test]
+    fn a_scene_played_again_has_its_own_doors_and_not_the_settings() {
+        use rogue_reborn::testrun_replay::EliteRules;
+        for (scene, setting) in [(true, false), (false, true)] {
+            let mut toggles = Toggles::new(&Args::default(), 0);
+            toggles.fluid_doors = setting;
+            let rules = SceneRules { elite: EliteRules::for_replay(None, false), version: rogue_reborn::recording::VERSION, flags: Default::default(), hunt_roe: false, free_doors: scene, starts: None };
+            assert_eq!(scene_live(live_rules(&toggles, None, &[]), Some(rules)).free_doors, scene);
+        }
     }
 
     #[test]
@@ -1263,9 +1617,5 @@ mod tests {
 // When the body of the player's fallen operative is down: the end of its death motion (see
 // death_view.rs). None while they stand. Without the motions loaded it is down at once.
 pub fn fallen_at(sim: &sim::Sim, slot: usize) -> Option<f32> {
-    let p = sim.players.get(slot)?;
-    p.respawn_at?;
-    let hit = p.hit?;
-    let frames = sim.characters.as_ref().and_then(|c| c.frames_of(hit.motion)).unwrap_or(0.0);
-    Some(death_view::fallen_at(hit.start, frames))
+    sim.fall_dims_at(slot)
 }

@@ -43,7 +43,7 @@ const ROW_END: f32 = 16.0;
 /// grid, the shape tiles and their gap
 const CONTROL_H: f32 = 36.0;
 const CONTROL_PITCH: f32 = 44.0;
-pub const CONTROLS: usize = 5;
+pub const CONTROLS: usize = 6;
 const GRID_GAP: f32 = 16.0;
 const SHAPE: f32 = 76.0;
 const SHAPE_GAP: f32 = 8.0;
@@ -129,7 +129,7 @@ pub fn picker_rows(b: &Body, rows: &[Vec<f32>], scroll: f32) -> Vec<PickRow> {
     out
 }
 
-/// KENNEY's body: its control rows (SIZE, COLOUR, OUTLINE, EACH SIGHT'S OWN SIZE, SPREAD MARKERS), the rule's height
+/// KENNEY's body: its control rows (SIZE, COLOUR, OUTLINE, EACH SIGHT'S OWN SIZE, SPREAD MARKERS, AS YOU MOVE), the rule's height
 /// under them, the families' chips, the grid and the shapes shown in it from the line `scroll_row` on (each with its
 /// place in the list)
 #[derive(Clone, Debug)]
@@ -189,11 +189,13 @@ pub fn maker(b: &Body) -> R {
     b.content
 }
 
-/// CUSTOM's list: a row per kept crosshair (as a picker row), the NEW CROSSHAIR row, and the note under them
+/// CUSTOM's list: a row per kept crosshair (as a picker row), the NEW CROSSHAIR row, the AS YOU MOVE control, and the
+/// note under them
 #[derive(Clone, Debug)]
 pub struct CustomList {
     pub rows: Vec<R>,
     pub new: R,
+    pub bloom: R,
     pub note: R,
 }
 
@@ -203,7 +205,8 @@ pub fn custom_list(b: &Body, kept: usize) -> CustomList {
     let row = |k: usize| R::new(c.x, c.y + k as f32 * (ROW_H + ROW_GAP) * u, c.w, ROW_H * u);
     let rows = (0..kept).map(row).collect();
     let new = row(kept);
-    CustomList { rows, new, note: R::new(c.x, new.bottom() + NOTE_GAP * u, c.w, LINE_H * u) }
+    let bloom = R::new(c.x, new.bottom() + ROW_GAP * u, c.w, CONTROL_H * u);
+    CustomList { rows, new, bloom, note: R::new(c.x, bloom.bottom(), c.w, LINE_H * u) }
 }
 
 /// The maker, in units at 1080 from the picker column's top (P2.4): its title line, the kept crosshairs' strip (six
@@ -386,10 +389,10 @@ mod tests {
             let b = body(size);
             let l = custom_list(&b, 6);
             assert_eq!(l.rows.len(), 6);
-            for r in l.rows.iter().chain([&l.new, &l.note]) {
+            for r in l.rows.iter().chain([&l.new, &l.bloom, &l.note]) {
                 assert!(inside(&b.content, r), "{size:?}: {r:?}");
             }
-            assert!(l.rows.windows(2).all(|w| !w[0].overlaps(&w[1])) && !l.rows[5].overlaps(&l.new));
+            assert!(l.rows.windows(2).all(|w| !w[0].overlaps(&w[1])) && !l.rows[5].overlaps(&l.new) && !l.new.overlaps(&l.bloom));
             let m = maker_rects(&b, MAKER_ROWS);
             let mut all = vec![m.head, m.keys_line, m.code];
             all.extend(m.slots);

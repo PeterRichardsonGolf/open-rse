@@ -6,11 +6,12 @@
 //! world and answers whether a ray hits one, and builds the falling shards for
 //! a pane that has broken.
 
+use crate::level::Level;
 use crate::map::{self, DynamicObjectKind};
 
 type V3 = [f32; 3];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PaneTri {
     pub p: [V3; 3],
     pub uv: [[f32; 2]; 3],
@@ -123,7 +124,12 @@ impl Pane {
 }
 
 /// Every glass pane in the level, placed in the world
-pub fn panes(level: &map::Map) -> Vec<Pane> {
+pub fn panes(level: &dyn Level) -> Vec<Pane> {
+    level.panes()
+}
+
+/// The panes of a `.map`
+pub(crate) fn read_panes(level: &map::Map) -> Vec<Pane> {
     let mut out = Vec::new();
     for d in &level.dynamic_objects.dynamic_objects {
         if !matches!(d.kind, DynamicObjectKind::Glass { .. }) {
@@ -222,355 +228,416 @@ impl Pane {
         let (width, height) = (dot(a, a).sqrt(), dot(b, b).sqrt());
         Rect { origin: o, u: norm(a), v: norm(b), width, height }
     }
+}
 
-    /// Texture coordinates at a point on the pane
-    fn uv_at(&self, p: V3) -> [f32; 2] {
-        let mut best = ([0.0; 2], f32::MIN);
-        for t in &self.tris {
-            let (v0, v1, v2) = (sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0]), sub(p, t.p[0]));
-            let (d00, d01, d11) = (dot(v0, v0), dot(v0, v1), dot(v1, v1));
-            let (d20, d21) = (dot(v2, v0), dot(v2, v1));
-            let den = d00 * d11 - d01 * d01;
-            if den.abs() < 1e-9 { continue; }
-            let b1 = (d11 * d20 - d01 * d21) / den;
-            let b2 = (d00 * d21 - d01 * d20) / den;
-            let b0 = 1.0 - b1 - b2;
-            let worst = b0.min(b1).min(b2);
-            if worst > best.1 {
-                best = (
-                    [
-                        b0 * t.uv[0][0] + b1 * t.uv[1][0] + b2 * t.uv[2][0],
-                        b0 * t.uv[0][1] + b1 * t.uv[1][1] + b2 * t.uv[2][1],
-                    ],
-                    worst,
-                );
-            }
-        }
-        best.0
+// ---- The cut: the crack on a whole pane, the pieces of a broken one --------------------------
+
+/// What struck a pane, for the view: a bullet, a blast, or a thing thrown or flung. A blast cuts
+/// round the pane's middle and pushes the pieces away from itself; the others cut round where they
+/// struck, and their pieces drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strike {
+    Bullet,
+    Blast,
+    Thrown,
+}
+
+/// The least damage number that breaks plain glass at once: what a break with no number to go
+/// by has
+pub const LEAST_BREAKING: u32 = 4;
+
+/// One piece of a cut pane: a triangle of the pane's texture in a grey of its own. The difference
+/// in grey from piece to piece is the whole visible crack.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece {
+    pub p: [V3; 3],
+    pub uv: [[f32; 2]; 3],
+    /// What the texture is multiplied by, 113 to 148 of 255
+    pub grey: f32,
+}
+
+/// The greys a piece is picked between
+const GREY: (f32, f32) = (0.4431, 0.5804);
+/// A pane of this area or more is cut finer
+const LARGE_PANE: f32 = 20000.0;
+/// Where along its length an edge of the outline is split
+const SPLIT: (f32, f32) = (0.25, 0.75);
+
+/// A number from 0 to 1 at each call, the same run of them from the same seed
+fn randoms(seed: u64) -> impl FnMut() -> f32 {
+    let mut s = (seed ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1;
+    move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 40) as f32 / (1u64 << 24) as f32
     }
 }
 
-/// Gravity on falling glass, map units per second squared (about 9.8 m/s^2)
-const GRAVITY: f32 = 980.0;
-/// Seconds a shard lies on the floor before it fades
-const REST_SECONDS: f32 = 6.0;
-const FADE_SECONDS: f32 = 1.5;
-/// Longest a piece flies without finding a floor
-const MAX_AIR_SECONDS: f32 = 5.0;
+fn length(a: V3) -> f32 { dot(a, a).sqrt() }
 
-/// One piece of a broken pane: a flat convex polygon tumbling through the air
+/// Where `p` lies in triangle `t`: the three corners' shares, and the smallest of them (below 0
+/// outside it); none for a triangle of no area
+fn shares(t: &PaneTri, p: V3) -> Option<([f32; 3], f32)> {
+    let (v0, v1, v2) = (sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0]), sub(p, t.p[0]));
+    let (d00, d01, d11) = (dot(v0, v0), dot(v0, v1), dot(v1, v1));
+    let (d20, d21) = (dot(v2, v0), dot(v2, v1));
+    let den = d00 * d11 - d01 * d01;
+    if den.abs() < 1e-9 {
+        return None;
+    }
+    let b1 = (d11 * d20 - d01 * d21) / den;
+    let b2 = (d00 * d21 - d01 * d20) / den;
+    let b = [1.0 - b1 - b2, b1, b2];
+    Some((b, b[0].min(b1).min(b2)))
+}
+
+/// The face `p` lies in (else the one it is nearest to lying in), and where in it
+fn face_at(faces: &[PaneTri], p: V3) -> (usize, [f32; 3]) {
+    faces.iter().enumerate()
+        .filter_map(|(i, t)| shares(t, p).map(|(b, worst)| (i, b, worst)))
+        .max_by(|a, b| a.2.total_cmp(&b.2))
+        .map_or((0, [1.0 / 3.0; 3]), |(i, b, _)| (i, b))
+}
+
+fn point_in(t: &PaneTri, b: [f32; 3]) -> V3 {
+    add(add(mul(t.p[0], b[0]), mul(t.p[1], b[1])), mul(t.p[2], b[2]))
+}
+
+/// The middle of a pane's faces
+fn middle(faces: &[PaneTri]) -> V3 {
+    let sum = faces.iter().flat_map(|t| t.p).fold([0.0; 3], add);
+    mul(sum, 1.0 / (faces.len() * 3).max(1) as f32)
+}
+
+/// A point of the outline with its texture coordinates
+type Corner = (V3, [f32; 2]);
+
+/// The edges of the faces that no other face shares: the pane's outline
+fn outline(faces: &[PaneTri]) -> Vec<(Corner, Corner)> {
+    let same = |a: V3, b: V3| length(sub(a, b)) < 0.1;
+    let edges: Vec<(Corner, Corner)> = faces.iter()
+        .flat_map(|t| (0..3).map(move |k| ((t.p[k], t.uv[k]), (t.p[(k + 1) % 3], t.uv[(k + 1) % 3]))))
+        .collect();
+    edges.iter()
+        .filter(|(a, b)| edges.iter().filter(|(c, d)| (same(a.0, c.0) && same(b.0, d.0)) || (same(a.0, d.0) && same(b.0, c.0))).count() == 1)
+        .copied()
+        .collect()
+}
+
+/// The edge from `a` to `b` as `parts` runs (1, 2 or 4): the points after `a`, `b` the last
+fn split_edge(a: Corner, b: Corner, parts: usize, rand: &mut impl FnMut() -> f32, out: &mut Vec<Corner>) {
+    if parts < 2 {
+        out.push(b);
+        return;
+    }
+    let t = SPLIT.0 + rand() * (SPLIT.1 - SPLIT.0);
+    let m = (add(a.0, mul(sub(b.0, a.0), t)), [0, 1].map(|k| a.1[k] + (b.1[k] - a.1[k]) * t));
+    split_edge(a, m, parts / 2, rand, out);
+    split_edge(m, b, parts / 2, rand, out);
+}
+
+/// Cut a pane round `centre`: every edge of its outline makes triangles with it, 1, 2 or 4 of them
+/// by the DETAIL LEVEL (`detail`: 0 low, 1 medium, 2 high) and the pane's area
+pub fn cut(faces: &[PaneTri], centre: V3, detail: usize, seed: u64) -> Vec<Piece> {
+    // A face given again, as a pane's back face on corners of its own, would leave the outline with no edge
+    let same = |a: V3, b: V3| length(sub(a, b)) < 0.1;
+    let mut once: Vec<PaneTri> = Vec::new();
+    for t in faces {
+        if !once.iter().any(|o| t.p.iter().all(|&p| o.p.iter().any(|&q| same(p, q)))) {
+            once.push(*t);
+        }
+    }
+    let faces = &once[..];
+    if faces.is_empty() {
+        return Vec::new();
+    }
+    let mut rand = randoms(seed);
+    let area: f32 = faces.iter().map(|t| length(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0]))) / 2.0).sum();
+    let parts = match (detail, area >= LARGE_PANE) {
+        (0, _) | (1, false) => 1,
+        (1, true) | (_, false) => 2,
+        (_, true) => 4,
+    };
+    let (face, b) = face_at(faces, centre);
+    let uv = faces[face].uv;
+    let at: Corner = (centre, [0, 1].map(|k| uv[0][k] * b[0] + uv[1][k] * b[1] + uv[2][k] * b[2]));
+    let mut pieces = Vec::new();
+    for (from, to) in outline(faces) {
+        let mut points = vec![from];
+        split_edge(from, to, parts, &mut rand, &mut points);
+        for w in points.windows(2) {
+            let grey = GREY.0 + rand() * (GREY.1 - GREY.0);
+            // Struck on this edge, or on its line: nothing lies between
+            let edge = sub(w[1].0, w[0].0);
+            if length(cross(sub(at.0, w[0].0), edge)) <= 0.1 * length(edge) {
+                continue;
+            }
+            pieces.push(Piece { p: [at.0, w[0].0, w[1].0], uv: [at.1, w[0].1, w[1].1], grey });
+        }
+    }
+    pieces
+}
+
+/// A pane's cut as it is kept: the pieces its first strike cut, held in the pane's own frame, so that a pane a door
+/// carries keeps them as it moves
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cut {
+    centre: V3,
+    pieces: Vec<Piece>,
+}
+
+/// The frame of a pane's first face with an area: a corner, two edges from it, and the face's normal
+fn frame(faces: &[PaneTri]) -> Option<[V3; 4]> {
+    faces.iter().find_map(|t| {
+        let (u, v) = (sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0]));
+        let n = cross(u, v);
+        (length(n) > 0.0).then(|| [t.p[0], u, v, norm(n)])
+    })
+}
+
+/// `p` as its shares of the frame's two edges and its distance off the face
+fn into_frame([o, u, v, n]: [V3; 4], p: V3) -> V3 {
+    let d = sub(p, o);
+    let (uu, uv, vv, du, dv) = (dot(u, u), dot(u, v), dot(v, v), dot(d, u), dot(d, v));
+    let den = uu * vv - uv * uv;
+    [(vv * du - uv * dv) / den, (uu * dv - uv * du) / den, dot(d, n)]
+}
+
+fn out_of_frame([o, u, v, n]: [V3; 4], p: V3) -> V3 {
+    add(o, add(add(mul(u, p[0]), mul(v, p[1])), mul(n, p[2])))
+}
+
+impl Cut {
+    pub fn new(faces: &[PaneTri], at: V3, by: Strike, detail: usize, seed: u64) -> Cut {
+        // A bullet cuts round where it struck; a blast, and a thing thrown or flung, round the middle
+        let centre = match faces.get(face_at(faces, at).0) {
+            Some(t) if by == Strike::Bullet => point_in(t, face_at(faces, at).1),
+            _ => middle(faces),
+        };
+        let Some(frame) = frame(faces) else { return Cut { centre, pieces: Vec::new() } };
+        let pieces = cut(faces, centre, detail, seed).into_iter().map(|p| Piece { p: p.p.map(|c| into_frame(frame, c)), ..p }).collect();
+        Cut { centre: into_frame(frame, centre), pieces }
+    }
+
+    pub fn centre(&self, faces: &[PaneTri]) -> V3 {
+        frame(faces).map_or(self.centre, |f| out_of_frame(f, self.centre))
+    }
+
+    /// The pieces where the pane's faces are now; none for a pane that could not be cut
+    pub fn pieces(&self, faces: &[PaneTri]) -> Vec<Piece> {
+        let Some(frame) = frame(faces) else { return Vec::new() };
+        self.pieces.iter().map(|p| Piece { p: p.p.map(|c| out_of_frame(frame, c)), ..*p }).collect()
+    }
+}
+
+/// The cracked panes of a scene, by pane: each cut once, at its first strike
+#[derive(Clone, Debug, Default)]
+pub struct Cracks(std::collections::BTreeMap<usize, Cut>);
+
+impl Cracks {
+    /// Cut the pane by `make`, unless it has its cut already
+    pub fn strike_with(&mut self, pane: usize, make: impl FnOnce() -> Cut) {
+        self.0.entry(pane).or_insert_with(make);
+    }
+
+    pub fn get(&self, pane: usize) -> Option<&Cut> {
+        self.0.get(&pane)
+    }
+
+    /// The pane broke: its cut, if it had one, which it keeps no longer
+    pub fn take(&mut self, pane: usize) -> Option<Cut> {
+        self.0.remove(&pane)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Every pane whole again
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+// ---- Falling ---------------------------------------------------------------------------------
+
+/// Gravity on a flying piece, map units per second squared
+const GRAVITY: f32 = 980.0;
+/// The share of its speed a flying or sliding piece loses each second
+const DRAG: f32 = 0.5;
+/// The fastest a piece sets off is this times the strike's damage number
+const SPEED_PER_DAMAGE: f32 = 80.0;
+/// How fast a blast's pieces turn, radians a second
+const SPIN: (f32, f32) = (0.35, 1.57);
+/// What a piece shrinks to at its first contact, and how far off the surface it is set
+const SHRINK: f32 = 0.35;
+const LIFT: f32 = 3.0;
+/// A contact whose normal points up by this much or more is a floor
+const FLOOR_UP: f32 = 0.7754;
+/// The share of its speed a piece that came straight down slides off with
+const SLIDE: f32 = 0.75;
+/// A sliding piece stops below this speed
+const SLIDE_STOP: f32 = 150.0;
+/// Seconds a landed piece stays
+const LANDED_SECONDS: f32 = 2.0;
+/// Seconds a piece that lands nowhere stays
+const AIR_SECONDS: f32 = 10.0;
+
+/// One piece of a broken pane in flight or lying
 #[derive(Clone, Debug)]
 pub struct Shard {
-    /// Corners around the middle of the piece, in its own space
-    local: Vec<V3>,
-    uv: Vec<[f32; 2]>,
-    /// The pane's normal in the piece's own space
-    normal: V3,
-    pos: V3,
-    vel: V3,
+    /// Corners round the middle of the piece
+    from_middle: [V3; 3],
+    pub uv: [[f32; 2]; 3],
+    pub grey: f32,
+    pub pos: V3,
+    pub vel: V3,
     rot: [f32; 4],
-    /// Angular velocity, radians per second about each axis
-    spin: V3,
-    /// Seconds still stuck in the frame; the piece does not move until then
-    hang: f32,
-    /// Velocity it leaves the frame with
-    release: V3,
-    /// Seconds spent lying on the floor, once it has landed
-    rest: Option<f32>,
-    /// Seconds in the air; a piece that finds no floor fades after a while
+    /// What it turns about, and how fast (radians a second)
+    pub axis: V3,
+    pub rate: f32,
+    /// Seconds since it landed on a floor
+    pub landed: Option<f32>,
     air: f32,
+    /// It has touched something, and shrunk
+    touched: bool,
+    gone: bool,
 }
 
 impl Shard {
     /// The corners in the world
-    pub fn corners(&self) -> Vec<V3> {
-        self.local.iter().map(|&l| add(self.pos, quat_rotate(self.rot, l))).collect()
+    pub fn corners(&self) -> [V3; 3] {
+        self.from_middle.map(|l| add(self.pos, quat_rotate(self.rot, l)))
     }
 
-    pub fn uvs(&self) -> &[[f32; 2]] {
-        &self.uv
-    }
-
-    /// 1 while solid, fading to 0 once it has lain on the floor a while
-    pub fn alpha(&self) -> f32 {
-        self.rest.map_or(1.0, |r| (1.0 - (r - REST_SECONDS) / FADE_SECONDS).clamp(0.0, 1.0))
-    }
-
-    pub fn gone(&self) -> bool {
-        self.alpha() <= 0.0
-    }
-
-    /// Move for `dt` seconds. `ground(x, z, y)` is the height of the floor under a point.
-    fn update(&mut self, dt: f32, ground: &dyn Fn(f32, f32, f32) -> Option<f32>) {
-        if let Some(r) = &mut self.rest {
-            *r += dt;
-            return;
-        }
-        if self.hang > 0.0 {
-            self.hang -= dt;
-            if self.hang > 0.0 {
-                return;
-            }
-            self.vel = self.release;
-        }
-        self.air += dt;
-        if self.air > MAX_AIR_SECONDS {
-            self.rest = Some(REST_SECONDS);
-            return;
-        }
-        self.vel[1] -= GRAVITY * dt;
-        self.pos = add(self.pos, mul(self.vel, dt));
-        // Turn by the spin: q' = q + dt/2 * (spin, 0) * q
-        let dq = quat_mul([self.spin[0], self.spin[1], self.spin[2], 0.0], self.rot);
-        let q = [0, 1, 2, 3].map(|i| self.rot[i] + 0.5 * dt * dq[i]);
-        let l = q.iter().map(|x| x * x).sum::<f32>().sqrt();
-        self.rot = q.map(|x| x / l);
-
-        if let Some(g) = ground(self.pos[0], self.pos[2], self.pos[1]) {
-            let lowest = self.corners().iter().map(|c| c[1]).fold(f32::MAX, f32::min);
-            if lowest <= g + 0.2 {
-                self.pos[1] += g + 0.2 - lowest;
-                if self.vel[1] < -90.0 {
-                    // Bounce and skid, losing most of the energy
-                    self.vel = [self.vel[0] * 0.5, -self.vel[1] * 0.25, self.vel[2] * 0.5];
-                    self.spin = mul(self.spin, 0.5);
-                } else {
-                    self.settle(g);
-                }
-            }
-        }
-    }
-
-    // Lie flat on the floor
-    fn settle(&mut self, floor: f32) {
-        let n = quat_rotate(self.rot, self.normal);
-        let up = if n[1] >= 0.0 { [0.0, 1.0, 0.0] } else { [0.0, -1.0, 0.0] };
-        let c = cross(n, up);
-        let mut q = [c[0], c[1], c[2], 1.0 + dot(n, up)];
+    // Turn it so that it lies level
+    fn lie_flat(&mut self) {
+        let c = self.corners();
+        let n = norm(cross(sub(c[1], c[0]), sub(c[2], c[0])));
+        let up = [0.0, if n[1] >= 0.0 { 1.0 } else { -1.0 }, 0.0];
+        let axis = cross(n, up);
+        let q = [axis[0], axis[1], axis[2], 1.0 + dot(n, up)];
         let l = q.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
-        q = q.map(|x| x / l);
-        self.rot = quat_mul(q, self.rot);
-        self.vel = [0.0; 3];
-        self.spin = [0.0; 3];
-        self.rest = Some(0.0);
-        let lowest = self.corners().iter().map(|c| c[1]).fold(f32::MAX, f32::min);
-        self.pos[1] += floor + 0.1 - lowest;
+        self.rot = quat_mul(q.map(|x| x / l), self.rot);
     }
 }
 
-/// A tiny glittering fragment thrown from the hole
-#[derive(Clone, Debug)]
-pub struct Fleck {
-    pub pos: V3,
-    vel: V3,
-    life: f32,
-    age: f32,
-}
-
-impl Fleck {
-    /// 1 when new, 0 when it has burned out
-    pub fn alpha(&self) -> f32 {
-        (1.0 - self.age / self.life).clamp(0.0, 1.0)
-    }
-}
-
-/// A pane that has broken: its pieces and flecks, falling
+/// A pane that has broken: its pieces, falling
 #[derive(Clone, Debug)]
 pub struct Fracture {
     pub material: usize,
     pub opacity: f32,
     pub shards: Vec<Shard>,
-    pub flecks: Vec<Fleck>,
+    /// At low detail a piece is gone at its first contact
+    low: bool,
+    seed: u64,
 }
 
 impl Fracture {
-    /// Advance by `dt` seconds. `ground(x, z, y)` gives the floor height under a point.
-    pub fn update(&mut self, dt: f32, ground: &dyn Fn(f32, f32, f32) -> Option<f32>) {
+    /// The `pieces` of a pane of `material` as they set off: from a blast at `point`, away from it
+    /// and spinning; else straight down. `damage` is the strike's damage number.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(material: usize, opacity: f32, pieces: &[Piece], by: Strike, point: V3, damage: u32, low: bool, seed: u64) -> Fracture {
+        let mut rand = randoms(seed);
+        // A thing thrown or flung goes by the blast rules, with its own strength
+        let (by, damage) = if by == Strike::Thrown { (Strike::Blast, crate::grenade::PANE_HIT) } else { (by, damage) };
+        let shards = pieces.iter().map(|piece| {
+            let pos = mul(piece.p.into_iter().fold([0.0; 3], add), 1.0 / 3.0);
+            let speed = rand() * SPEED_PER_DAMAGE * damage as f32;
+            let (vel, axis, rate) = if by == Strike::Blast {
+                let away = norm(sub(pos, point));
+                // Square to the way it goes and to up; straight up or down, it does not turn
+                let axis = cross(away, [0.0, 1.0, 0.0]);
+                let rate = SPIN.0 + rand() * (SPIN.1 - SPIN.0);
+                if length(axis) < 1e-4 { (mul(away, speed), [0.0; 3], 0.0) } else { (mul(away, speed), norm(axis), rate) }
+            } else {
+                ([0.0, -speed, 0.0], [0.0; 3], 0.0)
+            };
+            Shard { from_middle: piece.p.map(|p| sub(p, pos)), uv: piece.uv, grey: piece.grey, pos, vel, rot: [0.0, 0.0, 0.0, 1.0], axis, rate, landed: None, air: 0.0, touched: false, gone: false }
+        }).collect();
+        Fracture { material, opacity, shards, low, seed }
+    }
+
+    /// Advance by `dt` seconds. `hit(from, to)` gives where the way between them first meets
+    /// something solid, and the unit normal of what it meets.
+    pub fn update(&mut self, dt: f32, hit: &dyn Fn(V3, V3) -> Option<(V3, V3)>) {
+        let mut rand = randoms(self.seed);
         for s in &mut self.shards {
-            s.update(dt, ground);
+            // Its own direction to slide off in, whenever it comes to that
+            let turn = rand() * std::f32::consts::TAU;
+            if let Some(t) = &mut s.landed {
+                *t += dt;
+                if *t >= LANDED_SECONDS {
+                    s.gone = true;
+                    continue;
+                }
+                if s.vel == [0.0; 3] {
+                    continue;
+                }
+                // Sliding: the drag alone, and gravity where there is no floor under it
+                s.vel = mul(s.vel, 1.0 - DRAG * dt);
+                if hit(s.pos, sub(s.pos, [0.0, LIFT + 1.0, 0.0])).is_none() {
+                    s.vel[1] -= GRAVITY * dt;
+                } else {
+                    s.vel[1] = 0.0;
+                    if length(s.vel) < SLIDE_STOP {
+                        s.vel = [0.0; 3];
+                    }
+                }
+                let next = add(s.pos, mul(s.vel, dt));
+                match hit(s.pos, next) {
+                    Some((point, n)) => {
+                        s.pos = add(point, mul(n, LIFT));
+                        s.vel = if n[1] >= FLOOR_UP { sub(s.vel, mul(n, dot(s.vel, n))) } else { sub(s.vel, mul(n, 2.0 * dot(s.vel, n))) };
+                    }
+                    None => s.pos = next,
+                }
+                continue;
+            }
+            s.air += dt;
+            if s.air > AIR_SECONDS {
+                s.gone = true;
+                continue;
+            }
+            s.vel = sub(add(s.vel, [0.0, -GRAVITY * dt, 0.0]), mul(s.vel, DRAG * dt));
+            let next = add(s.pos, mul(s.vel, dt));
+            let Some((point, n)) = hit(s.pos, next) else {
+                s.pos = next;
+                if s.rate > 0.0 {
+                    let (sin, cos) = (s.rate * dt / 2.0).sin_cos();
+                    s.rot = quat_mul([s.axis[0] * sin, s.axis[1] * sin, s.axis[2] * sin, cos], s.rot);
+                }
+                continue;
+            };
+            if self.low {
+                s.gone = true;
+                continue;
+            }
+            if !s.touched {
+                s.touched = true;
+                s.from_middle = s.from_middle.map(|l| mul(l, SHRINK));
+            }
+            s.pos = add(point, mul(n, LIFT));
+            if n[1] < FLOOR_UP {
+                s.vel = sub(s.vel, mul(n, 2.0 * dot(s.vel, n)));
+                continue;
+            }
+            let along = sub(s.vel, mul(n, dot(s.vel, n)));
+            s.vel = if length(along) > 1e-3 { along } else { mul([turn.cos(), 0.0, turn.sin()], SLIDE * length(s.vel)) };
+            if length(s.vel) < SLIDE_STOP {
+                s.vel = [0.0; 3];
+            }
+            s.lie_flat();
+            s.rate = 0.0;
+            s.landed = Some(0.0);
         }
-        self.shards.retain(|s| !s.gone());
-        for f in &mut self.flecks {
-            f.age += dt;
-            f.vel[1] -= GRAVITY * dt;
-            f.pos = add(f.pos, mul(f.vel, dt));
-        }
-        self.flecks.retain(|f| f.age < f.life);
+        self.shards.retain(|s| !s.gone);
     }
 
     pub fn done(&self) -> bool {
-        self.shards.is_empty() && self.flecks.is_empty()
+        self.shards.is_empty()
     }
-}
-
-/// Break a pane where a bullet went through at `hit`, traveling along unit `dir`.
-///
-/// The crack pattern is a spider web: spokes out from the impact and rings
-/// around it, with tiny pieces at the middle and bigger ones toward the edges.
-/// Pieces by the hole are blown out along the bullet's path, the rest drop with
-/// a little push, and some of those at the frame hang on for a moment first.
-pub fn shatter(pane: &Pane, hit: V3, dir: V3, mut seed: u64) -> Fracture {
-    let mut rand = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 40) as f32 / (1u64 << 24) as f32
-    };
-    let rect = pane.rect();
-    let normal = norm(cross(rect.u, rect.v));
-    let (w, h) = (rect.width, rect.height);
-    let to_world = |x: f32, y: f32| add(rect.origin, add(mul(rect.u, x), mul(rect.v, y)));
-
-    // Where the bullet went through, in the pane's own 2D space
-    let rel = sub(hit, rect.origin);
-    let impact = [dot(rel, rect.u).clamp(0.0, w), dot(rel, rect.v).clamp(0.0, h)];
-    let far = [0.0, w]
-        .iter()
-        .flat_map(|&x| [0.0, h].map(move |y| ((x - impact[0]).powi(2) + (y - impact[1]).powi(2)).sqrt()))
-        .fold(0.0, f32::max);
-
-    // Rings out to the farthest corner, spaced further apart as they go
-    let mut radii = vec![0.0];
-    let mut r = 2.5 + rand() * 2.0;
-    while r < far {
-        radii.push(r);
-        r = r * (1.35 + rand() * 0.3) + 1.5;
-    }
-    radii.push(r);
-    let spokes = 14 + (rand() * 6.0) as usize;
-    let base = rand() * std::f32::consts::TAU;
-    let angles: Vec<f32> = (0..spokes)
-        .map(|k| base + std::f32::consts::TAU * (k as f32 + (rand() - 0.5) * 0.5) / spokes as f32)
-        .collect();
-    // Ring crossings, nudged so the cracks are not perfectly regular
-    let mut grid: Vec<Vec<[f32; 2]>> = Vec::new();
-    for (j, &rad) in radii.iter().enumerate() {
-        let mut ring = Vec::new();
-        for &a in &angles {
-            ring.push(if j == 0 {
-                impact
-            } else {
-                let (a, rad) = (a + (rand() - 0.5) * 0.16, rad * (1.0 + (rand() - 0.5) * 0.2));
-                [impact[0] + a.cos() * rad, impact[1] + a.sin() * rad]
-            });
-        }
-        grid.push(ring);
-    }
-
-    let mut cells: Vec<Vec<[f32; 2]>> = Vec::new();
-    for j in 0..radii.len() - 1 {
-        for k in 0..spokes {
-            let k1 = (k + 1) % spokes;
-            cells.push(if j == 0 {
-                vec![grid[0][0], grid[1][k], grid[1][k1]]
-            } else {
-                vec![grid[j][k], grid[j][k1], grid[j + 1][k1], grid[j + 1][k]]
-            });
-        }
-    }
-
-    let mut shards = Vec::new();
-    for cell in cells {
-        let poly = clip_to_rect(cell, w, h);
-        if poly.len() < 3 || area(&poly) < 0.4 {
-            continue;
-        }
-        let at_edge = poly.iter().any(|p| p[0] < 0.01 || p[0] > w - 0.01 || p[1] < 0.01 || p[1] > h - 0.01);
-        let world: Vec<V3> = poly.iter().map(|p| to_world(p[0], p[1])).collect();
-        let center = mul(world.iter().fold([0.0; 3], |a, &p| add(a, p)), 1.0 / world.len() as f32);
-        let n = poly.len() as f32;
-        let c2 = [poly.iter().map(|p| p[0]).sum::<f32>() / n, poly.iter().map(|p| p[1]).sum::<f32>() / n];
-        let d = ((c2[0] - impact[0]).powi(2) + (c2[1] - impact[1]).powi(2)).sqrt();
-        let from_hole = norm(sub(center, hit));
-        let in_plane = norm(sub(from_hole, mul(normal, dot(from_hole, normal))));
-        let jitter = |s: f32, rand: &mut dyn FnMut() -> f32| [(rand() - 0.5) * s, (rand() - 0.5) * s, (rand() - 0.5) * s];
-
-        let blown = d < 12.0;
-        let closeness = (1.0 - d / far.max(1.0)).clamp(0.0, 1.0);
-        let (vel, spin_rate) = if blown {
-            // Punched out along the bullet's path
-            let speed = 350.0 + rand() * 450.0;
-            let v = add(add(mul(dir, speed), mul(in_plane, 60.0 + rand() * 120.0)), jitter(160.0, &mut rand));
-            (v, 8.0 + rand() * 18.0)
-        } else {
-            let push = 20.0 + closeness * 160.0;
-            let v = add(add(mul(dir, push * (0.3 + rand())), mul(in_plane, push * 0.5 * rand())), jitter(30.0, &mut rand));
-            (v, 1.0 + rand() * 7.0)
-        };
-        // Pieces at the frame often stay put for a moment, then slip out
-        let hang = if at_edge && !blown && rand() < 0.6 { 0.1 + rand() * 1.4 } else { 0.0 };
-        let (vel, release) = if hang > 0.0 {
-            ([0.0; 3], add(mul(dir, 15.0), jitter(20.0, &mut rand)))
-        } else {
-            (vel, [0.0; 3])
-        };
-        let axis = norm([rand() - 0.5, rand() - 0.5, rand() - 0.5]);
-
-        shards.push(Shard {
-            uv: world.iter().map(|&p| pane.uv_at(p)).collect(),
-            local: world.iter().map(|&p| sub(p, center)).collect(),
-            normal,
-            pos: center,
-            vel,
-            rot: [0.0, 0.0, 0.0, 1.0],
-            spin: mul(axis, spin_rate),
-            hang,
-            release,
-            rest: None,
-            air: 0.0,
-        });
-    }
-
-    // A spray of tiny bright fragments from the hole
-    let mut flecks = Vec::new();
-    for _ in 0..70 {
-        let off = [(rand() - 0.5) * 12.0, (rand() - 0.5) * 12.0];
-        let speed = 250.0 + rand() * 650.0;
-        let scatter = [(rand() - 0.5) * 300.0, (rand() - 0.5) * 300.0 + 40.0, (rand() - 0.5) * 300.0];
-        flecks.push(Fleck {
-            pos: to_world(impact[0] + off[0], impact[1] + off[1]),
-            vel: add(mul(dir, speed), scatter),
-            life: 0.5 + rand() * 0.9,
-            age: 0.0,
-        });
-    }
-
-    Fracture { material: pane.material, opacity: pane.opacity, shards, flecks }
-}
-
-fn area(poly: &[[f32; 2]]) -> f32 {
-    let mut a = 0.0;
-    for i in 0..poly.len() {
-        let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
-        a += p[0] * q[1] - q[0] * p[1];
-    }
-    a.abs() / 2.0
-}
-
-// Sutherland-Hodgman: the part of a polygon inside the rectangle 0..w by 0..h
-fn clip_to_rect(mut poly: Vec<[f32; 2]>, w: f32, h: f32) -> Vec<[f32; 2]> {
-    // (axis, limit, keep values below the limit?)
-    for (axis, limit, below) in [(0, 0.0, false), (0, w, true), (1, 0.0, false), (1, h, true)] {
-        let inside = |p: [f32; 2]| if below { p[axis] <= limit } else { p[axis] >= limit };
-        let input = std::mem::take(&mut poly);
-        for i in 0..input.len() {
-            let (a, b) = (input[i], input[(i + 1) % input.len()]);
-            let (ia, ib) = (inside(a), inside(b));
-            if ia != ib {
-                let t = (limit - a[axis]) / (b[axis] - a[axis]);
-                let mut p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-                p[axis] = limit;
-                poly.push(p);
-            }
-            if ib {
-                poly.push(b);
-            }
-        }
-        if poly.is_empty() {
-            break;
-        }
-    }
-    poly
 }
 
 #[cfg(test)]
@@ -666,61 +733,231 @@ mod tests {
         assert!(dot(r.u, r.v).abs() < 1e-3);
     }
 
+    /// A pane `width` by `height` standing in the x/y plane, two faces, its texture once across it
+    fn flat(width: f32, height: f32) -> Vec<PaneTri> {
+        let at = |x: f32, y: f32| [x, y, 0.0];
+        let uv = |x: f32, y: f32| [x / width, y / height];
+        let tri = |c: [(f32, f32); 3]| PaneTri { p: c.map(|(x, y)| at(x, y)), uv: c.map(|(x, y)| uv(x, y)) };
+        vec![tri([(0.0, 0.0), (width, 0.0), (width, height)]), tri([(0.0, 0.0), (width, height), (0.0, height)])]
+    }
+
+    fn piece_area(p: &Piece) -> f32 {
+        let c = cross(sub(p.p[1], p.p[0]), sub(p.p[2], p.p[0]));
+        dot(c, c).sqrt() / 2.0
+    }
+
     #[test]
-    fn the_pieces_add_up_to_the_pane() {
-        if !std::path::Path::new("data/map/m00/citystreet_large.map").exists() {
-            eprintln!("SKIPPED: no game data");
-            return;
-        }
-        let pane = window();
-        let r = pane.rect();
-        let normal = norm(cross(r.u, r.v));
-        // One hit in the middle and one near a corner
-        for (i, hit) in [pane.center(), add(r.origin, mul(r.u, 5.0))].into_iter().enumerate() {
-            let f = shatter(&pane, hit, [0.0, 0.0, -1.0], 7 + i as u64);
-            // A hit in the middle breaks into more pieces than one in the corner, where most of the web is off the pane
-            assert!(f.shards.len() > if i == 0 { 50 } else { 25 }, "{} shards", f.shards.len());
-            let sum: f32 = f.shards.iter().map(|s| {
-                let c = s.corners();
-                (1..c.len() - 1).map(|k| dot(cross(sub(c[k], c[0]), sub(c[k + 1], c[0])), normal).abs() / 2.0).sum::<f32>()
-            }).sum();
-            let whole = r.width * r.height;
-            assert!((sum - whole).abs() < whole * 0.01, "pieces cover {sum} of {whole}");
-            // Nothing sticks out past the pane
-            for s in &f.shards {
-                for c in s.corners() {
-                    let rel = sub(c, r.origin);
-                    assert!(dot(rel, r.u) > -0.1 && dot(rel, r.u) < r.width + 0.1, "x out of bounds");
-                    assert!(dot(rel, r.v) > -0.1 && dot(rel, r.v) < r.height + 0.1, "y out of bounds");
+    fn every_edge_of_the_outline_makes_triangles_with_the_centre_by_detail_and_area() {
+        // 100 x 150 = 15000, and 100 x 200 = 20000: the count is that of the larger from 20000
+        for (height, counts) in [(150.0, [4, 4, 8]), (200.0, [4, 8, 16])] {
+            let faces = flat(100.0, height);
+            for (detail, want) in counts.into_iter().enumerate() {
+                let pieces = cut(&faces, [30.0, 40.0, 0.0], detail, 11);
+                assert_eq!(pieces.len(), want, "{height} at detail {detail}");
+                let sum: f32 = pieces.iter().map(piece_area).sum();
+                assert!((sum - 100.0 * height).abs() < 100.0 * height * 1e-4, "{sum}");
+                for p in &pieces {
+                    assert_eq!(p.p[0], [30.0, 40.0, 0.0], "each piece starts at the centre");
+                    // The texture lies on the pieces as it did on the pane
+                    for k in 0..3 {
+                        assert!((p.uv[k][0] - p.p[k][0] / 100.0).abs() < 1e-4 && (p.uv[k][1] - p.p[k][1] / height).abs() < 1e-4);
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn pieces_fall_and_lie_on_the_floor_then_fade() {
-        if !std::path::Path::new("data/map/m00/citystreet_large.map").exists() {
-            eprintln!("SKIPPED: no game data");
-            return;
+    fn an_edge_is_split_between_a_quarter_and_three_quarters_of_its_length() {
+        let faces = flat(100.0, 150.0);
+        for seed in 0..50 {
+            let pieces = cut(&faces, [50.0, 75.0, 0.0], 2, seed);
+            let bottom: Vec<f32> = pieces.iter().flat_map(|p| [p.p[1], p.p[2]]).filter(|p| p[1] == 0.0 && p[0] > 0.0 && p[0] < 100.0).map(|p| p[0]).collect();
+            assert!(!bottom.is_empty() && bottom.iter().all(|x| (25.0..=75.0).contains(x)), "{bottom:?}");
         }
-        let pane = window();
-        let floor = pane.center()[1] - 150.0;
-        let ground = move |_: f32, _: f32, _: f32| Some(floor);
-        let mut f = shatter(&pane, pane.center(), [0.0, 0.0, -1.0], 3);
-        let n = f.shards.len();
-        for _ in 0..(4.0 * 60.0) as usize {
-            f.update(1.0 / 60.0, &ground);
-        }
-        assert_eq!(f.shards.len(), n, "pieces vanished before they landed");
-        assert!(f.shards.iter().all(|s| s.rest.is_some()), "some are still in the air");
+    }
+
+    #[test]
+    fn each_piece_has_a_grey_of_its_own_and_the_same_seed_cuts_the_same() {
+        let faces = flat(100.0, 200.0);
+        let a = cut(&faces, [50.0, 100.0, 0.0], 2, 5);
+        assert!(a.iter().all(|p| (113.0 / 255.0 - 1e-4..=148.0 / 255.0 + 1e-4).contains(&p.grey)), "{:?}", a.iter().map(|p| p.grey * 255.0).collect::<Vec<_>>());
+        assert!(a.iter().any(|p| (p.grey - a[0].grey).abs() > 0.01), "the difference in grey is the crack");
+        assert_eq!(a, cut(&faces, [50.0, 100.0, 0.0], 2, 5));
+        assert_ne!(a, cut(&faces, [50.0, 100.0, 0.0], 2, 6));
+    }
+
+    #[test]
+    fn a_bullet_cuts_round_its_point_and_a_blast_round_the_middle_and_the_first_cut_holds() {
+        let faces = flat(100.0, 200.0);
+        let at = [20.0, 30.0, 0.0];
+        let close = |a: V3, b: V3| dot(sub(a, b), sub(a, b)) < 1e-4;
+        assert!(close(Cut::new(&faces, at, Strike::Bullet, 2, 1).centre(&faces), at));
+        assert!(close(Cut::new(&faces, at, Strike::Thrown, 2, 1).centre(&faces), Cut::new(&faces, at, Strike::Blast, 2, 1).centre(&faces)));
+        assert!(close(Cut::new(&faces, at, Strike::Blast, 2, 1).centre(&faces), [50.0, 100.0, 0.0]));
+        let mut cracks = Cracks::default();
+        cracks.strike_with(3, || Cut::new(&faces, at, Strike::Bullet, 2, 1));
+        let first = cracks.get(3).cloned();
+        cracks.strike_with(3, || Cut::new(&faces, [80.0, 150.0, 0.0], Strike::Bullet, 2, 9));
+        assert_eq!(cracks.get(3).cloned(), first, "a second hit keeps the first cut");
+        assert_eq!(cracks.take(3), first);
+        assert_eq!(cracks.take(3), None);
+    }
+
+    #[test]
+    fn the_cut_goes_with_a_door_panes_faces() {
+        let faces = flat(100.0, 200.0);
+        let cut = Cut::new(&faces, [20.0, 30.0, 0.0], Strike::Bullet, 2, 1);
+        let moved: Vec<PaneTri> = faces.iter().map(|t| PaneTri { p: t.p.map(|p| [p[0] + 500.0, p[1], p[2]]), uv: t.uv }).collect();
+        assert!((cut.centre(&moved)[0] - 520.0).abs() < 1e-3);
+        assert_eq!(cut.pieces(&moved).len(), cut.pieces(&faces).len());
+    }
+
+    fn broken(by: Strike, point: V3, damage: u32, low: bool) -> Fracture {
+        let faces = flat(100.0, 200.0);
+        let pieces = cut(&faces, [50.0, 100.0, 0.0], 2, 5);
+        Fracture::new(0, 1.0, &pieces, by, point, damage, low, 7)
+    }
+
+    #[test]
+    fn a_bullets_pieces_drop_straight_down_and_a_blasts_fly_from_its_point_spinning() {
+        let f = broken(Strike::Bullet, [50.0, 100.0, 0.0], 4, false);
+        assert_eq!(f.shards.len(), 16);
         for s in &f.shards {
-            for c in s.corners() {
-                assert!(c[1] >= floor - 0.5, "below the floor by {}", floor - c[1]);
+            assert!(s.vel[0] == 0.0 && s.vel[2] == 0.0 && s.vel[1] <= 0.0 && s.vel[1] >= -320.0, "{:?}", s.vel);
+            assert_eq!(s.rate, 0.0);
+        }
+        assert!(f.shards.iter().any(|s| s.vel[1] < -160.0), "up to 80 x the damage");
+        // A thrown thing gives no push of its own
+        assert!(broken(Strike::Bullet, [50.0, 100.0, 0.0], 4, false).shards.iter().all(|s| s.vel[0] == 0.0 && s.vel[2] == 0.0 && s.rate == 0.0));
+        let point = [50.0, 100.0, 300.0];
+        let f = broken(Strike::Blast, point, 10, false);
+        for s in &f.shards {
+            let away = norm(sub(s.pos, point));
+            let speed = dot(s.vel, s.vel).sqrt();
+            assert!(speed <= 800.0 && (speed < 1e-3 || dot(norm(s.vel), away) > 0.999), "{:?}", s.vel);
+            assert!((0.35..=1.57).contains(&s.rate), "{}", s.rate);
+            assert!(dot(s.axis, s.vel).abs() < 1e-2 * speed.max(1.0) && s.axis[1].abs() < 1e-3, "square to the way it goes and to up: {:?}", s.axis);
+        }
+    }
+
+    fn floor(y: f32) -> impl Fn(V3, V3) -> Option<(V3, V3)> {
+        move |from, to| (from[1] >= y && to[1] < y).then(|| {
+            let t = (from[1] - y) / (from[1] - to[1]);
+            (add(from, mul(sub(to, from), t)), [0.0, 1.0, 0.0])
+        })
+    }
+
+    fn run(f: &mut Fracture, seconds: f32, hit: &dyn Fn(V3, V3) -> Option<(V3, V3)>) {
+        for _ in 0..(seconds * 100.0).round() as usize {
+            f.update(0.01, hit);
+        }
+    }
+
+    #[test]
+    fn at_low_detail_a_piece_is_gone_at_its_first_contact() {
+        let mut f = broken(Strike::Bullet, [0.0; 3], 4, true);
+        run(&mut f, 3.0, &floor(-50.0));
+        assert!(f.done());
+    }
+
+    #[test]
+    fn a_landed_piece_is_a_third_the_size_lies_off_the_floor_slides_and_goes_two_seconds_later() {
+        let mut f = broken(Strike::Bullet, [0.0; 3], 4, false);
+        let reach = |s: &Shard| s.corners().iter().map(|&c| dot(sub(c, s.pos), sub(c, s.pos)).sqrt()).fold(0.0, f32::max);
+        let before: Vec<f32> = f.shards.iter().map(reach).collect();
+        let ground = floor(-500.0);
+        // Gravity and the drag bring them all down within 1.5 s
+        run(&mut f, 1.5, &ground);
+        assert_eq!(f.shards.len(), before.len());
+        for (s, was) in f.shards.iter().zip(&before) {
+            assert!(s.landed.is_some());
+            assert!((reach(s) - 0.35 * was).abs() < 0.01 * was, "{} of {was}", reach(s));
+            assert!((s.pos[1] - -497.0).abs() < 0.01, "3 off the floor: {}", s.pos[1]);
+            assert!(s.corners().iter().all(|c| (c[1] - s.pos[1]).abs() < 0.1), "laid flat");
+            assert_eq!((s.rate, s.vel[1]), (0.0, 0.0));
+        }
+        // Straight down leaves nothing level: it slides off, and stops below 150 a second
+        assert!(f.shards.iter().any(|s| s.pos[0] != 50.0 && (s.pos[0].abs() + s.pos[2].abs()) > 1.0));
+        assert!(f.shards.iter().all(|s| { let v = dot(s.vel, s.vel).sqrt(); v == 0.0 || v >= 150.0 }));
+        run(&mut f, 2.0, &ground);
+        assert!(f.done());
+    }
+
+    #[test]
+    fn a_wall_throws_a_piece_back_and_one_that_touches_nothing_goes_after_ten_seconds() {
+        let mut f = broken(Strike::Blast, [50.0, 100.0, 300.0], 10, false);
+        let wall = |from: V3, to: V3| (from[2] >= -20.0 && to[2] < -20.0).then(|| ([to[0], to[1], -20.0], [0.0, 0.0, 1.0]));
+        run(&mut f, 0.5, &wall);
+        assert!(f.shards.iter().any(|s| s.vel[2] > 0.0), "reflected");
+        assert!(f.shards.iter().all(|s| s.landed.is_none()));
+        let mut f = broken(Strike::Bullet, [0.0; 3], 4, false);
+        run(&mut f, 9.9, &|_, _| None);
+        assert_eq!(f.shards.len(), 16);
+        run(&mut f, 0.2, &|_, _| None);
+        assert!(f.done());
+    }
+
+    // A pane given as a square with its front and its back on corners of their own, and a strike on its very edge
+    #[test]
+    fn a_cut_has_no_piece_without_area() {
+        let q = [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 100.0, 0.0], [0.0, 100.0, 0.0]];
+        let tri = |a: usize, b: usize, c: usize| PaneTri { p: [q[a], q[b], q[c]], uv: [[0.0; 2]; 3] };
+        let both = [tri(0, 1, 2), tri(0, 2, 3), tri(2, 1, 0), tri(3, 2, 0)];
+        let thin = |p: &Piece| length(cross(sub(p.p[1], p.p[0]), sub(p.p[2], p.p[0]))) < 1.0;
+        for (faces, centre) in [(&both[..], [30.0, 40.0, 0.0]), (&both[..2], [50.0, 0.0, 0.0]), (&both[..2], [0.0, 0.0, 0.0])] {
+            let pieces = cut(faces, centre, 0, 1);
+            assert!(!pieces.is_empty() && !pieces.iter().any(thin), "{centre:?}: {} pieces", pieces.len());
+        }
+    }
+
+    // A contact with a floor takes the speed into it and no more
+    #[test]
+    fn a_piece_that_lands_on_a_slope_keeps_the_speed_along_it() {
+        let piece = Piece { p: [[0.0, 100.0, 0.0], [10.0, 100.0, 0.0], [0.0, 110.0, 0.0]], uv: [[0.0; 2]; 3], grey: 0.5 };
+        let mut f = Fracture::new(0, 0.5, &[piece], Strike::Bullet, [0.0; 3], 4, false, 1);
+        f.shards[0].vel = [0.0, -600.0, 0.0];
+        let n = [0.0, 0.8, 0.6];
+        f.update(0.01, &|from, _| Some((from, n)));
+        let v = f.shards[0].vel;
+        assert!(v[0].abs() < 0.01 && v[2] > 250.0 && (v[0] * n[0] + v[1] * n[1] + v[2] * n[2]).abs() < 0.1, "{v:?}");
+    }
+
+    // A thrown grenade or a flung piece on a pane goes by the blast rules with strength 2
+    #[test]
+    fn a_thrown_things_strike_cuts_round_the_middle_and_flings_the_pieces_away_spinning() {
+        let q = [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 100.0, 0.0], [0.0, 100.0, 0.0]];
+        let tri = |a: usize, b: usize, c: usize| PaneTri { p: [q[a], q[b], q[c]], uv: [[0.0; 2]; 3] };
+        let faces = [tri(0, 1, 2), tri(0, 2, 3)];
+        let at = [10.0, 20.0, 0.0];
+        let cut = Cut::new(&faces, at, Strike::Thrown, 0, 1);
+        assert_eq!(cut.centre(&faces), [50.0, 50.0, 0.0]);
+        let f = Fracture::new(0, 0.5, &cut.pieces(&faces), Strike::Thrown, at, 4, false, 1);
+        assert!(!f.shards.is_empty());
+        for s in &f.shards {
+            let speed = length(s.vel);
+            assert!(speed <= 160.0 && dot(s.vel, sub(s.pos, at)) >= 0.0 && s.rate > 0.0, "{:?} {}", s.vel, s.rate);
+        }
+    }
+
+    // The cut is made once, at the first strike, and the same pieces go where the pane goes
+    #[test]
+    fn a_panes_cut_is_made_once_and_kept() {
+        let q = [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 100.0, 0.0], [0.0, 100.0, 0.0]];
+        let tri = |a: usize, b: usize, c: usize| PaneTri { p: [q[a], q[b], q[c]], uv: [[0.0; 2]; 3] };
+        let faces = [tri(0, 1, 2), tri(0, 2, 3)];
+        let mut cracks = Cracks::default();
+        cracks.strike_with(0, || Cut::new(&faces, [10.0, 20.0, 0.0], Strike::Bullet, 0, 1));
+        cracks.strike_with(0, || panic!("cut again"));
+        let pieces = cracks.get(0).unwrap().pieces(&faces);
+        // Turned a quarter round the upright, and moved
+        let turned = faces.map(|t| PaneTri { p: t.p.map(|p| [p[2] + 7.0, p[1] + 3.0, -p[0]]), uv: t.uv });
+        let there = cracks.get(0).unwrap().pieces(&turned);
+        assert_eq!(pieces.len(), there.len());
+        for (a, b) in pieces.iter().zip(&there) {
+            for (p, want) in b.p.iter().zip(a.p.map(|p| [p[2] + 7.0, p[1] + 3.0, -p[0]])) {
+                assert!(length(sub(*p, want)) < 0.01, "{p:?} for {want:?}");
             }
         }
-        for _ in 0..(10.0 * 60.0) as usize {
-            f.update(1.0 / 60.0, &ground);
-        }
-        assert!(f.done());
     }
 }

@@ -183,7 +183,7 @@ fn opening_top(sim: &Sim, e: &DoorEdge) -> f32 {
     let mut top = f32::MIN;
     for &i in &e.doors {
         let door = &sim.doors[i];
-        let (lo, hi) = rogue_reborn::door::leaf_box(&sim.level, door);
+        let (lo, hi) = rogue_reborn::door::leaf_box(door);
         if lo[0] > hi[0] {
             continue;
         }
@@ -200,7 +200,7 @@ fn opening_top(sim: &Sim, e: &DoorEdge) -> f32 {
 /// and a white one at the goal, so a way that stops short shows its gap
 fn path_lines(sim: &Sim, maps: &TacticalState, feet: V3, goal: V3, out: &mut Vec<Line>) {
     let grid = &maps.nav.grid;
-    let mut shut = vec![false; sim.level.portals.portals.len()];
+    let mut shut = vec![false; sim.level.portals().len()];
     for (d, door) in sim.doors.iter().enumerate() {
         if let Some(p) = door.portal.filter(|_| sim.door_states.get(d).is_some_and(rogue_reborn::door::counts_shut)) {
             if let Some(s) = shut.get_mut(p) {

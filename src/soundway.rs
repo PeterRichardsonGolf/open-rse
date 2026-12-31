@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 
-use crate::map::Map;
 use crate::occlusion::{compute, Inputs, Ray, Render};
 use crate::propagation::{heard_through, spread, Graph, Source};
 use crate::sim::Sim;
@@ -22,7 +21,7 @@ pub struct Level {
 }
 
 impl Level {
-    pub fn new(map: &Map, room_flags: HashMap<u32, u32>) -> Level {
+    pub fn new(map: &dyn crate::level::Level, room_flags: HashMap<u32, u32>) -> Level {
         Level { graph: Graph::of_map(map), room_flags }
     }
 
@@ -43,10 +42,12 @@ pub fn emitter_room(own: Option<u32>, is_room: impl Fn(u32) -> bool, located: im
 /// sound or a listener in no room is left as it is.
 #[allow(clippy::too_many_arguments)]
 pub fn way(sim: &Sim, level: &Level, surfaces: &Surfaces, from: [f32; 3], listener_room: Option<usize>, at: [f32; 3], near: f32, far: f32, own: Option<u32>) -> Render {
-    let rooms = &sim.level.rooms;
+    let rooms = &sim.level.rooms();
     let number = |i: usize| sim.visibility.number_of(i);
     let emitter = emitter_room(own, |r| sim.visibility.is_room(r), || rooms.locate([at[0], at[1] + 50.0, at[2]], listener_room).and_then(number));
     let (Some(listener), Some(emitter)) = (listener_room.and_then(number), emitter) else { return Render::NEUTRAL };
+    // Out in the open with nothing between, the two count as in one room
+    let emitter = if sim.heard_in_the_open(at, from, far) { listener } else { emitter };
     // The volume only matters as a ratio: 1 is where the sound starts
     let blocked = &sim.blocked_portals;
     let sources = spread(&level.graph, at, emitter, near, far, 1.0, &|p| blocked.get(p).copied().unwrap_or(false));
@@ -61,7 +62,7 @@ pub fn way(sim: &Sim, level: &Level, surfaces: &Surfaces, from: [f32; 3], listen
         match sim.world.sound_hit_in(from, [d[0] / len, d[1] / len, d[2] / len], len, &walked) {
             None => Ray::Open,
             Some(hit) => Ray::Blocked(hit.material.map(|m| {
-                let texture = sim.level.materials.materials.get(m).map_or("", |m| m.filename.as_str());
+                let texture = crate::level::Level::picture(&*sim.level, m).unwrap_or("");
                 surfaces.material_of(texture).map_or(-1, |n| n as i32)
             })),
         }
@@ -191,7 +192,7 @@ mod tests {
         let level = Level::new(&sim.level, HashMap::new());
         let heard: Vec<Render> = blasts.iter().map(|&(feet, at)| {
             let eye = [feet[0], feet[1] + 165.0, feet[2]];
-            way(&sim, &level, &surfaces, eye, sim.level.rooms.locate(feet, None), at, 2500.0, 15000.0, None)
+            way(&sim, &level, &surfaces, eye, sim.level.rooms().locate(feet, None), at, 2500.0, 15000.0, None)
         }).collect();
         // Into the next room through a wall: a tenth of the highs' gain
         assert!((heard[0].hf - 0.316).abs() < 0.01, "{:?}", heard[0]);

@@ -27,17 +27,12 @@ impl WeatherArt {
             .ok()
             .and_then(|m| effect_from_model("rainsplash.qob", &m));
         let (rain, snow) = (sprite("TGAraindrop"), sprite("TGAsnowflake"));
-        // Both are drawn clamped, the snow filtered linear (the original's draw state)
-        for (tex, linear) in [(rain, false), (snow, true)] {
-            let Some(id) = tex else { continue };
+        // Both are drawn clamped
+        for id in [rain, snow].into_iter().flatten() {
             unsafe {
                 glBindTexture(GL_TEXTURE_2D, id);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
-                if linear {
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
-                }
             }
         }
         WeatherArt { rain, snow, splash }
@@ -48,7 +43,7 @@ impl WeatherArt {
 pub struct WeatherPass<'a> {
     pub args: &'a Args,
     pub sim: &'a sim::Sim,
-    pub level: &'a map::Map,
+    pub level: &'a dyn rogue_reborn::level::Level,
     pub session: &'a Session,
     pub toggles: &'a Toggles,
     pub drawn: &'a WorldDrawn,
@@ -67,7 +62,7 @@ fn build(pass: &WeatherPass) -> weather::Weather {
     for (number, kind) in wanted {
         let Some(index) = pass.sim.visibility.index_of(number) else { continue };
         let floors = pass.sim.sht.as_ref().and_then(|s| s.rooms.iter().find(|r| r.number() == Some(number)));
-        let Some(area) = weather::Area::of_room(&pass.level.rooms.rooms[index], floors) else { continue };
+        let Some(area) = weather::Area::of_room(&pass.level.rooms().rooms[index], floors) else { continue };
         rooms.push((index, number, kind, area));
     }
     if rooms.is_empty() {
@@ -77,7 +72,7 @@ fn build(pass: &WeatherPass) -> weather::Weather {
     rooms.sort_by_key(|r| r.0);
     let started = std::time::Instant::now();
     // The rays meet every room's faces, whichever rooms the player's collision has switched out
-    let world = rogue_reborn::collision::CollisionWorld::from_map(pass.level, *pass.sim.world.params());
+    let world = rogue_reborn::collision::CollisionWorld::from_level(pass.level, *pass.sim.world.params());
     let dir = weather::direction_in(&text);
     let list: Vec<(u32, u8, weather::Area)> = rooms.into_iter().map(|(_, n, k, a)| (n, k, a)).collect();
     let w = weather::Weather::new(&list, dir, &|room, o, d, max| weather::landing(&pass.sim.visibility, &world, room, o, d, max));
@@ -175,12 +170,12 @@ pub fn draw_weather(pass: WeatherPass, scene: &mut Scene) {
 
 /// The loops the rain rooms play, one for each of the three rain sounds that a room of that type has,
 /// by room name, at the original's volume. Snow has none.
-pub fn rain_loops(args: &Args, session: &Session, sim: &sim::Sim, level: &map::Map) -> Vec<rogue_reborn::ambience::Loop> {
+pub fn rain_loops(args: &Args, session: &Session, sim: &sim::Sim, level: &dyn rogue_reborn::level::Level) -> Vec<rogue_reborn::ambience::Loop> {
     let text = mission::text_of(&session.map_path, args.mission.as_deref(), args.difficulty);
     let mut loops: Vec<rogue_reborn::ambience::Loop> = Vec::new();
     for (number, kind) in weather::weather_rooms(&mission::room_flags_in(&text)) {
         let (Some(file), Some(index)) = (weather::rain_loop(kind), sim.visibility.index_of(number)) else { continue };
-        let name = level.rooms.rooms[index].section_name.clone();
+        let name = level.rooms().rooms[index].section_name.clone();
         match loops.iter_mut().find(|l| l.file == file) {
             Some(l) => l.rooms.push((name, weather::RAIN_LOOP_VOLUME)),
             None => loops.push(rogue_reborn::ambience::Loop { file: file.to_string(), rooms: vec![(name, weather::RAIN_LOOP_VOLUME)] }),

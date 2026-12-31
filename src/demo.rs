@@ -102,6 +102,7 @@ pub fn map() -> Map {
     };
 
     Map {
+        source: crate::level::LevelSource { map: "data/map/m00/demo.map".into(), ..Default::default() },
         header: MapHeader { timestamp: 0 },
         materials: Materials {
             id: 0,

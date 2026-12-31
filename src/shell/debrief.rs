@@ -133,7 +133,7 @@ const HUNT_BRIEFING_NAME: &str = "MSN_TERRORIST_HUNT";
 /// The string table keys a mission's briefing file (`text/briefing/<mission>.brf`) opens with: its
 /// name, location, date and time, in that order
 pub fn briefing_keys(assets: &super::assets::Assets, mission: &str) -> Option<[String; 4]> {
-    let path = assets.dp.find_in(&["text/briefing"], mission, "brf")?;
+    let path = super::content::brief_file(&assets.dp, mission)?;
     let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
     // The first four lines that are not comments name the string table's texts in turn
     let keys: Vec<String> = text.lines().map(|l| l.split("//").next().unwrap_or("").trim()).filter(|l| !l.is_empty()).take(4).map(str::to_string).collect();
@@ -143,7 +143,7 @@ pub fn briefing_keys(assets: &super::assets::Assets, mission: &str) -> Option<[S
 /// The mission file a briefing names for its objectives (`cl01.mis`, `CL09_tht.tht`): after the
 /// four string table keys come a count and that many picture names, then this file's name
 pub fn objective_file(assets: &super::assets::Assets, mission: &str) -> Option<String> {
-    let path = assets.dp.find_in(&["text/briefing"], mission, "brf")?;
+    let path = super::content::brief_file(&assets.dp, mission)?;
     let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
     let lines: Vec<&str> = text.lines().map(|l| l.split("//").next().unwrap_or("").trim()).filter(|l| !l.is_empty()).collect();
     let count: usize = lines.get(4)?.parse().ok()?;
@@ -157,8 +157,10 @@ pub fn objective_file(assets: &super::assets::Assets, mission: &str) -> Option<S
 /// and whose description is not empty
 pub fn objective_texts(assets: &super::assets::Assets, tables: &super::tables::Tables, mission: &str, difficulty: crate::mission::Difficulty) -> Vec<String> {
     let file = objective_file(assets, mission).unwrap_or_else(|| mission.to_string());
+    // A name that carries its file's type keeps it: the briefing's file name alone would find the campaign mission
     let stem = std::path::Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(file);
-    crate::mission::named(&stem, difficulty)
+    let name = if crate::mission::typed_name(mission).is_some() { mission } else { stem.as_str() };
+    crate::mission::named(name, difficulty)
         .and_then(|m| crate::mission::conditions(&m).ok())
         .map(|v| v.conds.iter().filter(|c| c.listed && !c.description.is_empty()).map(|c| tables.text(&c.description)).collect())
         .unwrap_or_default()
@@ -169,6 +171,12 @@ pub fn objective_texts(assets: &super::assets::Assets, tables: &super::tables::T
 /// stays whole)
 pub fn after_first_word(name: &str) -> &str {
     name.split_once(' ').map_or(name, |(_, rest)| rest)
+}
+
+/// A mission's name as those pages show it: a mission entered as a training course has its whole name ("Obstacle
+/// Course"), every other one loses its first word
+pub fn shown_name(name: &str, course: bool) -> &str {
+    if course { name } else { after_first_word(name) }
 }
 
 /// The briefing name a hunt's briefing gives, as a key
@@ -275,12 +283,12 @@ impl Shell {
 
     /// A mission's briefing header (`text/briefing/<mission>.brf`): its name, location and date with
     /// its time, as the string table words them
-    pub fn briefing(&self, mission: &str) -> Option<(String, String, String)> {
+    pub fn briefing(&self, mission: &str, course: bool) -> Option<(String, String, String)> {
         let [name, location, date, time] = &briefing_keys(&self.assets, mission)?;
         let t = |k: &str| self.tables.text(k);
         // The name without its first word, as the planning pages and the loading screen show it
-        // ("M01 Steel Wind" is "Steel Wind", "Generic Terrorist Hunt" is "Terrorist Hunt")
-        let name = after_first_word(&t(name)).to_string();
+        // ("M01 Steel Wind" is "Steel Wind", "Generic Terrorist Hunt" is "Terrorist Hunt"); a course's is whole
+        let name = shown_name(&t(name), course).to_string();
         Some((name, t(location), format!("{} {}", t(date), t(time)).trim().to_string()))
     }
 
@@ -420,7 +428,12 @@ impl Shell {
         }
     }
 
-    /// The buttons that are dark: CONTINUE as above, and over the campaign screen RETRY, VIEW REPLAY and SAVE REPLAY
+    /// A course played from its plan file has no plan to take again: RETRY is dark in the results at its end
+    fn retry_off(&self) -> bool {
+        self.results_view.is_some() || (self.results_plan_course && self.debrief.as_ref().is_some_and(|d| !d.in_game))
+    }
+
+    /// The buttons that are dark: CONTINUE as above, RETRY as above, and over the campaign screen RETRY, VIEW REPLAY and SAVE REPLAY
     pub(super) fn results_disabled(&self, w: &Widget) -> bool {
         if self.screen != "results" || !w.kind.is_button() {
             return false;
@@ -428,7 +441,8 @@ impl Shell {
         let flow = self.menus.screen("results").and_then(|s| s.flow.get(&w.id)).map_or("", String::as_str);
         match flow {
             "continue" => self.continue_off(),
-            "open retry" | "view_replay" | "save_replay" => self.results_view.is_some(),
+            "open retry" => self.retry_off(),
+            "view_replay" | "save_replay" => self.results_view.is_some(),
             _ => false,
         }
     }
@@ -437,6 +451,7 @@ impl Shell {
         let in_game = self.debrief.as_ref().is_some_and(|d| d.in_game);
         let success = self.debrief.as_ref().is_some_and(|d| d.outcome == Outcome::Success);
         match flow.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["open", "retry"] if self.retry_off() => {}
             ["open", list] => self.open_choice(list),
             ["continue"] if in_game => self.close_quick_menu(),
             ["continue"] if self.continue_off() => {}

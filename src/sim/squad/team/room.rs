@@ -179,11 +179,11 @@ pub fn frag_landing(from: V3, to: V3, cast: impl Fn(V3, V3, f32) -> Option<(f32,
 }
 
 /// Whether a frag thrown to land at `landing` is called off: a teammate within
-/// `FRAG_CLEAR_NEAR` of it with a clear line (`clear`), or any within `FRAG_ANY_NEAR`
-pub fn frag_unsafe(landing: V3, mates: &[V3], clear: impl Fn(V3, V3) -> bool) -> bool {
+/// `near` of it (`FRAG_CLEAR_NEAR`, or a real frag's reach) with a clear line (`clear`), or any within `FRAG_ANY_NEAR`
+pub fn frag_unsafe(landing: V3, mates: &[V3], near: f32, clear: impl Fn(V3, V3) -> bool) -> bool {
     mates.iter().any(|&m| {
         let d = dist(m, landing);
-        d < FRAG_ANY_NEAR || (d < FRAG_CLEAR_NEAR && clear(landing, m))
+        d < FRAG_ANY_NEAR || (d < near && clear(landing, m))
     })
 }
 
@@ -295,10 +295,11 @@ mod tests {
     #[test]
     fn a_frag_is_called_off_with_a_mate_near_where_it_lands() {
         let land = [0.0, 0.0, 0.0];
-        assert!(frag_unsafe(land, &[[150.0, 0.0, 0.0]], |_, _| false), "any within 200");
-        assert!(frag_unsafe(land, &[[500.0, 0.0, 0.0]], |_, _| true), "in sight within 600");
-        assert!(!frag_unsafe(land, &[[500.0, 0.0, 0.0]], |_, _| false), "out of sight beyond 200");
-        assert!(!frag_unsafe(land, &[[700.0, 0.0, 0.0]], |_, _| true));
+        assert!(frag_unsafe(land, &[[150.0, 0.0, 0.0]], FRAG_CLEAR_NEAR, |_, _| false), "any within 200");
+        assert!(frag_unsafe(land, &[[500.0, 0.0, 0.0]], FRAG_CLEAR_NEAR, |_, _| true), "in sight within 600");
+        assert!(!frag_unsafe(land, &[[500.0, 0.0, 0.0]], FRAG_CLEAR_NEAR, |_, _| false), "out of sight beyond 200");
+        assert!(!frag_unsafe(land, &[[700.0, 0.0, 0.0]], FRAG_CLEAR_NEAR, |_, _| true));
+        assert!(frag_unsafe(land, &[[1900.0, 0.0, 0.0]], 2000.0, |_, _| true), "in sight within a real frag's reach");
     }
 
     #[test]

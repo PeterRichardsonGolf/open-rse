@@ -37,20 +37,97 @@ const STEP_OFF: f32 = 60.0;
 /// rounding, and a tick's turn of the body under it
 const SPREAD_MARGIN: f32 = 0.0175;
 
+/// par+: rainbow_ai
+/// How far a man steps ahead of where he stands when his walk is judged against a line of fire, how far along the line it
+/// is kept clear, and how far to each side of it, units
+const FIRE_STEP: f32 = 60.0;
+const FIRE_KEPT: f32 = 600.0;
+const FIRE_WIDE: f32 = 70.0;
+
 /// Ours: the farthest a round is followed, units: as far as the game traces a shot
 const ROUND_RANGE: f32 = 20000.0;
 
 /// Ours: the rays round the edge of the spread a friend's body is tried against, besides its middle
 const EDGE_RAYS: usize = 8;
 
+/// par+: rainbow_ai
+/// Keeps the keys of `slot` out of the line of fire of one of `shooters` who has just fired: he does not walk into it,
+/// and one already in it steps out sideways, to the nearer side he can walk. A line is a living man's, goes as far as
+/// his bullet would and at its height; a man on a ladder or climbing is never held
+pub(super) fn keep_out_of_fire(sim: &Sim, slot: usize, shooters: &[usize], input: &mut Input) {
+    let me = &sim.players[slot];
+    if me.ladder.is_some() || me.climbing.is_some() {
+        return;
+    }
+    let flat_way = |v: [f32; 3]| [v[0], 0.0, -v[2]];
+    let yaw = input.look().0;
+    let (ahead, side) = (flat_way(movement::forward(yaw, 0.0)), flat_way(movement::right(yaw)));
+    let along = i32::from(input.forward) - i32::from(input.back);
+    let across = i32::from(input.right) - i32::from(input.left);
+    let step: [f32; 3] = std::array::from_fn(|k| ahead[k] * along as f32 + side[k] * across as f32);
+    let l = step[0].hypot(step[2]);
+    let feet = me.player.pos;
+    let next: Option<V3> = (l >= 0.5).then(|| std::array::from_fn(|k| feet[k] + step[k] / l * FIRE_STEP));
+    let height = sim.world.params().body_height(me.player.crouched);
+    let living = |s: usize| sim.players.get(s).is_some_and(|p| p.active && p.respawn_at.is_none() && p.hp > 0.0);
+    for &s in shooters.iter().filter(|&&s| s != slot && living(s) && sim.just_fired(s)) {
+        let p = &sim.players[s];
+        let look = Input { yaw: p.look.0, pitch: p.look.1, ..Input::default() }.look();
+        let f = movement::forward(look.0, look.1);
+        let eye = sim.eye(s);
+        let dir = [f[0], f[1], -f[2]];
+        let level = dir[0].hypot(dir[2]);
+        if level < 1e-3 {
+            continue;
+        }
+        let way = [dir[0] / level, 0.0, dir[2] / level];
+        let far = sim.world.shot_hit(eye, dir, FIRE_KEPT / level).map_or(FIRE_KEPT, |h| h.dist * level);
+        // How far off the line's middle a place is, to its side, when the line passes through a body there
+        let in_lane = |at: V3| {
+            let v = sub(at, p.player.pos);
+            let ahead = v[0] * way[0] + v[2] * way[2];
+            let off = v[0] * way[2] - v[2] * way[0];
+            let y = eye[1] + dir[1] / level * ahead;
+            (ahead > 0.0 && ahead < far && off.abs() < FIRE_WIDE && y > at[1] - FIRE_WIDE && y < at[1] + height + FIRE_WIDE).then_some(off)
+        };
+        if let Some(off) = in_lane(feet) {
+            // Only out of the player's line: a team stepping aside from its own leader's would stand at its edge for as
+            // long as he fires, and he waits for them
+            if p.ai_played {
+                continue;
+            }
+            let near = if off < 0.0 { -1.0 } else { 1.0 };
+            let walls = sim.sht.as_ref().filter(|_| sim.wall_strips);
+            let to = [near, -near].into_iter().map(|to_side: f32| {
+                let by = FIRE_WIDE - off * to_side + CROWD_REACH * 0.5;
+                [feet[0] + way[2] * to_side * by, feet[1], feet[2] - way[0] * to_side * by]
+            }).find(|&goal| crate::sim::nav::arrives(&sim.world, walls, feet, goal));
+            if let Some(goal) = to {
+                let d = sub(goal, feet);
+                let l = d[0].hypot(d[2]).max(1.0);
+                let (a, c) = ((d[0] * ahead[0] + d[2] * ahead[2]) / l, (d[0] * side[0] + d[2] * side[2]) / l);
+                (input.forward, input.back, input.right, input.left, input.run) = (a > KEY_SHARE, a < -KEY_SHARE, c > KEY_SHARE, c < -KEY_SHARE, false);
+                return;
+            }
+        } else if next.is_some_and(|n| in_lane(n).is_some()) {
+            (input.forward, input.back, input.left, input.right) = (false, false, false, false);
+        }
+    }
+}
+
+/// par+: rainbow_ai
+/// The share of a step a way must have along a key's direction for the key to be held (the sine of an eighth of a half turn)
+const KEY_SHARE: f32 = 0.38;
+
 /// Par+: the rainbow_ai setting. Whether a round `slot` fires this tick at `aim` would meet a face before it, looked from the eye
 /// of the stance the keys give him (`crouch`). His fire rules looked from the eye he has now; a stance that stays has
 /// been looked along already.
 pub(super) fn stance_hides(sim: &Sim, slot: usize, crouch: bool, aim: Option<V3>) -> bool {
     let p = &sim.players[slot];
-    let Some(aim) = aim.filter(|_| crouch != p.player.crouched) else { return false };
+    // At the original's heights the eye sinks over a second: this tick's round leaves from where it is
+    let Some(aim) = aim.filter(|_| crouch != p.player.crouched && !sim.eye_heights()) else { return false };
     let eye = sim.eye_at(p.player.pos, crouch, p.peek, p.look.0);
-    !crate::sim::squad::can_hit(sim, eye, aim, crate::sim::squad::dist3(aim, eye))
+    !crate::sim::squad::can_hit(sim, slot, eye, aim, None)
 }
 
 /// Whether a round from `slot`'s gun this tick, the keys being `input`, could go into or near a
@@ -60,7 +137,7 @@ pub(super) fn stance_hides(sim: &Sim, slot: usize, crouch: bool, aim: Option<V3>
 pub(super) fn round_endangers(sim: &Sim, slot: usize, input: &Input) -> bool {
     // From the eye the keys' stance gives him, which is where the round leaves from
     let p = &sim.players[slot];
-    let eye = sim.eye_at(p.player.pos, input.crouch, p.peek, p.look.0);
+    let eye = if input.crouch == p.player.crouched || sim.eye_heights() { sim.eye(slot) } else { sim.eye_at(p.player.pos, input.crouch, p.peek, p.look.0) };
     let (yaw, pitch) = input.look();
     let f = movement::forward(yaw, pitch);
     let dir = [f[0], f[1], -f[2]];
@@ -126,11 +203,16 @@ pub(super) fn step_off(sim: &Sim, slot: usize, yaw: f32, aim: V3, d: &mut Decisi
             [feet[0] + across[0] * way, feet[1], feet[2] + across[2] * way]
         }
     };
+    // The step is walked straight, with no route: none he cannot walk (a wall strip's end holds a body from a point so near)
+    if !crate::sim::nav::arrives(&sim.world, sim.sht.as_ref().filter(|_| sim.wall_strips), feet, goal) {
+        return false;
+    }
     d.goal = Some(goal);
     d.short = true;
     d.stop = false;
     d.gait = Gait::Walk;
     d.strafe = sim.players[slot].passes_friends;
+    d.aside = true;
     true
 }
 
@@ -156,7 +238,7 @@ fn friends(sim: &Sim, slot: usize) -> impl Iterator<Item = (usize, V3, f32)> + '
 /// Every hostage (a character with no mind of his own, alive): where he stands and how tall he is
 fn hostages(sim: &Sim) -> impl Iterator<Item = (V3, f32)> + '_ {
     let params = sim.world.params();
-    sim.npcs.iter().filter(|n| n.mind.is_none() && !n.health.is_dead()).map(move |n| ([n.pos[0], n.floor, n.pos[2]], params.body_height(false)))
+    sim.npcs.iter().filter(|n| n.mind.is_none() && n.in_play() && !n.health.is_dead()).map(move |n| ([n.pos[0], n.floor, n.pos[2]], params.body_height(false)))
 }
 
 /// How far apart `a` and `b` are across the floor
@@ -232,6 +314,14 @@ fn spread_next(sim: &Sim, slot: usize, input: &Input) -> f32 {
         .into_iter()
         .map(|crouched| {
             let mut a = p.aim;
+            if sim.spread_by_speed() && !p.equipped_grenade {
+                // As fast as he goes now, or as the keys will have him go
+                let walk = if sim.bloom_on_sprint { sim.own_paces(slot).walk } else { movement::ground_speed(movement::Movement::Walk) / movement::ground_speed(movement::Movement::Run) };
+                let pressed = if !moving { 0.0 } else if pace == Pace::Run { sim.sprint_share(slot) } else { walk };
+                let motion = sim.spread_motion(slot, input, pressed.max(p.moved_speed / sim.run_speed()), pace, crouched);
+                a.step_by_speed(&gun, handling, p.spread_base.unwrap_or_else(|| aim::Aim::skill_part(aim::PLAYER_SKILL)), motion, TICK);
+                return a.angle;
+            }
             match p.spread_base {
                 Some(base) => a.step_by(&gun, handling, base, pace, crouched, wounded, trigger, input.yaw, TICK),
                 None => a.step(&gun, handling, aim::PLAYER_SKILL, pace, crouched, wounded, trigger, input.yaw, TICK),
@@ -243,7 +333,7 @@ fn spread_next(sim: &Sim, slot: usize, input: &Input) -> f32 {
 
 /// How far a shotgun's pellets go round its shot at the most, radians: none for a gun of one bullet
 fn pellets(sim: &Sim, slot: usize) -> f32 {
-    sim.players[slot].arms.weapon().filter(|w| w.pellets > 1).map_or(0.0, |w| (w.pellet_spread * std::f32::consts::SQRT_2 / 100.0).atan())
+    sim.players[slot].arms.weapon().filter(|w| sim.fires(w).1 > 1).map_or(0.0, |w| (w.pellet_spread * std::f32::consts::SQRT_2 / 100.0).atan())
 }
 
 #[cfg(test)]

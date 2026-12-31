@@ -37,13 +37,13 @@ pub(super) const EXPOSURE_EVERY: u64 = 15;
 
 /// Ours: how many places the cover map offers a member at a time. The map ranks them by the walls
 /// that face the threats before nearness, so a few more than a member takes leaves the near ones in.
-const OFFERED: usize = 16;
+pub(super) const OFFERED: usize = 16;
 
 /// Ours: after an answer with no place, a member asks again this long after, seconds
 const ASK_AGAIN: f32 = 1.0;
 
 /// Ours: a place of cover is reached when the member is this near it (units)
-const REACHED: f32 = 30.0;
+pub(super) const REACHED: f32 = 30.0;
 
 /// Ours: a place is given up when the member is this much farther from it than the walk to cover
 /// (he was carried away from it)
@@ -56,6 +56,10 @@ const COVER_FIRST_FOR: f32 = 3.0;
 /// Ours: how far ahead (units) the point is that marks the sector a reloader faced
 const SECTOR_REACH: f32 = 1000.0;
 
+/// Ours: the farthest walk for which a low man stands up to reach cover that hides him only low, units
+/// par+: rainbow_ai
+const STAND_WALK: f32 = COVER_WALK / 2.0;
+
 /// What a member's use of cover keeps between ticks
 #[derive(Default)]
 pub(in crate::sim::squad) struct CoverState {
@@ -66,7 +70,7 @@ pub(in crate::sim::squad) struct CoverState {
     cover_ask: Option<u32>,
     none_at: Option<f32>,
     /// The place of cover he goes to (its feet), and the places on the way there
-    spot: Option<V3>,
+    pub(super) spot: Option<V3>,
     path: Vec<V3>,
     /// Crouching where he is: no place to go, and crouching hides him from more
     crouch_here: bool,
@@ -102,16 +106,18 @@ fn in_a_funnel(sq: &Squad, at: V3) -> bool {
 }
 
 /// Whether member `k` is at the place of cover he went to
-fn at_spot(sq: &Squad, sim: &Sim, k: usize) -> bool {
+pub(super) fn at_spot(sq: &Squad, sim: &Sim, k: usize) -> bool {
     let feet = sim.players[sq.members[k].slot].player.pos;
     sq.elite.as_ref().and_then(|st| st.minds[k].cover.spot).is_some_and(|s| flat(feet, s) < REACHED)
 }
 
 /// Drop member `k`'s questions still waiting: the cover question, and with `exposure` the
 /// exposure question too
-fn cancel(sq: &mut Squad, k: usize, exposure: bool) {
+pub(super) fn cancel(sq: &mut Squad, k: usize, exposure: bool) {
     let Some(st) = sq.elite.as_mut() else { return };
-    let c = &mut st.minds[k].cover;
+    // (a team not yet stepped by this brain has no minds)
+    let Some(mind) = st.minds.get_mut(k) else { return };
+    let c = &mut mind.cover;
     let asked = if exposure { c.exposure_ask.take() } else { None };
     for id in [asked, c.cover_ask.take()].into_iter().flatten() {
         sq.lines.cancel(id);
@@ -173,6 +179,19 @@ fn choose_place(sq: &Squad, sim: &Sim, feet: V3, picks: &[crate::sim::tactical::
     None
 }
 
+/// The way from `feet` to the nearest place offered that hides him from the threat, if he can walk to one
+pub(super) fn way_out(sq: &Squad, sim: &Sim, feet: V3, picks: &[crate::sim::tactical::cover::CoverPick], low: bool) -> Option<Vec<V3>> {
+    nearest_hidden(candidates(sq, sim, feet, picks), low).into_iter().find_map(|at| way_to(sq, sim, feet, at))
+}
+
+/// The places of `offered` that hide him, nearest walk first. A `low` man stands up to go only to a place
+/// that hides him standing, or one near
+fn nearest_hidden(mut offered: Vec<(CoverCandidate, V3)>, low: bool) -> Vec<V3> {
+    offered.retain(|o| o.0.hidden_standing || (o.0.hidden_crouched && (!low || o.0.walk <= STAND_WALK)));
+    offered.sort_by(|a, b| a.0.walk.total_cmp(&b.0.walk));
+    offered.into_iter().map(|o| o.1).collect()
+}
+
 /// How much member `k` (in the squad's order) wants to go to cover, or to crouch where he is.
 /// Asks the lines of sight his questions, takes their answers, and plans his place.
 pub(super) fn score(sq: &mut Squad, sim: &Sim, k: usize) -> Option<(Behaviour, f32)> {
@@ -215,7 +234,9 @@ pub(super) fn score(sq: &mut Squad, sim: &Sim, k: usize) -> Option<(Behaviour, f
     let c = &mind.cover;
     let e = c.exposure.unwrap_or_default();
     let crouched = sim.players[slot].player.crouched;
-    let in_cover = c.spot.is_some_and(|s| flat(feet, s) < REACHED);
+    // Crouched where he is for cover, he is in cover: without this his own crouch hid him, he wanted
+    // no cover, stood up, was seen and crouched again, every tick
+    let in_cover = c.crouch_here || c.spot.is_some_and(|s| flat(feet, s) < REACHED);
     let s = CoverSituation {
         engaged: m.target.is_some(),
         target_dist: m.target.map_or(f32::MAX, |t| super::super::dist3(t.aim, eye)),
@@ -231,7 +252,8 @@ pub(super) fn score(sq: &mut Squad, sim: &Sim, k: usize) -> Option<(Behaviour, f
     let for_mate = m.target.and_then(|t| sim.npcs.get(t.npc)).and_then(|n| n.mind.as_ref()).and_then(|mi| mi.target).is_some_and(|p| p != slot);
     // The player's orders win: under a hold, a go or a regroup, or at a step's spot, no one leaves
     // his place for cover; nor does one left far behind the one he follows
-    let free = sq.order == Order::Follow && now >= sq.hurry_until && !sq.spots.iter().any(|p| p.slot == slot) && mind.moving.dist <= LEASH + COVER_WALK;
+    // A plan's leg is no order of the player's: held on it by fire (`pinned`), a man may take cover
+    let free = (sq.order == Order::Follow && now >= sq.hurry_until || mind.pinned.held) && !sq.spots.iter().any(|p| p.slot == slot) && mind.moving.dist <= LEASH + COVER_WALK && !super::moving::comes(sq, sim, k);
     let want = if free { cover::cover_score(&s, mind.skill.nerve) } else { 0.0 };
     if want <= 0.0 {
         cancel(sq, k, false);

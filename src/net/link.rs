@@ -22,6 +22,10 @@ pub const MAX_PACKET: usize = 1200;
 pub trait Link {
     fn send(&mut self, to: Addr, bytes: &[u8]);
     fn recv(&mut self) -> Option<(Addr, Vec<u8>)>;
+    /// Whether `from` is a peer of the local network (a link that is not one of addresses has no other)
+    fn is_local(&self, _from: Addr) -> bool {
+        true
+    }
 }
 
 /// How a connection misbehaves
@@ -306,6 +310,10 @@ impl UdpLink {
 }
 
 impl Link for UdpLink {
+    fn is_local(&self, from: Addr) -> bool {
+        self.peer(from).is_some_and(|p| crate::net::lan::is_local(p.ip()))
+    }
+
     fn send(&mut self, to: Addr, bytes: &[u8]) {
         if let Some(peer) = self.peer(to) {
             // A datagram that cannot be sent is a datagram lost, which is nothing new
@@ -368,6 +376,10 @@ impl<L: Link> Impaired<L> {
 }
 
 impl<L: Link> Link for Impaired<L> {
+    fn is_local(&self, from: Addr) -> bool {
+        self.inner.is_local(from)
+    }
+
     fn send(&mut self, to: Addr, bytes: &[u8]) {
         self.outgoing.put(self.now, to, bytes, &mut self.outages.0);
         self.pump();

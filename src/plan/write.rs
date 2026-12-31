@@ -23,8 +23,9 @@ pub enum Action {
     /// Stand at the point covering the aim point
     Cover,
     Defend,
-    /// Work the mission object by its name (place a bug, disarm a bomb...)
-    Object(String),
+    /// Work the mission object by its name (place a bug, disarm a bomb...): the name, and the
+    /// number of the button pressed for it (7..13), 0 for a point read from a file
+    Object(String, u8),
 }
 
 /// One point of a team's chain
@@ -116,7 +117,7 @@ pub fn plan_lines(points: &[Point]) -> Vec<String> {
             Action::Snipe => out.push(format!("Snipe {} {} {}", point(p.aim), point(p.at), p.code)),
             Action::Cover => out.push(format!("Cover {}  {} {}", point(p.aim), point(p.at), p.code)),
             Action::Defend => out.push(format!("Defend {}  {}", point(p.at), p.code)),
-            Action::Object(name) => {
+            Action::Object(name, _) => {
                 out.push(format!("MoveTo {} {k}", point(p.at)));
                 out.push(format!("WaitFor {}", p.code));
                 out.push(format!("ManipulateObject \"{name}\""));
@@ -161,7 +162,9 @@ pub fn plan_text(plan: &super::Plan) -> String {
     let mut s = format!("{}\n{}\n{}\n{}\n", plan.map, plan.dir, plan.mission, plan.members.len());
     for m in &plan.members {
         let role = if m.avatar { "avatar" } else { "ai" };
-        s += &format!("\"{}\" \"{}\" \"{}\" {} {} {} {role} {} {}", m.id, m.name, m.designation, m.rating, m.face, m.actor, m.team, m.slot);
+        // An empty field is quoted: a bare one is no field when the file is read back
+        let face = if m.face.is_empty() { "\"\"" } else { m.face.as_str() };
+        s += &format!("\"{}\" \"{}\" \"{}\" {} {} {} {role} {} {}", m.id, m.name, m.designation, m.rating, face, m.actor, m.team, m.slot);
         for t in &m.tail {
             s += &format!(" {t}");
         }
@@ -208,9 +211,14 @@ pub fn milestone_in(root: &std::path::Path) -> std::path::PathBuf {
     root.join("plan").join("mileston.pln")
 }
 
+/// The plan file's bytes, in Latin-1
+pub fn bytes(plan: &super::Plan) -> Vec<u8> {
+    plan_text(plan).chars().map(|c| u8::try_from(c as u32).unwrap_or(b'?')).collect()
+}
+
 /// Write the plan to `path` (Latin-1, as the original's files are), making its folder
 pub fn save(plan: &super::Plan, path: &std::path::Path) -> anyhow::Result<()> {
-    let bytes: Vec<u8> = plan_text(plan).chars().map(|c| u8::try_from(c as u32).unwrap_or(b'?')).collect();
+    let bytes = bytes(plan);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -232,11 +240,23 @@ pub fn points_of(lines: &[String]) -> (Vec<Point>, usize) {
 
 /// `points_of` for steps already typed
 pub fn points_of_steps(steps: &[Step]) -> (Vec<Point>, usize) {
+    let (pts, _, odd) = read_chain(steps);
+    (pts, odd)
+}
+
+/// The same chain with the place in `steps` of each point's own line, in the second value
+pub fn points_of_steps_at(steps: &[Step]) -> (Vec<Point>, Vec<usize>) {
+    let (pts, at, _) = read_chain(steps);
+    (pts, at)
+}
+
+fn read_chain(steps: &[Step]) -> (Vec<Point>, Vec<usize>, usize) {
     let mut mode = RoeMode::Engage;
     let mut speed = RoeSpeed::Normal;
     let mut pts: Vec<Point> = Vec::new();
     let mut odd = 0;
     let mut i = 0;
+    let mut lines = Vec::new();
     // the opening mode and speed belong to the first point
     while let Some(s) = steps.get(i) {
         match s {
@@ -248,13 +268,14 @@ pub fn points_of_steps(steps: &[Step]) -> (Vec<Point>, usize) {
     }
     while i < steps.len() {
         let base = move |at: V3| Point { at, route: false, mode, speed, action: Action::Go, aim: at, code: -1 };
+        let (line, had) = (i, pts.len());
         match &steps[i] {
             Step::MoveTo { at, flag } => {
                 if let (Some(Step::WaitFor { code }), Some(Step::ManipulateObject { name })) = (steps.get(i + 1), steps.get(i + 2)) {
-                    pts.push(Point { action: Action::Object(name.clone()), code: *code, ..base(*at) });
+                    pts.push(Point { action: Action::Object(name.clone(), 0), route: *flag != 0, code: *code, ..base(*at) });
                     i += 2;
                 } else {
-                    pts.push(Point { route: *flag == 1, ..base(*at) });
+                    pts.push(Point { route: *flag != 0, ..base(*at) });
                 }
             }
             Step::GrenadeRoom { grenade, n, at } => pts.push(Point { action: Action::Grenade(*grenade), code: *n, ..base(*at) }),
@@ -277,15 +298,23 @@ pub fn points_of_steps(steps: &[Step]) -> (Vec<Point>, usize) {
                     None => odd += 1,
                 }
             }
+            // a line on its own is the action of the point before it
+            Step::ManipulateObject { name } => match pts.last_mut() {
+                Some(p) if p.action == Action::Go => p.action = Action::Object(name.clone(), 0),
+                _ => odd += 1,
+            },
             Step::WaitFor { code } => match pts.last_mut() {
                 Some(p) if !p.route && p.action == Action::Go && p.code == -1 => p.code = *code,
                 _ => odd += 1,
             },
             _ => odd += 1,
         }
+        if pts.len() > had {
+            lines.push(line);
+        }
         i += 1;
     }
-    (pts, odd)
+    (pts, lines, odd)
 }
 
 #[cfg(test)]
@@ -294,6 +323,16 @@ mod tests {
 
     fn lines(s: &str) -> Vec<String> {
         s.lines().map(str::to_string).collect()
+    }
+
+    // A bare empty field is no field when the file is read back: every one after it moves up, and the man joins another team
+    #[test]
+    fn a_member_with_no_picture_keeps_his_team_and_place() {
+        let man = crate::plan::Member { id: "TeamMember13".into(), name: "Price, Edward".into(), designation: "[ No Designation ]".into(), rating: "66".into(), face: String::new(), actor: "Price.act".into(), team: 1, slot: 3, tail: vec!["0".into(), "0".into(), "0".into()], kind: "TEAM MEMBER".into(), ..Default::default() };
+        let plan = crate::plan::Plan { map: "a.map".into(), dir: "a".into(), mission: "A.MIS".into(), members: vec![man], ..Default::default() };
+        let back = crate::plan::parse(&plan_text(&plan)).unwrap();
+        let m = &back.members[0];
+        assert_eq!((m.team, m.slot, m.actor.as_str(), m.face.as_str(), m.avatar), (1, 3, "Price.act", "", false));
     }
 
     #[test]
@@ -324,7 +363,7 @@ mod tests {
             p(Action::Snipe, 1),
             p(Action::Cover, 2),
             p(Action::Defend, 0),
-            p(Action::Object("bomb1".into()), 3),
+            p(Action::Object("bomb1".into(), 7), 3),
         ]);
         assert_eq!(&got[2..], &lines("GrenadeRoom Flashbang -1 10 20 30\nBreachDoor 10 20 30 0\nSnipe 1 2 3 10 20 30 1\nCover 1 2 3  10 20 30 2\nDefend 10 20 30  0\nMoveTo 10 20 30 0\nWaitFor 3\nManipulateObject \"bomb1\"")[..]);
     }
@@ -345,8 +384,26 @@ mod tests {
         assert!(pts[1].route);
         assert_eq!((pts[2].mode, pts[2].code), (RoeMode::Escort, 0));
         assert_eq!((pts[3].action.clone(), pts[3].aim), (Action::Cover, [1.0, 2.0, 3.0]));
-        assert_eq!(pts[4].action, Action::Object("phone".into()));
+        assert_eq!(pts[4].action, Action::Object("phone".into(), 0));
         assert_eq!(plan_lines(&pts), text);
+    }
+
+    #[test]
+    fn a_manipulate_line_on_its_own_is_the_action_of_the_point_before_it() {
+        let (pts, odd) = points_of(&lines("ROE Engage\nROE Normal\nMoveTo 1 2 3 0\nMoveTo 4 2 3 0\nManipulateObject \"phone\""));
+        assert_eq!((pts.len(), odd), (2, 0));
+        assert_eq!((&pts[0].action, &pts[1].action), (&Action::Go, &Action::Object("phone".into(), 0)));
+        let out = plan_lines(&pts);
+        assert!(out.contains(&"ManipulateObject \"phone\"".to_string()), "{out:?}");
+        assert_eq!(points_of(&out).0, pts);
+    }
+
+    #[test]
+    fn any_nonzero_move_flag_is_a_route_point() {
+        let (pts, odd) = points_of(&lines("ROE Engage\nROE Normal\nMoveTo 1 2 3 0\nMoveTo 4 2 3 2\nMoveTo 5 2 3 -1\nMoveTo 6 2 3 2\nWaitFor 1\nManipulateObject \"phone\""));
+        assert_eq!(odd, 0);
+        assert_eq!(pts.iter().map(|p| p.route).collect::<Vec<_>>(), [false, true, true, true]);
+        assert_eq!(pts[3].action, Action::Object("phone".into(), 0));
     }
 
     // Every plan the game ships, read into chains and written again, gives its own lines back,
@@ -370,7 +427,12 @@ mod tests {
                 teams += 1;
                 let (pts, odd) = points_of(&t.steps);
                 let norm = |v: &[String]| v.iter().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
-                if odd == 0 && norm(&plan_lines(&pts)) == norm(&t.steps) {
+                // No action on an object and no route point is lost, whatever else changes
+                let written = plan_lines(&pts);
+                let objects = |v: &[String]| v.iter().filter(|l| matches!(parse_step(l), Step::ManipulateObject { .. })).count();
+                let routes = |v: &[String]| v.iter().filter(|l| matches!(parse_step(l), Step::MoveTo { flag, .. } if flag != 0)).count();
+                assert_eq!((objects(&written), routes(&written)), (objects(&t.steps), routes(&t.steps)), "{}", path.display());
+                if odd == 0 && norm(&written) == norm(&t.steps) {
                     same += 1;
                 }
             }

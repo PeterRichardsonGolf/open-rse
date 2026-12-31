@@ -11,6 +11,21 @@ use crate::plan::Team;
 
 /// What the delete-all question leads to
 pub const DELETE_ALL: &str = "plan_delete_all";
+/// What the one point's delete question leads to
+pub const DELETE_ONE: &str = "plan_delete_point";
+
+/// "1 order", "3 orders"
+fn counted(n: usize) -> String {
+    format!("{n} order{}", if n == 1 { "" } else { "s" })
+}
+
+/// Said when a plan with orders the pages do not show is opened
+pub fn launcher_orders_words(n: usize) -> String {
+    let they = if n == 1 { "It is" } else { "They are" };
+    let stay = if n == 1 { "it stays" } else { "they stay" };
+    format!("This plan has {} made in the launcher. {they} not shown here, but {stay} in the plan.", counted(n))
+}
+
 /// The setting for the first waypoint's insertion zone rule
 pub const INSERTION_CVAR: &str = "require_insertion_point";
 
@@ -55,11 +70,7 @@ impl Shell {
         self.plan_router_tried = true;
         let Some(planner) = self.planner.as_ref() else { return };
         let Some(path) = self.assets.dp.find(&format!("map/{}/{}", planner.plan.dir, planner.plan.map)) else { return };
-        let mut starts: Vec<V3> = planner.plan.teams.iter().flat_map(|t| t.starts.iter().map(|s| s.0)).collect();
-        if let Some(map) = self.plan_map.as_ref() {
-            let height = |z: &plan_map::Zone| z.level.and_then(|k| map.scene.levels.get(k)).map_or(0.0, |l| l.height);
-            starts.extend(map.scene.insertions.iter().map(|z| [z.centre()[0], height(z), z.centre()[1]]));
-        }
+        let starts = super::plan_route::router_starts(&planner.plan, self.plan_map.as_ref().map(|m| &m.scene));
         self.plan_router = super::plan_route::SimRouter::new(&path, &starts).map(|r| Box::new(r) as Box<dyn Router>);
     }
 
@@ -122,21 +133,25 @@ impl Shell {
         let team = self.plan_team;
         let frame = self.plan_map_frame();
         let Some(map) = self.plan_map.as_mut() else { return };
-        let Some(point) = map.pick_in(frame, px) else { return };
-        let first = self.planner.as_ref().is_none_or(|p| route_of(&p.plan, team).points.iter().all(|(_, w)| !*w));
+        let Some(point) = map.pick_way(frame, px) else { return };
+        // A team with any record, route points alone too, has its first point already
+        let records = self.planner.as_ref().map(|p| route_of(&p.plan, team).points).unwrap_or_default();
+        let first = records.is_empty();
         let required = !matches!(self.cvars.get(INSERTION_CVAR), Some(super::Cvar::Bool(false)));
         if first && required && !map.scene.insertions.is_empty() && !in_a_zone(&map.scene.insertions, point) {
             return;
         }
         let selected = map.selected[team];
-        // The selection is a record; the new waypoint goes after the waypoint it is or follows
-        let Some(new) = self.edit_chain(team, |pts, router| {
-            let place = selected.and_then(|r| waypoint_of_record(pts, r));
-            let new = edit::add(pts, place, point, router)?;
-            edit::waypoints(pts).get(new).copied()
+        // The selection is a record, and the new waypoint goes after it, a route point or not
+        let Some((new, at, before)) = self.edit_chain(team, |pts, router| {
+            let from = selected.filter(|&r| r < pts.len()).or_else(|| pts.iter().rposition(|p| !p.route));
+            let before = from.map(|r| pts[r].at);
+            let new = edit::add_after_record(pts, selected, point, router)?;
+            Some((new, pts[new].at, before))
         }) else { return };
         self.effects.push(Effect::Sound("I_Map.wav".to_string()));
         let Some(map) = self.plan_map.as_mut() else { return };
+        map.note_added(team, at, before);
         map.select(team, Some(new));
         map.blink_restart(std::time::Instant::now());
         if map.in_edge_band_in(frame, point) {
@@ -145,11 +160,32 @@ impl Shell {
         }
     }
 
-    /// X: delete the selected waypoint at once; the selection goes to the next (the previous when
-    /// none)
+    /// The place among its team's placed points of the selected one
+    fn selected_waypoint(&self, team: usize) -> Option<usize> {
+        let sel = self.plan_map.as_ref()?.selected[team]?;
+        let t = self.planner.as_ref()?.plan.teams.iter().find(|t| t.number as usize == team)?;
+        let pts = edit::chain(t);
+        waypoint_of_record(&pts, sel).filter(|_| pts.get(sel).is_some_and(|p| !p.route))
+    }
+
+    /// X: delete the selected waypoint, asking first when it has orders made in the launcher
     pub(super) fn plan_map_delete(&mut self) {
         let team = self.plan_team;
-        let Some(sel) = self.plan_map.as_ref().and_then(|m| m.selected[team]) else { return };
+        if let (Some(k), Some(planner)) = (self.selected_waypoint(team), self.planner.as_ref()) {
+            if self.plan_carried.hidden_at(&planner.plan, team as u32, Some(k)) > 0 {
+                // With no question to show, nothing goes
+                self.show_prompt("prompt", "@This point has an order made in the launcher. Delete both?", DELETE_ONE, false);
+                return;
+            }
+        }
+        self.plan_map_delete_now();
+    }
+
+    /// Delete the selected waypoint at once; the selection goes to the next (the previous when
+    /// none). Whether it went
+    fn plan_map_delete_now(&mut self) -> bool {
+        let team = self.plan_team;
+        let Some(sel) = self.plan_map.as_ref().and_then(|m| m.selected[team]) else { return false };
         // A refused delete changes nothing: the plan is not written again, the selection stays and
         // the view does not move
         let Some((at, to)) = self.edit_chain(team, |pts, router| {
@@ -160,7 +196,7 @@ impl Shell {
                 Deleted::Gone(to) => Some((Some(at), to.and_then(|k| edit::waypoints(pts).get(k).copied()))),
                 Deleted::Refused => None,
             }
-        }) else { return };
+        }) else { return false };
         if let Some(map) = self.plan_map.as_mut() {
             if let Some(at) = at {
                 map.arc_turn.remove(&plan_map::arc_key(team, at));
@@ -168,6 +204,7 @@ impl Shell {
             map.select(team, to);
         }
         self.plan_map_centre(team);
+        true
     }
 
     /// Glide to the team's selected waypoint on its level (button 76's centring)
@@ -183,12 +220,31 @@ impl Shell {
         }
     }
 
+    /// The answer to the one point's delete question
+    pub(super) fn plan_map_delete_answered(&mut self, yes: bool) {
+        if !yes {
+            return;
+        }
+        let team = self.plan_team;
+        let (Some(k), Some(planner)) = (self.selected_waypoint(team), self.planner.as_ref()) else { return };
+        let rest = self.plan_carried.without(&planner.plan, team as u32, Some(k));
+        if self.plan_map_delete_now() {
+            self.plan_carried = rest;
+        }
+    }
+
     /// XX: the question first, the map out of sight while it is up
     pub(super) fn plan_map_delete_all(&mut self) {
         if self.menus.screen("prompt").is_none() {
             return;
         }
-        self.show_prompt("prompt", "PMPW_DELETE_PROMPT", DELETE_ALL, false);
+        let team = self.plan_team as u32;
+        let n = self.planner.as_ref().map_or(0, |p| self.plan_carried.hidden_at(&p.plan, team, None));
+        let question = match n {
+            0 => "PMPW_DELETE_PROMPT".to_string(),
+            n => format!("@{} This route has {} made in the launcher.", self.tables.text("PMPW_DELETE_PROMPT"), counted(n)),
+        };
+        self.show_prompt("prompt", &question, DELETE_ALL, false);
     }
 
     /// The question's answer: yes deletes all of the selected team's waypoints and the map
@@ -198,12 +254,17 @@ impl Shell {
             return;
         }
         let team = self.plan_team;
+        let rest = self.planner.as_ref().map(|p| self.plan_carried.without(&p.plan, team as u32, None));
         self.edit_chain(team, |pts, _| {
             edit::delete_all(pts);
             Some(())
         });
+        if let Some(rest) = rest {
+            self.plan_carried = rest;
+        }
         if let Some(map) = self.plan_map.as_mut() {
             map.arc_turn.retain(|(t, _), _| *t != team);
+            map.level_pick.retain(|(t, _), _| *t != team);
             map.selected[team] = None;
             // The view goes to the first insertion zone, and stays where it is when the mission has none
             map.goto_zone();
@@ -257,6 +318,10 @@ impl Shell {
                 "tab" if self.proof_mode => self.panel = n.get(1).unwrap_or(&"orders").to_string(),
                 "delall" => self.plan_map_delete_all_answered(true),
                 "view" => self.plan_map_view(&n[1..].join(",")),
+                // A map control by its id (the floors' buttons)
+                "map" if self.proof_mode => self.plan_map_action(num(1) as i64),
+                // The map's focus as a pad gives it (only in a proof or check run)
+                "focus" if self.proof_mode => (self.plan_map_focus, self.focus, self.steered) = (true, None, true),
                 _ => {}
             }
         }
@@ -264,6 +329,6 @@ impl Shell {
 
     /// Whether the delete-all question is up (the map is not drawn then)
     pub(super) fn plan_map_hidden(&self) -> bool {
-        self.prompt.as_ref().is_some_and(|p| p.then == DELETE_ALL)
+        self.prompt.as_ref().is_some_and(|p| p.then == DELETE_ALL || p.then == DELETE_ONE)
     }
 }

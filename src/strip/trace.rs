@@ -3,13 +3,11 @@
 //! once every two seconds and writes the picture's next column into each column it passes, so the
 //! trace stays where it is and is written over. The head's column is the brightest, the 18 behind
 //! it fade towards the background and the older ones are not drawn. When the member's state
-//! changes, the game blinks the trace dark red for a second; which of the blink's two beats comes
-//! first is not known, so the trace does not blink here until it is.
+//! changes, the trace blinks dark red for a second, the dark beat first.
 //!
 //! The numbers and colours here are the game's own; none of them is in the game's data files.
-//! Where the game's rule is not known the trace takes the plainest state: a member new to a row
-//! starts at the picture's first column, columns the head has not yet passed are blank, and a
-//! stroke stops at the last lit row of its column's first run.
+//! A member new to a row starts at the picture's first column, columns the head has not yet passed
+//! are blank, and a stroke stops at the last lit row of its column's first run.
 
 use std::path::Path;
 
@@ -156,11 +154,11 @@ impl HeartTrace {
         }
     }
 
-    /// Whether the trace is in a dark red beat of its blink at `now_ms`. The game turns the beats
-    /// on and off every `BLINK_STEP_MS` for `BLINK_MS` after a change of state, but which comes
-    /// first is not known: until it is, no beat is dark red.
-    pub fn blinking(&self, _now_ms: u32) -> bool {
-        false
+    /// Whether the trace is in a dark red beat of its blink at `now_ms`. As in the original, it is
+    /// dark at once on a change of state, then changes over every `BLINK_STEP_MS` until `BLINK_MS`.
+    pub fn blinking(&self, now_ms: u32) -> bool {
+        self.changed.map(|at| now_ms.saturating_sub(at))
+            .is_some_and(|since| since < BLINK_MS && (since / BLINK_STEP_MS) % 2 == 0)
     }
 
     /// The box with its trace, its top left at `at`: the border, the background, then each column
@@ -280,21 +278,24 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_state_takes_its_picture_and_shows_no_blink_until_its_beats_are_known() {
+    fn a_change_of_state_takes_its_picture_and_blinks_dark_red_for_a_second() {
         let art = art();
         let mut t = HeartTrace::bind(0, 0);
         t.update(500, 0, &art);
         assert_eq!(t.changed_at(), None, "a member new to the row has not changed");
+        assert!((0..2000).all(|now| !t.blinking(now)), "a first binding does not blink");
         t.update(600, 3, &art);
         assert_eq!(t.changed_at(), Some(600));
-        // The dead's flat line at row 9, in the dead's colours, on the plain background
-        for now in [600, 650, 700, 1500, 1600] {
-            assert!(!t.blinking(now));
-            let d = fills(&t.draws(now, [0.0, 0.0]));
-            assert_eq!(d[0].1, border_colour(3));
-            assert_eq!(d[1].1, [0, 0, 0]);
-            assert_eq!(d.last().unwrap().0[1], 10.0);
+        // Dark red at once, then over every 50 ms, ended after a second
+        let beats = [(0, true), (49, true), (50, false), (99, false), (100, true), (950, false), (999, false), (1000, false), (1100, false)];
+        for (after, dark) in beats {
+            assert_eq!(t.blinking(600 + after), dark, "{after} ms");
         }
+        let dark = fills(&t.draws(600, [0.0, 0.0]));
+        assert_eq!((dark[0].1, dark[1].1), (border_colour(3), background(true)));
+        assert_eq!(fills(&t.draws(650, [0.0, 0.0]))[1].1, [0, 0, 0]);
+        // The dead's flat line at row 9
+        assert_eq!(dark.last().unwrap().0[1], 10.0);
         // The picture's column carries on: picture 0's column 15 was last, the dead's 16 is next
         t.update(600 + SWEEP_MS / COLUMNS as u32 + 1, 3, &art);
         assert_eq!(t.source, 16);

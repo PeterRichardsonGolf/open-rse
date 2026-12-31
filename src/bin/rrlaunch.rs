@@ -70,24 +70,39 @@ fn main() -> eframe::Result<()> {
     // The game rr is started on is the launcher's: the folder LIBRARY kept is passed to it as well
     let game_dir = game_dir.or_else(|| (saved.as_deref() == Some(root.as_path())).then(|| root.clone()));
     // The program's own tables (splash pictures, music, mission types) are read once for each build
-    // on a thread (the window opens first; the tool may take a while, and is stopped after a minute)
-    let job = rogue_reborn::exe_tables::needed(&root).then(|| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let there = root.clone();
-        std::thread::spawn(move || {
-            let note = rogue_reborn::exe_tables::ensure_here(&there);
-            if let Some(n) = &note {
-                eprintln!("rrlaunch: {n}");
-            }
-            let _ = tx.send(note);
-        });
-        rx
-    });
+    // on a thread (the window opens first; a start of the game waits for them)
+    let job = rogue_reborn::menus_make::start_tables_job(&root);
+    // A game folder with no menus file, or one made from another program file, gets it made on a thread too
+    let menus = rogue_reborn::menus_make::start_job(&root);
+    let no_game = !rogue_reborn::gamedata::is_install(&root) && rogue_reborn::gamespec::detect(&root).is_none();
+    // Beside the launcher, or in bin/ as the release package has it
     let rr = std::env::current_exe()
-        .map(|e| e.with_file_name(format!("rr{}", std::env::consts::EXE_SUFFIX)))
+        .map(|e| rogue_reborn::portable::program_for(&e, "rr"))
         .unwrap_or_else(|_| PathBuf::from("rr"));
+    // A portable copy that cannot write its own folder says so
+    let warning = rogue_reborn::portable::warning();
+    if let Some(line) = &warning {
+        eprintln!("{line}");
+    }
     let mut options = eframe::NativeOptions::default();
-    // The window opens at the size asked for, else at most 1600x900 of the screen
-    options.viewport = options.viewport.with_inner_size(size.unwrap_or([1600.0, 900.0])).with_min_inner_size([1024.0, 640.0]).with_title("Open-RSE");
-    eframe::run_native("Open-RSE", options, Box::new(move |_cc| Ok(Box::new(rogue_reborn::launcher::app::Launcher::new(rr, game_dir, &root).with_screenshot(screenshot).with_pick(pick).with_crosshair_page(crosshair).with_campaign_page(campaign).with_focus_set(focus_set).with_page(page, roster, kit_type, tile, state).with_tables_job_if(job)))))
+    // The window opens at the size asked for, else maximized; restored, it is at most 1600x900 of the screen
+    options.viewport = options.viewport.with_inner_size(size.unwrap_or([1600.0, 900.0])).with_min_inner_size([1024.0, 640.0]).with_title("Open-RSE").with_maximized(starts_maximized(size, screenshot.is_some()));
+    eframe::run_native("Open-RSE", options, Box::new(move |_cc| Ok(Box::new(rogue_reborn::launcher::app::Launcher::new(rr, game_dir, &root).with_screenshot(screenshot).with_pick(pick).with_crosshair_page(crosshair).with_campaign_page(campaign).with_focus_set(focus_set).with_page(page, roster, kit_type, tile, state).with_tables_job_if(job).with_menus_job_if(menus).with_no_game(no_game).with_warning(warning)))))
+}
+
+/// Whether the window opens maximized: always, but for a size asked for and a picture run
+fn starts_maximized(size: Option<[f32; 2]>, picture: bool) -> bool {
+    size.is_none() && !picture
+}
+
+#[cfg(test)]
+mod tests {
+    use super::starts_maximized;
+
+    #[test]
+    fn the_window_opens_maximized_unless_a_size_or_a_picture_is_asked_for() {
+        assert!(starts_maximized(None, false));
+        assert!(!starts_maximized(Some([1280.0, 720.0]), false));
+        assert!(!starts_maximized(None, true));
+    }
 }

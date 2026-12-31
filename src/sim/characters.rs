@@ -27,6 +27,8 @@ pub enum Gait {
 /// A character in the level
 #[derive(Clone)]
 pub struct Npc {
+    /// What its upper body does with its radio, for drawing only (`Sim::radio_motions`)
+    pub radio_arm: Option<RadioArm>,
     pub health: Health,
     /// The model's origin in map space
     pub pos: V3,
@@ -35,6 +37,12 @@ pub struct Npc {
     /// Degrees about the vertical axis
     pub yaw: f32,
     pub scale: V3,
+    /// How far its eyes are under a standing man's now (`collision::Params::step_eye`); 0 without the rule
+    pub eye_drop: f32,
+    /// The fire team a hunt's terrorist started in (`hunt_spawn`); none otherwise
+    pub fire_team: Option<usize>,
+    /// For such a man, whether he started in plain sight and how far from the zones (`hunt_spawn::Spawn`)
+    pub start_sight: Option<(bool, f32)>,
     /// Staggers each character's idle animation and blinking, so they do not all move as one
     pub stagger: f32,
     /// Which of `Characters::bodies` it wears, or the team members' model
@@ -59,7 +67,8 @@ pub struct Npc {
     pub name: String,
     /// How far through a reload it is, 0 to 1
     pub reload: Option<f32>,
-    /// A terrorist's bullet is what felled it (a hostage, for the casualty conditions)
+    /// A terrorist's bullet or blast is what felled it, or in games made now nobody did (a fall, a car, its own
+    /// hand): not the team's kill, for the casualty conditions
     pub felled_by_enemy: bool,
     /// Dead, its fall is over and it has been rested on the floor under it (see `rest_on_floor`)
     pub rested: bool,
@@ -71,9 +80,23 @@ pub struct Npc {
     pub fall: FallHold,
     /// The rooms it walks against, kept from move to move (`Sim::body_rooms`)
     pub walk_rooms: super::WalkRooms,
+    /// The ladder it is on (a following hostage's), as a player's `ladder`
+    pub ladder: Option<crate::ladder::OnLadder>,
+    /// Killed off a ladder: how fast it is falling, till it lands
+    pub drop: Option<f32>,
+    /// Its fall from high, and the landing from it (`airfall`)
+    pub plunge: super::airfall::Plunge,
+    /// Its Stamina, as the difficulty leaves a terrorist's: none without an actor file
+    pub stamina: Option<i32>,
     /// The body armor its kit puts on it (light all over without one); it counts only under
     /// `Sim::armour_damage`
     pub armor: crate::gfcm::BodyArmor,
+    /// What its kit's armor, items and guns weigh, and what each frag grenade and flashbang it may throw does
+    pub gear_load: u32,
+    pub frag_weight: u32,
+    pub flash_weight: u32,
+    /// Its whole load while it slows it (`Sim::load_pace`), for the pace its motions are drawn at
+    pub carried: Option<u32>,
     /// A corpse the mission lays out (a `KillSelf` plan): no terrorist scans it as a body
     pub removed: bool,
     /// A gesture it plays where it stands (a startle, a glance round) and when it began: it plays
@@ -82,6 +105,24 @@ pub struct Npc {
     /// A hostage a flash stunned (`Sim::hostage_flash`): stunned until this time. Terrorists keep
     /// their stun in their mind; a hostage has none.
     pub stunned_until: f32,
+    /// A hostage a bullet dazed: dazed until this time, stunned after it (`Sim::bullet_stun`)
+    pub dazed_until: f32,
+    /// In a vehicle's seat (`Sim::cars`): he is held there and his brain does not run
+    pub seated: bool,
+    /// A hostage held captive, standing on its floor, holds its hands up (`idle::hands_up_arms`)
+    pub hands_up: bool,
+    /// A hostage posed by `Sim::stock_ai_rest`: its chair's rest and arms, and its chest's yawn
+    pub stock_pose: bool,
+    /// The name of its team, for a team that starts inactive
+    pub team_off: Option<String>,
+    /// Its team is inactive and no plan step has woken it: not in the world yet, though a blast reaches it
+    pub inactive: bool,
+    /// A plan step woke its team: it is in play, with the slimmer body of a woken man
+    pub woken: bool,
+    /// The game time at which it was woken
+    pub woken_at: f32,
+    /// The vehicle its last walked step ran into, by its number, for its next think
+    pub touched_vehicle: Option<usize>,
     /// The voice a terrorist shouts in, from its actor file and its mission. Set where it is
     /// placed; only what is heard goes by it.
     pub voice: crate::voice::TerroristVoice,
@@ -91,12 +132,22 @@ pub struct Npc {
     pub electronics: f32,
     /// The motions its uniform has it play (`equipment::MotionClass`): a hostage's own set for a
     /// hostage, the terrorists' for a terrorist. Set where it is placed.
+    /// What a standing terrorist fidgets with (`Sim::idle_voices`)
+    pub air: super::idle::Air,
     pub class: crate::equipment::MotionClass,
     /// Whether it may be taken along (a hostage file's `Is escortable`); true without the line
     pub escortable: bool,
     /// A hostage's file's `Is terrorist threat`: whether terrorists may count it an enemy (`Sim::hostage_enemy`); not set
     /// without the line or the file
     pub terrorist_threat: bool,
+    /// Terrorists may fire on this hostage whatever their team does: it has panicked long enough (`Sim::hostage_fright`)
+    pub fair_game: bool,
+    /// A hostage whose plan holds it captive (`ROE HostageCaptive`)
+    pub held_by_plan: bool,
+    /// A hostage's Self-control and the wounds that put it down, as the difficulty leaves them (`Sim::hostage_fright`)
+    pub hostage_by_level: Option<(f32, u32)>,
+    /// The cover point a panicking hostage runs to or waits at
+    pub cover_point: Option<super::original_ai::CoverId>,
     /// A hostage's Sex line is FEMALE (its voice files' second letter) and its Self-control, the fifth number of its file:
     /// which of its lines it says when it joins a team or is left
     pub female: bool,
@@ -110,13 +161,40 @@ pub struct Npc {
     pub placed_at: Option<V3>,
     /// How this man passes other men (`Sim::human_collision`)
     pub people: super::people::Man,
+    /// What it keeps for its team's pace (`Sim::team_pace`)
+    pub pace: super::pace::TeamPace,
+    /// Its actor file's Stealth: how seldom grass and brush are heard as it wades through (`gear_noise`)
+    pub stealth: f32,
+    /// A terrorist's cigarette and flask (`Sim::idle_life`)
+    pub habits: super::idle_habits::Habits,
+}
+
+impl Npc {
+    /// What it carries: what its kit weighed as it was dressed, 3 for each full magazine it has left (the drawn
+    /// gun's and the sidearm's not yet drawn) and each grenade it has left
+    pub fn load(&self) -> u32 {
+        let thrown = self.mind.as_ref().map_or(0, |m| {
+            3 * (m.magazines + m.sidearm.map_or(0, |s| s.3)) + self.frag_weight * m.frags + self.flash_weight * m.flashes
+        });
+        self.gear_load + thrown
+    }
 }
 
 impl Npc {
     /// How it is placed for a hit to pick its flinch or fall: resting in its stance unless it
     /// is aiming or walking
     pub fn posture(&self) -> crate::combat::Posture {
-        crate::combat::Posture { stance: self.stance, resting: !self.aiming && !self.walking }
+        crate::combat::Posture { stance: self.stance, resting: !self.aiming && !self.walking, dying: None }
+    }
+
+    /// Whether it is drawn, solid, seen, heard and run: every man but one of a team not yet woken
+    pub fn in_play(&self) -> bool {
+        !self.inactive
+    }
+
+    /// How wide its body is from its middle: a woken man is slimmer than one in play from the start
+    pub fn radius(&self) -> f32 {
+        if self.woken { super::people::WOKEN_RADIUS } else { super::sweep::RADIUS }
     }
 
     /// A terrorist that has given up (`terrorist::Spent::Surrendered`): no one but a player aims
@@ -137,12 +215,13 @@ impl Npc {
 impl Default for Npc {
     fn default() -> Npc {
         Npc {
-            health: Health::new(), pos: [0.0; 3], floor: 0.0, yaw: 0.0, scale: [1.0; 3], stagger: 0.0,
+            fire_team: None, start_sight: None, habits: Default::default(),
+            health: Health::new(), pos: [0.0; 3], floor: 0.0, yaw: 0.0, scale: [1.0; 3], eye_drop: 0.0, stagger: 0.0,
             body: None, stance: None, weapon: None, aiming: false, last_shot: f32::NEG_INFINITY, aim_since: 0.0, walking: false, gait: Gait::Walk, legs: None, mind: None,
-            name: String::new(), reload: None, felled_by_enemy: false, rested: false, terrorist: false, fall: FallHold::Head, walk_rooms: super::WalkRooms::default(),
-            armor: crate::gfcm::BodyArmor::LIGHT, removed: false, gesture: None, stunned_until: 0.0, voice: crate::voice::TerroristVoice::Usual, russian: false,
-            electronics: crate::actor::DEFAULT_SKILL, class: crate::equipment::MotionClass::Team, escortable: true, terrorist_threat: false, female: false, hostage_self_control: crate::actor::DEFAULT_SKILL, primary: false,
-            mission_start: None, placed_at: None, people: super::people::Man::default(),
+            name: String::new(), reload: None, felled_by_enemy: false, rested: false, terrorist: false, fall: FallHold::Head, walk_rooms: super::WalkRooms::default(), ladder: None, drop: None, plunge: Default::default(), stamina: None,
+            armor: crate::gfcm::BodyArmor::LIGHT, gear_load: 0, frag_weight: 0, flash_weight: 0, carried: None, removed: false, gesture: None, stunned_until: 0.0, dazed_until: 0.0, seated: false, hands_up: false, stock_pose: false, team_off: None, inactive: false, woken: false, woken_at: 0.0, touched_vehicle: None, voice: crate::voice::TerroristVoice::Usual, russian: false,
+            electronics: crate::actor::DEFAULT_SKILL, class: crate::equipment::MotionClass::Team, air: Default::default(), radio_arm: None, escortable: true, terrorist_threat: false, fair_game: false, held_by_plan: false, hostage_by_level: None, cover_point: None, female: false, hostage_self_control: crate::actor::DEFAULT_SKILL, primary: false,
+            mission_start: None, placed_at: None, people: super::people::Man::default(), pace: Default::default(), stealth: crate::actor::DEFAULT_SKILL,
         }
     }
 }
@@ -170,11 +249,13 @@ pub const FALL_FPS: f32 = 1.0 / 0.03;
 pub struct FallClock {
     pub speed: f32,
     pub fps: f32,
+    /// `Sim::motion_clock`, for the motions a body plays besides a fall
+    pub motion_clock: bool,
 }
 
 impl From<f32> for FallClock {
     fn from(speed: f32) -> Self {
-        FallClock { speed, fps: OLD_FALL_FPS }
+        FallClock { speed, fps: OLD_FALL_FPS, motion_clock: false }
     }
 }
 
@@ -196,8 +277,27 @@ pub struct Body {
     /// The texture each part wears, the part's own or the actor's in its place, and the
     /// directory it is in
     pub textures: Vec<(PathBuf, String)>,
+    /// The same body in less and less detail, as `Characters::bodies` has them (see `lod`)
+    pub coarser: Vec<usize>,
     /// The model's file and the actor's, which make it this body
     key: (PathBuf, String),
+}
+
+/// The motions loaded for the work, by name
+pub const WORK_MOTIONS: [&str; 15] = [
+    "tau_pl", "2hand_loop", "h_w1_up", "h_w1_cr", "d_w1_up", "d_w1_cr", "rwtc_pr1", "rwtc_pr2", "gr_h_up", "gr_h_cr", "gr_rd_up", "gr_rd_cr", "tau_dr", "tac_dr", "tau_opn",
+];
+
+/// The motions of the radio at a man's ear, and after it
+pub const RADIO_MOTIONS: [&str; 5] = ["rwro_ec", "rwro_eu", "rwro_pc", "rwro_pu", "rwtu_p16"];
+
+/// What a man's upper body does with his radio: the motion, when it began, and whether he still
+/// holds the key
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RadioArm {
+    pub motion: &'static str,
+    pub since: f32,
+    pub held: bool,
 }
 
 /// The models the characters wear, and the motions they play
@@ -225,23 +325,30 @@ pub struct Characters {
 }
 
 /// The motions characters play besides idling: flinches from wounds and the falls they die with
-pub const REACTION_MOTIONS: [&str; 58] = [
+pub const REACTION_MOTIONS: [&str; 64] = [
     "thwu_bf", "thwu_bl", "thwu_bb", "thwu_br", "thwu_la", "thwu_ra", "thwu_ll", "thwu_rl",
     "thdu_1", "thdu_2", "thdu_3", "thdu_4", "thdu_e1", "thdu_e2",
     "hw_fr_up2_g", "hw_lf_up2_g", "hw_bk_up2_g", "hw_bk_up2", "hw_rt_up2",
     "thiu_cf", "thiu_cl", "thiu_cb", "thiu_ab", "thiu_hf", "thiu_hb", "thiu_la", "thiu_ra", "thiu_ll", "thiu_rl",
     // From their stances: low, sitting, and resting in one
     "rhwc_bf", "rhwc_bl", "rhwc_bb", "rhwc_br", "thws_1",
+    // The team's low flinches (`combat::stun_flinch`)
+    "thwc_bf", "thwc_bl", "thwc_bb", "thwc_br",
     "thdc_1", "thdc_2", "thdc_e1", "thdc_e2", "hw_fr_cr2", "hw_lf_cr2", "hw_bk_cr2", "hw_rt_cr2", "thds_1", "thds_2",
     "rhd_cr1", "rhd_cr2", "rhd_ll1", "rhd_ll2", "rhd_vh3", "rhd_sl1", "thdh_1", "thdh_2",
     // Cramped, where a fall does not fit
     "thdu_c1", "thdu_c2", "thdc_c1", "thdc_c2",
     // Climbing a ladder, hand over hand, up and down
     "cl_up", "cl_dn",
+    // Dead out of cowering
+    "hhd_cw1", "hhd_cw2",
 ];
 
+/// Getting on and off a ladder, and letting go of it. Apart from the list above, whose places a snapshot sends.
+const LADDER_ENDS_MOTIONS: [&str; 5] = ["bg_cl_up", "bg_cl_dn", "ed_cl_up", "ed_cl_dn", "step_off"];
+
 /// The standing and crouched room-clear look-around motions.
-pub(in crate::sim) const CLEAR_LOOK_MOTIONS: [&str; 2] = ["tmib_1", "tmo_tw2"];
+pub const CLEAR_LOOK_MOTIONS: [&str; 2] = ["tmib_1", "tmo_tw2"];
 
 /// The motions of the ledge climb, one for each height of ledge (`ledge::Band`)
 pub const LEDGE_MOTIONS: [&str; 5] = ["su_knee", "tmcl_9", "clam_low", "tmcl_15", "clam_hi"];
@@ -273,7 +380,18 @@ pub fn texture_file(dir: &Path, material: &str) -> Option<PathBuf> {
 /// an actor's sometimes are (the original finds textures by name wherever they are), or for
 /// a team member's face, with the faces
 pub fn texture_dir(beside: &Path, texture: &str) -> PathBuf {
-    let others = crate::gamedata::list("data/character").into_iter();
+    texture_dir_among(beside, by_name(crate::gamedata::list_every("data/character")), texture)
+}
+
+// The characters' directories in the order of their names, a mod's before the game's of the same
+// name: neither hides the other, as a mod's holds only what the mod adds
+fn by_name(mut folders: Vec<PathBuf>) -> Vec<PathBuf> {
+    folders.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    folders
+}
+
+// As `texture_dir`, with the characters' directories
+fn texture_dir_among(beside: &Path, others: Vec<PathBuf>, texture: &str) -> PathBuf {
     std::iter::once(beside.to_path_buf()).chain(others).chain([PathBuf::from(FACES)])
         .find(|d| texture_file(d, texture).is_some())
         .unwrap_or_else(|| beside.to_path_buf())
@@ -325,7 +443,7 @@ impl Characters {
         let raises = super::terrorist::RAISE_MOTIONS;
         let gestures = super::original_ai::GESTURE_MOTIONS;
         let animations: Vec<&str> = super::original_ai::animation_motion_names().collect();
-        for name in std::iter::once(idle).chain(REACTION_MOTIONS).chain(LEDGE_MOTIONS).chain(super::idle::motions()).chain(super::hostage::MOTIONS).chain(super::terrorist::PACE_MOTIONS).chain(raises).chain(gestures).chain(CLEAR_LOOK_MOTIONS).chain(animations.iter().copied()) {
+        for name in std::iter::once(idle).chain(REACTION_MOTIONS).chain(LADDER_ENDS_MOTIONS).chain(LEDGE_MOTIONS).chain(super::idle::motions()).chain(super::idle_life::motions()).chain(super::idle_habits::motions()).chain(super::hostage::MOTIONS).chain(super::terrorist::PACE_MOTIONS).chain(raises).chain(gestures).chain(CLEAR_LOOK_MOTIONS).chain(super::airfall::FALL_MOTIONS).chain(WORK_MOTIONS).chain(RADIO_MOTIONS).chain(animations.iter().copied()) {
             if motions.contains_key(name) {
                 continue;
             }
@@ -347,8 +465,39 @@ impl Characters {
         let (model, rig) = load_model(model_path)?;
         let dir = model_path.parent().unwrap_or(Path::new("."));
         let textures = part_textures(&model, dir, actor).into_iter().map(|t| (texture_dir(dir, &t), t)).collect();
-        self.bodies.push(Body { model, rig, textures, key });
+        self.bodies.push(Body { model, rig, textures, coarser: Vec::new(), key });
         Some(self.bodies.len() - 1)
+    }
+
+    /// Give `body` its models of less detail, those of `paths` that can be read and posed, in their order. They have no
+    /// skeleton of their own beside them: they are posed on `body`'s.
+    pub fn add_coarser(&mut self, body: usize, paths: &[PathBuf], actor: Option<&Actor>) {
+        let Some(skeleton) = self.bodies[body].rig.as_ref().filter(|_| self.bodies[body].coarser.is_empty()).map(|r| r.skeleton.clone()) else { return };
+        for path in paths {
+            let model = match crp::read(path) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("could not load {}: {e:#}", path.display());
+                    continue;
+                }
+            };
+            let Some(skin) = model.skin(&skeleton) else {
+                eprintln!("{} does not match the skeleton of the finer model", path.display());
+                continue;
+            };
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let textures = part_textures(&model, dir, actor).into_iter().map(|t| (texture_dir(dir, &t), t)).collect();
+            let key = (path.clone(), actor.map_or_else(String::new, |a| a.id.clone()));
+            self.bodies.push(Body { model, rig: Some(Rig { skeleton: skeleton.clone(), skin }), textures, coarser: Vec::new(), key });
+            let coarser = self.bodies.len() - 1;
+            self.bodies[body].coarser.push(coarser);
+        }
+    }
+
+    /// The models of the body numbered `body`, the finest first
+    pub fn models_of(&self, body: usize) -> impl Iterator<Item = &Crp> {
+        let coarser = self.bodies.get(body).map_or(&[][..], |b| &b.coarser);
+        std::iter::once(body).chain(coarser.iter().copied()).filter_map(|b| self.bodies.get(b)).map(|b| &b.model)
     }
 
     /// Dress the player in `slot` as the plan's operative `look`: their uniform with their face.
@@ -358,6 +507,8 @@ impl Characters {
         let body = self.add_body(&model?, actor.as_ref())?;
         // A body that cannot be posed would stand in its bind pose
         self.bodies[body].rig.as_ref()?;
+        let coarser: Vec<PathBuf> = look.models.iter().skip(1).filter_map(|m| crate::util::find_model(Path::new("data/character"), &look.uniform, m)).collect();
+        self.add_coarser(body, &coarser, actor.as_ref());
         self.worn.insert(slot, body);
         actor
     }
@@ -389,6 +540,23 @@ impl Characters {
                 None
             }
         }
+    }
+
+    /// `add_weapon`, loaded with the round a kit names for it: an entry of its own beside the plain gun's
+    pub fn add_weapon_loaded(&mut self, file: &str, round: Option<&str>) -> Option<usize> {
+        let plain = self.add_weapon(file)?;
+        let mut loaded = self.weapons[plain].1.clone();
+        loaded.choose(round.unwrap_or(""));
+        if loaded.chosen.is_none() {
+            return Some(plain);
+        }
+        let same = |(f, w): &(String, crate::weapon::Weapon)| f.eq_ignore_ascii_case(file) && w.chosen == loaded.chosen;
+        if let Some(at) = self.weapons.iter().position(same) {
+            return Some(at);
+        }
+        self.weapons.push((file.to_string(), loaded));
+        self.weapon_arms.push(self.weapon_arms[plain]);
+        Some(self.weapons.len() - 1)
     }
 
     /// The players' motions with a terrorist's arms in place of theirs
@@ -427,8 +595,8 @@ impl Characters {
         Some(m.frames.max(1) as f32 / 30.0)
     }
 
-    /// Where a dead character's weapon lies, as a matrix in its model's space, once it has
-    /// dropped it: `DROP_AFTER` into its fall (at its pace, `fall_rate` with `falls`), flat on its
+    /// Where a dead character's weapon lies in a game by the rules before `Sim::rainbow_deaths`, as a matrix in its model's
+    /// space, once it has dropped it: `DROP_AFTER` into its fall (at its pace, `fall_rate` with `falls`), flat on its
     /// side on the floor under where its hand (bone `hand`, the weapon `off` it) was then,
     /// pointing as it pointed. None while it still holds it.
     pub fn dropped_weapon(&self, npc: &Npc, now: f32, falls: impl Into<FallClock>, hand: usize, off: &skeleton::Transform) -> Option<[f32; 16]> {
@@ -498,7 +666,23 @@ impl Characters {
     /// The skeleton posed as `pose` poses the model, in the model's space. None without a
     /// skeleton, or a motion to play.
     pub fn bones(&self, npc: &Npc, now: f32, falls: impl Into<FallClock>, idle_frame: f32) -> Option<Vec<skeleton::Transform>> {
-        let falls = falls.into();
+        self.bones_with_arms(npc, now, falls, idle_frame, None)
+    }
+
+    /// As `bones_with_arms`, as he is drawn: his radio's motion over his upper body too
+    pub fn drawn_bones(&self, npc: &Npc, now: f32, falls: impl Into<FallClock>, idle_frame: f32, arms: Option<(&str, f32)>) -> Option<Vec<skeleton::Transform>> {
+        let upper = npc.radio_arm.map(|r| (r.motion, (now - r.since) * 30.0));
+        self.posed_over(npc, now, falls.into(), idle_frame, arms, upper)
+    }
+
+    /// As `bones`, with the arms playing `arms` (a motion and its frame) over whatever the rest does:
+    /// for drawing a man at work
+    pub fn bones_with_arms(&self, npc: &Npc, now: f32, falls: impl Into<FallClock>, idle_frame: f32, arms: Option<(&str, f32)>) -> Option<Vec<skeleton::Transform>> {
+        self.posed_over(npc, now, falls.into(), idle_frame, arms, None)
+    }
+
+    /// The pose of `bones_with_arms`, with `upper` (a motion and its frame) over the upper body
+    fn posed_over(&self, npc: &Npc, now: f32, falls: FallClock, idle_frame: f32, arms: Option<(&str, f32)>, upper: Option<(&str, f32)>) -> Option<Vec<skeleton::Transform>> {
         let skeleton = &self.body(npc).1?.skeleton;
         let standing = matches!(npc.health.state, NpcState::Idle);
         // A gesture playing where it stands, once through, over its aim or its wait
@@ -507,18 +691,40 @@ impl Characters {
             let frame = (now - start) * 30.0;
             (standing && !npc.walking && frame >= 0.0 && frame < motion.frames as f32).then_some((motion, frame))
         });
-        let (root, rots) = if let Some((motion, frame)) = gesture {
+        // On a ladder, the men's climbing motion at the frame its feet's height gives
+        let climb = npc.ladder.filter(|_| !npc.health.is_dead()).and_then(|on| {
+            let (name, frame) = crate::ladder::pose_of(on, now, falls.motion_clock)?;
+            let motion = self.motions.get(name)?;
+            let frames = motion.frames.max(1) as f32;
+            Some((motion, frame.map_or_else(|| crate::ladder::climb_frame(npc.floor, on.going_up, frames), |f| f.min(frames - 1.0))))
+        });
+        // In a fall from high, or landing from one (`airfall`): the air's motion runs round
+        let fall = npc.plunge.motion(now, falls.motion_clock).filter(|_| !npc.health.is_dead()).and_then(|(name, frame)| {
+            let motion = self.motions.get(name)?;
+            Some((motion, frame % motion.frames.max(1) as f32))
+        });
+        let (root, rots) = if let Some((motion, frame)) = fall.or(climb) {
+            let (root, rots) = motion.sample(frame);
+            ([0.0, root[1], 0.0], rots)
+        } else if let Some((motion, frame)) = gesture {
             let (root, rots) = motion.sample(frame);
             ([0.0, root[1], 0.0], rots)
         } else if npc.walking && standing && npc.class == crate::equipment::MotionClass::Hostage {
-            self.hostage_walking_pose(npc, now)?
+            self.hostage_walking_pose(npc, now, crate::motion::pose_rate(falls.motion_clock))?
         } else if npc.walking && standing {
-            self.walking_pose(npc, skeleton, now)?
+            self.walking_pose(npc, skeleton, now, crate::motion::pose_rate(falls.motion_clock))?
         } else if npc.aiming && standing {
             self.aiming_pose(npc, skeleton, now, idle_frame)?
         } else {
             self.waiting_pose(npc, now, falls, idle_frame)?
         };
+        let mut rots = rots;
+        if let Some((motion, frame)) = arms.and_then(|(name, frame)| Some((self.motions.get(name)?, frame))) {
+            crate::body::play_arms(skeleton, &mut rots, motion, frame);
+        }
+        if let Some((motion, frame)) = upper.and_then(|(name, frame)| Some((self.motions.get(name)?, frame))) {
+            crate::body::play_upper(skeleton, &mut rots, motion, frame);
+        }
         Some(skeleton.pose_turned(root, &rots, &self.limb_turns(npc, skeleton, now, falls)))
     }
 
@@ -553,7 +759,7 @@ impl Characters {
         let doing = crate::body::Doing {
             movement: crate::sim::movement::Movement::Fire,
             frame: 0.0, crouched: kneeling, limp: false, reloading: None, firing: true, flinch: None, peek: None,
-            hip_turn: 0.0, changing: None, shuffle: None, clock: if firing { now } else { 0.0 },
+            hip_turn: 0.0, changing: None, shuffle: None, clock: if firing { now } else { 0.0 }, launcher: false,
         };
         let pose = crate::body::pose(arms, skeleton, &doing)?;
         let up = ([0.0, pose.root[1], 0.0], pose.rotations);
@@ -581,7 +787,7 @@ impl Characters {
 
     /// Walking or running as a player does, its weapon up if it is alert; creeping is a walk at
     /// half its pace
-    fn walking_pose(&self, npc: &Npc, skeleton: &Skeleton, now: f32) -> Option<(V3, Vec<[f32; 4]>)> {
+    fn walking_pose(&self, npc: &Npc, skeleton: &Skeleton, now: f32, fps: f32) -> Option<(V3, Vec<[f32; 4]>)> {
         use crate::sim::movement::Movement;
         let (movement, pace) = match npc.gait {
             Gait::Creep => (Movement::Walk, 0.5),
@@ -591,16 +797,20 @@ impl Characters {
         // The motion loops, at the pace players' play at
         let arms = self.arms_of(npc);
         let frames = arms.get(movement, false, false).map_or(1, |m| m.frames.max(1)) as f32;
+        // The whole motion runs slower for a load
+        // and for a team's pace that holds him
+        let pace = pace * npc.pace.share() * npc.carried.map_or(1.0, |load| crate::sim::movement::slowdown(Some(load), npc.health.wounds));
         let doing = crate::body::Doing {
             movement,
-            frame: (now * 30.0 * super::ANIM_PACE * pace) % frames, crouched: false, limp: false, reloading: None, firing: npc.aiming, flinch: None, peek: None,
-            hip_turn: 0.0, changing: None, shuffle: None, clock: 0.0,
+            frame: (now * fps * super::ANIM_PACE * pace) % frames, crouched: false, limp: false, reloading: None, firing: npc.aiming, flinch: None, peek: None,
+            hip_turn: 0.0, changing: None, shuffle: None, clock: 0.0, launcher: false,
         };
         let pose = crate::body::pose(arms, skeleton, &doing)?;
         let (mut root, mut rotations) = (pose.root[1], pose.rotations);
         // Under the pace rule the legs play the motion of the walk's pace (`Npc::legs`), the arms keeping their hold
         if let Some(m) = npc.legs.and_then(|n| self.motions.get(n)) {
-            let (legs_root, legs) = m.sample((now / super::terrorist::MOTION_FRAME_TIME * super::ANIM_PACE) % m.frames.max(1) as f32);
+            let slow = npc.carried.map_or(1.0, |load| crate::sim::movement::slowdown(Some(load), npc.health.wounds));
+            let (legs_root, legs) = m.sample((now / super::terrorist::MOTION_FRAME_TIME * super::ANIM_PACE * slow * npc.pace.share()) % m.frames.max(1) as f32);
             for b in skeleton.bones.iter().filter(|b| !crate::body::is_upper_body(&b.name)) {
                 if let (Some(r), Some(l)) = (rotations.get_mut(b.anim_index), legs.get(b.anim_index)) {
                     *r = *l;
@@ -615,12 +825,36 @@ impl Characters {
     /// is hit) over the whole body, and no gun's carry over it, for it holds none.
     /// The motion loops at the pace players' play at, creeping at half of it, and slows with
     /// the wounds as every body's playback does.
-    fn hostage_walking_pose(&self, npc: &Npc, now: f32) -> Option<(V3, Vec<[f32; 4]>)> {
+    fn hostage_walking_pose(&self, npc: &Npc, now: f32, fps: f32) -> Option<(V3, Vec<[f32; 4]>)> {
         let motion = self.motions.get(super::hostage::legs(npc.gait, npc.health.leg_wounds))?;
         let pace = if npc.gait == Gait::Creep { 0.5 } else { 1.0 };
-        let slow = crate::sim::movement::wound_slowdown(npc.health.wounds);
-        let (root, rots) = motion.sample((now * 30.0 * super::ANIM_PACE * pace * slow) % motion.frames.max(1) as f32);
+        let slow = crate::sim::movement::slowdown(npc.carried, npc.health.wounds);
+        let (root, mut rots) = motion.sample((now * fps * super::ANIM_PACE * pace * slow * npc.pace.share()) % motion.frames.max(1) as f32);
+        let raised = npc.stance.filter(|_| npc.hands_up).and_then(super::idle::hands_up_arms).and_then(|m| self.motions.get(m));
+        if let (Some(arms), Some(rig)) = (raised, self.body(npc).1) {
+            self.hold_arms(&rig.skeleton, &mut rots, arms, now);
+        }
         Some(([0.0, root[1], 0.0], rots))
+    }
+
+    /// The arms of `arms` as they stand now, over `rots`
+    fn hold_arms(&self, skeleton: &Skeleton, rots: &mut [[f32; 4]], arms: &motion::Motion, now: f32) {
+        let (_, held) = arms.sample((now * 30.0) % arms.frames.max(1) as f32);
+        for b in skeleton.bones.iter().filter(|b| crate::body::is_arm(&b.name)) {
+            if let (Some(r), Some(h)) = (rots.get_mut(b.anim_index), held.get(b.anim_index)) {
+                *r = *h;
+            }
+        }
+    }
+
+    /// What a character in `stance` waits through, a hostage's as `Sim::stock_ai_rest` has it (`Npc::stock_pose`)
+    fn waits_in(&self, npc: &Npc, stance: crate::mission::Stance, now: f32) -> (super::idle::Playing<'static>, Option<(super::idle::Playing<'static>, f32)>) {
+        let (seed, frames) = (npc.stagger.to_bits() as u64, |m: &str| self.frames(m));
+        if npc.stock_pose {
+            super::idle::at(stance, npc.class, npc.air, seed, now, frames)
+        } else {
+            super::idle::at_before(stance, npc.class, npc.air, seed, now, frames)
+        }
     }
 
     /// Waiting in its stance or idling, reacting to a hit or dead (a terrorist's fall at the speed
@@ -628,9 +862,9 @@ impl Characters {
     fn waiting_pose(&self, npc: &Npc, now: f32, falls: FallClock, idle_frame: f32) -> Option<(V3, Vec<[f32; 4]>)> {
         let playing = |motion, frame, looping| super::idle::Playing { motion, frame, looping };
         let (now_playing, from) = match (npc.health.state, npc.stance) {
-            (NpcState::Idle, Some(stance)) => super::idle::at(stance, npc.class, npc.stagger.to_bits() as u64, now, |m| self.frames(m)),
+            (NpcState::Idle, Some(stance)) => npc.habits.shown().map(|h| (playing(h.motion, h.frame, h.looping), h.from.map(|(m, f, l, w)| (playing(m, f, l), w)))).unwrap_or_else(|| self.waits_in(npc, stance, now)),
             (NpcState::Idle, None) => (playing(self.idle.as_str(), idle_frame, true), None),
-            (NpcState::Reacting { motion, start }, _) => (playing(motion, (now - start) * 30.0, false), None),
+            (NpcState::Reacting { motion, start }, _) => (playing(motion, (now - start) * crate::motion::pose_rate(falls.motion_clock), false), None),
             (NpcState::Dead { motion, start }, _) => (playing(motion, fall_frame(npc, now, start, falls), false), None),
         };
         let sample = |p: super::idle::Playing| {
@@ -641,6 +875,19 @@ impl Characters {
             Some((root, rots, mot.keys[0].root))
         };
         let (mut root, mut rots, k0) = sample(now_playing)?;
+        let hostage = npc.class == crate::equipment::MotionClass::Hostage;
+        // The hostage's yawn moves its chest alone; the rest of it rests
+        if hostage && now_playing.motion == super::idle::CHEST_FIDGET && matches!(npc.health.state, NpcState::Idle) {
+            let (rest_root, mut rest, _) = sample(playing(super::idle::at(crate::mission::Stance::Stand, npc.class, npc.air, 0, 0.0, |m| self.frames(m)).0.motion, now * 30.0, true))?;
+            if let Some((_, rig)) = Some(self.body(npc)).map(|b| (b.0, b.1)) {
+                if let Some(b) = rig.and_then(|r| r.skeleton.bones.iter().find(|b| b.name == "Chest")) {
+                    if let (Some(to), Some(from)) = (rest.get_mut(b.anim_index), rots.get(b.anim_index)) {
+                        *to = *from;
+                    }
+                }
+            }
+            (root, rots) = (rest_root, rest);
+        }
         // Waiting, one motion blends in from the one before
         if let Some((before, weight)) = from.and_then(|(b, w)| Some((sample(b)?, w))) {
             for (q, b) in rots.iter_mut().zip(&before.1) {
@@ -650,20 +897,71 @@ impl Characters {
         }
         let waiting = matches!(npc.health.state, NpcState::Idle);
         // A still hostage holds its arms as the carry pick gives them, over its rest
-        if waiting && now_playing.looping && npc.class == crate::equipment::MotionClass::Hostage {
-            let arms = npc.stance.and_then(super::idle::hostage_arms).and_then(|m| self.motions.get(m));
+        // A captive's raised hands lie over its fidgets too
+        let raised = npc.stance.filter(|_| npc.hands_up).and_then(super::idle::hands_up_arms);
+        if waiting && hostage && (now_playing.looping || raised.is_some()) {
+            let arms = raised.or_else(|| npc.stance.filter(|&s| npc.stock_pose || s != crate::mission::Stance::SitInChair).and_then(super::idle::hostage_arms)).and_then(|m| self.motions.get(m));
             if let (Some(arms), Some(rig)) = (arms, self.body(npc).1) {
-                let (_, held) = arms.sample((now * 30.0) % arms.frames.max(1) as f32);
-                for b in rig.skeleton.bones.iter().filter(|b| crate::body::is_arm(&b.name)) {
-                    if let (Some(r), Some(h)) = (rots.get_mut(b.anim_index), held.get(b.anim_index)) {
-                        *r = *h;
-                    }
-                }
+                self.hold_arms(&rig.skeleton, &mut rots, arms, now);
             }
         }
         // Hit and death motions carry the body along with them; waiting stays in place
         let (dx, dz) = if now_playing.looping || waiting { (0.0, 0.0) } else { (root[0] - k0[0], root[2] - k0[2]) };
         Some(([dx, root[1], dz], rots))
+    }
+
+    /// Where a character is aimed at: its head, the bone's own place, and its chest, half way between the head and the bone
+    /// `Chest`, as it is posed now. None without a skeleton to pose
+    pub fn aim_points(&self, npc: &Npc, now: f32, falls: impl Into<FallClock>) -> Option<(V3, V3)> {
+        let skeleton = &self.body(npc).1?.skeleton;
+        let bones = self.bones(npc, now, falls, Self::idle_frame(npc, now))?;
+        let place = self.placement(npc);
+        let at = |name: &str| Some(place.to_world(bones.get(skeleton.bones.iter().position(|b| b.name == name)?)?.pos));
+        let (head, chest) = (at("Head")?, at("Chest")?);
+        Some((head, [0, 1, 2].map(|k| (head[k] + chest[k]) / 2.0)))
+    }
+
+    /// How a line from `origin` along the unit vector `dir` goes by the character as he is posed now: how far off the
+    /// nearest vertex of his model is, and how far along the line. None without a model to pose
+    pub fn passes(&self, npc: &Npc, now: f32, falls: impl Into<FallClock>, origin: V3, dir: V3) -> Option<(f32, f32)> {
+        let place = self.placement(npc);
+        self.pose(npc, now, falls, Self::idle_frame(npc, now)).iter().map(|&v| {
+            let p = place.to_world(v);
+            let along = (0..3).map(|k| (p[k] - origin[k]) * dir[k]).sum::<f32>().max(0.0);
+            (crate::sim::dist3(p, [0, 1, 2].map(|k| origin[k] + dir[k] * along)), along)
+        }).min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// What `npc` is playing now, for a developer's report
+    pub(crate) fn motion_label(&self, npc: &Npc, now: f32) -> String {
+        if npc.ladder.is_some() {
+            return "ladder".to_string();
+        }
+        if let NpcState::Reacting { motion, .. } = npc.health.state {
+            return motion.to_string();
+        }
+        if npc.walking {
+            return format!("walking {:?}", npc.gait);
+        }
+        if npc.reload.is_some() && npc.aiming {
+            return "reload".to_string();
+        }
+        if npc.aiming {
+            return "aim".to_string();
+        }
+        match npc.stance {
+            Some(stance) => npc.habits.shown().map(|h| h.motion.to_string()).unwrap_or_else(|| self.waits_in(npc, stance, now).0.motion.to_string()),
+            None => self.idle.clone(),
+        }
+    }
+
+    /// The hit reaction or gesture that plays over the character's pose, if one does (`posed_over`)
+    pub fn playing_over(npc: &Npc) -> Option<&'static str> {
+        match npc.health.state {
+            NpcState::Reacting { motion, .. } => Some(motion),
+            NpcState::Idle if !npc.walking => npc.gesture.map(|g| g.0),
+            _ => None,
+        }
     }
 
     /// Where a shot from `origin` along the unit vector `dir` strikes the character, if it does
@@ -673,10 +971,32 @@ impl Characters {
         let verts = self.pose(npc, now, falls, Self::idle_frame(npc, now));
         combat::raycast_character(model, &rig.skeleton, &rig.skin, &verts, &self.placement(npc), origin, dir)
     }
+
+    /// As `raycast`, the first hit that `counts`, given his body (`clearance::body_of`) and the point
+    /// struck: he is posed once for both
+    pub(crate) fn raycast_where(&self, npc: &Npc, now: f32, falls: impl Into<FallClock>, origin: V3, dir: V3, mut counts: impl FnMut(&super::clearance::Body, V3) -> bool) -> Option<combat::Hit> {
+        let (model, rig) = self.body(npc);
+        let rig = rig?;
+        let bones = self.bones(npc, now, falls.into(), Self::idle_frame(npc, now));
+        let verts = bones.as_ref().map_or_else(|| model.vertices.clone(), |b| rig.skin.apply(b));
+        let place = self.placement(npc);
+        let feet = [npc.pos[0], npc.floor, npc.pos[2]];
+        let body = bones.map(|b| super::clearance::body_of(&rig.skeleton, &b, &place, feet));
+        combat::raycast_character_where(model, &rig.skeleton, &rig.skin, &verts, &place, origin, dir, |p| body.as_ref().is_none_or(|body| counts(body, p)))
+    }
+
+    /// How far along `dir` from `origin` the posed character's surface is struck, and the struck face's normal
+    pub fn face(&self, npc: &Npc, now: f32, falls: impl Into<FallClock>, origin: V3, dir: V3) -> Option<(f32, V3)> {
+        let (model, rig) = self.body(npc);
+        rig?;
+        let verts = self.pose(npc, now, falls, Self::idle_frame(npc, now));
+        combat::raycast_face(model, &verts, &self.placement(npc), origin, dir)
+    }
 }
 
 /// How far apart the members of a team stand, side by side across where it starts
 const TEAM_SPACING: f32 = 70.0;
+
 /// Seconds into its fall a character drops its weapon, and how high it lies, on its side
 pub const DROP_AFTER: f32 = 0.3;
 const LIE: f32 = 3.0;
@@ -748,6 +1068,13 @@ pub struct TerroristStarts {
     pub asked: Option<usize>,
     /// A hunt's terrorists run the rules of engagement drawn for their teams (`recording::Rules::hunt_roe`)
     pub hunt_roe: bool,
+    /// A team's men start in file (`recording::Rules::file_starts`)
+    pub file_starts: bool,
+    /// A hunt's terrorists start in fire teams (`hunt_spawn`, the setting `hunt_teams`); `spacing`,
+    /// `insertion_facing` and `zone_box` then shape nothing
+    pub hunt_teams: bool,
+    /// Those fire teams take the points nobody sees first (`recording::Rules::hunt_hidden`)
+    pub hunt_hidden: bool,
 }
 
 impl TerroristStarts {
@@ -765,50 +1092,94 @@ impl TerroristStarts {
             hunt: Default::default(),
             asked: None,
             hunt_roe: r::live_hunt_roe(rules_off),
+            file_starts: r::live_file_starts(rules_off),
+            hunt_teams: false,
+            hunt_hidden: false,
         }
     }
 }
 
 /// The mission `path`'s terrorists and hostages as a game played alone starts them, with their roles
-/// in its rules: a hunt's random lines placed on the level's walking graph (`map_path`, `portals`
-/// its portal count) by `starts`' rules, all drawn from `seed`, then each stood at its place
+/// in its rules: a hunt's random lines placed on `level`'s walking graph by `starts`' rules, all drawn from `seed`, then each stood at its place
 /// (`place_terrorists`). `away_from` gives where the team starts, asked only for a safe distance.
 /// A hunt whose starts cannot be placed has none, as the game has it.
 #[allow(clippy::too_many_arguments)]
-pub fn start_terrorists(path: &Path, map_path: &Path, portals: usize, seed: u64, starts: &TerroristStarts, away_from: impl FnOnce() -> Vec<[f32; 3]>, world: &CollisionWorld, characters: &mut Characters) -> anyhow::Result<(Vec<Npc>, Vec<crate::sim::rules::Role>)> {
+pub fn start_terrorists(path: &Path, level: &dyn crate::level::Level, seed: u64, starts: &TerroristStarts, away_from: impl FnOnce() -> Vec<[f32; 3]>, world: &CollisionWorld, characters: &mut Characters) -> anyhow::Result<(Vec<Npc>, Vec<crate::sim::rules::Role>)> {
     use crate::mission;
     let mut teams = mission::read(path)?;
-    let setting = mission::Setting { difficulty: starts.difficulty, scaled_skills: starts.scaled_skills, node_height_starts: starts.node_height_starts, hunt_roe: starts.hunt_roe, ..mission::setting(path) };
-    // A hunt's terrorists are the first of its roster's random lines, each started at a point of
-    // the level's walking graph (its .sht), all drawn from the seed
+    let setting = mission::Setting { difficulty: starts.difficulty, scaled_skills: starts.scaled_skills, node_height_starts: starts.node_height_starts, hunt_roe: starts.hunt_roe, file_starts: starts.file_starts, ..mission::setting(path) };
     if mission::kind_of(path).random_terrorists() {
-        let hunt = &starts.hunt;
-        let count = starts.asked.unwrap_or(mission::HUNT_TERRORISTS).clamp(1, hunt.most());
-        let away_from = if hunt.safe_metres > 0 { away_from() } else { Vec::new() };
-        if hunt.safe_metres > 0 || hunt.uncapped {
-            println!("hunt settings (ours): safe distance {} m from {} team places, uncapped {} (up to {})", hunt.safe_metres, away_from.len(), hunt.uncapped, hunt.most());
-        }
-        let zones = if starts.insertion_facing { mission::layout(path).insertions } else { Vec::new() };
-        let (boxes, flags) = if starts.zone_box { (mission::layout(path).insertions, mission::room_flags(path)) } else { (Vec::new(), Default::default()) };
-        let refused = (!boxes.is_empty()).then_some((boxes.as_slice(), &flags));
-        let placed = mission::place_hunt_with(&mut teams, count, map_path, portals, seed, hunt, &away_from, starts.spacing, &zones, refused).unwrap_or_else(|e| {
-            eprintln!("no terrorists can start: {e:#}");
-            0
-        });
-        println!("hunting {placed} terrorists of {count} asked for");
+        let insertions = if insertions_wanted(starts) { mission::layout(path).insertions } else { Vec::new() };
+        let flags = if starts.zone_box { mission::room_flags(path) } else { Default::default() };
+        place_hunt(&mut teams, level, seed, starts, away_from, &insertions, &flags, mission::kind_of(path).alone(), world);
     }
     let roles = crate::sim::rules::roles_of(&teams);
-    Ok((place_terrorists(&teams, seed, &setting, world, characters), roles))
+    let room_of = |p| crate::sim::room_with_floor(level, world, p);
+    Ok((place_terrorists_in(&teams, seed, &setting, &room_of, world, characters), roles))
+}
+
+/// Whether placing a hunt's terrorists reads the mission's insertion zones
+fn insertions_wanted(starts: &TerroristStarts) -> bool {
+    starts.insertion_facing || starts.zone_box || starts.hunt_teams
+}
+
+/// A hunt's terrorists are the first of its roster's random lines, each started at a point of the level's walking
+/// graph (its .sht), all drawn from `seed`. `insertions` are the mission's insertion zones and `flags` its
+/// `RoomFlags`; `alone` for a Lone Wolf
+#[allow(clippy::too_many_arguments)]
+fn place_hunt(teams: &mut Vec<crate::mission::Team>, level: &dyn crate::level::Level, seed: u64, starts: &TerroristStarts, away_from: impl FnOnce() -> Vec<[f32; 3]>, insertions: &[crate::mission::Zone], flags: &std::collections::HashMap<u32, u32>, alone: bool, world: &CollisionWorld) {
+    use crate::mission;
+    let hunt = &starts.hunt;
+    let count = starts.asked.unwrap_or(mission::HUNT_TERRORISTS).clamp(1, hunt.most());
+    // Under `hunt_hidden` the team's places are looked from too, safe distance or none
+    let hidden = starts.hunt_teams && starts.hunt_hidden;
+    let away_from = if hunt.safe_metres > 0 || hidden { away_from() } else { Vec::new() };
+    if hunt.safe_metres > 0 || hunt.uncapped {
+        println!("hunt settings (ours): safe distance {} m from {} team places, uncapped {} (up to {})", hunt.safe_metres, away_from.len(), hunt.uncapped, hunt.most());
+    }
+    let zones: &[mission::Zone] = if starts.insertion_facing { insertions } else { &[] };
+    let refused = (starts.zone_box && !insertions.is_empty()).then_some((insertions, flags));
+    let placed = if starts.hunt_teams {
+        let corners: Vec<([f32; 3], [f32; 3])> = insertions.iter().map(|z| (z.min, z.max)).collect();
+        let seen = super::hunt_spawn::seen_from(world, &corners);
+        let team_seen = super::hunt_spawn::seen_from_places(world, &away_from);
+        mission::place_hunt_teams(teams, count, level, seed, hunt, &away_from, insertions, alone, &seen, hidden.then_some(&team_seen as &dyn Fn([f32; 3]) -> bool))
+    } else {
+        mission::place_hunt_with(teams, count, level, seed, hunt, &away_from, starts.spacing, zones, refused)
+    };
+    let placed = placed.unwrap_or_else(|e| {
+        eprintln!("no terrorists can start: {e:#}");
+        0
+    });
+    println!("hunting {placed} terrorists of {count} asked for");
+}
+
+/// A Terrorist Hunt on a level that has no mission file, a later game's: `roster`'s random lines placed as a
+/// mission's hunt places them, with `insertion` the zone the team starts in
+#[allow(clippy::too_many_arguments)]
+pub fn start_later_hunt(roster: Vec<crate::mission::Team>, level: &dyn crate::level::Level, insertion: Option<&crate::mission::Zone>, seed: u64, starts: &TerroristStarts, away_from: impl FnOnce() -> Vec<[f32; 3]>, world: &CollisionWorld, characters: &mut Characters) -> (Vec<Npc>, Vec<crate::sim::rules::Role>) {
+    let mut teams = roster;
+    let setting = crate::mission::Setting { difficulty: starts.difficulty, scaled_skills: starts.scaled_skills, node_height_starts: starts.node_height_starts, hunt_roe: starts.hunt_roe, file_starts: starts.file_starts, ..Default::default() };
+    place_hunt(&mut teams, level, seed, starts, away_from, insertion.map_or(&[], std::slice::from_ref), &Default::default(), false, world);
+    let roles = crate::sim::rules::roles_of(&teams);
+    let room_of = |p| crate::sim::room_with_floor(level, world, p);
+    (place_terrorists_in(&teams, seed, &setting, &room_of, world, characters), roles)
 }
 
 /// Stand each of a mission's terrorists and hostages where their team starts: at one of its places, picked
 /// with `seed`, facing its heading (256ths of a turn, 0 along +z, as examples/mission-headings.rs
-/// finds), the members side by side where there is room. Each wears the model their kit names
+/// finds), the members in file behind the place (`Setting::file_starts`, `place_terrorists_in`), else side by side where there is room. Each wears the model their kit names
 /// with their actor's textures, which become `characters`' bodies, holds the kit's weapon, and
 /// waits in their stance.
 /// Armed terrorists see as far as the mission says, and patrol its zones. Hostages carry
 /// nothing, so they only wait.
 pub fn place_terrorists(teams: &[crate::mission::Team], seed: u64, setting: &crate::mission::Setting, world: &CollisionWorld, characters: &mut Characters) -> Vec<Npc> {
+    place_terrorists_in(teams, seed, setting, &|_| None, world, characters)
+}
+
+/// `place_terrorists`, with `room_of` the room a spot is in: under `Setting::file_starts` one in another room than the
+/// start's is passed over
+pub fn place_terrorists_in(teams: &[crate::mission::Team], seed: u64, setting: &crate::mission::Setting, room_of: &dyn Fn(V3) -> Option<u32>, world: &CollisionWorld, characters: &mut Characters) -> Vec<Npc> {
     let sight = setting.sight;
     // Hostages pick their places apart, so terrorists start where they did before hostages
     let (mut rng, mut hostage_rng) = (seed | 1, seed.rotate_left(17) | 1);
@@ -817,7 +1188,7 @@ pub fn place_terrorists(teams: &[crate::mission::Team], seed: u64, setting: &cra
         // A hunt's terrorist runs its team's drawn mode only under `Setting::hunt_roe`; without it, as every one
         // did before, the mode a plan naming none has
         let plan = if team.at_node && !setting.hunt_roe { crate::mission::Plan { mode: None, ..team.plan.clone() } } else { team.plan.clone() };
-        let orders = std::rc::Rc::new(super::terrorist::Orders { plan, reactions: team.reactions.clone(), zones: setting.zones.clone(), objects: setting.objects.clone(), ..Default::default() });
+        let orders = std::rc::Rc::new(super::terrorist::Orders { plan, reactions: team.reactions.clone(), zones: setting.zones.clone(), objects: setting.objects.clone(), hunt: team.at_node, ..Default::default() });
         // A hunt's roster has no places of its own (see `mission::hunt`)
         if team.starts.is_empty() {
             continue;
@@ -828,35 +1199,59 @@ pub fn place_terrorists(teams: &[crate::mission::Team], seed: u64, setting: &cra
         let yaw = heading * 360.0 / 256.0;
         let (sin, cos) = yaw.to_radians().sin_cos();
         let n = team.members.len();
+        // In file behind the place, as the player's teams stand, each on a spot of the same table. A hunt's men at
+        // points of their own keep their places
+        let file = (setting.file_starts && !team.at_node)
+            .then(|| crate::plan::file_spots(at, heading as i32, &(0..n).collect::<Vec<_>>(), room_of));
         for (k, member) in team.members.iter().enumerate() {
-            let across = (k as f32 - (n - 1) as f32 / 2.0) * TEAM_SPACING;
-            // Beside the place, unless a wall is there
-            let beside = [at[0] + cos * across, at[1], at[2] - sin * across];
             let node = team.at_node && setting.node_height_starts;
-            let clear = |q: V3| world.wall_clearance(&crate::collision::Player::new([q[0], start_floor(world, q, node), q[2]])) >= 0.0;
-            let p = if clear(beside) || !clear(at) { beside } else { at };
+            let p = match &file {
+                Some(spots) => spots[k],
+                None => {
+                    let across = (k as f32 - (n - 1) as f32 / 2.0) * TEAM_SPACING;
+                    // Beside the place, unless a wall is there
+                    let beside = [at[0] + cos * across, at[1], at[2] - sin * across];
+                    let clear = |q: V3| world.wall_clearance(&crate::collision::Player::new([q[0], start_floor(world, q, node), q[2]])) >= 0.0;
+                    if clear(beside) || !clear(at) { beside } else { at }
+                }
+            };
             let floor = start_floor(world, p, node);
             let (kit, actor) = dress(member);
             let body = kit.model.and_then(|m| characters.add_body(&m, actor.as_ref()));
-            let weapon = kit.weapon.as_ref().and_then(|(w, _)| characters.add_weapon(w));
+            if let Some(b) = body {
+                characters.add_coarser(b, &kit.coarser, actor.as_ref());
+            }
+            let [round, side_round] = &kit.rounds;
+            let weapon = kit.weapon.as_ref().and_then(|(w, _)| characters.add_weapon_loaded(w, round.as_deref()));
+            let guns = weapon.map_or(0, |w| characters.weapons[w].1.encumbrance)
+                + kit.sidearm.as_ref().and_then(|(file, _)| characters.add_weapon_loaded(file, side_round.as_deref())).map_or(0, |w| characters.weapons[w].1.encumbrance);
             // Armed, they fight
             let mind = weapon.and_then(|w| {
                 let (_, wpn) = &characters.weapons[w];
                 let stats = actor.as_ref().map(|a| TerroristStats::of(a, setting.difficulty, setting.scaled_skills && team.terrorists));
                 let (skill, self_control) = stats.map_or((0.5, 0.5), |s| (s.assault / 100.0, s.self_control / 100.0));
+                let grenades = stats.map_or(crate::actor::DEFAULT_SKILL, |s| s.grenades) / 100.0;
                 let magazines = kit.weapon.as_ref().map_or(1, |(_, n)| *n);
+                let shotgun = wpn.reload_class == "shotgun";
+                let sniper_gun = wpn.hold.eq_ignore_ascii_case("sniper");
                 let mut mind = super::terrorist::Mind::new(member.alertness, skill, self_control, sight, wpn.gun?, wpn.magazine, magazines);
                 if let Some((file, n)) = &kit.sidearm {
-                    let side = characters.add_weapon(file).and_then(|s| Some((s, characters.weapons[s].1.gun?, characters.weapons[s].1.magazine)));
+                    let side = characters.add_weapon_loaded(file, side_round.as_deref()).and_then(|s| Some((s, characters.weapons[s].1.gun?, characters.weapons[s].1.magazine)));
                     if let Some((s, gun, magazine)) = side {
                         mind = mind.with_sidearm(s, gun, magazine, *n);
                     }
                 }
                 mind.member = k;
+                mind.shotgun = shotgun;
+                // What a Snipe reads of him
+                mind.sniper_gun = sniper_gun;
+                mind.sniper_skill = actor.as_ref().map_or(crate::actor::DEFAULT_SKILL, |a| a.sniper);
+                mind.grenades = grenades;
                 // Its Aggression, which sets how long it holds after hearing a threat
                 mind.aggression = stats.map_or(mind.aggression, |s| s.aggression);
                 // What it carries to throw, and whether it can call on a radio
                 (mind.frags, mind.flashes, mind.radio) = (kit.frags, kit.flashbangs, member.radio);
+                mind.more.phone = member.phone;
                 Some(mind.with_orders(team_index, orders.clone()))
             });
             let scale = actor.as_ref().map_or([1.0; 3], |a| a.scale);
@@ -867,13 +1262,22 @@ pub fn place_terrorists(teams: &[crate::mission::Team], seed: u64, setting: &cra
                 yaw,
                 scale,
                 stagger: npcs.len() as f32 * 0.73,
+                fire_team: team.fire_team,
+                start_sight: team.start_sight,
                 body,
                 stance: Some(member.stance),
                 weapon,
                 mind,
                 name: member.name.clone(),
                 terrorist: team.terrorists,
+                stamina: actor.as_ref().map(|a| {
+                    let read = a.stamina.round() as i32;
+                    if team.terrorists { crate::gfcm::terrorist_skill(read, setting.difficulty) } else { read }
+                }),
                 armor: kit.armor,
+                gear_load: guns + kit.weight,
+                frag_weight: kit.frag_weight,
+                flash_weight: kit.flash_weight,
                 voice: crate::voice::TerroristVoice::of(actor.as_ref().is_some_and(|a| a.alternate_voice), setting.russian),
                 russian: setting.russian,
                 electronics: actor.as_ref().map_or(crate::actor::DEFAULT_SKILL, |a| a.electronics),
@@ -881,8 +1285,15 @@ pub fn place_terrorists(teams: &[crate::mission::Team], seed: u64, setting: &cra
                 escortable: actor.as_ref().is_none_or(|a| a.escortable),
                 terrorist_threat: actor.as_ref().is_some_and(|a| a.terrorist_threat),
                 female: actor.as_ref().is_some_and(|a| a.sex == crate::actor::Sex::Female),
+                stealth: actor.as_ref().map_or(crate::actor::DEFAULT_SKILL, |a| a.stealth),
                 hostage_self_control: actor.as_ref().map_or(crate::actor::DEFAULT_SKILL, |a| a.self_control),
+                held_by_plan: !team.terrorists && team.plan.mode == Some(HOSTAGE_CAPTIVE),
+                hostage_by_level: (!team.terrorists).then(|| {
+                    let by_level = |v: Option<f32>| super::hostage::skill(v.unwrap_or(crate::actor::DEFAULT_SKILL).round() as i32, setting.difficulty);
+                    (by_level(actor.as_ref().map(|a| a.self_control)) as f32, crate::gfcm::wound_limit(by_level(actor.as_ref().map(|a| a.stamina)), false))
+                }),
                 primary: member.primary,
+                team_off: (!team.active).then(|| team.name.clone()),
                 ..Npc::default()
             };
             let feet_to_origin = -characters.body(&npc).0.bounds().0[1];
@@ -891,7 +1302,7 @@ pub fn place_terrorists(teams: &[crate::mission::Team], seed: u64, setting: &cra
             // corpses: they lie where they fell from the first moment
             if let Some(wound) = super::rules::kills_itself(team) {
                 let (part, from) = wound_of(wound);
-                let how = combat::Posture { stance: npc.stance, resting: false };
+                let how = combat::Posture { stance: npc.stance, resting: false, dying: None };
                 let motion = if wound.starts_with("Explosion") { combat::blast_death_motion(from, how) } else { combat::death_motion(part, from, npcs.len() as u32 * 10 + 1, how) };
                 npc.health.hp = 0.0;
                 npc.health.state = NpcState::Dead { motion, start: LONG_DEAD };
@@ -1024,7 +1435,7 @@ fn bearing(dx: f32, dz: f32) -> usize {
 /// Of the points of a posed body (in the model's space, the waist over its origin), the farthest
 /// across the floor at each bearing: the ones a ray from the waist meets a wall for
 /// first. A body's 339 points come down to a few dozen.
-fn farthest_by_bearing(points: &[V3], scale: V3) -> Vec<V3> {
+pub(super) fn farthest_by_bearing(points: &[V3], scale: V3) -> Vec<V3> {
     let mut far: Vec<Option<(f32, V3)>> = vec![None; BEARINGS];
     for &p in points {
         let (x, z) = (p[0] * scale[0], p[2] * scale[2]);
@@ -1141,10 +1552,10 @@ pub fn lay_down(characters: &Characters, world: &CollisionWorld, npc: &mut Npc) 
 /// The original walks every person through its own walking test; ours is the players' body solver
 /// (`CollisionWorld::step_body`), a known difference. Its height is left to the caller, who keeps it
 /// on the floor as before.
-pub fn walk_body(world: &CollisionWorld, npc: &Npc, d: [f32; 2], dt: f32) -> V3 {
+pub fn walk_body(world: &CollisionWorld, npc: &Npc, d: [f32; 2], dt: f32) -> (V3, Option<usize>) {
     let mut body = crate::collision::Player { on_ground: true, ..crate::collision::Player::new([npc.pos[0], npc.floor, npc.pos[2]]) };
-    world.step_body(&mut body, d, dt, FALL_RADIUS);
-    body.pos
+    let touched = world.step_body(&mut body, d, dt, npc.radius());
+    (body.pos, touched)
 }
 
 /// How far a person keeps the walls off as they walk, across the floor, and a fall keeps its head
@@ -1225,6 +1636,9 @@ pub struct FallGround<'a> {
     /// are both taken in full, each walk is a standing person's height, and the height is left as
     /// it is.
     pub as_original: bool,
+    /// Whether the whole choice runs (`Sim::rainbow_deaths`): the floor named a landing has its own fall, a fall that does
+    /// not fit on a stair is tried a second time, a cramped fall is fitted as well, and a man who sat or rested falls as he is
+    pub whole: bool,
     /// What the fit reads to probe the floor under each end bone as the original does (with
     /// `as_original`): None for the older floor probe
     pub rooms: Option<FallRooms<'a>>,
@@ -1240,6 +1654,8 @@ pub struct FallRooms<'a> {
     pub floor_in: &'a dyn Fn(u32, V3) -> Option<f32>,
     /// The body was in the air when it was killed: it is not raised or lowered to the floor
     pub airborne: bool,
+    /// How high the feet stand, where the fall may not leave the storey (`Sim::falls_keep_storey`)
+    pub storey: Option<f32>,
 }
 
 /// The walls' push on a body's move from `from` to `to` (feet) for its radius and height: None
@@ -1261,6 +1677,16 @@ pub fn floor_named(names: &[String], words: &[&str]) -> bool {
 
 /// The falls a body on a stair takes instead of the one it was given
 const STAIR_FALLS: [&str; 3] = ["hw_fr_up2_g", "hw_bk_up2_g", "hw_bk_up2"];
+/// The one tried on a stair when that does not fit
+const STAIR_SECOND: &str = "hw_bk_up2";
+/// The fall of a body on a landing
+const LANDING_FALL: &str = "hw_fr_up2_g";
+/// The fall of one put down on a ladder, whatever the side
+pub const LADDER_FALL: &str = "hw_fr_up2_g";
+/// The falls out of a rest, which play as they are off a stair: no floor is probed for them and no wall holds them off
+const UNFITTED_FALLS: [&str; 7] = ["thds_1", "thds_2", "rhd_vh3", "rhd_sl1", "rhd_ll1", "rhd_ll2", "tmf_ded"];
+/// The falls out of a low stance besides `LOW_FALLS`: cramped, they too give way to the low ones
+const LOW_REST_FALLS: [&str; 8] = ["thds_1", "thds_2", "hhd_cw1", "hhd_cw2", "thdh_1", "thdh_2", "rhd_cr1", "rhd_cr2"];
 
 /// Where bone `name` of `npc` falling with `motion` is at `frame` of it: in the world, or over
 /// the floor it stood on (at its feet's height) when `flat`
@@ -1323,6 +1749,9 @@ pub fn turn_between(a: V3, b: V3) -> [f32; 4] {
 /// else in the room the probe point itself is in. None when no floor is found: no room, or no
 /// floor in it. A point's room is the one whose floor under it reaches highest (`Sim::sht_room_at`),
 /// not a room whose volume holds it: the volumes of a big room round a stair hold the point too.
+/// With `rooms.storey`, a floor further below the feet than a ledge gives way to the floor of the room the body stands in:
+/// under a low ceiling the point over the bone is in no room of that storey, but in one round the whole building (rm05's
+/// hull), and the body went down to that one's floor through its own.
 fn probe_floor(rooms: &FallRooms, carried: &mut Vec<u32>, at: V3) -> Option<f32> {
     let from = [at[0], at[1] + super::sweep::LEDGE, at[2]];
     let highest = |set: &[u32]| set.iter().filter_map(|&r| (rooms.floor_in)(r, from)).reduce(f32::max);
@@ -1331,7 +1760,8 @@ fn probe_floor(rooms: &FallRooms, carried: &mut Vec<u32>, at: V3) -> Option<f32>
         first = rooms.own.clone();
     }
     if let Some(h) = highest(&first).or_else(|| highest(carried)) {
-        return Some(h);
+        let lost = rooms.storey.is_some_and(|feet| h < feet - super::sweep::LEDGE);
+        return Some(if lost { highest(&rooms.own).map_or(h, |own| own.max(h)) } else { h });
     }
     let here = (rooms.rooms_at)(from);
     if here.is_empty() {
@@ -1417,74 +1847,11 @@ fn fit_to_floor(characters: &Characters, rooms: &FallRooms, npc: &Npc, motion: &
     Some((if rooms.airborne { 0.0 } else { lift }, turns))
 }
 
-/// Chooses how a character just killed falls, as the original does, and how the fall is kept off
-/// the walls (`npc.fall`). Its fall (`NpcState::Dead`) is the one its hit picked, shot from `from`:
-/// - on a stair (the floor under its hips named a stair or a landing) it falls with one of
-///   `STAIR_FALLS` instead, by `roll`, eased back by all the walls take from it;
-/// - on flat floor all round (nine floor probes 127 apart within 2 units of each other, the outer
-///   eight in a room) the fall plays as given, its head held off the walls;
-/// - at a drop of more than 100 beside it, a cramped fall by the side of the drop;
-/// - else the hips and head are walked to where the fall leaves them: if the walls take no more
-///   than 5 units from that, the fall plays and the body is eased back by it; if more, a cramped
-///   fall (thdu_c1 or thdu_c2, low thdc_c1 or thdc_c2) plays, its head held off the walls.
-///   With `ground.as_original` an eased body is also raised or lowered until its hips lie their
-///   reach and a half over the floor under them, its limbs that end over another floor than the
-///   hips are turned to it (`fit_to_floor`, `FallHold::Ease::turns`), and a fall with a bone over
-///   no floor is cramped.
-/// A floor is a stair when its section's name, in lower case, holds "stair" or "land" anywhere (every
-/// section `ground.floor_names` gives for the point, where they overlap; see `floor_named`): the
-/// sim gives those of the body's own room (`sim::fall_floor_names`), older recordings every room's. `roll` is asked for a roll of the
-/// game's dice only on a stair.
-/// Not settled: which side each cramped fall is for is read from the motions' names; where the
-/// bones start is the fall's first frame (the original's is the pose the body had when shot).
-pub fn choose_fall(characters: &Characters, ground: &FallGround, npc: &mut Npc, from: combat::Facing, roll: &mut dyn FnMut() -> u32) {
-    let NpcState::Dead { motion, start } = npc.health.state else { return };
-    npc.fall = FallHold::Head;
+/// How `npc`'s body is eased through its fall so that it ends clear of the walls and on the floor, none where the fall does not
+/// fit where it stands (on a stair, `stairs`, the walls may take any amount)
+fn fit_fall(characters: &Characters, ground: &FallGround, npc: &Npc, motion: &'static str, stairs: bool) -> Option<FallHold> {
     let world = ground.world;
-    let place = characters.placement(npc);
-    let feet = place.pos[1];
-    let at = [npc.pos[0], feet, npc.pos[2]];
-    let named = |p: V3, words: &[&str]| floor_named(&(ground.floor_names)(at, p), words);
-    let set = |npc: &mut Npc, motion: &'static str| npc.health.state = NpcState::Dead { motion, start };
-    let f = place.forward();
-    let right = [f[2], 0.0, -f[0]];
-    let Some(hips) = fall_bone(characters, npc, motion, 0.0, "Hips", true) else { return };
-    let stairs = named([hips[0], feet + 10.0, hips[2]], &["stair", "land"]);
-    let mut motion = motion;
-    if stairs {
-        // A third each, as the original splits its roll (under 0.33, under 0.66, the rest); `roll` is 31 bits
-        let r = (roll() & 0x7fff_ffff) as f32 / 2_147_483_648.0;
-        motion = STAIR_FALLS[if r < 0.33 { 0 } else if r < 0.66 { 1 } else { 2 }];
-        set(npc, motion);
-    } else {
-        // The floor under its feet and on a grid round them, each probed from 100 over the feet
-        let step = FALL_RADIUS * 3.5;
-        let probe = |dx: f32, dz: f32| {
-            let p = [npc.pos[0] + dx * step, feet + 100.0, npc.pos[2] + dz * step];
-            (p, world.ground_at(p[0], p[2], p[1]))
-        };
-        let centre = probe(0.0, 0.0);
-        let round: Vec<(V3, Option<f32>)> = FALL_PROBES.iter().map(|&(dx, dz)| probe(dx, dz)).collect();
-        let all: Vec<(V3, Option<f32>)> = std::iter::once(centre).chain(round.iter().copied()).collect();
-        let heights: Vec<f32> = all.iter().filter_map(|a| a.1).collect();
-        let (lo, hi) = heights.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &h| (lo.min(h), hi.max(h)));
-        let flat = heights.len() == all.len()
-            && round.iter().all(|(p, _)| (ground.in_room)(*p))
-            // The name of the floor under the hips only (a stair or a landing went the stair way above)
-            && !named([hips[0], feet + 10.0, hips[2]], &["spiral"])
-            && hi - lo <= 2.0;
-        if flat {
-            return;
-        }
-        // A drop of more than 100 beside it: a cramped fall by the side it is on
-        if let Some(h0) = centre.1 {
-            if let Some((p, _)) = round.iter().find(|(_, h)| h.is_some_and(|h| h0 - h > 100.0)) {
-                let side = (p[0] - npc.pos[0]) * right[0] + (p[2] - npc.pos[2]) * right[2];
-                set(npc, if side >= 0.0 { "thdu_c1" } else { "thdu_c2" });
-                return;
-            }
-        }
-    }
+    let feet = characters.placement(npc).pos[1];
     // Walk the hips, then the head, to where the fall leaves them
     let last = characters.frames(motion) - 1.0;
     let (model, rig) = characters.body(npc);
@@ -1569,12 +1936,108 @@ pub fn choose_fall(characters: &Characters, ground: &FallGround, npc: &mut Npc, 
         }
         None => {}
     }
-    if fits {
-        npc.fall = FallHold::Ease { left: [short[0], lift, short[1]], turns };
+    fits.then_some(FallHold::Ease { left: [short[0], lift, short[1]], turns })
+}
+
+/// Chooses how a character just killed falls, as the original does, and how the fall is kept off
+/// the walls (`npc.fall`). Its fall (`NpcState::Dead`) is the one its hit picked, shot from `from`:
+/// - on a stair (the floor under its hips named a stair or a landing) it falls with one of
+///   `STAIR_FALLS` instead, by `roll`, eased back by all the walls take from it;
+/// - on flat floor all round (nine floor probes 127 apart within 2 units of each other, the outer
+///   eight in a room) the fall plays as given, its head held off the walls;
+/// - at a drop of more than 100 beside it, a cramped fall by the side of the drop;
+/// - else the hips and head are walked to where the fall leaves them: if the walls take no more
+///   than 5 units from that, the fall plays and the body is eased back by it; if more, a cramped
+///   fall (thdu_c1 or thdu_c2, low thdc_c1 or thdc_c2) plays, its head held off the walls.
+///   With `ground.as_original` an eased body is also raised or lowered until its hips lie their
+///   reach and a half over the floor under them, its limbs that end over another floor than the
+///   hips are turned to it (`fit_to_floor`, `FallHold::Ease::turns`), and a fall with a bone over
+///   no floor is cramped.
+/// With `ground.whole` a floor named a landing has one fall whatever the roll, the flat-floor test comes first on a stair too, a
+/// fall that does not fit on a stair gives way to `STAIR_SECOND` and that to a cramped one, a cramped fall is eased where it
+/// fits, and one who sat or rested in his stance falls as he is (`UNFITTED_FALLS`).
+/// A floor is a stair when its section's name, in lower case, holds "stair" or "land" anywhere (every
+/// section `ground.floor_names` gives for the point, where they overlap; see `floor_named`): the
+/// sim gives those of the body's own room (`sim::fall_floor_names`), older recordings every room's. `roll` is asked for a roll of the
+/// game's dice only on a stair.
+/// Not settled: which side each cramped fall is for is read from the motions' names; where the
+/// bones start is the fall's first frame (the original's is the pose the body had when shot).
+pub fn choose_fall(characters: &Characters, ground: &FallGround, npc: &mut Npc, from: combat::Facing, roll: &mut dyn FnMut() -> u32) {
+    let NpcState::Dead { motion, start } = npc.health.state else { return };
+    npc.fall = FallHold::Head;
+    let world = ground.world;
+    let place = characters.placement(npc);
+    let feet = place.pos[1];
+    let at = [npc.pos[0], feet, npc.pos[2]];
+    let named = |p: V3, words: &[&str]| floor_named(&(ground.floor_names)(at, p), words);
+    let set = |npc: &mut Npc, motion: &'static str| npc.health.state = NpcState::Dead { motion, start };
+    let f = place.forward();
+    let right = [f[2], 0.0, -f[0]];
+    let Some(hips) = fall_bone(characters, npc, motion, 0.0, "Hips", true) else { return };
+    let stairs = named([hips[0], feet + 10.0, hips[2]], &["stair", "land"]);
+    let picked = motion;
+    let mut motion = motion;
+    if ground.whole {
+        if named([hips[0], feet + 10.0, hips[2]], &["land"]) {
+            motion = LANDING_FALL;
+            set(npc, motion);
+        } else if !stairs && UNFITTED_FALLS.contains(&motion) {
+            npc.fall = FallHold::Ease { left: [0.0; 3], turns: NO_TURNS };
+            return;
+        }
+    }
+    if stairs && motion == picked {
+        // A third each, as the original splits its roll (under 0.33, under 0.66, the rest); `roll` is 31 bits
+        let r = (roll() & 0x7fff_ffff) as f32 / 2_147_483_648.0;
+        motion = STAIR_FALLS[if r < 0.33 { 0 } else if r < 0.66 { 1 } else { 2 }];
+        set(npc, motion);
+    }
+    if !stairs || ground.whole {
+        // The floor under its feet and on a grid round them, each probed from 100 over the feet
+        let step = FALL_RADIUS * 3.5;
+        let probe = |dx: f32, dz: f32| {
+            let p = [npc.pos[0] + dx * step, feet + 100.0, npc.pos[2] + dz * step];
+            (p, world.ground_at(p[0], p[2], p[1]))
+        };
+        let centre = probe(0.0, 0.0);
+        let round: Vec<(V3, Option<f32>)> = FALL_PROBES.iter().map(|&(dx, dz)| probe(dx, dz)).collect();
+        let all: Vec<(V3, Option<f32>)> = std::iter::once(centre).chain(round.iter().copied()).collect();
+        let heights: Vec<f32> = all.iter().filter_map(|a| a.1).collect();
+        let (lo, hi) = heights.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+        let flat = heights.len() == all.len()
+            && round.iter().all(|(p, _)| (ground.in_room)(*p))
+            // The name of the floor under the hips only (a stair or a landing went the stair way above)
+            && !named([hips[0], feet + 10.0, hips[2]], &["spiral"])
+            && hi - lo <= 2.0;
+        if flat {
+            return;
+        }
+        // A drop of more than 100 beside it: a cramped fall by the side it is on
+        if let Some(h0) = centre.1.filter(|_| !stairs) {
+            if let Some((p, _)) = round.iter().find(|(_, h)| h.is_some_and(|h| h0 - h > 100.0)) {
+                let side = (p[0] - npc.pos[0]) * right[0] + (p[2] - npc.pos[2]) * right[2];
+                set(npc, if side >= 0.0 { "thdu_c1" } else { "thdu_c2" });
+                return;
+            }
+        }
+    }
+    if let Some(hold) = fit_fall(characters, ground, npc, motion, stairs) {
+        npc.fall = hold;
         return;
     }
+    // On a stair a second fall is tried, eased where it fits
+    if stairs && ground.whole {
+        set(npc, STAIR_SECOND);
+        if let Some(hold) = fit_fall(characters, ground, npc, STAIR_SECOND, true) {
+            npc.fall = hold;
+            return;
+        }
+    }
     // Cramped: low by the side the shot came from; on its feet by the nearer wall to a side
-    let cramped = if LOW_FALLS.contains(&motion) {
+    let was_low = if ground.whole { LOW_FALLS.contains(&picked) || LOW_REST_FALLS.contains(&picked) } else { LOW_FALLS.contains(&motion) };
+    let cramped = if stairs && ground.whole {
+        if was_low { "thdc_c1" } else { "thdu_c1" }
+    } else if was_low {
         if matches!(from, combat::Facing::Front | combat::Facing::Left) { "thdc_c1" } else { "thdc_c2" }
     } else {
         let o = [npc.pos[0], feet + 1.0, npc.pos[2]];
@@ -1586,6 +2049,12 @@ pub fn choose_fall(characters: &Characters, ground: &FallGround, npc: &mut Npc, 
         }
     };
     set(npc, cramped);
+    // Fitted as well for its easing; where even it does not fit it plays with the head held off the walls
+    if ground.whole {
+        if let Some(hold) = fit_fall(characters, ground, npc, cramped, stairs) {
+            npc.fall = hold;
+        }
+    }
 }
 
 /// Keeps a falling body off the walls through its fall, as `choose_fall` chose: the head held off
@@ -1668,13 +2137,14 @@ pub fn rest_on_floor(characters: &Characters, world: &CollisionWorld, npc: &mut 
 
 /// The skills of a mission's terrorist that the fight reads, out of 100: its actor file's, or what
 /// the difficulty leaves of them (`gfcm::terrorist_skill`) when the rule is on. Aggression is never
-/// scaled. Its Stamina is scaled by `wound_limit`, always; its Sniper and Grenades are read by
-/// nothing yet (a terrorist throws what its plan says, and aims by its Assault).
+/// scaled. Its Stamina is scaled by `wound_limit`, always; its Grenades says how wide its throws
+/// spread; its Sniper is read by nothing yet (a terrorist throws what its plan says, and aims by its Assault).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerroristStats {
     pub assault: f32,
     pub self_control: f32,
     pub aggression: f32,
+    pub grenades: f32,
 }
 
 impl TerroristStats {
@@ -1684,9 +2154,13 @@ impl TerroristStats {
             assault: skill(actor.assault),
             self_control: skill(actor.self_control),
             aggression: actor.aggression,
+            grenades: skill(actor.grenades),
         }
     }
 }
+
+/// The number of the mode word `HostageCaptive` (`mission::MODE_WORDS`)
+const HOSTAGE_CAPTIVE: u8 = 9;
 
 /// How many wounds put down a mission's character of Stamina `stamina` (its actor file's): a
 /// terrorist's Stamina as the difficulty leaves it, a hostage's as it is; neither is an operative
@@ -1736,12 +2210,15 @@ pub fn place_scene_character(teams: &[crate::mission::Team], armed: bool, seed: 
                 terrorists: armed,
                 location_known: false,
                 icon_shown: false,
+                active: true,
                 first_member_terrorist: armed,
                 members: vec![member],
                 starts: vec![(at, yaw * 256.0 / 360.0)],
                 plan: crate::mission::Plan { roe: roe.unwrap_or_default(), ..Default::default() },
                 reactions: Vec::new(),
                 at_node: false,
+                fire_team: None,
+                start_sight: None,
             };
             let mut placed = place_terrorists(&[one], seed, setting, world, characters);
             if let Some(mut npc) = placed.pop().filter(|n| n.mind.is_some() == armed) {
@@ -1811,6 +2288,30 @@ mod tests {
     /// where the hips' shortfall leaves it, and the body raised until its hips lie over the floor
     /// under them), every stair fall there ends with its hips over the steps.
     #[test]
+    fn a_hunt_reads_the_missions_zones_only_for_a_rule_that_needs_them() {
+        let none = TerroristStarts { insertion_facing: false, zone_box: false, hunt_teams: false, ..TerroristStarts::live(crate::mission::Difficulty::Medium, &[]) };
+        assert!(!insertions_wanted(&none));
+        for one in [TerroristStarts { insertion_facing: true, ..none.clone() }, TerroristStarts { zone_box: true, ..none.clone() }, TerroristStarts { hunt_teams: true, ..none }] {
+            assert!(insertions_wanted(&one), "{one:?}");
+        }
+    }
+
+    #[test]
+    fn a_radio_at_the_ear_is_drawn_and_never_moves_what_is_hit() {
+        let Some(characters) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+        let plain = Npc { stance: Some(Stance::Stand), class: crate::equipment::MotionClass::Terrorist, ..Npc::default() };
+        let keyed = Npc { radio_arm: Some(RadioArm { motion: "rwro_eu", since: 0.0, held: true }), ..plain.clone() };
+        let turns = |b: Option<Vec<skeleton::Transform>>| format!("{:?}", b.unwrap());
+        let idle = turns(characters.bones(&plain, 3.0, 1.0, 0.0));
+        assert_eq!(turns(characters.bones(&keyed, 3.0, 1.0, 0.0)), idle);
+        assert_eq!(turns(characters.drawn_bones(&plain, 3.0, 1.0, 0.0, None)), idle);
+        assert_ne!(turns(characters.drawn_bones(&keyed, 3.0, 1.0, 0.0, None)), idle);
+        for m in RADIO_MOTIONS {
+            assert!(characters.motions.contains_key(m), "no motion {m}");
+        }
+    }
+
+    #[test]
     fn a_stair_fall_beside_the_stairwells_wall_does_not_end_under_the_steps() {
         let map = Path::new("data/map/CL08/CL08.map");
         let Some(characters) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
@@ -1828,8 +2329,8 @@ mod tests {
             let push: WallPush = if original { &strips } else { &faces };
             let rooms_at = |p: V3| crate::sim::sht_room_at(&sht, p).into_iter().collect::<Vec<u32>>();
             let floor_in = |room: u32, p: V3| crate::sim::sht_floor_in(&sht, room, p);
-            let rooms = original.then(|| FallRooms { rooms_at: &rooms_at, own: crate::sim::sht_room_at(&sht, [x, floor, z]).into_iter().collect(), floor_in: &floor_in, airborne: false });
-            let ground = FallGround { world: &world, in_room: &in_room, floor_names: &own, push, as_original: original, rooms };
+            let rooms = original.then(|| FallRooms { rooms_at: &rooms_at, own: crate::sim::sht_room_at(&sht, [x, floor, z]).into_iter().collect(), floor_in: &floor_in, airborne: false, storey: None });
+            let ground = FallGround { world: &world, in_room: &in_room, floor_names: &own, push, as_original: original, whole: false, rooms };
             let mut deepest = f32::NEG_INFINITY;
             for (k, roll) in [0u32, 0x5000_0000, 0x7000_0000].into_iter().enumerate() {
                 for t in 0..8 {
@@ -1877,7 +2378,7 @@ mod tests {
         assert!(!own(feet, step).is_empty() && own(feet, step).iter().all(|n| n.to_lowercase().contains("stair")), "{:?}", own(feet, step));
         assert!(!floor_named(&every(feet, step), &["stair", "land"]), "room 1's volume no longer holds the step: {:?}", every(feet, step));
         for (names, stair) in [(&own as &dyn Fn(V3, V3) -> Vec<String>, true), (&every, false)] {
-            let ground = FallGround { world: &world, in_room: &in_room, floor_names: names, push: &|a, b, r, h| world.mover_push(a, b, r, h), as_original: false, rooms: None };
+            let ground = FallGround { world: &world, in_room: &in_room, floor_names: names, push: &|a, b, r, h| world.mover_push(a, b, r, h), as_original: false, whole: false, rooms: None };
             for k in 0..8 {
                 let mut npc = Npc { pos: feet, floor, yaw: 45.0 * k as f32, stance: Some(Stance::Stand), ..Npc::default() };
                 npc.health.state = NpcState::Dead { motion: "thdu_1", start: 0.0 };
@@ -2019,7 +2520,7 @@ mod tests {
         let in_room = |p: V3| !level.rooms.containing(p).is_empty();
         let floor_names = |p: V3| level.rooms.section_names(p).into_iter().map(str::to_string).collect::<Vec<_>>();
         let by_point = |_: V3, p: V3| floor_names(p);
-        let ground = FallGround { world: &world, in_room: &in_room, floor_names: &by_point, push: &|a, b, r, h| world.mover_push(a, b, r, h), as_original: false, rooms: None };
+        let ground = FallGround { world: &world, in_room: &in_room, floor_names: &by_point, push: &|a, b, r, h| world.mover_push(a, b, r, h), as_original: false, whole: false, rooms: None };
         let stair = |p: V3| floor_named(&floor_names([p[0], p[1] + 10.0, p[2]]), &["stair"]);
         let fall = |at: V3, yaw: f32, roll: u32| {
             let mut npc = Npc { pos: at, floor: at[1], yaw, ..Npc::default() };
@@ -2049,6 +2550,66 @@ mod tests {
         }
     }
 
+    /// The whole choice (`FallGround::whole`): a floor named a landing has one fall and asks no dice; a stair's own fall plays
+    /// where the floor is flat; one that does not fit there gives way to a second, then to a cramped one; and a cramped
+    /// fall is eased where it fits
+    #[test]
+    fn the_whole_choice_of_a_fall_goes_by_the_floors_name_and_tries_again() {
+        let map = Path::new("data/map/cl01/cl01.map");
+        let Some(characters) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+        let Ok(level) = crate::map::read(map) else { return };
+        let world = CollisionWorld::from_map(&level, Params::default());
+        let in_room = |p: V3| !level.rooms.containing(p).is_empty();
+        let own_names = |_: V3, p: V3| level.rooms.section_names(p).into_iter().map(str::to_string).collect::<Vec<_>>();
+        let land = |_: V3, _: V3| vec!["x_1.0landing_stairs".to_string()];
+        let stair_name = |_: V3, _: V3| vec!["x_1.0stairs".to_string()];
+        let none = |_: V3, _: V3| vec!["x_1.0".to_string()];
+        let fall = |names: &dyn Fn(V3, V3) -> Vec<String>, picked: &'static str, at: V3, yaw: f32, roll: Option<u32>| {
+            let ground = FallGround { world: &world, in_room: &in_room, floor_names: names, push: &|a, b, r, h| world.mover_push(a, b, r, h), as_original: true, whole: true, rooms: None };
+            let mut npc = Npc { pos: at, floor: at[1], yaw, ..Npc::default() };
+            npc.health.state = NpcState::Dead { motion: picked, start: 0.0 };
+            choose_fall(&characters, &ground, &mut npc, combat::Facing::Back, &mut || roll.expect("no dice here"));
+            let NpcState::Dead { motion, .. } = npc.health.state else { unreachable!() };
+            (motion, npc.fall)
+        };
+        let spots = |x0: f32, z0: f32, top: f32| -> Vec<V3> {
+            (0..40).flat_map(|i| (0..40).map(move |j| (x0 + 20.0 * i as f32, z0 + 20.0 * j as f32))).filter_map(|(x, z)| Some([x, world.ground_at(x, z, top)?, z])).collect()
+        };
+        // The stairs of room 109, by the level's own names
+        let stairs: Vec<V3> = spots(25300.0, 32750.0, 33400.0).into_iter().filter(|p| floor_named(&own_names(*p, [p[0], p[1] + 10.0, p[2]]), &["stair"])).collect();
+        assert!(!stairs.is_empty());
+        let mut seen: HashMap<(&str, bool), u32> = HashMap::new();
+        for &at in &stairs {
+            for t in 0..8 {
+                let (motion, hold) = fall(&own_names, "thdu_3", at, 45.0 * t as f32, Some(0));
+                assert!(["hw_fr_up2_g", "hw_bk_up2", "thdu_c1"].contains(&motion), "{motion} at {at:?}");
+                *seen.entry((motion, matches!(hold, FallHold::Ease { .. }))).or_default() += 1;
+            }
+        }
+        println!("STAIR {seen:?}");
+        for motion in ["hw_fr_up2_g", "hw_bk_up2", "thdu_c1"] {
+            assert!(seen.contains_key(&(motion, true)), "{motion} never fits: {seen:?}");
+        }
+        assert!(!seen.contains_key(&("hw_bk_up2", false)), "the second fall plays only where it fits: {seen:?}");
+        // A man who was low is cramped low there
+        assert!(stairs.iter().any(|&at| fall(&own_names, "thdh_1", at, 0.0, Some(0)).0 == "thdc_c1"));
+        assert!(stairs.iter().all(|&at| !fall(&own_names, "rhd_cr1", at, 0.0, Some(0)).0.starts_with("thdu_c")));
+        // Anywhere else: flat floor first
+        let floor: Vec<V3> = spots(23890.0, 33108.0, 32668.0 + 20.0);
+        let flat = floor.iter().copied().find(|&at| fall(&none, "thdu_3", at, 0.0, None) == ("thdu_3", FallHold::Head)).expect("a flat spot");
+        assert_eq!(fall(&land, "hw_bk_cr2", flat, 0.0, None), ("hw_fr_up2_g", FallHold::Head));
+        for (k, roll) in [0u32, 0x3000_0000, 0x6000_0000].into_iter().enumerate() {
+            assert_eq!(fall(&stair_name, "thdu_3", flat, 0.0, Some(roll)), (STAIR_FALLS[k], FallHold::Head));
+        }
+        // One who sat or rested falls as he is, with nothing done about the walls; on a stair he does not
+        for rest in ["thds_1", "thds_2", "rhd_vh3", "rhd_sl1", "rhd_ll1", "rhd_ll2"] {
+            for at in [flat, stairs[0]] {
+                assert_eq!(fall(&none, rest, at, 0.0, None), (rest, FallHold::Ease { left: [0.0; 3], turns: NO_TURNS }));
+            }
+            assert_eq!(fall(&land, rest, flat, 0.0, None).0, "hw_fr_up2_g");
+        }
+    }
+
     /// Where two floor sections overlap and only one is named a stair (cl01's room 109, where a flight
     /// meets the level above), the floor is not taken for a stair: which the original would read there
     /// is not known, so the fall is chosen as on any other floor
@@ -2066,7 +2627,7 @@ mod tests {
         let in_room = |p: V3| !level.rooms.containing(p).is_empty();
         let floor_names = |p: V3| level.rooms.section_names(p).into_iter().map(str::to_string).collect::<Vec<_>>();
         let by_point = |_: V3, p: V3| floor_names(p);
-        let ground = FallGround { world: &world, in_room: &in_room, floor_names: &by_point, push: &|a, b, r, h| world.mover_push(a, b, r, h), as_original: false, rooms: None };
+        let ground = FallGround { world: &world, in_room: &in_room, floor_names: &by_point, push: &|a, b, r, h| world.mover_push(a, b, r, h), as_original: false, whole: false, rooms: None };
         let mixed = |p: V3| {
             let n = floor_names([p[0], p[1] + 10.0, p[2]]);
             n.iter().any(|s| s.contains("stair")) && n.iter().any(|s| !s.contains("stair"))
@@ -2134,7 +2695,7 @@ mod tests {
         let in_room = |p: V3| !level.rooms.containing(p).is_empty();
         let floor_names = |p: V3| level.rooms.section_names(p).into_iter().map(str::to_string).collect::<Vec<_>>();
         let by_point = |_: V3, p: V3| floor_names(p);
-        let ground = FallGround { world: &world, in_room: &in_room, floor_names: &by_point, push: &|a, b, r, h| world.mover_push(a, b, r, h), as_original: false, rooms: None };
+        let ground = FallGround { world: &world, in_room: &in_room, floor_names: &by_point, push: &|a, b, r, h| world.mover_push(a, b, r, h), as_original: false, whole: false, rooms: None };
         let fall = |pos: V3, yaw: f32, motion: &'static str| {
             let mut npc = Npc { pos, floor: pos[1], yaw, ..Npc::default() };
             npc.health.state = NpcState::Dead { motion, start: 0.0 };
@@ -2194,6 +2755,20 @@ mod tests {
             assert!(gap >= FALL_RADIUS - 1.0, "facing {yaw}: the head is {gap:.1} off the wall");
             assert_eq!((npc.pos[1], npc.floor), (floor, floor));
         }
+    }
+
+    // A mod's suit finds a texture that only the game's folder holds, though both folders have one name
+    #[test]
+    fn a_mods_suit_finds_a_texture_in_the_games_folder_of_the_same_name() {
+        let top = std::env::temp_dir().join(format!("rr-texture-dir-{}", std::process::id()));
+        let (m, base) = (top.join("mod"), top.join("base"));
+        for d in [&m, &base] {
+            std::fs::create_dir_all(d.join("character/team_a")).unwrap();
+        }
+        std::fs::write(base.join("character/team_a/belt.rsb"), b"").unwrap();
+        let beside = m.join("character/team_a");
+        assert_eq!(texture_dir_among(&beside, by_name(crate::gamedata::list_every_from(&[m.clone(), base.clone()], "data/character")), "belt.bmp"), base.join("character/team_a"));
+        std::fs::remove_dir_all(&top).unwrap();
     }
 
     // Chavez in the grey HRT uniform and in the woodland camo one: his face goes on each
@@ -2345,6 +2920,73 @@ mod tests {
     }
     use crate::collision::{Params, Player};
     use crate::mission::{self, Difficulty};
+
+    /// Six of a team at one start place on an open floor, heading 64 (facing +x), by `rule`, with rooms by `room_of`
+    fn six_at_one_place(at_node: bool, rule: bool, room_of: &dyn Fn(V3) -> Option<u32>) -> Option<Vec<Npc>> {
+        let mut characters = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc")?;
+        let mut team = mission::teams(Path::new("data/map/rm01/rm01.map"), Difficulty::Medium)?.1.into_iter().find(|t| t.terrorists && !t.members.is_empty())?;
+        team.members = vec![team.members[0].clone(); 6];
+        team.starts = vec![([0.0; 3], 64.0)];
+        team.at_node = at_node;
+        let world = CollisionWorld::floor_with_door(0.0, 3000.0, &[], ([-50.0, 0.0, 2000.0], [50.0, 200.0, 2004.0]));
+        let setting = mission::Setting { file_starts: rule, ..mission::Setting::default() };
+        Some(place_terrorists_in(&[team], 7, &setting, room_of, &world, &mut characters))
+    }
+
+    /// Where each was placed and which way he faces
+    fn stood(npcs: &[Npc]) -> Vec<(i32, i32, i32)> {
+        npcs.iter().map(|n| (n.pos[0].round() as i32, n.pos[2].round() as i32, n.yaw.round() as i32)).collect()
+    }
+
+    // The original's file: the table of the player's teams, turned by the heading, each man facing it
+    #[test]
+    fn a_teams_terrorists_start_in_file_behind_their_place_facing_its_heading() {
+        let Some(npcs) = six_at_one_place(false, true, &|_| None) else { return };
+        let spots: Vec<(i32, i32, i32)> = (0..6).map(|c| {
+            let p = crate::plan::file_point([0.0; 3], 64, c);
+            (p[0].round() as i32, p[2].round() as i32, 90)
+        }).collect();
+        assert_eq!(stood(&npcs), spots);
+        assert_eq!(spots[1], (-80, 0, 90), "behind a man facing +x");
+        assert!(npcs.iter().all(|n| n.mission_start == Some([0.0; 3])));
+    }
+
+    // A spot in another room than the start's is passed over, its place used up
+    #[test]
+    fn a_terrorists_spot_in_another_room_is_passed_over() {
+        let rooms = |p: V3| Some(if p[0] < -100.0 { 2 } else { 1 });
+        let Some(npcs) = six_at_one_place(false, true, &rooms) else { return };
+        let want: Vec<(i32, i32, i32)> = [0, 1, 4, 5, 10, 11].iter().map(|&c| {
+            let p = crate::plan::file_point([0.0; 3], 64, c);
+            (p[0].round() as i32, p[2].round() as i32, 90)
+        }).collect();
+        assert_eq!(stood(&npcs), want);
+    }
+
+    // With the rule off, and for a hunt's men at their own points, side by side as before
+    #[test]
+    fn without_the_rule_or_on_their_own_points_terrorists_stand_side_by_side() {
+        let Some(off) = six_at_one_place(false, false, &|_| None) else { return };
+        let across: Vec<(i32, i32, i32)> = (0..6).map(|k| (0, ((2.5 - k as f32) * 70.0).round() as i32, 90)).collect();
+        assert_eq!(stood(&off), across);
+        assert_eq!(stood(&six_at_one_place(true, true, &|_| None).unwrap()), across);
+    }
+
+    // The draws are as they were: the same place of a team's is picked with the rule and without
+    #[test]
+    fn the_file_takes_no_draw_from_the_choice_of_start_place() {
+        let Some(mut characters) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+        let Some((_, mut teams)) = mission::teams(Path::new("data/map/rm01/rm01.map"), Difficulty::Medium) else { return };
+        for team in &mut teams {
+            team.starts = (0..4).map(|k| ([k as f32 * 500.0, 0.0, 0.0], 0.0)).collect();
+        }
+        let world = CollisionWorld::floor_with_door(0.0, 9000.0, &[], ([-50.0, 0.0, 8000.0], [50.0, 200.0, 8004.0]));
+        let mut picked = |rule| {
+            let setting = mission::Setting { file_starts: rule, ..mission::Setting::default() };
+            place_terrorists_in(&teams, 11, &setting, &|_| None, &world, &mut characters).iter().map(|n| n.mission_start).collect::<Vec<_>>()
+        };
+        assert_eq!(picked(true), picked(false));
+    }
 
     #[test]
     fn every_missions_terrorists_stand_on_a_floor_clear_of_the_walls_dressed_by_their_kit() {
@@ -2614,7 +3256,7 @@ mod tests {
     #[test]
     fn a_fall_lasts_its_frames_at_a_frame_to_each_003_seconds_and_half_that_at_double_speed() {
         let terrorist = Npc { terrorist: true, ..Npc::default() };
-        let rule = FallClock { speed: 1.0, fps: FALL_FPS };
+        let rule = FallClock { speed: 1.0, fps: FALL_FPS, motion_clock: false };
         let frames = 60.0;
         // Frames x 0.03 s at 1x, half of it at 2x
         assert!((fall_after(&terrorist, frames, rule) - frames * 0.03).abs() < 1e-4);
@@ -2732,7 +3374,7 @@ mod tests {
 
 /// The turns a fitted fall lays over a body's limbs, on a skeleton made up for them
 #[cfg(test)]
-mod limb_tests {
+pub(crate) mod limb_tests {
     use super::*;
     use crate::skeleton::Bone;
 
@@ -2752,8 +3394,22 @@ mod limb_tests {
     const SPAN: f32 = 20.0;
     const IDENTITY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
+    /// `puppet` a bullet can strike, standing: a sheet between its hips, head and hands, facing along its line of sight
+    pub(crate) fn solid_puppet() -> Characters {
+        let mut c = puppet(&[("idle", 10)]);
+        c.idle = "idle".to_string();
+        let at = |name: &str, side: usize| 2 * BONES.iter().position(|b| b.0 == name).unwrap() as u32 + side as u32;
+        let triangles = vec![[at("Hips", 0), at("Hips", 1), at("LeftHand", 0)], [at("Hips", 1), at("RightHand", 1), at("LeftHand", 0)]];
+        c.model.parts.push(crate::crp::Part { material: String::new(), corner_uvs: vec![[[0.0; 2]; 3]; triangles.len()], corner_normals: vec![[[0.0, 0.0, 1.0]; 3]; triangles.len()], blend: false, triangles });
+        // (each bone's two points, about where it is bound)
+        let crp::Skin { bone, local } = &mut c.rig.as_mut().unwrap().skin;
+        *bone = (0..BONES.len()).flat_map(|b| [b, b]).collect();
+        *local = (0..BONES.len()).flat_map(|_| [[SPAN, 0.0, 0.0], [-SPAN, 0.0, 0.0]]).collect();
+        c
+    }
+
     /// A cast of one made-up body, its motions each a standing pose of so many frames
-    fn puppet(motions: &[(&str, u32)]) -> Characters {
+    pub(crate) fn puppet(motions: &[(&str, u32)]) -> Characters {
         puppet_leaning(motions, &[])
     }
 
@@ -2812,7 +3468,7 @@ mod limb_tests {
     fn fit(characters: &Characters, motion: &'static str, airborne: bool, floor_at: &dyn Fn(f32, f32) -> Option<f32>) -> Option<(f32, LimbTurns)> {
         let rooms_at = |_: V3| vec![1u32];
         let floor_in = |_: u32, p: V3| floor_at(p[0], p[2]).filter(|&y| y < p[1]);
-        let rooms = FallRooms { rooms_at: &rooms_at, own: vec![1], floor_in: &floor_in, airborne };
+        let rooms = FallRooms { rooms_at: &rooms_at, own: vec![1], floor_in: &floor_in, airborne, storey: None };
         let npc = Npc { stance: Some(Stance::Stand), ..Npc::default() };
         let reach = |bone: &str| reach_of(characters, bone);
         fit_to_floor(characters, &rooms, &npc, motion, 0.0, [0.0, 0.0], &reach)
@@ -3068,10 +3724,11 @@ mod limb_tests {
     fn stacked() -> crate::sht::Sht {
         use crate::sht::{Area, Grid, Room, Sht, tests::square};
         let room = |name: &str, y: f32, top: f32| Room {
+            cells: [1; 3],
             name: name.to_string(),
             floor_tris: square(0.0, 0.0, 100.0, 100.0, y).to_vec(),
             walls: Vec::new(),
-            areas: vec![Area { name: "a".to_string(), bounds: [0.0; 6], levels: Vec::new(), nodes: Vec::new(), links: Vec::new(), floor_tris: vec![0, 1], cover: Vec::new(), grid: Grid { min: [0.0; 2], max: [100.0; 2], cells: [0, 0], cover: Vec::new(), walls: Vec::new() } }],
+            areas: vec![Area { name: "a".to_string(), bounds: [0.0; 6], levels: Vec::new(), nodes: Vec::new(), links: Vec::new(), chains: Vec::new(), floor_tris: vec![0, 1], cover: Vec::new(), grid: Grid { min: [0.0; 2], max: [100.0; 2], cells: [0, 0], cover: Vec::new(), walls: Vec::new() } }],
             floors: Vec::new(),
             bounds: [0.0, -10.0, 0.0, 100.0, top, 100.0],
         };
@@ -3096,8 +3753,25 @@ mod limb_tests {
         assert_eq!(room.and_then(|r| crate::sim::sht_floor_in(&sht, r, [50.0, 10.0 + 175.0, 50.0])), Some(60.0));
     }
 
+    /// A character on a ladder (a following hostage; on a client, the server's) is posed by the men's climbing motion, at the
+    /// frame its feet's height gives
+    #[test]
+    fn a_character_on_a_ladder_is_posed_by_the_mens_climbing_motion() {
+        let Some(chars) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+        for (up, motion) in [(true, "cl_up"), (false, "cl_dn")] {
+            let on = crate::ladder::OnLadder { index: 0, phase: crate::ladder::Phase::On { y: 100.0 }, lateral: 0.0, going_up: up };
+            let npc = Npc { class: crate::equipment::MotionClass::Hostage, floor: 100.0, ladder: Some(on), ..Npc::default() };
+            let m = &chars.motions[motion];
+            let (root, rots) = m.sample(crate::ladder::climb_frame(100.0, up, m.frames as f32));
+            let skeleton = &chars.body(&npc).1.unwrap().skeleton;
+            let want: Vec<_> = skeleton.pose_turned([0.0, root[1], 0.0], &rots, &[]).iter().map(|b| b.pos).collect();
+            let got: Vec<_> = chars.bones(&npc, 5.0, 1.0, 0.0).unwrap().iter().map(|b| b.pos).collect();
+            assert_eq!(got, want, "{motion}");
+        }
+    }
+
     fn hostage(stance: Stance) -> Npc {
-        Npc { class: crate::equipment::MotionClass::Hostage, stance: Some(stance), ..Npc::default() }
+        Npc { class: crate::equipment::MotionClass::Hostage, stance: Some(stance), stock_pose: true, ..Npc::default() }
     }
 
     fn loaded() -> Option<Characters> {
@@ -3113,7 +3787,7 @@ mod limb_tests {
         let now = 1.7;
         for (gait, motion) in [(Gait::Walk, "rmu_wk2"), (Gait::Run, "rmu_wk3"), (Gait::Creep, "rmu_wk1")] {
             let npc = Npc { walking: true, gait, ..hostage(Stance::Stand) };
-            let (_, rots) = chars.hostage_walking_pose(&npc, now).unwrap();
+            let (_, rots) = chars.hostage_walking_pose(&npc, now, 30.0).unwrap();
             let pace = if gait == Gait::Creep { 0.5 } else { 1.0 };
             let m = chars.motions.get(motion).unwrap();
             let (_, own) = m.sample((now * 30.0 * pace) % m.frames as f32);
@@ -3121,7 +3795,7 @@ mod limb_tests {
             assert_eq!(rots, own, "{motion}");
             // A team member's walk puts its own arms over the legs
             let team = Npc { walking: true, gait, class: crate::equipment::MotionClass::Team, ..Npc::default() };
-            let (_, theirs) = chars.walking_pose(&team, skel, now).unwrap();
+            let (_, theirs) = chars.walking_pose(&team, skel, now, 30.0).unwrap();
             assert_ne!(theirs[arm], own[arm], "{motion}");
             assert!(chars.bones(&npc, now, 1.0, 0.0).is_some());
         }
@@ -3139,11 +3813,29 @@ mod limb_tests {
         let set = Npc { legs: Some("rmu_wk0"), ..plain.clone() };
         let m = chars.motions.get("rmu_wk0").unwrap();
         let (_, own) = m.sample((now / crate::sim::terrorist::MOTION_FRAME_TIME) % m.frames as f32);
-        let (_, drawn) = chars.walking_pose(&set, skel, now).unwrap();
-        let (_, before) = chars.walking_pose(&plain, skel, now).unwrap();
+        let (_, drawn) = chars.walking_pose(&set, skel, now, 30.0).unwrap();
+        let (_, before) = chars.walking_pose(&plain, skel, now, 30.0).unwrap();
         assert_eq!(drawn[legs.anim_index], own[legs.anim_index]);
         assert_ne!(before[legs.anim_index], own[legs.anim_index]);
         assert_eq!(drawn[arm], before[arm]);
+    }
+
+    /// Walking and reacting bodies are posed, and so judged by shots, at the frames the motion clock gives
+    #[test]
+    fn walking_and_reacting_bodies_are_posed_at_the_originals_clock() {
+        let Some(chars) = loaded() else { return };
+        let clock = |motion_clock| FallClock { speed: 1.0, fps: FALL_FPS, motion_clock };
+        let walking = Npc { walking: true, class: crate::equipment::MotionClass::Terrorist, ..Npc::default() };
+        let hostage = Npc { walking: true, ..hostage(Stance::Stand) };
+        let mut reacting = walking.clone();
+        (reacting.walking, reacting.health.state) = (false, NpcState::Reacting { motion: "thdu_1", start: 0.0 });
+        for (name, npc) in [("terrorist", walking), ("hostage", hostage), ("reacting", reacting)] {
+            let at = |t: f32, on| chars.bones(&npc, t, clock(on), 0.0).unwrap().iter().map(|b| b.pos).collect::<Vec<_>>();
+            let far = |a: &[V3], b: &[V3]| a.iter().zip(b).map(|(a, b)| (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max)).fold(0.0, f32::max);
+            let t = 0.4;
+            assert!(far(&at(t, true), &at(t * FALL_FPS / 30.0, false)) < 0.05, "{name}");
+            assert!(far(&at(t, true), &at(t, false)) > 0.05, "{name} moves no faster");
+        }
     }
 
     #[test]
@@ -3153,15 +3845,15 @@ mod limb_tests {
         for (gait, motion) in [(Gait::Walk, "rmu_wwk2"), (Gait::Run, "rmu_wrn"), (Gait::Creep, "rmu_wwk1")] {
             let mut npc = Npc { walking: true, gait, ..hostage(Stance::Stand) };
             npc.health.leg_wounds = 1;
-            let (_, rots) = chars.hostage_walking_pose(&npc, now).unwrap();
+            let (_, rots) = chars.hostage_walking_pose(&npc, now, 30.0).unwrap();
             let m = chars.motions.get(motion).unwrap();
             let pace = if gait == Gait::Creep { 0.5 } else { 1.0 };
             assert_eq!(rots, m.sample((now * 30.0 * pace) % m.frames as f32).1, "{motion}");
             // Two wounds more: the playback advances 1/r as fast, r = 1 + 0.05 a wound
             npc.health.wounds = 2;
-            let slow = crate::sim::movement::wound_slowdown(2);
+            let slow = crate::sim::movement::slowdown(None, 2);
             assert!(slow < 1.0);
-            assert_eq!(chars.hostage_walking_pose(&npc, now).unwrap().1, m.sample((now * 30.0 * pace * slow) % m.frames as f32).1, "{motion} slowed");
+            assert_eq!(chars.hostage_walking_pose(&npc, now, 30.0).unwrap().1, m.sample((now * 30.0 * pace * slow) % m.frames as f32).1, "{motion} slowed");
         }
     }
 
@@ -3182,6 +3874,18 @@ mod limb_tests {
                 assert_eq!(rots[b.anim_index], want[b.anim_index], "{stance:?} {}", b.name);
             }
         }
+        // Held captive its hands are up over its rest; in a chair they are not
+        let mut up = hostage(Stance::Kneel);
+        up.hands_up = true;
+        let (_, rots) = chars.waiting_pose(&up, now, FallClock::from(1.0), 0.0).unwrap();
+        let held = chars.motions.get("hmr_up").unwrap();
+        let held = held.sample((now * 30.0) % held.frames.max(1) as f32).1;
+        assert!(rig.skeleton.bones.iter().filter(|b| crate::body::is_arm(&b.name)).all(|b| rots[b.anim_index] == held[b.anim_index]));
+        // Without `Sim::stock_ai_rest` a hostage in a chair rests as before: not in the chair's motion
+        let chair = |stock: bool| chars.waiting_pose(&Npc { stock_pose: stock, ..hostage(Stance::SitInChair) }, now, FallClock::from(1.0), 0.0).unwrap().1;
+        assert_ne!(chair(true), chair(false));
+        let slouch = chars.motions.get("tis_1r").unwrap().sample((now * 30.0) % chars.motions.get("tis_1r").unwrap().frames.max(1) as f32).1;
+        assert_eq!(chair(false), slouch);
         // A terrorist standing has no such layer
         let terrorist = Npc { class: crate::equipment::MotionClass::Terrorist, ..hostage(Stance::Stand) };
         let (_, rots) = chars.waiting_pose(&terrorist, now, FallClock::from(1.0), 0.0).unwrap();

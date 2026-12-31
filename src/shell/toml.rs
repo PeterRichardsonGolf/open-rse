@@ -75,6 +75,23 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// How many lists and tables the text opens and closes, those in strings not counted
+fn brackets(text: &str) -> (usize, usize) {
+    let (mut opened, mut closed) = (0, 0);
+    let (mut quoted, mut escaped) = (false, false);
+    for c in text.bytes() {
+        match c {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => opened += 1,
+            b']' | b'}' if !quoted => closed += 1,
+            _ => {}
+        }
+    }
+    (opened, closed)
+}
+
 struct Parser<'a> {
     s: &'a [u8],
     at: usize,
@@ -266,8 +283,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
         }
         pending.push_str(line);
         pending.push(' ');
-        let opened = pending.bytes().filter(|&c| c == b'[' || c == b'{').count();
-        let closed = pending.bytes().filter(|&c| c == b']' || c == b'}').count();
+        let (opened, closed) = brackets(&pending);
         if opened > closed {
             continue;
         }
@@ -279,6 +295,9 @@ pub fn parse(text: &str) -> Result<Value, String> {
         }
         let v = p.value().map_err(ctx)?;
         table_at(&mut root, &current).map_err(ctx)?.insert(k, v);
+    }
+    if !pending.is_empty() {
+        return Err("the text ends inside a list or a table".to_string());
     }
     Ok(Value::Table(root))
 }
@@ -302,6 +321,22 @@ mod tests {
         assert_eq!(ws[0].get("bitmap").and_then(Value::str), Some("mm_bg00"));
         let slides = ws[1].get("slides").and_then(|s| s.get("short")).unwrap().array();
         assert_eq!(slides[0].get("ms").and_then(Value::int), Some(10000));
+    }
+
+    #[test]
+    fn brackets_in_a_string_are_not_counted() {
+        let v = parse("[source]\nbuild = \"Game[.exe\"\nother = \"a \\\" {[\"\n\n[splash]\nloading = \"x\"\n").unwrap();
+        assert_eq!(v.get("source").and_then(|s| s.get("build")).and_then(Value::str), Some("Game[.exe"));
+        assert_eq!(v.get("splash").and_then(|s| s.get("loading")).and_then(Value::str), Some("x"));
+        let v = parse("a = [\n  \"]\",\n  \"}\",\n]\nb = 1\n").unwrap();
+        assert_eq!((v.get("a").map(|a| a.array().len()), v.get("b").and_then(Value::int)), (Some(2), Some(1)));
+    }
+
+    #[test]
+    fn a_file_that_ends_inside_a_list_or_table_is_an_error() {
+        for cut in ["[source]\na = 1\nb = [1, 2", "a = { x = 1,", "a = [\n  \"one\",\n", "[splash"] {
+            assert!(parse(cut).is_err(), "{cut:?}");
+        }
     }
 
     #[test]

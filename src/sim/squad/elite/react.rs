@@ -18,7 +18,7 @@ use crate::sim::brain::react::{self, FLEE_REACH, FUSE_TOO_SHORT, GrenadeView, RE
 use crate::sim::brain::utility::Behaviour;
 use crate::sim::characters::Gait;
 use crate::sim::tactical::planner::ray_clear;
-use crate::sim::{Sim, Thrown};
+use crate::sim::{Actor, Sim, Thrown};
 use crate::util::unit3;
 
 type V3 = [f32; 3];
@@ -61,12 +61,19 @@ const LANDED_SPEED: f32 = 150.0;
 const NEARER_BY: f32 = 20.0;
 
 /// Whether the frag `t` is a danger to a man standing at `feet`: it has landed, and its blast
-/// would reach one of the points of his body a blast tries, past the walls that stop a blast.
-/// A frag in the air, or one behind a wall or in the next room, sends no one running.
-fn frag_reaches(sim: &Sim, t: &Thrown, feet: V3) -> bool {
+/// would reach one of the points of his body a blast tries, past what stops a blast, by the
+/// blast's own rules. A frag in the air, or one behind a wall or in the next room, sends no one running.
+fn frag_reaches(sim: &Sim, t: &Thrown, slot: usize) -> bool {
     let g = &t.grenade;
+    let feet = sim.players[slot].player.pos;
     let landed = g.at_rest || dist3(g.vel, [0.0; 3]) < LANDED_SPEED;
-    landed && crate::grenade::SAMPLES.iter().any(|up| crate::grenade::clear_between(&sim.world, g.pos, [feet[0], feet[1] + up, feet[2]]))
+    if !sim.blast_rules {
+        return landed && crate::grenade::SAMPLES.iter().any(|up| crate::grenade::clear_between(&sim.world, g.pos, [feet[0], feet[1] + up, feet[2]]));
+    }
+    let record = t.def.as_deref().map_or("Grenade", |d| d.class_name());
+    let least = if sim.real_frags_on() { sim.frag_reach_units() / crate::grenade::UNITS_PER_METER } else { 0.0 };
+    let from = sim.frag_judged_from(g.pos);
+    landed && sim.blast_walk_to(from, record, t.room, least).reaches(sim, feet, sim.players[slot].current_room) && sim.frag_tries(slot).into_iter().any(|at| sim.frag_clear(record, t.room, from, at))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,13 +105,15 @@ pub(in crate::sim::squad) struct ReactState {
 /// its file. None for a smoke, which does no harm, and for one whose blast the data does not give.
 fn view_of(sim: &Sim, t: &Thrown) -> Option<GrenadeView> {
     let def = t.def.as_deref();
-    if def.is_some_and(|d| d.is_smoke()) {
+    // A launcher's round goes off as it lands or not at all
+    if t.flying.round.is_some() || def.is_some_and(|d| d.is_smoke()) {
         return None;
     }
     let class = def.map_or(Class::Frag, |d| d.class);
     let record = def.map_or("Grenade", |d| d.class_name());
     let zone = &sim.ecm.explosion(record)?.zone;
     let meters = match class {
+        Class::Frag if sim.real_frags_on() => sim.frag_reach_units() / crate::grenade::UNITS_PER_METER,
         Class::Frag => react::harm_reach(zone.kill_range, zone.kill_energy, zone.kill_sq, zone.kill_lin, zone.stun_range),
         Class::Flashbang => zone.stunned_range,
     };
@@ -131,11 +140,11 @@ fn grenade_reaction(sq: &Squad, sim: &Sim, k: usize, running: bool) -> Option<Re
     for t in &sim.thrown {
         let Some(g) = view_of(sim, t) else { continue };
         let d = dist3(feet, g.at);
-        let seen = d > react::GRENADE_HEARD && in_view(&view, eye, terrorist_yaw(facing), g.at, 1.0) && sim.sees_clear(eye, g.at);
+        let seen = d > react::GRENADE_HEARD && in_view(&view, eye, terrorist_yaw(facing), g.at, 1.0) && sim.own_look(crate::sim::Shooter::Player(slot), eye, g.at, &[]).unwrap_or_else(|| sim.sees_clear(eye, g.at) && sim.own_round_reaches(crate::sim::Shooter::Player(slot), eye, g.at, &[]));
         if !(running && g.frag) && !perceives(d, seen) {
             continue;
         }
-        if g.frag && !running && !frag_reaches(sim, t, feet) {
+        if g.frag && !running && !frag_reaches(sim, t, slot) {
             continue;
         }
         // One already running from a frag knows of it however far he has got, and keeps to the
@@ -256,10 +265,14 @@ pub(super) fn score(sq: &mut Squad, sim: &Sim, k: usize) -> Option<(Behaviour, f
         return Some((Behaviour::Evade, REACT_SCORE));
     }
     let m = &sq.members[k];
-    let sees_shooter = !m.seen.is_empty() || m.target.is_some();
     let hit_now = now - m.hurt_at < SHOT_FRESH;
     let mind = &sq.elite.as_ref()?.minds[k];
     let (shot_at, shot_dir) = (mind.sense.shot_at, mind.sense.shot_dir);
+    // Seeing him is seeing the man who shot, where that is known
+    let sees_shooter = match mind.pinned.from {
+        Some(at) => super::shooter::sees_there(sim, &m.seen, at) || m.target.is_some_and(|t| sim.npcs.get(t.npc).is_some_and(|n| flat(n.pos, at) <= crate::sim::tactical::sightings::MERGE_HEARD)),
+        None => !m.seen.is_empty() || m.target.is_some(),
+    };
     let fresh = shot_at > handled && now - shot_at <= DIR_KEPT;
     let s = ReactSituation {
         hit_now: hit_now && fresh,
@@ -283,6 +296,14 @@ pub(super) fn score(sq: &mut Squad, sim: &Sim, k: usize) -> Option<(Behaviour, f
     r.crouch = spot.is_none() && !covered;
     r.face = Some([eye[0] + face[0] * LOOK_REACH, eye[1] + face[1] * LOOK_REACH, eye[2] + face[2] * LOOK_REACH]);
     Some((Behaviour::Evade, REACT_SCORE))
+}
+
+#[cfg(test)]
+impl ReactState {
+    /// For the tests: he is running from a grenade
+    pub(super) fn set_fleeing(&mut self) {
+        self.kind = Some(Kind::Flee);
+    }
 }
 
 /// Whether member `k` (in the squad's order) is reacting to a grenade: running from a frag or

@@ -2,6 +2,7 @@
 //! from `shell::content::Content`, the same lists the in-game shell shows.
 
 use std::collections::HashMap;
+use std::path::Path;
 use crate::datapath::DataPath;
 use crate::shell::content::{Content, Entry};
 use super::library::Install;
@@ -57,6 +58,10 @@ pub struct Catalog {
     /// The training courses whose file in the mission list is a plan (`.pln`), by lower-case name: they start at once,
     /// where a course with a mission file opens the planning pages
     pub plan_courses: std::collections::HashSet<String>,
+    /// The added hunts, on the maps that have a Lone Wolf mission and no Terrorist Hunt
+    pub extra_hunts: Vec<MissionRef>,
+    /// Whether they are on the Terrorist Hunt list now
+    extras_listed: bool,
 }
 
 /// The training courses of a mission list whose file is a plan (`.pln`, any case), by lower-case name without extension
@@ -80,6 +85,11 @@ impl Catalog {
 
     /// `load` with the program's tables given
     pub fn load_with(dp: &DataPath, strings: &HashMap<String, String>, exe: &crate::exe_tables::ExeTables) -> Catalog {
+        Catalog::load_placing(dp, strings, exe, &crate::mission::has_hunt_places)
+    }
+
+    /// `load_with`, `places` saying whether a level (its map file) has places for a hunt's terrorists
+    fn load_placing(dp: &DataPath, strings: &HashMap<String, String>, exe: &crate::exe_tables::ExeTables, places: &dyn Fn(&Path) -> bool) -> Catalog {
         let content = Content::load_with(dp, strings, exe);
         let to_ref = |mode: Mode, e: &Entry| MissionRef {
             id: e.mission.clone(),
@@ -91,7 +101,23 @@ impl Catalog {
         let custom = Mode::CUSTOM.iter().zip(content.levels.iter()).map(|(m, list)| (*m, list.iter().map(|e| to_ref(*m, e)).collect())).collect();
         let training = content.training.iter().map(|g| (g.name.clone(), g.courses.iter().map(|e| to_ref(Mode::Training, e)).collect())).collect();
         let lst = dp.find("mission/mission.lst").and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        Catalog { custom, training, plan_courses: plan_courses(&lst), ..Catalog::default() }
+        let lone = Mode::CUSTOM.iter().position(|m| *m == Mode::LoneWolf).and_then(|at| content.levels.get(at));
+        let extra_hunts = lone.map(|l| Content::extra_hunts(dp, l, places).iter().map(|e| to_ref(Mode::TerroristHunt, e)).collect()).unwrap_or_default();
+        Catalog { custom, training, plan_courses: plan_courses(&lst), extra_hunts, ..Catalog::default() }
+    }
+
+    /// Puts the added hunts on the Terrorist Hunt list, or takes them off it (the setting `hunt_extra_maps`)
+    pub fn set_extra_hunts(&mut self, on: bool) {
+        if self.extras_listed == on {
+            return;
+        }
+        self.extras_listed = on;
+        let Some((_, hunts)) = self.custom.iter_mut().find(|(m, _)| *m == Mode::TerroristHunt) else { return };
+        hunts.retain(|m| !self.extra_hunts.iter().any(|x| x.id == m.id));
+        if on {
+            hunts.extend(self.extra_hunts.iter().cloned());
+            hunts.sort_by_key(|m| m.title.to_lowercase());
+        }
     }
 
     pub fn load_later(install: &Install) -> Catalog {
@@ -144,7 +170,6 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn later_campaign_order_and_map_paths_come_from_the_pack() {
@@ -217,6 +242,40 @@ mod tests {
         assert_eq!(hunts[0].title, "Test Level");
         assert_eq!(hunts[0].picture, None);
         assert!(Mode::TerroristHunt.takes_terrorists(&exe) && !Mode::Assault.takes_terrorists(&exe));
+    }
+
+    #[test]
+    fn a_map_with_only_a_lone_wolf_mission_gets_a_hunt_when_the_setting_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let dp = DataPath::plain(dir.path());
+        let mission = dp.roots[0].join("mission");
+        std::fs::create_dir_all(&mission).unwrap();
+        for map in ["alone", "both", "nostart", "noterr", "nopoint"] {
+            let folder = dp.roots[0].join("map").join(map);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(format!("{map}.map")), b"").unwrap();
+            let random = if map == "noterr" { "" } else { "\"Random1Team\" \"a.ter\" \"a.kit\"\n" };
+            let zones = if map == "nostart" { "0 // Number of Insertion Zones\n" } else { "1 // Number of Insertion Zones\n0 0 0\n10 10 10\n" };
+            let text = format!("\"{map}.map\"\n\"{map}\"\n\"{map}_NAME\"\nBeginTeams\n{random}EndTeams\n{zones}");
+            std::fs::write(mission.join(format!("{map}_lwf.lwf")), &text).unwrap();
+            if map == "both" {
+                std::fs::write(mission.join("both_tht.tht"), &text).unwrap();
+            }
+        }
+        let exe = crate::exe_tables::ExeTables::none_for(true);
+        // A graph with no point a hunt's terrorist can start at (its areas have no links)
+        let places = |map: &Path| !map.ends_with("nopoint.map");
+        let mut c = Catalog::load_placing(&dp, &HashMap::new(), &exe, &places);
+        let hunts = |c: &Catalog| c.of(Mode::TerroristHunt).iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(hunts(&c), ["both_tht"]);
+        c.set_extra_hunts(true);
+        assert_eq!(hunts(&c), ["alone_lwf_tht", "both_tht", "noterr_lwf_tht"], "no terrorist of its own: a hunt's are borrowed");
+        assert_eq!(c.of(Mode::TerroristHunt)[0].title, "alone_NAME", "the map's own name");
+        c.set_extra_hunts(true);
+        assert_eq!(hunts(&c).len(), 3, "once");
+        c.set_extra_hunts(false);
+        assert_eq!(hunts(&c), ["both_tht"]);
+        assert_eq!(c.of(Mode::LoneWolf).len(), 5);
     }
 
     #[test]

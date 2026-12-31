@@ -48,6 +48,12 @@ pub fn range_text(range: Option<f32>) -> String {
     }
 }
 
+/// Where a range finder's figure starts in a picture `view` pixels large: its left edge this far
+/// right of the middle and its top this far below it, from the file's offset
+pub fn text_place(view: [f32; 2], offset: [f32; 2]) -> [f32; 2] {
+    [offset[0] * view[0] / 640.0, offset[1] * view[1] / 480.0]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     /// Arms round a picture
@@ -80,6 +86,136 @@ impl Reticle {
             [[0.0; 4]; 4]
         };
         Parts { arms, center: [-cw, -cl, cw, cl] }
+    }
+}
+
+/// What the launcher's own sets say of a sight beside the list (`kit/reticules-rr.txt`), which has no place for it:
+/// how its moving lines stand off the spread and their outline, and the pieces its centre picture comes apart in
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Extras {
+    /// The sight's name as in the list, in lowercase
+    pub name: String,
+    /// Units the arms start past the spread
+    pub gap: f32,
+    /// Units of black round each arm; 0: none
+    pub outline: f32,
+    pub pieces: Vec<Piece>,
+}
+
+/// A part of a sight's centre picture with a picture of its own
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub picture: String,
+    /// Where it is at rest, in units from the middle, as `[left, bottom, right, top]`
+    pub rest: [f32; 4],
+    /// Which way it goes as the spread opens (right and up positive), a unit long; `[0, 0]` for a part that stays
+    pub out: [f32; 2],
+}
+
+/// The file of `Extras` in a reticle set, beside its list
+pub const EXTRAS_FILE: &str = "kit/reticules-rr.txt";
+
+/// The values of the `crosshair_bloom` setting: a fixed centre and moving markers, or the crosshair's own
+/// pieces moving out
+pub const BLOOMS: [&str; 2] = ["markers", "split"];
+/// `BLOOMS`' split
+pub const BLOOM_SPLIT: usize = 1;
+
+/// The sights of an extras file: `sight "name"`, then its lines `arms <gap> <outline>` and `piece "picture" <left>
+/// <bottom> <right> <top> <out x> <out y>`. A sight with a line of these that cannot be read has none of it; lines of
+/// other words are left out
+pub fn parse_extras(text: &str) -> Vec<Extras> {
+    let mut out: Vec<Option<Extras>> = Vec::new();
+    for line in text.lines() {
+        let w = words(line);
+        let Some((what, rest)) = w.split_first() else { continue };
+        if what == "sight" {
+            out.push(rest.first().map(|name| Extras { name: name.to_ascii_lowercase(), ..Extras::default() }));
+            continue;
+        }
+        let Some(open) = out.last_mut() else { continue };
+        let read = open.take().and_then(|mut e| {
+            let numbers = |w: &[String]| w.iter().map(|v| v.parse::<f32>().ok().filter(|v| v.is_finite())).collect::<Option<Vec<f32>>>();
+            match what.as_str() {
+                "arms" => {
+                    let n = numbers(rest)?;
+                    let [gap, outline] = n[..] else { return None };
+                    (e.gap, e.outline) = (gap, outline);
+                    (gap >= 0.0 && outline >= 0.0).then_some(e)
+                }
+                "piece" => {
+                    let (picture, n) = rest.split_first()?;
+                    let [l, b, r, t, x, y] = numbers(n)?[..] else { return None };
+                    e.pieces.push(Piece { picture: picture.clone(), rest: [l, b, r, t], out: [x, y] });
+                    (l < r && b < t).then_some(e)
+                }
+                _ => Some(e),
+            }
+        });
+        *open = read;
+    }
+    out.into_iter().flatten().collect()
+}
+
+/// The text `parse_extras` reads
+pub fn extras_text(all: &[Extras]) -> String {
+    let mut out = String::from("// What the launcher's crosshair adds to the list beside this file\n");
+    for e in all {
+        out.push_str(&format!("sight \"{}\"\narms {} {}\n", e.name, e.gap, e.outline));
+        for p in &e.pieces {
+            let ([l, b, r, t], [x, y]) = (p.rest, p.out);
+            out.push_str(&format!("piece \"{}\" {l} {b} {r} {t} {x} {y}\n", p.picture));
+        }
+    }
+    out
+}
+
+/// Where a sight's parts go, in pixels from the middle of the view (right and up positive): what the game's HUD draws
+/// and the launcher shows
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    /// The whole centre picture; none while its pieces are drawn in its place
+    pub center: Option<[f32; 4]>,
+    /// The pieces' places, in `Extras::pieces`' order
+    pub pieces: Vec<[f32; 4]>,
+    /// As `Parts::arms`
+    pub arms: [[f32; 4]; 4],
+    /// The black round the arms: four strips for each
+    pub rims: Option<[[f32; 4]; 16]>,
+}
+
+/// A gun's spread `now` and `rest` (radians, `Sim::spread_and_rest`) in a view `view_h` pixels high whose half angle's
+/// tangent is `half_tan`: the pixels the arms start at, and how many of them are more than at rest, never under 0
+pub fn spread_and_opening([now, rest]: [f32; 2], half_tan: f32, view_h: f32) -> [f32; 2] {
+    let [spread, still] = [now, rest].map(|a| a.tan() / half_tan * view_h / 2.0);
+    [spread, (spread - still).max(0.0)]
+}
+
+impl Reticle {
+    /// Where the sight's parts go at a spread of `spread` pixels, `opening` of them more than the gun has at rest. With no
+    /// extras: `original_parts`. With `split` and pieces, each piece goes out by the opening; at rest the whole
+    /// picture is drawn
+    pub fn layout(&self, extras: Option<&Extras>, split: bool, spread: f32, opening: f32, scale: f32) -> Layout {
+        let gap = extras.map_or(0.0, |e| e.gap * scale);
+        let parts = self.original_parts(spread + gap, scale);
+        let pieces = match extras {
+            Some(e) if split && opening > 0.0 => e.pieces.iter().map(|p| {
+                let ([l, b, r, t], x, y) = (p.rest.map(|v| v * scale), p.out[0] * opening, p.out[1] * opening);
+                [l + x, b + y, r + x, t + y]
+            }).collect(),
+            _ => Vec::new(),
+        };
+        let outline = extras.map_or(0.0, |e| e.outline * scale);
+        let armed = parts.arms.iter().any(|a| a[2] > a[0] && a[3] > a[1]);
+        let rims = (outline > 0.0 && armed).then(|| {
+            let mut rims = [[0.0; 4]; 16];
+            for (four, [l, b, r, t]) in rims.chunks_exact_mut(4).zip(parts.arms) {
+                let o = outline;
+                four.copy_from_slice(&[[l - o, t, r + o, t + o], [l - o, b - o, r + o, b], [l - o, b, l, t], [r, b, r + o, t]]);
+            }
+            rims
+        });
+        Layout { center: pieces.is_empty().then_some(parts.center), pieces, arms: parts.arms, rims }
     }
 }
 
@@ -210,13 +346,13 @@ pub fn picture_pixels(name: &str, rgba: &[u8]) -> Vec<u8> {
     }
 }
 
-/// The reticle called `name`, or the first (the original's cross) if none is
 /// Whether a gun's sight is a scope: its reticle is the game's sniper one (`reticules.txt`), not
 /// an assault, shotgun or pistol sight, which zoom a little and keep their own reticle
 pub fn is_scope(reticle: &str) -> bool {
     reticle.eq_ignore_ascii_case("sniper sight")
 }
 
+/// The reticle called `name`, or the first if none is
 pub fn find<'a>(all: &'a [Reticle], name: &str) -> Option<&'a Reticle> {
     all.iter().find(|r| r.name == name.to_ascii_lowercase()).or_else(|| all.first())
 }
@@ -274,6 +410,12 @@ mod tests {
     }
 
     #[test]
+    fn a_range_finders_figure_is_placed_by_the_pictures_own_width_and_height() {
+        assert_eq!(text_place([640.0, 480.0], [20.0, 30.0]), [20.0, 30.0]);
+        assert_eq!(text_place([1920.0, 1080.0], [20.0, 30.0]), [60.0, 67.5]);
+    }
+
+    #[test]
     fn the_binoculars_picture_reaches_its_size_each_way_and_writes_the_range() {
         let all = parse(SAMPLE).unwrap();
         let b = &all[6];
@@ -307,6 +449,87 @@ mod tests {
         let all = parse(SAMPLE).unwrap();
         assert_eq!(all[5].original_parts(10.0, 1.0).arms, [[0.0; 4]; 4]);
         assert_eq!(all[6].original_parts(10.0, 1.0).arms, [[0.0; 4]; 4]);
+    }
+
+    fn ticks() -> Extras {
+        let piece = |picture: &str, rest, out| Piece { picture: picture.to_string(), rest, out };
+        Extras {
+            name: "original cross".into(), gap: 0.0, outline: 0.0,
+            pieces: vec![piece("a.tga", [2.0, -1.0, 6.0, 1.0], [1.0, 0.0]), piece("b.tga", [-1.0, 2.0, 1.0, 6.0], [0.0, 1.0]), piece("dot.tga", [-1.0, -1.0, 1.0, 1.0], [0.0, 0.0])],
+        }
+    }
+
+    #[test]
+    fn the_extras_file_gives_each_sight_its_lines_and_pieces() {
+        let text = "// ours\nsight \"Original Cross\"\narms 2.5 0.5 // gap, outline\npiece \"a.tga\" 2 -1 6 1 1 0\nlater 1 2\nsight \"grenade\"\npiece \"b.tga\" 0 0 1 1 0 -1\n";
+        let all = parse_extras(text);
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].name.as_str(), all[0].gap, all[0].outline), ("original cross", 2.5, 0.5));
+        assert_eq!(all[0].pieces, [Piece { picture: "a.tga".into(), rest: [2.0, -1.0, 6.0, 1.0], out: [1.0, 0.0] }]);
+        assert_eq!((all[1].name.as_str(), all[1].pieces[0].out), ("grenade", [0.0, -1.0]));
+        assert_eq!(parse_extras(&extras_text(&[ticks()])), [ticks()], "written and read back");
+    }
+
+    #[test]
+    fn a_sight_whose_extras_cannot_be_read_has_none_and_the_next_keeps_its_own() {
+        for bad in ["arms 1", "arms x 1", "arms -1 0", "arms nan 0", "piece \"a.tga\" 0 0 1 1 1", "piece \"a.tga\" 0 0 1 1 inf 0", "piece \"a.tga\" 2 0 1 1 1 0"] {
+            let all = parse_extras(&format!("sight \"a\"\narms 1 1\n{bad}\npiece \"c.tga\" 0 0 1 1 1 0\nsight \"b\"\narms 3 0\n"));
+            assert_eq!(all.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b"], "{bad}");
+        }
+        assert!(parse_extras("arms 1 1\n").is_empty(), "a line before any sight is no one's");
+    }
+
+    #[test]
+    fn a_sight_with_no_extras_is_laid_out_as_the_original_whatever_the_setting() {
+        for r in parse(SAMPLE).unwrap() {
+            for (spread, scale) in [(0.0, 1.0), (26.0, 2.25), (251.0, 2.25)] {
+                for split in [false, true] {
+                    let (l, was) = (r.layout(None, split, spread, spread / 2.0, scale), r.original_parts(spread, scale));
+                    assert_eq!((l.center, l.arms), (Some(was.center), was.arms));
+                    assert!(l.pieces.is_empty() && l.rims.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_pieces_go_out_by_the_opening_and_the_arms_stay_at_the_spread() {
+        let all = parse(SAMPLE).unwrap();
+        let (cross, e) = (&all[0], ticks());
+        let l = cross.layout(Some(&e), true, 50.0, 30.0, 2.0);
+        assert_eq!(l.center, None, "the pieces are drawn in its place");
+        assert_eq!(l.pieces, [[34.0, -2.0, 42.0, 2.0], [-2.0, 34.0, 2.0, 42.0], [-2.0, -2.0, 2.0, 2.0]]);
+        assert_eq!(l.arms, cross.original_parts(50.0, 2.0).arms);
+        // At rest, and with an opening under it, the whole picture as drawn
+        for opening in [0.0, -4.0] {
+            let rest = cross.layout(Some(&e), true, 20.0, opening, 2.0);
+            assert_eq!((rest.center, rest.pieces.len()), (Some(cross.original_parts(20.0, 2.0).center), 0));
+        }
+        // The markers setting keeps the centre whole
+        let markers = cross.layout(Some(&e), false, 50.0, 30.0, 2.0);
+        assert_eq!((markers.center, markers.pieces.len(), markers.arms), (Some(cross.original_parts(50.0, 2.0).center), 0, l.arms));
+    }
+
+    #[test]
+    fn the_opening_is_the_spread_over_the_one_at_rest_and_never_under_none() {
+        let [spread, opening] = spread_and_opening([0.02, 0.005], 0.5, 1000.0);
+        assert!((spread - 20.0).abs() < 0.01 && (opening - 15.0).abs() < 0.01, "{spread} {opening}");
+        assert_eq!(spread_and_opening([0.02, 0.02], 0.5, 1000.0)[1], 0.0);
+        assert_eq!(spread_and_opening([0.01, 0.02], 0.5, 1000.0)[1], 0.0, "crouched, under the standing one");
+    }
+
+    #[test]
+    fn moving_lines_stand_off_the_spread_by_their_gap_with_black_round_them() {
+        let all = parse(SAMPLE).unwrap();
+        let e = Extras { name: "original cross".into(), gap: 4.0, outline: 1.0, pieces: Vec::new() };
+        for split in [false, true] {
+            let l = all[0].layout(Some(&e), split, 30.0, 10.0, 2.0);
+            assert_eq!(l.arms, all[0].original_parts(38.0, 2.0).arms);
+            let rims = l.rims.expect("an outline");
+            // The right arm is [38, -1, 58, 1]: over it, under it, before it, past it
+            assert_eq!(rims[4..8], [[36.0, 1.0, 60.0, 3.0], [36.0, -3.0, 60.0, -1.0], [36.0, -1.0, 38.0, 1.0], [58.0, -1.0, 60.0, 1.0]]);
+        }
+        assert_eq!(all[5].layout(Some(&e), true, 0.0, 0.0, 2.0).rims, None, "no arms, no outline");
     }
 
     #[test]

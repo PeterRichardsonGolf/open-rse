@@ -657,9 +657,9 @@ pub fn rules() -> crate::net::proto::Setup {
 fn rules_json(s: &crate::net::proto::Setup, player_senses: bool) -> String {
     format!(
         "{{\"difficulty\":{},\"friendly_fire\":{},\"pvp\":{},\"respawn\":false,\"god\":false,\"speed_scale\":{},\"culling\":{},\"climb\":{},\"lean_move\":{},\
-\"smoke_cloud\":{},\"corpse_settle\":{},\"death_fall_speed\":{},\"modern_handling\":{},\"corpse_clear\":{},\"doors_open\":{},\"player_senses\":{player_senses}}}",
+\"smoke_cloud\":{},\"doors_stop_blasts\":{},\"corpse_settle\":{},\"death_fall_speed\":{},\"modern_handling\":{},\"corpse_clear\":{},\"doors_open\":{},\"player_senses\":{player_senses}}}",
         text(&format!("{:?}", s.difficulty).to_lowercase()), s.friendly_fire, s.pvp, num(s.speed_scale, 2), s.culling, s.climb, s.lean_move,
-        s.smoke_cloud, s.corpse_settle, num(s.death_fall_speed, 2), s.modern_handling, s.corpse_clear, s.doors_open.map_or("null".to_string(), |d| num(d, 2)))
+        s.smoke_cloud, s.doors_stop_blasts, s.corpse_settle, num(s.death_fall_speed, 2), s.modern_handling, s.corpse_clear, s.doors_open.map_or("null".to_string(), |d| num(d, 2)))
 }
 
 /// What a report says it was made with: the AI, the build that played (its commit, as the
@@ -757,8 +757,21 @@ pub fn mission_game_with(m: &Mission, seed: u64, ai: Ai, off: Switches) -> Resul
 /// a game played alone has with the settings as they start (`recording::Rules::live`, kept in
 /// `Game::rules`). The run's own seed, headless.
 pub fn live_mission_game(m: &Mission, seed: u64, ai: Ai, off: Switches, difficulty: crate::mission::Difficulty) -> Result<Game, String> {
-    set_up(m, seed, ai, off, true, Some(difficulty))
+    set_up(m, seed, ai, off, true, Some(difficulty), None)
 }
+
+/// `live_mission_game` with the teams on the plan start `plan` makes, given the mission's file and the start rule
+pub fn live_mission_game_on(m: &Mission, seed: u64, ai: Ai, off: Switches, difficulty: crate::mission::Difficulty, plan: &PlanStart) -> Result<Game, String> {
+    set_up(m, seed, ai, off, true, Some(difficulty), Some(plan))
+}
+
+/// `live_mission_game_on` for a hunt asked for `terrorists` of them (`--terrorists`)
+pub fn live_hunt_game(m: &Mission, seed: u64, ai: Ai, off: Switches, difficulty: crate::mission::Difficulty, terrorists: usize, plan: &PlanStart) -> Result<Game, String> {
+    set_up_asked(m, seed, ai, off, true, Some(difficulty), Some(plan), Some(terrorists))
+}
+
+/// The start of a mission's plan, from the mission's file and the start rule
+pub type PlanStart<'a> = dyn Fn(&Path, crate::plan::StartRule) -> Option<crate::plan::Start> + 'a;
 
 /// The settings a game played alone starts with, the team played by `ai` with `off`'s parts: the
 /// elite brings modern handling unless its `handling` part is off (`Toggles::modern_handling`)
@@ -775,12 +788,17 @@ pub fn team_settings(ai: Ai, off: Switches) -> crate::sim::squad::TeamSettings {
 /// `mission_game_with`, with `Sim::original_brain` set as `original_brain` says (a live game
 /// sets it on, and so does `mission_game_with`)
 pub fn mission_game_brain(m: &Mission, seed: u64, ai: Ai, off: Switches, original_brain: bool) -> Result<Game, String> {
-    set_up(m, seed, ai, off, original_brain, None)
+    set_up(m, seed, ai, off, original_brain, None, None)
 }
 
 /// `mission_game_brain`, or with `live` (the difficulty it is played at) the game
 /// `live_mission_game` sets up
-fn set_up(m: &Mission, seed: u64, ai: Ai, off: Switches, original_brain: bool, live: Option<crate::mission::Difficulty>) -> Result<Game, String> {
+fn set_up(m: &Mission, seed: u64, ai: Ai, off: Switches, original_brain: bool, live: Option<crate::mission::Difficulty>, plan: Option<&PlanStart>) -> Result<Game, String> {
+    set_up_asked(m, seed, ai, off, original_brain, live, plan, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_up_asked(m: &Mission, seed: u64, ai: Ai, off: Switches, original_brain: bool, live: Option<crate::mission::Difficulty>, plan: Option<&PlanStart>, asked: Option<usize>) -> Result<Game, String> {
     use crate::mission;
     let difficulty = live;
     let live = live.is_some();
@@ -800,8 +818,11 @@ fn set_up(m: &Mission, seed: u64, ai: Ai, off: Switches, original_brain: bool, l
     // the live rules (`sim::characters::start_terrorists`), with their roles
     let mut live_roles = None;
     let mut sim = match difficulty {
-        Some(d) => crate::net::setup::build_sim_placing(&setup, |path, portals, world, c| {
-            let (npcs, roles) = crate::sim::characters::start_terrorists(path, &map, portals, seed, &crate::sim::characters::TerroristStarts::live(d, &[]), Vec::new, world, c)?;
+        Some(d) => crate::net::setup::build_sim_placing(&setup, |path, level, world, c| {
+            let mut starts = crate::sim::characters::TerroristStarts { asked, ..crate::sim::characters::TerroristStarts::live(d, &[]) };
+            // More than the menu offers takes the uncapped hunt
+            starts.hunt.uncapped = asked.is_some_and(|n| n > starts.hunt.most());
+            let (npcs, roles) = crate::sim::characters::start_terrorists(path, level, seed, &starts, Vec::new, world, c)?;
             live_roles = Some(roles);
             Ok(npcs)
         }),
@@ -810,10 +831,16 @@ fn set_up(m: &Mission, seed: u64, ai: Ai, off: Switches, original_brain: bool, l
     sim.god = false;
     sim.respawn = false;
     sim.original_brain = original_brain;
+    // Where the elite team's far sight counts a place dark, as a game started with its settings has it
+    let sky = mission::sky(&map);
+    sim.dark_below = crate::elite_night::dark_limit(sky.as_deref(), crate::elite_night::DARK_DEFAULT);
+    if crate::elite_night::night_sky(sky.as_deref()) {
+        sim.lights = Some(std::rc::Rc::new(crate::lighting::of_level(&map, crate::lighting::DEFAULT_GAMMA)));
+    }
     // The scorer's teams side by side at their first place, as before the start in file: the scores
     // these runs are compared with were made so. A live game's by the live start rule.
     let rule = if live && crate::recording::live_plan_execution(&[]) { crate::plan::StartRule::live(seed) } else { crate::plan::StartRule::Before };
-    let start = mission::insertion_of(&file, rule);
+    let start = plan.map_or_else(|| mission::insertion_of(&file, rule), |plan| plan(&file, rule));
     let spot = |sim: &Sim, p: V3| [p[0], sim.world.ground_at(p[0], p[2], p[1] + 100.0).unwrap_or(p[1]), p[2]];
     let first = match &start {
         Some(s) => s.spots(|_| None)[s.place],
@@ -831,7 +858,7 @@ fn set_up(m: &Mission, seed: u64, ai: Ai, off: Switches, original_brain: bool, l
             let mut teams = mission::read(&file).map_err(|e| format!("{e:#}"))?;
             // A hunt's teams as the game above started them: the same draws from the same seed
             if let Some(count) = hunt {
-                mission::place_hunt(&mut teams, count, &map, sim.level.portals.portals.len(), seed).map_err(|e| format!("{e:#}"))?;
+                mission::place_hunt(&mut teams, count, sim.level.as_ref(), seed).map_err(|e| format!("{e:#}"))?;
             }
             crate::sim::rules::roles_of(&teams)
         }
@@ -848,7 +875,7 @@ fn set_up(m: &Mission, seed: u64, ai: Ai, off: Switches, original_brain: bool, l
         sim.gadgets.objects = crate::gadget::read_objects(&file);
         sim.gadgets.quiet_rooms = mission::quiet_rooms(&file);
         // The ladders and the floors the team's grid crosses, as the live rules have them
-        sim.use_live_ladders(&map, &[]);
+        sim.use_live_ladders(&[]);
         sim.set_stair_floor_fix(crate::recording::live_stair_floor_fix(&[]));
     }
     // The team, and the plan's other teams, each running its plan
@@ -872,10 +899,11 @@ fn set_up(m: &Mission, seed: u64, ai: Ai, off: Switches, original_brain: bool, l
             squad.enlist(&mut sim, slot, &spawns, 3);
         }
     }
+    // The player's team has its plan whether the plan has other teams or not
+    if let Some((s, own)) = start.as_ref().and_then(|s| Some((s, s.own_team()?))) {
+        squad.set_plan(s.team, &own.orders, true);
+    }
     if let Some(s) = others {
-        if let Some(own) = s.teams.iter().find(|t| t.number == s.team) {
-            squad.set_plan(own.number, &own.orders, true);
-        }
         for plan in s.teams.iter().filter(|t| t.number != s.team) {
             let mut team = squad.sibling();
             team.raise_team(&mut sim, &plan.spots(|_| None), plan.yaw);
@@ -1091,12 +1119,12 @@ pub fn play(game: Game, seconds: f32) -> Played {
 /// cover was near in it (`classify_with`). Nothing in the game reads the maps, so the fight is the
 /// same either way; the upkeep of each tick is timed (`Played::tactical_ms`).
 pub fn play_with(game: Game, seconds: f32, tactical: bool) -> Played {
-    play_watched(game, seconds, tactical, &mut |_, _| {})
+    play_watched(game, seconds, tactical, &mut |_, _, _| {})
 }
 
 /// `play_with`, calling `hook` with the game and the squad after each tick's squad thinking (a
 /// tool's own sampling of the run, and the go codes its stand-in human presses)
-pub fn play_watched(mut game: Game, seconds: f32, tactical: bool, hook: &mut dyn FnMut(&mut Sim, &mut crate::sim::squad::Squad)) -> Played {
+pub fn play_watched(mut game: Game, seconds: f32, tactical: bool, hook: &mut dyn FnMut(&mut Sim, &mut crate::sim::squad::Squad, &[crate::sim::Event])) -> Played {
     let mut cover: Option<(CoverMap, std::rc::Rc<crate::net::tactics::Navigation>)> = None;
     if tactical {
         game.squad.tactical_on = true;
@@ -1186,7 +1214,7 @@ pub fn play_watched(mut game: Game, seconds: f32, tactical: bool, hook: &mut dyn
         if let Some(next) = game.squad.hand_over(&mut game.sim, slot) {
             slot = next;
         }
-        hook(&mut game.sim, &mut game.squad);
+        hook(&mut game.sim, &mut game.squad, &events);
         let sim = &mut game.sim;
         watch(sim, &game.squad, &game.view, &operatives, &terrorists);
         // Each new death: where every standing terrorist's eye was, then the verdict, against the
@@ -1196,7 +1224,7 @@ pub fn play_watched(mut game: Game, seconds: f32, tactical: bool, hook: &mut dyn
         let shot = log.events[judged..].iter().any(|e| matches!(e, FightEvent::Shot { .. }));
         for d in &new {
             let FightEvent::Death { tick, victim, .. } = d else { continue };
-            let eyes = terrorists.iter().filter(|&&i| !sim.npcs[i].health.is_dead()).map(|&i| (i, terrorist_eye(&sim.world, &sim.npcs[i]))).collect();
+            let eyes = terrorists.iter().filter(|&&i| sim.npcs[i].in_play() && !sim.npcs[i].health.is_dead()).map(|&i| (i, terrorist_eye(&sim.world, &sim.npcs[i]))).collect();
             log.events.push(FightEvent::Eyes { tick: *tick, victim: *victim, eyes });
             if let Some(team) = teams_now.iter().find(|t| t.contains(victim)) {
                 log.events.push(FightEvent::Team { tick: *tick, victim: *victim, slots: team.clone() });
@@ -1287,8 +1315,7 @@ fn alive(sim: &Sim, slot: usize) -> bool {
 
 /// A terrorist's eye, as its own sight test places it
 fn terrorist_eye(world: &CollisionWorld, n: &crate::sim::characters::Npc) -> V3 {
-    let p = world.params();
-    [n.pos[0], n.floor + if crate::sim::terrorist::kneels(n.stance) { p.crouch_eye_height } else { p.eye_height }, n.pos[2]]
+    [n.pos[0], n.floor + world.params().eye_of(crate::sim::terrorist::kneels(n.stance), n.eye_drop), n.pos[2]]
 }
 
 /// The scorer's own watch over a tick: the room each operative's feet are in, and every
@@ -1408,7 +1435,7 @@ pub fn rate_interval(k: usize, exposure: f32) -> (f32, f32) {
 /// How many times the runs are drawn again for a bootstrap interval, and the draw's seed (ours:
 /// fixed, so the report is the same each time)
 pub const BOOTSTRAP: usize = 2000;
-const BOOTSTRAP_SEED: u64 = 0x5c0e;
+pub(crate) const BOOTSTRAP_SEED: u64 = 0x5c0e;
 
 /// A rate per hour over runs, each (events, seconds of exposure): the pooled rate, and its 95%
 /// interval by drawing the runs again with replacement (`BOOTSTRAP` times, seeded), which keeps

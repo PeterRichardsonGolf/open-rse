@@ -355,7 +355,7 @@ pub struct State {
     /// The game's pictures, read once: by name, frame and frame count
     pics: HashMap<(String, u32, u32), Option<egui::TextureHandle>>,
     /// The operatives' files (flags, faces, specialties, biographies), read once
-    ops: Vec<crate::shell::roster_page::Operative>,
+    pub(super) ops: Vec<crate::shell::roster_page::Operative>,
     /// Each actor file's team window picture (its second line), read once
     faces: HashMap<String, Option<String>>,
 }
@@ -855,7 +855,7 @@ impl super::Launcher {
             acts.extend(ctx.input(|i| input::key_actions(&i.events)));
             acts.extend(ctx.input(|i| ops_gear::shoulders(&i.events)));
         }
-        let addons = self.rr.parent().unwrap_or(Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let set = self.prompt_set();
         let face = self.face.take().unwrap_or_else(|| Typeface::new(self.dp.clone()));
         let mut glyphs = self.glyphs.take().unwrap_or_else(|| Glyphs::new(&addons));
@@ -983,21 +983,40 @@ impl super::Launcher {
     /// BRIEFING (its first show: brief 1 and its voice), the roster empty, the PLAN row on the mission's own plan; a
     /// course's flow the same; a campaign mission's flow with its save read again (the roster as at the mission's start,
     /// the plan from the campaign's milestone copy); a practice practised again
-    fn retry_plan(&mut self, ctx: &egui::Context) {
-        let mission = self.retry_start().map(|(s, r, _)| r.map_or_else(|| s.mission.clone(), |r| r.mission)).unwrap_or_default();
-        match replan(&self.results.run, &mission) {
+    pub(super) fn retry_plan(&mut self, ctx: &egui::Context) {
+        let start = self.retry_start();
+        let mission = start.as_ref().map(|(s, r, _)| r.as_ref().map_or_else(|| s.mission.clone(), |r| r.mission.clone())).unwrap_or_default();
+        let to = replan(&self.results.run, &mission);
+        if let Some((spec, ..)) = start.filter(|_| to != Replan::Again) {
+            self.as_played(&spec, matches!(to, Replan::Campaign { .. }));
+        }
+        match to {
             Replan::Flow(m) => {
                 self.go_to(&m);
+                self.roster_for_mode();
+                self.pick_seen = self.picked.clone();
                 self.results_fresh_squad();
                 self.go(Screen::Flow(super::super::ops_gear::Page::Briefing));
             }
             Replan::Course(id) => {
-                self.results_fresh_squad();
                 self.enter_course(&id);
+                self.pick_seen = self.picked.clone();
+                self.results_fresh_squad();
+                self.flow_mark = Some((self.roster_revision(), self.plan_choices));
                 self.origin = super::super::flow::Origin::Training;
             }
             Replan::Campaign { pack, folder, mission } => self.results_campaign_flow(&pack, &folder, &mission),
             Replan::Again => self.retry_last(ctx),
+        }
+    }
+
+    /// The pages' difficulty, watch mode and terrorists as the run `spec` was started with, whatever they were set to since
+    /// (`campaign`: watch mode alone, as its difficulty is the campaign's)
+    fn as_played(&mut self, spec: &super::super::run::LaunchSpec, campaign: bool) {
+        self.observe = spec.observe || spec.shell_return.as_deref().is_some_and(|s| s.starts_with(super::super::campaign::WATCH_STATE));
+        if !campaign {
+            self.difficulty = spec.difficulty;
+            self.terrorists = spec.terrorists.unwrap_or(self.terrorists);
         }
     }
 
@@ -1157,6 +1176,8 @@ impl super::Launcher {
         let cx = ink.cx;
         let u = cx.u;
         let stem = Path::new(&r.mission).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        // A hunt beside a campaign mission of its name is listed with its type
+        let stem = if self.mission(&r.mission).is_some() { r.mission.clone() } else { stem };
         let title = self.mission(&stem).map_or_else(|| stem.clone(), |m| m.title.clone());
         let map = super::super::names::level_name(&stem, &title, &self.strings, None).map;
         let one = ol::block_one_line(u);
@@ -1187,13 +1208,14 @@ impl super::Launcher {
         ink.say(BLOCK_NAME_TEXT, cx.rect(&b.word).left_top(), Align::Min, &word, TEXT);
     }
 
-    /// MISSION, LOCATION and DATE from the mission's briefing (the name without its first word), and ELAPSED TIME
+    /// MISSION, LOCATION and DATE from the mission's briefing (the name without its first word, a course's whole), and ELAPSED TIME
     fn results_mission_texts(&self, r: &Results) -> [String; 4] {
-        let stem = Path::new(&r.mission).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = if crate::mission::typed_name(&r.mission).is_some() { r.mission.clone() } else { Path::new(&r.mission).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() };
         let difficulty = crate::mission::Difficulty::parse(&r.difficulty).unwrap_or_default();
         let keys = super::super::briefing::load(&self.dp, &self.strings, &stem, difficulty, &[]).map(|b| b.keys_text);
         let [name, location, date, time] = keys.unwrap_or_default();
-        [mission_name(&name), location, format!("{date} {time}").trim().to_string(), clock(r.seconds)]
+        let course = matches!(self.results.run, Run::Training { .. });
+        [crate::shell::debrief::shown_name(&name, course).to_string(), location, format!("{date} {time}").trim().to_string(), clock(r.seconds)]
     }
 
     /// The team table: the heading with the game's pictures and words, the Columns button, a row a man; the row the
@@ -1323,6 +1345,7 @@ impl super::Launcher {
             ink.round(track, 2.0, PANEL);
             let thumb = widgets::thumb_rect(track, lay::ROWS_SHOWN as f32, self.results.order.len() as f32, l.first as f32, u);
             ink.round(thumb, 2.0, DIM);
+            crate::launcher::mouse::scrolls(ui.ctx(), rect(&l.rows_area), self.results.pick > 0, self.results.pick + 1 < self.results.order.len());
             let wheel = ui.ctx().input(|i| i.smooth_scroll_delta.y);
             if wheel != 0.0 && rect(&l.rows_area).contains(ui.ctx().pointer_hover_pos().unwrap_or(Pos2::ZERO)) {
                 let n = self.results.order.len();

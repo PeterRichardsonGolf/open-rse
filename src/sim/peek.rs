@@ -142,6 +142,22 @@ impl Peek {
         (p.frame < m.frames - 1.0).then_some(p)
     }
 
+    /// A peek leant all the way out and held there
+    pub fn held(right: bool, crouched: bool) -> Peek {
+        Peek { right, crouched, frame: Motion::of(right, crouched).hold, returning: false }
+    }
+
+    /// Whether a man who starts to peek now gets all the way out, by `clearance` as `step` has it
+    pub fn gets_out(right: bool, crouched: bool, clearance: impl Fn(f32) -> f32) -> bool {
+        let hold = Motion::of(right, crouched).hold;
+        let mut peek = None;
+        // A frame at a time, and one to start it
+        for _ in 0..=hold as usize {
+            peek = Peek::step(peek, !right, right, crouched, 1.0 / FPS, &clearance);
+        }
+        peek.is_some_and(|p| p.frame >= hold)
+    }
+
     /// How far the eye is moved, to the right and up
     pub fn eye(&self) -> [f32; 2] {
         Motion::of(self.right, self.crouched).moved(self.frame)

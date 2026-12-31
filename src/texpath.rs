@@ -65,6 +65,39 @@ pub fn resolve_texture_over(dirs: Option<&[PathBuf]>, root: &Path, map_num: &str
     })
 }
 
+/// The picture a map's material is drawn with: the one the lookup finds (`resolve_texture_path`), else one of the same
+/// name that another map's folder holds. Some maps name pictures their own data lacks (BT09's stair panels, whose
+/// picture lies with RM11 and RM16): the faces were left out and the sky showed through the wall.
+pub fn drawn_texture_path(map_num: &str, material: &str) -> Option<PathBuf> {
+    resolve_texture_path(map_num, material).or_else(|| lent_texture(material))
+}
+
+/// The first map folder's picture, in name order, for a material; every map's pictures are listed once, at the first miss
+fn lent_texture(material: &str) -> Option<PathBuf> {
+    type Pictures = std::collections::HashMap<String, PathBuf>;
+    static PICTURES: crate::gamedata::ByChanges<Pictures> = crate::gamedata::ByChanges::new();
+    let pictures = PICTURES.get(|| {
+        let mut folders = crate::gamedata::list("data/map");
+        folders.sort_by_key(|f| f.to_string_lossy().to_lowercase());
+        let mut pictures = Pictures::new();
+        for file in folders.iter().filter_map(|f| f.file_name()).flat_map(|f| crate::gamedata::list(Path::new("data/map").join(f))) {
+            let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_lowercase()).filter(|n| n.ends_with(".rsb")) else { continue };
+            pictures.entry(name).or_insert(file);
+        }
+        pictures
+    });
+    let stem = material_stem(material)?.to_lowercase();
+    let own = || pictures.get(&format!("{stem}.rsb"));
+    let tga = pictures.get(&format!("tga{stem}.rsb"));
+    if is_tga(material) { tga } else { own().or(tga) }.cloned()
+}
+
+/// The colour a map material's picture is keyed on, by the same entry that lets bullets through it
+/// (`TextureProperties::of_material`)
+pub fn color_key_of(material: &str) -> Option<[u8; 3]> {
+    properties().of_material(material).and_then(|p| p.color_key)
+}
+
 /// The texels a level's face is drawn with, from its texture and the material's colour key.
 /// A palette picture's fourth bytes are no alpha (the files hold 0 in nearly every entry and
 /// flags such as 130, 191 and 255 in a few), so its colours are all solid and only the key is
@@ -107,7 +140,25 @@ pub fn model_texture(model: &crate::map::Model) -> Option<PathBuf> {
     }
     let main = uses.iter().max_by_key(|(m, n)| (**n, std::cmp::Reverse(**m))).map_or(0, |(m, _)| *m as usize);
     let material = &model.materials.materials.get(main).or(model.materials.materials.first())?.filename;
-    let stem = Path::new(material).file_stem()?.to_string_lossy().to_string();
+    let stem = material_stem(material)?;
     let dir = Path::new("data/texture");
     crate::util::find_file(dir, &stem, "rsb").or_else(|| crate::util::find_file(dir, &format!("TGA{stem}"), "rsb"))
+}
+
+/// A model's material's name alone: no folder of the machine it was made on (the launcher's is
+/// "3dsmax2.5\images\grenlaunch.bmp") and no extension
+fn material_stem(material: &str) -> Option<String> {
+    Some(Path::new(&material.replace('\\', "/")).file_stem()?.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_models_material_is_looked_for_by_its_name_without_its_folder() {
+        for (material, stem) in [("3dsmax2.5\\images\\tube.bmp", "tube"), ("spas12_000.tga", "spas12_000"), ("a/b.bmp", "b")] {
+            assert_eq!(material_stem(material).as_deref(), Some(stem));
+        }
+    }
 }

@@ -28,9 +28,9 @@ fn facing(face: &[V3]) -> Option<V3> {
 }
 
 /// Every opening of the level, in the file's order
-pub fn doorways(map: &crate::map::Map, doors: &[crate::door::Door]) -> Vec<Doorway> {
+pub fn doorways(map: &dyn crate::level::Level, doors: &[crate::door::Door]) -> Vec<Doorway> {
     let automatic: Vec<(Option<u32>, V3)> = doors.iter().filter(|d| d.auto).map(|d| (crate::map::object_room(&d.name), d.origin)).collect();
-    map.portals.portals.iter().filter_map(|p| {
+    map.portals().iter().filter_map(|p| {
         let face: Vec<V3> = p.coordinates.iter().map(|v| [v.x, v.y, v.z]).collect();
         let facing = facing(&face)?;
         let centre = [0, 1, 2].map(|k| face.iter().map(|c| c[k]).sum::<f32>() / face.len() as f32);

@@ -5,6 +5,14 @@
 
 use std::collections::HashMap;
 
+/// The setting `elite_night_dark` as it starts
+pub const DARK_DEFAULT: f32 = 0.4;
+
+/// Whether the level's sky (`mission::sky`) is a night's
+pub fn night_sky(sky: Option<&str>) -> bool {
+    sky.is_some_and(|model| model.to_ascii_lowercase().contains("night"))
+}
+
 /// How bright the light on a man is: the mean of his light's colour
 pub fn light_level(tint: [f32; 3]) -> f32 {
     tint.iter().sum::<f32>() / tint.len() as f32

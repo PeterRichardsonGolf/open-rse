@@ -6,14 +6,19 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::sim::squad::{Command, Squad};
+use crate::net::lan;
 use crate::net::link::{Addr, Link};
-use crate::net::proto::{LobbyCommand, RoundResults, Session, Setup, Snapshot, ToClient, ToServer, chat_text, player_name, round_results, split};
+use crate::net::proto::{LobbyCommand, PartyPlace, RoundResults, Session, Setup, Snapshot, ToClient, ToServer, chat_text, player_name, round_results, split};
 use crate::net::record::{Change, ServerRecorder, ServerRecording};
-use crate::net::round::{Outcome, Phase, RoundState, judge, teams};
+use crate::net::round::{Outcome, Pause, Phase, RoundState, judge, teams};
 use crate::sim::{Event, Input, Side, Sim, TICK};
+use crate::team_view::TeamView;
 
 type V3 = [f32; 3];
 
+/// How long one with no man left is told so, in seconds
+const LAST_WORD: f32 = 5.0;
 /// Snapshots are sent every this many ticks unless the server is told otherwise: 60 a second.
 /// With `client::VIEW_DELAY` this shows others 25 ms in the past, about as Quake Live does,
 /// and halves the peeker's advantage on the LAN against 30 a second (see `rrlab --tune`).
@@ -25,6 +30,9 @@ const REMEMBERED: usize = 128;
 
 /// A client that has said nothing for this long (seconds) is gone
 const TIMEOUT: f64 = 5.0;
+
+/// The same in a split screen, whose windows are all on this PC: one that is slow is not gone
+pub const COUCH_TIMEOUT: f64 = 30.0;
 
 /// How long (in ticks) events are kept for clients that have not confirmed them yet
 const EVENT_MEMORY: u32 = 180;
@@ -102,6 +110,8 @@ pub struct RoundRecord {
 struct Remote {
     addr: Addr,
     token: u32,
+    /// Who they came with
+    with: PartyPlace,
     slot: usize,
     /// Inputs that have arrived and are not used yet, by number
     queue: BTreeMap<u32, (Input, u32)>,
@@ -118,6 +128,8 @@ struct Remote {
     looked: u32,
     /// The number of the latest input used
     applied_seq: u32,
+    /// The number of an input skipped ahead of its turn, to be passed over when it comes
+    skip: Option<u32>,
     /// Events up to this number are known to have arrived
     event_ack: u32,
     /// Snapshots sent and not confirmed yet: the tick, and the last event in each
@@ -141,9 +153,19 @@ struct Remote {
     name: String,
     /// Done with the round's results
     continued: bool,
+    /// Told that no man is left for him
+    watches: bool,
 }
 
 impl Remote {
+    /// The player plays the man in `slot` from now. What he did as the last one moves nobody: the man looks where he looked
+    fn go_on(&mut self, slot: usize, sim: &Sim) {
+        let p = &sim.players[slot];
+        let still = Input { yaw: p.look.0, pitch: p.look.1, ..Input::default() };
+        (self.slot, self.joined, self.last_input) = (slot, p.joined, still);
+        self.queue.values_mut().for_each(|q| *q = (still, 0));
+    }
+
     /// The input for this tick
     fn take(&mut self) -> (Input, u32) {
         let Some(mut next) = self.next_seq else { return (self.last_input.held(), 0) };
@@ -154,6 +176,12 @@ impl Remote {
             let view = if r.last_view == 0 { 0 } else { r.last_view + 16 * r.starved };
             (if r.starved > HOLD { r.last_input.let_go() } else { r.last_input.held() }, view)
         };
+        if self.skip.is_some_and(|s| s <= next) {
+            if self.skip.take() == Some(next) {
+                self.queue.remove(&next);
+                next += 1;
+            }
+        }
         // Too far behind: drop the oldest and catch up
         while self.queue.len() > MAX_QUEUE {
             self.queue.pop_first();
@@ -164,14 +192,23 @@ impl Remote {
         self.looked += 1;
         if self.looked >= SETTLE {
             if self.low >= SPARE {
-                if let Some((skipped, _)) = self.queue.remove(&next) {
-                    next = self.queue.keys().next().copied().unwrap_or(next + 1);
-                    if let Some((input, _)) = self.queue.get_mut(&next) {
+                // The first that moves no door: a door step belongs to its own look, so it is never skipped or
+                // handed to another input
+                let spare = self.queue.range(next..).find(|(seq, (i, _))| i.door == 0 && self.queue.range(*seq + 1..).next().is_some()).map(|(&seq, _)| seq);
+                if let Some((seq, (skipped, _))) = spare.and_then(|s| self.queue.remove(&s).map(|i| (s, i))) {
+                    if seq == next {
+                        next = self.queue.keys().next().copied().unwrap_or(next + 1);
+                    } else {
+                        self.skip = Some(seq);
+                    }
+                    if let Some((_, (input, _))) = self.queue.range_mut(seq + 1..).next() {
                         input.use_key |= skipped.use_key;
                         input.reload |= skipped.reload;
                         input.gun |= skipped.gun;
                         input.grenade |= skipped.grenade;
                         input.firemode |= skipped.firemode;
+                        input.item |= skipped.item;
+                        input.detonate |= skipped.detonate;
                         input.toggle_culling |= skipped.toggle_culling;
                     }
                 }
@@ -217,9 +254,17 @@ pub struct Server {
     events: VecDeque<(u32, u32, Event)>,
     next_event: u32,
     snapshot_every: u32,
+    /// The game does not move until this many players have loaded (0: it does not wait)
+    waits_for: usize,
+    /// Why the game stands still, oldest first: each player's open menu and lost controller (par+: splitscreen)
+    pauses: Vec<Pause>,
     /// Whether a shot is judged against where the others were when the shooter saw them, and
     /// how far back at most (ticks)
     lag_compensation: bool,
+    /// What the game is said to be to a search of the local network, when it is said at all
+    listing: Option<lan::Listing>,
+    /// The mods this server's game reads, in order
+    mods: Vec<String>,
     max_rewind: f32,
     /// How many snapshots have been sent, and how many bytes they came to
     pub snapshots_sent: u64,
@@ -262,6 +307,15 @@ pub struct Server {
     recorded: Option<Session>,
     /// The last round's results, from its end until the lobby
     results: Option<RoundResults>,
+    /// A split-screen hunt (`set_couch`), and whether its players asked for another like it
+    couch: bool,
+    again: bool,
+    /// Why the game ends at this tick's end
+    ending: Option<&'static str>,
+    /// The AI's men of a game with seats, each team led by its player, whose places are the first `players`
+    /// (par+: splitscreen)
+    squad: Option<Squad>,
+    players: usize,
 }
 
 impl Server {
@@ -272,11 +326,97 @@ impl Server {
         let base_pair = setup.base_pairs.iter().position(|p| p.bases == setup.bases).unwrap_or(0) as u8;
         Server {
             sim, setup, build: build.to_string(), spawns, spawned: 0, remotes: Vec::new(), tick: 0, next_tick_at: None, events: VecDeque::new(), next_event: 1,
-            snapshot_every: SNAPSHOT_EVERY, lag_compensation: true, max_rewind: MAX_REWIND / TICK, snapshots_sent: 0, snapshot_bytes: 0, snapshots_split: 0, recorder: None,
+            snapshot_every: SNAPSHOT_EVERY, lag_compensation: true, waits_for: 0, pauses: Vec::new(), listing: None, mods: Vec::new(), max_rewind: MAX_REWIND / TICK, snapshots_sent: 0, snapshot_bytes: 0, snapshots_split: 0, recorder: None,
             round: RoundState::default(), until: None, time_limit: Some(ROUND_TIME), auto_countdown: false, seats: Vec::new(), records: Vec::new(), news: Vec::new(), chat: Vec::new(),
             host_key: None, hosted: false, host_came: false, began: None, host_wait: HOST_WAIT, ended: None, generation: 0, base_pair, recorded: None,
-            results: None,
+            results: None, couch: false, again: false, ending: None, squad: None, players: 0,
         }
+    }
+
+    /// A terrorist hunt for the players of one screen: anyone may pause it, it is over when no terrorist is left, and then
+    /// they see how they did until they ask for another or for no more (par+: splitscreen)
+    pub fn set_couch(&mut self) {
+        self.couch = true;
+    }
+
+    /// The AI plays the men of the seats past the first `players`, and `squad` has them in it already (`seats::raise`)
+    pub fn set_squad(&mut self, squad: Squad, players: usize) {
+        (self.squad, self.players) = (Some(squad), players);
+    }
+
+    /// The men the AI plays, and who leads them
+    pub fn squad(&self) -> Option<&Squad> {
+        self.squad.as_ref()
+    }
+
+    /// Whether the game ended because its players want another like it
+    pub fn again(&self) -> bool {
+        self.again
+    }
+
+    /// The split-screen commands. Whether it was done
+    fn couch_command(&mut self, i: usize, command: &LobbyCommand) -> bool {
+        let place = self.remotes[i].with.place;
+        let playing = self.round.phase == Phase::Open;
+        match command {
+            LobbyCommand::Pause if playing => self.hold(Pause::Menu(place)),
+            LobbyCommand::PadLost if playing => self.hold(Pause::PadLost(place)),
+            LobbyCommand::Resume => self.let_go(|p| p == Pause::Menu(place)),
+            LobbyCommand::PadBack => self.let_go(|p| p == Pause::PadLost(place)),
+            // The first answer counts
+            LobbyCommand::Again | LobbyCommand::EndHunt if self.ending.is_some() => return false,
+            LobbyCommand::Again => {
+                self.again = true;
+                self.ending = Some("another hunt");
+            }
+            LobbyCommand::EndHunt => self.ending = Some("the hunt was ended"),
+            _ => return false,
+        }
+        true
+    }
+
+    /// An order of the player in `slot` to the team he leads. Whether anyone took it
+    fn order(&mut self, slot: usize, order: Command, aim: Option<(f32, f32)>, tap: Option<crate::gesture::TapKind>) -> bool {
+        // Men change by a fall alone, and nobody watches another's team
+        let changes = matches!(order, Command::Next | Command::TeamNext | Command::TeamPrev | Command::Observe);
+        let down = self.sim.players[slot].respawn_at.is_some();
+        if changes || down || self.round.phase != Phase::Open || self.round.paused.is_some() || self.sim.opened.is_none() {
+            return false;
+        }
+        self.squad.as_mut().is_some_and(|squad| squad.command_by(&mut self.sim, slot, order, aim, tap) != "none")
+    }
+
+    /// The window of the player in `place` of a split screen has closed or crashed: he is not waited for
+    pub fn gone(&mut self, place: u8) {
+        if let Some(i) = self.remotes.iter().position(|r| self.couch && r.with.place == place) {
+            let r = self.remotes.remove(i);
+            self.drop_player(r.slot, r.with.place);
+        }
+    }
+
+    /// The game stands still for one more reason
+    fn hold(&mut self, why: Pause) {
+        if !self.pauses.contains(&why) {
+            self.pauses.push(why);
+        }
+        self.show_pause();
+    }
+
+    /// The reasons `ended` names are gone. The game goes on once none is left
+    fn let_go(&mut self, ended: impl Fn(Pause) -> bool) {
+        self.pauses.retain(|p| !ended(*p));
+        self.show_pause();
+    }
+
+    /// The reason everyone is told: a lost controller before an open menu, the oldest of each first
+    fn show_pause(&mut self) {
+        let why = self.pauses.iter().find(|p| matches!(p, Pause::PadLost(_))).or(self.pauses.first()).copied();
+        // Kept by the player's place, which stays his, and told by the man he plays now
+        let man = |place: u8| self.remotes.iter().find(|r| r.with.place == place).map_or(place, |r| r.slot as u8);
+        self.round.paused = why.map(|p| match p {
+            Pause::Menu(place) => Pause::Menu(man(place)),
+            Pause::PadLost(place) => Pause::PadLost(man(place)),
+        });
     }
 
     /// Whoever joins with `key` is the host, unless it is 0. With `hosted`, the game is theirs:
@@ -426,8 +566,41 @@ impl Server {
         self.max_rewind = seconds / TICK;
     }
 
+    /// The mods the game reads, which a player's must match
+    pub fn set_mods(&mut self, mods: Vec<String>) {
+        self.mods = mods;
+    }
+
+    /// Say what the game is to whoever on the local network asks (`net::lan`): a hosted game's server does
+    pub fn set_listing(&mut self, kind: lan::Kind, level: &str, places: usize) {
+        let id = crate::net::host::new_key();
+        self.listing = Some(lan::Listing { id, kind, level: level.to_string(), players: 0, places: places.min(u8::MAX as usize) as u8, build: self.build.clone(), ..Default::default() });
+    }
+
+    /// The answer to a search's question, for one on the local network
+    fn answer_search(&self, from: Addr, bytes: &[u8], link: &mut impl Link) {
+        let (Some(listing), Some(nonce)) = (&self.listing, lan::asked(bytes)) else { return };
+        if link.is_local(from) {
+            let players = self.players().min(u8::MAX as usize) as u8;
+            let host = self.remotes.iter().find(|r| r.host).map_or_else(String::new, |r| r.name.clone());
+            let now = lan::Listing { players, host, mods: self.mods.clone(), mod_count: self.mods.len().min(u8::MAX as usize) as u8, ..listing.clone() };
+            link.send(from, &lan::answer(nonce, &now));
+        }
+    }
+
     pub fn players(&self) -> usize {
         self.remotes.len()
+    }
+
+    /// Who the player of `slot` came with
+    pub fn place_of(&self, slot: usize) -> Option<PartyPlace> {
+        self.remotes.iter().find(|r| r.slot == slot).map(|r| r.with)
+    }
+
+    /// Hold the game still until this many players have loaded it and sent an input, or for as long as one may take to
+    /// load: the first ones in are not shot while the others still load (par+: splitscreen)
+    pub fn wait_for(&mut self, players: usize) {
+        self.waits_for = players;
     }
 
     /// Everything that has arrived is dealt with, and the game runs for as many ticks as `now`
@@ -438,8 +611,9 @@ impl Server {
         }
         self.began.get_or_insert(now);
         while let Some((from, bytes)) = link.recv() {
-            if let Ok(msg) = ToServer::decode(&bytes) {
-                self.receive(now, from, msg, link);
+            match ToServer::decode(&bytes) {
+                Ok(msg) => self.receive(now, from, msg, link),
+                Err(_) => self.answer_search(from, &bytes, link),
             }
         }
 
@@ -450,7 +624,7 @@ impl Server {
             *next = now;
         }
         let mut ran = 0;
-        while now >= self.next_tick_at.unwrap() && ran < MAX_CATCH_UP {
+        while now >= self.next_tick_at.unwrap() && ran < MAX_CATCH_UP && self.ended.is_none() {
             self.next_tick_at = Some(self.next_tick_at.unwrap() + TICK as f64);
             log.extend(self.step(now, link));
             ran += 1;
@@ -460,7 +634,7 @@ impl Server {
 
     fn receive(&mut self, now: f64, from: Addr, msg: ToServer, link: &mut impl Link) {
         match msg {
-            ToServer::Connect { token, build, side: wish, key, name } => {
+            ToServer::Connect { token, build, side: wish, key, name, with } => {
                 if let Some(r) = self.remotes.iter().find(|r| r.addr == from) {
                     // It did not hear us the first time
                     if r.token == token {
@@ -469,14 +643,33 @@ impl Server {
                     return;
                 }
                 if build != self.build {
-                    let reason = format!("this server runs build {}, and you have {build}", self.build);
+                    let reason = format!("{} {}, and you have {build}", lan::OTHER_BUILD, self.build);
                     link.send(from, &ToClient::Refuse { token, reason }.encode().0);
                     return;
                 }
+                // Two alone on their PCs may have picked the same number: the later gets one nobody has
+                let party_free = |party: u32| !self.remotes.iter().any(|r| r.with.party == party);
+                let with = if with == PartyPlace::alone(token) && !party_free(token) {
+                    PartyPlace::alone((0..).find(|&p| party_free(p)).unwrap_or(token))
+                } else {
+                    with
+                };
+                if self.remotes.iter().any(|r| r.with == with) {
+                    link.send(from, &ToClient::Refuse { token, reason: "that place is taken".to_string() }.encode().0);
+                    return;
+                }
+                if self.couch && self.sim.opened.is_some() {
+                    link.send(from, &ToClient::Refuse { token, reason: "the hunt has begun".to_string() }.encode().0);
+                    return;
+                }
                 // In a team game, their side and its base
-                let side = self.side_for(wish);
+                let side = self.side_for(wish, with);
                 let spawn = side.and_then(|s| self.sim.start_for(s)).unwrap_or(self.spawns[self.spawned % self.spawns.len()]);
-                let Some(slot) = self.sim.add_player(spawn) else {
+                // In a game with seats a player's place is his slot, so that every machine knows whose kit is whose
+                let seat = with.place as usize;
+                let given = if self.sim.seats.is_empty() { self.sim.add_player(spawn) } else { self.sim.seat_player(seat).then_some(seat) };
+                let spawn = self.sim.seats.get(seat).map_or(spawn, |s| s.at);
+                let Some(slot) = given else {
                     link.send(from, &ToClient::Refuse { token, reason: "the game is full".to_string() }.encode().0);
                     return;
                 };
@@ -505,9 +698,9 @@ impl Server {
                     self.say(format!("player {slot} is the host"));
                 }
                 self.remotes.push(Remote {
-                    addr: from, token, slot, queue: BTreeMap::new(), next_seq: None, last_input: Input { run: true, ..Input::default() }, starved: 0, last_view: 0, low: usize::MAX, looked: 0,
-                    applied_seq: 0, event_ack: self.next_event - 1, in_flight: VecDeque::new(), heard: now, accepted: now, acked: 0, sent: VecDeque::new(), round: 0,
-                    host, ready: false, lobby_seq: 0, joined: who.joined, name, continued: false,
+                    addr: from, token, with, slot, queue: BTreeMap::new(), next_seq: None, last_input: Input { run: true, ..Input::default() }, starved: 0, last_view: 0, low: usize::MAX, looked: 0,
+                    applied_seq: 0, skip: None, event_ack: self.next_event - 1, in_flight: VecDeque::new(), heard: now, accepted: now, acked: 0, sent: VecDeque::new(), round: 0,
+                    host, ready: false, lobby_seq: 0, joined: who.joined, name, continued: false, watches: false,
                 });
                 self.accept(link, from, token, slot);
             }
@@ -524,7 +717,7 @@ impl Server {
                 let refused = if took { "" } else { ", refused" };
                 self.say(format!("player {slot} asked for {command:?}{refused}"));
             }
-            ToServer::Input { token, ack_snapshot, first_seq, view, round, inputs } => {
+            ToServer::Input { token, ack_snapshot, first_seq, view, round, slot, inputs } => {
                 let Some(r) = self.remotes.iter_mut().find(|r| r.addr == from && r.token == token) else { return };
                 r.heard = now;
                 r.round = round;
@@ -537,7 +730,9 @@ impl Server {
                     let next = *r.next_seq.get_or_insert(seq);
                     // Old news, or nonsense from far in the future
                     if seq.wrapping_sub(next) < 1 << 16 {
-                        r.queue.insert(seq, (input.from_client(), view));
+                        // What he did before he knew that he plays another man moves nobody
+                        let theirs = slot as usize == r.slot;
+                        r.queue.insert(seq, if theirs { (input.from_client(), view) } else { (r.last_input.let_go(), 0) });
                     }
                 }
                 while r.in_flight.front().is_some_and(|&(tick, _)| tick <= ack_snapshot) {
@@ -548,7 +743,7 @@ impl Server {
             ToServer::Leave { token } => {
                 if let Some(i) = self.remotes.iter().position(|r| r.addr == from && r.token == token) {
                     let r = self.remotes.remove(i);
-                    self.drop_player(r.slot);
+                    self.drop_player(r.slot, r.with.place);
                 }
             }
         }
@@ -566,6 +761,8 @@ impl Server {
         }
         let debrief = self.round.phase == Phase::Debrief;
         match command {
+            LobbyCommand::Pause | LobbyCommand::Resume | LobbyCommand::PadLost | LobbyCommand::PadBack | LobbyCommand::Again | LobbyCommand::EndHunt => self.couch && self.couch_command(i, &command),
+            LobbyCommand::Order(order, aim, tap) => self.order(slot, order, aim, tap),
             // Not while a round is played: players use their voices then
             LobbyCommand::Say(_) if self.round.phase == Phase::Live => false,
             LobbyCommand::Say(text) => match chat_text(&text) {
@@ -627,16 +824,24 @@ impl Server {
     fn end(&mut self, why: &str, link: &mut impl Link) {
         for r in std::mem::take(&mut self.remotes) {
             link.send(r.addr, &ToClient::Goodbye { token: r.token, reason: why.to_string() }.encode().0);
-            self.drop_player(r.slot);
+            self.drop_player(r.slot, r.with.place);
         }
         self.ended = Some(why.to_string());
     }
 
     /// The side a player joining a team game goes on: the one they asked for, unless it has
-    /// more players than the other, and else the smaller, Blue if they are even
-    fn side_for(&self, wish: Option<Side>) -> Option<Side> {
+    /// more players than the other, and else the smaller, Blue if they are even. With others in the game, one whose party
+    /// is in already goes on its side; a party alone splits as its players ask (par+: splitscreen)
+    fn side_for(&self, wish: Option<Side>, with: PartyPlace) -> Option<Side> {
         if self.sim.bases.iter().any(Vec::is_empty) {
             return None;
+        }
+        if let Some(mate) = self.remotes.iter().find(|r| r.with.party == with.party) {
+            let alone = self.remotes.iter().all(|r| r.with.party == with.party);
+            let side = if alone { wish } else { self.sim.players[mate.slot].side };
+            if side.is_some() {
+                return side;
+            }
         }
         let on = |s: Side| self.sim.players.iter().filter(|p| p.active && p.side == Some(s)).count();
         match wish {
@@ -647,7 +852,14 @@ impl Server {
     }
 
     /// A player leaves. In a round they count as dead from now.
-    fn drop_player(&mut self, slot: usize) {
+    fn drop_player(&mut self, slot: usize, place: u8) {
+        // Whoever leaves takes his pause with him
+        self.let_go(|p| p.place() == place);
+        // The man he played stays, with his team
+        if let Some(squad) = self.squad.as_mut().filter(|s| s.led_by(slot).is_some()) {
+            squad.leave(&mut self.sim, slot);
+            return;
+        }
         self.sim.remove_player(slot);
         if let Some(rec) = self.recorder.as_mut() {
             rec.left(slot);
@@ -702,7 +914,14 @@ impl Server {
     /// The rounds move on, once a tick
     fn run_rounds(&mut self, link: &mut impl Link) {
         match self.round.phase {
-            Phase::Open => {}
+            Phase::Open => {
+                let up = self.sim.npcs.iter().filter(|n| n.terrorist && n.health.hp > 0.0).count();
+                if self.couch && self.waits_for == 0 && up == 0 {
+                    self.end_round(Outcome::HuntWon, "no terrorist is left".to_string());
+                } else if self.squad.is_some() && self.sim.opened.is_some() && self.sim.players.iter().all(|p| !p.active || p.respawn_at.is_some()) {
+                    self.end_round(Outcome::HuntLost, "every man is down".to_string());
+                }
+            }
             Phase::Lobby => {
                 if self.all_ready() {
                     self.begin_countdown(true);
@@ -731,7 +950,7 @@ impl Server {
                         let r = self.remotes.remove(i);
                         link.send(r.addr, &ToClient::Goodbye { token: r.token, reason: "you took too long to load the round".to_string() }.encode().0);
                         self.say(format!("player {} took too long to load and was dropped", r.slot));
-                        self.drop_player(r.slot);
+                        self.drop_player(r.slot, r.with.place);
                     }
                 }
                 if self.remotes.iter().all(|r| !seated(r, &self.seats) || r.round == number) {
@@ -757,9 +976,11 @@ impl Server {
             }
             Phase::Results => {
                 if self.timed_out() {
-                    self.set_phase(Phase::Debrief, Some(DEBRIEF_WAIT));
+                    // The players of one screen say themselves when they have seen enough
+                    self.set_phase(Phase::Debrief, (!self.couch).then_some(DEBRIEF_WAIT));
                 }
             }
+            Phase::Debrief if self.couch => {}
             Phase::Debrief => {
                 // Waiting for those who played the round and are still here
                 let waited = |r: &Remote| self.sim.round.iter().any(|p| !p.left && p.who.slot == r.slot && p.who.joined == r.joined);
@@ -777,6 +998,8 @@ impl Server {
         self.round.number += 1;
         let seed = self.setup.seed ^ (self.round.number as u64).wrapping_mul(0x9e3779b97f4a7c15);
         self.sim.new_round(seed);
+        // A client not yet told of the last round's cracks and broken panes must not lay them on this one's
+        self.events.retain(|(.., e)| !matches!(e, Event::Glass { .. } | Event::Crack { .. }));
         if let Some(rec) = self.recorder.as_mut() {
             rec.changed(Change::Round { seed });
         }
@@ -818,6 +1041,8 @@ impl Server {
             Outcome::Survived(p) => format!("player {p} wins"),
             Outcome::Draw => "everybody lost".to_string(),
             Outcome::CalledOff => "it is called off".to_string(),
+            Outcome::HuntWon => "the hunt is won".to_string(),
+            Outcome::HuntLost => "the hunt is lost".to_string(),
         };
         self.say(format!("round {}: {verdict}, since {why}", self.round.number));
         self.records.push(RoundRecord { number: self.round.number, outcome, why, seats: self.seats.clone() });
@@ -838,11 +1063,56 @@ impl Server {
     }
 
     fn accept(&self, link: &mut impl Link, to: Addr, token: u32, slot: usize) {
-        let msg = ToClient::Accept { token, slot: slot as u8, tick: self.tick, setup: self.setup.clone() };
+        let msg = ToClient::Accept { token, slot: slot as u8, tick: self.tick, setup: self.setup.clone(), mods: self.mods.clone() };
         // A level with many pairs of bases can make it too big for one datagram
         for d in split(ACCEPT_PARTS, msg.encode().0) {
             link.send(to, &d);
         }
+    }
+
+    /// Each player leads his team as the game begins, and the AI plays the man of one who never came
+    fn lead_teams(&mut self) {
+        let Some(squad) = self.squad.as_mut() else { return };
+        for slot in 0..self.players {
+            let Some(team) = self.sim.seats.get(slot).map(|s| s.team) else { continue };
+            if self.remotes.iter().any(|r| r.slot == slot) {
+                squad.lead(&mut self.sim, team, slot);
+            } else if self.sim.seat_player(slot) {
+                squad.join_ahead(&self.sim, team, slot);
+            }
+        }
+    }
+
+    /// What a tick does to the men and the world: with men of the AI they think first, and a player who is down may go on as one of them
+    fn play(&mut self, inputs: &[Input]) -> Vec<Event> {
+        let Some(squad) = self.squad.as_mut() else { return self.sim.tick_seats(inputs, TICK) };
+        let theirs: Vec<(usize, Input)> = self.remotes.iter().filter_map(|r| Some((r.slot, *inputs.get(r.slot)?))).collect();
+        let mut events = squad.tick_led(&mut self.sim, &theirs);
+        for slot in std::mem::take(&mut self.sim.asked_on) {
+            let Some(r) = self.remotes.iter_mut().find(|r| r.slot == slot) else { continue };
+            if let Some(to) = squad.go_on(&mut self.sim, slot) {
+                r.go_on(to, &self.sim);
+                self.sim.reset_zoom(to);
+            }
+        }
+        for (to, said) in squad.take_told(self.sim.time) {
+            events.push(Event::Radio { to, said, sex: squad.sex_of(said.speaker), pitch: squad.pitch_of(said.speaker) });
+        }
+        for r in &mut self.remotes {
+            let p = &self.sim.players[r.slot];
+            if p.respawn_at.is_some() && self.sim.may_leave(r.slot) && p.message.1 <= self.sim.time {
+                match squad.goes_on_as(&self.sim, r.slot) {
+                    Some(name) => self.sim.announce(r.slot, &format!("PRESS USE TO GO ON AS {}", name.to_uppercase()), 1.0),
+                    // Said once: from then on he watches the others
+                    None if !r.watches => {
+                        r.watches = true;
+                        self.sim.announce(r.slot, "NO ONE IS LEFT TO GO ON AS", LAST_WORD);
+                    }
+                    None => {}
+                }
+            }
+        }
+        events
     }
 
     /// One tick of the game
@@ -856,9 +1126,25 @@ impl Server {
                 rewind[r.slot] = (self.tick as f32 - view as f32 / 16.0).clamp(0.0, self.max_rewind);
             }
         }
+        let loaded = self.remotes.iter().filter(|r| r.next_seq.is_some()).count();
+        // One of a split screen who is here and still loads is waited for: he is let go of after his own time
+        let loading = self.couch && loaded < self.remotes.len();
+        if self.waits_for > 0 && (loaded >= self.waits_for || !loading && self.began.is_some_and(|t| now - t > LOAD_TIMEOUT as f64)) {
+            self.say(format!("the game goes on with {loaded} of the {} players waited for", self.waits_for));
+            self.waits_for = 0;
+        }
+        // What the players do counts from the moment they can do it
+        if self.couch && self.waits_for == 0 && self.sim.opened.is_none() {
+            self.lead_teams();
+            self.sim.count_alone();
+            if let Some(rec) = self.recorder.as_mut() {
+                rec.changed(Change::CountedAlone);
+            }
+        }
+        let still = self.waits_for > 0 || self.round.paused.is_some();
         self.sim.rewind = rewind.clone();
         let fired_before = self.sim.fired.as_ref().map_or(0, Vec::len);
-        let mut events = self.sim.tick(&inputs, TICK);
+        let mut events = if still { Vec::new() } else { self.play(&inputs) };
         events.append(&mut self.chat);
         if let Some(fired) = self.sim.fired.as_mut() {
             for f in &mut fired[fired_before..] {
@@ -867,7 +1153,8 @@ impl Server {
             }
         }
         self.tick += 1;
-        if let Some(rec) = self.recorder.as_mut() {
+        // A recording holds what was played, not the wait before it
+        if let Some(rec) = self.recorder.as_mut().filter(|_| !still) {
             rec.ticked(&inputs, &rewind, &self.sim);
         }
         for e in &events {
@@ -881,13 +1168,16 @@ impl Server {
         // Anyone who has gone quiet is gone
         let gone: Vec<usize> = self.remotes.iter().enumerate().filter(|(_, r)| {
             if r.next_seq.is_none() { now - r.accepted > LOAD_TIMEOUT as f64 }
-            else { now - r.heard > TIMEOUT }
+            else { now - r.heard > if self.couch { COUCH_TIMEOUT } else { TIMEOUT } }
         }).map(|(i, _)| i).collect();
         for i in gone.into_iter().rev() {
             let r = self.remotes.remove(i);
-            self.drop_player(r.slot);
+            self.drop_player(r.slot, r.with.place);
         }
         self.run_rounds(link);
+        if let Some(why) = self.ending {
+            self.end(why, link);
+        }
         // A hosted game is over when its host has gone, or never came
         if self.hosted && self.ended.is_none() {
             if self.host_came && !self.remotes.iter().any(|r| r.host) {
@@ -917,6 +1207,7 @@ impl Server {
         snap.session = self.session();
         snap.lobby_ack = r.lobby_seq;
         snap.results = self.results.clone();
+        snap.team = self.squad.as_ref().filter(|s| s.led_by(r.slot).is_some()).map(|s| TeamView::of(&self.sim, s, r.slot));
         for p in &mut snap.players {
             p.ready = self.remotes.iter().any(|q| q.slot == p.slot as usize && q.ready);
             p.continued = self.remotes.iter().any(|q| q.slot == p.slot as usize && q.continued);
@@ -926,7 +1217,7 @@ impl Server {
         // The living in a round do not hear the dead
         let deaf = self.in_round() && self.sim.players[r.slot].respawn_at.is_none();
         snap.events = self.events.iter()
-            .filter(|(_, id, e)| *id > r.event_ack && !(deaf && matches!(e, Event::Chat { dead: true, .. })))
+            .filter(|(_, id, e)| *id > r.event_ack && !(deaf && matches!(e, Event::Chat { dead: true, .. })) && !matches!(e, Event::Radio { to, .. } if *to != r.slot))
             .map(|(_, id, e)| (*id, e.clone()))
             .collect();
         let ids: Vec<u32> = snap.events.iter().map(|(id, _)| *id).collect();
@@ -954,5 +1245,48 @@ impl Server {
                 r.in_flight.pop_front();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod catch_up_tests {
+    use super::*;
+
+    /// A client whose inputs 1 on wait, steadily ahead, so that one is skipped at this tick
+    fn ahead(inputs: &[Input]) -> Remote {
+        Remote {
+            addr: 1, token: 0, with: PartyPlace::alone(0), slot: 0,
+            queue: inputs.iter().enumerate().map(|(n, &i)| (n as u32 + 1, (i, 0))).collect(),
+            next_seq: Some(1), last_input: Input::default(), starved: 0, last_view: 0, low: SPARE, looked: SETTLE - 1,
+            applied_seq: 0, skip: None, event_ack: 0, in_flight: VecDeque::new(), heard: 0.0, accepted: 0.0, acked: 0, sent: VecDeque::new(),
+            round: 0, host: false, ready: false, lobby_seq: 0, joined: 0, name: String::new(), continued: false, watches: false,
+        }
+    }
+
+    /// An input that carries a door step is not the one skipped: it is used with its own look, and a later one goes
+    #[test]
+    fn an_input_with_a_door_step_is_not_the_one_skipped() {
+        let at = |yaw: u16, door: i8, reload: bool| Input { yaw, door, reload, ..Input::default() };
+        let mut r = ahead(&[at(10, 10, false), at(20, 0, true), at(30, 0, false), at(40, 0, false)]);
+        let used: Vec<(u16, i8, bool)> = (0..3).map(|_| {
+            let (i, _) = r.take();
+            (i.yaw, i.door, i.reload)
+        }).collect();
+        assert_eq!(used, [(10, 10, false), (30, 0, true), (40, 0, false)]);
+        assert_eq!(r.applied_seq, 4);
+    }
+
+    #[test]
+    fn a_new_round_sends_no_glass_of_the_last() {
+        let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        let mut server = Server::new(sim, crate::net::lab::demo_setup(), "test", vec![[0.0; 3]]);
+        let glass = Event::Glass { pane: 0, at: [0.0; 3], dir: [0.0, 0.0, 1.0], seed: 1, by: crate::glass::Strike::Bullet, damage: 4 };
+        let crack = Event::Crack { pane: 0, at: [0.0; 3], dir: [0.0, 0.0, 1.0], by: crate::glass::Strike::Bullet };
+        for (id, e) in [glass, crack, Event::Log("kept".into())].into_iter().enumerate() {
+            server.events.push_back((0, id as u32 + 1, e));
+        }
+        server.begin_round();
+        assert!(!server.events.iter().any(|(.., e)| matches!(e, Event::Glass { .. } | Event::Crack { .. })));
+        assert!(server.events.iter().any(|(.., e)| *e == Event::Log("kept".into())));
     }
 }

@@ -22,6 +22,8 @@ pub const TEAM_RANK_BASE: u32 = 295;
 pub const RAINBOW_RANK_BASE: u32 = 1;
 /// The rank of the man the player plays
 pub const PLAYER_RANK: u32 = 0;
+/// How wide the body of a man woken after the start is from its middle
+pub const WOKEN_RADIUS: f32 = 35.0;
 /// How tall every man's body is as other men meet it, standing or crouched
 pub const BODY_HEIGHT: f32 = 158.0;
 /// How many of the men his move ran into a man keeps in his list
@@ -29,6 +31,10 @@ pub const BUMP_CAP: usize = 4;
 /// The two stuck checks of a man who means to move: a small one (radius, seconds) and a wide one
 pub const STUCK_NEAR: (f32, f32) = (2.5, 1.5);
 pub const STUCK_WIDE: (f32, f32) = (17.5, 3.0);
+
+/// par+: rainbow_ai
+/// The longest a man is held back from passing one who fires, as a multiple of the usual stuck time
+const HELD_AT_MOST: f32 = 2.0;
 
 /// A man's body: where his feet are, how wide and how tall it is
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -248,20 +254,30 @@ pub struct Man {
     pub pending: Option<bool>,
     /// His step aside has run out or been refused: it is popped at his turn, after the bumps of those before him
     pub yield_over: bool,
+    /// When he gave up, for his place at the end of his team (`Sim::stock_ai_rest`)
+    pub gave_up: Option<f32>,
 }
 
 impl Default for Man {
     fn default() -> Man {
-        Man { collides: true, bumped: Vec::new(), off: None, yielding: None, anchors: [Anchor::default(); 2], rank: TEAM_RANK_BASE, meant_last: false, facing: None, stepped: false, on_ladder: false, pending: None, yield_over: false }
+        Man { collides: true, bumped: Vec::new(), off: None, yielding: None, anchors: [Anchor::default(); 2], rank: TEAM_RANK_BASE, meant_last: false, facing: None, stepped: false, on_ladder: false, pending: None, yield_over: false, gave_up: None }
     }
 }
 
 impl Man {
     /// One tick of a man the AI plays who meant to move: whether either stuck check ran out (both are set again)
     pub fn stuck_step(&mut self, me: V3, dt: f32) -> bool {
+        self.stuck_step_held(me, dt, false)
+    }
+
+    /// par+: rainbow_ai
+    /// `stuck_step` for a man who may be `held` back from passing: held, a check that has run out is not set again,
+    /// and he passes all the same once one has run `HELD_AT_MOST` times its usual time
+    pub fn stuck_step_held(&mut self, me: V3, dt: f32, held: bool) -> bool {
         let near = self.anchors[0].step(me, dt, STUCK_NEAR);
         let wide = self.anchors[1].step(me, dt, STUCK_WIDE);
-        if near || wide {
+        let long = self.anchors[0].for_secs >= STUCK_NEAR.1 * HELD_AT_MOST || self.anchors[1].for_secs >= STUCK_WIDE.1 * HELD_AT_MOST;
+        if (near || wide) && (!held || long) {
             self.anchors[0].for_secs = 0.0;
             self.anchors[1].for_secs = 0.0;
             return true;

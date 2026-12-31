@@ -6,7 +6,7 @@
 
 use crate::mission::Difficulty;
 use crate::shell::assets::Assets;
-use crate::shell::debrief::{after_first_word, briefing_keys, objective_texts};
+use crate::shell::debrief::{briefing_keys, objective_texts, shown_name};
 use crate::shell::tables::Tables;
 use crate::shell::Draw;
 use crate::strip::Measure;
@@ -122,12 +122,12 @@ pub fn wrap(m: &dyn Measure, font: &str, text: &str, width: f32) -> Vec<String> 
 
 /// What the mission's files give the screen. `mission` is the mission file's name as the game is
 /// started with it (`cl09_tht`); without one, or one with no briefing, the rows stay blank.
-pub fn facts(assets: &Assets, tables: &Tables, mission: Option<&str>, difficulty: Difficulty) -> Facts {
+pub fn facts(assets: &Assets, tables: &Tables, mission: Option<&str>, difficulty: Difficulty, course: bool) -> Facts {
     let Some(mission) = mission.filter(|m| !m.is_empty()) else { return Facts::default() };
     let record = briefing_keys(assets, mission).map(|[name, location, date, time]| Record {
         // The operation is the briefing's name without its first word ("Generic Terrorist Hunt"
-        // is "TERRORIST HUNT"); every value is in capitals
-        operation: after_first_word(&tables.text(&name)).to_uppercase(),
+        // is "TERRORIST HUNT"), a training course's the whole name; every value is in capitals
+        operation: shown_name(&tables.text(&name), course).to_uppercase(),
         location: tables.text(&location).to_uppercase(),
         date: tables.text(&date).to_uppercase(),
         time: tables.text(&time).to_uppercase(),
@@ -166,6 +166,16 @@ pub fn draws(f: &Facts, tables: &Tables, assets: &Assets, frame: u32) -> Vec<Dra
     out
 }
 
+/// Where the line that a map is being made is centred, in grid units: under the panel
+pub const PREPARING_AT: [f32; 2] = [320.0, 440.0];
+
+/// The line a map's first making adds to the screen, `percent` of it done
+pub fn preparing_line(assets: &Assets, tables: &Tables, percent: u8) -> Draw {
+    let text = format!("Preparing the map, first time only: {percent}%");
+    let [x, y] = centred_on(assets, OBJECTIVES_FONT, &text, PREPARING_AT);
+    Draw::Text { font: OBJECTIVES_FONT.to_string(), gap: None, text, x, y, colour: tables.colour(Some(TEXT_COLOUR)) }
+}
+
 /// Where a line of text goes to be centred on a point, in whole units
 fn centred_on(m: &dyn Measure, font: &str, text: &str, centre: [f32; 2]) -> [f32; 2] {
     [(centre[0] - (m.width(font, text) / 2.0).floor()).round(), (centre[1] - (m.height(font) / 2.0).floor()).round()]
@@ -186,7 +196,9 @@ pub const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(30)
 
 /// Where a hand-off's marker file goes: one per shell process
 pub fn handoff_file(pid: u32) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("rr-loading-{pid}"))
+    let dir = crate::portable::temp_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("rr-loading-{pid}"))
 }
 
 /// Whether the shell's window is done: the game's is up (its marker file is there), the game has
@@ -221,6 +233,15 @@ mod tests {
         let two = vec!["Rescue the hostages".to_string(), "Disarm the bomb".to_string()];
         assert_eq!(numbered(&two), ["1. Rescue the hostages", "2. Disarm the bomb"]);
         assert!(numbered(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_first_making_of_a_map_is_told_in_one_line_centred_under_the_panel() {
+        let (assets, tables, _dir) = empty();
+        let Draw::Text { font, text, x, y, .. } = preparing_line(&assets, &tables, 40) else { panic!("a line of text") };
+        assert_eq!((font.as_str(), text.as_str()), (OBJECTIVES_FONT, "Preparing the map, first time only: 40%"));
+        assert!((x + assets.width(OBJECTIVES_FONT, &text) / 2.0 - PREPARING_AT[0]).abs() <= 1.0);
+        assert!((y + assets.height(OBJECTIVES_FONT) / 2.0 - PREPARING_AT[1]).abs() <= 1.0);
     }
 
     #[test]
@@ -297,8 +318,8 @@ mod tests {
         assert_eq!(d.len(), 1 + 5 + 1);
         assert_eq!(texts(&d).len(), 5);
         // And a mission named but with no briefing file has none either
-        assert_eq!(facts(&assets, &tables, Some("nothing_here"), Difficulty::Medium), Facts::default());
-        assert_eq!(facts(&assets, &tables, None, Difficulty::Medium), Facts::default());
+        assert_eq!(facts(&assets, &tables, Some("nothing_here"), Difficulty::Medium, false), Facts::default());
+        assert_eq!(facts(&assets, &tables, None, Difficulty::Medium, false), Facts::default());
     }
 
     #[test]
@@ -315,11 +336,14 @@ mod tests {
         let dp = DataPath::plain(dir.path());
         let tables = Tables::load(&dp);
         let assets = Assets::new(dp);
-        let hunt = facts(&assets, &tables, Some("x_tht"), Difficulty::Medium).record.unwrap();
+        let hunt = facts(&assets, &tables, Some("x_tht"), Difficulty::Medium, false).record.unwrap();
         // A hunt's operation is its briefing name without the first word, and every value is in capitals
         assert_eq!(hunt.values(), ["TERRORIST HUNT", "BRUSSELS, BELGIUM", "09.13.00", "1500"]);
-        let campaign = facts(&assets, &tables, Some("x"), Difficulty::Medium).record.unwrap();
+        let campaign = facts(&assets, &tables, Some("x"), Difficulty::Medium, false).record.unwrap();
         assert_eq!(campaign.operation, "STEEL WIND");
+        // A training course's name is shown whole
+        let course = facts(&assets, &tables, Some("x"), Difficulty::Medium, true).record.unwrap();
+        assert_eq!(course.operation, "M01 STEEL WIND");
     }
 
     #[test]

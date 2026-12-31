@@ -8,9 +8,11 @@
 //! other objects are not drawn by the original's map, so their lists stay empty.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use crate::map::{Map, Object, Room};
+use crate::level::Level;
+use crate::map::{Object, Room};
+#[cfg(test)]
+use crate::map::Map;
 use crate::sht::Sht;
 
 type V3 = [f32; 3];
@@ -37,15 +39,14 @@ pub struct Wire {
 
 /// The walls of a level as the map draws them: the lines of the `.sht` beside its `.map` when
 /// there is one the game reads (its version), else those made from its geometry
-pub fn walls_of_level(map: &Map, map_path: &Path) -> Vec<Wire> {
-    match crate::sht::read(map_path, map.portals.portals.len()) {
-        Ok(sht) => baked(&sht),
+pub fn walls_of_level(level: &dyn Level) -> Vec<Wire> {
+    match level.graph() {
+        Ok(Some(sht)) => baked(&sht),
+        Ok(None) => wire(level),
+        // A file that is there but does not read is said, so it is not taken for none
         Err(e) => {
-            // A file that is there but does not read is said, so it is not taken for none
-            if crate::sht::beside(map_path).is_some() {
-                eprintln!("map: the walls are made from the level's geometry: {e:#}");
-            }
-            wire(map)
+            eprintln!("map: the walls are made from the level's geometry: {e:#}");
+            wire(level)
         }
     }
 }
@@ -84,6 +85,8 @@ pub struct FloorPlan {
     pub doors: Vec<(Segment, bool)>,
     /// The stair and ladder icons the level's `.sht` puts on this floor
     pub icons: Vec<crate::sht::Icon>,
+    /// Those of `tris` that no box of a level holds (`floors_beyond_boxes`): a click takes one only where it meets no other
+    pub beyond: Vec<[V3; 3]>,
 }
 
 /// A room by its name (the number the planning levels list) and its floors, in the file's order
@@ -96,19 +99,19 @@ pub struct RoomPlan {
 /// Every room's floors for the planning map: the outline of each from the level's `.sht` when
 /// the game reads one (else made from the geometry as `wire` does), the faces from the room's
 /// geometry, each to the levels `floors_by_level` gives them
-pub fn room_plans(map: &Map, map_path: &Path) -> Vec<RoomPlan> {
-    room_plans_with_locks(map, map_path, &[])
+pub fn room_plans(level: &dyn Level) -> Vec<RoomPlan> {
+    room_plans_with_locks(level, &[])
 }
 
 /// Like `room_plans`, also colouring doorways red for doors named in `extra_locked` (from the
 /// mission file's `DoorStates` block)
-pub fn room_plans_with_locks(map: &Map, map_path: &Path, extra_locked: &[String]) -> Vec<RoomPlan> {
-    let sht = crate::sht::read(map_path, map.portals.portals.len()).ok();
-    let locked = locked_doorway_indices_with(map, extra_locked);
+pub fn room_plans_with_locks(level: &dyn Level, extra_locked: &[String]) -> Vec<RoomPlan> {
+    let sht = level.graph().ok().flatten();
+    let locked = locked_doorway_indices_with(level, extra_locked);
     let key = |n: f32| (n * 1000.0).round() as i64;
     let mut out = Vec::new();
-    for room in &map.rooms.rooms {
-        let object = map.geometries.objects.iter().find(|o| o.name == room.section_name);
+    for room in &level.rooms().rooms {
+        let object = level.drawn().objects.iter().find(|o| o.name == room.section_name);
         let mut floors: Vec<FloorPlan> = Vec::new();
         let slot = |floors: &mut Vec<FloorPlan>, n: f32, height: f32| -> usize {
             floors.iter().position(|f| key(f.level) == key(n)).unwrap_or_else(|| {
@@ -117,13 +120,18 @@ pub fn room_plans_with_locks(map: &Map, map_path: &Path, extra_locked: &[String]
             })
         };
         let height_of = |n: f32| room.floors.iter().find(|(l, _)| key(*l) == key(n)).map(|(_, h)| *h)
-            .or_else(|| map.planning_levels.levels.iter().find(|l| key(l.level_number) == key(n)).map(|l| l.floor_height)).unwrap_or(0.0);
+            .or_else(|| level.planning_levels().levels.iter().find(|l| key(l.level_number) == key(n)).map(|l| l.floor_height)).unwrap_or(0.0);
         if let Some(object) = object {
             let wall_faces = walls(object);
-            for (k, level_tris) in floors_by_level(room, &self::floors(object)).iter().enumerate() {
+            let tagged = floors_tagged(object);
+            let all: Vec<Tri> = tagged.iter().map(|f| f.1).collect();
+            let walked = sht.as_ref().and_then(|s| s.rooms.iter().find(|r| r.name == room.section_name)).map(walked_faces).unwrap_or_default();
+            let beyond = floors_beyond_boxes(room, &tagged, &walked);
+            for (k, level_tris) in floors_by_level(room, &all).iter().enumerate() {
                 for &n in &room.sherman_levels[k].floors {
                     let i = slot(&mut floors, n, height_of(n));
-                    floors[i].tris.extend(level_tris.iter().map(|t| t.0));
+                    floors[i].tris.extend(level_tris.iter().chain(&beyond[k]).map(|t| t.0));
+                    floors[i].beyond.extend(beyond[k].iter().map(|t| t.0));
                     if sht.is_none() {
                         floors[i].walls.extend(cut(&wall_faces, level_tris));
                     }
@@ -162,7 +170,7 @@ pub fn room_plans_with_locks(map: &Map, map_path: &Path, extra_locked: &[String]
                     })
                     .map(|k| &sht.links[k])
                     .filter(|l| l.kind == 0)
-                    .map(|l| (l.line, link_portal_index(map, &l.name).is_some_and(|idx| locked.contains(&idx))))
+                    .map(|l| (l.line, link_portal_index(level, &l.name).is_some_and(|idx| locked.contains(&idx))))
                     .collect();
             }
         }
@@ -182,8 +190,8 @@ pub fn parse_link_portal(name: &str) -> (Option<usize>, &str) {
 }
 
 /// Match a `.sht` link name to its `.map` portal index by the leading number, checking the portal's name
-pub fn link_portal_index(map: &Map, link_name: &str) -> Option<usize> {
-    link_portal_index_in(&map.portals.portals, link_name)
+pub fn link_portal_index(level: &dyn Level, link_name: &str) -> Option<usize> {
+    link_portal_index_in(level.portals(), link_name)
 }
 
 /// Match a `.sht` link name against a portal slice by its leading number and portal name
@@ -198,28 +206,25 @@ pub fn link_portal_index_in(portals: &[crate::map::Portal], link_name: &str) -> 
 /// its name; its doors are those of its two rooms whose start position is within 10 of the
 /// portal's face (the nearest point of the face: the point straight across when that lies on it,
 /// else the nearest point of its edges); a door is locked when its record's flags have 0x8
-pub fn locked_doorways(map: &Map) -> std::collections::HashSet<String> {
-    locked_doorways_with(map, &[])
+pub fn locked_doorways(level: &dyn Level) -> std::collections::HashSet<String> {
+    locked_doorways_with(level, &[])
 }
 
 /// Like `locked_doorways`, also treating doors whose name appears in `extra_locked` as locked
-pub fn locked_doorways_with(map: &Map, extra_locked: &[String]) -> std::collections::HashSet<String> {
-    locked_doorway_indices_with(map, extra_locked).into_iter()
-        .map(|idx| map.portals.portals[idx].name.to_ascii_lowercase())
+pub fn locked_doorways_with(level: &dyn Level, extra_locked: &[String]) -> std::collections::HashSet<String> {
+    locked_doorway_indices_with(level, extra_locked).into_iter()
+        .map(|idx| level.portals()[idx].name.to_ascii_lowercase())
         .collect()
 }
 
 /// Indices in `map.portals.portals` of doorways that hold a locked door (or one named in `extra_locked`)
-pub fn locked_doorway_indices_with(map: &Map, extra_locked: &[String]) -> std::collections::HashSet<usize> {
-    use crate::map::DynamicObjectKind;
-    let locked: Vec<(Option<u32>, V3)> = map.dynamic_objects.dynamic_objects.iter().filter_map(|d| match &d.kind {
-        DynamicObjectKind::RepeatableTouchplate { common, .. }
-            if common.unknown1 & crate::door::LOCKED_FLAG != 0 || extra_locked.iter().any(|n| n.eq_ignore_ascii_case(&d.section_name)) =>
-            Some((crate::map::object_room(&d.section_name), [d.tm.position.x, d.tm.position.y, d.tm.position.z])),
-        _ => None,
-    }).collect();
+pub fn locked_doorway_indices_with(level: &dyn Level, extra_locked: &[String]) -> std::collections::HashSet<usize> {
+    let locked: Vec<(Option<u32>, V3)> = level.door_places().into_iter()
+        .filter(|d| d.locked || extra_locked.iter().any(|n| n.eq_ignore_ascii_case(d.name)))
+        .map(|d| (d.room, d.at))
+        .collect();
     let mut out = std::collections::HashSet::new();
-    for (idx, p) in map.portals.portals.iter().enumerate() {
+    for (idx, p) in level.portals().iter().enumerate() {
         if !p.name.to_ascii_lowercase().contains('d') {
             continue;
         }
@@ -302,15 +307,15 @@ pub type Tri = ([V3; 3], V3);
 
 /// One outline per planning level the rooms' levels name, lowest number first, made from the
 /// level's geometry
-pub fn wire(map: &Map) -> Vec<Wire> {
+pub fn wire(of: &dyn Level) -> Vec<Wire> {
     let mut levels: BTreeMap<i64, Wire> = BTreeMap::new();
     let key = |n: f32| (n * 1000.0).round() as i64;
     let level = |n: f32| Wire { level: n, rebuilt: true, ..Wire::default() };
-    for l in &map.planning_levels.levels {
+    for l in &of.planning_levels().levels {
         levels.entry(key(l.level_number)).or_insert_with(|| level(l.level_number));
     }
-    for room in &map.rooms.rooms {
-        let Some(object) = map.geometries.objects.iter().find(|o| o.name == room.section_name) else { continue };
+    for room in &of.rooms().rooms {
+        let Some(object) = of.drawn().objects.iter().find(|o| o.name == room.section_name) else { continue };
         let walls = walls(object);
         for (k, floors) in floors_by_level(room, &floors(object)).iter().enumerate() {
             let cuts = cut(&walls, floors);
@@ -328,6 +333,8 @@ struct Face {
     corners: [V3; 3],
     normal: V3,
     flags: u32,
+    /// Its place in the object's `tags`, which the level file's floors name it by
+    tag: u16,
 }
 
 /// The faces of the room's collision groups, group by group, furniture left out
@@ -347,7 +354,7 @@ fn faces(object: &Object) -> Vec<Face> {
             };
             let Some(tri) = corners else { continue };
             let Some(n) = normal.and_then(unit).or_else(|| unit(cross(sub(tri[1], tri[0]), sub(tri[2], tri[0])))) else { continue };
-            out.push(Face { corners: tri, normal: n, flags: group.flags });
+            out.push(Face { corners: tri, normal: n, flags: group.flags, tag: i });
         }
     }
     out
@@ -362,6 +369,11 @@ pub fn walls(object: &Object) -> Vec<Tri> {
 /// room has walking-surface groups, only theirs and the all-floor groups'; else the all-floor
 /// groups' and those of plain groups lying near the room's lowest point.
 pub fn floors(object: &Object) -> Vec<Tri> {
+    floors_tagged(object).into_iter().map(|f| f.1).collect()
+}
+
+/// `floors`, each with its place in the object's `tags`
+fn floors_tagged(object: &Object) -> Vec<(u16, Tri)> {
     let walked = object.collision_groups.iter().any(|g| !g.name.starts_with(FURNITURE) && g.flags & WALKED != 0);
     let vertices = if object.vertices.is_empty() { &object.collisions.vertices } else { &object.vertices };
     let bottom = vertices.iter().map(|v| v.y).fold(f32::MAX, f32::min);
@@ -375,12 +387,12 @@ pub fn floors(object: &Object) -> Vec<Tri> {
         } else {
             f.flags & ALL_FLOOR != 0 || f.corners.iter().all(|p| p[1] <= bottom + NEAR_THE_BOTTOM)
         }
-    }).map(|f| (f.corners, f.normal)).collect()
+    }).map(|f| (f.tag, (f.corners, f.normal))).collect()
 }
 
 /// The floors of each of the room's levels: all of them for a room of one level, else each to the
 /// first level (in the file's order) that holds all three of its corners, in any of its boxes; a
-/// floor no level holds is dropped
+/// floor no level holds is not among them (`floors_beyond_boxes`)
 pub fn floors_by_level(room: &Room, floors: &[Tri]) -> Vec<Vec<Tri>> {
     let mut out = vec![Vec::new(); room.sherman_levels.len()];
     if out.len() == 1 {
@@ -388,8 +400,35 @@ pub fn floors_by_level(room: &Room, floors: &[Tri]) -> Vec<Vec<Tri>> {
         return out;
     }
     for f in floors {
-        let holds = |k: usize| f.0.iter().all(|&p| room.sherman_levels[k].tm_with_aabb.iter().any(|b| b.outside(p) == 0.0));
-        if let Some(k) = (0..out.len()).find(|&k| holds(k)) {
+        if let Some(k) = holding_level(room, f) {
+            out[k].push(*f);
+        }
+    }
+    out
+}
+
+/// The first level whose boxes hold all three corners of a floor
+fn holding_level(room: &Room, f: &Tri) -> Option<usize> {
+    let holds = |k: &usize| f.0.iter().all(|&p| room.sherman_levels[*k].tm_with_aabb.iter().any(|b| b.outside(p) == 0.0));
+    (0..room.sherman_levels.len()).find(holds)
+}
+
+/// The faces the areas of the level file's room are made of: where the file has men stand
+fn walked_faces(room: &crate::sht::Room) -> Vec<u16> {
+    room.areas.iter().flat_map(|a| &a.floor_tris).filter_map(|&k| room.floor_tris.get(k as usize)).map(|t| t.face).collect()
+}
+
+/// The floors `floors_by_level` leaves out that the level file has men stand on (`walked`), each to the level whose
+/// boxes are nearest its corners (their distances summed), the first of equals. The original drops them, so nothing can
+/// be planned there: its own bug, fixed by default. The others it leaves out (roofs, tops of things) stay out
+pub fn floors_beyond_boxes(room: &Room, floors: &[(u16, Tri)], walked: &[u16]) -> Vec<Vec<Tri>> {
+    let mut out = vec![Vec::new(); room.sherman_levels.len()];
+    if out.len() < 2 {
+        return out;
+    }
+    let away = |k: usize, f: &Tri| f.0.iter().map(|&p| room.sherman_levels[k].tm_with_aabb.iter().map(|b| b.outside(p)).fold(f32::MAX, f32::min)).sum::<f32>();
+    for (_, f) in floors.iter().filter(|(tag, f)| walked.contains(tag) && holding_level(room, f).is_none()) {
+        if let Some(k) = (0..out.len()).min_by(|&a, &b| away(a, f).total_cmp(&away(b, f))) {
             out[k].push(*f);
         }
     }
@@ -610,6 +649,29 @@ pub(crate) mod tests {
         assert_eq!(floors_by_level(&one, &fl)[0].len(), 3);
     }
 
+    // The level file's floors reach where no box of a level does: those go to the level whose boxes are nearest, and a
+    // face the file does not walk (a roof) stays out
+    #[test]
+    fn a_floor_no_level_holds_goes_to_the_nearest_level_where_the_level_file_walks_it() {
+        let low = room_level(&[([-100.0, -10.0, -100.0], [100.0, 50.0, 100.0])], &[1.0]);
+        let high = room_level(&[([-100.0, 300.0, -100.0], [100.0, 400.0, 100.0])], &[2.0]);
+        // Held by the low level; nearer the low; nearer the high; as near as each; not walked
+        let fl = [(3, (floor(0.0), UP)), (4, (floor(100.0), UP)), (5, (floor(280.0), UP)), (6, (floor(175.0), UP)), (7, (floor(500.0), UP))];
+        let per = floors_beyond_boxes(&room(vec![low, high]), &fl, &[3, 4, 5, 6]);
+        let heights = |k: usize| per[k].iter().map(|f| f.0[0][1]).collect::<Vec<_>>();
+        assert_eq!((heights(0), heights(1)), (vec![100.0, 175.0], vec![280.0]));
+    }
+
+    // TM02's room 100 has floor the file walks outside every box of its levels
+    #[test]
+    fn on_tm02_the_planning_map_has_the_floor_no_box_holds() {
+        let Some(map) = level("tm02") else { return };
+        let rooms = room_plans(&map);
+        let floors = &rooms.iter().find(|r| r.name == "100").unwrap().floors;
+        assert!(floors.iter().any(|f| !f.beyond.is_empty()));
+        assert!(floors.iter().all(|f| f.beyond.iter().all(|t| f.tris.contains(t))));
+    }
+
     #[test]
     fn a_wall_is_cut_one_unit_above_each_floor_under_it() {
         let w = [(WALL, ACROSS)];
@@ -656,8 +718,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_level_without_a_sht_has_its_walls_made_from_its_geometry() {
-        let map = crate::demo::map();
-        let made = walls_of_level(&map, Path::new("no such folder/demo.map"));
+        let mut map = crate::demo::map();
+        map.source.map = "no such folder/demo.map".into();
+        let made = walls_of_level(&map);
         assert_eq!(made, wire(&map));
         assert!(made.iter().all(|w| w.rebuilt));
         // A .sht that is there but cut short or of another version is not read either
@@ -667,11 +730,12 @@ pub(crate) mod tests {
         other[0] ^= 1;
         for bytes in [&good[..good.len() - 3], &other[..]] {
             std::fs::write(dir.path().join("demo.sht"), bytes).unwrap();
-            assert_eq!(walls_of_level(&map, &dir.path().join("demo.map")), wire(&map));
+            map.source.map = dir.path().join("demo.map");
+            assert_eq!(walls_of_level(&map), wire(&map));
         }
         // and a whole one is
         std::fs::write(dir.path().join("demo.sht"), &good).unwrap();
-        let read = walls_of_level(&map, &dir.path().join("demo.map"));
+        let read = walls_of_level(&map);
         assert_eq!(read.len(), 1);
         assert!(!read[0].rebuilt);
     }
@@ -683,7 +747,7 @@ pub(crate) mod tests {
     fn cl01s_ground_floor_is_the_lines_its_sht_holds() {
         let Some(map) = level("cl01") else { return };
         let path = Path::new("data/map/cl01/cl01.map");
-        let wires = walls_of_level(&map, path);
+        let wires = walls_of_level(&map);
         let ground = wires.iter().find(|w| w.level == 1.0).expect("level 1");
         assert!(!ground.rebuilt);
         let sht = crate::sht::read(path, map.portals.portals.len()).unwrap();
@@ -743,7 +807,7 @@ pub(crate) mod tests {
         println!("CL01 locked doorways {locked:?}");
         assert_eq!(flagged.len(), 8);
         assert!(!locked.is_empty() && locked.iter().all(|n| n.to_ascii_lowercase().contains('d')));
-        let plans = room_plans(&map, Path::new("data/map/cl01/cl01.map"));
+        let plans = room_plans(&map);
         let red = plans.iter().flat_map(|r| &r.floors).flat_map(|f| &f.doors).filter(|d| d.1).count();
         println!("CL01 locked doorway lines {red}");
         assert!(red > 0);
@@ -817,7 +881,7 @@ pub(crate) mod tests {
         let Some(dir) = std::env::var_os("RR_MAP_PROOF") else { return };
         for name in ["rm05", "cl01"] {
             let Some(map) = level(name) else { return };
-            let wires = walls_of_level(&map, Path::new(&format!("data/map/{name}/{name}.map")));
+            let wires = walls_of_level(&map);
             let pts: Vec<[f32; 2]> = wires.iter().flat_map(|w| &w.walls).flat_map(|s| s.iter().copied()).collect();
             let (x0, z0) = (pts.iter().map(|p| p[0]).fold(f32::MAX, f32::min), pts.iter().map(|p| p[1]).fold(f32::MAX, f32::min));
             let (x1, z1) = (pts.iter().map(|p| p[0]).fold(f32::MIN, f32::max), pts.iter().map(|p| p[1]).fold(f32::MIN, f32::max));
@@ -836,9 +900,9 @@ pub(crate) mod tests {
         // picture of the original's full map (found by matching its lines), to set side by side:
         // the walls the map draws (the level's .sht), and those made from the geometry
         let Some(map) = level("cl01") else { return };
-        let view = super::super::MapView { centre: [24418.6, 33839.7], zoom: super::super::DEFAULT_ZOOM, turn: 264.14f32.to_radians(), levels: vec![1.0], team: 0, selected: false };
+        let view = super::super::MapView { centre: [24418.6, 33839.7], zoom: super::super::DEFAULT_ZOOM, turn: 264.14f32.to_radians(), levels: vec![1.0], team: 0, selected: false, pixel: 1.0 };
         let rect = [0.0, 0.0, 1920.0, 1080.0];
-        for (name, wires) in [("sht", walls_of_level(&map, Path::new("data/map/cl01/cl01.map"))), ("cut", wire(&map))] {
+        for (name, wires) in [("sht", walls_of_level(&map)), ("cut", wire(&map))] {
             let mut img = Picture::new(1920, 1080, [0, 20, 30]);
             for w in wires.iter().filter(|w| w.level == 1.0) {
                 for s in &w.walls {

@@ -86,19 +86,24 @@ fn dynamic_object(o: &mut String, d: &DynamicObject) {
     match &d.kind {
         DynamicObjectKind::Dynamic { common: c, params } => {
             common(o, c);
-            match params {
-                KindDynamicParams::Struct(ps) => for p in ps {
-                    o.push_str("param");
-                    s(o, &p.name);
-                    fs(o, &p.unknown1);
-                    writeln!(o, " {} {}", p.unknown2[0], p.unknown2[1]).unwrap();
-                },
-                KindDynamicParams::Flat { names, unknown } => {
-                    o.push_str("flat");
-                    strs(o, names);
-                    fs(o, unknown);
-                    o.push('\n');
-                }
+            // As `mapdump` prints them: a line for each effect entry, else one of the piece names. The counts after the
+            // names are four bytes each, the first of them printed as the number its bits make
+            let count = |n: usize| f32::from_bits(n as u32);
+            let scale = [params.scale.0, params.scale.1];
+            for e in &params.effects {
+                o.push_str("param");
+                s(o, &e.name);
+                fs(o, &e.at);
+                fs(o, &e.dir);
+                f(o, count(params.pieces.len()));
+                fs(o, &scale);
+                writeln!(o, " {} {}", params.links.len(), params.fixed.len()).unwrap();
+            }
+            if params.effects.is_empty() {
+                o.push_str("flat");
+                strs(o, &params.pieces);
+                fs(o, &[scale[0], scale[1], count(params.links.len()), count(params.fixed.len())]);
+                o.push('\n');
             }
         }
         DynamicObjectKind::Animation { common: c, unknown2, names, unknown3, unknown4, name3, name4, animation_type, direction, distance, velocity } => {

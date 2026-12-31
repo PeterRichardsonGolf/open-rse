@@ -27,6 +27,8 @@ pub fn path() -> Option<PathBuf> {
 /// The name a mission goes by in the file: its file's name with the extension, in capitals
 /// (`cl01_tht` of the hunt type is `CL01_THT.THT`)
 pub fn key(stem: &str, ext: &str) -> String {
+    // A name that carries its type is not given it twice
+    let stem = crate::mission::typed_name(stem).filter(|(_, e)| e.eq_ignore_ascii_case(ext)).map_or(stem, |(s, _)| s);
     format!("{stem}.{ext}").to_ascii_uppercase()
 }
 
@@ -191,5 +193,13 @@ mod tests {
     fn the_file_is_kept_in_rrs_own_folder() {
         // Only where the path ends: the folder is the data folder's (tested with it)
         assert!(path().map_or(true, |p| p.ends_with("rogue-reborn/MissionRewards.txt")));
+    }
+}
+
+#[cfg(test)]
+mod typed_keys {
+    #[test]
+    fn a_name_that_carries_its_type_is_not_given_it_twice() {
+        assert_eq!([super::key("rm01.tht", "tht"), super::key("rm01", "tht"), super::key("cl01_tht", "tht")], ["RM01.THT", "RM01.THT", "CL01_THT.THT"]);
     }
 }

@@ -4,16 +4,27 @@
 
 use std::collections::HashMap;
 
-use crate::motion::MOTION_FPS;
-use crate::sim::movement::{Movement, Reloading, forward, hip_turn, pace as ground_pace, animation_pace, right};
+use crate::sim::movement::{Movement, Reloading, forward, hip_turn, loaded_pace as ground_pace, animation_pace, right};
 
 type V3 = [f32; 3];
 
 /// How quickly the velocity seen follows the movement, per second
 const SMOOTHING: f32 = 12.0;
 
-/// Slower than this (units a second, at normal speed) is standing still
+/// Slower than this (units a second, at normal speed) is standing still to the sim's own poses, which shots are judged
+/// on: they are as every recording was made. What is drawn goes by `still_below`.
 const STILL: f32 = 60.0;
+
+/// Slower than this (units a second, at normal speed) a man so placed is drawn standing still: halfway from standing
+/// to the slowest pace he can go at, whichever way, as the other ways of going are told apart halfway between their paces
+pub fn still_below(crouched: bool, load: Option<u32>, wounds: u8, leg_wounds: u8, fatigued: bool) -> f32 {
+    use Movement::*;
+    [Walk, Run, Back, RunBack, WalkLeft, StrafeLeft, WalkRight, StrafeRight]
+        .into_iter()
+        .map(|m| ground_pace(m, crouched, load, wounds, leg_wounds, fatigued))
+        .fold(f32::INFINITY, f32::min)
+        / 2.0
+}
 
 /// Going more than this far to the side for each unit forward or back (about 13.5 degrees off,
 /// half the 27 a diagonal goes) is going to the side as well
@@ -32,6 +43,10 @@ pub struct Doing {
     pub crouched: bool,
     pub wounds: u8,
     pub leg_wounds: u8,
+    /// What it carries, while that slows it (`Sim::load_pace`)
+    pub load: Option<u32>,
+    /// Tired by the campaign (`Sim::tired`)
+    pub fatigued: bool,
 }
 
 struct State {
@@ -46,9 +61,18 @@ struct State {
 #[derive(Default)]
 pub struct Animators {
     players: HashMap<usize, State>,
+    /// These are the sim's poses for judging shots, not what is drawn
+    for_hits: bool,
+    /// Motions play at the original's clock (`Sim::motion_clock`)
+    pub motion_clock: bool,
 }
 
 impl Animators {
+    /// The animators the sim poses its men with to judge shots (see `STILL`)
+    pub fn for_hits() -> Animators {
+        Animators { for_hits: true, ..Animators::default() }
+    }
+
     /// Forget a player, so that they start again from standing when they next appear
     pub fn forget(&mut self, slot: usize) {
         self.players.remove(&slot);
@@ -79,8 +103,10 @@ impl Animators {
         }
         s.last = Some(pos);
 
-        let pace = |m: Movement| ground_pace(m, doing.crouched, doing.wounds, doing.leg_wounds);
-        let walking = locomotion(s.velocity, yaw, speed_scale, pace);
+        let scale = crate::motion::scale(self.motion_clock);
+        let pace = |m: Movement| ground_pace(m, doing.crouched, doing.load, doing.wounds, doing.leg_wounds, doing.fatigued) * scale;
+        let still = if self.for_hits { STILL } else { still_below(doing.crouched, doing.load, doing.wounds, doing.leg_wounds, doing.fatigued) * scale };
+        let walking = locomotion(s.velocity, yaw, speed_scale, still, pace);
         let now = match (walking, doing) {
             (m, _) if m != Movement::Idle => m,
             (_, Doing { throwing: Some(_), .. }) => Movement::Throw,
@@ -95,10 +121,10 @@ impl Animators {
         let n = frames(now).max(1.0);
         s.frame = match (now, doing) {
             (Movement::Throw, Doing { throwing: Some(p), .. }) => p.clamp(0.0, 1.0) * (n - 1.0),
-            (Movement::Idle | Movement::Fire | Movement::Reload | Movement::Throw, _) => (s.frame + MOTION_FPS * dt) % n,
+            (Movement::Idle | Movement::Fire | Movement::Reload | Movement::Throw, _) => (s.frame + crate::motion::rate(self.motion_clock) * dt) % n,
             _ => {
                 let speed = s.velocity[0].hypot(s.velocity[1]) / speed_scale;
-                (s.frame + (speed / animation_pace(now, doing.crouched, doing.leg_wounds > 0)).clamp(0.5, 3.0) * anim_pace * MOTION_FPS * dt) % n
+                (s.frame + (speed / (animation_pace(now, doing.crouched, doing.leg_wounds > 0) * scale)).clamp(0.5, 3.0) * anim_pace * crate::motion::rate(self.motion_clock) * dt) % n
             }
         };
         (now, s.frame)
@@ -125,23 +151,25 @@ fn along(velocity: [f32; 2], yaw: f32) -> (f32, f32) {
 
 /// The way of walking that matches a ground velocity, for a player facing `yaw` who moves at
 /// the paces `pace` gives
-fn locomotion(velocity: [f32; 2], yaw: f32, speed_scale: f32, pace: impl Fn(Movement) -> f32) -> Movement {
+fn locomotion(velocity: [f32; 2], yaw: f32, speed_scale: f32, still: f32, pace: impl Fn(Movement) -> f32) -> Movement {
     let speed = velocity[0].hypot(velocity[1]) / speed_scale;
-    if speed < STILL {
+    if speed < still {
         return Movement::Idle;
     }
     let (ahead, beside) = along(velocity, yaw);
+    // Faster than halfway from the walking pace to the running one is running. Where the two are one pace (crouched,
+    // backwards or to a side) a man is walking: a speed trembling about it must not start the motion over and over.
+    let running = |walk: Movement, run: Movement| pace(run) > pace(walk) && speed > (pace(walk) + pace(run)) / 2.0;
     if ahead.abs() >= beside.abs() {
         if ahead < 0.0 {
-            if speed > (pace(Movement::Back) + pace(Movement::RunBack)) / 2.0 { Movement::RunBack } else { Movement::Back }
-        } else if speed > (pace(Movement::Walk) + pace(Movement::Run)) / 2.0 {
+            if running(Movement::Back, Movement::RunBack) { Movement::RunBack } else { Movement::Back }
+        } else if running(Movement::Walk, Movement::Run) {
             Movement::Run
         } else {
             Movement::Walk
         }
     } else {
-        let run = speed > (pace(Movement::WalkRight) + pace(Movement::StrafeRight)) / 2.0;
-        match (beside > 0.0, run) {
+        match (beside > 0.0, running(Movement::WalkRight, Movement::StrafeRight)) {
             (true, true) => Movement::StrafeRight,
             (true, false) => Movement::WalkRight,
             (false, true) => Movement::StrafeLeft,
@@ -262,5 +290,62 @@ mod tests {
         a.update(2, [0.0; 3], 0.0, DT, Doing::default(), |_| 30.0, 1.0, 1.5);
         let (m, _) = a.update(2, [3000.0, 0.0, 0.0], 0.0, DT, Doing::default(), |_| 30.0, 1.0, 1.5);
         assert_eq!(m, Movement::Idle);
+    }
+
+    /// Every way a man can be going, at the pace `doing` gives it
+    const GOING: [(Movement, f32, f32); 8] = [
+        (Movement::Walk, 1.0, 0.0),
+        (Movement::Run, 1.0, 0.0),
+        (Movement::Back, -1.0, 0.0),
+        (Movement::RunBack, -1.0, 0.0),
+        (Movement::WalkLeft, 0.0, -1.0),
+        (Movement::StrafeLeft, 0.0, -1.0),
+        (Movement::WalkRight, 0.0, 1.0),
+        (Movement::StrafeRight, 0.0, 1.0),
+    ];
+
+    #[test]
+    fn a_man_at_any_pace_he_can_go_at_has_a_moving_motion() {
+        // Unhurt and unladen, and as slow as load, wounds and tiredness can make him
+        let healthy = Doing::default();
+        let worst = Doing { load: Some(1000), wounds: 3, leg_wounds: 1, fatigued: true, ..Doing::default() };
+        for doing in [healthy, worst] {
+            for doing in [doing, Doing { crouched: true, ..doing }] {
+                for (m, ahead, beside) in GOING {
+                    let speed = ground_pace(m, doing.crouched, doing.load, doing.wounds, doing.leg_wounds, doing.fatigued);
+                    // Far from the map's origin, where a position's last bit is coarse
+                    let start = [9000.0, 0.0, -9000.0];
+                    for yaw in [0.0, 37.0] {
+                        let (f, r) = (forward(yaw, 0.0), right(yaw));
+                        let dir = [f[0] * ahead + r[0] * beside, 0.0, f[2] * ahead + r[2] * beside];
+                        let mut a = Animators::default();
+                        let mut pos = start;
+                        let mut frames = Vec::new();
+                        for _ in 0..90 {
+                            pos = [pos[0] + dir[0] * speed * DT, 0.0, pos[2] - dir[2] * speed * DT];
+                            frames.push(a.update(0, pos, yaw, DT, doing, |_| 1000.0, 1.0, 1.0));
+                        }
+                        let last = &frames[30..];
+                        let what = format!("{m:?} at {speed} crouched {} yaw {yaw} wounds {}: {:?}", doing.crouched, doing.wounds, last[last.len() - 1]);
+                        assert!(last.iter().all(|&(m, _)| !matches!(m, Movement::Idle)), "{what}");
+                        // and the motion runs on, not started over again and again
+                        assert!(last.windows(2).all(|w| w[1].1 > w[0].1), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_man_standing_where_he_is_stays_idle_though_his_place_trembles() {
+        for doing in [Doing::default(), Doing { crouched: true, load: Some(1000), wounds: 3, leg_wounds: 1, fatigued: true, ..Doing::default() }] {
+            let mut a = Animators::default();
+            for i in 0..200 {
+                let jitter = if i % 2 == 0 { 0.2 } else { -0.2 };
+                // turning on the spot all the while
+                let (m, _) = a.update(0, [9000.0 + jitter, 0.0, -9000.0 - jitter], i as f32 * 3.0, DT, doing, |_| 30.0, 1.0, 1.0);
+                assert_eq!(m, Movement::Idle, "step {i}");
+            }
+        }
     }
 }

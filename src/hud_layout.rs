@@ -10,6 +10,9 @@ const UNIT_HEIGHT: f32 = 480.0;
 /// The widest the HUD's area goes, as a shape: on a wider window it is centred
 const WIDEST: f32 = 16.0 / 9.0;
 
+/// The game's window, wide and high, when it does not fill the screen and `--resolution` asks for no other
+pub const DEFAULT_WINDOW: [u32; 2] = [1280, 1024];
+
 /// The text's size, in units
 pub const TEXT: f32 = 14.0;
 /// How far the status and the kill feed stand in from the left

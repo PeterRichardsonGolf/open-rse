@@ -1241,7 +1241,7 @@ steps = ["wait 1"]
         for (w, h, aspect) in [(1920.0, 1080.0, 16.0 / 9.0), (2560.0, 1080.0, 16.0 / 9.0), (2560.0, 1080.0, 0.0), (3440.0, 1440.0, 0.0), (1280.0, 1024.0, 16.0 / 9.0), (3840.0, 2160.0, 16.0 / 9.0)] {
             let layout = HudLayout::new(w, h, 1.0);
             let modern = ModernLayout::new(w, h, 1.0, aspect);
-            let clear = Clear { clearance: modern.card_clearance(3, 0, 3), modern_scale: modern.scale };
+            let clear = Clear { clearance: modern.card_clearance(3, None, 3), modern_scale: modern.scale };
             let laid = lay_out(&full_card(None, false), scale(h, 1.0, 1.0));
             for corner in [Corner::TopRight, Corner::TopLeft, Corner::BottomRight, Corner::BottomLeft] {
                 let [x, y] = place(&layout, corner, laid.w, laid.h, Some(&clear));
@@ -1271,7 +1271,7 @@ steps = ["wait 1"]
         for (w, h) in [(1920.0, 1080.0), (3440.0, 1440.0)] {
             let layout = HudLayout::new(w, h, 1.0);
             let modern = ModernLayout::new(w, h, 1.0, 0.0);
-            let clear = Clear { clearance: modern.card_clearance(3, 0, 3), modern_scale: modern.scale };
+            let clear = Clear { clearance: modern.card_clearance(3, None, 3), modern_scale: modern.scale };
             let card = full_card(Some(PadLabels::Steam), true);
             for (name, look) in looks() {
                 let laid = lay_out_with(&card, scale(h, 1.0, 1.0), &look);

@@ -1,7 +1,9 @@
-//! Spent casings thrown out of a gun as it fires. They fall and bounce on the level.
+//! Spent casings thrown out of a gun as it fires, drawn with the game's own shell model.
 //!
-//! The original draws no casings. It only has a shell sound per weapon. Drawing them is our
-//! setting `casings` (off to begin with), with the game's own shell model.
+//! The original's (`Shell`) leaves the man's right hand, turned as the hand, flies to the side of
+//! his aim and is soon gone, through whatever is in its way. That is what shows to begin with.
+//! The Enhanced one (`Casing`) leaves the gun's ejector, bounces on the level and lies a while: the
+//! setting `casings`.
 //! Each client makes its own casings from the shots it is told of.
 //! They are for looks only. They are not sent and not kept in the sim.
 //! A map unit is about a centimeter.
@@ -45,6 +47,17 @@ pub fn apply_dir(m: &Mat4, d: V3) -> V3 {
     [m[0] * d[0] + m[4] * d[1] + m[8] * d[2], m[1] * d[0] + m[5] * d[1] + m[9] * d[2], m[2] * d[0] + m[6] * d[1] + m[10] * d[2]]
 }
 
+/// `a` after `b`
+pub fn mul_mat(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [0.0; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[4 * c + r] = (0..4).map(|k| a[4 * k + r] * b[4 * c + k]).sum();
+        }
+    }
+    out
+}
+
 pub fn invert_affine(m: &Mat4) -> Option<Mat4> {
     let a = |r: usize, c: usize| m[c * 4 + r];
     let cof = |r: usize, c: usize| {
@@ -67,6 +80,72 @@ pub fn invert_affine(m: &Mat4) -> Option<Mat4> {
     Some(out)
 }
 
+/// The original's: how many each man has, the next taking the oldest's place
+pub const EACH: usize = 30;
+/// Its speed, times a draw between these two, to the side of the aim and this much of it upward
+const SPEED: f32 = 300.0;
+const DRAW: (f32, f32) = (0.7, 1.0);
+const UPWARD: f32 = 0.3;
+/// The part of its speed it loses each second
+const SLOWING: f32 = 0.5;
+/// It is gone after so many seconds
+const SHELL_SECONDS: f32 = 1.5;
+/// or once it has travelled this much of the gun's height over the floor, looked for this far down
+const WAY_PER_HEIGHT: f32 = 0.8;
+const FLOOR_LOOK: f32 = 300.0;
+/// and this far where there is no floor
+const NO_FLOOR_LIMIT: f32 = 1000.0;
+
+/// One of the original's casings in the air
+#[derive(Clone, Debug)]
+pub struct Shell {
+    pub pos: V3,
+    vel: V3,
+    pub owner: usize,
+    /// The hand's turn times the casing's size
+    turn: [V3; 3],
+    age: f32,
+    way: f32,
+    limit: f32,
+}
+
+impl Shell {
+    /// Put in the `hand` (its place and turn in the map), thrown to the right of `aim`
+    fn start(owner: usize, hand: &Mat4, size: f32, aim: V3, draw: f32, limit: f32) -> Shell {
+        let turn = [0, 1, 2].map(|c| {
+            let col = [hand[4 * c], hand[4 * c + 1], hand[4 * c + 2]];
+            mul(col, size / len(col))
+        });
+        // Up across the aim: the map's right, shorter the steeper he aims
+        let vel = mul([aim[2], UPWARD, -aim[0]], SPEED * draw);
+        Shell { pos: [hand[12], hand[13], hand[14]], vel, owner, turn, age: 0.0, way: 0.0, limit }
+    }
+
+    pub fn velocity(&self) -> V3 {
+        self.vel
+    }
+
+    /// False once it is gone
+    fn fly(&mut self, dt: f32) -> bool {
+        if self.age >= SHELL_SECONDS || self.way >= self.limit {
+            return false;
+        }
+        self.vel = add(self.vel, mul(sub([0.0, -GRAVITY, 0.0], mul(self.vel, SLOWING)), dt));
+        let step = mul(self.vel, dt);
+        self.pos = add(self.pos, step);
+        self.age += dt;
+        self.way += len(step);
+        true
+    }
+
+    /// Takes the game's shell model to the map: its own points, turned as the hand was
+    pub fn model_matrix(&self) -> Mat4 {
+        let [x, y, z] = self.turn;
+        let t = self.pos;
+        [x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, t[0], t[1], t[2], 1.0]
+    }
+}
+
 /// Where a weapon throws its casings from, in its model's space (forward -Y, up +Z).
 /// The port's x is how far out to the gun's right it sits.
 /// Which way the right is depends on how the gun is drawn (see `Casings::eject`).
@@ -74,28 +153,32 @@ pub fn invert_affine(m: &Mat4) -> Option<Mat4> {
 pub struct Ejector {
     pub port: V3,
     pub length: f32,
+    /// A shotgun throws no bouncing casing as it fires, and the original's at its full size
+    pub shotgun: bool,
 }
 
 impl Ejector {
-    /// None for a shotgun, which ejects nothing as it fires.
+    /// None for a weapon that has no case to throw (a launcher).
     /// The port sits back from the muzzle by an amount that depends on the weapon class.
     pub fn of(w: &Weapon) -> Option<Ejector> {
-        w.shell_sound.as_ref()?;
+        // A shotgun has no shell sound of its own, and throws the original's all the same
+        let shotgun = w.reload_class == "shotgun";
+        if w.shell_sound.is_none() && !shotgun {
+            return None;
+        }
         let (back, length) = match w.class.as_str() {
             "pistol" | "machine pistol" => (7.0, 2.0),
             "long arm" | "sniper" => (42.0, 4.5),
             "compact" => (12.0, 2.0),
             _ => (20.0, 2.0),
         };
-        Some(Ejector { port: [w.muzzle[0] + 1.5, w.muzzle[1] + back, w.muzzle[2] + 1.0], length })
+        Some(Ejector { port: [w.muzzle[0] + 1.5, w.muzzle[1] + back, w.muzzle[2] + 1.0], length, shotgun })
     }
-}
 
-/// A casing's first strike on a floor, where its sound plays
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Landing {
-    pub at: V3,
-    pub owner: usize,
+    /// The size the original's casing has
+    pub fn size(&self) -> f32 {
+        if self.shotgun { 1.0 } else { 0.5 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +195,6 @@ pub struct Casing {
     rest: f32,
     pub owner: usize,
     bounces: u32,
-    landed: bool,
     resting: bool,
     /// Seconds in flight, restarted once it comes to rest
     since: f32,
@@ -147,13 +229,9 @@ impl Casing {
         [turn([1.0, 0.0, 0.0]), turn([0.0, 1.0, 0.0]), turn([0.0, 0.0, 1.0])]
     }
 
-    fn touch(&mut self, normal: V3, h: f32, landings: &mut Vec<Landing>) {
+    fn touch(&mut self, normal: V3, h: f32) {
         let into = -dot(self.vel, normal);
         let floor = normal[1] > 0.7;
-        if floor && !self.landed && into > 20.0 {
-            self.landed = true;
-            landings.push(Landing { at: sub(self.pos, mul(normal, RADIUS)), owner: self.owner });
-        }
         if into <= 0.0 {
             return;
         }
@@ -194,8 +272,7 @@ impl Casing {
     }
 }
 
-/// The game's casing model, in data/model: the original has it and draws no casing with it that
-/// we know of, so it is ours to use for the casings setting
+/// The game's casing model, in data/model
 pub const SHELL_MODEL: &str = "shell.qob";
 
 /// How big the game's shell model is, in its own units
@@ -235,8 +312,12 @@ pub fn load_shape() -> Option<ShellShape> {
 }
 
 pub struct Casings {
+    none: bool,
     list: Vec<Casing>,
+    shells: Vec<Shell>,
     rng: u64,
+    // The original's draws are apart, so that the bouncing ones fly the same whatever else is thrown
+    shell_rng: u64,
     rest_per_length: f32,
 }
 
@@ -245,7 +326,7 @@ impl Default for Casings {
         // How thick the game's model lies, per unit of its length: half of that is the middle's height
         // over the floor at rest. Without the model, the old box's ratio.
         let rest_per_length = load_shape().map_or(0.25, |s| s.thickness / s.length / 2.0);
-        Casings { list: Vec::new(), rng: 0x9E37_79B9_7F4A_7C15, rest_per_length }
+        Casings { none: false, list: Vec::new(), shells: Vec::new(), rng: 0x9E37_79B9_7F4A_7C15, shell_rng: 0x2545_F491_4F6C_DD1D, rest_per_length }
     }
 }
 
@@ -255,15 +336,49 @@ impl Casings {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.list.is_empty()
+        self.list.is_empty() && self.shells.is_empty()
+    }
+
+    pub fn shells(&self) -> impl Iterator<Item = &Shell> {
+        self.shells.iter()
+    }
+
+    /// One of the original's for a shot of `owner`: in his `hand` (its place and turn in the map),
+    /// to the side of `aim` (a unit vector), of `size`. How far it may travel goes by `gun`'s
+    /// height over the floor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn throw(&mut self, owner: usize, hand: &Mat4, size: f32, aim: V3, gun: V3, world: &CollisionWorld) {
+        if self.none {
+            return;
+        }
+        let draw = DRAW.0 + (next_rng(&mut self.shell_rng) >> 40) as f32 / (1u64 << 24) as f32 * (DRAW.1 - DRAW.0);
+        let limit = world.grenade_hit(gun, [0.0, -1.0, 0.0], FLOOR_LOOK).map_or(NO_FLOOR_LIMIT, |hit| WAY_PER_HEIGHT * hit.dist);
+        // The gun's height now is how far all of his may travel
+        let mut his = 0;
+        for s in self.shells.iter_mut().filter(|s| s.owner == owner) {
+            s.limit = limit;
+            his += 1;
+        }
+        if his >= EACH {
+            if let Some(oldest) = self.shells.iter().position(|s| s.owner == owner) {
+                self.shells.remove(oldest);
+            }
+        }
+        self.shells.push(Shell::start(owner, hand, size, aim, draw, limit));
     }
 
     pub fn len(&self) -> usize {
         self.list.len()
     }
 
+    /// No casings are thrown at all (DETAIL LEVEL low)
+    pub fn set_none(&mut self, none: bool) {
+        self.none = none;
+    }
+
     pub fn clear(&mut self) {
         self.list.clear();
+        self.shells.clear();
     }
 
     fn between(&mut self, lo: f32, hi: f32) -> f32 {
@@ -275,6 +390,9 @@ impl Casings {
     /// Its offsets from the view's middle are `widen` times wider in the world's view.
     /// Any other gun uses 1.
     pub fn eject(&mut self, gun: &Mat4, to_world: &Mat4, ejector: &Ejector, owner: usize, widen: f32) {
+        if self.none || ejector.shotgun {
+            return;
+        }
         // The models are made for a left-handed world.
         // A flipped gun (as a character holds it) has its right at +X.
         // An unflipped gun (as the held gun is) has its right at -X.
@@ -298,11 +416,11 @@ impl Casings {
         if self.list.len() >= MOST {
             self.list.remove(0);
         }
-        self.list.push(Casing { pos, vel, yaw, pitch, spin: turns, length: ejector.length, rest: ejector.length * self.rest_per_length, owner, bounces: 0, landed: false, resting: false, since: 0.0 });
+        self.list.push(Casing { pos, vel, yaw, pitch, spin: turns, length: ejector.length, rest: ejector.length * self.rest_per_length, owner, bounces: 0, resting: false, since: 0.0 });
     }
 
-    pub fn update(&mut self, dt: f32, world: &CollisionWorld) -> Vec<Landing> {
-        let mut landings = Vec::new();
+    pub fn update(&mut self, dt: f32, world: &CollisionWorld) {
+        self.shells.retain_mut(|s| s.fly(dt));
         for c in &mut self.list {
             c.since += dt;
             if c.resting {
@@ -327,22 +445,31 @@ impl Casings {
                 match world.grenade_hit(c.pos, dir, travel + RADIUS) {
                     Some(hit) => {
                         c.pos = add(c.pos, mul(dir, (hit.dist - RADIUS).clamp(0.0, travel)));
-                        c.touch(hit.normal, h, &mut landings);
+                        c.touch(hit.normal, h);
                     }
                     None => {
                         c.pos = add(c.pos, step);
                         // A step along the floor can graze it without a hit. Stay above it.
                         if let Some(hit) = world.grenade_hit(c.pos, [0.0, -1.0, 0.0], RADIUS) {
                             c.pos[1] += (RADIUS - hit.dist) * hit.normal[1].abs();
-                            c.touch(hit.normal, h, &mut landings);
+                            c.touch(hit.normal, h);
                         }
                     }
                 }
             }
         }
         self.list.retain(|c| !c.done());
-        landings
     }
+}
+
+/// Where the muzzle of a gun drawn by `gun` (weapon space to view space) is in the map, and which way its barrel
+/// points (a gun's model points along its own -Y). `widen` as in `Casings::eject`.
+pub fn muzzle(gun: &Mat4, to_world: &Mat4, muzzle: [f32; 3], widen: f32) -> ([f32; 3], [f32; 3]) {
+    let mut p = apply(gun, muzzle);
+    p[0] *= widen;
+    p[1] *= widen;
+    let way = apply_dir(to_world, apply_dir(gun, [0.0, -1.0, 0.0]));
+    (apply(to_world, p), mul(way, 1.0 / len(way)))
 }
 
 #[cfg(test)]
@@ -366,7 +493,7 @@ mod tests {
     }
 
     fn ejector() -> Ejector {
-        Ejector { port: [1.5, -31.0, 14.0], length: 2.0 }
+        Ejector { port: [1.5, -31.0, 14.0], length: 2.0, shotgun: false }
     }
 
     fn identity() -> Mat4 {
@@ -384,12 +511,10 @@ mod tests {
         c
     }
 
-    fn run(c: &mut Casings, world: &CollisionWorld, seconds: f32) -> Vec<Landing> {
-        let mut landings = Vec::new();
+    fn run(c: &mut Casings, world: &CollisionWorld, seconds: f32) {
         for _ in 0..(seconds * 60.0) as usize {
-            landings.extend(c.update(1.0 / 60.0, world));
+            c.update(1.0 / 60.0, world);
         }
-        landings
     }
 
     #[test]
@@ -415,14 +540,11 @@ mod tests {
         assert!((start[1] - 164.0).abs() < 0.1 && (start[0] + 1.5).abs() < 0.1, "{start:?}");
         run(&mut c, &world, 0.05);
         assert!(c.iter().next().unwrap().pos[1] > start[1], "{:?}", c.iter().next().unwrap().pos);
-        let landings = run(&mut c, &world, 2.0);
-        assert_eq!(landings.len(), 1);
+        run(&mut c, &world, 2.0);
         let casing = c.iter().next().unwrap();
         assert!(casing.is_resting(), "{:?}", casing.pos);
         assert!((casing.pos[1] - casing.rest()).abs() < 0.2, "{:?}", casing.pos);
         assert!(casing.pos[0] < -20.0, "{:?}", casing.pos);
-        assert_eq!(landings[0].owner, 0);
-        assert!(landings[0].at[1].abs() < 1.0, "{:?}", landings[0].at);
     }
 
     #[test]
@@ -456,6 +578,18 @@ mod tests {
         }
         // The throw's peak, then at least one bounce
         assert!(peaks >= 2, "{peaks}");
+    }
+
+    #[test]
+    fn with_none_set_no_casing_is_thrown() {
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let mut c = Casings::default();
+        c.set_none(true);
+        c.eject(&identity, &identity, &Ejector { port: [0.0; 3], length: 1.0, shotgun: false }, 0, 1.0);
+        assert!(c.is_empty());
+        c.set_none(false);
+        c.eject(&identity, &identity, &Ejector { port: [0.0; 3], length: 1.0, shotgun: false }, 0, 1.0);
+        assert_eq!(c.len(), 1);
     }
 
     #[test]
@@ -545,12 +679,121 @@ mod tests {
         assert!(span < casing.length && span > 0.0, "{span}");
     }
 
+    /// A hand turned as the map, at `at`
+    fn hand_at(at: V3) -> Mat4 {
+        let mut m = identity();
+        (m[12], m[13], m[14]) = (at[0], at[1], at[2]);
+        m
+    }
+
+    // The man aims along the map's +Z, so his right is +X
+    fn thrown(c: &mut Casings, owner: usize, size: f32, height: f32) {
+        c.throw(owner, &hand_at([0.0, height, 0.0]), size, [0.0, 0.0, 1.0], [0.0, height, 0.0], &CollisionWorld::flat_floor(0.0, 5000.0));
+    }
+
     #[test]
-    fn a_shotgun_ejects_nothing_and_a_machine_gun_does() {
+    fn the_originals_casing_leaves_to_the_side_of_the_aim_and_a_little_up_and_slows() {
+        let world = CollisionWorld::flat_floor(-5000.0, 9000.0);
+        let mut shell = Shell::start(0, &hand_at([0.0; 3]), 0.5, [0.0, 0.0, 1.0], 1.0, NO_FLOOR_LIMIT);
+        assert_eq!(shell.velocity(), [300.0, 90.0, -0.0]);
+        for _ in 0..30 {
+            assert!(shell.fly(1.0 / 60.0));
+        }
+        let want = [132.7, -73.1, 0.0];
+        for k in 0..3 {
+            assert!((shell.pos[k] - want[k]).abs() < 5.0, "{:?}", shell.pos);
+        }
+        // The draw is between 0.7 and 1
+        let mut c = Casings::default();
+        for owner in 0..50 {
+            c.throw(owner, &hand_at([0.0; 3]), 0.5, [0.0, 0.0, 1.0], [0.0; 3], &world);
+        }
+        for s in c.shells() {
+            let v = s.velocity();
+            assert!(v[0] >= 210.0 && v[0] <= 300.0 && (v[1] - 0.3 * v[0]).abs() < 1e-3, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn the_originals_casing_is_gone_after_its_time_or_its_way() {
+        // No floor within 300 under the gun: it lasts its 1.5 s
+        let empty = CollisionWorld::flat_floor(-5000.0, 9000.0);
+        let mut c = Casings::default();
+        c.throw(0, &hand_at([0.0; 3]), 0.5, [0.0, 0.0, 1.0], [0.0; 3], &empty);
+        run(&mut c, &empty, 1.45);
+        assert_eq!(c.shells().count(), 1);
+        run(&mut c, &empty, 0.1);
+        assert_eq!(c.shells().count(), 0);
+        // 100 over the floor: gone once it has travelled 80
+        let floor = CollisionWorld::flat_floor(0.0, 5000.0);
+        let mut c = Casings::default();
+        thrown(&mut c, 0, 0.5, 100.0);
+        let start = [0.0, 100.0, 0.0];
+        let (mut way, mut last) = (0.0, start);
+        loop {
+            let Some(pos) = c.shells().next().map(|s| s.pos) else { break };
+            way += len(sub(pos, last));
+            last = pos;
+            assert!(way < 90.0, "{way}");
+            c.update(1.0 / 60.0, &floor);
+        }
+        assert!(way > 75.0, "{way}");
+    }
+
+    #[test]
+    fn a_man_has_thirty_and_the_next_takes_the_oldests_place() {
+        let mut c = Casings::default();
+        for i in 0..31 {
+            c.throw(0, &hand_at([i as f32, 100.0, 0.0]), 0.5, [0.0, 0.0, 1.0], [0.0, 100.0, 0.0], &CollisionWorld::flat_floor(0.0, 5000.0));
+        }
+        thrown(&mut c, 1, 1.0, 100.0);
+        let mine: Vec<f32> = c.shells().filter(|s| s.owner == 0).map(|s| s.pos[0]).collect();
+        assert_eq!((mine.len(), mine[0]), (30, 1.0));
+        assert_eq!(c.shells().count(), 31);
+        c.clear();
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn the_originals_casing_is_the_model_turned_as_the_hand_at_its_size() {
+        // A hand turned a quarter about the vertical, drawn at twice the size: the casing keeps its own
+        let mut hand = [0.0; 16];
+        (hand[2], hand[5], hand[8], hand[15]) = (-2.0, 2.0, 2.0, 1.0);
+        let shell = Shell::start(0, &hand, 0.5, [0.0, 0.0, 1.0], 1.0, NO_FLOOR_LIMIT);
+        let m = shell.model_matrix();
+        assert_eq!(apply_dir(&m, [1.0, 0.0, 0.0]), [0.0, 0.0, -0.5]);
+        assert_eq!(apply_dir(&m, [0.0, 1.0, 0.0]), [0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn none_of_the_originals_at_low_detail() {
+        let mut c = Casings::default();
+        c.set_none(true);
+        thrown(&mut c, 0, 0.5, 100.0);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn a_shotgun_throws_no_bouncing_casing() {
+        let mut c = Casings::default();
+        c.eject(&weapon_to_map(), &identity(), &Ejector { shotgun: true, ..ejector() }, 0, 1.0);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn a_shotgun_throws_the_originals_casing_and_none_of_ours() {
         let Ok(mp5k) = crate::weapon::read(std::path::Path::new("data/kit/pw_mp5k.wpn")) else { return };
         let e = Ejector::of(&mp5k).unwrap();
-        assert_eq!(e.port, [1.5, -31.0, 14.0]);
+        assert_eq!((e.port, e.size()), ([1.5, -31.0, 14.0], 0.5));
         let shotgun = crate::weapon::read(std::path::Path::new("data/kit/pw_shotgun.wpn")).unwrap();
-        assert!(Ejector::of(&shotgun).is_none());
+        let e = Ejector::of(&shotgun).unwrap();
+        assert_eq!((e.shotgun, e.size()), (true, 1.0));
+    }
+
+    #[test]
+    fn the_muzzle_is_the_guns_own_point_and_the_barrel_its_minus_y() {
+        let id = identity();
+        assert_eq!(muzzle(&id, &id, [0.0, -43.0, 13.0], 1.0), ([0.0, -43.0, 13.0], [0.0, -1.0, 0.0]));
+        assert_eq!(muzzle(&id, &id, [2.0, -43.0, 13.0], 2.0), ([4.0, -86.0, 13.0], [0.0, -1.0, 0.0]));
     }
 }

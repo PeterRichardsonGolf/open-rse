@@ -1,7 +1,7 @@
 //! Drawing the level: the view, the rooms the portals show, and their objects.
 
 use std::collections::HashMap;
-use rogue_reborn::{casings, door, map, sim};
+use rogue_reborn::{casings, door, sim};
 use rogue_reborn::fov::vertical_fov;
 use rogue_reborn::net::watch::{BEHIND, Pose, RISE, behind};
 use rogue_reborn::visibility::{PlanNode, RectRoom};
@@ -9,7 +9,7 @@ use crate::args::Args;
 use crate::camera::{Camera, apply_camera};
 use crate::opengl::*;
 use crate::render::draw::{Which, draw_plan, room_color};
-use crate::render::level::LevelDraw;
+use crate::render::level::{Instance, LevelDraw};
 use crate::session::Session;
 use crate::state::Toggles;
 use crate::textures::ensure_texture;
@@ -18,12 +18,14 @@ use crate::view::PlayerView;
 // What the world pass reads besides the toggles and the view
 pub struct WorldPass<'a> {
     pub args: &'a Args,
-    pub level: &'a map::Map,
+    pub level: &'a dyn rogue_reborn::level::Level,
     pub sim: &'a sim::Sim,
     pub session: &'a Session,
     pub level_draw: &'a LevelDraw,
     pub me: usize,
     pub game_time: f32,
+    /// The frame's time, which the third-person camera glides by
+    pub step_dt: f32,
     pub aspect: f32,
     pub z_near: f32,
     pub z_far: f32,
@@ -58,20 +60,20 @@ impl WorldDrawn {
     /// a room it is in is drawn: one that holds him, or one whose floor he stands on (as the player's own
     /// view is drawn from, so open ground held by one room but floored by another is drawn with him on
     /// it). With no rooms drawn (culling off) everyone shows.
-    pub fn shows(&self, sim: &sim::Sim, level: &map::Map, feet: [f32; 3]) -> bool {
+    pub fn shows(&self, sim: &sim::Sim, level: &dyn rogue_reborn::level::Level, feet: [f32; 3]) -> bool {
         self.visible_rooms.is_empty() || in_any(sim, level, feet, &self.visible_rooms)
     }
 
     /// Turns the fog on or off for someone standing at `feet`: fogged when the view's room is
     /// fogged, or when a room he is in is one the fog is drawn in
-    pub fn fog_at(&self, sim: &sim::Sim, level: &map::Map, feet: [f32; 3]) {
+    pub fn fog_at(&self, sim: &sim::Sim, level: &dyn rogue_reborn::level::Level, feet: [f32; 3]) {
         let on = self.fog.is_some() && (self.eye_fogged || in_any(sim, level, feet, &self.fog_rooms));
         fog_state(if on { self.fog } else { None });
     }
 }
 
 /// Whether someone at `feet` is in one of `rooms`: one that holds him, or one whose floor he stands on
-fn in_any(sim: &sim::Sim, level: &map::Map, feet: [f32; 3], rooms: &[u32]) -> bool {
+fn in_any(sim: &sim::Sim, level: &dyn rogue_reborn::level::Level, feet: [f32; 3], rooms: &[u32]) -> bool {
     sim.visibility.rooms_holding(level, [feet[0], feet[1] + 10.0, feet[2]], None).iter().any(|r| rooms.contains(r))
         || sim.standing_rooms(feet, None).0.iter().any(|r| rooms.contains(r))
 }
@@ -79,7 +81,7 @@ fn in_any(sim: &sim::Sim, level: &map::Map, feet: [f32; 3], rooms: &[u32]) -> bo
 // What drawing some of the level's objects reads, and the textures it loads
 struct ObjectDraw<'a> {
     args: &'a Args,
-    level: &'a map::Map,
+    level: &'a dyn rogue_reborn::level::Level,
     sim: &'a sim::Sim,
     session: &'a Session,
     level_draw: &'a LevelDraw,
@@ -117,26 +119,51 @@ impl ObjectDraw<'_> {
             let room_doors: &[usize] = match which {
                 Which::All => &level_draw.all_doors,
                 Which::Room(n) => level_draw.doors_by_room.get(&n).map(Vec::as_slice).unwrap_or_default(),
-                Which::Unowned => &[],
+                Which::Unowned => &level_draw.unowned_doors,
             };
             // Doors seen through are drawn after everything behind them (`draw_see_through_leaves`)
-            let items: Vec<(usize, Option<usize>)> = indices.iter().map(|&i| (i, None))
-                .chain(room_doors.iter().filter(|&&d| !level_draw.see_through.get(d).copied().unwrap_or(false)).map(|&d| (sim.doors[d].model_index, Some(d)))).collect();
+            let room_objects: Vec<usize> = match which {
+                Which::All => (0..level_draw.map_objects.len()).collect(),
+                Which::Room(n) => level_draw.objects_by_room.get(&n).cloned().unwrap_or_default(),
+                Which::Unowned => (0..level_draw.map_objects.len()).filter(|&k| level_draw.map_objects[k].room.is_none()).collect(),
+            };
+            let items: Vec<(usize, Instance)> = indices.iter().filter(|&&i| !level_draw.record_models[i]).map(|&i| (i, Instance::Plain))
+                .chain(room_doors.iter().filter(|&&d| !sim.door_gone(d) && !level_draw.see_through.get(d).copied().unwrap_or(false)).map(|&d| (sim.doors[d].model_index, Instance::Door(d))))
+                .chain(room_objects.iter().filter_map(|&k| {
+                    // Destroyed it is gone; broken it shows the model it broke into, where that one stands
+                    let (o, stage) = (&level_draw.map_objects[k], sim.object_stage(k));
+                    let model = if stage == 1 { o.broken_model.or(o.model) } else { o.model };
+                    model.filter(|_| stage < rogue_reborn::collision::GONE).map(|m| (m, Instance::Record(k, stage == 1)))
+                }))
+                .collect();
             // Opaque and cut-out faces first, then the soft sprites over them
             for pass in 0..2 {
-                for &(object_index, door) in &items {
-                    let object = &level.geometries.objects[object_index];
+                for &(object_index, instance) in &items {
+                    let door = match instance {
+                        Instance::Door(d) => Some(d),
+                        _ => None,
+                    };
+                    let object = &level.drawn().objects[object_index];
                     // Panes are drawn in place below, and door leaves with their doors
                     if level_draw.pane_objects[object_index] || (level_draw.door_leaf[object_index] && door.is_none()) {
                         continue;
                     }
-                    let room = sim.visibility.room_of_object(object_index);
+                    let room = match instance {
+                        Instance::Record(k, _) => level_draw.map_objects[k].room,
+                        _ => sim.visibility.room_of_object(object_index),
+                    };
                     if room.is_some_and(|n| args.hide_rooms.contains(&n)) {
                         continue;
                     }
-                    if let Some(d) = door {
+                    let stands = match instance {
+                        Instance::Plain => None,
+                        Instance::Door(d) => Some(sim.doors[d].matrix(sim.door_states[d].open)),
+                        // Where it stands now: it may have fallen
+                        Instance::Record(k, broken) => Some(sim.object_matrix(k, broken)),
+                    };
+                    if let Some(m) = stands {
                         glPushMatrix();
-                        glMultMatrixf(sim.doors[d].matrix(sim.door_states[d].open).as_ptr());
+                        glMultMatrixf(m.as_ptr());
                     }
                     if toggles.room_debug {
                         let [r, g, b] = room_color(&object.name, current_rooms.iter().any(|n| *n == object.name));
@@ -176,7 +203,7 @@ impl ObjectDraw<'_> {
                         // seen from behind (rm05's cabin walls from outside, rm11's hall's stairs
                         // from inside 119), and this hides it.
                         if !args.no_cull_backs {
-                            if level.materials.materials.get(mat_index).is_some_and(|m| m.two_sided) {
+                            if level.drawn().materials.materials.get(mat_index).is_some_and(|m| m.two_sided) {
                                 glDisable(GL_CULL_FACE);
                             } else {
                                 glEnable(GL_CULL_FACE);
@@ -185,7 +212,7 @@ impl ObjectDraw<'_> {
                             }
                         }
                         // Room colors replace the textures, so they show even where textures are missing
-                        let tex_id = if toggles.room_debug { Some(0) } else { ensure_texture(&level.materials, mat_index, &session.map_num, textures) };
+                        let tex_id = if toggles.room_debug { Some(0) } else { ensure_texture(&level.drawn().materials, mat_index, &session.map_num, textures) };
                         if let Some(tex_id) = tex_id {
                             // TODO put all faces with same tex-id together so I can bind once
                             if !toggles.room_debug {
@@ -202,14 +229,28 @@ impl ObjectDraw<'_> {
                             // corners are its glow); nothing is lit in night vision (the picture is the textures
                             // alone, then turned green)
                             let lit = toggles.textured && !toggles.room_debug && !toggles.night;
-                            let shades = crate::render::level::face_shades(session.baked.as_ref(), lit, door, object_index, od_index);
+                            let shades = match instance {
+                                Instance::Record(k, broken) => session.baked.as_ref().filter(|_| lit).and_then(|b| b.objects.get(k)?[usize::from(broken)].get(od_index).map(Vec::as_slice)),
+                                _ => crate::render::level::face_shades(session.baked.as_ref(), lit, door, object_index, od_index),
+                            };
                             if shades.is_none() && toggles.textured && !toggles.room_debug {
                                 glColor3f(1.0, 1.0, 1.0);
                             }
 
+                            // A later level's second picture (its baked light) over the first
+                            let second = level_draw.second_uv.zip(session.later.as_ref().filter(|_| toggles.textured && !toggles.room_debug && !toggles.night))
+                                .and_then(|(set_uv, walk)| {
+                                    let layer = walk.level.second_layers().get(object_index)?.get(od_index)?.as_ref()?;
+                                    let id = (*textures.get(&level.drawn().materials.materials.get(layer.material)?.filename)?)?;
+                                    Some((set_uv, layer, id))
+                                });
+                            if let Some((_, _, id)) = second {
+                                crate::later_walk::bind_second(Some(id));
+                            }
+
                             // Faces over others in their plane come after, each layer nearer
                             let layers = &level_draw.coplanar_layers[object_index];
-                            let scrolled = !toggles.room_debug && crate::textures::begin_scroll(&level.materials.materials[mat_index].filename);
+                            let scrolled = !toggles.room_debug && crate::textures::begin_scroll(&level.drawn().materials.materials[mat_index].filename);
                             for layer in 0..=layers.max {
                                 // Most groups have faces in only one of their object's layers
                                 if !layers.per_face[od_index][..face_count].contains(&layer) {
@@ -246,14 +287,20 @@ impl ObjectDraw<'_> {
                                         let uv1 = &od.texture_vertices.uv_coords[t1 as usize];
                                         let uv2 = &od.texture_vertices.uv_coords[t2 as usize];
 
+                                        // The second layer's coordinates go with the picture's, corner by corner
+                                        let second_uv = |t: u16| {
+                                            if let Some((set_uv, layer, _)) = second && let Some(&[u, v]) = layer.uvs.get(t as usize) {
+                                                crate::later_walk::set_second_uv(set_uv, u, v);
+                                            }
+                                        };
                                         if toggles.textured {
                                             let c = shades.map_or([[1.0; 3]; 3], |s| s[i]);
                                             if shades.is_some() { glColor3f(c[0][0], c[0][1], c[0][2]); }
-                                            glTexCoord2f(uv0.u, uv0.v); glVertex3f(p0.x, p0.y, p0.z);
+                                            glTexCoord2f(uv0.u, uv0.v); second_uv(t0); glVertex3f(p0.x, p0.y, p0.z);
                                             if shades.is_some() { glColor3f(c[1][0], c[1][1], c[1][2]); }
-                                            glTexCoord2f(uv1.u, uv1.v); glVertex3f(p1.x, p1.y, p1.z);
+                                            glTexCoord2f(uv1.u, uv1.v); second_uv(t1); glVertex3f(p1.x, p1.y, p1.z);
                                             if shades.is_some() { glColor3f(c[2][0], c[2][1], c[2][2]); }
-                                            glTexCoord2f(uv2.u, uv2.v); glVertex3f(p2.x, p2.y, p2.z);
+                                            glTexCoord2f(uv2.u, uv2.v); second_uv(t2); glVertex3f(p2.x, p2.y, p2.z);
                                         } else {
                                             glVertex3f(p0.x, p0.y, p0.z);
                                             glVertex3f(p1.x, p1.y, p1.z);
@@ -267,12 +314,15 @@ impl ObjectDraw<'_> {
                                 }
                             }
                             crate::textures::end_scroll(scrolled);
+                            if second.is_some() {
+                                crate::later_walk::bind_second(None);
+                            }
                             if layers.max > 0 || blend.is_some() {
                                 glDisable(GL_POLYGON_OFFSET_FILL);
                             }
                         }
                     }
-                    if door.is_some() {
+                    if stands.is_some() {
                         glPopMatrix();
                     }
                 }
@@ -320,7 +370,7 @@ pub fn fog_state(fog: Option<([f32; 3], f32, f32)>) {
 /// on a ladder that is the ladder's: a ladder up the outside of a building is in the building's
 /// room (its rungs and wall) while the ground under the climber is outdoors, so drawing from the
 /// ground alone leaves out the ladder and the wall he climbs.
-pub fn climber_draw_rooms(sim: &sim::Sim, level: &map::Map, me: usize) -> Vec<u32> {
+pub fn climber_draw_rooms(sim: &sim::Sim, level: &dyn rogue_reborn::level::Level, me: usize) -> Vec<u32> {
     let p = &sim.players[me];
     let mut rooms = p.render_rooms.clone();
     if let Some(l) = p.ladder.and_then(|on| sim.ladders.get(on.index)) {
@@ -341,7 +391,7 @@ fn begin_world_depth() {
 
 /// Clears the frame, sets the view, and draws the level through the portals the player sees
 pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, textures: &mut HashMap<String, Option<u32>>) -> WorldDrawn {
-    let WorldPass { args, level, sim, session, level_draw, me, game_time, aspect, z_near, z_far, watch_pose, camera_feet, current_rooms } = pass;
+    let WorldPass { args, level, sim, session, level_draw, me, game_time, step_dt, aspect, z_near, z_far, watch_pose, camera_feet, current_rooms } = pass;
     let view_to_map: Option<casings::Mat4>;
     let drawn_rooms: Vec<String>;
     let visible_rooms: Vec<u32>;
@@ -375,13 +425,19 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
         // A dev camera: --view-fixed's place, or --view-actor's at a character or player, with
         // the feet the view's rooms start from
         let fixed = fixed_camera(args, sim);
+        // The ears are at the camera that draws the view: the man's eyes, unless it is behind him
+        pview.set_ears(None);
         let view = if let Some(([x, y, z, yaw, pitch], _)) = fixed {
             Camera { position: [x, y, -z], yaw, pitch }
-        } else if toggles.first_person && toggles.third_person && watch_pose.is_none() {
+        } else if toggles.first_person && toggles.behind() && watch_pose.is_none() {
             // The original's third-person camera, orbited round the player if asked
-            let p = crate::view::third_person_pose(sim, &pview.camera, toggles, args.view_dist, true);
+            let p = crate::view::third_person_pose(sim, &pview.camera, toggles, args.view_dist, Some((me, step_dt)));
+            let own = sim.players[me].current_room;
+            let room = level.rooms().locate(p.eye, own).or(own);
+            pview.set_ears(Some((Camera { position: [p.eye[0], p.eye[1], -p.eye[2]], yaw: p.yaw, pitch: p.pitch }, room)));
             Camera { position: [p.eye[0], p.eye[1], -p.eye[2]], yaw: p.yaw, pitch: p.pitch }
         } else {
+            crate::view::third_person_rest(sim, &pview.camera, me, step_dt);
             Camera { position: pview.camera.position, yaw: pview.camera.yaw, pitch: pview.camera.pitch }
         };
         apply_camera(&view);
@@ -499,7 +555,8 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
 /// Where the view is drawn from: the room (or rooms, on a ladder) the walk starts in, and the points
 /// (feet, eyes) the older `--portal-paths` drawing treats as standing in a portal. One room, as the
 /// original: in first person, and for a man watched, his own room as he is followed from area to
-/// area through the links he crosses (the floor's room only where that cannot be told); behind him,
+/// area through the links he crosses (the floor's room only where that cannot be told), a man who
+/// is down from where his head is (`Sim::fallen_view_room`); behind him,
 /// the room the line from his head reaches at the camera, through the portals it crosses.
 #[allow(clippy::too_many_arguments)]
 /// The dev camera of `--view-fixed` (its place, and that place again as the eye the view's rooms
@@ -509,7 +566,7 @@ pub fn fixed_camera(args: &Args, sim: &sim::Sim) -> Option<([f32; 5], [f32; 3])>
         .or_else(|| args.view_actor.and_then(|(npc, i, top)| sim.actor_camera(npc, i, top)))
 }
 
-fn view_start(sim: &sim::Sim, level: &map::Map, me: usize, camera_feet: [f32; 3], pview: &mut PlayerView, watching: bool, dead_online: bool, cam_eye: [f32; 3], fixed: Option<([f32; 3], bool)>) -> (Vec<u32>, [[f32; 3]; 2]) {
+fn view_start(sim: &sim::Sim, level: &dyn rogue_reborn::level::Level, me: usize, camera_feet: [f32; 3], pview: &mut PlayerView, watching: bool, dead_online: bool, cam_eye: [f32; 3], fixed: Option<([f32; 3], bool)>) -> (Vec<u32>, [[f32; 3]; 2]) {
     let head;
     let mut starts: Vec<u32>;
     let body;
@@ -544,7 +601,16 @@ fn view_start(sim: &sim::Sim, level: &map::Map, me: usize, camera_feet: [f32; 3]
         // On a ladder the rooms of the ladder as well, as before
         let around = climber_draw_rooms(sim, level, me);
         let p = &sim.players[me];
-        starts = if p.ladder.is_some() {
+        let down = pview.fallen_head.and_then(|(head, ended)| {
+            let base = sim.eye_at(p.player.pos, p.player.crouched, None, p.look.0);
+            let (area, room) = sim.fallen_view_room(pview.view_area, p.player.pos, base, head, ended);
+            pview.view_area = area;
+            pview.fallen_room = room;
+            room
+        });
+        starts = if let Some(room) = down {
+            vec![room]
+        } else if p.ladder.is_some() {
             pview.view_area = None;
             around
         } else {
@@ -569,9 +635,9 @@ fn view_start(sim: &sim::Sim, level: &map::Map, me: usize, camera_feet: [f32; 3]
 /// behind as any wall does, then the rest
 /// blended over what is drawn by the texture's own alpha, writing no depth. A leaf shows where one
 /// of its rooms is drawn, or everywhere with culling off.
-pub fn draw_see_through_leaves(level: &map::Map, sim: &sim::Sim, session: &Session, level_draw: &LevelDraw, toggles: &Toggles, drawn: &WorldDrawn, textures: &mut HashMap<String, Option<u32>>) {
+pub fn draw_see_through_leaves(level: &dyn rogue_reborn::level::Level, sim: &sim::Sim, session: &Session, level_draw: &LevelDraw, toggles: &Toggles, drawn: &WorldDrawn, textures: &mut HashMap<String, Option<u32>>) {
     let mut doors: Vec<usize> = (0..sim.doors.len())
-        .filter(|&d| level_draw.see_through.get(d).copied().unwrap_or(false) && drawn.shows_in(&sim.doors[d].rooms))
+        .filter(|&d| !sim.door_gone(d) && level_draw.see_through.get(d).copied().unwrap_or(false) && drawn.shows_in(&sim.doors[d].rooms))
         .collect();
     // The farthest first, so that a leaf seen through another (a pair slid open) shows under it
     if let Some(m) = drawn.view_to_map {
@@ -601,15 +667,15 @@ pub fn draw_see_through_leaves(level: &map::Map, sim: &sim::Sim, session: &Sessi
                 glAlphaFunc(GL_LEQUAL, SOLID_ALPHA);
             }
             for &d in &doors {
-                let object = &level.geometries.objects[sim.doors[d].model_index];
+                let object = &level.drawn().objects[sim.doors[d].model_index];
                 glPushMatrix();
                 glMultMatrixf(sim.doors[d].matrix(sim.door_states[d].open).as_ptr());
                 for (od_index, od) in object.object_datas.iter().enumerate() {
                     let mat_index = od.material as usize;
-                    let Some(tex_id) = ensure_texture(&level.materials, mat_index, &session.map_num, textures) else { continue };
+                    let Some(tex_id) = ensure_texture(&level.drawn().materials, mat_index, &session.map_num, textures) else { continue };
                     glBindTexture(GL_TEXTURE_2D, tex_id);
-                    let scrolled = crate::textures::begin_scroll(&level.materials.materials[mat_index].filename);
-                    if level.materials.materials.get(mat_index).is_some_and(|m| m.two_sided) {
+                    let scrolled = crate::textures::begin_scroll(&level.drawn().materials.materials[mat_index].filename);
+                    if level.drawn().materials.materials.get(mat_index).is_some_and(|m| m.two_sided) {
                         glDisable(GL_CULL_FACE);
                     } else {
                         glEnable(GL_CULL_FACE);
@@ -660,7 +726,7 @@ pub fn draw_see_through_leaves(level: &map::Map, sim: &sim::Sim, session: &Sessi
 pub fn paper_front<'a>(sim: &'a sim::Sim, level_draw: &'a LevelDraw, drawn: &WorldDrawn) -> impl Fn([f32; 3]) -> bool + 'a {
     let eye = drawn.view_to_map.map(|m| [m[12], m[13], m[14]]);
     let doors: Vec<usize> = (0..sim.doors.len())
-        .filter(|&d| level_draw.see_through.get(d).copied().unwrap_or(false) && drawn.shows_in(&sim.doors[d].rooms))
+        .filter(|&d| !sim.door_gone(d) && level_draw.see_through.get(d).copied().unwrap_or(false) && drawn.shows_in(&sim.doors[d].rooms))
         .collect();
     move |p| eye.is_some_and(|e| doors.iter().any(|&d| {
         level_draw.leaf_boxes.get(d).is_some_and(|&leaf| door::in_front_of_leaf(&sim.doors[d], sim.door_states[d].open, leaf, e, p))
@@ -681,6 +747,7 @@ pub(crate) const SOLID_ALPHA: f32 = 0.99;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rogue_reborn::map;
 
     #[test]
     fn the_world_pass_restores_the_ordinary_depth_comparison() {

@@ -25,10 +25,11 @@ use super::sense::{terrorist_shots, view};
 use crate::plan::RoeMode;
 use crate::sim::brain::fire::{self, ModeSituation};
 use crate::sim::brain::perceive::{self, pass_distance};
+use crate::sim::brain::pinned;
 use crate::sim::brain::utility::Behaviour;
 use crate::sim::characters::Gait;
 use crate::sim::tactical::sightings::MERGE_HEARD;
-use crate::sim::{Event, Sim, TICK, terrorist};
+use crate::sim::{Cause, Event, Sim, TICK, terrorist};
 use crate::telemetry::AiEvent;
 use crate::weapon::Mode;
 
@@ -65,6 +66,11 @@ const CLOSE_REACHED: f32 = 40.0;
 /// walk of `CLOSE_STEP` takes
 const CLOSE_FOR: f32 = 4.0;
 
+/// Ours: the place a round came nearest a man is looked at from this far back along it, units, so
+/// that a round stopped by a wall is seen from the side of the wall it came from
+/// par+: rainbow_ai
+const SHOT_BACK: f32 = 10.0;
+
 /// Ours: the rest between two bursts at a shooter he does not see, seconds: long enough not to
 /// empty a magazine at a place, short enough to keep the shooter's head down
 const SUPPRESS_REST: f32 = 1.0;
@@ -95,6 +101,11 @@ impl ShooterState {
         self.origin
     }
 
+    /// Whether he is making the closing move
+    pub fn closing(&self) -> bool {
+        self.close_to.is_some()
+    }
+
     /// A new place the shots come from, at `now`: the move and the waits begin again; the burst's
     /// count is kept
     fn take(&mut self, at: V3, now: f32) {
@@ -123,15 +134,33 @@ pub(super) fn note(sq: &mut Squad, sim: &Sim, events: &[Event]) {
     let mut began = Vec::new();
     let Some(st) = sq.elite.as_mut() else { return };
     for (k, m) in sq.members.iter().enumerate() {
-        if !alive(sim, m.slot) {
+        // A man this tick's fire felled is heard of by the team all the same
+        let felled = !alive(sim, m.slot) && std::mem::take(&mut st.minds[k].pinned.up)
+            && events.iter().any(|e| matches!(e, Event::Kill { victim, cause: Cause::Terrorist, .. } if *victim == m.slot));
+        if !alive(sim, m.slot) && !felled {
             continue;
         }
         let p = &sim.players[m.slot];
         let eye = sim.eye(m.slot);
         let height = params.body_height(p.player.crouched);
-        let s = &mut st.minds[k].shooter;
         for shot in &shots {
             let at_him = pass_distance(shot.start, shot.end, p.player.pos, height) <= SHOT_AT_WITHIN;
+            if at_him && came_near_in_the_open(sim, shot.start, shot.end, p.player.pos, height) {
+                let pin = &mut st.minds[k].pinned;
+                pin.near = Some(now);
+                pin.from = Some(shot.start);
+                if !sees_there(sim, &m.seen, shot.start) {
+                    pin.unseen_at = Some(now);
+                }
+                if pinned::from_afar(flat(p.player.pos, shot.start)) {
+                    pin.at = Some(now);
+                    st.pin.fire = Some((now, shot.start));
+                }
+            }
+            if felled {
+                continue;
+            }
+            let s = &mut st.minds[k].shooter;
             let heard = shot.noise.is_some_and(|(reach, noise)| sim.hears(noise, shot.start, reach, eye).is_some());
             if !(at_him || heard) || sees_there(sim, &m.seen, shot.start) {
                 continue;
@@ -157,9 +186,24 @@ pub(super) fn note(sq: &mut Squad, sim: &Sim, events: &[Event]) {
     }
 }
 
+/// Whether a round from `start` to `end` came near the man standing at `feet` in the open: nothing
+/// stands between him and the place it came nearest him
+fn came_near_in_the_open(sim: &Sim, start: V3, end: V3, feet: V3, height: f32) -> bool {
+    let chest = [feet[0], feet[1] + height * 0.5, feet[2]];
+    let way = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+    let length = dist3(start, end);
+    if length < 1.0 {
+        return true;
+    }
+    let along = (0..3).map(|i| (chest[i] - start[i]) * way[i]).sum::<f32>() / length;
+    let at = along.min(length - SHOT_BACK).max(0.0) / length;
+    let near = [0, 1, 2].map(|i| start[i] + way[i] * at);
+    sim.bot_sight_reach(chest, near) >= dist3(chest, near) - 1.0
+}
+
 /// Whether one of the terrorists a member has in view (`seen`, firsthand) stands within
 /// `MERGE_HEARD` of `at`, across the floor: then he sees the shooter
-fn sees_there(sim: &Sim, seen: &[usize], at: V3) -> bool {
+pub(super) fn sees_there(sim: &Sim, seen: &[usize], at: V3) -> bool {
     seen.iter().any(|&i| sim.npcs.get(i).is_some_and(|n| !n.health.is_dead() && flat(n.pos, at) <= MERGE_HEARD))
 }
 
@@ -210,10 +254,11 @@ pub(super) fn apply(sq: &mut Squad, sim: &Sim, decisions: &mut [Decision]) {
     let sent = (matches!(sq.order, Order::Go { reached: false, .. }) && !searching) || matches!(sq.order, Order::Stack { reached: false, .. });
     let on_order = sent || now < sq.hurry_until;
     let holding = sq.order == Order::Hold;
-    let hostages = sim.npcs.iter().any(|n| n.mind.is_none() && !n.health.is_dead());
+    let hostages = sim.npcs.iter().any(|n| n.mind.is_none() && n.in_play() && !n.health.is_dead());
     let snipers: Vec<bool> = (0..sq.members.len()).map(|k| sim.fire_select && sq.snipe_shooter(sq.members[k].slot)).collect();
     let busy: Vec<usize> = sq.spots.iter().map(|s| s.slot).chain(sq.scripts.iter().map(|s| s.slot)).collect();
     let grenade: Vec<bool> = (0..sq.members.len()).map(|k| super::react::from_grenade(sq, k)).collect();
+    let come: Vec<bool> = (0..sq.members.len()).map(|k| super::moving::comes(sq, sim, k)).collect();
     let mut ended = Vec::new();
     // Who may make the closing move: (where he stands, slot, the member)
     let mut ready: Vec<(f32, usize, usize)> = Vec::new();
@@ -227,6 +272,7 @@ pub(super) fn apply(sq: &mut Squad, sim: &Sim, decisions: &mut [Decision]) {
             let eye = sim.eye(slot);
             let ammo = sim.players[slot].ammo;
             let mind = &mut st.minds[k];
+            let held = mind.pinned.held;
             let s = &mut mind.shooter;
             // The burst's count, read off the magazine every tick
             if ammo < s.rounds {
@@ -245,12 +291,22 @@ pub(super) fn apply(sq: &mut Squad, sim: &Sim, decisions: &mut [Decision]) {
                 continue;
             }
             let d = &mut decisions[k];
+            // par+: rainbow_ai
+            // Far behind the one he follows, a shot only heard turns his look and no more
+            if come[k] {
+                (s.close_to, s.low_since) = (None, None);
+                d.look = Some(origin);
+                continue;
+            }
+            // A man held by fire on his plan's leg is not sent: he answers from where he is
+            let on_order = on_order && !held;
             if m.target.is_some() || grenade[k] || on_order || busy.contains(&slot) {
                 s.close_to = None;
                 continue;
             }
             d.look = Some(origin);
             d.goal = None;
+            mind.engage.lay_on(origin);
             // The closing move, while he makes it
             if let Some(goal) = s.close_to {
                 if holding || flat(feet, goal) < CLOSE_REACHED || now - s.close_since > CLOSE_FOR {
@@ -278,7 +334,7 @@ pub(super) fn apply(sq: &mut Squad, sim: &Sim, decisions: &mut [Decision]) {
             // Short bursts at it, with his bullet reaching it and no friend or hostage near the line
             let dist = dist3(eye, origin);
             let (friend, hostage) = line_blockers(sim, slot, eye, origin);
-            if !(can_hit(sim, eye, origin, dist) && !friend && !hostage && (!recon || fired_upon)) || ammo == 0 {
+            if !(can_hit(sim, slot, eye, origin, None) && !friend && !hostage && (!recon || fired_upon)) || ammo == 0 {
                 continue;
             }
             let modes = sim.players[slot].arms.weapon().map(|w| w.modes);
@@ -298,6 +354,9 @@ pub(super) fn apply(sq: &mut Squad, sim: &Sim, decisions: &mut [Decision]) {
             let ready_mode = d.mode.map_or(true, |w| cur_mode == Some(w));
             let pull = cur_mode == Some(Mode::Auto) || tick % 2 == 0;
             d.fire = ready_mode && now >= s.rest_until && pull && mind.gunner.is_aimed_at(eye, origin);
+            if d.fire {
+                d.path = "suppression";
+            }
         }
     }
     for (slot, what) in ended {

@@ -7,9 +7,9 @@
 //! ```
 //!
 //! The code is the kind of material the texture is. The original's footstep sounds are named
-//! for who steps, how and on what: `F_HWCON1.WAV` is a hero's (`H`) walking (`W`) step on
-//! concrete (`CON`); `R` is running. A terrorist's are `F_TWINT1`..`3` (`T`), a hostage's
-//! `F_BWINT1`..`3` (`B`), and on open ground everyone's are `F_GWGRS1` and its like (`G`).
+//! for how one steps and on what: `F_HWCON1.WAV` is a walking (`W`) step on concrete (`CON`),
+//! `R` is running, and on open ground the names are `F_GWGRS1` and its like (`G`). `footstep`
+//! says who is heard on which code.
 //!
 //! The code also says what a bullet striking the texture sounds like (`bullet_hit_sound`).
 
@@ -54,21 +54,6 @@ impl Floor {
             "WAT" | "MWT" | "MST" => Floor::Water,
             "ICE" => Floor::Ice,
             _ => Floor::Concrete,
-        }
-    }
-
-    /// The three letters the sound files call it, for the floors that have a step of their own
-    fn ground(self) -> Option<&'static str> {
-        match self {
-            Floor::Grass => Some("GRS"),
-            Floor::Brush => Some("BRU"),
-            Floor::Sand => Some("SND"),
-            Floor::Snow => Some("SNW"),
-            Floor::Mud => Some("MUD"),
-            Floor::Puddle => Some("PUD"),
-            Floor::Water => Some("WAT"),
-            Floor::Ice => Some("ICE"),
-            _ => None,
         }
     }
 }
@@ -122,38 +107,50 @@ impl Pace {
     }
 }
 
-/// The footstep sound file for a step. `variant` picks among the three a terrorist's and a
-/// hostage's have.
-pub fn footstep(floor: Floor, who: Walker, pace: Pace, variant: u32) -> String {
-    let gait = if pace == Pace::Run { 'R' } else { 'W' };
-    if let Some(ground) = floor.ground() {
-        // There is no running in water of its own: the walk's splash does for both
-        let gait = if floor == Floor::Water { 'W' } else { gait };
-        return format!("F_G{gait}{ground}1.WAV");
-    }
-    let n = variant % 3 + 1;
-    match who {
-        Walker::Operative => {
-            let code = match floor {
-                Floor::Metal => "MET",
-                Floor::Wood => "WOD",
-                Floor::Rug => "RUG",
-                Floor::Asphalt => "ASP",
-                _ => "CON",
-            };
-            format!("F_H{gait}{code}1.WAV")
+/// The footstep sound file for a step on a floor with this `.stp` code (none: a texture the file does not list);
+/// None where the step makes no sound. Creeping takes a walk's steps.
+///
+/// Terrorists and hostages are heard on every floor that has a step. In a game played alone an operative is heard on
+/// sand, brush, puddles, water (walking only), snow, ice and mud alone, and brush gives him the grass step, as in
+/// the original. In a networked game he is heard as the others are, but that water gives him the walk's splash
+/// running too.
+pub fn footstep(code: Option<&str>, who: Walker, alone: bool, pace: Pace) -> Option<String> {
+    let code = code?.to_ascii_lowercase();
+    let run = pace == Pace::Run;
+    let mut floor = match code.as_str() {
+        "rug" => "RUG",
+        "con" | "stp" | "por" => "CON",
+        "wod" => "WOD",
+        "met" | "mst" => "MET",
+        "asp" => "ASP",
+        "snd" => "SND",
+        "grs" => "GRS",
+        "bru" => "BRU",
+        "pud" => "PUD",
+        "wat" => "WAT",
+        "snw" => "SNW",
+        "ice" => "ICE",
+        "mud" => "MUD",
+        _ => return None,
+    };
+    if who == Walker::Operative && alone {
+        match floor {
+            "RUG" | "CON" | "WOD" | "MET" | "ASP" | "GRS" => return None,
+            "WAT" if run => return None,
+            "BRU" => floor = "GRS",
+            _ => {}
         }
-        Walker::Terrorist => {
-            // Carpet and boards are quiet, concrete and asphalt carry, and metal rings
-            let kind = match floor {
-                Floor::Rug | Floor::Wood => "INT",
-                Floor::Metal => "HEQ",
-                _ => "LEQ",
-            };
-            format!("F_T{gait}{kind}{n}.WAV")
-        }
-        Walker::Bystander => format!("F_B{gait}INT{n}.WAV"),
     }
+    let set = if matches!(floor, "RUG" | "CON" | "WOD" | "MET" | "ASP") { 'H' } else { 'G' };
+    let mut gait = if run { 'R' } else { 'W' };
+    if run && floor == "WAT" {
+        // Running in water plays a puddle's running step
+        match who {
+            Walker::Operative => gait = 'W',
+            _ => floor = "PUD",
+        }
+    }
+    Some(format!("F_{set}{gait}{floor}1.WAV"))
 }
 
 /// A map's `.stp` file: the code for each texture, by its lowercase file name
@@ -286,6 +283,36 @@ pub fn hit_sound(material: u32) -> Option<&'static str> {
         11 => "C_BLMTTN.WAV",
         17 | 18 | 21 => "C_BLSG.WAV",
         20 => "C_BLMUD.WAV",
+        _ => return None,
+    })
+}
+
+/// The sound a grenade makes bouncing off a material
+pub fn bounce_sound(material: u32) -> Option<&'static str> {
+    Some(match material {
+        0 | 5 | 6 | 7 | 10 | 19 => "C_GREAR.WAV",
+        1 | 4 => "C_GRCON.WAV",
+        2 => "C_GRWOD.WAV",
+        3 | 11..=15 => "C_GRMET.WAV",
+        8 | 9 => "F_GRPUD1.WAV",
+        16 => "C_BHSNW.WAV",
+        17 | 18 | 21 => "C_BLSG.WAV",
+        20 => "C_GRPUD.WAV",
+        _ => return None,
+    })
+}
+
+/// The sound of a body that falls on a material. None for glass, equipment and the metals but the plain one.
+pub fn body_fall_sound(material: u32) -> Option<&'static str> {
+    Some(match material {
+        0 | 1 | 4 | 5 | 6 | 7 => "C_BHTHRD.WAV",
+        2 => "C_BHTWOD.WAV",
+        3 => "C_BHTMET.WAV",
+        8 => "C_BHWAT1.WAV",
+        9 => "C_BHWAT2.WAV",
+        16 => "C_BHSNW.WAV",
+        19 => "C_BHICE.WAV",
+        20 => "C_BHMUD.WAV",
         _ => return None,
     })
 }
@@ -495,25 +522,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_operatives_footsteps_are_named_for_the_floor_and_the_pace() {
-        assert_eq!(footstep(Floor::Wood, Walker::Operative, Pace::Walk, 0), "F_HWWOD1.WAV");
-        assert_eq!(footstep(Floor::Wood, Walker::Operative, Pace::Run, 2), "F_HRWOD1.WAV");
-        assert_eq!(footstep(Floor::Concrete, Walker::Operative, Pace::Creep, 0), "F_HWCON1.WAV");
-        assert_eq!(footstep(Floor::Asphalt, Walker::Operative, Pace::Run, 0), "F_HRASP1.WAV");
-        // Ground has the same steps for everyone
-        assert_eq!(footstep(Floor::Grass, Walker::Operative, Pace::Run, 0), "F_GRGRS1.WAV");
-        assert_eq!(footstep(Floor::Grass, Walker::Terrorist, Pace::Run, 1), "F_GRGRS1.WAV");
-        assert_eq!(footstep(Floor::Water, Walker::Bystander, Pace::Run, 0), "F_GWWAT1.WAV");
+    /// The step on a floor with this code, walking and running
+    fn steps(code: Option<&str>, who: Walker, alone: bool) -> [Option<String>; 2] {
+        [Pace::Walk, Pace::Run].map(|pace| footstep(code, who, alone, pace))
+    }
+
+    fn pair(walk: &str, run: &str) -> [Option<String>; 2] {
+        [walk, run].map(|n| (!n.is_empty()).then(|| format!("{n}.WAV")))
     }
 
     #[test]
-    fn terrorists_and_hostages_have_three_steps_each() {
-        let names: std::collections::HashSet<String> = (0..6).map(|v| footstep(Floor::Rug, Walker::Terrorist, Pace::Walk, v)).collect();
-        assert_eq!(names.len(), 3);
-        assert!(names.contains("F_TWINT1.WAV") && names.contains("F_TWINT3.WAV"));
-        assert_eq!(footstep(Floor::Metal, Walker::Terrorist, Pace::Run, 1), "F_TRHEQ2.WAV");
-        assert_eq!(footstep(Floor::Concrete, Walker::Bystander, Pace::Run, 0), "F_BRINT1.WAV");
+    fn an_operative_alone_is_heard_on_seven_surfaces_only() {
+        let table = [
+            ("SND", "F_GWSND1", "F_GRSND1"), ("BRU", "F_GWGRS1", "F_GRGRS1"), ("PUD", "F_GWPUD1", "F_GRPUD1"), ("WAT", "F_GWWAT1", ""),
+            ("SNW", "F_GWSNW1", "F_GRSNW1"), ("ICE", "F_GWICE1", "F_GRICE1"), ("MUD", "F_GWMUD1", "F_GRMUD1"),
+        ];
+        for (code, walk, run) in table {
+            assert_eq!(steps(Some(code), Walker::Operative, true), pair(walk, run), "{code}");
+        }
+        for code in ["RUG", "CON", "STP", "POR", "WOD", "MET", "MST", "ASP", "GRS", "DRY", "THN", "MWT", "GLA"] {
+            assert_eq!(steps(Some(code), Walker::Operative, true), [None, None], "{code}");
+        }
+        assert_eq!(steps(None, Walker::Operative, true), [None, None], "a texture the .stp does not list");
+        assert_eq!(footstep(Some("snw"), Walker::Operative, true, Pace::Creep), Some("F_GWSNW1.WAV".into()), "a creep takes a walk's steps");
+    }
+
+    #[test]
+    fn terrorists_and_hostages_step_on_every_surface_with_a_name() {
+        let table = [
+            ("RUG", "F_HWRUG1", "F_HRRUG1"), ("CON", "F_HWCON1", "F_HRCON1"), ("STP", "F_HWCON1", "F_HRCON1"), ("POR", "F_HWCON1", "F_HRCON1"),
+            ("WOD", "F_HWWOD1", "F_HRWOD1"), ("MET", "F_HWMET1", "F_HRMET1"), ("MST", "F_HWMET1", "F_HRMET1"), ("ASP", "F_HWASP1", "F_HRASP1"),
+            ("SND", "F_GWSND1", "F_GRSND1"), ("GRS", "F_GWGRS1", "F_GRGRS1"), ("BRU", "F_GWBRU1", "F_GRBRU1"), ("PUD", "F_GWPUD1", "F_GRPUD1"),
+            ("WAT", "F_GWWAT1", "F_GRPUD1"), ("SNW", "F_GWSNW1", "F_GRSNW1"), ("ICE", "F_GWICE1", "F_GRICE1"), ("MUD", "F_GWMUD1", "F_GRMUD1"),
+        ];
+        for who in [Walker::Terrorist, Walker::Bystander] {
+            for alone in [true, false] {
+                for (code, walk, run) in table {
+                    assert_eq!(steps(Some(code), who, alone), pair(walk, run), "{who:?} {code}");
+                }
+                for code in ["DRY", "PLS", "FAB", "TIR", "THN", "THK", "MWT", "STE", "ELE", "SGL", "BRG", "GLA", "XYZ"] {
+                    assert_eq!(steps(Some(code), who, alone), [None, None], "{who:?} {code}");
+                }
+                assert_eq!(steps(None, who, alone), [None, None]);
+            }
+        }
+    }
+
+    // Online an operative keeps the sounds he had, under the floor codes of the others
+    #[test]
+    fn online_an_operative_is_heard_on_hard_floors_too() {
+        assert_eq!(steps(Some("CON"), Walker::Operative, false), pair("F_HWCON1", "F_HRCON1"));
+        assert_eq!(steps(Some("MST"), Walker::Operative, false), pair("F_HWMET1", "F_HRMET1"));
+        assert_eq!(steps(Some("GRS"), Walker::Operative, false), pair("F_GWGRS1", "F_GRGRS1"));
+        assert_eq!(steps(Some("BRU"), Walker::Operative, false), pair("F_GWBRU1", "F_GRBRU1"));
+        assert_eq!(steps(Some("WAT"), Walker::Operative, false), pair("F_GWWAT1", "F_GWWAT1"), "the walk's splash");
+        assert_eq!(steps(Some("STE"), Walker::Operative, false), [None, None]);
+        assert_eq!(steps(None, Walker::Operative, false), [None, None]);
     }
 
     #[test]
@@ -535,17 +599,19 @@ mod tests {
             return;
         }
         let have: std::collections::HashSet<String> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()).collect();
-        let floors = [Floor::Concrete, Floor::Metal, Floor::Wood, Floor::Rug, Floor::Asphalt, Floor::Grass, Floor::Brush, Floor::Sand, Floor::Snow, Floor::Mud, Floor::Puddle, Floor::Water, Floor::Ice];
-        for floor in floors {
+        let codes = ["rug", "con", "stp", "por", "wod", "met", "mst", "asp", "snd", "grs", "bru", "pud", "wat", "dry", "pls", "fab", "tir", "thn", "thk", "mwt", "ste", "ele", "snw", "sgl", "brg", "ice", "mud", "gla"];
+        let mut checked = 0;
+        for code in codes {
             for who in [Walker::Operative, Walker::Terrorist, Walker::Bystander] {
-                for pace in [Pace::Creep, Pace::Walk, Pace::Run] {
-                    for v in 0..3 {
-                        let name = footstep(floor, who, pace, v);
+                for alone in [true, false] {
+                    for name in steps(Some(code), who, alone).into_iter().flatten() {
                         assert!(have.contains(&name.to_ascii_lowercase()), "{name} is not in data/sound");
+                        checked += 1;
                     }
                 }
             }
         }
+        assert!(checked > 100);
     }
 
     #[test]

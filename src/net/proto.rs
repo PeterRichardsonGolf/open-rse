@@ -12,19 +12,69 @@ use anyhow::{Result, bail, ensure};
 use crate::bytes::{Before, Reader, Writer};
 use crate::combat::NpcState;
 use crate::grenade::Grenade;
+use crate::ladder::{End, OnLadder, Phase as LadderPhase};
 use crate::impact::Surface;
 use crate::net::link::MAX_PACKET;
+use crate::net::hands::{Devices, Hands};
 use crate::sim::characters::REACTION_MOTIONS;
 use crate::sim::aim::{Aim, Pace};
+use crate::sim::squad::Said;
+use crate::team_view::TeamView;
+use crate::actor::Sex;
+use crate::voice::Line;
 use crate::sim::peek::Peek;
 use crate::mission::Difficulty;
-use crate::net::round::{Outcome, Phase, RoundState};
-use crate::sim::{BlastKind, Cause, Ending, Event, Input, MAX_PLAYERS, RoundStats, Side, Sim, Struck, Throw};
+use crate::net::round::{Outcome, Pause, Phase, RoundState};
+use crate::sim::door_break::DoorThrow;
+use crate::vehicle::CarSnap;
+use crate::sim::{BlastKind, Cause, Ending, Event, Held, Input, MAX_PLAYERS, RoundStats, Side, Sim, Struck, Throw};
 
 type V3 = [f32; 3];
 
 /// Bumped whenever the messages change, so that a client and server that disagree notice
-pub const PROTOCOL: u8 = 34;
+pub const PROTOCOL: u8 = 50;
+/// The protocol before a player said which party he came with and his place in it (par+: splitscreen)
+const PROTOCOL_BEFORE_PARTIES: u8 = 48;
+
+/// The last protocol before a player could go on as another man: a snapshot now says whom its receiver plays, an input for whom it
+/// is meant. A client tape may hold it, and only a replay reads it
+const PROTOCOL_BEFORE_NEXT_MAN: u8 = 49;
+/// The protocol before the welcome carried the host's active mods
+const PROTOCOL_BEFORE_MODS: u8 = 47;
+
+/// The last protocol before a bullet's hit on a door, an object or a car was told apart from any other sound: what it
+/// wrote reads as it did, so only a replay needs it named
+const PROTOCOL_BEFORE_HIT_SOUND: u8 = 46;
+
+/// The last protocol before a broken pane said what struck it and with what damage, and a hit whether it was a pane's: a
+/// client tape may hold it, and only a replay reads it, a broken pane as a bullet's
+const PROTOCOL_BEFORE_GLASS: u8 = 45;
+/// The last protocol before an input could carry the hand on a door and the acceptance said whether the host's doors
+/// are free: read in a replay only
+const PROTOCOL_BEFORE_DOOR_HAND: u8 = 43;
+
+/// The last protocol before the snapshots said what a body on a ladder is doing there (`PlayerSnap::ladder`,
+/// `NpcSnap::ladder`): read in a replay only, with a hostage hanging where it is told to be
+const PROTOCOL_BEFORE_LADDER_PHASE: u8 = 44;
+
+/// The last protocol before a player's own spread came with what it goes on from (`PlayerSnap::spread`)
+const PROTOCOL_BEFORE_SPREAD: u8 = 42;
+
+/// The last protocol before a bullet's stun was sent (`Event::Stunned`): read in a replay only, which has none
+const PROTOCOL_BEFORE_STUNS: u8 = 41;
+
+/// The last protocol before the snapshots said how far the level's objects have fallen: read in a replay only, with none fallen
+const PROTOCOL_BEFORE_FALLS: u8 = 40;
+
+/// The last protocol before the snapshots said which of the level's objects are broken or gone: read in a replay only, with all of
+/// them whole
+const PROTOCOL_BEFORE_OBJECTS: u8 = 39;
+
+/// The last protocol before the snapshots said what is broken on a vehicle: read in a replay only, with all of it whole
+const PROTOCOL_BEFORE_DAMAGE: u8 = 38;
+
+/// The last protocol before the snapshots said where the mission's vehicles are: read in a replay only, with none
+const PROTOCOL_BEFORE_VEHICLES: u8 = 37;
 
 /// The protocol before the fire mode was sent (`PlayerSnap::fire`): the datagrams of a client tape of format 9 or 10 are in it, and
 /// only a replay of one reads them
@@ -34,6 +84,18 @@ pub const PROTOCOL_BEFORE_FIRE_MODE: u8 = 31;
 /// (or in 32, which has the same snapshots), and only a replay of one reads them. Like the protocols before the fire mode, they are
 /// read only when `old` allows it.
 const PROTOCOL_BEFORE_LEGS: u8 = 33;
+
+/// The last protocol before a destroyed door was sent (a door's flags and `Event::DoorDebris`): a client tape may hold it, and
+/// only a replay reads it
+const PROTOCOL_BEFORE_DOOR_GONE: u8 = 34;
+
+/// The protocol of the snapshots before they said where a smoke cloud's canister is and how a launcher's round looks: read in a
+/// replay only, with neither
+const PROTOCOL_BEFORE_ROUNDS: u8 = 35;
+
+/// The last protocol before a character on a ladder was sent (`NpcSnap::climb`): a client tape may hold it, and only a replay
+/// reads it
+const PROTOCOL_BEFORE_CLIMB: u8 = 36;
 
 /// The protocol that first sent the fire mode: the ones before it (31) have players with no mode
 const PROTOCOL_FIRE_MODE: u8 = 32;
@@ -62,6 +124,9 @@ pub struct NpcSetup {
 /// How the game was set up, which a client needs to set up the same level
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setup {
+    /// The players' places in a game played by a plan (`net::seats`): place k is the player in slot k. Empty in every
+    /// other game. `write_setup` leaves them out: a message and a tape each write them where they say
+    pub seats: Vec<crate::net::seats::SeatKit>,
     /// The level's MAP file, or "demo" for the built-in box room
     pub map: String,
     pub model: String,
@@ -85,6 +150,24 @@ pub struct Setup {
     pub climb: bool,
     pub lean_move: bool,
     pub smoke_cloud: bool,
+    /// A shut door that still stands stops blasts and flashes (`Sim::doors_stop_blasts`). It goes with the game's acceptance, and
+    /// in a server's recording it is the rule flag.
+    pub doors_stop_blasts: bool,
+    /// Doors are free to stop part open (`Sim::free_doors`), as the host's `fluid_doors` has them
+    /// par+: fluid_doors
+    pub fluid_doors: bool,
+    /// The terrorists hear footsteps (`Sim::footsteps_heard`): the server's alone to know, as its terrorists alone hear; it
+    /// is not sent to a client
+    pub footsteps_heard: bool,
+    /// The terrorists' numbers for the difficulty (`Sim::elite_balance`), when the host has the setting `elite_balance` on
+    /// with the elite team: like `footsteps_heard` the server's alone to know, so it is not sent to a client
+    /// par+: elite_balance
+    pub elite_balance: Option<crate::sim::brain::balance::Balance>,
+    /// Leaves are concealment (`Sim::set_leaf_concealment`): the server's alone to know, as it judges every shot and
+    /// every terrorist's sight
+    pub leaf_concealment: bool,
+    /// Living men clear of walls (`Sim::body_clearance`): the server's alone to know, as it moves and judges every one
+    pub body_clearance: bool,
     /// The over-the-shoulder camera is allowed (`cam3p`): a client whose host leaves it off keeps
     /// the older third-person camera. Sent last of the additions; it is the host's side of the
     /// `cam3p_modern` setting
@@ -156,6 +239,16 @@ pub enum LobbyCommand {
     TimeLimit(Option<u16>),
     FriendlyFire(bool),
     BasePair(u8),
+    /// In a split-screen hunt, from any place (par+: splitscreen): stand still and go on, a controller gone and back,
+    /// and once the hunt is over or at any time, another like it or no more
+    Pause,
+    Resume,
+    PadLost,
+    PadBack,
+    Again,
+    EndHunt,
+    /// In a hunt with the AI's men: an order to the team he leads, with the way he looks and what the tap was on when it says so
+    Order(crate::sim::squad::Command, Option<(f32, f32)>, Option<crate::gesture::TapKind>),
 }
 
 /// The most characters a line of chat has
@@ -194,20 +287,34 @@ pub fn player_name(asked: &str, slot: usize, taken: &[&str]) -> String {
     }).find(|n| free(n)).unwrap_or(base)
 }
 
+/// Who a player came with: the players of one PC are one party, each with his own place in it. One on a PC of his own is
+/// the party of his token, at place 0 (par+: splitscreen)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartyPlace {
+    pub party: u32,
+    pub place: u8,
+}
+
+impl PartyPlace {
+    pub fn alone(token: u32) -> PartyPlace {
+        PartyPlace { party: token, place: 0 }
+    }
+}
+
 /// What a client sends
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToServer {
     /// Ask to join. `token` is picked by the client and goes on everything it sends, so that a
     /// stranger cannot speak for it. `build` says which version of the game it is.
     /// `side` is the one the player would like, in a team game. `key` makes them the host if
-    /// it is the server's host key, and is 0 for none.
-    Connect { token: u32, build: String, side: Option<Side>, key: u64, name: String },
+    /// it is the server's host key, and is 0 for none. `with` is the party they come with.
+    Connect { token: u32, build: String, side: Option<Side>, key: u64, name: String, with: PartyPlace },
     /// Player inputs starting at `first_seq`, ordered oldest to newest. `ack_snapshot` acknowledges
     /// the latest received snapshot tick. `view` is the server tick at which other players were
     /// shown when the newest input was sampled, in sixteenths of a tick. Zero means unknown. Lag
     /// compensation judges shots against other players' positions at that time. `round` identifies
     /// the round loaded by the client and acknowledges its setup.
-    Input { token: u32, ack_snapshot: u32, first_seq: u32, view: u32, round: u16, inputs: Vec<Input> },
+    Input { token: u32, ack_snapshot: u32, first_seq: u32, view: u32, round: u16, slot: u8, inputs: Vec<Input> },
     /// Leave
     Leave { token: u32 },
     /// A lobby command, the `seq`th from this client, made in lobby `generation`. It is sent
@@ -219,7 +326,8 @@ pub enum ToServer {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToClient {
     /// You are in: this is your slot and how the game is set up
-    Accept { token: u32, slot: u8, tick: u32, setup: Setup },
+    /// `mods`: the host's active mods in order, which the player's must match
+    Accept { token: u32, slot: u8, tick: u32, setup: Setup, mods: Vec<String> },
     /// You are not: why
     Refuse { token: u32, reason: String },
     Snapshot(Snapshot),
@@ -235,6 +343,17 @@ const PART: usize = MAX_PACKET - 10;
 /// The most parts a message may be split into
 pub const MAX_PARTS: usize = 16;
 
+/// The most objects a snapshot says are not whole, three bytes each: a full snapshot keeps room for the rest in its parts
+const MAX_OBJECT_STAGES: usize = 4096;
+
+/// The most fallen objects a snapshot says, six bytes each: what stands on one destroyed thing is a handful
+const MAX_FALLS: usize = 256;
+
+/// The objects a snapshot says: by their number, those not whole of `stages`, the first `MAX_OBJECT_STAGES` of them
+fn snapshot_objects(stages: impl Iterator<Item = u8>) -> Vec<(u16, u8)> {
+    (0..=u16::MAX).zip(stages).filter(|o| o.1 != 0).take(MAX_OBJECT_STAGES).collect()
+}
+
 /// A message as datagrams: itself if it fits in one, or else in parts. A part lost loses the
 /// whole, so only what must is split: a snapshot in full, or with many characters in it.
 pub fn split(tick: u32, bytes: Vec<u8>) -> Vec<Vec<u8>> {
@@ -242,7 +361,11 @@ pub fn split(tick: u32, bytes: Vec<u8>) -> Vec<Vec<u8>> {
         return vec![bytes];
     }
     let count = bytes.len().div_ceil(PART);
-    assert!(count <= MAX_PARTS, "a message of {} bytes is too big even in parts", bytes.len());
+    // Too big even in parts: it is not sent, and the server goes on
+    if count > MAX_PARTS {
+        eprintln!("a message of {} bytes is too big even in parts: not sent", bytes.len());
+        return Vec::new();
+    }
     bytes.chunks(PART).enumerate().map(|(index, chunk)| {
         let mut w = Writer::new();
         header(&mut w, 4);
@@ -329,6 +452,8 @@ pub struct PlayerSnap {
     pub peek: Option<Peek>,
     /// The spread of the receiver's gun, only for their own player
     pub aim: Option<Aim>,
+    /// What that spread goes on from between ticks (`PlayerState::spread_marks`), only for their own player
+    pub spread: u8,
     /// Said ready in the lobby
     pub ready: bool,
     /// Their name (`player_name`), which the server fills in
@@ -338,6 +463,17 @@ pub struct PlayerSnap {
     /// The mode of the gun in hand under the fire mode's rule, as `Sim::fire_code` has it (0 with no rule): the server's word,
     /// for the client to show and to predict from
     pub fire: u8,
+    /// Where the hit that put him down landed (`combat::zone_of`), and what he had in his hand then
+    pub zone: u8,
+    pub held: Held,
+    /// The ladder he is on and what he is doing there, for the man's own computer to go on from and the others to draw
+    pub ladder: Option<OnLadder>,
+    /// Let go of a ladder and not yet landed (`PlayerState::ladder_let_go`), and since when what he holds has been
+    /// coming out again (`PlayerState::ladder_draw`)
+    pub ladder_let_go: bool,
+    pub ladder_draw: Option<f32>,
+    /// What he has in his hands, in a game with seats
+    pub hands: Option<Hands>,
 }
 
 /// A player's line in a round's results
@@ -403,6 +539,12 @@ pub struct NpcSnap {
     /// The motion its legs play walking, when the pace rule has it (`Npc::legs`), so that a client poses it as the server does
     pub legs: Option<&'static str>,
     pub stance: Option<crate::mission::Stance>,
+    /// The ladder it climbs and whether up, while it has the climbing pose (a following hostage: `Npc::ladder`)
+    pub climb: Option<(u8, bool)>,
+    /// What it is doing on its ladder, while it is on one
+    pub ladder: Option<OnLadder>,
+    /// Its team is not yet woken (`Npc::inactive`): not drawn, not solid
+    pub inactive: bool,
     /// Where the hit that killed it landed (see `combat::zone_of`); sent only for the dead
     pub zone: u8,
 }
@@ -413,8 +555,43 @@ pub struct ThrownSnap {
     pub owner: u8,
     pub pos: V3,
     pub spin: f32,
-    /// 0 frag, 1 flashbang, 2 smoke (`GrenadeDef::wire_kind`)
+    /// 0 frag, 1 flashbang, 2 smoke (`GrenadeDef::wire_kind`), 3 a launcher's round
     pub kind: u8,
+    /// How a launcher's round is drawn
+    pub round: Option<RoundSnap>,
+    /// Which one it is (`Flying::id`), the same from snapshot to snapshot; 0 from a protocol that did not say
+    pub id: u32,
+}
+
+/// What a launcher's round is drawn as
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoundSnap {
+    /// Its model's file in `data/model`
+    pub model: String,
+    /// The way it was fired, in degrees
+    pub yaw: f32,
+}
+
+/// The kind of a launcher's round in a snapshot
+const ROUND: u8 = 3;
+
+/// The canister under a smoke cloud (`Sim::canisters`), which the cloud goes with
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanisterSnap {
+    /// Its cloud's (`Event::Smoke`)
+    pub seed: u64,
+    pub pos: V3,
+    /// When its cloud began
+    pub born: f32,
+}
+
+/// The grenades and rounds of `sim` in the air, as clients draw them
+pub fn thrown_of(sim: &Sim) -> Vec<ThrownSnap> {
+    sim.thrown.iter().map(|t| {
+        let round = t.flying.round.zip(t.def.as_ref()).map(|(r, d)| RoundSnap { model: d.model.clone(), yaw: r.yaw });
+        let kind = if round.is_some() { ROUND } else { crate::equipment::GrenadeDef::wire_kind(t.def.as_deref()) };
+        ThrownSnap { owner: t.owner as u8, pos: t.grenade.pos, spin: t.grenade.spin, kind, round, id: t.flying.id }
+    }).collect()
 }
 
 /// The state of the game at one tick
@@ -426,15 +603,30 @@ pub struct Snapshot {
     pub ack_seq: u32,
     /// The latest of the receiver's lobby commands that the server has taken
     pub lobby_ack: u32,
+    /// The slot of the man the receiver plays. None from a tape of the protocols before it was sent
+    pub me: Option<u8>,
     pub culling: bool,
     pub players: Vec<PlayerSnap>,
     pub npcs: Vec<NpcSnap>,
     pub thrown: Vec<ThrownSnap>,
+    pub canisters: Vec<CanisterSnap>,
     /// How open each door is, which way it is going, and where it is aimed to stop, if anywhere
-    /// short of all the way (`DoorState::aim`)
-    pub doors: Vec<(f32, bool, Option<f32>)>,
+    /// short of all the way (`DoorState::aim`), and whether its leaf is destroyed
+    pub doors: Vec<(f32, bool, Option<f32>, bool)>,
+    /// The doors destroyed since the round began, and how each threw its pieces
+    pub debris: Vec<DoorThrow>,
     /// The panes that have broken, and when
     pub broken: Vec<(u16, f32)>,
+    /// The level's objects that are not whole: which, and its `Sim::object_stage`
+    pub objects: Vec<(u16, u8)>,
+    /// The level's objects that have fallen: which, and how far down (less than nothing)
+    pub falls: Vec<(u16, f32)>,
+    /// The mission's vehicles, as they are
+    pub cars: Vec<CarSnap>,
+    /// What the players have put down, in a game with seats
+    pub devices: Option<Devices>,
+    /// What the receiver's screen says of the teams, in a game with men of the AI
+    pub team: Option<TeamView>,
     /// Where the rounds are, and the session's settings
     pub round: RoundState,
     pub session: Session,
@@ -479,22 +671,37 @@ impl Snapshot {
             target_hp: if mine { p.target_hp } else { None },
             peek: p.peek,
             aim: mine.then_some(p.aim),
+            spread: if mine { p.spread_marks() } else { 0 },
             ready: false,
             name: String::new(),
             continued: false,
             fire: sim.fire_code(i),
+            zone: p.hit.map_or(0, |h| h.zone),
+            held: p.died_holding,
+            ladder: p.ladder,
+            ladder_let_go: p.ladder_let_go,
+            ladder_draw: sim.ladder_drawing(i),
+            hands: Hands::of(sim, i, mine),
         }).collect();
         Snapshot {
             tick,
             time: sim.time,
             ack_seq,
             lobby_ack: 0,
+            me: Some(receiver as u8),
             culling: sim.culling,
             players,
-            npcs: sim.npcs.iter().map(|n| NpcSnap { pos: n.pos, yaw: n.yaw, hp: n.health.hp, state: n.health.state, aiming: n.aiming, walking: n.walking, gait: n.gait, legs: n.legs, stance: n.stance, zone: n.health.zone }).collect(),
-            thrown: sim.thrown.iter().map(|t| ThrownSnap { owner: t.owner as u8, pos: t.grenade.pos, spin: t.grenade.spin, kind: crate::equipment::GrenadeDef::wire_kind(t.def.as_deref()) }).collect(),
-            doors: sim.door_states.iter().map(|s| (s.open, s.opening, s.aim)).collect(),
+            npcs: sim.npcs.iter().map(|n| NpcSnap { pos: n.pos, yaw: n.yaw, hp: n.health.hp, state: n.health.state, aiming: n.aiming, walking: n.walking, gait: n.gait, legs: n.legs, stance: n.stance.filter(|_| n.in_play()), inactive: n.inactive, climb: n.ladder.filter(|on| !n.health.is_dead() && crate::ladder::climbing_pose(on.phase, sim.time)).map(|on| (on.index.min(u8::MAX as usize) as u8, on.going_up)), zone: n.health.zone, ladder: n.ladder.filter(|_| !n.health.is_dead()) }).collect(),
+            thrown: thrown_of(sim),
+            canisters: sim.canisters.iter().map(|c| CanisterSnap { seed: c.seed, pos: c.grenade.pos, born: c.born }).collect(),
+            doors: sim.door_states.iter().map(|s| (s.open, s.opening, s.aim, s.gone)).collect(),
+            debris: sim.door_throws.clone(),
             broken: sim.broken_at.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i as u16, t))).collect(),
+            objects: snapshot_objects((0..sim.objects.len()).map(|k| sim.object_stage(k) as u8)),
+            falls: (0..=u16::MAX).zip((0..sim.objects.len()).map(|k| sim.object_fallen(k))).filter(|f| f.1 != 0.0).take(MAX_FALLS).collect(),
+            cars: sim.vehicle_snaps(),
+            devices: Devices::of(sim),
+            team: None,
             round: RoundState::default(),
             session: Session::default(),
             results: None,
@@ -516,6 +723,8 @@ impl Snapshot {
             }
         }
 
+        // (a man who is still there keeps how far his eyes have sunk: no snapshot says it)
+        let eyes: Vec<Option<(u32, f32)>> = sim.players.iter().map(|p| (p.active && p.respawn_at.is_none()).then_some((p.joined, p.eye_drop))).collect();
         for p in sim.players.iter_mut() {
             p.active = false;
         }
@@ -523,6 +732,9 @@ impl Snapshot {
             let slot = s.slot as usize;
             sim.activate_slot(slot, s.pos);
             let p = &mut sim.players[slot];
+            if let Some((_, drop)) = eyes.get(slot).copied().flatten().filter(|&(joined, _)| joined == s.joined) {
+                p.eye_drop = drop;
+            }
             // The player's own look too: their inputs not yet used turn them on from it, and
             // held, it is where they stay
             p.look = s.look;
@@ -536,6 +748,10 @@ impl Snapshot {
                 p.grenades_left = s.grenades_left;
                 p.charge_from = s.charge_from;
             }
+            if let Some(h) = &s.hands {
+                h.put(sim, slot);
+            }
+            let p = &mut sim.players[slot];
             p.controlled = s.controlled;
             p.joined = s.joined;
             p.side = s.side;
@@ -547,7 +763,10 @@ impl Snapshot {
             p.hp = s.hp;
             (p.wounds, p.leg_wounds) = (s.wounds, s.leg_wounds);
             p.respawn_at = s.respawn_at;
-            p.hit = s.hit.map(|(motion, start)| Struck { motion, start, zone: 0 });
+            p.hit = s.hit.map(|(motion, start)| Struck { motion, start, zone: s.zone });
+            p.died_holding = s.held;
+            // (a number the level's list has not is no ladder here)
+            (p.ladder, p.ladder_let_go, p.ladder_draw) = (s.ladder.filter(|on| on.index < sim.ladders.len()), s.ladder_let_go, s.ladder_draw);
             p.equipped_grenade = s.equipped_grenade;
             p.throw = s.throw;
             sim.set_fire_code(slot, s.fire);
@@ -572,6 +791,13 @@ impl Snapshot {
             npc.gait = s.gait;
             npc.legs = s.legs;
             npc.stance = s.stance;
+            // (a hostage made here waits as the rules have it)
+            npc.stock_pose = sim.stock_ai_rest;
+            // Woken on the server: slimmer here too, so that what a client predicts is what the server does
+            npc.woken |= npc.inactive && !s.inactive;
+            npc.inactive = s.inactive;
+            // (a snapshot of before the phases were sent says the ladder and the way alone)
+            npc.ladder = s.ladder.or_else(|| s.climb.map(|(index, up)| OnLadder { index: index as usize, phase: LadderPhase::On { y: npc.floor }, lateral: 0.0, going_up: up })).filter(|on| on.index < sim.ladders.len());
             npc.yaw = s.yaw;
             npc.health.hp = s.hp;
             npc.health.state = s.state;
@@ -589,11 +815,37 @@ impl Snapshot {
             owner: t.owner as usize,
             by: sim.occupant(t.owner as usize),
             side: sim.players.get(t.owner as usize).and_then(|p| p.side),
-            def: (t.kind != 0).then(|| std::rc::Rc::new(crate::equipment::GrenadeDef::from_wire_kind(t.kind))),
+            def: match &t.round {
+                Some(r) => {
+                    let launch = crate::weapon::Launch { speed: 0.0, arm: 0.0, model: r.model.clone(), explosion: String::new() };
+                    Some(std::rc::Rc::new(crate::equipment::GrenadeDef::round(&launch)))
+                }
+                None => (t.kind != 0).then(|| std::rc::Rc::new(crate::equipment::GrenadeDef::from_wire_kind(t.kind))),
+            },
             room: None,
+            flying: crate::sim::Flying { round: t.round.as_ref().map(|r| crate::sim::Round { yaw: r.yaw, arm: 0.0, dud: None, fate: Default::default() }), id: t.id, ..Default::default() },
+        }).collect();
+        // And the canisters, which their clouds are drawn over
+        sim.canisters = self.canisters.iter().map(|c| crate::sim::Canister {
+            grenade: Grenade { pos: c.pos, vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true },
+            born: c.born,
+            seed: c.seed,
+            by: Default::default(),
+            room: None,
+            flying: Default::default(),
         }).collect();
 
-        for (i, &(open, opening, aim)) in self.doors.iter().enumerate().take(sim.door_states.len()) {
+        for (i, &(open, opening, aim, gone)) in self.doors.iter().enumerate().take(sim.door_states.len()) {
+            if sim.door_states[i].gone != gone {
+                sim.set_door_gone(i, gone);
+                // A door put back is a new round's: the old pieces go with it
+                if !gone {
+                    sim.debris.clear();
+                }
+            }
+            // Only a thing that turns without end goes past a door's ends
+            let turns = sim.doors.get(i).is_some_and(|d| matches!(d.motion, crate::door::Motion::Loop { .. }));
+            let open = if turns { open } else { open.clamp(0.0, 1.0) };
             let state = &mut sim.door_states[i];
             if state.open != open {
                 sim.world.set_door_open(i, open);
@@ -622,6 +874,14 @@ impl Snapshot {
                 sim.world.switch_off(&name);
             }
         }
+        sim.apply_object_stages(&self.objects);
+        sim.apply_object_falls(&self.falls);
+        sim.apply_vehicle_snaps(&self.cars);
+        if let Some(d) = &self.devices {
+            d.put(sim);
+        }
+        // Last, for the pieces of a door that went before this client came fly on past the doors and the glass as they are
+        sim.told_of_debris(&self.debris);
     }
 }
 
@@ -663,9 +923,59 @@ fn motion_from(b: u8) -> Result<&'static str> {
 }
 
 fn write_event(w: &mut Writer, e: &Event) -> bool {
+    write_event_of(w, e, PROTOCOL)
+}
+
+/// An event as `protocol` writes it; false for one it does not send
+fn write_event_of(w: &mut Writer, e: &Event, protocol: u8) -> bool {
+    let glass = protocol > PROTOCOL_BEFORE_GLASS;
+    if !glass && matches!(e, Event::Crack { .. } | Event::ManHit { .. }) {
+        return false;
+    }
+    if protocol <= PROTOCOL_BEFORE_NEXT_MAN && matches!(e, Event::Radio { .. }) {
+        return false;
+    }
     match e {
-        // The server's own log is not for the players
-        Event::Log(_) => return false,
+        Event::Radio { to, said, sex, pitch } => {
+            w.u8(20);
+            w.u8(*to as u8);
+            w.u8(said.speaker as u8);
+            w.0.extend(said.line.code());
+            w.bool(said.then.is_some());
+            w.0.extend(said.then.map_or([0; 2], |l| l.code()));
+            w.u32(said.roll);
+            w.u8(said.idle as u8 | ((*sex == Sex::Female) as u8) << 1);
+            w.opt_f32(*pitch);
+        }
+        // The server's own log is not for the players, and a plate's text is not sent
+        Event::Log(_) | Event::PlateText(_) | Event::PlacedSound { .. } | Event::Gear(_) => return false,
+        Event::Bounce { flight, name, at, gain, .. } => {
+            w.u8(15);
+            w.varint(*flight);
+            w.string(name);
+            w.v3(*at);
+            w.f32(*gain);
+        }
+        Event::HitSound { name, at, time, .. } => {
+            if protocol > PROTOCOL_BEFORE_HIT_SOUND {
+                w.u8(19);
+                w.string(name);
+                w.v3(*at);
+                w.f32(*time);
+            } else {
+                w.u8(0);
+                w.string(name);
+                w.opt_v3(Some(*at));
+                w.f32(1.0);
+            }
+        }
+        // A client plays a character's landing as any sound, and nothing it runs hears it
+        Event::CharacterLanding { name, at, .. } => {
+            w.u8(0);
+            w.string(name);
+            w.opt_v3(Some(*at));
+            w.f32(1.0);
+        }
         Event::Sound { name, at, gain, .. } => {
             w.u8(0);
             w.string(name);
@@ -713,7 +1023,12 @@ fn write_event(w: &mut Writer, e: &Event) -> bool {
             w.string(text);
             w.bool(*dead);
         }
-        Event::BulletHit { point, normal, dir, surface, material, dist, seed } => {
+        Event::ManHit { player, from } => {
+            w.u8(18);
+            w.u8(*player as u8);
+            w.v3(*from);
+        }
+        Event::BulletHit { point, normal, dir, surface, material, dist, seed, pane } => {
             w.u8(2);
             w.v3(*point);
             w.v3(*normal);
@@ -722,13 +1037,31 @@ fn write_event(w: &mut Writer, e: &Event) -> bool {
             w.string(material);
             w.f32(*dist);
             w.u64(*seed);
+            if glass {
+                w.bool(*pane);
+            }
         }
-        Event::Glass { pane, at, dir, seed } => {
+        Event::DoorDebris { door, open, from, damage, seed, count } => {
+            w.u8(14);
+            write_door_throw(w, &DoorThrow { door: *door, open: *open, from: *from, damage: *damage, seed: *seed, count: *count, at: 0.0 });
+        }
+        Event::Glass { pane, at, dir, seed, by, damage } => {
             w.u8(3);
             w.u16(*pane as u16);
             w.v3(*at);
             w.v3(*dir);
             w.u64(*seed);
+            if glass {
+                w.u8(strike_byte(*by));
+                w.u16((*damage).min(u16::MAX as u32) as u16);
+            }
+        }
+        Event::Crack { pane, at, dir, by } => {
+            w.u8(17);
+            w.u16(*pane as u16);
+            w.v3(*at);
+            w.v3(*dir);
+            w.u8(strike_byte(*by));
         }
         Event::Blast { point, normal, surface, on_surface, seed, kind, scale } => {
             w.u8(4);
@@ -764,11 +1097,18 @@ fn write_event(w: &mut Writer, e: &Event) -> bool {
             w.f32(*whiteout);
             w.v3(*point);
         }
+        Event::Stunned { player, level, kick } => {
+            w.u8(16);
+            w.u8(*player as u8);
+            w.u8(*level);
+            w.f32(kick[0]);
+            w.f32(kick[1]);
+        }
         Event::Kill { killer, victim, cause, killer_joined, victim_joined, killer_name, victim_name } => {
             w.u8(6);
             w.u8(killer.map_or(255, |k| k as u8));
             w.u8(*victim as u8);
-            w.u8(match cause { Cause::Shot => 0, Cause::HeadShot => 1, Cause::Grenade => 2, Cause::Terrorist => 3 });
+            w.u8(match cause { Cause::Shot => 0, Cause::HeadShot => 1, Cause::Grenade => 2, Cause::Terrorist => 3, Cause::Vehicle => 4 });
             w.varint(*killer_joined);
             w.varint(*victim_joined);
             w.string(killer_name);
@@ -785,6 +1125,23 @@ fn blast_kind_byte(k: BlastKind) -> u8 {
         BlastKind::Breach => 2,
         BlastKind::Fuel => 3,
     }
+}
+
+fn strike_byte(by: crate::glass::Strike) -> u8 {
+    match by {
+        crate::glass::Strike::Bullet => 0,
+        crate::glass::Strike::Blast => 1,
+        crate::glass::Strike::Thrown => 2,
+    }
+}
+
+fn strike_from(b: u8) -> Result<crate::glass::Strike> {
+    Ok(match b {
+        0 => crate::glass::Strike::Bullet,
+        1 => crate::glass::Strike::Blast,
+        2 => crate::glass::Strike::Thrown,
+        _ => bail!("no such strike as {b}"),
+    })
 }
 
 fn blast_kind_from(b: u8) -> Result<BlastKind> {
@@ -805,15 +1162,43 @@ fn blast_scale(sent: f32) -> f32 {
 }
 
 fn read_event(r: &mut Reader) -> Result<Event> {
+    read_event_of(r, PROTOCOL)
+}
+
+/// The name of a sound file: in the sound folder or a folder of it, and nothing that leads out
+fn read_sound_name(r: &mut Reader) -> Result<String> {
+    let name = r.string()?;
+    ensure!(!name.starts_with(['/', '\\']) && !name.contains([':', '\0']) && !name.split(['/', '\\']).any(|part| part == ".."), "no such sound as {name:?}");
+    Ok(name)
+}
+
+/// An event as `protocol` wrote it
+fn read_event_of(r: &mut Reader, protocol: u8) -> Result<Event> {
+    let glass = protocol > PROTOCOL_BEFORE_GLASS;
     Ok(match r.u8()? {
         // Who made it is not sent: only the squad, which plays alone, reads it
-        0 => Event::Sound { name: r.string()?, at: r.opt_v3()?, gain: r.f32()?, by: None },
+        0 => Event::Sound { name: read_sound_name(r)?, at: r.opt_v3()?, gain: r.f32()?, by: None },
+        19 if protocol > PROTOCOL_BEFORE_HIT_SOUND => Event::HitSound { name: read_sound_name(r)?, at: read_place(r)?, by: None, time: r.f32()? },
         1 => Event::Shot { player: r.u8()? as usize, start: r.v3()?, end: r.v3()?, hit_character: r.bool()? },
         2 => Event::BulletHit {
             point: r.v3()?, normal: r.v3()?, dir: r.v3()?, surface: surface_from(r.u8()?)?,
-            material: r.string()?, dist: r.f32()?, seed: r.u64()?,
+            material: r.string()?, dist: r.f32()?, seed: r.u64()?, pane: glass && r.bool()?,
         },
-        3 => Event::Glass { pane: r.u16()? as usize, at: r.v3()?, dir: r.v3()?, seed: r.u64()? },
+        18 => Event::ManHit { player: r.u8()? as usize, from: r.v3()? },
+        14 => {
+            let DoorThrow { door, open, from, damage, seed, count, .. } = read_door_throw(r)?;
+            Event::DoorDebris { door, open, from, damage, seed, count }
+        }
+        15 => {
+            let (flight, name, at, gain) = (r.varint()?, read_sound_name(r)?, read_place(r)?, r.f32()?);
+            Event::Bounce { flight, name, at, gain, by: None }
+        }
+        3 => {
+            let (pane, at, dir, seed) = (r.u16()? as usize, read_place(r)?, read_place(r)?, r.u64()?);
+            let (by, damage) = if glass { (strike_from(r.u8()?)?, r.u16()? as u32) } else { (crate::glass::Strike::Bullet, crate::glass::LEAST_BREAKING) };
+            Event::Glass { pane, at, dir, seed, by, damage }
+        }
+        17 => Event::Crack { pane: r.u16()? as usize, at: read_place(r)?, dir: read_place(r)?, by: strike_from(r.u8()?)? },
         4 => Event::Blast {
             point: r.v3()?, normal: r.v3()?, surface: surface_from(r.u8()?)?, on_surface: r.bool()?, seed: r.u64()?,
             kind: blast_kind_from(r.u8()?)?, scale: blast_scale(r.f32()?),
@@ -822,7 +1207,7 @@ fn read_event(r: &mut Reader) -> Result<Event> {
         6 => Event::Kill {
             killer: Some(r.u8()?).filter(|&k| k != 255).map(|k| k as usize),
             victim: r.u8()? as usize,
-            cause: match r.u8()? { 0 => Cause::Shot, 1 => Cause::HeadShot, 2 => Cause::Grenade, 3 => Cause::Terrorist, c => bail!("no such cause of death as {c}") },
+            cause: match r.u8()? { 0 => Cause::Shot, 1 => Cause::HeadShot, 2 => Cause::Grenade, 3 => Cause::Terrorist, 4 => Cause::Vehicle, c => bail!("no such cause of death as {c}") },
             killer_joined: r.varint()?,
             victim_joined: r.varint()?,
             killer_name: r.string()?,
@@ -835,8 +1220,76 @@ fn read_event(r: &mut Reader) -> Result<Event> {
         11 => Event::Smoke { point: r.v3()?, seed: r.u64()? },
         13 => Event::OperativeHit { player: r.u8()? as usize, zone: r.u8()?, from: r.v3()? },
         12 => Event::BodyHit { npc: r.u16()? as usize, zone: r.u8()?, from: r.v3()? },
+        16 => Event::Stunned { player: r.u8()? as usize, level: r.u8()?, kick: [r.f32()?, r.f32()?] },
+        20 => {
+            let (to, speaker) = (r.u8()? as usize, r.u8()? as usize);
+            let first = Line::from_code([r.u8()?, r.u8()?]).ok_or_else(|| anyhow::anyhow!("no such radio line"))?;
+            let more = r.bool()?;
+            let then = [r.u8()?, r.u8()?];
+            let then = if more { Some(Line::from_code(then).ok_or_else(|| anyhow::anyhow!("no such radio line"))?) } else { None };
+            let (roll, bits) = (r.u32()?, r.u8()?);
+            ensure!(to < MAX_PLAYERS && speaker < MAX_PLAYERS && bits < 4, "no such radio call");
+            let said = Said { line: first, speaker, roll, then, due: 0.0, idle: bits & 1 != 0 };
+            Event::Radio { to, said, sex: if bits & 2 != 0 { Sex::Female } else { Sex::Male }, pitch: r.opt_f32()? }
+        }
         t => bail!("no such event as {t}"),
     })
+}
+
+/// A place that is one: three numbers
+fn read_place(r: &mut Reader) -> Result<V3> {
+    let at = r.v3()?;
+    ensure!(at.iter().all(|x| x.is_finite()), "no such place as {at:?}");
+    Ok(at)
+}
+
+/// How a door threw its pieces, without when
+fn write_door_throw(w: &mut Writer, t: &DoorThrow) {
+    w.u16(t.door as u16);
+    w.f32(t.open);
+    w.v3(t.from);
+    w.u32(t.damage);
+    w.u64(t.seed);
+    w.u8(t.count);
+}
+
+fn read_door_throw(r: &mut Reader) -> Result<DoorThrow> {
+    let (door, open, from, damage, seed, count) = (r.u16()? as usize, r.f32()?, read_place(r)?, r.u32()?, r.u64()?, r.u8()?);
+    ensure!((0.0..=1.0).contains(&open), "a door open {open} of the way");
+    ensure!(crate::debris::COUNTS.contains(&count), "a door in {count} pieces");
+    Ok(DoorThrow { door, open, from, damage, seed, count, at: 0.0 })
+}
+
+/// What a dead man had in hand, in a byte
+const HELD: [Held; 11] = {
+    use crate::equipment::{ChargeKind::*, ItemKind::*};
+    [
+        Held::Gun, Held::Grenade, Held::Nothing, Held::Gadget(HeartbeatSensor), Held::Gadget(SensorJammer), Held::Gadget(DemolitionsKit), Held::Gadget(ElectronicsKit),
+        Held::Gadget(LockpickKit), Held::Gadget(Binoculars), Held::Gadget(Drop), Held::Gadget(Charge(Breaching)),
+    ]
+};
+/// The other charges, after those
+const HELD_CHARGES: [crate::equipment::ChargeKind; 3] = [crate::equipment::ChargeKind::C4, crate::equipment::ChargeKind::Claymore, crate::equipment::ChargeKind::Proximity];
+
+fn write_held(w: &mut Writer, h: Held) {
+    w.u8(held_kinds().position(|k| k == h).unwrap_or(0) as u8);
+}
+
+fn held_kinds() -> impl Iterator<Item = Held> {
+    HELD.into_iter().chain(HELD_CHARGES.map(|c| Held::Gadget(crate::equipment::ItemKind::Charge(c))))
+}
+
+fn read_held(r: &mut Reader) -> Result<Held> {
+    held_from(r.u8()?)
+}
+
+/// In a player's full record, set on the byte of what is in hand when the ladder part follows
+const HELD_WITH_LADDER: u8 = 0x80;
+/// In the byte of a player's way of firing: what he has in his hands follows
+const FIRE_WITH_HANDS: u8 = 0x80;
+
+fn held_from(b: u8) -> Result<Held> {
+    held_kinds().nth(b as usize).ok_or_else(|| anyhow::anyhow!("nothing in hand is {b}"))
 }
 
 fn write_opt_f32(w: &mut Writer, v: Option<f32>) {
@@ -889,7 +1342,7 @@ fn read_aim(r: &mut Reader) -> Result<Aim> {
     let mut angle = || -> Result<f32> { Ok(r.u16()? as f32 / 65535.0 * AIM_WIDEST) };
     let (angle, from) = (angle()?, angle()?);
     let (since, growth) = (r.u8()? as f32 / 100.0, r.u8()? as f32 / 100.0 + 1.0);
-    Ok(Aim { angle, from, to: 0.0, since, growth, pace, crouched: b & 8 != 0, started: b & 16 != 0, look: 0 })
+    Ok(Aim { angle, from, to: 0.0, since, growth, pace, crouched: b & 8 != 0, started: b & 16 != 0, look: 0, pitch: 0, turn: 0.0, hand: false, moved: 0.0 })
 }
 
 fn write_opt_aim(w: &mut Writer, a: Option<Aim>) {
@@ -955,7 +1408,7 @@ fn read_hit(r: &mut Reader) -> Result<Option<(&'static str, f32)>> {
 /// A player in full, after their slot
 /// A player in full. Only a player with an aim, the receiver's own, carries what is on their
 /// screen: their fall speed, ammo, grenades, throw charge and messages.
-fn write_player(w: &mut Writer, p: &PlayerSnap) {
+fn write_player(w: &mut Writer, p: &PlayerSnap, protocol: u8) {
     w.u8(flag_byte(p));
     let detailed = p.aim.is_some();
     w.v3(p.pos);
@@ -976,7 +1429,16 @@ fn write_player(w: &mut Writer, p: &PlayerSnap) {
     w.bool(p.ready);
     w.string(&p.name);
     w.bool(p.continued);
-    w.u8(p.fire);
+    let hands = p.hands.as_ref().filter(|_| protocol > PROTOCOL_BEFORE_PARTIES);
+    w.u8(p.fire | if hands.is_some() { FIRE_WITH_HANDS } else { 0 });
+    // Most players have nothing to say of a ladder: the high bit of the byte of what is in hand says whether that part follows
+    let ladder = protocol > PROTOCOL_BEFORE_LADDER_PHASE && (p.ladder.is_some() || p.ladder_let_go || p.ladder_draw.is_some());
+    if protocol > PROTOCOL_BEFORE_ROUNDS {
+        w.u8(p.zone);
+        let mut held = Writer(Vec::new());
+        write_held(&mut held, p.held);
+        w.u8(held.0[0] | if ladder { HELD_WITH_LADDER } else { 0 });
+    }
     if detailed {
         w.f32(p.vel_y);
         w.u16(p.ammo as u16);
@@ -988,10 +1450,19 @@ fn write_player(w: &mut Writer, p: &PlayerSnap) {
     }
     if let Some(a) = &p.aim {
         write_aim(w, a);
+        if protocol > PROTOCOL_BEFORE_SPREAD {
+            w.u8(p.spread);
+        }
+    }
+    if ladder {
+        write_player_ladder(w, p);
+    }
+    if let Some(h) = hands {
+        h.write(w);
     }
 }
 
-fn read_player(r: &mut Reader, slot: u8, legacy: bool) -> Result<PlayerSnap> {
+fn read_player(r: &mut Reader, slot: u8, protocol: u8) -> Result<PlayerSnap> {
     let flags = r.u8()?;
     let on = |n: u8| flags >> n & 1 != 0;
     let pos = r.v3()?;
@@ -1007,18 +1478,36 @@ fn read_player(r: &mut Reader, slot: u8, legacy: bool) -> Result<PlayerSnap> {
     let ready = r.bool()?;
     let (name, continued) = (r.string()?, r.bool()?);
     // (a message of the protocol before has no mode to give)
-    let fire = if legacy { 0 } else { r.u8()? };
+    let fire = if protocol < PROTOCOL_FIRE_MODE { 0 } else { r.u8()? };
+    let hands = protocol > PROTOCOL_BEFORE_PARTIES && fire & FIRE_WITH_HANDS != 0;
+    let fire = if hands { fire & !FIRE_WITH_HANDS } else { fire };
+    let mut ladder = false;
+    let (zone, held) = if protocol > PROTOCOL_BEFORE_ROUNDS {
+        let (zone, byte) = (r.u8()?, r.u8()?);
+        ladder = protocol > PROTOCOL_BEFORE_LADDER_PHASE && byte & HELD_WITH_LADDER != 0;
+        (zone, held_from(byte & !if ladder { HELD_WITH_LADDER } else { 0 })?)
+    } else {
+        (0, Held::Gun)
+    };
     let (mut vel_y, mut ammo, mut reserve, mut grenades_left, mut charge_from, mut message, mut target_hp) = (0.0, 0, 0, 0, None, None, None);
     if on(5) {
         (vel_y, ammo, reserve, grenades_left) = (r.f32()?, r.u16()? as u32, r.u16()? as u32, r.u8()? as u32);
         (charge_from, message, target_hp) = (r.opt_f32()?, read_message(r)?, r.opt_f32()?);
     }
     let aim = if on(5) { Some(read_aim(r)?) } else { None };
-    Ok(PlayerSnap {
+    let spread = if aim.is_some() && protocol > PROTOCOL_BEFORE_SPREAD { r.u8()? } else { 0 };
+    let mut p = PlayerSnap {
         slot, joined, side: side_from(flags >> 6)?, pos, vel_y, on_ground: on(0), crouched: on(4), look, controlled: on(1), ammo, reserve, reload_until,
         flash_until, gun_trigger: on(2), kills, deaths, hp, wounds, leg_wounds, respawn_at, hit, equipped_grenade: on(3), grenades_left, charge_from,
-        throw, message, target_hp, peek, aim, ready, name, continued, fire,
-    })
+        throw, message, target_hp, peek, aim, spread, ready, name, continued, fire, zone, held, ladder: None, ladder_let_go: false, ladder_draw: None, hands: None,
+    };
+    if ladder {
+        read_player_ladder(r, &mut p)?;
+    }
+    if hands {
+        p.hands = Some(Hands::read(r)?);
+    }
+    Ok(p)
 }
 
 /// Returns the float's bit representation for exact comparisons.
@@ -1034,7 +1523,7 @@ fn opt_bits(v: Option<f32>) -> Option<u32> {
 const FULL: u32 = 1 << 31;
 
 /// A player as it differs from `base`: a mask of the parts that changed, then those parts
-fn write_player_delta(w: &mut Writer, p: &PlayerSnap, base: &PlayerSnap) {
+fn write_player_delta(w: &mut Writer, p: &PlayerSnap, base: &PlayerSnap, protocol: u8) {
     let changed = [
         p.pos.map(bits) != base.pos.map(bits),
         bits(p.vel_y) != bits(base.vel_y),
@@ -1055,13 +1544,16 @@ fn write_player_delta(w: &mut Writer, p: &PlayerSnap, base: &PlayerSnap) {
         bits(p.hp) != bits(base.hp),
         opt_bits(p.respawn_at) != opt_bits(base.respawn_at),
         p.peek.map(|k| (k.right, k.crouched, k.returning, bits(k.frame))) != base.peek.map(|k| (k.right, k.crouched, k.returning, bits(k.frame))),
-        p.aim.map(|a| (a.pace, a.crouched, a.started, [a.angle, a.from, a.to, a.since, a.growth].map(bits))) != base.aim.map(|a| (a.pace, a.crouched, a.started, [a.angle, a.from, a.to, a.since, a.growth].map(bits))),
+        p.aim.map(|a| (a.pace, a.crouched, a.started, [a.angle, a.from, a.to, a.since, a.growth].map(bits))) != base.aim.map(|a| (a.pace, a.crouched, a.started, [a.angle, a.from, a.to, a.since, a.growth].map(bits))) || p.spread != base.spread,
         p.joined != base.joined,
         p.ready != base.ready,
         p.name != base.name,
         p.continued != base.continued,
         (p.wounds, p.leg_wounds) != (base.wounds, base.leg_wounds),
         p.fire != base.fire,
+        protocol > PROTOCOL_BEFORE_ROUNDS && (p.zone, p.held) != (base.zone, base.held),
+        protocol > PROTOCOL_BEFORE_LADDER_PHASE && (p.ladder, p.ladder_let_go, opt_bits(p.ladder_draw)) != (base.ladder, base.ladder_let_go, opt_bits(base.ladder_draw)),
+        protocol > PROTOCOL_BEFORE_PARTIES && p.hands != base.hands,
     ];
     w.varint(changed.iter().enumerate().fold(0, |acc, (n, &c)| acc | (c as u32) << n));
     if changed[0] { w.v3(p.pos); }
@@ -1083,18 +1575,32 @@ fn write_player_delta(w: &mut Writer, p: &PlayerSnap, base: &PlayerSnap) {
     if changed[16] { w.f32(p.hp); }
     if changed[17] { write_opt_f32(w, p.respawn_at); }
     if changed[18] { write_peek(w, p.peek); }
-    if changed[19] { write_opt_aim(w, p.aim); }
+    if changed[19] {
+        write_opt_aim(w, p.aim);
+        if p.aim.is_some() && protocol > PROTOCOL_BEFORE_SPREAD {
+            w.u8(p.spread);
+        }
+    }
     if changed[20] { w.varint(p.joined); }
     if changed[21] { w.bool(p.ready); }
     if changed[22] { w.string(&p.name); }
     if changed[23] { w.bool(p.continued); }
     if changed[24] { w.u8(p.wounds); w.u8(p.leg_wounds); }
     if changed[25] { w.u8(p.fire); }
+    if changed[26] { w.u8(p.zone); write_held(w, p.held); }
+    if changed[27] { write_player_ladder(w, p); }
+    if changed[28] {
+        w.bool(p.hands.is_some());
+        if let Some(h) = &p.hands {
+            h.write(w);
+        }
+    }
 }
 
 /// The player `base` was, changed as the mask in the message says
-fn read_player_delta(r: &mut Reader, mask: u32, base: &PlayerSnap, legacy: bool) -> Result<PlayerSnap> {
-    ensure!(mask < 1 << if legacy { 25 } else { 26 }, "no such parts of a player as {mask:#x}");
+fn read_player_delta(r: &mut Reader, mask: u32, base: &PlayerSnap, protocol: u8) -> Result<PlayerSnap> {
+    let parts = if protocol < PROTOCOL_FIRE_MODE { 25 } else if protocol > PROTOCOL_BEFORE_PARTIES { 29 } else if protocol > PROTOCOL_BEFORE_LADDER_PHASE { 28 } else if protocol > PROTOCOL_BEFORE_ROUNDS { 27 } else { 26 };
+    ensure!(mask < 1 << parts, "no such parts of a player as {mask:#x}");
     let on = |n: u32| mask >> n & 1 != 0;
     let mut p = base.clone();
     if on(0) { p.pos = r.v3()?; }
@@ -1121,13 +1627,19 @@ fn read_player_delta(r: &mut Reader, mask: u32, base: &PlayerSnap, legacy: bool)
     if on(16) { p.hp = r.f32()?; }
     if on(17) { p.respawn_at = r.opt_f32()?; }
     if on(18) { p.peek = read_peek(r)?; }
-    if on(19) { p.aim = read_opt_aim(r)?; }
+    if on(19) {
+        p.aim = read_opt_aim(r)?;
+        p.spread = if p.aim.is_some() && protocol > PROTOCOL_BEFORE_SPREAD { r.u8()? } else { 0 };
+    }
     if on(20) { p.joined = r.varint()?; }
     if on(21) { p.ready = r.bool()?; }
     if on(22) { p.name = r.string()?; }
     if on(23) { p.continued = r.bool()?; }
     if on(24) { (p.wounds, p.leg_wounds) = (r.u8()?, r.u8()?); }
     if on(25) { p.fire = r.u8()?; }
+    if on(26) { (p.zone, p.held) = (r.u8()?, read_held(r)?); }
+    if on(27) { read_player_ladder(r, &mut p)?; }
+    if on(28) { p.hands = if r.bool()? { Some(Hands::read(r)?) } else { None }; }
     Ok(p)
 }
 
@@ -1170,15 +1682,96 @@ fn read_changed<T: Clone>(r: &mut Reader, n: usize, base: Option<&[T]>, mut one:
     }).collect()
 }
 
-fn write_npc(w: &mut Writer, n: &NpcSnap) {
+/// The stance number of a man whose team is not yet woken
+const INACTIVE_STANCE: u8 = 0xf;
+
+/// A body's ladder: none, or which phase it is in (1 to 8), the ladder, its place along it, the way and the phase's own
+fn write_ladder(w: &mut Writer, on: Option<OnLadder>) {
+    let Some(on) = on else { return w.u8(0) };
+    let kind = match on.phase {
+        LadderPhase::Mount { .. } => 1,
+        LadderPhase::On { .. } => 2,
+        LadderPhase::Off { .. } => 3,
+        LadderPhase::Stow { .. } => 4,
+        LadderPhase::Begin { .. } => 5,
+        LadderPhase::Moving { .. } => 6,
+        LadderPhase::End { .. } => 7,
+        LadderPhase::StepOff { .. } => 8,
+    };
+    w.u8(kind);
+    w.u16(on.index.min(u16::MAX as usize) as u16);
+    w.f32(on.lateral);
+    w.bool(on.going_up);
+    let top = |end| end == End::Top;
+    match on.phase {
+        LadderPhase::Mount { from, to, start } => { w.v3(from); w.v3(to); w.f32(start); }
+        LadderPhase::On { y } => w.f32(y),
+        LadderPhase::Off { from, to, start, end } => { w.v3(from); w.v3(to); w.f32(start); w.bool(top(end)); }
+        LadderPhase::Stow { end, at, until } => { w.bool(top(end)); w.v3(at); w.f32(until); }
+        LadderPhase::Begin { end, base, start } | LadderPhase::End { end, base, start } => { w.bool(top(end)); w.v3(base); w.f32(start); }
+        LadderPhase::Moving { y, period } => { w.f32(y); w.f32(period); }
+        LadderPhase::StepOff { base, start } => { w.v3(base); w.f32(start); }
+    }
+}
+
+fn read_ladder(r: &mut Reader) -> Result<Option<OnLadder>> {
+    let kind = r.u8()?;
+    if kind == 0 {
+        return Ok(None);
+    }
+    let (index, lateral, going_up) = (r.u16()? as usize, r.f32()?, r.bool()?);
+    let end = |top| if top { End::Top } else { End::Bottom };
+    let phase = match kind {
+        1 => LadderPhase::Mount { from: r.v3()?, to: r.v3()?, start: r.f32()? },
+        2 => LadderPhase::On { y: r.f32()? },
+        3 => LadderPhase::Off { from: r.v3()?, to: r.v3()?, start: r.f32()?, end: end(r.bool()?) },
+        4 => LadderPhase::Stow { end: end(r.bool()?), at: r.v3()?, until: r.f32()? },
+        5 => LadderPhase::Begin { end: end(r.bool()?), base: r.v3()?, start: r.f32()? },
+        6 => LadderPhase::Moving { y: r.f32()?, period: r.f32()? },
+        7 => LadderPhase::End { end: end(r.bool()?), base: r.v3()?, start: r.f32()? },
+        8 => LadderPhase::StepOff { base: r.v3()?, start: r.f32()? },
+        _ => anyhow::bail!("no such ladder phase as {kind}"),
+    };
+    Ok(Some(OnLadder { index, phase, lateral, going_up }))
+}
+
+/// A player's ladder and what goes on after it
+fn write_player_ladder(w: &mut Writer, p: &PlayerSnap) {
+    write_ladder(w, p.ladder);
+    w.bool(p.ladder_let_go);
+    write_opt_f32(w, p.ladder_draw);
+}
+
+fn read_player_ladder(r: &mut Reader, p: &mut PlayerSnap) -> Result<()> {
+    p.ladder = read_ladder(r)?;
+    p.ladder_let_go = r.bool()?;
+    p.ladder_draw = r.opt_f32()?;
+    Ok(())
+}
+
+/// In a character's ladder state, for one who is on a ladder in no climbing pose (his phase follows)
+const NOT_CLIMBING: u8 = u8::MAX;
+
+fn write_npc(w: &mut Writer, n: &NpcSnap, protocol: u8) {
     w.v3(n.pos);
     w.f32(n.yaw);
     // Health is shown in whole points, rounded up so the living are never shown as dead
     w.u8(n.hp.ceil().clamp(0.0, 255.0) as u8);
     // The state's top bit is aiming, the next walking, and the four below them the stance
-    let stance = n.stance.map_or(0, |s| 1 + crate::mission::Stance::ALL.iter().position(|&t| t == s).unwrap_or(0) as u8);
+    // The last stance number, which no stance has, says the man is not yet in play
+    let stance = if n.inactive { INACTIVE_STANCE } else { n.stance.map_or(0, |s| 1 + crate::mission::Stance::ALL.iter().position(|&t| t == s).unwrap_or(0) as u8) };
     let aiming = if n.aiming { 0x80 } else { 0 } | if n.walking { 0x40 } else { 0 } | stance << 2;
     match n.state {
+        // State 3: on a ladder, whatever else it is doing (the ladder's pose is all that is drawn of a living one)
+        _ if n.climb.is_some() || (protocol > PROTOCOL_BEFORE_LADDER_PHASE && n.ladder.is_some()) => {
+            let (ladder, up) = n.climb.unwrap_or((NOT_CLIMBING, false));
+            w.u8(3 | aiming);
+            w.u8(ladder);
+            w.bool(up);
+            if protocol > PROTOCOL_BEFORE_LADDER_PHASE {
+                write_ladder(w, n.ladder);
+            }
+        }
         NpcState::Idle => w.u8(aiming),
         NpcState::Reacting { motion, start } => { w.u8(1 | aiming); w.u8(motion_byte(motion)); w.f32(start); }
         NpcState::Dead { motion, start } => { w.u8(2 | aiming); w.u8(motion_byte(motion)); w.f32(start); w.u8(n.zone); }
@@ -1190,17 +1783,28 @@ fn write_npc(w: &mut Writer, n: &NpcSnap) {
     }
 }
 
-fn read_npc(r: &mut Reader, legs_sent: bool) -> Result<NpcSnap> {
+fn read_npc(r: &mut Reader, legs_sent: bool, climb_sent: bool, ladder_sent: bool) -> Result<NpcSnap> {
     let (pos, yaw, hp) = (r.v3()?, r.f32()?, r.u8()? as f32);
     let byte = r.u8()?;
     let (aiming, walking) = (byte & 0x80 != 0, byte & 0x40 != 0);
+    let inactive = (byte >> 2) & 0xf == INACTIVE_STANCE;
     let stance = match (byte >> 2) & 0xf {
         0 => None,
         s => crate::mission::Stance::ALL.get(s as usize - 1).copied(),
     };
     let mut zone = 0;
+    let mut climb = None;
+    let mut ladder = None;
     let state = match byte & 0x3 {
         0 => NpcState::Idle,
+        3 if climb_sent => {
+            let (index, up) = (r.u8()?, r.bool()?);
+            climb = (!ladder_sent || index != NOT_CLIMBING).then_some((index, up));
+            if ladder_sent {
+                ladder = read_ladder(r)?;
+            }
+            NpcState::Idle
+        }
         1 => NpcState::Reacting { motion: motion_from(r.u8()?)?, start: r.f32()? },
         2 => {
             let state = NpcState::Dead { motion: motion_from(r.u8()?)?, start: r.f32()? };
@@ -1220,51 +1824,104 @@ fn read_npc(r: &mut Reader, legs_sent: bool) -> Result<NpcSnap> {
         (_, 0) => None,
         (_, l) => Some(*crate::sim::terrorist::LEG_MOTIONS.get(l as usize - 1).ok_or_else(|| anyhow::anyhow!("no such leg motion as {l}"))?),
     };
-    Ok(NpcSnap { pos, yaw, hp, state, aiming, walking, gait, legs, stance, zone })
+    Ok(NpcSnap { pos, yaw, hp, state, aiming, walking, gait, legs, stance, climb, ladder, inactive, zone })
 }
 
-fn write_thrown(w: &mut Writer, t: &ThrownSnap) {
+fn write_thrown(w: &mut Writer, t: &ThrownSnap, protocol: u8) {
     w.u8(t.owner);
     w.v3(t.pos);
     w.f32(t.spin);
     w.u8(t.kind);
+    if let Some(r) = t.round.as_ref().filter(|_| t.kind == ROUND) {
+        w.string(&r.model);
+        w.f32(r.yaw);
+    }
+    if protocol > PROTOCOL_BEFORE_ROUNDS {
+        w.varint(t.id);
+    }
 }
 
-fn read_thrown(r: &mut Reader) -> Result<ThrownSnap> {
-    Ok(ThrownSnap { owner: r.u8()?, pos: r.v3()?, spin: r.f32()?, kind: r.u8()? })
+fn read_thrown(r: &mut Reader, protocol: u8) -> Result<ThrownSnap> {
+    let (owner, pos, spin, kind) = (r.u8()?, read_place(r)?, r.f32()?, r.u8()?);
+    ensure!(spin.is_finite(), "a grenade turned {spin}");
+    ensure!(kind <= ROUND || protocol <= PROTOCOL_BEFORE_ROUNDS, "no such grenade as {kind}");
+    let round = if kind == ROUND {
+        let (model, yaw) = (r.string()?, r.f32()?);
+        // The name of a file in the folder of models, and nothing that leads out of it
+        ensure!(!model.contains(['/', '\\', ':', '\0']) && !model.contains(".."), "no such model as {model:?}");
+        ensure!(yaw.is_finite(), "a round fired toward {yaw}");
+        Some(RoundSnap { model, yaw })
+    } else {
+        None
+    };
+    let id = if protocol > PROTOCOL_BEFORE_ROUNDS { r.varint()? } else { 0 };
+    Ok(ThrownSnap { owner, pos, spin, kind, round, id })
 }
 
-/// Everything in a snapshot but its events, as it differs from `base` if there is one
-fn write_state(w: &mut Writer, s: &Snapshot, base: Option<&Snapshot>) {
+fn write_canister(w: &mut Writer, c: &CanisterSnap) {
+    w.u64(c.seed);
+    w.v3(c.pos);
+    w.f32(c.born);
+}
+
+fn read_canister(r: &mut Reader) -> Result<CanisterSnap> {
+    let c = CanisterSnap { seed: r.u64()?, pos: read_place(r)?, born: r.f32()? };
+    ensure!(c.born.is_finite(), "a cloud begun at {}", c.born);
+    Ok(c)
+}
+
+/// Everything in a snapshot but its events, as it differs from `base` if there is one, in `protocol` (the one now or the last before
+/// it, for a tape)
+fn write_state(w: &mut Writer, s: &Snapshot, base: Option<&Snapshot>, protocol: u8) {
     w.u32(s.tick);
     w.f32(s.time);
     w.u32(s.ack_seq);
     w.varint(s.lobby_ack);
-    w.bool(s.culling);
+    if protocol > PROTOCOL_BEFORE_NEXT_MAN {
+        w.u8(s.me.unwrap_or(u8::MAX));
+    }
+    // Its second bit says that the objects that are not whole follow at the end, when they are not as the baseline has them:
+    // a level with all of them whole, or unchanged, costs nothing
+    let objects = protocol > PROTOCOL_BEFORE_OBJECTS && s.objects.as_slice() != base.map_or(&[][..], |b| b.objects.as_slice());
+    let falls = protocol > PROTOCOL_BEFORE_FALLS && s.falls.as_slice() != base.map_or(&[][..], |b| b.falls.as_slice());
+    let devices = protocol > PROTOCOL_BEFORE_PARTIES && s.devices.as_ref() != base.and_then(|b| b.devices.as_ref()) && s.devices.is_some();
+    let team = protocol > PROTOCOL_BEFORE_NEXT_MAN && s.team.as_ref() != base.and_then(|b| b.team.as_ref());
+    w.u8(s.culling as u8 | (objects as u8) << 1 | (falls as u8) << 2 | (devices as u8) << 3 | (team as u8) << 4);
     w.u8(s.players.len() as u8);
     for p in &s.players {
         w.u8(p.slot);
         match base.and_then(|b| b.players.iter().find(|q| q.slot == p.slot)) {
-            Some(q) => write_player_delta(w, p, q),
+            Some(q) => write_player_delta(w, p, q, protocol),
             None => {
                 w.varint(FULL);
-                write_player(w, p);
+                write_player(w, p, protocol);
             }
         }
     }
     w.u16(s.npcs.len() as u16);
-    write_changed(w, &s.npcs, base.map(|b| &b.npcs[..]), write_npc);
+    write_changed(w, &s.npcs, base.map(|b| &b.npcs[..]), |w, n| write_npc(w, n, protocol));
     w.u8(s.thrown.len() as u8);
-    write_changed(w, &s.thrown, base.map(|b| &b.thrown[..]), write_thrown);
+    write_changed(w, &s.thrown, base.map(|b| &b.thrown[..]), |w, t| write_thrown(w, t, protocol));
+    if protocol > PROTOCOL_BEFORE_ROUNDS {
+        w.u8(s.canisters.len() as u8);
+        write_changed(w, &s.canisters, base.map(|b| &b.canisters[..]), write_canister);
+    }
     w.u16(s.doors.len() as u16);
     // Which way it is going and whether it is aimed share a byte; the aim follows only if it is
-    write_changed(w, &s.doors, base.map(|b| &b.doors[..]), |w, &(open, opening, aim)| {
+    write_changed(w, &s.doors, base.map(|b| &b.doors[..]), |w, &(open, opening, aim, gone)| {
         w.f32(open);
-        w.u8(opening as u8 | (aim.is_some() as u8) << 1);
+        w.u8(opening as u8 | (aim.is_some() as u8) << 1 | (gone as u8) << 2);
         if let Some(a) = aim {
             w.f32(a);
         }
     });
+    if protocol > PROTOCOL_BEFORE_ROUNDS {
+        w.u16(s.debris.len() as u16);
+        write_changed(w, &s.debris, base.map(|b| &b.debris[..]), |w, t| {
+            write_door_throw(w, t);
+            w.f32(t.at);
+        });
+    }
     // Panes only ever break within a round, and a base is always of the same round, so only
     // the ones the base does not know of are sent
     let new: Vec<&(u16, f32)> = s.broken.iter().filter(|b| base.is_none_or(|base| !base.broken.contains(b))).collect();
@@ -1273,7 +1930,7 @@ fn write_state(w: &mut Writer, s: &Snapshot, base: Option<&Snapshot>) {
         w.u16(i);
         w.f32(at);
     }
-    write_round(w, &s.round);
+    write_round(w, &s.round, protocol);
     // The session only when it has changed
     match base.filter(|b| b.session == s.session) {
         Some(_) => w.bool(false),
@@ -1292,6 +1949,75 @@ fn write_state(w: &mut Writer, s: &Snapshot, base: Option<&Snapshot>) {
         }
         (_, None) => w.u8(2),
     }
+    if protocol > PROTOCOL_BEFORE_VEHICLES {
+        write_cars(w, &s.cars, protocol > PROTOCOL_BEFORE_DAMAGE);
+    }
+    if objects {
+        w.u16(s.objects.len() as u16);
+        for &(k, stage) in &s.objects {
+            w.u16(k);
+            w.u8(stage);
+        }
+    }
+    if falls {
+        w.u16(s.falls.len() as u16);
+        for &(k, fallen) in &s.falls {
+            w.u16(k);
+            w.f32(fallen);
+        }
+    }
+    if let Some(d) = s.devices.as_ref().filter(|_| devices) {
+        d.write(w);
+    }
+    if team {
+        w.bool(s.team.is_some());
+        if let Some(t) = &s.team {
+            t.write(w);
+        }
+    }
+}
+
+fn write_cars(w: &mut Writer, cars: &[CarSnap], damage: bool) {
+    w.u8(cars.len() as u8);
+    for c in cars {
+        w.v3(c.at);
+        w.f32(c.yaw);
+        w.v3(c.up);
+        w.f32(c.speed);
+        w.f32(c.wheel);
+        w.u8(c.state);
+        w.bool(c.waiting);
+        w.u8(c.seats.len() as u8);
+        for seat in &c.seats {
+            w.u16(seat.unwrap_or(u16::MAX));
+        }
+        w.u8(c.broken.len() as u8);
+        for &b in &c.broken {
+            w.bool(b);
+        }
+        if damage {
+            w.bool(c.engine_dead);
+            w.bool(c.destroyed);
+            w.bool(c.horn);
+            w.u8(c.burst.len() as u8);
+            for &b in &c.burst {
+                w.bool(b);
+            }
+        }
+    }
+}
+
+fn read_cars(r: &mut Reader, damage: bool) -> Result<Vec<CarSnap>> {
+    (0..r.u8()?).map(|_| {
+        let (at, yaw, up, speed, wheel, state, waiting) = (r.v3()?, r.f32()?, r.v3()?, r.f32()?, r.f32()?, r.u8()?, r.bool()?);
+        ensure!(at.iter().chain(&up).chain([&yaw, &speed, &wheel]).all(|v| v.is_finite()), "a vehicle at {at:?}");
+        ensure!(crate::vehicle::State::of_code(state).is_some(), "no such state of a vehicle as {state}");
+        let seats = (0..r.u8()?).map(|_| Ok(Some(r.u16()?).filter(|&s| s != u16::MAX))).collect::<Result<_>>()?;
+        let broken = (0..r.u8()?).map(|_| r.bool()).collect::<Result<_>>()?;
+        let (engine_dead, destroyed, horn) = if damage { (r.bool()?, r.bool()?, r.bool()?) } else { (false, false, false) };
+        let burst = if damage { (0..r.u8()?).map(|_| r.bool()).collect::<Result<_>>()? } else { Vec::new() };
+        Ok(CarSnap { at, yaw, up, speed, wheel, state, waiting, seats, broken, engine_dead, destroyed, horn, burst })
+    }).collect()
 }
 
 pub fn write_results(w: &mut Writer, r: &RoundResults) {
@@ -1354,6 +2080,8 @@ fn outcome_code(o: Option<Outcome>) -> (u8, u8) {
         Some(Outcome::Draw) => (3, 0),
         Some(Outcome::CalledOff) => (4, 0),
         Some(Outcome::Survived(p)) => (5, p),
+        Some(Outcome::HuntWon) => (6, 0),
+        Some(Outcome::HuntLost) => (7, 0),
     }
 }
 
@@ -1365,12 +2093,21 @@ fn outcome_from(code: u8, slot: u8) -> Result<Option<Outcome>> {
         3 => Some(Outcome::Draw),
         4 => Some(Outcome::CalledOff),
         5 => Some(Outcome::Survived(slot)),
+        6 => Some(Outcome::HuntWon),
+        7 => Some(Outcome::HuntLost),
         c => bail!("no such outcome as {c}"),
     })
 }
 
-fn write_round(w: &mut Writer, r: &RoundState) {
+fn write_round(w: &mut Writer, r: &RoundState, protocol: u8) {
     w.u8(r.phase.code());
+    if protocol > PROTOCOL_BEFORE_PARTIES {
+        w.u8(match r.paused {
+            None => 0,
+            Some(Pause::Menu(p)) => 1 + 2 * p,
+            Some(Pause::PadLost(p)) => 2 + 2 * p,
+        });
+    }
     if r.phase == Phase::Open {
         return;
     }
@@ -1383,46 +2120,75 @@ fn write_round(w: &mut Writer, r: &RoundState) {
     w.u8(slot);
 }
 
-fn read_round(r: &mut Reader) -> Result<RoundState> {
+fn read_round(r: &mut Reader, protocol: u8) -> Result<RoundState> {
     let Some(phase) = Phase::from_code(r.u8()?) else { bail!("no such phase") };
+    let paused = match if protocol > PROTOCOL_BEFORE_PARTIES { r.u8()? } else { 0 } {
+        0 => None,
+        c if (c as usize) <= 2 * MAX_PLAYERS => Some(if c % 2 == 1 { Pause::Menu((c - 1) / 2) } else { Pause::PadLost((c - 2) / 2) }),
+        c => bail!("no such pause as {c}"),
+    };
     if phase == Phase::Open {
-        return Ok(RoundState::default());
+        return Ok(RoundState { paused, ..RoundState::default() });
     }
     let (number, ends, wins) = (r.u16()?, r.opt_f32()?, [r.u16()?, r.u16()?]);
     let last = outcome_from(r.u8()?, r.u8()?)?;
-    Ok(RoundState { phase, number, ends, wins, last })
+    Ok(RoundState { phase, number, ends, wins, last, paused })
 }
 
 fn read_state(r: &mut Reader, base: Option<&Snapshot>, protocol: u8) -> Result<Snapshot> {
-    let legacy = protocol < PROTOCOL_FIRE_MODE;
-    let legs_sent = protocol >= PROTOCOL;
-    let (tick, time, ack_seq, lobby_ack, culling) = (r.u32()?, r.f32()?, r.u32()?, r.varint()?, r.bool()?);
+    let legs_sent = protocol > PROTOCOL_BEFORE_LEGS;
+    let (tick, time, ack_seq, lobby_ack) = (r.u32()?, r.f32()?, r.u32()?, r.varint()?);
+    let me = if protocol > PROTOCOL_BEFORE_NEXT_MAN { Some(r.u8()?).filter(|&m| (m as usize) < MAX_PLAYERS) } else { None };
+    let bits = r.u8()?;
+    let known = if protocol > PROTOCOL_BEFORE_NEXT_MAN { 31 } else if protocol > PROTOCOL_BEFORE_PARTIES { 15 } else if protocol > PROTOCOL_BEFORE_FALLS { 7 } else if protocol > PROTOCOL_BEFORE_OBJECTS { 3 } else { 1 };
+    ensure!(bits <= known, "no such culling byte as {bits}");
+    let (culling, broken_objects, fallen_objects) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
     let n = r.u8()? as usize;
     ensure!(n <= MAX_PLAYERS, "too many players");
     let mut players = Vec::with_capacity(n);
     for _ in 0..n {
         let slot = r.u8()?;
+        ensure!((slot as usize) < MAX_PLAYERS && players.iter().all(|p: &PlayerSnap| p.slot != slot), "no free slot {slot}");
         let mask = r.varint()?;
         players.push(if mask == FULL {
-            read_player(r, slot, legacy)?
+            read_player(r, slot, protocol)?
         } else {
             let Some(q) = base.and_then(|b| b.players.iter().find(|q| q.slot == slot)) else { bail!("a change to player {slot}, who was not there") };
-            read_player_delta(r, mask, q, legacy)?
+            read_player_delta(r, mask, q, protocol)?
         });
     }
     let n = r.u16()? as usize;
-    let npcs = read_changed(r, n, base.map(|b| &b.npcs[..]), |r| read_npc(r, legs_sent))?;
+    let npcs = read_changed(r, n, base.map(|b| &b.npcs[..]), |r| read_npc(r, legs_sent, protocol > PROTOCOL_BEFORE_CLIMB, protocol > PROTOCOL_BEFORE_LADDER_PHASE))?;
     let n = r.u8()? as usize;
-    let thrown = read_changed(r, n, base.map(|b| &b.thrown[..]), read_thrown)?;
+    let thrown = read_changed(r, n, base.map(|b| &b.thrown[..]), |r| read_thrown(r, protocol))?;
+    let canisters = if protocol > PROTOCOL_BEFORE_ROUNDS {
+        let n = r.u8()? as usize;
+        read_changed(r, n, base.map(|b| &b.canisters[..]), read_canister)?
+    } else {
+        Vec::new()
+    };
     let n = r.u16()? as usize;
     let doors = read_changed(r, n, base.map(|b| &b.doors[..]), |r| {
         let open = r.f32()?;
+        // How far a door is open, or the angle of a thing that turns without end, which is any (`Snapshot::apply` tells them apart)
+        ensure!(open.is_finite(), "a door {open} open");
         let flags = r.u8()?;
-        ensure!(flags < 4, "no such door state as {flags}");
+        ensure!(flags < if protocol > PROTOCOL_BEFORE_DOOR_GONE { 8 } else { 4 }, "no such door state as {flags}");
         let aim = if flags & 2 != 0 { Some(r.f32()?) } else { None };
         ensure!(aim.is_none_or(|a| (0.0..=1.0).contains(&a)), "a door aimed at {aim:?}");
-        Ok((open, flags & 1 != 0, aim))
+        Ok((open, flags & 1 != 0, aim, flags & 4 != 0))
     })?;
+    let debris = if protocol > PROTOCOL_BEFORE_ROUNDS {
+        let n = r.u16()? as usize;
+        read_changed(r, n, base.map(|b| &b.debris[..]), |r| {
+            let t = read_door_throw(r)?;
+            let at = r.f32()?;
+            ensure!(at.is_finite(), "a door destroyed at {at}");
+            Ok(DoorThrow { at, ..t })
+        })?
+    } else {
+        Vec::new()
+    };
     let mut broken = base.map_or(Vec::new(), |b| b.broken.clone());
     for _ in 0..r.u16()? {
         let (i, at) = (r.u16()?, r.f32()?);
@@ -1432,7 +2198,7 @@ fn read_state(r: &mut Reader, base: Option<&Snapshot>, protocol: u8) -> Result<S
         }
     }
     broken.sort_by_key(|b| b.0);
-    let round = read_round(r)?;
+    let round = read_round(r, protocol)?;
     let session = match (r.bool()?, base) {
         (true, _) => read_session(r)?,
         (false, Some(b)) => b.session,
@@ -1444,7 +2210,31 @@ fn read_state(r: &mut Reader, base: Option<&Snapshot>, protocol: u8) -> Result<S
         2 => None,
         t => bail!("no such results tag as {t}"),
     };
-    Ok(Snapshot { tick, time, ack_seq, lobby_ack, culling, players, npcs, thrown, doors, broken, round, session, results, events: Vec::new() })
+    let cars = if protocol > PROTOCOL_BEFORE_VEHICLES { read_cars(r, protocol > PROTOCOL_BEFORE_DAMAGE)? } else { Vec::new() };
+    let mut objects = base.map_or(Vec::new(), |b| b.objects.clone());
+    if broken_objects {
+        objects.clear();
+        for _ in 0..r.u16()? {
+            let (k, stage) = (r.u16()?, r.u8()?);
+            // Broken and gone are the stages said, each object once, by rising number
+            ensure!(objects.last().is_none_or(|&(before, _)| before < k), "object {k} out of order");
+            ensure!(matches!(stage, 1 | 2), "no such object stage as {stage}");
+            objects.push((k, stage));
+        }
+    }
+    let mut falls = base.map_or(Vec::new(), |b| b.falls.clone());
+    if fallen_objects {
+        falls.clear();
+        for _ in 0..r.u16()? {
+            let (k, fallen) = (r.u16()?, r.f32()?);
+            ensure!(falls.last().is_none_or(|&(before, _)| before < k), "fallen object {k} out of order");
+            ensure!(fallen.is_finite(), "object {k} has fallen by no number");
+            falls.push((k, fallen));
+        }
+    }
+    let devices = if bits & 8 != 0 { Some(Devices::read(r)?) } else { base.and_then(|b| b.devices.clone()) };
+    let team = if bits & 16 == 0 { base.and_then(|b| b.team.clone()) } else if r.bool()? { Some(TeamView::read(r)?) } else { None };
+    Ok(Snapshot { tick, time, ack_seq, lobby_ack, me, culling, players, npcs, thrown, canisters, doors, debris, broken, objects, falls, cars, devices, team, round, session, results, events: Vec::new() })
 }
 
 pub fn write_setup(w: &mut Writer, s: &Setup) {
@@ -1539,7 +2329,7 @@ pub fn read_setup(r: &mut Reader) -> Result<Setup> {
         let actor = r.u16()?;
         npcs.push(NpcSetup { pos, floor, yaw, scale, stagger, actor: (actor != u16::MAX).then_some(actor) });
     }
-    Ok(Setup { map, model, idle, magazine, ammo, reserve, grenades, speed_scale, seed, culling, pvp, friendly_fire, respawn, climb, lean_move, smoke_cloud, cam3p, corpse_settle, death_fall_speed, modern_handling, corpse_clear, difficulty, bases, uniforms, base_pairs, doors_open, mission, npcs })
+    Ok(Setup { seats: Vec::new(), map, model, idle, magazine, ammo, reserve, grenades, speed_scale, seed, culling, pvp, friendly_fire, respawn, climb, lean_move, smoke_cloud, doors_stop_blasts: false, footsteps_heard: true, elite_balance: None, leaf_concealment: false, body_clearance: false, fluid_doors: false, cam3p, corpse_settle, death_fall_speed, modern_handling, corpse_clear, difficulty, bases, uniforms, base_pairs, doors_open, mission, npcs })
 }
 
 /// What each side wears unless the server says otherwise: "Blue Medium" and "Desert 1 Medium",
@@ -1571,7 +2361,7 @@ fn header(w: &mut Writer, kind: u8) {
 fn check_header(r: &mut Reader, old: bool) -> Result<(u8, u8)> {
     ensure!(r.u16()? == MAGIC, "not one of ours");
     let protocol = r.u8()?;
-    let earlier = old && (PROTOCOL_BEFORE_FIRE_MODE..=PROTOCOL_BEFORE_LEGS).contains(&protocol);
+    let earlier = old && (PROTOCOL_BEFORE_FIRE_MODE..=PROTOCOL_BEFORE_NEXT_MAN).contains(&protocol);
     ensure!(protocol == PROTOCOL || earlier, "protocol {protocol}, not {PROTOCOL}");
     Ok((r.u8()?, protocol))
 }
@@ -1580,21 +2370,24 @@ impl ToServer {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         match self {
-            ToServer::Connect { token, build, side, key, name } => {
+            ToServer::Connect { token, build, side, key, name, with } => {
                 header(&mut w, 0);
                 w.u32(*token);
                 w.string(build);
                 w.u8(side_code(*side));
                 w.u64(*key);
                 w.string(name);
+                w.u32(with.party);
+                w.u8(with.place);
             }
-            ToServer::Input { token, ack_snapshot, first_seq, view, round, inputs } => {
+            ToServer::Input { token, ack_snapshot, first_seq, view, round, slot, inputs } => {
                 header(&mut w, 1);
                 w.u32(*token);
                 w.u32(*ack_snapshot);
                 w.u32(*first_seq);
                 w.u32(*view);
                 w.u16(*round);
+                w.u8(*slot);
                 w.u8(inputs.len() as u8);
                 let mut before = Before::default();
                 for i in inputs {
@@ -1621,6 +2414,23 @@ impl ToServer {
                     LobbyCommand::Say(text) => { w.u8(7); w.string(text); }
                     LobbyCommand::Continue => w.u8(8),
                     LobbyCommand::ToLobby => w.u8(9),
+                    LobbyCommand::Pause => w.u8(10),
+                    LobbyCommand::Resume => w.u8(11),
+                    LobbyCommand::PadLost => w.u8(12),
+                    LobbyCommand::PadBack => w.u8(13),
+                    LobbyCommand::Again => w.u8(14),
+                    LobbyCommand::EndHunt => w.u8(15),
+                    LobbyCommand::Order(order, aim, tap) => {
+                        w.u8(16);
+                        w.string(order.name());
+                        w.opt_f32(aim.map(|a| a.0));
+                        w.opt_f32(aim.map(|a| a.1));
+                        w.u8(match tap {
+                            None => 0,
+                            Some(crate::gesture::TapKind::Single) => 1,
+                            Some(crate::gesture::TapKind::Double) => 2,
+                        });
+                    }
                 }
             }
         }
@@ -1635,11 +2445,16 @@ impl ToServer {
     /// or 10 holds in its saved lobby calls. A live server reads only its own protocol.
     pub fn decode_old(bytes: &[u8], old: bool) -> Result<ToServer> {
         let mut r = Reader::new(bytes);
-        let (kind, _) = check_header(&mut r, old)?;
+        let (kind, protocol) = check_header(&mut r, old)?;
         let msg = match kind {
-            0 => ToServer::Connect { token: r.u32()?, build: r.string()?, side: side_from(r.u8()?)?, key: r.u64()?, name: r.string()? },
+            0 => {
+                let (token, build, side, key, name) = (r.u32()?, r.string()?, side_from(r.u8()?)?, r.u64()?, r.string()?);
+                let with = if protocol > PROTOCOL_BEFORE_PARTIES { PartyPlace { party: r.u32()?, place: r.u8()? } } else { PartyPlace::alone(token) };
+                ToServer::Connect { token, build, side, key, name, with }
+            }
             1 => {
                 let (token, ack_snapshot, first_seq, view, round) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u16()?);
+                let slot = if protocol > PROTOCOL_BEFORE_NEXT_MAN { r.u8()? } else { 0 };
                 let n = r.u8()? as usize;
                 ensure!(n <= 32, "too many inputs");
                 let mut before = Before::default();
@@ -1647,7 +2462,7 @@ impl ToServer {
                 for _ in 0..n {
                     inputs.push(r.input(&mut before)?);
                 }
-                ToServer::Input { token, ack_snapshot, first_seq, view, round, inputs }
+                ToServer::Input { token, ack_snapshot, first_seq, view, round, slot, inputs }
             }
             2 => ToServer::Leave { token: r.u32()? },
             3 => {
@@ -1663,6 +2478,25 @@ impl ToServer {
                     7 => LobbyCommand::Say(r.string()?),
                     8 => LobbyCommand::Continue,
                     9 => LobbyCommand::ToLobby,
+                    10 => LobbyCommand::Pause,
+                    11 => LobbyCommand::Resume,
+                    12 => LobbyCommand::PadLost,
+                    13 => LobbyCommand::PadBack,
+                    14 => LobbyCommand::Again,
+                    15 => LobbyCommand::EndHunt,
+                    16 => {
+                        let name = r.string()?;
+                        let order = crate::sim::squad::Command::from_name(&name).ok_or_else(|| anyhow::anyhow!("no such order as {name:?}"))?;
+                        let aim = r.opt_f32()?.zip(r.opt_f32()?);
+                        ensure!(aim.is_none_or(|a| a.0.is_finite() && a.1.is_finite()), "an order that looks nowhere");
+                        let tap = match r.u8()? {
+                            0 => None,
+                            1 => Some(crate::gesture::TapKind::Single),
+                            2 => Some(crate::gesture::TapKind::Double),
+                            t => bail!("no such tap as {t}"),
+                        };
+                        LobbyCommand::Order(order, aim, tap)
+                    }
                     c => bail!("no such lobby command as {c}"),
                 };
                 ToServer::Lobby { token, seq, generation, command }
@@ -1685,15 +2519,50 @@ impl ToClient {
     /// The same, but a snapshot is sent as what has changed since `base`, a snapshot that the
     /// receiver is known to have. Only a receiver that has `base` can make sense of it.
     pub fn encode_against(&self, base: Option<&Snapshot>) -> (Vec<u8>, usize) {
+        self.encode_in(base, PROTOCOL)
+    }
+
+    /// A message of a tape made now as it was sent in the last protocol before this one, with the snapshots before it (`known`)
+    #[cfg(test)]
+    pub fn as_before_rounds(packet: &[u8], known: &mut std::collections::HashMap<u32, Snapshot>) -> Vec<u8> {
+        let message = Self::decode_with(packet, &|t| known.get(&t)).unwrap();
+        let base = match message {
+            ToClient::Snapshot(_) => u32::from_le_bytes(packet[4..8].try_into().unwrap()).checked_sub(1),
+            _ => None,
+        };
+        let mut old = message.encode_in(base.map(|t| &known[&t]), PROTOCOL_BEFORE_ROUNDS).0;
+        old[2] = PROTOCOL_BEFORE_ROUNDS;
+        if let ToClient::Snapshot(s) = message {
+            known.insert(s.tick, s);
+        }
+        old
+    }
+
+    fn encode_in(&self, base: Option<&Snapshot>, protocol: u8) -> (Vec<u8>, usize) {
         let mut w = Writer::new();
         let mut sent = 0;
         match self {
-            ToClient::Accept { token, slot, tick, setup } => {
+            ToClient::Accept { token, slot, tick, setup, mods } => {
                 header(&mut w, 0);
                 w.u32(*token);
                 w.u8(*slot);
                 w.u32(*tick);
                 write_setup(&mut w, setup);
+                if protocol > PROTOCOL_BEFORE_ROUNDS {
+                    w.bool(setup.doors_stop_blasts);
+                }
+                if protocol > PROTOCOL_BEFORE_DOOR_HAND {
+                    w.bool(setup.fluid_doors);
+                }
+                if protocol > PROTOCOL_BEFORE_MODS {
+                    w.u8(mods.len().min(u8::MAX as usize) as u8);
+                    for m in mods.iter().take(u8::MAX as usize) {
+                        w.string(m);
+                    }
+                }
+                if protocol > PROTOCOL_BEFORE_PARTIES {
+                    crate::net::seats::write_seats(&mut w, &setup.seats);
+                }
             }
             ToClient::Refuse { token, reason } => {
                 header(&mut w, 1);
@@ -1704,13 +2573,15 @@ impl ToClient {
                 header(&mut w, 2);
                 // Which snapshot the rest is the difference from: one more than its tick, or 0 for none
                 w.u32(base.map_or(0, |b| b.tick + 1));
-                write_state(&mut w, s, base);
+                write_state(&mut w, s, base, protocol);
                 // Events go in as long as they fit
                 let room = if w.0.len() < MAX_PACKET { MAX_PACKET } else { (w.0.len() + 1).div_ceil(PART) * PART };
                 let mut body = Writer::new();
+                // How many are written: one not sent is not among them
+                let mut kept = 0usize;
                 for (id, e) in &s.events {
                     let mut one = Writer::new();
-                    if !write_event(&mut one, e) {
+                    if !write_event_of(&mut one, e, protocol) {
                         // Not sent, but counted as handled so that it is not tried again
                         sent += 1;
                         continue;
@@ -1721,8 +2592,8 @@ impl ToClient {
                     body.u32(*id);
                     body.0.extend_from_slice(&one.0);
                     sent += 1;
+                    kept += 1;
                 }
-                let kept = s.events.iter().take(sent).filter(|(_, e)| !matches!(e, Event::Log(_))).count();
                 w.u8(kept as u8);
                 w.0.extend_from_slice(&body.0);
             }
@@ -1757,7 +2628,15 @@ impl ToClient {
         let mut r = Reader::new(bytes);
         let (kind, protocol) = check_header(&mut r, old)?;
         let msg = match kind {
-            0 => ToClient::Accept { token: r.u32()?, slot: r.u8()?, tick: r.u32()?, setup: read_setup(&mut r)? },
+            0 => {
+                let (token, slot, tick, setup) = (r.u32()?, r.u8()?, r.u32()?, read_setup(&mut r)?);
+                ensure!((slot as usize) < MAX_PLAYERS, "there is no slot {slot}");
+                let doors_stop_blasts = protocol > PROTOCOL_BEFORE_ROUNDS && r.bool()?;
+                let fluid_doors = protocol > PROTOCOL_BEFORE_DOOR_HAND && r.bool()?;
+                let mods = if protocol > PROTOCOL_BEFORE_MODS { (0..r.u8()?).map(|_| r.string()).collect::<Result<Vec<_>>>()? } else { Vec::new() };
+                let seats = if protocol > PROTOCOL_BEFORE_PARTIES { crate::net::seats::read_seats(&mut r)? } else { Vec::new() };
+                ToClient::Accept { token, slot, tick, setup: Setup { seats, doors_stop_blasts, fluid_doors, ..setup }, mods }
+            }
             1 => ToClient::Refuse { token: r.u32()?, reason: r.string()? },
             2 => {
                 let base = match r.u32()? {
@@ -1766,7 +2645,7 @@ impl ToClient {
                 };
                 let mut snap = read_state(&mut r, base, protocol)?;
                 let n = r.u8()? as usize;
-                let events = (0..n).map(|_| Ok((r.u32()?, read_event(&mut r)?))).collect::<Result<Vec<_>>>()?;
+                let events = (0..n).map(|_| Ok((r.u32()?, read_event_of(&mut r, protocol)?))).collect::<Result<Vec<_>>>()?;
                 snap.events = events;
                 ToClient::Snapshot(snap)
             }
@@ -1788,9 +2667,10 @@ mod tests {
 
     fn setup() -> Setup {
         Setup {
+            seats: Vec::new(),
             map: "data/map/rm11/rm11.map".to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(),
             idle: "up_none_cyc".to_string(), magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0,
-            seed: 0x5eed, culling: true, pvp: true, friendly_fire: false, respawn: false, climb: true, lean_move: false, smoke_cloud: true, cam3p: true,
+            seed: 0x5eed, culling: true, pvp: true, friendly_fire: false, respawn: false, climb: true, lean_move: false, smoke_cloud: true, doors_stop_blasts: true, footsteps_heard: true, elite_balance: None, leaf_concealment: false, body_clearance: false, fluid_doors: false, cam3p: true,
             corpse_settle: true, death_fall_speed: 1.5, modern_handling: true, corpse_clear: true, difficulty: Difficulty::Hard,
             bases: [vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], vec![[7.0, 8.0, 9.0]]], uniforms: UNIFORMS.map(String::from), base_pairs: vec![
                 BasePairSetup { name: "ZONE_CSL_GROUP_1_DESC".to_string(), bases: [vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], vec![[7.0, 8.0, 9.0]]] },
@@ -1805,6 +2685,7 @@ mod tests {
 
     fn player(slot: u8) -> PlayerSnap {
         PlayerSnap {
+            hands: None,
             slot, joined: 300 + slot as u32, side: Some(Side::Gold), pos: [1.0, 2.0, 3.0], vel_y: -4.0, on_ground: true, crouched: true, look: (123, 65000), controlled: true,
             ammo: 12, reserve: 400, reload_until: Some(3.5), flash_until: 1.25, gun_trigger: true, kills: 3, deaths: 1, hp: 62.5, wounds: 4, leg_wounds: 2,
             respawn_at: Some(20.0),
@@ -1813,11 +2694,16 @@ mod tests {
             throw: Some(Throw { start: 1.0, charge: 0.5, thrown: false }),
             message: Some(("KILLED".to_string(), 9.0)), target_hp: Some(33.0),
             peek: Some(Peek { right: true, crouched: false, frame: 12.5, returning: true }),
-            aim: Some(Aim { angle: 0.0, from: AIM_WIDEST, to: 0.0, since: 0.25, growth: 1.25, pace: Pace::Run, crouched: true, started: true, look: 0 }),
+            spread: 8 | 32, aim: Some(Aim { angle: 0.0, from: AIM_WIDEST, to: 0.0, since: 0.25, growth: 1.25, pace: Pace::Run, crouched: true, started: true, look: 0, pitch: 0, turn: 0.0, hand: false, moved: 0.0 }),
             ready: true,
             name: format!("[RAINBOW] Jöhn {slot}"),
             continued: true,
             fire: 3,
+            zone: 5,
+            held: Held::Grenade,
+            ladder: None,
+            ladder_let_go: false,
+            ladder_draw: None,
         }
     }
 
@@ -1835,24 +2721,33 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         Snapshot {
-            tick: 900, time: 15.0, ack_seq: 777, lobby_ack: 12, culling: true,
+            devices: None,
+            team: None,
+            tick: 900, time: 15.0, ack_seq: 777, lobby_ack: 12, me: Some(3), culling: true,
             players: vec![player(0), PlayerSnap { message: None, target_hp: None, ..player(3) }],
             npcs: vec![
-                NpcSnap { pos: [1.0, 0.0, 2.0], yaw: 30.0, hp: 100.0, state: NpcState::Idle, aiming: true, walking: true, gait: crate::sim::characters::Gait::Run, legs: None, stance: Some(crate::mission::Stance::Stand), zone: 0 },
-                NpcSnap { pos: [2.0, 0.0, 2.0], yaw: 60.0, hp: 40.0, state: NpcState::Reacting { motion: "thwu_bf", start: 14.5 }, aiming: true, walking: false, gait: crate::sim::characters::Gait::Walk, legs: None, stance: Some(crate::mission::Stance::SitInChair), zone: 0 },
-                NpcSnap { pos: [3.0, 0.0, 2.0], yaw: 90.0, hp: 0.0, state: NpcState::Dead { motion: "hw_bk_up2", start: 12.0 }, aiming: false, walking: false, gait: crate::sim::characters::Gait::Walk, legs: None, stance: None, zone: 5 },
+                NpcSnap { pos: [1.0, 0.0, 2.0], yaw: 30.0, hp: 100.0, state: NpcState::Idle, aiming: true, walking: true, gait: crate::sim::characters::Gait::Run, legs: None, stance: Some(crate::mission::Stance::Stand), climb: None, ladder: None, inactive: false, zone: 0 },
+                NpcSnap { pos: [2.0, 0.0, 2.0], yaw: 60.0, hp: 40.0, state: NpcState::Reacting { motion: "thwu_bf", start: 14.5 }, aiming: true, walking: false, gait: crate::sim::characters::Gait::Walk, legs: None, stance: Some(crate::mission::Stance::SitInChair), climb: None, ladder: None, inactive: false, zone: 0 },
+                NpcSnap { pos: [3.0, 0.0, 2.0], yaw: 90.0, hp: 0.0, state: NpcState::Dead { motion: "hw_bk_up2", start: 12.0 }, aiming: false, walking: false, gait: crate::sim::characters::Gait::Walk, legs: None, stance: None, climb: None, ladder: None, inactive: false, zone: 5 },
             ],
-            thrown: vec![ThrownSnap { owner: 1, pos: [5.0; 3], spin: 40.0, kind: 2 }],
-            doors: vec![(0.0, false, None), (0.5, true, None), (1.0, true, Some(1.0))],
+            thrown: vec![ThrownSnap { owner: 1, pos: [5.0; 3], spin: 40.0, kind: 2, round: None, id: 11 }, ThrownSnap { owner: 2, pos: [6.0; 3], spin: 4.0, kind: ROUND, round: Some(RoundSnap { model: "round.qob".to_string(), yaw: 90.0 }), id: 12 }],
+            canisters: vec![CanisterSnap { seed: 77, pos: [4.0; 3], born: 9.5 }],
+            doors: vec![(0.0, false, None, false), (0.5, true, None, false), (1.0, true, Some(1.0), false)],
+            debris: vec![DoorThrow { door: 1, open: 0.5, from: [1.0; 3], damage: 90, seed: 4, count: 5, at: 14.0 }],
             broken: vec![(3, 10.5), (200, 11.0)],
-            round: RoundState { phase: Phase::Results, number: 7, ends: Some(20.0), wins: [3, 2], last: Some(Outcome::Won(Side::Gold)) },
+            objects: Vec::new(),
+            falls: Vec::new(),
+            cars: vec![CarSnap { at: [1.0, 2.0, 3.0], yaw: 0.5, up: [0.0, 1.0, 0.0], speed: 40.0, wheel: 2.0, state: 3, waiting: true, seats: vec![Some(4), None], broken: vec![false, true], engine_dead: true, destroyed: false, horn: true, burst: vec![true, false] }],
+            round: RoundState { phase: Phase::Results, number: 7, ends: Some(20.0), wins: [3, 2], last: Some(Outcome::Won(Side::Gold)), paused: Some(Pause::PadLost(3)) },
             session: Session { generation: 9, host: Some(3), time_limit: Some(240), friendly_fire: true, base_pair: 2, auto_countdown: true },
             results: Some(results(4)),
             events: vec![
                 (10, Event::Sound { name: "C_GRFRAG.WAV".to_string(), at: Some([1.0, 2.0, 3.0]), gain: 1.0, by: None }),
                 (11, Event::Shot { player: 2, start: [0.0; 3], end: [9.0, 8.0, 7.0], hit_character: true }),
-                (12, Event::BulletHit { point: [1.0; 3], normal: [0.0, 1.0, 0.0], dir: [0.0, -1.0, 0.0], surface: Surface::Metal, material: "x.bmp".to_string(), dist: 55.0, seed: 99 }),
-                (13, Event::Glass { pane: 4, at: [1.0; 3], dir: [0.0, 0.0, 1.0], seed: 5 }),
+                (12, Event::BulletHit { point: [1.0; 3], normal: [0.0, 1.0, 0.0], dir: [0.0, -1.0, 0.0], surface: Surface::Metal, material: "x.bmp".to_string(), dist: 55.0, seed: 99, pane: true }),
+                (13, Event::Glass { pane: 4, at: [1.0; 3], dir: [0.0, 0.0, 1.0], seed: 5, by: crate::glass::Strike::Blast, damage: 700 }),
+                (22, Event::ManHit { player: 2, from: [1.0, 2.0, 3.0] }),
+                (21, Event::Crack { pane: 2, at: [3.0; 3], dir: [1.0, 0.0, 0.0], by: crate::glass::Strike::Thrown }),
                 (14, Event::Blast { point: [1.0; 3], normal: [0.0, 1.0, 0.0], surface: Surface::Glass, on_surface: false, seed: 6, kind: BlastKind::Breach, scale: 1.0 }),
                 (15, Event::PlayerBlast { player: 1, shake: 0.5, veil: 0.25 }),
                 (16, Event::Kill { killer: Some(0), victim: 1, cause: Cause::HeadShot, killer_joined: 5, victim_joined: 9, killer_name: "7ony".to_string(), victim_name: "Raithat".to_string() }),
@@ -1860,6 +2755,7 @@ mod tests {
                 (18, Event::Kill { killer: None, victim: 0, cause: Cause::Terrorist, killer_joined: 0, victim_joined: 4, killer_name: String::new(), victim_name: "Villico".to_string() }),
                 (19, Event::CharacterShot { npc: 300, start: [1.0; 3], end: [2.0; 3] }),
                 (20, Event::Chat { player: 5, name: "BobbyBoyGaming".to_string(), text: "on my way".to_string(), dead: true }),
+                (21, Event::Radio { to: 3, said: Said { line: Line::GoCode(2), speaker: 5, roll: 77, then: Some(Line::Kind(9)), due: 0.0, idle: true }, sex: Sex::Female, pitch: Some(980.0) }),
             ],
         }
     }
@@ -1867,8 +2763,8 @@ mod tests {
     #[test]
     fn every_message_survives_the_trip() {
         let messages = [
-            ToServer::Connect { token: 42, build: "abc1234".to_string(), side: Some(Side::Gold), key: 0x0123_4567_89ab_cdef, name: "[RAINBOW] JOHN DOE".to_string() },
-            ToServer::Input { token: 42, ack_snapshot: 897, first_seq: 5000, view: 14400, round: 3, inputs: (0..5).map(|i| {
+            ToServer::Connect { token: 42, build: "abc1234".to_string(), side: Some(Side::Gold), key: 0x0123_4567_89ab_cdef, name: "[RAINBOW] JOHN DOE".to_string(), with: PartyPlace { party: 7, place: 3 } },
+            ToServer::Input { token: 42, ack_snapshot: 897, first_seq: 5000, view: 14400, round: 3, slot: 0, inputs: (0..5).map(|i| {
                 let mut x = Input { forward: i % 2 == 0, fire: i > 2, run: true, ..Input::default() };
                 x.set_look(i as f32 * 10.0, -5.0);
                 x
@@ -1877,6 +2773,8 @@ mod tests {
         ];
         let commands = [
             LobbyCommand::Side(Side::Blue), LobbyCommand::Side(Side::Gold), LobbyCommand::Ready(true), LobbyCommand::Ready(false), LobbyCommand::Start, LobbyCommand::Stop,
+            LobbyCommand::Pause, LobbyCommand::Resume, LobbyCommand::PadLost, LobbyCommand::PadBack, LobbyCommand::Again, LobbyCommand::EndHunt,
+            LobbyCommand::Order(crate::sim::squad::Command::GoCode(2), None, None), LobbyCommand::Order(crate::sim::squad::Command::Smart, Some((90.5, -3.0)), Some(crate::gesture::TapKind::Double)),
             LobbyCommand::TimeLimit(Some(300)), LobbyCommand::TimeLimit(None), LobbyCommand::FriendlyFire(false), LobbyCommand::BasePair(4),
             LobbyCommand::Say("gg, één more".to_string()),
         ];
@@ -1886,16 +2784,16 @@ mod tests {
         }
         let mut snap = snapshot();
         let (bytes, sent) = ToClient::Snapshot(snap.clone()).encode();
-        assert_eq!(sent, 11);
+        assert_eq!(sent, 14);
         assert_eq!(ToClient::decode(&bytes).unwrap(), ToClient::Snapshot(snap.clone()));
         // The server's own log is not sent, and does not count against what was not
         snap.events.insert(1, (99, Event::Log("t=1.00 door opening".to_string())));
         let (bytes, sent) = ToClient::Snapshot(snap.clone()).encode();
-        assert_eq!(sent, 12);
+        assert_eq!(sent, 15);
         snap.events.remove(1);
         assert_eq!(ToClient::decode(&bytes).unwrap(), ToClient::Snapshot(snap));
         for m in [
-            ToClient::Accept { token: 42, slot: 2, tick: 1234, setup: setup() },
+            ToClient::Accept { token: 42, slot: 2, tick: 1234, setup: setup(), mods: Vec::new() },
             ToClient::Refuse { token: 42, reason: "the game is full".to_string() },
             ToClient::Goodbye { token: 42, reason: "the host left".to_string() },
         ] {
@@ -1938,9 +2836,84 @@ mod tests {
         }
     }
 
+    /// A slot the game has not got, or one given twice, is a bad message: `Snapshot::apply` cannot stand a man in it
+    #[test]
+    fn a_slot_out_of_range_or_given_twice_is_refused() {
+        let base = snapshot();
+        for players in [vec![player(MAX_PLAYERS as u8)], vec![player(200)], vec![player(3), player(3)]] {
+            let mut next = base.clone();
+            next.players = players;
+            let what: Vec<u8> = next.players.iter().map(|p| p.slot).collect();
+            assert!(ToClient::decode(&ToClient::Snapshot(next.clone()).encode().0).is_err(), "whole: {what:?}");
+            let (bytes, _) = ToClient::Snapshot(next).encode_against(Some(&base));
+            assert!(ToClient::decode_with(&bytes, &|t| (t == base.tick).then_some(&base)).is_err(), "as a difference: {what:?}");
+        }
+        for slot in [MAX_PLAYERS as u8, 255] {
+            let (bytes, _) = ToClient::Accept { token: 42, slot, tick: 1, setup: setup(), mods: Vec::new() }.encode();
+            assert!(ToClient::decode(&bytes).is_err(), "accepted into slot {slot}");
+        }
+    }
+
+    /// A door opened to no number would reach the renderer and the collision world
+    #[test]
+    fn a_door_open_by_no_number_is_refused() {
+        for open in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut snap = snapshot();
+            snap.doors[0].0 = open;
+            assert!(ToClient::decode(&ToClient::Snapshot(snap).encode().0).is_err(), "a door {open} open");
+        }
+    }
+
+    /// A fan is among the doors, and how far it is open is its angle: a client that refused it there got no news of the
+    /// whole game until it had come round again
+    #[test]
+    fn a_snapshot_is_read_wherever_a_fan_has_turned_to() {
+        for open in [0.5, 1.0122908, 6.28, -9.0] {
+            let mut snap = snapshot();
+            snap.doors[0].0 = open;
+            let ToClient::Snapshot(got) = ToClient::decode(&ToClient::Snapshot(snap).encode().0).unwrap() else { panic!() };
+            assert_eq!(got.doors[0].0, open);
+        }
+    }
+
+    /// The fan goes where the server has it, and a door never past its ends
+    #[test]
+    fn a_client_turns_a_fan_and_stops_a_door_at_its_ends() {
+        let mut sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        for motion in [crate::door::Motion::Loop { axis: [0.0, 1.0, 0.0] }, crate::door::Motion::Swing { angle: 1.5 }] {
+            sim.doors.push(crate::door::Door {
+                name: "d".into(), model: "d".into(), model_index: 0, origin: [0.0, 0.0, -200.0],
+                axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], motion,
+                seconds: 0.5, open_sound: "none".into(), close_sound: "none".into(), portal: None, rooms: vec![], center_local: [0.0, 100.0, 50.0], thin_axis: 0,
+                ray_body: crate::door::RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+                leaf: Default::default(),
+            });
+            sim.door_states.push(crate::door::DoorState::default());
+        }
+        sim.add_player([0.0, 0.0, -350.0]);
+        for (told, fan, door) in [(4.5, 4.5, 1.0), (-3.0, -3.0, 0.0), (0.25, 0.25, 0.25)] {
+            let mut snap = Snapshot::capture(&sim, 1, 0, 0);
+            snap.doors.iter_mut().for_each(|d| d.0 = told);
+            snap.apply(&mut sim, 0);
+            assert_eq!([sim.door_states[0].open, sim.door_states[1].open], [fan, door], "told {told}");
+        }
+    }
+
     /// Another player as the receiver is sent them: without what only their own screen shows
     fn other(slot: u8) -> PlayerSnap {
-        PlayerSnap { vel_y: 0.0, ammo: 0, reserve: 0, grenades_left: 0, charge_from: None, message: None, target_hp: None, aim: None, ..player(slot) }
+        PlayerSnap { vel_y: 0.0, ammo: 0, reserve: 0, grenades_left: 0, charge_from: None, message: None, target_hp: None, aim: None, spread: 0, ..player(slot) }
+    }
+
+    // A joined client's characters wait as its rules have them
+    #[test]
+    fn an_applied_snapshot_gives_the_characters_the_pose_of_the_rules() {
+        for rule in [true, false] {
+            let mut sim = crate::sim::tests::demo();
+            sim.stock_ai_rest = rule;
+            sim.npcs.push(crate::sim::characters::Npc::default());
+            snapshot().apply(&mut sim, 0);
+            assert_eq!(sim.npcs[0].stock_pose, rule);
+        }
     }
 
     /// A snapshot of a full game: every player, and `npcs` characters
@@ -1948,7 +2921,7 @@ mod tests {
         let mut snap = snapshot();
         snap.results = None;
         snap.players = (0..MAX_PLAYERS as u8).map(|i| if i == 0 { player(0) } else { other(i) }).collect();
-        snap.npcs = (0..npcs).map(|i| NpcSnap { pos: [i as f32; 3], yaw: 1.0, hp: 1.0, state: NpcState::Reacting { motion: "thwu_bb", start: 1.0 }, aiming: true, walking: true, gait: crate::sim::characters::Gait::Creep, legs: None, stance: Some(crate::mission::Stance::Slouch), zone: 0 }).collect();
+        snap.npcs = (0..npcs).map(|i| NpcSnap { pos: [i as f32; 3], yaw: 1.0, hp: 1.0, state: NpcState::Reacting { motion: "thwu_bb", start: 1.0 }, aiming: true, walking: true, gait: crate::sim::characters::Gait::Creep, legs: None, stance: Some(crate::mission::Stance::Slouch), climb: None, ladder: None, inactive: false, zone: 0 }).collect();
         snap
     }
 
@@ -1981,9 +2954,10 @@ mod tests {
             (21, Event::Flash { point: [1.0; 3], normal: [0.0, 1.0, 0.0], seed: 8 }),
             (22, Event::PlayerFlash { player: 1, seconds: 3.5, whiteout: 3.5, point: [4.0, 5.0, 6.0] }),
             (23, Event::Smoke { point: [2.0, 3.0, 4.0], seed: 9 }),
+            (24, Event::Stunned { player: 2, level: 2, kick: [-17.5, 16.0] }),
         ];
         let (bytes, sent) = ToClient::Snapshot(snap.clone()).encode();
-        assert_eq!(sent, 3);
+        assert_eq!(sent, 4);
         assert_eq!(ToClient::decode(&bytes).unwrap(), ToClient::Snapshot(snap));
     }
 
@@ -2009,7 +2983,9 @@ mod tests {
     fn a_snapshot_too_big_for_a_datagram_comes_through_in_parts() {
         // A full game in full, with a hunt's worth of terrorists and a level of doors
         let mut snap = crowded(40);
-        snap.doors = (0..130).map(|i| (i as f32 / 130.0, i % 2 == 0, None)).collect();
+        // The events have what is left of the last part: no vehicles, so these all fit it
+        snap.cars.clear();
+        snap.doors = (0..90).map(|i| (i as f32 / 100.0, i % 2 == 0, None, false)).collect();
         let (bytes, sent) = ToClient::Snapshot(snap.clone()).encode();
         assert_eq!(sent, snap.events.len(), "the events fit in the last part");
         let datagrams = split(snap.tick, bytes.clone());
@@ -2060,7 +3036,7 @@ mod tests {
         assert_eq!(got.npcs, snap.npcs);
         let one = setup().npcs[1].clone();
         let big = Setup { npcs: vec![one; HUNT_MOST], ..setup() };
-        let accept = ToClient::Accept { token: 42, slot: 2, tick: 1234, setup: big };
+        let accept = ToClient::Accept { token: 42, slot: 2, tick: 1234, setup: big, mods: Vec::new() };
         let (bytes, _) = accept.encode();
         assert!(bytes.len() <= PART * MAX_PARTS / 2, "{} bytes", bytes.len());
         let mut parts = Parts::default();
@@ -2129,14 +3105,138 @@ mod tests {
         assert_eq!(read_event(&mut Reader::new(&w.0)).unwrap(), Event::Sound { name: "C_GRFRAG.WAV".to_string(), at: Some([1.0, 7.0, 3.0]), gain: 1.0, by: None });
     }
 
+    // A hit sound is told apart from protocol 47; the layout before wrote it as any sound
+    #[test]
+    fn a_hit_sound_is_its_own_event_from_protocol_47() {
+        assert_eq!(PROTOCOL, 50);
+        let e = Event::HitSound { name: "C_HIT.WAV".to_string(), at: [1.0, 2.0, 3.0], by: None, time: 4.5 };
+        let mut w = Writer::new();
+        assert!(write_event(&mut w, &e));
+        assert_eq!(read_event(&mut Reader::new(&w.0)).unwrap(), e);
+        let mut old = Writer::new();
+        assert!(write_event_of(&mut old, &e, 46));
+        let sound = Event::Sound { name: "C_HIT.WAV".to_string(), at: Some([1.0, 2.0, 3.0]), gain: 1.0, by: None };
+        assert_eq!(read_event_of(&mut Reader::new(&old.0), 46).unwrap(), sound);
+        // A message of the protocol before has no such event
+        assert!(read_event_of(&mut Reader::new(&w.0), 46).is_err());
+    }
+
+    #[test]
+    fn a_sound_name_that_leads_out_of_the_sound_folder_is_refused() {
+        let at = [1.0, 2.0, 3.0];
+        let events = |name: &str| {
+            let name = name.to_string();
+            [
+                Event::Sound { name: name.clone(), at: Some(at), gain: 1.0, by: None },
+                Event::HitSound { name: name.clone(), at, by: None, time: 0.0 },
+                Event::Bounce { flight: 1, name, at, gain: 1.0, by: None },
+            ]
+        };
+        let read = |e: &Event| {
+            let mut w = Writer::new();
+            assert!(write_event(&mut w, e));
+            read_event(&mut Reader::new(&w.0))
+        };
+        for name in ["../x.wav", "English/../../x.wav", "English\\..\\x.wav", "/etc/x.wav", "\\\\host\\x.wav", "C:x.wav", "x\0.wav"] {
+            for e in events(name) {
+                assert!(read(&e).is_err(), "{e:?}");
+            }
+        }
+        // The folder of a voice is part of its name
+        for name in ["C_HIT.WAV", "English/re_wnd1.wav"] {
+            for e in events(name) {
+                assert_eq!(read(&e).unwrap(), e);
+            }
+        }
+    }
+
+    /// A hostage on a ladder is told to a client, which puts it on that ladder to draw it; a body not on one adds nothing
+    #[test]
+    fn a_climbing_character_goes_in_the_snapshot_from_protocol_37() {
+        assert_eq!(PROTOCOL, 50);
+        let mut snap = snapshot();
+        snap.npcs[0] = NpcSnap { walking: false, aiming: false, gait: crate::sim::characters::Gait::Walk, climb: Some((3, true)), ..snap.npcs[0].clone() };
+        let message = ToClient::Snapshot(snap.clone());
+        let ToClient::Snapshot(back) = ToClient::decode(&message.encode().0).unwrap() else { panic!("not a snapshot") };
+        assert_eq!(back.npcs, snap.npcs);
+    }
+
+    // What a body does on its ladder goes in the snapshot from protocol 45, for players and characters alike; every phase is read
+    // back as written
+    #[test]
+    fn every_ladder_phase_goes_in_the_snapshot_and_comes_back() {
+        let at = [1.0, 2.0, 3.0];
+        let phases = [
+            LadderPhase::Mount { from: at, to: at, start: 1.0 }, LadderPhase::On { y: 4.0 }, LadderPhase::Off { from: at, to: at, start: 2.0, end: End::Bottom },
+            LadderPhase::Stow { end: End::Top, at, until: 3.0 }, LadderPhase::Begin { end: End::Bottom, base: at, start: 4.0 }, LadderPhase::Moving { y: 5.0, period: 0.5 },
+            LadderPhase::End { end: End::Top, base: at, start: 6.0 }, LadderPhase::StepOff { base: at, start: 7.0 },
+        ];
+        for phase in phases {
+            let on = OnLadder { index: 1, phase, lateral: 2.0, going_up: true };
+            let mut snap = snapshot();
+            snap.npcs[0] = NpcSnap { walking: false, aiming: false, gait: crate::sim::characters::Gait::Walk, ladder: Some(on), ..snap.npcs[0].clone() };
+            (snap.players[0].ladder, snap.players[0].ladder_let_go, snap.players[0].ladder_draw) = (Some(on), true, Some(12.5));
+            let ToClient::Snapshot(back) = ToClient::decode(&ToClient::Snapshot(snap.clone()).encode().0).unwrap() else { panic!("not a snapshot") };
+            assert_eq!((back.players, back.npcs), (snap.players, snap.npcs), "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn a_ladders_whole_number_is_sent_and_one_the_level_has_not_is_dropped() {
+        let on = OnLadder { index: 300, phase: LadderPhase::On { y: 4.0 }, lateral: 0.0, going_up: true };
+        let mut snap = snapshot();
+        snap.players[0].ladder = Some(on);
+        snap.npcs[0] = NpcSnap { walking: false, aiming: false, gait: crate::sim::characters::Gait::Walk, ladder: Some(on), ..snap.npcs[0].clone() };
+        let ToClient::Snapshot(back) = ToClient::decode(&ToClient::Snapshot(snap).encode().0).unwrap() else { panic!("not a snapshot") };
+        assert_eq!((back.players[0].ladder.map(|l| l.index), back.npcs[0].ladder.map(|l| l.index)), (Some(300), Some(300)));
+        // A level with no ladder: a climb on one is not taken on, and the use prompt asks for none
+        let mut sim = crate::net::setup::build_sim(&Setup { map: "demo".into(), ..crate::net::lab::demo_setup() }).unwrap();
+        sim.add_player([0.0, 0.0, 0.0]);
+        sim.npcs.push(crate::sim::characters::Npc::default());
+        let mut from = Snapshot::capture(&sim, 1, 0, 0);
+        from.players[0].ladder = Some(on);
+        from.npcs[0].ladder = Some(on);
+        from.apply(&mut sim, 0);
+        assert!(sim.players[0].ladder.is_none() && sim.npcs[0].ladder.is_none(), "{:?} {:?}", sim.players[0].ladder, sim.npcs[0].ladder);
+        sim.players[0].ladder = Some(on);
+        let _ = sim.use_action(0, [0.0, 0.0, -1.0], false);
+    }
+
+    #[test]
+    fn a_ladder_draw_that_is_over_is_not_sent() {
+        let mut sim = crate::net::setup::build_sim(&Setup { map: "demo".into(), ..crate::net::lab::demo_setup() }).unwrap();
+        sim.add_player([0.0, 0.0, 0.0]);
+        sim.time = 100.0;
+        sim.players[0].ladder_draw = Some(1.0);
+        assert_eq!(Snapshot::capture(&sim, 1, 0, 0).players[0].ladder_draw, None);
+    }
+
+    /// An input as the protocols before a player could go on as another man have it: without the slot, after the round
+    fn before_next_man(msg: &ToServer) -> Vec<u8> {
+        let mut old = msg.encode();
+        old.remove(4 + 4 * 4 + 2);
+        old
+    }
+
+    #[test]
+    fn a_snapshot_says_whom_its_receiver_plays_and_a_tape_before_that_says_nobody() {
+        let s = snapshot();
+        let ToClient::Snapshot(now) = ToClient::decode(&ToClient::Snapshot(s.clone()).encode().0).unwrap() else { panic!() };
+        assert_eq!(now.me, s.me);
+        let (mut old, _) = ToClient::Snapshot(s).encode_in(None, PROTOCOL_BEFORE_NEXT_MAN);
+        old[2] = PROTOCOL_BEFORE_NEXT_MAN;
+        let ToClient::Snapshot(old) = ToClient::decode_old_with(&old, &|_| None, true).unwrap() else { panic!() };
+        assert_eq!(old.me, None);
+    }
+
     // The input packet grew (the aim assist and the scope edges), so the protocol is 33; a tape of the protocol before reads in a replay only,
     // and a live peer of 32 is refused
     #[test]
     fn protocol_33_carries_the_scope_inputs_and_tapes_of_31_and_32_still_read_review() {
-        assert_eq!(PROTOCOL, 34);
-        let msg = ToServer::Input { token: 7, ack_snapshot: 1, first_seq: 3, view: 0, round: 0, inputs: vec![Input { zoom: crate::sim::ZOOM_IN, assist: 40, ..Input::default() }] };
-        for earlier in [PROTOCOL_BEFORE_FIRE_MODE, PROTOCOL_BEFORE_SCOPE, PROTOCOL_BEFORE_LEGS] {
-            let mut old = msg.encode();
+        assert_eq!(PROTOCOL, 50);
+        let msg = ToServer::Input { token: 7, ack_snapshot: 1, first_seq: 3, view: 0, round: 0, slot: 0, inputs: vec![Input { zoom: crate::sim::ZOOM_IN, assist: 40, ..Input::default() }] };
+        for earlier in [PROTOCOL_BEFORE_FIRE_MODE, PROTOCOL_BEFORE_SCOPE, PROTOCOL_BEFORE_LEGS, PROTOCOL_BEFORE_ROUNDS, PROTOCOL_BEFORE_VEHICLES, PROTOCOL_BEFORE_DAMAGE, PROTOCOL_BEFORE_OBJECTS, PROTOCOL_BEFORE_FALLS, PROTOCOL_BEFORE_STUNS, PROTOCOL_BEFORE_SPREAD, PROTOCOL_BEFORE_LADDER_PHASE, PROTOCOL_BEFORE_GLASS, PROTOCOL_BEFORE_HIT_SOUND] {
+            let mut old = before_next_man(&msg);
             old[2] = earlier;
             assert!(ToServer::decode(&old).is_err(), "a live server refuses {earlier}");
             assert_eq!(ToServer::decode_old(&old, true).unwrap(), msg, "a replay reads {earlier}");
@@ -2146,6 +3246,165 @@ mod tests {
         old[2] = PROTOCOL_BEFORE_SCOPE;
         assert!(ToClient::decode(&old).is_err());
         assert_eq!(ToClient::decode_old_with(&old, &|_| None, true).unwrap(), refuse);
+    }
+
+    #[test]
+    fn protocol_44_carries_the_hand_on_a_door_and_the_hosts_fluid_doors() {
+        assert_eq!(PROTOCOL, 50);
+        let msg = ToServer::Input { token: 7, ack_snapshot: 1, first_seq: 3, view: 0, round: 0, slot: 0, inputs: vec![Input { door: -10, ..Input::default() }] };
+        assert_eq!(ToServer::decode(&msg.encode()).unwrap(), msg);
+        let mut old = before_next_man(&msg);
+        old[2] = 43;
+        assert!(ToServer::decode(&old).is_err(), "a live server refuses 43");
+        assert!(ToServer::decode_old(&old, true).is_ok(), "a replay reads 43");
+        for fluid_doors in [false, true] {
+            let accept = ToClient::Accept { token: 1, slot: 0, tick: 2, setup: Setup { fluid_doors, ..crate::net::lab::demo_setup() }, mods: Vec::new() };
+            let ToClient::Accept { setup, .. } = ToClient::decode(&accept.encode().0).unwrap() else { panic!("not an accept") };
+            assert_eq!(setup.fluid_doors, fluid_doors);
+        }
+    }
+
+    // The acceptance and the inputs of protocol 44, laid out here field by field: a replay reads them with the host's doors
+    // and the hand on a door as they were written, and a live peer refuses them
+    #[test]
+    fn a_replay_reads_protocol_44_with_the_hosts_fluid_doors_and_the_hand_on_a_door() {
+        let header = |kind: u8| {
+            let mut w = Writer::new();
+            w.u16(MAGIC);
+            w.u8(44);
+            w.u8(kind);
+            w
+        };
+        let setup = Setup { fluid_doors: true, doors_stop_blasts: false, ..crate::net::lab::demo_setup() };
+        let mut w = header(0);
+        w.u32(1);
+        w.u8(0);
+        w.u32(2);
+        write_setup(&mut w, &setup);
+        w.bool(false);
+        w.bool(true);
+        assert!(ToClient::decode(&w.0).is_err(), "a live client refuses 44");
+        let ToClient::Accept { token, tick, setup, .. } = ToClient::decode_old_with(&w.0, &|_| None, true).unwrap() else { panic!("not an accept") };
+        assert_eq!((token, tick, setup.doors_stop_blasts, setup.fluid_doors), (1, 2, false, true));
+        let input = Input { door: -10, forward: true, ..Input::default() };
+        let mut w = header(1);
+        for field in [7, 1, 3, 0] {
+            w.u32(field);
+        }
+        w.u16(0);
+        w.u8(1);
+        w.input(&input, &mut Before::default());
+        assert!(ToServer::decode(&w.0).is_err(), "a live server refuses 44");
+        let ToServer::Input { token, inputs, .. } = ToServer::decode_old(&w.0, true).unwrap() else { panic!("not an input") };
+        assert_eq!((token, inputs), (7, vec![input]));
+    }
+
+    // A tape of protocol 45 holds a broken pane as the pane, the place, the way and the draw alone: it reads as a bullet's
+    // break with the damage that breaks plain glass, and what follows it in the packet reads as it was written
+    #[test]
+    fn a_replay_reads_a_broken_pane_of_protocol_45() {
+        assert_eq!(PROTOCOL, 50);
+        let mut s = snapshot();
+        s.events = Vec::new();
+        let (mut base, _) = ToClient::Snapshot(s.clone()).encode_in(None, 45);
+        base[2] = 45;
+        assert_eq!(base.pop(), Some(0), "the count of no events comes last");
+        let glass = Event::Glass { pane: 4, at: [1.0; 3], dir: [0.0, 0.0, 1.0], seed: 5, by: crate::glass::Strike::Bullet, damage: 4 };
+        let next = Event::PlayerBlast { player: 1, shake: 0.5, veil: 0.25 };
+        for more in [false, true] {
+            let mut w = Writer::new();
+            w.0 = base.clone();
+            w.u8(1 + u8::from(more));
+            w.u32(13);
+            w.u8(3);
+            w.u16(4);
+            w.v3([1.0; 3]);
+            w.v3([0.0, 0.0, 1.0]);
+            w.u64(5);
+            if more {
+                w.u32(14);
+                assert!(write_event(&mut w, &next));
+            }
+            assert!(ToClient::decode(&w.0).is_err(), "a live client refuses 45");
+            let ToClient::Snapshot(got) = ToClient::decode_old_with(&w.0, &|_| None, true).unwrap() else { panic!("not a snapshot") };
+            let mut want = vec![(13, glass.clone())];
+            if more {
+                want.push((14, next.clone()));
+            }
+            assert_eq!(got.events, want);
+        }
+    }
+
+    #[test]
+    fn a_panes_strike_with_a_vector_that_is_no_number_is_refused() {
+        let by = crate::glass::Strike::Bullet;
+        for bad in [f32::NAN, f32::INFINITY] {
+            for e in [
+                Event::Glass { pane: 0, at: [bad, 0.0, 0.0], dir: [0.0, 0.0, 1.0], seed: 1, by, damage: 4 },
+                Event::Glass { pane: 0, at: [0.0; 3], dir: [0.0, bad, 0.0], seed: 1, by, damage: 4 },
+                Event::Crack { pane: 0, at: [0.0, 0.0, bad], dir: [0.0, 0.0, 1.0], by },
+                Event::Crack { pane: 0, at: [0.0; 3], dir: [bad, 0.0, 0.0], by },
+            ] {
+                let mut w = Writer::new();
+                assert!(write_event(&mut w, &e));
+                assert!(read_event(&mut Reader::new(&w.0)).is_err(), "{e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_objects_that_are_not_whole_are_in_the_snapshot_and_cost_nothing_unchanged() {
+        let mut base = snapshot();
+        let whole = ToClient::Snapshot(base.clone()).encode().0.len();
+        base.objects = vec![(4, 1), (300, 2)];
+        let (bytes, _) = ToClient::Snapshot(base.clone()).encode();
+        assert_eq!(bytes.len(), whole + 8);
+        assert_eq!(ToClient::decode(&bytes).unwrap(), ToClient::Snapshot(base.clone()));
+        let mut next = base.clone();
+        next.tick += 1;
+        let same = delta_trip(&base, &next);
+        assert_eq!(same.0.objects, next.objects);
+        next.objects = Vec::new();
+        let (back, len) = delta_trip(&base, &next);
+        assert_eq!((back.objects, len), (Vec::new(), same.1 + 2));
+    }
+
+    #[test]
+    fn how_far_objects_have_fallen_is_in_the_snapshot_and_costs_nothing_unchanged() {
+        let mut base = snapshot();
+        let whole = ToClient::Snapshot(base.clone()).encode().0.len();
+        base.falls = vec![(4, -40.0), (300, -12.5)];
+        let (bytes, _) = ToClient::Snapshot(base.clone()).encode();
+        assert_eq!(bytes.len(), whole + 14);
+        assert_eq!(ToClient::decode(&bytes).unwrap(), ToClient::Snapshot(base.clone()));
+        let mut next = base.clone();
+        next.tick += 1;
+        assert_eq!(delta_trip(&base, &next).0.falls, next.falls);
+        next.falls = Vec::new();
+        assert_eq!(delta_trip(&base, &next).0.falls, Vec::new());
+    }
+
+    #[test]
+    fn an_object_list_out_of_order_or_with_another_stage_is_refused() {
+        for bad in [vec![(4, 1), (4, 2)], vec![(300, 2), (4, 1)], vec![(4, 0)], vec![(4, 3)]] {
+            let mut s = snapshot();
+            s.objects = bad.clone();
+            let (bytes, _) = ToClient::Snapshot(s).encode();
+            assert!(ToClient::decode(&bytes).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_snapshot_of_every_object_gone_still_goes_out_in_its_parts() {
+        let mut s = crowded(40);
+        s.objects = snapshot_objects((0..60000).map(|_| 2));
+        assert!(s.objects.len() < 60000);
+        let (bytes, _) = ToClient::Snapshot(s).encode();
+        assert!(!split(1, bytes).is_empty());
+        // An ordinary level's list is whole, and only the objects that are not whole are in it
+        assert_eq!(snapshot_objects([0, 1, 0, 2].into_iter()), [(1, 1), (3, 2)]);
+        // What is too big even in parts is not sent
+        assert!(split(1, vec![0; MAX_PACKET * (MAX_PARTS + 1)]).is_empty());
     }
 
     #[test]
@@ -2203,6 +3462,118 @@ mod tests {
         (back, bytes.len())
     }
 
+    /// A snapshot as it was sent before it held the canisters: without their count
+    fn before_rounds(s: &Snapshot, base: Option<&Snapshot>) -> Vec<u8> {
+        ToClient::Snapshot(s.clone()).encode_in(base, PROTOCOL_BEFORE_ROUNDS).0
+    }
+
+    /// A smoke cloud's canister and the look of a launcher's round are in the snapshot, whole and as a difference, and what a tape
+    /// of the protocol before holds reads with none
+    #[test]
+    fn canisters_and_rounds_are_in_the_snapshot_and_the_protocol_before_reads_with_none() {
+        let base = snapshot();
+        let mut next = base.clone();
+        next.tick += 1;
+        next.canisters = vec![CanisterSnap { seed: 77, pos: [4.0, 5.0, 6.0], born: 9.5 }, CanisterSnap { seed: 78, pos: [1.0; 3], born: 14.5 }];
+        next.thrown[1].pos = [7.0; 3];
+        let (back, _) = delta_trip(&base, &next);
+        assert_eq!((back.canisters, back.thrown), (next.canisters.clone(), next.thrown.clone()));
+        let (whole, _) = ToClient::Snapshot(next.clone()).encode();
+        assert_eq!(ToClient::decode(&whole).unwrap(), ToClient::Snapshot(next));
+        let mut old = before_rounds(&base, None);
+        old[2] = PROTOCOL_BEFORE_ROUNDS;
+        assert!(ToClient::decode(&old).is_err());
+        let ToClient::Snapshot(read) = ToClient::decode_old_with(&old, &|_| None, true).unwrap() else { panic!() };
+        assert_eq!(read, as_before_rounds(base));
+    }
+
+    /// What a tape of the protocol before says of `s`: nothing of the clouds, the doors' pieces, which grenade is which, and where
+    /// a dead man was hit
+    fn as_before_rounds(mut s: Snapshot) -> Snapshot {
+        (s.me, s.team) = (None, None);
+        s.round.paused = None;
+        s.objects.clear();
+        s.canisters.clear();
+        s.debris.clear();
+        s.cars.clear();
+        s.thrown.iter_mut().for_each(|t| t.id = 0);
+        s.players.iter_mut().for_each(|p| (p.zone, p.held, p.spread) = (0, Held::Gun, 0));
+        // Nor of the panes' strikes: no crack, a broken pane a bullet's, and no hit a pane's or without a zone. Nor a team's radio
+        s.events.retain(|(_, e)| !matches!(e, Event::Crack { .. } | Event::ManHit { .. } | Event::Radio { .. }));
+        for (_, e) in &mut s.events {
+            match e {
+                Event::Glass { by, damage, .. } => (*by, *damage) = (crate::glass::Strike::Bullet, crate::glass::LEAST_BREAKING),
+                Event::BulletHit { pane, .. } => *pane = false,
+                _ => {}
+            }
+        }
+        s
+    }
+
+    /// Where a dead man was hit and what he had in hand, and the doors' pieces, as a difference
+    #[test]
+    fn what_changed_of_the_dead_and_the_doors_is_in_the_snapshot() {
+        let base = snapshot();
+        let mut next = base.clone();
+        next.tick += 1;
+        assert!(delta_trip(&base, &next).0.debris == base.debris && delta_trip(&base, &next).0.players == base.players);
+        next.players[1].zone = 2;
+        next.debris.push(DoorThrow { door: 2, at: 15.0, ..base.debris[0] });
+        assert_eq!(delta_trip(&base, &next).0, next);
+        for held in [Held::Gun, Held::Nothing, Held::Gadget(crate::equipment::ItemKind::Binoculars), Held::Gadget(crate::equipment::ItemKind::Charge(crate::equipment::ChargeKind::Claymore))] {
+            next.players[0].held = held;
+            assert_eq!(delta_trip(&base, &next).0.players[0].held, held);
+        }
+        next.debris.clear();
+        assert!(delta_trip(&base, &next).0.debris.is_empty(), "a new round");
+    }
+
+    #[test]
+    fn a_bounce_goes_out_with_the_grenade_it_is_of() {
+        let e = Event::Bounce { flight: 70_000, name: "C_GRWOD.WAV".to_string(), at: [1.0, 2.0, 3.0], gain: 1.0, by: None };
+        let mut w = Writer::new();
+        assert!(write_event(&mut w, &e));
+        assert_eq!(read_event(&mut Reader::new(&w.0)).unwrap(), e);
+    }
+
+    /// A place, a turn or a time that is no number, and what the game never sends, is refused
+    #[test]
+    fn a_grenade_a_cloud_and_a_doors_pieces_that_make_no_sense_are_refused() {
+        let (thrown, canister, piece) = (snapshot().thrown[0].clone(), snapshot().canisters[0].clone(), snapshot().debris[0]);
+        let refused = |w: Writer, read: &dyn Fn(&mut Reader) -> bool| !read(&mut Reader::new(&w.0));
+        for (t, ok) in [
+            (thrown.clone(), true), (ThrownSnap { spin: f32::NAN, ..thrown.clone() }, false), (ThrownSnap { pos: [0.0, f32::INFINITY, 0.0], ..thrown.clone() }, false),
+            (ThrownSnap { kind: ROUND + 1, ..thrown.clone() }, false),
+        ] {
+            let mut w = Writer::new();
+            write_thrown(&mut w, &t, PROTOCOL);
+            assert_eq!(refused(w, &|r| read_thrown(r, PROTOCOL).is_ok()), !ok, "{t:?}");
+        }
+        for (c, ok) in [(canister.clone(), true), (CanisterSnap { pos: [f32::NAN; 3], ..canister.clone() }, false), (CanisterSnap { born: f32::NAN, ..canister.clone() }, false)] {
+            let mut w = Writer::new();
+            write_canister(&mut w, &c);
+            assert_eq!(refused(w, &|r| read_canister(r).is_ok()), !ok, "{c:?}");
+        }
+        for (d, ok) in [
+            (piece, true), (DoorThrow { from: [f32::NAN; 3], ..piece }, false), (DoorThrow { open: 1.5, ..piece }, false), (DoorThrow { open: f32::NAN, ..piece }, false),
+            (DoorThrow { count: 255, ..piece }, false),
+        ] {
+            let mut w = Writer::new();
+            write_event(&mut w, &Event::DoorDebris { door: d.door, open: d.open, from: d.from, damage: d.damage, seed: d.seed, count: d.count });
+            assert_eq!(refused(w, &|r| read_event(r).is_ok()), !ok, "{d:?}");
+        }
+    }
+
+    /// The model's name comes from another machine and is opened as a file: only a name goes through
+    #[test]
+    fn a_rounds_model_from_the_network_is_a_name_in_the_folder_of_models() {
+        for (model, ok) in [("round.qob", true), ("../../x", false), ("a/b.qob", false), ("a\\b", false), ("c:x", false)] {
+            let mut w = Writer::new();
+            write_thrown(&mut w, &ThrownSnap { owner: 0, pos: [0.0; 3], spin: 0.0, kind: ROUND, round: Some(RoundSnap { model: model.to_string(), yaw: 0.0 }), id: 1 }, PROTOCOL);
+            assert_eq!(read_thrown(&mut Reader::new(&w.0), PROTOCOL).is_ok(), ok, "{model}");
+        }
+    }
+
     /// The mode of each gun is in the snapshot, whole and as a difference, and a message of the protocol before has none
     #[test]
     fn the_fire_mode_of_each_gun_is_in_the_snapshot_and_the_protocol_before_reads_only_with_leave() {
@@ -2217,8 +3588,8 @@ mod tests {
         let ToClient::Snapshot(back) = ToClient::decode(&whole).unwrap() else { panic!() };
         assert_eq!(back.players[0].fire, 4);
         // A message of the protocol before, which a tape of format 9 or 10 holds: refused by a live client, read by a replay
-        let empty = Snapshot { players: Vec::new(), npcs: Vec::new(), ..base };
-        let (mut old, _) = ToClient::Snapshot(empty.clone()).encode();
+        let empty = as_before_rounds(Snapshot { players: Vec::new(), npcs: Vec::new(), ..base });
+        let mut old = before_rounds(&empty, None);
         old[2] = PROTOCOL_BEFORE_FIRE_MODE;
         assert!(ToClient::decode(&old).is_err());
         assert!(ToClient::decode_old_with(&old, &|_| None, false).is_err());
@@ -2256,7 +3627,7 @@ mod tests {
         assert_eq!(client.npcs[0].legs, Some("rmu_wk0"));
         // A message of the protocol before the legs, which a tape of format 11 holds: its walking characters carry no leg byte
         let none = |s: &Snapshot| { let mut s = s.clone(); s.npcs[0].legs = None; s };
-        let legged = |l| { let mut s = base.clone(); s.npcs[0].legs = l; ToClient::Snapshot(s).encode().0 };
+        let legged = |l| { let mut s = base.clone(); s.npcs[0].legs = l; before_rounds(&s, None) };
         let (with_none, with_some) = (legged(None), legged(Some("rmu_wk0")));
         assert_eq!(with_none.len(), with_some.len());
         let mut old: Vec<u8> = with_none.iter().zip(&with_some).filter(|(a, b)| a == b).map(|(a, _)| *a).collect();
@@ -2273,7 +3644,7 @@ mod tests {
         let mut moved = base.clone();
         moved.tick += 1;
         moved.npcs[0].pos = [5.0, 0.0, 5.0];
-        let diff_with = |l| { let mut s = moved.clone(); s.npcs[0].legs = l; ToClient::Snapshot(s).encode_against(Some(&base)).0 };
+        let diff_with = |l| { let mut s = moved.clone(); s.npcs[0].legs = l; before_rounds(&s, Some(&base)) };
         let (d_none, d_some) = (diff_with(None), diff_with(Some("rmu_wk0")));
         let mut diff: Vec<u8> = d_none.iter().zip(&d_some).filter(|(a, b)| a == b).map(|(a, _)| *a).collect();
         diff[2] = PROTOCOL_FIRE_MODE;
@@ -2307,7 +3678,7 @@ mod tests {
     /// from the wire (the fire byte of each full player taken out, no fire bit in a difference), not by an older build
     #[test]
     fn a_snapshot_with_players_and_a_difference_of_protocol_31_reads_in_a_replay_and_not_live() {
-        let mut base = snapshot();
+        let mut base = as_before_rounds(snapshot());
         base.npcs.clear();
         for p in &mut base.players {
             p.fire = 0;
@@ -2318,7 +3689,7 @@ mod tests {
             for p in &mut s.players {
                 p.fire = f;
             }
-            ToClient::Snapshot(s).encode().0
+            before_rounds(&s, None)
         };
         let (zero, full) = (with(0), with(0xff));
         assert_eq!(zero.len(), full.len());
@@ -2327,13 +3698,14 @@ mod tests {
         whole[2] = PROTOCOL_BEFORE_FIRE_MODE;
         assert!(ToClient::decode(&whole).is_err(), "a live client refuses it");
         let ToClient::Snapshot(read) = ToClient::decode_old_with(&whole, &|_| None, true).unwrap() else { panic!() };
-        assert_eq!(read.players, base.players, "every player, whole, with no mode");
+        let unmarked: Vec<PlayerSnap> = base.players.iter().cloned().map(|p| PlayerSnap { spread: 0, ..p }).collect();
+        assert_eq!(read.players, unmarked, "every player, whole, with no mode and no spread marks");
         // A difference from it, whose mask has no fire bit
         let mut next = base.clone();
         next.tick += 1;
         next.players[0].pos = [9.0, 8.0, 7.0];
         next.players[1].hp -= 10.0;
-        let (mut diff, _) = ToClient::Snapshot(next.clone()).encode_against(Some(&base));
+        let mut diff = before_rounds(&next, Some(&base));
         diff[2] = PROTOCOL_BEFORE_FIRE_MODE;
         assert!(ToClient::decode_old_with(&diff, &|t| (t == base.tick).then_some(&base), false).is_err());
         let ToClient::Snapshot(got) = ToClient::decode_old_with(&diff, &|t| (t == base.tick).then_some(&base), true).unwrap() else { panic!() };
@@ -2386,8 +3758,9 @@ mod tests {
         next.players[0].joined = 9001;
         next.npcs[1].state = NpcState::Dead { motion: "hw_bk_up2", start: 15.0 };
         next.npcs[1].hp = 0.0;
-        next.thrown.push(ThrownSnap { owner: 0, pos: [1.0; 3], spin: 0.0, kind: 0 });
-        next.doors[2] = (0.25, false, None);
+        next.thrown.push(ThrownSnap { owner: 0, pos: [1.0; 3], spin: 0.0, kind: 0, round: None, id: 13 });
+        next.canisters[0].pos = [4.5; 3];
+        next.doors[2] = (0.25, false, None, false);
         next.broken.push((50, 16.0));
         next.broken.sort_by_key(|b| b.0);
         let (back, _) = delta_trip(&base, &next);
@@ -2443,10 +3816,23 @@ mod tests {
     }
 
     #[test]
+    fn a_destroyed_door_and_its_pieces_go_to_a_client() {
+        let e = Event::DoorDebris { door: 7, open: 0.5, from: [1.0, 2.0, 3.0], damage: 100, seed: 9, count: 4 };
+        let mut w = Writer::new();
+        assert!(write_event(&mut w, &e));
+        assert_eq!(read_event(&mut Reader::new(&w.0)).unwrap(), e);
+        let mut snap = snapshot();
+        snap.doors[0] = (1.0, true, None, true);
+        let msg = ToClient::Snapshot(snap.clone());
+        let ToClient::Snapshot(back) = ToClient::decode(&msg.encode().0).unwrap() else { panic!("no snapshot") };
+        assert_eq!(back.doors, snap.doors);
+    }
+
+    #[test]
     fn a_snapshot_carries_a_doors_aim() {
         let mut base = snapshot();
         base.events.clear();
-        base.doors[1] = (0.25, true, Some(0.25));
+        base.doors[1] = (0.25, true, Some(0.25), false);
         let (bytes, _) = ToClient::Snapshot(base.clone()).encode();
         let ToClient::Snapshot(back) = ToClient::decode(&bytes).unwrap() else { panic!() };
         assert_eq!(back.doors, base.doors);
@@ -2470,6 +3856,7 @@ mod tests {
             motion: crate::door::Motion::Swing { angle: std::f32::consts::FRAC_PI_2 },
             seconds: 0.5, open_sound: "none".into(), close_sound: "none".into(), portal: None, rooms: vec![], center_local: [0.0, 100.0, 50.0], thin_axis: 0,
             ray_body: crate::door::RayBody::Box, resistance: 0.0, attachments: Vec::new(), start_locked: false, auto: false, anim: None, loop_sound: String::new(),
+            leaf: Default::default(),
         };
         let game = || {
             let mut sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
@@ -2498,5 +3885,13 @@ mod tests {
         assert_eq!(host.door_states[0].open, 0.25);
         assert_eq!(client.door_states[0], host.door_states[0]);
         assert_eq!(client.door_states[0].aim, Some(0.25));
+    }
+
+    #[test]
+    fn the_welcome_carries_the_hosts_mods_in_order() {
+        let mods = vec!["Black Thorn".to_string(), "Sniper".to_string()];
+        let accept = ToClient::Accept { token: 1, slot: 0, tick: 2, setup: setup(), mods: mods.clone() };
+        let ToClient::Accept { mods: got, .. } = ToClient::decode(&accept.encode().0).unwrap() else { panic!("not an accept") };
+        assert_eq!(got, mods);
     }
 }

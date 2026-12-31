@@ -22,6 +22,8 @@ pub enum Payload {
     Loadout(usize),
     /// What a GEAR loadout slot holds, dragged from that slot
     Slot { slot: usize, file: String },
+    /// An ammunition segment of a weapon slot: the slot and the kind's word
+    Kind { slot: usize, word: String },
 }
 
 /// Where it may land
@@ -64,6 +66,8 @@ pub enum Effect {
     LoadKit { kit: usize, men: Vec<usize> },
     /// GEAR: member `from`'s whole kit is copied onto member `to`
     CopyKit { from: usize, to: usize },
+    /// GEAR: the kind `word` in `slot` for the men named, `of` as many as were meant (`team`: a whole team's drop)
+    Kind { men: Vec<usize>, of: usize, team: Option<usize>, slot: usize, word: String },
 }
 
 /// A drop's answer: what it does and the DROP label, or why it is refused (empty: no reason to show)
@@ -176,8 +180,9 @@ pub fn rule(p: &Payload, t: &Target, plan: &Plan, ops: &[Operative], team_size: 
 
 /// What dropping one of GEAR's payloads on `t` does (`rule` for OPERATORS'): `slot_takes` says whether a loadout slot
 /// (0 primary .. 4 uniform) can take a file, `kit_used` whether a saved kit slot holds a kit, `slot_words` the slots'
-/// words for the refusals
-pub fn gear_rule(p: &Payload, t: &Target, plan: &Plan, slot_takes: &dyn Fn(usize, &str) -> bool, kit_used: &dyn Fn(usize) -> bool, slot_words: &[&str; 5], names: &[String; TEAMS]) -> Drop {
+/// words for the refusals, `refusal` why a man's weapon in a slot cannot take a kind of ammunition (None: it can)
+#[allow(clippy::too_many_arguments)]
+pub fn gear_rule(p: &Payload, t: &Target, plan: &Plan, slot_takes: &dyn Fn(usize, &str) -> bool, kit_used: &dyn Fn(usize) -> bool, slot_words: &[&str; 5], names: &[String; TEAMS], refusal: &dyn Fn(usize, usize, &str) -> Option<String>) -> Drop {
     let none = || Drop::No(String::new());
     // A face is its man; a team name is its men
     let men = |t: &Target| -> Result<Vec<usize>, Drop> {
@@ -221,6 +226,26 @@ pub fn gear_rule(p: &Payload, t: &Target, plan: &Plan, slot_takes: &dyn Fn(usize
                 Ok(men) => Drop::Does(Effect::LoadKit { kit: *n, men }, LOAD_KIT),
                 Err(d) => d,
             }
+        }
+        Payload::Kind { slot, word } => {
+            // A man's face is him alone; a team's name or an empty place is every man of the team who can
+            let (team, one) = match *t {
+                Target::Cell { team, place } if team < TEAMS => (team, rp::team_members(plan, team).get(place).copied()),
+                Target::Team(team) if team < TEAMS => (team, None),
+                _ => return none(),
+            };
+            let meant = one.map_or_else(|| rp::team_members(plan, team), |m| vec![m]);
+            let men: Vec<usize> = meant.iter().copied().filter(|&m| refusal(m, *slot, word).is_none()).collect();
+            if meant.is_empty() {
+                return Drop::No(format!("{} has no men", names[team]));
+            }
+            if men.is_empty() {
+                return Drop::No(match one {
+                    Some(m) => refusal(m, *slot, word).unwrap_or_default(),
+                    None => format!("No man in {} takes {word}", names[team]),
+                });
+            }
+            Drop::Does(Effect::Kind { men, of: meant.len(), team: one.is_none().then_some(team), slot: *slot, word: word.clone() }, GIVE)
         }
         Payload::Loadout(from) => match (t, men(t)) {
             (Target::Cell { .. }, Ok(m)) if m[0] != *from => Drop::Does(Effect::CopyKit { from: *from, to: m[0] }, COPY_KIT),
@@ -269,7 +294,7 @@ pub fn apply(e: &Effect, plan: &mut Plan, team_size: usize) -> bool {
         }
         Effect::Remove { member } => rp::remove_from_roster(plan, member),
         // An operator's new member needs his kit, a star the favourites, GEAR's drops the kit lists: the page's
-        Effect::Add { .. } | Effect::SwapIn { .. } | Effect::Star { .. } | Effect::Equip { .. } | Effect::Give { .. } | Effect::LoadKit { .. } | Effect::CopyKit { .. } => false,
+        Effect::Add { .. } | Effect::SwapIn { .. } | Effect::Star { .. } | Effect::Equip { .. } | Effect::Give { .. } | Effect::LoadKit { .. } | Effect::CopyKit { .. } | Effect::Kind { .. } => false,
     }
 }
 
@@ -297,6 +322,21 @@ mod tests {
         plan
     }
 
+    #[test]
+    fn a_dragged_kind_goes_to_the_men_whose_weapon_takes_it() {
+        let plan = plan_of(&[&["A", "B"], &["C"]]);
+        let refusal = |m: usize, slot: usize, word: &str| (m != 0).then(|| format!("man {m} has no {word} in slot {slot}"));
+        let drop = |t: Target| gear_rule(&Payload::Kind { slot: 1, word: "JHP".to_string() }, &t, &plan, &|_, _| true, &|_| true, &["P", "S", "1", "2", "U"], &names(), &refusal);
+        let kind = |men: Vec<usize>, of: usize, team: Option<usize>| Drop::Does(Effect::Kind { men, of, team, slot: 1, word: "JHP".to_string() }, GIVE);
+        assert_eq!(drop(Target::Cell { team: 0, place: 0 }), kind(vec![0], 1, None));
+        assert_eq!(drop(Target::Cell { team: 0, place: 1 }), Drop::No("man 1 has no JHP in slot 1".to_string()));
+        assert_eq!(drop(Target::Team(0)), kind(vec![0], 2, Some(0)));
+        assert_eq!(drop(Target::Cell { team: 0, place: 3 }), kind(vec![0], 2, Some(0)), "an empty place is its team");
+        assert_eq!(drop(Target::Team(1)), Drop::No("No man in RED takes JHP".to_string()));
+        assert_eq!(drop(Target::Team(2)), Drop::No("GREEN has no men".to_string()));
+        assert_eq!(drop(Target::Slot(1)), Drop::No(String::new()));
+    }
+
     fn member(plan: &Plan, name: &str) -> usize {
         plan.members.iter().position(|m| m.name.starts_with(name)).unwrap()
     }
@@ -315,7 +355,7 @@ mod tests {
             2 | 3 => f.starts_with("ex_"),
             _ => f.ends_with(".eq") && !f.starts_with("ex_"),
         };
-        gear_rule(p, t, plan, &takes, &|n| n == 1, &SLOT_WORDS, &names())
+        gear_rule(p, t, plan, &takes, &|n| n == 1, &SLOT_WORDS, &names(), &|_, _, _| None)
     }
 
     #[test]

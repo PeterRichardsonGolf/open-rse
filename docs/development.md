@@ -74,14 +74,14 @@ cargo aliases are in `.cargo/config.toml`: `cargo rdev` (`cargo rrel` for releas
 - **Fire:** shots go within the crosshair. It opens when you start to move or change stance and
   then closes, wider on the run and narrower crouched, and while you turn. Each shot opens it
   more, and it stays open while you hold the trigger.
-- **Crouch:** Left Ctrl crouches, or stands up again where there is room overhead. Crouched you
+- **Crouch:** C crouches, or stands up again where there is room overhead. Crouched you
   are lower, slower and harder to hit.
 - **Peek:** Q / E lean out with the head, as the original's Peek Left and Right. You stand still
   until you lean back.
 - **Doors:** Space or Backspace works on the door you are looking at, within about 2 m.
-- **Grenades:** you carry 3. The longer you hold left mouse, the harder the throw. A grenade
-  bounces and goes off after 3 s. It kills characters within about 3 m and hurts them out to
-  about 6 m. Walls shield them. It breaks glass, and shakes and deafens you if close.
+- **Grenades:** the longer you hold left mouse, the harder the throw. How many you carry, the fuse and
+  the blast come from the game's own files, by the grenade's kind. A blast reaches into other rooms through
+  their openings. It breaks glass, and shakes and deafens you if close.
 
 ## Debug keys
 

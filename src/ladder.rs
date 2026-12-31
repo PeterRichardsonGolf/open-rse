@@ -19,6 +19,7 @@
 //! it steps off.
 
 use crate::collision::CollisionWorld;
+use crate::level::Level;
 use crate::map::Map;
 
 type V3 = [f32; 3];
@@ -93,7 +94,7 @@ pub const FOOT: f32 = 50.0;
 
 /// How fast a body climbs (units a second), up or down: the travel of the original's climb
 /// motions `cl_up` and `cl_dn` is 1.5505 a frame, and the original plays 32.55 frames a second
-pub const SPEED: f32 = UNITS_PER_FRAME * crate::motion::MOTION_FPS;
+pub const SPEED: f32 = UNITS_PER_FRAME * crate::motion::OLD_MOTION_FPS;
 
 /// What the climbing motion's frame period is multiplied by while the run key is held: the
 /// original shortens each frame to six tenths, so the motion, and the body with it, goes
@@ -131,7 +132,7 @@ pub fn blend_yaw(from: f32, to: f32, weight: f32) -> f32 {
 pub fn engaged(phase: Phase, now: f32) -> f32 {
     match phase {
         Phase::Mount { start, .. } => ease((now - start) / MOUNT_SECONDS),
-        Phase::On { .. } => 1.0,
+        Phase::On { .. } | Phase::Stow { .. } | Phase::Begin { .. } | Phase::Moving { .. } | Phase::End { .. } | Phase::StepOff { .. } => 1.0,
         Phase::Off { start, .. } => 1.0 - ease((now - start) / DISMOUNT_SECONDS),
     }
 }
@@ -144,6 +145,8 @@ pub const OFF_POSE_SECONDS: f32 = 0.25;
 pub fn climbing_pose(phase: Phase, now: f32) -> bool {
     match phase {
         Phase::Off { start, .. } => now - start < OFF_POSE_SECONDS,
+        // He puts away what he holds standing, before the begin motion takes his body
+        Phase::Stow { .. } => false,
         _ => true,
     }
 }
@@ -344,7 +347,7 @@ impl Ladder {
     /// holding its feet, middle and head, and the ones at the ladder's foot and top. A ladder up
     /// the outside of a building passes through rooms that overlap, and the camera draws only one
     /// of them, so a body in any room along the ladder is shown when that room is.
-    pub fn climber_rooms(&self, vis: &crate::visibility::Visibility, map: &Map, feet: V3) -> Vec<u32> {
+    pub fn climber_rooms(&self, vis: &crate::visibility::Visibility, map: &dyn crate::level::Level, feet: V3) -> Vec<u32> {
         let (foot, top) = (self.stand(self.bottom, 0.0), self.stand(self.top, 0.0));
         let mut rooms = Vec::new();
         for (p, up) in [(feet, 10.0), (feet, 100.0), (feet, 170.0), (foot, 10.0), (top, 10.0)] {
@@ -448,8 +451,8 @@ pub struct Walls {
 }
 
 /// The middles of a map's transition lines named for a ladder, at their mean height
-pub fn ladder_lines(map: &Map) -> Vec<V3> {
-    map.transitions.transitions.iter().filter(|t| t.name.to_ascii_lowercase().contains("ladder"))
+pub fn ladder_lines(map: &dyn Level) -> Vec<V3> {
+    map.transitions().iter().filter(|t| t.name.to_ascii_lowercase().contains("ladder"))
         .map(|t| [(t.coords.p1.x + t.coords.p2.x) / 2.0, (t.coords.p1.y + t.coords.p2.y) / 2.0, (t.coords.p1.z + t.coords.p2.z) / 2.0]).collect()
 }
 
@@ -491,10 +494,15 @@ pub fn from_walls(sht: &crate::sht::Sht, body_height: f32, motions: StripMotions
 }
 
 /// Every ladder of a level: the transition lines named for one, found as `Ladder::resolve` does
-pub fn from_map(map: &Map, world: &CollisionWorld) -> Vec<Ladder> {
+pub fn from_map(map: &dyn Level, world: &CollisionWorld) -> Vec<Ladder> {
+    map.ladders(&|x, z, max_y| world.ground_at(x, z, max_y))
+}
+
+/// The ladders of a `.map`'s transition lines
+pub(crate) fn read_ladders(map: &Map, ground: &dyn Fn(f32, f32, f32) -> Option<f32>) -> Vec<Ladder> {
     map.transitions.transitions.iter().filter_map(|t| {
         let (a, b) = (&t.coords.p1, &t.coords.p2);
-        Ladder::resolve(&t.name, [a.x, a.y, a.z], [b.x, b.y, b.z], |x, z, max_y| world.ground_at(x, z, max_y))
+        Ladder::resolve(&t.name, [a.x, a.y, a.z], [b.x, b.y, b.z], ground)
     }).collect()
 }
 
@@ -518,6 +526,116 @@ pub enum Phase {
     On { y: f32 },
     /// Going from the ladder (`from`) to the floor at `to`
     Off { from: V3, to: V3, start: f32, end: End },
+    /// Under `Sim::ladder_motions`: at his place on the wall, putting away what he holds until `until`
+    Stow { end: End, at: V3, until: f32 },
+    /// The begin motion from `end`, started at `start` with the feet at `base`
+    Begin { end: End, base: V3, start: f32 },
+    /// The climbing cycle at feet height `y`, a frame lasting `period` seconds: longer and longer once neither way is held
+    Moving { y: f32, period: f32 },
+    /// The end motion at `end`
+    End { end: End, base: V3, start: f32 },
+    /// Let go: the motion that steps off the ladder, before the fall
+    StepOff { base: V3, start: f32 },
+}
+
+impl Phase {
+    /// The height of the feet while he climbs or hangs
+    pub fn height(self) -> Option<f32> {
+        match self {
+            Phase::On { y } | Phase::Moving { y, .. } => Some(y),
+            _ => None,
+        }
+    }
+}
+
+/// The seconds a frame of the climbing cycle lasts as the original starts it
+pub const CYCLE_PERIOD: f32 = 1.0 / 30.0;
+/// With neither way held the frame's time is multiplied by this at each of the original's ticks
+pub const SLOW_STEP: f32 = 1.1;
+/// The ticks a second that slowing is counted at: the original's usual rate
+pub const SLOW_RATE: f32 = 30.0;
+/// A frame lasting this long ends the climb in a hang
+pub const HUNG_PERIOD: f32 = 1.0;
+/// A begin motion ends this many frames before its last
+pub const BEGIN_SHORT: f32 = 5.0;
+/// The ladder is over this many frames before an end motion's last
+pub const END_SHORT: f32 = 3.0;
+
+/// A motion's length and how far its root goes each frame, as its file has them
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Travel {
+    pub frames: f32,
+    /// x, y up, z ahead, a frame
+    pub velocity: [f32; 3],
+    /// The frames a second it plays at (`crate::motion::rate`)
+    pub fps: f32,
+}
+
+impl Travel {
+    /// The seconds it plays, ended `short` frames before its last
+    pub fn seconds(&self, short: f32) -> f32 {
+        (self.frames - short).max(0.0) / self.fps
+    }
+
+    /// Where the feet are `elapsed` seconds into it, from `base`, facing the ladder whose foot side is `out`: up and down
+    /// by its root, and level (along the facing) only where `level`
+    pub fn at(&self, base: V3, out: [f32; 2], elapsed: f32, short: f32, level: bool) -> V3 {
+        let f = (elapsed.min(self.seconds(short)) * self.fps).max(0.0);
+        let ahead = if level { self.velocity[2] * f } else { 0.0 };
+        [base[0] - out[0] * ahead, base[1] + self.velocity[1] * f, base[2] - out[1] * ahead]
+    }
+}
+
+/// The original's motions that get a body on and off a ladder
+#[derive(Clone, Copy, Debug)]
+pub struct LadderMotions {
+    pub begin_up: Travel,
+    pub begin_down: Travel,
+    pub end_up: Travel,
+    pub end_down: Travel,
+    pub step_off: Travel,
+}
+
+impl LadderMotions {
+    /// Read once from the game's motion files, at the frames a second of `clock` (`crate::motion::rate`); none where one
+    /// is missing
+    pub fn get(clock: bool) -> Option<&'static LadderMotions> {
+        static MOTIONS: [std::sync::OnceLock<Option<LadderMotions>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+        MOTIONS[usize::from(clock)].get_or_init(|| {
+            let fps = crate::motion::rate(clock);
+            let travel = |name: &str| crate::sim::characters::load_motion(name).map(|m| Travel { frames: m.frames as f32, velocity: m.velocity, fps });
+            Some(LadderMotions { begin_up: travel("bg_cl_up")?, begin_down: travel("bg_cl_dn")?, end_up: travel("ed_cl_up")?, end_down: travel("ed_cl_dn")?, step_off: travel("step_off")? })
+        }).as_ref()
+    }
+
+    pub fn begin(&self, end: End) -> Travel {
+        match end {
+            End::Bottom => self.begin_up,
+            End::Top => self.begin_down,
+        }
+    }
+
+    /// The end motion at `end`
+    pub fn end(&self, end: End) -> Travel {
+        match end {
+            End::Bottom => self.end_down,
+            End::Top => self.end_up,
+        }
+    }
+}
+
+/// The motion a body on a ladder is posed in at `now` and the frame of it (none: by the height of its feet): none while he puts his item
+/// away or glides on or off
+pub fn pose_of(on: OnLadder, now: f32, clock: bool) -> Option<(&'static str, Option<f32>)> {
+    let frame = |start: f32| Some((now - start).max(0.0) * crate::motion::rate(clock));
+    match on.phase {
+        Phase::Stow { .. } => None,
+        Phase::Begin { end, start, .. } => Some((if end == End::Bottom { "bg_cl_up" } else { "bg_cl_dn" }, frame(start))),
+        Phase::End { end, start, .. } => Some((if end == End::Top { "ed_cl_up" } else { "ed_cl_dn" }, frame(start))),
+        Phase::StepOff { start, .. } => Some(("step_off", frame(start))),
+        // The climbing cycle goes by the height of the feet (`climb_frame`)
+        phase => climbing_pose(phase, now).then_some((if on.going_up { "cl_up" } else { "cl_dn" }, None)),
+    }
 }
 
 fn ease(t: f32) -> f32 {
@@ -661,7 +779,7 @@ mod tests {
         // The cycle's frame follows the height, so a second of running climbs 1/0.6 as many
         // frames as a second of walking
         let frames = |running: bool| climb_frame(speed(running), true, 1000.0);
-        assert!((frames(false) - crate::motion::MOTION_FPS).abs() < 0.01, "{}", frames(false));
+        assert!((frames(false) - crate::motion::OLD_MOTION_FPS).abs() < 0.01, "{}", frames(false));
         assert!((frames(true) / frames(false) - 1.0 / 0.6).abs() < 1e-3, "{} against {}", frames(true), frames(false));
     }
 

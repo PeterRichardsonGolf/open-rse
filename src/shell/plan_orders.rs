@@ -36,7 +36,7 @@ pub fn action_type(a: &Action) -> u8 {
         Action::Snipe => 4,
         Action::Cover => 5,
         Action::Defend => 6,
-        Action::Go | Action::Object(_) => 0,
+        Action::Go | Action::Object(..) => 0,
     }
 }
 
@@ -100,6 +100,13 @@ pub fn offered(kind: u8, p: &Point, room: Option<u32>, doorways: &[Doorway]) -> 
         4..=6 => p.code >= 0,
         _ => false,
     }
+}
+
+/// The doorway by the waypoint that a grenade or, with `breach`, a breaching charge is used on, as `offered`
+/// finds it
+pub fn door_at(breach: bool, p: &Point, room: Option<u32>, doorways: &[Doorway]) -> Option<[f32; 3]> {
+    let reach = if breach { BREACH_REACH_SQ } else { GRENADE_REACH_SQ };
+    room.and_then(|r| nearest(doorways, r, p.at, reach, breach)).map(|i| doorways[i].centre)
 }
 
 /// Set the mode or speed of waypoint `wi` and of the route points after it up to the next waypoint
@@ -343,7 +350,8 @@ impl Shell {
     /// A point's action number (1..13): a mission action by its object's type
     fn point_action(&self, p: &Point) -> u8 {
         match &p.action {
-            Action::Object(name) => self.plan_map.as_ref().and_then(|m| m.objects.iter().find(|o| &o.1 == name)).map_or(0, |o| if o.0 >= 1 { o.0 + 6 } else { 0 }),
+            Action::Object(name, 0) => self.plan_map.as_ref().and_then(|m| m.objects.iter().find(|o| &o.1 == name)).map_or(0, |o| if o.0 >= 1 { o.0 + 6 } else { 0 }),
+            Action::Object(_, pressed) => *pressed,
             a => action_type(a),
         }
     }
@@ -496,13 +504,18 @@ impl Shell {
         (!text.trim().is_empty() && text != key).then_some(text)
     }
 
-    /// The help line along the page's foot: a box in the help colours, the words 4 in from its left
+    /// The help line along the page's foot
     pub(super) fn draw_help_line(&self, out: &mut Vec<super::Draw>) {
         let Some(text) = self.help_line() else { return };
+        self.draw_help_strip(out, &text);
+    }
+
+    /// A help line in its strip: a box in the help colours, the words 4 in from its left
+    pub(super) fn draw_help_strip(&self, out: &mut Vec<super::Draw>, text: &str) {
         let [x, y, w, h] = HELP_LINE;
         out.push(super::Draw::Fill { rect: [x, y, w, h], colour: self.tables.colour(Some("RSC_HT_TEXT_BORDER")) });
         out.push(super::Draw::Fill { rect: [x + 1.0, y + 1.0, w - 2.0, h - 2.0], colour: self.tables.colour(Some("RSC_HT_TEXT_BACKGROUND")) });
-        let text = self.clipped(HELP_FONT, &text, w - 4.0);
+        let text = self.clipped(HELP_FONT, text, w - 4.0);
         let ty = y + ((h - self.assets.text_height(HELP_FONT)) / 2.0).trunc();
         self.text(out, HELP_FONT, None, &text, x + 4.0, ty, self.tables.colour(Some("RSC_HT_TEXT_NORMAL")));
     }
@@ -548,7 +561,7 @@ impl Shell {
         if !matches!(pts[wi].action, Action::Snipe | Action::Cover) {
             return true;
         }
-        let Some(point) = self.plan_map.as_ref().and_then(|m| m.pick_in(f, px)) else { return true };
+        let Some(point) = self.plan_map.as_mut().and_then(|m| m.pick_way(f, px)) else { return true };
         // The waypoint's arc turns to look at it, on the flat
         let at = pts[wi].at;
         if let Some(m) = self.plan_map.as_mut() {
@@ -579,7 +592,7 @@ impl Shell {
                 47..=58 => match (lit, slot, &object) {
                     (true, _, _) => set_action(pts, wi, 0),
                     (false, Some((t, true)), _) if t <= 6 => set_action(pts, wi, t),
-                    (false, Some((_, true)), Some(name)) => pts[wi].action = Action::Object(name.clone()),
+                    (false, Some((t, true)), Some(name)) => pts[wi].action = Action::Object(name.clone(), t),
                     _ => return None,
                 },
                 _ => return None,

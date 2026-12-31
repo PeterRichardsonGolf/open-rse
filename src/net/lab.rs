@@ -50,7 +50,7 @@ pub fn demo_setup() -> Setup {
         respawn: true,
         climb: false,
         lean_move: false,
-        smoke_cloud: false,
+        smoke_cloud: false, doors_stop_blasts: false, footsteps_heard: true, elite_balance: None, leaf_concealment: false, body_clearance: false, fluid_doors: false,
         corpse_settle: false,
         death_fall_speed: 1.0,
         modern_handling: false,
@@ -58,6 +58,7 @@ pub fn demo_setup() -> Setup {
         cam3p: false,
         difficulty: crate::mission::Difficulty::Medium,
         bases: [Vec::new(), Vec::new()],
+        seats: Vec::new(),
         uniforms: crate::net::proto::UNIFORMS.map(String::from),
         base_pairs: Vec::new(),
         doors_open: None,
@@ -251,6 +252,8 @@ pub struct Game {
     pub lab: Option<Lab>,
     pub tuning: Tuning,
     pub navigation: Option<crate::net::tactics::Navigation>,
+    /// Run on each client's game as it is built, before its recording starts: a test's way to leave a rule out
+    pub client_rules: Option<fn(&mut crate::sim::Sim)>,
     map: String,
 }
 
@@ -269,7 +272,7 @@ impl Game {
         let sim = build_sim(&setup).unwrap();
         let map = setup.map.clone();
         let server = Server::new(sim, setup, BUILD, spawns);
-        Game { net, server, server_link, peers: Vec::new(), steps: 0, lab: None, tuning: Tuning::default(), navigation: None, map }
+        Game { net, server, server_link, peers: Vec::new(), steps: 0, lab: None, tuning: Tuning::default(), navigation: None, client_rules: None, map }
     }
 
     /// Play with these settings, for players who join from now on
@@ -384,7 +387,7 @@ impl Game {
             let ticks = due.saturating_sub(p.ran).min(CATCH_UP);
             p.ran = due;
             for _ in 0..ticks {
-                Game::tick_peer(p, own, &mut self.lab, &mut self.navigation);
+                Game::tick_peer(p, own, &mut self.lab, &mut self.navigation, self.client_rules);
             }
         }
         let happened = self.server.update(now, &mut self.server_link);
@@ -394,7 +397,7 @@ impl Game {
     }
 
     /// One tick of a player's computer, at `now` by its clock
-    fn tick_peer(p: &mut Peer, now: f64, lab: &mut Option<Lab>, navigation: &mut Option<crate::net::tactics::Navigation>) {
+    fn tick_peer(p: &mut Peer, now: f64, lab: &mut Option<Lab>, navigation: &mut Option<crate::net::tactics::Navigation>, client_rules: Option<fn(&mut crate::sim::Sim)>) {
         {
             if p.sim.is_none() {
                 let setup = p.client.connect(now, &mut p.link).cloned();
@@ -403,6 +406,9 @@ impl Game {
                 }
                 if let Some(setup) = setup {
                     let mut sim = build_sim(&setup).unwrap();
+                    if let Some(rules) = client_rules {
+                        rules(&mut sim);
+                    }
                     if let Some(rec) = p.recorder.as_mut() {
                         // As the game's client does
                         sim.activate_slot(p.client.slot(), START);

@@ -52,10 +52,12 @@ pub mod kind {
 
 /// The kind of noise a sound the game made is: a door's (by the names the level's doors make),
 /// a blast (the grenades' bangs), or any other, which is gunfire when it carries `LOUD`
-pub fn classify(name: &str, doors: &[String]) -> Noise {
+pub fn classify(name: &str, doors: &[String], water: bool) -> Noise {
     let lower = name.to_ascii_lowercase();
     if doors.iter().any(|d| d.eq_ignore_ascii_case(name)) {
         Noise::Door
+    } else if water && [super::small_sounds::WATER_IN, super::small_sounds::WATER_OUT].iter().any(|w| w.eq_ignore_ascii_case(name)) {
+        Noise::Footstep
     } else if ["c_grfrag", "c_grflsh", "c_gren."].iter().any(|b| lower.starts_with(b)) {
         Noise::Blast
     } else {
@@ -348,7 +350,7 @@ mod tests {
         let sim = crate::net::setup::build_sim(&setup).unwrap();
         let graph = Graph::of_map(&sim.level);
         let open = |_: usize| false;
-        let numbers: Vec<u32> = (0..sim.level.rooms.rooms.len()).filter_map(|i| sim.visibility.number_of(i)).collect();
+        let numbers: Vec<u32> = (0..sim.level.rooms().rooms.len()).filter_map(|i| sim.visibility.number_of(i)).collect();
         let (mut walls, mut along) = (0, 0);
         for &a in &numbers {
             for &b in &numbers {
@@ -384,10 +386,10 @@ mod tests {
     #[test]
     fn a_sound_is_a_doors_a_blasts_or_gunfire_by_its_name_and_reach() {
         let doors = vec!["C_DRWOOD.WAV".to_string()];
-        assert_eq!(classify("c_drwood.wav", &doors), Noise::Door);
-        assert_eq!(classify("C_GRFRAG.WAV", &doors), Noise::Blast);
-        assert_eq!(classify("C_GRFLSH.WAV", &doors), Noise::Blast);
-        assert_eq!(classify("C_AK47S.WAV", &doors), Noise::Sound);
+        assert_eq!(classify("c_drwood.wav", &doors, true), Noise::Door);
+        assert_eq!(classify("C_GRFRAG.WAV", &doors, true), Noise::Blast);
+        assert_eq!(classify("C_GRFLSH.WAV", &doors, true), Noise::Blast);
+        assert_eq!(classify("C_AK47S.WAV", &doors, true), Noise::Sound);
         assert_eq!(bit(Noise::Sound, 10000.0), kind::GUNFIRE);
         assert_eq!(bit(Noise::Sound, 1000.0), 0, "a suppressed gun is no gunfire");
         assert_eq!(reach(Noise::Door, 0.0), DOOR_REACH);
@@ -404,7 +406,7 @@ mod tests {
         }
         let setup = crate::net::proto::Setup { map: "data/map/rm06/rm06.map".to_string(), ..crate::net::lab::demo_setup() };
         let mut sim = crate::net::setup::build_sim(&setup).unwrap();
-        let numbers: Vec<u32> = (0..sim.level.rooms.rooms.len()).filter_map(|i| sim.visibility.number_of(i)).collect();
+        let numbers: Vec<u32> = (0..sim.level.rooms().rooms.len()).filter_map(|i| sim.visibility.number_of(i)).collect();
         let (mut checked, mut tried) = (0, 0);
         for &a in &numbers {
             for (_, b, _) in sim.visibility.doorways_of(a) {
@@ -453,7 +455,7 @@ mod tests {
         }
         let setup = crate::net::proto::Setup { map: "data/map/rm06/rm06.map".to_string(), ..crate::net::lab::demo_setup() };
         let sim = crate::net::setup::build_sim(&setup).unwrap();
-        let numbers: Vec<u32> = (0..sim.level.rooms.rooms.len()).filter_map(|i| sim.visibility.number_of(i)).collect();
+        let numbers: Vec<u32> = (0..sim.level.rooms().rooms.len()).filter_map(|i| sim.visibility.number_of(i)).collect();
         let mut bent = 0;
         for &a in &numbers {
             for (_, b, _) in sim.visibility.doorways_of(a) {

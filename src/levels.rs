@@ -39,8 +39,13 @@ pub fn find_mission_spawns(map_path: &Path) -> Vec<[f32; 3]> {
 
 // The spawn points the missions list, for multiplayer
 fn multiplayer_spawns(map_path: &Path) -> Vec<[f32; 3]> {
+    spawn_points(missions_of(map_path).iter().map(String::as_str))
+}
+
+/// The multiplayer spawn points these mission texts list
+pub(crate) fn spawn_points<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<[f32; 3]> {
     let mut points: Vec<[f32; 3]> = Vec::new();
-    for text in missions_of(map_path) {
+    for text in texts {
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         let Some(at) = lines.iter().position(|l| l.contains("Number of spawn points")) else { continue };
         let count: usize = lines[at].split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -178,6 +183,13 @@ pub fn bases_in(text: &str) -> Vec<BasePair> {
     pairs.unwrap_or_default()
 }
 
+/// The base (either side of any pair) whose first `count` start places are farthest from every one
+/// of `from`, and that distance in map units
+pub fn farthest_base<'a>(pairs: &'a [BasePair], count: usize, from: &[[f32; 3]]) -> Option<(&'a Base, f32)> {
+    let near = |b: &Base| b.starts().iter().take(count).flat_map(|s| from.iter().map(move |f| (0..3).map(|k| (s[k] - f[k]).powi(2)).sum::<f32>().sqrt())).fold(f32::INFINITY, f32::min);
+    pairs.iter().flat_map(|p| [&p.blue, &p.gold]).map(|b| (b, near(b))).max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 /// The game's text for a string ID, from the selected language's active tables.
 pub fn game_text(id: &str) -> Option<String> {
     crate::shell::tables::game_strings().get(id).cloned()
@@ -221,6 +233,12 @@ pub fn list_levels() -> Vec<(String, String, PathBuf)> {
     // The game's maps and its mods' (Black Thorn's are in mods/Black Thorn/map). Each is named
     // under data/, wherever the install is, so a client finds it in its own.
     let dirs = crate::gamedata::list("data/map").into_iter().filter(|d| d.is_dir()).collect();
+    levels_in(dirs, Some(Path::new("data/map")))
+}
+
+/// The same for the folders `roots` laid out like data/ (the first searched first), not the install in use
+pub fn list_levels_from(roots: &[PathBuf]) -> Vec<(String, String, PathBuf)> {
+    let dirs = crate::gamedata::list_from(roots, "data/map").into_iter().filter(|d| d.is_dir()).collect();
     levels_in(dirs, Some(Path::new("data/map")))
 }
 
@@ -496,6 +514,16 @@ mod tests {
         let s = base.starts();
         assert_eq!(&s[..2], &base.corners);
         assert_eq!(&s[2..], &[[0.0, 20.0, 40.0], [100.0, 20.0, 0.0], [50.0, 20.0, 0.0], [50.0, 20.0, 40.0], [0.0, 20.0, 20.0], [100.0, 20.0, 20.0]]);
+    }
+
+    #[test]
+    fn a_hunt_starts_at_the_base_farthest_from_the_terrorists() {
+        let base = |name: &str, x: f32| Base { name: name.to_string(), corners: [[x, 0.0, 0.0], [x + 100.0, 0.0, 100.0]] };
+        let pairs = [BasePair { name: "one".into(), blue: base("near", 0.0), gold: base("far", 9000.0) }, BasePair { name: "two".into(), blue: base("middle", 3000.0), gold: base("near too", 200.0) }];
+        let (got, at) = farthest_base(&pairs, 4, &[[0.0, 0.0, 0.0]]).unwrap();
+        assert_eq!(got.name, "far");
+        assert_eq!(at, 9000.0);
+        assert!(farthest_base(&[], 4, &[]).is_none());
     }
 
     #[test]

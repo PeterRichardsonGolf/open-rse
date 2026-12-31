@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::mission::Difficulty;
 use super::catalog::Mode;
 
-/// How many recent missions the launcher keeps
+/// How many recent missions the launcher keeps, and as many training courses besides
 pub const KEEP: usize = 5;
 
 /// A mission started from the launcher, as it was started: HOME's START plays it again the same way
@@ -29,13 +29,22 @@ pub fn path() -> Option<PathBuf> {
     crate::config::default_path().ok()?.parent().map(|d| d.join("launcher-recent.txt"))
 }
 
-/// `list` with `r` put first, an older entry for the same mission dropped, and at most `KEEP` kept
+/// `list` with `r` put first, an older entry for the same mission dropped, and at most `KEEP` of each kept (`shortened`)
 pub fn push(list: &[Recent], r: Recent) -> Vec<Recent> {
     let mission = r.mission.clone();
     let mut out = vec![r];
     out.extend(list.iter().filter(|o| o.mission != mission).cloned());
-    out.truncate(KEEP);
-    out
+    shortened(out)
+}
+
+/// `list` cut to its first `KEEP` missions and first `KEEP` training courses: courses never push a mission off
+fn shortened(list: Vec<Recent>) -> Vec<Recent> {
+    let (mut courses, mut missions) = (0, 0);
+    list.into_iter().filter(|r| {
+        let n = if kind_mode(&r.kind) == Some(Mode::Training) { &mut courses } else { &mut missions };
+        *n += 1;
+        *n <= KEEP
+    }).collect()
 }
 
 /// The difficulty's word in the file: the one mission files and `--difficulty` use
@@ -49,7 +58,7 @@ fn word(d: Difficulty) -> &'static str {
 /// with the rest empty
 pub fn load(file: &Path) -> Vec<Recent> {
     let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
-    text.lines().filter_map(line).take(KEEP).collect()
+    shortened(text.lines().filter_map(line).collect())
 }
 
 /// The `observe` field's word
@@ -60,7 +69,7 @@ fn line(l: &str) -> Option<Recent> {
     let mission = f.next()?.to_string();
     let difficulty = Difficulty::parse(f.next()?.trim())?;
     let mut next = || f.next().unwrap_or("");
-    let path = |t: &str| (!t.is_empty()).then(|| PathBuf::from(t));
+    let path = |t: &str| (!t.is_empty()).then(|| crate::portable::expand(t));
     let kind = next().to_string();
     let plan = path(next());
     let squad_plan = path(next());
@@ -127,6 +136,7 @@ pub fn drop_squads(old: &[Recent], new: &[Recent], dir: &Path) {
     for f in old.iter().filter_map(|r| r.squad_plan.as_ref()) {
         if !kept.contains(&f) && f.parent() == Some(dir) {
             let _ = std::fs::remove_file(f);
+            crate::plan::orders_file::remove_beside(f);
         }
     }
 }
@@ -139,26 +149,19 @@ pub fn keep_squad(file: &Path, keep: &Path) -> std::io::Result<()> {
     let part = keep.with_extension(format!("pln.{}", std::process::id()));
     std::fs::copy(file, &part).and_then(|_| std::fs::rename(&part, keep)).inspect_err(|_| {
         let _ = std::fs::remove_file(&part);
-    })
+    })?;
+    crate::plan::orders_file::carry(file, keep)
 }
 
-/// Writes the list to `file`, making its folder when needed: whole beside it first, then moved over it, so the file is
-/// the old list or the new one, never half of either
+/// Writes the list to `file`, whole or not at all (`keep_file::write`)
 pub fn save(file: &Path, list: &[Recent]) -> std::io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = |p: &Option<PathBuf>| p.as_ref().map(|p| crate::portable::shorten(p)).unwrap_or_default();
     let text: String = list.iter().map(|r| {
         let observe = if r.observe { OBSERVE } else { "" };
         let terrorists = r.terrorists.map(|n| n.to_string()).unwrap_or_default();
         format!("{}\t{}\t{}\t{}\t{}\t{observe}\t{terrorists}\n", r.mission, word(r.difficulty), r.kind, path(&r.plan), path(&r.squad_plan))
     }).collect();
-    let name = file.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().into_owned();
-    let part = file.with_file_name(format!(".{name}.{}", std::process::id()));
-    std::fs::write(&part, text).and_then(|_| std::fs::rename(&part, file)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&part);
-    })
+    super::keep_file::write(file, &text)
 }
 
 #[cfg(test)]
@@ -179,6 +182,28 @@ mod tests {
         let names: Vec<&str> = list.iter().map(|r| r.mission.as_str()).collect();
         assert_eq!(names, vec!["C", "F", "E", "D", "B"]);
         assert_eq!(list[0].difficulty, Difficulty::Hard);
+    }
+
+    #[test]
+    fn training_courses_never_push_a_custom_mission_off_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("launcher-recent.txt");
+        let of = |m: &str, mode| Recent { kind: kind_word(mode).into(), ..r(m, Difficulty::Medium) };
+        let custom = Recent { squad_plan: Some(snap(dir.path(), "a.pln")), ..of("A", Mode::Assault) };
+        let mut list = vec![custom.clone()];
+        save(&file, &list).unwrap();
+        for m in ["t1", "t2", "t3", "t4", "t5", "t6", "t7"] {
+            list = publish(&file, &list, of(m, Mode::Training), &dir.path().join("recent")).0;
+        }
+        assert!(list.contains(&custom), "{list:?}");
+        assert!(custom.squad_plan.as_ref().unwrap().exists(), "its squad file was taken away");
+        assert_eq!(list.iter().filter(|r| r.kind == "training").count(), KEEP, "the courses keep their own five");
+        assert_eq!(load(&file), list, "a restart reads them all back");
+        for m in ["B", "C", "D", "E", "F"] {
+            list = push(&list, of(m, Mode::Assault));
+        }
+        assert_eq!(list.iter().filter(|r| r.kind != "training").count(), KEEP);
+        assert!(!list.contains(&custom), "a sixth custom mission takes the oldest off");
     }
 
     #[test]
@@ -296,5 +321,20 @@ mod tests {
         // The list is written whole or not at all: no part file is left beside it
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("launcher-recent")).collect();
         assert_eq!(left, vec!["launcher-recent.txt".to_string()]);
+    }
+
+    #[test]
+    fn a_kept_squad_plan_takes_its_orders_file_and_loses_it_with_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("launch.pln");
+        std::fs::write(&file, "plan").unwrap();
+        std::fs::write(crate::plan::orders_file::path_of(&file), "orders").unwrap();
+        let keep = dir.path().join("recent").join("k.pln");
+        keep_squad(&file, &keep).unwrap();
+        let orders = crate::plan::orders_file::path_of(&keep);
+        assert_eq!(std::fs::read_to_string(&orders).unwrap(), "orders");
+        let entry = Recent { mission: "A".into(), difficulty: crate::mission::Difficulty::Medium, kind: Default::default(), plan: None, squad_plan: Some(keep.clone()), observe: false, terrorists: None };
+        drop_squads(&[entry], &[], keep.parent().unwrap());
+        assert!(!keep.exists() && !orders.exists());
     }
 }

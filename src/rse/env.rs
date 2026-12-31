@@ -107,20 +107,29 @@ pub fn find(map: &Path) -> Option<PathBuf> {
 /// The folders a level's model files are in: its mod's Model folder, its own folder, the install's Data/Model, then
 /// every mod's Model folder
 pub fn model_dirs(install: &Path, map: &Path) -> Vec<PathBuf> {
+    asset_dirs(install, map, "Model", map.parent().map(Path::to_owned))
+}
+
+/// Where a level's sounds are looked for: its mod's folder, the base game's, then the other mods'
+pub fn sound_dirs(install: &Path, map: &Path) -> Vec<PathBuf> {
+    asset_dirs(install, map, "Sound", None)
+}
+
+fn asset_dirs(install: &Path, map: &Path, kind: &str, beside: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(relative) = map.strip_prefix(install) {
         let mut parts = relative.components();
         if let (Some(mods), Some(name)) = (parts.next(), parts.next()) {
             if mods.as_os_str().eq_ignore_ascii_case("Mods") {
-                dirs.push(install.join(mods).join(name).join("Model"));
+                dirs.push(install.join(mods).join(name).join(kind));
             }
         }
     }
-    dirs.extend(map.parent().map(Path::to_owned));
-    dirs.push(install.join("Data/Model"));
+    dirs.extend(beside);
+    dirs.push(install.join("Data").join(kind));
     // A mod's level may name a sky that only another mod ships
     if let Ok(mods) = std::fs::read_dir(install.join("Mods")) {
-        let mut others: Vec<PathBuf> = mods.flatten().map(|e| e.path().join("Model")).collect();
+        let mut others: Vec<PathBuf> = mods.flatten().map(|e| e.path().join(kind)).collect();
         others.sort();
         dirs.extend(others);
     }

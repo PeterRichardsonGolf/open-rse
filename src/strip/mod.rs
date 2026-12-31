@@ -10,6 +10,8 @@
 //! drawn as nothing, a blank cell or the first frame.
 
 pub mod iw;
+pub mod layout;
+pub mod plate_text;
 pub mod page;
 pub mod tgw;
 pub mod trace;
@@ -94,6 +96,70 @@ impl Measure for Assets {
 pub const NUMBER_FONT: &str = "IMPACT14";
 pub const WORD_FONT: &str = "OCRB10";
 
+/// That counter's font, how far in from the right edge and up from the bottom its numbers stand, and
+/// the rounds under which they change colour
+const CORNER_FONT: &str = "IMPACT24_A";
+const CORNER_IN: f32 = 48.0;
+const CORNER_UP: f32 = 10.0;
+const CORNER_LOW: u32 = 3;
+
+/// The counter's frame: how far its left and top are from the right and bottom of the window, how far
+/// short of them its far side stops, and how many pixels thick it is. Its colour is the view's team's.
+const FRAME_FROM: [f32; 2] = [100.0, 67.0];
+const FRAME_SHORT: f32 = 5.0;
+const FRAME_THICK: u32 = 3;
+const TEAM_FRAME: [&str; 4] = ["RSC_ACT_BLUE", "RSC_ACT_RED", "RSC_ACT_GREEN", "RSC_ACT_GOLD"];
+
+/// A replay's clock: its font, how far its right end stands in from the window's right, and how far
+/// down it is
+const CLOCK_FONT: &str = "OCRB12";
+const CLOCK_IN: f32 = 5.0;
+const CLOCK_DOWN: f32 = 5.0;
+
+/// A replay's clock, at the top right of a window `width` units wide: the minutes and seconds of the
+/// record. Nothing shows at time 0.
+pub fn clock_draws(seconds: f32, t: &Tables, m: &dyn Measure, width: f32) -> Vec<Draw> {
+    if seconds <= 0.0 {
+        return Vec::new();
+    }
+    let whole = seconds as u32;
+    let text = format!("{}:{:02}", whole / 60, whole % 60);
+    let x = width - CLOCK_IN - m.width(CLOCK_FONT, &text);
+    vec![Draw::Text { font: CLOCK_FONT.to_string(), gap: None, text, x, y: CLOCK_DOWN, colour: t.colour(Some("RSC_ACT_REPLAYTIME")) }]
+}
+
+/// What a view of `size` units says in its middle while the game stands still by the pause key
+pub fn waiting_draws(t: &Tables, m: &dyn Measure, size: [f32; 2]) -> Vec<Draw> {
+    let Some(text) = t.strings.get("CINEMA_WAITING") else { return Vec::new() };
+    let x = (size[0] - m.width(CLOCK_FONT, text)) / 2.0;
+    vec![Draw::Text { font: CLOCK_FONT.to_string(), gap: None, text: text.clone(), x, y: size[1] / 2.0, colour: t.colour(Some("RSC_CW_CHAT")) }]
+}
+
+/// The counter in the corner of a view that takes the whole window, on a screen `size` units wide
+/// and high: a frame in the colour of `team` (the view's, by its number), the picture, the rounds in
+/// the magazine (in another colour when they run low) and under them the magazines. Only a gun has it.
+pub fn corner_draws(item: Option<&ItemFacts>, team: usize, t: &Tables, m: &dyn Measure, size: [f32; 2]) -> Vec<Draw> {
+    use crate::viewport;
+    let Some(item) = item.filter(|i| i.fire.is_some()) else { return Vec::new() };
+    let [x, y] = viewport::ammo_icon_at(size);
+    let high = m.height(CORNER_FONT);
+    let low = item.rounds.as_ref().and_then(|r| r.parse::<u32>().ok()).is_some_and(|r| r < CORNER_LOW);
+    // Both ends of each side are inside the frame
+    let corner = [size[0] - FRAME_FROM[0], size[1] - FRAME_FROM[1]];
+    let across = [FRAME_FROM[0] - FRAME_SHORT + 1.0, FRAME_FROM[1] - FRAME_SHORT + 1.0];
+    let colour = t.colour(Some(TEAM_FRAME[team.min(3)]));
+    let mut out: Vec<Draw> = (0..FRAME_THICK).map(|i| i as f32)
+        .map(|i| Draw::Outline { rect: [corner[0] + i, corner[1] + i, across[0] - 2.0 * i, across[1] - 2.0 * i], colour })
+        .collect();
+    out.push(Draw::Bitmap { name: viewport::AMMO_ICON.to_string(), frame: 0, frames: 1, x, y, src: None, size: None, alpha: 1.0 });
+    let mut say = |text: &Option<String>, rows: f32, key: &str| if let Some(text) = text {
+        out.push(Draw::Text { font: CORNER_FONT.to_string(), gap: None, text: text.clone(), x: size[0] - CORNER_IN, y: size[1] - rows * high - CORNER_UP, colour: t.colour(Some(key)) });
+    };
+    say(&item.count, 1.0, "RSC_CW_AMMO");
+    say(&item.rounds, 2.0, if low { "RSC_CW_LOWAMMO" } else { "RSC_CW_AMMO" });
+    out
+}
+
 /// The item the inventory window shows: the one in hand
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ItemFacts {
@@ -104,7 +170,7 @@ pub struct ItemFacts {
     pub rounds: Option<String>,
     /// The lower number: magazines left for a weapon, how many for a charge or a grenade
     pub count: Option<String>,
-    /// The line under the name, once the game's rule for it is settled
+    /// The line under the name: the name of a gun's ammunition, a key of the string table
     pub class: Option<String>,
     /// Whose picture it is, and the picture's file (no extension)
     pub key: Option<IconKey>,
@@ -131,6 +197,8 @@ pub struct TeamFacts {
     /// The string keys of the action words and of the go code's letter after them
     pub action_key: Option<String>,
     pub suffix_key: Option<String>,
+    /// Words written after them as they stand (a meeting point, a time, quiet)
+    pub tail: Option<String>,
     /// A light for each member: the frame of the art, healthy 0 to dead 3, the fallen last
     pub lights: Vec<u8>,
 }
@@ -182,6 +250,17 @@ pub(crate) fn page_size(men: usize) -> usize {
 }
 
 /// The string key of a go code's letter
+/// The action words with a meeting point, time or quiet (`hold`, as `TeamLine` words it): the
+/// caption's own word stays where the hold's begins with it, followed by the rest; else the hold's
+/// words stand alone
+fn held_words(hold: Option<&str>, action: Option<String>, suffix: Option<String>) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(hold) = hold else { return (action, suffix, None) };
+    match action.as_deref().and_then(|a| a.strip_prefix("TEAM_ACTION_")).and_then(|word| hold.strip_prefix(word)) {
+        Some(tail) => (action.clone(), None, Some(tail.to_string())),
+        None => (None, None, Some(hold.to_string())),
+    }
+}
+
 fn suffix_of(code: u8) -> String {
     format!("TEAM_ACTION_{}_SUFFIX", ['A', 'B', 'C', 'D'][code.min(3) as usize])
 }
@@ -246,9 +325,13 @@ pub fn lights_of(members: &[Health]) -> Vec<u8> {
 }
 
 /// The names of the pictures a weapon's or an item's file gives: the picture the inventory window
-/// shows, then the slot's icon (the first two quoted `.rsb` names of the file), without the extension
+/// shows, then the slot's icon (the first two quoted picture names of the file), without the
+/// extension: a file may name a picture `.bmp`, though the picture itself is an `.rsb`
 pub fn pictures_in(file: &str) -> (Option<String>, Option<String>) {
-    let mut names = file.lines().filter_map(|l| l.split('"').nth(1)).filter(|n| n.to_ascii_lowercase().ends_with(".rsb")).map(|n| n[..n.len() - 4].to_string());
+    let mut names = file.lines().filter_map(|l| l.split('"').nth(1)).filter_map(|n| {
+        let (stem, extension) = n.rsplit_once('.')?;
+        (extension.eq_ignore_ascii_case("rsb") || extension.eq_ignore_ascii_case("bmp")).then(|| stem.to_string())
+    });
     (names.next(), names.next())
 }
 
@@ -326,7 +409,7 @@ impl StripFacts {
             fire: if weapon { sim.gun_mode(me).or(Some(Mode::Auto)) } else { None },
             rounds: weapon.then(|| carried.count.clone()),
             count: if weapon { carried.mags.as_ref().map(|v| v.trim_start_matches("x ").to_string()) } else { Some(count) },
-            class: None,
+            class: p.arms.weapon().or(default_gun).filter(|_| weapon).and_then(|w| w.ammo.clone()),
             key: carried.icon.clone(),
             picture: None,
         };
@@ -345,7 +428,8 @@ impl StripFacts {
                 let h = healths(members);
                 let states: Vec<u8> = h.iter().map(|&h| light_frame(h)).collect();
                 let (action_key, suffix_key) = caption_of(&states, line.caption);
-                *strip = Some(TeamFacts { flash: false, title_key: format!("TGW_TEAM_{}", line.number + 1), action_key, suffix_key, lights: lights_of(&h), states });
+                let (action_key, suffix_key, tail) = held_words(line.hold.as_deref().filter(|_| !states.iter().all(|&s| s >= 2)), action_key, suffix_key);
+                *strip = Some(TeamFacts { flash: false, title_key: format!("TGW_TEAM_{}", line.number + 1), action_key, suffix_key, tail, lights: lights_of(&h), states });
             }
             controlled = Some(squad.viewed(me).team.number as usize).filter(|&n| n < 4);
         }
@@ -450,6 +534,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_meeting_point_a_time_and_quiet_stand_where_a_go_codes_letter_does() {
+        let (wait, covering) = (Some("TEAM_ACTION_WAIT".to_string()), Some("TEAM_ACTION_COVERING".to_string()));
+        let letter = Some("TEAM_ACTION_A_SUFFIX".to_string());
+        // The caption's own word stays, the rest follows it
+        assert_eq!(held_words(Some("COVERING-11"), covering.clone(), letter.clone()), (covering.clone(), None, Some("-11".to_string())));
+        // Words of another beginning stand alone
+        assert_eq!(held_words(Some("MEET-2"), wait.clone(), letter.clone()), (None, None, Some("MEET-2".to_string())));
+        assert_eq!(held_words(None, wait.clone(), letter.clone()), (wait, letter, None));
+    }
+
+    #[test]
     fn the_member_page_takes_a_team_larger_than_the_setting() {
         assert_eq!(crate::plan::team_size(), crate::plan::TEAM_SIZE);
         assert_eq!(page_size(6), 6, "six men at the setting's four: six rows");
@@ -461,6 +556,49 @@ mod tests {
         let h = [Health::Dead, Health::Healthy, Health::Incapacitated, Health::Wounded];
         assert_eq!(lights_of(&h), vec![0, 1, 3, 2]);
         assert!(lights_of(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_whole_windows_counter_is_framed_three_pixels_in_the_view_teams_colour() {
+        let mut t = Tables::default();
+        for (k, key) in ["RSC_ACT_BLUE", "RSC_ACT_RED", "RSC_ACT_GREEN", "RSC_ACT_GOLD"].iter().enumerate() {
+            t.colours.insert(key.to_string(), [k as u8 + 1, 0, 0]);
+        }
+        let item = ItemFacts { rounds: Some("30".into()), count: Some("4".into()), fire: Some(Mode::Auto), ..ItemFacts::default() };
+        for team in 0..4 {
+            let d = corner_draws(Some(&item), team, &t, &fakes::Fixed(7.0, 20.0), [640.0, 480.0]);
+            let frame: Vec<([f32; 4], [u8; 3])> = d.iter().filter_map(|d| match d { Draw::Outline { rect, colour } => Some((*rect, *colour)), _ => None }).collect();
+            let colour = [team as u8 + 1, 0, 0];
+            // From 100 left and 67 up of the corner to 5 short of it, both ends included
+            assert_eq!(frame, vec![([540.0, 413.0, 96.0, 63.0], colour), ([541.0, 414.0, 94.0, 61.0], colour), ([542.0, 415.0, 92.0, 59.0], colour)]);
+            // Under the picture and the numbers
+            assert!(matches!(d[0], Draw::Outline { .. }));
+        }
+        let none = ItemFacts { fire: None, ..item };
+        assert!(corner_draws(Some(&none), 0, &t, &fakes::Fixed(7.0, 20.0), [640.0, 480.0]).is_empty());
+    }
+
+    #[test]
+    fn a_replay_shows_its_clock_at_the_top_right_and_nothing_at_time_zero() {
+        let mut t = Tables::default();
+        t.colours.insert("RSC_ACT_REPLAYTIME".into(), [9, 8, 7]);
+        let m = fakes::Fixed(7.0, 20.0);
+        assert!(clock_draws(0.0, &t, &m, 640.0).is_empty());
+        // The waiting line, in the middle of the view: nothing without the game's words
+        assert!(waiting_draws(&t, &m, [640.0, 480.0]).is_empty());
+        t.strings.insert("CINEMA_WAITING".into(), "Waiting to start...".into());
+        t.colours.insert("RSC_CW_CHAT".into(), [1, 2, 3]);
+        match waiting_draws(&t, &m, [640.0, 480.0]).as_slice() {
+            [Draw::Text { font, text, x, y, colour, .. }] => assert_eq!((font.as_str(), text.as_str(), *x, *y, *colour), ("OCRB12", "Waiting to start...", (640.0 - m.width("OCRB12", text)) / 2.0, 240.0, [1, 2, 3])),
+            other => panic!("{other:?}"),
+        }
+        let said = |seconds: f32| match clock_draws(seconds, &t, &m, 640.0).as_slice() {
+            [Draw::Text { font, text, x, y, colour, .. }] => (font.clone(), text.clone(), *x, *y, *colour),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said(65.0), ("OCRB12".to_string(), "1:05".to_string(), 607.0, 5.0, [9, 8, 7]));
+        assert_eq!(said(0.5).1, "0:00");
+        assert_eq!(said(659.9).1, "10:59");
     }
 
     #[test]
@@ -532,7 +670,7 @@ mod gather_tests {
         let item = f.item.expect("the gun in hand");
         assert_eq!(item.rounds.as_deref(), Some("30"));
         assert!(item.count.is_some());
-        assert!(item.fire.is_some() && item.class.is_none(), "the line under the name has no rule yet");
+        assert!(item.fire.is_some() && item.class.is_none(), "the built-in gun names no ammunition");
         assert!(f.teams.iter().all(Option::is_none) && f.controlled.is_none());
     }
 
@@ -658,6 +796,23 @@ mod rule_tests {
         let kit = Facts::gather(&sim, 0, &[0], None, None).kit;
         assert!(kit[1].is_none(), "no secondary: the second slot is empty");
         assert!(crate::hud_modern::kit_look(&kit[1]).art == crate::hud_modern::KitArt::Empty);
+    }
+
+    #[test]
+    fn a_gun_names_its_ammunition_under_it_and_a_grenade_or_a_gadget_does_not() {
+        const GUN: &str = "ST_EQP_TEST\n\"inv.rsb\"\n\"act.rsb\"\n50\n900\n1\t1\t0\t0\n\"compact\"\n\"subgun\"\n\"compact\"\n\"gun.qob\"\n0 -64 10\n\"5.7x28mm(FMJ)\"\n2.0\n2.5\n\"sight\"";
+        let gun = crate::weapon::parse(GUN).unwrap();
+        assert_eq!(gun.ammo.as_deref(), Some("5.7x28mm(FMJ)"));
+        let mut sim = sim();
+        sim.add_player([50.0, 0.0, -350.0]).unwrap();
+        // Any man of the team, as the view is when it is another's
+        for me in [0, 1] {
+            assert_eq!(StripFacts::gather(&sim, me, &[0], None, Some(&gun)).item.unwrap().class.as_deref(), Some("5.7x28mm(FMJ)"));
+        }
+        assert!(sim.select_gadget(0));
+        assert_eq!(StripFacts::gather(&sim, 0, &[0], None, Some(&gun)).item.unwrap().class, None, "a gadget");
+        sim.players[1].equipped_grenade = true;
+        assert_eq!(StripFacts::gather(&sim, 1, &[0], None, Some(&gun)).item.unwrap().class, None, "a grenade");
     }
 
     #[test]

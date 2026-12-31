@@ -45,6 +45,8 @@ pub struct WatchContext<'a> {
     /// The setup has bases for both sides
     pub team_game: bool,
     pub connected: bool,
+    /// He is down with no man left to go on as, which is watched outside rounds too
+    pub left_out: bool,
 }
 
 impl WatchContext<'_> {
@@ -76,7 +78,7 @@ impl WatchContext<'_> {
 }
 
 /// Camera position in MAP space. Yaw and pitch use the same degree convention as `Input::look`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pose {
     pub eye: V3,
     pub yaw: f32,
@@ -112,7 +114,7 @@ impl Watch {
     /// Once a frame
     pub fn update(&mut self, cx: &WatchContext) {
         let dead = cx.sim.players.get(cx.me).filter(|p| p.active && p.respawn_at.is_some());
-        let Some(me) = dead.filter(|_| cx.connected && cx.round.phase != Phase::Open) else {
+        let Some(me) = dead.filter(|_| cx.connected && (cx.round.phase != Phase::Open || cx.left_out)) else {
             self.reset();
             return;
         };
@@ -327,6 +329,18 @@ pub fn look_pose(eye: V3, look: V3, yaw: f32) -> Pose {
     Pose { eye, yaw: (-h[0]).atan2(h[1]).to_degrees(), pitch: v[1].atan2((h[0] * h[0] + h[1] * h[1]).sqrt()).to_degrees() }
 }
 
+/// The pose of a camera at `eye` on its way to `goal`, still looking at `look`: at the point itself, the
+/// level horizon kept, unless the place it goes to is one `look_pose` steadies (the look point nearly
+/// under it), when it is steadied the same way
+pub fn glide_pose(eye: V3, goal: V3, look: V3, yaw: f32) -> Pose {
+    let facing = [-yaw.to_radians().sin(), yaw.to_radians().cos()];
+    if (look[0] - goal[0]) * facing[0] + (look[2] - goal[2]) * facing[1] < LOOK_FOLLOW {
+        return look_pose(eye, look, yaw);
+    }
+    let v = [look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]];
+    Pose { eye, yaw: (-v[0]).atan2(v[2]).to_degrees(), pitch: v[1].atan2((v[0] * v[0] + v[2] * v[2]).sqrt()).to_degrees() }
+}
+
 /// The camera's pose from the head `head`, the heading `yaw` (degrees) and the rise now, `back`
 /// units back; and the rise it is going toward
 pub fn third_person(sim: &Sim, head: V3, yaw: f32, pitch: f32, back: f32, rise: f32) -> (Pose, f32) {
@@ -342,6 +356,8 @@ pub fn third_person(sim: &Sim, head: V3, yaw: f32, pitch: f32, back: f32, rise: 
             None => want,
         }
     };
+    // And kept that far out of whatever is beside it
+    let eye = sim.world.push_out(eye, THIRD_STOP);
     let pose = look_pose(eye, look, yaw);
     let horizontal = |a: V3, b: V3| (a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2);
     let target = ((horizontal(look, want) - horizontal(look, eye)) * THIRD_RISE_SCALE).clamp(0.0, THIRD_RISE_MOST);
@@ -389,13 +405,31 @@ mod tests {
 
     /// Update the watch with what the screen shows, and give back what it was given
     fn at<'a>(watch: &mut Watch, sim: &'a Sim, view: &'a Frame, round: RoundState) -> WatchContext<'a> {
-        let cx = WatchContext { sim, frame: view, me: 0, round, team_game: sim.bases.iter().all(|b| !b.is_empty()), connected: true };
+        let cx = WatchContext { sim, frame: view, me: 0, round, team_game: sim.bases.iter().all(|b| !b.is_empty()), connected: true, left_out: false };
         watch.update(&cx);
         cx
     }
 
     fn kill(sim: &mut Sim, slot: usize) {
         sim.players[slot].respawn_at = Some(99.0);
+    }
+
+    #[test]
+    fn one_with_no_man_left_watches_the_others_outside_rounds_too() {
+        let mut sim = game(false);
+        sim.players[0].respawn_at = Some(f32::INFINITY);
+        let view = frame(&sim, 3.0);
+        let mut w = Watch::default();
+        let mut cx = WatchContext { sim: &sim, frame: &view, me: 0, round: RoundState::default(), team_game: false, connected: true, left_out: false };
+        w.update(&cx);
+        assert!(!w.watching(), "he comes back or goes on");
+        cx.left_out = true;
+        w.update(&cx);
+        let first = w.target().expect("watches one of them");
+        w.next(&cx);
+        assert_ne!(w.target(), Some(first));
+        w.previous(&cx);
+        assert_eq!(w.target(), Some(first));
     }
 
     #[test]
@@ -559,6 +593,8 @@ mod tests {
     fn the_view_through_the_eyes_is_theirs_crouched_and_leaning() {
         let mut sim = game(true);
         sim.players[1].player.crouched = true;
+        // His eyes have sunk all the way
+        sim.players[1].eye_drop = sim.world.params().step_eye(0.0, true, false, 10.0);
         sim.players[1].peek = Some(crate::sim::peek::Peek { right: true, crouched: true, frame: 6.0, returning: false });
         sim.players[1].look = (crate::sim::quantize(30.0), crate::sim::quantize(-10.0));
         let mut w = Watch::default();
@@ -591,11 +627,20 @@ mod tests {
         let level = third_person(&sim, [0.0, 165.0, 0.0], 0.0, 0.0, THIRD_BACK, 0.0).0;
         let up = third_person(&sim, [0.0, 165.0, 0.0], 0.0, 30.0, THIRD_BACK, 0.0).0;
         let down = third_person(&sim, [0.0, 165.0, 0.0], 0.0, -30.0, THIRD_BACK, 0.0).0;
-        // (looking down, the demo room's ceiling stops the camera short, which turns the view less)
+        // (looking down, the demo room's ceiling stops the camera short and it is kept 35 under it, which turns the view less)
         assert!((up.pitch - level.pitch - 30.0).abs() < 0.5 && down.pitch < level.pitch - 20.0, "{level:?} {up:?} {down:?}");
-        assert!(up.eye[1] < level.eye[1] && down.eye[1] > level.eye[1], "{level:?} {up:?} {down:?}");
+        assert!(up.eye[1] < level.eye[1] && down.eye[1] > level.eye[1] - 0.01 && down.eye[2] > level.eye[2], "{level:?} {up:?} {down:?}");
         // The rise moves 5% of the way each frame
         assert!((third_person_rise(0.0, 50.0) - 2.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_third_person_camera_beside_a_wall_is_pushed_35_out_of_it() {
+        let sim = build_sim(&demo_setup()).unwrap();
+        // The head 10 from the side wall, the ray to the camera running along it
+        let wall = sim.world.raycast([0.0, 165.0, 0.0], [1.0, 0.0, 0.0], 5000.0).expect("a side wall");
+        let cam = third_person(&sim, [wall - 10.0, 165.0, 0.0], 0.0, 0.0, THIRD_BACK, 0.0).0;
+        assert!((cam.eye[0] - (wall - THIRD_STOP)).abs() < 0.5, "{:?}, the wall at {wall}", cam.eye);
     }
 
     #[test]

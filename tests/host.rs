@@ -19,6 +19,11 @@ fn args(port: u16, more: &[&str]) -> Vec<String> {
     a
 }
 
+/// A port nothing holds, so that two runs of these tests side by side do not meet on one
+fn any_port() -> u16 {
+    UdpSocket::bind(("0.0.0.0", 0)).unwrap().local_addr().unwrap().port()
+}
+
 /// Whether nothing holds the port any more
 fn free(port: u16) -> bool {
     UdpSocket::bind(("0.0.0.0", port)).is_ok()
@@ -52,7 +57,7 @@ fn join(port: u16, key: u64) -> (Client, UdpLink) {
 
 #[test]
 fn a_hosted_server_starts_and_stopping_it_leaves_nothing_running() {
-    let port = 27991;
+    let port = any_port();
     let server = HostedServer::start(rrsrv(), &args(port, &[]), new_key(), Duration::from_secs(30)).unwrap();
     assert!(!free(port));
     server.stop();
@@ -61,22 +66,23 @@ fn a_hosted_server_starts_and_stopping_it_leaves_nothing_running() {
 
 #[test]
 fn a_port_in_use_is_reported_and_not_joined() {
-    let port = 27992;
-    let _taken = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+    // Kept from the start: a port let go can stay taken for a moment, by a program another test is just starting
+    let taken = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
     let Err(e) = HostedServer::start(rrsrv(), &args(port, &[]), new_key(), Duration::from_secs(30)) else { panic!("it started on a port in use") };
     assert!(format!("{e:#}").contains("cannot listen"), "{e:#}");
 }
 
 #[test]
 fn a_hosted_server_ends_when_no_host_comes() {
-    let port = 27993;
+    let port = any_port();
     let mut server = HostedServer::start(rrsrv(), &args(port, &["--host-wait", "1"]), new_key(), Duration::from_secs(30)).unwrap();
     assert!(wait_for(5.0, || !server.running()), "it is still running with no host");
 }
 
 #[test]
 fn a_hosted_server_ends_when_its_host_leaves() {
-    let port = 27994;
+    let port = any_port();
     let key = new_key();
     let mut server = HostedServer::start(rrsrv(), &args(port, &[]), key, Duration::from_secs(30)).unwrap();
     let (mut client, mut link) = join(port, key);

@@ -79,15 +79,49 @@ pub fn animation_pace(m: Movement, crouched: bool, limp: bool) -> f32 {
     }
 }
 
-/// The original stretches every animation by 5% for each wound, up to 40%
-pub fn wound_slowdown(wounds: u8) -> f32 {
-    1.0 / (1.0 + 0.05 * wounds as f32).min(1.4)
+/// How much longer a man's motions take for what he carries and his wounds, never less than 1: a load
+/// (the sum of his items' weights, by their files) under the middle one takes some of the wounds' part away
+pub fn load_factor(load: u32, wounds: u8) -> f32 {
+    load_factor_tired(load, wounds, false)
 }
 
+/// `load_factor` of a man his campaign has tired, or not: tiredness makes his motions a twentieth longer, in the same
+/// product and above the same floor
+pub fn load_factor_tired(load: u32, wounds: u8, fatigued: bool) -> f32 {
+    let load = load as f32;
+    let k = if load <= 135.0 { -0.25 * (1.0 - (load - 40.0) / 95.0) } else { 0.25 * (1.0 - (240.0 - load) / 105.0) };
+    ((1.0 + k) * (1.0 + 0.05 * wounds as f32) * tiredness(fatigued)).max(1.0)
+}
+
+fn tiredness(fatigued: bool) -> f32 {
+    if fatigued { 1.05 } else { 1.0 }
+}
+
+/// The share of a motion's speed a man keeps, never under 1 / 1.4: the original stretches every animation by
+/// his load's factor and 5% for each wound. None for the load is a game without the rule: the wounds alone.
+pub fn slowdown(load: Option<u32>, wounds: u8) -> f32 {
+    slowdown_tired(load, wounds, false)
+}
+
+/// `slowdown` of a man his campaign has tired, or not, under the same top
+pub fn slowdown_tired(load: Option<u32>, wounds: u8, fatigued: bool) -> f32 {
+    let factor = match load {
+        Some(load) => load_factor_tired(load, wounds, fatigued),
+        None => (1.0 + 0.05 * wounds as f32) * tiredness(fatigued),
+    };
+    1.0 / factor.min(1.4)
+}
+
+/// `loaded_pace` without a load
 pub fn pace(m: Movement, crouched: bool, wounds: u8, leg_wounds: u8) -> f32 {
+    loaded_pace(m, crouched, None, wounds, leg_wounds, false)
+}
+
+/// The speed a man goes at on the ground, with his wounds and, under the rule, his load
+pub fn loaded_pace(m: Movement, crouched: bool, load: Option<u32>, wounds: u8, leg_wounds: u8, fatigued: bool) -> f32 {
     let base = if crouched { crouched_speed(m) } else { ground_speed(m) };
     let speed = if leg_wounds > 0 { limp_speed(m, crouched).min(base) } else { base };
-    speed * wound_slowdown(wounds)
+    speed * slowdown_tired(load, wounds, fatigued)
 }
 
 /// The whole steps a pad's left stick push is told in: 1 for the lightest push that moves, this
@@ -268,7 +302,7 @@ mod tests {
         if !std::path::Path::new("data/motion").exists() { return; }
         let speed = |name: &str, side: bool| {
             let v = crate::motion::read(std::path::Path::new(&format!("data/motion/{name}.DAM"))).unwrap().velocity;
-            (if side { v[0] } else { v[2] }).abs() * crate::motion::MOTION_FPS
+            (if side { v[0] } else { v[2] }).abs() * crate::motion::OLD_MOTION_FPS
         };
         let near = |what: &str, got: f32, want: f32| assert!((got - want).abs() <= 1.0, "{what}: {got} for {want}");
         for (m, name, side) in [
@@ -334,5 +368,24 @@ mod tests {
                 assert!(frames.windows(2).all(|w| w[1] >= w[0]), "{frames:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_load_slows_by_the_files_weights() {
+        // Loads of 90, 230 and 320: no slower, 82 % of the speed, and never under 71 %
+        assert_eq!(load_factor(90, 0), 1.0);
+        // A tired man's twentieth is in the same product, with its floor and its top
+        assert!((load_factor_tired(230, 0, true) - 1.226 * 1.05).abs() < 0.001);
+        assert_eq!(load_factor_tired(0, 0, true), 1.0, "a light load takes the twentieth up");
+        assert_eq!(slowdown_tired(Some(320), 0, true), 1.0 / 1.4);
+        assert!((slowdown_tired(None, 0, true) - 1.0 / 1.05).abs() < 0.001);
+        assert!((load_factor(230, 0) - 1.226).abs() < 0.001, "{}", load_factor(230, 0));
+        assert!((load_factor(320, 0) - 1.44).abs() < 0.001, "{}", load_factor(320, 0));
+        assert_eq!(slowdown(Some(320), 0), 1.0 / 1.4);
+        assert!((load_factor(230, 2) - 1.226 * 1.1).abs() < 0.001);
+        // A light load takes nothing off a wound's slowing below none at all
+        assert_eq!(load_factor(0, 1), 1.0);
+        // Without the load, the wounds alone, as before
+        assert_eq!((slowdown(None, 0), slowdown(None, 2), slowdown(None, 40)), (1.0, 1.0 / 1.1, 1.0 / 1.4));
     }
 }

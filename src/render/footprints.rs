@@ -31,7 +31,7 @@ impl FootprintArt {
 
 /// Lets the prints fade, and lays the ones the frame's steps leave: `feet` are the men posed this
 /// frame (every one of them leaves prints: operatives, terrorists, hostages, the man watched)
-pub fn track(prints: &mut Prints, feet: &mut Vec<FootSample>, sim: &sim::Sim, level: &map::Map, footsteps: &mut Footsteps, dt: f32) {
+pub fn track(prints: &mut Prints, feet: &mut Vec<FootSample>, sim: &sim::Sim, level: &dyn rogue_reborn::level::Level, footsteps: &mut Footsteps, dt: f32) {
     prints.update(dt);
     for s in feet.drain(..) {
         for (foot, i) in [(Foot::Left, 0), (Foot::Right, 1)] {

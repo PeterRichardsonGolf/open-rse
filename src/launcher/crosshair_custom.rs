@@ -3,8 +3,11 @@
 //! opacity, kept as a name and a share code. All of it is the launcher's own design; values are kept in half units of
 //! the reticle list (its 640x480 picture units).
 
-/// The share code's version this launcher writes
-pub const VERSION: u8 = 1;
+/// The newest share code this launcher reads. One is written as the oldest version that can hold it, so launchers before
+/// it read it too: 2 only for moving lines with an outline
+pub const VERSION: u8 = 2;
+/// The outline field's bit for the moving lines' outline (from version 2); under it, the outline's pixels
+const MOVING_OUTLINE: u32 = 4;
 
 /// How many crosshairs are kept
 pub const SLOTS: usize = 6;
@@ -54,6 +57,8 @@ pub struct Model {
     pub frame_thickness: u8,
     pub outline: bool,
     pub outline_px: u8,
+    /// The outline round the moving lines too, `outline_px` wide
+    pub moving_outline: bool,
     pub colour: [u8; 3],
     pub opacity: u8,
     pub own_size: bool,
@@ -78,6 +83,7 @@ impl Default for Model {
             frame_thickness: 2,
             outline: true,
             outline_px: 1,
+            moving_outline: false,
             colour: [255, 255, 255],
             opacity: MOST_OPACITY,
             own_size: true,
@@ -141,7 +147,7 @@ fn pack(fields: &[(u32, u32)]) -> u128 {
     fields.iter().fold(0u128, |acc, &(v, n)| (acc << n) | (v as u128 & ((1u128 << n) - 1)))
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         crc ^= b as u32;
@@ -167,7 +173,7 @@ fn fields(m: &Model, version: u8) -> Vec<(u32, u32)> {
     f.extend(lines_fields(&m.inner));
     f.extend(lines_fields(&m.moving));
     f.extend([(m.frame as u32, 2), (m.frame_size as u32, 6), (m.frame_thickness as u32, 4)]);
-    f.extend([(m.outline as u32, 1), (m.outline_px as u32, 3)]);
+    f.extend([(m.outline as u32, 1), (m.outline_px as u32 | if m.moving_outline { MOVING_OUTLINE } else { 0 }, 3)]);
     f.push((u32::from_be_bytes([0, m.colour[0], m.colour[1], m.colour[2]]), 24));
     f.extend([(m.opacity as u32, 4), (m.own_size as u32, 1)]);
     f
@@ -183,7 +189,8 @@ fn write_code(packed: u128, version: u8) -> String {
 
 /// The share code of a crosshair
 pub fn encode(m: &Model) -> String {
-    write_code(pack(&fields(&m.clamp(), VERSION)), VERSION)
+    let version = if m.moving_outline { 2 } else { 1 };
+    write_code(pack(&fields(&m.clamp(), version)), version)
 }
 
 /// The crosshair of a share code (any case, with or without its dashes and spaces; I and L read as 1, O as 0), its values
@@ -234,11 +241,13 @@ pub fn decode(code: &str) -> Result<Model, CodeError> {
     let moving = lines(&mut take);
     let frame = [Frame::None, Frame::Ring, Frame::Square].get(take(2) as usize).copied().unwrap_or(Frame::Square);
     let (frame_size, frame_thickness) = (take(6) as u8, take(4) as u8);
-    let (outline, outline_px) = (take(1) == 1, take(3) as u8);
+    let (outline, px) = (take(1) == 1, take(3));
+    let moving_outline = version >= 2 && px & MOVING_OUTLINE != 0;
+    let outline_px = if version >= 2 { px & (MOVING_OUTLINE - 1) } else { px } as u8;
     let c = take(24);
     let colour = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
     let (opacity, own_size) = (take(4) as u8, take(1) == 1);
-    Ok(Model { centre, centre_size, inner, moving, frame, frame_size, frame_thickness, outline, outline_px, colour, opacity, own_size }.clamp())
+    Ok(Model { centre, centre_size, inner, moving, frame, frame_size, frame_thickness, outline, outline_px, moving_outline, colour, opacity, own_size }.clamp())
 }
 
 /// A kept crosshair: its name and its share code
@@ -250,14 +259,23 @@ pub struct Slot {
 
 /// The kept crosshairs of the file's text: lines `NAME|code` whose code checks out, the first `SLOTS`
 pub fn read_slots(text: &str) -> Vec<Slot> {
-    text.lines()
-        .filter_map(|l| {
-            let (name, code) = l.split_once('|')?;
-            let name = clean_name(name);
-            Some(Slot { name, model: decode(code).ok()? })
-        })
-        .take(SLOTS)
-        .collect()
+    text.lines().filter_map(slot_of).take(SLOTS).collect()
+}
+
+fn slot_of(line: &str) -> Option<Slot> {
+    let (name, code) = line.split_once('|')?;
+    Some(Slot { name: clean_name(name), model: decode(code).ok()? })
+}
+
+/// The lines of the file's text that `read_slots` does not give (a newer launcher's crosshair, one past the first
+/// `SLOTS`), as they are
+pub fn unread_slots(text: &str) -> String {
+    let mut read = 0;
+    crate::launcher::keep_file::others(text, |line| {
+        let ours = read < SLOTS && slot_of(line).is_some();
+        read += usize::from(ours);
+        ours
+    })
 }
 
 /// The file's text of the kept crosshairs
@@ -285,6 +303,9 @@ pub struct Parts {
     pub inner: Vec<Group>,
     pub reach: f32,
 }
+
+/// Which way each of `Parts::inner`'s lines is from the middle, y down: right, left, down, up
+pub const INNER_WAYS: [[f32; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
 
 /// Sides of the circles' polygons
 const ROUND: usize = 32;
@@ -371,6 +392,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_moving_outline_needs_the_newer_code() {
+        let m = lime_dot();
+        assert!(encode(&m).starts_with("X1-"), "an older launcher reads it");
+        // Codes players have shared: the whole 3-bit field was the outline's pixels
+        let mut f = fields(&m, 1);
+        f[17] = (7, 3);
+        let old = decode(&write_code(pack(&f), 1)).unwrap();
+        assert_eq!((old.outline_px, old.moving_outline), (MOST_OUTLINE, false));
+        for px in 1..=MOST_OUTLINE {
+            let lined = Model { moving_outline: true, outline_px: px, moving: Lines { gap: 9, ..m.moving }, ..m };
+            assert!(encode(&lined).starts_with("X2-"));
+            assert_eq!(decode(&encode(&lined)), Ok(lined));
+        }
+    }
+
+    #[test]
     fn a_changed_character_fails() {
         let code = encode(&lime_dot());
         for at in [3, 10, code.len() - 1] {
@@ -386,9 +423,7 @@ mod tests {
 
     #[test]
     fn a_newer_code_says_so() {
-        let mut f = fields(&lime_dot(), 2);
-        f[0] = (2, 4);
-        let code = write_code(pack(&f), 2);
+        let code = write_code(pack(&fields(&lime_dot(), VERSION + 1)), VERSION + 1);
         assert_eq!(decode(&code), Err(CodeError::Newer));
         assert_eq!(CodeError::Newer.words(), "Made by a newer launcher.");
     }
@@ -400,10 +435,10 @@ mod tests {
         assert_eq!((c.inner.length, c.inner.thickness, c.inner.gap, c.inner.opacity), (MOST_SIZE, 1, MOST_SIZE, MOST_OPACITY));
         assert_eq!((c.frame_thickness, c.outline_px, c.centre_size, c.opacity), (1, MOST_OUTLINE, MOST_SIZE, MOST_OPACITY));
         // A code whose fields are outside the ranges reads back inside them
-        let mut f = fields(&lime_dot(), VERSION);
+        let mut f = fields(&lime_dot(), 1);
         f[5] = (0, 4); // the inner lines' thickness
         f[17] = (0, 3); // the outline's pixels
-        let m = decode(&write_code(pack(&f), VERSION)).unwrap();
+        let m = decode(&write_code(pack(&f), 1)).unwrap();
         assert_eq!((m.inner.thickness, m.outline_px), (1, 1));
         // Encoding clamps too
         assert_eq!(decode(&encode(&wild)), Ok(c));

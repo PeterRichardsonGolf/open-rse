@@ -1,8 +1,10 @@
 use rogue_reborn::concussion::Concussion;
+use rogue_reborn::flash::Sight;
 use rogue_reborn::{sim, sound};
 use rogue_reborn::net::animation::{Animators, Doing};
 use rogue_reborn::cam3p;
-use rogue_reborn::net::watch::{THIRD_BACK, third_person, third_person_rise};
+use rogue_reborn::follow_cam::Glide;
+use rogue_reborn::net::watch::{THIRD_BACK, glide_pose, third_person, third_person_want};
 use rogue_reborn::net::client::{Frame, Status};
 use rogue_reborn::net::watch::{Pose, Watch, WatchContext, WatchMode};
 use rogue_reborn::sim::movement::Movement;
@@ -30,19 +32,13 @@ pub struct PlayerView {
     // A blast leaves the player shaken (the view), dazzled (a white veil) and deafened (muffled sound)
     pub shake: f32,
     pub veil: f32,
-    // ...and a flashbang looked at darkens the view for `flash` seconds, which began `flash_age` ago
-    pub flash: f32,
-    pub flash_age: f32,
-    // ...and a flash not looked at only washes the view for a moment: seconds since
-    pub wash_age: f32,
-    // ...and where a flash looked at went off, yet to be placed on the screen, then the afterimage
-    // it leaves (see flash.rs)
-    pub flash_blast: Option<[f32; 3]>,
-    // ...and the whole view white for this many seconds more, after any flash (see flash.rs)
-    pub white_left: f32,
-    // How far night vision has faded in (0 to 1, see `gadget::night_fade_step`)
+    // How far night vision has faded in (0 to 1, see `flash::Sight`)
     pub night_fade: f32,
-    pub afterimage: Option<rogue_reborn::flash::Afterimage>,
+    // What each man's eyes and ears are going through after a flashbang (see flash.rs), by slot, the
+    // man the view is on, and the view's own lens, for placing another man's afterimage
+    pub sights: std::collections::BTreeMap<usize, Sight>,
+    pub viewed: usize,
+    pub lens: (f32, f32),
     pub deaf: f32,
     // ...and what they hear is dull: how much, and seconds since it began (see `sound::stunned_after`)
     pub stun: (f32, f32),
@@ -68,6 +64,13 @@ pub struct PlayerView {
     pub camera_room: Option<usize>,
     // The .sht area the viewed man is followed in, with where his feet were (`Sht::follow_area`)
     pub view_area: Option<((usize, usize), [f32; 3])>,
+    // The head of the man the view is on, who is down, and whether his fall is over: set each frame, for the rooms drawn
+    pub fallen_head: Option<([f32; 3], bool)>,
+    /// While another man is watched: where his feet are, none for a camera that flies free
+    watched: Option<Option<[f32; 3]>>,
+    /// The room that view was drawn from, and the last log line's fall of it: whose, since when, whether over
+    pub fallen_room: Option<u32>,
+    pub fall_logged: Option<(usize, u32, bool)>,
     // How far the player has come to aiming, 0 to 1 (see fov.rs): +walk held brings it up
     pub aim: f32,
     // Under modern handling the transition that moves `aim` (it ends with the optic's move: `fov::AimMotion`)
@@ -75,9 +78,45 @@ pub struct PlayerView {
     // The view watches a man (the observer view): set each frame, read by the mouse and the camera
     pub watching: bool,
     pub watch_eye: Option<(Option<usize>, f32)>,
+    // The third-person camera of the last frame drawn and its room, for the ears
+    behind: Option<(Camera, Option<usize>)>,
 }
 
+// Further than the eye goes in a few ticks: it has jumped, as when a man crouched still sets off
+const EYE_JUMP: f32 = 10.0;
+
 impl PlayerView {
+    /// Whether the view watches a man it does not control: the observer key's watching, or a fallen player's on a server
+    pub fn watches(&self) -> bool {
+        self.watching || self.watch.watching()
+    }
+
+    /// Where the sounds are heard from: the camera that draws the view
+    pub fn ears(&self) -> &Camera {
+        self.behind.as_ref().map_or(&self.camera, |(camera, _)| camera)
+    }
+
+    /// The room heard from at `at` (map space): none outside every room. Watching, the room of the man
+    /// watched, or for a camera that flies free the room `at` is in; else the man's own, or the camera's
+    /// behind him
+    pub fn heard_room(&self, sim: &rogue_reborn::sim::Sim, me: usize, at: [f32; 3]) -> Option<usize> {
+        let rooms = sim.level.rooms();
+        let there = rooms.locate(at, None)?;
+        let Some(watched) = self.watched else { return self.ears_room(sim.players[me].current_room) };
+        let number = watched.and_then(|feet| sim.view_room(feet, at, &[]));
+        number.and_then(|n| (0..rooms.rooms.len()).find(|&i| sim.visibility.number_of(i) == Some(n))).or(Some(there))
+    }
+
+    /// The room heard from: `own`, the man's, unless the camera is behind him in another
+    pub fn ears_room(&self, own: Option<usize>) -> Option<usize> {
+        self.behind.as_ref().and_then(|(_, room)| *room).or(own)
+    }
+
+    /// The camera the frame was drawn from and its room, where that is not the man's eyes
+    pub fn set_ears(&mut self, behind: Option<(Camera, Option<usize>)>) {
+        self.behind = behind;
+    }
+
     pub fn new(camera: Camera, eye_height: f32, feet: [f32; 3]) -> PlayerView {
         PlayerView {
             camera,
@@ -91,13 +130,10 @@ impl PlayerView {
             was_free: false,
             shake: 0.0,
             veil: 0.0,
-            flash: 0.0,
-            flash_age: 0.0,
-            wash_age: f32::MAX,
-            flash_blast: None,
-            white_left: 0.0,
             night_fade: 0.0,
-            afterimage: None,
+            sights: Default::default(),
+            viewed: 0,
+            lens: (1.0, 1.0),
             deaf: 0.0,
             stun: (0.0, f32::MAX),
             concussion: Concussion::default(),
@@ -113,10 +149,15 @@ impl PlayerView {
             camera_on: None,
             camera_room: None,
             view_area: None,
+            fallen_head: None,
+            fallen_room: None,
+            fall_logged: None,
             aim: 0.0,
             aim_motion: Default::default(),
             watching: false,
             watch_eye: None,
+            behind: None,
+            watched: None,
         }
     }
 }
@@ -141,14 +182,23 @@ impl PlayerView {
     }
 }
 
+impl PlayerView {
+    // The view of a man who is down, `held` the aim he was hit with: out of his eyes it stands a little over the head and
+    // turns with it; behind him it is centred on the head and keeps the aim
+    pub fn look_from_fallen(&mut self, head: &crate::render::characters::FallenHead, held: (f32, f32), behind: bool) {
+        use rogue_reborn::death_view::{EYE_OVER_HEAD, fallen_look};
+        let up = if behind { 0.0 } else { EYE_OVER_HEAD };
+        self.camera.position = [head.at[0], head.at[1] + up, -head.at[2]];
+        (self.camera.yaw, self.camera.pitch) = if behind { held } else { fallen_look(held, head.yaw, head.turn, head.standing) };
+    }
+}
+
 // What the view reads besides the structs: the game, the player's slot and the frame's time
 pub struct ViewPass<'a> {
     pub sim: &'a sim::Sim,
     pub me: usize,
     pub game_time: f32,
     pub step_dt: f32,
-    pub eye_height: f32,
-    pub crouch_eye_height: f32,
     pub team_game: bool,
 }
 
@@ -168,17 +218,33 @@ impl PlayerView {
         }
     }
 
+    // The eye goes to `target` as the frame's `dt` allows: with the original's heights at the speed they rise and sink at,
+    // so that it moves each frame and not each tick, and at once over a jump; else it glides there
+    fn move_eye(&mut self, target: f32, heights: bool, dt: f32) {
+        let left = target - self.eye_now;
+        if !heights {
+            self.eye_now += left * (1.0 - (-dt * 15.0).exp());
+        } else if left.abs() > EYE_JUMP {
+            self.eye_now = target;
+        } else {
+            let step = rogue_reborn::collision::EYE_SPEED * dt;
+            self.eye_now += left.clamp(-step, step);
+        }
+    }
+
     // Puts the camera at the player's eyes and returns where the player's feet are drawn
     pub fn eyes(&mut self, pass: &ViewPass, toggles: &Toggles, timing: &Timing) -> [f32; 3] {
-        let ViewPass { sim, me, step_dt, eye_height, crouch_eye_height, .. } = *pass;
+        let ViewPass { sim, me, step_dt, .. } = *pass;
         // The view is at the player's eyes, between where they were a tick ago and now
         if toggles.first_person {
             let alpha = if timing.fixed_step { 1.0 } else { (timing.tick_budget / sim::TICK).clamp(0.0, 1.0) };
             let (a, b) = (self.prev_feet, sim.players[me].player.pos);
             let feet = [a[0] * (1.0 - alpha) + b[0] * alpha, a[1] * (1.0 - alpha) + b[1] * alpha, a[2] * (1.0 - alpha) + b[2] * alpha];
-            let eye_target = if sim.players[me].player.crouched { crouch_eye_height } else { eye_height };
+            let man = &sim.players[me];
+            let params = sim.world.params();
+            let eye_target = params.eye_of(man.player.crouched, man.eye_drop);
             self.settle_eye(me, eye_target);
-            self.eye_now += (eye_target - self.eye_now) * (1.0 - (-step_dt * 15.0).exp());
+            self.move_eye(eye_target, params.eye_heights, step_dt);
             let peek = sim.peek_offset(me);
             self.camera.position = [feet[0] + peek[0], feet[1] + self.eye_now + peek[1], -(feet[2] + peek[2])];
             feet
@@ -190,9 +256,12 @@ impl PlayerView {
     // Dead on a server the view sinks and turns, and in a round it is a teammate's
     pub fn dead_and_watching(&mut self, pass: &ViewPass, session: &Session, toggles: &Toggles, frame: &Option<Frame>) -> Watched {
         let ViewPass { sim, me, game_time, step_dt, team_game, .. } = *pass;
-        // Dead on a server: the view sinks to the floor and turns to whoever did it, and is given
-        // back the way it was when the player comes back
+        // Dead on a server: the view goes down with the head of his body (`look_from_fallen`), or by the older rules sinks to
+        // the floor and turns to whoever did it, and is given back the way it was when the player comes back
         match session.net.as_ref().and_then(|_| sim.players[me].respawn_at) {
+            Some(_) if toggles.first_person && sim.rainbow_deaths => {
+                (self.camera.yaw, self.camera.pitch) = *self.alive_look.get_or_insert((self.camera.yaw, self.camera.pitch));
+            }
             Some(until) if toggles.first_person => {
                 let (yaw0, pitch0) = *self.alive_look.get_or_insert((self.camera.yaw, self.camera.pitch));
                 let fall = ((game_time - (until - sim::RESPAWN_SECONDS)) / 0.6).clamp(0.0, 1.0);
@@ -212,8 +281,8 @@ impl PlayerView {
             }
             Some(_) => {}
             None => {
-                if let Some((yaw, pitch)) = self.alive_look.take() {
-                    (self.camera.yaw, self.camera.pitch) = (yaw, pitch);
+                if let Some(look) = self.alive_look.take() {
+                    (self.camera.yaw, self.camera.pitch) = look_when_back(sim, me, look);
                 }
                 self.killed_by = None;
             }
@@ -222,7 +291,7 @@ impl PlayerView {
         // Dead in a round, the view is a teammate's (see net::watch)
         let watch_pose = match (&session.net, frame) {
             (Some((client, _)), Some(f)) => {
-                let cx = WatchContext { sim: sim, frame: f, me, round: client.round, team_game, connected: client.status == Status::Connected };
+                let cx = WatchContext { sim: sim, frame: f, me, round: client.round, team_game, connected: client.status == Status::Connected, left_out: client.team.as_ref().is_some_and(|t| t.left_out) };
                 self.watch.update(&cx);
                 if std::mem::take(&mut self.watch_next) {
                     self.watch.next(&cx);
@@ -252,6 +321,7 @@ impl PlayerView {
             }
             None => self.watch_eye = None,
         }
+        self.watched = watch_pose.map(|_| self.watch.standing().map(|s| s.1));
         let watched_body = self.watch.target().filter(|_| watch_pose.is_some() && self.watch.mode == WatchMode::Eyes);
         // Dead, the view is drawn from the rooms of whoever the camera is on, the one watched (or
         // last watched, while their view is held) or the player's own body, where they stand
@@ -267,86 +337,54 @@ impl PlayerView {
         self.veil
     }
 
-    /// How dark the view is after a flashbang looked at (0 to 1)
-    pub fn flash_dark(&self) -> f32 {
-        rogue_reborn::flash::dark(self.flash, self.flash_age)
+    /// What the man the view is on sees and hears after a flashbang
+    pub fn sight(&self) -> Option<&Sight> {
+        self.sights.get(&self.viewed)
     }
 
-    /// Whether a flash has the view all white now
-    pub fn flash_white(&self) -> bool {
-        self.white_left > 0.0
+    pub fn sight_mut(&mut self, slot: usize) -> &mut Sight {
+        self.sights.entry(slot).or_default()
     }
 
-    /// How white the view is from a flashbang that was not looked at (0 to 1)
-    pub fn flash_wash(&self) -> f32 {
-        rogue_reborn::flash::wash(self.wash_age)
-    }
-
-    /// A flashbang goes off in the player's face: `whiteout` seconds of dark if it was looked at
-    /// with nothing in between (0 if not), where it was, and whether it went off in sight. As in the
-    /// original, only a flash looked at with nothing in the way leaves an afterimage. Ours (the setting
-    /// `flash_wash`): the dark of one looked at, and the short wash of one in sight but not looked
-    /// at; one out of sight (behind a wall, in another room) leaves the view alone. Whatever is
-    /// already running is kept if it lasts longer: a weak or second flash does not start the old
-    /// one over.
-    pub fn flashed(&mut self, seconds: f32, whiteout: f32, point: [f32; 3], in_sight: bool) {
-        // Any flash that blinds the player whites the whole view out first, as the original's does;
-        // one that gave only the afterimage (`seconds` none) does not
+    /// A flashbang goes off before the man at `slot`: `seconds` of daze if a level reached him (0 if
+    /// none), `whiteout` if it was looked at with nothing in between (0 if not), where it was, and
+    /// whether it went off in sight. A level whites his view and rings his ears for `ringing`
+    /// seconds. One looked at leaves an afterimage, which shows when a white ends. An addition (the
+    /// setting `flash_wash`): the short wash of one in sight but not looked at.
+    pub fn flashed(&mut self, slot: usize, seconds: f32, whiteout: f32, point: [f32; 3], in_sight: bool, ringing: f32) {
+        let sight = self.sight_mut(slot);
         if seconds > 0.0 {
-            self.white_left = rogue_reborn::flash::WHITE_SECONDS;
+            sight.hit(ringing);
         }
         if whiteout > 0.0 {
-            // Seen: the dark belongs to whichever flash ends later
-            if whiteout > (self.flash - self.flash_age).max(0.0) {
-                self.flash = whiteout;
-                self.flash_age = 0.0;
-            }
-            // ...and it leaves its afterimage
-            self.flash_blast = Some(point);
+            sight.blast = Some(point);
         } else if in_sight {
-            // Not looked at: a short wash, which ends later than any wash it finds running
-            self.wash_age = 0.0;
+            sight.washed();
         }
     }
 
-    /// Puts a blast waiting to be placed on the screen there, as the view the world is drawn from
-    /// looks now (the camera: eased eye height and peeking included); one that would be gone
-    /// before the afterimage already on the screen is left alone.
-    pub fn place_flash(&mut self, half_tan_y: f32, aspect: f32) {
+    /// Puts each blast waiting to be placed on its man's screen there: for the man the view is on,
+    /// as the view the world is drawn from looks now (the camera: eased eye height and peeking
+    /// included); for another, from his own eyes and look (`eyes`)
+    pub fn place_flash(&mut self, half_tan_y: f32, aspect: f32, eyes: &dyn Fn(usize) -> ([f32; 3], f32, f32)) {
         use rogue_reborn::flash::Afterimage;
-        if let Some(blast) = self.flash_blast.take() {
-            let eye = [self.camera.position[0], self.camera.position[1], -self.camera.position[2]];
-            let view = rogue_reborn::hud_layout::view_vector(eye, self.camera.yaw, self.camera.pitch, blast);
-            // One that cannot be placed on the screen leaves the afterimage already there alone
-            let kept = self.afterimage.map_or(0.0, |a| a.delay.max(0.0) + a.seconds - a.age);
-            if let Some(a) = Afterimage::project(view, half_tan_y, aspect).filter(|a| a.delay + a.seconds >= kept) {
-                self.afterimage = Some(a);
+        self.lens = (half_tan_y, aspect);
+        let own = ([self.camera.position[0], self.camera.position[1], -self.camera.position[2]], self.camera.yaw, self.camera.pitch);
+        let viewed = self.viewed;
+        for (&slot, sight) in self.sights.iter_mut() {
+            let Some(blast) = sight.blast.take() else { continue };
+            let (eye, yaw, pitch) = if slot == viewed { own } else { eyes(slot) };
+            let view = rogue_reborn::hud_layout::view_vector(eye, yaw, pitch, blast);
+            // One that cannot be placed on the screen leaves the one already waiting alone
+            if let Some(a) = Afterimage::project(view, half_tan_y, aspect) {
+                sight.pending = Some(a);
             }
         }
     }
 
-    /// Forgets what a flashbang left on the view (the player died, or is watching another's)
-    pub fn clear_flash(&mut self) {
-        self.flash = 0.0;
-        self.wash_age = f32::MAX;
-        self.flash_blast = None;
-        self.white_left = 0.0;
-        self.afterimage = None;
-    }
-
-    /// A flashbang's marks on the view go on `step_dt` seconds
+    /// Flashbangs' marks on the men's eyes and ears go on `step_dt` seconds
     pub fn fade_flash(&mut self, step_dt: f32) {
-        self.white_left = (self.white_left - step_dt).max(0.0);
-        self.flash_age += step_dt;
-        if self.flash_age >= self.flash {
-            self.flash = 0.0;
-        }
-        self.wash_age += step_dt;
-        if let Some(a) = self.afterimage.as_mut() {
-            if !a.update(step_dt) {
-                self.afterimage = None;
-            }
-        }
+        self.sights.values_mut().for_each(|s| s.update(step_dt));
     }
 
     pub fn fade_blast(&mut self, audio: &mut Audio, step_dt: f32) {
@@ -354,9 +392,11 @@ impl PlayerView {
         self.shake = (self.shake - 9.0 * step_dt).max(0.0);
         self.veil = (self.veil - 5.0 * step_dt).max(0.0);
         self.fade_flash(step_dt);
+        let ringing = self.sight().map_or(0.0, Sight::ringing);
         self.deaf = (self.deaf - 0.2 * step_dt).max(0.0);
         self.concussion.update(step_dt);
         if let Some(snd) = audio.sound.as_mut() {
+            snd.ringing_at(ringing);
             snd.master = audio.master_volume * (1.0 - 0.5 * self.deaf.min(1.0));
             self.stun.1 += step_dt;
             snd.set_muffle(sound::stunned_after(self.stun.0, self.stun.1));
@@ -364,29 +404,67 @@ impl PlayerView {
     }
 }
 
+/// Whether the view is the player's man's own, so that what holds his look holds the camera: not in free flight, not
+/// with the map open, not while another man is watched
+pub fn view_is_his_own(toggles: &Toggles, watching: bool) -> bool {
+    toggles.first_person && !watching && !toggles.map.is_open()
+}
+
 /// Where the third-person view puts the camera: the original's (`watch::third_person`) from the
-/// eyes and heading, 200 back and 100 up plus its rise, stopped 35 short of the level; turned
-/// round the man by the orbit setting. `advance`: this is the frame's own call, which moves the
-/// rise on a frame (the original moves it per frame); other calls in the frame read it.
-pub fn third_person_pose(sim: &sim::Sim, camera: &Camera, toggles: &Toggles, view_dist: Option<f32>, advance: bool) -> Pose {
+/// eyes and heading, 200 back and 100 up plus its rise, stopped 35 short of the level and kept out of it,
+/// glided to (`follow_cam`); turned round the man by the orbit setting. `advance`, the man's slot and the
+/// frame's time, is the frame's own call, which moves the glide; other calls in the frame read where it got.
+pub fn third_person_pose(sim: &sim::Sim, camera: &Camera, toggles: &Toggles, view_dist: Option<f32>, advance: Option<(usize, f32)>) -> Pose {
+    if toggles.fixed_view() {
+        return FIXED.with_borrow(|(_, pose)| *pose);
+    }
     let eye = [camera.position[0], camera.position[1], -camera.position[2]];
     if toggles.cam3p_active {
         let frame = CAM3P.with(|f| f.get());
         let orbit = if frame.watching { toggles.orbit } else { (0.0, 0.0) };
         return cam3p::place(sim, eye, camera.yaw, camera.pitch, orbit, &cam3p_params(toggles), &frame.state, frame.aim).0;
     }
-    let rise = THIRD_RISE.with(|r| r.get());
-    let (mut pose, target) = third_person(sim, eye, camera.yaw + toggles.orbit.0, camera.pitch, view_dist.unwrap_or(THIRD_BACK), rise);
+    let (yaw, back) = (camera.yaw + toggles.orbit.0, view_dist.unwrap_or(THIRD_BACK));
+    let place = |rise: f32| {
+        let (pose, target) = third_person(sim, eye, yaw, camera.pitch, back, rise);
+        (pose.eye, target)
+    };
+    let mut pose = GLIDE.with_borrow_mut(|glide| {
+        let drawn = advance.map(|(slot, dt)| glide.frame(sim, slot, eye, toggles.camera_follow == "close", dt, &place));
+        let (goal, _) = place(glide.rise);
+        let at = drawn.or(glide.drawn()).unwrap_or(goal);
+        glide_pose(at, goal, third_person_want(eye, yaw, camera.pitch, back, glide.rise).1, yaw)
+    });
     pose.pitch = (pose.pitch + toggles.orbit.1).clamp(-89.0, 89.0);
-    if advance {
-        THIRD_RISE.with(|r| r.set(third_person_rise(rise, target)));
-    }
     pose
 }
 
+/// One frame of a replay's fixed camera for the man `slot`: where it stands and how wide its view is, for the
+/// frame's draws. Called once a frame, chosen or not.
+pub fn fixed_step(sim: &sim::Sim, camera: &Camera, toggles: &mut Toggles, slot: usize) {
+    FIXED.with_borrow_mut(|(fixed, pose)| {
+        if !toggles.fixed_view() {
+            fixed.leave();
+            return;
+        }
+        let head = [camera.position[0], camera.position[1], -camera.position[2]];
+        let ahead = sim::movement::forward(camera.yaw, camera.pitch);
+        let look = [ahead[0], ahead[1], -ahead[2]];
+        (*pose, toggles.fixed_width) = fixed.frame(sim, slot, head, look, sim.time);
+    });
+}
+
+/// A frame drawn from the man's eyes: the third-person camera starts from his head next time
+pub fn third_person_rest(sim: &sim::Sim, camera: &Camera, slot: usize, dt: f32) {
+    let head = [camera.position[0], camera.position[1], -camera.position[2]];
+    GLIDE.with_borrow_mut(|glide| glide.rest(sim, slot, head, dt));
+}
+
 thread_local! {
-    /// The third-person camera's rise now (see `third_person_pose`)
-    static THIRD_RISE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// A replay's fixed camera, and where it was last drawn from
+    static FIXED: std::cell::RefCell<(rogue_reborn::fixed_cam::Fixed, Pose)> = std::cell::RefCell::new(Default::default());
+    /// The third-person camera's glide (see `third_person_pose`)
+    static GLIDE: std::cell::RefCell<Glide> = std::cell::RefCell::new(Glide::default());
     /// The over-the-shoulder camera's own state (see `cam3p_step`)
     static CAM3P: std::cell::Cell<Cam3pFrame> = const { std::cell::Cell::new(Cam3pFrame { state: cam3p::State::new(), aim: 0.0, watching: false }) };
 }
@@ -448,9 +526,24 @@ pub fn watched_aim_shift(sim: &sim::Sim, camera: &Camera, toggles: &Toggles, vie
     let dir = [ahead[0], ahead[1], -ahead[2]];
     let far = sim.world.raycast(eye, dir, AIM_REACH).unwrap_or(AIM_REACH);
     let point = [eye[0] + dir[0] * far, eye[1] + dir[1] * far, eye[2] + dir[2] * far];
-    let seen = third_person_pose(sim, camera, toggles, view_dist, false);
+    let seen = third_person_pose(sim, camera, toggles, view_dist, None);
+    shift(seen.eye, seen.yaw, seen.pitch, point, view, fov)
+}
+
+/// The same for `point`, the one AUTO-TARGETING's aim is at: seen from the man's own eyes, or from the camera behind him
+pub fn point_shift(sim: &sim::Sim, camera: &Camera, toggles: &Toggles, view_dist: Option<f32>, point: [f32; 3], view: [i32; 4], fov: f32) -> Option<[f32; 2]> {
+    if toggles.behind() {
+        let seen = third_person_pose(sim, camera, toggles, view_dist, None);
+        shift(seen.eye, seen.yaw, seen.pitch, point, view, fov)
+    } else {
+        shift([camera.position[0], camera.position[1], -camera.position[2]], camera.yaw, camera.pitch, point, view, fov)
+    }
+}
+
+/// How far `point` is from the middle of the 3D view `view` seen from `eye`, in pixels right and up; None behind it
+fn shift(eye: [f32; 3], yaw: f32, pitch: f32, point: [f32; 3], view: [i32; 4], fov: f32) -> Option<[f32; 2]> {
     let (half_tan, aspect) = rogue_reborn::viewport::projection(view, fov);
-    let ndc = rogue_reborn::hud_layout::project(seen.eye, seen.yaw, seen.pitch, point, half_tan, aspect)?;
+    let ndc = rogue_reborn::hud_layout::project(eye, yaw, pitch, point, half_tan, aspect)?;
     let at = rogue_reborn::viewport::ndc_to_window(view, ndc);
     let middle = [view[0] as f32 + view[2] as f32 / 2.0, view[1] as f32 + view[3] as f32 / 2.0];
     Some([at[0] - middle[0], middle[1] - at[1]])
@@ -461,7 +554,7 @@ pub fn watched_aim_shift(sim: &sim::Sim, camera: &Camera, toggles: &Toggles, vie
 /// along the aim, not from the camera behind him (first person: the aim is the view's middle)
 pub fn reticle_follows_aim(toggles: &Toggles, observing: bool) -> bool {
     // The over-the-shoulder camera's own man aims at the view's middle: the crosshair stays there
-    toggles.third_person && (observing || toggles.first_person) && !(toggles.cam3p_active && !observing)
+    toggles.behind() && (observing || toggles.first_person) && !(toggles.cam3p_active && !observing)
 }
 
 /// How far down the watched operative's aim the point is looked for
@@ -486,10 +579,18 @@ pub fn watched_motion(anim: &mut Animators, sim: &sim::Sim, slot: usize, dt: f32
         crouched: p.player.crouched,
         wounds: p.wounds,
         leg_wounds: p.leg_wounds,
+        load: sim.paced_load(rogue_reborn::eventlog::Actor::Player(slot)),
+        fatigued: sim.tired(slot),
     };
     let limp = p.leg_wounds > 0;
+    anim.motion_clock = sim.motion_clock;
     let (movement, frame) = anim.update(slot, p.player.pos, yaw, dt, doing, |m| frames(m, doing.crouched, limp), speed_scale, anim_pace);
     (movement, frame, anim.hip_turn(slot, yaw))
+}
+
+/// The look of a man who is back on his feet on a server: as it was (`before`), or in a game with seats the way his place faces
+fn look_when_back(sim: &sim::Sim, me: usize, before: (f32, f32)) -> (f32, f32) {
+    sim.seats.get(me).map_or(before, |s| (s.yaw, 0.0))
 }
 
 #[cfg(test)]
@@ -507,6 +608,35 @@ mod tests {
     }
 
     // Taking over another man lets go of the aim in flight too: the new man starts from none, not from the old one's blend
+    // A man who is down, played or watched: out of his eyes the view stands 10 over the head and tips with it; from behind it
+    // is centred on the head and the aim is the one he was hit with
+    #[test]
+    fn a_point_aimed_at_beside_the_look_is_that_far_from_the_middle_of_the_view() {
+        let view = [0, 0, 800, 600];
+        let look = rogue_reborn::sim::movement::forward(0.0, 0.0);
+        let ahead = [look[0] * 1000.0, 100.0 + look[1] * 1000.0, -look[2] * 1000.0];
+        let eye = [0.0, 100.0, 0.0];
+        let on = shift(eye, 0.0, 0.0, ahead, view, 90.0).unwrap();
+        assert!(on[0].abs() < 0.1 && on[1].abs() < 0.1, "{on:?}");
+        let up = shift(eye, 0.0, 0.0, [ahead[0], 200.0, ahead[2]], view, 90.0).unwrap();
+        assert!(up[0].abs() < 0.1 && (up[1] - 40.0).abs() < 0.5, "a tenth of the way out, and up: {up:?}");
+    }
+
+    #[test]
+    fn the_view_of_a_fallen_man_is_at_his_head_and_tips_only_out_of_his_eyes() {
+        let turn = |deg: f32| { let (s, c) = (deg.to_radians() / 2.0).sin_cos(); [s, 0.0, 0.0, c] };
+        for yaw in [0.0f32, 90.0, 180.0, 270.0] {
+            let head = crate::render::characters::FallenHead { at: [10.0, 20.0, 30.0], turn: turn(-30.0), standing: turn(0.0), yaw: -yaw };
+            let mut pview = PlayerView::new(Camera { position: [0.0; 3], yaw, pitch: 5.0 }, 165.0, [0.0; 3]);
+            pview.look_from_fallen(&head, (yaw, 5.0), false);
+            assert_eq!(pview.camera.position, [10.0, 30.0, -30.0]);
+            let turned = (pview.camera.yaw - yaw + 540.0).rem_euclid(360.0) - 180.0;
+            assert!(turned.abs() < 0.01 && (pview.camera.pitch - 35.0).abs() < 0.01, "facing {yaw}: {} {}", pview.camera.yaw, pview.camera.pitch);
+            pview.look_from_fallen(&head, (yaw, 5.0), true);
+            assert_eq!((pview.camera.position, pview.camera.yaw, pview.camera.pitch), ([10.0, 20.0, -30.0], yaw, 5.0));
+        }
+    }
+
     #[test]
     fn taking_over_another_man_resets_the_aim_transition_review() {
         let mut sim = rogue_reborn::net::setup::build_sim(&rogue_reborn::net::lab::demo_setup()).unwrap();
@@ -524,23 +654,74 @@ mod tests {
     }
 
     #[test]
+    fn the_room_heard_is_the_watched_or_flown_cameras_and_none_outside_every_room() {
+        let mut sim = rogue_reborn::net::setup::build_sim(&rogue_reborn::net::lab::demo_setup()).unwrap();
+        sim.add_player([0.0, 0.0, -350.0]);
+        sim.players[0].current_room = Some(7);
+        let mut v = view();
+        let inside = [0.0, 100.0, 0.0];
+        assert_eq!(v.heard_room(&sim, 0, inside), Some(7), "the man's own");
+        for watched in [Some(None), Some(Some([0.0, 0.0, 0.0]))] {
+            v.watched = watched;
+            assert_eq!(v.heard_room(&sim, 0, inside), Some(0), "{watched:?}");
+        }
+        for watched in [None, Some(None), Some(Some([0.0, 0.0, 0.0]))] {
+            v.watched = watched;
+            assert_eq!(v.heard_room(&sim, 0, [9000.0, 100.0, 0.0]), None, "{watched:?}");
+        }
+    }
+
+    #[test]
+    fn the_aim_button_is_dead_for_whoever_watches() {
+        let mut v = view();
+        assert!(!v.watches());
+        v.watching = true;
+        assert!(v.watches(), "single-player observing");
+        assert!(!crate::state::aim_wanted(true, true, v.watches(), false, false));
+    }
+
+    #[test]
+    fn the_ears_are_at_the_camera_that_draws_the_view() {
+        let mut v = view();
+        v.camera.position = [1.0, 2.0, 3.0];
+        assert_eq!(v.ears().position, [1.0, 2.0, 3.0]);
+        assert_eq!(v.ears_room(Some(4)), Some(4), "in his eyes: his own room");
+        v.set_ears(Some((Camera { position: [9.0, 8.0, 7.0], yaw: 90.0, pitch: 0.0 }, Some(6))));
+        assert_eq!((v.ears().position, v.ears_room(Some(4))), ([9.0, 8.0, 7.0], Some(6)), "behind him");
+        v.set_ears(None);
+        assert_eq!(v.ears().position, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn with_a_scope_up_the_third_person_view_shows_his_eyes_and_back_out_goes_behind_again() {
+        let mut toggles = Toggles::new(&Args::default(), 0);
+        toggles.third_person = true;
+        assert!(toggles.behind() && reticle_follows_aim(&toggles, true));
+        toggles.zoom_factor = 4.0;
+        assert!(!toggles.behind() && !reticle_follows_aim(&toggles, true) && !reticle_follows_aim(&toggles, false));
+        assert!(toggles.third_person, "the view key's mode stays");
+        toggles.zoom_factor = 1.0;
+        assert!(toggles.behind());
+    }
+
+    #[test]
     fn with_the_setting_off_the_camera_is_the_originals() {
         let sim = rogue_reborn::net::setup::build_sim(&rogue_reborn::net::lab::demo_setup()).unwrap();
         let mut toggles = Toggles::new(&Args::default(), 0);
         let mut camera = Camera::new();
         camera.position = [0.0, 165.0, 0.0];
         camera.yaw = 0.0;
-        let own = third_person_pose(&sim, &camera, &toggles, None, false);
+        let own = third_person_pose(&sim, &camera, &toggles, None, None);
         let (original, _) = third_person(&sim, [0.0, 165.0, 0.0], 0.0, 0.0, THIRD_BACK, 0.0);
         assert_eq!((own.eye, own.yaw, own.pitch), (original.eye, original.yaw, original.pitch));
         // On, and used: the camera sits off to a shoulder
         toggles.cam3p_modern = true;
         toggles.cam3p_active = cam3p::active(toggles.cam3p_modern, None);
-        let modern = third_person_pose(&sim, &camera, &toggles, None, false);
+        let modern = third_person_pose(&sim, &camera, &toggles, None, None);
         assert!(modern.eye != original.eye && modern.eye[0].abs() > 1.0, "{:?}", modern.eye);
         // The host does not allow it: the older camera again
         toggles.cam3p_active = cam3p::active(toggles.cam3p_modern, Some(false));
-        assert_eq!(third_person_pose(&sim, &camera, &toggles, None, false).eye, original.eye);
+        assert_eq!(third_person_pose(&sim, &camera, &toggles, None, None).eye, original.eye);
     }
 
     #[test]
@@ -557,106 +738,80 @@ mod tests {
         assert!(!reticle_follows_aim(&toggles, false) && reticle_follows_aim(&toggles, true));
     }
 
+    const AHEAD: [f32; 3] = [0.0, 170.0, -500.0];
+
+    fn place(v: &mut PlayerView) {
+        // Another man's eyes: the same spot, looking the same way
+        v.place_flash(0.75, 4.0 / 3.0, &|_| ([0.0, 170.0, 0.0], 180.0, 0.0));
+    }
+
     #[test]
-    fn a_blast_ahead_is_placed_once_from_the_camera_and_forgotten_when_the_view_is_not_the_players() {
+    fn a_blast_ahead_is_placed_once_from_the_camera_and_waits_for_the_white_to_end() {
         let mut v = view();
-        v.flash_blast = Some([0.0, 170.0, -500.0]);
-        v.place_flash(0.75, 4.0 / 3.0);
-        let a = v.afterimage.expect("in front of the camera");
+        v.flashed(0, 3.0, 3.0, AHEAD, true, 20.0);
+        place(&mut v);
+        let s = v.sight().unwrap();
+        assert!(s.blast.is_none() && s.white() && s.afterimage.is_none());
+        let a = s.pending.expect("in front of the camera");
         assert!((a.at[0] - 0.5).abs() < 1e-3 && (a.at[1] - 0.5).abs() < 1e-3, "{a:?}");
-        assert!(v.flash_blast.is_none());
-        v.flash = 6.0;
-        v.wash_age = 0.0;
-        v.clear_flash();
-        assert!(v.afterimage.is_none() && v.flash_dark() == 0.0 && v.flash_wash() == 0.0);
+        v.fade_flash(0.11);
+        assert!(v.sight().unwrap().afterimage.is_some());
         // Behind the camera it leaves none
-        v.flash_blast = Some([0.0, 170.0, 500.0]);
-        v.place_flash(0.75, 4.0 / 3.0);
-        assert!(v.afterimage.is_none());
+        let mut v = view();
+        v.flashed(0, 3.0, 3.0, [0.0, 170.0, 500.0], true, 20.0);
+        place(&mut v);
+        assert!(v.sight().unwrap().pending.is_none());
     }
 
+    // An operative takes one level less than the flash gave: a weak one gives him no white, and its
+    // afterimage waits for a later flash that does
     #[test]
-    fn a_second_flash_never_shortens_what_the_first_left() {
-        let left = |v: &PlayerView| v.flash - v.flash_age;
-        let ahead = [0.0, 170.0, -500.0];
-        // Strong, then weak: the strong one's dark runs on
+    fn a_flash_with_no_level_left_leaves_its_afterimage_waiting_for_the_next_white() {
         let mut v = view();
-        v.flashed(6.0, 6.0, ahead, true);
-        v.flash_age += 2.0;
-        v.flashed(6.0, 1.0, ahead, true);
-        assert!((left(&v) - 4.0).abs() < 1e-4, "{}", left(&v));
-        // ...and one that was not looked at at all
-        v.flashed(6.0, 0.0, ahead, true);
-        assert!((left(&v) - 4.0).abs() < 1e-4);
-        // Weak, then strong: the strong one takes over
-        let mut v = view();
-        v.flashed(6.0, 1.0, ahead, true);
-        v.flash_age += 0.5;
-        v.flashed(6.0, 6.0, ahead, true);
-        assert!((left(&v) - 6.0).abs() < 1e-4);
-        // A flash off the screen leaves the first one's afterimage
-        let mut v = view();
-        v.flashed(6.0, 6.0, ahead, true);
-        v.place_flash(0.75, 4.0 / 3.0);
-        let first = v.afterimage.unwrap();
-        v.flashed(6.0, 1.0, [500.0, 170.0, 0.0], true);
-        v.place_flash(0.75, 4.0 / 3.0);
-        v.flash_age += 6.0;
-        v.flashed(6.0, 6.0, [0.0, 170.0, 500.0], true);
-        v.place_flash(0.75, 4.0 / 3.0);
-        assert_eq!(v.afterimage, Some(first));
+        v.flashed(0, 0.0, 3.0, AHEAD, true, 20.0);
+        place(&mut v);
+        v.fade_flash(5.0);
+        let s = v.sight().unwrap();
+        assert!(!s.white() && s.afterimage.is_none() && s.ringing() == 0.0 && s.light().is_none());
+        assert_eq!(s.pending.unwrap().age, 0.0);
+        v.flashed(0, 3.0, 0.0, AHEAD, true, 20.0);
+        v.fade_flash(0.11);
+        assert!(v.sight().unwrap().afterimage.is_some());
     }
 
-    // The original shows the afterimage only for a flash looked at with nothing in the way, and
-    // then always for 30 s
+    // Each man has his own: the view shows the one it is on, a man watched as the player
     #[test]
-    fn only_a_flash_looked_at_leaves_an_afterimage_and_it_lasts_30_seconds() {
-        let ahead = [0.0, 170.0, -500.0];
+    fn each_mans_flash_is_his_own_and_the_view_shows_the_man_it_is_on() {
         let mut v = view();
-        v.flashed(6.0, 6.0, ahead, true);
-        v.place_flash(0.75, 4.0 / 3.0);
-        assert_eq!(v.afterimage.unwrap().seconds, 30.0);
-        // Not looked at, though on the screen: no afterimage at all
-        let mut v = view();
-        v.flashed(6.0, 0.0, ahead, true);
-        v.place_flash(0.75, 4.0 / 3.0);
-        assert!(v.afterimage.is_none() && v.flash_blast.is_none());
-        // ...and it leaves the one already there alone
-        v.flashed(6.0, 6.0, ahead, true);
-        v.place_flash(0.75, 4.0 / 3.0);
-        let first = v.afterimage.unwrap();
-        v.flashed(6.0, 0.0, [100.0, 170.0, -500.0], true);
-        v.place_flash(0.75, 4.0 / 3.0);
-        assert_eq!(v.afterimage, Some(first));
+        v.flashed(1, 3.0, 3.0, AHEAD, true, 20.0);
+        assert!(v.sight().is_none(), "the man the view is on saw nothing");
+        place(&mut v);
+        v.viewed = 1;
+        let s = v.sight().unwrap();
+        assert!(s.white() && s.pending.is_some() && s.ringing() == 1.0);
     }
 
-    // The original whites the whole view out for a tenth of a second after any flash that reaches
-    // the player, looked at or not, in sight or not; the afterimage shows when it ends
-    #[test]
-    fn any_flash_whites_the_view_out_for_a_tenth_of_a_second() {
-        let ahead = [0.0, 170.0, -500.0];
-        for (whiteout, in_sight) in [(6.0, true), (0.0, true), (0.0, false)] {
-            let mut v = view();
-            v.flashed(6.0, whiteout, ahead, in_sight);
-            assert!(v.flash_white(), "{whiteout} {in_sight}");
-            v.fade_flash(0.09);
-            assert!(v.flash_white());
-            v.fade_flash(0.02);
-            assert!(!v.flash_white());
-        }
-    }
-
-    // Ours (the setting `flash_wash`): the pale wash of a flash not looked at shows only when it went
+    // The addition (the setting `flash_wash`): the pale wash of a flash not looked at shows only when it went
     // off in sight; one in another room, or behind a wall, leaves the view as it is
     #[test]
     fn the_wash_of_a_flash_not_looked_at_needs_it_in_sight() {
-        let ahead = [0.0, 170.0, -500.0];
         let mut v = view();
-        v.flashed(6.0, 0.0, ahead, true);
-        assert!(v.flash_wash() > 0.0);
+        v.flashed(0, 3.0, 0.0, AHEAD, true, 20.0);
+        assert!(v.sight().unwrap().wash() > 0.0);
         let mut v = view();
-        v.flashed(6.0, 0.0, ahead, false);
-        assert_eq!(v.flash_wash(), 0.0);
+        v.flashed(0, 3.0, 0.0, AHEAD, false, 20.0);
+        assert_eq!(v.sight().unwrap().wash(), 0.0);
+    }
+
+    #[test]
+    fn with_the_originals_heights_the_eye_goes_at_one_speed_and_jumps_when_a_crouched_man_sets_off() {
+        let mut v = view();
+        v.eye_now = 150.0;
+        v.move_eye(148.75, true, 1.0 / 240.0);
+        assert!((v.eye_now - 149.6875).abs() < 1e-3, "{}", v.eye_now);
+        v.eye_now = 75.0;
+        v.move_eye(90.0, true, 1.0 / 240.0);
+        assert_eq!(v.eye_now, 90.0);
     }
 
     #[test]
@@ -701,4 +856,19 @@ mod tests {
         let (m, _, _) = watched_motion(&mut anim, &sim, slot, 0.03, 2.0, frames, 1.0, 1.0);
         assert_eq!(m, Movement::Idle);
     }
+
+    // The ladder's hold on the view is on the man's own view alone
+    #[test]
+    fn free_flight_the_map_and_another_mans_view_are_not_the_players_own() {
+        let mut toggles = Toggles::new(&crate::args::Args::default(), 0);
+        toggles.first_person = true;
+        assert!(view_is_his_own(&toggles, false));
+        assert!(!view_is_his_own(&toggles, true), "watching another");
+        toggles.map.toggle();
+        assert!(!view_is_his_own(&toggles, false), "the map");
+        toggles.map.toggle();
+        toggles.first_person = false;
+        assert!(!view_is_his_own(&toggles, false), "free flight");
+    }
+
 }

@@ -14,14 +14,16 @@
 //! What the result does to a person is the wound rule (`wound_limit`): a wound adds to their
 //! wounds, and so many of them, by their Stamina, put them down.
 //!
-//! Not read here yet: the stun energy and its chart (to which armor gives back part of what it
-//! takes), and what being stunned does to a person.
+//! A bullet has a stun energy too, from the kill energy it did not leave in them and the stun energy of its
+//! ammunition, to which armor gives back part of what it takes; the stun chart, read with the same roll, says
+//! whether it stuns, dazes or wounds (`stun_worn`; what that does to a person is `sim::bullet_stun`).
 
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use crate::combat::{BodyPart, Facing};
+use crate::ecm::Stun;
 use crate::mission::Difficulty;
 
 /// One kind of ammunition, as the chart's list has it
@@ -41,6 +43,14 @@ pub struct Ammo {
     /// The energy lost over `d` meters is `d * range_loss + d * d * range_loss_squared`
     pub range_loss: f32,
     pub range_loss_squared: f32,
+    /// The stun energy it leaves the muzzle with, and how far, in meters, it can stun
+    pub stun_energy: f32,
+    pub max_stun_range: f32,
+    /// The share of the kill energy not spent on the target that becomes stun energy
+    pub kill_to_stun: f32,
+    /// The stun energy lost over `d` meters is `d * stun_loss + d * d * stun_loss_squared`
+    pub stun_loss: f32,
+    pub stun_loss_squared: f32,
     /// For each kind of armor (`Armor`, light first) and each part of the body (head, chest,
     /// abdomen, legs, arms): the share of the kill energy the armor takes, and how much of that
     /// share becomes stun energy. None for a part or a kind the list leaves out (light armor, in
@@ -118,9 +128,19 @@ struct Row {
     parts: [Vec<(Effect, u32, u32)>; 5],
 }
 
+/// A row of the stun chart: for stun energy between `min` and `max`, the rolls out of 100 that do each thing to
+/// each part of the body
+#[derive(Clone, Debug, PartialEq)]
+struct StunRow {
+    min: f32,
+    max: f32,
+    parts: [Vec<(Stun, u32, u32)>; 5],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gunfire {
     pub ammo: Vec<Ammo>,
+    stun: Vec<StunRow>,
     kill: Vec<Row>,
 }
 
@@ -155,9 +175,9 @@ pub fn read(path: &Path) -> Result<Gunfire> {
 /// after its ammunition, as a mod's that only brings more kinds, leaves the charts the files before it gave. None without a
 /// kill chart in any.
 pub fn layered(files: &[Vec<u8>]) -> Option<Gunfire> {
-    let mut all = Gunfire { ammo: Vec::new(), kill: Vec::new() };
+    let mut all = Gunfire { ammo: Vec::new(), stun: Vec::new(), kill: Vec::new() };
     for file in files.iter().rev() {
-        let mut one = Gunfire { ammo: Vec::new(), kill: Vec::new() };
+        let mut one = Gunfire { ammo: Vec::new(), stun: Vec::new(), kill: Vec::new() };
         let whole = parse_into(&String::from_utf8_lossy(file), &mut one);
         for a in one.ammo {
             match all.ammo.iter_mut().find(|b| b.suppressed == a.suppressed && b.name.eq_ignore_ascii_case(&a.name)) {
@@ -166,14 +186,14 @@ pub fn layered(files: &[Vec<u8>]) -> Option<Gunfire> {
             }
         }
         if whole.is_ok() {
-            all.kill = one.kill;
+            (all.stun, all.kill) = (one.stun, one.kill);
         }
     }
     (!all.kill.is_empty()).then_some(all)
 }
 
 pub fn parse(text: &str) -> Result<Gunfire> {
-    let mut all = Gunfire { ammo: Vec::new(), kill: Vec::new() };
+    let mut all = Gunfire { ammo: Vec::new(), stun: Vec::new(), kill: Vec::new() };
     parse_into(text, &mut all)?;
     Ok(all)
 }
@@ -233,18 +253,37 @@ fn parse_into(text: &str, out: &mut Gunfire) -> Result<()> {
                 }
             }
         }
-        out.ammo.push(Ammo { name, suppressed, penetration: v[0], kill_energy: v[1], max_kill_range: v[3], range_loss: v[6], range_loss_squared: v[5], armor });
+        out.ammo.push(Ammo { name, suppressed, penetration: v[0], kill_energy: v[1], stun_energy: v[2], max_kill_range: v[3], max_stun_range: v[4], range_loss_squared: v[5], range_loss: v[6], kill_to_stun: v[7], stun_loss_squared: v[8], stun_loss: v[9], armor });
     }
-    // The stun chart, not used yet, then the kill chart, whose rows have one more number
-    chart(&mut next, false)?;
-    out.kill = chart(&mut next, true)?;
+    // The stun chart, then the kill chart, whose rows have one more number
+    out.stun = chart(&mut next, false, |state| match state {
+        "stunned" => Stun::Stunned,
+        "dazed" => Stun::Dazed,
+        "wounded" => Stun::Wounded,
+        _ => Stun::Nothing,
+    })?
+    .into_iter()
+    .map(|(min, max, _, parts)| StunRow { min, max, parts })
+    .collect();
+    out.kill = chart(&mut next, true, |state| match state {
+        "wounded" => Effect::Wounded,
+        "incapacitated" => Effect::Incapacitated,
+        "dead" => Effect::Dead,
+        _ => Effect::Nothing,
+    })?
+    .into_iter()
+    .map(|(min, max, thing, parts)| Row { min, max, thing, parts })
+    .collect();
     Ok(())
 }
 
 /// The chart's parts of the body, in its order
 const PARTS: [&str; 5] = ["head", "chest", "abdomen", "legs", "arms"];
 
-fn chart<'a>(next: &mut impl FnMut() -> Result<&'a str>, kill: bool) -> Result<Vec<Row>> {
+/// A chart's rows: the energies each spans, its number for a thing not a person (the kill chart's), and each
+/// part's states, as `state` names them, with their rolls
+#[allow(clippy::type_complexity)]
+fn chart<'a, T>(next: &mut impl FnMut() -> Result<&'a str>, kill: bool, state: impl Fn(&str) -> T) -> Result<Vec<(f32, f32, u32, [Vec<(T, u32, u32)>; 5])>> {
     if next()? != "BeginChart" {
         bail!("no chart");
     }
@@ -259,7 +298,7 @@ fn chart<'a>(next: &mut impl FnMut() -> Result<&'a str>, kill: bool) -> Result<V
         // What it does to something not a person
         let thing = if kill { number(next()?)? as u32 } else { 0 };
         next()?; // BeginList
-        let mut parts: [Vec<(Effect, u32, u32)>; 5] = Default::default();
+        let mut parts: [Vec<(T, u32, u32)>; 5] = std::array::from_fn(|_| Vec::new());
         loop {
             let part = next()?;
             if part == "EndList" {
@@ -269,23 +308,16 @@ fn chart<'a>(next: &mut impl FnMut() -> Result<&'a str>, kill: bool) -> Result<V
                 .with_context(|| format!("no body part {part}"))?;
             next()?; // BeginList
             loop {
-                let state = next()?;
-                if state == "EndList" {
+                let word = next()?;
+                if word == "EndList" {
                     break;
                 }
-                let effect = match state.to_ascii_lowercase().as_str() {
-                    "no effect" => Effect::Nothing,
-                    "wounded" => Effect::Wounded,
-                    "incapacitated" => Effect::Incapacitated,
-                    "dead" => Effect::Dead,
-                    // The stun chart's states, which are not used yet
-                    _ => Effect::Nothing,
-                };
+                let state = state(&word.to_ascii_lowercase());
                 let (lo, hi) = (number(next()?)? as u32, number(next()?)? as u32);
-                parts[i].push((effect, lo, hi));
+                parts[i].push((state, lo, hi));
             }
         }
-        rows.push(Row { min, max, thing, parts });
+        rows.push((min, max, thing, parts));
     }
 }
 
@@ -320,6 +352,16 @@ impl Gunfire {
     /// or not, as the weapon is
     pub fn ammo(&self, name: &str, suppressed: bool) -> Option<&Ammo> {
         self.ammo.iter().find(|a| a.name.eq_ignore_ascii_case(name) && a.suppressed == suppressed)
+    }
+
+    /// The loud round a quiet rifle round is the subsonic kind of, by the chart's own names: the quiet one is the loud
+    /// one's name with `SS` before the kind (`5.56x45mmSS(FMJ)` beside `5.56x45mm(FMJ)`). None for any other round, and
+    /// where the chart lacks either of the two
+    pub fn loud_of(&self, name: &str) -> Option<&str> {
+        let at = name.to_ascii_lowercase().find("ss(")?;
+        self.ammo(name, true)?;
+        let loud = format!("{}{}", &name[..at], &name[at + 2..]);
+        self.ammo(&loud, false).map(|a| a.name.as_str())
     }
 
     /// The kill energy `ammo` still has after `meters`, none past its reach
@@ -381,6 +423,40 @@ impl Gunfire {
     /// As `effect`, for a bullet that set out with `start` (see `energy_from`)
     pub fn effect_from(&self, ammo: &Ammo, start: f32, part: BodyPart, meters: f32, roll: u32) -> Effect {
         self.effect_worn(ammo, start, part, meters, roll, Armor::Light)
+    }
+
+    /// What the stun chart does with a bullet of `ammo` that set out with `start` to the `part` of a person it
+    /// hit after `meters`, wearing `armor` there, for the kill chart's `roll`. Past its stun range, nothing. The
+    /// stun energy: the share the armor does not take of the kill energy not left in the target (the kill energy
+    /// of the ammunition less what the armor left of it) turned to stun, and the ammunition's stun energy, more
+    /// for a bullet slowed, less what the distance takes; then what the armor gives back of what it took. It is
+    /// held to the chart's lowest and highest.
+    pub fn stun_worn(&self, ammo: &Ammo, start: f32, part: BodyPart, meters: f32, roll: u32, armor: Armor) -> Stun {
+        if meters > ammo.max_stun_range {
+            return Stun::Nothing;
+        }
+        let lowest = self.stun.iter().map(|r| r.min).fold(f32::INFINITY, f32::min);
+        let highest = self.stun.iter().map(|r| r.max).fold(f32::NEG_INFINITY, f32::max);
+        if lowest > highest {
+            return Stun::Nothing;
+        }
+        let (share, given_back) = ammo.armor[armor as usize][region(part)];
+        // What is left of the kill energy, held to its chart, and what the armor took: neither past the kill range
+        let kill_lowest = self.kill.iter().map(|r| r.min).fold(f32::INFINITY, f32::min);
+        let kill_highest = self.kill.iter().map(|r| r.max).fold(f32::NEG_INFINITY, f32::max);
+        let (left, taken) = if meters > ammo.max_kill_range || kill_lowest > kill_highest {
+            (0.0, 0.0)
+        } else {
+            let reaching = Self::energy_from(ammo, start, meters);
+            let taken = reaching * share;
+            ((reaching - taken).clamp(kill_lowest, kill_highest), taken)
+        };
+        let slowed = if start == 0.0 { 0.0 } else { ammo.kill_energy / start * ammo.stun_energy };
+        let energy = (1.0 - share) * ((ammo.kill_energy - left) * ammo.kill_to_stun + slowed - (meters * ammo.stun_loss + meters * meters * ammo.stun_loss_squared)) + given_back * taken;
+        let energy = energy.clamp(lowest, highest);
+        self.stun.iter().find(|r| (r.min..=r.max).contains(&energy))
+            .and_then(|r| r.parts[region(part)].iter().find(|(_, lo, hi)| (*lo..=*hi).contains(&roll)))
+            .map_or(Stun::Nothing, |(s, _, _)| *s)
     }
 
     /// As `effect_from`, on a part of the body that wears `armor`: the armor takes its share of
@@ -516,6 +592,18 @@ mod tests {
     const LIST: &str = "BeginList A(FMJ) 0 0 0.5 200 400 250 250 0.1 0.2 0.4 0.1 0.2 BeginList EndList EndList";
     const CHARTS: &str = "BeginChart EndChart BeginChart 0 300 1 BeginList head BeginList dead 1 100 EndList EndList EndChart";
 
+    // The quiet rifle rounds are named as their loud ones with SS before the kind; a quiet pistol round bears the
+    // loud one's own name and is not one of them
+    #[test]
+    fn the_games_chart_pairs_each_quiet_rifle_round_with_the_loud_one_of_its_name() {
+        let Ok(g) = read(Path::new("data/kit/gfcm.txt")) else { return };
+        let mut paired: Vec<(&str, &str)> = g.ammo.iter().filter(|a| a.suppressed).filter_map(|a| Some((a.name.as_str(), g.loud_of(&a.name)?))).collect();
+        paired.sort();
+        let want = [("5.56x45mmSS(FMJ)", "5.56x45mm(FMJ)"), ("5.56x45mmSS(JHP)", "5.56x45mm(JHP)"), ("7.62x51mmSS(FMJ)", "7.62x51mm(FMJ)"), ("7.62x51mmSS(JHP)", "7.62x51mm(JHP)")];
+        assert_eq!(paired, want);
+        assert_eq!(g.loud_of("5.56X45MMSS(fmj)"), Some("5.56x45mm(FMJ)"), "in any case");
+    }
+
     #[test]
     fn a_mods_chart_of_more_ammunition_adds_to_the_games_and_leaves_its_kill_chart() {
         let game = format!("{LIST} {CHARTS}").into_bytes();
@@ -598,7 +686,7 @@ mod tests {
         // Past its reach, none
         assert_eq!(g.held_energy(plain, 200.0, 100.5), 0.0);
         // A chart with no kill rows holds nothing up: no energy
-        let bare = Gunfire { ammo: g.ammo.clone(), kill: Vec::new() };
+        let bare = Gunfire { ammo: g.ammo.clone(), stun: Vec::new(), kill: Vec::new() };
         assert_eq!(bare.held_energy(plain, 200.0, 10.0), 0.0);
     }
 
@@ -764,5 +852,83 @@ mod tests {
         // A Stamina-30 terrorist falls to one wound but on Hard, where it takes two
         assert_eq!(wound_limit(terrorist_skill(30, Difficulty::Easy), false), 1);
         assert_eq!(wound_limit(terrorist_skill(30, Difficulty::Hard), false), 2);
+    }
+
+    /// A chart whose stun energy can be worked out by hand: K0 400, S0 100, kill loss 1 a meter, C 0.5,
+    /// stun loss 2 a meter, a standard head armor taking half and giving back a tenth of it
+    const STUN_CHART: &str = "BeginList
+        9mmX(FMJ) 0 0
+            0.5
+            400 100
+            100 50
+            0 1.0 0.5
+            0 2.0
+            BeginList
+                \"standard armor\"
+                    BeginList
+                        head 0.5 0.1
+                    EndList
+            EndList
+    EndList
+    BeginChart
+    10 160
+        BeginList
+        head
+            BeginList
+            \"no effect\" 1 25
+            stunned 26 50
+            dazed 51 75
+            wounded 76 100
+            EndList
+        EndList
+    160 1000
+        BeginList
+        head
+            BeginList
+            dazed 1 100
+            EndList
+        EndList
+    EndChart
+    BeginChart
+    0 300
+        0
+        BeginList
+        head
+            BeginList
+            wounded 1 100
+            EndList
+        EndList
+    EndChart";
+
+    #[test]
+    fn a_bullets_stun_energy_picks_the_stun_charts_row() {
+        let g = parse(STUN_CHART).unwrap();
+        let a = g.ammo("9mmX(FMJ)", false).unwrap();
+        let at = |meters, roll, armor| g.stun_worn(a, a.kill_energy, BodyPart::Head, meters, roll, armor);
+        // At 10 m the kill energy left is 390, held to the kill chart's 300. Bare: (400 - 300) x 0.5 + 100 - 20
+        // = 130, the low row: its roll picks
+        assert_eq!([at(10.0, 25, Armor::Light), at(10.0, 26, Armor::Light), at(10.0, 51, Armor::Light), at(10.0, 76, Armor::Light)],
+            [Stun::Nothing, Stun::Stunned, Stun::Dazed, Stun::Wounded]);
+        // In the armor: taken 195, left 195; (400 - 195) x 0.5 + 100 - 20 = 182.5, half of it, and a tenth of
+        // the 195 back: 110.75, still the low row
+        assert_eq!(at(10.0, 26, Armor::Standard), Stun::Stunned);
+        // Close up (1 m) the bare one has (400 - 300) x 0.5 + 100 - 2 = 148. A bullet a door has left 200 has
+        // twice the stun energy of its ammunition: (400 - 199) x 0.5 + 200 - 2 = 298.5, the high row
+        assert_eq!(at(1.0, 26, Armor::Light), Stun::Stunned);
+        assert_eq!(g.stun_worn(a, 200.0, BodyPart::Head, 1.0, 26, Armor::Light), Stun::Dazed);
+        // Past the stun range, none; a part its row does not list, none
+        assert_eq!(at(50.5, 76, Armor::Light), Stun::Nothing);
+        assert_eq!(g.stun_worn(a, a.kill_energy, BodyPart::Torso, 10.0, 76, Armor::Light), Stun::Nothing);
+    }
+
+    #[test]
+    fn a_stun_reaches_past_the_kill_range_only_as_far_as_its_own() {
+        // Kill range 5 m, stun range 50 m: past the kill range nothing is left and nothing taken
+        let g = parse(&STUN_CHART.replace("100 50", "5 50")).unwrap();
+        let a = g.ammo("9mmX(FMJ)", false).unwrap();
+        // (400 - 0) x 0.5 + 100 - 40 = 260: the high row
+        // In the armor half of it, 130, the low row
+        assert_eq!(g.stun_worn(a, a.kill_energy, BodyPart::Head, 20.0, 1, Armor::Standard), Stun::Nothing);
+        assert_eq!(g.stun_worn(a, a.kill_energy, BodyPart::Head, 20.0, 1, Armor::Light), Stun::Dazed);
     }
 }

@@ -11,6 +11,7 @@ use rogue_reborn::gadget::{self, GadgetView, Gadgets};
 use rogue_reborn::mso::{self, MsoObject};
 use rogue_reborn::reticle;
 use rogue_reborn::sim::Sim;
+use rogue_reborn::vehicle::Pose;
 
 use crate::opengl::*;
 
@@ -239,14 +240,15 @@ pub fn draw_filter(w: i32, h: i32, color: [f32; 3]) {
     end_2d();
 }
 
-/// Where a charge was put down: which way it faces on the ground, and the face it went on
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Seat {
-    pub facing: [f32; 3],
-    pub normal: [f32; 3],
-    /// A breaching charge, flat on a door
-    pub on_door: bool,
-}
+pub use rogue_reborn::gadget::{Seat, turned_matrix};
+
+/// How a charge's model is turned and moved from its own space to its place, as a column-major
+/// matrix. All ours: how the original turns and seats a placed charge is not known. A breaching
+/// charge's sheet (its face along its z) is turned flat onto the door's face. Any other charge stands
+/// with its up on the face it went on (upright on a floor, flat against a wall), its front the way it
+/// was put down. A model whose own origin is outside the box its corners fill (the claymore's is a
+/// third of a metre off) is seated by that box instead: its middle and its foot at the place.
+pub use rogue_reborn::gadget::seat_matrix;
 
 /// A model the world shows for the gadgets: a charge put down, or one of the mission's objects
 #[derive(Clone, Debug, PartialEq)]
@@ -255,6 +257,8 @@ pub struct WorldModel {
     /// its object file missing or unreadable): a box then
     pub file: Option<String>,
     pub pos: [f32; 3],
+    /// The model that stays when `file` does not load: a done object's model from before
+    pub old: Option<String>,
     /// How a charge sits; none for a mission object
     pub seat: Option<Seat>,
     /// How a mission object is turned: its record's quaternion (x, y, z, w). CL08's second jet and
@@ -262,41 +266,35 @@ pub struct WorldModel {
     pub turn: [f32; 4],
 }
 
-/// The column-major matrix that turns by the unit quaternion `q` (x, y, z, w) and then moves to `pos`
-pub fn turned_matrix(pos: [f32; 3], q: [f32; 4]) -> [f32; 16] {
-    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    let [x, y, z, w] = if n > 1e-6 { q.map(|v| v / n) } else { [0.0, 0.0, 0.0, 1.0] };
-    [
-        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w), 0.0,
-        2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w), 0.0,
-        2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y), 0.0,
-        pos[0], pos[1], pos[2], 1.0,
-    ]
-}
-
-/// The models of the charges put down (the model each one's item file names) and of the mission's
+/// The models of the charges and remote devices put down (the model each one's item file names) and of the mission's
 /// objects (the model their `.mso` gives before the objective is done, and the one after), with
-/// `mso` reading an object's file by its name. An object whose model is "none" is left out.
+/// `mso` reading an object's file by its name. An object with no model to show ("none") is left out.
 pub fn world_models(g: &Gadgets, mso: &dyn Fn(&str) -> Option<MsoObject>) -> Vec<WorldModel> {
     let charges = g.placed.iter().map(|c| WorldModel {
         file: c.model.clone(),
         pos: c.pos,
+        old: None,
         seat: Some(Seat { facing: c.facing, normal: c.normal, on_door: c.door.is_some() }),
         turn: [0.0, 0.0, 0.0, 1.0],
     });
+    let pucks = g.pucks.iter().filter(|p| p.model.is_some()).map(|p| WorldModel { file: p.model.clone(), pos: p.pos, old: None, seat: None, turn: p.turn() });
     let objects = g.objects.iter().filter_map(|o| {
-        let Some(m) = mso(&o.model) else { return Some(WorldModel { file: None, pos: o.pos, seat: None, turn: o.turn }) };
+        let Some(m) = mso(&o.model) else { return Some(WorldModel { file: None, pos: o.pos, old: None, seat: None, turn: o.turn }) };
         // "none": nothing is drawn (a bugged phone's model after)
-        let file = m.model(o.done);
-        (!file.is_empty() && !file.eq_ignore_ascii_case("none")).then(|| WorldModel { file: Some(file.to_string()), pos: o.pos, seat: None, turn: o.turn })
+        let shown = |file: &str| !file.is_empty() && !file.eq_ignore_ascii_case("none");
+        // A model after of "none" leaves the old one standing
+        let before = m.model(false);
+        let file = Some(m.model(o.done)).filter(|f| shown(f)).unwrap_or(before);
+        shown(file).then(|| WorldModel { file: Some(file.to_string()), pos: o.pos, old: o.done.then(|| before.to_string()), seat: None, turn: o.turn })
     });
-    charges.chain(objects).collect()
+    charges.chain(pucks).chain(objects).collect()
 }
 
 /// One material's faces of a model: its texture, and each corner's place and texture place
 struct Part {
     texture: Option<u32>,
     verts: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
 }
 
@@ -338,12 +336,12 @@ fn load_model(file: &str, map_num: &str) -> Option<Drawn> {
         eprintln!("{file}: not drawn, a box in its place: its model does not read whole");
         return None;
     }
-    let mut by_material: std::collections::BTreeMap<u32, (Vec<[f32; 3]>, Vec<[f32; 2]>)> = std::collections::BTreeMap::new();
+    let mut by_material: std::collections::BTreeMap<u32, (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>)> = std::collections::BTreeMap::new();
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for object in &model.geometries.objects {
         for od in &object.object_datas {
-            let (verts, uvs) = by_material.entry(od.material).or_default();
-            for (f, t) in od.faces.face_indices.iter().zip(&od.faces.texture_indices) {
+            let (verts, normals, uvs) = by_material.entry(od.material).or_default();
+            for (face, (f, t)) in od.faces.face_indices.iter().zip(&od.faces.texture_indices).enumerate() {
                 for (i, k) in [(f.0, t.0), (f.1, t.1), (f.2, t.2)] {
                     let v = &object.vertices[i as usize];
                     for (a, x) in [v.x, v.y, v.z].into_iter().enumerate() {
@@ -351,6 +349,9 @@ fn load_model(file: &str, map_num: &str) -> Option<Drawn> {
                         hi[a] = hi[a].max(x);
                     }
                     verts.push([v.x, v.y, v.z]);
+                    // The corner's own normal, or the face's where it has none
+                    let n = od.texture_vertices.normals.get(k as usize).map(|n| [n.x, n.y, n.z]).filter(|n| n.iter().any(|&c| c != 0.0));
+                    normals.push(n.or_else(|| od.faces.normals.get(face).map(|n| [n.x, n.y, n.z])).unwrap_or_default());
                     let uv = &od.texture_vertices.uv_coords[k as usize];
                     uvs.push([uv.u, uv.v]);
                 }
@@ -363,23 +364,37 @@ fn load_model(file: &str, map_num: &str) -> Option<Drawn> {
     }
     // With the texture properties' colour keys (the breaching charge's black is clear)
     let mut cache = HashMap::new();
-    let parts: Vec<Part> = by_material.into_iter().map(|(m, (verts, uvs))| {
+    let parts: Vec<Part> = by_material.into_iter().map(|(m, (verts, normals, uvs))| {
         let texture = crate::textures::ensure_texture(&model.materials, m as usize, map_num, &mut cache);
-        Part { texture, verts, uvs }
+        Part { texture, verts, normals, uvs }
     }).collect();
     eprintln!("loaded {file} ({} parts, textures {})", parts.len(), if parts.iter().all(|p| p.texture.is_some()) { "ok" } else { "missing" });
     Some(Drawn { parts, lo, hi })
 }
 
-/// The least light a charge or object on the ground is drawn in, the same floor a grenade in the
-/// air and a casing have: a small model in a dim place came out black (its textures are dark and
-/// the characters' light there is a sixth of full)
+/// The least light a vehicle or a door's piece is drawn in, the same floor a casing has: a small
+/// model in a dim place came out black (its textures are dark and the characters' light there is a
+/// sixth of full)
 pub fn placed_light(tint: [f32; 3]) -> [f32; 3] {
     tint.map(|c| c.max(crate::render::characters::FLIGHT_LIGHT_MIN))
 }
 
+/// Each corner of `d` as placed by the column-major matrix `m`: where it is and which way it faces
+fn placed_corners(d: &Drawn, m: &[f32; 16]) -> Vec<([f32; 3], [f32; 3])> {
+    d.parts.iter().flat_map(|p| p.verts.iter().zip(&p.normals)).map(|(v, n)| {
+        let turn = |v: &[f32; 3]| -> [f32; 3] { std::array::from_fn(|k| m[k] * v[0] + m[4 + k] * v[1] + m[8 + k] * v[2]) };
+        let p = turn(v);
+        (std::array::from_fn(|k| p[k] + m[12 + k]), turn(n))
+    }).collect()
+}
+
 /// Draws `d` placed by the column-major matrix `m`, in the colour `light`
 fn draw_lit(d: &Drawn, m: &[f32; 16], textured: bool, light: [f32; 3]) {
+    draw_corners(d, m, textured, &mut std::iter::repeat(light));
+}
+
+/// Draws `d` placed by the column-major matrix `m`, each corner in the next colour of `colors`
+fn draw_corners(d: &Drawn, m: &[f32; 16], textured: bool, colors: &mut dyn Iterator<Item = [f32; 3]>) {
     unsafe {
         glPushMatrix();
         glMultMatrixf(m.as_ptr());
@@ -391,9 +406,10 @@ fn draw_lit(d: &Drawn, m: &[f32; 16], textured: bool, light: [f32; 3]) {
                 }
                 _ => glDisable(GL_TEXTURE_2D),
             }
-            glColor4f(light[0], light[1], light[2], 1.0);
             glBegin(GL_TRIANGLES);
             for (v, uv) in p.verts.iter().zip(&p.uvs) {
+                let c = colors.next().unwrap_or([1.0; 3]);
+                glColor4f(c[0], c[1], c[2], 1.0);
                 glTexCoord2f(uv[0], uv[1]);
                 glVertex3f(v[0], v[1], v[2]);
             }
@@ -436,41 +452,6 @@ fn object_file(name: &str) -> Option<MsoObject> {
     OBJECTS.with(|c| c.borrow_mut().entry(name.to_ascii_lowercase()).or_insert_with(|| read_object(name, mso::find(name))).clone())
 }
 
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn unit(v: [f32; 3]) -> Option<[f32; 3]> {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    (l > 1e-4).then(|| v.map(|x| x / l))
-}
-
-/// How a charge's model is turned and moved from its own space to its place, as a column-major
-/// matrix. All ours: how the original turns and seats a placed charge is not known. A breaching
-/// charge's sheet (its face along its z) is turned flat onto the door's face. Any other charge stands
-/// with its up on the face it went on (upright on a floor, flat against a wall), its front the way it
-/// was put down. A model whose own origin is outside the box its corners fill (the claymore's is a
-/// third of a metre off) is seated by that box instead: its middle and its foot at the place.
-pub fn seat_matrix(pos: [f32; 3], seat: &Seat, lo: [f32; 3], hi: [f32; 3]) -> [f32; 16] {
-    let world_up = [0.0, 1.0, 0.0];
-    let (x, y, z) = if seat.on_door {
-        let z = unit([seat.normal[0], 0.0, seat.normal[2]]).unwrap_or([0.0, 0.0, 1.0]);
-        let x = unit(cross(world_up, z)).unwrap_or([1.0, 0.0, 0.0]);
-        (x, cross(z, x), z)
-    } else {
-        let y = unit(seat.normal).unwrap_or(world_up);
-        // The front along the face: the way it was put down, or, on a wall, straight up the wall
-        let f = seat.facing;
-        let along = |v: [f32; 3]| { let d = v[0] * y[0] + v[1] * y[1] + v[2] * y[2]; [v[0] - d * y[0], v[1] - d * y[1], v[2] - d * y[2]] };
-        let z = unit(along(f)).or_else(|| unit(along(world_up))).unwrap_or([0.0, 0.0, 1.0]);
-        (cross(y, z), y, z)
-    };
-    let outside = (0..3).any(|a| lo[a] > 0.0 || hi[a] < 0.0);
-    let anchor = if outside { [(lo[0] + hi[0]) / 2.0, lo[1], (lo[2] + hi[2]) / 2.0] } else { [0.0; 3] };
-    let t: [f32; 3] = std::array::from_fn(|i| pos[i] - (x[i] * anchor[0] + y[i] * anchor[1] + z[i] * anchor[2]));
-    [x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, t[0], t[1], t[2], 1.0]
-}
-
 fn cube(c: [f32; 3], half: f32) {
     unsafe {
         glBegin(GL_QUADS);
@@ -488,40 +469,119 @@ fn cube(c: [f32; 3], half: f32) {
     }
 }
 
+/// A mission object on the planning map's 3D view: its model at its place and turn, in its textures' own colours
+/// (with the matrices and the depth test set)
+pub fn draw_plan_object(file: &str, map_num: &str, at: [f32; 3], turn: [f32; 4]) {
+    forget_stale();
+    MODELS.with(|c| {
+        let mut cache = c.borrow_mut();
+        let key = (map_num.to_string(), file.to_ascii_lowercase());
+        let Some(d) = cache.entry(key).or_insert_with(|| load_model(file, map_num)) else { return };
+        unsafe {
+            glEnable(GL_ALPHA_TEST);
+            glAlphaFunc(GL_GREATER, 0.5);
+            draw_lit(d, &turned_matrix(at, turn), true, [1.0; 3]);
+            glDisable(GL_ALPHA_TEST);
+        }
+    });
+}
+
+/// The pieces of destroyed doors, each with its own model, where the sim has them
+/// The column-major matrix of a vehicle's part: rolled by `spin` about its own axle, turned `turn`
+/// radians about the upright, put at `at` in the vehicle, which stands as `pose`
+fn vehicle_part(pose: &Pose, at: [f32; 3], turn: f32, spin: f32) -> [f32; 16] {
+    let own = Pose { at: [0.0; 3], yaw: turn, up: [0.0, 1.0, 0.0] };
+    let (sin, cos) = spin.sin_cos();
+    let [x, y, z] = [[1.0, 0.0, 0.0], [0.0, cos, sin], [0.0, -sin, cos]].map(|axis| pose.turn(own.turn(axis)));
+    let p = pose.world(at);
+    [x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, p[0], p[1], p[2], 1.0]
+}
+
+/// The mission's vehicles in the world, each with its wheels and unbroken panes, from their own models
+pub fn draw_vehicles(sim: &Sim, map_num: &str, textured: bool, light: &dyn Fn([f32; 3]) -> [f32; 3]) {
+    if sim.cars.is_empty() {
+        return;
+    }
+    forget_stale();
+    for car in &sim.cars {
+        let spec = &car.def.spec;
+        let body = std::iter::once((car.body_model(), vehicle_part(&car.pose, [0.0; 3], 0.0, 0.0)));
+        let wheels = spec.wheels.iter().enumerate().map(|(k, w)| (car.wheel_model(k), vehicle_part(&car.pose, w.at, w.turn.to_radians(), car.wheel)));
+        let panes = spec.glass.iter().zip(&car.broken).filter(|(_, broken)| !**broken).map(|(g, _)| (g.model.as_str(), vehicle_part(&car.pose, g.at, g.turn.to_radians(), 0.0)));
+        let tint = placed_light(light(car.pose.at));
+        for (model, matrix) in body.chain(wheels).chain(panes) {
+            MODELS.with(|c| {
+                let mut cache = c.borrow_mut();
+                let key = (map_num.to_string(), model.to_ascii_lowercase());
+                let Some(d) = cache.entry(key).or_insert_with(|| load_model(model, map_num)) else { return };
+                unsafe {
+                    glEnable(GL_ALPHA_TEST);
+                    glAlphaFunc(GL_GREATER, 0.5);
+                    draw_lit(d, &matrix, textured, tint);
+                    glDisable(GL_ALPHA_TEST);
+                }
+            });
+        }
+    }
+    unsafe {
+        glDisable(GL_TEXTURE_2D);
+    }
+}
+
+pub fn draw_debris(sim: &Sim, map_num: &str, textured: bool, detail: usize, light: &dyn Fn([f32; 3]) -> [f32; 3]) {
+    if sim.debris.is_empty() {
+        return;
+    }
+    forget_stale();
+    for p in sim.debris.iter().filter(|p| p.shown(detail)) {
+        MODELS.with(|c| {
+            let mut cache = c.borrow_mut();
+            let key = (map_num.to_string(), p.model.to_ascii_lowercase());
+            let Some(d) = cache.entry(key).or_insert_with(|| load_model(&p.model, map_num)) else { return };
+            unsafe {
+                glEnable(GL_ALPHA_TEST);
+                glAlphaFunc(GL_GREATER, 0.5);
+                draw_lit(d, &p.matrix(), textured, placed_light(light(p.pos)));
+                glDisable(GL_ALPHA_TEST);
+            }
+        });
+    }
+    unsafe {
+        glDisable(GL_TEXTURE_2D);
+    }
+}
+
 /// In the world (map space, with the world's matrices set): the charges and mines put down and the
-/// mission's objects, each with its own model in the colour `light` gives at its place, or a red box
-/// where there is none to draw. Ours: `light` is the characters' light where it stands; how the
-/// original lights these models is not known. Under the modern HUD
-/// (`modern`), while a kit is in hand, a marker on each object it can work on: ours, so not in the
-/// original's style (how the original shows them is not known).
-pub fn draw_world(sim: &Sim, me: usize, map_num: &str, textured: bool, modern: bool, light: &dyn Fn([f32; 3]) -> [f32; 3]) {
+/// mission's objects, each with its own model, or a red box where there is none to draw. `light`
+/// gives each corner of a model standing at a place its colour, from the corner's place and normal.
+/// No marker is drawn over an object.
+pub fn draw_world(sim: &Sim, map_num: &str, textured: bool, light: &dyn Fn([f32; 3], &[([f32; 3], [f32; 3])]) -> Vec<[f32; 3]>) {
     let g = &sim.gadgets;
-    let kit = g.loadout_of(me).and_then(|l| l.kind());
-    let show_objects = modern && matches!(kit, Some(rogue_reborn::equipment::ItemKind::DemolitionsKit | rogue_reborn::equipment::ItemKind::ElectronicsKit));
-    if g.placed.is_empty() && g.objects.is_empty() {
+    if g.placed.is_empty() && g.pucks.is_empty() && g.objects.is_empty() {
         return;
     }
     let mut boxes = Vec::new();
     forget_stale();
     for m in world_models(g, &object_file) {
-        let drawn = m.file.as_ref().is_some_and(|file| MODELS.with(|c| {
+        let draw = |file: &str| MODELS.with(|c| {
             let mut cache = c.borrow_mut();
             let key = (map_num.to_string(), file.to_ascii_lowercase());
             let Some(d) = cache.entry(key).or_insert_with(|| load_model(file, map_num)) else { return false };
+            let at = match &m.seat {
+                Some(seat) => seat_matrix(m.pos, seat, d.lo, d.hi),
+                None => turned_matrix(m.pos, m.turn),
+            };
+            let colors = light(m.pos, &placed_corners(d, &at));
             unsafe {
                 // Cut out where a texture's colour key makes it clear, as the level's opaque faces are
                 glEnable(GL_ALPHA_TEST);
                 glAlphaFunc(GL_GREATER, 0.5);
-                let at = match &m.seat {
-                    Some(seat) => seat_matrix(m.pos, seat, d.lo, d.hi),
-                    None => turned_matrix(m.pos, m.turn),
-                };
-                draw_lit(d, &at, textured, placed_light(light(m.pos)));
+                draw_corners(d, &at, textured, &mut colors.into_iter());
                 glDisable(GL_ALPHA_TEST);
             }
             true
-        }));
-        if !drawn {
+        });
+        if !m.file.as_deref().is_some_and(draw) && !m.old.as_deref().is_some_and(draw) {
             boxes.push(m.pos);
         }
     }
@@ -531,17 +591,6 @@ pub fn draw_world(sim: &Sim, me: usize, map_num: &str, textured: bool, modern: b
         glColor3f(0.85, 0.1, 0.05);
         for at in boxes {
             cube(at, 4.0);
-        }
-        if show_objects {
-            for o in &g.objects {
-                let ours = o.needs() == kit;
-                match (o.done, ours) {
-                    (true, _) => glColor3f(0.2, 0.9, 0.3),
-                    (false, true) => glColor3f(1.0, 0.6, 0.1),
-                    (false, false) => glColor3f(0.45, 0.45, 0.45),
-                }
-                cube(o.pos, 6.0);
-            }
         }
         glColor3f(1.0, 1.0, 1.0);
     }
@@ -564,7 +613,7 @@ mod tests {
     }
 
     fn object(file: &str, done: bool) -> MissionObject {
-        MissionObject { action: "Disarm Bomb".into(), name: "Mine1".into(), model: file.into(), pos: [1.0, 2.0, 3.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done, minimum: None, skill: Some(rogue_reborn::mission::MsoSkill::Demolitions), active: true, done_sound: None }
+        MissionObject { action: "Disarm Bomb".into(), name: "Mine1".into(), model: file.into(), pos: [1.0, 2.0, 3.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done, minimum: None, skill: Some(rogue_reborn::mission::MsoSkill::Demolitions), active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None }
     }
 
     fn mso_file(before: &str, after: &str) -> MsoObject {
@@ -573,7 +622,17 @@ mod tests {
     }
 
     fn placed(kind: ChargeKind, model: Option<&str>, door: Option<usize>) -> Placed {
-        Placed { kind, pos: [10.0, 0.0, 5.0], facing: [0.0, 0.0, -1.0], normal: [0.0, 1.0, 0.0], door, by: 0, record: "r".into(), model: model.map(str::to_string) }
+        Placed { kind, pos: [10.0, 0.0, 5.0], facing: [0.0, 0.0, -1.0], normal: [0.0, 1.0, 0.0], door, by: 0, record: "r".into(), model: model.map(str::to_string), leaf: None, id: 0, set_at: 0.0 }
+    }
+
+    #[test]
+    fn a_vehicles_wheel_is_placed_with_its_body_and_rolls_about_its_axle() {
+        let pose = Pose { at: [100.0, 0.0, 0.0], yaw: std::f32::consts::FRAC_PI_2, up: [0.0, 1.0, 0.0] };
+        // A quarter turn on: facing +x, the wheel 50 ahead stands at x 150, and its top has rolled forward
+        let m = vehicle_part(&pose, [0.0, 0.0, 50.0], 0.0, std::f32::consts::FRAC_PI_2);
+        let near = |a: &[f32], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001);
+        assert!(near(&m[12..15], [150.0, 0.0, 0.0]), "{m:?}");
+        assert!(near(&m[4..7], [1.0, 0.0, 0.0]), "{m:?}");
     }
 
     #[test]
@@ -585,6 +644,8 @@ mod tests {
         g.objects.push(object("switch.mso", true));
         g.objects.push(object("missing.mso", false));
         g.objects.push(object("phone_bugged.mso", true));
+        g.pucks.push(rogue_reborn::gadget::Puck { model: Some("hbpuck.sob".into()), ..rogue_reborn::gadget::Puck::sensor([0.0; 3], 0) });
+        g.pucks.push(rogue_reborn::gadget::Puck::sensor([0.0; 3], 0));
         let files = |name: &str| match name {
             "landmine.mso" => Some(mso_file("landmine.rob", "landmine.rob")),
             "switch.mso" => Some(mso_file("switch_up.rob", "switch_down.rob")),
@@ -596,10 +657,13 @@ mod tests {
         assert_eq!(got, vec![
             (Some("breach_charge.qob"), true),
             (None, true),
+            (Some("hbpuck.sob"), false),
             (Some("landmine.rob"), false),
             (Some("switch_down.rob"), false),
             (None, false),
-        ], "a charge with no model and an object with no file are boxes; a model after of none is nothing; a done object shows its model after");
+            (Some("phoneoffice.rob"), false),
+        ], "a charge with no model and an object with no file are boxes; a done object shows its model after, and keeps the old one when that is none");
+        assert_eq!(models[4].old.as_deref(), Some("switch_up.rob"), "the old model stays when the new one does not load");
         let door = world_models(&g, &files)[0].seat.unwrap();
         assert!(door.on_door);
     }
@@ -618,10 +682,19 @@ mod tests {
     }
 
     #[test]
-    fn a_dim_place_does_not_draw_a_gadget_black() {
+    fn a_dim_place_does_not_draw_a_piece_black() {
         let dim = placed_light([0.16, 0.16, 0.2]);
         assert!(dim.iter().all(|&c| c >= 0.85), "{dim:?}");
         assert_eq!(placed_light([1.0, 0.9, 1.0]), [1.0, 0.9, 1.0], "a bright place keeps its light");
+    }
+
+    #[test]
+    fn a_models_corners_are_placed_with_it_and_their_normals_turned() {
+        let part = Part { texture: None, verts: vec![[0.0, 0.0, 100.0]], normals: vec![[0.0, 0.0, 1.0]], uvs: vec![[0.0; 2]] };
+        let d = Drawn { parts: vec![part], lo: [0.0; 3], hi: [0.0; 3] };
+        let got = placed_corners(&d, &turned_matrix([10.0, 20.0, 30.0], [0.0, 1.0, 0.0, 0.0]));
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001);
+        assert!(near(got[0].0, [10.0, 20.0, -70.0]) && near(got[0].1, [0.0, 0.0, -1.0]), "{got:?}");
     }
 
     #[test]

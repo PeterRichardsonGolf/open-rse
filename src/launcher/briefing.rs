@@ -77,7 +77,7 @@ impl Briefing {
 /// objectives are `difficulty`'s; `campaign_earlier` are the intel files of the campaign's missions before this one,
 /// in the campaign's order (none for a custom mission).
 pub fn load(dp: &DataPath, strings: &HashMap<String, String>, mission: &str, difficulty: Difficulty, campaign_earlier: &[String]) -> Option<Briefing> {
-    let path = dp.find_in(&["text/briefing"], mission, "brf")?;
+    let path = crate::shell::content::brief_file(dp, mission)?;
     let brf = parse_brf(&String::from_utf8_lossy(&std::fs::read(path).ok()?))?;
     let say = |k: &str| strings.get(k).cloned().unwrap_or_default();
     let view = |i: usize| {
@@ -106,7 +106,7 @@ pub fn load(dp: &DataPath, strings: &HashMap<String, String>, mission: &str, dif
         weather: brf.weather.iter().map(|p| stem(p)).collect(),
         forecast: brf.forecast.iter().map(|p| stem(p)).collect(),
         objectives: objectives(dp, strings, &brf.objectives, difficulty),
-        intel: intel(dp, mission, campaign_earlier),
+        intel: Intel::load(dp, mission, campaign_earlier),
         help: HELP_KEYS.map(say),
         categories: CATEGORIES.map(say),
     })
@@ -116,27 +116,16 @@ pub fn load(dp: &DataPath, strings: &HashMap<String, String>, mission: &str, dif
 /// difficulty's victory conditions whose goal type is PRIMARY_GOAL or ADDITIONAL_GOAL and whose description is not
 /// empty, as the string table words them (the key itself when the table has no words for it, as the in-game pages)
 fn objectives(dp: &DataPath, strings: &HashMap<String, String>, file: &str, difficulty: Difficulty) -> Vec<String> {
-    let name = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let dirs = crate::mission::mission_dirs(&dp.roots);
+    // A hunt or lone wolf beside a campaign mission keeps its type, and so has its own objectives
+    let name = crate::mission::name_in(&dirs, file);
     if name.is_empty() {
         return Vec::new();
     }
-    dp.roots.iter()
-        .find_map(|r| crate::util::find_path(r, "mission").and_then(|d| crate::mission::named_in(&d, &name, difficulty)))
+    crate::mission::named_over(&dirs, &name, difficulty)
         .and_then(|m| crate::mission::conditions(&m).ok())
         .map(|v| v.conds.iter().filter(|c| c.listed && !c.description.is_empty()).map(|c| strings.get(&c.description).cloned().unwrap_or_else(|| c.description.clone())).collect())
         .unwrap_or_default()
-}
-
-/// The intel INTEL lists: the mission's own `.int`, then the earlier campaign missions' from the newest down (empty
-/// names left out), then `common.int`
-fn intel(dp: &DataPath, mission: &str, earlier: &[String]) -> Intel {
-    let read = |name: &str| {
-        let stem = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        dp.find_in(&["text/intel"], &stem, "int").and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned())
-    };
-    let before: Vec<String> = earlier.iter().rev().filter(|n| !n.is_empty()).filter_map(|n| read(n)).collect();
-    let before: Vec<&str> = before.iter().map(String::as_str).collect();
-    Intel::from_chain(read(mission).as_deref(), &before, read("common").as_deref())
 }
 
 /// The rows of a text as its box holds them: each line of the file wrapped by `wrap` (an empty line a row of its

@@ -423,7 +423,13 @@ class Emu:
                 s, d = R[ESI], R[EDI]
                 if isinstance(n, int) and s is not None and d is not None and n < 0x10000:
                     for _ in range(n):
-                        self.store(d, self.load(s, width), width)
+                        v = self.load(s, width)
+                        # a text stored byte by byte is copied byte by byte
+                        if width == 4 and (v is None or self.mem.get(s, (0, 4))[1] == 1):
+                            for q in range(4):
+                                self.store(d + q, self.load(s + q, 1), 1)
+                        else:
+                            self.store(d, v, width)
                         s = s + width if isinstance(s, Ptr) else (s + width) & MASK
                         d = d + width if isinstance(d, Ptr) else (d + width) & MASK
                     R[ESI], R[EDI] = s, d
@@ -431,6 +437,17 @@ class Emu:
                     R[ESI] = R[EDI] = None
                 if i.rep:
                     R[ECX] = 0
+            elif op == "scasb" and i.rep == "repne":
+                # a string's length: find the 0 from edi (al is 0), ecx counting down
+                d, n = R[EDI], 0
+                while n < 4096 and d is not None and self.load(d, 1) not in (0, None):
+                    d = d + 1 if isinstance(d, Ptr) else (d + 1) & MASK
+                    n += 1
+                if d is not None and self.load(d, 1) == 0 and isinstance(R[ECX], int):
+                    R[ECX] = (R[ECX] - n - 1) & MASK
+                    R[EDI] = d + 1 if isinstance(d, Ptr) else (d + 1) & MASK
+                else:
+                    R[ECX] = R[EDI] = None
             elif op == "setcc" or op == "xchg" or op == "other" or op == "fpu":
                 if ops and ops[0][0] == "reg":
                     put(ops[0], None)

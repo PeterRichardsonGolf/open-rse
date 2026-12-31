@@ -181,21 +181,14 @@ pub fn mission_kits(text: &str, mission: &str) -> Option<Vec<String>> {
     content::default_kits(text).into_iter().find(|(m, _)| m.eq_ignore_ascii_case(mission)).map(|(_, kits)| kits.to_vec())
 }
 
-/// The intel files of the campaign missions before `mission` (a mission file, any case) in a mission.lst's text, in
-/// the list's order: what a campaign mission's INTEL lists after its own file. None before the first, or for a
-/// mission the campaign does not list.
-pub fn earlier_intel(text: &str, mission: &str) -> Vec<String> {
-    let records = content::campaign_records(text);
-    let Some(at) = records.iter().position(|r| r.first().is_some_and(|m| m.eq_ignore_ascii_case(mission))) else { return Vec::new() };
-    records[..at].iter().map(|r| r.get(2).cloned().unwrap_or_default()).collect()
-}
+pub use content::earlier_intel;
 
 /// The plan rr's planning would load for the campaign mission `stem` at `difficulty` in the pack's data path `dp`: the
 /// campaign's copy `milestone` when it names this mission, else the mission's default plan (as `Planner::enter`, on the
 /// pack's own files)
 pub fn base_plan(dp: &DataPath, stem: &str, difficulty: crate::mission::Difficulty, milestone: &Path) -> Option<crate::plan::Plan> {
-    let file = dp.roots.iter().find_map(|r| crate::util::find_path(r, "mission").and_then(|d| crate::mission::named_in(&d, stem, difficulty)))?;
-    let source = crate::plan::planner::Planner::pick_source(Some(milestone), crate::mission::default_plan(&file))?;
+    let file = crate::mission::named_over(&crate::mission::mission_dirs(&dp.roots), stem, difficulty)?;
+    let source = crate::plan::planner::Planner::pick_source(Some(milestone), crate::mission::default_plan(&file), crate::plan::planner::own_name(&file).as_deref())?;
     crate::plan::read(&source).ok()
 }
 

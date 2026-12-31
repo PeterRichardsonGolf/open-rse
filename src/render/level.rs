@@ -1,5 +1,6 @@
 //! Tables about the level's objects, built once for drawing it.
 
+use rogue_reborn::mapobject::MapObject;
 use std::collections::HashMap;
 use rogue_reborn::{coplanar, door, map, mission, sim};
 use rogue_reborn::lighting::Baked;
@@ -20,8 +21,15 @@ pub struct LevelDraw {
     // Doors: each leaf is drawn where its door is. Space or Backspace opens and closes the
     // one being looked at.
     pub door_leaf: Vec<bool>,
+    /// The objects with records of their own (`Level::map_objects`), those of each room, and the level's objects that
+    /// are only their models
+    pub map_objects: Vec<MapObject>,
+    pub objects_by_room: HashMap<u32, Vec<usize>>,
+    pub record_models: Vec<bool>,
     pub doors_by_room: HashMap<u32, Vec<usize>>,
     pub all_doors: Vec<usize>,
+    /// `unowned_doors`
+    pub unowned_doors: Vec<usize>,
     // Whether a shut door in each portal covers its opening (see door::covers). Drawing stops at a
     // shut door only where it does.
     pub portal_covered: Vec<bool>,
@@ -35,6 +43,8 @@ pub struct LevelDraw {
     // through (`door::in_front_of_leaf`)
     pub leaf_boxes: Vec<([f32; 3], [f32; 3])>,
     pub sky: Option<SkyDraw>,
+    /// Sets the second layer's picture coordinates of the next corner, on a later level that has one
+    pub second_uv: Option<crate::later_walk::SecondUv>,
 }
 
 /// How a material's soft sprite is blended over the level, if it is one: `Some(false)` blends it
@@ -66,13 +76,40 @@ pub fn face_shades(baked: Option<&Baked>, lit: bool, door: Option<usize>, object
     })
 }
 
+/// One thing the world's drawing puts up: an object of the level where it lies, a door's leaf, or an object with a
+/// record of its own, broken or not
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Instance {
+    Plain,
+    Door(usize),
+    Record(usize, bool),
+}
+
+/// Where each object with a record of its own is drawn: its rooms' lists, and the places of the level's objects
+/// that are only models, which are not drawn where they lie
+pub fn record_places(objects: &[MapObject], count: usize) -> (HashMap<u32, Vec<usize>>, Vec<bool>) {
+    let mut by_room: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut models = vec![false; count];
+    for (k, o) in objects.iter().enumerate() {
+        if let Some(room) = o.room {
+            by_room.entry(room).or_default().push(k);
+        }
+        for m in [o.model, o.broken_model].into_iter().flatten() {
+            models[m] = true;
+        }
+    }
+    (by_room, models)
+}
+
 impl LevelDraw {
-    pub fn new(level: &map::Map, sim: &sim::Sim, map_num: &str, map_path: &std::path::Path, demo: bool) -> LevelDraw {
-        let coplanar_layers = level.geometries.objects.iter().map(coplanar::layers).collect();
-        let pane_objects = (0..level.geometries.objects.len()).map(|i| sim.panes.iter().any(|g| g.object == i)).collect();
-        let sprite_blends = level.materials.materials.iter().map(|m| sprite_blend(m, map_num)).collect();
-        let all_objects = (0..level.geometries.objects.len()).collect();
-        let door_leaf = (0..level.geometries.objects.len()).map(|i| sim.doors.iter().any(|d| d.model_index == i)).collect();
+    pub fn new(level: &dyn rogue_reborn::level::Level, sim: &sim::Sim, map_num: &str, demo: bool, later: Option<&crate::later_walk::Walk>) -> LevelDraw {
+        let map_path = level.source().map.as_path();
+        let drawn = level.drawn();
+        let coplanar_layers = drawn.objects.iter().map(coplanar::layers).collect();
+        let pane_objects = (0..drawn.objects.len()).map(|i| sim.panes.iter().any(|g| g.object == i)).collect();
+        let sprite_blends = drawn.materials.materials.iter().map(|m| sprite_blend(m, map_num)).collect();
+        let all_objects = (0..drawn.objects.len()).collect();
+        let door_leaf = (0..drawn.objects.len()).map(|i| sim.doors.iter().any(|d| d.model_index == i)).collect();
         let mut doors_by_room: HashMap<u32, Vec<usize>> = HashMap::new();
         for (i, d) in sim.doors.iter().enumerate() {
             for &r in &d.rooms {
@@ -80,22 +117,42 @@ impl LevelDraw {
             }
         }
         let all_doors = (0..sim.doors.len()).collect();
+        let unowned_doors = unowned_doors(sim.doors.iter().map(|d| (d.leaf.track.is_some(), d.rooms.as_slice())));
         let portal_covered = door::covered_portals(level, &sim.doors);
         let see_through: Vec<bool> = sim.doors.iter().map(|d| {
-            level.geometries.objects[d.model_index].object_datas.iter()
-                .any(|od| level.materials.materials.get(od.material as usize).is_some_and(|m| textures::alpha_blended(&m.filename)))
+            drawn.objects[d.model_index].object_datas.iter()
+                .any(|od| drawn.materials.materials.get(od.material as usize).is_some_and(|m| textures::alpha_blended(&m.filename)))
         }).collect();
-        let portal_see_through = door::see_through_portals(level.portals.portals.len(), &sim.doors, &see_through);
-        let leaf_boxes = sim.doors.iter().map(|d| door::leaf_box(level, d)).collect();
-        let sky = if demo { None } else { mission::sky(map_path).and_then(|name| SkyDraw::load(&name)) };
-        let renderer = if demo { None } else { mission::renderer(map_path) };
-        let fog_rooms = if demo { Vec::new() } else { mission::fog_rooms(map_path) };
-        LevelDraw { renderer, fog_rooms, sky, coplanar_layers, pane_objects, sprite_blends, all_objects, door_leaf, doors_by_room, all_doors, portal_covered, see_through, portal_see_through, leaf_boxes }
+        let portal_see_through = door::see_through_portals(level.portals().len(), &sim.doors, &see_through);
+        let leaf_boxes = sim.doors.iter().map(door::leaf_box).collect();
+        // A later level's sky and fog are its environment's; else the mission's on this map
+        let mission_drawn = !demo && later.is_none();
+        let sky = match later {
+            Some(walk) => walk.sky(),
+            None if mission_drawn => mission::sky(map_path).and_then(|name| SkyDraw::load(&name)),
+            None => None,
+        };
+        let renderer = later.map_or_else(|| mission_drawn.then(|| mission::renderer(map_path)).flatten(), |w| Some(w.renderer()));
+        let fog_rooms = later.map_or_else(|| if mission_drawn { mission::fog_rooms(map_path) } else { Vec::new() }, |w| w.rooms());
+        let map_objects = level.map_objects();
+        let (objects_by_room, record_models) = record_places(&map_objects, drawn.objects.len());
+        LevelDraw { map_objects, objects_by_room, record_models, second_uv: None, renderer, fog_rooms, sky, coplanar_layers, pane_objects, sprite_blends, all_objects, door_leaf, doors_by_room, all_doors, unowned_doors, portal_covered, see_through, portal_see_through, leaf_boxes }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_records_model_is_drawn_in_its_room_and_not_where_it_lies() {
+        let Ok(level) = rogue_reborn::map::read(std::path::Path::new("data/map/bt08/bt08.map")) else { return };
+        let objects = rogue_reborn::level::Level::map_objects(&level);
+        let (by_room, models) = super::record_places(&objects, level.geometries.objects.len());
+        let k = objects.iter().position(|o| o.name.eq_ignore_ascii_case("108_dyn_ordi6")).unwrap();
+        assert!(by_room[&108].contains(&k));
+        assert!(models[objects[k].model.unwrap()] && models[objects[k].broken_model.unwrap()]);
+        assert!(models.iter().any(|m| !m));
+    }
+
     use super::*;
 
     // BT02's pond water is a soft sprite (blended by its texture's alpha, with no glow): it is drawn
@@ -159,5 +216,19 @@ mod tests {
         let Some(bulb) = level_material("rm16", "bulbon_808080.tga") else { return };
         assert!(bulb.emissive_strength > 0.0 && bulb.two_sided);
         assert_eq!(sprite_blend(&bulb, "rm16"), None);
+    }
+}
+
+/// The later game's doors in no room, drawn with what no room owns; of `doors`, each as (a later door, its rooms)
+fn unowned_doors<'a>(doors: impl Iterator<Item = (bool, &'a [u32])>) -> Vec<usize> {
+    doors.enumerate().filter(|(_, (later, rooms))| *later && rooms.is_empty()).map(|(i, _)| i).collect()
+}
+
+#[cfg(test)]
+mod unowned_tests {
+    #[test]
+    fn a_leaf_in_no_room_is_drawn_with_what_no_room_owns() {
+        let doors: [(bool, &[u32]); 5] = [(true, &[]), (true, &[1]), (true, &[1, 2]), (false, &[]), (true, &[])];
+        assert_eq!(super::unowned_doors(doors.into_iter()), [0, 4]);
     }
 }

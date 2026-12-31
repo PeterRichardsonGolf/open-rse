@@ -26,7 +26,7 @@ pub struct Armor {
 }
 
 /// One block of range data: how far a blast kills and stuns, and how its energy falls off
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Zone {
     /// Meters
     pub kill_range: f32,
@@ -335,6 +335,53 @@ impl Ecm {
         let highest = self.kill.iter().map(|r| r.max).fold(0.0, f32::max);
         let energy = energy.clamp(lowest, highest);
         self.kill.iter().rev().find(|r| r.min <= energy && energy < r.max).map_or(0, |r| r.non_human)
+    }
+}
+
+impl Ecm {
+    /// What a blast of the class `record` at `blast` does to a thing at `point` (both in map units),
+    /// a directional class facing the unit vector `axis`: none outside its blast radius. In front of
+    /// a directional class and behind it there is a zone that widens with the distance, and outside
+    /// it the weaker range data.
+    pub fn thing_at(&self, record: &str, blast: [f32; 3], axis: Option<[f32; 3]>, point: [f32; 3]) -> u32 {
+        let Some(class) = self.explosion(record) else { return 0 };
+        let v: [f32; 3] = std::array::from_fn(|i| (point[i] - blast[i]) / crate::grenade::UNITS_PER_METER);
+        let meters = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let (zone, radius) = class.zone_at(blast, axis, point);
+        if meters >= radius { 0 } else { self.non_human_damage(zone, meters) }
+    }
+}
+
+impl Explosion {
+    /// The range data that hold at `point` of a blast of this class at `blast` (both in map units), facing the unit vector
+    /// `axis` if it is directional, and how far the blast reaches there, in meters: the same for a man, a door and a pane
+    pub fn zone_at(&self, blast: [f32; 3], axis: Option<[f32; 3]>, point: [f32; 3]) -> (&Zone, f32) {
+        let v: [f32; 3] = std::array::from_fn(|i| (point[i] - blast[i]) / crate::grenade::UNITS_PER_METER);
+        let (mut radius, mut zone) = (self.blast_radius, &self.zone);
+        if let (Some(more), Some(d)) = (&self.back, axis) {
+            let along = v[0] * d[0] + v[1] * d[1] + v[2] * d[2];
+            let behind = along < 0.0;
+            // The zone's frame: the two axes across the blast's own, the second one up
+            let flat = (d[0] * d[0] + d[2] * d[2]).sqrt();
+            let right = if flat > 1e-4 { [d[2] / flat, 0.0, -d[0] / flat] } else { [1.0, 0.0, 0.0] };
+            let up = [d[1] * right[2] - d[2] * right[1], d[2] * right[0] - d[0] * right[2], d[0] * right[1] - d[1] * right[0]];
+            let f = &more.frame;
+            let at = if behind { 5 } else { 0 };
+            let [w, h, far_w, far_h, depth] = [f[at], f[at + 1], f[at + 2], f[at + 3], f[at + 4]];
+            let t = if depth > 0.0 { along.abs() / depth } else { 0.0 };
+            let across = |a: [f32; 3]| (v[0] * a[0] + v[1] * a[1] + v[2] * a[2]).abs();
+            let inside = across(right) <= (w + (far_w - w) * t) / 2.0 && across(up) <= (h + (far_h - h) * t) / 2.0;
+            if behind {
+                radius = more.back_blast_radius;
+            }
+            zone = match (behind, inside) {
+                (false, true) => &self.zone,
+                (false, false) => &more.secondary,
+                (true, true) => &more.back,
+                (true, false) => &more.secondary_back,
+            };
+        }
+        (zone, radius)
     }
 }
 

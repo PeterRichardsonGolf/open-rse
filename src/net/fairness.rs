@@ -33,9 +33,9 @@ const FIXES_A_MINUTE: f32 = 2.0;
 const WORST_FIX: f32 = 50.0;
 
 /// Bytes a second for 16 players: the host's upload, and the most any client downloads
-/// (measured 184 KB and 15 KB)
+/// (measured 213 KB and 22 KB; men who fire on the move miss more, so more rounds are told of)
 const UPLOAD_16: f32 = 230_000.0;
-const DOWNLOAD_16: f32 = 19_000.0;
+const DOWNLOAD_16: f32 = 27_000.0;
 
 /// Peeker's advantage (seconds): both on the LAN, the peeker at 100 and 150 ms, and the holder
 /// at 100 ms (measured 46, 106, 140 and 92 ms)
@@ -82,14 +82,15 @@ fn players_far_away_are_judged_as_they_saw_and_told_soon() {
         eprintln!("SKIPPED: no game data");
         return;
     }
-    let f = fight(8, 2, internet(0.10), 45.0);
+    // Long enough for the two far away to fire a fair number of shots: a man who reloads settles his aim anew
+    let f = fight(8, 2, internet(0.10), 90.0);
     assert!(f.remote.shots > 20, "{f:?}");
     assert!(f.lan.agreement() >= AGREE_LAN, "on the LAN {}", f.lan.agreement());
     assert!(f.remote.agreement() >= AGREE_FAR, "far away {}", f.remote.agreement());
     assert!(mean(&f.remote.gaps) <= GAP_FAR, "gap {}", mean(&f.remote.gaps));
     assert!(mean(&f.remote.shot_delays) <= SHOT_TOLD_FAR, "told of a shot after {}", mean(&f.remote.shot_delays));
     assert!(mean(&f.remote.death_delays) <= DEATH_TOLD_FAR, "told of a death after {}", mean(&f.remote.death_delays));
-    let (a_minute, worst) = fixes(&f, 45.0);
+    let (a_minute, worst) = fixes(&f, 90.0);
     assert!(a_minute <= FIXES_A_MINUTE && worst <= WORST_FIX, "{a_minute} fixes a minute, the worst {worst}");
 }
 

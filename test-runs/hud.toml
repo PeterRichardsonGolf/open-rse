@@ -217,7 +217,7 @@ team = 2
 hurt = true
 seed = 1
 card = "bottom-right"
-steps = ["terrorists none", "console sp_feed 1", "down 1", "down 2", "down me", "wait 1.5"]
+steps = ["terrorists none", "console man_down lines", "down 1", "down 2", "down me", "wait 1.5"]
 expect = ["members_alive 0", "caption killed by a terrorist"]
 
 [[test]]

@@ -2,7 +2,9 @@
 //! the way it is set to fire, from the weapon's file (`data/kit/*.wpn`, see `weapon`). A player
 //! with none carries the MP5K as before, firing full auto at 800 rounds a minute.
 
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::PlayerState;
 use super::aim::{Gun, MP5K};
@@ -332,7 +334,7 @@ impl PlayerState {
     /// loaded, each in the mode `starts` gives it. At most a primary and a secondary.
     pub fn arm(&mut self, kit: &[(Rc<Weapon>, u32)], starts: StartModes, select: bool, global: StartPref) {
         self.arms = Arms {
-            held: kit.iter().take(2).map(|(w, spare)| Held { weapon: w.clone(), ammo: w.magazine, reserve: spare * w.magazine, mode: starts.of(w, select, global), spare: *spare, left: None }).collect(),
+            held: kit.iter().take(2).map(|(w, spare)| Held { weapon: w.clone(), ammo: w.magazine, reserve: spare.saturating_mul(w.magazine), mode: starts.of(w, select, global), spare: *spare, left: None }).collect(),
             bare: if select { StartModes::of_bare(global) } else { Mode::Auto },
             ..Arms::default()
         };
@@ -475,9 +477,71 @@ impl PlayerState {
         self.gear.items.iter().enumerate().map(|(k, i)| if k == self.gear.current { self.grenades_left } else { i.left }).collect()
     }
 
+    /// Whether a grenade is seen in his hand: one is out and not thrown yet, and with none left his hands are empty
+    pub fn shows_grenade(&self) -> bool {
+        self.equipped_grenade && self.throw.map_or(self.grenades_left > 0, |t| !t.thrown)
+    }
+
     /// What the screen says of the grenade out: its name and how many, none for the plain frag
     /// grenades of a player with no kit
     pub fn grenade_label(&self) -> Option<String> {
         self.gear.items.get(self.gear.current).map(|i| i.def.label())
     }
 }
+
+/// What is in his hand when the work begins
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hand {
+    Gun,
+    Grenade,
+    /// A kit or another item, which is not put away
+    Item,
+}
+
+/// How a man stands, for the choice of motion
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stance {
+    pub crouched: bool,
+    pub terrorist: bool,
+}
+
+/// The gun put away, and drawn again, for what he holds: none for an item that stays in hand
+pub fn gun_motions(hand: Hand, at: Stance) -> Option<[&'static str; 2]> {
+    Some(match (hand, at.crouched) {
+        (Hand::Gun, true) if at.terrorist => ["rwtc_pr2", "rwtc_pr1"],
+        (Hand::Gun, true) => ["h_w1_cr", "d_w1_cr"],
+        (Hand::Gun, false) => ["h_w1_up", "d_w1_up"],
+        (Hand::Grenade, true) => ["gr_h_cr", "gr_rd_cr"],
+        (Hand::Grenade, false) => ["gr_h_up", "gr_rd_up"],
+        (Hand::Item, _) => return None,
+    })
+}
+
+/// What man `slot` has in his hand
+pub fn hand_of(sim: &super::Sim, slot: usize) -> Hand {
+    if sim.gadgets.loadout_of(slot).and_then(|l| l.kind()).is_some() {
+        Hand::Item
+    } else if sim.players.get(slot).is_some_and(|p| p.equipped_grenade) {
+        Hand::Grenade
+    } else {
+        Hand::Gun
+    }
+}
+
+/// How long the putting away of what he holds lasts, by the motion's own file: no time for an item that stays in
+/// hand, or with no such file
+pub fn away_seconds(hand: Hand, at: Stance, clock: bool) -> f32 {
+    gun_motions(hand, at).map_or(0.0, |[away, _]| motion_seconds(away)) / crate::motion::scale(clock)
+}
+
+/// How long drawing it again lasts, likewise
+pub fn draw_seconds(hand: Hand, at: Stance, clock: bool) -> f32 {
+    gun_motions(hand, at).map_or(0.0, |[_, draw]| motion_seconds(draw)) / crate::motion::scale(clock)
+}
+
+fn motion_seconds(name: &'static str) -> f32 {
+    static LENGTHS: OnceLock<Mutex<HashMap<&'static str, f32>>> = OnceLock::new();
+    let mut lengths = LENGTHS.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
+    *lengths.entry(name).or_insert_with(|| super::characters::load_motion(name).map_or(0.0, |m| m.frames as f32 / crate::motion::OLD_MOTION_FPS))
+}
+

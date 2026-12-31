@@ -17,7 +17,6 @@
 //! the pad's command list, and every button keeps its own binding while the map is open.
 
 use rogue_reborn::console::Target;
-use rogue_reborn::map::Map;
 use rogue_reborn::map_view::{self, MapOrder, MapView, Mark, Wire};
 use rogue_reborn::plan::Step;
 use rogue_reborn::shell::Draw;
@@ -83,6 +82,8 @@ pub struct Window {
     /// The team it shows, as its place in the teams given; none: it shows nothing but its
     /// background and border
     pub shows: Option<usize>,
+    /// Screen pixels to a pixel of the original's map
+    pub pixel: f32,
 }
 
 /// The map windows' state through a mission
@@ -195,11 +196,12 @@ impl MapWindow {
         } else {
             Vec::new()
         };
+        let pixel = if self.open { 1.0 } else { panel.map_or(1.0, |fit| fit.scale) };
         let shown = shown_teams(page, teams);
         let controlled = teams.first().map_or(0, |t| t.team);
         rects.into_iter().enumerate().map(|(k, rect)| match page {
-            PageMode::Member => Window { index: k, rect, team: controlled, selected: true, shows: shown[k] },
-            PageMode::Maps => Window { index: k, rect, team: k as u32, selected: k as u32 == controlled, shows: shown[k] },
+            PageMode::Member => Window { index: k, rect, team: controlled, selected: true, shows: shown[k], pixel },
+            PageMode::Maps => Window { index: k, rect, team: k as u32, selected: k as u32 == controlled, shows: shown[k], pixel },
         }).collect()
     }
 
@@ -213,11 +215,12 @@ impl MapWindow {
         } else {
             Vec::new()
         };
+        let pixel = small.filter(|_| !self.open).map_or(1.0, |r| r[2].round() / map_view::SMALL_MAP_WIDTH);
         let shown = shown_teams(page, teams);
         let controlled = teams.first().map_or(0, |t| t.team);
         rects.into_iter().enumerate().map(|(k, rect)| match page {
-            PageMode::Member => Window { index: k, rect, team: controlled, selected: true, shows: shown[k] },
-            PageMode::Maps => Window { index: k, rect, team: k as u32, selected: k as u32 == controlled, shows: shown[k] },
+            PageMode::Member => Window { index: k, rect, team: controlled, selected: true, shows: shown[k], pixel },
+            PageMode::Maps => Window { index: k, rect, team: k as u32, selected: k as u32 == controlled, shows: shown[k], pixel },
         }).collect()
     }
 
@@ -230,10 +233,10 @@ impl MapWindow {
     /// `draws`, the windows blended into the modern HUD when `blend` is given
     pub fn draws_over(&self, windows: &[Window], teams: &[Bound], world: &MapWorld, t: &Tables, blend: Option<map_view::Blend>) -> Vec<Draw> {
         let mut out = Vec::new();
-        // What the player's heartbeat sensors find: every window shows it, as the side's
-        let sensed = world.sim.sensed(world.me);
+        // Whom the side knows of: every window shows them
+        let known = map_view::known_to(world.sim, world.me, world.squad);
         for w in windows {
-            let mut view = MapView { team: w.team, selected: w.selected, ..self.view.clone() };
+            let mut view = MapView { team: w.team, selected: w.selected, pixel: w.pixel, ..self.view.clone() };
             let mut marks: Vec<Mark> = Vec::new();
             if let Some(team) = w.shows.and_then(|i| teams.get(i)) {
                 let watched = self.watched(w.index, team);
@@ -241,7 +244,7 @@ impl MapWindow {
                     let yaw = dequantize(p.look.0).to_radians();
                     view.follow(p.player.pos, [-yaw.sin(), yaw.cos()], &world.sim.level);
                     let route = world.routes.iter().find(|(n, _)| *n == team.team).map_or(&[][..], |(_, r)| r.as_slice());
-                    marks = map_view::marks_watching(world.sim, world.me, watched, world.squad, (team.team, route), &sensed, world.hard);
+                    marks = map_view::marks_watching(world.sim, world.me, watched, world.squad, (team.team, route), &known, world.hard);
                 }
             }
             out.extend(map_view::map_draws_over(&view, w.rect, world.wires, &marks, t, blend));
@@ -277,8 +280,7 @@ fn shown_teams(page: PageMode, teams: &[Bound]) -> [Option<usize>; WINDOWS] {
 }
 
 /// The full map's windows on a screen `screen` pixels across: the first window on the whole of it
-/// from the member page; from the maps page the four in its quarters, a little apart. The last
-/// quarter's top is half the screen's width down, not half its height, as the original places it.
+/// from the member page; from the maps page the four in its quarters, a little apart.
 pub fn full_rects(page: PageMode, screen: [f32; 2]) -> Vec<[f32; 4]> {
     let [w, h] = screen;
     match page {
@@ -286,7 +288,7 @@ pub fn full_rects(page: PageMode, screen: [f32; 2]) -> Vec<[f32; 4]> {
         PageMode::Maps => {
             let (half_w, half_h) = ((w / 2.0).floor(), (h / 2.0).floor());
             let size = [half_w - QUARTER_GAP, half_h - QUARTER_GAP];
-            let at = [[0.0, 0.0], [half_w + QUARTER_GAP, 0.0], [0.0, half_h + QUARTER_GAP], [half_w + QUARTER_GAP, half_w - QUARTER_GAP]];
+            let at = [[0.0, 0.0], [half_w + QUARTER_GAP, 0.0], [0.0, half_h + QUARTER_GAP], [half_w + QUARTER_GAP, half_h + QUARTER_GAP]];
             at.iter().map(|p| [p[0], p[1], size[0], size[1]]).collect()
         }
     }
@@ -302,9 +304,10 @@ pub struct MapCache {
 
 impl MapCache {
     /// The walls of the level at `path`
-    pub fn wires_for(&mut self, map: &Map, path: &std::path::Path) -> &[Wire] {
+    pub fn wires_for(&mut self, level: &dyn rogue_reborn::level::Level) -> &[Wire] {
+        let path = level.source().map.as_path();
         if self.level.as_deref() != Some(path) {
-            self.wires = map_view::walls_of_level(map, path);
+            self.wires = map_view::walls_of_level(level);
             self.level = Some(path.to_path_buf());
         }
         &self.wires
@@ -388,6 +391,18 @@ mod tests {
 
     fn team(number: u32, members: &[usize]) -> Bound {
         Bound { team: number, members: members.to_vec(), current: members[0] }
+    }
+
+    #[test]
+    fn a_window_knows_how_many_screen_pixels_one_of_the_originals_is() {
+        let (_, mut t) = setup();
+        let teams = [team(0, &[0])];
+        let fit = Fit::panel([1280, 1024], [640, 480]);
+        assert_eq!(t.map.windows(PageMode::Member, &teams, Some(fit), [1280.0, 1024.0])[0].pixel, fit.scale);
+        let small = [0.0, 0.0, 2.0 * map_view::SMALL_MAP_WIDTH, 226.0];
+        assert_eq!(t.map.windows_in(PageMode::Member, &teams, Some(small), [1280.0, 1024.0])[0].pixel, 2.0);
+        t.map.toggle();
+        assert_eq!(t.map.windows(PageMode::Member, &teams, Some(fit), [1280.0, 1024.0])[0].pixel, 1.0, "the full map is at the screen's own size");
     }
 
     #[test]
@@ -584,7 +599,7 @@ mod tests {
         assert_eq!(t.map.view.zoom, 16.875, "out: half as much again, with no end");
         assert!(!t.map.is_open(), "the brackets do not open it");
         // Each window draws with the shared scale: the ring round a man is its radius over the scale
-        let w = Window { index: 0, rect: [0.0, 0.0, 155.0, 113.0], team: 0, selected: true, shows: None };
+        let w = Window { index: 0, rect: [0.0, 0.0, 155.0, 113.0], team: 0, selected: true, shows: None, pixel: 1.0 };
         let draws = t.map.draws(&[w], &[], &world_of(&sim(), &[]), &tables());
         assert!(draws.contains(&Draw::Fill { rect: [0.0, 0.0, 155.0, 113.0], colour: [1, 1, 1] }), "its background");
     }
@@ -616,8 +631,24 @@ mod tests {
         let w = map.windows(PageMode::Maps, &teams, Some(fit), [1920.0, 1080.0]);
         assert_eq!(w.iter().map(|w| (w.rect[0] - 640.0, w.team, w.selected, w.shows)).collect::<Vec<_>>(), vec![(3.0, 0, false, Some(1)), (132.0, 1, true, Some(0)), (261.0, 2, false, None), (390.0, 3, false, None)]);
         assert!(w.iter().all(|w| w.rect[2..] == [127.0, 113.0]));
-        assert_eq!(full_rects(PageMode::Maps, [1920.0, 1080.0]), vec![[0.0, 0.0, 956.0, 536.0], [964.0, 0.0, 956.0, 536.0], [0.0, 544.0, 956.0, 536.0], [964.0, 956.0, 956.0, 536.0]]);
+        assert_eq!(full_rects(PageMode::Maps, [1920.0, 1080.0]), vec![[0.0, 0.0, 956.0, 536.0], [964.0, 0.0, 956.0, 536.0], [0.0, 544.0, 956.0, 536.0], [964.0, 544.0, 956.0, 536.0]]);
         assert_eq!(full_rects(PageMode::Member, [1280.0, 720.0]), vec![[0.0, 0.0, 1280.0, 720.0]]);
+    }
+
+    #[test]
+    fn the_four_maps_on_the_whole_window_are_its_quarters_and_none_covers_another() {
+        for screen in [[640.0, 480.0], [2560.0, 1440.0]] {
+            let [w, h] = screen;
+            let q = full_rects(PageMode::Maps, screen);
+            let (hw, hh) = (w / 2.0, h / 2.0);
+            assert_eq!(q, [[0.0, 0.0], [hw + 4.0, 0.0], [0.0, hh + 4.0], [hw + 4.0, hh + 4.0]].map(|p| [p[0], p[1], hw - 4.0, hh - 4.0]));
+            for (k, a) in q.iter().enumerate() {
+                assert!(a[0] + a[2] <= w && a[1] + a[3] <= h, "{a:?} on {screen:?}");
+                for b in &q[k + 1..] {
+                    assert!(a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1], "{a:?} {b:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -744,7 +775,7 @@ mod tests {
 
     #[test]
     fn a_blended_map_has_a_see_through_backing_and_the_boxes_frame_not_solid_black() {
-        let w = Window { index: 0, rect: [0.0, 0.0, 155.0, 113.0], team: 0, selected: true, shows: None };
+        let w = Window { index: 0, rect: [0.0, 0.0, 155.0, 113.0], team: 0, selected: true, shows: None, pixel: 1.0 };
         let blend = map_view::Blend { fill: [39, 69, 110], fill_alpha: 0.47, line: [230, 230, 230], line_alpha: 0.43, line_px: 1.0, round: [0.0; 4] };
         let (map, world_sim) = (MapWindow::default(), sim());
         let d = map.draws_over(&[w], &[], &world_of(&world_sim, &[]), &tables(), Some(blend));
@@ -758,7 +789,7 @@ mod tests {
 
     #[test]
     fn a_blended_map_rounds_the_corners_the_boxes_round_and_leaves_the_square_ones() {
-        let w = Window { index: 0, rect: [0.0, 0.0, 155.0, 113.0], team: 0, selected: true, shows: None };
+        let w = Window { index: 0, rect: [0.0, 0.0, 155.0, 113.0], team: 0, selected: true, shows: None, pixel: 1.0 };
         let blend = map_view::Blend { fill: [39, 69, 110], fill_alpha: 0.47, line: [230, 230, 230], line_alpha: 0.43, line_px: 1.0, round: [10.0, 0.0, 0.0, 10.0] };
         let (map, world_sim) = (MapWindow::default(), sim());
         let d = map.draws_over(&[w], &[], &world_of(&world_sim, &[]), &tables(), Some(blend));

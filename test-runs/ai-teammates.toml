@@ -171,7 +171,7 @@ covers = ["src/events.rs", "src/hud_modern.rs", "src/sim/squad.rs", "src/roster.
 level = "cl01"
 team = 3
 hurt = true
-steps = ["terrorists none", "console sp_feed 1", "pos 23950,32668,33004 270", "team 3", "wait 1", "down 2", "wait 2"]
+steps = ["terrorists none", "console man_down lines", "pos 23950,32668,33004 270", "team 3", "wait 1", "down 2", "wait 2"]
 expect = ["members_alive 2", "feed shot timothy hanley"]
 
 [[test]]
@@ -197,7 +197,7 @@ covers = ["src/events.rs", "src/voice.rs", "src/sim/squad.rs"]
 level = "cl01"
 plan_teams = true
 hurt = true
-steps = ["terrorists none", "console sp_feed 1", "wait 2", "down other 1 1", "wait 3"]
+steps = ["terrorists none", "console man_down lines", "wait 2", "down other 1 1", "wait 3"]
 expect = ["voice tm_red/tf_red tm_mndn1/tm_mndn2/tm_down within 6"]
 
 [[test]]
@@ -260,7 +260,7 @@ level = "cl01"
 mission = "cl01_hrc"
 team = 3
 hurt = true
-steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 0.5", "console friendly_fire 1", "console sp_feed 1", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 6"]
+steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 0.5", "console friendly_fire 1", "console man_down lines", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 6"]
 expect = ["members_alive 2 after 1", "members_alive 2 after 6"]
 
 [[test]]

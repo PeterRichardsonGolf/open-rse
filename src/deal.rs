@@ -23,7 +23,8 @@ pub trait Loads {
 /// `assets`, what draws them, is none where nothing is drawn. `ammo` is a scripted short magazine.
 pub fn player(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, plan: Option<&crate::plan::Start>, ammo: Option<u32>) {
     if let Some(kit) = plan.and_then(|s| s.kits.get(s.place)) {
-        let guns = crate::weapon::read_kit(Path::new("data/kit"), kit);
+        let rounds = plan.and_then(|s| s.rounds.get(s.place)).map_or(&[][..], Vec::as_slice);
+        let guns = crate::weapon::read_kit_loaded(Path::new("data/kit"), kit, rounds);
         if !guns.is_empty() {
             if let Some(a) = assets.as_deref_mut() {
                 a.load_carried(&guns);
@@ -41,6 +42,7 @@ pub fn player(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, plan
         }
         sim.equip(me, &grenades);
         sim.wear(me, crate::equipment::read_armor(Path::new("data/kit"), gear).unwrap_or_default());
+        sim.carry_armor(me, crate::equipment::armor_weight(Path::new("data/kit"), gear));
         sim.give_items(me, &crate::equipment::read_items(Path::new("data/kit"), gear));
         sim.set_item_order(me, crate::equipment::item_order(Path::new("data/kit"), gear));
     }
@@ -60,8 +62,13 @@ pub fn team(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, squad:
             squad.name(*slot, &name);
         }
     }
-    for (slot, kit) in squad.iter().flat_map(|q| q.members()).map(|m| m.slot).zip(kits.iter().flat_map(|s| s.kits.iter().enumerate().filter(|(k, _)| *k != s.place).map(|(_, k)| k).chain(&s.other_kits))) {
-        let guns = crate::weapon::read_kit(Path::new("data/kit"), kit);
+    // Each kit with its rounds, the player's place left out
+    let carried = kits.iter().flat_map(|s| {
+        let team = s.kits.iter().enumerate().filter(move |(k, _)| *k != s.place).map(move |(k, kit)| (kit, s.rounds.get(k)));
+        team.chain(s.other_kits.iter().enumerate().map(move |(k, kit)| (kit, s.other_rounds.get(k))))
+    });
+    for (slot, (kit, rounds)) in squad.iter().flat_map(|q| q.members()).map(|m| m.slot).zip(carried) {
+        let guns = crate::weapon::read_kit_loaded(Path::new("data/kit"), kit, rounds.map_or(&[][..], Vec::as_slice));
         if !guns.is_empty() {
             if let Some(a) = assets.as_deref_mut() {
                 a.load_carried(&guns);
@@ -76,6 +83,7 @@ pub fn team(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, squad:
         }
         sim.equip(slot, &grenades);
         sim.wear(slot, crate::equipment::read_armor(Path::new("data/kit"), gear).unwrap_or_default());
+        sim.carry_armor(slot, crate::equipment::armor_weight(Path::new("data/kit"), gear));
         sim.give_items(slot, &crate::equipment::read_items(Path::new("data/kit"), gear));
         sim.set_item_order(slot, crate::equipment::item_order(Path::new("data/kit"), gear));
     }
@@ -85,27 +93,25 @@ pub fn team(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, squad:
         for team in sq.teams().skip(1) {
             let Some(plan) = start.teams.iter().find(|p| p.number == team.team.number) else { continue };
             for (m, op) in team.members().iter().zip(&plan.members) {
-                let guns = crate::weapon::read_kit(Path::new("data/kit"), &op.kit);
-                if !guns.is_empty() {
-                    if let Some(a) = assets.as_deref_mut() {
-                        a.load_carried(&guns);
-                    }
-                    sim.arm(m.slot, &guns);
-                }
-                let grenades = crate::equipment::read_grenades(Path::new("data/kit"), &op.gear);
+                let load = crate::sim::dealt::Load::read(&op.kit, &op.rounds, &op.gear);
                 if let Some(a) = assets.as_deref_mut() {
-                    a.load_gear(&grenades);
+                    a.load_carried(&load.guns);
+                    a.load_gear(&load.grenades);
                 }
-                sim.equip(m.slot, &grenades);
-                sim.wear(m.slot, crate::equipment::read_armor(Path::new("data/kit"), &op.gear).unwrap_or_default());
-                sim.give_items(m.slot, &crate::equipment::read_items(Path::new("data/kit"), &op.gear));
-                sim.set_item_order(m.slot, crate::equipment::item_order(Path::new("data/kit"), &op.gear));
+                load.give(sim, m.slot);
             }
         }
     }
     // Each operative wears the plan's uniform for them, its most detailed model, with their
     // own face, as the kits are dealt: the player, the team, then the other teams
     let looks: Vec<(usize, &crate::plan::Look)> = plan.map(|start| crate::score::operative_looks(start, me, squad.as_ref())).unwrap_or_default();
+    // Those the campaign's roster has tired start the mission so
+    for (slot, look) in &looks {
+        let fatigued = sim.tired_men.iter().any(|a| a.eq_ignore_ascii_case(&look.actor));
+        if let Some(p) = sim.players.get_mut(*slot) {
+            p.fatigued = fatigued;
+        }
+    }
     // Who each one is, for the member page: their actor and the name of their kit. One taken from
     // another team to fill the player's has no kit line: what the page says of him is not known.
     let own_mates = plan.map_or(0, |s| s.looks.len().saturating_sub(1));
@@ -118,7 +124,9 @@ pub fn team(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, squad:
                 sq.set_actor(*slot, &actor, kit);
                 if let Some(p) = sim.players.get_mut(*slot) {
                     p.electronics = actor.electronics;
+                    p.grenades_skill = actor.grenades / 100.0;
                     p.demolitions = actor.demolitions;
+                    p.stamina = actor.stamina.round() as i32;
                 }
                 // What shapes the elite team's operative, from the actor of his place in the plan
                 // (read only under elite)
@@ -138,7 +146,9 @@ pub fn team(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, squad:
         if let (Some(actor), Some(p)) = (actor, sim.players.get_mut(me)) {
             let st = crate::sim::brain::skill::Stats::of(&actor);
             p.electronics = actor.electronics;
+            p.grenades_skill = actor.grenades / 100.0;
             p.demolitions = actor.demolitions;
+            p.stamina = actor.stamina.round() as i32;
             p.operative = Some(crate::sim::original_ai::Operative { stealth: st.stealth, self_control: st.self_control, team: plan.map_or(0, |s| s.team), alert: None, leadership: st.leadership });
         }
     }
@@ -159,5 +169,32 @@ pub fn team(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, squad:
     // says of them (the kill feed, a status line, the results) uses them, and not "PLAYER n"
     if squad.is_some() || plan.is_some() {
         crate::sim::squad::name_operatives(sim, squad.as_ref(), me, plan.map_or("", |s| s.me.as_str()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collision::CollisionWorld;
+
+    // Every man of the plan, the player and those with him, holds his guns loaded as the plan says
+    #[test]
+    fn the_plans_men_hold_their_guns_loaded_with_the_plans_rounds() {
+        if !Path::new("data/kit/pw_mp5.wpn").exists() {
+            return;
+        }
+        let level = Rc::new(crate::demo::map());
+        let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(level, CollisionWorld::floor_with_door(0.0, 3000.0, &[], ([-50.0, 0.0, -2.0], [50.0, 200.0, 2.0])), config, None, Vec::new());
+        let me = sim.add_player([0.0, 0.0, -2000.0]).unwrap();
+        let kit = vec![("pw_mp5.wpn".to_string(), 3)];
+        let start = crate::plan::Start {
+            kits: vec![kit.clone()],
+            rounds: vec![vec!["9mmP(JHP)".to_string()]],
+            gear: vec![Vec::new()],
+            ..crate::plan::Start::default()
+        };
+        player(&mut sim, None, me, Some(&start), None);
+        assert_eq!(sim.players[me].arms.weapon().and_then(|w| w.chosen.as_deref()), Some("9mmP(JHP)"));
     }
 }

@@ -204,6 +204,8 @@ pub enum GearZone {
     Sort,
     /// AUTO KIT, over the loadout's first slot
     AutoKit,
+    /// The ammunition segments of the weapon slot `slot`
+    Ammo,
 }
 
 /// What the gear screen has now, which decides where the focus can go
@@ -221,6 +223,10 @@ pub struct GearShape {
     pub buttons: usize,
     /// AUTO KIT is shown over the loadout (par+: auto_kit)
     pub auto_kit: bool,
+    /// The kinds of ammunition the primary and the secondary he has take
+    pub kinds: [usize; 2],
+    /// Which of them he carries (the first for a kind the weapon does not take)
+    pub kind_now: [usize; 2],
 }
 
 pub const SLOTS: usize = 5;
@@ -237,6 +243,8 @@ pub struct GearFocus {
     /// The control of the filter row lit while the zone is `Sort` (the last is the sort control)
     pub chip: usize,
     pub cell: usize,
+    /// The ammunition segment lit while the zone is `Ammo`
+    pub ammo: usize,
     /// The places a team has on the strip
     pub team_size: usize,
     /// Where UP from the bar goes back to
@@ -245,7 +253,7 @@ pub struct GearFocus {
 
 impl Default for GearFocus {
     fn default() -> Self {
-        GearFocus { zone: GearZone::Slots, slot: 0, tab: 0, tile: 0, button: 0, chip: 0, cell: 0, team_size: PLACES, back: GearZone::Slots }
+        GearFocus { zone: GearZone::Slots, slot: 0, tab: 0, tile: 0, button: 0, chip: 0, cell: 0, ammo: 0, team_size: PLACES, back: GearZone::Slots }
     }
 }
 
@@ -254,7 +262,12 @@ impl GearFocus {
         match self.zone {
             GearZone::Slots => match d {
                 Dir::Up if self.slot == 0 && shape.auto_kit => self.zone = GearZone::AutoKit,
-                Dir::Up => self.slot = self.slot.saturating_sub(1),
+                Dir::Up if self.slot > 0 => {
+                    self.slot -= 1;
+                    self.enter_ammo(shape);
+                }
+                Dir::Up => {}
+                Dir::Down if self.enter_ammo(shape) => {}
                 Dir::Down => {
                     if self.slot + 1 < SLOTS {
                         self.slot += 1;
@@ -356,6 +369,23 @@ impl GearFocus {
                 }
                 Dir::Up => {}
             },
+            GearZone::Ammo => match d {
+                Dir::Up => self.zone = GearZone::Slots,
+                Dir::Down => {
+                    self.zone = GearZone::Slots;
+                    self.slot += 1;
+                }
+                Dir::Left => self.ammo = self.ammo.saturating_sub(1),
+                Dir::Right if self.ammo + 1 < shape.kinds.get(self.slot).copied().unwrap_or(0) => self.ammo += 1,
+                // Past the last: where right from the slot goes
+                Dir::Right => {
+                    self.zone = GearZone::Slots;
+                    self.step(Dir::Right, shape);
+                    if self.zone == GearZone::Slots {
+                        self.zone = GearZone::Ammo;
+                    }
+                }
+            },
             // AUTO KIT: down to the first slot, right to the picker as a slot goes
             GearZone::AutoKit => match d {
                 Dir::Down => {
@@ -392,6 +422,16 @@ impl GearFocus {
                 _ => {}
             },
         }
+    }
+
+    /// The ring goes to the slot's ammunition, on his kind, when there is a choice
+    fn enter_ammo(&mut self, shape: GearShape) -> bool {
+        let there = shape.kinds.get(self.slot).is_some_and(|&n| n > 1);
+        if there {
+            self.zone = GearZone::Ammo;
+            self.ammo = shape.kind_now[self.slot];
+        }
+        there
     }
 
     fn enter_bar(&mut self, from: GearZone) {
@@ -512,10 +552,58 @@ mod tests {
         assert_eq!(f.card, 0);
     }
 
-    const SHAPE: GearShape = GearShape { tabs: true, tab_count: 6, tile_count: 14, cols: TILE_COLS, chips: 1, buttons: 2, auto_kit: false };
+    const SHAPE: GearShape = GearShape { tabs: true, tab_count: 6, tile_count: 14, cols: TILE_COLS, chips: 1, buttons: 2, auto_kit: false, kinds: [0; 2], kind_now: [0; 2] };
 
     fn gear(zone: GearZone) -> GearFocus {
         GearFocus { zone, ..GearFocus::default() }
+    }
+
+    #[test]
+    fn the_ammunition_row_lies_between_a_weapon_slot_and_the_next() {
+        let s = GearShape { kinds: [2, 3], kind_now: [1, 2], ..SHAPE };
+        let mut f = gear(GearZone::Slots);
+        f.step(Down, s);
+        assert_eq!((f.zone, f.slot, f.ammo), (GearZone::Ammo, 0, 1), "entered on his kind");
+        f.step(Up, s);
+        assert_eq!((f.zone, f.slot), (GearZone::Slots, 0));
+        f.step(Down, s);
+        f.step(Down, s);
+        assert_eq!((f.zone, f.slot), (GearZone::Slots, 1), "down goes to the next slot");
+        f.step(Up, s);
+        assert_eq!((f.zone, f.slot, f.ammo), (GearZone::Ammo, 0, 1), "up from the slot below");
+        f.step(Down, s);
+        f.step(Down, s);
+        assert_eq!((f.zone, f.slot, f.ammo), (GearZone::Ammo, 1, 2));
+        f.step(Down, s);
+        assert_eq!((f.zone, f.slot), (GearZone::Slots, 2));
+        f.step(Up, s);
+        assert_eq!((f.zone, f.slot), (GearZone::Ammo, 1));
+        f.step(Left, s);
+        f.step(Left, s);
+        f.step(Left, s);
+        assert_eq!((f.zone, f.ammo), (GearZone::Ammo, 0), "left stops at the first");
+        f.step(Right, s);
+        f.step(Right, s);
+        assert_eq!(f.ammo, 2);
+        f.step(Right, s);
+        assert_eq!(f.zone, GearZone::Tabs, "past the last: where right from the slot goes");
+        f.zone = GearZone::Ammo;
+        f.back();
+        assert_eq!((f.zone, f.slot), (GearZone::Slots, 1));
+    }
+
+    #[test]
+    fn a_weapon_with_one_kind_or_none_has_no_ammunition_row_to_enter() {
+        let s = GearShape { kinds: [1, 0], ..SHAPE };
+        let mut f = gear(GearZone::Slots);
+        for slot in [1, 2] {
+            f.step(Down, s);
+            assert_eq!((f.zone, f.slot), (GearZone::Slots, slot));
+        }
+        for slot in [1, 0] {
+            f.step(Up, s);
+            assert_eq!((f.zone, f.slot), (GearZone::Slots, slot));
+        }
     }
 
     #[test]
@@ -647,7 +735,7 @@ mod tests {
 
     #[test]
     fn the_uniform_grid_is_four_across_with_three_chips_and_three_buttons() {
-        let s = GearShape { tabs: true, tab_count: 4, tile_count: 23, cols: 4, chips: 3, buttons: 3, auto_kit: false };
+        let s = GearShape { tabs: true, tab_count: 4, tile_count: 23, cols: 4, chips: 3, buttons: 3, auto_kit: false, kinds: [0; 2], kind_now: [0; 2] };
         let mut f = gear(GearZone::Tiles);
         for _ in 0..3 {
             f.step(Right, s);
@@ -689,7 +777,7 @@ mod tests {
 
     #[test]
     fn an_item_slot_reaches_its_favorites_chip_from_the_tiles_and_the_compare() {
-        let s = GearShape { tabs: false, tab_count: 0, tile_count: 5, cols: TILE_COLS, chips: 1, buttons: 5, auto_kit: false };
+        let s = GearShape { tabs: false, tab_count: 0, tile_count: 5, cols: TILE_COLS, chips: 1, buttons: 5, auto_kit: false, kinds: [0; 2], kind_now: [0; 2] };
         let mut f = GearFocus { tile: 1, ..gear(GearZone::Tiles) };
         f.step(Up, s);
         assert_eq!((f.zone, f.chip), (GearZone::Sort, 0), "the first row goes up to the filter row");

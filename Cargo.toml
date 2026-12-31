@@ -62,6 +62,8 @@ byteorder = "1.5.0"
 get-size = { version = "0.1.4", optional = true, features = ["derive"] }
 gl = "0.14.0"
 glfw = "0.59.0"
+# Packs the walk grids kept on disk (already built for `png`)
+miniz_oxide = "0.8"
 # Reads the addon art (the stance figures); named apart from the crate's own `png` module
 png_reader = { package = "png", version = "0.18" }
 rodio = { version = "0.22.2", default-features = false, features = ["wav", "vorbis", "playback"] }

@@ -373,7 +373,7 @@ impl Page {
             if !c.open[i] {
                 continue;
             }
-            if resp.hovered() && moved {
+            if resp.hovered() && moved || crate::launcher::mouse::adopts(ui.ctx(), *rect) {
                 self.focus = i;
             }
             if resp.is_pointer_button_down_on() {

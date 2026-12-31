@@ -101,6 +101,9 @@ pub struct Header {
     /// What the guns started in (`recording::Rules::start_modes`, as `StartModes::codes`, then `start_global`) as the scene was played, the PREFERRED
     /// RATE OF FIRE and its class rows in one; none in a scene recorded before it was kept, which goes by the settings
     pub start_modes: Option<[u8; 5]>,
+    /// Whether the doors were free for the player's hand (`recording::Rules::free_doors`); not so in a scene without
+    /// the line
+    pub free_doors: bool,
 }
 
 impl Header {
@@ -124,17 +127,19 @@ const BITS: [fn(&Input) -> bool; 15] = [
 ];
 
 /// A scene's flags word holds the aim assist's capture in its bits 16 to 23 and the scope presses in bits 24 to 28 (a scene of
-/// a game without `Sim::gun_handling` has neither)
-fn flags(i: &Input) -> u32 {
-    BITS.iter().enumerate().map(|(n, f)| u32::from(f(i)) << n).sum::<u32>() | u32::from(i.assist) << 16 | u32::from(i.zoom) << 24
+/// a game without `Sim::gun_handling` has neither), AUTO-TARGETING's cone in bits 32 to 39, and the hand on a door in bits 40 to 47
+fn flags(i: &Input) -> u64 {
+    BITS.iter().enumerate().map(|(n, f)| u64::from(f(i)) << n).sum::<u64>() | u64::from(i.assist) << 16 | u64::from(i.zoom) << 24 | u64::from(i.auto) << 32 | u64::from(i.door as u8) << 40
 }
 
-fn from_flags(yaw: u16, pitch: u16, f: u32, observer: Option<[f32; 3]>) -> Input {
+fn from_flags(yaw: u16, pitch: u16, f: u64, observer: Option<[f32; 3]>) -> Input {
     let b = |n: usize| f & (1 << n) != 0;
     Input {
+        item: false,
+        detonate: false,
         yaw, pitch, forward: b(0), back: b(1), left: b(2), right: b(3), run: b(4), crouch: b(5), peek_left: b(6), peek_right: b(7),
         fire: b(8), use_key: b(9), reload: b(10), gun: b(11), grenade: b(12), toggle_culling: b(13), firemode: b(14), observer, stick: 0,
-        assist: (f >> 16 & 0xFF) as u8, zoom: (f >> 24 & u32::from(crate::sim::ZOOM_ALL)) as u8,
+        assist: (f >> 16 & 0xFF) as u8, zoom: (f >> 24 & u64::from(crate::sim::ZOOM_ALL)) as u8, auto: (f >> 32 & 0xFF) as u8, door: (f >> 40 & 0xFF) as u8 as i8,
     }
 }
 
@@ -187,6 +192,9 @@ impl SceneLog {
         if let Some(on) = h.hunt_roe {
             out.insert_str(out.len() - "--\n".len(), &format!("hunt_roe {}\n", u8::from(on)));
         }
+        if h.free_doors {
+            out.insert_str(out.len() - "--\n".len(), "free_doors 1\n");
+        }
         if let Some(c) = h.start_modes {
             out.insert_str(out.len() - "--\n".len(), &format!("start_modes {} {} {} {} {}\n", c[0], c[1], c[2], c[3], c[4]));
         }
@@ -230,6 +238,7 @@ impl SceneLog {
                 "rules" => h.rules = value.parse().map_err(|_| bad("rules"))?,
                 "flags" => h.rule_flags = crate::recording::RuleFlags::from_bits(value.parse().map_err(|_| bad("flags"))?).map_err(|e| e.to_string())?,
                 "hunt_roe" => h.hunt_roe = Some(value == "1"),
+                "free_doors" => h.free_doors = value == "1",
                 "start_modes" => {
                     let mut codes: Vec<u8> = value.split(' ').filter_map(|c| c.parse().ok()).collect();
                     // Four rows, and the option itself after them (a scene of the four alone has the option in its rows)
@@ -270,7 +279,7 @@ impl SceneLog {
                     };
                     let count: u32 = count.parse().map_err(|_| wrong())?;
                     counted += u64::from(count);
-                    let input = from_flags(yaw.parse().map_err(|_| wrong())?, pitch.parse().map_err(|_| wrong())?, u32::from_str_radix(bits, 16).map_err(|_| wrong())?, observer);
+                    let input = from_flags(yaw.parse().map_err(|_| wrong())?, pitch.parse().map_err(|_| wrong())?, u64::from_str_radix(bits, 16).map_err(|_| wrong())?, observer);
                     entries.push(Entry::Ticks(input, count));
                 }
                 [""] => {}
@@ -413,6 +422,24 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_keeps_whether_the_doors_were_free() {
+        for free_doors in [false, true] {
+            let log = SceneLog::new(Header { free_doors, ..Header::default() });
+            assert_eq!(SceneLog::from_text(&log.to_text()).unwrap().header.free_doors, free_doors);
+        }
+        assert!(!SceneLog::from_text(&SceneLog::new(Header::default()).to_text()).unwrap().header.free_doors, "a scene without the line");
+    }
+
+    #[test]
+    fn a_ticks_aim_help_is_kept_in_the_text() {
+        let mut l = SceneLog::new(Header::default());
+        l.tick(Input { fire: true, assist: 143, auto: 180, zoom: crate::sim::ZOOM_IN, ..Input::default() });
+        l.tick(Input { door: -10, ..Input::default() });
+        l.tick(Input { door: 100, ..Input::default() });
+        assert_eq!(SceneLog::from_text(&l.to_text()).unwrap().entries, l.entries);
+    }
+
+    #[test]
     fn a_log_goes_to_text_and_back() {
         let l = log();
         let text = l.to_text();
@@ -481,7 +508,7 @@ mod tests {
         let none = SceneLog::new(Header { list: "l".into(), test: "t".into(), rules: 104, exact: true, ..Header::default() }).to_text();
         assert!(!none.contains("flags"), "{none}");
         assert_eq!(SceneLog::from_text(&none).unwrap().header.rule_flags, RuleFlags::default());
-        let bad = text.replace("flags 1\n", &format!("flags {}\n", 1 | 1 << 20));
+        let bad = text.replace("flags 1\n", &format!("flags {}\n", 1 | 1 << 31));
         assert!(SceneLog::from_text(&bad).is_err());
     }
 

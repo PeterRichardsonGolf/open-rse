@@ -3,6 +3,8 @@ pub mod map4;
 pub mod xml;
 pub mod props;
 pub mod script;
+pub mod sht29;
+pub mod level;
 
 mod binary;
 pub mod font_res;

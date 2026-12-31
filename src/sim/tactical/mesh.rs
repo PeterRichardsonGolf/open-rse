@@ -7,6 +7,8 @@
 //! does not depend on the order of the grid's places: the rectangles are found in the order of
 //! their positions, and ties break by position, then index.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::sim::nav::{self, Grid, CELL};
@@ -35,7 +37,7 @@ pub struct Bounds {
 impl Bounds {
     /// Those of a mesh over `grid` in the level `sim` holds
     pub fn of(grid: &Grid, sim: &Sim) -> Bounds {
-        Bounds { places: grid.len(), portals: sim.level.portals.portals.len(), doors: sim.doors.len(), ladders: sim.ladders.len() }
+        Bounds { places: grid.len(), portals: sim.level.portals().len(), doors: sim.doors.len(), ladders: sim.ladders.len() }
     }
 }
 
@@ -500,13 +502,24 @@ impl NavMesh {
     /// same the other way. Each probe is tagged with the doorway it goes through and a leaf that swings over it (`probe::probe_tags`). The
     /// parts are found again after. Returns the links added.
     pub fn add_probe_links(&mut self, grid: &Grid, sim: &Sim) -> usize {
+        self.add_probe_links_on(grid, sim, spare_cores())
+    }
+
+    /// `add_probe_links` with the walks shared over `threads` threads, the same mesh on any number
+    fn add_probe_links_on(&mut self, grid: &Grid, sim: &Sim, threads: usize) -> usize {
         let world = &sim.world;
         let lim = probe::limits(world);
         // Each pair's line, checked once for both ways (`leg_fits` gives one answer both ways)
-        let lines: std::cell::RefCell<BTreeMap<(u32, u32), bool>> = Default::default();
-        let added = self.add_probes_with(grid, &lim, |i, j| probe::probe_places(grid, world, &lim, i, j, || {
-            let (low, high) = (i.min(j), i.max(j));
-            *lines.borrow_mut().entry((low, high)).or_insert_with(|| grid.leg_fits(world, grid.at(low), grid.at(high)))
+        let lines: Mutex<BTreeMap<(u32, u32), bool>> = Default::default();
+        let added = self.add_probes_on(grid, &lim, threads, |i, j| probe::probe_places(grid, world, &lim, i, j, || {
+            let ends = (i.min(j), i.max(j));
+            if let Some(&fits) = lines.lock().unwrap().get(&ends) {
+                return fits;
+            }
+            // (Walked with the cache free for the others)
+            let fits = grid.leg_fits(world, grid.at(ends.0), grid.at(ends.1));
+            lines.lock().unwrap().insert(ends, fits);
+            fits
         }));
         let tagger = probe::ProbeTagger::new(sim);
         self.tag_probe_doorways(|from, to, a, b| tagger.tags(from, to, a, b));
@@ -532,7 +545,11 @@ impl NavMesh {
 
     /// As `add_probe_links`, with `walks(i, j)` saying whether a body walks from grid place `i`
     /// to place `j`
-    pub(crate) fn add_probes_with(&mut self, grid: &Grid, lim: &ProbeLimits, walks: impl Fn(u32, u32) -> bool) -> usize {
+    pub(crate) fn add_probes_with(&mut self, grid: &Grid, lim: &ProbeLimits, walks: impl Fn(u32, u32) -> bool + Sync) -> usize {
+        self.add_probes_on(grid, lim, 1, walks)
+    }
+
+    fn add_probes_on(&mut self, grid: &Grid, lim: &ProbeLimits, threads: usize, walks: impl Fn(u32, u32) -> bool + Sync) -> usize {
         if self.polys.iter().all(|p| p.group == self.polys[0].group) {
             return 0;
         }
@@ -613,14 +630,13 @@ impl NavMesh {
         }
         let mut added: Vec<(Link, Vec<(V3, V3)>)> = Vec::new();
         // Each way, the nearest pair a body walks, between its places' polygons
-        for found in pairs.values() {
-            for there in [true, false] {
-                let walked = found.iter().map(|&(_, _, i, j)| if there { (i, j) } else { (j, i) }).find(|&(a, b)| walks(a, b));
-                if let Some((a, b)) = walked {
-                    let (from, to) = (self.place_poly[a as usize], self.place_poly[b as usize]);
-                    added.push((Link { from, to, kind: LinkKind::Probe { door: None, swing: None }, a: grid.at(a), b: grid.at(b), extra: 0.0, panes: Vec::new() }, Vec::new()));
-                }
-            }
+        let found: Vec<Vec<Pair>> = pairs.into_values().collect();
+        let walked = shared_out(found.len(), threads, |k| [true, false].map(|there| {
+            found[k].iter().map(|&(_, _, i, j)| if there { (i, j) } else { (j, i) }).find(|&(a, b)| walks(a, b))
+        }));
+        for (a, b) in walked.into_iter().flatten().flatten() {
+            let (from, to) = (self.place_poly[a as usize], self.place_poly[b as usize]);
+            added.push((Link { from, to, kind: LinkKind::Probe { door: None, swing: None }, a: grid.at(a), b: grid.at(b), extra: 0.0, panes: Vec::new() }, Vec::new()));
         }
         let count = added.len();
         if count > 0 {
@@ -633,8 +649,12 @@ impl NavMesh {
 
     /// The mesh over every place of `grid`, with the probed links of the level `sim` holds
     pub fn with_probes(grid: &Grid, sim: &Sim) -> NavMesh {
+        NavMesh::with_probes_on(grid, sim, spare_cores())
+    }
+
+    fn with_probes_on(grid: &Grid, sim: &Sim, threads: usize) -> NavMesh {
         let mut mesh = NavMesh::build(grid);
-        mesh.add_probe_links(grid, sim);
+        mesh.add_probe_links_on(grid, sim, threads);
         mesh
     }
 
@@ -802,6 +822,35 @@ impl NavMesh {
             + (self.starts.capacity() + self.place_poly.capacity() + self.floor.capacity() + self.step_starts.capacity()) * 4
             + self.steps.capacity() * std::mem::size_of::<(V3, V3)>()
     }
+}
+
+/// The machine's cores but one, left for everything else it is doing
+fn spare_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1)).max(1)
+}
+
+/// `job(0..count)` in order, the jobs shared over `threads` threads, each taking the next one
+/// not yet taken
+fn shared_out<T: Send>(count: usize, threads: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if threads < 2 || count < 2 {
+        return (0..count).map(job).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(count)).map(|_| scope.spawn(|| {
+            let mut mine = Vec::new();
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= count {
+                    return mine;
+                }
+                mine.push((k, job(k)));
+            }
+        })).collect();
+        workers.into_iter().flat_map(|w| w.join().expect("a probe thread")).collect()
+    });
+    done.sort_by_key(|&(k, _)| k);
+    done.into_iter().map(|(_, t)| t).collect()
 }
 
 #[cfg(test)]
@@ -1286,6 +1335,32 @@ mod tests {
             assert!(!a.polys.is_empty(), "{name}: no polygons");
             assert_eq!(a.polys.len(), b.polys.len(), "{name}");
             assert_eq!(a.fingerprint(), b.fingerprint(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_probes_of_a_level_are_the_same_on_any_number_of_threads() {
+        let mut probed = 0;
+        for name in ["rm04", "cl11", "bt02"] {
+            let path = format!("data/map/{name}/{name}.map");
+            if !std::path::Path::new(&path).exists() {
+                eprintln!("SKIPPED: no {path}");
+                continue;
+            }
+            let setup = crate::net::proto::Setup { map: path.clone(), ..crate::net::lab::demo_setup() };
+            let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+            sim.use_live_ladders(&[]);
+            sim.set_original_slopes(crate::recording::live_original_slopes());
+            sim.set_stair_floor_fix(crate::recording::live_stair_floor_fix(&[]));
+            let grid = crate::net::tactics::Navigation::for_squad(&sim, &path, None).grid;
+            let one = NavMesh::with_probes_on(&grid, &sim, 1);
+            probed += one.links.iter().filter(|l| matches!(l.kind, LinkKind::Probe { .. })).count();
+            for threads in [2, 7] {
+                assert_eq!(NavMesh::with_probes_on(&grid, &sim, threads).to_bytes(), one.to_bytes(), "{name} on {threads} threads");
+            }
+        }
+        if std::path::Path::new("data/map/rm04/rm04.map").exists() {
+            assert!(probed > 0, "no level of the sample has a probe link");
         }
     }
 }

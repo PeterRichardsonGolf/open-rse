@@ -38,7 +38,7 @@ impl Favourites {
     }
 
     /// Stars or unstars the kit item of key `key` ("uniform:<name>"); whether it is a favourite now. As for an
-    /// operator, the player's change replaces a file that could not be read
+    /// operator, the player's change takes the place of a file that could not be read
     pub fn toggle_kit(&mut self, key: &str) -> bool {
         self.held = false;
         if self.kits.remove(key) {
@@ -89,13 +89,14 @@ pub fn load(file: &Path) -> Favourites {
     out
 }
 
-/// Writes the favourites to `file`, making its folder when needed; nothing while an unread file is held
+/// Writes the favourites to `file`, making its folder when needed; nothing while an unread file is held. A file this
+/// launcher does not read is put aside under a name of its own first; the lines it does not know of one it reads stay
 pub fn save(file: &Path, f: &Favourites) -> std::io::Result<()> {
     if !f.writable() {
         return Ok(());
     }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
+    if load(file).held {
+        super::keep_file::set_aside(file)?;
     }
     let mut text = format!("{HEADER} {VERSION}\n");
     for a in &f.operators {
@@ -104,19 +105,32 @@ pub fn save(file: &Path, f: &Favourites) -> std::io::Result<()> {
     for k in &f.kits {
         text.push_str(&format!("kit {k}\n"));
     }
-    // Whole or not at all: a temporary file beside it, renamed over it
-    let mut tmp = file.as_os_str().to_owned();
-    tmp.push(".new");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, file).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    let known = |line: &str| line.starts_with(HEADER) || line.starts_with("operator ") || line.starts_with("kit ");
+    super::keep_file::save(file, |old| text + &super::keep_file::others(old, known))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names of the files beside `file`
+    fn beside(file: &Path) -> Vec<String> {
+        let all = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
+        all.filter(|n| n != "launcher-favourites.txt").collect()
+    }
+
+    #[test]
+    fn lines_this_launcher_does_not_know_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "rr-launcher-favourites 1\noperator A.act\nmap ARENA\n").unwrap();
+        let mut f = load(&file);
+        f.toggle_operator("B.act");
+        save(&file, &f).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("map ARENA\n") && text.contains("operator B.act\n"), "{text}");
+        assert_eq!(text.matches("operator A.act").count(), 1);
+    }
 
     #[test]
     fn favourites_survive_a_restart_and_a_bad_file_is_not_overwritten() {
@@ -147,10 +161,12 @@ mod tests {
             assert!(held.writable(), "a star is the player's change");
             save(&file, &held).unwrap();
             assert!(load(&file).has_operator("Haider.act"));
+            // The file it takes the place of is kept beside it, each under a name of its own
+            let old: Vec<Vec<u8>> = beside(&file).iter().map(|n| std::fs::read(file.with_file_name(n)).unwrap()).collect();
+            assert!(old.iter().any(|b| b == text), "the old file is gone: {text:?}");
         }
         // The file is written whole or not at all: a temporary file renamed over it, none left behind
-        let names: Vec<String> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, ["launcher-favourites.txt"]);
+        assert_eq!(beside(&file).len(), 3, "the three held files and nothing else: {:?}", beside(&file));
         // So a file that cannot be written in place (read-only) is still replaced whole
         let mut perms = std::fs::metadata(&file).unwrap().permissions();
         perms.set_readonly(true);

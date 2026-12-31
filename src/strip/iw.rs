@@ -76,7 +76,7 @@ pub fn iw_in_window(f: &StripFacts, t: &Tables, m: &dyn Measure) -> Vec<Draw> {
         };
         say(WORD_FONT, &item.name, NAME_BOX);
         if let Some(class) = &item.class {
-            say(WORD_FONT, class, CLASS_BOX);
+            say(WORD_FONT, &t.text(class), CLASS_BOX);
         }
         if let Some(rounds) = &item.rounds {
             say(NUMBER_FONT, rounds, ROUNDS_BOX);
@@ -164,10 +164,46 @@ mod tests {
     }
 
     #[test]
+    fn the_whole_windows_counter_stands_in_its_bottom_right_corner() {
+        let mut t = tables();
+        t.colours.insert("RSC_CW_AMMO".to_string(), [230, 230, 230]);
+        t.colours.insert("RSC_CW_LOWAMMO".to_string(), [248, 0, 0]);
+        let of = |rounds: &str, fire| {
+            let item = ItemFacts { rounds: Some(rounds.into()), count: Some("4".into()), fire, ..ItemFacts::default() };
+            super::super::corner_draws(Some(&item), 0, &t, &Fixed(7.0, 20.0), [640.0, 480.0])
+        };
+        let d = of("30", Some(Mode::Auto));
+        assert_eq!(bitmaps(&d, "fullscreenammo"), vec![(0, 540.0, 413.0)]);
+        let words = |d: &[Draw]| texts(d);
+        assert_eq!(words(&d), vec![
+            ("IMPACT24_A".to_string(), "4".to_string(), 592.0, 450.0, [230, 230, 230]),
+            ("IMPACT24_A".to_string(), "30".to_string(), 592.0, 430.0, [230, 230, 230]),
+        ]);
+        assert_eq!(words(&of("3", Some(Mode::Auto)))[1].4, [230, 230, 230]);
+        assert_eq!(words(&of("2", Some(Mode::Auto)))[1].4, [248, 0, 0], "fewer than three");
+        assert_eq!(words(&of("2", Some(Mode::Auto)))[0].4, [230, 230, 230], "the magazines keep their colour");
+        assert!(of("30", None).is_empty(), "no gun in hand");
+    }
+
+    #[test]
     fn the_name_is_centred_in_its_box_in_the_words_font() {
         let d = iw_in_window(&gun(Some(Mode::Auto)), &tables(), &Fixed(7.0, 10.0));
         // 21 wide in 129, 14 tall box from (29, 63)
         assert!(texts(&d).contains(&("OCRB10".to_string(), "P90".to_string(), 29.0 + 54.0, 63.0 + 2.0, [230, 230, 230])));
+    }
+
+    #[test]
+    fn the_ammunitions_word_stands_under_the_name_as_the_string_table_words_it() {
+        let mut t = tables();
+        t.strings.insert("5.7x28mm(FMJ)".into(), "5.7x28mm (FMJ)".into());
+        let said = |class: &str| {
+            let mut f = gun(Some(Mode::Auto));
+            f.item.as_mut().unwrap().class = Some(class.into());
+            texts(&iw_in_window(&f, &t, &Fixed(2.0, 10.0))).into_iter().find(|w| w.3 >= 76.0 && w.3 < 89.0)
+        };
+        // 14 letters 2 wide in the box 129 wide and 14 tall from (29, 76)
+        assert_eq!(said("5.7x28mm(FMJ)"), Some(("OCRB10".to_string(), "5.7x28mm (FMJ)".to_string(), 29.0 + 50.0, 76.0 + 2.0, [230, 230, 230])));
+        assert_eq!(said("40mm").unwrap().1, "40mm", "no entry: its own word");
     }
 
     #[test]
@@ -194,7 +230,7 @@ mod tests {
 
     #[test]
     fn an_unsettled_cell_draws_blank() {
-        // The line under the name has no rule yet: nothing is said in its box (29, 76 to 157, 89)
+        // An item with no ammunition says nothing under its name (29, 76 to 157, 89)
         let d = iw_in_window(&gun(Some(Mode::Auto)), &tables(), &Fixed(7.0, 10.0));
         assert!(texts(&d).iter().all(|(_, _, x, y, _)| !(*x >= 29.0 && *y >= 76.0 && *y < 89.0)));
         // A gadget with no count has no number in its cell

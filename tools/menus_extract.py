@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract the original shell menus from the user's own R6BO.exe into data/menus.toml.
+"""Extract the original shell menus from the user's own R6BO.exe or RogueSpear.exe into data/menus.toml.
 
     python3 -I tools/menus_extract.py --exe "<game>/R6BO.exe" [--out data/menus.toml] [--check]
 
@@ -371,6 +371,10 @@ SPEC_ADDRS = {"handler": ("switch", "table"), "buttons": ("handler", "switch", "
               "keys": ("handler", "end"), "slides": ("names", "times", "alt_names", "alt_times")}
 
 
+# the recipe keys of RUN_TIME's classes, in its order (named after Black Ops's addresses)
+RUN_TIME_KEYS = ["run_time.%#x" % a for a in RUN_TIME]
+
+
 def slots():
     """[(key, address)] of everything above that is an address of this build."""
     out = []
@@ -385,8 +389,8 @@ def slots():
         out.append(("composite." + c["class"], a))
         for sa, name in c.get("setters", {}).items():
             out.append(("composite.%s.%s" % (c["class"], name), sa))
-    for a in RUN_TIME:
-        out.append(("run_time.%#x" % a, a))
+    for key, a in zip(RUN_TIME_KEYS, RUN_TIME):
+        out.append((key, a))
     for a, p in PARTS.items():
         out.append(("part." + p["kind"], a))
         for sa, name in p["setters"].items():
@@ -413,7 +417,8 @@ def slots():
             sub = sc.get(grp)
             if sub:
                 for nm in names:
-                    out.append(("%s.%s.%s" % (n, grp, nm), sub[nm]))
+                    if nm in sub:
+                        out.append(("%s.%s.%s" % (n, grp, nm), sub[nm]))
         if "places" in sc:
             for role, xy in sc["places"].items():
                 for k, a in enumerate(xy):
@@ -434,7 +439,7 @@ def configure(values):
     global SURFACE_LOAD, CONTAINER, WIDGET_BASE, APP, REPLAY_RUNNING, COLOUR_STORE, CTORS, METHODS, OPTIONS_PAGES, SCREENS
     global FLOW_TARGETS, STATIC_INIT, COMPOSITES, PARTS, RUN_TIME
     g = globals()
-    RUN_TIME = {values["run_time.%#x" % a]: why for a, why in RUN_TIME.items()}
+    RUN_TIME = {values[key]: why for key, why in zip(RUN_TIME_KEYS, RUN_TIME.values())}
     COMPOSITES = {values["composite." + c["class"]]:
                   dict(c, setters={values["composite.%s.%s" % (c["class"], nm)]: nm
                                    for nm in c.get("setters", {}).values()})
@@ -466,7 +471,7 @@ def configure(values):
             sc["strings"] = values[n + ".strings"]
         for grp, names in SPEC_ADDRS.items():
             if sc.get(grp):
-                sc[grp] = dict(sc[grp], **{nm: values["%s.%s.%s" % (n, grp, nm)] for nm in names})
+                sc[grp] = dict(sc[grp], **{nm: values["%s.%s.%s" % (n, grp, nm)] for nm in names if nm in sc[grp]})
         if "places" in sc:
             sc["places"] = {role: tuple(values["%s.places.%s.%d" % (n, role, k)] for k in range(len(xy)))
                             for role, xy in sc["places"].items()}
@@ -487,6 +492,28 @@ def configure(values):
 SHELL_MODES = {1: "intro", 2: "main_menu", 5: "game", 6: "game", 7: "debrief", 8: "replay_viewer",
                9: "credits", 10: "campaign", 11: "custom_mission", 12: "multiplayer",
                13: "training", 16: "planning", 22: "shell_22"}
+
+# ---- a description per game: everything above is Black Ops's ----
+_PER_GAME = ("OP_NEW", "STR_ASSIGN", "STR_ASSIGN2", "STR_COPY", "STR_COPY2", "FILE_FIND", "FONT_GET", "STRTAB",
+             "COLORS", "SURFACE_LOAD", "CONTAINER", "WIDGET_BASE", "APP", "REPLAY_RUNNING", "COLOUR_STORE",
+             "CTORS", "METHODS", "COMPOSITES", "PARTS", "RUN_TIME", "OPTIONS_PAGES", "FLOW_TARGETS",
+             "STATIC_INIT", "SCREENS", "SHELL_MODES", "LIST_CENTRED")
+_BLACK_OPS = {n: globals()[n] for n in _PER_GAME}
+GAMES = ("black_ops", "rogue_spear")
+
+
+def use_game(game):
+    """Put a game's description in place. The addresses are still Black Ops's build's until
+    `configure` puts a program's own there."""
+    g = globals()
+    g.update(_BLACK_OPS)
+    if game == "rogue_spear":
+        import rogue_spear
+        g["SCREENS"] = rogue_spear.describe(SCREENS)
+        g["OPTIONS_PAGES"] = dict(OPTIONS_PAGES, **rogue_spear.OPTIONS)
+        g["SHELL_MODES"] = rogue_spear.SHELL_MODES
+        g["LIST_CENTRED"] = None   # its list class has no "centre each line" byte
+
 
 ARENA = 0x60000000
 
@@ -575,7 +602,7 @@ class Extractor:
             name = self.strobj(a[0])
             if ecx is not None:
                 p = self.put_string("FILE:" + (name or "?"))
-                for off in range(0, 0x40, 4):
+                for off in range(0, 0xC, 4):
                     e.store(ecx + off if isinstance(ecx, Ptr) else (ecx + off) & MASK, p)
             return 1
 
@@ -1024,7 +1051,7 @@ class Screen:
         # object after making it (the prompt's message list does, 0x5015d4); the list's draw
         # centres each line when it is set (VERIFIED at 0x623b75)
         for obj, w in self.by_obj.items():
-            if w["kind"] == "list":
+            if w["kind"] == "list" and LIST_CENTRED is not None:
                 at = obj + LIST_CENTRED if isinstance(obj, Ptr) else (obj + LIST_CENTRED) & MASK
                 v = self.ex.emu.load(at, 1)
                 if isinstance(v, int) and v & 0xFF:
@@ -1325,6 +1352,12 @@ def _shown_fields(dec, start, stop_at, ebp_field):
     return shown, title
 
 
+def unshown_page(w):
+    """The page of a widget no page block shows. A label is hidden by the switch and only shown by name, so it is on
+    none; the row frames the switch never hides either, so they are on every page."""
+    return "none" if w.get("kind") == "label" else "all"
+
+
 def options_pages(img, emu, screen):
     """Which page of the options window each widget belongs to.
 
@@ -1357,8 +1390,7 @@ def options_pages(img, emu, screen):
             if w is not None and w.get("page") is None:
                 w["page"] = pg["name"]
     for w in field_of.values():
-        # shown by no page block: the row frames, which the switch never hides either, so on every page
-        w.setdefault("page", "all")
+        w.setdefault("page", unshown_page(w))
     return [{"number": pg["number"], "name": pg["name"], "title_key": pg["title_key"], "tab": pg["tab"],
              "widgets": len([f for f in pg["fields"] if f in field_of])} for pg in pages], len(field_of)
 
@@ -1478,6 +1510,18 @@ def direct_callees(img, fn):
     return [i.ops[0][1] for i in function_body(img, fn) if i.op == "call" and i.ops[0][0] == "rel"]
 
 
+def own_callees(img, fn):
+    """The functions `fn` calls. A thunk (its first branch is a jump, straight after a `pop`) ends at
+    that jump: the sweep would go on into the functions that only happen to follow it."""
+    body, tail = function_body(img, fn), []
+    for k, i in enumerate(body):
+        if i.op == "ret" or i.op.startswith("j"):
+            if i.op == "jmp" and k and body[k - 1].op == "pop" and i.ops[0][0] == "rel":
+                body, tail = body[:k], [i.ops[0][1]]
+            break
+    return [i.ops[0][1] for i in body if i.op == "call" and i.ops[0][0] == "rel"] + tail
+
+
 _BUILDERS = {}
 
 
@@ -1542,7 +1586,7 @@ def widget_classes(img, roots, own, depth=3):
             found.append(f)
             continue
         if d < depth:
-            stack += [(c, d + 1) for c in direct_callees(img, f) if img.is_code(c)]
+            stack += [(c, d + 1) for c in own_callees(img, f) if img.is_code(c)]
     return sorted(found)
 
 
@@ -1595,13 +1639,14 @@ def coverage(img, spec, sc):
     return out
 
 
-def count_ctor_calls(img, fn):
+def count_ctor_calls(img, fn, once=()):
     """Widgets a function creates, counted from its code without running it.
 
     A constructor call outside a loop counts once. A call inside a counted loop (a backward branch
     after `cmp reg, imm`, the register stepped by `add reg, imm` and set by `mov reg, imm` before
     the loop) counts once per trip. This is a second method, independent of the emulator walk; the
-    two must agree (`--check`, and the tests).
+    two must agree (`--check`, and the tests). A call site of a kind in `once` counts once whatever
+    loop holds it: the game's description gives the passes beyond that.
     """
     body = function_body(img, fn)
     loops = []
@@ -1644,12 +1689,12 @@ def count_ctor_calls(img, fn):
     n = {}
     for i in body:
         if i.op == "call" and i.ops[0][1] in CTORS:
-            trips = 1
-            for top, bottom, t in loops:
-                if top <= i.addr <= bottom:
-                    trips *= t
             kind = CTORS[i.ops[0][1]]
             kind = {"button_desc": "button", "label_desc": "label"}.get(kind, kind)
+            trips = 1
+            for top, bottom, t in loops:
+                if top <= i.addr <= bottom and kind not in once:
+                    trips *= t
             n[kind] = n.get(kind, 0) + trips
     return n
 
@@ -1817,17 +1862,17 @@ def extract(data):
                 w["optional"] = spec["optional"][w["id"]]
         if "slides" in spec:
             sl = spec["slides"]
-            n_short = slide_count(ex.img, sl["names"])
-            n_long = slide_count(ex.img, sl["alt_names"])
-            entry["slides"] = {
-                "short": [{"bitmap": _bmp(ex.img.cstr(ex.img.u32(sl["names"] + 4 * k))),
-                           "ms": ex.img.u32(sl["times"] + 4 * k)} for k in range(n_short)],
-                "long": [{"bitmap": _bmp(ex.img.cstr(ex.img.u32(sl["alt_names"] + 4 * k))),
-                          "ms": ex.img.u32(sl["alt_times"] + 4 * k)} for k in range(n_long)],
-            }
+
+            def show(names, times):
+                return [{"bitmap": _bmp(ex.img.cstr(ex.img.u32(sl[names] + 4 * k))),
+                         "ms": ex.img.u32(sl[times] + 4 * k)} for k in range(slide_count(ex.img, sl[names]))]
+
+            entry["slides"] = {"short": show("names", "times")}
+            if "alt_names" in sl:
+                entry["slides"]["long"] = show("alt_names", "alt_times")
         static = {}
         for fn in [spec["ctor"]] + spec.get("build", []) + spec.get("after", []):
-            for k, n in count_ctor_calls(ex.img, fn).items():
+            for k, n in count_ctor_calls(ex.img, fn, spec.get("once", ())).items():
                 static[k] = static.get(k, 0) + n
         entry["counts"] = {"static_call_sites": static}
         if spec.get("loops"):
@@ -1858,18 +1903,33 @@ def cache_path(sha):
 
 def anchored_config(data, report=None):
     """Find every address the extractor needs in this executable (tools/menus/anchors.py) and
-    put them in place. Returns the keys it could not find, with the reason for each."""
+    put them in place. Returns the keys it could not find, with the reason for each.
+
+    Black Ops's recipe table is tried first, Rogue Spear's next. A program is
+    taken by the table that finds all of its game's keys, never by two together; what is missing
+    of one neither takes is told by Black Ops's."""
     import anchors
     from index import Index
+    import recipes
+    import recipes_rogue_spear
     ix = Index(data)
-    values, why = anchors.resolve(ix)
-    wanted = [k for k, _ in slots()]
-    missing = {k: why.get(k, "not found") for k in wanted if values.get(k) is None}
+    tables = [("black_ops", recipes.RECIPES), ("rogue_spear", recipes_rogue_spear.RECIPES)]
+    first = None
+    for game, table in tables:
+        use_game(game)
+        values, why = anchors.resolve(ix, table)
+        wanted = [k for k, _ in slots()]
+        missing = {k: why.get(k, "not found") for k in wanted if values.get(k) is None}
+        if not missing:
+            if report is not None:
+                report.update(values=values, missing=missing)
+            configure(values)
+            return missing
+        first = first or (missing, len(wanted), values)
+    use_game("black_ops")
     if report is not None:
-        report.update(values=values, missing=missing)
-    if not missing:
-        configure(values)
-    return missing
+        report.update(values=first[2], missing=first[0])
+    return first[0]
 
 
 def main(argv=None):

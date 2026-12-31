@@ -55,7 +55,7 @@ fn looked(sim: &mut Sim, m: usize, factor: f32, from: V3, dir: V3, to: V3, stanc
     n.stance = Some(stance);
     sim.npcs = vec![n];
     let room = sim.players[m].current_room;
-    look(sim, &super::super::aim::Marks::default(), sim.eye(m), from, room, yaw_of(dir), false, factor).iter().any(|s| s.npc == 0)
+    look(sim, m, &super::super::aim::Marks::default(), sim.eye(m), from, room, (yaw_of(dir), 0.0), false, factor, 1.0, None).iter().any(|s| s.npc == 0)
 }
 
 /// `from` and `to` a distance `d` apart along `dir`, centred on the room
@@ -89,6 +89,26 @@ fn an_elite_member_sees_out_to_the_teams_reach_as_his_stance_scales_it() {
     assert!((viewer_factor(&sim, m) - 0.7).abs() < 1e-6);
     sim.players[m].moved_speed = speed(crate::sim::movement::Movement::Walk);
     assert_eq!(viewer_factor(&sim, m), 1.0, "a walk is not a run");
+}
+
+#[test]
+fn through_a_scope_an_elite_member_sees_as_many_times_further_as_it_magnifies() {
+    let (mut sim, _squad, m, dir) = lane();
+    let (from, to) = along(dir, 900.0);
+    sim.players[m].player = Player::new(from);
+    sim.npcs = vec![silent_at(to)];
+    let (eye, room, yaw) = (sim.eye(m), sim.players[m].current_room, yaw_of(dir));
+    let sees = |turn: f32, pitch: f32, zoom: f32| !look(&sim, m, &super::super::aim::Marks::default(), eye, from, room, (yaw + turn, pitch), false, SCALE, zoom, None).is_empty();
+    assert!(!sees(0.0, 0.0, 1.0), "900 units on with the bare eye, whose reach is 500");
+    assert!(sees(0.0, 0.0, 6.0), "through a 6x scope on him");
+    assert!(!sees(20.0, 0.0, 6.0), "the scope is 20 degrees to his side");
+    assert!(!sees(0.0, 20.0, 6.0), "the scope is 20 degrees above him");
+    // What is near he still sees beside the scope
+    let near = along(dir, 300.0);
+    sim.players[m].player = Player::new(near.0);
+    sim.npcs = vec![silent_at(near.1)];
+    let eye = sim.eye(m);
+    assert!(!look(&sim, m, &super::super::aim::Marks::default(), eye, near.0, room, (yaw + 60.0, 0.0), false, SCALE, 6.0, None).is_empty(), "beside the scope, near");
 }
 
 #[test]
@@ -385,6 +405,9 @@ fn cl01_squatter(stance: Stance, switches: Switches) -> Option<Cl01> {
     let (mut sim, _) = level("cl01")?;
     sim.original_brain = true;
     sim.aim_at_seen_part = true;
+    // The case as it was set up: at the pace ours moved at before `Sim::motion_clock`. With the clock on, the member's push
+    // ends against the player before he has fired, and he holds his fire for a friend that near
+    sim.motion_clock = false;
     // No one falls (one of his rounds can end a member at once): what is asked is whether they fight
     sim.god = true;
     // Where he squatted, and where the player and the member stood on the roof
@@ -519,4 +542,67 @@ fn a_blast_is_heard_where_the_sim_has_it_like_any_sound() {
     let sound = Event::Sound { name: "x.wav".to_string(), at: Some([4.0; 3]), gain: 1.0, by: None };
     assert_eq!(sound_of(&sound), Some(("x.wav", [4.0; 3], None)));
     assert_eq!(sound_of(&Event::Sound { name: "x.wav".to_string(), at: None, gain: 1.0, by: None }), None);
+}
+
+/// Whether a viewer at the origin sees, in a second of looks, a terrorist 20 m off behind a wall `wall` high half way
+fn sees_over_a_wall(wall: f32, shown_parts: bool) -> bool {
+    let (mut sim, _) = room(0);
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([-400.0, 0.0, -2.0], [400.0, wall, 2.0])]);
+    sim.sight = SIGHT;
+    sim.shown_parts = shown_parts;
+    sim.aim_at_seen_part = true;
+    sim.npcs = vec![silent_at([0.0, 0.0, 1000.0])];
+    let from = [0.0, 0.0, -1000.0];
+    let eye = sim.eye_at(from, false, None, 0);
+    let mut top = TopSeen::default();
+    (0..60).any(|_| {
+        sim.time += crate::sim::TICK;
+        !look(&sim, 0, &super::super::aim::Marks::default(), eye, from, None, (yaw_of([0.0, 0.0, 1.0]), 0.0), false, 1.0, 1.0, Some(&mut top)).is_empty()
+    })
+}
+
+#[test]
+fn the_top_of_a_head_over_a_wall_is_seen_by_an_elite_member_at_20_m_only_under_the_shown_parts_rule() {
+    assert!(sees_over_a_wall(170.0, true));
+    assert!(!sees_over_a_wall(170.0, false), "the rule before");
+    assert!(!sees_over_a_wall(400.0, true), "a wall that hides all of him");
+}
+
+/// Whether a terrorist sees, in two seconds, the player standing 20 m off behind a wall `wall` high half way
+fn terrorist_sees_over_a_wall(wall: f32, shown_parts: bool) -> bool {
+    terrorist_sees_with(wall, shown_parts, false)
+}
+
+/// The same with the original's fight on the move and its one ray from eye to eye, or without
+fn terrorist_sees_with(wall: f32, shown_parts: bool, one_ray: bool) -> bool {
+    let (mut sim, _) = room(0);
+    (sim.original_brain, sim.fight_on_the_move) = (one_ray, one_ray);
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([-400.0, 0.0, -2.0], [400.0, wall, 2.0])]);
+    sim.sight = SIGHT;
+    sim.shown_parts = shown_parts;
+    sim.aim_at_seen_part = true;
+    sim.players[HUMAN].player = Player::new([0.0, 0.0, 1000.0]);
+    let mut man = terrorist_at([0.0, 0.0, -1000.0]);
+    man.mind = Some(Mind::new(Alertness::Alert, 0.4, 0.3, SIGHT, MP5K, 30, 3));
+    sim.npcs = vec![man];
+    (0..120).any(|_| {
+        let input = stand(&sim);
+        sim.tick(&[input], crate::sim::TICK);
+        sim.npcs[0].mind.as_ref().unwrap().known.iter().any(|k| k.who == Some(HUMAN) && k.sign == crate::sim::terrorist::Sign::Seen)
+    })
+}
+
+#[test]
+fn a_terrorist_sees_the_top_of_a_head_over_a_wall_at_20_m_only_under_the_shown_parts_rule() {
+    assert!(terrorist_sees_over_a_wall(170.0, true));
+    assert!(!terrorist_sees_over_a_wall(170.0, false), "the rule before");
+    assert!(!terrorist_sees_over_a_wall(400.0, true), "a wall that hides all of him");
+}
+
+// The original's one ray from eye to eye does not take the elite team's sight from the terrorists
+#[test]
+fn a_terrorist_still_sees_the_top_of_a_head_where_he_fights_on_the_move() {
+    assert!(terrorist_sees_with(170.0, true, true));
+    assert!(!terrorist_sees_with(170.0, false, true), "the original's sight");
+    assert!(!terrorist_sees_with(400.0, true, true), "a wall that hides all of him");
 }

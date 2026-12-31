@@ -7,6 +7,7 @@
 //! file's name, a folder before it dropped, is the mission's name or the one the mission's default plan has,
 //! with that plan's kind of file. The rest of a file is read only for a file that belongs, so an unrelated or
 //! broken file costs a few lines; a file that belongs but does not read is listed greyed with the reason.
+//! With `map_plans`, the plans of the same map made for other kinds of mission follow (see `plan::maps`).
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -40,9 +41,15 @@ pub fn problem_free(plan: &Plan, free: Option<&[crate::mission::Zone]>) -> Optio
 pub enum Kind {
     /// The mission's own plan (what `rr` plays when none is given)
     Default,
+    /// The PLAN tab's own changes, not saved under a name
+    Draft,
     /// The plan the last game was started from
     Last,
     Saved,
+    /// Shipped or saved for another kind of mission on this map (`map_plans`)
+    Map,
+    /// The mission's map and file with no men, routes or orders (Start fresh)
+    Fresh,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +129,17 @@ pub fn list(mission: &str, default: Option<&Path>, level: Option<&Level>, dirs: 
     list_with(mission, default, level, dirs, &[])
 }
 
+/// The saved plans of a mission, the player's and the game's, for "open a saved plan"
+pub fn saved(mission: &str, default: Option<&Path>, level: Option<&Level>, dirs: &[PathBuf]) -> Vec<PlanEntry> {
+    list(mission, default, level, dirs).into_iter().filter(|e| e.kind == Kind::Saved).collect()
+}
+
+/// A listed plan opened in the PLAN tab, with its orders
+pub fn open(entry: &PlanEntry) -> Result<crate::plan::orders_file::Loaded, String> {
+    let path = entry.path.as_deref().ok_or_else(|| format!("{} has no file", entry.name))?;
+    crate::plan::orders_file::load(path).map_err(|e| format!("{e:#}"))
+}
+
 /// The first man of `plan` whom the game's operatives (`ops`, none known: nothing checked) do not include
 fn unknown_man(plan: &Plan, ops: &[crate::shell::roster_page::Operative]) -> Option<String> {
     if ops.is_empty() {
@@ -138,12 +156,94 @@ pub fn list_with(mission: &str, default: Option<&Path>, level: Option<&Level>, d
     list_free(mission, default, level, dirs, ops, None)
 }
 
+/// What the list needs to offer the plans made for the same map's other kinds of mission (`map_plans`)
+#[derive(Clone, Debug, Default)]
+pub struct MapPlans {
+    /// Each kind's extension, lower case, and what a row of it is called
+    pub names: Vec<(String, String)>,
+    /// The mission file line, used when the mission names no default plan that says it
+    pub line: String,
+    /// The mission's insertion zones
+    pub zones: Vec<crate::mission::Zone>,
+    /// Whether a team that starts outside them is moved into one (`launcher_free_start`)
+    pub relocate: bool,
+    /// Whether the mission takes one operative
+    pub alone: bool,
+}
+
+/// `list_free`, then (`maps`, on a level that is known) the plans of the same map made for another kind of mission, each
+/// named by its kind (a file not named as the game names its own has its name too), by that name
+#[allow(clippy::too_many_arguments)]
+pub fn list_maps(mission: &str, default: Option<&Path>, level: Option<&Level>, dirs: &[PathBuf], ops: &[crate::shell::roster_page::Operative], free: Option<&[crate::mission::Zone]>, maps: Option<&MapPlans>) -> Vec<PlanEntry> {
+    let mut out = list_free(mission, default, level, dirs, ops, free);
+    let (Some(maps), Some(level)) = (maps, level) else { return out };
+    let own = out[0].plan.as_ref().ok().map_or_else(|| maps.line.clone(), |p| p.mission.clone());
+    let (mut names, mut files_seen) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let listed: Vec<PathBuf> = out.iter().filter_map(|e| e.path.clone()).collect();
+    let mut group: Vec<PlanEntry> = Vec::new();
+    for path in dirs.iter().flat_map(|d| plan_files(d)) {
+        let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        let real = path.canonicalize().ok();
+        let real_name = real.as_ref().and_then(|r| r.file_name()).map(|f| f.to_string_lossy().to_ascii_lowercase());
+        // The multiplayer plan and the plan last played are not plans made for a kind of mission
+        let not_one = [MULTIPLAYER, LAST_PLAYED, crate::plan::last_played::FILE].iter().any(|n| file.eq_ignore_ascii_case(n) || real_name.as_deref() == Some(*n));
+        let lower = file.to_ascii_lowercase();
+        if not_one || listed.iter().any(|l| same_file(l, &path)) || real.as_ref().is_some_and(|r| files_seen.contains(r)) {
+            continue;
+        }
+        let (mut name, mut made_for) = (None, String::new());
+        let read = read_if(&path, |head| {
+            let Some(head) = head.filter(|h| crate::plan::maps::other_type(h, &level.map, &level.dir, &own)) else { return false };
+            let kind = crate::plan::maps::kind(&head.2);
+            made_for.clone_from(&kind);
+            name = maps.names.iter().find(|(k, _)| *k == kind).map(|(_, label)| {
+                let (line, file) = (stem(base_name(&head.2)).to_ascii_lowercase(), stem(&lower));
+                if file == line || file == format!("{line}_{kind}") {
+                    label.clone()
+                } else {
+                    format!("{label} ({})", stem(&path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()))
+                }
+            });
+            name.is_some()
+        });
+        let (Some((plan, modified)), Some(name)) = (read, name) else { continue };
+        // A name is taken by the first folder's copy made for the same kind of mission
+        if !names.insert((lower, made_for)) {
+            continue;
+        }
+        if let Some(r) = real {
+            files_seen.insert(r);
+        }
+        let plan = plan.and_then(|mut p| {
+            crate::plan::maps::adopt(&mut p, &own, &maps.zones, maps.alone, maps.relocate)?;
+            match problem_free(&p, free).or_else(|| unknown_man(&p, ops)) {
+                Some(why) => Err(why),
+                None => Ok(p),
+            }
+        });
+        group.push(PlanEntry { kind: Kind::Map, name, path: Some(path), modified, plan });
+    }
+    group.sort_by(|a, b| a.name.cmp(&b.name));
+    out.extend(group);
+    out
+}
+
+/// The plan files of `dir`, by name
+fn plan_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pln"))).collect();
+    files.sort();
+    files
+}
+
 /// `list_with`, a plan whose team with men has no start kept usable when `free` (the mission's zones) can start it
 pub fn list_free(mission: &str, default: Option<&Path>, level: Option<&Level>, dirs: &[PathBuf], ops: &[crate::shell::roster_page::Operative], free: Option<&[crate::mission::Zone]>) -> Vec<PlanEntry> {
     let default_name = default.and_then(|d| d.file_name()).map(|f| f.to_string_lossy().to_ascii_lowercase());
     let (mut names, mut files_seen) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     let default_plan = default.map(read_plan);
+    let mission_dirs = crate::mission::mission_dirs(&crate::gamedata::search_path());
     let default_line = default_plan.as_ref().and_then(|p| p.as_ref().ok()).map(|p| p.mission.clone());
+    let default_map = default_plan.as_ref().and_then(|p| p.as_ref().ok()).map(|p| p.map.clone());
     let mut out = vec![PlanEntry {
         kind: Kind::Default,
         name: "Default plan".to_string(),
@@ -156,10 +256,7 @@ pub fn list_free(mission: &str, default: Option<&Path>, level: Option<&Level>, d
     let has_copy = dirs.iter().any(|d| d.join(crate::plan::last_played::FILE).is_file());
     let mut saved: Vec<PlanEntry> = Vec::new();
     for dir in dirs {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pln"))).collect();
-        files.sort();
-        for path in files {
+        for path in plan_files(dir) {
             let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
             let real = path.canonicalize().ok();
             let real_name = real.as_ref().and_then(|r| r.file_name()).map(|f| f.to_string_lossy().to_ascii_lowercase());
@@ -174,7 +271,7 @@ pub fn list_free(mission: &str, default: Option<&Path>, level: Option<&Level>, d
             }
             // A file with no readable header is attributed by its name alone: it starts with the mission's name
             let read = read_if(&path, |head| match head {
-                Some(head) => belongs(head, mission, default_line.as_deref(), level),
+                Some(head) => belongs(head, mission, default_line.as_deref(), default_map.as_deref(), level, &mission_dirs),
                 None => file.to_ascii_lowercase().starts_with(&mission.to_ascii_lowercase()),
             });
             let Some((plan, modified)) = read else { continue };
@@ -249,15 +346,21 @@ fn extension(line: &str) -> &str {
     base_name(line).rsplit_once('.').map_or("", |(_, e)| e)
 }
 
-fn belongs(head: &(String, String, String), mission: &str, default_line: Option<&str>, level: Option<&Level>) -> bool {
+fn belongs(head: &(String, String, String), mission: &str, default_line: Option<&str>, default_map: Option<&str>, level: Option<&Level>, dirs: &[PathBuf]) -> bool {
     let (map, dir, line) = head;
     if let Some(l) = level {
         let map_stem = base_name(map).rsplit_once('.').map_or(base_name(map), |(s, _)| s);
-        if !map_stem.eq_ignore_ascii_case(&l.map) || !base_name(dir).eq_ignore_ascii_case(&l.dir) {
+        // One plan shared by a map's times of day names none of their levels: what is saved from it names what it does
+        let shared = default_map.is_some_and(|d| base_name(d).eq_ignore_ascii_case(base_name(map)));
+        if !(map_stem.eq_ignore_ascii_case(&l.map) || shared) || !base_name(dir).eq_ignore_ascii_case(&l.dir) {
             return false;
         }
     }
-    let name = stem(base_name(line));
+    // A line that names the mission's file with its type, and otherwise the name that file goes by
+    if base_name(line).eq_ignore_ascii_case(mission) {
+        return true;
+    }
+    let name = crate::mission::name_in(dirs, line);
     match default_line {
         Some(d) => base_name(d).eq_ignore_ascii_case(base_name(line)) || (name.eq_ignore_ascii_case(mission) && extension(d).eq_ignore_ascii_case(extension(line))),
         None => name.eq_ignore_ascii_case(mission),
@@ -404,6 +507,67 @@ mod tests {
         assert!(list_free("BT02_ASL", None, None, &dirs, &[], Some(&zones)).iter().find(|e| e.name == "BT02_ASL_x").unwrap().usable());
     }
 
+    fn map_plans(relocate: bool) -> MapPlans {
+        let names = [("hrc", "Hostage rescue plan"), ("tht", "Terrorist hunt plan"), ("mis", "Campaign plan"), ("asl", "Assault plan")];
+        MapPlans { names: names.map(|(a, b)| (a.to_string(), b.to_string())).to_vec(), line: "A.mis".into(), zones: Vec::new(), relocate, alone: false }
+    }
+
+    #[test]
+    fn plans_of_the_same_maps_other_kinds_of_mission_follow_the_missions_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("plan");
+        let level = Level { map: "a".into(), dir: "A".into() };
+        let man = [(0, "Chavez")];
+        let default = put(&own, "a_mis.pln", &plan_text("A.mis", &man));
+        put(&own, "mine.pln", &plan_text("A.mis", &man));
+        put(&own, "a_tht.pln", &plan_text("A_THT.tht", &man));
+        put(&own, "a_hrc.pln", &plan_text("A_HRC.HRC", &man));
+        put(&own, "squad two.pln", &plan_text("A_HRC.HRC", &man));
+        put(&own, "a_trn.pln", &plan_text("A_TRN.trn", &man));
+        put(&own, "mileston.pln", &plan_text("A_ASL.asl", &man));
+        put(&own, "far.pln", &plan_on("b.map", "B", "A_HRC.HRC", &man));
+        let dirs = [own.clone()];
+        let got = list_maps("A", Some(&default), Some(&level), &dirs, &[], None, Some(&map_plans(true)));
+        assert_eq!(names(&got), ["Default plan", "mine", "Hostage rescue plan", "Hostage rescue plan (squad two)", "Terrorist hunt plan"]);
+        let tht = &got[4];
+        assert_eq!((tht.kind, tht.men_per_team()), (Kind::Map, vec![1]));
+        assert_eq!(tht.plan.as_ref().unwrap().mission, "A.mis", "saved again it is this mission's");
+        // Off, and on a level that is not known: the list as it was
+        let off = list_maps("A", Some(&default), Some(&level), &dirs, &[], None, None);
+        assert_eq!(names(&off), names(&list_free("A", Some(&default), Some(&level), &dirs, &[], None)));
+        assert_eq!(names(&off), ["Default plan", "mine"]);
+        assert_eq!(names(&list_maps("A", Some(&default), None, &dirs, &[], None, Some(&map_plans(true)))), names(&list_free("A", Some(&default), None, &dirs, &[], None)));
+    }
+
+    #[test]
+    fn a_maps_plan_this_mission_cannot_start_is_greyed_with_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("plan");
+        let level = Level { map: "a".into(), dir: "A".into() };
+        put(&own, "a_tht.pln", &plan_text("A_THT.tht", &[(0, "Chavez")]));
+        let mut m = map_plans(false);
+        m.zones = vec![crate::mission::Zone::new([900.0, 0.0, 900.0], [910.0, 0.0, 910.0])];
+        let got = list_maps("A", None, Some(&level), &[own.clone()], &[], None, Some(&m));
+        assert_eq!(names(&got), ["Default plan", "Terrorist hunt plan"]);
+        assert!(!got[1].usable() && got[1].plan.as_ref().unwrap_err().contains("insertion zone"), "{:?}", got[1].plan);
+        m.relocate = true;
+        let got = list_maps("A", None, Some(&level), &[own], &[], None, Some(&m));
+        assert_eq!(got[1].plan.as_ref().unwrap().teams[0].starts, [([905.0, 0.0, 905.0], 0)]);
+    }
+
+    #[test]
+    fn a_saved_copy_of_another_kind_does_not_hide_the_games_file_of_that_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (user, game) = (dir.path().join("user"), dir.path().join("game"));
+        let level = Level { map: "a".into(), dir: "A".into() };
+        put(&user, "a_hrc.pln", &plan_text("A.mis", &[(0, "Chavez")]));
+        put(&game, "a_hrc.pln", &plan_text("A_HRC.hrc", &[(0, "Chavez")]));
+        let mut m = map_plans(true);
+        m.line = "A_THT.tht".into();
+        let got = list_maps("A_THT", None, Some(&level), &[user, game], &[], None, Some(&m));
+        assert_eq!(names(&got), ["Default plan", "Campaign plan (a_hrc)", "Hostage rescue plan"]);
+    }
+
     #[test]
     fn a_missing_folder_lists_only_the_default() {
         let l = list("x", None, None, &[PathBuf::from("/nonexistent-plan-dir")]);
@@ -419,6 +583,22 @@ mod tests {
     /// A plan text whose map, folder and mission line are given
     fn plan_on(map: &str, dir: &str, mission: &str, men: &[(i32, &str)]) -> String {
         plan_text(mission, men).replacen("a.map\nA\n", &format!("{map}\n{dir}\n"), 1)
+    }
+
+    /// One plan shared by a map's times of day names none of their levels, and so does every plan saved from it
+    #[test]
+    fn a_plan_saved_from_a_shared_default_plan_is_listed() {
+        let t = tempfile::tempdir().unwrap();
+        let own = t.path().join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let on = |map: &str| plan_text("FORT_THT.THT", &[(0, "A")]).replacen("a.map\nA\n", &format!("{map}\nfort\n"), 1);
+        let default = t.path().join("fort_tht.pln");
+        std::fs::write(&default, on("fort.map")).unwrap();
+        std::fs::write(own.join("mine.pln"), on("fort.map")).unwrap();
+        std::fs::write(own.join("night.pln"), on("fort_night.map")).unwrap();
+        let level = Level { map: "fort_dawn".into(), dir: "fort".into() };
+        let l = saved("fort_dawn_tht", Some(&default), Some(&level), &[own]);
+        assert_eq!(l.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["mine"], "not the plan made on another level");
     }
 
     #[test]
@@ -511,7 +691,7 @@ mod tests {
         let file = put(t.path(), "mine.pln", &plan_text("M.THT", &[(0, "MissionMan")]));
         let other = put(t.path(), "next.tmp", &plan_text("N.THT", &[(0, "OtherMan")]));
         let read = read_if(&file, |head| {
-            let mine = head.is_some_and(|h| belongs(h, "M", None, None));
+            let mine = head.is_some_and(|h| belongs(h, "M", None, None, None, &[]));
             // Another program saves N's plan over the file the moment its header was taken as M's
             std::fs::rename(&other, &file).unwrap();
             mine
@@ -550,5 +730,53 @@ mod tests {
     #[test]
     fn dates_say_which_zone_they_are_in() {
         assert!(date_text(SystemTime::UNIX_EPOCH).ends_with("UTC"));
+    }
+
+    #[test]
+    fn the_saved_plans_of_the_mission_open_with_their_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mine, game) = (dir.path().join("mine"), dir.path().join("game"));
+        for d in [&mine, &game] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let text = "a.map\nA\nA.THT\n0\nA.THT\n\n1\n\n0\n1\n1 2 3 0\nBeginPlan\nMoveTo 1 2 3 0\nEndPlan\n";
+        for f in [mine.join("night.pln"), game.join("shipped.pln"), mine.join("mileston.pln")] {
+            std::fs::write(f, text).unwrap();
+        }
+        std::fs::write(mine.join("other.pln"), text.replace("A.THT", "B.THT")).unwrap();
+        std::fs::write(mine.join("night.orders.json"), "{\"format\":9}").unwrap();
+        let got = saved("A", None, None, &[mine.clone(), game]);
+        let mut names: Vec<&str> = got.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["night", "shipped"]);
+        assert!(got.iter().all(|e| e.modified.is_some()));
+        let night = got.iter().find(|e| e.name == "night").unwrap();
+        let loaded = open(night).unwrap();
+        assert_eq!(loaded.problem, Some(crate::plan::orders_file::Error::Newer));
+        assert_eq!(loaded.doc.route(0).map(<[_]>::len), Some(1));
+        let gone = PlanEntry { path: Some(mine.join("gone.pln")), ..night.clone() };
+        assert!(open(&gone).is_err());
+    }
+}
+
+#[cfg(test)]
+mod one_shot_lines {
+    use super::*;
+
+    #[test]
+    fn a_hunts_plan_is_the_hunts_and_not_the_campaign_missions() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["rm07.mis", "rm07.tht", "bt02_tht.tht"] {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        let dirs = [d.path().to_path_buf()];
+        let of = |mission: &str, line: &str| belongs(&("a.map".into(), "A".into(), line.into()), mission, None, None, None, &dirs);
+        assert!(of("rm07.tht", "RM07.THT"));
+        assert!(!of("rm07", "RM07.THT"), "not the campaign's");
+        assert!(of("rm07", "RM07.MIS"));
+        assert!(!of("rm07.tht", "RM07.MIS"));
+        assert!(of("bt02_tht", "BT02_THT.THT"), "a mission of one file of its name");
+        // With the campaign's default plan as the hunt's own
+        assert!(belongs(&("a.map".into(), "A".into(), "RM07.THT".into()), "rm07.tht", Some("RM07.MIS"), None, None, &dirs));
     }
 }

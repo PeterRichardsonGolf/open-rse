@@ -123,7 +123,7 @@ sync() {
     cd "$here"
     # New files must be in the patch too
     git ls-files --others --exclude-standard -z | xargs -0 -r git add -N
-    git diff --binary master | ssh "$host" "cd $dir && git checkout -- . && git clean -fdq src tools examples test-runs docs tests assets scripts .github LICENSE THIRD_PARTY_NOTICES && git apply${RR_DATA:+ && sh tools/data_overlay.sh $RR_DATA}"
+    git diff --binary master | ssh "$host" "cd $dir && git checkout -- . && git clean -fdq src tools examples test-runs docs tests assets scripts screenshots .github LICENSE THIRD_PARTY_NOTICES && git apply${RR_DATA:+ && sh tools/data_overlay.sh $RR_DATA}"
 }
 
 case "${1:-}" in

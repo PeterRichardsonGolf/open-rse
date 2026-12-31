@@ -4,8 +4,8 @@ use glfw::Context;
 use crate::args::Args;
 use crate::opengl::*;
 
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 1024;
+const WIDTH: u32 = rogue_reborn::hud_layout::DEFAULT_WINDOW[0];
+const HEIGHT: u32 = rogue_reborn::hud_layout::DEFAULT_WINDOW[1];
 
 /// Held by a test while it has a window open: GLFW may not be started or stopped on two threads at
 /// once, and the tests run side by side
@@ -25,6 +25,53 @@ pub fn no_display() -> bool {
     none
 }
 
+/// The monitor's sizes, and the size the game's window opened at
+static SIZES: std::sync::OnceLock<(Vec<String>, String)> = std::sync::OnceLock::new();
+
+/// What the RESOLUTION row lists and which one it shows, with `saved` in the settings; None before a window opened
+pub fn resolution_row(saved: &str) -> Option<(Vec<String>, usize)> {
+    SIZES.get().map(|(list, opened)| row_of(list, opened, saved))
+}
+
+/// The row shows the saved size, or the size the window opened at when nothing is saved. A size the
+/// monitor does not list goes first, so the row never shows a size that is not the one in use
+fn row_of(list: &[String], opened: &str, saved: &str) -> (Vec<String>, usize) {
+    let shown = if saved.is_empty() { opened } else { saved };
+    match list.iter().position(|s| s.eq_ignore_ascii_case(shown)) {
+        Some(at) => (list.to_vec(), at),
+        None => (std::iter::once(shown.to_string()).chain(list.iter().cloned()).collect(), 0),
+    }
+}
+
+/// The monitor's modes as sizes, in its order, each once
+pub fn display_sizes(glfw: &mut glfw::Glfw) -> Vec<String> {
+    let modes: Vec<[u32; 2]> = glfw.with_primary_monitor(|_, m| m.map(|m| m.get_video_modes().iter().map(|v| [v.width, v.height]).collect())).unwrap_or_default();
+    each_once(&modes)
+}
+
+/// Puts the monitor's sizes into the settings table's RESOLUTION, after the usual size (nothing saved); with no
+/// monitor to ask the setting stays a text
+pub fn list_sizes(table: &mut rogue_reborn::cvar::Table) {
+    let Ok(mut glfw) = glfw::init_no_callbacks() else { return };
+    with_sizes(table, display_sizes(&mut glfw));
+}
+
+fn with_sizes(table: &mut rogue_reborn::cvar::Table, sizes: Vec<String>) {
+    let Some(e) = table.entries.iter_mut().find(|e| e.name == "video_resolution").filter(|_| !sizes.is_empty()) else { return };
+    let after = |first: &str| std::iter::once(first.to_string()).chain(sizes.iter().cloned()).collect();
+    e.kind = rogue_reborn::cvar::TableKind::Name { default: String::new(), names: after(""), choices: after("USUAL SIZE") };
+}
+
+fn each_once(modes: &[[u32; 2]]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for text in modes.iter().map(|[w, h]| format!("{w}x{h}")) {
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
 pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64, glfw::WindowEvent)>) {
     // Initialize GLFW. The portal drawing masks the screen with the stencil buffer, so ask
     // for one rather than hope the default has it.
@@ -37,9 +84,16 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
     let title = "Open-RSE";
     // RR_FULLSCREEN=1 (the launcher script's switch) works like --fullscreen
     let fullscreen = args.fullscreen || std::env::var_os("RR_FULLSCREEN").is_some();
-    // --resolution, or its older name --window-size
-    let resolution = args.resolution;
-    let (mut window, events) = if fullscreen && !hidden {
+    // --resolution (or its older name --window-size), else the saved RESOLUTION
+    let resolution = args.window_resolution();
+    // A split screen's window: no border, over the task bar, and never minimised for the focus
+    let placed = args.window_at.filter(|_| !hidden);
+    if placed.is_some() {
+        glfw.window_hint(glfw::WindowHint::Decorated(false));
+        glfw.window_hint(glfw::WindowHint::Floating(true));
+        glfw.window_hint(glfw::WindowHint::AutoIconify(false));
+    }
+    let (mut window, events) = if fullscreen && !hidden && placed.is_none() {
         glfw.with_primary_monitor(|glfw, monitor| {
             let Some(monitor) = monitor else {
                 eprintln!("--fullscreen: no monitor found, so the game runs in a window");
@@ -57,6 +111,11 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
         glfw.create_window(w, h, title, glfw::WindowMode::Windowed)
     }
     .expect("Failed to create GLFW window");
+    if let Some([x, y]) = placed {
+        window.set_pos(x, y);
+    }
+    let (w, h) = window.get_size();
+    let _ = SIZES.set((display_sizes(&mut glfw), format!("{w}x{h}")));
     window.make_current();
     {
         let mut stencil_bits = 0;
@@ -67,8 +126,6 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
     }
     // vsync gives steady pacing; --max-fps replaces it with an explicit cap
     glfw.set_swap_interval(if args.max_fps.is_some() { glfw::SwapInterval::None } else { glfw::SwapInterval::Sync(1) });
-    // Key events then say whether Num Lock is on (the NumPad's 9 and 3 are Page Up and Down when it is off)
-    window.set_store_lock_key_mods(true);
     window.set_key_polling(true);
     window.set_cursor_pos_polling(true);
     window.set_framebuffer_size_polling(true);
@@ -159,5 +216,39 @@ mod fullscreen_key_tests {
         assert!(!is_fullscreen_toggle(Key::Enter, Modifiers::empty()));
         assert!(!is_fullscreen_toggle(Key::Enter, Modifiers::Control));
         assert!(!is_fullscreen_toggle(Key::A, Modifiers::Alt));
+    }
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::{each_once, row_of, with_sizes};
+    use rogue_reborn::cvar::{Table, TableKind};
+
+    #[test]
+    fn the_launchers_settings_table_lists_the_sizes_and_reads_back() {
+        let mut toggles = crate::state::Toggles::new(&crate::args::Args::default(), 0);
+        let console = crate::state::console(&mut toggles);
+        let mut table = Table::of(console.cvars(), &mut toggles);
+        with_sizes(&mut table, Vec::new());
+        assert!(matches!(table.get("video_resolution").unwrap().kind, TableKind::Text { .. }), "no monitor");
+        with_sizes(&mut table, vec!["1920x1080".to_string()]);
+        let read = Table::parse(&table.text());
+        assert_eq!(read.get("video_resolution").unwrap().kind, TableKind::Name { default: String::new(), names: vec![String::new(), "1920x1080".to_string()], choices: vec!["USUAL SIZE".to_string(), "1920x1080".to_string()] });
+    }
+
+    #[test]
+    fn a_monitors_sizes_are_listed_once_each_in_its_order() {
+        assert_eq!(each_once(&[[640, 480], [640, 480], [1920, 1080], [1280, 720], [1920, 1080]]), ["640x480", "1920x1080", "1280x720"]);
+        assert!(each_once(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_row_shows_the_saved_size_else_the_size_the_window_opened_at() {
+        let list = ["640x480", "1920x1080"].map(str::to_string);
+        assert_eq!(row_of(&list, "640x480", "1920x1080"), (list.to_vec(), 1));
+        assert_eq!(row_of(&list, "1920x1080", ""), (list.to_vec(), 1));
+        // One the monitor does not have is added
+        assert_eq!(row_of(&list, "1280x1024", ""), (vec!["1280x1024".to_string(), "640x480".to_string(), "1920x1080".to_string()], 0));
+        assert_eq!(row_of(&[], "1280x1024", ""), (vec!["1280x1024".to_string()], 0));
     }
 }

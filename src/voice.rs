@@ -181,7 +181,31 @@ pub enum Line {
     Kind(u8),
 }
 
+/// The lines with no number of their own, in the order the network numbers them
+const PLAIN: [Line; 19] = [
+    Line::Roger, Line::Ack, Line::Standby, Line::Cant, Line::Hold, Line::Regroup, Line::Go, Line::Follow, Line::Status, Line::SnipersHold, Line::SnipersFire,
+    Line::ManDown, Line::Flash, Line::Frag, Line::Breach, Line::Snipe, Line::Cover, Line::Defend, Line::Proceed,
+];
+
 impl Line {
+    /// The line as two bytes of the network
+    pub fn code(self) -> [u8; 2] {
+        match self {
+            Line::GoCode(n) => [PLAIN.len() as u8, n],
+            Line::Kind(k) => [PLAIN.len() as u8 + 1, k],
+            line => [PLAIN.iter().position(|l| *l == line).unwrap_or(0) as u8, 0],
+        }
+    }
+
+    pub fn from_code([which, n]: [u8; 2]) -> Option<Line> {
+        match (which as usize).checked_sub(PLAIN.len()) {
+            None => PLAIN.get(which as usize).copied(),
+            Some(0) => (n < 4).then_some(Line::GoCode(n)),
+            Some(1) => ((n as usize) < KINDS.len()).then_some(Line::Kind(n)),
+            Some(_) => None,
+        }
+    }
+
     /// Whether the player's own operative says it when he gives the order (go codes, the status
     /// call, hold, the sniper calls and the order lines), as the original's do: the teammate who
     /// carries the order out does not
@@ -492,6 +516,17 @@ pub fn files_in(dir: &std::path::Path) -> std::collections::HashSet<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_line_comes_back_from_its_two_bytes() {
+        let all = PLAIN.into_iter().chain((0..4).map(Line::GoCode)).chain((0..KINDS.len() as u8).map(Line::Kind));
+        for line in all {
+            assert_eq!(Line::from_code(line.code()), Some(line));
+        }
+        for wrong in [[19, 4], [20, KINDS.len() as u8], [21, 0]] {
+            assert_eq!(Line::from_code(wrong), None);
+        }
+    }
+
     #[test]
     fn the_rescuers_lines_are_the_come_and_stay_messages() {
         assert_eq!([K_STAY, K_STAY + 1, K_COME, K_COME + 1, K_COME + 2].map(|k| KINDS[k as usize]), ["stay1", "stay2", "come1", "come2", "come3"]);

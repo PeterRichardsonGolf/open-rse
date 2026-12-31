@@ -9,8 +9,6 @@ use super::{Dir, Draw, Kind, Spot, Widget};
 use crate::plan::Member;
 
 /// The colour keys the pages' text takes
-const LIST: &str = "RSC_PMR_LIST";
-const LIST_OFF: &str = "RSC_PMR_LIST_DISABLED";
 const LIT: &str = "RCS_PMK_LIST_TITLE_TEXT";
 const BASE: &str = "RSC_PMR_BASE_EXCELLENT";
 const SUMMARY: &str = "RSC_PMR_SUMMARY_TEXT";
@@ -25,16 +23,17 @@ const MEDICAL_VALUE_X: f32 = 112.0;
 /// would make another about 241 wide went to the next line); the exact rule is not known
 const HISTORY_WRAP: f32 = 238.0;
 pub(crate) const MEDICAL_DASHES: usize = 30;
-/// The grey bar behind a member's name in a team's box, and the dark of the name on it (judged
-/// from the original's shot)
-const NAME_BAR: [u8; 3] = [166, 166, 166];
-const NAME_INK: [u8; 3] = [24, 24, 24];
 
 impl super::Shell {
     /// The roster the planning pages lay out for the plan being made: the setting's, or a larger plan's own
     /// (`roster_page::roster_room_of`)
     pub(super) fn plan_room(&self) -> usize {
-        self.planner.as_ref().map_or_else(roster_room, |p| roster_room_of(&p.plan))
+        self.planner.as_ref().map_or_else(|| self.roster_add_room(), |p| roster_room_of(&p.plan, self.roster_limit))
+    }
+
+    /// The most members ADD fills the roster to: the mission's limit, or four teams of a larger team size
+    pub(super) fn roster_add_room(&self) -> usize {
+        roster_cap(crate::plan::team_size(), self.roster_limit)
     }
 
     /// The team size the planning pages show for the plan being made: the setting's, or a larger team of the plan's
@@ -107,6 +106,20 @@ impl super::Shell {
         }).collect()
     }
 
+    /// How far line `n` of the list stands in: the operatives, under their headings
+    pub(super) fn roster_row_indent(&self, n: usize) -> f32 {
+        if matches!(self.rows().get(n), Some(ListRow::Operative(_))) { 7.0 } else { 0.0 }
+    }
+
+    /// The colour of the frames round the portrait, the health line and the flag: the shown man's health
+    pub(super) fn roster_frame_colour(&self, w: &Widget) -> Option<&'static str> {
+        if self.screen != "planning_roster" || self.options.is_some() || !matches!((w.x, w.y, w.w), (184, 42 | 268 | 304, 147)) {
+            return None;
+        }
+        let health = ["RSC_PMR_HEALTH_HEALTHY", "RSC_PMR_HEALTH_WOUNDED", "RSC_PMR_HEALTH_INCAPACITATED", "RSC_PMR_HEALTH_DEAD"];
+        health.get(usize::from(self.roster_op()?.health)).copied()
+    }
+
     /// The line of the list the selected operative is on
     pub(super) fn roster_list_pick(&self) -> usize {
         let sel = self.roster_sel.min(self.offered().len().saturating_sub(1));
@@ -118,6 +131,7 @@ impl super::Shell {
         if let Some(ListRow::Operative(k)) = self.rows().get(at).copied() {
             self.roster_sel = k;
             self.roster_tile = None;
+            self.roster_add_lit = false;
         }
     }
 
@@ -161,7 +175,8 @@ impl super::Shell {
         let state = ["HEALTHY", "WOUNDED", "INCAPACITATED", "DEAD"][usize::from(op.health.min(3))];
         let key = match (on, lit) {
             (true, true) => "RSC_PMR_LIST_ADDED_HIGHLIGHTED".to_string(),
-            (true, false) => "RSC_PMR_LIST_ADDED".to_string(),
+            // A man already picked: his health colour's dim one
+            (true, false) => format!("RSC_PMR_HEALTH_{state}_DISABLED"),
             (false, true) => format!("RSC_PMR_HEALTH_{state}_HIGHLIGHTED"),
             (false, false) => format!("RSC_PMR_HEALTH_{state}"),
         };
@@ -189,6 +204,14 @@ impl super::Shell {
         super::content::mission_types().get(self.cm_type).map(|t| t.ext.clone()).filter(|e| matches!(e.as_str(), "asl" | "hrc" | "def" | "rcn"))
     }
 
+    /// The kit file a man of `specialty` starts from: the mission record's own, else the picked type's set
+    pub(super) fn roster_kit_name(&self, specialty: &str) -> Option<String> {
+        match &self.record_kits {
+            Some(kits) => Some(kits[specialty_index(specialty)].clone()),
+            None => self.kit_type().map(|t| kit_file(&t, specialty)),
+        }
+    }
+
     /// Whether ADD works on the picked row: he can be added, and a place is free
     pub(super) fn roster_can_add(&self) -> bool {
         let (Some(op), Some(p)) = (self.roster_op(), self.planner.as_ref()) else { return false };
@@ -200,11 +223,12 @@ impl super::Shell {
     pub(super) fn roster_add(&mut self) {
         let sel = self.roster_sel.min(self.offered().len().saturating_sub(1));
         let Some(op) = self.offered().get(sel).cloned() else { return };
-        let kit = self.kit_type().and_then(|t| self.assets.dp.find(&format!("kit/{}", kit_file(&t, &op.specialty)))).and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).to_string());
+        let kit = self.roster_kit_name(&op.specialty).and_then(|name| self.assets.dp.find(&format!("kit/{name}"))).and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).to_string());
+        let room = self.roster_add_room();
         let cat = self.kit_cat.get_or_init(|| Catalogue::load(&self.assets.dp));
         let Some(plan) = self.planner.as_mut().map(|p| &mut p.plan) else { return };
         let ops = self.roster_ops.get().map_or(&[][..], |v| v.as_slice());
-        if !add_to_roster(plan, ops, sel, kit.as_deref(), cat, &self.tables) {
+        if !add_to_roster_up_to(plan, ops, sel, kit.as_deref(), cat, &self.tables, room) {
             return;
         }
         if !op.reserve {
@@ -291,8 +315,9 @@ impl super::Shell {
         }
         match (self.screen.as_str(), w.id) {
             // The three buttons at the foot's left are plain on a page that does not use them
-            ("planning_execute", 2..=4) => true,
-            ("planning_roster", 11) => !self.roster_can_add(),
+            ("planning_execute", 2..=4) => w.bitmap.as_deref() == Some("pmw_default_btn"),
+            // ADD is lit as the page opens, whoever is picked; after a pick in the list, when the man can be added
+            ("planning_roster", 11) => !self.roster_add_lit && !self.roster_can_add(),
             ("planning_roster", 12) => self.roster_member().is_none(),
             _ => false,
         }
@@ -307,18 +332,9 @@ impl super::Shell {
         ["pmw_roster_history_bg", "pmw_roster_medical_bg"].get(self.roster_tab.checked_sub(1)?).map(|s| s.to_string())
     }
 
-    /// The right arrow of the roster and team pages is red while the page's next is blocked
+    /// The right arrow of a page is red while the page's next is blocked
     pub(super) fn plan_arrow_art(&self, w: &Widget) -> Option<String> {
-        if self.options.is_some() || w.bitmap.as_deref() != Some("pmw_plan_rightarrow_g") {
-            return None;
-        }
-        let plan = &self.planner.as_ref()?.plan;
-        let ok = match self.screen.as_str() {
-            "planning_roster" => roster_next(plan),
-            "planning_team" => team_next(plan),
-            _ => return None,
-        };
-        (!ok).then(|| "pmw_plan_rightarrow_r".to_string())
+        (w.bitmap.as_deref() == Some("pmw_plan_rightarrow_g") && self.page_blocked()).then(|| "pmw_plan_rightarrow_r".to_string())
     }
 
     /// The words of the pages' labels and buttons, which the extractor keeps no key for: told apart
@@ -355,7 +371,22 @@ impl super::Shell {
                 15 => Some(t("PMRW_MEDICAL")),
                 _ => None,
             },
-            ("planning_execute", Kind::Label) => ((w.x, w.y) == (248, 430)).then(|| t("PMEW_TITLE")),
+            ("planning_execute", Kind::Label) => match (w.x, w.y) {
+                (248, 430) => Some(t("PMEW_TITLE")),
+                (37, 43) => Some(t("PMEW_MISSION_DETAILS")),
+                // The mission's name, place, and date with time, a line each
+                (30, y @ (68 | 86 | 104)) => self.exec_details().0.get(match y { 68 => 0, 86 => 1, _ => 2 }).cloned(),
+                _ => None,
+            },
+            ("planning_execute", Kind::TextButton) => {
+                let plan = &self.planner.as_ref()?.plan;
+                match w.id {
+                    super::plan_pages::WATCH_ID => Some(t("PMEW_WATCH_MODE")),
+                    12..=15 => Some(super::plan_pages::counts(plan, (w.id - super::plan_pages::CODES_ID) as usize).0.to_string()),
+                    16..=19 => Some(super::plan_pages::counts(plan, (w.id - super::plan_pages::POINTS_ID) as usize).1.to_string()),
+                    _ => None,
+                }
+            }
             ("planning_plan", Kind::Label) => ((w.x, w.y) == (248, 430)).then(|| t("PMPW_TITLE")),
             ("planning_team", Kind::Label) => match (w.x, w.y) {
                 (248, 430) => Some(t("PMTW_TITLE")),
@@ -374,18 +405,39 @@ impl super::Shell {
     /// The roster and plan pages' title labels come from the extractor without their frames, art and
     /// colour: shown as the other pages' titles are (the green frame, the title's colour, centred)
     pub(super) fn plan_label_fix(&self, w: &Widget) -> Option<Widget> {
-        (matches!(self.screen.as_str(), "planning_roster" | "planning_plan") && self.options.is_none() && w.kind == Kind::Label && (w.x, w.y) == (248, 430))
-            .then(|| Widget { bitmap: Some("pmw_titleTBB".to_string()), frames: 2, colour: Some("RSC_PMC_TEXT_PLAN_TITLE_1".to_string()), style: 4, ..w.clone() })
+        let fixed = (matches!(self.screen.as_str(), "planning_roster" | "planning_plan") && self.options.is_none() && w.kind == Kind::Label && (w.x, w.y) == (248, 430))
+            .then(|| Widget { bitmap: Some("pmw_titleTBB".to_string()), frames: 2, colour: Some("RSC_PMC_TEXT_PLAN_TITLE_1".to_string()), style: 4, ..w.clone() });
+        let shown = fixed.as_ref().unwrap_or(w);
+        // While the page's forward is blocked, its title is the red frame and colour
+        if self.page_blocked() && shown.kind == Kind::Label && shown.bitmap.as_deref() == Some("pmw_titleTBB") {
+            return Some(Widget { frame: 1, colour: Some("RSC_PMC_TEXT_PLAN_TITLE_2".to_string()), ..shown.clone() });
+        }
+        fixed
+    }
+
+    /// The page's forward is blocked: no operative on ROSTER, a man on no team on TEAM, a team with no point on PLAN
+    pub(super) fn page_blocked(&self) -> bool {
+        let Some(plan) = self.planner.as_ref().filter(|_| self.options.is_none()).map(|p| &p.plan) else { return false };
+        match self.screen.as_str() {
+            "planning_roster" => !roster_next(plan),
+            "planning_team" => !team_next(plan),
+            "planning_plan" => !super::plan_map_ui::plan_next(plan),
+            _ => false,
+        }
     }
 
     /// The font of a text button of these pages
     pub(super) fn plan_font(&self, w: &Widget) -> &'static str {
         match (self.screen.as_str(), w.id) {
             // The roster page's ADD, REMOVE and tabs; the team page's ADD and PROMOTE
-            ("planning_roster", 11..=15) => "OCRB12",
+            ("planning_roster", 11 | 12) => "OCRB12",
+            ("planning_roster", 13..=15) => "IMPACT14_A",
             ("planning_team", 11..=18) => "IMPACT12",
             // The brief and category buttons: the bold face
             ("planning_briefing" | "planning_intel", 11..=15) => "IMPACT14_A",
+            // EXECUTE's WATCH MODE the same, the teams' counters smaller
+            ("planning_execute", 11) => "IMPACT14_A",
+            ("planning_execute", 12..=19) => "IMPACT12",
             _ => "DEFAULT",
         }
     }
@@ -394,6 +446,9 @@ impl super::Shell {
     pub(super) fn plan_toggled(&self, w: &Widget) -> Option<bool> {
         if let Some(on) = self.plan_map_toggled(w) {
             return Some(on);
+        }
+        if self.screen == "planning_execute" && w.kind == Kind::TextButton && w.id == super::plan_pages::WATCH_ID {
+            return Some(self.exec_watch);
         }
         (self.screen == "planning_roster" && w.kind == Kind::TextButton && (13..=15).contains(&w.id)).then(|| self.roster_tab == (w.id - 13) as usize)
     }
@@ -514,6 +569,24 @@ impl super::Shell {
         }
     }
 
+    /// The boxes with no grid in them: BRIEFING's and INTEL's objectives, mission name and text, and the five
+    /// particulars' labels and values on ROSTER
+    pub(super) fn draw_box_fills(&self, out: &mut Vec<Draw>) {
+        let (key, rects): (&str, Vec<[f32; 4]>) = match self.screen.as_str() {
+            "planning_briefing" => ("RSC_PMB_RECT_FILL", vec![[185.0, 42.0, 219.0, 70.0], [414.0, 42.0, 200.0, 70.0], [185.0, 297.0, 429.0, 92.0]]),
+            "planning_intel" => ("RSC_PMI_RECT_FILL", vec![[185.0, 42.0, 219.0, 70.0], [414.0, 42.0, 200.0, 70.0], [185.0, 297.0, 429.0, 92.0]]),
+            "planning_roster" => ("RSC_PMB_RECT_FILL", self.particulars().map(|w| [w.x as f32, w.y as f32, w.w as f32, w.h as f32]).collect()),
+            _ => return,
+        };
+        let colour = self.tables.colour(Some(key));
+        out.extend(rects.into_iter().map(|rect| Draw::Fill { rect, colour }));
+    }
+
+    /// ROSTER's labels and values of the shown man's particulars
+    fn particulars(&self) -> impl Iterator<Item = &Widget> {
+        self.widgets().iter().filter(|w| w.kind == Kind::Label && w.y < 170 && ((w.x == 338 && w.w == 92) || (w.x == 436 && w.w == 180)))
+    }
+
     fn outline_of(&self, out: &mut Vec<Draw>, rect: [f32; 4], colour: &str) {
         out.push(Draw::Outline { rect, colour: self.tables.colour(Some(colour)) });
     }
@@ -526,18 +599,22 @@ impl super::Shell {
             self.outline_of(out, quadrant(team), TEAM_COLOURS[team]);
             let n = team_members(plan, team).len();
             let [x, y] = box_origin(team);
-            let art = TEAM_ART[team];
             // Teams larger than the original's (the team_size setting) share the four rows' height:
             // the rows' art, four rows at most, drawn as tall as their rows
             let size = self.plan_size();
             let row = if size > MOST_ON_TEAM { box_row(size) } else { BOX_ROW };
-            self.bitmap(out, &format!("pmw_team_{art}_header"), 0, 1, x, y);
-            if n > 0 {
-                let list = format!("pmw_team_list_{}", ["b", "r", "g", "d"][team]);
-                let (src, shown) = if size > MOST_ON_TEAM { (BOX_ROW * n.min(MOST_ON_TEAM) as f32, Some([BOX_WIDTH, row * n as f32])) } else { (BOX_ROW * n as f32, None) };
-                out.push(Draw::Bitmap { name: list, frame: 0, frames: 1, x, y: y + BOX_HEAD, src: Some([0.0, BOX_HEAD, BOX_WIDTH, src]), size: shown, alpha: 1.0 });
+            // The list picture: its head and the rows in use (stretched for more than four), then its own foot
+            let list = format!("pmw_team_list_{}", ["b", "r", "g", "d"][team]);
+            let part = |src: [f32; 4], y: f32, size: Option<[f32; 2]>| Draw::Bitmap { name: list.clone(), frame: 0, frames: 1, x, y, src: Some(src), size, alpha: 1.0 };
+            let foot = y + BOX_HEAD + row * n as f32;
+            if size > MOST_ON_TEAM && n > 0 {
+                out.push(part([0.0, 0.0, BOX_WIDTH, BOX_HEAD], y, None));
+                out.push(part([0.0, BOX_HEAD, BOX_WIDTH, BOX_ROW * n.min(MOST_ON_TEAM) as f32], y + BOX_HEAD, Some([BOX_WIDTH, row * n as f32])));
+            } else {
+                out.push(part([0.0, 0.0, BOX_WIDTH, foot - y], y, None));
             }
-            self.bitmap(out, &format!("pmw_team_{art}_base"), 0, 1, x, y + BOX_HEAD + row * n as f32);
+            let bottom = BOX_HEAD + BOX_ROW * MOST_ON_TEAM as f32;
+            out.push(part([0.0, bottom, BOX_WIDTH, BOX_FOOT], foot, None));
         }
     }
 
@@ -551,28 +628,29 @@ impl super::Shell {
         let Some(plan) = self.planner.as_ref().map(|p| &p.plan) else { return };
         let rows = kit_page::roster(plan, self.kit_catalogue(), &self.tables);
         let t = &self.tables;
-        // The roster, on the left: dim once on a team, lit while not. A roster larger than the
-        // eight (the team_size setting) shares their height, each row its name alone.
+        // The roster, on the left, each row's picture, portrait and lines by its state: on a team, picked, else
+        // plain. A roster larger than the eight (the team_size setting) shares their height, each row its name alone
         let cap = self.plan_room();
         let full = row_scale(cap) == 1.0;
         for (n, row) in rows.iter().enumerate().take(cap) {
-            let [x, y, _, h] = row_rect_of(n, cap);
-            if full {
-                if let Some(p) = &row.portrait {
-                    self.bitmap(out, p, 0, 3, x + 4.0, y + 2.0);
-                }
-            }
+            let [x, y, _, h] = kit_page::row_rect_of(n, cap);
             let on = plan.members.get(n).is_some_and(|m| (0..TEAMS as i32).contains(&m.team));
-            let colour = t.colour(Some(if on { LIST_OFF } else { LIST }));
-            if full {
-                for (k, line) in [&row.name, &row.primary, &row.uniform].into_iter().enumerate() {
-                    self.text_in(out, FONT, line, x + 41.0, y + 7.0 + 11.0 * k as f32, colour);
-                }
-            } else {
-                self.text_in(out, FONT, &row.name, x + 2.0, y + h / 2.0, colour);
+            let (frame, face, state) = match () {
+                _ if on => (3, 1, "_DISABLED"),
+                _ if self.team_left == Some(n) => (1, 2, "_HIGHLIGHTED"),
+                _ => (0, 0, ""),
+            };
+            let colour = |line: usize| t.colour(Some(&format!("RSC_ACTORSW_TEXT_{line}{state}")));
+            self.bitmap_scaled(out, "kit_roster_select2", frame, 4, x, y, h / kit_page::ROW_SIZE[1]);
+            if !full {
+                self.text_in(out, FONT, &row.name, x + 46.0, y + h / 2.0, colour(1));
+                continue;
             }
-            if self.team_left == Some(n) {
-                self.outline_of(out, [x - 2.0, y, 154.0, if full { 36.0 } else { h }], LIT);
+            if let Some(p) = &row.portrait {
+                self.bitmap(out, p, face, 3, x + 7.0, y + 2.0);
+            }
+            for (k, line) in [&row.name, &row.primary, &row.uniform].into_iter().enumerate() {
+                self.text_in(out, FONT, line, x + 46.0, y + 5.0 + 12.0 * k as f32, colour(k + 1));
             }
         }
         // The teams
@@ -581,33 +659,21 @@ impl super::Shell {
             let name = t.text(TEAM_KEYS[team]);
             let w = self.assets.text_width("IMPACT14_A", None, &name);
             self.text_in(out, "IMPACT14_A", &name, (bx + 57.0 + (42.0 - w) / 2.0).round(), by + 12.0, t.colour(Some(TEAM_COLOURS[team])));
-            // Teams larger than the original's (the team_size setting): smaller rows, a portrait
-            // as much smaller, and the lines that fit in them (12 apart, as the rows' three)
+            // The teams' rows are the team's own picture, the picked one lit
             let size = self.plan_size().max(MOST_ON_TEAM);
-            let scale = box_row(size) / BOX_ROW;
             for (k, i) in team_members(plan, team).into_iter().enumerate() {
                 let [x, y, _, h] = member_rect_of(team, k, size);
-                let Some(row) = rows.get(i) else { continue };
-                if let Some(p) = &row.portrait {
-                    self.bitmap_scaled(out, p, 0, 3, x + 6.0, y + 2.0 * scale, scale);
-                }
-                out.push(Draw::Fill { rect: [x + 41.0, y, 108.0, 12.0], colour: NAME_BAR });
-                self.text_in(out, FONT, &row.name, x + 43.0, y + 6.0, NAME_INK);
-                let colour = t.colour(Some(TEAM_COLOURS[team]));
-                for (line, k) in [(&row.primary, 1.0), (&row.uniform, 2.0)] {
-                    if (k + 1.0) * 12.0 <= h + 0.01 {
-                        self.text_in(out, FONT, line, x + 43.0, y + 6.0 + 12.0 * k, colour);
-                    }
-                }
-                if self.team_box == Some(i) {
-                    self.outline_of(out, [x, y, BOX_WIDTH, h], LIT);
-                }
+                let Some(m) = plan.members.get(i) else { continue };
+                let picked = self.team_box == Some(i);
+                self.draw_member_row(out, m, team, [x, y], picked, h, if picked { 2 } else { 0 });
             }
         }
-        // What the focus is on, besides the buttons
-        if let Some(Target::Row(n)) = self.plan_focus {
-            let [x, y, w, h] = row_rect_of(n, self.plan_room());
-            self.outline_of(out, [x - 2.0, y, w + 2.0, h - 2.0], LIT);
+        // A row on a team shows no pick, so the pad's and keys' focus on it has an outline
+        if let Some(Target::Row(n)) = self.plan_focus.filter(|_| self.steered) {
+            if plan.members.get(n).is_some_and(|m| (0..TEAMS as i32).contains(&m.team)) {
+                let [x, y, w, h] = kit_page::row_rect_of(n, cap);
+                self.outline_of(out, [x, y, w, h], LIT);
+            }
         }
     }
 
@@ -640,13 +706,19 @@ impl super::Shell {
             }
         }
         // The boxes round the operative's particulars, the labels' and the values' own rectangles
-        for w in self.widgets().iter().filter(|w| w.kind == Kind::Label && w.y < 170 && ((w.x == 338 && w.w == 92) || (w.x == 436 && w.w == 180))) {
+        for w in self.particulars() {
             self.outline_of(out, [w.x as f32, w.y as f32, w.w as f32, w.h as f32], "RSC_PMC_TEXT_ROSTER_TITLE");
         }
         if let Some(op) = self.roster_op() {
             for (name, x, y) in [(&op.headshot, 187.0, 44.0), (&op.flag, 185.0, 306.0)] {
                 if self.assets.bitmap_size(name).is_some() {
                     self.bitmap(out, name, 0, 1, x, y);
+                }
+            }
+            // The frames again, whole, over the pictures
+            for w in self.widgets().iter().filter(|w| w.kind == Kind::Frame) {
+                if let Some(colour) = self.roster_frame_colour(w) {
+                    self.outline_of(out, [w.x as f32, w.y as f32, w.w as f32, w.h as f32], colour);
                 }
             }
             // The bars: a grey base bar as long as the file's number, and over it the coloured one of

@@ -44,6 +44,8 @@ pub enum Code {
     RoeStateColors,
     PanickedColors,
     NormalColors,
+    /// A dev word for lab runs that keeps the hostages unhurt
+    HostageGod,
 }
 
 use Code::*;
@@ -91,6 +93,8 @@ const WORDS: &[(&str, Code, &str, &str)] = &[
     ("roestatecolors", RoeStateColors, "Map Draw AI ROE Colors On", ""),
     ("panickedcolors", PanickedColors, "Map Draw AI Panicked Colors On", ""),
     ("normalcolors", NormalColors, "Map Draw AI Panicked Colors On", ""),
+    // A dev tool for lab runs, in no menu
+    ("hostagegod", HostageGod, "Hostage God Mode On", "Hostage God Mode Off"),
 ];
 
 impl Code {
@@ -179,6 +183,11 @@ impl State {
         self.is(TeamGod) || (self.is(AvatarGod) && slot == self.played)
     }
 
+    /// Whether the hostages take no harm (our dev word `hostagegod`)
+    pub fn is_hostage_god(&self) -> bool {
+        self.is(HostageGod)
+    }
+
     /// Whether the terrorists leave `slot` out of the men they look for
     pub fn is_hidden(&self, slot: usize) -> bool {
         self.is(TeamShadow) || (self.is(TheShadowKnows) && slot == self.played)
@@ -226,7 +235,7 @@ mod tests {
 
     #[test]
     fn every_word_is_distinct_and_fits_a_line() {
-        assert_eq!(WORDS.len(), 38);
+        assert_eq!(WORDS.len(), 39);
         for (i, w) in WORDS.iter().enumerate() {
             assert_eq!(w.1 as usize, i, "{} is out of order", w.0);
             assert_eq!(Code::of_word(w.0), Some(w.1));
@@ -244,6 +253,18 @@ mod tests {
         // The brains word says the state of the brains: the first use turns them off
         assert_eq!(s.accept(NoBrainer), "Turning Brains Off");
         assert_eq!(s.accept(NoBrainer), "Turning Brains On");
+    }
+
+    #[test]
+    fn the_hostagegod_word_toggles_and_prints_its_state() {
+        let mut s = State::default();
+        assert!(!s.is_hostage_god());
+        assert_eq!(Code::of_word("HostageGod"), Some(HostageGod));
+        assert_eq!(s.accept(HostageGod), "Hostage God Mode On");
+        assert!(s.cheated && s.is_hostage_god());
+        assert!(!s.is_god(1), "it spares no operative");
+        assert_eq!(s.accept(HostageGod), "Hostage God Mode Off");
+        assert!(!s.is_hostage_god());
     }
 
     #[test]

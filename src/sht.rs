@@ -47,6 +47,19 @@ pub struct Area {
     pub cover: Vec<CoverPoint>,
     /// The cells over its floor, and the cover points in each
     pub grid: Grid,
+    /// The ways through the area from one of its links to another, as the file has them
+    pub chains: Vec<Chain>,
+}
+
+/// A way through an area between two of its links
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chain {
+    /// The area's nodes it goes by, from the first link's to the second's
+    pub nodes: Vec<u32>,
+    /// What the file gives as its length
+    pub cost: f32,
+    /// The two links, by their place in `Area::links`
+    pub links: [usize; 2],
 }
 
 /// A place to take cover (29 bytes in the file): where to stand, the two edges across the floor
@@ -219,6 +232,8 @@ pub struct Room {
     pub floors: Vec<Floor>,
     /// The box of the room's own grid: lowest x, y, z, then highest x, y, z
     pub bounds: [f32; 6],
+    /// The cells of that grid along x, y and z
+    pub cells: [usize; 3],
 }
 
 /// A way between two areas: the area at each end (room and area index) and its node there (none
@@ -233,6 +248,8 @@ pub struct Link {
     pub ends: [(usize, usize); 2],
     pub nodes: [u32; 2],
     pub line: [[f32; 2]; 2],
+    /// The height of its line
+    pub height: f32,
     pub normal: [f32; 2],
     pub points: [V3; 2],
 }
@@ -413,11 +430,13 @@ fn area(r: &mut Reader) -> Result<(Area, String)> {
     let n = r.count(29)?;
     let cover = r.take(29 * n)?.chunks_exact(29).map(CoverPoint::read).collect();
     let n = r.count(16)?;
+    let mut chains = Vec::with_capacity(n);
     for _ in 0..n {
-        r.lists(1, 4)?;
-        r.skip(12)?;
+        let k = r.count(4)?;
+        let nodes = (0..k).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
+        chains.push(Chain { nodes, cost: r.f32()?, links: [r.u32()? as usize, r.u32()? as usize] });
     }
-    Ok((Area { name, bounds, levels, nodes, links: Vec::new(), floor_tris, cover, grid }, room))
+    Ok((Area { name, bounds, levels, nodes, links: Vec::new(), floor_tris, cover, grid, chains }, room))
 }
 
 /// Reads a `.sht` for a level whose `.map` has `portals` portals
@@ -473,7 +492,7 @@ pub fn parse(bytes: &[u8], portals: usize) -> Result<Sht> {
             }
         }
         r.u8()?;
-        rooms.push(Room { name, floor_tris, walls, areas, floors, bounds });
+        rooms.push(Room { name, floor_tris, walls, areas, floors, bounds, cells: [a, b, c] });
     }
     r.lists(portals * 2, 12)?;
     let find = |rooms: &[Room], room: &str, area: &str| -> Result<(usize, usize)> {
@@ -487,7 +506,8 @@ pub fn parse(bytes: &[u8], portals: usize) -> Result<Sht> {
         let kind = r.u32()?;
         let name = r.string()?;
         ids.push(r.u32()?);
-        r.skip(4 + 1)?;
+        let height = r.f32()?;
+        r.skip(1)?;
         let line = [[r.f32()?, r.f32()?], [r.f32()?, r.f32()?]];
         let (area_a, room_a, area_b, room_b) = (r.string()?, r.string()?, r.string()?, r.string()?);
         // The line's own a, b and c, then its normal and the point on each side
@@ -495,7 +515,7 @@ pub fn parse(bytes: &[u8], portals: usize) -> Result<Sht> {
         let normal = [r.f32()?, r.f32()?];
         let points = [r.v3()?, r.v3()?];
         let nodes = [r.u32()?, r.u32()?];
-        links.push(Link { kind, name, ends: [find(&rooms, &room_a, &area_a)?, find(&rooms, &room_b, &area_b)?], nodes, line, normal, points });
+        links.push(Link { kind, name, ends: [find(&rooms, &room_a, &area_a)?, find(&rooms, &room_b, &area_b)?], nodes, line, height, normal, points });
     }
     if r.u32()? as usize != rooms.len() {
         bail!("the links of the areas are for another number of rooms");
@@ -517,6 +537,30 @@ pub fn parse(bytes: &[u8], portals: usize) -> Result<Sht> {
 }
 
 impl Room {
+    /// How far along the line from `eye` toward `dir` the cell of the room's own grid that holds `at` begins; none when the
+    /// line does not cross it, `at` is outside the room, or the room has no grid
+    pub fn cell_from(&self, eye: V3, dir: V3, at: V3) -> Option<f32> {
+        let (mut near, mut far) = (0.0f32, f32::MAX);
+        for k in 0..3 {
+            let (lo, hi, n) = (self.bounds[k], self.bounds[k + 3], self.cells[k]);
+            let size = (hi - lo) / n as f32;
+            if n == 0 || size <= 0.0 || at[k] < lo || at[k] > hi {
+                return None;
+            }
+            let i = (((at[k] - lo) / size) as i64).clamp(0, n as i64 - 1) as f32;
+            let (a, b) = (lo + size * i, lo + size * (i + 1.0));
+            if dir[k].abs() < 1e-6 {
+                if eye[k] < a || eye[k] >= b {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((a - eye[k]) / dir[k], (b - eye[k]) / dir[k]);
+            (near, far) = (near.max(a.min(b)), far.min(a.max(b)));
+        }
+        (near <= far).then_some(near)
+    }
+
     /// The room's number as the missions name it (`RoomFlags`, `ZoneRooms`): its name is the number
     pub fn number(&self) -> Option<u32> {
         self.name.trim().parse().ok()
@@ -551,9 +595,9 @@ impl Sht {
     /// Gives each floor triangle its plane from the level's `.map`: the triangle's face is a
     /// collision face of the map's object named as its room, and that face's plane (drawn or not)
     /// is the triangle's. A triangle whose face is not there keeps none.
-    pub fn set_floor_planes(&mut self, level: &crate::map::Map) {
+    pub fn set_floor_planes(&mut self, objects: &[crate::map::Object]) {
         for room in &mut self.rooms {
-            let object = level.geometries.objects.iter().find(|o| o.name == room.name);
+            let object = objects.iter().find(|o| o.name == room.name);
             for tri in &mut room.floor_tris {
                 let face = object.and_then(|o| {
                     let tag = o.tags.get(tri.face as usize)?;
@@ -641,25 +685,43 @@ impl Sht {
             .filter(|y| p[1] - y >= -5.0).max_by(f32::total_cmp)
     }
 
+    /// The highest floor area `at` has at (x, z), however high
+    pub fn top_floor(&self, at: (usize, usize), x: f32, z: f32) -> Option<f32> {
+        self.area_floor(at, [x, f32::MAX, z])
+    }
+
     /// Where a body in area `at` that moves from `from` to `to` stands, as the original's mover finds its floor: the area is
-    /// moved on by the link the move crosses (`step_area`); the floor is that area's highest triangle under `to` at or below
-    /// the probe 175 over the feet; with none there, of each area of that area's room the triangle nearest the probe that
+    /// moved on by the link the move crosses (`step_area`), with `link_floor` only when the link's other area has a floor at
+    /// or below the probe 175 over the feet; the floor is the area's highest triangle under `to` at or below that probe; with
+    /// none there, of each area of that area's room the triangle nearest the probe that
     /// lies no more than 5 over it, and of those the highest, whose area the body is then in. None where no floor is found.
-    pub fn mover_floor(&self, at: (usize, usize), from: V3, to: V3) -> Option<((usize, usize), f32)> {
+    pub fn mover_floor(&self, at: (usize, usize), from: V3, to: V3, link_floor: bool) -> Option<((usize, usize), f32)> {
+        self.mover_floor_own(at, from, to, link_floor).map(|(at, y, _)| (at, y))
+    }
+
+    /// `mover_floor`, and whether the floor is one of the area the body moves on in and not found among the room's
+    pub fn mover_floor_own(&self, at: (usize, usize), from: V3, to: V3, link_floor: bool) -> Option<((usize, usize), f32, bool)> {
         const PROBE: f32 = 175.0;
-        let at = self.step_area(at, from, to);
-        let room = self.rooms.get(at.0)?;
         let probe = to[1] + PROBE;
         fn under<'a>(room: &'a Room, area: &'a Area, x: f32, z: f32) -> impl Iterator<Item = f32> + 'a {
             area.floor_tris.iter().filter_map(|&k| room.floor_tris.get(k as usize)).filter(move |t| t.holds(x, z)).filter_map(move |t| t.height_at(x, z))
         }
+        // A link is crossed as seen from above only: with no floor in its other area at or under the probe, the area is kept
+        let stepped = self.step_area(at, from, to);
+        let floored = |(r, a): (usize, usize)| {
+            let Some(room) = self.rooms.get(r) else { return false };
+            room.areas.get(a).is_some_and(|a| under(room, a, to[0], to[2]).any(|y| y <= probe))
+        };
+        let at = if !link_floor || floored(stepped) { stepped } else { at };
+        let room = self.rooms.get(at.0)?;
         let heights = |area| under(room, area, to[0], to[2]);
         if let Some(y) = room.areas.get(at.1).and_then(|a| heights(a).filter(|&y| y <= probe).max_by(f32::total_cmp)) {
-            return Some((at, y));
+            return Some((at, y, true));
         }
         room.areas.iter().enumerate()
             .filter_map(|(k, a)| heights(a).filter(|&y| y <= probe + 5.0).min_by(|p, q| (probe - p).abs().total_cmp(&(probe - q).abs())).map(|y| ((at.0, k), y)))
             .max_by(|p, q| p.1.total_cmp(&q.1))
+            .map(|(at, y)| (at, y, false))
     }
 
     /// The area a man is followed in from frame to frame (with where his feet were): moved on by
@@ -740,9 +802,9 @@ pub fn read(map_path: &Path, portals: usize) -> Result<Sht> {
 
 /// `read` for the level `level` read from `map_path`, its floor triangles given their planes
 /// (`Sht::set_floor_planes`), as `Sht::area_of` needs them
-pub fn read_with_planes(map_path: &Path, level: &crate::map::Map) -> Result<Sht> {
-    let mut sht = read(map_path, level.portals.portals.len())?;
-    sht.set_floor_planes(level);
+pub fn read_with_planes(map_path: &Path, level: &dyn crate::level::Level) -> Result<Sht> {
+    let mut sht = read(map_path, level.portals().len())?;
+    level.set_floor_planes(&mut sht);
     Ok(sht)
 }
 
@@ -1040,6 +1102,7 @@ pub(crate) mod tests {
             floor_tris,
             cover,
             grid: Grid { min: [0.0, 0.0], max: [200.0, 100.0], cells: if cells.is_empty() { [0, 0] } else { [2, 2] }, walls: if cells.is_empty() { vec![] } else { vec![vec![0], vec![], vec![], vec![0]] }, cover: cells },
+            chains: vec![],
         };
         Sht {
             rooms: vec![
@@ -1053,8 +1116,9 @@ pub(crate) mod tests {
                     ],
                     floors: vec![],
                     bounds: [0.0, -10.0, 0.0, 200.0, 300.0, 100.0],
+                    cells: [1; 3],
                 },
-                Room { name: "2".into(), floor_tris: vec![], walls: vec![Wall { flags: 0x0001, ..wall }], areas: vec![area("shermanlevel2", vec![], vec![], vec![0], vec![])], floors: vec![], bounds: [0.0; 6] },
+                Room { name: "2".into(), floor_tris: vec![], walls: vec![Wall { flags: 0x0001, ..wall }], areas: vec![area("shermanlevel2", vec![], vec![], vec![0], vec![])], floors: vec![], bounds: [0.0; 6], cells: [1; 3] },
             ],
             links: vec![Link { ends: [(0, 0), (1, 0)], nodes: [0, u32::MAX], line: [[200.0, 0.0], [200.0, 100.0]], normal: [1.0, 0.0], points: [[150.0, 0.0, 50.0], [250.0, 40.0, 50.0]], ..Default::default() }],
         }
@@ -1474,6 +1538,47 @@ pub(crate) mod tests {
         assert_eq!(from(0, [50.0, 0.0, 50.0]), Some((0, 0)));
         assert_eq!(from(0, [50.0, 120.0, 50.0]), Some((0, 0)));
         assert_eq!(from(1, [50.0, 520.0, 50.0]), Some((1, 0)));
+    }
+
+    /// Two rooms joined by a link along x = 100: the first holds the floor at 0 from x 0 to 200, the second one area per
+    /// height of `floors`, its first the one the link leads to
+    fn link_over(floors: &[f32]) -> Sht {
+        let areas = |floors: &[f32], x0: f32, x1: f32| {
+            let tris: Vec<_> = floors.iter().flat_map(|&y| square(x0, 0.0, x1, 100.0, y)).collect();
+            let areas = (0..floors.len() as u16).map(|k| Area { links: if k == 0 { vec![0] } else { vec![] }, floor_tris: vec![2 * k, 2 * k + 1], ..Default::default() }).collect();
+            Room { floor_tris: tris, areas, bounds: [x0, -100.0, 0.0, x1, 1000.0, 100.0], ..Default::default() }
+        };
+        let link = Link { ends: [(0, 0), (1, 0)], nodes: [0, 0], line: [[100.0, 0.0], [100.0, 100.0]], normal: [1.0, 0.0], points: [[100.0, 460.0, 0.0], [100.0, 460.0, 100.0]], ..Default::default() };
+        Sht { rooms: vec![areas(&[0.0], 0.0, 200.0), areas(floors, 0.0, 200.0)], links: vec![link] }
+    }
+
+    /// A hostage under a link of a storey above: it is crossed only as seen from above, and there is no floor there at or
+    /// under the probe, so he keeps his area and walks on. Another area of the far room does not take him either
+    #[test]
+    fn a_hostage_keeps_his_area_under_a_link_whose_other_area_has_no_floor_there() {
+        for floors in [&[460.0][..], &[460.0, 20.0]] {
+            let s = link_over(floors);
+            let mut at = (0, 0);
+            let mut x = 95.0;
+            while x < 150.0 {
+                let found = s.mover_floor(at, [x, 0.0, 50.0], [x + 10.0, 0.0, 50.0], true);
+                assert_eq!(found, Some(((0, 0), 0.0)), "at {x} with {floors:?}");
+                at = found.unwrap().0;
+                x += 10.0;
+            }
+        }
+        // Without the rule the link is taken and the step is refused, as recordings before it were played
+        assert_eq!(link_over(&[460.0]).mover_floor((0, 0), [95.0, 0.0, 50.0], [105.0, 0.0, 50.0], false), None);
+    }
+
+    #[test]
+    fn a_hostage_takes_a_link_whose_other_area_has_a_floor_under_him() {
+        for rule in [false, true] {
+            // Under the probe 175 over the feet: a step up, and the storey below
+            for y in [20.0, 175.0, -460.0] {
+                assert_eq!(link_over(&[y]).mover_floor((0, 0), [95.0, 0.0, 50.0], [105.0, 0.0, 50.0], rule), Some(((1, 0), y)), "{y} {rule}");
+            }
+        }
     }
 }
 

@@ -90,7 +90,7 @@ fn an_initial_load_expires_with_or_without_keepalives() {
         for seq in 1..30 {
             if keepalive {
                 send(&mut game, host, seq, 0, LobbyCommand::Ready(true));
-                let empty = ToServer::Input { token: 1000 + host as u32, ack_snapshot: 0, first_seq: seq, view: 0, round: 0, inputs: Vec::new() }.encode();
+                let empty = ToServer::Input { token: 1000 + host as u32, ack_snapshot: 0, first_seq: seq, view: 0, round: 0, slot: host as u8, inputs: Vec::new() }.encode();
                 let to = game.server_link.addr();
                 game.peers[host].link.send(to, &empty);
             }
@@ -699,7 +699,7 @@ fn an_accept_too_big_for_a_datagram_comes_in_parts() {
     let mut setup = team_setup();
     let pair = setup.base_pairs[0].clone();
     setup.base_pairs = (0..12).map(|i| crate::net::proto::BasePairSetup { name: format!("ZONE_LONG_LEVEL_NAME_GROUP_{i}_DESC"), ..pair.clone() }).collect();
-    let bytes = crate::net::proto::ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone() }.encode().0;
+    let bytes = crate::net::proto::ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone(), mods: Vec::new() }.encode().0;
     assert!(bytes.len() > crate::net::link::MAX_PACKET);
     let mut game = Game::with_setup(Conditions::lan(), setup.clone());
     game.server.play_rounds();
@@ -721,7 +721,7 @@ fn every_levels_accept_with_all_its_pairs_of_bases_comes_through() {
         }
         let base_pairs: Vec<_> = pairs.iter().map(|p| crate::net::proto::BasePairSetup { name: p.name.clone(), bases: [&p.blue, &p.gold].map(|b| b.starts().to_vec()) }).collect();
         let setup = crate::net::proto::Setup { map: map.display().to_string(), bases: base_pairs[0].bases.clone(), base_pairs, ..team_setup() };
-        let msg = crate::net::proto::ToClient::Accept { token: 1, slot: 7, tick: 123_456, setup };
+        let msg = crate::net::proto::ToClient::Accept { token: 1, slot: 7, tick: 123_456, setup, mods: Vec::new() };
         let bytes = msg.encode().0;
         assert_eq!(crate::net::proto::ToClient::decode(&bytes).unwrap(), msg);
         assert!(bytes.len().div_ceil(crate::net::link::MAX_PACKET) <= crate::net::proto::MAX_PARTS);

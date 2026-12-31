@@ -47,6 +47,45 @@ pub fn flight(world: &CollisionWorld, from: V3, dir: V3, charge: f32, fuse: f32)
 /// each as hard as it takes to reach it flying clear. None when the target is straight above or
 /// below the hand.
 pub fn solve(world: &CollisionWorld, hand: V3, target: V3, fuse: f32) -> Option<Lob> {
+    solve_by(world, hand, target, fuse, None)
+}
+
+/// `solve` for the original's throw and flight (`Sim::blast_rules`): from the eye at `eye`, less hard from a crouch
+pub fn solve_original(world: &CollisionWorld, eye: V3, target: V3, fuse: f32, crouched: bool) -> Option<Lob> {
+    solve_by(world, eye, target, fuse, Some(crouched))
+}
+
+/// Where a grenade thrown as the original throws it is when its fuse runs out, and the highest it flew; no man or
+/// pane is counted on, and no bounce is turned at random
+pub(crate) fn flight_original(world: &CollisionWorld, from: V3, dir: V3, charge: f32, fuse: f32, crouched: bool) -> (V3, f32) {
+    flight_original_traced(world, from, dir, charge, fuse, crouched, &mut |_| {})
+}
+
+/// `flight_original`, the hand's place and each step's handed to `at`
+pub(crate) fn flight_original_traced(world: &CollisionWorld, from: V3, dir: V3, charge: f32, fuse: f32, crouched: bool, at: &mut dyn FnMut(V3)) -> (V3, f32) {
+    let mut g = Grenade::by_hand(from, dir, charge, crouched);
+    let (mut rolling, mut apex) = (false, from[1]);
+    at(from);
+    for _ in 0..(fuse * 60.0).round() as usize {
+        let mut flight = grenade::Flight { rolling: &mut rolling, gives: &|_, _| false, stops: false, touched: false, men: &|_, _, _| None, rng: None, turn: None };
+        g.fly_original(1.0 / 60.0, world, false, &mut flight);
+        apex = apex.max(g.pos[1]);
+        at(g.pos);
+    }
+    (g.pos, apex)
+}
+
+/// The farthest a grenade goes off on open ground `drop` below the hand, among the pitches tried at a full throw
+pub(crate) fn open_reach(fuse: f32, drop: f32) -> f32 {
+    let ground = CollisionWorld::flat_floor(-drop, 100_000.0);
+    PITCHES.iter().map(|p| {
+        let (sin, cos) = p.to_radians().sin_cos();
+        let end = flight_original(&ground, [0.0; 3], [cos, sin, 0.0], 1.0, fuse, false).0;
+        end[0].hypot(end[2])
+    }).fold(0.0, f32::max)
+}
+
+fn solve_by(world: &CollisionWorld, hand: V3, target: V3, fuse: f32, original: Option<bool>) -> Option<Lob> {
     let (dx, dz) = (target[0] - hand[0], target[2] - hand[2]);
     let across = (dx * dx + dz * dz).sqrt();
     if across < 1.0 {
@@ -69,9 +108,10 @@ pub fn solve(world: &CollisionWorld, hand: V3, target: V3, fuse: f32) -> Option<
             1.0
         };
         let dir = [cos * flat[0], sin, cos * flat[1]];
-        // Not through a wall right in front of it
+        // Not through a wall right in front of it. The original's throw starts at the eye itself
         let want = [hand[0] + dir[0] * HAND_FORWARD, hand[1] + dir[1] * HAND_FORWARD, hand[2] + dir[2] * HAND_FORWARD];
         let from = match world.grenade_hit(hand, dir, HAND_FORWARD + grenade::RADIUS).map(|h| h.dist) {
+            _ if original.is_some() => hand,
             Some(d) => {
                 let d = (d - grenade::RADIUS - 1.0).max(0.0);
                 [hand[0] + dir[0] * d, hand[1] + dir[1] * d, hand[2] + dir[2] * d]
@@ -80,9 +120,14 @@ pub fn solve(world: &CollisionWorld, hand: V3, target: V3, fuse: f32) -> Option<
         };
         // As hard as the flight alone needs, and softer: a grenade bounces and rolls on after it lands
         // (down a long corridor it overshoots by metres), so a softer throw can go off nearer
-        for softer in SOFTER {
-            let charge = charge * softer;
-            let (lands, apex) = flight(world, from, dir, charge, fuse);
+        // With the air's drag a throw falls short of the plain parabola: by the original's flight the charges from it
+        // up to a full one are tried as well
+        let harder = SOFTER.iter().filter(|_| original.is_some()).map(|s| charge + (1.0 - charge) * (1.0 - s));
+        for charge in SOFTER.iter().map(|s| charge * s).chain(harder) {
+            let (lands, apex) = match original {
+                Some(crouched) => flight_original(world, from, dir, charge, fuse, crouched),
+                None => flight(world, from, dir, charge, fuse),
+            };
             if apex >= ceiling || lands[1] > target[1] + MAX_ABOVE {
                 continue;
             }
@@ -116,6 +161,23 @@ mod tests {
         // A nearer target takes a softer throw
         let near = solve(&world, hand, [0.0, 0.0, -50.0], crate::grenade::FRAG_FUSE).unwrap();
         assert!(near.charge < lob.charge, "{} {}", near.charge, lob.charge);
+    }
+
+    #[test]
+    fn a_traced_flight_starts_at_the_hand_and_ends_where_the_flight_does() {
+        let world = demo();
+        let (hand, dir) = ([0.0, 150.0, -300.0], [0.0, 0.5, 0.866]);
+        let mut path = Vec::new();
+        let end = flight_original_traced(&world, hand, dir, 0.7, crate::grenade::ORIGINAL_FRAG_FUSE, false, &mut |p| path.push(p));
+        assert_eq!(end, flight_original(&world, hand, dir, 0.7, crate::grenade::ORIGINAL_FRAG_FUSE, false));
+        assert_eq!((path[0], path.last().copied()), (hand, Some(end.0)));
+        assert!(path.len() > 60);
+    }
+
+    #[test]
+    fn open_ground_reach_grows_with_the_fuse() {
+        let (flash, frag) = (open_reach(crate::grenade::ORIGINAL_FLASH_FUSE, 165.0), open_reach(crate::grenade::ORIGINAL_FRAG_FUSE, 165.0));
+        assert!(flash > 100.0 && frag > flash && frag < 15_000.0, "{flash} {frag}");
     }
 
     #[test]

@@ -1,10 +1,12 @@
 //! The sounds an operative's own body and gear make as he plays: his gun's full-auto loop and the
-//! sound that ends it, his reloads, and the night-vision clicks. The same for the man a player
+//! sound that ends it, his reloads, the night-vision clicks, and (the player's man only) his change
+//! of guns. The same for the man a player
 //! plays, an operative the AI plays and the man watched: each frame `Foley::frame` says what starts
 //! and stops, and for whom; the game plays the player's own unplaced and everyone else's where he is.
 
 use std::collections::{HashMap, HashSet};
 
+use crate::body_fall::Who;
 use crate::sim::Sim;
 
 /// The full-auto loop and its end of a gun with no file (the MP5K's)
@@ -19,6 +21,19 @@ pub const RELOAD_PRIORITY: u8 = 4;
 pub const NIGHT_ON: &str = "E_NVON.WAV";
 pub const NIGHT_OFF: &str = "E_NVOFF.WAV";
 pub const NIGHT_PRIORITY: u8 = 4;
+
+/// The player's man puts a gun away or takes one out: a pistol, any other gun, and the priority
+pub const PISTOL_SWITCH: &str = "C_psupdn.wav";
+pub const LONG_GUN_SWITCH: &str = "C_lgupdn.wav";
+pub const SWITCH_PRIORITY: u8 = 1;
+
+/// The priority of the sound of a burst's spent cases
+pub const SPENT_CASE_PRIORITY: u8 = 1;
+
+/// Whether spent cases are heard on a floor of this material: concrete, metal and asphalt
+pub fn case_rings(material: Option<u32>) -> bool {
+    matches!(material, Some(1 | 3 | 4))
+}
 
 /// What the foley of a frame asks for
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +62,13 @@ pub struct Foley {
     reloading: Vec<bool>,
     /// The man a player plays and whether his night vision was on, a frame ago
     night: Option<(usize, bool)>,
+    /// The man the player plays, a frame ago: which of his guns was in his hand and its sound
+    /// (none: something else was)
+    in_hand: Option<(usize, Option<(usize, &'static str)>)>,
+    /// The sound of the gun he is taking out, and when it is up
+    rising: Option<(f32, &'static str)>,
+    /// The man who fired last and his weapon's spent case sound, until it has been played
+    fired: Option<(Who, Option<String>)>,
 }
 
 impl Foley {
@@ -56,15 +78,54 @@ impl Foley {
     pub fn frame(&mut self, sim: &Sim, me: usize, now: f32, showing: bool, alone: bool) -> Vec<Cue> {
         let slots: Vec<usize> = if alone { (0..sim.players.len()).collect() } else { (me..me + 1).filter(|&s| s < sim.players.len()).collect() };
         let mut cues = Vec::new();
+        self.switches(sim, me, now, &mut cues);
         self.reloads(sim, me, &slots, &mut cues);
         self.night_vision(sim, me, &mut cues);
         self.gun_loops(sim, &slots, now, showing, &mut cues);
         cues
     }
 
+    /// `who` fired; `case` is the spent case sound of his weapon, when it has one
+    pub fn fired(&mut self, who: Who, case: Option<String>) {
+        self.fired = Some((who, case));
+    }
+
+    /// The sound of the spent cases, when it is due: once after a burst, or several men's, as
+    /// soon as no gun is heard (`gun_heard`), for the man who fired last
+    pub fn spent_case(&mut self, gun_heard: bool) -> Option<(Who, String)> {
+        if gun_heard {
+            return None;
+        }
+        self.fired.take().and_then(|(who, case)| Some((who, case?)))
+    }
+
     /// The loop the gun of the man in `slot` is running, if it is
     pub fn loop_of(&self, slot: usize) -> Option<&str> {
         self.loops.get(&slot).map(|r| r.name.as_str())
+    }
+
+    /// The player's man changing guns: the old one's sound as it goes, the new one's once it is
+    /// drawn. A grenade or a gadget in the hand is no gun and has none. No other man has either.
+    fn switches(&mut self, sim: &Sim, me: usize, now: f32, cues: &mut Vec<Cue>) {
+        // Only the man a player controls: watching, his body is the AI's
+        let Some(p) = sim.players.get(me).filter(|p| p.active && p.respawn_at.is_none() && is_own(sim, me, me)) else {
+            (self.in_hand, self.rising) = (None, None);
+            return;
+        };
+        let gun = p.arms.weapon().filter(|_| !p.equipped_grenade && !sim.gadgets.in_hand(me))
+            .map(|w| (p.arms.current, if w.class == "pistol" { PISTOL_SWITCH } else { LONG_GUN_SWITCH }));
+        let play = |name: &str| Cue::Play { slot: me, name: name.to_string(), priority: SWITCH_PRIORITY };
+        if let Some((_, was)) = self.in_hand.filter(|&(slot, was)| slot == me && was != gun) {
+            cues.extend(was.map(|(_, name)| play(name)));
+            self.rising = gun.map(|(_, name)| (p.arms.draw_until, name));
+        } else if self.in_hand.is_some_and(|(slot, _)| slot != me) {
+            self.rising = None;
+        }
+        self.in_hand = Some((me, gun));
+        if let Some((_, name)) = self.rising.filter(|&(up, _)| now >= up) {
+            cues.push(play(name));
+            self.rising = None;
+        }
     }
 
     /// Each man's reload sounds as it starts
@@ -134,6 +195,11 @@ impl Foley {
 /// player's slot, unless he is watching and the AI plays his body
 pub fn is_own(sim: &Sim, me: usize, slot: usize) -> bool {
     slot == me && sim.players.get(me).is_some_and(|p| !p.ai_played)
+}
+
+/// Whether `name` is a sound `gun` fires with: its shot, its burst, its loop or the loop's end
+pub fn is_gun_line(gun: &crate::weapon::Weapon, name: &str) -> bool {
+    [&gun.sound, &gun.burst_sound, &gun.auto_sound, &gun.end_sound].into_iter().flatten().any(|line| line.eq_ignore_ascii_case(name))
 }
 
 /// The loop the gun of the man in `slot` runs now: only while he fires on full auto, with a gun
@@ -376,5 +442,135 @@ mod tests {
         assert!(foley.frame(&sim, 0, 0.0, false, false).is_empty(), "no loop and no reload for another online");
         sim.players[0].gun_trigger = true;
         assert_eq!(foley.frame(&sim, 0, 0.1, false, false), vec![Cue::LoopStart { slot: 0, name: "b.wav".to_string() }]);
+    }
+
+    // A rifle and a pistol in the hands of the man `slot`
+    fn two_guns(sim: &mut Sim, slot: usize) {
+        let pistol = {
+            let mut w = (*wpn()).clone();
+            (w.hold, w.class) = ("pistol".to_string(), "pistol".to_string());
+            Rc::new(w)
+        };
+        sim.arm(slot, &[(wpn(), 2), (pistol, 2)]);
+    }
+
+    fn switched(sim: &mut Sim, slot: usize) {
+        let (now, fresh) = (sim.time, sim.gun_handling);
+        assert!(sim.players[slot].switch_gun(now, fresh));
+    }
+
+    fn lg() -> Cue {
+        Cue::Play { slot: 0, name: LONG_GUN_SWITCH.to_string(), priority: SWITCH_PRIORITY }
+    }
+
+    fn ps() -> Cue {
+        Cue::Play { slot: 0, name: PISTOL_SWITCH.to_string(), priority: SWITCH_PRIORITY }
+    }
+
+    // One sound as the old gun goes down and one as the new one is up, each by its own gun
+    #[test]
+    fn a_change_of_guns_sounds_for_the_old_one_and_then_for_the_new_one() {
+        let mut sim = squad(Mode::Auto);
+        two_guns(&mut sim, 0);
+        let mut foley = Foley::default();
+        assert!(play(&mut sim, &mut foley, &[standing(), standing()], 0.2).is_empty(), "none for the gun he starts with");
+        switched(&mut sim, 0);
+        assert_eq!(play(&mut sim, &mut foley, &[standing(), standing()], 0.3), vec![lg()]);
+        assert_eq!(play(&mut sim, &mut foley, &[standing(), standing()], 0.5), vec![ps()]);
+        switched(&mut sim, 0);
+        assert_eq!(play(&mut sim, &mut foley, &[standing(), standing()], 0.8), vec![ps(), lg()]);
+        assert_eq!((LONG_GUN_SWITCH, PISTOL_SWITCH, SWITCH_PRIORITY), ("C_lgupdn.wav", "C_psupdn.wav", 1));
+    }
+
+    // To a grenade only the gun is put away, and from it only the gun is taken out
+    #[test]
+    fn gear_that_is_no_gun_makes_none() {
+        let mut sim = squad(Mode::Auto);
+        two_guns(&mut sim, 0);
+        let mut foley = Foley::default();
+        foley.frame(&sim, 0, 0.0, false, ALONE);
+        sim.players[0].equipped_grenade = true;
+        assert_eq!(foley.frame(&sim, 0, 1.0, false, ALONE), vec![lg()]);
+        assert!(foley.frame(&sim, 0, 2.0, false, ALONE).is_empty());
+        sim.players[0].equipped_grenade = false;
+        assert_eq!(foley.frame(&sim, 0, 3.0, false, ALONE), vec![lg()]);
+    }
+
+    // Watched from the same slot, the AI has his body: the draw that waits is let go, and its changes make none
+    #[test]
+    fn a_man_the_ai_takes_over_makes_no_switch_sound_even_one_that_waited() {
+        let mut sim = squad(Mode::Auto);
+        two_guns(&mut sim, 0);
+        let mut foley = Foley::default();
+        foley.frame(&sim, 0, 0.0, false, ALONE);
+        sim.players[0].arms.draw_until = 1.0;
+        switched(&mut sim, 0);
+        assert_eq!(foley.frame(&sim, 0, 0.1, false, ALONE).len(), 1, "the old one goes down");
+        sim.players[0].ai_played = true;
+        assert!(foley.frame(&sim, 0, 2.0, false, ALONE).is_empty());
+        switched(&mut sim, 0);
+        assert!(foley.frame(&sim, 0, 3.0, false, ALONE).is_empty());
+    }
+
+    #[test]
+    fn the_switch_sound_goes_by_the_weapons_class_not_its_grip() {
+        let mut sim = squad(Mode::Auto);
+        let mut launcher = (*wpn()).clone();
+        (launcher.class, launcher.hold) = ("grenade launcher".to_string(), "pistol".to_string());
+        sim.arm(0, &[(wpn(), 2), (Rc::new(launcher), 2)]);
+        let mut foley = Foley::default();
+        foley.frame(&sim, 0, 0.0, false, ALONE);
+        switched(&mut sim, 0);
+        let names: Vec<String> = foley.frame(&sim, 0, 9.0, false, ALONE).into_iter().filter_map(|c| match c { Cue::Play { name, .. } => Some(name), _ => None }).collect();
+        assert!(!names.is_empty() && names.iter().all(|n| n == LONG_GUN_SWITCH), "{names:?}");
+    }
+
+    #[test]
+    fn a_guns_lines_are_its_shot_burst_loop_and_end() {
+        let gun = wpn();
+        for name in ["s.wav", "3.WAV", "b.wav", "r.wav"] {
+            assert!(is_gun_line(&gun, name), "{name}");
+        }
+        assert!(!is_gun_line(&gun, "m.wav"));
+    }
+
+    // No other man makes it: not a teammate, and not the man watched
+    #[test]
+    fn a_teammates_change_of_guns_makes_no_sound() {
+        let mut sim = squad(Mode::Auto);
+        two_guns(&mut sim, 1);
+        let mut foley = Foley::default();
+        play(&mut sim, &mut foley, &[watching(), standing()], 0.2);
+        switched(&mut sim, 1);
+        assert!(play(&mut sim, &mut foley, &[watching(), standing()], 0.8).is_empty());
+    }
+
+    // One sound for a burst: of the man who fired last, once no gun is heard any more
+    #[test]
+    fn a_burst_leaves_one_spent_case_sound_after_the_guns_fall_quiet() {
+        let mut foley = Foley::default();
+        for _ in 0..10 {
+            foley.fired(Who::Player(0), Some("sh.wav".to_string()));
+            assert_eq!(foley.spent_case(true), None);
+        }
+        assert_eq!(foley.spent_case(false), Some((Who::Player(0), "sh.wav".to_string())));
+        assert_eq!(foley.spent_case(false), None);
+        // Two men in turn: one sound, the last one's
+        foley.fired(Who::Player(1), Some("a.wav".to_string()));
+        foley.fired(Who::Npc(3), Some("b.wav".to_string()));
+        assert_eq!(foley.spent_case(false), Some((Who::Npc(3), "b.wav".to_string())));
+        // The last man's weapon has no sixth sound (a shotgun): none at all
+        foley.fired(Who::Player(1), Some("a.wav".to_string()));
+        foley.fired(Who::Npc(3), None);
+        assert_eq!(foley.spent_case(false), None);
+    }
+
+    // Heard on concrete, metal and asphalt, and on no other floor
+    #[test]
+    fn a_spent_case_sounds_on_a_hard_floor_only() {
+        let heard: Vec<u32> = (0..22).filter(|&m| case_rings(Some(m))).collect();
+        assert_eq!(heard, [1, 3, 4]);
+        assert!(!case_rings(None));
+        assert_eq!(SPENT_CASE_PRIORITY, 1);
     }
 }

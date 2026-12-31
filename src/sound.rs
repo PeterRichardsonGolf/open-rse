@@ -12,6 +12,7 @@ use crate::eax::{Presets, Room};
 use crate::hrtf::{Binaural, HrtfSet};
 use crate::occlusion::Render;
 use crate::reverb::{Control as ReverbControl, ReverbSource, SendBus};
+use crate::sound_ready::{load_wav, Clip, Head, Loader};
 use rodio::buffer::SamplesBuffer;
 use rodio::mixer::Mixer;
 use rodio::source::Zero;
@@ -162,9 +163,6 @@ pub enum Class {
     Radio,
     /// The sounds of the shell's widgets: the menus, the briefing, the quick menu
     Interface,
-    /// A shell casing landing: which class the original plays it in is not known, so it follows
-    /// MASTER only
-    Casing,
 }
 
 /// One row of the SOUND page: its checkbox and its slider (0..1)
@@ -209,10 +207,32 @@ impl Levels {
             Class::Footstep => self.footstep.level(),
             Class::Radio => self.radio.level(),
             Class::Interface => self.interface.level(),
-            Class::Casing => 1.0,
         };
         self.master.level() * own
     }
+}
+
+/// How many names with no file the cache remembers before it forgets them all
+const MISSING_KEPT: usize = 256;
+
+/// The test sound of the SOUND page's slider whose left arrow is control `left` (57, 59 .. 67): its row,
+/// 0 (MASTER) to 5 (SHELL SOUND), and the file. ACTION MUSIC's arrows have none.
+pub fn test_sound(left: i64) -> Option<(usize, &'static str)> {
+    const FILES: [&str; 6] = ["l_vheli.wav", "a_lgdog.wav", "c_ps45.wav", "f_gwpud1.wav", "english/tm_ack.wav", "i_error.wav"];
+    let row = (0..FILES.len()).find(|&row| left == 57 + 2 * row as i64)?;
+    Some((row, FILES[row]))
+}
+
+/// The volume (0..1) a row's test sound plays at: the row's own slider, nothing with the row off
+pub fn test_level(levels: &Levels, row: usize) -> f32 {
+    [levels.master, levels.ambient, levels.gunshot, levels.footstep, levels.radio, levels.interface].get(row).map_or(0.0, Channel::level)
+}
+
+/// The volume (0..1) a briefing voice is started at: MASTER times SHELL SOUND, none when that is not above the least
+/// the original starts it at (0.1 of its 0 to 100 scale)
+pub fn briefing_voice_level(levels: &Levels) -> Option<f32> {
+    let v = levels.master.level() * levels.interface.level();
+    (v * 100.0 > 0.1).then_some(v)
 }
 
 /// Ours, off unless asked for: how 3D sounds are heard beyond what the original does
@@ -350,10 +370,22 @@ pub const GUN_PRIORITY: u8 = 8;
 pub const DOOR_PRIORITY: u8 = 7;
 /// The priority of the grunt of the man a player controls when he is hit (`sim::HIT_GRUNT`)
 pub const HIT_GRUNT_PRIORITY: u8 = 10;
+/// How near a smoke column's loop is at its loudest, and how far it carries
+const SMOKE_RANGE: (f32, f32) = (100.0, 500.0);
 /// The priority of an animated object's looping sound
 pub const LOOP_PRIORITY: u8 = 4;
+/// The priority of the sound of a destroyed door's piece striking the world
+pub const PIECE_PRIORITY: u8 = 4;
+/// The priority of a burst of sparks
+pub const SPARK_PRIORITY: u8 = 4;
 /// How many 2D voices there are
 pub const VOICES_2D: usize = 10;
+/// The priority of a grenade's bounce
+pub const BOUNCE_PRIORITY: u8 = 4;
+/// The priority of the sound of a bullet's hit on a door, an object or a car
+pub const HIT_PRIORITY: u8 = 4;
+/// While it plays, how much the new hits' own ticks must add up to before one cuts it
+pub const HIT_GAP: f32 = 0.2;
 /// The priority from which a 3D voice is in the first of the two pools; a lower one is in the other
 const HIGH_PRIORITY: u8 = 7;
 /// A voice of this priority or above is never stolen
@@ -514,16 +546,8 @@ fn at_rate_loop(buf: SamplesBuffer, rate: rodio::SampleRate) -> SamplesBuffer {
 }
 
 /// `buf` as two channels, each given its gain
-fn panned(buf: SamplesBuffer, left: f32, right: f32) -> SamplesBuffer {
-    let channels = buf.channels();
-    let rate = buf.sample_rate();
-    let src: Vec<f32> = buf.collect();
-    let mut out = Vec::with_capacity(src.len() * 2 / channels.get() as usize + 2);
-    match channels.get() {
-        1 => src.iter().for_each(|&v| out.extend([v * left, v * right])),
-        n => src.chunks(n as usize).for_each(|f| out.extend([f[0] * left, f[f.len() - 1] * right])),
-    }
-    SamplesBuffer::new(std::num::NonZero::new(2).unwrap(), rate, out)
+fn panned(buf: impl Into<Clip>, left: f32, right: f32) -> Clip {
+    buf.into().panned(left, right)
 }
 
 /// What a playing 3D sound is told each frame (`f32` bits): its gain in each ear, what it sends to
@@ -677,13 +701,13 @@ impl<S: Source<Item = f32>> Iterator for Spatial<S> {
 
 /// A 3D voice as the bus plays it: `buf` in two channels, heard through `control`, sending to the
 /// room on `sends`. `bus` is the channel count and rate of the bus it plays on. The sound is
-/// brought to the bus's rate first (`at_rate`; a loaded sound is there already): the room's
+/// brought to the bus's rate first (`Clip::brought_to`; a loaded sound is there already): the room's
 /// reverb takes the sends once for every frame of the bus, so a sound still at its file's rate
 /// (22050 Hz for most of the game's) would reach the room on some frames and not on the others,
 /// chopped.
 /// With `binaural` it is heard through the ears' responses (see `Spatial`).
-fn spatial_voice(buf: SamplesBuffer, control: Arc<VoiceControl>, sends: Arc<SendBus>, bus: (rodio::ChannelCount, rodio::SampleRate), binaural: Option<Binaural>) -> impl Source<Item = f32> {
-    Spatial::new(at_rate(panned(buf, 1.0, 1.0), bus.1), control, sends).through(binaural)
+fn spatial_voice(buf: impl Into<Clip>, control: Arc<VoiceControl>, sends: Arc<SendBus>, bus: (rodio::ChannelCount, rodio::SampleRate), binaural: Option<Binaural>) -> impl Source<Item = f32> {
+    Spatial::new(panned(buf.into().brought_to(bus.1, false), 1.0, 1.0), control, sends).through(binaural)
 }
 
 impl<S: Source<Item = f32>> Source for Spatial<S> {
@@ -694,8 +718,8 @@ impl<S: Source<Item = f32>> Source for Spatial<S> {
 }
 
 /// `spatial_voice` of a buffer that goes round and round
-fn spatial_loop(buf: SamplesBuffer, control: Arc<VoiceControl>, sends: Arc<SendBus>, bus: (rodio::ChannelCount, rodio::SampleRate), binaural: Option<Binaural>) -> impl Source<Item = f32> {
-    Spatial::new(at_rate_loop(panned(buf, 1.0, 1.0), bus.1).repeat_infinite(), control, sends).through(binaural)
+fn spatial_loop(buf: impl Into<Clip>, control: Arc<VoiceControl>, sends: Arc<SendBus>, bus: (rodio::ChannelCount, rodio::SampleRate), binaural: Option<Binaural>) -> impl Source<Item = f32> {
+    Spatial::new(panned(buf.into().brought_to(bus.1, true), 1.0, 1.0).looped(), control, sends).through(binaural)
 }
 
 /// A 3D sound that is playing: it is moved with its emitter and heard from the listener each
@@ -719,11 +743,27 @@ struct Voice {
     /// Its file, and whether a log has said how the level mixes it yet (`RR_SOUND_LOG`)
     name: String,
     logged: bool,
+    /// Who or what made it, whether it is gun-fire or a step, when it started and how far off then
+    by: String,
+    periodic: bool,
+    began: std::time::Instant,
+    distance: f32,
     /// A loop held by its owner (an animated object's door, a man's gun): it plays until told to
     /// stop, wherever the listener is
     looped: Option<LoopKey>,
     /// The room (a number) it spreads from, when it carries its own (a thrown grenade's blast)
     room: Option<u32>,
+    /// The grenade whose bounce it is (`play_bounce`)
+    bounce: Option<u32>,
+    /// The one hit sound (`play_hit`)
+    hit: bool,
+    /// A gun's own sound (`Sound::weapon`)
+    weapon: bool,
+}
+
+/// What a placed sound of the mission is said to be made by
+fn placed_maker(key: usize) -> String {
+    format!("sound {key}")
 }
 
 /// Whose a held loop is: an animated object's, by its number, or the gun of the man in a slot
@@ -731,12 +771,91 @@ struct Voice {
 enum LoopKey {
     Object(usize),
     Gun(usize),
+    /// A vehicle's loop, with the bits of the two ends of its range
+    Vehicle(usize, u32, u32),
+    /// A smoke column's
+    Smoke(usize),
+    /// A mission's placed sound, with the bits of the two ends of its range
+    Placed(usize, u32, u32),
 }
 
 impl Voice {
     fn alive(&self, now: std::time::Instant) -> bool {
         now < self.ends_at && self.player.as_ref().is_none_or(|p| !p.empty())
     }
+}
+
+/// A sound that started, stopped or was refused, for the session log and the dump
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundNote {
+    pub name: String,
+    /// Who or what made it (`game` when the caller did not say)
+    pub by: String,
+    /// `start`, `stop` or `refused`
+    pub state: &'static str,
+    /// Why it was refused or stopped: `sound off`, `out of reach`, `no free voice`, `file missing`, `voice taken`
+    pub why: Option<&'static str>,
+    pub distance: f32,
+    pub looped: bool,
+    /// Gun-fire and footsteps
+    pub periodic: bool,
+}
+
+impl SoundNote {
+    /// As the tally takes it
+    pub fn note(&self) -> crate::tally::Note {
+        // A far walker's steps and a far man's shots are many and say little: one line for them all
+        let far = self.periodic && self.why == Some("out of reach");
+        let (name, by) = if far { ("out of reach gunfire and footsteps", "*") } else { (self.name.as_str(), self.by.as_str()) };
+        let why = self.why.map_or_else(String::new, |w| format!("\"why\":{},", crate::tally::quote(w)));
+        crate::tally::Note {
+            event: "sound",
+            name: name.to_string(),
+            by: by.to_string(),
+            what: format!("{} {}", self.state, self.why.unwrap_or("")),
+            fields: format!("\"state\":\"{}\",{why}\"distance\":{:.0},\"loop\":{}", self.state, self.distance, self.looped),
+            periodic: self.periodic,
+            // A loop's stop had its start counted; MASTER off is the player's own choice
+            counts: self.state != "stop" && self.why != Some("sound off"),
+        }
+    }
+}
+
+/// Who made a sound the sim asked for (`p<slot>`, `n<character>`, or the `world`), and whether it
+/// is gun-fire's: its maker is among the men who `fired` in the same events (the bullet's impact,
+/// the grunt of the man it hit, the pane it broke)
+pub fn maker(by: Option<crate::sim::SoundBy>, fired: &[crate::sim::SoundBy]) -> (String, bool) {
+    let name = match by {
+        Some(crate::sim::SoundBy::Player(s)) => format!("p{s}"),
+        Some(crate::sim::SoundBy::Npc(i)) => format!("n{i}"),
+        None => "world".to_string(),
+    };
+    (name, by.is_some_and(|b| fired.contains(&b)))
+}
+
+/// How long a dump looks back over the sounds that started, in seconds
+pub const RECENT_SECONDS: f32 = 10.0;
+/// The most sounds a dump's list keeps
+pub const RECENT_HELD: usize = 200;
+/// Notes kept when nobody takes them (the menus have no session log)
+pub const NOTES_HELD: usize = 1024;
+
+/// Who asked for the sound now being started, and whether it is gun-fire or a step
+struct Asked {
+    name: String,
+    by: String,
+    periodic: bool,
+}
+
+/// A sound with no voice of its own here that still plays: a one-shot with no place, or a loop
+/// whose player the caller holds
+struct Loose {
+    class: Class,
+    name: String,
+    by: String,
+    looped: bool,
+    began: std::time::Instant,
+    ends: Option<std::time::Instant>,
 }
 
 pub struct Sound {
@@ -750,7 +869,9 @@ pub struct Sound {
     cutoff: Arc<AtomicU32>,
     dir: PathBuf,
     volumes: HashMap<String, Volume>,
-    cache: HashMap<String, Option<SamplesBuffer>>,
+    /// The SOUND page's test sounds playing, by row
+    tests: [Option<Player>; 6],
+    cache: HashMap<String, Option<Clip>>,
     /// Scales everything, 0.0..=1.0
     pub master: f32,
     /// The SOUND page's switches and sliders
@@ -793,7 +914,33 @@ pub struct Sound {
     pub conversions: u64,
     /// The speeds `load_at_speed` would not take, said once each
     refused_speeds: std::collections::HashSet<u32>,
+    /// See `add_files`
+    files: HashMap<String, PathBuf>,
+    /// The threads that make sounds ready (`stream`); none: a sound is made ready as it is asked for
+    loader: Option<Loader>,
+    /// The headers of `files`' wavs, read as they are added
+    file_heads: HashMap<String, Head>,
+    /// Who makes the next sound, and whether it is gun-fire's (`from`, `gunfire`)
+    next_by: Option<String>,
+    next_gunfire: bool,
+    /// The next 3D sound is a gun's own (`weapon`)
+    next_weapon: bool,
+    /// What the session log has not yet taken
+    notes: Vec<SoundNote>,
+    /// The starts of the last seconds, and what plays with no voice here, for a dump
+    recent: std::collections::VecDeque<(std::time::Instant, SoundNote)>,
+    loose: Vec<Loose>,
+    /// The ticks of the hits silenced since the hit sound last started
+    /// The sim time at which the hit sound that plays ends
+    hit_ends: f32,
+    hit_clock: f32,
+    /// The ringing in the ears, while there is any (`ringing_at`)
+    ringing: Option<Player>,
 }
+
+/// The sound of a proximity mine set, and how near it is full and how far it is heard
+pub const MINE_SOUND: &str = "C_pmine.wav";
+pub const MINE_SOUND_RANGE: (f32, f32) = (10.0, 1000.0);
 
 impl Sound {
     /// Open the default output device; `None` (with a message) when there is none. With
@@ -816,14 +963,15 @@ impl Sound {
     fn open_as(dir: PathBuf, null: bool, log: bool) -> Option<Sound> {
         let volumes = parse_volumes(&volumes_text(crate::gamedata::read_every(dir.join("soundvol.txt"))));
         let cutoff = Arc::new(AtomicU32::new(CLEAR_CUTOFF.to_bits()));
-        let presets = Presets::load(Path::new(crate::eax::PRESETS_FILE));
+        let presets = Presets::load(&crate::portable::addon(crate::eax::PRESETS_FILE));
         let sends = Arc::new(SendBus::default());
         let control = Arc::new(ReverbControl::new());
         let make = |device, bus, cutoff, bus_format: (rodio::ChannelCount, rodio::SampleRate)| Sound {
-            device, bus, cutoff, dir: dir.clone(), volumes: volumes.clone(), cache: HashMap::new(), master: 1.0, levels: Levels::default(),
+            tests: Default::default(), device, bus, cutoff, dir: dir.clone(), volumes: volumes.clone(), cache: HashMap::new(), master: 1.0, levels: Levels::default(),
             extras: Extras::default(), log, started: 0, voices: Vec::new(), loops_dropped: Vec::new(), last_update: None, sends: sends.clone(), control: control.clone(),
             presets: presets.clone(), room: None, reverb: None, pool: pool_size(false), bus_format,
-            hrtf: load_hrtf(Path::new(crate::hrtf::DIR), bus_format.1.get(), log), hrtf_on: true, hrtf_low_angle: HRTF_LOW_ANGLE, conversions: 0, refused_speeds: Default::default(),
+            hrtf: load_hrtf(&crate::portable::addon(crate::hrtf::DIR), bus_format.1.get(), log), hrtf_on: true, hrtf_low_angle: HRTF_LOW_ANGLE, conversions: 0, refused_speeds: Default::default(),
+            files: Default::default(), loader: None, file_heads: Default::default(), next_by: None, next_gunfire: false, next_weapon: false, notes: Vec::new(), recent: Default::default(), loose: Vec::new(), hit_clock: 0.0, hit_ends: 0.0, ringing: None,
         };
         if null {
             let two = std::num::NonZero::new(2u16).unwrap();
@@ -869,8 +1017,153 @@ impl Sound {
         }
     }
 
+    /// Says who makes the next sound asked for
+    pub fn from(&mut self, by: impl Into<String>) -> &mut Sound {
+        self.next_by = Some(by.into());
+        self
+    }
+
+    /// The next 3D sound is a gun's own, whatever its class: it is heard as gun-fire (`gunfire_playing`)
+    pub fn weapon(&mut self) -> &mut Sound {
+        self.next_weapon = true;
+        self
+    }
+
+    /// Says the next sound asked for is gun-fire's doing
+    pub fn gunfire(&mut self) -> &mut Sound {
+        self.next_gunfire = true;
+        self
+    }
+
+    /// What started, stopped and was refused since the last call
+    pub fn take_notes(&mut self) -> Vec<SoundNote> {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// A loop whose player the caller held has been let go
+    pub fn stopped(&mut self, name: &str, by: &str) {
+        let Some(i) = self.loose.iter().position(|l| l.looped && l.name == name && l.by == by) else { return };
+        self.loose.remove(i);
+        self.noted(&Asked { name: name.to_string(), by: by.to_string(), periodic: false }, "stop", None, 0.0, true);
+    }
+
+    /// For a dump: the voices playing now and the sound starts of the last seconds
+    pub fn dump_lines(&self) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let looped = |l: bool| if l { ", loop" } else { "" };
+        let ago = |began: std::time::Instant| now.duration_since(began).as_secs_f32();
+        let ear = self.last_update.map(|(_, pos)| pos);
+        let mut out = Vec::new();
+        for v in self.voices.iter().filter(|v| v.alive(now)) {
+            let d = ear.map_or(v.distance, |ear| distance(v.at, ear));
+            out.push(format!("playing: {} by {}{}, {:.1} s, {d:.0} away", v.name, v.by, looped(v.looped.is_some()), ago(v.began)));
+        }
+        for l in self.loose.iter().filter(|l| l.ends.is_none_or(|e| now < e)) {
+            out.push(format!("playing: {} by {}{}, {:.1} s", l.name, l.by, looped(l.looped), ago(l.began)));
+        }
+        for (at, n) in self.recent.iter().filter(|(at, _)| ago(*at) <= RECENT_SECONDS) {
+            out.push(format!("started {:.1} s ago: {} by {}, {:.0} away{}", ago(*at), n.name, n.by, n.distance, looped(n.looped)));
+        }
+        out
+    }
+
+    /// Takes what was said of the next sound (`from`, `gunfire`)
+    fn asked(&mut self, name: &str, class: Class) -> Asked {
+        let gunfire = std::mem::take(&mut self.next_gunfire);
+        Asked { name: name.to_string(), by: self.next_by.take().unwrap_or_else(|| "game".to_string()), periodic: gunfire || matches!(class, Class::Gunshot | Class::Footstep) }
+    }
+
+    fn noted(&mut self, a: &Asked, state: &'static str, why: Option<&'static str>, distance: f32, looped: bool) {
+        let note = SoundNote { name: a.name.clone(), by: a.by.clone(), state, why, distance, looped, periodic: a.periodic };
+        if state == "start" {
+            let now = std::time::Instant::now();
+            while self.recent.len() >= RECENT_HELD || self.recent.front().is_some_and(|(at, _)| now.duration_since(*at).as_secs_f32() > RECENT_SECONDS) {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((now, note.clone()));
+        }
+        if self.notes.len() < NOTES_HELD {
+            self.notes.push(note);
+        }
+    }
+
+    fn refused(&mut self, a: &Asked, why: &'static str, distance: f32, looped: bool) {
+        self.noted(a, "refused", Some(why), distance, looped);
+    }
+
+    /// A voice that is being taken or let go: a loop says it stopped
+    fn let_go(&mut self, i: usize, why: Option<&'static str>) {
+        let v = self.voices.remove(i);
+        if v.looped.is_some() {
+            self.noted(&Asked { name: v.name, by: v.by, periodic: v.periodic }, "stop", why, 0.0, true);
+        }
+    }
+
+    /// Files that are elsewhere than the sound folder, by the name they are asked for by: a later game's door sounds
+    pub fn add_files(&mut self, files: impl IntoIterator<Item = (String, PathBuf)>) {
+        for (name, path) in files {
+            let name = name.to_ascii_lowercase();
+            if self.loader.is_some() {
+                if let Some(head) = crate::sound_ready::read_head(&path) {
+                    self.file_heads.insert(name.clone(), head);
+                }
+            }
+            self.files.insert(name, path);
+        }
+    }
+
+    /// From now on no sound is read, decoded or converted on this thread as it is asked for: the sound folder is
+    /// listed and its files' headers read on a thread of their own, and a sound not yet ready is made ready on
+    /// others, its voice silent until it is (the game's, while a mission plays)
+    pub fn stream(&mut self) {
+        if self.loader.is_none() {
+            self.loader = Some(Loader::start(self.dir.clone()));
+        }
+    }
+
+    /// Where `name` is and what its header says, by the listing (`stream`)
+    fn head_of(&self, name: &str) -> Option<(PathBuf, Head)> {
+        let loader = self.loader.as_ref()?;
+        let lower = name.to_ascii_lowercase();
+        if let Some(path) = self.files.get(&lower) {
+            return self.file_heads.get(&lower).map(|h| (path.clone(), *h));
+        }
+        let listing = loader.listing();
+        let head = std::cell::Cell::new(None);
+        let path = crate::langpath::find_with(name, |r| {
+            listing.get(&crate::sound_ready::listing_key(r)).map(|(p, h)| {
+                head.set(Some(*h));
+                p.clone()
+            })
+        })?;
+        Some((path, head.get()?))
+    }
+
+    /// `name` at the bus's rate, played at `speed` times its own, round its join when `looped`: on the loader's
+    /// threads when there are some, else made here
+    fn make_clip(&mut self, name: &str, looped: bool, speed: f32) -> Option<Clip> {
+        let rate = self.bus_format.1;
+        if let Some((path, head)) = self.head_of(name) {
+            let clip = Clip::pending(head.channels, rate, crate::sound_ready::frames_at_speed(head, rate, speed, looped));
+            if let Some(loader) = self.loader.as_ref() {
+                loader.make(path, speed, looped, clip.clone());
+                return Some(clip);
+            }
+        }
+        // No listing, or a file it has no header of
+        let raw = self.raw(name)?;
+        if raw.sample_rate() != rate || speed != 1.0 {
+            self.conversions += 1;
+        }
+        let channels = raw.channels();
+        Some(Clip::from(SamplesBuffer::new(channels, rate, crate::sound_ready::convert(raw, rate, speed, looped))))
+    }
+
     /// The file `name` as it is (at its own rate)
     fn raw(&self, name: &str) -> Option<SamplesBuffer> {
+        if let Some(path) = self.files.get(&name.to_ascii_lowercase()) {
+            return load_wav(path);
+        }
         crate::langpath::find_with(name, |r| crate::util::find_path(&self.dir, r)).and_then(|p| load_wav(&p))
     }
 
@@ -879,32 +1172,31 @@ impl Sound {
         format!("{}:{}{}", crate::gamedata::language(), name.to_ascii_lowercase(), if looped { "#loop" } else { "" })
     }
 
-    /// `name` at the bus's rate, played once (`looped` false) or over and over, brought to it now
-    /// unless it was ready (`prepare`)
-    fn load_as(&mut self, name: &str, looped: bool) -> Option<SamplesBuffer> {
+    /// `name` at the bus's rate, played once (`looped` false) or over and over, made now unless it
+    /// was ready (`prepare`) or is left to the loader's threads (`stream`)
+    fn load_as(&mut self, name: &str, looped: bool) -> Option<Clip> {
         let key = Sound::key(name, looped);
         if !self.cache.contains_key(&key) {
-            let rate = self.bus_format.1;
-            let buf = self.raw(name);
-            if buf.as_ref().is_some_and(|b| b.sample_rate() != rate) {
-                self.conversions += 1;
-            }
-            let buf = buf.map(|b| if looped { at_rate_loop(b, rate) } else { at_rate(b, rate) });
+            let buf = self.make_clip(name, looped, 1.0);
             if buf.is_none() {
                 eprintln!("sound {name}: could not load");
+                // A server can name any number of files that are not there
+                if self.cache.values().filter(|b| b.is_none()).count() >= MISSING_KEPT {
+                    self.cache.retain(|_, b| b.is_some());
+                }
             }
             self.cache.insert(key.clone(), buf);
         }
         self.cache[&key].clone()
     }
 
-    fn load(&mut self, name: &str) -> Option<SamplesBuffer> {
+    fn load(&mut self, name: &str) -> Option<Clip> {
         self.load_as(name, false)
     }
 
     /// `load` for a sound played over and over: its end runs on into its start, and it is kept
     /// apart from the one-shot
-    fn load_loop(&mut self, name: &str) -> Option<SamplesBuffer> {
+    fn load_loop(&mut self, name: &str) -> Option<Clip> {
         self.load_as(name, true)
     }
 
@@ -936,7 +1228,7 @@ impl Sound {
             shares.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
         for (name, looped, buf) in done {
-            self.cache.insert(Sound::key(&name, looped), Some(buf));
+            self.cache.insert(Sound::key(&name, looped), Some(buf.into()));
         }
     }
 
@@ -944,7 +1236,7 @@ impl Sound {
     /// still at the bus's rate. The file is converted once, straight from its own rate as if it
     /// were `speed` times faster. A speed outside `SPEED_RANGE` is not taken: the sound plays at
     /// its own rate, and says so once.
-    fn load_at_speed(&mut self, name: &str, speed: f32) -> Option<SamplesBuffer> {
+    fn load_at_speed(&mut self, name: &str, speed: f32) -> Option<Clip> {
         if (speed - 1.0).abs() < 1e-6 {
             return self.load(name);
         }
@@ -958,21 +1250,24 @@ impl Sound {
         if let Some(b) = self.cache.get(&key) {
             return b.clone();
         }
-        let raw = self.raw(name)?;
-        let rate = self.bus_format.1;
-        let channels = raw.channels();
-        let played_as = ((raw.sample_rate().get() as f32 * speed).round() as u32).max(1);
-        let src: Vec<f32> = raw.collect();
-        let out = Some(SamplesBuffer::new(channels, rate, crate::resample::resample(&src, channels.get() as usize, played_as, rate.get())));
-        self.conversions += 1;
+        let out = Some(self.make_clip(name, false, speed)?);
         self.cache.insert(key, out.clone());
         out
     }
 
     /// How long a sound plays, in seconds (a second when it cannot be loaded)
     pub fn duration(&mut self, name: &str) -> f32 {
-        use rodio::Source;
-        self.load(name).and_then(|b| b.total_duration()).map_or(1.0, |d| d.as_secs_f32())
+        self.length(name).unwrap_or(1.0)
+    }
+
+    /// How long a sound plays, in seconds; none when the game has no such file
+    pub fn length(&mut self, name: &str) -> Option<f32> {
+        // With a listing the header says it, and nothing is loaded for the asking
+        if let Some((_, head)) = self.head_of(name) {
+            let rate = self.bus_format.1;
+            return Some(crate::sound_ready::frames_at_speed(head, rate, 1.0, false) as f32 / rate.get() as f32);
+        }
+        self.load(name).map(|c| c.seconds())
     }
 
     /// How stunned the ears are, 0.0..=1.0: everything heard is duller as it rises
@@ -994,12 +1289,18 @@ impl Sound {
     /// As `volume_in`, for a sound that is `speech` or not: speech with no entry takes the
     /// speech emitter's range (300 to 3000), a listed one keeps its line
     fn volume_for(&self, class: Class, name: &str, speech: bool) -> Volume {
-        match self.volumes.get(&name.to_ascii_lowercase()) {
+        let vol = match self.volumes.get(&name.to_ascii_lowercase()) {
             Some(v) => *v,
             None if class == Class::Gunshot => Volume::GUNSHOT_UNLISTED,
             None if speech => Volume::SPEECH_UNLISTED,
             None => Volume::UNLISTED,
+        };
+        // A mine set is heard over a range of its own, whatever its line says
+        if name.eq_ignore_ascii_case(MINE_SOUND) {
+            let (min, max) = MINE_SOUND_RANGE;
+            return Volume { min, max, ..vol };
         }
+        vol
     }
 
     /// With MASTER off nothing new is started
@@ -1027,6 +1328,7 @@ impl Sound {
     /// Play a sound file found elsewhere (the shell finds its sounds through the mods' data path),
     /// with no position; `soundvol.txt` is asked by its file name
     pub fn play_path(&mut self, path: &Path, gain: f32) {
+        let asked = self.asked(&path.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string()), Class::Interface);
         let key = path.to_string_lossy().to_string();
         if !self.cache.contains_key(&key) {
             let rate = self.bus_format.1;
@@ -1034,19 +1336,49 @@ impl Sound {
             if buf.is_none() {
                 eprintln!("sound {}: could not load", path.display());
             }
-            self.cache.insert(key.clone(), buf);
+            self.cache.insert(key.clone(), buf.map(Clip::from));
         }
-        let Some(buf) = self.cache[&key].clone() else { return };
+        let Some(buf) = self.cache[&key].clone() else { return self.refused(&asked, "file missing", 0.0, false) };
         if self.muted() {
-            return;
+            return self.refused(&asked, "sound off", 0.0, false);
         }
         let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
         let volume = self.output_volume_as(Class::Interface, &name, gain);
         self.note_start(&name, volume, None);
+        self.started_loose(Class::Interface, asked, &buf);
         let player = Player::connect_new(&self.bus);
         player.set_volume(volume);
         player.append(buf);
         player.detach();
+    }
+
+    /// The test sound of a SOUND page row (`test_sound`) at `level` (0..1): started unless the row's is still
+    /// playing, which only takes the new volume
+    pub fn play_test(&mut self, row: usize, path: &Path, level: f32) {
+        let volume = volume_gain(level * 100.0) * self.master;
+        if let Some(p) = self.tests.get(row).and_then(Option::as_ref).filter(|p| !p.empty()) {
+            return p.set_volume(volume);
+        }
+        let Some(buf) = load_wav(path).map(|b| Clip::from(at_rate(b, self.bus_format.1))) else {
+            return eprintln!("sound {}: could not load", path.display());
+        };
+        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
+        self.note_start(&name, volume, None);
+        let player = Player::connect_new(&self.bus);
+        player.set_volume(volume);
+        player.append(buf);
+        if let Some(slot) = self.tests.get_mut(row) {
+            *slot = Some(player);
+        }
+    }
+
+    /// A one-shot with no place has started
+    fn started_loose(&mut self, class: Class, a: Asked, buf: &Clip) {
+        self.noted(&a, "start", None, 0.0, false);
+        let now = std::time::Instant::now();
+        self.loose.retain(|l| l.ends.is_none_or(|e| now < e));
+        let length = buf.total_duration().unwrap_or_default();
+        self.loose.push(Loose { class, name: a.name, by: a.by, looped: false, began: now, ends: Some(now + length) });
     }
 
     /// Play a sound with no position (weapon, interface), `gain` scaling soundvol.txt
@@ -1063,12 +1395,14 @@ impl Sound {
     /// changes both the pitch and the length, as a buffer's frequency does (a radio line at its
     /// speaker's pitch)
     pub fn play_as_at_rate(&mut self, class: Class, name: &str, gain: f32, rate: f32) {
+        let asked = self.asked(name, class);
         if self.muted() {
-            return;
+            return self.refused(&asked, "sound off", 0.0, false);
         }
-        let Some(buf) = self.load_at_speed(name, rate) else { return };
+        let Some(buf) = self.load_at_speed(name, rate) else { return self.refused(&asked, "file missing", 0.0, false) };
         let volume = self.output_volume_as(class, name, gain);
         self.note_start(name, volume, None);
+        self.started_loose(class, asked, &buf);
         let player = Player::connect_new(&self.bus);
         player.set_volume(volume);
         player.append(buf);
@@ -1079,12 +1413,14 @@ impl Sound {
     /// DirectSound's: above 0 the left ear's channel is turned down by that much, below 0 the
     /// right's (the room's spot sounds)
     pub fn play_panned(&mut self, class: Class, name: &str, gain: f32, pan: i32) {
+        let asked = self.asked(name, class);
         if self.muted() {
-            return;
+            return self.refused(&asked, "sound off", 0.0, false);
         }
-        let Some(buf) = self.load(name) else { return };
+        let Some(buf) = self.load(name) else { return self.refused(&asked, "file missing", 0.0, false) };
         let volume = self.output_volume_as(class, name, gain);
         self.note_start(name, volume, None);
+        self.started_loose(class, asked, &buf);
         if self.log {
             println!("sound: {name} pan={pan}");
         }
@@ -1099,6 +1435,21 @@ impl Sound {
     /// the listener over the range `soundvol.txt` gives it (see `distance_gain`)
     pub fn play_at(&mut self, name: &str, at: [f32; 3], listener: Listener, gain: f32) {
         self.play_3d(Class::Ambient, name, at, None, listener, gain);
+    }
+
+    /// `play_at` for a bounce of the grenade numbered `flight`: not started while the sound of its last one still plays
+    pub fn play_bounce(&mut self, flight: u32, name: &str, at: [f32; 3], listener: Listener, gain: f32) {
+        let now = std::time::Instant::now();
+        if flight != 0 && self.voices.iter().any(|v| v.bounce == Some(flight) && v.alive(now)) {
+            return;
+        }
+        let before = self.started;
+        self.play_at_priority(name, at, listener, gain, BOUNCE_PRIORITY);
+        if self.started != before {
+            if let Some(v) = self.voices.last_mut() {
+                v.bounce = Some(flight);
+            }
+        }
     }
 
     /// `play_at` for a character's voice: with no `soundvol.txt` line it is heard over the
@@ -1135,18 +1486,29 @@ impl Sound {
 
     #[allow(clippy::too_many_arguments)]
     fn play_3d_as(&mut self, class: Class, name: &str, at: [f32; 3], follow: Option<Follow>, listener: Listener, gain: f32, speech: bool, asked: Option<u8>, own_room: Option<u32>) {
-        if self.muted() {
-            return;
-        }
         let vol = self.volume_for(class, name, speech);
+        self.play_3d_at(class, name, at, follow, listener, gain, vol, asked, own_room);
+    }
+
+    /// A one-shot at volume and range `vol`, whatever `soundvol.txt` has for its file
+    fn play_3d_vol(&mut self, class: Class, name: &str, at: [f32; 3], listener: Listener, vol: Volume) {
+        self.play_3d_at(class, name, at, None, listener, 1.0, vol, None, None);
+    }
+
+    fn play_3d_at(&mut self, class: Class, name: &str, at: [f32; 3], follow: Option<Follow>, listener: Listener, gain: f32, vol: Volume, asked: Option<u8>, own_room: Option<u32>) {
+        let who = self.asked(name, class);
+        let weapon = std::mem::take(&mut self.next_weapon);
         let room = self.reverb;
         let base = self.played_at(class, vol, gain);
         let d = distance(at, listener.pos);
+        if self.muted() {
+            return self.refused(&who, "sound off", d, false);
+        }
         let direct = if self.extras.soft_edge { soft_distance_gain(d, vol.min, vol.max) } else { distance_gain(d, vol.min, vol.max) };
         if direct <= 0.0 {
-            return;
+            return self.refused(&who, "out of reach", d, false);
         }
-        let Some(buf) = self.load(name) else { return };
+        let Some(buf) = self.load(name) else { return self.refused(&who, "file missing", d, false) };
         let now = std::time::Instant::now();
         let priority = asked.or((class == Class::Gunshot).then_some(GUN_PRIORITY));
         self.voices.retain(|v| v.alive(now));
@@ -1154,18 +1516,17 @@ impl Sound {
             let held: Vec<Option<u8>> = self.voices.iter().map(|v| v.priority).collect();
             match admission(&held, self.pool, p) {
                 Admission::Start => {}
-                Admission::Steal(v) => {
-                    self.voices.remove(v);
-                }
+                Admission::Steal(v) => self.let_go(v, Some("voice taken")),
                 Admission::Drop => {
                     if self.log {
                         println!("sound: {name} dropped, the pool of {} voices is full", self.pool);
                     }
-                    return;
+                    return self.refused(&who, "no free voice", d, false);
                 }
             }
         }
         self.note_start(name, base * direct, Some((at, d)));
+        self.noted(&who, "start", None, d, false);
         let length = buf.total_duration().map_or(0.0, |t| t.as_secs_f32());
         let control = Arc::new(VoiceControl::new());
         control.set(mix_of(listener, at, base, vol.min, vol.max, self.extras.soft_edge, room, Render::NEUTRAL));
@@ -1179,7 +1540,7 @@ impl Sound {
             player
         });
         let ends_at = now + std::time::Duration::from_secs_f32(length + 0.1);
-        self.voices.push(Voice { player, control, at, follow, class, vol, gain, was: at, pitched: false, priority, ends_at, name: name.to_string(), logged: false, looped: None, room: own_room });
+        self.voices.push(Voice { player, control, at, follow, class, vol, gain, was: at, pitched: false, priority, ends_at, name: name.to_string(), logged: false, by: who.by, periodic: who.periodic, began: now, distance: d, looped: None, room: own_room, bounce: None, hit: false, weapon });
     }
 
     /// Hold, or stop holding, the 3D loop of key `key` (an animated object): `on` with the sound
@@ -1192,57 +1553,106 @@ impl Sound {
         self.hold(LoopKey::Object(key), name, at, on, listener);
     }
 
+    /// A mission's placed sound `key`, played once: heard over `range` at volume 100
+    pub fn play_placed(&mut self, key: usize, name: &str, at: [f32; 3], range: (f32, f32), listener: Listener) {
+        self.next_by = Some(placed_maker(key));
+        let vol = Volume { gain: 1.0, min: range.0, max: range.1 };
+        self.play_3d_vol(Class::Ambient, name, at, listener, vol);
+    }
+
+    /// Stops what `play_placed` of `key` started
+    pub fn stop_placed(&mut self, key: usize) {
+        let by = placed_maker(key);
+        while let Some(i) = self.voices.iter().position(|v| v.by == by) {
+            self.voices.remove(i);
+        }
+    }
+
+    /// Hold, or stop holding, the loop of a mission's placed sound `key`, heard over `range` at volume 100
+    pub fn hold_placed_loop(&mut self, key: usize, name: &str, at: [f32; 3], range: (f32, f32), on: bool, listener: Listener) {
+        self.hold(LoopKey::Placed(key, range.0.to_bits(), range.1.to_bits()), name, at, on, listener);
+    }
+
+    /// Hold, or stop holding, the loop of a smoke column of key `key`, heard over 100 to 500 units
+    pub fn hold_smoke_loop(&mut self, key: usize, name: &str, at: [f32; 3], on: bool, listener: Listener) {
+        self.hold(LoopKey::Smoke(key), name, at, on, listener);
+    }
+
     /// Hold, or stop holding, the full-auto loop of the gun of the man in `slot`, as `hold_loop`
     /// does an object's: gun-fire, at gun-fire's priority (`GUN_PRIORITY`), heard over the range
     /// a gunshot is, and moving with the man while it plays
+    /// Hold, or stop holding, a vehicle's loop of key `key` (its running sound or its horn), heard over `range`
+    pub fn hold_vehicle_loop(&mut self, key: usize, name: &str, at: [f32; 3], on: bool, range: (f32, f32), listener: Listener) {
+        self.hold(LoopKey::Vehicle(key, range.0.to_bits(), range.1.to_bits()), name, at, on, listener);
+    }
+
     pub fn hold_gun_loop(&mut self, slot: usize, name: &str, at: [f32; 3], on: bool, listener: Listener) {
         self.hold(LoopKey::Gun(slot), name, at, on, listener);
     }
 
     fn hold(&mut self, key: LoopKey, name: &str, at: [f32; 3], on: bool, listener: Listener) {
         let held = self.voices.iter().position(|v| v.looped == Some(key));
+        // What the caller said of it is used up here, whether or not anything starts
+        let by = self.next_by.take();
+        self.next_gunfire = false;
         match (held, on) {
-            (Some(i), false) => {
-                self.voices.remove(i);
-            }
+            (Some(i), false) => self.let_go(i, None),
             (None, false) => {
                 self.loops_dropped.retain(|k| *k != key);
             }
             (Some(i), true) => self.voices[i].at = at,
             (None, true) if self.loops_dropped.contains(&key) || self.muted() => {}
-            (None, true) => self.start_loop(key, name, at, listener),
+            (None, true) => {
+                self.next_by = by;
+                self.start_loop(key, name, at, listener)
+            }
         }
     }
 
     fn start_loop(&mut self, key: LoopKey, name: &str, at: [f32; 3], listener: Listener) {
         let (class, priority, follow) = match key {
-            LoopKey::Object(_) => (Class::Ambient, LOOP_PRIORITY, None),
+            LoopKey::Object(_) | LoopKey::Vehicle(..) | LoopKey::Smoke(_) | LoopKey::Placed(..) => (Class::Ambient, LOOP_PRIORITY, None),
             LoopKey::Gun(slot) => (Class::Gunshot, GUN_PRIORITY, Some(Follow::Player(slot))),
         };
+        let by = match key {
+            LoopKey::Object(i) => format!("object {i}"),
+            LoopKey::Gun(slot) => format!("p{slot}"),
+            LoopKey::Vehicle(i, ..) => format!("vehicle {}", i / 2),
+            LoopKey::Smoke(i) => format!("object {}", i >> 8),
+            LoopKey::Placed(i, ..) => placed_maker(i),
+        };
+        let mut asked = self.asked(name, class);
+        if asked.by == "game" {
+            asked.by = by;
+        }
+        // A loop starts once: a gun's loop that starts over and over is no cadence
+        asked.periodic = false;
         let vol = match key {
             LoopKey::Object(_) => self.volumes.get(&name.to_ascii_lowercase()).copied().unwrap_or(Volume::LOOP_UNLISTED),
             LoopKey::Gun(_) => self.volume_in(class, name),
+            LoopKey::Smoke(_) => Volume { min: SMOKE_RANGE.0, max: SMOKE_RANGE.1, ..Volume::LOOP_UNLISTED },
+            LoopKey::Vehicle(_, min, max) => Volume { min: f32::from_bits(min), max: f32::from_bits(max), ..Volume::LOOP_UNLISTED },
+            LoopKey::Placed(_, min, max) => Volume { gain: 1.0, min: f32::from_bits(min), max: f32::from_bits(max) },
         };
         let room = self.reverb;
         let base = self.played_at(class, vol, 1.0);
-        let Some(buf) = self.load_loop(name) else { return };
+        let d = distance(at, listener.pos);
+        let Some(buf) = self.load_loop(name) else { return self.refused(&asked, "file missing", d, true) };
         let now = std::time::Instant::now();
         self.voices.retain(|v| v.alive(now));
         let held: Vec<Option<u8>> = self.voices.iter().map(|v| v.priority).collect();
         match admission(&held, self.pool, priority) {
             Admission::Start => {}
-            Admission::Steal(v) => {
-                self.voices.remove(v);
-            }
+            Admission::Steal(v) => self.let_go(v, Some("voice taken")),
             Admission::Drop => {
                 self.loops_dropped.push(key);
                 if self.log {
                     println!("sound: {name} (loop) dropped, the pool of {} voices is full", self.pool);
                 }
-                return;
+                return self.refused(&asked, "no free voice", d, true);
             }
         }
-        let d = distance(at, listener.pos);
+        self.noted(&asked, "start", None, d, true);
         self.note_start(&format!("{name} (loop)"), base * distance_gain(d, vol.min, vol.max), Some((at, d)));
         let control = Arc::new(VoiceControl::new());
         control.set(mix_of(listener, at, base, vol.min, vol.max, self.extras.soft_edge, room, Render::NEUTRAL));
@@ -1256,7 +1666,7 @@ impl Sound {
         });
         // For ever, as far as a mission goes
         let ends_at = now + std::time::Duration::from_secs(60 * 60 * 24 * 365);
-        self.voices.push(Voice { player, control, at, follow, class, vol, gain: 1.0, was: at, pitched: false, priority: Some(priority), ends_at, name: name.to_string(), logged: false, looped: Some(key), room: None });
+        self.voices.push(Voice { player, control, at, follow, class, vol, gain: 1.0, was: at, pitched: false, priority: Some(priority), ends_at, name: name.to_string(), logged: false, by: asked.by, periodic: asked.periodic, began: now, distance: d, looped: Some(key), room: None, bounce: None, hit: false, weapon: false });
     }
 
     /// Move the 3D sounds that are playing: each takes its emitter's place (`where_is` says
@@ -1316,6 +1726,51 @@ impl Sound {
     /// is on and the data set is installed
     pub fn binaural(&self) -> bool {
         self.hrtf_on && self.hrtf.is_some()
+    }
+
+    /// The sound of a bullet's hit (`HIT_PRIORITY`), one at a time: while one plays, each new hit
+    /// counts its own tick and is silent until the count is past `HIT_GAP`, and that hit cuts
+    /// the old sound. The count is by the ticks of the hits, so no frame rate changes it, and
+    /// whether one plays goes by the hit's time, `time`, so that hits which arrive together
+    /// (`now`) are taken as they came. A hit that would have ended by now is not played.
+    pub fn play_hit(&mut self, name: &str, at: [f32; 3], listener: Listener, time: f32, now: f32) {
+        let Some(length) = self.load(name).and_then(|b| rodio::Source::total_duration(&b)).map(|t| t.as_secs_f32()) else { return };
+        if now - time >= length {
+            return;
+        }
+        let real = std::time::Instant::now();
+        self.voices.retain(|v| v.alive(real));
+        let playing = self.voices.iter().position(|v| v.hit);
+        if playing.is_some() && time < self.hit_ends {
+            self.hit_clock += crate::sim::TICK;
+            if self.hit_clock <= HIT_GAP {
+                return;
+            }
+        }
+        // One that would not be heard cuts nothing
+        let vol = self.volume_for(Class::Ambient, name, false);
+        let d = distance(at, listener.pos);
+        let direct = if self.extras.soft_edge { soft_distance_gain(d, vol.min, vol.max) } else { distance_gain(d, vol.min, vol.max) };
+        if self.muted() || direct <= 0.0 {
+            return;
+        }
+        if let Some(playing) = playing {
+            self.let_go(playing, None);
+        }
+        self.play_3d_as(Class::Ambient, name, at, None, listener, 1.0, false, Some(HIT_PRIORITY), None);
+        if let Some(new) = self.voices.last_mut().filter(|v| v.began >= real) {
+            new.hit = true;
+            self.hit_clock = 0.0;
+            self.hit_ends = time + length;
+        }
+    }
+
+    /// Whether a gun is heard now: a shot's sound still playing, or a man's full-auto loop held
+    /// here (the player's own loop's player is the caller's)
+    pub fn gunfire_playing(&self) -> bool {
+        let now = std::time::Instant::now();
+        self.voices.iter().any(|v| (v.class == Class::Gunshot || v.weapon) && (v.looped.is_some() || v.alive(now)))
+            || self.loose.iter().any(|l| l.class == Class::Gunshot && !l.looped && l.ends.is_some_and(|e| now < e))
     }
 
     /// How many 3D sounds are playing
@@ -1386,22 +1841,24 @@ impl Sound {
         player.detach();
     }
 
-    /// The ringing in the ears after a flashbang, as the original plays it: `ringing.wav`,
-    /// repeating while the flash's timer of `seconds` runs and fading out in a line over it, as
-    /// loud at first as `strength` (0..1) says. Without the file, the whine of `ring`. Like it,
-    /// it ignores `master`.
-    pub fn ringing(&mut self, seconds: f32, strength: f32) {
-        let Some(buf) = self.load("ringing.wav") else {
-            self.ring(seconds, 0.2 * strength);
+    /// The ringing in the ears after a flashbang: `ringing.wav`, repeating while `level` (0..1 of
+    /// its own loudness) is above nothing. Like the ringing of `ring`, it ignores `master`.
+    pub fn ringing_at(&mut self, level: f32) {
+        if level <= 0.0 {
+            self.ringing = None;
             return;
-        };
-        let (channels, rate) = (buf.channels(), buf.sample_rate());
-        let once: Vec<f32> = buf.collect();
-        let samples = fade_linear(&once, channels.get(), rate.get(), seconds);
-        let player = Player::connect_new(self.direct());
-        player.set_volume(self.volume("ringing.wav").gain * strength.clamp(0.0, 1.0));
-        player.append(SamplesBuffer::new(channels, rate, samples));
-        player.detach();
+        }
+        if self.ringing.is_none() {
+            let Some(buf) = self.load_loop("ringing.wav") else { return };
+            self.note_start("ringing.wav", level, None);
+            let player = Player::connect_new(self.direct());
+            player.append(buf.looped());
+            self.ringing = Some(player);
+        }
+        let gain = self.volume("ringing.wav").gain * level.min(1.0);
+        if let Some(player) = &self.ringing {
+            player.set_volume(gain);
+        }
     }
 
     /// The thump of a blast, felt in the chest, `strength` (0..1) hard. Like the ringing, it
@@ -1421,15 +1878,23 @@ impl Sound {
 
     /// As `play_loop`, for a sound of `class`
     pub fn play_loop_as(&mut self, class: Class, name: &str, gain: f32) -> Option<Player> {
+        let mut asked = self.asked(name, class);
+        asked.periodic = false;
         if self.muted() {
+            self.refused(&asked, "sound off", 0.0, true);
             return None;
         }
-        let buf = self.load_loop(name)?;
+        let Some(buf) = self.load_loop(name) else {
+            self.refused(&asked, "file missing", 0.0, true);
+            return None;
+        };
         let volume = self.output_volume_as(class, name, gain);
         self.note_start(&format!("{name} (loop)"), volume, None);
+        self.noted(&asked, "start", None, 0.0, true);
+        self.loose.push(Loose { class, name: asked.name, by: asked.by, looped: true, began: std::time::Instant::now(), ends: None });
         let player = Player::connect_new(&self.bus);
         player.set_volume(volume);
-        player.append(buf.repeat_infinite());
+        player.append(buf.looped());
         Some(player)
     }
 
@@ -1437,10 +1902,16 @@ impl Sound {
     /// master: music does not go through the muffling, and `soundvol.txt` is not asked), over
     /// and over when `looped`, else once, which stops when the returned player is dropped
     pub fn play_music(&mut self, path: &Path, volume: f32, looped: bool) -> Option<Player> {
+        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let mut asked = self.asked(&name, Class::Interface);
+        if asked.by == "game" {
+            asked.by = "music".to_string();
+        }
         let file = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("music {}: {e}", path.display());
+                self.refused(&asked, "file missing", 0.0, looped);
                 return None;
             }
         };
@@ -1453,8 +1924,8 @@ impl Sound {
             eprintln!("music {}: {e}", path.display());
             return None;
         }
-        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         self.note_start(&format!("music {name} ({})", if looped { "loop" } else { "once" }), volume, None);
+        self.noted(&asked, "start", None, 0.0, looped);
         Some(player)
     }
 
@@ -1521,24 +1992,6 @@ fn parse_volumes(text: &str) -> HashMap<String, Volume> {
     out
 }
 
-/// `once`, a sound of `channels` interleaved channels at `rate`, repeated to fill `seconds` and
-/// turned down in a line from its full volume at the start to nothing at the end
-fn fade_linear(once: &[f32], channels: u16, rate: u32, seconds: f32) -> Vec<f32> {
-    let channels = channels.max(1) as usize;
-    let frames = (seconds.max(0.0) * rate as f32) as usize;
-    let once_frames = once.len() / channels;
-    if once_frames == 0 || frames == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(frames * channels);
-    for f in 0..frames {
-        let gain = 1.0 - f as f32 / frames as f32;
-        let from = (f % once_frames) * channels;
-        out.extend(once[from..from + channels].iter().map(|v| v * gain));
-    }
-    out
-}
-
 /// How long a wav plays, in seconds: its data's bytes over its bytes a second (`None` when it is no wav)
 pub fn wav_seconds(bytes: &[u8]) -> Option<f32> {
     wav_seconds_of(bytes, bytes.len())
@@ -1567,17 +2020,25 @@ pub fn wav_seconds_of(head: &[u8], file_len: usize) -> Option<f32> {
     Some(data? as f32 / rate as f32)
 }
 
-fn load_wav(path: &Path) -> Option<SamplesBuffer> {
-    use rodio::Source;
-    let decoder = rodio::Decoder::try_from(crate::gamedata::open(path).ok()?).ok()?;
-    let (channels, rate) = (decoder.channels(), decoder.sample_rate());
-    let samples: Vec<_> = decoder.collect();
-    Some(SamplesBuffer::new(channels, rate, samples))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::TICK;
+
+    // A briefing voice is as loud as MASTER times SHELL SOUND, and not started when that is next to nothing
+    #[test]
+    fn a_briefing_voice_follows_master_and_shell_sound() {
+        let mut l = Levels::default();
+        assert_eq!(briefing_voice_level(&l), Some(1.0));
+        l.master.volume = 0.5;
+        l.interface.volume = 0.5;
+        assert_eq!(briefing_voice_level(&l), Some(0.25));
+        l.interface.volume = 0.001;
+        assert_eq!(briefing_voice_level(&l), None);
+        l.interface.volume = 1.0;
+        l.interface.on = false;
+        assert_eq!(briefing_voice_level(&l), None);
+    }
 
     /// A short mono wav of 4 samples at `rate`
     fn write_wav(path: &std::path::Path, rate: u32) {
@@ -1601,6 +2062,110 @@ mod tests {
     fn headless() -> Sound {
         let dir = std::env::temp_dir().join("rr-snd-headless-none");
         Sound::open_as(dir, true, false).expect("a headless sound")
+    }
+
+    /// A headless sound over a folder with a one-shot `s.wav`, ranged 100 to 1000
+    fn noted_sound(tag: &str) -> (Sound, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rr-snd-notes-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("s.wav"), 44100);
+        write_wav(&dir.join("l.wav"), 44100);
+        std::fs::write(dir.join("soundvol.txt"), "s.wav 1.0 100 1000\n").unwrap();
+        (Sound::open_as(dir.clone(), true, false).expect("a headless sound"), dir)
+    }
+
+    const EAR: Listener = Listener { pos: [0.0; 3], right: [1.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0] };
+
+    fn said(snd: &mut Sound) -> Vec<(String, String, &'static str, Option<&'static str>, bool, bool)> {
+        snd.take_notes().into_iter().map(|n| (n.name, n.by, n.state, n.why, n.looped, n.periodic)).collect()
+    }
+
+    #[test]
+    fn each_sound_sliders_arrows_have_their_test_sound() {
+        let files: Vec<_> = [57, 59, 61, 63, 65, 67].into_iter().map(|id| test_sound(id).unwrap()).collect();
+        assert_eq!(files, [(0, "l_vheli.wav"), (1, "a_lgdog.wav"), (2, "c_ps45.wav"), (3, "f_gwpud1.wav"), (4, "english/tm_ack.wav"), (5, "i_error.wav")]);
+        assert_eq!(test_sound(69), None);
+        assert_eq!(test_sound(58), None);
+        let on = |volume| Channel { on: true, volume };
+        let mut l = Levels { master: on(0.5), ambient: on(0.25), gunshot: on(1.0), footstep: on(0.75), radio: on(0.1), interface: on(0.9) };
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|row| test_level(&l, row)), [0.5, 0.25, 1.0, 0.75, 0.1, 0.9]);
+        l.gunshot.on = false;
+        assert_eq!(test_level(&l, 2), 0.0);
+    }
+
+    #[test]
+    fn each_sound_that_starts_or_is_refused_is_noted_with_who_and_why() {
+        let (mut snd, dir) = noted_sound("start");
+        snd.from("p3").play_at("s.wav", [0.0, 0.0, 200.0], EAR, 1.0);
+        snd.play_at("s.wav", [0.0, 0.0, 5000.0], EAR, 1.0);
+        snd.from("n1").play("gone.wav", 1.0);
+        snd.from("p0").play_as(Class::Gunshot, "s.wav", 1.0);
+        snd.from("bullet").gunfire().play_at("s.wav", [0.0, 0.0, 200.0], EAR, 1.0);
+        let n = said(&mut snd);
+        let row = |name: &str, by: &str, state, why, periodic| (name.to_string(), by.to_string(), state, why, false, periodic);
+        assert_eq!(n, [
+            row("s.wav", "p3", "start", None, false),
+            row("s.wav", "game", "refused", Some("out of reach"), false),
+            row("gone.wav", "n1", "refused", Some("file missing"), false),
+            row("s.wav", "p0", "start", None, true),
+            row("s.wav", "bullet", "start", None, true),
+        ]);
+        assert!(said(&mut snd).is_empty(), "taken once");
+        snd.levels.master.on = false;
+        snd.from("p3").play("s.wav", 1.0);
+        assert_eq!(said(&mut snd), [row("s.wav", "p3", "refused", Some("sound off"), false)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_loop_is_noted_when_it_starts_and_when_it_stops_and_a_full_pool_refuses() {
+        let (mut snd, dir) = noted_sound("loop");
+        snd.from("object 7").hold_loop(7, "l.wav", [0.0, 0.0, 100.0], true, EAR);
+        snd.from("object 7").hold_loop(7, "l.wav", [0.0, 0.0, 100.0], true, EAR);
+        snd.from("object 7").hold_loop(7, "l.wav", [0.0, 0.0, 100.0], false, EAR);
+        let n = said(&mut snd);
+        assert_eq!(n.iter().map(|n| (n.1.as_str(), n.2, n.4)).collect::<Vec<_>>(), [("object 7", "start", true), ("object 7", "stop", true)]);
+        let held = snd.from("room").play_loop_as(Class::Ambient, "l.wav", 1.0);
+        assert!(held.is_some());
+        snd.stopped("l.wav", "room");
+        assert_eq!(said(&mut snd).iter().map(|n| (n.2, n.4)).collect::<Vec<_>>(), [("start", true), ("stop", true)]);
+        for _ in 0..7 {
+            snd.from("p1").play_3d(Class::Gunshot, "s.wav", [0.0, 0.0, 100.0], None, EAR, 1.0);
+        }
+        assert_eq!(said(&mut snd).last().map(|n| (n.2, n.3)), Some(("refused", Some("no free voice"))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dump_lists_the_voices_playing_and_the_last_sounds() {
+        let (mut snd, dir) = noted_sound("dump");
+        snd.from("n4").play_at("s.wav", [0.0, 0.0, 300.0], EAR, 1.0);
+        snd.from("object 2").hold_loop(2, "l.wav", [0.0, 0.0, 100.0], true, EAR);
+        let text = snd.dump_lines().join("\n");
+        assert!(text.contains("playing: l.wav by object 2, loop"), "{text}");
+        assert!(text.contains("s.wav by n4, 300 away"), "{text}");
+        assert!(text.contains("started"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sound_from_a_man_who_fired_is_gunfires() {
+        use crate::sim::SoundBy::{Npc, Player};
+        assert_eq!(maker(Some(Player(2)), &[Player(2)]), ("p2".to_string(), true));
+        assert_eq!(maker(Some(Npc(4)), &[Player(4)]), ("n4".to_string(), false));
+        assert_eq!(maker(None, &[]), ("world".to_string(), false));
+    }
+
+    #[test]
+    fn a_sounds_line_and_a_far_footstep() {
+        let n = SoundNote { name: "s.wav".into(), by: "p1".into(), state: "refused", why: Some("no free voice"), distance: 12.4, looped: false, periodic: false };
+        let t = n.note();
+        assert_eq!((t.event, t.name.as_str(), t.by.as_str(), t.fields.as_str(), t.counts), ("sound", "s.wav", "p1", "\"state\":\"refused\",\"why\":\"no free voice\",\"distance\":12,\"loop\":false", true));
+        // Every far walker's steps are one line a second
+        let far = SoundNote { name: "step3.wav".into(), by: "n9".into(), why: Some("out of reach"), periodic: true, ..n.clone() }.note();
+        assert_eq!((far.name.as_str(), far.by.as_str()), ("out of reach gunfire and footsteps", "*"));
+        assert!(!SoundNote { state: "stop", why: None, ..n.clone() }.note().counts);
+        assert!(!SoundNote { why: Some("sound off"), ..n }.note().counts, "a player's own switch is no fault");
     }
 
     #[test]
@@ -1697,20 +2262,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ringing_repeats_to_fill_its_time_and_fades_out_in_a_line() {
-        // One loud channel of four samples, wanted for 8 frames at 4 a second
-        let out = fade_linear(&[1.0, 1.0, 1.0, 1.0], 1, 4, 2.0);
-        assert_eq!(out.len(), 8);
-        assert_eq!(out[0], 1.0);
-        assert!((out[4] - 0.5).abs() < 1e-6 && (out[6] - 0.25).abs() < 1e-6, "{out:?}");
-        assert!(out.windows(2).all(|w| w[1] < w[0]));
-        // Stereo frames stay together
-        let st = fade_linear(&[1.0, -1.0], 2, 2, 1.0);
-        assert_eq!(st, vec![1.0, -1.0, 0.5, -0.5]);
-        assert!(fade_linear(&[], 1, 4, 2.0).is_empty() && fade_linear(&[1.0], 1, 4, 0.0).is_empty());
-    }
-
-    #[test]
     fn the_volume_curve_is_the_directsound_one() {
         assert_eq!(volume_gain(100.0), 1.0);
         assert_eq!(volume_gain(150.0), 1.0);
@@ -1754,9 +2305,6 @@ mod tests {
         snd.levels.footstep.volume = 0.5;
         let v = snd.played_at(Class::Footstep, unit, 1.0);
         assert!((v - volume_gain(12.5)).abs() < 1e-6, "{v}");
-        // Master counts once, even for a class with no row of its own
-        let v = snd.played_at(Class::Casing, unit, 1.0);
-        assert!((v - volume_gain(25.0)).abs() < 1e-6, "{v}");
         // A class off is silence; the others are not
         snd.levels.footstep.on = false;
         assert_eq!(snd.played_at(Class::Footstep, unit, 1.0), 0.0);
@@ -1772,13 +2320,13 @@ mod tests {
         let mut l = Levels::default();
         l.interface.on = false;
         assert_eq!(l.of(Class::Interface), 0.0);
-        assert_eq!((l.of(Class::Ambient), l.of(Class::Casing)), (1.0, 1.0), "a casing follows master only");
+        assert_eq!(l.of(Class::Ambient), 1.0);
         l.ambient.volume = 0.25;
-        assert_eq!((l.of(Class::Ambient), l.of(Class::Gunshot), l.of(Class::Casing)), (0.25, 1.0, 1.0));
+        assert_eq!((l.of(Class::Ambient), l.of(Class::Gunshot)), (0.25, 1.0));
         l.master.volume = 0.5;
-        assert_eq!((l.of(Class::Ambient), l.of(Class::Casing)), (0.125, 0.5));
+        assert_eq!(l.of(Class::Ambient), 0.125);
         l.master.on = false;
-        for c in [Class::Ambient, Class::Gunshot, Class::Footstep, Class::Radio, Class::Interface, Class::Casing] {
+        for c in [Class::Ambient, Class::Gunshot, Class::Footstep, Class::Radio, Class::Interface] {
             assert_eq!(l.of(c), 0.0, "{c:?}");
         }
     }
@@ -1947,6 +2495,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // A mission's placed sound goes by the range it is given and volume 100, whatever the list says of its file, and can be
+    // stopped by its number
+    #[test]
+    fn a_placed_sound_plays_over_its_range_at_full_volume_and_is_stopped_by_its_number() {
+        let dir = std::env::temp_dir().join(format!("rr-snd-placed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("p.wav"), 8000);
+        std::fs::write(dir.join("soundvol.txt"), "P.WAV 40 50 400\n").unwrap();
+        let mut snd = Sound::open_as(dir.clone(), true, false).expect("a headless sound");
+        let ear = Listener { pos: [0.0; 3], right: [1.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0] };
+        snd.play_placed(3, "p.wav", [0.0, 0.0, 600.0], (200.0, 900.0), ear);
+        assert_eq!(snd.voices_playing(), 1);
+        assert_eq!((snd.voices[0].vol.gain, snd.voices[0].vol.min, snd.voices[0].vol.max), (1.0, 200.0, 900.0));
+        snd.play_placed(4, "p.wav", [0.0, 0.0, 600.0], (200.0, 900.0), ear);
+        snd.stop_placed(3);
+        assert_eq!(snd.voices_playing(), 1);
+        // Round and round: held from the first ask whatever the distance, let go when told
+        snd.stop_placed(4);
+        snd.hold_placed_loop(5, "p.wav", [0.0, 0.0, 50_000.0], (200.0, 900.0), true, ear);
+        assert_eq!((snd.voices_playing(), snd.voices[0].vol.gain, snd.voices[0].vol.max), (1, 1.0, 900.0));
+        snd.hold_placed_loop(5, "p.wav", [0.0, 0.0, 50_000.0], (200.0, 900.0), false, ear);
+        assert_eq!(snd.voices_playing(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // An animated object's loop: held from the first ask whatever the distance, moved with its
     // object, let go only when told, and heard over the line's range or else 100 to 1200
     #[test]
@@ -1978,6 +2551,163 @@ mod tests {
         assert_eq!(snd.voices_playing(), 1);
         snd.hold_loop(7, "l.wav", far, true, ear);
         assert_eq!(snd.voices_playing(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_vehicles_loop_is_heard_over_the_range_it_is_given() {
+        let dir = std::env::temp_dir().join(format!("rr-snd-car-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("run.wav"), 8000);
+        let mut snd = Sound::open_as(dir.clone(), true, false).expect("a headless sound");
+        let ear = Listener { pos: [0.0; 3], right: [1.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0] };
+        // A car's running sound and its horn are two loops
+        for key in [0, 1] {
+            snd.hold_vehicle_loop(key, "run.wav", [0.0, 0.0, 500.0], true, (1000.0, 10000.0), ear);
+        }
+        assert_eq!(snd.voices_playing(), 2);
+        assert_eq!((snd.voices[0].vol.min, snd.voices[0].vol.max), (1000.0, 10000.0));
+        snd.hold_vehicle_loop(0, "run.wav", [0.0; 3], false, (1000.0, 10000.0), ear);
+        assert_eq!(snd.voices_playing(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A grenade that bounces again while it is still heard is not heard twice; another one's bounce is
+    #[test]
+    fn a_grenades_bounce_does_not_start_over_the_one_before() {
+        let dir = std::env::temp_dir().join(format!("rr-snd-bounce-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wav(&dir.join("b.wav"), 8000);
+        let mut snd = Sound::open_as(dir.clone(), true, false).expect("a headless sound");
+        let ear = Listener { pos: [0.0; 3], right: [1.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0] };
+        let mut bounce = |snd: &mut Sound, flight: u32| {
+            snd.play_bounce(flight, "b.wav", [0.0, 0.0, 100.0], ear, 1.0);
+            snd.started
+        };
+        assert_eq!((bounce(&mut snd, 1), bounce(&mut snd, 1), bounce(&mut snd, 2), bounce(&mut snd, 1)), (1, 1, 2, 2));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        snd.update_voices(ear, &|_| None, &|_, _, _, _| Render::NEUTRAL);
+        assert_eq!(bounce(&mut snd, 1), 3, "the last one is over");
+        // One that is numbered nowhere is always heard
+        assert_eq!((bounce(&mut snd, 0), bounce(&mut snd, 0)), (4, 5));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_hit_that_cannot_be_heard_cuts_nothing() {
+        let (mut snd, dir) = noted_sound("hit-unheard");
+        write_wav(&dir.join("s.wav"), 4);
+        let near = [0.0, 0.0, 100.0];
+        snd.play_hit("s.wav", near, EAR, 0.0, 0.0);
+        let first = snd.voices[0].ends_at;
+        // Past the gap: one out of reach, and one with no file
+        for k in 1..=20 {
+            snd.play_hit("s.wav", [0.0, 0.0, 9000.0], EAR, TICK * k as f32, TICK * k as f32);
+            snd.play_hit("none.wav", near, EAR, TICK * k as f32, TICK * k as f32);
+        }
+        assert_eq!((snd.started, snd.voices_playing(), snd.voices[0].ends_at), (1, 1, first));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hits_that_arrive_together_are_taken_by_their_own_times_and_an_old_one_is_not_played() {
+        let (mut snd, dir) = noted_sound("hit-together");
+        write_wav(&dir.join("s.wav"), 4);
+        let near = [0.0, 0.0, 100.0];
+        // A second long: two hits 0.9 s and 2.1 s ago come in one frame, the first still to be heard
+        snd.play_hit("s.wav", near, EAR, 9.1, 10.0);
+        snd.play_hit("s.wav", near, EAR, 10.0, 10.0);
+        assert_eq!(snd.started, 1, "while the first plays, one tick is no gap");
+        let (mut snd, _) = noted_sound("hit-together");
+        write_wav(&dir.join("s.wav"), 4);
+        snd.play_hit("s.wav", near, EAR, 7.9, 10.0);
+        assert_eq!(snd.started, 0, "too old to matter");
+        snd.play_hit("s.wav", near, EAR, 9.5, 10.0);
+        snd.play_hit("s.wav", near, EAR, 10.6, 10.6);
+        assert_eq!((snd.started, snd.voices_playing()), (2, 1), "the first had ended by the second's time");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_guns_own_sound_is_gunfire_whatever_its_class() {
+        let (mut snd, dir) = noted_sound("weapon-voice");
+        snd.play_at("s.wav", [0.0, 0.0, 200.0], EAR, 1.0);
+        assert!(!snd.gunfire_playing());
+        snd.weapon().play_at("s.wav", [0.0, 0.0, 200.0], EAR, 1.0);
+        assert!(snd.gunfire_playing());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // One hit sound in the world: while it plays, each new hit counts its tick and is silent until
+    // the count is past a fifth of a second; that hit cuts the old sound and plays
+    #[test]
+    fn a_hit_while_the_hit_sound_plays_waits_for_the_ticks_of_the_hits() {
+        let (mut snd, dir) = noted_sound("hit-sound");
+        // Four samples at 4 a second: a second long
+        write_wav(&dir.join("s.wav"), 4);
+        let ear = Listener { pos: [0.0; 3], right: [1.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0] };
+        let near = [0.0, 0.0, 100.0];
+        // Each hit at the time of its tick
+        let mut time = 0.0;
+        let mut hit = |snd: &mut Sound, after: f32| {
+            time += after;
+            snd.play_hit("s.wav", near, ear, time, time);
+        };
+        for _ in 0..3 {
+            hit(&mut snd, TICK);
+        }
+        assert_eq!((snd.started, snd.voices_playing()), (1, 1), "three hits, one sound");
+        // However long after: only the hits' own ticks are counted
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        hit(&mut snd, TICK);
+        assert_eq!(snd.started, 1);
+        for _ in 3..11 {
+            hit(&mut snd, TICK);
+        }
+        assert_eq!(snd.started, 1, "eleven ticks are short of it");
+        for _ in 0..3 {
+            hit(&mut snd, TICK);
+        }
+        assert_eq!((snd.started, snd.voices_playing()), (2, 1), "past it: the old one cut, a new one");
+        assert_eq!(snd.voices[0].priority, Some(HIT_PRIORITY));
+        // Once it has ended the next hit plays at once
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        hit(&mut snd, 1.2);
+        assert_eq!(snd.started, 3);
+        assert_eq!((HIT_PRIORITY, HIT_GAP), (4, 0.2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_with_no_file_do_not_fill_the_cache_without_limit() {
+        let (mut snd, dir) = noted_sound("missing-names");
+        assert!(snd.load("s.wav").is_some());
+        for i in 0..MISSING_KEPT * 3 {
+            assert!(snd.load(&format!("no{i}.wav")).is_none());
+        }
+        assert!(snd.cache.len() <= MISSING_KEPT + 1, "{}", snd.cache.len());
+        assert!(snd.cache.contains_key(&Sound::key("s.wav", false)), "a sound that was found stays");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A gun is heard while a shot's sound or a man's loop plays; other sounds are no gun
+    #[test]
+    fn gunfire_is_playing_while_a_shot_or_a_loop_of_a_gun_is_heard() {
+        let (mut snd, dir) = noted_sound("gunfire-playing");
+        let ear = Listener { pos: [0.0; 3], right: [1.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0] };
+        // Four samples at 8 a second: half a second
+        write_wav(&dir.join("s.wav"), 8);
+        assert!(!snd.gunfire_playing());
+        snd.play("s.wav", 1.0);
+        assert!(!snd.gunfire_playing(), "not a gun's");
+        snd.play_as(Class::Gunshot, "s.wav", 1.0);
+        assert!(snd.gunfire_playing(), "the player's own shot");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(!snd.gunfire_playing());
+        snd.hold_gun_loop(1, "l.wav", [0.0, 0.0, 100.0], true, ear);
+        assert!(snd.gunfire_playing());
+        snd.hold_gun_loop(1, "l.wav", [0.0, 0.0, 100.0], false, ear);
+        assert!(!snd.gunfire_playing());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2742,9 +3472,9 @@ mod tests {
         let before = snd.conversions;
         let mut amb = crate::ambience::Ambience::new(def);
         let ear = Listener { pos: [0.0; 3], right: [1.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0] };
-        amb.update(&mut snd, &["1"], ear, 0.0, 0.1);
-        amb.update(&mut snd, &["888"], ear, 10.0, 0.1);
-        amb.update(&mut snd, &["1"], ear, 20.0, 0.1);
+        amb.update(&mut snd, Some("1"), &["1"], ear, 0.0, 0.1);
+        amb.update(&mut snd, Some("888"), &["888"], ear, 10.0, 0.1);
+        amb.update(&mut snd, Some("1"), &["1"], ear, 20.0, 0.1);
         assert_eq!(snd.conversions, before, "nothing converted while playing");
         assert!(snd.started >= 3, "the loops and a spot sound started: {}", snd.started);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2771,6 +3501,32 @@ mod tests {
         snd.load_loop("l.wav");
         snd.load("l.wav");
         assert_eq!(snd.conversions, made, "both kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The game's sound (`stream`): a line at a speaker's pitch is neither read nor converted on the thread that
+    // asks for it. It starts at once, as long as ever, and its samples are the ones made on that thread
+    #[test]
+    fn a_streaming_sound_converts_nothing_on_the_asking_thread_and_plays_the_same_samples() {
+        let dir = std::env::temp_dir().join(format!("rr-snd-stream-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("english")).unwrap();
+        write_tone(&dir.join("english/tm_stat.wav"), 22050, 1.0);
+        let mut here = Sound::open_as(dir.clone(), true, false).expect("a headless sound");
+        let mut aside = Sound::open_as(dir.clone(), true, false).expect("a headless sound");
+        aside.stream();
+        for speed in [1.0f32, 1.03, 0.95] {
+            let want: Vec<f32> = here.load_at_speed("english/tm_stat.wav", speed).unwrap().collect();
+            let got = aside.load_at_speed("English/TM_STAT.wav", speed).unwrap();
+            assert_eq!(got.seconds(), here.load_at_speed("english/tm_stat.wav", speed).unwrap().seconds(), "{speed}");
+            while !got.ready() {
+                std::thread::yield_now();
+            }
+            assert_eq!(got.collect::<Vec<f32>>(), want, "{speed}");
+        }
+        assert_eq!(aside.duration("english/tm_stat.wav"), here.duration("english/tm_stat.wav"));
+        aside.play_as_at_rate(Class::Radio, "english/tm_stat.wav", 1.0, 1.1);
+        assert_eq!((aside.started, aside.conversions), (1, 0));
+        assert!(aside.load("none.wav").is_none(), "a file there is not stays missing");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -91,6 +91,11 @@ pub const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 pub const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 pub const GL_LINEAR: u32 = 0x2601;
 pub const GL_NEAREST: u32 = 0x2600;
+pub const GL_NEAREST_MIPMAP_NEAREST: u32 = 0x2700;
+pub const GL_LINEAR_MIPMAP_NEAREST: u32 = 0x2701;
+pub const GL_NEAREST_MIPMAP_LINEAR: u32 = 0x2702;
+pub const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
+pub const GL_TEXTURE_MAX_LEVEL: u32 = 0x813D;
 pub const GL_CLAMP_TO_EDGE: u32 = 0x812F;
 pub const GL_REPEAT: u32 = 0x2901;
 pub const GL_RGB: u32 = 0x1907;
@@ -262,24 +267,65 @@ pub fn set_world_gamma(gamma: f32) {
     }
 }
 
-/// Like `upload_rgba_to_gl`, for what is drawn in the 3D world: the gamma brightens its color
+/// Like `upload_rgba_to_gl`, for what is drawn in the 3D world: the gamma brightens its color, and
+/// TEXTURE FILTERING says how it is sampled
 pub fn upload_world_rgba_to_gl(width: u32, height: u32, rgba: &[u8]) -> Option<u32> {
-    match WORLD_GAMMA.get() {
-        Some(table) => {
-            let mut px = rgba.to_vec();
+    upload_world_levels_to_gl(&[(width, height, rgba.to_vec())], false)
+}
+
+/// A texture of the 3D world with its smaller levels, the whole picture first. `mipmapped`: its
+/// properties ask for levels, though a small picture may have only itself
+pub fn upload_world_levels_to_gl(levels: &[(u32, u32, Vec<u8>)], mipmapped: bool) -> Option<u32> {
+    let bright = |rgba: &[u8]| {
+        let mut px = rgba.to_vec();
+        if let Some(table) = WORLD_GAMMA.get() {
             for p in px.chunks_exact_mut(4) {
                 for c in &mut p[..3] {
                     *c = table[*c as usize];
                 }
             }
-            upload_rgba_to_gl(width, height, &px)
         }
-        None => upload_rgba_to_gl(width, height, rgba),
+        px
+    };
+    let ((width, height, rgba), smaller) = levels.split_first()?;
+    let id = upload_rgba_to_gl(*width, *height, &bright(rgba))?;
+    let (enlarge, reduce) = gl_filters(rogue_reborn::texture_options::sampling(rogue_reborn::texture_options::filtering(), mipmapped));
+    unsafe {
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, smaller.len() as i32);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, enlarge as i32);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, reduce as i32);
+        for (n, (w, h, rgba)) in smaller.iter().enumerate() {
+            glTexImage2D(GL_TEXTURE_2D, n as i32 + 1, GL_RGBA as i32, *w as i32, *h as i32, 0, GL_RGBA, GL_UNSIGNED_BYTE, bright(rgba).as_ptr() as *const std::ffi::c_void);
+        }
     }
+    Some(id)
+}
+
+/// GL's filters for a sampling: enlarging, then reducing
+fn gl_filters(s: rogue_reborn::texture_options::Sampling) -> (u32, u32) {
+    let enlarge = if s.enlarge_smooth { GL_LINEAR } else { GL_NEAREST };
+    let reduce = match (s.reduce_smooth, s.levels) {
+        (false, None) => GL_NEAREST,
+        (true, None) => GL_LINEAR,
+        (false, Some(false)) => GL_NEAREST_MIPMAP_NEAREST,
+        (true, Some(false)) => GL_LINEAR_MIPMAP_NEAREST,
+        (false, Some(true)) => GL_NEAREST_MIPMAP_LINEAR,
+        (true, Some(true)) => GL_LINEAR_MIPMAP_LINEAR,
+    };
+    (enlarge, reduce)
 }
 
 pub fn upload_world_rsb_to_gl(tex: &rsb::Rsb) -> Option<u32> {
     upload_world_rgba_to_gl(tex.width, tex.height, &tex.to_rgba8())
+}
+
+/// Deletes textures; nothing without a GL context, as an upload makes none
+pub fn delete_textures(ids: &[u32]) {
+    if ids.is_empty() || unsafe { glfw::ffi::glfwGetCurrentContext() }.is_null() {
+        return;
+    }
+    unsafe { glDeleteTextures(ids.len() as i32, ids.as_ptr()) };
 }
 
 pub fn upload_rgba_to_gl(width: u32, height: u32, rgba: &[u8]) -> Option<u32> {
@@ -319,6 +365,16 @@ pub fn upload_rgba_to_gl(width: u32, height: u32, rgba: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_filtering_choice_is_its_own_pair_of_gl_filters() {
+        use rogue_reborn::texture_options::sampling;
+        let at: Vec<(u32, u32)> = (0..6).map(|c| gl_filters(sampling(c, true))).collect();
+        assert_eq!(at, [
+            (GL_NEAREST, GL_NEAREST), (GL_LINEAR, GL_LINEAR), (GL_NEAREST, GL_NEAREST_MIPMAP_NEAREST),
+            (GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR), (GL_LINEAR, GL_LINEAR_MIPMAP_NEAREST), (GL_LINEAR, GL_LINEAR_MIPMAP_LINEAR),
+        ]);
+    }
 
     // A game set up with no window, as the tests set one up, loads its textures on a thread with no
     // GL context: none is made, and nothing is asked of GL. Once a window has been opened in the

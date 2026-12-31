@@ -14,7 +14,13 @@ pub mod steps;
 pub mod planner;
 pub mod write;
 pub mod edit;
+pub mod history;
+pub mod orders;
+pub mod orders_file;
 pub mod last_played;
+pub mod maps;
+pub mod holds;
+pub mod watch;
 
 use std::path::Path;
 
@@ -126,7 +132,7 @@ pub fn file_order(team: &[usize], leader_first: bool) -> Vec<usize> {
 /// not the start's is passed over, as the original does: its place is used up and the member takes
 /// the next. Past the table's last place, the start point itself. A start with no room has every
 /// spot counted as in it.
-fn file_spots(at: V3, k: i32, file: &[usize], room_of: impl Fn(V3) -> Option<u32>) -> Vec<V3> {
+pub(crate) fn file_spots(at: V3, k: i32, file: &[usize], room_of: impl Fn(V3) -> Option<u32>) -> Vec<V3> {
     let mut spots = vec![at; file.len()];
     for (&member, place) in file.iter().zip(file_places(at, k, file.len(), room_of)) {
         if let Some(spot) = spots.get_mut(member) {
@@ -301,6 +307,8 @@ pub struct Operative {
     pub look: Look,
     /// Weapons (`pw_mp5.wpn`, primary first) with their spare magazines
     pub kit: Vec<(String, u32)>,
+    /// The round the plan names for each gun of `kit`, in the same order
+    pub rounds: Vec<String>,
     /// Equipment files with how many of each
     pub gear: Vec<(String, u32)>,
     /// The player's own character
@@ -342,7 +350,7 @@ impl TeamPlan {
 }
 
 /// Where the player starts a mission, and who starts with them
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Start {
     /// Every team of the plan that has members and a place to start, lowest number first, the
     /// player's own among them (`team` says which). With several, each plays its own plan.
@@ -364,12 +372,16 @@ pub struct Start {
     /// Each member's weapons (`pw_mp5.wpn`, primary first) with their spare magazines, in the
     /// order of their places, the player's included
     pub kits: Vec<Vec<(String, u32)>>,
+    /// The round the plan names for each gun of `kits`, in the same order
+    pub rounds: Vec<Vec<String>>,
     /// Each member's equipment files with how many of each, in the same order (see `equipment`
     /// for which are grenades)
     pub gear: Vec<Vec<(String, u32)>>,
     /// The weapons and the equipment of each of `others`, in the same order: what one of them
     /// carries when he fills the player's team
     pub other_kits: Vec<Vec<(String, u32)>>,
+    /// As `rounds`, for `other_kits`
+    pub other_rounds: Vec<Vec<String>>,
     pub other_gear: Vec<Vec<(String, u32)>>,
     /// What each member looks like, in the order of their places, the player's included, and
     /// each of `others`
@@ -379,6 +391,8 @@ pub struct Start {
     /// team's order (the player's is `place`): as `TeamPlan`'s
     pub heading: i32,
     pub file: Vec<usize>,
+    /// What the mission's log says of the plan's orders file (`holds`)
+    pub notes: Vec<String>,
 }
 
 /// How many operatives a full team has, the player and three more
@@ -442,6 +456,11 @@ impl Start {
         self.spots(room_of)[self.place]
     }
 
+    /// The player's team as the plan has it, with its orders
+    pub fn own_team(&self) -> Option<&TeamPlan> {
+        self.teams.iter().find(|t| t.number == self.team)
+    }
+
     /// Whether the plan has teams besides the player's, each to play its own plan
     pub fn several_teams(&self) -> bool {
         self.teams.iter().any(|t| t.number != self.team)
@@ -489,6 +508,37 @@ fn lay_out<'a>(t: &Team, roster: &[&'a Member], rule: StartRule) -> Option<Layou
     }
 }
 
+/// The magazines the pouches among `equipment` add to the first gun and to the second
+fn pouches(equipment: &[(String, u32)]) -> [u32; 2] {
+    ["ex_primmags.eq", "ex_secmags.eq"].map(|file| equipment.iter().filter(|(f, _)| f.eq_ignore_ascii_case(file)).fold(0u32, |all, (_, n)| all.saturating_add(*n)))
+}
+
+impl Start {
+    /// With the plan's own magazines alone, as before the pouches counted (an older scene is played back so)
+    pub fn without_pouches(mut self) -> Start {
+        for m in self.teams.iter_mut().flat_map(|t| &mut t.members) {
+            for (gun, more) in m.kit.iter_mut().zip(pouches(&m.gear)) {
+                gun.1 = gun.1.saturating_sub(more);
+            }
+        }
+        self
+    }
+}
+
+impl Member {
+    /// The guns carried, each with its spare magazines: the plan's own number and what the magazine pouches among the
+    /// special equipment add, `ex_primmags.eq` to the first gun and `ex_secmags.eq` to the second
+    pub fn guns(&self) -> Vec<(String, u32)> {
+        let more = pouches(&self.equipment).into_iter().chain(std::iter::repeat(0));
+        self.weapons.iter().cloned().zip(self.magazines.iter().copied()).zip(more).map(|((gun, n), more)| (gun, n.saturating_add(more))).collect()
+    }
+
+    /// The round the plan names for each of `guns`, in the same order
+    pub fn rounds(&self) -> Vec<String> {
+        self.ammo.clone()
+    }
+}
+
 impl Plan {
     /// Each team that has members and a place to start, lowest number first, starting by `rule`
     pub fn team_plans(&self, rule: StartRule) -> Vec<TeamPlan> {
@@ -501,7 +551,8 @@ impl Plan {
             let members = crew.iter().map(|m| Operative {
                 name: m.name.clone(),
                 look: m.look(),
-                kit: m.weapons.iter().cloned().zip(m.magazines.iter().copied()).collect(),
+                kit: m.guns(),
+                rounds: m.rounds(),
                 gear: m.equipment.clone(),
                 avatar: m.avatar,
             }).collect();
@@ -531,18 +582,28 @@ impl Plan {
         let Layout { at, yaw, heading, crew, file } = lay_out(t, &roster, rule)?;
         let place = crew.iter().position(|m| m.avatar).unwrap_or(0);
         let mates = crew.iter().enumerate().filter(|(k, _)| *k != place).map(|(_, m)| m.name.clone()).collect();
-        let kits = crew.iter().map(|m| m.weapons.iter().cloned().zip(m.magazines.iter().copied()).collect()).collect();
+        let kits = crew.iter().map(|m| m.guns()).collect();
+        let rounds = crew.iter().map(|m| m.rounds()).collect();
         let gear = crew.iter().map(|m| m.equipment.clone()).collect();
         let me = crew.get(place).filter(|m| m.avatar).map(|m| m.name.clone()).unwrap_or_default();
         let mut rest: Vec<&Member> = self.members.iter().filter(|m| m.team != team as i32 && m.team >= 0).collect();
         rest.sort_by_key(|m| (m.team, m.slot));
+        if let StartRule::Original { .. } = rule {
+            // Each team in its own order, as `team_plans` lists its men
+            let teams: std::collections::BTreeSet<i32> = rest.iter().map(|m| m.team).collect();
+            rest = teams.into_iter().flat_map(|t| {
+                let roster: Vec<&Member> = self.members.iter().filter(|m| m.team == t).collect();
+                team_order(&roster).into_iter().map(|i| roster[i]).collect::<Vec<_>>()
+            }).collect();
+        }
         let others = rest.iter().map(|m| m.name.clone()).collect();
-        let other_kits = rest.iter().map(|m| m.weapons.iter().cloned().zip(m.magazines.iter().copied()).collect()).collect();
+        let other_kits = rest.iter().map(|m| m.guns()).collect();
+        let other_rounds = rest.iter().map(|m| m.rounds()).collect();
         let other_gear = rest.iter().map(|m| m.equipment.clone()).collect();
         let looks = crew.iter().map(|m| m.look()).collect();
         let other_looks = rest.iter().map(|m| m.look()).collect();
         let teams = self.team_plans(rule);
-        Some(Start { teams, at, yaw, team, mates, me, others, place, kits, gear, other_kits, other_gear, looks, other_looks, heading, file })
+        Some(Start { teams, at, yaw, team, mates, me, others, place, kits, rounds, other_rounds, gear, other_kits, other_gear, looks, other_looks, heading, file, notes: Vec::new() })
     }
 }
 
@@ -724,6 +785,37 @@ impl<'a> Lines<'a> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_older_scene_has_the_plans_own_magazines_alone() {
+        let member = Member {
+            weapons: vec!["a.wpn".into(), "b.wpn".into()], magazines: vec![5, 4], equipment: vec![("ex_primmags.eq".into(), 3), ("ex_secmags.eq".into(), 2)], ..Default::default()
+        };
+        let man = Operative { kit: member.guns(), gear: member.equipment.clone(), ..Default::default() };
+        assert_eq!(man.kit.iter().map(|k| k.1).collect::<Vec<_>>(), [8, 6]);
+        let start = Start { teams: vec![TeamPlan { members: vec![man], ..Default::default() }], ..Default::default() }.without_pouches();
+        assert_eq!(start.teams[0].members[0].kit.iter().map(|k| k.1).collect::<Vec<_>>(), [5, 4]);
+        let huge = Member { equipment: vec![("ex_primmags.eq".into(), u32::MAX), ("ex_primmags.eq".into(), 9)], ..member };
+        assert_eq!(huge.guns()[0].1, u32::MAX);
+    }
+
+    #[test]
+    fn a_magazine_pouch_adds_its_count_to_its_own_gun() {
+        let pouches = |weapons: &[&str], equipment: &[(&str, u32)]| Member {
+            weapons: weapons.iter().map(|w| w.to_string()).collect(),
+            magazines: vec![5; weapons.len()],
+            equipment: equipment.iter().map(|&(f, n)| (f.to_string(), n)).collect(),
+            ..Member::default()
+        }.guns().into_iter().map(|g| g.1).collect::<Vec<_>>();
+        let both = ["pw_mp5.wpn", "sw_mark23.wpn"];
+        assert_eq!(pouches(&both, &[("ex_flash.eq", 3)]), [5, 5]);
+        assert_eq!(pouches(&both, &[("ex_primmags.eq", 3)]), [8, 5]);
+        assert_eq!(pouches(&both, &[("EX_SecMags.eq", 2), ("ex_frag.eq", 3)]), [5, 7]);
+        // One in each place for special equipment
+        assert_eq!(pouches(&both, &[("ex_primmags.eq", 3), ("ex_primmags.eq", 3)]), [11, 5]);
+        // No second gun, nothing to add it to
+        assert_eq!(pouches(&both[..1], &[("ex_secmags.eq", 3)]), [5]);
+    }
+
+    #[test]
     fn the_header_skips_blank_and_comment_lines_as_the_parse_does() {
         let body = "a.map\nA\nA.THT\n0\n";
         assert_eq!(header(body), Some(("a.map".into(), "A".into(), "A.THT".into())));
@@ -796,6 +888,19 @@ mod tests {
         assert!((spots[1][0] - spots[0][0] - SPACING).abs() < 1e-2 && spots[0][2] == 200.0);
     }
 
+    // Each gun's round goes with its member, in the same order as the kits
+    #[test]
+    fn each_members_rounds_go_with_his_kit() {
+        let plan = parse(&text("\n")).unwrap();
+        let rounds = vec!["9mmP(FMJ)".to_string(), "0.45(FMJ)".to_string()];
+        for rule in [StartRule::Before, StartRule::Original { seed: 1, heading: true, leader_first: true }] {
+            let start = plan.start(rule).unwrap();
+            assert_eq!(start.rounds, [rounds.clone(), rounds.clone()]);
+            assert_eq!(start.other_rounds.len(), start.other_kits.len());
+            assert!(start.teams.iter().flat_map(|t| &t.members).all(|m| m.rounds == rounds));
+        }
+    }
+
     #[test]
     fn the_team_is_filled_from_its_own_characters_and_then_the_lowest_teams_others() {
         let member = |name: &str, team: i32, slot: i32, avatar: bool| Member { name: name.to_string(), team, slot, avatar, ..Member::default() };
@@ -827,6 +932,22 @@ mod tests {
         assert_eq!(teams[1].members.len(), 1);
         assert_eq!(plan.start(StartRule::Before).unwrap().teams, teams);
         assert_eq!(teams[0].spots(|_| None).len(), 2);
+    }
+
+    // The other teams' men are listed in their own teams' order, which a team's places make by putting each man in at his
+    // place: A at 0, then B at 0 before him, C at 1 between them
+    #[test]
+    fn the_other_teams_men_are_listed_in_their_teams_order() {
+        let mut plan = parse(&text("\n")).unwrap();
+        let like = plan.members[0].clone();
+        plan.members.retain(|m| m.avatar);
+        for (name, slot) in [("A", 0), ("B", 0), ("C", 1)] {
+            plan.members.push(Member { name: name.into(), avatar: false, team: 1, slot, ..like.clone() });
+        }
+        let start = plan.start(StartRule::Original { seed: 0, heading: true, leader_first: true }).unwrap();
+        let team: Vec<String> = start.teams.iter().find(|t| t.number == 1).unwrap().members.iter().map(|m| m.name.clone()).collect();
+        assert_eq!(team, ["B", "C", "A"]);
+        assert_eq!(start.others, team, "each with his own kit");
     }
 
     #[test]
@@ -1319,15 +1440,15 @@ mod tests {
         let planner = planner::Planner::load("a_hrc", crate::mission::Difficulty::Hard, &a).unwrap();
         let milestone = planner.write_milestone(&dir.join("camp")).unwrap();
         // RETRY of A: its own milestone
-        assert_eq!(planner::Planner::pick_source(Some(&milestone), Some(a.clone())), Some(milestone.clone()));
+        assert_eq!(planner::Planner::pick_source(Some(&milestone), Some(a.clone()), None), Some(milestone.clone()));
         // CONTINUE into B: B's default plan, not A's milestone
-        assert_eq!(planner::Planner::pick_source(Some(&milestone), Some(b.clone())), Some(b.clone()));
+        assert_eq!(planner::Planner::pick_source(Some(&milestone), Some(b.clone()), None), Some(b.clone()));
         // The compare is exact, case included
         let lower = plan_for(&dir, "a_lower.pln", "a.mis");
-        assert_eq!(planner::Planner::pick_source(Some(&milestone), Some(lower.clone())), Some(lower));
+        assert_eq!(planner::Planner::pick_source(Some(&milestone), Some(lower.clone()), None), Some(lower));
         // No campaign copy: the default; a copy that is not there: the default
-        assert_eq!(planner::Planner::pick_source(None, Some(b.clone())), Some(b.clone()));
-        assert_eq!(planner::Planner::pick_source(Some(&dir.join("none.pln")), Some(b.clone())), Some(b));
+        assert_eq!(planner::Planner::pick_source(None, Some(b.clone()), None), Some(b.clone()));
+        assert_eq!(planner::Planner::pick_source(Some(&dir.join("none.pln")), Some(b.clone()), None), Some(b));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

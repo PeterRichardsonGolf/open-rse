@@ -10,6 +10,8 @@ use rogue_reborn::levels::{find_zone_spawn, find_mission_spawns, pick_index, lis
 use rogue_reborn::lighting::Lighting;
 use rogue_reborn::net::client::{Client, Status};
 use rogue_reborn::net::host::{HostedServer, STARTUP, new_key};
+use rogue_reborn::net::lan;
+use rogue_reborn::net::setup::{hunt_of, hunt_terrorists, mission_file as setup_mission_file};
 use rogue_reborn::net::link::{Conditions, Impaired, UdpLink};
 use rogue_reborn::net::proto::Setup;
 use rogue_reborn::net::record::ClientRecorder;
@@ -30,11 +32,30 @@ fn hunt_options(args: &Args, saved: impl Fn(&str) -> Option<String>, exec: &[Str
     mission::HuntOptions { safe_metres, uncapped }
 }
 
+/// The setting `hunt_teams` for a game: a test scene's own, else --hunt-teams (which a test card sets), else as the
+/// last --exec line or the saved config has it, else off
+fn hunt_teams_set(args: &Args, saved: impl Fn(&str) -> Option<String>) -> bool {
+    args.scene_hunt_teams.or(args.hunt_teams).unwrap_or_else(|| host_value("hunt_teams", &saved, &args.exec).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+}
+
 /// Sets `args` up as the recorded game began: the level, the seed, the difficulty, the hunt's
 /// terrorist count and the rest the header keeps
+/// The mission file a recording names for its terrorists. A later level's recording names none of this game's
+/// missions: its field is the walk's alone (`set_up_as_recorded`) and is never opened here
+fn recorded_mission_file(h: &recording::Header) -> Option<PathBuf> {
+    h.mission.as_ref().filter(|_| h.later.is_none()).map(PathBuf::from)
+}
+
 fn set_up_as_recorded(args: &mut Args, h: &recording::Header) {
     args.demo = h.map == "demo";
-    args.map =(!args.demo).then(|| PathBuf::from(&h.map));
+    args.map =(!args.demo && h.later.is_none()).then(|| PathBuf::from(&h.map));
+    // A later game's level: its install is the one named on the command line, its map the recorded one
+    args.later_walk = h.later.is_some();
+    let hunt = h.mission.as_deref().and_then(|m| m.strip_prefix(mission::LATER_HUNT)).filter(|_| h.later.is_some());
+    args.later_hunt = hunt.is_some();
+    // Whose insertion zone the hunt's draw went by
+    args.later_mission = hunt.map(PathBuf::from).or(args.later_mission.take());
+    args.later_map = h.later.as_ref().map(|l| l.map.clone());
     args.level = None;
     args.npcs = (h.npcs != u32::MAX).then_some(h.npcs as usize);
     args.seed = Some(h.seed);
@@ -76,11 +97,25 @@ pub struct Session {
     /// A test scene played again: whether its hunt's terrorists run their teams' drawn rules of engagement
     /// (`Args::scene_hunt_roe`)
     pub scene_hunt_roe: Option<bool>,
+    /// (`Args::scene_side_by_side`)
+    pub scene_side_by_side: bool,
+    /// (`Args::scene_hunt_in_sight`)
+    pub scene_hunt_in_sight: bool,
     /// Whether the game's hunt terrorists were made with their teams' drawn rules of engagement, kept in a scene's log
     pub spawned_hunt_roe: bool,
+    /// Whether this hunt's terrorists were started in fire teams, for the rules a recording or a scene keeps
+    pub spawned_hunt_teams: bool,
+    /// Whether they took the hidden points first (`recording::Rules::hunt_hidden`)
+    pub spawned_hunt_hidden: bool,
+    /// The difficulty the terrorists were started at
+    pub spawned_difficulty: mission::Difficulty,
     pub map_path: PathBuf,
     pub map_num: String,
-    pub level: Rc<map::Map>,
+    /// The mission's own file has gore off
+    pub gore_off: bool,
+    pub level: Rc<dyn rogue_reborn::level::Level>,
+    /// A later game's level being walked: `level` is its `LaterLevel`
+    pub later: Option<crate::later_walk::Walk>,
     pub lighting: Option<Lighting>,
     pub baked: Option<rogue_reborn::lighting::Baked>,
     // Hosting, the server we joined must name us its host, or it is someone else's
@@ -100,9 +135,18 @@ pub struct Game {
     pub me: usize,
     pub npc_actor: Vec<Option<usize>>,
     pub eye_height: f32,
-    pub crouch_eye_height: f32,
     // The player's teammates, when playing alone with any
     pub squad: Option<Squad>,
+}
+
+/// The terrorists a run goes with: those `placed`, none under `--no-terrorists`. A later game's hunt with nobody in it
+/// is refused, saying why
+fn kept_terrorists<T, U>(placed: (Vec<T>, Vec<U>), none: bool, later_hunt: bool, safe_metres: u32) -> Result<(Vec<T>, Vec<U>), String> {
+    let kept = if none { (Vec::new(), Vec::new()) } else { placed };
+    match later_hunt.then(|| rogue_reborn::rse::level::nobody_to_hunt(kept.0.len(), safe_metres)).flatten() {
+        Some(why) => Err(why),
+        None => Ok(kept),
+    }
 }
 
 /// Whether a game has the mission's rules (its hostages, conditions and extraction): playing alone in a mission with
@@ -113,6 +157,11 @@ fn starts_mission_rules(alone: bool, demo: bool, no_terrorists: bool, has_roles:
 }
 
 impl Session {
+    /// What the server says of the teams, in a game with men of the AI behind the players
+    pub fn told_of_teams(&self) -> Option<&rogue_reborn::team_view::TeamView> {
+        self.net.as_ref().and_then(|(client, _)| client.team.as_ref())
+    }
+
     // Everything before the window: the replay, the server, the seed and the level. None when
     // --list-levels or --info has said what was asked for.
     pub fn start(args: &mut Args) -> Option<(Session, CollisionWorld)> {
@@ -133,6 +182,7 @@ impl Session {
                 std::process::exit(2);
             })
         });
+        let recorded_later = recorded.as_ref().and_then(|rec| rec.header.later.clone());
         let playback = recorded.map(|rec| {
             let h = &rec.header;
             let build = option_env!("GIT_HASH").unwrap_or("unknown");
@@ -149,14 +199,12 @@ impl Session {
         if args.host {
             key = new_key();
             let port = args.port.unwrap_or(27960);
-            let mut server_args: Vec<String> = ["--teams", "--rounds", "--port", &port.to_string()].map(String::from).to_vec();
-            match (&args.map, &args.level) {
-                _ if args.demo => server_args.push("--demo".to_string()),
-                (Some(map), _) => server_args.extend(["--map".to_string(), map.display().to_string()]),
-                (None, level) => server_args.extend(["--level".to_string(), level.clone().unwrap_or_else(|| "citystreet_large".to_string())]),
-            }
+            let mut server_args: Vec<String> = ["--port", &port.to_string()].map(String::from).to_vec();
+            // Without --seed a hunt's terrorists stand elsewhere each time it is hosted
+            let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+            server_args.extend(hosted_game(args, fresh));
             let max_players = Some(args.max_players.clone().unwrap_or_else(|| "8".to_string()));
-            for (flag, value) in [("--seed", args.seed.map(|s| s.to_string())), ("--round-time", args.round_time.clone()), ("--base-pair", args.base_pair.clone()), ("--max-players", max_players)] {
+            for (flag, value) in [("--round-time", args.round_time.clone()), ("--base-pair", args.base_pair.clone()), ("--max-players", max_players)] {
                 if let Some(v) = value {
                     server_args.extend([flag.to_string(), v]);
                 }
@@ -164,20 +212,7 @@ impl Session {
             if args.no_friendly_fire {
                 server_args.push("--no-friendly-fire".to_string());
             }
-            // The host's difficulty, which the server sends every player with the game
-            let difficulty = match args.difficulty {
-                mission::Difficulty::Easy => "easy",
-                mission::Difficulty::Medium => "medium",
-                mission::Difficulty::Hard => "hard",
-            };
-            server_args.extend(["--difficulty".to_string(), difficulty.to_string()]);
-            // The host's own climb, lean walk and smoke cloud settings, read before its config is
-            // run: the server's game, and every player's copy of it, follows them
-            let config = args.config_path();
-            server_args.extend(host_additions(|name| rogue_reborn::config::saved_value(&config, name), &args.exec).into_iter().map(String::from));
-            if let Some(speed) = host_fall_speed(|name| rogue_reborn::config::saved_value(&config, name), &args.exec) {
-                server_args.extend(["--death-fall-speed".to_string(), speed.to_string()]);
-            }
+            server_args.extend(host_rules(args));
             if let Some(dir) = rogue_reborn::gamedata::root() {
                 server_args.extend(["--game-dir".to_string(), dir.display().to_string()]);
             }
@@ -187,7 +222,7 @@ impl Session {
                 Ok(server) => hosted = Some(server),
                 Err(e) => {
                     eprintln!("could not host: {e:#}");
-                    std::process::exit(1);
+                    std::process::exit(lan::EXIT_NO_SERVER);
                 }
             }
             args.connect = Some(format!("127.0.0.1:{port}"));
@@ -211,9 +246,15 @@ impl Session {
             let to_server = link.inner_mut().addr_of(server);
             let token = (std::process::id() ^ 0x5bd1e995).wrapping_mul(2654435761);
             let mut client = Client::new(to_server, token, option_env!("GIT_HASH").unwrap_or("unknown"));
+            if crate::split::window().is_some() {
+                client.set_couch();
+            }
             client.ask_side(args.side);
             client.set_key(key);
             client.set_name(args.name.as_deref().unwrap_or(""));
+            if let Some(party) = args.party {
+                client.come_with(rogue_reborn::net::proto::PartyPlace { party, place: args.place });
+            }
             if args.record.is_some() {
                 client.start_tape();
                 net_recorder = Some(ClientRecorder::new(option_env!("GIT_HASH").unwrap_or("unknown"), token));
@@ -231,18 +272,26 @@ impl Session {
                 match &client.status {
                     Status::Refused(why) => {
                         eprintln!("the server refused us: {why}");
+                        leave_why(why);
                         drop(hosted.take());
-                        std::process::exit(1);
+                        std::process::exit(lan::refused_exit(why));
                     }
                     _ if now > 10.0 => {
                         eprintln!("no answer from {address}");
                         drop(hosted.take());
-                        std::process::exit(1);
+                        std::process::exit(lan::EXIT_NO_ANSWER);
                     }
                     _ => {}
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
+            // Each machine places the people from its own files, so the mods must be the host's
+            if let Some(why) = lan::mods_differ(&client.mods, &rogue_reborn::gamedata::network_mods()) {
+                eprintln!("cannot join: {why}");
+                leave_why(&why);
+                drop(hosted.take());
+                std::process::exit(lan::EXIT_OTHER_MODS);
+            }
             println!("joined {address} as player {}: {}, {} characters", client.slot(), setup.map, setup.npcs.len());
             args.demo = setup.map == "demo";
             args.map = (!args.demo).then(|| PathBuf::from(&setup.map));
@@ -286,9 +335,21 @@ impl Session {
             }),
             (None, None) => PathBuf::from("data/map/m00/citystreet_large.map"),
         };
+        // A walk on a later game's level reads that level in place of a MAP of the game played
+        let later = args.later_walk.then(|| {
+            crate::later_walk::Walk::load(args, recorded_later.as_ref()).unwrap_or_else(|e| {
+                eprintln!("{e:#}");
+                rogue_reborn::crashlog::note(&format!("{e:#}"));
+                std::process::exit(2);
+            })
+        });
+        let map_buf = later.as_ref().map_or(map_buf, |w| w.map_path.clone());
         let map_path = map_buf.as_path();
         let map_num = extract_map_num(map_path).unwrap_or_else(|| String::from("m00"));
-        let level = Rc::new(if args.demo { demo::map() } else { map::read(map_path).expect("Failed to load map") });
+        let level: Rc<dyn rogue_reborn::level::Level> = match &later {
+            Some(walk) => walk.level.clone(),
+            None => Rc::new(if args.demo { demo::map() } else { map::read(map_path).unwrap_or_else(|e| no_map(map_path, &e)) }),
+        };
         // The loading screen's logo turns between the load's steps
         crate::loading_gl::tick();
         // What bullets, grenades and eyes go through comes from the texture properties: a level
@@ -300,8 +361,11 @@ impl Session {
         // The level's lights (its .dmp file) and the light baked into every corner of it. The
         // built-in room has none, and --flat-light leaves them out.
         let gamma = args.gamma_to_use();
-        let lighting = (!args.flat_light && !args.demo).then(|| {
-            let file = map_path.with_extension("dmp");
+        let (filtering, mip_skip) = args.texture_options();
+        rogue_reborn::texture_options::set(filtering, mip_skip);
+        // A later level's light is in its own pictures (its darkmaps)
+        let lighting = (!args.flat_light && !args.demo && later.is_none()).then(|| {
+            let file = level.source().map.with_extension("dmp");
             rogue_reborn::lighting::Lighting::new(if rogue_reborn::gamedata::resolve(&file).is_some() {
                 dmp::read(&file).unwrap_or_else(|e| {
                     eprintln!("{e:#}");
@@ -323,18 +387,18 @@ impl Session {
 
         crate::loading_gl::tick();
         // Collision world built from the render triangles (MAP space)
-        let world = CollisionWorld::from_map(&level, Params::default());
+        let world = CollisionWorld::from_level(level.as_ref(), Params::default());
         crate::loading_gl::tick();
         if args.info {
             println!("rooms={} objects={} portals={} planning_levels={} collision_triangles={}",
-                level.rooms.rooms.len(), level.geometries.objects.len(),
-                level.portals.portals.len(), level.planning_levels.levels.len(),
+                level.rooms().rooms.len(), level.drawn().objects.len(),
+                level.portals().len(), level.planning_levels().levels.len(),
                 world.triangle_count());
             return None;
         }
 
         Some((Session {
-            net_recorder, joined, net, net_clock, host_checked: hosted.is_none(), round_seen: 0, scene_log: None, scene_replay: None, hosted, playback, recorder: None, seed, rules_off: args.rules_off.clone(), scene_hunt_roe: args.scene_hunt_roe, spawned_hunt_roe: false, map_path: map_buf, map_num, level, lighting, baked,
+            net_recorder, joined, net, net_clock, host_checked: hosted.is_none(), round_seen: 0, scene_log: None, scene_replay: None, hosted, playback, recorder: None, seed, rules_off: args.rules_off.clone(), scene_hunt_roe: args.scene_hunt_roe, scene_side_by_side: args.scene_side_by_side, scene_hunt_in_sight: args.scene_hunt_in_sight, gore_off: false, spawned_hunt_roe: false, spawned_hunt_teams: false, spawned_hunt_hidden: false, spawned_difficulty: args.difficulty, map_path: map_buf, map_num, level, later, lighting, baked,
         }, world))
     }
 
@@ -348,6 +412,11 @@ impl Session {
         // floor or a walking grid is made
         let mut world = world;
         world.set_original_slopes(self.original_slopes());
+        // Eyes as well, which the start's camera is put at
+        world.set_eye_heights(match self.playback.as_ref() {
+            Some(p) => p.header().rules.eye_heights,
+            None => recording::live_eye_heights(&self.rules_off),
+        });
         let map_path = self.map_path.as_path();
         // Camera setup: start at mission-provided location
         let mut camera = Camera::new();
@@ -357,18 +426,27 @@ impl Session {
         camera.position = [33924.6_f32, 33307.0_f32, -30028.3_f32];   // CSL
         // Spawn priority: --pos, --spawn-zone, a random mission spawn point, then
         // the fallback position above
-        let mission_spawns = if args.demo { demo::spawns(args.npcs.unwrap_or(demo::MAX_NPCS)) } else { find_mission_spawns(map_path) };
+        // A later level has none of this game's missions, whatever its name
+        let mission_spawns = if args.demo { demo::spawns(args.npcs.unwrap_or(demo::MAX_NPCS)) } else if self.later.is_some() { Vec::new() } else { find_mission_spawns(map_path) };
         let mut own_spawn = None;
         // Playing a mission alone, the player and their team start where its plan inserts them,
         // unless a point was asked for
-        let alone = self.joined.is_none() && self.playback.is_none() && !args.demo;
+        let alone = self.joined.is_none() && self.playback.is_none() && !args.demo && self.later.is_none();
         // The plan's start is read whenever the player is alone: its kits apply wherever they start
-        let plan_start = alone.then(|| self.plan_start(args)).flatten();
+        let plan_start = alone.then(|| self.plan_start(args)).flatten().map(|s| if args.scene_no_pouches { s.without_pouches() } else { s });
         let level = self.level.clone();
         let room_of = |p: [f32; 3]| sim::room_with_floor(&level, &world, p);
         let insertion = Self::insertion_of(args, &world, room_of, plan_start.clone());
         let spawn = if args.pos.is_some() {
             None
+        } else if let Some(walk) = &self.later {
+            let spot = walk.start.as_ref().and_then(|zone| rogue_reborn::rse::level::stand_in(&world, zone));
+            // Another map's place is no start on this one (a replay's is the one it records)
+            if spot.is_none() && self.playback.is_none() {
+                eprintln!("There is no floor in this mission's insertion zone.");
+                std::process::exit(2);
+            }
+            spot
         } else if let Some(zone) = args.spawn_zone.as_deref() {
             find_zone_spawn(map_path, zone, &world).inspect(|s| println!("spawning in zone {zone} at {s:?}"))
         } else if let Some(start) = &insertion {
@@ -410,12 +488,12 @@ impl Session {
         // The mission whose terrorists stand in the level: the one a recording or the server names,
         // or else the level's own at the difficulty asked for
         let mission_file: Option<PathBuf> = match (&self.playback, &self.joined) {
-            (Some(p), _) => p.header().mission.as_ref().map(PathBuf::from),
-            (_, Some(s)) => s.mission.as_ref().map(PathBuf::from),
+            (Some(p), _) => recorded_mission_file(p.header()),
+            (_, Some(s)) => setup_mission_file(s),
             _ => match &args.mission {
                 Some(name) => mission::named(name, args.difficulty),
                 None => mission::find(map_path, args.difficulty),
-            }.filter(|_| !args.demo),
+            }.filter(|_| !args.demo && self.later.is_none()),
         };
         // Our hunt settings: a server's game has none of them (its Setup does not carry them)
         let hunt = if self.joined.is_some() {
@@ -428,6 +506,7 @@ impl Session {
         // the mission's file and the view as it starts, which a replay has too)
         // (as the game's start rule lays them out: a replay's as it was recorded)
         let start_rule = self.start_rule();
+        self.gore_off = mission_file.as_deref().is_some_and(mission::gore_disabled);
         let team_start = |mission_file: &Path| -> Vec<[f32; 3]> {
             let eye = args.pos.unwrap_or(camera.position);
             let mut at = vec![[eye[0], eye[1] - world.params().eye_height, -eye[2]]];
@@ -439,12 +518,58 @@ impl Session {
         // Whether a hunt's terrorists run their teams' drawn rules of engagement, decided before any is made, and kept for
         // a scene's log
         self.spawned_hunt_roe = self.hunt_roe();
+        // A Terrorist Hunt on a later game's level, which has no mission file: its terrorists are the game's roster
+        let later_hunt = self.later.as_ref().filter(|_| args.later_hunt);
         let (npcs, npc_actor) = match (&self.joined, &mut characters, args.no_models, &mission_file) {
+            (None, Some(c), false, None) if later_hunt.is_some() => {
+                let walk = later_hunt.expect("checked by the guard");
+                let roster = mission::borrowed_roster(&rogue_reborn::gamedata::list("data/mission"));
+                if let Some(why) = rogue_reborn::rse::level::hunt_refusal_of(&walk.map_path, &walk.install.join(&walk.mission), roster.is_empty()) {
+                    eprintln!("{why}");
+                    std::process::exit(2);
+                }
+                self.spawned_difficulty = args.difficulty;
+                let set_teams = hunt_teams_set(&args, |name| rogue_reborn::config::saved_value(&args.config_path(), name));
+                let starts = self.terrorist_starts(args.difficulty, hunt, args.terrorists, self.spawned_hunt_roe, set_teams);
+                self.spawned_hunt_teams = starts.hunt_teams;
+                self.spawned_hunt_hidden = starts.hunt_hidden;
+                let zone = walk.start.as_ref();
+                let team_start = || {
+                    let eye = args.pos.unwrap_or(camera.position);
+                    vec![[eye[0], eye[1] - world.params().eye_height, -eye[2]]]
+                };
+                let (npcs, placed_roles) = sim::characters::start_later_hunt(roster, self.level.as_ref(), zone, self.seed, &starts, team_start, &world, c);
+                roles = placed_roles;
+                let source = rogue_reborn::level::Level::source(&walk.level);
+                println!("terrorist hunt in {} on {}: {} terrorists", source.game, source.map.display(), npcs.len());
+                let n = npcs.len();
+                (npcs, vec![None; n])
+            }
+            // A hunt played together, placed as its server places it
+            (Some(s), Some(c), false, Some(path)) if s.mission.as_deref().and_then(hunt_of).is_some() => {
+                let count = s.mission.as_deref().and_then(hunt_of).map_or(0, |(count, _)| count);
+                self.spawned_difficulty = s.difficulty;
+                match hunt_terrorists(path, self.level.as_ref(), &world, c, self.seed, s.difficulty, count) {
+                    Ok(npcs) => {
+                        let n = npcs.len();
+                        (npcs, vec![None; n])
+                    }
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             (_, Some(c), false, Some(path)) => {
                 // At the difficulty the server set the game up with, or our own
                 let difficulty = self.joined.as_ref().map_or(args.difficulty, |s| s.difficulty);
-                let starts = self.terrorist_starts(difficulty, hunt, args.terrorists, self.spawned_hunt_roe);
-                match sim::characters::start_terrorists(path, map_path, self.level.portals.portals.len(), self.seed, &starts, || team_start(path), &world, c) {
+                self.spawned_difficulty = difficulty;
+                let set_teams = hunt_teams_set(&args, |name| rogue_reborn::config::saved_value(&args.config_path(), name));
+                let starts = self.terrorist_starts(difficulty, hunt, args.terrorists, self.spawned_hunt_roe, set_teams);
+                // Said of a hunt alone: no other mission's terrorists start otherwise
+                self.spawned_hunt_teams = starts.hunt_teams && mission::kind_of(path).random_terrorists();
+                self.spawned_hunt_hidden = starts.hunt_hidden && self.spawned_hunt_teams;
+                match sim::characters::start_terrorists(path, self.level.as_ref(), self.seed, &starts, || team_start(path), &world, c) {
                     Ok((npcs, placed_roles)) => {
                         roles = placed_roles;
                         println!("{} terrorists from {}", npcs.len(), path.display());
@@ -476,16 +601,27 @@ impl Session {
             }),
             _ => (Vec::new(), Vec::new()),
         };
-        let (npcs, npc_actor) = if args.no_terrorists { (Vec::new(), Vec::new()) } else { (npcs, npc_actor) };
+        let (npcs, npc_actor) = match kept_terrorists((npcs, npc_actor), args.no_terrorists, later_hunt.is_some(), hunt.safe_metres) {
+            Ok(kept) => kept,
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::exit(2);
+            }
+        };
         assets.load_held(&characters);
         if let Some(p) = args.pos { camera.position = p; }
         if let Some(s) = &insertion { camera.yaw = s.yaw; }
+        // In a game with seats he starts facing the way his place says
+        if let (Some((client, _)), Some(s)) = (&self.net, &self.joined)
+            && let Some(seat) = s.seats.get(client.slot())
+        {
+            camera.yaw = seat.yaw;
+        }
         if let Some(y) = args.yaw { camera.yaw = y; }
         if let Some(p) = args.pitch { camera.pitch = p.clamp(-89.0, 89.0); }
 
         // The game: the player stands on the floor below the camera
         let eye_height = world.params().eye_height;
-        let crouch_eye_height = world.params().crouch_eye_height;
         let (mag_size, reserve) = match (&self.playback, &self.joined) {
             (Some(p), _) => (p.header().magazine, p.header().reserve),
             (_, Some(s)) => (s.magazine, s.reserve),
@@ -502,7 +638,8 @@ impl Session {
         let grenades = self.playback.as_ref().map(|p| p.header().grenades).or(self.joined.as_ref().map(|s| s.grenades)).or(args.grenades).unwrap_or(3);
         self.recorder = args.record.as_ref().filter(|_| self.net.is_none()).map(|_| Recorder::new(recording::Header {
             build: option_env!("GIT_HASH").unwrap_or("unknown").to_string(),
-            map: if args.demo { "demo".to_string() } else { map_path.display().to_string() },
+            map: match &self.later { Some(_) => String::new(), None if args.demo => "demo".to_string(), None => map_path.display().to_string() },
+            later: self.later.as_ref().map(|w| rogue_reborn::level::Level::source(&w.level).clone()),
             npcs: args.npcs.map_or(u32::MAX, |n| n.min(u32::MAX as usize - 1) as u32),
             // Recording a version 5 replay again keeps its placement rule
             cap_counts_player: self.playback.as_ref().is_some_and(|p| p.header().cap_counts_player),
@@ -522,7 +659,10 @@ impl Session {
             no_models: args.no_models,
             model_yaw: args.model_yaw,
             actor: args.actor.clone(),
-            mission: mission_file.as_ref().map(|p| p.display().to_string()),
+            mission: match &mission_file {
+                Some(p) => Some(p.display().to_string()),
+                None => self.later.as_ref().filter(|_| args.later_hunt).map(|walk| format!("{}{}", mission::LATER_HUNT, walk.mission.display())),
+            },
             god: args.god,
             difficulty: args.difficulty,
             // The settings as the game begins, kept on its first frame (`Rules::for_frame`)
@@ -558,11 +698,18 @@ impl Session {
         sim.players[me].own = true;
         // How far the mission lets anyone see, as `build_sim` sets it
         sim.sight = mission_file.as_deref().map_or_else(|| mission::Setting::default().sight, mission::max_los);
+        // What the elite team's far sight goes by besides
+        sim.difficulty = self.spawned_difficulty;
+        (sim.far_clip, sim.fog_half) = mission_file.as_deref().map_or((f32::INFINITY, f32::INFINITY), mission::sight_limits);
+        sim.surveillance = mission_file.as_deref().is_some_and(mission::surveillance);
+        if !args.demo && !args.flat_light && rogue_reborn::elite_night::night_sky(mission::sky(map_path).as_deref()) {
+            sim.lights = Some(std::rc::Rc::new(rogue_reborn::lighting::of_level(map_path, args.gamma_to_use())));
+        }
         // The level's surface file, as `build_sim` reads it (a replay starts here too)
         if !args.demo {
             sim.load_surfaces(map_path);
             // And its ladder strips, which a game with the ladder rule on climbs
-            sim.load_ladder_walls(map_path);
+            sim.load_ladder_walls();
         }
         if let Some(open) = args.doors_open {
             sim.set_doors_open(open);
@@ -584,6 +731,11 @@ impl Session {
                     let n = &sim.npcs[h.npc];
                     println!("hostage {} at ({:.0}, {:.0}, {:.0})", n.name, n.pos[0], n.floor, n.pos[2]);
                 }
+            } else if self.later.is_some() && args.later_hunt {
+                // A later level's hunt is won by its rule alone: every terrorist down
+                let conditions = rogue_reborn::objectives::VicCond::parse(rogue_reborn::objectives::KILL_ALL);
+                println!("mission rules: {:?}, {} conditions", mission::Kind::TerroristHunt, conditions.conds.len());
+                sim.start_rules(sim::rules::MissionRules::new(mission::Kind::TerroristHunt, conditions, roles, None));
             }
         }
         // Spike (mission rules): playing alone in a mission with terrorists, death ends the mission
@@ -606,12 +758,16 @@ impl Session {
         // knows only the one gun)
         let planned_kits = plan_start.as_ref().filter(|_| args.record.is_none() && self.net.is_none());
         deal_player(&mut sim, Some(&mut assets), me, planned_kits, scripted('L').then_some(ammo));
+        if let Some(s) = &self.joined {
+            rogue_reborn::net::seats::dress(&mut sim, &s.seats, Some(&mut assets));
+        }
         // The mission's objective objects, for the kits to work on
         if let Some(path) = mission_file.as_deref().filter(|_| self.joined.is_none() && self.playback.is_none()) {
             sim.gadgets.objects = rogue_reborn::gadget::read_objects(path);
             sim.gadgets.quiet_rooms = rogue_reborn::mission::quiet_rooms(path);
         }
-        Self::apply_initial_rules(&mut sim, self.playback.as_ref(), self.joined.as_ref(), mission_file.as_deref());
+        sim.cold_rooms = mission_file.as_deref().map(rogue_reborn::mission::cold_rooms).unwrap_or_default();
+        Self::apply_initial_rules(&mut sim, self.playback.as_ref(), self.joined.as_ref(), mission_file.as_deref(), &self.rules_off);
         // A recording plays back only with the data it was played with
         if let Some(Err(e)) = self.playback.as_ref().map(|pb| pb.check_data(&sim)) {
             eprintln!("{e:#}");
@@ -622,8 +778,20 @@ impl Session {
             sim.mark_start();
         }
         let mut squad = self.enlist_team(args, &mut sim, me, &mission_spawns, insertion.as_ref());
+        // The operatives the campaign's roster has tired, by the save of the mission this game was started for
+        let alone = self.net.is_none() && self.joined.is_none() && self.playback.is_none();
+        if let (true, Some(start), Some(user)) = (alone, args.from_shell.as_deref(), rogue_reborn::gamedata::our_sets_root()) {
+            sim.tired_men = rogue_reborn::campaign_save::tired_at_start(&rogue_reborn::gamedata::root_or_here(), &user, start);
+        }
         deal_team(&mut sim, Some(&mut assets), me, &mut squad, plan_start.as_ref().filter(|_| self.net.is_none()), planned_kits, insertion.is_some());
-        Game { camera, assets, sim, me, npc_actor, eye_height, crouch_eye_height, squad }
+        // A recording keeps whether its man started tired, and a replay has him so
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.set_tired(sim.players[me].fatigued);
+        }
+        if let Some(pb) = &self.playback {
+            sim.players[me].fatigued = pb.header().rules.tired;
+        }
+        Game { camera, assets, sim, me, npc_actor, eye_height, squad }
     }
 
 /// Applies a joined server's setup rules to the client's local sim.
@@ -632,11 +800,23 @@ fn apply_joined_setup(sim: &mut sim::Sim, s: &Setup) {
 }
 
 /// Applies the initial version-gated rules to `sim` for playback, joined multiplayer, or solo play.
-fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: Option<&Setup>, mission_file: Option<&Path>) {
+fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: Option<&Setup>, mission_file: Option<&Path>, rules_off: &[String]) {
     // Joined multiplayer clients already received the host's rules in `apply_joined_setup`
     if joined.is_some() {
         return;
     }
+    // The mission's plates and placed sounds, for a game and a replay alike: the rules say whether they are there
+    if let Some(path) = mission_file {
+        let layout = mission::layout(path);
+        sim.set_map_marks(&layout);
+        sim.set_mission_plates(layout.plates);
+        sim.set_mission_sounds(layout.emitters);
+    }
+    // Set before the mission's door states: a locked one takes its linked leaves
+    sim.double_doors = match playback {
+        Some(pb) => pb.header().rules.double_doors,
+        None => rogue_reborn::recording::live_double_doors(rules_off),
+    };
     // Initial door states (map locks + DoorStates block): on for live games and version >= 70 playbacks
     let locked_doors = match playback {
         Some(pb) => pb.header().rules.locked_doors,
@@ -701,23 +881,225 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
         Some(pb) => pb.header().rules.auto_doors,
         None => rogue_reborn::recording::live_auto_doors(),
     };
+    sim.set_vehicle_rule(match playback {
+        Some(pb) => pb.header().rules.vehicles,
+        None => rogue_reborn::recording::live_vehicles(&[]),
+    });
+    sim.set_vehicle_damage_rule(match playback {
+        Some(pb) => pb.header().rules.vehicle_damage,
+        None => rogue_reborn::recording::live_vehicle_damage(&[]),
+    });
+    sim.climb_first = match playback {
+        Some(pb) => pb.header().rules.climb_first,
+        None => rogue_reborn::recording::live_climb_first(&[]),
+    };
+    sim.charge_rules = match playback {
+        Some(pb) => pb.header().rules.charge_rules,
+        None => rogue_reborn::recording::live_charge_rules(&[]),
+    };
+    sim.follow_floor = match playback {
+        Some(pb) => pb.header().rules.follow_floor,
+        None => rogue_reborn::recording::live_follow_floor(&[]),
+    };
+    sim.objects_break = match playback {
+        Some(pb) => pb.header().rules.objects_break,
+        None => rogue_reborn::recording::live_objects_break(&[]),
+    };
+    sim.objects_fall = match playback {
+        Some(pb) => pb.header().rules.objects_fall,
+        None => rogue_reborn::recording::live_objects_fall(&[]),
+    };
+    sim.hostage_fright = match playback {
+        Some(pb) => pb.header().rules.hostage_fright,
+        None => rogue_reborn::recording::live_hostage_fright(&[]),
+    };
+    sim.bullet_stun = match playback {
+        Some(pb) => pb.header().rules.bullet_stun,
+        None => rogue_reborn::recording::live_bullet_stun(&[]),
+    };
+    sim.hostage_backs_out = match playback {
+        Some(pb) => pb.header().rules.hostage_backs_out,
+        None => rogue_reborn::recording::live_hostage_backs_out(&[]),
+    };
+    sim.climb_front = match playback {
+        Some(pb) => pb.header().rules.climb_front,
+        None => rogue_reborn::recording::live_climb_front(&[]),
+    };
+    sim.hostage_surrender = match playback {
+        Some(pb) => pb.header().rules.hostage_surrender,
+        None => rogue_reborn::recording::live_hostage_surrender(&[]),
+    };
+    sim.hostage_returns = match playback {
+        Some(pb) => pb.header().rules.hostage_returns,
+        None => rogue_reborn::recording::live_hostage_returns(&[]),
+    };
+    sim.team_pace = match playback {
+        Some(pb) => pb.header().rules.team_pace,
+        None => rogue_reborn::recording::live_team_pace(&[]),
+    };
+    sim.ladder_motions = match playback {
+        Some(pb) => pb.header().rules.ladder_motions,
+        None => rogue_reborn::recording::live_ladder_motions(&[]),
+    };
+    sim.motion_clock = match playback {
+        Some(pb) => pb.header().rules.motion_clock,
+        None => rogue_reborn::recording::live_motion_clock(&[]),
+    };
+    sim.shared_targets = match playback {
+        Some(pb) => pb.header().rules.shared_targets,
+        None => rogue_reborn::recording::live_shared_targets(&[]),
+    };
+    // With no file to play, the frame's rules set it: it goes by the elite team
+    sim.shown_parts = playback.is_some_and(|pb| pb.header().rules.shown_parts);
+    sim.held_auto = match playback {
+        Some(pb) => pb.header().rules.held_auto,
+        None => rogue_reborn::recording::live_held_auto(&[]),
+    };
+    sim.fight_on_the_move = match playback {
+        Some(pb) => pb.header().rules.fight_on_the_move,
+        None => rogue_reborn::recording::live_fight_on_the_move(&[]),
+    };
+    sim.squeeze_out = match playback {
+        Some(pb) => pb.header().rules.squeeze_out,
+        None => rogue_reborn::recording::live_squeeze_out(&[]),
+    };
+    sim.terrorist_crossfire = match playback {
+        Some(pb) => pb.header().rules.terrorist_crossfire,
+        None => rogue_reborn::recording::live_terrorist_crossfire(&[]),
+    };
+    sim.viewer_ray = match playback {
+        Some(pb) => pb.header().rules.viewer_ray,
+        None => rogue_reborn::recording::live_viewer_ray(&[]),
+    };
+    sim.team_follow = match playback {
+        Some(pb) => pb.header().rules.team_follow,
+        None => rogue_reborn::recording::live_team_follow(&[]),
+    };
+    sim.terrorist_posts = match playback {
+        Some(pb) => pb.header().rules.terrorist_posts,
+        None => rogue_reborn::recording::live_terrorist_posts(&[]),
+    };
+    sim.real_frags = match playback {
+        Some(pb) => pb.header().rules.real_frags,
+        None => rogue_reborn::recording::live_real_frags(&[]),
+    };
+    sim.frag_doors = match playback {
+        Some(pb) => pb.header().rules.frag_doors,
+        None => rogue_reborn::recording::live_frag_doors(&[]),
+    };
+    sim.frag_fragments = match playback {
+        Some(pb) => pb.header().rules.frag_fragments,
+        None => rogue_reborn::recording::live_frag_fragments(&[]),
+    };
+    sim.quiet_rifles = match playback {
+        Some(pb) => pb.header().rules.quiet_rifles,
+        None => rogue_reborn::recording::live_quiet_rifles(&[]),
+    };
+    sim.spread_by_gait = match playback {
+        Some(pb) => pb.header().rules.spread_by_gait,
+        None => rogue_reborn::recording::live_spread_by_gait(&[]),
+    };
+    sim.idle_life = match playback {
+        Some(pb) => pb.header().rules.idle_life,
+        None => rogue_reborn::recording::live_idle_life(&[]),
+    };
+    sim.falls_hurt = match playback {
+        Some(pb) => pb.header().rules.falls_hurt,
+        None => rogue_reborn::recording::live_falls_hurt(&[]),
+    };
+    sim.bloom_by_speed = match playback {
+        Some(pb) => pb.header().rules.bloom_by_speed,
+        None => rogue_reborn::recording::live_bloom_by_speed(&[]),
+    };
+    sim.bloom_on_sprint = match playback {
+        Some(pb) => pb.header().rules.bloom_on_sprint,
+        None => rogue_reborn::recording::live_bloom_on_sprint(&[]),
+    };
+    sim.round_rooms = match playback {
+        Some(pb) => pb.header().rules.round_rooms,
+        None => rogue_reborn::recording::live_round_rooms(&[]),
+    };
+    sim.small_sounds = match playback {
+        Some(pb) => pb.header().rules.small_sounds,
+        None => rogue_reborn::recording::live_small_sounds(&[]),
+    };
+    sim.timed_goals = match playback {
+        Some(pb) => pb.header().rules.timed_goals,
+        None => rogue_reborn::recording::live_timed_goals(&[]),
+    };
+    sim.mission_verdicts = match playback {
+        Some(pb) => pb.header().rules.mission_verdicts,
+        None => rogue_reborn::recording::live_mission_verdicts(&[]),
+    };
+    sim.stock_ai_rest = match playback {
+        Some(pb) => pb.header().rules.stock_ai_rest,
+        None => rogue_reborn::recording::live_stock_ai_rest(&[]),
+    };
+    sim.stock_ai_leftovers = match playback {
+        Some(pb) => pb.header().rules.stock_ai_leftovers,
+        None => rogue_reborn::recording::live_stock_ai_leftovers(&[]),
+    };
+    sim.set_map_objects(match playback {
+        Some(pb) => pb.header().rules.map_objects,
+        None => rogue_reborn::recording::live_map_objects(&[]),
+    });
+    sim.load_pace = match playback {
+        Some(pb) => pb.header().rules.load_pace,
+        None => rogue_reborn::recording::live_load_pace(&[]),
+    };
+    sim.file_starts = match playback {
+        Some(pb) => pb.header().rules.file_starts,
+        None => rogue_reborn::recording::live_file_starts(&[]),
+    };
+    sim.chosen_ammo = match playback {
+        Some(pb) => pb.header().rules.chosen_ammo,
+        None => rogue_reborn::recording::live_chosen_ammo(&[]),
+    };
+    if let Some(path) = mission_file {
+        sim.load_vehicles(path);
+    }
 }
 
 // The plan's start for a mission played alone (`None` when it has no plan)
     fn plan_start(&self, args: &Args) -> Option<rogue_reborn::plan::Start> {
+        // A later game's level has no mission of the game played, and so no plan
+        if self.later.is_some() {
+            return None;
+        }
         let rule = self.start_rule();
-        if let Some(path) = &args.plan {
-            return mission::insertion_from(path, rule);
+        // Watched from the start, a mission whose shipped plan the AI does not win has orders of our own (`plan::watch`)
+        if args.observe {
+            let file = match &args.mission {
+                Some(name) => mission::named(name, args.difficulty),
+                None => mission::find(self.map_path.as_path(), args.difficulty),
+            };
+            if let Some(file) = file {
+                return rogue_reborn::plan::watch::start(&file, args.plan.as_deref(), None, rule);
+            }
         }
-        match &args.mission {
-            Some(name) => mission::named(name, args.difficulty).and_then(|m| mission::insertion_of(&m, rule)),
-            None => mission::insertion(self.map_path.as_path(), args.difficulty, rule),
-        }
+        let path = match &args.plan {
+            Some(path) => path.clone(),
+            None => {
+                let file = match &args.mission {
+                    Some(name) => mission::named(name, args.difficulty),
+                    None => mission::find(self.map_path.as_path(), args.difficulty),
+                };
+                mission::default_plan(&file?)?
+            }
+        };
+        // The plan's orders file is laid in here and not in `mission`, which the mesh code takes in
+        mission::insertion_from(&path, rule).map(|mut start| {
+            rogue_reborn::plan::holds::apply(&mut start, &path);
+            start
+        })
     }
 
     /// Whether floors and walls are sorted by the original's slope rule: by the rules of its first
-    /// frame (`recording::Rules::original_slopes`) in a replay, off in a server's game, else on
+    /// frame (`recording::Rules::original_slopes`) in a replay, off in a server's game but a hunt, else on
     fn original_slopes(&self) -> bool {
+        if let Some(setup) = &self.joined {
+            return rogue_reborn::net::setup::slopes_as_alone(setup);
+        }
         original_slopes_of(self.playback.as_ref().map(|p| p.header()), self.net.is_some() || self.joined.is_some())
     }
 
@@ -740,8 +1122,12 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
     /// by the rules of its first frame in a replay, the live rules otherwise, all off in a server's
     /// game; with our hunt settings `hunt`, the count `asked` for, and the hunt's rules of
     /// engagement as `hunt_roe` (`Session::hunt_roe`, decided before any terrorist is made)
-    fn terrorist_starts(&self, difficulty: mission::Difficulty, hunt: mission::HuntOptions, asked: Option<usize>, hunt_roe: bool) -> sim::characters::TerroristStarts {
-        terrorist_starts_of(self.playback.as_ref().map(|p| p.header()), self.net.is_some() || self.joined.is_some(), &self.rules_off, difficulty, hunt, asked, hunt_roe)
+    fn terrorist_starts(&self, difficulty: mission::Difficulty, hunt: mission::HuntOptions, asked: Option<usize>, hunt_roe: bool, set_teams: bool) -> sim::characters::TerroristStarts {
+        let mut starts = terrorist_starts_of(self.playback.as_ref().map(|p| p.header()), self.net.is_some() || self.joined.is_some(), &self.rules_off, difficulty, hunt, asked, hunt_roe, set_teams);
+        // A test scene made before the start in file is played again side by side
+        starts.file_starts &= !self.scene_side_by_side;
+        starts.hunt_hidden &= !self.scene_hunt_in_sight;
+        starts
     }
 
     // Where the plan inserts the player: its start, unless a point was asked for or it has no floor.
@@ -766,7 +1152,7 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
         debug_assert!(self.net.is_none(), "a scene is restarted when playing alone");
         let spawns = if args.demo { demo::spawns(args.npcs.unwrap_or(demo::MAX_NPCS)) } else { find_mission_spawns(self.map_path.as_path()) };
         let alone = self.joined.is_none() && self.playback.is_none() && !args.demo;
-        let plan_start = alone.then(|| self.plan_start(args)).flatten();
+        let plan_start = alone.then(|| self.plan_start(args)).flatten().map(|s| if args.scene_no_pouches { s.without_pouches() } else { s });
         let insertion = Self::insertion_of(args, &sim.world, |p| sim.room_with_floor(p), plan_start.clone());
         let planned_kits = plan_start.as_ref().filter(|_| args.record.is_none());
         let scripted = |key| args.walk.is_some() && args.hold.as_deref().is_some_and(|h| h.to_ascii_uppercase().contains(key));
@@ -789,8 +1175,10 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
         // members only; `--team` asks for today's single team, filled to its size from the others
         let teams = start.filter(|s| args.team.is_none() && s.several_teams());
         let planned = start.map(|s| if teams.is_some() { s.mates.len() } else { s.crew_now().len() });
-        let wanted = args.team.unwrap_or(planned.unwrap_or(if mission { 3 } else { 0 })).min(MAX_TEAM);
-        if wanted == 0 {
+        let wanted = args.team.unwrap_or(planned.unwrap_or(if mission || self.later.is_some() { 3 } else { 0 })).min(MAX_TEAM);
+        // (a man alone whose team has orders is a team of one, which runs them when he is watched)
+        let own_plan = args.team.is_none() && start.and_then(|s| s.own_team()).is_some_and(|t| !t.orders.is_empty());
+        if wanted == 0 && !own_plan {
             return None;
         }
         if self.net.is_some() || self.playback.is_some() || args.record.is_some() {
@@ -807,7 +1195,7 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
         // The team's grid crosses the ladders the game has, so they are chosen before it is built, as
         // the rules of a live game say (the card's `rules_off` too); `rrlab --tactical-bake` does the same
         if !args.demo {
-            sim.use_live_ladders(&self.map_path, &self.rules_off);
+            sim.use_live_ladders(&self.rules_off);
             // And the floors it stands on, which the grid walks too
             sim.set_stair_floor_fix(recording::live_stair_floor_fix(&self.rules_off));
         }
@@ -820,7 +1208,11 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
         let mut squad = Squad::new(Some(Navigation::for_squad_alone(sim, &map, feet, teams)));
         match start {
             Some(start) => {
-                place_plan(&mut squad, sim, me, start, wanted, teams.is_some());
+                for note in &start.notes {
+                    println!("plan: {note}");
+                }
+                place_plan(&mut squad, sim, me, start, wanted, teams.is_some(), own_plan);
+                squad.team.waits.notes = start.notes.clone();
             }
             None => {
                 let slots = squad.enlist(sim, me, spawns, wanted);
@@ -916,10 +1308,50 @@ fn resume_args(words: Vec<std::ffi::OsString>, at: &str) -> Vec<std::ffi::OsStri
 // The rrsrv flags that turn on the host's additions to the original's rules in the game it hosts:
 // each one the host has on, by its saved setting (`saved`) or an --exec line after it, is on for
 // everyone there. The hosted server owns the game and sends its rules to each player as they join.
+/// Leaves the reason a game could not be joined where the launcher reads it
+fn leave_why(why: &str) {
+    if let Some(file) = lan::why_file() {
+        let _ = std::fs::write(file, why);
+    }
+}
+
+/// The server's words for the game `rr --host` starts: a terrorist hunt together on `--hunt`'s mission, else
+/// Team Survival on the level asked for; the seed `--seed`, or for a hunt the `fresh` one
+fn hosted_game(args: &Args, fresh: u64) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut add = |w: &[&str]| words.extend(w.iter().map(|w| w.to_string()));
+    let mut seed = args.seed;
+    if let Some(name) = &args.hunt {
+        add(&["--hunt", &args.terrorists.unwrap_or(mission::HUNT_TERRORISTS).to_string(), "--mission", name]);
+        seed = seed.or(Some(fresh));
+    } else {
+        add(&["--teams", "--rounds"]);
+        match (&args.map, &args.level) {
+            _ if args.demo => add(&["--demo"]),
+            (Some(map), _) => add(&["--map", &map.display().to_string()]),
+            (None, level) => add(&["--level", level.as_deref().unwrap_or("citystreet_large")]),
+        }
+    }
+    if let Some(seed) = seed {
+        add(&["--seed", &seed.to_string()]);
+    }
+    words
+}
+
 fn host_additions(saved: impl Fn(&str) -> Option<String>, exec: &[String]) -> Vec<&'static str> {
-    let mut flags: Vec<&'static str> = [("lean_move", "--lean-move"), ("smoke_cloud", "--smoke-cloud"), ("cam3p_modern", "--cam3p")].into_iter().filter(|(name, _)| {
+    let mut flags: Vec<&'static str> = [("lean_move", "--lean-move"), ("fluid_doors", "--fluid-doors"), ("smoke_cloud", "--smoke-cloud"), ("doors_stop_blasts", "--doors-stop-blasts"), ("footsteps_heard", "--footsteps-heard"), ("leaf_concealment", "--leaf-concealment"), ("body_clearance", "--body-clearance"), ("cam3p_modern", "--cam3p")].into_iter().filter(|(name, _)| {
         host_value(name, &saved, exec).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     }).map(|(_, flag)| flag).collect();
+    // The terrorists by difficulty are read only under the elite team
+    let elite = host_value("rainbow_ai", &saved, exec).is_some_and(|v| v == "elite");
+    if elite {
+        // (nothing saved is the setting's own default, Recruit only; the old on and off are every difficulty and none)
+        match host_value("elite_balance", &saved, exec).map(|v| v.to_ascii_lowercase()).as_deref() {
+            None | Some("recruit") => flags.push("--elite-balance-recruit"),
+            Some("all" | "1" | "true") => flags.push("--elite-balance"),
+            _ => {}
+        }
+    }
     // The handling is a name, not a switch: modern turns it on
     if host_value("handling", &saved, exec).is_some_and(|v| v == "modern") {
         flags.push("--modern-handling");
@@ -969,7 +1401,7 @@ fn start_rule_of(recorded: Option<&recording::Header>, served: bool, rules_off: 
 /// How a game starts its terrorists (`Session::terrorist_starts`): each rule from the file it
 /// replays (`recorded`), off in a server's game (`served`), else the live rules with the card's
 /// `rules_off`; the hunt's rules of engagement as `hunt_roe` (`hunt_roe_of`) says
-fn terrorist_starts_of(recorded: Option<&recording::Header>, served: bool, rules_off: &[String], difficulty: mission::Difficulty, hunt: mission::HuntOptions, asked: Option<usize>, hunt_roe: bool) -> sim::characters::TerroristStarts {
+fn terrorist_starts_of(recorded: Option<&recording::Header>, served: bool, rules_off: &[String], difficulty: mission::Difficulty, hunt: mission::HuntOptions, asked: Option<usize>, hunt_roe: bool, set_teams: bool) -> sim::characters::TerroristStarts {
     sim::characters::TerroristStarts {
         difficulty,
         scaled_skills: difficulty_skills_of(recorded, served, rules_off),
@@ -980,6 +1412,20 @@ fn terrorist_starts_of(recorded: Option<&recording::Header>, served: bool, rules
         hunt,
         asked,
         hunt_roe,
+        // A server's game starts its teams as its `build_sim` does, by the live rule
+        file_starts: match recorded {
+            Some(h) => h.rules.file_starts,
+            None => recording::live_file_starts(if served { &[] } else { rules_off }),
+        },
+        // The setting `hunt_teams` as `set_teams` has it; a server's Setup does not carry it
+        hunt_teams: match recorded {
+            Some(h) => h.rules.hunt_teams,
+            None => !served && set_teams && recording::live_hunt_teams(rules_off),
+        },
+        hunt_hidden: match recorded {
+            Some(h) => h.rules.hunt_hidden,
+            None => !served && set_teams && recording::live_hunt_teams(rules_off) && recording::live_hunt_hidden(rules_off),
+        },
     }
 }
 
@@ -1090,7 +1536,7 @@ fn file_places_of(file: &[usize], n: usize) -> Vec<Option<usize>> {
 /// passed over (`sim::room_with_floor`). Started in file, every member faces the team's heading
 /// from the first tick, as the player does. What the start gave each team is kept for the test
 /// cards (`Squad::start_file`). Returns the player's teammates' slots.
-fn place_plan(squad: &mut Squad, sim: &mut sim::Sim, me: usize, start: &rogue_reborn::plan::Start, wanted: usize, teams: bool) -> Vec<usize> {
+fn place_plan(squad: &mut Squad, sim: &mut sim::Sim, me: usize, start: &rogue_reborn::plan::Start, wanted: usize, teams: bool, own_plan: bool) -> Vec<usize> {
     let on_floor = |sim: &sim::Sim, p: [f32; 3]| [p[0], sim.world.ground_at(p[0], p[2], p[1] + sim::START_REACH).unwrap_or(p[1]), p[2]];
     let in_file = !start.file.is_empty();
     // The other members' places in the plan, in the team's order
@@ -1126,11 +1572,11 @@ fn place_plan(squad: &mut Squad, sim: &mut sim::Sim, me: usize, start: &rogue_re
         let at = sim.players[slot].player.pos;
         println!("teammate {} at ({:.0}, {:.0}, {:.0})", slot + 1, at[0], at[1], at[2]);
     }
+    // The player's team runs its plan only when told to stop following
+    if let Some(own) = start.own_team().filter(|_| own_plan) {
+        squad.set_plan(own.number, &own.orders, true);
+    }
     if teams {
-        // The player's team runs its plan only when told to stop following
-        if let Some(own) = start.teams.iter().find(|t| t.number == start.team) {
-            squad.set_plan(own.number, &own.orders, true);
-        }
         for plan in start.teams.iter().filter(|t| t.number != start.team) {
             let mut team = squad.sibling();
             let spots = plan.spots(|p| sim.room_with_floor(p));
@@ -1183,9 +1629,77 @@ fn deal_team(sim: &mut sim::Sim, assets: Option<&mut Assets>, me: usize, squad: 
     rogue_reborn::deal::team(sim, assets.map(|a| a as &mut dyn rogue_reborn::deal::Loads), me, squad, plan, kits, inserted);
 }
 
+/// What is said when a level cannot be read: a player with no game yet is told how to name it
+fn no_map_says(map: &std::path::Path, why: &str, has_game: bool) -> String {
+    match has_game {
+        true => format!("The level {} could not be read: {why}", map.display()),
+        false => "No game found: copy the game's data folder here, or pass --game-dir with the game's install folder (rrlaunch: OPTIONS, LIBRARY).".to_string(),
+    }
+}
+
+fn no_map(map: &std::path::Path, why: &anyhow::Error) -> ! {
+    let says = no_map_says(map, &format!("{why:#}"), rogue_reborn::gamedata::is_install(&rogue_reborn::gamedata::root_or_here()));
+    eprintln!("{says}");
+    rogue_reborn::crashlog::note(&says);
+    std::process::exit(2);
+}
+
+/// The words that give a server the host's difficulty and his own settings of the rules
+pub fn host_rules(args: &Args) -> Vec<String> {
+    // The host's difficulty, which the server sends every player with the game
+    let difficulty = match args.difficulty {
+        mission::Difficulty::Easy => "easy",
+        mission::Difficulty::Medium => "medium",
+        mission::Difficulty::Hard => "hard",
+    };
+    let mut out = vec!["--difficulty".to_string(), difficulty.to_string()];
+    // The host's own climb, lean walk and smoke cloud settings, read before its config is
+    // run: the server's game, and every player's copy of it, follows them
+    let config = args.config_path();
+    out.extend(host_additions(|name| rogue_reborn::config::saved_value(&config, name), &args.exec).into_iter().map(String::from));
+    if let Some(speed) = host_fall_speed(|name| rogue_reborn::config::saved_value(&config, name), &args.exec) {
+        out.extend(["--death-fall-speed".to_string(), speed.to_string()]);
+    }
+    if args.couch && args.backup != rogue_reborn::net::seats::Backup::None {
+        out.extend(["--backup".to_string(), args.backup.word().to_string()]);
+        out.extend(team_words(|name| rogue_reborn::config::saved_value(&config, name), &args.exec));
+    }
+    out
+}
+
+/// The commander's settings of his teams, for a server that runs them
+fn team_words(saved: impl Fn(&str) -> Option<String>, exec: &[String]) -> Vec<String> {
+    let names = rogue_reborn::sim::squad::TeamSettings::NAMES.into_iter().chain(["team_size"]);
+    names.filter_map(|name| Some((name, host_value(name, &saved, exec)?))).flat_map(|(name, v)| ["--team-setting".to_string(), format!("{name}={v}")]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosting_asks_the_server_for_a_hunt_or_a_team_game() {
+        let words = |w: &[&str]| hosted_game(&crate::args::parse(w.iter().map(|w| w.to_string())), 99).join(" ");
+        assert_eq!(words(&["--host", "--hunt", "rm05_tht", "--terrorists", "12"]), "--hunt 12 --mission rm05_tht --seed 99");
+        assert_eq!(words(&["--host", "--hunt", "rm05_tht", "--seed", "3"]), "--hunt 30 --mission rm05_tht --seed 3");
+        assert_eq!(words(&["--host", "--level", "arena"]), "--teams --rounds --level arena");
+    }
+
+    #[test]
+    fn a_couchs_server_is_told_who_comes_along_and_how_they_think() {
+        let saved = |name: &str| [("rainbow_ai", "elite"), ("team_size", "6"), ("hud_scale", "2")].iter().find(|s| s.0 == name).map(|s| s.1.to_string());
+        let words = team_words(saved, &["team_walk_through 0".to_string()]);
+        assert_eq!(words.join(" "), "--team-setting rainbow_ai=elite --team-setting team_walk_through=0 --team-setting team_size=6");
+        let args = crate::args::parse(["--couch", "--backup", "partner"].iter().map(|w| w.to_string()));
+        assert_eq!(args.backup, rogue_reborn::net::seats::Backup::Partner);
+    }
+
+    #[test]
+    fn a_later_hunt_that_keeps_no_terrorist_is_refused() {
+        assert_eq!(kept_terrorists((vec![1, 2], vec![1, 2]), false, true, 0), Ok((vec![1, 2], vec![1, 2])));
+        assert_eq!(kept_terrorists((vec![1, 2], vec![1, 2]), true, true, 0), Err("No terrorist could be placed on this level.".to_string()));
+        assert_eq!(kept_terrorists((vec![1, 2], vec![1, 2]), true, false, 0), Ok((Vec::<i32>::new(), Vec::<i32>::new())));
+    }
 
     #[test]
     fn the_team_size_is_read_before_the_game_from_exec_then_the_saved_settings() {
@@ -1203,11 +1717,42 @@ mod tests {
     fn a_live_game_starts_its_terrorists_by_the_rules_the_lab_does() {
         for difficulty in [mission::Difficulty::Easy, mission::Difficulty::Medium, mission::Difficulty::Hard] {
             let none = mission::HuntOptions::default();
-            assert_eq!(terrorist_starts_of(None, false, &[], difficulty, none, None, hunt_roe_of(None, None, false, &[])), sim::characters::TerroristStarts::live(difficulty, &[]));
+            assert_eq!(terrorist_starts_of(None, false, &[], difficulty, none, None, hunt_roe_of(None, None, false, &[]), false), sim::characters::TerroristStarts::live(difficulty, &[]));
+            // A game played alone and a server's both start them in file; a recording made without the rule does not
+            assert!(terrorist_starts_of(None, true, &[], difficulty, none, None, false, false).file_starts);
+            assert!(terrorist_starts_of(None, false, &[], difficulty, none, None, false, false).file_starts);
             let off = vec!["difficulty_skills".to_string(), "zone_box".to_string(), "hunt_roe".to_string()];
-            assert_eq!(terrorist_starts_of(None, false, &off, difficulty, none, None, hunt_roe_of(None, None, false, &off)), sim::characters::TerroristStarts::live(difficulty, &off));
+            assert_eq!(terrorist_starts_of(None, false, &off, difficulty, none, None, hunt_roe_of(None, None, false, &off), false), sim::characters::TerroristStarts::live(difficulty, &off));
         }
         assert!(sim::characters::TerroristStarts::live(mission::Difficulty::Hard, &[]).scaled_skills, "the live rules scale the skills");
+    }
+
+    // A hunt's fire teams start as the file's own rule says, else as the setting does, and never in a server's game.
+    // Needs no game data.
+    #[test]
+    fn a_hunts_fire_teams_follow_the_file_the_setting_and_never_a_server() {
+        let none = mission::HuntOptions::default();
+        let of = |recorded: Option<&recording::Header>, served, off: &[String], set| terrorist_starts_of(recorded, served, off, mission::Difficulty::Medium, none, None, false, set).hunt_teams;
+        assert_eq!([of(None, false, &[], false), of(None, false, &[], true)], [false, true]);
+        assert!(!of(None, true, &[], true), "a server's game");
+        assert!(!of(None, false, &["hunt_teams".to_string()], true), "a card turns it off");
+        let hidden = |served, off: &[String], set| terrorist_starts_of(None, served, off, mission::Difficulty::Medium, none, None, false, set).hunt_hidden;
+        assert_eq!([hidden(false, &[], true), hidden(false, &[], false), hidden(true, &[], true), hidden(false, &["hunt_hidden".to_string()], true)], [true, false, false, false]);
+    }
+
+    // Whoever plays, the player alone, with AI teammates or watching them, the same seed starts the same hunt
+    #[test]
+    fn the_player_his_teammates_and_a_watcher_meet_the_same_fire_teams() {
+        let starts = |extra: &[&str]| {
+            let extra: Vec<String> = extra.iter().map(|w| w.to_string()).collect();
+            let (_, game, _) = cl01_hunt(&extra, |a| a.hunt_teams = Some(true))?;
+            Some(game.sim.npcs.iter().map(|n| (n.name.clone(), n.pos, n.yaw, n.fire_team)).collect::<Vec<_>>())
+        };
+        let Some(alone) = starts(&["--team", "1"]) else { return eprintln!("skipping: no game data") };
+        assert_eq!(alone.len(), 12);
+        assert!(alone.iter().all(|n| n.3.is_some()), "{alone:?}");
+        assert_eq!(Some(&alone), starts(&[]).as_ref(), "with AI teammates");
+        assert_eq!(Some(&alone), starts(&["--observe"]).as_ref(), "watched");
     }
 
     // `rrlab campaign` starts a mission's terrorists as a live game alone does, at the difficulty
@@ -1225,10 +1770,10 @@ mod tests {
             let m = score::Mission { label: "tm01".into(), file: file.clone() };
             let game = score::live_mission_game(&m, 1, score::Ai::Original, score::elite_switches("", false).unwrap(), difficulty).unwrap();
             // The live game's: its starts for a game alone, nothing recorded or served
-            let starts = terrorist_starts_of(None, false, &[], difficulty, mission::HuntOptions::default(), None, hunt_roe_of(None, None, false, &[]));
+            let starts = terrorist_starts_of(None, false, &[], difficulty, mission::HuntOptions::default(), None, hunt_roe_of(None, None, false, &[]), false);
             let map = mission::map_of(&file).expect("tm01's level");
             let setup = Setup { map: map.display().to_string(), model: "data/character/team_hrt/blue_M_a.CRP".into(), mission: Some(file.display().to_string()), seed: score::mix_seed(1), ..score::rules() };
-            let live = rogue_reborn::net::setup::build_sim_placing(&setup, |path, portals, world, c| Ok(sim::characters::start_terrorists(path, &map, portals, setup.seed, &starts, Vec::new, world, c)?.0)).unwrap();
+            let live = rogue_reborn::net::setup::build_sim_placing(&setup, |path, level, world, c| Ok(sim::characters::start_terrorists(path, level, setup.seed, &starts, Vec::new, world, c)?.0)).unwrap();
             // Who stands where, and how alert and skilled each terrorist is (what the difficulty and the
             // live rules change)
             let of = |npcs: &[Npc]| npcs.iter().map(|n| format!("{} {:?} {} {} {:?}", n.name, n.pos, n.floor, n.yaw,
@@ -1275,8 +1820,11 @@ mod tests {
         let mut squad = Squad::new(None);
         squad.enlist_at(&mut sim, me, &spots, wanted);
         let mut squad = Some(squad);
+        // The campaign's roster has the mate tired, and not the player's man
+        sim.tired_men = vec![mate.actor.to_ascii_uppercase()];
         deal_team(&mut sim, None, me, &mut squad, Some(&plan), Some(&plan), true);
         let sq = squad.as_ref().unwrap();
+        assert!(sim.players[sq.members()[0].slot].fatigued && !sim.players[me].fatigued);
         assert_eq!(sq.card_of(me).expect("the player's card").kit, me_look.kit);
         let members: Vec<usize> = sq.members().iter().map(|m| m.slot).collect();
         assert!(members.len() >= 2, "{members:?}");
@@ -1418,7 +1966,7 @@ mod tests {
     #[test]
     fn a_hunt_recorded_at_twenty_plays_back_at_twenty_with_no_flag() {
         let header = |terrorists: Option<u32>| recording::Header {
-            build: "x".into(), map: "data/map/bt02/bt02.map".into(), npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
+            build: "x".into(), map: "data/map/bt02/bt02.map".into(), later: None, npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
             camera: [0.0; 3], yaw: 0.0, pitch: 0.0, seed: 4, magazine: 30, ammo: 30, reserve: 90, grenades: 3,
             speed_scale: 1.0, culling: true, doors_open: None, model: "m".into(), no_models: false, model_yaw: None,
             actor: None, mission: Some("data/mission/BT02_THT.tht".into()), god: false,
@@ -1446,6 +1994,40 @@ mod tests {
         assert_eq!(hunt_options(&args, saved_on, &[]), mission::HuntOptions::default());
     }
 
+    // A later level's hunt is drawn round its mission's insertion zone, so a replay reads the mission the record names
+    #[test]
+    fn a_later_recording_never_opens_an_unmarked_mission_field() {
+        let header = |later: bool, mission: &str| recording::Header {
+            build: "x".into(), map: String::new(), later: later.then(|| rogue_reborn::level::LevelSource { game: "Ghost Recon".into(), mods: Vec::new(), map: "m.map".into() }),
+            npcs: u32::MAX, cap_counts_player: false, own_spawn: None, camera: [0.0; 3], yaw: 0.0, pitch: 0.0, seed: 4, magazine: 30, ammo: 30, reserve: 90, grenades: 3,
+            speed_scale: 1.0, culling: true, doors_open: None, model: "m".into(), no_models: false, model_yaw: None, actor: None, mission: Some(mission.to_string()), god: false,
+            difficulty: rogue_reborn::mission::Difficulty::Medium, rules: recording::Rules::default(), terrorists: None, hunt: mission::HuntOptions::default(),
+        };
+        let marked = format!("{}Mods/a.mis", mission::LATER_HUNT);
+        assert_eq!(recorded_mission_file(&header(true, "/etc/passwd")), None);
+        assert_eq!(recorded_mission_file(&header(true, &marked)), None);
+        assert_eq!(recorded_mission_file(&header(false, "data/mission/a.tht")), Some(PathBuf::from("data/mission/a.tht")));
+        assert_eq!(recorded_mission_file(&header(false, &marked)), Some(PathBuf::from(&marked)));
+    }
+
+    #[test]
+    fn a_replay_of_a_later_hunt_takes_the_mission_its_zone_is_read_from() {
+        let mark = |mission: Option<&str>| {
+            let mut args = crate::args::parse(std::iter::empty());
+            let h = recording::Header {
+                build: "x".into(), map: String::new(), later: Some(rogue_reborn::level::LevelSource { game: "Ghost Recon".into(), mods: Vec::new(), map: "m.map".into() }),
+                npcs: u32::MAX, cap_counts_player: false, own_spawn: None, camera: [0.0; 3], yaw: 0.0, pitch: 0.0, seed: 4, magazine: 30, ammo: 30, reserve: 90, grenades: 3,
+                speed_scale: 1.0, culling: true, doors_open: None, model: "m".into(), no_models: false, model_yaw: None, actor: None, mission: mission.map(str::to_string), god: false,
+                difficulty: rogue_reborn::mission::Difficulty::Medium, rules: recording::Rules::default(), terrorists: None, hunt: mission::HuntOptions::default(),
+            };
+            set_up_as_recorded(&mut args, &h);
+            (args.later_hunt, args.later_mission)
+        };
+        let recorded = format!("{}Mods/a.mis", mission::LATER_HUNT);
+        assert_eq!(mark(Some(&recorded)), (true, Some(PathBuf::from("Mods/a.mis"))));
+        assert_eq!(mark(None), (false, None));
+    }
+
     #[test]
     fn the_hunt_settings_come_from_the_flags_then_the_settings_and_are_off_by_default() {
         let args = crate::args::parse(std::iter::empty::<String>());
@@ -1468,9 +2050,23 @@ mod tests {
         assert!(host_additions(none, &[]).is_empty());
         // Saved on, or turned on by an --exec line; a later line wins over the saved setting
         let saved = |n: &str| (n == "lean_move" || n == "climb").then(|| "1".to_string());
-        let exec = ["smoke_cloud 1".to_string(), "lean_move \"0\"".to_string()];
+        let exec = ["smoke_cloud 1".to_string(), "doors_stop_blasts 1".to_string(), "lean_move \"0\"".to_string()];
         // (the climb is no addition: the original's own ledge climb is on for everyone)
-        assert_eq!(host_additions(saved, &exec), ["--smoke-cloud"]);
+        assert_eq!(host_additions(saved, &exec), ["--smoke-cloud", "--doors-stop-blasts"]);
+        assert_eq!(host_additions(none, &["footsteps_heard 1".to_string()]), ["--footsteps-heard"]);
+        assert_eq!(host_additions(none, &["fluid_doors 1".to_string()]), ["--fluid-doors"]);
+        // The terrorists by difficulty, only under the elite team
+        let lines = |l: &[&str]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        for all in ["all", "1", "true"] {
+            assert_eq!(host_additions(none, &lines(&["rainbow_ai elite", &format!("elite_balance {all}")])), ["--elite-balance"], "{all}");
+        }
+        for off in ["off", "0", "false"] {
+            assert!(host_additions(none, &lines(&["rainbow_ai elite", &format!("elite_balance {off}")])).is_empty(), "{off}");
+        }
+        assert!(host_additions(none, &lines(&["elite_balance all"])).is_empty(), "not with the original AI");
+        // Recruit only unless the host says otherwise
+        assert_eq!(host_additions(none, &lines(&["rainbow_ai elite"])), ["--elite-balance-recruit"]);
+        assert_eq!(host_additions(none, &lines(&["rainbow_ai elite", "elite_balance recruit"])), ["--elite-balance-recruit"]);
         assert!(host_additions(|n: &str| (n == "climb").then(|| "1".to_string()), &[]).is_empty());
     }
 
@@ -1573,7 +2169,7 @@ mod tests {
         let me = sim.add_player(feet).unwrap();
         sim.players[me].look.0 = sim::quantize(start.yaw);
         let mut squad = Squad::new(None);
-        place_plan(&mut squad, &mut sim, me, &start, start.mates.len(), true);
+        place_plan(&mut squad, &mut sim, me, &start, start.mates.len(), true, true);
         Some((sim, squad, me, start))
     }
 
@@ -1703,7 +2299,7 @@ mod tests {
         println!("places {tenths:?}");
         let mut teams = mission::read(&file).unwrap();
         let hunt = mission::HuntOptions { safe_metres: 20, uncapped: false };
-        let placed = mission::place_hunt_with(&mut teams, 20, map, level.portals.portals.len(), 4, &hunt, &places, mission::Spacing::Off, &[], None).unwrap();
+        let placed = mission::place_hunt_with(&mut teams, 20, &level, 4, &hunt, &places, mission::Spacing::Off, &[], None).unwrap();
         let sum: i64 = teams.iter().flat_map(|t| &t.starts).map(|(p, _)| p.iter().map(|c| (c * 10.0).round() as i64).sum::<i64>()).sum();
         println!("starts ({placed}, {sum})");
         assert_eq!(tenths, EMBASSY_HUNT_PLACES);
@@ -1740,7 +2336,7 @@ mod tests {
         for seed in 1..=300u64 {
             let place = |refused: Option<(&[mission::Zone], &std::collections::HashMap<u32, u32>)>| {
                 let mut teams = mission::read(&file).unwrap();
-                let placed = mission::place_hunt_with(&mut teams, 20, map, level.portals.portals.len(), seed, &hunt, &[], mission::Spacing::Off, &[], refused).unwrap();
+                let placed = mission::place_hunt_with(&mut teams, 20, &level, seed, &hunt, &[], mission::Spacing::Off, &[], refused).unwrap();
                 assert_eq!(placed, 20, "seed {seed}");
                 teams.iter().flat_map(|t| t.starts.iter().map(|s| s.0)).collect::<Vec<_>>()
             };
@@ -1775,7 +2371,7 @@ mod tests {
         let hunt = mission::HuntOptions::default();
         let heads = |zones: &[mission::Zone]| {
             let mut teams = mission::read(&file).unwrap();
-            let placed = mission::place_hunt_with(&mut teams, 20, map, level.portals.portals.len(), 4, &hunt, &[], mission::Spacing::Off, zones, None).unwrap();
+            let placed = mission::place_hunt_with(&mut teams, 20, &level, 4, &hunt, &[], mission::Spacing::Off, zones, None).unwrap();
             assert_eq!(placed, 20);
             teams.iter().flat_map(|t| t.starts.clone()).collect::<Vec<_>>()
         };
@@ -1810,7 +2406,7 @@ mod tests {
         let mut all = Vec::new();
         for seed in 1..60u64 {
             let mut teams = mission::read(&file).unwrap();
-            let placed = mission::place_hunt_with(&mut teams, count, map, level.portals.portals.len(), seed, &hunt, &[], spacing, &[], None).unwrap();
+            let placed = mission::place_hunt_with(&mut teams, count, &level, seed, &hunt, &[], spacing, &[], None).unwrap();
             assert_eq!(placed, count, "seed {seed}: the level has room for {count} terrorists");
             let at: Vec<[f32; 3]> = teams.iter().flat_map(|t| t.starts.iter().map(|s| s.0)).collect();
             for i in 0..at.len() {
@@ -1892,7 +2488,7 @@ mod tests {
     #[test]
     fn a_version_32_file_keeps_the_fixed_gap_and_a_live_game_scales_it() {
         let header = |spaced_starts: bool, scaled_starts: bool| recording::Header {
-            build: "x".into(), map: "m".into(), npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
+            build: "x".into(), map: "m".into(), later: None, npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
             camera: [0.0; 3], yaw: 0.0, pitch: 0.0, seed: 4, magazine: 30, ammo: 30, reserve: 90, grenades: 3,
             speed_scale: 1.0, culling: true, doors_open: None, model: "m".into(), no_models: false, model_yaw: None,
             actor: None, mission: None, god: false, difficulty: mission::Difficulty::Medium,
@@ -1921,7 +2517,7 @@ mod tests {
     #[test]
     fn spaced_starts_are_the_replays_own_and_off_in_new_games() {
         let header = |spaced_starts: bool| recording::Header {
-            build: "x".into(), map: "m".into(), npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
+            build: "x".into(), map: "m".into(), later: None, npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
             camera: [0.0; 3], yaw: 0.0, pitch: 0.0, seed: 4, magazine: 30, ammo: 30, reserve: 90, grenades: 3,
             speed_scale: 1.0, culling: true, doors_open: None, model: "m".into(), no_models: false, model_yaw: None,
             actor: None, mission: None, god: false, difficulty: mission::Difficulty::Medium,
@@ -1937,7 +2533,7 @@ mod tests {
     #[test]
     fn the_start_rule_is_the_replays_own_off_on_a_server_and_live_alone() {
         let header = |plan_execution: bool| recording::Header {
-            build: "x".into(), map: "m".into(), npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
+            build: "x".into(), map: "m".into(), later: None, npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
             camera: [0.0; 3], yaw: 0.0, pitch: 0.0, seed: 4, magazine: 30, ammo: 30, reserve: 90, grenades: 3,
             speed_scale: 1.0, culling: true, doors_open: None, model: "m".into(), no_models: false, model_yaw: None,
             actor: None, mission: None, god: false, difficulty: mission::Difficulty::Medium,
@@ -1955,7 +2551,7 @@ mod tests {
     #[test]
     fn the_terrorists_skills_are_the_replays_own_off_on_a_server_and_live_alone() {
         let header = |difficulty_skills: bool| recording::Header {
-            build: "x".into(), map: "m".into(), npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
+            build: "x".into(), map: "m".into(), later: None, npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
             camera: [0.0; 3], yaw: 0.0, pitch: 0.0, seed: 4, magazine: 30, ammo: 30, reserve: 90, grenades: 3,
             speed_scale: 1.0, culling: true, doors_open: None, model: "m".into(), no_models: false, model_yaw: None,
             actor: None, mission: None, god: false, difficulty: mission::Difficulty::Medium,
@@ -1997,7 +2593,7 @@ mod tests {
     /// Defend terrorist ever went to see a sound, and whether any terrorist reacted to one; the replay's desync.
     fn play_hunt(session: &mut Session, game: &mut Game, args: &Args, seconds: f32) -> (bool, bool, Option<String>) {
         use rogue_reborn::sim::terrorist::HeardStep;
-        let toggles = crate::state::Toggles::new(args, session.level.planning_levels.levels.len());
+        let toggles = crate::state::Toggles::new(args, session.level.planning_levels().levels.len());
         let (mut defender_went, mut reacted) = (false, false);
         for k in 0..(seconds / sim::TICK) as usize {
             let rules = crate::frame::rules_for_tick(&toggles, None, session);
@@ -2104,7 +2700,7 @@ mod tests {
     #[test]
     fn a_hunts_drawn_roe_is_the_replays_own_off_on_a_server_and_live_alone() {
         let header = |hunt_roe: bool| recording::Header {
-            build: "x".into(), map: "m".into(), npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
+            build: "x".into(), map: "m".into(), later: None, npcs: u32::MAX, cap_counts_player: false, own_spawn: None,
             camera: [0.0; 3], yaw: 0.0, pitch: 0.0, seed: 4, magazine: 30, ammo: 30, reserve: 90, grenades: 3,
             speed_scale: 1.0, culling: true, doors_open: None, model: "m".into(), no_models: false, model_yaw: None,
             actor: None, mission: None, god: false, difficulty: mission::Difficulty::Medium,
@@ -2179,11 +2775,24 @@ mod tests {
         assert_eq!(start_floor(&world, table, false), table[1]);
     }
 
+    // A card that turns the double doors off has the mission's locks set without the rule too, as its replay will
+    #[test]
+    fn a_games_first_door_states_go_by_the_rules_it_has_off() {
+        let level = Rc::new(rogue_reborn::demo::map());
+        for (off, rule) in [(vec![], true), (vec!["double_doors".to_string()], false)] {
+            let world = CollisionWorld::from_map(&level, Params::default());
+            let mut sim = sim::Sim::new(level.clone(), world, sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 1, culling: true }, None, Vec::new());
+            Session::apply_initial_rules(&mut sim, None, None, None, &off);
+            assert_eq!(sim.double_doors, rule);
+        }
+    }
+
     #[test]
     fn a_joined_client_matches_the_hosts_rules_not_them_off() {
         let mut setup = rogue_reborn::net::lab::demo_setup();
         setup.lean_move = true;
         setup.smoke_cloud = true;
+        setup.doors_stop_blasts = true;
         setup.climb = true;
         setup.friendly_fire = false;
         setup.respawn = false;
@@ -2192,7 +2801,7 @@ mod tests {
         let world = CollisionWorld::from_map(&level, Params::default());
         let mut client = sim::Sim::new(level, world, sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 1, culling: true }, None, Vec::new());
         Session::apply_joined_setup(&mut client, &setup);
-        Session::apply_initial_rules(&mut client, None, Some(&setup), None);
+        Session::apply_initial_rules(&mut client, None, Some(&setup), None, &[]);
         assert_eq!(client.locked_doors, host.locked_doors, "locked_doors");
         assert_eq!(client.mission_objects, host.mission_objects, "mission_objects");
         assert_eq!(client.weapon_zooms, host.weapon_zooms, "weapon_zooms");
@@ -2208,6 +2817,8 @@ mod tests {
         assert_eq!(client.auto_doors, host.auto_doors, "auto_doors");
         assert_eq!(client.lean_move, host.lean_move, "lean_move");
         assert_eq!(client.smoke_cloud, host.smoke_cloud, "smoke_cloud");
+        assert!(client.doors_stop_blasts && host.doors_stop_blasts, "doors_stop_blasts");
+        assert!(client.launched_rounds && host.launched_rounds, "launched_rounds");
         assert_eq!(client.climb, host.climb, "climb");
         assert_eq!(client.friendly_fire, host.friendly_fire, "friendly_fire");
         assert_eq!(client.respawn, host.respawn, "respawn");
@@ -2224,5 +2835,15 @@ mod tests {
         assert!(!super::starts_mission_rules(true, true, false, true));
         assert!(!super::starts_mission_rules(true, false, true, true));
         assert!(!super::starts_mission_rules(true, false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod no_map_tests {
+    #[test]
+    fn a_start_with_no_game_says_how_to_name_one() {
+        let path = std::path::Path::new("data/map/a.map");
+        assert!(super::no_map_says(path, "gone", false).starts_with("No game found: "));
+        assert_eq!(super::no_map_says(path, "gone", true), "The level data/map/a.map could not be read: gone");
     }
 }

@@ -22,7 +22,7 @@ fn cl01_plays_through_with_a_result_or_a_reason() {
     let list = run::missions(Difficulty::Medium, &["cl01".to_string()]).expect("the campaign list");
     assert_eq!(list.len(), 1, "cl01 is in the main campaign's list");
     let m = list[0].1.as_ref().unwrap_or_else(|e| panic!("cl01: {e}"));
-    let o = Options { difficulty: Difficulty::Medium, ai: Ai::Original, cheats: run::cheat_line("teamgod").unwrap(), seconds: 120.0, go: run::GoMode::Auto };
+    let o = Options { difficulty: Difficulty::Medium, ai: Ai::Original, cheats: run::cheat_line("teamgod").unwrap(), seconds: 120.0, go: run::GoMode::Auto, late_finish: true, orders: None };
     let row = run::run_mission("Rainbow Six", m, 1, &o);
     eprintln!("{}", row.line());
     assert!(["won", "lost", "timed out"].contains(&row.result), "{}", row.line());

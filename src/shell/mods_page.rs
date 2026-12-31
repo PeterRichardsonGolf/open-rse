@@ -140,6 +140,7 @@ impl Shell {
 
     pub(super) fn mods_pick_row(&mut self, list: usize, at: usize) {
         self.mods.pick_row(list, at);
+        self.help_mod = self.mods.picked_mod(list);
         self.mods_keep_visible();
     }
 

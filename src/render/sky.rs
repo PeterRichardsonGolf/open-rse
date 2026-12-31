@@ -74,6 +74,11 @@ impl SkyDraw {
         Some(SkyDraw { parts })
     }
 
+    /// A sky of triangles already read, each part with its corners, their picture coordinates and its texture
+    pub fn of(parts: Vec<(Vec<[f32; 3]>, Vec<[f32; 2]>, u32)>) -> SkyDraw {
+        SkyDraw { parts: parts.into_iter().map(|(verts, uvs, texture)| SkyPart { verts, uvs, texture, cutout: false }).collect() }
+    }
+
     pub fn draw(&self, world_view: &[f32; 16]) {
         // The view without its translation, so the sky stays round the eye
         let mut m = *world_view;

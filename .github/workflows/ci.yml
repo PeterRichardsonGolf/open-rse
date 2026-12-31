@@ -7,11 +7,11 @@ on:
   schedule:
     - cron: "30 9 * * *"
   workflow_dispatch:
-  # The public fork's export branches. Other branches run only when a workflow file changes:
+  # The public repository's own branch, main, and the export branches. Other branches run only when a workflow file changes:
   # that is ci-workflow-edit.yml, which calls this file (a push filter cannot say "any branch
   # for these paths, these branches for any path").
   push:
-    branches: [master, public-export]
+    branches: [main, master, public-export]
   workflow_call:
 
 permissions:
@@ -106,6 +106,7 @@ jobs:
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-python
       - name: Put MinGW first on the PATH
         shell: pwsh
         run: |
@@ -127,50 +128,101 @@ jobs:
         shell: pwsh
         run: |
           $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$env:GITHUB_WORKSPACE=."
-          cargo build --release --target x86_64-pc-windows-gnu --no-default-features --features pad-static
+          cargo build --release --target x86_64-pc-windows-gnu --no-default-features --features pad-static,launcher
           strip target/x86_64-pc-windows-gnu/release/rr.exe
+          strip target/x86_64-pc-windows-gnu/release/rrlaunch.exe
           # rrlab draws the launcher's uniform shots: it ships beside rr.exe
           strip target/x86_64-pc-windows-gnu/release/rrlab.exe
+          # rrsrv is what a hosted game starts
+          strip target/x86_64-pc-windows-gnu/release/rrsrv.exe
       - name: Smoke test
         shell: pwsh
         run: |
           target/x86_64-pc-windows-gnu/release/rr.exe --help
           if ($LASTEXITCODE -ne 0) { throw "rr.exe --help exited with $LASTEXITCODE" }
+      # The layout and the names are tools/package.py's: the launcher on top, the rest in bin/,
+      # portable.txt beside the launcher, named with the commit, the OS and the architecture
       - name: Package
         shell: msys2 {0}
         run: |
-          out=dist/rr-windows-x64
-          mkdir -p "$out"
-          exe=target/x86_64-pc-windows-gnu/release/rr.exe
-          lab=target/x86_64-pc-windows-gnu/release/rrlab.exe
-          cp "$exe" "$lab" "$out/"
+          built=target/x86_64-pc-windows-gnu/release
+          python -I tools/package.py lay windows "${GITHUB_SHA::7}" $built dist
+          out="dist/open-rse-${GITHUB_SHA::7}-windows-x64"
           echo "Imported DLLs:"
-          objdump -p "$exe" "$lab" | sed -n 's/^.*DLL Name: //p' | sort -u | tee dlls.txt
-          # Any import that is not a Windows system DLL but sits in the MinGW folder ships with it
+          objdump -p "$out"/open-rse.exe "$out"/bin/*.exe | sed -n 's/^.*DLL Name: //p' | sort -u | tee dlls.txt
+          # Any import that is not a Windows system DLL but sits in the MinGW folder ships with it,
+          # beside the programs in both places
           while read -r dll; do
             if [ -f "/mingw64/bin/$dll" ]; then
               echo "bundling $dll"
               cp "/mingw64/bin/$dll" "$out/"
+              cp "/mingw64/bin/$dll" "$out/bin/"
             fi
           done < dlls.txt
           # The release's paths and the build machine's names must not be in the binary
           for needle in runneradmin "$(cygpath -m "$GITHUB_WORKSPACE")" "${GITHUB_WORKSPACE//\\//}"; do
-            if strings -a "$exe" "$lab" | grep -q -F "$needle"; then
+            if strings -a "$out"/open-rse.exe "$out"/bin/*.exe | grep -q -F "$needle"; then
               echo "the binary carries the build path: $needle"
               exit 1
             fi
           done
-          ls -l "$out"
-      # Named as a release asset would be: the commit, the OS and the architecture
-      - name: Zip
-        shell: pwsh
-        run: |
-          $name = "rogue-reborn-$($env:GITHUB_SHA.Substring(0, 7))-windows-x64.zip"
-          Compress-Archive -Path dist/rr-windows-x64/* -DestinationPath "dist/$name"
-          Get-Item "dist/$name"
+          python -I tools/package.py archive "$out"
+          ls -lR dist
       - uses: actions/upload-artifact@v4
         with:
           name: rr-windows-x64
           path: dist/*.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  linux-release:
+    name: Linux release build
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    # The oldest runner there is, so that the programs start on older systems too
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config \
+            libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxfixes-dev libxext-dev libx11-dev \
+            libgl1-mesa-dev libasound2-dev libudev-dev libxkbcommon-dev \
+            libxss-dev libxtst-dev libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev \
+            libgles2-mesa-dev libdrm-dev libgbm-dev libpulse-dev libdbus-1-dev libpipewire-0.3-dev libibus-1.0-dev
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-release
+      # As docs/publishing.md says: paths remapped, stripped, SDL3 linked in
+      - name: Release build
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$GITHUB_WORKSPACE=."
+          cargo build --release --no-default-features --features pad-static,launcher
+          strip target/release/rr target/release/rrlab target/release/rrlaunch target/release/rrsrv
+          target/release/rr --help
+      - name: Package
+        run: |
+          python3 -I tools/package.py lay linux "${GITHUB_SHA::7}" target/release dist
+          name="open-rse-${GITHUB_SHA::7}-linux-x64"
+          for needle in "$HOME/" "$GITHUB_WORKSPACE"; do
+            if strings -a "dist/$name"/open-rse "dist/$name"/bin/* | grep -q -F "$needle"; then
+              echo "a program carries the build path: $needle"
+              exit 1
+            fi
+          done
+          ldd target/release/rr target/release/rrlaunch
+          python3 -I tools/package.py archive "dist/$name"
+          ls -lR dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rr-linux-x64
+          path: dist/*.tar.gz
           retention-days: 7
           if-no-files-found: error

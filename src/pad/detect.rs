@@ -57,6 +57,69 @@ pub fn preferred(kinds: &[Kind]) -> Option<usize> {
     (0..kinds.len()).min_by_key(|&i| (kinds[i].rank(), i))
 }
 
+/// A controller by its own identity, whatever order the controllers are listed in
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PadId(pub String);
+
+/// What an id made of a pad's path starts with: the pad has no serial number to go by
+const BY_PATH: &str = "path:";
+const BY_SERIAL: &str = "serial:";
+
+/// A pad that is plugged in, as SDL lists it. `serial` is empty when the pad gives none
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub kind: Kind,
+    pub path: String,
+    pub serial: String,
+}
+
+/// The pads players can have among those listed: Steam Input's virtual ones stand for real pads, and are left out
+/// where a real one is
+pub fn for_players(pads: Vec<Listed>) -> Vec<Listed> {
+    let real = pads.iter().any(|p| p.kind != Kind::SteamVirtual);
+    pads.into_iter().filter(|p| !real || p.kind != Kind::SteamVirtual).collect()
+}
+
+/// Each pad's identity: its serial number, or its path when it has none or shares it with another
+pub fn pad_ids(pads: &[Listed]) -> Vec<PadId> {
+    let own = |serial: &str| !serial.is_empty() && pads.iter().filter(|p| p.serial == serial).count() == 1;
+    pads.iter().map(|p| PadId(if own(&p.serial) { format!("{BY_SERIAL}{}", p.serial) } else { format!("{BY_PATH}{}", p.path) })).collect()
+}
+
+/// Whether `id` was made of this pad, whatever others are plugged in by now
+pub fn is_pad(id: &PadId, pad: &Listed) -> bool {
+    match id.0.strip_prefix(BY_SERIAL) {
+        Some(serial) => serial == pad.serial,
+        None => id.0.strip_prefix(BY_PATH) == Some(&pad.path),
+    }
+}
+
+/// The file in a split screen's folder that names every player's controller, one a line
+const SEATED: &str = "pads";
+
+/// Notes the controllers of a split screen's players in its folder
+pub fn write_seated<'a>(folder: &std::path::Path, pads: impl Iterator<Item = &'a PadId>) -> std::io::Result<()> {
+    std::fs::write(folder.join(SEATED), pads.map(|p| format!("{}\n", p.0)).collect::<String>())
+}
+
+/// The other players' controllers of that note: they are theirs, on or off
+pub fn seated_others(folder: &std::path::Path, own: &PadId) -> Vec<PadId> {
+    let all = std::fs::read_to_string(folder.join(SEATED)).unwrap_or_default();
+    all.lines().map(|l| PadId(l.to_string())).filter(|p| p != own).collect()
+}
+
+/// Which of the pads plugged in `now` is the one that was `want`, those in `taken` being other players'. One known
+/// by its path alone may be back on another: it is then the only free pad without a serial number, if there is one
+pub fn rebind(want: &PadId, now: &[PadId], taken: &[PadId]) -> Option<usize> {
+    let free = |i: &usize| !taken.contains(&now[*i]);
+    if let Some(i) = now.iter().position(|id| id == want) {
+        return Some(i).filter(free);
+    }
+    let by_path = |id: &PadId| id.0.starts_with(BY_PATH);
+    let mut others = (0..now.len()).filter(free).filter(|&i| by_path(want) && by_path(&now[i]));
+    others.next().filter(|_| others.next().is_none())
+}
+
 /// Which of a pad's touchpads stand for the left and right trackpads. The right one aims; a pad
 /// with a single touchpad (a DualSense) aims with it.
 pub fn touch_slots(touchpads: u16) -> (Option<u16>, Option<u16>) {
@@ -242,6 +305,53 @@ pub fn advice(p: &Presence) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn listed(kind: Kind, path: &str, serial: &str) -> Listed {
+        Listed { kind, path: path.to_string(), serial: serial.to_string() }
+    }
+
+    #[test]
+    fn two_pads_of_one_model_have_two_ids() {
+        let ids = pad_ids(&[listed(Kind::Xbox, "XInput#0", ""), listed(Kind::Xbox, "XInput#1", "")]);
+        assert_ne!(ids[0], ids[1]);
+        let ids = pad_ids(&[listed(Kind::Xbox, "/dev/a", "0000"), listed(Kind::Xbox, "/dev/b", "0000")]);
+        assert_ne!(ids[0], ids[1], "a serial two pads share names neither");
+    }
+
+    #[test]
+    fn a_pad_that_comes_back_on_another_path_keeps_its_id_by_serial() {
+        let was = pad_ids(&[listed(Kind::DualSense, "/dev/hidraw3", "aa:bb"), listed(Kind::DualSense, "/dev/hidraw4", "cc:dd")]);
+        let now = pad_ids(&[listed(Kind::DualSense, "/dev/hidraw4", "cc:dd"), listed(Kind::DualSense, "/dev/hidraw7", "aa:bb")]);
+        assert_eq!(rebind(&was[0], &now, &was[1..]), Some(1));
+        assert_eq!(rebind(&was[0], &now[..1], &[]), None, "another pad with a serial is not it");
+    }
+
+    #[test]
+    fn without_a_serial_only_the_same_path_or_the_only_free_pad_is_taken() {
+        let ids = pad_ids(&[listed(Kind::Xbox, "XInput#0", ""), listed(Kind::Xbox, "XInput#1", ""), listed(Kind::Xbox, "XInput#2", "")]);
+        assert_eq!(rebind(&ids[1], &ids, &[]), Some(1), "its own path");
+        assert_eq!(rebind(&ids[1], &ids, &ids[1..2]), None, "someone has it, and which of the other two is not known");
+        assert_eq!(rebind(&ids[2], &ids[..2], &ids[..1]), Some(1), "the only free one");
+        assert_eq!(rebind(&ids[2], &ids[..2], &ids[..2]), None);
+    }
+
+    #[test]
+    fn a_pad_keeps_its_id_when_one_with_the_same_serial_goes() {
+        let two = [listed(Kind::Gamepad, "/dev/a", "0000"), listed(Kind::Gamepad, "/dev/b", "0000")];
+        let ids = pad_ids(&two);
+        assert!(is_pad(&ids[0], &two[0]) && is_pad(&ids[1], &two[1]), "whether or not the other is there");
+        assert!(!is_pad(&ids[0], &two[1]));
+        let one = listed(Kind::DualSense, "/dev/c", "aa:bb");
+        assert!(is_pad(&pad_ids(&[one.clone()])[0], &Listed { path: "/dev/d".to_string(), ..one }));
+    }
+
+    #[test]
+    fn a_steam_virtual_pad_is_not_listed_beside_a_real_one() {
+        let real = listed(Kind::Puck, "/dev/hidraw1", "x");
+        let steams = listed(Kind::SteamVirtual, "/dev/input/event9", "");
+        assert_eq!(for_players(vec![steams.clone(), real.clone()]), vec![real]);
+        assert_eq!(for_players(vec![steams.clone()]), vec![steams]);
+    }
+
     // A real Steam Controller first, then any other pad, and Steam Input's virtual pad last
     #[test]
     fn a_real_steam_controller_is_preferred_then_any_pad() {
@@ -415,5 +525,18 @@ mod tests {
         std::fs::write(&f, b"").unwrap();
         assert!(openable(&f));
         assert!(!openable(&d.path().join("missing")));
+    }
+
+    // One pad is off and the other's window looks for its own: it must not end up with the first player's
+    #[test]
+    fn a_pad_that_is_another_players_is_not_taken_for_a_lost_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = ["path:a", "path:b", "path:c"].map(|p| PadId(p.to_string()));
+        write_seated(dir.path(), [&a, &b].into_iter()).unwrap();
+        let others = seated_others(dir.path(), &b);
+        assert_eq!(others, [a.clone()]);
+        assert_eq!(rebind(&b, &[a.clone()], &others), None);
+        assert_eq!(rebind(&b, &[a, c], &others), Some(1), "a free one is his, back on another path");
+        assert!(seated_others(&dir.path().join("none"), &b).is_empty());
     }
 }

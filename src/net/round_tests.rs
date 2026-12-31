@@ -390,7 +390,7 @@ fn a_match_in_rounds_plays_back_the_same() {
 fn watching(game: &Game, peer: usize, watch: &mut Watch) -> Option<Pose> {
     let p = &game.peers[peer];
     let (Some(sim), Some(view)) = (p.sim.as_ref(), p.view.as_ref()) else { return None };
-    let cx = WatchContext { sim, frame: view, me: p.client.slot(), round: p.client.round, team_game: true, connected: p.client.status == Status::Connected };
+    let cx = WatchContext { sim, frame: view, me: p.client.slot(), round: p.client.round, team_game: true, connected: p.client.status == Status::Connected, left_out: false };
     watch.update(&cx);
     watch.camera(&cx)
 }

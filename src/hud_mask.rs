@@ -6,6 +6,13 @@
 pub const RING_ALPHA: u32 = 140;
 pub const SHADOW_ALPHA: u32 = 170;
 
+/// A drawn round's length, how far apart two stand in the stack and the gap between them, in pixels, and how many
+/// a full stack has
+const ROUND_W: usize = 52;
+const ROUND_PITCH: usize = 14;
+const ROUND_GAP: usize = 2;
+const STACK_ROWS: usize = 5;
+
 /// A coverage bitmap, 0 to 255 a pixel, top row first
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Mask {
@@ -32,6 +39,33 @@ pub enum DotShape {
 impl Mask {
     pub fn new(w: usize, h: usize) -> Mask {
         Mask { w, h, a: vec![0; w * h] }
+    }
+
+    /// The rounds that show a fire mode when there is no picture for it: one for a single shot, three for a burst and
+    /// a full stack for automatic, in the middle of one canvas; none for the safety
+    pub fn rounds_of(mode: &str) -> Option<Mask> {
+        let rows = match mode {
+            "SINGLE" => 1,
+            "BURST" => 3,
+            "AUTO" => STACK_ROWS,
+            _ => return None,
+        };
+        let mut out = Mask::new(ROUND_W, STACK_ROWS * ROUND_PITCH - ROUND_GAP);
+        let tall = ROUND_PITCH - ROUND_GAP;
+        let half = tall as f32 / 2.0;
+        for row in 0..rows {
+            let top = ((STACK_ROWS - rows) / 2 + row) * ROUND_PITCH;
+            for y in 0..tall {
+                // The nose is half an ellipse, twice as long as it is high above the middle
+                let off = (y as f32 + 0.5 - half) / half;
+                let nose = (2.0 * half * (1.0 - off * off).sqrt()) as usize;
+                let case = ROUND_W - tall;
+                for x in (0..case - ROUND_GAP).chain(case..case + nose) {
+                    out.a[(top + y) * ROUND_W + x] = u8::MAX;
+                }
+            }
+        }
+        Some(out)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -328,6 +362,21 @@ impl Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fire_mode_with_no_picture_shows_one_round_three_or_a_full_stack() {
+        let rows = |mode: &str| {
+            let m = Mask::rounds_of(mode).expect(mode);
+            let inked: Vec<bool> = (0..m.h).map(|y| (0..m.w).any(|x| m.at(x as i64, y as i64) > 0)).collect();
+            let [_, y0, _, h] = m.ink_box(0).unwrap();
+            assert_eq!(y0, m.h - y0 - h, "{mode} stands in the middle");
+            ((m.w, m.h), inked.iter().enumerate().filter(|&(y, &on)| on && (y == 0 || !inked[y - 1])).count())
+        };
+        let (single, burst, auto) = (rows("SINGLE"), rows("BURST"), rows("AUTO"));
+        assert_eq!((single.1, burst.1, auto.1), (1, 3, 5));
+        assert!(single.0 == burst.0 && burst.0 == auto.0, "one canvas, so the numbers beside it stay put");
+        assert_eq!(Mask::rounds_of("SAFETY"), None);
+    }
 
     fn block(w: usize, h: usize) -> Mask {
         Mask { w, h, a: vec![255; w * h] }

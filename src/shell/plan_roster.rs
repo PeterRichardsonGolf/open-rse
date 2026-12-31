@@ -30,6 +30,11 @@ const ROW_PICKED: u32 = 1;
 const ROW_FRAMES: u32 = 4;
 const TITLES: [&str; 4] = ["PMPW_ROSTER_4", "PMPW_ROSTER_5", "PMPW_ROSTER_6", "PMPW_ROSTER_7"];
 
+/// An item in the roster's kit column: its name, and how many when it is more than one
+fn item_text(s: &super::kit_page::ItemSlot) -> String {
+    if s.number > 1 { format!("{} x{}", s.name, s.number) } else { s.name.clone() }
+}
+
 impl Shell {
     fn roster_tab_open(&self) -> bool {
         self.screen == "planning_plan" && self.panel == "roster" && self.plan_left && self.options.is_none()
@@ -107,22 +112,11 @@ impl Shell {
         let Some(planner) = self.planner.as_ref() else { return };
         let row_h = self.roster_row_h();
         let left_x = ROWS[0] + self.plan_left_dx() as f32;
-        let strip = format!("pmw_roster_{}", TEAM_LETTER[team]);
         for (k, &i) in members.iter().enumerate() {
             let Some(m) = planner.plan.members.get(i) else { continue };
             let [x, y] = [left_x, ROWS[1] + row_h * k as f32];
             let on = k == picked;
-            self.bitmap(out, &strip, if on { ROW_PICKED } else { ROW_FRAME }, ROW_FRAMES, x, y);
-            let row = super::kit_page::roster_row(m, self.kit_catalogue(), t);
-            if let Some(p) = &row.portrait {
-                self.bitmap(out, p, 0, 3, x + PORTRAIT[0], y + PORTRAIT[1]);
-            }
-            let h = self.assets.text_height(FONT);
-            for (n, text) in [&row.name, &row.primary, &row.uniform].into_iter().enumerate() {
-                let key = format!("RSC_ACTORSW_TEXT_{}{}_{}", n + 1, if on { "_HIGHLIGHTED" } else { "" }, TEAM_NAME[team]);
-                let top = y + LINE_H * n as f32 + ((LINE_H - h) / 2.0).round();
-                self.text(out, FONT, None, text, x + TEXT_X, top, t.colour(Some(&key)));
-            }
+            self.draw_member_row(out, m, team, [x, y], on, row_h, 0);
             if self.plan_roster_active() && self.steered && self.plan_roster_focus == Some(k) {
                 out.push(Draw::Outline { rect: self.roster_row_rect(k, row_h), colour: t.colour(Some("RCS_PMK_LIST_TITLE_TEXT")) });
             }
@@ -133,8 +127,7 @@ impl Shell {
         let mut space_top = top;
         if let Some(m) = members.get(picked).and_then(|&i| planner.plan.members.get(i)) {
             let slots = super::kit_page::slots(m, self.kit_catalogue(), t);
-            let item = |s: &super::kit_page::ItemSlot| if s.count.is_empty() { s.name.clone() } else { format!("{} x{}", s.name, s.count) };
-            let values = [slots.primary.name.clone(), slots.secondary.name.clone(), item(&slots.items[0]), item(&slots.items[1])];
+            let values = [slots.primary.name.clone(), slots.secondary.name.clone(), item_text(&slots.items[0]), item_text(&slots.items[1])];
             let colour = t.colour(Some(&format!("RSC_PMAP_{}_TEXT", TEAM_NAME[team])));
             for (k, value) in values.iter().enumerate() {
                 let y = top + BOX_STEP * k as f32;
@@ -147,6 +140,31 @@ impl Shell {
         }
         for k in 0..spaces {
             self.bitmap(out, "pmw_roster_kitspace", team as u32, 4, left_x, space_top + BOX_STEP * k as f32);
+        }
+    }
+
+    /// A member's row in a team's box, `h` high: the team's row art, lit for the player's man, his
+    /// portrait and three lines. Teams of more than four (the team_size setting) have
+    /// shorter rows: the art and portrait as much smaller, the lines that fit
+    pub(super) fn draw_member_row(&self, out: &mut Vec<Draw>, m: &crate::plan::Member, team: usize, [x, y]: [f32; 2], on: bool, h: f32, face: u32) {
+        let strip = format!("pmw_roster_{}", TEAM_LETTER[team]);
+        let frame = if on { ROW_PICKED } else { ROW_FRAME };
+        let row = super::kit_page::roster_row(m, self.kit_catalogue(), &self.tables);
+        let s = h / super::roster_page::BOX_ROW;
+        let s = s.min(1.0);
+        self.bitmap_scaled(out, &strip, frame, ROW_FRAMES, x, y, s);
+        if let Some(p) = &row.portrait {
+            self.bitmap_scaled(out, p, face, 3, x + PORTRAIT[0], y + PORTRAIT[1] * s, s);
+        }
+        let th = self.assets.text_height(FONT);
+        let lit = if on { "_HIGHLIGHTED" } else { "" };
+        for (n, text) in [&row.name, &row.primary, &row.uniform].into_iter().enumerate() {
+            if n > 0 && LINE_H * (n + 1) as f32 > h {
+                break;
+            }
+            let key = format!("RSC_ACTORSW_TEXT_{}{lit}_{}", n + 1, TEAM_NAME[team]);
+            let top = y + LINE_H * n as f32 + ((LINE_H - th) / 2.0).round();
+            self.text(out, FONT, None, text, x + TEXT_X, top, self.tables.colour(Some(&key)));
         }
     }
 
@@ -175,5 +193,14 @@ impl Shell {
         self.plan_roster_pick[self.plan_team.min(3)] = k;
         self.effects.push(super::Effect::Sound("I_Action.wav".to_string()));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_items_number_shows_only_when_there_is_more_than_one() {
+        let text = |count: &str, number| super::item_text(&super::super::kit_page::ItemSlot { name: "Mags".into(), count: count.into(), number, ..Default::default() });
+        assert_eq!([text("1", 1), text("3x30", 3), text("", 0)], ["Mags", "Mags x3", "Mags"]);
     }
 }

@@ -2,7 +2,6 @@
 # Most expect Rogue Spear's data and need a Black Ops equivalent; tools/remote.sh test reports only
 # failures not listed here, and listed ones that now pass.
 actor::tests::every_actor_file_has_an_hrt_face_that_exists
-casings::tests::a_shotgun_ejects_nothing_and_a_machine_gun_does
 levels::tests::a_level_is_named_as_its_multiplayer_mission_names_it
 levels::tests::the_double_killhouse_has_four_pairs_of_bases
 mission::tests::reads_cover_and_search_and_destroy_steps

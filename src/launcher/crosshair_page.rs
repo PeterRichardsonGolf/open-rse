@@ -52,8 +52,8 @@ pub struct State {
     /// BLACK OPS: the family row and its chip with the ring
     pub row: usize,
     pub chip: usize,
-    /// KENNEY: the row with the ring (0 SIZE, 1 COLOUR, 2 OUTLINE, 3 EACH SIGHT'S OWN SIZE, 4 SPREAD MARKERS, then
-    /// `FAMILY_ROW` and `GRID_ROW`), the family shown (0 all) and the shape (its place among those shown)
+    /// KENNEY: the row with the ring (0 SIZE, 1 COLOUR, 2 OUTLINE, 3 EACH SIGHT'S OWN SIZE, 4 SPREAD MARKERS,
+    /// 5 AS YOU MOVE, then `FAMILY_ROW` and `GRID_ROW`), the family shown (0 all) and the shape (its place among those shown)
     pub kenney_row: usize,
     pub family: usize,
     pub shape: usize,
@@ -66,10 +66,12 @@ pub struct State {
     pub hover: Option<Target>,
     /// The ring was put on the set in use (done once each time the page is entered)
     pub entered: bool,
-    /// CUSTOM: the row with the ring (the kept crosshairs, then NEW CROSSHAIR), the maker when open, the kept
+    /// CUSTOM: the row with the ring (the kept crosshairs, then NEW CROSSHAIR, then AS YOU MOVE), the maker when open, the kept
     /// crosshairs (read once), what CUSTOM says (six kept), a share code to put on the clipboard
     pub custom_row: usize,
     pub maker: Option<custom_page::Maker>,
+    /// The crosshair last made or changed in the maker (its place among the kept ones), not used yet: leaving the maker uses it (`use_made`)
+    pub made: Option<(usize, crosshair::custom::Model)>,
     pub slots: Option<Vec<crosshair::custom::Slot>>,
     pub custom_note: Option<String>,
     pub copy: Option<String>,
@@ -87,10 +89,56 @@ pub struct State {
     pub shapes: Option<Vec<Entry>>,
     pub weapons: Option<Vec<(String, String, crate::sim::aim::Gun)>>,
     pub lists: HashMap<String, Option<String>>,
+    /// The crosshairs not written yet that were drawn last, the latest last (`MOST_DRAWN`), and how many were baked
+    pub drawn: Vec<Drawn>,
+    pub bakes: usize,
+    /// What the grid's thumbnails were filled for (`vector_texture`)
+    pub thumbs: String,
+    /// The place the list was last scrolled for: the ring's row or shape is brought into view when it moves, not again
+    /// after a scroll
+    pub followed: Option<usize>,
+    /// Lines still to scroll (the stick, Page Up and Page Down), and whether this frame's actions scrolled
+    pub push: Option<f32>,
+    pub scrolling: bool,
     /// Where the last frame drew each chip (its set) and each sight tile
     pub chip_rects: Vec<(String, Rect)>,
     pub tile_rects: Vec<Rect>,
+    /// and each word that takes a click of its own (CUSTOM's rows, the maker's popovers)
+    pub hits: Vec<(&'static str, Rect)>,
+    /// and the shapes' grid
+    pub grid_rect: Option<Rect>,
 }
+
+impl State {
+    /// What was read from the install, let go: its mods changed. The launcher's own set is looked at again too
+    pub fn forget_files(&mut self) {
+        self.sets = None;
+        self.weapons = None;
+        self.palette = None;
+        self.lists.clear();
+        self.drawn.clear();
+        self.baked = false;
+    }
+}
+
+/// A crosshair drawn before it is written: what it was made for, its list, its extras and its pictures
+pub struct Drawn {
+    key: String,
+    list: String,
+    extras: Vec<reticle::Extras>,
+    pictures: HashMap<String, egui::TextureHandle>,
+}
+
+impl std::fmt::Debug for Drawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.key)
+    }
+}
+
+/// How many of them are kept: the kept crosshairs' rows, the maker's, the shape under the pointer and a few before it
+pub const MOST_DRAWN: usize = 12;
+/// How far a held stick scrolls the picker in a frame, in lines
+const SCROLL_LINES: f32 = 0.25;
 
 /// What an action on the crosshair asks of the launcher
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +152,8 @@ pub enum XOut {
     Reset,
     /// A KENNEY control stepped (its row, up or down, round from the last to the first)
     Kenney(usize, bool, bool),
+    /// The picker scrolled by the stick or Page Up and Page Down
+    Scroll(f32),
     /// A KENNEY control set to a value by a click
     KenneySet(usize, usize),
     Category(Category),
@@ -115,7 +165,9 @@ pub enum XOut {
     Background,
 }
 
-/// KENNEY's rows after its controls: the families' chips, then the shapes
+/// KENNEY's control of the `crosshair_bloom` setting (CUSTOM's too); its rows after its controls: the families' chips,
+/// then the shapes
+pub const BLOOM_ROW: usize = xl::CONTROLS - 1;
 pub const FAMILY_ROW: usize = xl::CONTROLS;
 pub const GRID_ROW: usize = xl::CONTROLS + 1;
 
@@ -160,6 +212,9 @@ pub fn act(st: &mut State, a: Action, m: &Model) -> XOut {
         }
         return XOut::Stay;
     }
+    if let (Action::Scroll(v), Category::Kenney | Category::BlackOps) = (a, st.cat) {
+        return XOut::Scroll(v);
+    }
     let to_strip = |st: &mut State| {
         st.zone = XZone::Strip;
         XOut::Stay
@@ -172,10 +227,14 @@ pub fn act(st: &mut State, a: Action, m: &Model) -> XOut {
             _ => XOut::Stay,
         },
         Category::Custom => {
-            st.custom_row = st.custom_row.min(m.kept);
+            st.custom_row = st.custom_row.min(m.kept + 1);
+            let on_bloom = st.custom_row > m.kept;
             match a {
                 Action::Move(Dir::Up) => st.custom_row = st.custom_row.saturating_sub(1),
-                Action::Move(Dir::Down) => st.custom_row = (st.custom_row + 1).min(m.kept),
+                Action::Move(Dir::Down) => st.custom_row = (st.custom_row + 1).min(m.kept + 1),
+                Action::Move(Dir::Left) if on_bloom && m.kenney[BLOOM_ROW].0 > 0 => return XOut::Kenney(BLOOM_ROW, false, false),
+                Action::Move(Dir::Right) if on_bloom && m.kenney[BLOOM_ROW].0 + 1 < m.kenney[BLOOM_ROW].1 => return XOut::Kenney(BLOOM_ROW, true, false),
+                Action::Confirm if on_bloom => return XOut::Kenney(BLOOM_ROW, true, true),
                 Action::Move(Dir::Left) => return XOut::Leave,
                 Action::Move(Dir::Right) => return to_strip(st),
                 Action::Confirm if st.custom_row < m.kept => return XOut::Use(Target::Custom(st.custom_row)),
@@ -244,11 +303,9 @@ pub fn act(st: &mut State, a: Action, m: &Model) -> XOut {
     }
 }
 
-/// The target the ring is on in the picker (what the stage previews while the column has the ring)
+/// The target the ring is on in the picker (what the stage previews while the column has the ring), and still the one it
+/// was left on while the ring is in the sight strip: the strip's sights are that one's
 fn ring_target(st: &State, m: &Model) -> Option<Target> {
-    if st.zone != XZone::Picker {
-        return None;
-    }
     match st.cat {
         Category::Stock => Some(Target::Set(crosshair::STOCK.to_string())),
         Category::BlackOps => m.families.get(st.row).and_then(|f| f.variants.get(st.chip)).map(|(_, set)| Target::Set(set.clone())),
@@ -259,11 +316,14 @@ fn ring_target(st: &State, m: &Model) -> Option<Target> {
     }
 }
 
-/// A sight of the set on the stage: its reticle, the name the list shows for it, the line under its tile, and its
-/// spread at rest in the game's pixels
+/// A sight of the set on the stage: its reticle, what a set of the launcher's adds to it, the name the list shows for
+/// it, the line under its tile, the weapon it is shown for (the first with the sight), and that one's spread at rest in
+/// the game's pixels
 #[derive(Clone, Debug)]
 pub struct Sight {
     pub reticle: Reticle,
+    pub extras: Option<reticle::Extras>,
+    pub weapon: String,
     pub shown: String,
     pub line: String,
     pub spread: f32,
@@ -279,7 +339,10 @@ const STRIP_TITLE: &str = "Every sight in this set: 1:1, or smaller where marked
 const STOCK_LINE: &str = "The reticles in the game's data, as installed";
 const STOCK_NOTE: &str = "Stock is what the installed game draws with no set chosen.";
 const STOCK_BACK: &str = "Y from anywhere on this page comes back to Stock.";
-const KENNEY_LABELS: [&str; xl::CONTROLS] = ["SIZE", "COLOUR", "OUTLINE", "EACH SIGHT'S OWN SIZE", "SPREAD MARKERS"];
+const KENNEY_LABELS: [&str; xl::CONTROLS] = ["SIZE", "COLOUR", "OUTLINE", "EACH SIGHT'S OWN SIZE", "SPREAD MARKERS", "AS YOU MOVE"];
+/// `crosshair_bloom`'s values, in `reticle::BLOOMS`' order, and what each does
+const BLOOM_WORDS: [&str; 2] = ["MARKERS", "SPLIT"];
+const BLOOM_HINTS: [&str; 2] = ["Only the markers open with the spread", "Its own parts open with the spread"];
 const MARKER_WORDS: [&str; 2] = ["OFF", "ON"];
 const ALL_WORD: &str = "ALL";
 const KENNEY_AGAIN: &str = "Changes apply at once: the set is written again for the next mission.";
@@ -323,10 +386,10 @@ const THUMB_SHAPE: f32 = 56.0;
 const DARK: Color32 = Color32::from_rgb(10, 12, 14);
 
 impl super::Launcher {
-    /// The BLACK OPS sets: the install's `rets/`, then any of our user folder's that is not the launcher's own two
+    /// The BLACK OPS sets: the install's `rets/`, then any of our user folder's that is not an older launcher's own two
     pub(super) fn read_crosshair_sets(&self) -> Vec<String> {
         let mine = |n: &String| n != crosshair::SET && n != crosshair::CUSTOM_SET;
-        let mut out: Vec<String> = crate::gamedata::reticle_sets(&self.root).into_iter().filter(mine).collect();
+        let mut out: Vec<String> = crate::gamedata::reticle_sets(&self.root).into_iter().filter(|n| crate::gamedata::our_set(n).is_none()).collect();
         for n in self.user.as_deref().map(crate::gamedata::reticle_sets).unwrap_or_default().into_iter().filter(mine) {
             if !out.contains(&n) {
                 out.push(n);
@@ -335,8 +398,49 @@ impl super::Launcher {
         out
     }
 
+    /// The folder the launcher's own sets for this install are in (laid out as an install)
+    pub(super) fn our_sets(&self) -> Option<PathBuf> {
+        self.user.as_deref().map(|u| crate::gamedata::our_sets_for(u, &self.root))
+    }
+
+    /// Whether the set in use is the launcher's `set` (`crosshair::SET`, `CUSTOM_SET`)
+    pub(super) fn uses(&self, set: &str) -> bool {
+        crate::gamedata::our_set(&self.reticle_set) == Some(set)
+    }
+
+    /// Saves the launcher's set `set` as the game's (true), or puts back what the setting was (false)
+    pub(super) fn set_saver(&self, set: &str) -> impl FnMut(bool) -> Result<(), String> + use<> {
+        let (config, name) = (self.config.clone(), crosshair::saved_name(set));
+        let was = crate::config::saved_value(&config, "reticle_set");
+        move |on| {
+            if was.as_deref() == Some(&name) {
+                return Ok(());
+            }
+            let to = if on { name.as_str() } else { was.as_deref().unwrap_or(crosshair::STOCK) };
+            config.clone().and_then(|path| crate::config::set_values(&path, &[("reticle_set", to)]))
+        }
+    }
+
+    /// The launcher's set `set` was written and saved: it is the one in use, its new pictures the ones shown
+    pub(super) fn now_uses(&mut self, set: &str) {
+        self.reticle_set = crosshair::saved_name(set);
+        self.crosshair_note = None;
+        self.xpage.made = None;
+        self.xpage.missing = None;
+        self.xpage.lists.remove(&self.reticle_set);
+        self.textures.retain(|k, _| !k.contains(&format!("rets/{set}/")));
+    }
+
+    /// The set in use read again from rr's settings: the game may have changed it. Settings that cannot be read leave it
+    pub(super) fn reread_reticle_set(&mut self) {
+        let Some(text) = self.config.as_ref().ok().and_then(|p| std::fs::read(p).ok()) else { return };
+        let saved = crate::config::value_in(&String::from_utf8_lossy(&text), "reticle_set").unwrap_or_else(|| crosshair::STOCK.to_string());
+        let adopted = self.user.as_deref().zip(self.our_sets().as_deref()).and_then(|(u, o)| crosshair::adopt_old(u, &self.root, o, &saved));
+        self.reticle_set = adopted.unwrap_or(saved);
+    }
+
     fn shapes_folder(&self) -> PathBuf {
-        crosshair::shapes_dir(&self.rr.parent().unwrap_or(Path::new(".")).join("addons"))
+        crosshair::shapes_dir(&crate::portable::addons_of(&self.rr))
     }
 
     /// The player weapons of the install's kit lists in name order (primary `pw_` then secondary `sw_`, each file once)
@@ -358,25 +462,39 @@ impl super::Launcher {
         files.into_iter().filter_map(|(_, f)| crate::weapon::read(&f).ok()).map(|w| (w.reticle.clone(), self.word(&w.id), w.gun.unwrap_or(crate::sim::aim::MP5K))).collect()
     }
 
-    /// The folders a set's own data may be in: the install's `rets/`, then the user's folder (par+: launcher_options)
+    /// The folders a set's own data may be in: the install's `rets/`, then the user's folder (par+: launcher_options); the
+    /// launcher's own set's only its own
     pub(super) fn set_data_dirs(&self, set: &str) -> Vec<PathBuf> {
+        if let Some(ours) = crate::gamedata::our_set(set) {
+            return self.our_sets().map(|r| r.join("rets").join(ours).join("data")).filter(|d| d.is_dir()).into_iter().collect();
+        }
         [Some(self.root.clone()), self.user.clone()].into_iter().flatten().map(|r| r.join("rets").join(set).join("data")).filter(|d| d.is_dir()).collect()
     }
 
-    /// The reticle list a set draws with: its own, else the install's (Stock's)
+    /// The file `rel` of a mod that is on: the game takes it before an installed set's
+    fn mod_file(&self, rel: &str) -> Option<PathBuf> {
+        let mods = self.dp.roots.len().saturating_sub(1);
+        self.dp.roots[..mods].iter().find_map(|r| crate::util::find_path(r, rel)).filter(|p| p.is_file())
+    }
+
+    /// The reticle list a set draws with, as the game finds it: the launcher's own set's; else a mod's, the set's, the
+    /// install's (Stock's)
     pub(super) fn set_list(&mut self, set: &str) -> Option<String> {
         if let Some(t) = self.xpage.lists.get(set) {
             return t.clone();
         }
-        let own = (set != crosshair::STOCK).then(|| self.set_data_dirs(set)).unwrap_or_default().into_iter().find_map(|d| std::fs::read(d.join("kit").join("reticules.txt")).ok());
+        let theirs = self.mod_file("kit/reticules.txt").filter(|_| crate::gamedata::our_set(set).is_none()).and_then(|p| std::fs::read(p).ok());
+        let own = theirs.or_else(|| (set != crosshair::STOCK).then(|| self.set_data_dirs(set)).unwrap_or_default().into_iter().find_map(|d| std::fs::read(d.join("kit").join("reticules.txt")).ok()));
         let text = own.or_else(|| self.dp.find("kit/reticules.txt").and_then(|p| std::fs::read(p).ok())).map(|b| String::from_utf8_lossy(&b).into_owned());
         self.xpage.lists.insert(set.to_string(), text.clone());
         text
     }
 
-    /// The sights of a set, each with its shown name, its weapons' line and its spread at rest in a game window
-    /// `view_h` high at the field of view `fov`
-    fn sights_of(&mut self, text: &str, view_h: f32, fov: f32) -> Vec<Sight> {
+    /// The sights of a set with the extras `extras`, each with its shown name, its weapons' line and its spread at rest in
+    /// the game's window
+    fn sights_of(&mut self, text: &str, extras: &[reticle::Extras]) -> Vec<Sight> {
+        let (_, view_h) = self.game_window();
+        let fov = self.rr_number("fov").unwrap_or(crate::fov::DEFAULT_FOV);
         if self.xpage.weapons.is_none() {
             self.xpage.weapons = Some(self.read_crosshair_weapons());
         }
@@ -390,16 +508,23 @@ impl super::Launcher {
             .map(|(r, ws)| {
                 let spread = if r.name == "grenade" { 0.0 } else { weapons.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(&r.name)).map_or(0.0, |(_, _, g)| crosshair::rest_spread(g, fov, view_h)) };
                 let name = shown.iter().find(|(k, _)| *k == r.name).map_or_else(|| r.name.clone(), |(_, s)| s.clone());
-                Sight { line: crosshair::weapon_line(&r, &ws), shown: name, reticle: r, spread }
+                let extras = extras.iter().find(|e| e.name == r.name).cloned();
+                let weapon = ws.first().cloned().filter(|_| r.style == Style::Cross && r.name != "grenade").unwrap_or_default();
+                Sight { line: crosshair::weapon_line(&r, &ws), shown: name, reticle: r, extras, weapon, spread }
             })
             .collect()
     }
 
     /// The sights of `set` at the game's window the stage is for
     pub(super) fn stage_sights(&mut self, set: &str) -> Vec<Sight> {
-        let (_, h) = self.game_window();
-        let fov = self.rr_number("fov").unwrap_or(crate::fov::DEFAULT_FOV);
-        self.set_list(set).map(|t| self.sights_of(&t, h, fov)).unwrap_or_default()
+        let extras = self.set_extras(set);
+        self.set_list(set).map(|t| self.sights_of(&t, &extras)).unwrap_or_default()
+    }
+
+    /// What a set adds to its list: only the launcher's own do
+    fn set_extras(&self, set: &str) -> Vec<reticle::Extras> {
+        let dir = crate::gamedata::our_set(set).and_then(|_| self.set_data_dirs(set).into_iter().next());
+        dir.and_then(|d| std::fs::read_to_string(d.join(reticle::EXTRAS_FILE)).ok()).map(|t| reticle::parse_extras(&t)).unwrap_or_default()
     }
 
     /// A number of rr's config
@@ -407,10 +532,34 @@ impl super::Launcher {
         crate::config::saved_value(&self.config, name).and_then(|v| v.parse().ok()).filter(|v: &f32| v.is_finite())
     }
 
-    /// The game's window the stage draws for, in pixels: the screen the launcher is on (the game starts fullscreen on
-    /// it), else the launcher's own window
+    /// The size saved in the game's options (`video_resolution`), which its window opens at
+    fn rr_resolution(&self) -> Option<(f32, f32)> {
+        let saved = crate::config::saved_value(&self.config, "video_resolution")?;
+        let (w, h) = saved.split_once(['x', 'X', ','])?;
+        let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+        (w > 0 && h > 0).then_some((w as f32, h as f32))
+    }
+
+    /// The game's window the stage draws for, in pixels (`read_game_window`)
     fn game_window(&self) -> (f32, f32) {
         self.xwindow
+    }
+
+    /// Reads the size the game's window will have: the screen's when it starts fullscreen, else the size its window opens
+    /// at. The launcher's own size stands in when the screen's cannot be read, and the page says so
+    pub(super) fn read_game_window(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        let screen = ctx.input(|i| i.viewport().monitor_size).map(|s| (s.x * ppp, s.y * ppp));
+        let own = ctx.content_rect().size() * ppp;
+        // The game takes the variable as the option
+        let full = self.options.fullscreen || std::env::var_os("RR_FULLSCREEN").is_some();
+        (self.xwindow, self.xwindow_known) = window_of(full, self.rr_resolution(), screen, (own.x, own.y));
+    }
+
+    /// How the launcher's crosshairs show the spread: the value of rr's `crosshair_bloom` (its place in `BLOOMS`)
+    pub(super) fn crosshair_bloom(&self) -> usize {
+        let saved = crate::config::saved_value(&self.config, "crosshair_bloom");
+        saved.and_then(|w| reticle::BLOOMS.iter().position(|b| b.eq_ignore_ascii_case(&w)).or_else(|| w.parse().ok())).filter(|v| *v < reticle::BLOOMS.len()).unwrap_or(reticle::BLOOM_SPLIT)
     }
 
     /// Whether the set in use is not Stock
@@ -453,6 +602,7 @@ impl super::Launcher {
             return;
         }
         self.xpage.entered = true;
+        self.reread_reticle_set();
         let (fams, visible) = self.crosshair_model();
         let on = self.focus_set.clone().unwrap_or_else(|| self.reticle_set.clone());
         // A headless picture may ask for a Kenney shape before it is used (`Kenney:<shape>`), or CUSTOM with crosshairs
@@ -462,18 +612,23 @@ impl super::Launcher {
             return;
         }
         let (on, asked) = match on.split_once(':') {
-            Some((k, name)) if k == crosshair::SET => (crosshair::SET.to_string(), Some(name.to_string())),
+            Some((k, name)) if k == crosshair::SET => (crosshair::saved_name(crosshair::SET), Some(name.to_string())),
             _ => (on, None),
         };
         self.xpage.cat = crosshair::category(&on);
-        // A set rr's settings name that the install no longer has: rr draws Stock, and so does the page
-        if self.xpage.cat == Category::BlackOps && !fams.iter().any(|f| f.variants.iter().any(|(_, s)| *s == on)) {
+        // A set rr's settings name that the install no longer has, or the launcher's own when its list is gone: rr draws
+        // Stock, and so does the page
+        let gone = match self.xpage.cat {
+            Category::Stock => false,
+            Category::BlackOps => !fams.iter().any(|f| f.variants.iter().any(|(_, s)| *s == on)),
+            Category::Kenney | Category::Custom => asked.is_none() && !self.set_data_dirs(&on).iter().any(|d| d.join("kit").join("reticules.txt").is_file()),
+        };
+        if gone {
             self.xpage.missing = Some(on.clone());
             self.xpage.cat = Category::Stock;
         }
         if self.xpage.cat == Category::Custom {
-            let used = self.user.as_deref().and_then(crosshair::kept_custom);
-            if let Some(k) = used.and_then(|m| self.custom_slots().iter().position(|s| s.model == m)) {
+            if let Some(k) = self.used_slot() {
                 self.xpage.custom_row = k;
             }
         }
@@ -482,7 +637,7 @@ impl super::Launcher {
             self.xpage.chip = c;
         }
         if self.xpage.cat == Category::Kenney {
-            let kept = asked.or_else(|| self.user.as_deref().and_then(crosshair::chosen_shape));
+            let kept = asked.or_else(|| self.our_sets().as_deref().and_then(crosshair::chosen_shape));
             let at = kept.and_then(|k| self.kenney_shapes().iter().position(|e| e.is(&k)));
             if let Some(i) = at.and_then(|i| visible.iter().position(|v| *v == i)) {
                 self.xpage.kenney_row = GRID_ROW;
@@ -501,6 +656,24 @@ impl super::Launcher {
             Some(Target::Edit) => format!("{}:edit", crosshair::CUSTOM_SET),
             None => self.reticle_set.clone(),
         })
+    }
+
+    /// Whether what the stage shows (`crosshair_shown`) is the crosshair in use
+    pub(super) fn shown_in_use(&mut self, shown: &str) -> bool {
+        match shown.split_once(':') {
+            Some((k, name)) if k == crosshair::SET => {
+                let used = self.our_sets().as_deref().and_then(crosshair::chosen_shape).filter(|_| self.uses(crosshair::SET));
+                used.is_some_and(|u| u == name || u.strip_suffix(".png") == Some(name))
+            }
+            Some((k, which)) if k == crosshair::CUSTOM_SET => {
+                let used = self.used_slot().filter(|_| self.uses(crosshair::CUSTOM_SET));
+                match self.xpage.maker.as_ref().filter(|_| which == "edit") {
+                    Some(m) => used == Some(m.slot) && self.our_sets().as_deref().and_then(crosshair::kept_custom) == Some(m.model),
+                    None => used.is_some_and(|u| u.to_string() == which),
+                }
+            }
+            _ => shown == self.reticle_set,
+        }
     }
 
     fn crosshair_target(&mut self) -> Option<Target> {
@@ -530,6 +703,7 @@ impl super::Launcher {
             (self.shape_outline as usize, 2),
             (self.shape_own as usize, 2),
             (self.shape_markers as usize, 2),
+            (self.crosshair_bloom(), reticle::BLOOMS.len()),
             (self.xpage.family.min(fams - 1), fams),
         ]
     }
@@ -563,34 +737,39 @@ impl super::Launcher {
         Some(crosshair::Bake { scale: crate::hud_layout::HudLayout::new(w, h, hud_scale).scale, outline: kenney::outline_px(h) })
     }
 
-    /// Bakes the Kenney set in use again when it was made from vectors for another window or HUD size: the same shape
-    /// and choices at the game's pixel size now
+    /// Makes the launcher's set in use again when it no longer fits: made for another window or HUD size, from another
+    /// list of sights (a mod turned on), by an older launcher, or with files gone. The same crosshair and choices
     pub(super) fn kenney_rebake(&mut self) {
-        if self.reticle_set == crosshair::CUSTOM_SET {
-            let (Some(user), Some(bake)) = (self.user.clone(), self.kenney_bake()) else { return };
-            if crosshair::needs_custom_bake(&user, bake) {
-                if let Some(m) = crosshair::kept_custom(&user) {
-                    self.use_custom(&m);
-                }
+        let (Some(ours), Some(bake), Some(list)) = (self.our_sets(), self.kenney_bake(), self.set_list(crosshair::STOCK)) else { return };
+        // An older launcher's name for it is still in the settings: it is saved by its own now
+        let renamed = crate::config::saved_value(&self.config, "reticle_set").as_deref() != Some(self.reticle_set.as_str());
+        if self.uses(crosshair::CUSTOM_SET) && (renamed || crosshair::needs_custom_bake(&ours, &list, bake)) {
+            let slot = self.used_slot();
+            if let Some(m) = crosshair::kept_custom(&ours) {
+                self.use_custom(&m, slot);
             }
-            return;
+        } else if self.uses(crosshair::SET) && (renamed || crosshair::needs_bake(&ours, &list, bake)) {
+            let (Some(look), Some(kept)) = (crosshair::kept_look(&ours), crosshair::chosen_shape(&ours)) else { return };
+            let shape = self.kenney_shapes().iter().find(|e| e.is(&kept)).and_then(|e| match &e.source {
+                Source::Vector(s) => Some(s.clone()),
+                Source::Png(_) => None,
+            });
+            let Some(shape) = shape else { return };
+            let mut save = self.set_saver(crosshair::SET);
+            match crosshair::write_vector_set(&ours, &list, &shape, &look, bake, &mut save) {
+                Ok(()) => self.now_uses(crosshair::SET),
+                Err(e) => self.crosshair_note = Some(format!("Could not make the crosshair for this screen: {e:#}.")),
+            }
         }
-        if self.reticle_set != crosshair::SET {
-            return;
-        }
-        let (Some(user), Some(bake)) = (self.user.clone(), self.kenney_bake()) else { return };
-        if !crosshair::needs_bake(&user, bake) {
-            return;
-        }
-        let (Some(look), Some(kept)) = (crosshair::kept_look(&user), crosshair::chosen_shape(&user)) else { return };
-        let shape = self.kenney_shapes().iter().find(|e| e.is(&kept)).and_then(|e| match &e.source {
-            Source::Vector(s) => Some(s.clone()),
-            Source::Png(_) => None,
-        });
-        let (Some(shape), Some(list)) = (shape, self.set_list(crosshair::STOCK)) else { return };
-        match crosshair::write_vector_set(&user, &list, &shape, &look, bake) {
-            Ok(()) => self.textures.retain(|k, _| !k.contains(&format!("rets/{}/", crosshair::SET))),
-            Err(e) => self.crosshair_note = Some(format!("Could not make the crosshair for this screen: {e:#}")),
+    }
+
+    /// The launcher's set in use looked at once its page is open: made again when it must be, and when its pictures are
+    /// still not all there, said so, as rr would draw no crosshair or Stock
+    fn check_our_set(&mut self) {
+        self.kenney_rebake();
+        let Some(set) = crate::gamedata::our_set(&self.reticle_set).map(str::to_string) else { return };
+        if self.our_sets().is_some_and(|o| !crosshair::whole(&o, &set)) {
+            self.xpage.missing = Some(self.reticle_set.clone());
         }
     }
 
@@ -631,7 +810,7 @@ impl super::Launcher {
             }
             XOut::Use(Target::Custom(k)) => {
                 if let Some(s) = self.custom_slots().get(k).cloned() {
-                    self.use_custom(&s.model);
+                    self.use_custom(&s.model, Some(k));
                 }
             }
             XOut::Use(Target::Edit) => return self.maker_apply(MOut::Use),
@@ -659,6 +838,11 @@ impl super::Launcher {
                 self.kenney_set(row, to);
             }
             XOut::KenneySet(row, to) => self.kenney_set(row, to),
+            XOut::Scroll(v) => {
+                // The first push is a line at once (Page Down is one push), a held stick goes on from there
+                self.xpage.push = Some(self.xpage.push.map_or(v.signum(), |p| p + v * SCROLL_LINES));
+                self.xpage.scrolling = true;
+            }
             XOut::Category(c) => {
                 self.xpage.cat = c;
                 self.xpage.zone = XZone::Picker;
@@ -669,6 +853,8 @@ impl super::Launcher {
                 self.xpage.shape = 0;
                 self.xpage.grid_row = 0;
                 self.xpage.scroll = 0.0;
+                self.xpage.followed = None;
+                self.xpage.push = None;
             }
             XOut::Tile(k) => self.xpage.tile = k,
         }
@@ -685,12 +871,21 @@ impl super::Launcher {
             2 => self.shape_outline = to > 0,
             3 => self.shape_own = to > 0,
             4 => self.shape_markers = to > 0,
+            BLOOM_ROW => {
+                let word = reticle::BLOOMS[to.min(reticle::BLOOMS.len() - 1)];
+                match self.config.clone().and_then(|path| crate::config::set_values(&path, &[("crosshair_bloom", word)])) {
+                    Ok(()) => self.crosshair_note = None,
+                    Err(e) => self.crosshair_note = Some(e),
+                }
+                return;
+            }
             _ => {
                 let fams = self.kenney_families().len();
                 if to.min(fams - 1) != self.xpage.family {
                     self.xpage.family = to.min(fams - 1);
                     self.xpage.shape = 0;
                     self.xpage.grid_row = 0;
+                    self.xpage.followed = None;
                 }
                 return;
             }
@@ -701,10 +896,10 @@ impl super::Launcher {
 
     /// The Kenney set in use written again with the choices now (its shape kept)
     fn kenney_rewrite(&mut self) {
-        if self.reticle_set != crosshair::SET {
+        if !self.uses(crosshair::SET) {
             return;
         }
-        let Some(kept) = self.user.as_deref().and_then(crosshair::chosen_shape) else { return };
+        let Some(kept) = self.our_sets().as_deref().and_then(crosshair::chosen_shape) else { return };
         if let Some(e) = self.kenney_shapes().iter().find(|e| e.is(&kept)).cloned() {
             self.choose_shape(&e);
         }
@@ -712,7 +907,7 @@ impl super::Launcher {
 
     /// What the foot says for the crosshair: the note (and whether it is a problem) and A's word
     pub(super) fn crosshair_foot(&mut self) -> (Option<(String, bool)>, &'static str) {
-        let a_word = if self.xpage.cat == Category::Kenney && self.xpage.kenney_row < GRID_ROW { "Change" } else { "Use" };
+        let a_word = if (self.xpage.cat == Category::Kenney && self.xpage.kenney_row < GRID_ROW) || (self.xpage.cat == Category::Custom && self.xpage.custom_row > self.custom_slots().len()) { "Change" } else { "Use" };
         if let Some(n) = &self.crosshair_note {
             return (Some((format!("{n} {} stays in use.", crosshair::set_label(&self.reticle_set)), true)), a_word);
         }
@@ -723,14 +918,25 @@ impl super::Launcher {
             return (Some((n.clone(), false)), a_word);
         }
         if let Some(gone) = self.xpage.missing.clone().filter(|g| *g == self.reticle_set) {
-            return (Some((format!("{gone} is no longer in the install; Stock is used."), false)), a_word);
+            let said = match crate::gamedata::our_set(&gone) {
+                Some(ours) => format!("The files of your {ours} crosshair are gone, so the game shows Stock. Pick one again to make them anew."),
+                None => format!("{gone} is no longer in the install; Stock is used."),
+            };
+            return (Some((said, false)), a_word);
         }
         let shown = self.crosshair_shown().unwrap_or_default();
-        let note = if shown != self.reticle_set {
+        let on_bloom = match self.xpage.cat {
+            Category::Kenney => self.xpage.kenney_row == BLOOM_ROW,
+            Category::Custom => self.xpage.custom_row > self.custom_slots().len(),
+            _ => false,
+        };
+        let note = if on_bloom && self.opage.zone == super::options_page::Zone::Crosshair && self.xpage.zone == XZone::Picker {
+            format!("{}.", BLOOM_HINTS[self.crosshair_bloom()])
+        } else if !self.shown_in_use(&shown) {
             let set = self.prompt_set();
             let (a, b) = (prompts::word(set, Action::Confirm), prompts::word(set, Action::Back));
             format!("{} is shown, not used. {a} uses it; {b} or moving on keeps {}.", self.shown_label(&shown), crosshair::set_label(&self.reticle_set))
-        } else if self.reticle_set == crosshair::SET {
+        } else if self.uses(crosshair::SET) {
             KENNEY_AGAIN.to_string()
         } else if self.xpage.cat == Category::Custom && self.xpage.custom_row < self.custom_slots().len() {
             CUSTOM_KEYS.to_string()
@@ -753,13 +959,14 @@ impl super::Launcher {
         }
     }
 
-    /// A reticle picture of a set as a texture (from the set's own textures, else the install's), kept by its file
+    /// A reticle picture of a set as a texture, kept by its file: from where the game finds it (`set_list`)
     fn reticle_texture(&mut self, ctx: &egui::Context, set: &str, name: &str) -> Option<egui::TextureHandle> {
         if name.is_empty() {
             return None;
         }
         let dirs: Vec<PathBuf> = self.set_data_dirs(set).into_iter().map(|d| d.join("texture")).collect();
-        let found = reticle::picture_files(name).iter().find_map(|f| dirs.iter().find_map(|d| crate::util::find_named(d, f)).or_else(|| self.dp.find(&format!("texture/{f}"))));
+        let theirs = |f: &str| self.mod_file(&format!("texture/{f}")).filter(|_| crate::gamedata::our_set(set).is_none());
+        let found = reticle::picture_files(name).iter().find_map(|f| theirs(f).or_else(|| dirs.iter().find_map(|d| crate::util::find_named(d, f))).or_else(|| self.dp.find(&format!("texture/{f}"))));
         let path = found?;
         let key = format!("ret:{}:{name}", path.display());
         if !self.textures.contains_key(&key) {
@@ -780,20 +987,30 @@ impl super::Launcher {
             self.crosshair_frames_off();
             return;
         }
+        let Some(dir) = self.frames_dir() else { return };
+        // Taken for a window or a field of view the game no longer has: those stop, the right ones are taken
+        if self.xframes.as_ref().is_some_and(|f| f.dir != dir) {
+            self.crosshair_frames_off();
+        }
         if let Some(f) = self.xframes.as_mut() {
             if f.poll() {
                 self.textures.retain(|k, _| !k.starts_with("frame:"));
             }
             return;
         }
-        let Some(user) = self.user.clone() else { return };
-        let dir = super::super::crosshair_frames::dir(&user, &self.root);
         let (w, h) = self.game_window();
         if super::super::crosshair_frames::all_made(&dir) || !self.rr.exists() || w < 1.0 || h < 1.0 {
             return;
         }
         let wake = ctx.clone();
-        self.xframes = Some(super::super::crosshair_frames::Maker::start(self.rr.clone(), self.game_dir.clone(), dir, [w as u32, h as u32], move || wake.request_repaint()));
+        self.xframes = Some(super::super::crosshair_frames::Maker::start(self.rr.clone(), self.game_dir.clone(), dir, [w as u32, h as u32], self.rr_number("fov").unwrap_or(crate::fov::DEFAULT_FOV), move || wake.request_repaint()));
+    }
+
+    /// The folder of the stage's frames for this install, the game's window and its field of view
+    fn frames_dir(&self) -> Option<PathBuf> {
+        let (w, h) = self.game_window();
+        let fov = self.rr_number("fov").unwrap_or(crate::fov::DEFAULT_FOV);
+        Some(super::super::crosshair_frames::dir(self.user.as_deref()?, &self.root, [w as u32, h as u32], fov))
     }
 
     /// Backgrounds turned off: the views still to be taken are not
@@ -805,11 +1022,14 @@ impl super::Launcher {
 
     /// The background shown now as a texture, when its frame is there
     fn frame_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
-        let user = self.user.clone()?;
+        let dir = self.frames_dir()?;
         let k = self.xpage.background % super::super::crosshair_frames::VIEWS.len();
-        let key = format!("frame:{k}");
+        let key = format!("frame:{}:{k}", dir.display());
         if !self.textures.contains_key(&key) {
-            let path = super::super::crosshair_frames::path(&super::super::crosshair_frames::dir(&user, &self.root), k);
+            // Another window's or field of view's are not shown again
+            let of = format!("frame:{}:", dir.display());
+            self.textures.retain(|k, _| !k.starts_with("frame:") || k.starts_with(&of));
+            let path = super::super::crosshair_frames::path(&dir, k);
             let t = std::fs::read(path).ok().and_then(|b| super::super::thumbs::decode(&b)).map(|(w, h, px)| {
                 ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR)
             });
@@ -852,71 +1072,81 @@ impl super::Launcher {
         self.textures.get(&key).cloned().flatten()
     }
 
+    /// The place in `State::drawn` of the crosshair `key`, made by `make` when it is not there: looking at a crosshair
+    /// again bakes nothing, and only the last few are kept
+    fn drawn(&mut self, ctx: &egui::Context, key: &str, make: impl FnOnce(&mut Self) -> Option<crosshair::Made>) -> Option<usize> {
+        if let Some(at) = self.xpage.drawn.iter().position(|d| d.key == key) {
+            let d = self.xpage.drawn.remove(at);
+            self.xpage.drawn.push(d);
+            return Some(self.xpage.drawn.len() - 1);
+        }
+        let made = make(self)?;
+        self.xpage.bakes += 1;
+        let named: Vec<String> = reticle::parse(&made.list).unwrap_or_default().into_iter().flat_map(|r| [r.center_texture, r.marker_texture]).collect();
+        // The stage shows a crosshair at rest: whole, its pieces not apart
+        let pictures = made.pictures.iter().filter(|p| named.contains(&p.file)).map(|p| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([p.w as usize, p.h as usize], &p.rgba);
+            (p.file.clone(), ctx.load_texture(format!("{key}:{}", p.file), image, egui::TextureOptions::LINEAR))
+        }).collect();
+        self.xpage.drawn.push(Drawn { key: key.to_string(), list: made.list, extras: made.extras, pictures });
+        if self.xpage.drawn.len() > MOST_DRAWN {
+            self.xpage.drawn.remove(0);
+        }
+        Some(self.xpage.drawn.len() - 1)
+    }
+
     /// What a shown set draws with: its sights and, for each, the centre's and the arms' textures
     pub(super) fn shown_draw(&mut self, ctx: &egui::Context, shown: &str) -> Vec<(Sight, Option<egui::TextureHandle>, Option<egui::TextureHandle>)> {
-        let (_, h) = self.game_window();
-        let fov = self.rr_number("fov").unwrap_or(crate::fov::DEFAULT_FOV);
-        // A custom crosshair not written yet: the set it would make, in memory
-        if let Some((_, which)) = shown.split_once(':').filter(|(k, _)| *k == crosshair::CUSTOM_SET) {
-            let (Some((_, model)), Some(list), Some(bake)) = (self.custom_model(which), self.set_list(crosshair::STOCK), self.kenney_bake()) else { return Vec::new() };
-            let (text, pics) = crosshair::custom_set_files(&list, &model, bake);
-            let code = crosshair::custom::encode(&model);
-            let mut pictures: HashMap<String, Option<egui::TextureHandle>> = HashMap::new();
-            for p in pics {
-                let key = format!("cprev:{code}:{}:{bake:?}", p.file);
-                let t = self.textures.entry(key.clone()).or_insert_with(|| {
-                    Some(ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied([p.w as usize, p.h as usize], &p.rgba), egui::TextureOptions::LINEAR))
-                });
-                pictures.insert(p.file, t.clone());
+        let drawn = match shown.split_once(':') {
+            // A custom crosshair not written yet: the set it would make, in memory
+            Some((k, which)) if k == crosshair::CUSTOM_SET => {
+                let (Some((_, model)), Some(bake)) = (self.custom_model(which), self.kenney_bake()) else { return Vec::new() };
+                let key = format!("custom:{}:{bake:?}", crosshair::custom::encode(&model));
+                self.drawn(ctx, &key, |l| Some(crosshair::custom_set_files(&l.set_list(crosshair::STOCK)?, &model, bake)))
             }
-            return self.sights_of(&text, h, fov).into_iter().map(|s| {
-                // The binoculars keep the install's picture
-                let c = match pictures.get(&s.reticle.center_texture) {
-                    Some(t) => t.clone(),
-                    None => self.reticle_texture(ctx, crosshair::STOCK, &s.reticle.center_texture.clone()),
-                };
-                let m = pictures.get(&s.reticle.marker_texture).cloned().flatten();
-                (s, c, m)
-            }).collect();
-        }
-        // A Kenney shape not written yet: the install's list restyled as the set would be, its centre the shape
-        if let Some((_, name)) = shown.split_once(':').filter(|(k, _)| *k == crosshair::SET) {
-            let Some(entry) = self.kenney_shapes().iter().find(|e| e.name == name).cloned() else { return Vec::new() };
-            let Some(list) = self.set_list(crosshair::STOCK) else { return Vec::new() };
-            let mut pictures: HashMap<String, Option<egui::TextureHandle>> = HashMap::new();
-            let text = match &entry.source {
-                Source::Png(path) => {
-                    pictures.insert(crosshair::CENTER.to_string(), self.shape_texture(ctx, path));
-                    let colour = self.kenney_colour();
-                    crosshair::restyle(&list, crosshair::CENTER, crosshair::SIZES[self.shape_size].1, colour, self.shape_markers)
+            // A Kenney shape not written yet: the install's list restyled as the set would be, its centre the shape
+            Some((k, name)) if k == crosshair::SET => {
+                let Some(at) = self.kenney_shapes().iter().position(|e| e.name == name) else { return Vec::new() };
+                if let Source::Png(path) = &self.kenney_shapes()[at].source {
+                    let path = path.clone();
+                    return self.png_draw(ctx, &path);
                 }
-                Source::Vector(shape) => {
-                    let Some(bake) = self.kenney_bake() else { return Vec::new() };
-                    let look = self.kenney_look();
-                    let (text, pics) = crosshair::kenney_set_files(&list, shape, &look, bake);
-                    for p in pics {
-                        let key = format!("kprev:{}:{}:{look:?}:{bake:?}", entry.name, p.file);
-                        let t = self.textures.entry(key.clone()).or_insert_with(|| {
-                            Some(ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied([p.w as usize, p.h as usize], &p.rgba), egui::TextureOptions::LINEAR))
-                        });
-                        pictures.insert(p.file, t.clone());
-                    }
-                    text
-                }
-            };
-            return self.sights_of(&text, h, fov).into_iter().map(|s| {
-                let c = match pictures.get(&s.reticle.center_texture) {
-                    Some(t) => t.clone(),
-                    None => self.reticle_texture(ctx, crosshair::STOCK, &s.reticle.center_texture.clone()),
-                };
-                let m = self.reticle_texture(ctx, crosshair::STOCK, &s.reticle.marker_texture.clone());
-                (s, c, m)
-            }).collect();
-        }
-        let Some(text) = self.set_list(shown) else { return Vec::new() };
-        self.sights_of(&text, h, fov).into_iter().map(|s| {
-            let c = self.reticle_texture(ctx, shown, &s.reticle.center_texture.clone());
-            let m = self.reticle_texture(ctx, shown, &s.reticle.marker_texture.clone());
+                let (Some(bake), look) = (self.kenney_bake(), self.kenney_look()) else { return Vec::new() };
+                let key = format!("kenney:{name}:{look:?}:{bake:?}");
+                self.drawn(ctx, &key, |l| {
+                    let list = l.set_list(crosshair::STOCK)?;
+                    let Source::Vector(shape) = &l.kenney_shapes()[at].source else { return None };
+                    Some(crosshair::kenney_set_files(&list, shape, &look, bake))
+                })
+            }
+            _ => {
+                let Some(text) = self.set_list(shown) else { return Vec::new() };
+                let extras = self.set_extras(shown);
+                return self.sights_of(&text, &extras).into_iter().map(|s| {
+                    let c = self.reticle_texture(ctx, shown, &s.reticle.center_texture.clone());
+                    let m = self.reticle_texture(ctx, shown, &s.reticle.marker_texture.clone());
+                    (s, c, m)
+                }).collect();
+            }
+        };
+        let Some(d) = drawn.map(|at| &self.xpage.drawn[at]) else { return Vec::new() };
+        let (text, extras, pictures) = (d.list.clone(), d.extras.clone(), d.pictures.clone());
+        // The binoculars keep the install's picture, and so do a Kenney crosshair's markers
+        self.sights_of(&text, &extras).into_iter().map(|s| {
+            let mut of = |name: &str| pictures.get(name).cloned().or_else(|| self.reticle_texture(ctx, crosshair::STOCK, name));
+            let (c, m) = (of(&s.reticle.center_texture), of(&s.reticle.marker_texture));
+            (s, c, m)
+        }).collect()
+    }
+
+    /// `shown_draw` of a Kenney shape that has only its PNG file
+    fn png_draw(&mut self, ctx: &egui::Context, path: &Path) -> Vec<(Sight, Option<egui::TextureHandle>, Option<egui::TextureHandle>)> {
+        let Some(list) = self.set_list(crosshair::STOCK) else { return Vec::new() };
+        let shape = self.shape_texture(ctx, path);
+        let text = crosshair::restyle(&list, crosshair::CENTER, crosshair::SIZES[self.shape_size].1, self.kenney_colour(), self.shape_markers);
+        self.sights_of(&text, &[]).into_iter().map(|s| {
+            let c = if s.reticle.center_texture == crosshair::CENTER { shape.clone() } else { self.reticle_texture(ctx, crosshair::STOCK, &s.reticle.center_texture.clone()) };
+            let m = self.reticle_texture(ctx, crosshair::STOCK, &s.reticle.marker_texture.clone());
             (s, c, m)
         }).collect()
     }
@@ -931,12 +1161,19 @@ impl super::Launcher {
         let b = xl::body([whole.width(), whole.height()]);
         let rect = |r: &xl::R| Rect::from_min_size(whole.min + Vec2::new(r.x, r.y), Vec2::new(r.w, r.h));
         let ppp = ctx.pixels_per_point();
-        let screen = ctx.input(|i| i.viewport().monitor_size).filter(|s| s.x > 0.0 && s.y > 0.0).unwrap_or(whole.size());
-        self.xwindow = (screen.x * ppp, screen.y * ppp);
+        self.read_game_window(&ctx);
         if !self.xpage.baked {
             self.xpage.baked = true;
-            self.kenney_rebake();
+            self.check_our_set();
         }
+        self.xpage.hits.clear();
+        self.xpage.grid_rect = None;
+        // The stick's and Page Up and Page Down's scroll, in whole lines
+        let push = self.xpage.push.take().unwrap_or(0.0);
+        if std::mem::take(&mut self.xpage.scrolling) {
+            self.xpage.push = Some(push.fract());
+        }
+        let push = push.trunc();
         self.crosshair_frames(&ctx);
         if let Some(code) = self.xpage.copy.take() {
             ctx.copy_text(code);
@@ -1040,7 +1277,8 @@ impl super::Launcher {
                 let widths: Vec<Vec<f32>> = fams.iter().map(|f| if f.chips() { f.variants.iter().map(|(v, _)| ink.text_w(CHIP_TEXT, &v.to_uppercase()) + 2.0 * CHIP_PAD * u).collect() } else { Vec::new() }).collect();
                 // The ring's row kept in view
                 let probe = xl::picker_rows(&b, &widths, 0.0);
-                if let Some(r) = probe.get(self.xpage.row).filter(|_| focused) {
+                if let Some(r) = probe.get(self.xpage.row).filter(|_| focused && self.xpage.followed != Some(self.xpage.row)) {
+                    self.xpage.followed = Some(self.xpage.row);
                     let top = r.row.y - b.content.y;
                     if top < self.xpage.scroll {
                         self.xpage.scroll = top;
@@ -1050,7 +1288,9 @@ impl super::Launcher {
                 }
                 let wheel = if column_pointer { ctx.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
                 let most = probe.last().map_or(0.0, |r| (r.row.bottom() - b.content.bottom()).max(0.0));
-                self.xpage.scroll = (self.xpage.scroll - wheel).clamp(0.0, most);
+                let row_h = probe.first().map_or(0.0, |r| r.row.h);
+                self.xpage.scroll = (self.xpage.scroll - wheel + push * row_h).clamp(0.0, most);
+                crate::launcher::mouse::scrolls(&ctx, rect(&b.content), self.xpage.scroll > 0.0, self.xpage.scroll < most);
                 let rows = xl::picker_rows(&b, &widths, self.xpage.scroll);
                 let cx_c = super::super::draw::Cx { ctx: ctx.clone(), p: ink.cx.p.with_clip_rect(content), u, origin: ink.cx.origin };
                 let ink_c = Ink { cx: &cx_c, face: ink.face };
@@ -1092,7 +1332,7 @@ impl super::Launcher {
                     }
                 }
             }
-            Category::Kenney => self.kenney_body(ui, ink, &b, whole, focused, &mut out),
+            Category::Kenney => self.kenney_body(ui, ink, &b, whole, focused, push, &mut out),
             Category::Custom if making => self.maker_draw(ui, ink, g, set, &b, whole, focused, scale, &mut out),
             Category::Custom => self.custom_body(ui, ink, g, set, &b, whole, focused, scale, &mut out),
         }
@@ -1141,7 +1381,7 @@ impl super::Launcher {
         let name = self.shown_label(&shown).to_uppercase();
         let name = fit_words(ink, CAPTION_TEXT, &name, cap.width() / 2.0);
         ink.say_in(CAPTION_TEXT, cap, Align::Min, 0.0, &name, TEXT);
-        let using = shown == self.reticle_set;
+        let using = self.shown_in_use(&shown);
         let word = if using { IN_USE } else { PREVIEW };
         let tag = Rect::from_min_size(Pos2::new(cap.left() + ink.text_w(CAPTION_TEXT, &name) + GAP * u, cap.center().y - TAG_H * u / 2.0), Vec2::new(ink.text_w(TAG_TEXT, word) + 2.0 * TAG_PAD * u, TAG_H * u));
         ink.cx.p.rect_stroke(tag, 2.0, Stroke::new(1.0, if using { ACCENT } else { MENU_EDGE }), StrokeKind::Inside);
@@ -1155,7 +1395,7 @@ impl super::Launcher {
         if let Some((s, _, _)) = parts.get(self.xpage.tile) {
             let lead = if using { String::new() } else { format!("In use: {}. ", crosshair::set_label(&self.reticle_set)) };
             let making = if self.xframes.as_ref().is_some_and(|f| !f.finished()) { FRAMES_COMING } else { "" };
-            let line = format!("{lead}{} at its in-game size in a {:.0} x {:.0} window, the spread at rest.{making}", s.shown, game.0, game.1);
+            let line = format!("{lead}{}{making}", self.size_line(s));
             ink.body(rect(&b.caption2), NOTE_TEXT, 1, &line, DIM);
         }
         // Right end of the caption: "Background", X, the view's name
@@ -1200,7 +1440,7 @@ impl super::Launcher {
             }
             let well = Rect::from_min_size(r.min + Vec2::splat(WELL_IN * u), Vec2::splat(WELL * u));
             ink.fill(well, Color32::BLACK);
-            let k_scale = crosshair::tile_scale(&s.reticle, scale, s.spread, WELL * u * ppp) as f32;
+            let k_scale = crosshair::tile_scale(&s.reticle, s.extras.as_ref(), scale, s.spread, WELL * u * ppp) as f32;
             let p = ink.cx.p.with_clip_rect(well);
             paint_sight(&p, s, c.as_ref(), m.as_ref(), scale / k_scale / ppp, s.spread / k_scale / ppp, well.center());
             if k_scale > 1.0 {
@@ -1220,6 +1460,21 @@ impl super::Launcher {
             ink.cx.p.galley(Pos2::new(well.left(), y + h), gl, DIM);
         }
         out
+    }
+
+    /// The stage's line on the sight `s`: what size it is shown at, and what the launcher cannot know of it
+    fn size_line(&self, s: &Sight) -> String {
+        let (w, h) = self.game_window();
+        let with = if s.weapon.is_empty() { String::new() } else { format!(" with the {}", s.weapon) };
+        let size = if self.xwindow_known {
+            format!("{} at its size in the game's {w:.0} x {h:.0} window,", s.shown)
+        } else {
+            format!("The screen's size is not known: {} as in a {w:.0} x {h:.0} window,", s.shown)
+        };
+        // The original HUD's view is a part of the window, and the spread is as wide as the view
+        let original = crate::config::saved_value(&self.config, "hud_style").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("original"));
+        let view = if original && s.spread > 0.0 { " The original HUD's smaller view brings the markers closer." } else { "" };
+        format!("{size} standing still{with}.{view}")
     }
 
     /// A picker row with no chips (or a family's), its thumbnail of the set's first sight at 1:1, its name and line
@@ -1253,7 +1508,7 @@ impl super::Launcher {
     /// KENNEY's body: SIZE, COLOUR, OUTLINE, EACH SIGHT'S OWN SIZE and SPREAD MARKERS as segmented controls, the
     /// families' chips, then the family's shapes in a grid, each drawn as the set would bake it
     #[allow(clippy::too_many_arguments)]
-    fn kenney_body(&mut self, ui: &mut egui::Ui, ink: &Ink, b: &Body, whole: Rect, focused: bool, out: &mut Vec<XOut>) {
+    fn kenney_body(&mut self, ui: &mut egui::Ui, ink: &Ink, b: &Body, whole: Rect, focused: bool, push: f32, out: &mut Vec<XOut>) {
         let u = ink.cx.u;
         let ctx = ink.cx.ctx.clone();
         let rect = |r: &xl::R| Rect::from_min_size(whole.min + Vec2::new(r.x, r.y), Vec2::new(r.w, r.h));
@@ -1264,7 +1519,8 @@ impl super::Launcher {
         // The ring's line of shapes kept in view
         let probe = xl::kenney(b, visible.len(), self.xpage.grid_row);
         let line = self.xpage.shape / xl::KENNEY_PER_ROW;
-        if focused && self.xpage.kenney_row == GRID_ROW {
+        if focused && self.xpage.kenney_row == GRID_ROW && self.xpage.followed != Some(self.xpage.shape) {
+            self.xpage.followed = Some(self.xpage.shape);
             if line < self.xpage.grid_row {
                 self.xpage.grid_row = line;
             } else if line >= self.xpage.grid_row + probe.lines {
@@ -1280,6 +1536,9 @@ impl super::Launcher {
         } else if wheel > 0.0 {
             self.xpage.grid_row = self.xpage.grid_row.saturating_sub(1);
         }
+        self.xpage.grid_row = (self.xpage.grid_row as f32 + push).clamp(0.0, most as f32) as usize;
+        self.xpage.grid_rect = Some(rect(&probe.grid));
+        crate::launcher::mouse::scrolls(&ctx, rect(&probe.grid), self.xpage.grid_row > 0, self.xpage.grid_row < most);
         let k = xl::kenney(b, visible.len(), self.xpage.grid_row);
         // The controls
         let words: [Vec<String>; xl::CONTROLS] = [
@@ -1288,8 +1547,11 @@ impl super::Launcher {
             MARKER_WORDS.iter().map(|w| w.to_string()).collect(),
             MARKER_WORDS.iter().map(|w| w.to_string()).collect(),
             MARKER_WORDS.iter().map(|w| w.to_string()).collect(),
+            BLOOM_WORDS.iter().map(|w| w.to_string()).collect(),
         ];
         let values = self.kenney_values();
+        // The setting's line beside its values
+        ink.body(Rect::from_min_max(Pos2::new(rect(&k.controls[BLOOM_ROW]).left() + 2.0 * LABEL_W * u + 32.0 * u, rect(&k.controls[BLOOM_ROW]).top() + 8.0 * u), rect(&k.controls[BLOOM_ROW]).max), TILE_NAME, 1, BLOOM_HINTS[values[BLOOM_ROW].0], DIM);
         for (row, r) in k.controls.iter().enumerate() {
             let r = rect(r);
             ink.say_in(CHIP_TEXT, r, Align::Min, 0.0, KENNEY_LABELS[row], BODY);
@@ -1341,7 +1603,7 @@ impl super::Launcher {
             chip(ink, cr, &label, on, resp.hovered(), on && ring_on(FAMILY_ROW, &self.xpage));
             x = cr.right() + SEG_GAP * 2.0 * u;
         }
-        let kept = self.user.as_deref().and_then(crosshair::chosen_shape).filter(|_| self.reticle_set == crosshair::SET);
+        let kept = self.our_sets().as_deref().and_then(crosshair::chosen_shape).filter(|_| self.uses(crosshair::SET));
         let [cr, cg, cb] = self.kenney_colour();
         let tint = Color32::from_rgb(cr, cg, cb);
         let thumb_px = (THUMB_SHAPE * u * ctx.pixels_per_point()).round().max(1.0) as u32;
@@ -1386,16 +1648,60 @@ impl super::Launcher {
         }
     }
 
+    /// CUSTOM's AS YOU MOVE: KENNEY's control, on a row of its own
+    pub(super) fn bloom_control(&mut self, ui: &mut egui::Ui, ink: &Ink, r: Rect, ring: bool, out: &mut Vec<XOut>) {
+        let u = ink.cx.u;
+        let now = self.crosshair_bloom();
+        ink.say_in(CHIP_TEXT, r, Align::Min, 0.0, KENNEY_LABELS[BLOOM_ROW], BODY);
+        let start = r.left() + LABEL_W * u;
+        let mut x = start;
+        for (v, w) in BLOOM_WORDS.iter().enumerate() {
+            let sr = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(ink.text_w(CHIP_TEXT, w) + 2.0 * SEG_PAD * u, r.height()));
+            let resp = ui.interact(sr, egui::Id::new(("xh-bloom", v)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if resp.clicked() {
+                out.push(XOut::KenneySet(BLOOM_ROW, v));
+            }
+            chip(ink, sr, w, now == v, resp.hovered(), false);
+            x = sr.right() + SEG_GAP * u;
+        }
+        if ring {
+            ink.ring(Rect::from_min_max(Pos2::new(start, r.top()), Pos2::new(x - SEG_GAP * u, r.bottom())));
+        }
+        ink.body(Rect::from_min_max(Pos2::new(x + GAP * u, r.top() + 8.0 * u), r.max), TILE_NAME, 1, BLOOM_HINTS[now], DIM);
+    }
+
     /// A shape filled from its vectors at `px` pixels in the colour and outline chosen, as a texture
     fn vector_texture(&mut self, ctx: &egui::Context, shape: &kenney::Shape, px: u32) -> Option<egui::TextureHandle> {
         let look = self.kenney_look();
         let outline = if look.outline { 1.0 } else { 0.0 };
-        let key = format!("kvec:{}:{px}:{:?}:{outline}", shape.name, look.colour);
+        // The thumbnails of another size, colour or outline are not shown again
+        let of = format!("{px}:{:?}:{outline}", look.colour);
+        if self.xpage.thumbs != of {
+            self.textures.retain(|k, _| !k.starts_with("kvec:"));
+            self.xpage.thumbs = of.clone();
+        }
+        let key = format!("kvec:{}:{of}", shape.name);
         let t = self.textures.entry(key.clone()).or_insert_with(|| {
             let rgba = kenney::raster(shape, px, px, look.colour, outline);
             Some(ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], &rgba), egui::TextureOptions::LINEAR))
         });
         t.clone()
+    }
+}
+
+/// The game's window (wide, high, pixels) for a game that starts `full` screen or not, on a screen of `screen` (None: the
+/// size was not given) with the launcher's own window at `own`; and whether the game's will really be that
+fn window_of(full: bool, saved: Option<(f32, f32)>, screen: Option<(f32, f32)>, own: (f32, f32)) -> ((f32, f32), bool) {
+    if let Some(saved) = saved {
+        return (saved, true);
+    }
+    if !full {
+        let [w, h] = crate::hud_layout::DEFAULT_WINDOW;
+        return ((w as f32, h as f32), true);
+    }
+    match screen.filter(|s| s.0 > 0.0 && s.1 > 0.0) {
+        Some(s) => (s, true),
+        None => (own, false),
     }
 }
 
@@ -1428,25 +1734,35 @@ fn chip(ink: &Ink, r: Rect, label: &str, using: bool, hovered: bool, ring: bool)
     }
 }
 
-/// Paints a sight as rr draws it (`hud.rs`): the centre picture in the centre colour, then the four arms in the marker
-/// colour (their picture, or plain without one), at `scale` points a unit and the arms at `spread` points, round `at`
+/// What a range finder says with nothing in its reach, as rr writes it: where its text starts from the middle (right and
+/// down, at `scale` points a unit) and its height. None for the other sights
+pub(super) fn range_words(r: &Reticle, scale: f32) -> Option<(String, [f32; 2], f32)> {
+    (r.style == Style::RangeFinder).then(|| (reticle::range_text(None), r.text_offset.map(|v| v * scale), crate::hud_layout::TEXT * scale))
+}
+
+/// Paints a sight at rest as rr draws it (`hud.rs`, the same `Reticle::layout`): the centre picture in the centre
+/// colour, a range finder's text, the black round the arms, then the four arms in the marker colour (their picture, or
+/// plain without one), at `scale` points a unit and the arms at `spread` points, round `at`
 pub(super) fn paint_sight(p: &egui::Painter, s: &Sight, centre: Option<&egui::TextureHandle>, marker: Option<&egui::TextureHandle>, scale: f32, spread: f32, at: Pos2) {
-    let parts = s.reticle.original_parts(spread, scale);
-    let (c, arms) = crosshair::screen_rects(&parts, [at.x, at.y]);
+    let parts = crosshair::screen_rects(&s.reticle.layout(s.extras.as_ref(), true, spread, 0.0, scale), [at.x, at.y]);
     let rgb = |v: [u8; 3]| Color32::from_rgb(v[0], v[1], v[2]);
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     let r = |v: [f32; 4]| Rect::from_min_max(Pos2::new(v[0], v[1]), Pos2::new(v[2], v[3]));
-    if let Some(t) = centre {
+    if let (Some(t), Some(c)) = (centre, parts.centre) {
         p.image(t.id(), r(c), uv, rgb(s.reticle.center_color));
     }
+    if let Some((words, [dx, dy], size)) = range_words(&s.reticle, scale) {
+        p.text(at + Vec2::new(dx, dy), egui::Align2::LEFT_BOTTOM, words, egui::FontId::monospace(size.max(1.0)), rgb(s.reticle.text_color));
+    }
     if s.reticle.style == Style::Cross {
-        for a in arms {
+        let all = parts.rims.iter().map(|a| (a, Color32::BLACK)).chain(parts.arms.iter().map(|a| (a, rgb(s.reticle.marker_color))));
+        for (a, colour) in all {
             match marker {
                 Some(t) => {
-                    p.image(t.id(), r(a), uv, rgb(s.reticle.marker_color));
+                    p.image(t.id(), r(*a), uv, colour);
                 }
                 None => {
-                    p.rect_filled(r(a), 0.0, rgb(s.reticle.marker_color));
+                    p.rect_filled(r(*a), 0.0, colour);
                 }
             }
         }
@@ -1511,6 +1827,14 @@ mod tests {
         step(l, ctx, vec![b(true)], vec![]);
         step(l, ctx, vec![b(false)], vec![]);
     }
+
+    /// Where the launcher's own sets for the install are
+    fn sets(dir: &Path) -> std::path::PathBuf {
+        crate::gamedata::our_sets_for(&user(dir), dir)
+    }
+
+    const KENNEY: &str = "Kenney (launcher)";
+    const CUSTOM: &str = "Custom (launcher)";
 
     fn saved_set(dir: &Path) -> Option<String> {
         crate::config::saved_value(&Ok(dir.join("scratch/rr.cfg")), "reticle_set")
@@ -1618,14 +1942,14 @@ mod tests {
         assert_eq!(l.xpage.cat, Category::Kenney);
         pad(&mut l, &ctx, Action::Move(Dir::Right));
         assert_eq!(l.shape_size, 2, "Right on SIZE steps it");
-        // SIZE, COLOUR, OUTLINE, EACH SIGHT'S OWN SIZE, SPREAD MARKERS, the families, then the shapes
-        for _ in 0..6 {
+        // SIZE, COLOUR, OUTLINE, EACH SIGHT'S OWN SIZE, SPREAD MARKERS, AS YOU MOVE, the families, then the shapes
+        for _ in 0..7 {
             pad(&mut l, &ctx, Action::Move(Dir::Down));
         }
         assert_eq!(l.xpage.kenney_row, GRID_ROW);
         pad(&mut l, &ctx, Action::Confirm);
-        assert_eq!(saved_set(dir.path()).as_deref(), Some(crosshair::SET));
-        let user = dir.path().join("scratch/user");
+        assert_eq!(saved_set(dir.path()).as_deref(), Some(KENNEY));
+        let user = sets(dir.path());
         assert_eq!(crosshair::chosen_shape(&user).as_deref(), Some("crosshair-000"), "the first of the pack's vector shapes");
         let list = crate::reticle::read(&user.join("rets/Kenney/data/kit/reticules.txt")).unwrap();
         // Large, each sight its own size: 4/3 of the R6 reticle's own 8
@@ -1644,7 +1968,7 @@ mod tests {
         on_crosshair(&mut l, &ctx);
         pad(&mut l, &ctx, Action::RT);
         pad(&mut l, &ctx, Action::RT);
-        for _ in 0..5 {
+        for _ in 0..6 {
             pad(&mut l, &ctx, Action::Move(Dir::Down));
         }
         assert_eq!(l.xpage.kenney_row, FAMILY_ROW);
@@ -1655,22 +1979,22 @@ mod tests {
         assert_eq!(l.visible_shapes(), [1], "RINGS: the fixture's one ring");
         pad(&mut l, &ctx, Action::Move(Dir::Down));
         pad(&mut l, &ctx, Action::Confirm);
-        assert_eq!(crosshair::chosen_shape(&dir.path().join("scratch/user")).as_deref(), Some("crosshair-012"));
+        assert_eq!(crosshair::chosen_shape(&sets(dir.path())).as_deref(), Some("crosshair-012"));
     }
 
     #[test]
     fn the_kenney_set_is_baked_again_when_the_window_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut l = install(dir.path());
-        let user = dir.path().join("scratch/user");
+        let user = sets(dir.path());
         let shape = super::super::super::kenney::parse(super::super::super::kenney::tests::FIXTURE).remove(1);
         let look = crosshair::Look { size: 24.0, colour: [255, 255, 255], outline: true, own_size: true, markers: true };
-        crosshair::write_vector_set(&user, LIST, &shape, &look, crosshair::Bake { scale: 2.25, outline: 1.0 }).unwrap();
-        l.reticle_set = crosshair::SET.to_string();
+        crosshair::write_vector_set(&user, LIST, &shape, &look, crosshair::Bake { scale: 2.25, outline: 1.0 }, &mut |_| Ok(())).unwrap();
+        l.reticle_set = KENNEY.to_string();
         // A 1440-line screen: 3 pixels a unit
         l.xwindow = (2560.0, 1440.0);
         l.kenney_rebake();
-        assert!(!crosshair::needs_bake(&user, crosshair::Bake { scale: 3.0, outline: 1.0 }));
+        assert!(!crosshair::needs_bake(&user, LIST, crosshair::Bake { scale: 3.0, outline: 1.0 }));
         let list = crate::reticle::read(&user.join("rets/Kenney/data/kit/reticules.txt")).unwrap();
         let pic = user.join("rets/Kenney/data/texture").join(&crate::reticle::picture_files(&list[0].center_texture)[0]);
         assert_eq!(crate::rsb::read(&pic).map(|t| (t.width, t.height)).unwrap(), (48, 48));
@@ -1746,6 +2070,47 @@ mod tests {
         crosshair::custom::read_slots(&std::fs::read_to_string(user(dir).join(crosshair::custom::FILE)).unwrap_or_default())
     }
 
+    #[test]
+    fn a_kept_crosshair_this_launcher_cannot_read_is_never_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        keep(dir.path(), &[crosshair::custom::Slot { name: "ONE".into(), model: lime() }]);
+        let file = user(dir.path()).join(crosshair::custom::FILE);
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("LATER|X9-NOTYET\n{text}")).unwrap();
+        on_custom(&mut l, &ctx);
+        let mut slots = l.custom_slots();
+        assert_eq!(slots.len(), 1);
+        slots[0].name = "TWO".into();
+        l.keep_slots(slots.clone());
+        let now = std::fs::read_to_string(&file).unwrap();
+        assert!(now.contains("LATER|X9-NOTYET\n") && now.contains("TWO|") && !now.contains("ONE|"), "{now}");
+        // A file that does not read is not replaced, and the page says why
+        std::fs::write(&file, b"\xff\xfe").unwrap();
+        l.crosshair_note = None;
+        l.keep_slots(slots);
+        assert_eq!(std::fs::read(&file).unwrap(), b"\xff\xfe");
+        assert!(l.crosshair_note.as_deref().is_some_and(|n| n.contains("Could not keep")), "{:?}", l.crosshair_note);
+    }
+
+    #[test]
+    fn deleting_a_crosshair_the_file_will_not_take_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        keep(dir.path(), &[slot("ONE", lime()), slot("TWO", Default::default())]);
+        let mut l = install(dir.path());
+        on_custom(&mut l, &ctx);
+        pad(&mut l, &ctx, Action::Confirm);
+        assert_eq!((l.used_slot(), l.reticle_set.as_str()), (Some(0), CUSTOM));
+        std::fs::write(user(dir.path()).join(crosshair::custom::FILE), b"\xff\xfe").unwrap();
+        l.open_maker(Some(0));
+        l.crosshair_apply(XOut::Maker(super::super::custom_page::MOut::Delete));
+        assert_eq!(l.custom_slots().len(), 2, "still a slot");
+        assert_eq!(l.reticle_set.as_str(), CUSTOM, "still in use");
+        assert!(l.crosshair_note.as_deref().is_some_and(|n| n.contains("Could not keep")), "{:?}", l.crosshair_note);
+    }
+
     fn lime() -> crosshair::custom::Model {
         crosshair::custom::Model { colour: [160, 255, 0], ..Default::default() }
     }
@@ -1778,22 +2143,22 @@ mod tests {
         on_crosshair(&mut l, &ctx);
         pad(&mut l, &ctx, Action::RT);
         pad(&mut l, &ctx, Action::RT);
-        for _ in 0..6 {
+        for _ in 0..7 {
             pad(&mut l, &ctx, Action::Move(Dir::Down));
         }
         pad(&mut l, &ctx, Action::Confirm);
-        assert_eq!(crosshair::kept_look(&user(dir.path())).map(|k| k.size), Some(crosshair::SIZES[1].1));
+        assert_eq!(crosshair::kept_look(&sets(dir.path())).map(|k| k.size), Some(crosshair::SIZES[1].1));
         // Back up to SIZE: a step writes the set again with the same shape
-        for _ in 0..6 {
+        for _ in 0..7 {
             pad(&mut l, &ctx, Action::Move(Dir::Up));
         }
         pad(&mut l, &ctx, Action::Move(Dir::Right));
-        assert_eq!(crosshair::kept_look(&user(dir.path())).map(|k| k.size), Some(crosshair::SIZES[2].1));
-        assert_eq!(crosshair::chosen_shape(&user(dir.path())).as_deref(), Some("crosshair-000"));
+        assert_eq!(crosshair::kept_look(&sets(dir.path())).map(|k| k.size), Some(crosshair::SIZES[2].1));
+        assert_eq!(crosshair::chosen_shape(&sets(dir.path())).as_deref(), Some("crosshair-000"));
         // Colour too
         pad(&mut l, &ctx, Action::Move(Dir::Down));
         pad(&mut l, &ctx, Action::Move(Dir::Right));
-        assert_eq!(crosshair::kept_look(&user(dir.path())).map(|k| k.colour), Some([0, 255, 255]));
+        assert_eq!(crosshair::kept_look(&sets(dir.path())).map(|k| k.colour), Some([0, 255, 255]));
     }
 
     #[test]
@@ -1806,8 +2171,8 @@ mod tests {
         assert_eq!(l.crosshair_shown().as_deref(), Some("Custom:0"), "the first kept crosshair previews");
         assert_eq!(saved_set(dir.path()), None);
         pad(&mut l, &ctx, Action::Confirm);
-        assert_eq!(saved_set(dir.path()).as_deref(), Some(crosshair::CUSTOM_SET));
-        assert_eq!(crosshair::kept_custom(&user(dir.path())), Some(lime()));
+        assert_eq!(saved_set(dir.path()).as_deref(), Some(CUSTOM));
+        assert_eq!(crosshair::kept_custom(&sets(dir.path())), Some(lime()));
         assert_eq!(l.crosshair_shown().as_deref(), Some("Custom:0"));
     }
 
@@ -1833,12 +2198,47 @@ mod tests {
         assert_eq!(saved_set(dir.path()), None, "not used yet");
         // START uses it
         pad(&mut l, &ctx, Action::Start);
-        assert_eq!(saved_set(dir.path()).as_deref(), Some(crosshair::CUSTOM_SET));
-        assert_eq!(crosshair::kept_custom(&user(dir.path())), Some(kept(dir.path())[0].model));
+        assert_eq!(saved_set(dir.path()).as_deref(), Some(CUSTOM));
+        assert_eq!(crosshair::kept_custom(&sets(dir.path())), Some(kept(dir.path())[0].model));
         // B closes the maker, not OPTIONS
         pad(&mut l, &ctx, Action::Back);
         assert!(l.xpage.maker.is_none());
         assert_eq!(l.screen, Screen::Options(settings::CROSSHAIR));
+    }
+
+    #[test]
+    fn a_crosshair_made_or_changed_is_in_use_once_the_maker_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        on_custom(&mut l, &ctx);
+        // Made, and closed with B
+        pad(&mut l, &ctx, Action::Confirm);
+        assert_eq!(saved_set(dir.path()), None, "not while it is being made");
+        pad(&mut l, &ctx, Action::Back);
+        assert_eq!(saved_set(dir.path()).as_deref(), Some(CUSTOM));
+        assert_eq!(crosshair::kept_custom(&sets(dir.path())), Some(kept(dir.path())[0].model));
+        // Another set in use: only looking into the maker changes nothing
+        l.choose_set(crosshair::STOCK);
+        l.open_maker(Some(0));
+        pad(&mut l, &ctx, Action::Back);
+        assert_eq!(l.reticle_set, crosshair::STOCK);
+        // Changed, and the page left for another with the maker still open
+        l.open_maker(Some(0));
+        pad(&mut l, &ctx, Action::RB);
+        pad(&mut l, &ctx, Action::Move(Dir::Down));
+        pad(&mut l, &ctx, Action::Move(Dir::Right));
+        assert_eq!(l.reticle_set, crosshair::STOCK);
+        l.go(Screen::Home);
+        assert_eq!(l.reticle_set, CUSTOM);
+        assert_eq!(crosshair::kept_custom(&sets(dir.path())), Some(kept(dir.path())[0].model));
+        // One made and then deleted is not used
+        l.go(Screen::Options(settings::CROSSHAIR));
+        l.choose_set(crosshair::STOCK);
+        l.open_maker(None);
+        l.crosshair_apply(XOut::Maker(super::super::custom_page::MOut::Delete));
+        l.go(Screen::Home);
+        assert_eq!(l.reticle_set, crosshair::STOCK);
     }
 
     #[test]
@@ -1868,7 +2268,7 @@ mod tests {
         keep(dir.path(), &six);
         let mut l = install(dir.path());
         on_custom(&mut l, &ctx);
-        for _ in 0..8 {
+        for _ in 0..6 {
             pad(&mut l, &ctx, Action::Move(Dir::Down));
         }
         assert_eq!(l.xpage.custom_row, 6, "the ring reaches NEW");
@@ -1936,7 +2336,7 @@ mod tests {
         assert!(cover, "a briefing picture covers the stage");
         assert_eq!(t.size(), [2, 2]);
         // A frame, once made, takes its place at its own pixels
-        let frames = super::super::super::crosshair_frames::dir(&dir.path().join("scratch/user"), dir.path());
+        let frames = super::super::super::crosshair_frames::dir(&dir.path().join("scratch/user"), dir.path(), [1920, 1080], crate::fov::DEFAULT_FOV);
         std::fs::create_dir_all(&frames).unwrap();
         crate::png::write_png(&super::super::super::crosshair_frames::path(&frames, 0), 4, 2, &[9; 24]).unwrap();
         l.textures.retain(|k, _| !k.starts_with("frame"));
@@ -1953,7 +2353,7 @@ mod tests {
         std::fs::write(dir.path().join("data/text/briefing/BT09_ASL.brf"), b"MSN_ASSAULT\nLOC\nDATE\nTIME\n\n1 // pictures\n\"bt09_pic.bmp\"\n\"BT09.asl\"\n1\n\"\" \"mo.bmp\" \"orders.txt\" \"mo.wav\"\n0\n0\n0\n").unwrap();
         std::fs::create_dir_all(dir.path().join("data/bitmap")).unwrap();
         std::fs::write(dir.path().join("data/bitmap/bt09_pic.rsb"), crosshair::rsb_565(2, 2, &[200; 4])).unwrap();
-        let frames = super::super::super::crosshair_frames::dir(&dir.path().join("scratch/user"), dir.path());
+        let frames = super::super::super::crosshair_frames::dir(&dir.path().join("scratch/user"), dir.path(), [1920, 1080], crate::fov::DEFAULT_FOV);
         std::fs::create_dir_all(&frames).unwrap();
         crate::png::write_png(&super::super::super::crosshair_frames::path(&frames, 0), 4, 2, &[9; 24]).unwrap();
         let mut l = install(dir.path());
@@ -2008,5 +2408,377 @@ mod tests {
         let sights = l.stage_sights("default");
         assert_eq!(sights.iter().map(|s| s.shown.as_str()).collect::<Vec<_>>(), ["R6 Reticule", "Binocular"]);
         assert_eq!(sights[1].line, "Binoculars");
+    }
+
+    fn shape(k: usize) -> super::super::super::kenney::Shape {
+        super::super::super::kenney::parse(super::super::super::kenney::tests::FIXTURE).remove(k)
+    }
+
+    fn a_look() -> crosshair::Look {
+        crosshair::Look { size: 24.0, colour: [255, 255, 255], outline: true, own_size: true, markers: true }
+    }
+
+    fn save(dir: &Path, name: &str, value: &str) {
+        std::fs::create_dir_all(dir.join("scratch")).unwrap();
+        crate::config::set_values(&dir.join("scratch/rr.cfg"), &[(name, value)]).unwrap();
+    }
+
+    fn slot(name: &str, model: crosshair::custom::Model) -> crosshair::custom::Slot {
+        crosshair::custom::Slot { name: name.into(), model }
+    }
+
+    // An install's own rets/Kenney hid the launcher's: the page showed one and the game drew the other
+    #[test]
+    fn a_set_of_that_name_in_the_install_is_another_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        std::fs::create_dir_all(dir.path().join("rets/Kenney/data/kit")).unwrap();
+        std::fs::write(dir.path().join("rets/Kenney/data/kit/reticules.txt"), LIST.replace("8.00", "3.00")).unwrap();
+        on_crosshair(&mut l, &ctx);
+        assert!(l.read_crosshair_sets().contains(&"Kenney".to_string()), "BLACK OPS lists the install's");
+        l.crosshair_apply(XOut::Use(Target::Shape(0)));
+        assert_eq!(saved_set(dir.path()).as_deref(), Some(KENNEY));
+        assert_eq!(l.set_data_dirs(KENNEY), [sets(dir.path()).join("rets/Kenney/data")]);
+        assert_eq!(l.stage_sights(KENNEY)[0].reticle.center_width, 8.0, "the launcher's own list");
+        assert_eq!(l.stage_sights("Kenney")[0].reticle.center_width, 3.0, "the install's");
+    }
+
+    #[test]
+    fn an_older_launchers_choice_goes_on_and_is_saved_by_its_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        drop(install(dir.path()));
+        crosshair::write_vector_set(&user(dir.path()), LIST, &shape(1), &a_look(), crosshair::Bake { scale: 2.25, outline: 1.0 }, &mut |_| Ok(())).unwrap();
+        save(dir.path(), "reticle_set", "Kenney");
+        let mut l = install(dir.path());
+        assert_eq!(l.reticle_set, KENNEY);
+        on_crosshair(&mut l, &ctx);
+        assert_eq!((l.xpage.cat, l.xpage.kenney_row), (Category::Kenney, GRID_ROW));
+        assert_eq!(saved_set(dir.path()).as_deref(), Some(KENNEY));
+        assert_eq!(crosshair::chosen_shape(&sets(dir.path())).as_deref(), Some("crosshair-012"));
+        assert_eq!(l.read_crosshair_sets().iter().filter(|n| *n == "Kenney").count(), 0, "the old folder is no set of its own");
+    }
+
+    #[test]
+    fn a_setting_that_cannot_be_saved_leaves_the_crosshair_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        on_crosshair(&mut l, &ctx);
+        l.crosshair_apply(XOut::Use(Target::Shape(0)));
+        l.choose_set(crosshair::STOCK);
+        l.config = Err("no home folder".into());
+        l.crosshair_apply(XOut::Use(Target::Shape(1)));
+        assert_eq!(l.reticle_set, crosshair::STOCK);
+        assert_eq!(crosshair::chosen_shape(&sets(dir.path())).as_deref(), Some("crosshair-000"), "the art stays the old one");
+        assert!(l.crosshair_note.as_deref().is_some_and(|n| n.contains("no home folder")), "{:?}", l.crosshair_note);
+    }
+
+    // The set can be changed in the game's menus while the launcher waits
+    #[test]
+    fn the_page_shows_the_set_the_settings_name_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        save(dir.path(), "reticle_set", "Dot - Green");
+        on_crosshair(&mut l, &ctx);
+        assert_eq!((l.reticle_set.as_str(), l.xpage.cat), ("Dot - Green", Category::BlackOps));
+        // rr writes no line for a setting at its default
+        std::fs::write(dir.path().join("scratch/rr.cfg"), "fov 90\n").unwrap();
+        l.reread_reticle_set();
+        assert_eq!(l.reticle_set, crosshair::STOCK);
+    }
+
+    #[test]
+    fn of_two_kept_the_same_only_the_one_used_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        keep(dir.path(), &[slot("ONE", lime()), slot("TWO", lime()), slot("OTHER", Default::default())]);
+        let mut l = install(dir.path());
+        on_custom(&mut l, &ctx);
+        pad(&mut l, &ctx, Action::Move(Dir::Down));
+        pad(&mut l, &ctx, Action::Confirm);
+        assert_eq!(l.used_slot(), Some(1));
+        assert!(l.shown_in_use("Custom:1") && !l.shown_in_use("Custom:0"));
+        // One before it deleted: still the one
+        l.open_maker(Some(0));
+        l.crosshair_apply(XOut::Maker(super::super::custom_page::MOut::Delete));
+        assert_eq!((l.used_slot(), l.reticle_set.as_str()), (Some(0), CUSTOM));
+        // Renamed: still the one
+        l.open_maker(Some(0));
+        l.crosshair_apply(XOut::Maker(super::super::custom_page::MOut::Rename("MINE".into())));
+        assert_eq!(l.used_slot(), Some(0));
+        // Itself deleted: Stock, and said so
+        l.crosshair_apply(XOut::Maker(super::super::custom_page::MOut::Delete));
+        assert_eq!(saved_set(dir.path()).as_deref(), Some(crosshair::STOCK));
+        assert_eq!(l.xpage.custom_note.as_deref(), Some(super::super::custom_page::DELETED_USED));
+    }
+
+    #[test]
+    fn the_stage_says_in_use_for_the_shape_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        on_crosshair(&mut l, &ctx);
+        l.crosshair_apply(XOut::Use(Target::Shape(1)));
+        assert!(l.shown_in_use("Kenney:crosshair-012"));
+        assert!(!l.shown_in_use("Kenney:crosshair-000"));
+        l.choose_set(crosshair::STOCK);
+        assert!(!l.shown_in_use("Kenney:crosshair-012") && l.shown_in_use(crosshair::STOCK));
+    }
+
+    fn hit(l: &Launcher, word: &str) -> Option<egui::Pos2> {
+        l.xpage.hits.iter().find(|(w, _)| *w == word).map(|(_, r)| r.center())
+    }
+
+    #[test]
+    fn the_mouse_edits_renames_and_deletes_a_kept_crosshair() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        keep(dir.path(), &[slot("ONE", lime()), slot("TWO", Default::default())]);
+        let mut l = install(dir.path());
+        on_custom(&mut l, &ctx);
+        step(&mut l, &ctx, vec![], vec![]);
+        let at = hit(&l, "Edit").expect("Edit on the ring's row");
+        // The other row says its words under the pointer
+        let mut y = at.y;
+        while l.xpage.hits.iter().filter(|(w, _)| *w == "Edit").count() < 2 && y < at.y + 200.0 {
+            y += 10.0;
+            step(&mut l, &ctx, vec![egui::Event::PointerMoved(egui::pos2(at.x, y))], vec![]);
+        }
+        assert_eq!(l.xpage.hits.iter().filter(|(w, _)| *w == "Edit").count(), 2);
+        click(&mut l, &ctx, egui::pos2(at.x, y));
+        assert_eq!(l.xpage.maker.as_ref().map(|m| m.slot), Some(1), "that one's maker");
+        assert_eq!(saved_set(dir.path()), None, "and it is not used by the click");
+        pad(&mut l, &ctx, Action::Back);
+        step(&mut l, &ctx, vec![], vec![]);
+        let more = hit(&l, "More").expect("More");
+        click(&mut l, &ctx, more);
+        step(&mut l, &ctx, vec![], vec![]);
+        // RENAME, a name typed, Done
+        let at = hit(&l, "RENAME").expect("the menu");
+        click(&mut l, &ctx, at);
+        step(&mut l, &ctx, vec![egui::Event::Text("X".into())], vec![]);
+        let slot = l.xpage.maker.as_ref().unwrap().slot;
+        let done = hit(&l, "Done").expect("Done");
+        click(&mut l, &ctx, done);
+        assert_eq!(kept(dir.path())[slot].name, "X");
+        // DELETE asks; Keep keeps, Delete deletes
+        for (word, left) in [("Keep", 2), ("Delete", 1)] {
+            // The menu stays open after Keep
+            if l.xpage.maker.as_ref().unwrap().menu.is_none() {
+                pad(&mut l, &ctx, Action::Y);
+            }
+            step(&mut l, &ctx, vec![], vec![]);
+            let at = hit(&l, "DELETE").expect("the menu's DELETE");
+            click(&mut l, &ctx, at);
+            step(&mut l, &ctx, vec![], vec![]);
+            assert_eq!(kept(dir.path()).len(), 2, "asked first");
+            let at = hit(&l, word).expect("the answer");
+            click(&mut l, &ctx, at);
+            assert_eq!(kept(dir.path()).len(), left, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_set_of_ours_with_its_files_gone_is_made_again_or_said_to_be_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        on_crosshair(&mut l, &ctx);
+        l.crosshair_apply(XOut::Use(Target::Shape(1)));
+        // A picture gone: made again from the shape and choices kept
+        let texture = sets(dir.path()).join("rets/Kenney/data/texture");
+        std::fs::remove_dir_all(&texture).unwrap();
+        l.go(Screen::Home);
+        on_crosshair(&mut l, &ctx);
+        assert!(crosshair::whole(&sets(dir.path()), crosshair::SET));
+        // All of it gone: Stock is what the game shows, and the page says so
+        std::fs::remove_dir_all(sets(dir.path()).join("rets/Kenney")).unwrap();
+        l.go(Screen::Home);
+        on_crosshair(&mut l, &ctx);
+        assert_eq!(l.xpage.cat, Category::Stock);
+        let note = l.crosshair_foot().0.unwrap().0;
+        assert!(note.contains("your Kenney crosshair are gone") && note.contains("Stock"), "{note}");
+    }
+
+    #[test]
+    fn the_games_window_is_the_screen_only_when_it_fills_it() {
+        assert_eq!(window_of(true, None, Some((2560.0, 1440.0)), (800.0, 600.0)), ((2560.0, 1440.0), true));
+        assert_eq!(window_of(true, Some((1920.0, 1080.0)), Some((2560.0, 1440.0)), (800.0, 600.0)), ((1920.0, 1080.0), true), "the size saved in the game's options");
+        assert_eq!(window_of(false, None, Some((2560.0, 1440.0)), (800.0, 600.0)), ((1280.0, 1024.0), true));
+        assert_eq!(window_of(true, None, None, (800.0, 600.0)), ((800.0, 600.0), false));
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        on_crosshair(&mut l, &ctx);
+        // A headless frame knows no screen
+        let s = l.stage_sights("default").remove(0);
+        assert!(l.size_line(&s).starts_with("The screen's size is not known"), "{}", l.size_line(&s));
+        l.options.fullscreen = false;
+        step(&mut l, &ctx, vec![], vec![]);
+        assert!(l.size_line(&s).contains("1280 x 1024"), "{}", l.size_line(&s));
+    }
+
+    #[test]
+    fn an_idle_page_bakes_nothing_and_keeps_a_few() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        keep(dir.path(), &[slot("ONE", lime()), slot("TWO", Default::default())]);
+        let mut l = install(dir.path());
+        on_custom(&mut l, &ctx);
+        step(&mut l, &ctx, vec![], vec![]);
+        let was = l.xpage.bakes;
+        assert!(was > 0);
+        for _ in 0..5 {
+            step(&mut l, &ctx, vec![], vec![]);
+        }
+        assert_eq!(l.xpage.bakes, was);
+        // A value dragged through many: only the last few are kept
+        for n in 0..3 * MOST_DRAWN as u8 {
+            l.keep_slots(vec![slot("ONE", crosshair::custom::Model { colour: [n, 0, 0], ..lime() })]);
+            l.shown_draw(&ctx, "Custom:0");
+        }
+        assert_eq!(l.xpage.drawn.len(), MOST_DRAWN);
+        // The grid's thumbnails of another colour are let go
+        pad(&mut l, &ctx, Action::LT);
+        step(&mut l, &ctx, vec![], vec![]);
+        let thumbs = |l: &Launcher| l.textures.keys().filter(|k| k.starts_with("kvec:")).count();
+        let was = thumbs(&l);
+        assert!(was > 0);
+        l.shape_colour = Some([1, 2, 3]);
+        step(&mut l, &ctx, vec![], vec![]);
+        assert_eq!(thumbs(&l), was);
+    }
+
+    #[test]
+    fn a_pasted_colour_takes_the_place_of_the_one_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        on_custom(&mut l, &ctx);
+        pad(&mut l, &ctx, Action::Confirm);
+        for _ in 0..4 {
+            pad(&mut l, &ctx, Action::RB);
+        }
+        pad(&mut l, &ctx, Action::Move(Dir::Down));
+        pad(&mut l, &ctx, Action::Confirm);
+        let text = |l: &Launcher| l.xpage.maker.as_ref().and_then(|m| m.keys.as_ref()).map(|k| k.text.clone());
+        assert_eq!(text(&l).as_deref(), Some("990000"), "Stock's colour");
+        step(&mut l, &ctx, vec![egui::Event::Paste("#a0Ff00\n".into())], vec![]);
+        assert_eq!(text(&l).as_deref(), Some("A0FF00"));
+        step(&mut l, &ctx, vec![egui::Event::Paste("rgb(1, 2, 3)".into())], vec![]);
+        assert_eq!(text(&l).as_deref(), Some("A0FF00"), "no colour: nothing changes");
+        assert!(l.xpage.maker.as_ref().is_some_and(|m| m.note.is_some()), "and it says why");
+    }
+
+    #[test]
+    fn the_sight_strip_keeps_the_crosshair_it_was_reached_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        on_crosshair(&mut l, &ctx);
+        pad(&mut l, &ctx, Action::RT);
+        pad(&mut l, &ctx, Action::Move(Dir::Right));
+        pad(&mut l, &ctx, Action::Move(Dir::Right));
+        assert_eq!(l.xpage.zone, XZone::Strip);
+        assert_eq!(l.crosshair_shown().as_deref(), Some("Dot - Green"));
+    }
+
+    #[test]
+    fn the_wheel_and_the_stick_scroll_the_shapes_and_the_ring_does_not_pull_them_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        // Shapes enough for many rows
+        let line = super::super::super::kenney::tests::FIXTURE;
+        let one = line.lines().find(|l| l.contains("crosshair-000")).unwrap_or_default();
+        assert!(!one.is_empty());
+        let many: String = (100..400).map(|n| line.replace("crosshair-0", &format!("crosshair-{n}"))).collect();
+        std::fs::write(crosshair::shapes_dir(&dir.path().join("addons")).join(super::super::super::kenney::SHAPES_FILE), many).unwrap();
+        l.focus_set = Some("Kenney:crosshair-10000".to_string());
+        on_crosshair(&mut l, &ctx);
+        assert_eq!((l.kenney_shapes().len(), l.xpage.kenney_row), (900, GRID_ROW));
+        step(&mut l, &ctx, vec![], vec![]);
+        assert_eq!(l.xpage.grid_row, 0);
+        let on = l.xpage.grid_rect.unwrap().center();
+        let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -400.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Wheel };
+        step(&mut l, &ctx, vec![egui::Event::PointerMoved(on)], vec![]);
+        step(&mut l, &ctx, vec![wheel], vec![]);
+        for _ in 0..20 {
+            step(&mut l, &ctx, vec![], vec![]);
+        }
+        let at = l.xpage.grid_row;
+        assert!(at > 0, "the wheel's scroll stays");
+        pad(&mut l, &ctx, Action::Scroll(1.0));
+        step(&mut l, &ctx, vec![], vec![]);
+        assert_eq!(l.xpage.grid_row, at + 1, "Page Down is a row");
+        for _ in 0..12 {
+            pad(&mut l, &ctx, Action::Scroll(1.0));
+        }
+        step(&mut l, &ctx, vec![], vec![]);
+        assert!(l.xpage.grid_row > at + 2, "a held stick goes on");
+        // The ring moved is in view again
+        pad(&mut l, &ctx, Action::Move(Dir::Right));
+        step(&mut l, &ctx, vec![], vec![]);
+        assert_eq!(l.xpage.grid_row, 0);
+    }
+
+    #[test]
+    fn as_you_move_is_split_at_first_and_is_saved_for_the_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        keep(dir.path(), &[slot("ONE", lime())]);
+        let mut l = install(dir.path());
+        let bloom = || crate::config::saved_value(&Ok(dir.path().join("scratch/rr.cfg")), "crosshair_bloom");
+        on_crosshair(&mut l, &ctx);
+        pad(&mut l, &ctx, Action::RT);
+        pad(&mut l, &ctx, Action::RT);
+        assert_eq!(l.kenney_values()[BLOOM_ROW], (reticle::BLOOM_SPLIT, 2));
+        for _ in 0..BLOOM_ROW {
+            pad(&mut l, &ctx, Action::Move(Dir::Down));
+        }
+        pad(&mut l, &ctx, Action::Move(Dir::Left));
+        assert_eq!(bloom().as_deref(), Some("markers"));
+        assert!(l.crosshair_foot().0.unwrap().0.contains("markers"));
+        assert_eq!(saved_set(dir.path()), None, "no set is chosen by it");
+        // CUSTOM has it under NEW CROSSHAIR
+        pad(&mut l, &ctx, Action::RT);
+        for _ in 0..5 {
+            pad(&mut l, &ctx, Action::Move(Dir::Down));
+        }
+        assert_eq!(l.xpage.custom_row, 2);
+        pad(&mut l, &ctx, Action::Confirm);
+        assert_eq!(bloom().as_deref(), Some("split"));
+        assert!(l.xpage.maker.is_none());
+    }
+
+    #[test]
+    fn a_range_finder_shows_the_games_words_for_nothing_in_reach() {
+        let sights = reticle::parse(LIST).unwrap();
+        assert_eq!(range_words(&sights[0], 2.0), None);
+        let (words, at, size) = range_words(&sights[1], 2.0).unwrap();
+        assert_eq!((words.as_str(), at), ("----", [-14.0, 160.0]));
+        assert_eq!(size, 2.0 * crate::hud_layout::TEXT);
+    }
+
+    // A mod with its own list of sights turned on: the game takes its list, before a Black Ops set's too
+    #[test]
+    fn a_mods_list_comes_before_a_black_ops_sets_and_makes_ours_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = install(dir.path());
+        on_crosshair(&mut l, &ctx);
+        l.crosshair_apply(XOut::Use(Target::Shape(1)));
+        let theirs = dir.path().join("mods/Sights");
+        std::fs::create_dir_all(theirs.join("kit")).unwrap();
+        std::fs::write(theirs.join("kit/reticules.txt"), LIST.replace("8.00", "5.00")).unwrap();
+        l.dp = crate::datapath::DataPath::from_parts(vec![theirs, dir.path().join("data")], vec!["Sights".into()], dir.path().to_path_buf());
+        l.xpage.forget_files();
+        assert_eq!(l.stage_sights("Dot - Cyan")[0].reticle.center_width, 5.0);
+        step(&mut l, &ctx, vec![], vec![]);
+        let own = crate::reticle::read(&sets(dir.path()).join("rets/Kenney/data/kit/reticules.txt")).unwrap();
+        assert!((own[0].center_width - 5.0).abs() < 0.01, "made from the mod's list: {}", own[0].center_width);
     }
 }

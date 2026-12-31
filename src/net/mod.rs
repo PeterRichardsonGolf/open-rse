@@ -4,13 +4,17 @@
 pub mod animation;
 pub mod bot;
 pub mod client;
+pub mod hands;
 pub mod host;
+pub mod lan;
 pub mod lab;
 pub mod link;
 pub mod meter;
+pub mod party;
 pub mod proto;
 pub mod record;
 pub mod round;
+pub mod seats;
 pub mod server;
 pub mod setup;
 pub mod tactics;

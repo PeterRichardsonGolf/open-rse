@@ -11,7 +11,21 @@ pub struct Blockers {
     barred: Vec<bool>,
     /// Whether no way may climb a ladder link. Ours: a team's search is not sent over ladders yet.
     no_ladders: bool,
+    /// Grid links no way may cross, each the way it is barred: a team search's doorways it keeps off
+    links: std::collections::HashSet<(u32, u32)>,
+    /// Grid places a step onto costs more (`DANGER_TIMES`): a terrorist is known to see them. A way
+    /// goes round them where it can, and no straight leg is drawn over one the way kept off.
+    costly: std::sync::Arc<std::collections::HashSet<u32>>,
+    /// Grid places another team is walking or about to: a step onto one costs `CROWD_TIMES` more
+    crowded: std::sync::Arc<std::collections::HashSet<u32>>,
 }
+
+/// How many times its own length a step onto crowded ground costs on top: another way is taken
+/// when it is up to half as long again
+pub const CROWD_TIMES: f32 = 0.5;
+
+/// How many times its own length a step onto a costly place costs on top
+pub const DANGER_TIMES: f32 = 4.0;
 
 /// A door leaf as a search saw it when it started.
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +72,9 @@ impl Blockers {
                 .collect(),
             barred: Vec::new(),
             no_ladders: false,
+            links: Default::default(),
+            costly: Default::default(),
+            crowded: Default::default(),
         }
     }
 
@@ -71,6 +88,29 @@ impl Blockers {
     pub fn bar(mut self, barred: Vec<bool>) -> Self {
         self.barred = barred;
         self
+    }
+
+    /// These blockers with the grid links in `links` closed to every way
+    pub fn bar_links(mut self, links: std::collections::HashSet<(u32, u32)>) -> Self {
+        self.links = links;
+        self
+    }
+
+    /// These blockers with the grid places in `costly` costing more to every way
+    pub fn costly(mut self, costly: std::sync::Arc<std::collections::HashSet<u32>>) -> Self {
+        self.costly = costly;
+        self
+    }
+
+    /// These blockers with the grid places in `crowded` costing a little more to every way
+    pub fn crowded(mut self, crowded: std::sync::Arc<std::collections::HashSet<u32>>) -> Self {
+        self.crowded = crowded;
+        self
+    }
+
+    /// Whether a way pays to step onto the grid place
+    fn dear(&self, node: u32) -> bool {
+        self.costly.contains(&node) || self.crowded.contains(&node)
     }
 
     pub fn changed(&self, other: &Self) -> bool {
@@ -236,11 +276,16 @@ impl Flood {
                 if !blockers.barred.is_empty() && door.is_some_and(|p| blockers.barred.get(p as usize).copied().unwrap_or(false)) {
                     continue;
                 }
+                if !blockers.links.is_empty() && blockers.links.contains(&(i, e.node)) {
+                    continue;
+                }
                 if blockers.no_ladders && door.is_some_and(|p| ladder_of(p).is_some()) {
                     continue;
                 }
                 let c = here
                     + e.cost
+                    + if !blockers.costly.is_empty() && blockers.costly.contains(&e.node) { e.cost * DANGER_TIMES } else { 0.0 }
+                    + if !blockers.crowded.is_empty() && blockers.crowded.contains(&e.node) { e.cost * CROWD_TIMES } else { 0.0 }
                     + if door.is_some_and(|p| shut.get(p as usize).copied().unwrap_or(false)) {
                         SHUT_DOOR
                     } else {
@@ -280,6 +325,8 @@ struct Fit {
     sample: usize,
     body: bool,
     with_body: bool,
+    /// Whether a place of the way between is costly itself: then the leg may cross costly places
+    hot: bool,
 }
 
 impl Fit {
@@ -292,6 +339,7 @@ impl Fit {
             sample: 1,
             body: false,
             with_body,
+            hot: false,
         }
     }
 
@@ -308,6 +356,7 @@ impl Fit {
             if self.gather <= self.end {
                 self.rooms
                     .insert(grid.places[chain[self.gather].0 as usize].room);
+                self.hot |= blockers.dear(chain[self.gather].0);
                 self.gather += 1;
                 continue;
             }
@@ -318,7 +367,12 @@ impl Fit {
             let n = (dist(p, q) / if self.body { FIT_EVERY } else { CELL * 0.5 }).ceil() as usize;
             if self.sample >= n {
                 if self.body || !self.with_body {
-                    return Some(grid.floor_under_leg(world, p, q));
+                    // (the strips on the leg are walked for in one go, and charged as the points that walk looks at)
+                    if self.with_body && grid.strips.is_some() {
+                        *work = work.saturating_sub(2 * n);
+                    }
+                    return Some(grid.floor_under_leg(world, p, q)
+                        && !(self.with_body && (grid.strip_on_leg(p, q) || super::body_held(world, grid.strips.as_deref(), p, q))));
                 }
                 self.body = true;
                 self.sample = 1;
@@ -338,6 +392,9 @@ impl Fit {
                     continue;
                 }
                 any = true;
+                if !self.hot && blockers.dear(i) {
+                    return Some(false);
+                }
                 if self.body {
                     let feet = [at[0], s.at[1], at[2]];
                     let walls = &grid.room_sets[s.walls as usize];
@@ -412,6 +469,49 @@ mod tests {
     }
 
     #[test]
+    fn a_barred_link_is_never_crossed_the_way_it_is_barred() {
+        let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        let grid = a_line_of_three();
+        let shut = flooded(&grid, &sim, &Blockers::capture(&sim.world, 0, &[]).bar_links([(1, 2)].into_iter().collect()));
+        assert!(shut.paths.cost[1].is_finite() && shut.paths.cost[2].is_infinite(), "{:?}", shut.paths.cost);
+        let other = flooded(&grid, &sim, &Blockers::capture(&sim.world, 0, &[]).bar_links([(2, 1)].into_iter().collect()));
+        assert!(other.paths.cost[2].is_finite());
+    }
+
+    #[test]
+    fn a_costly_place_is_gone_round_and_still_crossed_where_it_is_the_only_way() {
+        let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        // Two ways from 0 to 3: straight by 1, or longer by 2
+        let grid = Grid::from_parts(
+            &[([0.0, 0.0, 0.0], 1), ([100.0, 0.0, 0.0], 1), ([100.0, 0.0, 100.0], 1), ([200.0, 0.0, 0.0], 1)],
+            &[(0, 1, None), (0, 2, None), (1, 3, None), (2, 3, None)],
+        );
+        let held = |places: &[u32]| Blockers::capture(&sim.world, 0, &[]).costly(std::sync::Arc::new(places.iter().copied().collect()));
+        let plain = flooded(&grid, &sim, &held(&[]));
+        assert_eq!(plain.paths.came[3].0, 1);
+        let round = flooded(&grid, &sim, &held(&[1]));
+        assert_eq!(round.paths.came[3].0, 2);
+        let only = flooded(&grid, &sim, &held(&[1, 2]));
+        assert!(only.paths.cost[3].is_finite() && only.paths.cost[3] > plain.paths.cost[3], "{:?}", only.paths.cost);
+    }
+
+    #[test]
+    fn crowded_ground_is_gone_round_only_when_the_way_round_is_not_much_longer() {
+        let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        // From 0 to 3: straight by 1, or by 2 off to the side
+        let way = |side: f32| {
+            let grid = Grid::from_parts(
+                &[([0.0, 0.0, 0.0], 1), ([100.0, 0.0, 0.0], 1), ([100.0, 0.0, side], 1), ([200.0, 0.0, 0.0], 1)],
+                &[(0, 1, None), (0, 2, None), (1, 3, None), (2, 3, None)],
+            );
+            let held = Blockers::capture(&sim.world, 0, &[]).crowded(std::sync::Arc::new([1].into_iter().collect()));
+            flooded(&grid, &sim, &held).paths.came[3].0
+        };
+        assert_eq!(way(50.0), 2);
+        assert_eq!(way(200.0), 1);
+    }
+
+    #[test]
     fn a_barred_portal_is_never_crossed() {
         let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
         let grid = a_line_of_three();
@@ -440,7 +540,7 @@ mod tests {
             let blockers = Blockers::capture(&sim.world, sim.panes.len(), &[]);
             let start = blockers.attach(grid, &sim.world, feet, &rooms).unwrap();
             let reference = grid.routes(&sim.world, feet, &rooms, &[]).unwrap();
-            let none = vec![false; sim.level.portals.portals.len()];
+            let none = vec![false; sim.level.portals().len()];
             for barred in [Vec::new(), none] {
                 let mut flood = Flood::new();
                 flood.reset(start, None);

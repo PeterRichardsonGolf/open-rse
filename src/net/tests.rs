@@ -4,7 +4,9 @@ use crate::net::bot::Skill;
 use crate::net::client::Status;
 use crate::net::lab::{Game, Peer, demo_setup, spawn, team_setup};
 use crate::net::link::Conditions;
-use crate::net::proto::Setup;
+use crate::net::proto::{LobbyCommand, PartyPlace, Setup};
+use crate::net::round::{Outcome, Pause, Phase};
+use crate::net::seats::{SeatKit, test_man};
 use crate::net::record::{Change, ClientRecording, ServerRecording};
 use crate::sim::{self, Event, Input, MAX_PLAYERS, Side, TICK};
 
@@ -89,9 +91,10 @@ fn shooting_is_the_servers_to_decide() {
     game.run(1.0);
     assert_eq!(game.sim_of(a).players[0].ammo, 30);
     game.run(3.0);
-    // The server fired 13 or so rounds and so, as far as anyone can see, did the player
+    // The server fired the 18 rounds of a trigger held 80 ticks at 800 a minute and so, as far as anyone can see, did
+    // the player
     let fired = 30 - game.server.sim.players[0].ammo;
-    assert!((9..=16).contains(&fired), "{fired} rounds fired");
+    assert!((17..=19).contains(&fired), "{fired} rounds fired");
     assert_eq!(game.sim_of(a).players[0].ammo, game.server.sim.players[0].ammo);
     // The bullets hit the wall, and the client heard so
     let hits = game.peers[a].events.iter().filter(|e| matches!(e, Event::BulletHit { .. })).count();
@@ -230,6 +233,8 @@ fn a_full_game_of_busy_players_fits_in_the_datagrams() {
 fn a_snapshot_too_big_for_a_datagram_reaches_the_clients_in_parts() {
     // Everyone throws grenade after grenade, more than one datagram can tell of
     let mut game = Game::with_setup(Conditions::poor(), Setup { grenades: 40, ..setup() });
+    // The older, longer fuses keep that many in the air at once
+    game.server.sim.blast_rules = false;
     for i in 0..MAX_PLAYERS {
         game.join(move |t| {
             let mut input = Input { grenade: t == 10, fire: t > 20 && t % 6 < 3, ..Input::default() };
@@ -268,11 +273,37 @@ fn a_server_tape_takes_its_rule_flags_from_the_servers_game() {
     }
 }
 
+#[test]
+fn the_server_aims_for_no_one_whatever_his_client_says() {
+    let mut game = Game::new(Conditions::NONE);
+    game.server.record();
+    game.join(|_| Input { auto: 3, ..run_key() });
+    game.run(1.0);
+    let tape = game.server.recording().unwrap();
+    let ran = tape.ticks.iter().flat_map(|t| &t.inputs).filter(|i| i.run).count();
+    assert!(ran > 30, "{ran}");
+    assert!(tape.ticks.iter().flat_map(|t| &t.inputs).all(|i| i.auto == 0));
+}
+
 /// A match on a poor connection with players coming and going, recorded by the server and by
 /// one of the players
 fn recorded_match() -> (Game, usize) {
+    recorded_match_with(None)
+}
+
+/// `recorded_match` with the players' spread going as it did before it went by the way a man moves: for tapes whose
+/// rule flags a test takes off, which replay the same only where the match was played without the rule
+fn recorded_match_before_gait() -> (Game, usize) {
+    recorded_match_with(Some(|sim| (sim.spread_by_gait, sim.motion_clock, sim.falls_hurt) = (false, false, false)))
+}
+
+fn recorded_match_with(rules: Option<fn(&mut sim::Sim)>) -> (Game, usize) {
     // A team game, so that the recording has sides to play back too
     let mut game = Game::with_setup(Conditions::poor(), team_setup());
+    game.client_rules = rules;
+    if let Some(rules) = rules {
+        rules(&mut game.server.sim);
+    }
     game.server.record();
     game.join_bot(Skill::hard(), 3);
     let watcher = game.join_recorded(|t| {
@@ -335,7 +366,7 @@ fn a_player_records_what_they_saw_and_it_plays_back_the_same() {
     assert_eq!(back.marks.len(), 1);
     // One from before the doors' aims were sent holds snapshots this build cannot read: refused
     let mut older = rec.to_bytes();
-    assert_eq!(&older[..8], b"RRCLNT\0\x0c");
+    assert_eq!(&older[..8], b"RRCLNT\0\x0e");
     older[7] = 8;
     assert!(ClientRecording::from_bytes(&older).is_err());
     let mut frames = Vec::new();
@@ -407,8 +438,8 @@ fn a_bot_finds_a_player_standing_in_the_room_and_shoots_them_dead() {
     let (a, b) = (game.peers[bot].client.slot(), game.peers[target].client.slot());
     let server = &game.server.sim.players;
     assert!(server[a].kills >= 1 && server[b].deaths >= 1, "kills {} deaths {}", server[a].kills, server[b].deaths);
-    // And the target never hurt it back
-    assert_eq!(server[a].deaths, 0);
+    // And the target never hurt it back (a bot that misses may still catch itself in its own grenade's blast)
+    assert_eq!(server[b].kills, 0);
 }
 
 #[test]
@@ -704,17 +735,17 @@ fn bots_fight_only_the_other_side() {
 /// that rule off, and one written now with it on; each keeps its own format when written again
 #[test]
 fn a_client_tape_of_the_old_format_replays_without_the_body_rooms_rule() {
-    let (game, watcher) = recorded_match();
+    let (game, watcher) = recorded_match_before_gait();
     let p = &game.peers[watcher];
     let rec = p.recorder.as_ref().unwrap().recording(p.sim.as_ref().unwrap());
-    assert_eq!(rec.version, 12);
+    assert_eq!(rec.version, 14);
     let new = ClientRecording::from_bytes(&rec.to_bytes()).unwrap();
     assert!(new.replay(|_, _, _, _| {}).unwrap().body_rooms, "a tape made now keeps the rule");
     // The same tape as the writer of an older format made it: the rule flags (format 11) follow the build
     let as_format = |magic: u8| {
         let mut bytes = rec.to_bytes();
         let at = 8 + 2 + rec.build.len();
-        bytes.drain(at..at + 4);
+        bytes.drain(at..at + 16);
         bytes[7] = magic;
         bytes
     };
@@ -729,16 +760,17 @@ fn a_client_tape_of_the_old_format_replays_without_the_body_rooms_rule() {
 #[test]
 fn a_client_tape_takes_its_rule_flags_from_the_clients_game_and_formats_9_and_10_have_none() {
     use crate::recording::RuleFlags;
-    let (game, watcher) = recorded_match();
+    let (game, watcher) = recorded_match_before_gait();
     let p = &game.peers[watcher];
     let live = p.sim.as_ref().unwrap();
     assert!(live.fire_select && live.human_collision, "the game under test has the rules");
     let rec = p.recorder.as_ref().unwrap().recording(live);
-    assert_eq!(rec.flags.bits(), RuleFlags::HUMAN_COLLISION | RuleFlags::FIRE_SELECTION | RuleFlags::GUN_HANDLING | RuleFlags::TERRORIST_PACE | RuleFlags::TAP_GROWTH | RuleFlags::BULLET_SIGHT | RuleFlags::SOUND_LAYERS);
+    assert_eq!(rec.flags.bits(), RuleFlags::MISSION_VERDICTS | RuleFlags::BLOOM_ON_SPRINT | RuleFlags::SMALL_SOUNDS | RuleFlags::TIMED_GOALS | RuleFlags::FRAG_FRAGMENTS | RuleFlags::FRAG_DOORS | RuleFlags::LADDER_MOTIONS | RuleFlags::VIEWER_RAY | RuleFlags::SQUEEZE_OUT | RuleFlags::TERRORIST_CROSSFIRE | RuleFlags::REAL_FRAGS | RuleFlags::QUIET_RIFLES | RuleFlags::HELD_AUTO | RuleFlags::FIGHT_ON_THE_MOVE | RuleFlags::HUMAN_COLLISION | RuleFlags::FIRE_SELECTION | RuleFlags::GUN_HANDLING | RuleFlags::TERRORIST_PACE | RuleFlags::TAP_GROWTH | RuleFlags::BULLET_SIGHT | RuleFlags::EYE_HEIGHTS | RuleFlags::SOUND_LAYERS | RuleFlags::AIM_REOPENS | RuleFlags::SHOT_THROUGH_GLASS | RuleFlags::DOOR_DESTROYED | RuleFlags::BLAST_RULES | RuleFlags::LAUNCHED_ROUNDS | RuleFlags::RAINBOW_DEATHS | RuleFlags::OBJECT_SHAPES | RuleFlags::LINK_FLOOR | RuleFlags::HOSTAGE_LADDERS | RuleFlags::VEHICLES | RuleFlags::VEHICLE_DAMAGE | RuleFlags::CLIMB_FIRST | RuleFlags::CHARGE_RULES | RuleFlags::FOLLOW_FLOOR | RuleFlags::OBJECTS_BREAK | RuleFlags::MAP_OBJECTS | RuleFlags::LOAD_PACE | RuleFlags::CHOSEN_AMMO | RuleFlags::FILE_STARTS | RuleFlags::OBJECTS_FALL | RuleFlags::STOCK_AI_LEFTOVERS | RuleFlags::HOSTAGE_FRIGHT | RuleFlags::BULLET_STUN | RuleFlags::HOSTAGE_BACKS_OUT | RuleFlags::CLIMB_FRONT | RuleFlags::DOUBLE_DOORS | RuleFlags::TEAM_FOLLOW | RuleFlags::TERRORIST_POSTS | RuleFlags::TEAM_PACE | RuleFlags::HOSTAGE_RETURNS | RuleFlags::STOCK_AI_REST | RuleFlags::ROUND_ROOMS | RuleFlags::BLOOM_BY_SPEED);
     let back = ClientRecording::from_bytes(&rec.to_bytes()).unwrap();
     assert_eq!(back.flags, rec.flags);
     let sim = back.replay(|_, _, _, _| {}).unwrap();
     assert!(sim.fire_select && sim.human_collision);
+    assert!(live.team_pace && live.hostage_returns && sim.team_pace && sim.hostage_returns, "the client's game and its playback agree");
     // A tape with the bit clear replays with the rule off
     let clear = ClientRecording { flags: RuleFlags::from_bits(RuleFlags::HUMAN_COLLISION).unwrap(), ..rec.clone() };
     assert!(!ClientRecording::from_bytes(&clear.to_bytes()).unwrap().flags.has(RuleFlags::FIRE_SELECTION));
@@ -746,18 +778,37 @@ fn a_client_tape_takes_its_rule_flags_from_the_clients_game_and_formats_9_and_10
     for magic in [9u8, 10] {
         let mut bytes = rec.to_bytes();
         let at = 8 + 2 + rec.build.len();
-        bytes.drain(at..at + 4);
+        bytes.drain(at..at + 16);
         bytes[7] = magic;
         let old = ClientRecording::from_bytes(&bytes).unwrap();
         assert_eq!((old.version, old.flags.bits()), (magic, 0));
         let sim = old.replay(|_, _, _, _| {}).unwrap();
         assert!(!sim.fire_select && !sim.human_collision, "format {magic}");
     }
-    // A bit this build does not know is refused
-    let mut unknown = rec.to_bytes();
+}
+
+/// From format 13 a client tape's rule flags are eight bytes and from 14 sixteen; one of format 12 or 13 reads as before
+/// and is written again so
+#[test]
+fn a_client_tape_of_format_12_or_13_holds_its_own_width_of_rule_flags_and_one_made_now_sixteen_bytes() {
+    let (game, watcher) = recorded_match();
+    let p = &game.peers[watcher];
+    let rec = p.recorder.as_ref().unwrap().recording(p.sim.as_ref().unwrap());
     let at = 8 + 2 + rec.build.len();
-    unknown[at..at + 4].copy_from_slice(&(3u32 | 1 << 20).to_le_bytes());
-    assert!(ClientRecording::from_bytes(&unknown).is_err());
+    let bytes = rec.to_bytes();
+    assert_eq!((bytes[7], bytes[at..at + 16].to_vec()), (14, rec.flags.bits().to_le_bytes().to_vec()));
+    for (format, width) in [(13u8, 8usize), (12, 4)] {
+        let mut old_bytes = bytes.clone();
+        old_bytes.drain(at + width..at + 16);
+        old_bytes[7] = format;
+        let old = ClientRecording::from_bytes(&old_bytes).unwrap();
+        // A narrow word cannot hold the rules past its last bit
+        assert_eq!((old.version, old.flags.bits()), (format, rec.flags.bits() & (u128::MAX >> (128 - 8 * width))));
+        assert_eq!(old.to_bytes(), old_bytes);
+    }
+    let mut unknown = bytes.clone();
+    unknown[at + 15] = 0x80;
+    assert!(ClientRecording::from_bytes(&unknown).unwrap_err().to_string().contains("does not know"));
 }
 
 /// A client tape replays with gun handling by its own bit 3, as a server tape does: the live setup has it on, so a tape of format 9 or 10, which has
@@ -765,7 +816,7 @@ fn a_client_tape_takes_its_rule_flags_from_the_clients_game_and_formats_9_and_10
 #[test]
 fn a_client_tape_replays_with_gun_handling_only_by_its_bit_review() {
     use crate::recording::RuleFlags;
-    let (game, watcher) = recorded_match();
+    let (game, watcher) = recorded_match_before_gait();
     let p = &game.peers[watcher];
     let live = p.sim.as_ref().unwrap();
     assert!(live.gun_handling, "the game under test has the rule");
@@ -777,7 +828,7 @@ fn a_client_tape_replays_with_gun_handling_only_by_its_bit_review() {
     for magic in [9u8, 10] {
         let mut bytes = rec.to_bytes();
         let at = 8 + 2 + rec.build.len();
-        bytes.drain(at..at + 4);
+        bytes.drain(at..at + 16);
         bytes[7] = magic;
         let old = ClientRecording::from_bytes(&bytes).unwrap();
         assert!(!old.replay(|_, _, _, _| {}).unwrap().gun_handling, "format {magic}");
@@ -787,21 +838,25 @@ fn a_client_tape_replays_with_gun_handling_only_by_its_bit_review() {
 /// A tape of format 11 made before protocol 33 holds the server's messages stamped 32: a replay reads them (a live client does not)
 #[test]
 fn a_format_11_tape_with_protocol_32_messages_replays_review() {
-    let (game, watcher) = recorded_match();
+    // (a tape of that protocol is from before the spread went by the way of moving, whose marks its messages lack)
+    let (game, watcher) = recorded_match_before_gait();
     let p = &game.peers[watcher];
     let mut rec = p.recorder.as_ref().unwrap().recording(p.sim.as_ref().unwrap());
-    assert_eq!(rec.version, 12);
-    let mut stamped = 0;
+    assert_eq!(rec.version, 14);
+    let (mut stamped, mut known) = (0, std::collections::HashMap::new());
     for step in &mut rec.steps {
         for packet in &mut step.received {
             if packet.len() > 2 {
+                *packet = crate::net::proto::ToClient::as_before_rounds(packet, &mut known);
                 packet[2] = 32;
                 stamped += 1;
             }
         }
     }
     assert!(stamped > 0, "the tape holds messages");
-    assert!(rec.replay(|_, _, _, _| {}).is_ok(), "a replay reads the protocol before");
+    if let Err(e) = rec.replay(|_, _, _, _| {}) {
+        panic!("a replay reads the protocol before: {e}");
+    }
 }
 
 /// A tape of format 10 with a saved lobby call (Ready) holds the call as a packet of the protocol before the fire mode was sent: the
@@ -816,7 +871,7 @@ fn a_client_tape_of_format_10_with_a_lobby_call_of_protocol_31_loads() {
     let mut bytes = rec.to_bytes();
     // As the writer of format 10 made it: no flags, and the call's packet in protocol 31
     let at = 8 + 2 + rec.build.len();
-    bytes.drain(at..at + 4);
+    bytes.drain(at..at + 16);
     bytes[7] = 10;
     let packet = ToServer::Lobby { token: 0, seq: 0, generation: 0, command: LobbyCommand::Ready(true) }.encode();
     let mut old = packet.clone();
@@ -846,20 +901,22 @@ fn an_old_client_tape_written_again_holds_no_lobby_call_of_a_newer_protocol_than
         bytes[place..place + packet.len()].copy_from_slice(&old);
         old
     };
-    // Format 11, the call in protocol 32
+    // Format 11, the call in protocol 32: four bytes of rule flags
     let mut bytes = rec.to_bytes();
+    let at = 8 + 2 + rec.build.len();
+    bytes.drain(at + 4..at + 16);
     bytes[7] = 11;
     with_packet_of(&mut bytes, 32);
     let back = ClientRecording::from_bytes(&bytes).unwrap();
     assert_eq!(back.version, 11);
     let again = back.to_bytes();
-    assert_eq!(again[7], 12, "written as the current format");
+    assert_eq!(again[7], 14, "written as the current format");
     assert!(again.windows(packet.len()).any(|w| w == &packet[..]), "its call in the current protocol");
-    assert_eq!(ClientRecording::from_bytes(&again).unwrap().version, 12);
+    assert_eq!(ClientRecording::from_bytes(&again).unwrap().version, 14);
     // Format 10, the call in protocol 31
     let mut bytes = rec.to_bytes();
     let at = 8 + 2 + rec.build.len();
-    bytes.drain(at..at + 4);
+    bytes.drain(at..at + 16);
     bytes[7] = 10;
     let old = with_packet_of(&mut bytes, 31);
     let back = ClientRecording::from_bytes(&bytes).unwrap();
@@ -924,4 +981,950 @@ fn real_tapes_made_before_the_body_rooms_rule_replay_exactly_on_this_code() {
     let first = on.checks.first().expect("the server tape has checksums").0;
     let d = desync(on.replay().err().expect("the old server tape replayed with the rule on: the tape does not test it"));
     assert_eq!(d.tick, first, "the server tape stopped matching at tick {}, not at its first checksum", d.tick);
+}
+
+/// The demo room with a ledge 300 up north of z = -100 and a ladder strip up its face, under `ladder_motions`
+fn ladder_up_a_ledge(sim: &mut crate::sim::Sim) {
+    sim.world.add_wall(-100.0, 300.0, 490.0);
+    // (long enough that a man who walks on from the top never comes to its far edge: a fall from there is not the ladder's)
+    sim.world.add_room_floor(1, 300.0, -100.0, 5000.0);
+    let wall = crate::sht::Wall { flags: 0, bottom: 0.0, top: 300.0, from: [-50.0, -100.0], to: [50.0, -100.0], normal: [0.0, -1.0] };
+    let world = &sim.world;
+    let ladder = crate::ladder::Ladder::from_wall("test", &wall, world.params().height, crate::ladder::StripMotions::fallback(), true, |x, z, y| world.ground_at(x, z, y)).unwrap();
+    sim.set_strip_ladders(Some(vec![ladder]));
+    sim.set_ladder_walls(true);
+    sim.ladder_motions = true;
+}
+
+// Online with a delay, the player's own computer climbs as the server does: it is put on the ladder at each snapshot and runs
+// the ladder's tick for the keys the server has not used yet. Another player's computer sees the begin and end motions
+#[test]
+fn a_climber_on_a_slow_line_is_not_thrown_about_on_the_ladder() {
+    if crate::ladder::LadderMotions::get(false).is_none() {
+        return;
+    }
+    for lets_go in [false, true] {
+        let mut game = Game::with_spawns(Conditions::broadband(), crate::net::lab::demo_setup(), (0..crate::sim::MAX_PLAYERS).map(|i| if i == 0 { [0.0, 0.0, -130.0] } else { [250.0, 0.0, -350.0] }).collect());
+        ladder_up_a_ledge(&mut game.server.sim);
+        game.client_rules = Some(ladder_up_a_ledge);
+        let a = game.join(move |t| {
+            let mut input = Input { run: true, use_key: (200..206).contains(&t) || (lets_go && (440..446).contains(&t)), forward: t >= 200 && !(lets_go && t >= 410), ..Input::default() };
+            input.set_look(0.0, 0.0);
+            input
+        });
+        // The climber joins first: he is at the first spawn, in slot 0
+        game.run(0.5);
+        let b = game.join(|_| Input::default());
+        let (mut worst, mut mounted_at, mut seen) = (0.0f32, None, std::collections::BTreeSet::new());
+        for _ in 0..1100 {
+            game.step();
+            if game.peers[a].client.snapshots < 5 || game.peers[b].client.snapshots < 5 {
+                continue;
+            }
+            let on = game.sim_of(a).players[0].ladder;
+            if on.is_some() && mounted_at.is_none() {
+                mounted_at = Some(game.steps);
+            }
+            // (at the mount he is put at the wall at once, as the original does it)
+            if mounted_at.is_some_and(|at| game.steps > at + 6) {
+                worst = worst.max(game.peers[a].client.correction);
+            }
+            if let Some(on) = game.sim_of(b).players[0].ladder {
+                seen.insert(match on.phase { crate::ladder::Phase::Begin { .. } => "begin", crate::ladder::Phase::End { .. } => "end", crate::ladder::Phase::StepOff { .. } => "let go", _ => "climb" });
+            }
+        }
+        assert_eq!(game.peers[a].client.slot(), 0);
+        assert!(mounted_at.is_some(), "never on it: {:?}", game.server.sim.players[0].player.pos);
+        assert!(game.server.sim.players[0].ladder.is_none(), "still on: {:?}", game.server.sim.players[0].ladder);
+        assert!(worst < 6.0, "lets go {lets_go}: thrown {worst}");
+        assert!(distance(game.me(a), game.server_pos(0)) < 1.0, "{:?} against {:?}", game.me(a), game.server_pos(0));
+        assert!(seen.contains("begin") && seen.contains(if lets_go { "let go" } else { "end" }), "the other saw {seen:?}");
+    }
+}
+
+// A use key still held when the snapshot of the mount comes back is no fresh press to the player's own computer, which
+// goes on up as the server does
+#[test]
+fn a_use_key_held_through_the_mount_is_no_second_press_on_a_slow_line() {
+    if crate::ladder::LadderMotions::get(false).is_none() {
+        return;
+    }
+    let mut game = Game::with_spawns(Conditions::broadband(), crate::net::lab::demo_setup(), (0..crate::sim::MAX_PLAYERS).map(|i| if i == 0 { [0.0, 0.0, -130.0] } else { [250.0, 0.0, -350.0] }).collect());
+    ladder_up_a_ledge(&mut game.server.sim);
+    game.client_rules = Some(ladder_up_a_ledge);
+    let a = game.join(|t| {
+        let mut input = Input { run: true, use_key: (200..320).contains(&t), ..Input::default() };
+        input.set_look(0.0, 0.0);
+        input
+    });
+    let mut on = false;
+    for _ in 0..600 {
+        game.step();
+        if game.peers[a].client.snapshots < 5 {
+            continue;
+        }
+        let ladder = game.sim_of(a).players[0].ladder;
+        on |= ladder.is_some();
+        assert!(!ladder.is_some_and(|l| matches!(l.phase, crate::ladder::Phase::StepOff { .. })), "let go on his own computer at step {}", game.steps);
+    }
+    assert!(on && game.server.sim.players[0].ladder.is_some(), "never on it");
+}
+
+// The inputs a client plays again take their time on a ladder, and in and after the tick that takes him off it
+#[test]
+fn replay_time_goes_on_after_the_tick_that_takes_him_off_the_ladder() {
+    if crate::ladder::LadderMotions::get(false).is_none() {
+        return;
+    }
+    let mut sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+    ladder_up_a_ledge(&mut sim);
+    sim.add_player([0.0, 0.0, -130.0]);
+    sim.time = 100.0;
+    sim.players[0].ladder = Some(crate::ladder::OnLadder { index: 0, phase: crate::ladder::Phase::StepOff { base: [0.0, 0.0, -122.5], start: 0.0 }, lateral: 0.0, going_up: true });
+    crate::net::client::replay(&mut sim, 0, &[Input::default(); 3], false);
+    assert!(sim.players[0].ladder.is_none(), "still on");
+    assert!((sim.time - 100.0 - 3.0 * TICK).abs() < 1e-3, "{} s went by", sim.time - 100.0);
+}
+
+// With a delay, the inputs played again must start from the turning rate they started from the first time, or the
+// client's crosshair runs wide of the server's bullets
+#[test]
+fn inputs_played_again_start_from_the_same_turning_rate() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let rules: fn(&mut sim::Sim) = |sim| (sim.modern_handling, sim.tap_growth, sim.bloom_by_speed) = (true, true, true);
+    let mut game = Game::new(Conditions { loss: 0.0, jitter: 0.0, ..Conditions::broadband() });
+    rules(&mut game.server.sim);
+    game.client_rules = Some(rules);
+    let sent: Rc<RefCell<Vec<Input>>> = Rc::default();
+    let record = sent.clone();
+    let a = game.join(move |t| {
+        let mut i = Input::default();
+        i.set_look(if t > 240 { ((t - 240).min(120) as f32 * 3.0) % 360.0 } else { 0.0 }, 0.0);
+        record.borrow_mut().push(i);
+        i
+    });
+    let (mut reference, mut seen, mut worst, mut top) = (sim::aim::Aim::default(), 0, 0.0f32, 0.0f32);
+    let gun = sim::aim::MP5K;
+    for _ in 0..600 {
+        game.step();
+        let inputs = sent.borrow();
+        for i in &inputs[seen..] {
+            let motion = sim::aim::Motion { yaw: i.yaw, pitch: i.pitch, ..Default::default() };
+            reference.step_by_speed(&gun, &sim::aim::Handling::MODERN, 1.0, motion, TICK);
+        }
+        seen = inputs.len();
+        if game.peers[a].client.snapshots > 5 {
+            let mine = game.sim_of(a).players[0].aim.turn;
+            worst = worst.max((mine - reference.turn).abs());
+            top = top.max(reference.turn);
+        }
+    }
+    assert!(top > 1.0, "no turn: {top}");
+    assert!(worst < 0.01 * top, "the turning rate is out by {worst} of {top}");
+}
+
+/// A player of a PC with several: his party, his place there and the side he would like
+fn join_from(game: &mut Game, party: u32, place: u8, side: Option<Side>) -> usize {
+    let peer = game.join(|_| run_key());
+    game.peers[peer].client.come_with(PartyPlace { party, place });
+    game.peers[peer].client.ask_side(side);
+    game.run(0.3);
+    peer
+}
+
+fn sides(game: &Game, players: usize) -> Vec<Option<Side>> {
+    (0..players).map(|i| game.server.sim.players[i].side).collect()
+}
+
+#[test]
+fn a_second_player_for_the_same_place_is_refused() {
+    let mut game = Game::new(Conditions::lan());
+    join_from(&mut game, 7, 1, None);
+    let twin = join_from(&mut game, 7, 1, None);
+    let other = join_from(&mut game, 8, 1, None);
+    assert_eq!(game.peers[twin].client.status, Status::Refused("that place is taken".to_string()));
+    assert_eq!(game.peers[other].client.status, Status::Connected, "the same place in another party is free");
+    assert_eq!(game.server.place_of(0), Some(PartyPlace { party: 7, place: 1 }));
+    assert_eq!((game.server.players(), game.server.place_of(2)), (2, None));
+}
+
+#[test]
+fn a_party_of_two_joins_one_side_when_others_play() {
+    let mut game = Game::with_setup(Conditions::lan(), team_setup());
+    game.join_on(Side::Blue, |_| run_key());
+    game.run(0.3);
+    join_from(&mut game, 7, 0, Some(Side::Gold));
+    // Blue is no larger, and he asks for it: he still goes where his party is
+    join_from(&mut game, 7, 1, Some(Side::Blue));
+    assert_eq!(sides(&game, 3), [Some(Side::Blue), Some(Side::Gold), Some(Side::Gold)]);
+}
+
+#[test]
+fn one_party_alone_may_play_against_itself() {
+    let mut game = Game::with_setup(Conditions::lan(), team_setup());
+    for (place, side) in [(0, Side::Gold), (1, Side::Gold), (2, Side::Gold), (3, Side::Blue)] {
+        join_from(&mut game, 7, place, Some(side));
+    }
+    assert_eq!(sides(&game, 4), [Some(Side::Gold), Some(Side::Gold), Some(Side::Gold), Some(Side::Blue)]);
+}
+
+#[test]
+fn the_game_stands_still_until_all_have_loaded() {
+    let mut game = Game::new(Conditions::lan());
+    game.server.wait_for(2);
+    let a = join_from(&mut game, 7, 0, None);
+    let still = game.server.sim.time;
+    game.run(1.0);
+    assert_eq!(game.server.sim.time, still);
+    assert_eq!(game.peers[a].client.status, Status::Connected, "he is told of the game while it waits");
+    join_from(&mut game, 7, 1, None);
+    game.run(1.0);
+    assert!(game.server.sim.time > still + 0.9);
+}
+
+#[test]
+fn a_hunt_that_goes_on_takes_no_one_more() {
+    let mut game = couch_pair();
+    let late = join_from(&mut game, 7, 2, None);
+    assert_eq!(game.peers[late].client.status, Status::Refused("the hunt has begun".to_string()));
+}
+
+#[test]
+fn a_player_whose_window_is_gone_no_longer_holds_the_game() {
+    let mut game = couch_pair();
+    game.peers[1].client.lobby(LobbyCommand::Pause);
+    game.run(0.3);
+    game.server.gone(1);
+    game.run(0.3);
+    assert_eq!((game.server.players(), game.server.round().paused), (1, None));
+}
+
+#[test]
+fn a_game_that_waits_for_a_player_who_never_comes_goes_on_without_him() {
+    let mut game = Game::new(Conditions::lan());
+    game.server.wait_for(2);
+    join_from(&mut game, 7, 0, None);
+    game.run(crate::net::server::LOAD_TIMEOUT + 1.0);
+    assert!(game.server.sim.time > 0.0);
+}
+
+#[test]
+fn a_recording_of_a_game_that_waited_plays_back() {
+    let mut game = Game::new(Conditions::lan());
+    game.server.record();
+    game.server.wait_for(2);
+    join_from(&mut game, 7, 0, None);
+    game.run(0.5);
+    join_from(&mut game, 7, 1, None);
+    game.run(1.0);
+    let rec = game.server.recording().unwrap();
+    assert!(rec.seconds() < 2.0, "only what was played is on it");
+    assert_eq!(rec.replay().unwrap().checksum(), game.server.sim.checksum());
+}
+
+/// A game of two players who each lead a team of the plan, in its places, with these guns and this gear
+fn seated(guns: &[&str], gear: &[(&str, u32)]) -> Option<Setup> {
+    let kit = std::path::Path::new("data/kit");
+    if guns.iter().chain(gear.iter().map(|(f, _)| f)).any(|f| !kit.join(f).exists()) {
+        return None;
+    }
+    let seat = |k: usize| SeatKit { team: k as u32 + 1, man: test_man(["Ann", "Bob"][k], guns, gear), at: [400.0 * k as f32, 0.0, -400.0], yaw: 0.0 };
+    Some(Setup { seats: vec![seat(0), seat(1)], pvp: false, ..setup() })
+}
+
+/// Two players of one PC in a game with seats: the first plays by `script`, and the other stands
+fn seated_pair(setup: Setup, script: impl FnMut(u32) -> Input + 'static) -> Game {
+    let mut game = Game::with_setup(Conditions::lan(), setup);
+    let a = game.join(script);
+    game.peers[a].client.come_with(PartyPlace { party: 7, place: 0 });
+    let b = game.join(|_| run_key());
+    game.peers[b].client.come_with(PartyPlace { party: 7, place: 1 });
+    game
+}
+
+#[test]
+fn each_player_comes_as_the_man_of_his_place() {
+    let Some(setup) = seated(&["pw_mp5.wpn", "pw_m4.wpn"], &[("ex_flash.eq", 3)]) else { return };
+    let mut game = Game::with_setup(Conditions::lan(), setup.clone());
+    // The second place first: a place is a slot, whoever comes first
+    join_from(&mut game, 7, 1, None);
+    assert_eq!(game.peers[0].client.slot(), 1);
+    assert_eq!(game.server.sim.players[1].player.pos[0], 400.0);
+    join_from(&mut game, 7, 0, None);
+    assert_eq!(game.peers[1].client.slot(), 0);
+    let third = join_from(&mut game, 7, 2, None);
+    assert_eq!(game.peers[third].client.status, Status::Refused("the game is full".to_string()));
+    for sim in [&game.server.sim, game.sim_of(0), game.sim_of(1)] {
+        for p in &sim.players[..2] {
+            assert_eq!(p.arms.held.len(), 2);
+            assert_eq!(p.grenade_counts(), [3]);
+        }
+    }
+}
+
+#[test]
+fn changing_guns_shows_on_both_clients() {
+    let Some(setup) = seated(&["pw_mp5.wpn", "pw_m4.wpn"], &[]) else { return };
+    // Some rounds of the first, then the other gun
+    let mut game = seated_pair(setup, |t| Input { fire: (60..90).contains(&t), gun: t == 120, ..run_key() });
+    game.run(1.7);
+    let fired = game.server.sim.players[0].carried()[0];
+    assert!(fired.0 < game.server.sim.players[0].arms.held[0].weapon.magazine, "he fired");
+    game.run(1.0);
+    for sim in [&game.server.sim, game.sim_of(0), game.sim_of(1)] {
+        assert_eq!(sim.players[0].arms.current, 1);
+        assert_eq!(sim.players[1].arms.current, 0);
+    }
+    assert_eq!(game.sim_of(0).players[0].carried(), game.server.sim.players[0].carried(), "he knows what is left in both");
+}
+
+#[test]
+fn a_smoke_grenade_thrown_online_is_smoke() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[("ex_smoke.eq", 2)]) else { return };
+    // The cloud is the host's setting
+    let setup = Setup { smoke_cloud: true, ..setup };
+    let mut game = seated_pair(setup, |t| {
+        let mut i = Input { grenade: t == 30, fire: (90..110).contains(&t), ..run_key() };
+        i.set_look(180.0, 0.0);
+        i
+    });
+    game.run(8.0);
+    assert_eq!(game.server.sim.players[0].grenade_counts(), [1]);
+    assert_eq!(game.sim_of(0).players[0].grenade_counts(), [1]);
+    for sim in [&game.server.sim, game.sim_of(0), game.sim_of(1)] {
+        assert_eq!(sim.canisters.len(), 1, "it smokes");
+    }
+}
+
+#[test]
+fn a_heartbeat_sensor_works_on_a_client() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[("ex_hbsensor.eq", 1)]) else { return };
+    let mut game = seated_pair(setup, |t| Input { item: t == 60, fire: (90..120).contains(&t), ..run_key() });
+    game.run(2.5);
+    let (server, mine, theirs) = (&game.server.sim, game.sim_of(0), game.sim_of(1));
+    assert!(server.gadgets.in_hand(0));
+    assert_eq!(server.players[0].ammo, server.players[0].arms.held[0].weapon.magazine, "the button is the sensor's now, not the gun's");
+    assert!(mine.gadget_view(0).sensor.is_some(), "his screen has it");
+    assert_eq!(mine.sensed(0), server.sensed(0));
+    assert!(theirs.gadgets.in_hand(0), "the other sees it in his hand");
+}
+
+#[test]
+fn a_charge_put_down_online_is_there_for_everyone() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[("ex_c4.eq", 1)]) else { return };
+    let mut game = seated_pair(setup, |t| {
+        let mut i = Input { item: t == 30, fire: (60..700).contains(&t), ..run_key() };
+        i.set_look(180.0, -60.0);
+        i
+    });
+    game.run(1.5);
+    assert!(game.server.sim.gadgets.hold_of(0).is_some(), "he is putting it down");
+    assert!(game.sim_of(0).gadgets.hold_of(0).is_some(), "his own screen has the bar");
+    assert!(game.sim_of(1).gadgets.hold_of(0).is_none());
+    game.run(10.0);
+    let placed = |sim: &sim::Sim| sim.gadgets.placed.iter().map(|c| (c.kind, c.by, c.pos.map(f32::to_bits), c.model.clone())).collect::<Vec<_>>();
+    assert_eq!(placed(&game.server.sim).len(), 1);
+    assert_eq!(placed(game.sim_of(0)), placed(&game.server.sim));
+    assert_eq!(placed(game.sim_of(1)), placed(&game.server.sim));
+}
+
+#[test]
+fn a_recording_of_a_game_with_seats_plays_back() {
+    let Some(setup) = seated(&["pw_mp5.wpn", "pw_m4.wpn"], &[("ex_smoke.eq", 2), ("ex_hbsensor.eq", 1)]) else { return };
+    let mut game = seated_pair(setup, |t| Input { gun: t == 60, item: t == 200, grenade: t == 260, fire: t % 40 < 20, forward: true, ..run_key() });
+    game.server.record();
+    game.run(8.0);
+    let rec = game.server.recording().unwrap();
+    let rec = ServerRecording::from_bytes(&rec.to_bytes()).unwrap();
+    assert_eq!(rec.setup.seats.len(), 2);
+    assert_eq!(rec.replay().unwrap().checksum(), game.server.sim.checksum());
+}
+
+#[test]
+fn a_setup_without_seats_plays_as_before() {
+    let mut game = Game::new(Conditions::lan());
+    game.join(|t| Input { item: t == 30, fire: t % 20 < 10, ..run_key() });
+    game.run(2.0);
+    assert!(game.server.sim.seats.is_empty() && !game.server.sim.gadgets.in_hand(0));
+    assert_eq!(game.server.sim.players[0].arms.held.len(), 0, "the one gun of a game without a plan");
+    assert!(game.sim_of(0).players[0].kills == 0 && game.server.sim.players[0].ammo < 30);
+}
+
+/// Puts the man in `slot` down, as a grenade of his own would
+fn put_down(game: &mut Game, slot: usize) {
+    game.server.sim.put_down(slot);
+    assert!(game.server.sim.players[slot].respawn_at.is_some(), "he is down");
+}
+
+#[test]
+fn he_does_not_come_back_before_his_fall_is_over() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[("ex_flash.eq", 3)]) else { return };
+    // The key held from before his death until 6 s after it, then pressed again
+    let mut game = seated_pair(setup, |t| Input { use_key: t < 7 * 60 || t > 8 * 60, ..run_key() });
+    game.run(1.0);
+    game.server.sim.players[0].ammo = 3;
+    game.server.sim.players[0].grenades_left = 1;
+    game.server.sim.players[0].player.pos[2] += 200.0;
+    put_down(&mut game, 0);
+    game.run(6.5);
+    assert!(game.server.sim.players[0].respawn_at.is_some(), "a held key does not count");
+    game.run(2.0);
+    let p = &game.server.sim.players[0];
+    assert!(p.respawn_at.is_none(), "a fresh press after the fall brings him back");
+    assert_eq!((p.player.pos[0], p.player.pos[2]), (0.0, -400.0), "at his start place");
+    assert_eq!((p.ammo, p.grenade_counts()), (p.arms.held[0].weapon.magazine, vec![3]), "with all he started with");
+}
+
+#[test]
+fn a_press_while_he_falls_does_not_bring_him_back() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[]) else { return };
+    let mut game = seated_pair(setup, |t| Input { use_key: t % 20 == 0 && t < 4 * 60, ..run_key() });
+    game.run(1.0);
+    put_down(&mut game, 0);
+    game.run(9.0);
+    assert!(game.server.sim.players[0].respawn_at.is_some());
+}
+
+#[test]
+fn someone_on_his_start_place_does_not_share_it() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[]) else { return };
+    let mut game = seated_pair(setup, |t| Input { use_key: t > 6 * 60 && t % 20 == 0, ..run_key() });
+    game.run(1.0);
+    put_down(&mut game, 0);
+    game.server.sim.players[1].player.pos = [0.0, 0.0, -400.0];
+    game.run(7.0);
+    let sim = &game.server.sim;
+    assert!(sim.players[0].respawn_at.is_none());
+    let (a, b) = (sim.players[0].player.pos, sim.players[1].player.pos);
+    assert!((a[0] - b[0]).hypot(a[2] - b[2]) >= 150.0, "{a:?} and {b:?}");
+    assert!(sim.players[0].player.on_ground);
+}
+
+#[test]
+fn todays_network_games_bring_players_back_after_3_7_seconds() {
+    let mut game = Game::new(Conditions::lan());
+    game.join(|_| run_key());
+    game.run(1.0);
+    put_down(&mut game, 0);
+    game.run(3.6);
+    assert!(game.server.sim.players[0].respawn_at.is_some());
+    game.run(0.3);
+    assert!(game.server.sim.players[0].respawn_at.is_none());
+}
+
+/// One terrorist up, whom the hunt goes on for
+fn a_terrorist(game: &mut Game) {
+    let mut one = sim::characters::Npc { terrorist: true, pos: [5000.0, 0.0, 5000.0], ..Default::default() };
+    one.health.hp = 100.0;
+    game.server.sim.npcs = vec![one];
+}
+
+/// Two players of one screen in a hunt with one terrorist, both walking
+fn couch_pair() -> Game {
+    let mut game = Game::with_setup(Conditions::lan(), Setup { pvp: false, ..setup() });
+    game.server.wait_for(2);
+    game.server.set_couch();
+    a_terrorist(&mut game);
+    for place in 0..2 {
+        let k = game.join(|_| Input { forward: true, ..run_key() });
+        game.peers[k].client.come_with(PartyPlace { party: 7, place });
+        game.peers[k].client.set_couch();
+    }
+    game.run(1.0);
+    game
+}
+
+#[test]
+fn a_paused_game_stands_still_and_nobody_is_dropped() {
+    let mut game = couch_pair();
+    game.peers[0].client.lobby(LobbyCommand::Pause);
+    game.run(0.5);
+    let me = game.peers[0].client.slot() as u8;
+    assert_eq!(game.peers[1].client.round.paused, Some(Pause::Menu(me)), "the other is told who paused");
+    let (time, at) = (game.server.sim.time, game.server.sim.players[1].player.pos);
+    game.run(60.0);
+    assert_eq!((game.server.sim.time, game.server.sim.players[1].player.pos), (time, at));
+    assert_eq!(game.sim_of(1).players[1].player.pos, at, "nor does he see himself move");
+    assert_eq!(game.server.players(), 2);
+    game.peers[0].client.lobby(LobbyCommand::Resume);
+    game.run(1.0);
+    assert!(game.server.round().paused.is_none() && game.server.sim.time > time);
+    assert_ne!(game.server.sim.players[1].player.pos, at);
+}
+
+#[test]
+fn only_the_one_who_paused_resumes() {
+    let mut game = couch_pair();
+    game.peers[0].client.lobby(LobbyCommand::Pause);
+    game.run(0.3);
+    game.peers[1].client.lobby(LobbyCommand::Resume);
+    game.peers[1].client.lobby(LobbyCommand::PadBack);
+    game.run(0.5);
+    assert!(game.server.round().paused.is_some());
+}
+
+#[test]
+fn a_lost_controller_pauses_until_it_is_back() {
+    let mut game = couch_pair();
+    let slot = game.peers[1].client.slot() as u8;
+    game.peers[1].client.ask_once(LobbyCommand::PadLost);
+    game.run(0.3);
+    assert_eq!(game.server.round().paused, Some(Pause::PadLost(slot)));
+    game.peers[1].client.ask_once(LobbyCommand::PadBack);
+    game.run(0.3);
+    assert_eq!(game.server.round().paused, None);
+}
+
+#[test]
+fn a_paused_player_who_leaves_ends_his_pause() {
+    let mut game = couch_pair();
+    game.peers[0].client.lobby(LobbyCommand::Pause);
+    game.run(0.3);
+    assert!(game.server.round().paused.is_some());
+    let peer = &mut game.peers[0];
+    peer.client.leave(&mut peer.link);
+    game.run(0.3);
+    assert_eq!((game.server.round().paused, game.server.players()), (None, 1));
+}
+
+#[test]
+fn a_player_who_died_before_the_pause_can_still_come_back() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[]) else { return };
+    // The key is pressed again and again from 20 s on, long after the pause
+    let mut game = seated_pair(setup, |t| Input { use_key: t > 20 * 60 && t % 20 == 0, ..run_key() });
+    game.server.wait_for(2);
+    game.server.set_couch();
+    a_terrorist(&mut game);
+    game.run(1.0);
+    put_down(&mut game, 0);
+    game.peers[1].client.lobby(LobbyCommand::Pause);
+    game.run(10.0);
+    game.peers[1].client.lobby(LobbyCommand::Resume);
+    game.run(6.0);
+    assert!(game.server.sim.players[0].respawn_at.is_some());
+    game.run(5.0);
+    assert!(game.server.sim.players[0].respawn_at.is_none());
+}
+
+#[test]
+fn a_network_game_cannot_be_paused() {
+    let mut game = Game::new(Conditions::lan());
+    game.join(|_| run_key());
+    game.run(1.0);
+    for c in [LobbyCommand::Pause, LobbyCommand::PadLost, LobbyCommand::Again, LobbyCommand::EndHunt] {
+        game.peers[0].client.lobby(c);
+    }
+    game.run(1.0);
+    assert!(game.server.round().paused.is_none() && game.server.ended().is_none());
+}
+
+#[test]
+fn the_last_terrorist_down_ends_the_hunt_with_a_row_for_each_player() {
+    let mut game = couch_pair();
+    assert_eq!(game.server.round().phase, Phase::Open);
+    game.server.sim.npcs[0].health.hp = 0.0;
+    game.run(1.0);
+    assert_eq!(game.server.round().last, Some(Outcome::HuntWon));
+    game.run(60.0);
+    let results = game.peers[1].client.results.clone().expect("he sees how it went");
+    assert_eq!((game.peers[1].client.round.phase, results.rows.len()), (Phase::Debrief, 2), "until they choose");
+    game.peers[1].client.lobby(LobbyCommand::Again);
+    game.run(0.5);
+    assert!(game.server.ended().is_some() && game.server.again());
+}
+
+#[test]
+fn ending_a_hunt_sends_everyone_away_and_asks_for_no_other() {
+    let mut game = couch_pair();
+    game.peers[1].client.lobby(LobbyCommand::Pause);
+    game.peers[1].client.lobby(LobbyCommand::EndHunt);
+    game.run(0.5);
+    assert!(game.server.ended().is_some() && !game.server.again());
+    assert!(matches!(game.peers[0].client.status, Status::SentAway(_)));
+}
+
+/// The view of a man who is down goes with the head of his body, so his body must not turn with his view: each would turn
+/// the other, round and round
+#[test]
+fn a_dead_players_body_does_not_turn_with_his_view() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[]) else { return };
+    // He turns all the time
+    let mut game = seated_pair(setup, |t| Input { yaw: (t * 300) as u16, ..Input::default() });
+    game.run(1.0);
+    put_down(&mut game, 0);
+    game.run(0.5);
+    let look = game.server.sim.players[0].look;
+    for _ in 0..60 {
+        game.step();
+        assert!(game.sim_of(0).players[0].respawn_at.is_some());
+        assert_eq!(game.sim_of(0).players[0].look, look, "he lies as he fell in his own copy too");
+    }
+}
+
+#[test]
+fn each_players_reason_to_pause_holds_until_he_ends_it() {
+    let mut game = couch_pair();
+    let [a, b] = [0, 1].map(|k: usize| game.peers[k].client.slot() as u8);
+    let mut ask = |k: usize, c| {
+        game.peers[k].client.lobby(c);
+        game.run(0.3);
+        game.server.round().paused
+    };
+    assert_eq!(ask(0, LobbyCommand::Pause), Some(Pause::Menu(a)));
+    // His controller goes while the other's menu is open: that is what must be put right first
+    assert_eq!(ask(1, LobbyCommand::PadLost), Some(Pause::PadLost(b)));
+    assert_eq!(ask(0, LobbyCommand::Resume), Some(Pause::PadLost(b)), "the game does not go on without him");
+    assert_eq!(ask(1, LobbyCommand::PadBack), None);
+    assert_eq!(ask(0, LobbyCommand::Pause), Some(Pause::Menu(a)));
+    assert_eq!(ask(1, LobbyCommand::Pause), Some(Pause::Menu(a)));
+    assert_eq!(ask(0, LobbyCommand::Resume), Some(Pause::Menu(b)));
+    assert_eq!(ask(1, LobbyCommand::Resume), None);
+}
+
+#[test]
+fn the_first_answer_after_a_hunt_counts() {
+    for (first, again) in [(LobbyCommand::Again, true), (LobbyCommand::EndHunt, false)] {
+        let mut game = couch_pair();
+        let second = if again { LobbyCommand::EndHunt } else { LobbyCommand::Again };
+        // Both press at the same moment
+        game.peers[0].client.lobby(first);
+        game.peers[1].client.lobby(second);
+        game.run(0.5);
+        assert!(game.server.ended().is_some());
+        assert_eq!(game.server.again(), again);
+    }
+}
+
+#[test]
+fn a_hunts_results_play_back_from_its_tape() {
+    let mut game = Game::with_setup(Conditions::lan(), Setup { pvp: false, npcs: Vec::new(), ..setup() });
+    game.server.record();
+    game.server.wait_for(2);
+    game.server.set_couch();
+    // No terrorist is left from the start: the hunt ends as it begins, with a row for each
+    for place in 0..2 {
+        join_from(&mut game, 7, place, None);
+    }
+    game.run(3.0);
+    assert_eq!(game.server.results().map(|r| r.rows.len()), Some(2));
+    let rec = game.server.recording().unwrap();
+    let rec = ServerRecording::from_bytes(&rec.to_bytes()).unwrap();
+    assert_eq!(rec.replay().map(|s| s.checksum()).map_err(|e| e.to_string()), Ok(game.server.sim.checksum()));
+}
+
+#[test]
+fn he_does_not_come_back_onto_a_terrorist() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[]) else { return };
+    let mut game = seated_pair(setup, |t| Input { use_key: t > 6 * 60 && t % 20 == 0, ..run_key() });
+    game.run(1.0);
+    put_down(&mut game, 0);
+    let mut one = sim::characters::Npc { terrorist: true, pos: [0.0, 0.0, -400.0], ..Default::default() };
+    one.health.hp = 100.0;
+    game.server.sim.npcs = vec![one];
+    game.run(7.0);
+    let sim = &game.server.sim;
+    assert!(sim.players[0].respawn_at.is_none());
+    let (a, b) = (sim.players[0].player.pos, sim.npcs[0].pos);
+    assert!((a[0] - b[0]).hypot(a[2] - b[2]) >= 100.0, "{a:?} and {b:?}");
+}
+
+#[test]
+fn two_players_alone_on_two_machines_may_have_the_same_number() {
+    let mut game = Game::new(Conditions::lan());
+    let peers = [0, 1].map(|_| {
+        let k = game.join(|_| run_key());
+        game.peers[k].client = crate::net::client::Client::new(game.server_link.addr(), 9, crate::net::lab::BUILD);
+        k
+    });
+    game.run(0.5);
+    assert!(peers.iter().all(|&k| game.peers[k].client.status == Status::Connected));
+    assert_ne!(game.server.place_of(0), game.server.place_of(1), "each is a party of his own");
+}
+
+#[test]
+fn a_key_held_while_the_game_is_paused_is_no_press_when_it_goes_on() {
+    let Some(setup) = seated(&["pw_mp5.wpn"], &[]) else { return };
+    let down = std::rc::Rc::new(std::cell::Cell::new(false));
+    let key = down.clone();
+    let mut game = seated_pair(setup, move |_| Input { use_key: key.get(), ..run_key() });
+    game.server.wait_for(2);
+    game.server.set_couch();
+    a_terrorist(&mut game);
+    game.run(1.0);
+    put_down(&mut game, 0);
+    game.run(6.0);
+    game.peers[1].client.lobby(LobbyCommand::Pause);
+    game.run(0.5);
+    down.set(true);
+    game.run(0.5);
+    game.peers[1].client.lobby(LobbyCommand::Resume);
+    game.run(1.0);
+    assert!(game.server.sim.players[0].respawn_at.is_some(), "he held it since before the game went on");
+    down.set(false);
+    game.run(0.3);
+    down.set(true);
+    game.run(0.3);
+    assert!(game.server.sim.players[0].respawn_at.is_none(), "pressed anew it counts");
+}
+
+/// Two players of one screen in the box room, each with two men of the AI behind him, and a team of two nobody leads.
+/// The first player walks forward from 1 s on, and both press use now and then from 8 s on
+fn pair_seats() -> Vec<SeatKit> {
+    let at = |x: f32, z: f32| [x, 0.0, z];
+    let seat = |team: u32, name: &str, at: [f32; 3]| SeatKit { team, man: test_man(name, &[], &[]), at, yaw: 180.0 };
+    vec![
+        seat(1, "Ann", at(-300.0, -200.0)), seat(2, "Cid", at(300.0, -200.0)),
+        seat(1, "Bob", at(-300.0, -300.0)), seat(1, "Bea", at(-300.0, -400.0)),
+        seat(2, "Dot", at(300.0, -300.0)), seat(2, "Eve", at(300.0, -400.0)),
+        seat(3, "Fay", at(0.0, -350.0)), seat(3, "Gil", at(0.0, -430.0)),
+    ]
+}
+
+fn led_pair() -> Game {
+    let seats = pair_seats();
+    let mut game = Game::with_setup(Conditions::lan(), Setup { seats: seats.clone(), pvp: false, ..setup() });
+    let nav = crate::net::tactics::Navigation::for_map(&game.server.sim, "demo", None);
+    let squad = crate::net::seats::raise(&mut game.server.sim, Some(nav), &seats, 2, &[]);
+    game.server.set_squad(squad, 2);
+    game.server.wait_for(2);
+    game.server.set_couch();
+    a_terrorist(&mut game);
+    let press = |t: u32| t > 8 * 60 && t % 30 < 3;
+    for place in 0..2 {
+        let k = game.join(move |t| {
+            let mut i = Input { forward: place == 0 && (60..300).contains(&t), use_key: press(t), run: false, ..run_key() };
+            i.set_look(180.0, 0.0);
+            i
+        });
+        game.peers[k].client.come_with(PartyPlace { party: 7, place });
+        game.peers[k].client.set_couch();
+    }
+    game
+}
+
+#[test]
+fn the_men_of_a_hunt_follow_their_player_on_every_client() {
+    let mut game = led_pair();
+    game.run(6.0);
+    let at = |sim: &crate::sim::Sim, k: usize| sim.players[k].player.pos;
+    let far = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[2] - b[2]);
+    let sim = &game.server.sim;
+    assert!(far(at(sim, 0), [-300.0, 0.0, -200.0]) > 200.0, "the first player has walked: {:?}", at(sim, 0));
+    for man in [2, 3] {
+        assert!(far(at(sim, man), at(sim, 0)) < 300.0, "man {man} came with him: {:?}", at(sim, man));
+    }
+    for (man, from) in [(4, -300.0), (5, -400.0)] {
+        assert!(far(at(sim, man), at(sim, 1)) < 300.0, "the other's men stay with him: {man}, from {from}");
+    }
+    for k in 0..2 {
+        assert_eq!(game.sim_of(k).players.iter().filter(|p| p.active).count(), 8, "client {k} sees them all");
+        for man in 2..8 {
+            assert!(far(at(game.sim_of(k), man), at(sim, man)) < 60.0, "client {k}, man {man}");
+        }
+    }
+    assert_eq!(game.server.players(), 2);
+}
+
+#[test]
+fn after_his_fall_a_player_goes_on_as_the_next_man_and_the_hunt_is_lost_when_all_are_down() {
+    let mut game = led_pair();
+    game.run(2.0);
+    put_down(&mut game, 0);
+    game.run(2.0);
+    assert_eq!(game.server.squad().unwrap().led_by(0), Some(1), "he lies where he fell");
+    game.run(6.0);
+    let squad = game.server.squad().unwrap();
+    assert_eq!((squad.led_by(0), squad.led_by(2), squad.led_by(1)), (None, Some(1), Some(2)));
+    assert!(game.server.sim.players[0].respawn_at.is_some(), "nobody comes back");
+    assert_eq!(game.server.round().phase, Phase::Open);
+    for man in 1..8 {
+        put_down(&mut game, man);
+    }
+    game.run(1.0);
+    assert_eq!(game.server.round().last, Some(Outcome::HuntLost));
+}
+
+#[test]
+fn his_own_copy_of_the_game_goes_on_with_the_man_the_server_gave_him() {
+    let mut game = led_pair();
+    game.run(2.0);
+    assert_eq!([0, 1].map(|k: usize| game.peers[k].client.slot()), [0, 1]);
+    put_down(&mut game, 0);
+    game.run(8.0);
+    assert_eq!([0, 1].map(|k: usize| game.peers[k].client.slot()), [2, 1], "he plays the next man, the other his own still");
+    // What he does now moves the new man, in his own copy at once and on the server alike
+    let from = game.server.sim.players[2].player.pos;
+    game.peers[0].script = Box::new(|_| {
+        let mut i = Input { forward: true, ..Input::default() };
+        i.set_look(180.0, 0.0);
+        i
+    });
+    game.run(1.0);
+    let (there, here) = (game.server.sim.players[2].player.pos, game.sim_of(0).players[2].player.pos);
+    assert!((there[2] - from[2]).abs() > 50.0, "{from:?} to {there:?}");
+    assert!((there[2] - here[2]).abs() < 30.0, "{there:?} against {here:?}");
+}
+
+#[test]
+fn what_he_held_down_as_the_man_who_fell_is_not_done_by_the_next() {
+    let mut game = led_pair();
+    game.run(2.0);
+    put_down(&mut game, 0);
+    game.run(1.0);
+    game.peers[0].script = Box::new(|t| {
+        let mut i = Input { forward: true, fire: true, use_key: t % 30 < 3, ..Input::default() };
+        i.set_look(75.0, 0.0);
+        i
+    });
+    let mut ticks = 0;
+    while game.peers[0].client.slot() != 2 {
+        game.run(crate::sim::TICK);
+        ticks += 1;
+        assert!(ticks < 900, "he goes on");
+    }
+    assert_ne!(game.sim_of(0).players[2].look.0, crate::sim::quantize(75.0), "the next man still looks his own way");
+}
+
+#[test]
+fn the_man_he_goes_on_as_has_his_scope_down() {
+    let mut game = led_pair();
+    game.run(2.0);
+    put_down(&mut game, 0);
+    game.run(1.0);
+    let server = &mut game.server.sim;
+    server.gadgets.loadout(2).cycle_zoom_legacy(&[4.0]);
+    assert_eq!(server.gadgets.loadout(2).target_magnification(&[4.0]), 4.0);
+    game.run(7.0);
+    assert_eq!(game.server.squad().unwrap().led_by(2), Some(1));
+    assert_eq!(game.server.sim.gadgets.loadout(2).target_magnification(&[4.0]), 1.0);
+}
+
+#[test]
+fn the_men_have_the_voices_and_the_skills_of_their_actors() {
+    let mut game = led_pair();
+    let sim = &mut game.server.sim;
+    let ann = crate::actor::parse("ann", "\"Ann\"\t// Actor Name\n\"FEMALE\"\t// Sex, MALE or FEMALE\n87\t// Stealth\n");
+    std::rc::Rc::make_mut(&mut sim.seats[2]).actor = Some(ann);
+    let seats = pair_seats();
+    let squad = crate::net::seats::raise(&mut game.server.sim, None, &seats, 2, &[]);
+    assert_eq!((squad.sex_of(2), squad.sex_of(3)), (crate::actor::Sex::Female, crate::actor::Sex::Male));
+    assert_eq!(squad.stealth_of(2), Some(87.0));
+}
+
+#[test]
+fn a_crouched_player_sees_from_as_low_as_the_server_has_him() {
+    let mut game = Game::with_setup(Conditions::lan(), setup());
+    game.join(|t| Input { crouch: t > 60, ..Input::default() });
+    game.run(0.5);
+    game.server.sim.set_eye_heights(true);
+    game.peers[0].sim.as_mut().unwrap().set_eye_heights(true);
+    game.run(4.0);
+    let (there, here) = (game.server.sim.players[0].eye_drop, game.sim_of(0).players[0].eye_drop);
+    assert!(there > 0.0, "the server has him low");
+    assert_eq!(here, there, "and so has his own screen");
+}
+
+#[test]
+fn everyone_sees_the_empty_hands_of_one_who_threw_his_last_grenade() {
+    let mut game = led_pair();
+    game.run(1.0);
+    game.server.sim.players[0].equipped_grenade = true;
+    game.server.sim.players[0].grenades_left = 1;
+    game.run(0.5);
+    assert!(game.sim_of(1).players[0].shows_grenade(), "one is left");
+    game.server.sim.players[0].grenades_left = 0;
+    game.run(0.5);
+    assert!(!game.server.sim.players[0].shows_grenade());
+    assert!(game.sim_of(1).players[0].equipped_grenade && !game.sim_of(1).players[0].shows_grenade());
+}
+
+#[test]
+fn an_order_goes_from_the_client_to_the_team_he_leads() {
+    use crate::sim::squad::{Command, Order};
+    let mut game = led_pair();
+    game.run(2.0);
+    let order = |game: &Game, number: u32| game.server.squad().unwrap().team_numbered(number).unwrap().order();
+    game.peers[1].client.lobby(LobbyCommand::Order(Command::Hold, None, None));
+    game.run(0.5);
+    assert_eq!((order(&game, 1) == Order::Follow, order(&game, 2) == Order::Follow), (true, false));
+    // To change men is no order: only a fall does it
+    for change in [Command::Next, Command::TeamNext, Command::TeamPrev, Command::Observe] {
+        game.peers[1].client.lobby(LobbyCommand::Order(change, None, None));
+    }
+    game.run(0.5);
+    assert_eq!(game.server.squad().unwrap().led_by(1), Some(2));
+    // Nor does one who has fallen give any
+    put_down(&mut game, 0);
+    game.run(1.0);
+    game.peers[0].client.lobby(LobbyCommand::Order(Command::Hold, None, None));
+    game.run(0.5);
+    assert!(order(&game, 1) == Order::Follow);
+}
+
+#[test]
+fn one_who_leaves_leaves_his_man_and_his_team_to_the_ai() {
+    let mut game = led_pair();
+    game.run(2.0);
+    let peer = &mut game.peers[1];
+    peer.client.leave(&mut peer.link);
+    game.run(1.0);
+    assert_eq!(game.server.players(), 1);
+    assert!(game.server.sim.players[1].active && game.server.sim.players[1].ai_played);
+    assert_eq!(game.server.squad().unwrap().led_by(1), None);
+}
+
+#[test]
+fn a_place_whose_player_never_came_is_played_by_the_ai() {
+    let mut game = led_pair();
+    game.peers.pop();
+    game.run(40.0);
+    assert_eq!(game.server.players(), 1);
+    assert!(game.server.sim.players[1].active && game.server.sim.players[1].ai_played);
+}
+
+#[test]
+fn each_player_is_told_of_his_own_team_and_what_the_others_do() {
+    use crate::sim::squad::Command;
+    let mut game = led_pair();
+    game.run(2.0);
+    let team = |game: &Game, k: usize| game.peers[k].client.team.clone().expect("a team");
+    let (one, two) = (team(&game, 0), team(&game, 1));
+    assert_eq!((one.number, one.operator.as_deref(), &one.men[..]), (1, Some("Ann"), &[0, 2, 3][..]));
+    assert_eq!((two.number, two.operator.as_deref(), &two.men[..]), (2, Some("Cid"), &[1, 4, 5][..]));
+    let others = |t: &crate::team_view::TeamView| t.others.iter().map(|o| (o.number, o.men.clone())).collect::<Vec<_>>();
+    assert_eq!(others(&one), [(2, vec![1, 4, 5]), (3, vec![6, 7])]);
+    assert_eq!(others(&two), [(1, vec![0, 2, 3]), (3, vec![6, 7])]);
+    assert_eq!(one.order, "FOLLOWING");
+    game.peers[1].client.lobby(LobbyCommand::Order(Command::Hold, None, None));
+    game.run(0.5);
+    assert_eq!(team(&game, 1).caption.as_deref(), Some("ALL HOLD"));
+    assert_eq!((team(&game, 0).caption, team(&game, 0).order.as_str()), (None, "FOLLOWING"), "the other's order is not his");
+    game.run(8.0);
+    assert_eq!((team(&game, 1).caption, team(&game, 1).order.as_str()), (None, "HOLDING"));
+}
+
+#[test]
+fn an_order_is_answered_to_the_one_who_gave_it() {
+    use crate::sim::squad::Command;
+    use crate::voice::Line;
+    let mut game = led_pair();
+    game.run(2.0);
+    let heard = |game: &Game, k: usize, what: Line| game.peers[k].events.iter().filter(|e| matches!(e, Event::Radio { said, .. } if said.line == what)).count();
+    game.peers[1].client.lobby(LobbyCommand::Order(Command::Hold, None, None));
+    game.run(0.5);
+    assert_eq!((heard(&game, 0, Line::Hold), heard(&game, 1, Line::Hold)), (0, 1));
+}
+
+#[test]
+fn a_player_with_no_man_left_is_told_so_and_the_other_plays_on() {
+    let mut game = led_pair();
+    game.run(2.0);
+    // His own men and the team no player leads, then himself
+    for man in [4, 5, 6, 7, 1] {
+        put_down(&mut game, man);
+    }
+    game.run(6.0);
+    let left_out = |game: &Game, k: usize| game.peers[k].client.team.as_ref().unwrap().left_out;
+    assert_eq!((left_out(&game, 0), left_out(&game, 1)), (false, true));
 }

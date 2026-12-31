@@ -105,6 +105,31 @@ pub(super) fn holding_post(hold: bool, spot_dist: Option<f32>) -> bool {
     hold || spot_dist.is_some_and(|d| d <= team::SPOT_ARRIVE)
 }
 
+/// Ours: farther than this behind the one the file follows, a member comes on past what he only
+/// hears: as far as the team already counts a man left behind (units)
+/// par+: rainbow_ai
+const FAR_BEHIND: f32 = 600.0;
+
+/// Ours: once coming on, he comes until this near, so that the one he follows walking on does not
+/// stop and start him at the limit: as near as the team already waits for a straggler (units)
+/// par+: rainbow_ai
+const CAUGHT_UP: f32 = 300.0;
+
+/// Ours: how long after a round came near him a member far behind still answers it, seconds: about
+/// the gap between a shooter's bursts, and a little
+/// par+: rainbow_ai
+const QUIET: f32 = 3.0;
+
+/// par+: rainbow_ai
+/// Whether member `k`, following and left far behind, has nothing to stop for: no terrorist in
+/// sight and no round come near him lately. He runs to the one he follows.
+pub(super) fn comes(sq: &Squad, sim: &Sim, k: usize) -> bool {
+    let m = &sq.members[k];
+    sq.elite.as_ref().and_then(|st| st.minds.get(k)).is_some_and(|mind| {
+        mind.moving.coming && m.seen.is_empty() && m.target.is_none() && !mind.pinned.held && mind.pinned.near.is_none_or(|t| sim.time - t >= QUIET)
+    })
+}
+
 /// What a member's legs keep between ticks
 #[derive(Default)]
 pub(in crate::sim::squad) struct MoveState {
@@ -113,12 +138,14 @@ pub(in crate::sim::squad) struct MoveState {
     /// Whether that is a point he was put or sent to, and how far off it is
     pub point: bool,
     pub dist: f32,
+    /// Whether he has been left far behind the head of the file he follows and is not yet up with it
+    coming: bool,
     /// Whether the one he follows is crouched
     pub pace_crouched: bool,
     /// When he last pressed use on a door his decision named
     pub door_press: f32,
     /// The spot of a doorway's stack he goes to rather than stop in its funnel
-    pub guard: Option<V3>,
+    pub(super) guard: Option<V3>,
     /// Whether an order or a step of the plan holds him at a post (a hold, or a spot of a step's):
     /// he stays there to fight
     pub post: bool,
@@ -209,7 +236,10 @@ fn watch_pass(sq: &mut Squad, sim: &Sim, up: &[usize], decisions: &mut [Decision
                 spot = None;
             }
             if spot.is_none() && decisions[k].stop {
-                spot = funnel_spot(sim, rooms, feet);
+                // The leader: the player, and watched or AI-led, the first man up
+                let me = sq.members[k].slot;
+                let lead = Some(st.human).filter(|&h| !sq.observing && h < sim.players.len()).or_else(|| up.first().map(|&k0| sq.members[k0].slot).filter(|&s| s != me));
+                spot = funnel_spot(sim, rooms, feet, lead);
             }
             if let Some(s) = spot {
                 let d = &mut decisions[k];
@@ -270,7 +300,7 @@ fn watch_pass(sq: &mut Squad, sim: &Sim, up: &[usize], decisions: &mut [Decision
         }
         let Some(st) = sq.elite.as_ref() else { return };
         let target = [p[0], p[1] + chest, p[2]];
-        let clear = in_view(&view, eye, st.minds[k].gunner.facing().0, target, 1.0) && sim.bot_sight_reach(eye, target) >= super::super::dist3(eye, target) - 30.0;
+        let clear = in_view(&view, eye, st.minds[k].gunner.facing().0, target, 1.0) && sim.man_in_sight(sq.members[k].slot, eye, target, None, 30.0);
         if !clear {
             continue;
         }
@@ -389,15 +419,43 @@ fn route_step(tm: &mut TeamMoves, sq: &mut Squad, sim: &Sim, rooms: &Rooms, k0: 
     }
 }
 
+/// Lets go of the point man's way still asked for
+pub(super) fn drop_route(sq: &mut Squad) {
+    let Some(st) = sq.elite.as_mut() else { return };
+    let tm = &mut st.team.moving;
+    if let Some((id, _)) = tm.route.take() {
+        sq.planner.cancel(id);
+    }
+    tm.answered = None;
+}
+
+/// par+: rainbow_ai
+/// The farthest a leader stands from a doorway and his line of sight still counts there
+const LEADER_NEAR: f32 = 600.0;
+
+/// Whether `spot` is on the same side of the line `player` looks along (`yaw`, degrees) as `me`
+fn own_side(player: V3, yaw: f32, me: V3, spot: V3) -> bool {
+    let f = crate::sim::movement::forward(yaw, 0.0);
+    let side = |p: V3| (p[0] - player[0]) * -f[2] - (p[2] - player[2]) * f[0];
+    side(me) * side(spot) >= 0.0
+}
+
 /// The spot of a doorway's stack nearest `feet`, when he stands in that doorway's funnel
-fn funnel_spot(sim: &Sim, rooms: &Rooms, feet: V3) -> Option<V3> {
+fn funnel_spot(sim: &Sim, rooms: &Rooms, feet: V3, player: Option<usize>) -> Option<V3> {
+    // Never a spot the far side of the player's line of sight from him: with none on his own, he stays in the file
+    let player = player.and_then(|h| sim.players.get(h)).filter(|p| p.active && p.hp > 0.0);
     let probe = |from: V3, dir: V3, reach: f32| sim.world.body_raycast([from[0], from[1] + 90.0, from[2]], dir, reach);
     let mut best: Option<(f32, V3)> = None;
     for e in &rooms.edges {
         if flat(feet, e.frame.centre) > e.frame.width * 0.5 + FUNNEL_NEAR || (feet[1] - e.frame.centre[1]).abs() > 150.0 || !in_funnel(&e.frame, feet, HIT_RADIUS) {
             continue;
         }
+        // A leader far off or on another floor rules out no place
+        let player = player.filter(|p| (p.player.pos[1] - e.frame.centre[1]).abs() <= 150.0 && flat(p.player.pos, e.frame.centre) <= LEADER_NEAR);
         for (spot, _) in team::room::stack_spots(&e.frame, e.swings_toward, 4, 0, 1, probe).into_iter().flatten() {
+            if player.is_some_and(|p| !own_side(p.player.pos, crate::sim::dequantize(p.look.0), feet, spot)) {
+                continue;
+            }
             let d = flat(feet, spot);
             if best.is_none_or(|b| d < b.0) {
                 best = Some((d, spot));
@@ -424,6 +482,11 @@ pub(super) fn follow(sq: &mut Squad, sim: &Sim, human: usize, decisions: &mut [D
     let watching = sq.switches.watch;
     let mut goal0 = None;
     let mut fill = vec![false; sq.members.len()];
+    // The head of the file: the player while the team follows him, else its first man
+    let head = match (leader, sq.order) {
+        (Some(p), Order::Follow) => Some(p.player.pos),
+        _ => up.first().map(|&k| sim.players[sq.members[k].slot].player.pos),
+    };
     let Some(st) = sq.elite.as_mut() else { return };
     for (rank, &k) in up.iter().enumerate() {
         let slot = sq.members[k].slot;
@@ -453,6 +516,7 @@ pub(super) fn follow(sq: &mut Squad, sim: &Sim, human: usize, decisions: &mut [D
         let mind = &mut st.minds[k];
         let (d, dy) = pace.map_or((0.0, 0.0), |p| (flat(feet, p.at), (feet[1] - p.at[1]).abs()));
         let arrive = if spot.is_some() { team::SPOT_ARRIVE } else if pace.is_some_and(|p| p.point) { if rank == 0 { sq.go_reach.unwrap_or(POINT_ARRIVE) } else { POINT_ARRIVE } } else { WAIT_WITHIN };
+        m.sent = pace.map(|p| (p.at, arrive));
         let near = near_follow(sim, m, pace, spot.is_some(), d, dy, arrive);
         // Left far behind the one it follows, which is told of once for each time
         let following = !hold && pace.is_some_and(|p| !p.point);
@@ -467,11 +531,17 @@ pub(super) fn follow(sq: &mut Squad, sim: &Sim, human: usize, decisions: &mut [D
         }
         // It waits for one far behind it only once it has caught up with the one it follows, and
         // not for one that is stuck, which is put right by its own means
-        let straggled = !hold && spot.is_none() && d <= RUN_BEYOND && follower.is_some_and(|(at, stuck)| flat(feet, at) > STRAGGLER && stuck < 2);
+        // (a plan's leader on his way waits for nobody: a regroup, a door or a post gathers his men)
+        let straggled = !(rank == 0 && sq.go_reach.is_some()) && !hold && spot.is_none() && d <= RUN_BEYOND && follower.is_some_and(|(at, stuck)| flat(feet, at) > STRAGGLER && stuck < 2);
         if pace.is_some_and(|p| p.moving) {
             m.still_since = now;
         }
+        m.on_follow = following && spot.is_none() && sq.team.search.is_none();
         let pace_still = pace.is_some_and(|p| !p.moving) && now - m.still_since >= super::super::CROUCH_AFTER;
+        // (a team sent somewhere by the player's order is not following him)
+        let in_file = m.on_follow && (sq.order == Order::Follow || leader.is_none());
+        let behind = head.filter(|_| in_file).map_or(0.0, |h| flat(feet, h));
+        mind.moving.coming = behind > FAR_BEHIND || mind.moving.coming && behind > CAUGHT_UP;
         mind.moving.pace = pace;
         mind.moving.point = pace.is_none_or(|p| p.point);
         mind.moving.dist = d;
@@ -485,14 +555,17 @@ pub(super) fn follow(sq: &mut Squad, sim: &Sim, human: usize, decisions: &mut [D
         dec.goal = pace.map(|p| p.at);
         dec.short = false;
         dec.stop = hold || near || straggled;
+        if rank == 0 {
+            sq.team.leader_waits = straggled && !near;
+        }
         // At a spot of a step's it stands, as the original's stack does
         dec.crouch = !hold && spot.is_none() && (pace.is_some_and(|p| p.crouched) || (near && pace_still));
         let walking = pace.is_some_and(|p| p.walking) && d <= RUN_BEYOND && !hurry;
         dec.gait = if walking { Gait::Walk } else { Gait::Run };
-        // A leader on its plan keeps the gait its team's speed gives
-        if let (0, Some(g), false) = (rank, gait, dec.stop) {
-            dec.gait = if g == team::Gait::Run { Gait::Run } else { Gait::Walk };
-            dec.crouch = g == team::Gait::Crouch;
+        // A leader on its plan keeps the gait its team's mode and speed give
+        if let (0, Some((run, crouch)), false) = (rank, gait, dec.stop) {
+            dec.gait = if run { Gait::Run } else { Gait::Walk };
+            dec.crouch = crouch;
         }
         // Where it looks when nothing else says: what a step's spot faces, a sound it heard, or
         // its arc of the file
@@ -525,11 +598,11 @@ pub(super) fn follow(sq: &mut Squad, sim: &Sim, human: usize, decisions: &mut [D
         match sq.order {
             Order::Go { point, .. } => {
                 sq.order = Order::Go { point, reached: true };
-                sq.events.push(AiEvent::Order { t: now, order: "go", done: true, refused: false, why: String::new() });
+                sq.say_done(now, "go", point);
             }
             Order::Stack { door, point, .. } => {
                 sq.order = Order::Stack { door, point, reached: true };
-                sq.events.push(AiEvent::Order { t: now, order: "stack", done: true, refused: false, why: String::new() });
+                sq.say_done(now, "stack", point);
             }
             _ => {}
         }
@@ -725,6 +798,33 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_go_is_said_once() {
+        let (mut sim, mut squad) = room(3);
+        squad.set_ai(RainbowAi::Elite, 3);
+        let first = squad.members()[0].slot;
+        run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+        // Sent to where the first man stands: there at once, and it stays the order
+        let point = sim.players[first].player.pos;
+        squad.order = Order::Go { point, reached: false };
+        squad.events.clear();
+        run(&mut sim, &mut squad, 6.0, stand, |_, _| {});
+        assert_eq!(squad.order, Order::Go { point, reached: true });
+        let done = squad.events.iter().filter(|e| matches!(e, AiEvent::Order { order: "go", done: true, .. })).count();
+        assert_eq!(done, 1, "the finished go was logged {done} times");
+        // A plan's leg gives the same point again, tick after tick: still the one go
+        let said = |squad: &Squad| squad.events.iter().filter(|e| matches!(e, AiEvent::Order { order: "go", done: true, .. })).count();
+        for _ in 0..30 {
+            squad.order = Order::Go { point, reached: false };
+            run(&mut sim, &mut squad, TICK, stand, |_, _| {});
+        }
+        assert_eq!(said(&squad), 1, "the same go, given again by the plan");
+        // The player's own order to go there is a new one
+        squad.send_to(&sim, HUMAN, point);
+        run(&mut sim, &mut squad, 2.0, stand, |_, _| {});
+        assert_eq!(said(&squad), 2);
+    }
+
+    #[test]
     fn while_halted_the_arcs_cover_all_round() {
         let (mut sim, mut squad) = room(3);
         squad.set_ai(RainbowAi::Elite, 3);
@@ -753,5 +853,19 @@ mod tests {
         let want = arc_yaw(&sim, sim.players[first].player.pos, 0, squad.front);
         let got = squad.elite_view().unwrap().minds()[0].facing().0;
         assert!(crate::net::bot::angle_between(got, want).abs() < 5.0, "faces {got}, the arc is {want}");
+    }
+}
+
+#[cfg(test)]
+mod own_side_tests {
+    use super::*;
+
+    #[test]
+    fn a_stack_spot_across_the_players_line_of_sight_is_not_his() {
+        // The player looks along +z from the origin, the man behind him and to one side
+        let (player, me) = ([0.0, 0.0, 0.0], [100.0, 0.0, -50.0]);
+        let yaw = crate::net::bot::yaw_of([0.0, 0.0, 1.0]);
+        assert!(own_side(player, yaw, me, [120.0, 0.0, 200.0]), "his own side");
+        assert!(!own_side(player, yaw, me, [-120.0, 0.0, 200.0]), "across the player");
     }
 }

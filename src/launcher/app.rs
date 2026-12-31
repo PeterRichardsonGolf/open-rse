@@ -37,10 +37,11 @@ mod campaign_dialogs;
 mod campaign_page;
 #[path = "crosshair_page.rs"]
 mod crosshair_page;
+mod mouse;
 #[path = "custom_page.rs"]
 mod custom_page;
 #[path = "mission_page.rs"]
-mod mission_page;
+pub(super) mod mission_page;
 #[path = "options_page.rs"]
 mod options_page;
 #[path = "mods_group.rs"]
@@ -53,8 +54,27 @@ mod ratings_page;
 mod replays_page;
 #[path = "results_page.rs"]
 mod results_page;
+/// The PLAN tab's page
+mod plan_tab;
+/// "Start from a plan?" on the way out of BRIEFING
+mod plan_ask;
+/// The campaign missions' side of that question
+mod plan_campaign;
+#[cfg(all(test, feature = "launcher"))]
+#[path = "app/plan_ask_tests.rs"]
+mod plan_ask_tests;
+#[cfg(all(test, feature = "launcher"))]
+#[path = "app/plan_campaign_tests.rs"]
+mod plan_campaign_tests;
+/// What joins the PLAN tab to saving, PLAY and the game's planning
+mod plan_play;
+#[cfg(all(test, feature = "launcher"))]
+#[path = "app/plan_play_tests.rs"]
+mod plan_play_tests;
 #[path = "training_page.rs"]
 mod training_page;
+#[path = "players_page.rs"]
+mod players_page;
 
 // The launcher's colours: a dark app with one warm accent for the choice and the PLAY button
 use super::tokens::{ACCENT, BG, BODY, DIM, FOCUS, ON_ACCENT, PANEL, RAISED, SELECTED, TEXT};
@@ -78,12 +98,14 @@ const PLAN_LIST_H: f32 = 136.0;
 const PLAN_LABEL_SHARE: f32 = 0.45;
 
 /// The words `rrlaunch --page` takes, each with the screen it opens (OPTIONS on its first group)
-pub const PAGE_WORDS: [(&str, Screen); 12] = [
+pub const PAGE_WORDS: [(&str, Screen); 14] = [
     ("home", Screen::Home),
     ("mission", Screen::Flow(Page::Mission)),
     ("briefing", Screen::Flow(Page::Briefing)),
     ("operators", Screen::Flow(Page::Operators)),
     ("gear", Screen::Flow(Page::Gear)),
+    ("plan", Screen::Flow(Page::Plan)),
+    ("players", Screen::Flow(Page::Players)),
     ("campaign", Screen::Campaign),
     ("training", Screen::Training),
     ("options", Screen::Options(flow::FIRST_GROUP)),
@@ -156,6 +178,8 @@ pub struct Launcher {
     libg: mods_group::LibraryState,
     xpage: crosshair_page::State,
     xwindow: (f32, f32),
+    /// Whether that is the size the game will really have: false when the screen's size could not be read
+    xwindow_known: bool,
     /// The pick at the end of the last frame (a new pick of a level not played takes the difficulty default)
     pick_seen: Option<String>,
     /// HOME's menu (`home::Page`: the focus, kept while the launcher runs, and where it drew its entries and START)
@@ -163,6 +187,7 @@ pub struct Launcher {
     /// The MULTIPLAYER page, made when it is first opened, and its levels being read on a thread
     mp: Option<super::multiplayer::Page>,
     mp_job: Option<mpsc::Receiver<Vec<super::multiplayer::Level>>>,
+    mp_search: Option<crate::net::lan::Search>,
     /// The kind of the start under way, for the line said when its game ends
     start_kind: StartKind,
     /// HOME's pictures (the main menu's art and the logo's letters; read once), and its CONTINUE lines (made again when
@@ -174,7 +199,7 @@ pub struct Launcher {
     colours: HashMap<String, [u8; 3]>,
     transparent: [u8; 3],
     /// The interface sounds and the menu music (opened when first wanted), the music playing, and whether it was looked
-    /// for since Menu music was turned on (a missing track is not looked for every frame)
+    /// for since MENU MUSIC was turned on (a missing track is not looked for every frame)
     audio: Option<Option<crate::sound::Sound>>,
     music: Option<rodio::Player>,
     music_tried: bool,
@@ -191,6 +216,15 @@ pub struct Launcher {
     /// for from it (pack, campaign folder, mission file)
     campaign: campaign_page::State,
     campaign_packs: Vec<(String, Vec<campaign::Campaign>)>,
+    /// The plan that campaign mission starts from (`campaign_page`'s `campaign_base_plan`), read when its flow is entered
+    campaign_base: Option<crate::plan::Plan>,
+    /// "Start from a plan?" in the campaign mission's flow
+    campaign_ask: plan_campaign::CampaignAsk,
+    /// The custom missions' roster and kits (None in it: not made yet), set aside while a campaign mission's or a training
+    /// course's are on the pages
+    custom_gear: Option<Option<OpsGear>>,
+    /// Their plan list and the plan chosen, set aside while the pages are on a training course
+    custom_plans: Option<PlanFlow>,
     campaign_session: Option<campaign::Session>,
     /// For a headless picture: the set whose card takes the focus on the first frames
     focus_set: Option<String>,
@@ -261,12 +295,20 @@ pub struct Launcher {
     /// is read from, and the file the medals are counted in
     caps: crate::custom_levels::Caps,
     terror_global: u32,
+    /// MORE HUNT TERRORISTS, as the game's settings hold it: every level takes as many as the engine starts
+    hunt_uncapped: bool,
+    /// How loud the menu music plays here, from the game's MENU MUSIC and its volume (`menu_music_level`); None: it is off
+    menu_music: Option<f32>,
     save_dirs: Vec<PathBuf>,
     rewards_file: Option<PathBuf>,
     /// A button's tooltip the MISSION page shows in the bar's foot (the one under the mouse or the ring)
     foot_tip: Option<String>,
     /// How the game starts (fullscreen, back to the launcher after), kept between runs
     options: Options,
+    /// The orders the lists were last kept in (the option `keep_sort`)
+    sorts: super::sorts::Sorts,
+    /// The number of terrorists as the file has it (`keep_count`)
+    kept_count: u32,
     recent: Vec<Recent>,
     /// What the launch under way did, in the order it did it (see `Launch`)
     running: Option<mpsc::Receiver<Launch>>,
@@ -274,15 +316,40 @@ pub struct Launcher {
     pending_recent: Option<Recent>,
     /// A plan last played the started game could not keep, said with how the game ended
     publish_note: Option<String>,
+    /// The last start as it was before a PLAN, put back when nothing was played from it
+    before_plan: Option<((LaunchSpec, Option<Recent>), Option<Planned>)>,
     last: Option<String>,
     /// The thread making the program's tables: what to tell the player when it ends
     tables_job: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    /// The menus file being made from the game's program, and why it could not be
+    menus_job: Option<std::sync::mpsc::Receiver<Result<Option<crate::menus_make::Made>, crate::menus_make::Missing>>>,
+    menus_missing: Option<String>,
+    /// A start PLAY asked for while the menus were being made
+    waiting_launch: Option<(LaunchSpec, Option<Planned>, Option<Recent>)>,
+    /// OPTIONS found a menus file it could not read
+    pub(super) game_menus_unread: bool,
+    /// No game folder is known: HOME says where one is chosen
+    no_game: bool,
+    /// A line HOME keeps showing: a portable copy that cannot write its own folder
+    warning: Option<String>,
+    /// The game's lists being read again after a mod switch
+    mods_job: Option<mpsc::Receiver<mods_group::Reread>>,
     styled: bool,
     /// The OPERATORS and GEAR screens (`ops_gear`), built when first opened
+    /// The PLAYERS page's lobby (par+: splitscreen)
+    players: players_page::State,
+    /// The mission flow is set up for a split screen: its last page is PLAYERS, and PLAY starts there
+    couch: bool,
     opsgear: Option<OpsGear>,
     /// The plans on offer for the picked mission (built when the pick or the difficulty changes), and the one chosen
     /// (0: the mission's own, which `rr` plays when none is given)
     plan_flow: PlanFlow,
+    /// "Start from a plan?" on the way out of BRIEFING
+    plan_ask: plan_ask::PlanAsk,
+    plan_tab: plan_tab::PlanTab,
+    plan_kept: plan_play::Kept,
+    /// The words about skipped orders PLAY was just answered yes to: for the next start alone
+    skip_ok: Option<String>,
     /// The mission list's row ids of the last frame, and whether Enter may start the game this frame
     list_ids: std::collections::HashSet<egui::Id>,
     /// The mission each row of the list drawn last holds, and the row the focus was on at the end of the last frame
@@ -312,6 +379,17 @@ pub struct Launcher {
     pad: PadReader,
     /// A test's pad: one frame of pad state, read through the pad's own mapping in place of the device
     scripted_state: Option<crate::pad::PadState>,
+    /// The right stick's pointer: its setting, what it has done for the next frame's input, where it is, and whether
+    /// this frame's clicks and wheel are its own
+    pad_pointer: bool,
+    pointer_queue: Vec<crate::pad::pointer::Ev>,
+    pointer_pos: egui::Pos2,
+    pointer_injected: bool,
+    /// The headless picture shows the pointer
+    pointer_proof: bool,
+    /// A test's place for the pointer to start at
+    #[cfg(test)]
+    pointer_from: Option<egui::Pos2>,
     /// The device used last (the prompts show its keys) and the screen shown last frame
     device: Device,
     last_screen: Screen,
@@ -327,6 +405,8 @@ pub struct Launcher {
     kit_type_proof: Option<String>,
     /// A headless picture of AUTO KIT's menu: GEAR shows AUTO KIT for the run, the saved option untouched
     auto_kit_proof: bool,
+    /// The delete-a-plan question's ring is on YES
+    ask_lit_yes: bool,
     /// LONE WOLF or TERRORIST HUNT entered from the campaign screen: its mission and the campaign mission's kits
     pub(super) hunt_kits: Option<HuntKits>,
     tile_proof: Option<usize>,
@@ -363,6 +443,20 @@ pub struct Launcher {
     scratch: Option<PathBuf>,
     /// The user data folder the Kenney set is kept in (a test's own under `scratch`), and rr's settings file
     user: Option<PathBuf>,
+    /// By later map, why it cannot be walked (none: it can), read once
+    walk_refusals: HashMap<PathBuf, Option<String>>,
+    /// Why each later map shown cannot be hunted on, none when it can
+    hunt_refusals: HashMap<PathBuf, Option<String>>,
+    /// Which of a later map's controls the pad or the keys are on; none, the mission list
+    later_ring: Option<usize>,
+    /// The mission `later_ring` was entered on: with another picked, the keys are the list's again
+    later_ring_of: Option<String>,
+    /// Whether `rr` would find no terrorist for a later map's hunt, looked up once
+    no_hunt_roster: Option<bool>,
+    /// The mission whose page the later maps' refusals were last worked out for
+    refused_for: Option<String>,
+    /// The later page's Terrorist Hunt button, as last drawn
+    later_hunt_button: Option<egui::Id>,
     config: Result<PathBuf, String>,
 }
 
@@ -373,7 +467,24 @@ enum Launch {
     Refused(String),
     Started,
     Published(Option<String>),
+    /// What the launcher's PLAN left, sent before `Ended`
+    Planned(PlanReturn),
     Ended(Outcome),
+}
+
+/// What the game left of a plan handed to its planning
+struct PlanReturn {
+    /// The plan as planning left it; none when nothing changed
+    left: Option<crate::plan::orders::PlanDoc>,
+    /// What is said when what it left could not be read
+    unread: Option<String>,
+    squad_plan: Option<PathBuf>,
+}
+
+/// What is said when the plan the game's planning left could not be read; `kept` names its copy
+fn unread_words(kept: Option<&str>) -> String {
+    let kept = kept.map_or_else(|| "what came back could not be kept".to_string(), |name| format!("what came back is kept as {name} beside your draft"));
+    format!("The plan from the game's planning could not be read, so yours is as it was; {kept}.")
 }
 
 /// A PLAY waiting for its mission's plan list, with the whole start it was asked for: started only while all of it still
@@ -388,6 +499,8 @@ struct Queued {
     roster: u64,
     /// The screen PLAY was pressed on: another one drops it
     page: Screen,
+    /// The words about skipped orders the player already said yes to for this start
+    agreed: Option<String>,
 }
 
 /// A plan row chosen once over a roster the player built: the question asked, which holds only for the file it named in
@@ -408,17 +521,27 @@ struct Confirm {
 pub(super) enum StartKind {
     Mission,
     Host,
+    /// A split-screen hunt
+    Couch,
     /// Joining the server at this address
     Join(String),
     Credits,
+    /// rr's controls page, opened from OPTIONS
+    Controls,
+    /// The game's planning opened by PLAN and left with no mission played
+    Planning,
 }
 
 impl StartKind {
     fn of(spec: &LaunchSpec) -> StartKind {
+        if !spec.couch.is_empty() {
+            return StartKind::Couch;
+        }
         match (&spec.connect, spec.host, spec.shell_return.as_deref()) {
             (Some(address), _, _) => StartKind::Join(address.clone()),
             (None, true, _) => StartKind::Host,
             (None, false, Some("credits")) => StartKind::Credits,
+            (None, false, Some(options_page::GAME_CONTROLS)) => StartKind::Controls,
             _ => StartKind::Mission,
         }
     }
@@ -426,12 +549,22 @@ impl StartKind {
 
 /// What the window says when the game of a start ended: worded by the kind of start. Joining, rr ends with code 2 when it
 /// cannot find the server and 1 when the server does not answer or refuses the game, which no crash log tells
-fn end_line(kind: &StartKind, outcome: &Outcome) -> String {
+fn end_line(kind: &StartKind, outcome: &Outcome, why: Option<&str>) -> String {
+    use crate::net::lan;
+    let network = matches!(kind, StartKind::Host | StartKind::Join(_));
     match (kind, outcome) {
+        (_, Outcome::Finished { code: lan::EXIT_NO_ANSWER }) if network => "No answer from the host. Check that its game is still running, that both machines are on the same network, and that the host's firewall lets the game through.".to_string(),
+        (_, Outcome::Finished { code: lan::EXIT_OTHER_BUILD }) if network => "The host runs another version of the game: put the same one on both machines.".to_string(),
+        (_, Outcome::Finished { code: lan::EXIT_REFUSED | lan::EXIT_OTHER_MODS }) if network => format!("Could not join: {}", why.unwrap_or("the host refused the game.")),
+        (_, Outcome::Finished { code: lan::EXIT_NO_SERVER }) if network => "The game could not be hosted. Another game may already be hosted on this machine.".to_string(),
+        (StartKind::Couch, Outcome::Finished { code: lan::EXIT_NO_SERVER }) => "The split-screen game could not start, or stopped with an error.".to_string(),
+        (StartKind::Couch, Outcome::Finished { code: 0 }) => "The hunt ended. PLAY starts it again.".to_string(),
         (_, Outcome::FailedToStart(why)) => format!("Not started: {why}"),
         (StartKind::Mission, Outcome::Finished { code: 0 }) => "The mission ended.".to_string(),
+        (StartKind::Planning, Outcome::Finished { code: 0 }) => "Planning closed.".to_string(),
         (StartKind::Host | StartKind::Join(_), Outcome::Finished { code: 0 }) => "The network game ended.".to_string(),
         (StartKind::Credits, Outcome::Finished { code: 0 }) => "The credits ended.".to_string(),
+        (StartKind::Controls, Outcome::Finished { code: 0 }) => "The game's controls were closed.".to_string(),
         (StartKind::Join(address), Outcome::Finished { code: 2 }) => format!("rr could not join the server {address}: its address was not found."),
         (StartKind::Join(address), Outcome::Finished { code: 1 }) => format!("rr could not join the server {address}: it did not answer, or refused the game."),
         (_, Outcome::Finished { code }) => format!("rr exited with code {code}; see crash.log in the data folder."),
@@ -451,6 +584,10 @@ fn new_attempt() -> String {
 struct Planned {
     plan: crate::plan::Plan,
     data: PathBuf,
+    /// The PLAN tab's plan with its orders, when that is what starts
+    doc: Option<crate::plan::orders::PlanDoc>,
+    /// Handed to the game's planning (PLAN), at this difficulty: read back when the game ends
+    edit: Option<Difficulty>,
 }
 
 /// HOME's pictures: the main menu's art and the logo's letters alone (None: the install has no such picture)
@@ -494,6 +631,17 @@ impl HomeArt {
     }
 }
 
+/// What the launcher says while, and after, it makes the game's menus
+const MAKING_MENUS: &str = "Making the game's menus from its program file...";
+/// The line while PLAY waits for the menus
+const WAITING_FOR_MENUS: &str = "Starting when the game's menus are ready...";
+const WAITING_FOR_TABLES: &str = "The game starts when its tables are read.";
+/// What is said when the thread making them ended with no answer
+const MENUS_STOPPED: &str = "The game's menus could not be made: the work on them stopped without saying why.";
+const MENUS_MADE: &str = "The game's menus were made from its program file.";
+/// HOME's line when the launcher has no game
+const NO_GAME: &str = "No game found: choose your game's folder in OPTIONS, LIBRARY.";
+
 /// The main menu's choose sound
 const HOME_SOUND: &str = "I_Mode.wav";
 
@@ -505,8 +653,13 @@ struct PlanInputs {
     data: Option<PathBuf>,
     ops: Vec<crate::shell::roster_page::Operative>,
     dp: DataPath,
+    /// The mission file, when it is not the one the data view names (a campaign pack's)
+    file: Option<PathBuf>,
     /// The launcher_free_start option
     free_start: bool,
+    /// The settings file, read for `map_plans`, and what each kind of mission's row is called
+    config: Result<PathBuf, String>,
+    map_names: Vec<(String, String)>,
 }
 
 impl PlanInputs {
@@ -514,25 +667,52 @@ impl PlanInputs {
         if self.install_view {
             crate::gamedata::set_root(self.root.clone(), crate::gamedata::Play::Menus);
         }
-        let named = crate::mission::named(&self.mission, self.difficulty);
+        let named = self.file.clone().or_else(|| crate::mission::named(&self.mission, self.difficulty));
         let default = named.as_deref().and_then(crate::mission::default_plan);
         // The level the mission is played on: its map's name and folder
         let level = named.as_deref().and_then(crate::mission::map_of).and_then(|m| {
             let name = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().to_string());
             Some(Level { map: name(&m)?, dir: m.parent()?.file_name()?.to_string_lossy().to_string() })
         });
+        let data = self.data.clone();
         let mut dirs: Vec<PathBuf> = self.data.map(|d| d.join("plan")).into_iter().collect();
         dirs.extend(self.dp.roots.iter().filter_map(|r| crate::util::find_path(r, "plan")).filter(|d| d.is_dir()));
-        let ops = if self.ops.is_empty() { crate::shell::roster_page::load(&self.dp) } else { self.ops };
+        // A campaign mission's plan naming a man who cannot go stays usable: he is left off when it is chosen
+        let ops = if self.file.is_some() { Vec::new() } else if self.ops.is_empty() { crate::shell::roster_page::load(&self.dp) } else { self.ops };
         let zones = if self.free_start { named.as_deref().map(|f| crate::mission::layout(f).insertions) } else { None };
-        plan_pick::list_free(&self.mission, default.as_deref(), level.as_ref(), &dirs, &ops, zones.as_deref())
+        // `map_plans` is on unless the settings say not
+        let on = crate::config::saved_value(&self.config, "map_plans").as_deref() != Some("0");
+        let maps = on.then(|| plan_pick::MapPlans {
+            names: self.map_names,
+            line: named.as_deref().and_then(Path::file_name).map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+            zones: named.as_deref().map(|f| crate::mission::layout(f).insertions).unwrap_or_default(),
+            relocate: self.free_start,
+            alone: named.as_deref().is_some_and(|f| crate::mission::kind_of(f).alone()),
+        });
+        let mut list = plan_pick::list_maps(&self.mission, default.as_deref(), level.as_ref(), &dirs, &ops, zones.as_deref(), maps.as_ref());
+        if let Some(draft) = data.and_then(|d| plan_play::draft_row(&d, &self.mission, self.difficulty)) {
+            plan_flow::put_draft(&mut list, draft);
+        }
+        list
     }
+}
+
+/// What a row of another kind of mission's plan is called: the game's name for the kind of mission ("Hostage rescue
+/// plan"), and for a campaign mission's plan its word for the campaign
+fn map_names(exe: &crate::exe_tables::ExeTables, strings: &HashMap<String, String>) -> Vec<(String, String)> {
+    let kinds = exe.mission_types().iter().map(|t| (t.ext.as_str(), t.key.as_str()));
+    kinds.chain([("mis", "SPM_CAMPAIGN")]).filter_map(|(ext, key)| {
+        let mut letters = strings.get(key)?.chars();
+        let first = letters.next()?;
+        let name: String = first.to_uppercase().chain(letters.flat_map(char::to_lowercase)).collect();
+        Some((ext.to_ascii_lowercase(), format!("{name} plan")))
+    }).collect()
 }
 
 /// The custom mission kinds the program lists, then training, with their names
 fn modes_of(exe: &crate::exe_tables::ExeTables, strings: &HashMap<String, String>) -> Vec<(Mode, String)> {
     let name = |key: &str| strings.get(key).cloned().unwrap_or_else(|| key.to_string());
-    let mut modes: Vec<(Mode, String)> = Mode::CUSTOM.iter().zip(exe.mission_types().iter()).map(|(m, t)| (*m, title_case(&name(&t.key)))).collect();
+    let mut modes: Vec<(Mode, String)> = Mode::CUSTOM.iter().zip(exe.mission_types().iter()).map(|(m, t)| (*m, super::names::title_case(&name(&t.key)))).collect();
     modes.push((Mode::Training, "Training".to_string()));
     modes
 }
@@ -563,34 +743,52 @@ impl Launcher {
         let later = crate::gamespec::detect(root)
             .filter(|game| game.family == crate::gamespec::EngineFamily::Later)
             .and_then(|_| super::library::scan(root).into_iter().next());
-        let dp = if later.is_some() { DataPath::plain(root) } else { DataPath::open(root) };
+        let mut dp = if later.is_some() { DataPath::plain(root) } else { DataPath::open(root) };
+        dp.disable_default = mods_group::saved_boxes(&config);
         let tables = if later.is_some() { crate::shell::tables::Tables::default() }
             else { crate::shell::tables::Tables::load_filled(&dp) };
-        let (_, _, start) = crate::shell::TERRORISTS;
         // A crosshair change the last run did not finish is put right before the set is read
         let recovered = user.as_deref().and_then(crosshair::recover_set);
-        let kept_look = user.as_deref().and_then(crosshair::kept_look);
+        let ours = user.as_deref().map(|u| crate::gamedata::our_sets_for(u, root));
+        let recovered = ours.as_deref().and_then(crosshair::recover_set).or(recovered);
+        let saved_set = crate::config::saved_value(&config, "reticle_set").unwrap_or_else(|| "default".to_string());
+        // An older launcher's own set, by its old name
+        let saved_set = user.as_deref().zip(ours.as_deref()).and_then(|(u, o)| crosshair::adopt_old(u, root, o, &saved_set)).unwrap_or(saved_set);
+        let kept_look = ours.as_deref().and_then(crosshair::kept_look);
         let name = |key: &str| table_word(&tables.strings, key);
         let exe = crate::exe_tables::for_root(root);
         let mut modes = modes_of(&exe, &tables.strings);
         if later.is_some() {
             modes = vec![(Mode::Later, "Missions".to_string())];
         }
-        let difficulties = crate::shell::content::DIFFICULTIES.iter().filter_map(|(key, word)| Some((Difficulty::parse(word)?, title_case(&name(key))))).collect();
+        let difficulties = crate::shell::content::DIFFICULTIES.iter().filter_map(|(key, word)| Some((Difficulty::parse(word)?, super::names::title_case(&name(key))))).collect();
         let recent_path = match &scratch {
             Some(s) => Some(s.join("recent.txt")),
             None => recent::path(),
         };
         let recent = if later.is_some() { Vec::new() }
             else { recent_path.map(|p| recent::load(&p)).unwrap_or_default() };
+        // The count the player last set, whether or not a game was started with it, else the count last played
+        let counts_path = match &scratch {
+            Some(s) => Some(s.join("counts.txt")),
+            None => super::kept_count::path(),
+        };
+        let kept = if later.is_some() { None } else { counts_path.and_then(|p| super::kept_count::load(&p)) };
+        let start = kept.or_else(|| recent.iter().find_map(|r| r.terrorists)).unwrap_or(crate::shell::TERRORISTS.2);
         let options_path = match &scratch {
             Some(s) => Some(s.join("options.txt")),
             None => options::path(),
         };
         let picked = recent.first().map(|r| r.mission.clone());
         let options = options_path.map(|p| options::load(&p)).unwrap_or_default();
+        let sorts_path = match &scratch {
+            Some(s) => Some(s.join("sorts.txt")),
+            None => super::sorts::path(),
+        };
+        let sorts = sorts_path.filter(|_| options.keep_sort).map(|p| super::sorts::load(&p)).unwrap_or_default();
         let difficulty = recent.first().map(|r| r.difficulty).unwrap_or_default();
-        let catalog = later.as_ref().map_or_else(|| Catalog::load_with(&dp, &tables.strings, &exe), Catalog::load_later);
+        let mut catalog = later.as_ref().map_or_else(|| Catalog::load_with(&dp, &tables.strings, &exe), Catalog::load_later);
+        catalog.set_extra_hunts(options.hunt_extra_maps);
         let default_mode = if later.is_some() { Mode::Later } else { Mode::Assault };
         let mode = picked.as_deref().and_then(|p| mode_of(&catalog, p)).unwrap_or(default_mode);
         let set = picked.as_deref().and_then(|p| catalog.set_of(p)).unwrap_or(0);
@@ -604,6 +802,7 @@ impl Launcher {
             // HOME first; a later game's install has only its mission list
             screen: if later.is_some() { Screen::Flow(Page::Mission) } else { Screen::Home },
             origin: Origin::Home,
+            couch: false,
             prompt: None,
             options_from: None,
             flow_mark: None,
@@ -625,10 +824,11 @@ impl Launcher {
             libg: mods_group::LibraryState::default(),
             xpage: crosshair_page::State::default(),
             xwindow: (0.0, 0.0),
+            xwindow_known: false,
             pick_seen: picked.clone(),
             home_menu: Default::default(),
             mp: None,
-            mp_job: None,
+            mp_job: None, mp_search: None,
             start_kind: StartKind::Mission,
             home_art: None,
             home_lines: None,
@@ -647,13 +847,17 @@ impl Launcher {
             campaign: campaign_page::State::default(),
             campaign_packs: Vec::new(),
             campaign_session: None,
+            campaign_base: None,
+            campaign_ask: Default::default(),
+            custom_gear: None,
+            custom_plans: None,
             focus_set: None,
-            reticle_set: crate::config::saved_value(&config, "reticle_set").unwrap_or_else(|| "default".to_string()),
+            reticle_set: saved_set,
             men: crate::plan::size_of_setting(&crate::config::saved_value(&config, "team_size").unwrap_or_default()),
             shape_size: kept_look.and_then(|k| crosshair::SIZES.iter().position(|s| s.1 == k.size)).unwrap_or(1),
             shape_colour: kept_look.map(|k| k.colour),
             xframes: None,
-            shape_markers: user.as_deref().and_then(crosshair::markers_now).unwrap_or(true),
+            shape_markers: ours.as_deref().and_then(crosshair::markers_now).unwrap_or(true),
             shape_outline: kept_look.is_none_or(|k| k.outline),
             shape_own: kept_look.is_none_or(|k| k.own_size),
             crosshair_note: recovered,
@@ -673,10 +877,12 @@ impl Launcher {
             renderer: None,
             difficulty,
             terrorists: start,
+            kept_count: start,
             // Watch mode as OPTIONS starts it
             observe: options.watch_default,
             // The level list opens on the level chosen
-            mpage: mission_page::State { follow: true, ..Default::default() },
+            mpage: mission_page::State { follow: true, sort: sorts.missions, ..Default::default() },
+            sorts,
             ratings: ratings_page::State::default(),
             replays: replays_page::State::default(),
             results: results_page::State::default(),
@@ -686,6 +892,8 @@ impl Launcher {
             attempt: String::new(),
             training: training_page::Page::default(),
             caps: if later.is_some() { Default::default() } else { crate::custom_levels::Caps::load(&dp_for_caps) },
+            hunt_uncapped: hunt_uncapped(&config),
+            menu_music: menu_music_level(&config),
             terror_global: if scratch.is_some() { mission_page::GLOBAL_TERRORISTS } else { mission_page::global_terrorists(root) },
             save_dirs: crate::custom_levels::save_dirs(root, &user.clone().unwrap_or_default()),
             foot_tip: None,
@@ -698,11 +906,23 @@ impl Launcher {
             running: None,
             pending_recent: None,
             publish_note: None,
+            before_plan: None,
             last: None,
             tables_job: None,
+            menus_job: None,
+            menus_missing: None,
+            waiting_launch: None,
+            game_menus_unread: false,
+            no_game: false,
+            warning: None,
+            mods_job: None,
             styled: false,
             opsgear: None,
             plan_flow: PlanFlow::default(),
+            plan_ask: Default::default(),
+            plan_tab: Default::default(),
+            plan_kept: Default::default(),
+            skip_ok: None,
             list_ids: Default::default(),
             list_rows: HashMap::new(),
             list_focus_seen: None,
@@ -718,6 +938,14 @@ impl Launcher {
             had_focus: true,
             pad: PadReader::default(),
             scripted_state: None,
+            pad_pointer: mouse::saved_on(&config),
+            pointer_queue: Vec::new(),
+            pointer_pos: egui::Pos2::ZERO,
+            pointer_injected: false,
+            pointer_proof: false,
+            players: Default::default(),
+            #[cfg(test)]
+            pointer_from: None,
             device: Device::default(),
             last_screen: if later.is_some() { Screen::Flow(Page::Mission) } else { Screen::Home },
             pad_acts: Vec::new(),
@@ -727,6 +955,7 @@ impl Launcher {
             fill_roster: None,
             kit_type_proof: None,
             auto_kit_proof: false,
+            ask_lit_yes: false,
             hunt_kits: None,
             tile_proof: None,
             state_proof: None,
@@ -748,6 +977,13 @@ impl Launcher {
             scratch,
             user,
             config,
+            walk_refusals: HashMap::new(),
+            hunt_refusals: HashMap::new(),
+            later_ring_of: None,
+            no_hunt_roster: None,
+            refused_for: None,
+            later_ring: None,
+            later_hunt_button: None,
         }
     }
 
@@ -770,6 +1006,10 @@ impl Launcher {
             Some(s) => Some(s.join("launcher-favourites.txt")),
             None => super::favourites::path(),
         });
+        // The orders its lists were last sorted by
+        if self.options.keep_sort {
+            (og.sort, og.gsort, og.uni_sort) = (self.sorts.operators, self.sorts.weapons, self.sorts.uniforms);
+        }
         // The header's medal: the difficulty list's own strip and icon count, as the game's menus declare them
         og.set_medal_strip(crate::shell::layout::Menus::read(&crate::shell::layout::Menus::file_for(&self.root)).ok().and_then(|m| m.difficulty_medals()));
         og
@@ -777,7 +1017,54 @@ impl Launcher {
 
     /// The roster and gear screens made anew on a campaign pack's own set `dp` (its actors and kits)
     fn campaign_gear(&mut self, dp: DataPath) {
-        self.opsgear = Some(self.gear_for(dp));
+        let og = self.gear_for(dp);
+        self.lend_gear(og);
+    }
+
+    /// Puts `og` on the roster and kit pages, the custom missions' own set aside until `custom_gear_back`
+    fn lend_gear(&mut self, og: OpsGear) {
+        let own = self.opsgear.replace(og);
+        self.custom_gear.get_or_insert(own);
+    }
+
+    /// The custom missions' roster and kits on the pages again, as they were left, at MEN PER TEAM as it is now
+    fn custom_gear_back(&mut self) {
+        let Some(own) = self.custom_gear.take() else { return };
+        self.opsgear = own;
+        let men = self.men;
+        if let Some(og) = self.opsgear.as_mut().filter(|og| og.team_size != men) {
+            og.set_team_size(men);
+        }
+    }
+
+    /// A training course's roster is its own (four places a team, whatever MEN PER TEAM says), the custom missions' stays
+    /// as it was built: whichever the mission type shown takes is put on the pages
+    fn roster_for_mode(&mut self) {
+        if self.campaign_session.is_none() && self.mode != Mode::Training {
+            if let Some(plans) = self.custom_plans.take() {
+                self.plan_flow = plans;
+                // The folders may have changed since: read again, the choice kept
+                self.plan_flow.mark_stale();
+            }
+        }
+        if self.campaign_session.is_some() || (self.mode == Mode::Training) == self.custom_gear.is_some() {
+            return;
+        }
+        if self.mode == Mode::Training {
+            let mut og = self.gear_for(self.dp.clone());
+            og.set_team_size(crate::plan::TEAM_SIZE);
+            self.lend_gear(og);
+            if self.custom_plans.is_none() {
+                self.custom_plans = Some(std::mem::take(&mut self.plan_flow));
+            }
+        } else {
+            self.custom_gear_back();
+        }
+        // Another roster on the pages is no change the player made
+        let revision = self.roster_revision();
+        if let Some(mark) = &mut self.flow_mark {
+            mark.0 = revision;
+        }
     }
 
     /// The folder the launcher keeps its plans in
@@ -792,6 +1079,47 @@ impl Launcher {
         match &self.scratch {
             Some(s) => Some(s.join("recent.txt")),
             None => recent::path(),
+        }
+    }
+
+    /// Writes the lists' orders to their file when the player has picked another one (the option `keep_sort`)
+    fn keep_sorts(&mut self) {
+        if !self.options.keep_sort {
+            return;
+        }
+        let mut now = super::sorts::Sorts { missions: self.mpage.sort, ..self.sorts };
+        if let Some(og) = &self.opsgear {
+            (now.operators, now.weapons, now.uniforms) = (og.sort, og.gsort, og.uni_sort);
+        }
+        if now == self.sorts {
+            return;
+        }
+        self.sorts = now;
+        let file = match &self.scratch {
+            Some(s) => Some(s.join("sorts.txt")),
+            None => super::sorts::path(),
+        };
+        if let Some(p) = file {
+            if let Err(e) = super::sorts::save(&p, &now) {
+                self.last = Some(format!("The lists' orders were not saved: {e}"));
+                self.last_alert = true;
+            }
+        }
+    }
+
+    /// Writes the number of terrorists to its file when the player has set another one, once a drag along its slider ends
+    fn keep_count(&mut self, ctx: &egui::Context) {
+        if self.terrorists == self.kept_count || self.later() || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        self.kept_count = self.terrorists;
+        let file = match &self.scratch {
+            Some(s) => Some(s.join("counts.txt")),
+            None => super::kept_count::path(),
+        };
+        if let Some(Err(e)) = file.map(|p| super::kept_count::save(&p, self.terrorists)) {
+            self.last = Some(format!("The number of terrorists was not saved: {e}"));
+            self.last_alert = true;
         }
     }
 
@@ -811,7 +1139,17 @@ impl Launcher {
     /// Whether the headless picture is taken this frame: once, a few frames after the page is ready (the game's
     /// tables read, the fonts, the lists and the pictures laid out)
     fn shot_due(&mut self) -> bool {
-        if self.tables_job.is_some() {
+        if self.tables_job.is_some() || self.menus_job.is_some() {
+            self.shot_frames = 0;
+            return false;
+        }
+        // The PLAN tab's picture waits for its level and ways
+        if self.screen == Screen::Flow(Page::Plan) && !self.plan_tab.ready() {
+            self.shot_frames = 0;
+            return false;
+        }
+        // The question's picture waits for the plan list
+        if self.screen == Screen::Flow(Page::Briefing) && self.state_proof.as_deref() == Some("plan-ask") {
             self.shot_frames = 0;
             return false;
         }
@@ -828,7 +1166,8 @@ impl Launcher {
     /// Start on `page` (any screen of the site map, as `--page` names it), with `roster` operatives already on the roster;
     /// a page not built yet opens the screen that stands in for it (`stand_in`)
     pub fn with_page(mut self, page: Option<Screen>, roster: Option<usize>, kit_type: Option<String>, tile: Option<usize>, state: Option<String>) -> Launcher {
-        self.state_proof = state;
+        self.pointer_proof = state.as_deref() == Some("pointer");
+        self.state_proof = state.filter(|s| s != "pointer");
         self.kit_type_proof = kit_type;
         self.tile_proof = tile;
         // No page asked: the screen the window opens on (HOME, or the one another option asked for)
@@ -863,13 +1202,21 @@ impl Launcher {
         let header = self.flow_prep();
         let og = self.opsgear.as_mut().expect("made by flow_prep");
         og.set_pad(pad);
-        match og.show(root, header, page) {
+        let out = og.show(root, header, page);
+        self.header_out(ctx, out);
+    }
+
+    /// Does what a flow page's header or page asked
+    fn header_out(&mut self, ctx: &egui::Context, out: ops_gear::Out) {
+        match out {
             ops_gear::Out::Stay => {}
             // The MISSION tab of a campaign mission's flow is the CAMPAIGN page, left as Back leaves the flow
             ops_gear::Out::Tab(Page::Mission) if self.campaign_session.is_some() => {
                 let b = flow::leave(self.screen, Screen::Campaign, self.dirty());
                 self.apply(b);
             }
+            // A shoulder or key steps to PLAN only where its tab stands
+            ops_gear::Out::Tab(Page::Plan) if !self.plannable() => {}
             ops_gear::Out::Tab(p) => self.go(Screen::Flow(p)),
             ops_gear::Out::Play => self.play_squad(ctx),
             ops_gear::Out::Home => self.leave_for(Screen::Home),
@@ -888,6 +1235,8 @@ impl Launcher {
         let picked = self.picked.as_deref().and_then(|p| self.mission(p)).cloned();
         let mode = picked.as_ref().map_or(self.mode, |m| m.mode);
         let header = ops_gear::Header {
+            plan_tab: self.plannable(),
+            players_tab: self.couch,
             // The map's name without its code (owner 2026-12-18), as MISSION's header names it
             mission: picked.as_ref().map(|m| super::names::level_name(&m.id, &m.title, &self.strings, None).map).unwrap_or_default(),
             mode: self.mode_word(mode),
@@ -908,15 +1257,22 @@ impl Launcher {
         // A campaign mission's flow names its mission, campaign and difficulty
         let header = self.campaign_header(header);
         // The teams the plan PLAY will use can start (none known while the picked mission's list is not held): the list is
-        // asked for here too, for a flow entered on this page
-        if let Some(m) = self.picked.clone() {
+        // asked for here too, for a flow entered on this page. A campaign mission's flow starts from the campaign's plan
+        // and has no list
+        let campaign = self.campaign_session.is_some();
+        if let Some(m) = self.picked.clone().filter(|_| !campaign) {
             self.ensure_plans(&m);
         }
+        self.ensure_campaign_plans();
         let held = self.picked.as_deref().is_some_and(|m| self.plan_flow.holds(&self.plan_key(m)));
         let free = self.picked.as_deref().and_then(|m| self.free_zones(m));
         let mut starts = if held { self.plan_flow.starts_free(free.as_deref()) } else { None };
+        if let Some(s) = &self.campaign_session {
+            let free = self.options.free_start.then(|| super::launch_plan::zones_for(&s.stem(), s.level()));
+            starts = self.campaign_plan_now().map(|b| super::launch_plan::starts_free(b, free.as_deref()));
+        }
         // A roster asked for before the list is read: the mission's own plan, as PLAY would read it
-        if !held && self.fill_roster.is_some() {
+        if !held && !campaign && self.fill_roster.is_some() {
             let difficulty = self.difficulty;
             starts = self.picked.as_deref().and_then(|m| super::launch_plan::base_for(m, difficulty)).map(|b| super::launch_plan::starts_free(&b, free.as_deref()));
         }
@@ -924,11 +1280,15 @@ impl Launcher {
         self.feed_auto();
         // The roster a headless picture asked for is the flow as entered
         if let Some(n) = self.fill_roster.take() {
+            // The new men's kits are the ones of this header, which no page has drawn yet
+            let og = self.gear();
+            (og.header.kit_type, og.header.campaign_kits) = (header.kit_type.clone(), header.campaign_kits.clone());
             self.gear().fill_roster(n);
             self.flow_mark = Some((self.roster_revision(), self.plan_choices));
         }
-        let addons = self.rr.parent().unwrap_or(Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let set = self.prompt_set();
+        let modern = self.modern_handling_saved();
         self.gear();
         let og = self.opsgear.as_mut().expect("made above");
         og.set_header(header.clone());
@@ -940,7 +1300,10 @@ impl Launcher {
         og.set_shot_tool(&self.rr.with_file_name(super::uniform::exe_name("rrlab")), &self.root, cache.as_deref());
         // GEAR shows AUTO KIT when its option is on (a headless picture of its menu turns it on for that run)
         og.auto_kit = self.options.auto_kit || self.auto_kit_proof;
-        if let Some(s) = self.state_proof.take() {
+        og.keep_ammo = self.options.keep_ammo;
+        og.modern_handling = modern;
+        // (`plan-ask` is BRIEFING's own: it waits for the plan list)
+        if let Some(s) = self.state_proof.take_if(|s| s.as_str() != "plan-ask") {
             self.auto_kit_proof |= s == "auto-kit";
             og.auto_kit |= self.auto_kit_proof;
             og.proof_state(&s);
@@ -950,8 +1313,13 @@ impl Launcher {
         header
     }
 
-    /// What AUTO builds from: the chosen plan's men, the level's most men (LONE WOLF one), the mission and difficulty
+    /// What AUTO builds from: the chosen plan's men, the level's most men (LONE WOLF one), the mission and difficulty. In a
+    /// campaign mission's flow the campaign's own plan and mission, which no custom level's count limits
     pub(super) fn feed_auto(&mut self) {
+        if let Some(mission) = self.campaign_session.as_ref().map(|s| (s.stem(), s.level())) {
+            let men = self.campaign_plan_now().map(|p| p.members.clone()).unwrap_or_default();
+            return self.gear().set_auto_source(men, None, Some(mission));
+        }
         let difficulty = self.difficulty;
         let men = self.plan_flow.chosen_men();
         let picked = self.picked.clone();
@@ -963,6 +1331,10 @@ impl Launcher {
 
     /// AUTO squad on a new pick (an option): when the picked level changed and the bar is empty, AUTO runs, kept
     pub(super) fn auto_on_pick(&mut self) {
+        // A campaign mission's flow plays no pick: one changed before it is seen when the custom missions are back
+        if self.campaign_session.is_some() {
+            return;
+        }
         // The pick the launcher opened on is not a choice: it is only noted
         let seen = self.auto_picked.replace(self.picked.clone());
         if seen.is_none_or(|s| s == self.picked) {
@@ -980,7 +1352,7 @@ impl Launcher {
             self.gear().set_starts(starts);
         }
         self.feed_auto();
-        self.gear().run_auto(None, true);
+        self.by_the_launcher(|l| l.gear().run_auto(None, true));
     }
 
     /// PLAY on the OPERATORS or GEAR screen: the same start as the mission's own PLAY
@@ -1004,9 +1376,15 @@ impl Launcher {
         }
         let difficulty = self.difficulty;
         let free = self.free_zones(mission);
+        self.plan_flush();
+        if let Some(doc) = self.chosen_doc(mission)? {
+            let squad = self.plan_flow.squad_doc(&doc, self.opsgear.as_ref(), free.as_deref())?;
+            let data = self.data_dir().ok_or_else(|| "No folder to keep the squad's plan in".to_string())?;
+            return Ok(Some(Planned { plan: squad.plain_plan(), data, doc: Some(squad), edit: None }));
+        }
         let Some(plan) = self.plan_flow.squad_free(self.opsgear.as_ref(), || super::launch_plan::base_for(mission, difficulty), free.as_deref())? else { return Ok(None) };
         let dir = self.data_dir().ok_or_else(|| "No folder to keep the squad's plan in".to_string())?;
-        Ok(Some(Planned { plan, data: dir }))
+        Ok(Some(Planned { plan, data: dir, doc: None, edit: None }))
     }
 
     /// The mission's insertion zones when a team with men and no start is given one (the launcher_free_start option)
@@ -1015,7 +1393,7 @@ impl Launcher {
     }
 
     fn plan_key(&self, mission: &str) -> String {
-        format!("{mission}/{:?}", self.difficulty)
+        plan_play::plan_key(mission, self.difficulty)
     }
 
     /// What reading the plan list of `mission` needs: names and numbers only, the folders are asked on the thread that reads
@@ -1029,7 +1407,10 @@ impl Launcher {
             data: self.data_dir(),
             ops: self.opsgear.as_ref().map(|og| og.ops.clone()).unwrap_or_default(),
             dp: self.dp.clone(),
+            file: None,
             free_start: self.options.free_start,
+            config: self.config.clone(),
+            map_names: map_names(&self.exe, &self.strings),
         }
     }
 
@@ -1072,7 +1453,28 @@ impl Launcher {
             return;
         }
         match answer {
-            Some(list) => self.plan_flow.refresh(&key, || list, self.opsgear.as_mut()),
+            Some(mut list) => {
+                // The draft as it is now, written or not
+                if let Some(draft) = self.plan_kept.drafts.get(&key) {
+                    plan_flow::put_draft(&mut list, plan_play::draft_entry(&draft.doc, draft.file()));
+                }
+                let clean = !self.roster_built();
+                // The list is the custom missions' (or the course's): never a campaign's roster it takes men off
+                let og = match (&self.campaign_session, &mut self.custom_gear) {
+                    (Some(_), Some(own)) => own.as_mut(),
+                    _ => self.opsgear.as_mut(),
+                };
+                if let Some(name) = self.plan_flow.refresh(&key, || list, og) {
+                    let text = format!("{name} is not in this mission's list of plans now: the mission's own plan is chosen.");
+                    if let Some(og) = &mut self.opsgear {
+                        og.note = Some(text.clone());
+                    }
+                    // Said on the MISSION screen too, under PLAY
+                    self.last = Some(text);
+                    self.last_alert = false;
+                }
+                self.follow_roster(clean);
+            }
             // The thread died: not tried again for this list until the folders may have changed, or PLAY asks for it
             None => self.plan_failed = Some(key),
         }
@@ -1111,13 +1513,28 @@ impl Launcher {
     /// Chooses plan `at` of the list (0: the mission's own): a plan's squad and kits go on the roster, which is the
     /// player's to change from then on; one that cannot be used says why
     fn choose_plan(&mut self, at: usize) {
+        self.choose_plan_as(at, false);
+    }
+
+    /// `choose_plan`; `asked`: chosen in the question on the way out of BRIEFING, which asks no second one and always
+    /// puts the plan's men on
+    fn choose_plan_as(&mut self, at: usize, asked: bool) {
         self.gear();
+        let clean = !self.roster_built();
         let og = self.opsgear.as_ref().expect("made above");
         let before = self.plan_flow.pick;
         // A plan's men replace the roster: over one the player built or edited, the first ask only says so. The answer is
         // the same file chosen again, in a later frame (one press that comes as two events is one ask)
         let key = self.picked.as_deref().map(|m| format!("{m}/{:?}", self.difficulty)).unwrap_or_default();
-        let replaces = at != before && self.plan_flow.list.get(at).is_some_and(|e| e.kind != Kind::Default && e.usable()) && og.members() > 0 && !og.from_pick();
+        // The mission's own plan brings its men as any other does; chosen again, it replaces a squad that is AUTO's with no
+        // question
+        let own_men = self.plan_flow.list.get(at).is_some_and(|e| e.kind == Kind::Default && e.plan.as_ref().is_ok_and(|p| !p.members.is_empty()));
+        let replaces = !asked && self.plan_flow.list.get(at).is_some_and(|e| match e.kind {
+            Kind::Draft | Kind::Fresh => false,
+            Kind::Default => own_men && (at != before || !clean),
+            _ => at != before && e.usable(),
+        }) && og.members() > 0 && !og.from_pick();
+        let force = asked || own_men && !og.from_pick();
         let answered = self.plan_confirm.as_ref().is_some_and(|c| c.at == at && self.frames > c.frame && self.confirm_holds(c));
         if replaces && !answered {
             let entry = self.plan_flow.list.get(at);
@@ -1137,18 +1554,29 @@ impl Launcher {
             self.forget_confirm(c);
         }
         let og = self.opsgear.as_mut().expect("made above");
-        let chosen = self.plan_flow.select(at, og);
-        if chosen.is_ok() && at != before {
-            self.plan_choices += 1;
+        let said = og.note.take();
+        let chose = if force { self.plan_flow.take(at, og) } else { self.plan_flow.select(at, og) };
+        if chose.is_ok() && !asked {
+            self.plan_ask.chosen = self.picked.clone();
         }
-        let og = self.opsgear.as_mut().expect("made above");
-        match chosen {
-            Ok(()) if at != before && at > 0 => {
-                og.note = Some("Its men are on the roster, yours to change. Emptied, the roster starts nothing: choose the plan again.".to_string());
+        match chose {
+            Ok(true) => {
+                self.plan_choices += 1;
+                // The men the team size left off are named first
+                let at_draft = self.plan_flow.list[at].kind == Kind::Draft;
+                let og = self.opsgear.as_mut().expect("made above");
+                let left = og.note.take();
+                if !at_draft && og.from_pick() {
+                    let here = "Its men are on the roster, yours to change. Emptied, the roster starts nothing: choose the plan again.";
+                    og.note = Some(left.map_or(here.to_string(), |l| format!("{l}. {here}")));
+                } else {
+                    og.note = left.or(said);
+                }
             }
-            Ok(()) => {}
-            Err(why) => og.note = Some(why),
+            Ok(false) => self.gear().note = said,
+            Err(why) => self.gear().note = Some(why),
         }
+        self.follow_roster(clean);
     }
 
     /// The game of the launch under way is running: the mission goes on the recent list
@@ -1170,6 +1598,10 @@ impl Launcher {
             return;
         }
         // A question up, or answered in this frame, holds the window: what waited under it does not start
+        // The start the answer itself asked for waits out that frame
+        if self.prompt.is_none() && self.asked_this_frame && self.queued_play.as_ref().is_some_and(|q| q.agreed.is_some()) {
+            return;
+        }
         if self.prompt.is_some() || self.asked_this_frame {
             return self.drop_queued();
         }
@@ -1193,6 +1625,7 @@ impl Launcher {
                 self.not_started("the plan chosen is not in the folders any more".to_string());
                 return;
             }
+            self.skip_ok = q.agreed;
             self.play(ctx, &q.mission);
         } else if self.plan_failed.as_deref() == Some(key.as_str()) {
             self.not_started("the plan folders could not be read".to_string());
@@ -1233,6 +1666,12 @@ impl Launcher {
     /// Shows `to`. Entering the mission flow from outside marks where it started (the squad and the plan chosen) and where
     /// it was entered from; leaving it for anything but OPTIONS forgets that mark
     fn go(&mut self, to: Screen) {
+        // A crosshair made or changed in the maker is in use once its page is left, however it is left
+        if to != self.screen {
+            self.forget_refusals();
+            self.plan_flush();
+            self.use_made();
+        }
         if to.in_flow() && !self.screen.in_flow() {
             self.origin = match self.screen {
                 Screen::Campaign => Origin::Campaign,
@@ -1244,7 +1683,11 @@ impl Launcher {
         }
         if !to.in_flow() && !matches!(to, Screen::Options(_) | Screen::Ratings) {
             self.flow_mark = None;
+            self.couch = false;
             self.campaign_leave_flow();
+        }
+        if let Some(og) = &mut self.opsgear {
+            og.watch_ring = false;
         }
         // OPTIONS left some other way than Back has nothing to return to
         if matches!(self.screen, Screen::Options(_)) && !matches!(to, Screen::Options(_)) {
@@ -1254,6 +1697,7 @@ impl Launcher {
             self.flow_mark = Some((self.roster_revision(), self.plan_choices));
             // A new planning session: BRIEFING's first show comes again
             self.bpage.new_session();
+            self.plan_ask.new_session();
         }
         // The question over the roster is the MISSION page's plan list's: it is not answered from another page's trip
         if self.screen == Screen::Flow(Page::Mission) && to != self.screen {
@@ -1402,16 +1846,24 @@ impl Launcher {
         let ask = self.prompt.clone()?;
         // An install whose string table has not the question's words (a later game's) shows the launcher's own
         let said = |key: &str, own: &str| self.strings.get(key).cloned().unwrap_or_else(|| own.to_string());
-        let (text, yes, no) = (self.ask_text(&ask), said("YNND_YES", flow::OWN_YES), said("YNND_NO", flow::OWN_NO));
+        let (text, mut yes, mut no) = (self.ask_text(&ask), said("YNND_YES", flow::OWN_YES), said("YNND_NO", flow::OWN_NO));
+        if ask == Ask::DraftUnsaved {
+            (yes, no) = ("Try again".to_string(), "Quit without saving".to_string());
+        }
+        Some(self.with_over(ui, |ink, glyphs, set| f(ink, glyphs, set, &text, [&yes, &no])))
+    }
+
+    /// Runs `f` with what is drawn over a page: an Ink in the window's unit and the prompts
+    fn with_over<R>(&mut self, ui: &egui::Ui, f: impl FnOnce(&super::draw::Ink, &mut super::prompts::Glyphs, super::prompts::Set) -> R) -> R {
         let set = self.prompt_set();
-        let addons = self.rr.parent().unwrap_or(Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let face = self.face.get_or_insert_with(|| super::bitmap_text::Typeface::new(self.dp.clone()));
         let glyphs = self.glyphs.get_or_insert_with(|| super::prompts::Glyphs::new(&addons));
         let ctx = ui.ctx().clone();
         let size = ctx.content_rect().size();
         let cx = super::draw::Cx { p: ctx.layer_painter(egui::LayerId::background()), u: super::ops_layout::unit([size.x, size.y]), origin: egui::Vec2::ZERO, ctx };
         let ink = super::draw::Ink { cx: &cx, face };
-        Some(f(&ink, glyphs, set, &text, [&yes, &no]))
+        f(&ink, glyphs, set)
     }
 
     /// The words of the question `ask`: the string table's, else the launcher's own
@@ -1420,13 +1872,20 @@ impl Launcher {
         match ask {
             // The campaign the delete removes is named under the question
             Ask::DeleteCampaign { named, .. } => format!("{words}\n{named}"),
+            Ask::DeletePlan { name, .. } => format!("Delete the saved plan {name}?"),
             _ => words,
         }
     }
 
+    /// The button of the question's second answer: Back, but X where that answer loses work
+    fn no_button(&self) -> super::focus::Action {
+        if self.prompt == Some(Ask::DraftUnsaved) { super::focus::Action::X } else { super::focus::Action::Back }
+    }
+
     /// Where the question's panel and its YES and NO buttons are drawn (None: no question)
     fn prompt_rects(&mut self, ui: &egui::Ui) -> Option<(egui::Rect, egui::Rect, egui::Rect)> {
-        self.with_prompt(ui, |ink, g, set, text, words| widgets::yes_no_rects(ink, g, set, text, words))
+        let no = self.no_button();
+        self.with_prompt(ui, |ink, g, set, text, words| widgets::yes_no_rects(ink, g, set, text, words, no))
     }
 
     /// The question over the page, drawn, with its answer taken from the pad, the keys or the mouse
@@ -1438,15 +1897,53 @@ impl Launcher {
         if self.prompt_at == self.frames {
             acts.clear();
         }
-        let said = self.with_prompt(root, |ink, g, set, text, words| widgets::yes_no(ink, g, set, root, text, words, &acts)).flatten();
+        // Back from this one keeps the window and the draft: neither of its buttons is that
+        if self.prompt == Some(Ask::DraftUnsaved) && acts.contains(&super::focus::Action::Back) {
+            self.prompt = None;
+            return;
+        }
+        let no = self.no_button();
+        // Deleting a plan starts on NO: the arrows light a button, A presses the lit one and X deletes
+        let lit = matches!(self.prompt, Some(Ask::DeletePlan { .. })).then_some(self.ask_lit_yes);
+        let mut by = [super::focus::Action::Confirm, no];
+        if let Some(yes) = lit {
+            use super::focus::{Action, Dir};
+            by = if yes { [Action::Confirm, Action::Back] } else { [Action::X, Action::Confirm] };
+            for a in &acts {
+                match a {
+                    Action::Move(Dir::Left) => self.ask_lit_yes = true,
+                    Action::Move(Dir::Right) => self.ask_lit_yes = false,
+                    _ => {}
+                }
+            }
+        }
+        let said = if lit.is_some() && acts.contains(&super::focus::Action::Back) {
+            Some(false)
+        } else {
+            self.with_prompt(root, |ink, g, set, text, words| widgets::yes_no_keyed(ink, g, set, root, text, words, by, lit, &acts)).flatten()
+        };
         if let Some(yes) = said {
             let ask = self.prompt.take().expect("a question is up");
             match ask {
+                Ask::DraftUnsaved => {
+                    if !yes {
+                        self.plan_discard();
+                    }
+                    self.quit = true;
+                }
                 Ask::SwitchType(mode) if yes => self.switch_type(mode),
                 Ask::StartFallback(_) if yes => self.start_fallback(ctx),
                 Ask::StartFallback(_) => self.fallback = None,
+                Ask::PlaySkipping(words) if yes => {
+                    self.skip_ok = Some(words);
+                    self.play_squad(ctx);
+                    // For this start alone: a road that does not ask (a campaign's) leaves no yes behind
+                    self.skip_ok = None;
+                }
                 Ask::ClearRatings(path) if yes => self.clear_ratings(&path),
+                Ask::ChangeFolder(dir) if yes => self.library_use(&dir),
                 Ask::DeleteReplay(path) if yes => self.delete_replay(&path),
+                Ask::DeletePlan { path, name } if yes => self.delete_plan(&path, &name),
                 Ask::DeleteCampaign { pack, folder, stem, name, .. } if yes => self.campaign_delete(&pack, &folder, &stem, &name),
                 ask => {
                     if let Some(b) = flow::answer(&ask, yes) {
@@ -1482,7 +1979,7 @@ impl Launcher {
         let can_start = self.last_custom().is_some() && self.tables_job.is_none();
         let lines = self.home_lines.clone().unwrap_or_default();
         let set = self.prompt_set();
-        let addons = self.rr.parent().unwrap_or(Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let face = self.face.get_or_insert_with(|| super::bitmap_text::Typeface::new(self.dp.clone()));
         let glyphs = self.glyphs.get_or_insert_with(|| super::prompts::Glyphs::new(&addons));
         let size = ctx.content_rect().size();
@@ -1547,6 +2044,7 @@ impl Launcher {
                     (self.mode, self.set, self.picked) = (mode, set, picked);
                 }
                 self.custom_mission();
+                self.roster_for_mode();
             }
             s => self.go(s),
         }
@@ -1593,6 +2091,15 @@ impl Launcher {
     /// way or one that failed), else the focused entry's tooltip
     fn home_foot(&self) -> String {
         let say = self.tables_job.is_some() || self.running.is_some() || self.last_alert;
+        if self.menus_job.is_some() && !self.last_alert && self.running.is_none() {
+            return if self.waiting_launch.is_some() { WAITING_FOR_MENUS } else { MAKING_MENUS }.to_string();
+        }
+        if self.no_game && !say {
+            return NO_GAME.to_string();
+        }
+        if let Some(line) = self.warning.as_ref().filter(|_| !say) {
+            return line.clone();
+        }
         match &self.last {
             Some(t) if say => t.clone(),
             _ => self.word(&format!("{}_TT", flow::HOME.get(self.home_menu.focus).map_or("", |(k, _)| *k))),
@@ -1613,7 +2120,7 @@ impl Launcher {
         // The campaign's name, its newest mission's own name (else its map's) and its difficulty
         let resume = campaign::resume(&packs).map(|(c, m)| {
             let mission = if m.name.op.is_empty() { m.name.map.clone() } else { m.name.op.clone() };
-            (c.name.clone(), mission, title_case(words.get(c.difficulty as usize).map_or("", |w| w.as_str())))
+            (c.name.clone(), mission, super::names::title_case(words.get(c.difficulty as usize).map_or("", |w| w.as_str())))
         });
         let campaign = super::home::campaign_line(resume.as_ref().map(|(n, m, d)| (n.as_str(), m.as_str(), d.as_str())));
         // A recent mission the catalog no longer lists has no line (the list is complete only once the tables are read)
@@ -1683,12 +2190,16 @@ impl Launcher {
     }
 
     /// The main menu's music, as the game's main menu plays it (its CD track, looped as its menu file says), while the
-    /// launcher shows and OPTIONS' Menu music is on; stopped while a game runs or when it is turned off
-    fn menu_music(&mut self) {
-        if !self.options.menu_music || self.running.is_some() {
+    /// launcher shows and the game's MENU MUSIC is on; stopped while a game runs or when it is turned off
+    fn play_menu_music(&mut self) {
+        let Some(level) = self.menu_music.filter(|_| self.running.is_none()) else {
             self.music = None;
             self.music_tried = false;
             return;
+        };
+        // The level as OPTIONS > SOUND has it now, so its slider is heard while it moves
+        if let (Some(m), Some(Some(snd))) = (&self.music, &self.audio) {
+            m.set_volume(crate::music::volume(level, snd.master));
         }
         #[cfg(not(test))]
         if self.music.is_none() && !self.music_tried {
@@ -1697,7 +2208,7 @@ impl Launcher {
             let Some((track, looped)) = menus.and_then(|m| m.screen("main_menu").and_then(|s| s.music)) else { return };
             let Some(path) = crate::music::find_cd(&self.root).and_then(|(_, t)| t.into_iter().find(|t| t.number == track)).map(|t| t.path) else { return };
             if let Some(snd) = self.audio_out() {
-                let volume = snd.master.clamp(0.0, 1.0);
+                let volume = crate::music::volume(level, snd.master);
                 self.music = snd.play_music(&path, volume, looped);
             }
         }
@@ -1734,9 +2245,16 @@ impl Launcher {
             acts.extend(ctx.input(|i| super::input::key_actions(&i.events)));
         }
         // A Start acts only on the tab and the level shown when the frame began (before the levels read and the input)
-        let shown = self.mp.as_ref().map(|m| (m.tab, m.level.clone()));
+        let shown = self.mp.as_ref().map(|m| (m.tab, m.spec()));
         if self.mp.is_none() {
-            self.mp = Some(super::multiplayer::Page::reading());
+            let here = match crate::net::lan::own_address() {
+                Some(ip) => format!("Others can join at {ip}:{}", crate::net::lan::PORT),
+                None => "No network found: only this machine can join.".to_string(),
+            };
+            let mut page = super::multiplayer::Page::reading();
+            (page.difficulty, page.terrorists, page.here) = (self.difficulty, self.terrorists, here);
+            page.build = option_env!("GIT_HASH").unwrap_or("unknown").to_string();
+            self.mp = Some(page);
             self.read_mp_levels();
         }
         if let Some(rx) = &self.mp_job {
@@ -1755,13 +2273,14 @@ impl Launcher {
                 None => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
             }
         }
+        self.fill_mp(ctx);
         let set = self.prompt_set();
         let strings = &self.strings;
         let Some(mp) = self.mp.as_mut() else { return };
         mp.stick(stick);
         let said = |key: &str, own: &str| strings.get(key).cloned().unwrap_or_else(|| own.to_string());
         let words = super::multiplayer::Words::from(said);
-        let addons = self.rr.parent().unwrap_or(Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let face = self.face.get_or_insert_with(|| super::bitmap_text::Typeface::new(self.dp.clone()));
         let glyphs = self.glyphs.get_or_insert_with(|| super::prompts::Glyphs::new(&addons));
         let size = ctx.content_rect().size();
@@ -1775,10 +2294,47 @@ impl Launcher {
             super::multiplayer::Out::Back => self.go_back(),
             super::multiplayer::Out::Options => self.open_options(flow::FIRST_GROUP),
             super::multiplayer::Out::Start => {
-                if self.mp.as_ref().map(|m| (m.tab, m.level.clone())) == shown {
+                // On JOIN a click on a game picks and joins it in one frame
+                let same = |(tab, spec)| self.mp.as_ref().is_some_and(|m| m.tab == tab && (tab == super::multiplayer::Tab::Join || m.spec() == spec));
+                if self.mp.as_ref().is_some_and(|m| m.tab == super::multiplayer::Tab::Split) {
+                    self.open_couch();
+                } else if shown.is_some_and(same) {
                     self.play_multiplayer(ctx);
                 }
             }
+        }
+    }
+
+    /// What MULTIPLAYER takes from the launcher: the hunts and pictures of its hunt page, the mods a joined game
+    /// must match, and on JOIN the games a search of the network finds
+    fn fill_mp(&mut self, ctx: &egui::Context) {
+        let missions = self.catalog.of(Mode::TerroristHunt).to_vec();
+        let hunts: Vec<super::multiplayer::Level> = missions.into_iter().map(|m| {
+            let n = super::names::level_name(&m.id, &m.title, &self.strings, None);
+            super::multiplayer::Level { cap: self.terror_cap(&m.id), sub: super::names::sub_line(&n), map: n.map, game: n.game, arg: m.id.clone() }
+        }).collect();
+        let art = super::multiplayer::Art {
+            difficulties: self.difficulties.iter().map(|(_, n)| n.clone()).collect(),
+            medals: [3, 2, 1].map(|row| self.medal_tex(ctx, row)).to_vec(),
+            steppers: ["wpc_begin_btn", "wpc_back_btn", "wpc_forward_btn", "wpc_end_btn"].map(|name| self.stepper_texture(ctx, name)).to_vec(),
+        };
+        let mods = crate::gamedata::shared_mods(&self.dp.mods, &self.dp.roots);
+        let Some(mp) = self.mp.as_mut() else { return };
+        if mp.hunts != hunts {
+            mp.set_hunts(hunts);
+        }
+        (mp.art, mp.mods) = (art, mods);
+        // Searching only while JOIN shows and no game runs
+        if mp.tab != super::multiplayer::Tab::Join || self.running.is_some() {
+            self.mp_search = None;
+            return;
+        }
+        if self.mp_search.is_none() {
+            self.mp_search = crate::net::lan::Search::new().ok();
+        }
+        if let Some(search) = self.mp_search.as_mut() {
+            mp.set_found(search.poll(ctx.input(|i| i.time)));
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
@@ -1786,9 +2342,9 @@ impl Launcher {
     /// its tab, its address and its pick
     fn read_mp_levels(&mut self) {
         let (tx, rx) = mpsc::channel();
-        let strings = self.strings.clone();
+        let (roots, strings) = (self.dp.roots.clone(), self.strings.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(super::multiplayer::levels(&strings));
+            let _ = tx.send(super::multiplayer::levels(&roots, &strings));
         });
         self.mp_job = Some(rx);
         if let Some(mp) = self.mp.as_mut() {
@@ -1818,13 +2374,20 @@ impl Launcher {
         if self.later() {
             return;
         }
-        self.exe = crate::exe_tables::for_root(&self.root);
+        let exe = crate::exe_tables::for_root(&self.root);
         // The string and colour tables again too (a mod switched since they were read gives other names)
         let tables = crate::shell::tables::Tables::load_filled(&self.dp);
+        let catalog = Catalog::load_with(&self.dp, &tables.strings, &exe);
+        self.take_tables(tables, exe, catalog);
+    }
+
+    /// The words, the colours, the mission kinds and the levels are these from now on
+    fn take_tables(&mut self, tables: crate::shell::tables::Tables, exe: std::sync::Arc<crate::exe_tables::ExeTables>, catalog: Catalog) {
+        self.exe = exe;
         self.transparent = tables.transparent();
         self.strings = tables.strings;
         self.colours = tables.colours;
-        self.difficulties = crate::shell::content::DIFFICULTIES.iter().filter_map(|(key, word)| Some((Difficulty::parse(word)?, title_case(&table_word(&self.strings, key))))).collect();
+        self.difficulties = crate::shell::content::DIFFICULTIES.iter().filter_map(|(key, word)| Some((Difficulty::parse(word)?, super::names::title_case(&table_word(&self.strings, key))))).collect();
         self.modsg.blanks.clear();
         self.home_lines = None;
         self.home_art = None;
@@ -1833,7 +2396,8 @@ impl Launcher {
             self.read_mp_levels();
         }
         self.modes = modes_of(&self.exe, &self.strings);
-        self.catalog = Catalog::load_with(&self.dp, &self.strings, &self.exe);
+        self.catalog = catalog;
+        self.catalog.set_extra_hunts(self.options.hunt_extra_maps);
         if !self.modes.iter().any(|(m, _)| *m == self.mode) {
             self.mode = self.modes.first().map_or(Mode::Training, |(m, _)| *m);
         }
@@ -1851,6 +2415,68 @@ impl Launcher {
         self.last = Some("Reading the game's tables from its program.".to_string());
         self.tables_job = Some(job);
         self
+    }
+
+    pub fn with_no_game(mut self, none: bool) -> Launcher {
+        self.no_game = none;
+        self
+    }
+
+    pub fn with_warning(mut self, line: Option<String>) -> Launcher {
+        self.warning = line;
+        self
+    }
+
+    pub fn with_menus_job_if(self, job: Option<std::sync::mpsc::Receiver<Result<Option<crate::menus_make::Made>, crate::menus_make::Missing>>>) -> Launcher {
+        match job {
+            Some(rx) => self.with_menus_job(rx),
+            None => self,
+        }
+    }
+
+    /// The menus are being made from the game's program; the launcher goes on meanwhile
+    pub fn with_menus_job(mut self, job: std::sync::mpsc::Receiver<Result<Option<crate::menus_make::Made>, crate::menus_make::Missing>>) -> Launcher {
+        self.last = Some(MAKING_MENUS.to_string());
+        self.menus_job = Some(job);
+        self
+    }
+
+    fn menus_job_poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.menus_job else { return };
+        match rx.try_recv() {
+            Ok(Ok(made)) => {
+                if let Some(made) = &made {
+                    println!("rrlaunch: {}", made.says());
+                    // what was read without the menus is read again
+                    self.home_art = None;
+                    self.music_tried = false;
+                    if let Some(og) = self.opsgear.as_mut() {
+                        og.set_medal_strip(crate::shell::layout::Menus::read(&crate::shell::layout::Menus::file_for(&self.root)).ok().and_then(|m| m.difficulty_medals()));
+                    }
+                }
+                self.game_menus = None;
+                self.game_menus_tried = false;
+                self.game_menus_unread = false;
+                let unread = crate::menus_make::unread_line(&self.root);
+                self.last_alert = unread.is_some();
+                self.menus_missing = unread.clone();
+                self.last = unread.or_else(|| made.map(|_| MENUS_MADE.to_string()));
+            }
+            Ok(Err(why)) => self.menus_failed(why.0),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return ctx.request_repaint_after(std::time::Duration::from_millis(250)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.menus_failed(MENUS_STOPPED.to_string()),
+        }
+        self.menus_job = None;
+        if let Some((spec, planned, recent)) = self.waiting_launch.take() {
+            self.launch(ctx, spec, planned, recent);
+        }
+    }
+
+    fn menus_failed(&mut self, why: String) {
+        eprintln!("rrlaunch: {why}");
+        self.menus_missing = Some(why.clone());
+        self.last = Some(why);
+        self.last_alert = true;
     }
 
     /// Start on the campaign list
@@ -1885,6 +2511,7 @@ impl Launcher {
             game_dir: self.game_dir.clone(),
             fullscreen: self.options.fullscreen,
             exit_after: self.options.return_to_launcher, results_stats: self.options.results_stats,
+            couch: self.couch_seats(), backup: self.couch_backup(),
             ..Default::default()
         }
     }
@@ -1897,6 +2524,12 @@ impl Launcher {
     fn play(&mut self, ctx: &egui::Context, mission: &str) {
         // One start at a time, asked before anything is written: a second request in the same frame, or while the game
         // runs, neither prepares nor replaces a plan
+        // A yes to skipped orders is this call's alone, however it ends
+        let agreed = self.skip_ok.take();
+        // With several players PLAY is the PLAYERS page's
+        if self.couch && self.screen != Screen::Flow(Page::Players) {
+            return self.go(Screen::Flow(Page::Players));
+        }
         if self.running.is_some() {
             return;
         }
@@ -1919,7 +2552,7 @@ impl Launcher {
                 self.plan_failed = None;
             }
             let pick = self.plan_flow.holds(&key).then(|| self.chosen_file());
-            self.queued_play = Some(Queued { mission: mission.to_string(), spec: self.spec(mission), pick, roster: self.roster_revision(), page: self.screen() });
+            self.queued_play = Some(Queued { mission: mission.to_string(), spec: self.spec(mission), pick, roster: self.roster_revision(), page: self.screen(), agreed });
             self.ensure_plans(mission);
             self.last = Some(WAITING.to_string());
             self.last_alert = false;
@@ -1927,7 +2560,19 @@ impl Launcher {
         }
         self.queued_play = None;
         match self.squad_plan(mission) {
-            Ok(planned) => self.play_plan(ctx, mission, planned),
+            Ok(planned) => {
+                // Orders this version cannot do are said before the start, and PLAY asks
+                let words = self.skipped(planned.as_ref());
+                if !words.is_empty() && agreed.as_ref() != Some(&words) {
+                    return self.apply(Back::Ask(Ask::PlaySkipping(words)));
+                }
+                self.play_plan(ctx, mission, planned)
+            }
+            // Said as it is: nothing about the start itself is wrong
+            Err(why) if why == super::launch_plan::CANNOT_SAVE => {
+                self.last = Some(why);
+                self.last_alert = true;
+            }
             Err(why) => self.not_started(why),
         }
     }
@@ -1935,6 +2580,20 @@ impl Launcher {
     /// The file of the plan chosen in the list held (None: the mission's own, with no file, or nothing)
     fn chosen_file(&self) -> Option<PathBuf> {
         self.plan_flow.list.get(self.plan_flow.pick).and_then(|e| e.path.clone())
+    }
+
+    /// Starts `rr` walking the later level `viewer` names, with the people of the game `rr` plays itself (the folder
+    /// this launcher was given is the later game's where it shows that list); `hunt`, with a Terrorist Hunt on it
+    fn walk(&mut self, ctx: &egui::Context, viewer: super::run::ViewerSpec, hunt: bool) {
+        if self.running.is_some() {
+            return;
+        }
+        let game_dir = self.game_dir.clone().filter(|_| !self.later());
+        let mut spec = LaunchSpec { viewer: Some(viewer), walk: true, game_dir, fullscreen: self.options.fullscreen, exit_after: self.options.return_to_launcher, ..Default::default() };
+        if hunt {
+            (spec.hunt, spec.difficulty, spec.observe, spec.terrorists) = (true, self.difficulty, self.observe, Some(self.terrorists));
+        }
+        self.launch(ctx, spec, None, None);
     }
 
     /// Starts `rr` for `mission` on another thread, which first writes the squad's plan `planned` (the window never waits for
@@ -1955,6 +2614,69 @@ impl Launcher {
         let squad_plan = planned.as_ref().and_then(|p| super::recent::squad_file(&p.data, mission));
         let r = Recent { mission: mission.to_string(), difficulty: self.difficulty, kind: recent::kind_word(self.mode).to_string(), plan: self.chosen_file().map(|f| recent::absolute(&f)), squad_plan, observe: spec.observe, terrorists: spec.terrorists };
         self.launch(ctx, spec, planned, Some(r));
+    }
+
+    /// Starts `rr` on the game's planning for `mission` with the squad's plan `planned`
+    fn plan_squad(&mut self, ctx: &egui::Context, mission: &str, planned: Planned) {
+        let spec = self.spec(mission);
+        let state = crate::shell::LauncherPlan { mission: spec.mission.clone(), difficulty: spec.difficulty, terrorists: spec.terrorists, watch: spec.observe, file: PathBuf::new() }.state();
+        // The file, which the launch thread writes, goes on the end (`run::command_line`)
+        let state = state.trim_end_matches(':').to_string();
+        // Leaving planning ends the program, whatever the return option says: the launcher waits for it
+        let spec = LaunchSpec { shell_return: Some(state), exit_after: true, ..spec };
+        self.before_plan = self.last_launch.clone().map(|l| (l, self.last_planned.clone()));
+        self.launch(ctx, spec, Some(planned), None);
+    }
+
+    /// The planning and what followed it have ended: what it left is in the draft, and a mission played is kept as a
+    /// PLAY of it, for RESULTS, RETRY and HOME's START
+    fn planned_back(&mut self, back: PlanReturn) {
+        let handed = self.last_planned.take();
+        if let Some(said) = &back.unread {
+            if let Some(p) = &mut self.plan_tab.page {
+                p.message = Some(said.clone());
+            }
+            self.publish_note = Some(said.clone());
+        }
+        let mission = self.last_launch.as_ref().map(|(spec, _)| spec.mission.clone());
+        if let (Some(left), Some(handed), Some(mission)) = (&back.left, &handed, &mission) {
+            // Men changed in the planning are the roster's
+            if left.base.members != handed.plan.members {
+                // Nobody is left off: MEN PER TEAM goes up to hold them
+                if let Some(size) = self.opsgear.as_ref().map(|og| og.size_holding(&left.base.members)) {
+                    if size > self.men {
+                        self.set_men(size);
+                    }
+                }
+                if let Some(og) = &mut self.opsgear {
+                    og.put_roster(left.base.members.clone());
+                }
+            }
+            // Left as it was handed over: nothing changes
+            if handed.doc.as_ref() != Some(left) {
+                self.plan_came_back(mission, handed.edit.unwrap_or(self.difficulty), handed.doc.as_ref(), left.clone());
+            }
+        }
+        let data = self.data_dir();
+        let ran = data.as_ref().is_some_and(|d| crate::results_file::read_last_for(d, self.launched_at, Some(&self.attempt)).is_some());
+        let before = self.before_plan.take();
+        let (Some(data), Some((spec, _)), Some(handed), true) = (data, self.last_launch.clone(), handed, ran) else {
+            // Nothing was played: the last start is the one before
+            self.start_kind = StartKind::Planning;
+            (self.last_launch, self.last_planned) = match before {
+                Some((launch, planned)) => (Some(launch), planned),
+                None => (None, None),
+            };
+            return;
+        };
+        let play = LaunchSpec { shell_return: None, plan: None, exit_after: self.options.return_to_launcher, ..spec };
+        let recent = Recent { mission: play.mission.clone(), difficulty: play.difficulty, kind: recent::kind_word(self.mode).to_string(), plan: self.chosen_file().map(|f| recent::absolute(&f)), squad_plan: back.squad_plan, observe: play.observe, terrorists: play.terrorists };
+        self.last_launch = Some((play, Some(recent.clone())));
+        let doc = back.left.or(handed.doc);
+        let plan = doc.as_ref().map_or(handed.plan, |d| d.plain_plan());
+        self.last_planned = Some(Planned { plan, data, doc, edit: None });
+        self.pending_recent = Some(recent);
+        self.game_started();
     }
 
     /// RETRY ACTION on the RESULTS page: the last start made again as it was made (a mission from the launcher as HOME's
@@ -2003,7 +2725,7 @@ impl Launcher {
         let Some(text) = now else { return self.launch(ctx, spec, None, Some(played)) };
         let plan = crate::plan::parse(&String::from_utf8_lossy(&text));
         match (plan, self.data_dir()) {
-            (Ok(plan), Some(data)) => self.launch(ctx, LaunchSpec { plan: None, ..spec }, Some(Planned { plan, data }), Some(played)),
+            (Ok(plan), Some(data)) => self.launch(ctx, LaunchSpec { plan: None, ..spec }, Some(Planned { plan, data, doc: None, edit: None }), Some(played)),
             (Err(e), _) => self.not_started(format!("the plan offered could not be read: {e}")),
             (_, None) => self.not_started("No folder to keep the plan in".to_string()),
         }
@@ -2047,17 +2769,29 @@ impl Launcher {
         if self.running.is_some() {
             return;
         }
-        // The Kenney set baked for the screen the game starts on and the HUD's size now
-        if let Some(screen) = ctx.input(|i| i.viewport().monitor_size).filter(|s| s.x > 0.0 && s.y > 0.0) {
-            let ppp = ctx.pixels_per_point();
-            self.xwindow = (screen.x * ppp, screen.y * ppp);
+        // the game reads the menus and the program's tables too: they are waited for
+        if self.menus_job.is_some() || self.tables_job.is_some() {
+            self.waiting_launch = Some((spec, planned, recent));
+            self.last = Some(if self.menus_job.is_some() { WAITING_FOR_MENUS } else { WAITING_FOR_TABLES }.to_string());
+            self.last_alert = false;
+            return;
         }
+        self.use_made();
+        // A course's start says it is one, so that the game shows its name whole
+        let spec = LaunchSpec { course: recent.as_ref().is_some_and(|r| recent::kind_mode(&r.kind) == Some(Mode::Training)), ..spec };
+        // The launcher's own crosshair baked for the window the game starts in, the HUD's size and the mods now
+        self.read_game_window(ctx);
         self.kenney_rebake();
         #[cfg(test)]
         self.specs.push(spec.clone());
         self.start_kind = StartKind::of(&spec);
         // A results file older than this start is an earlier game's
         self.launched_at = std::time::SystemTime::now();
+        // The last start's reason for not joining is not this one's
+        #[cfg(not(test))]
+        if let Some(f) = crate::net::lan::why_file() {
+            let _ = std::fs::remove_file(f);
+        }
         self.last_launch = Some((spec.clone(), recent.clone()));
         self.last_planned = planned.clone();
         // This start's attempt: rr writes its results under it (see `results_file::ATTEMPT_VAR`); the last start's
@@ -2071,6 +2805,7 @@ impl Launcher {
         self.pending_recent = recent;
         let (tx, rx) = mpsc::channel();
         let (rr, ctx2, mission) = (self.rr.clone(), ctx.clone(), spec.mission.clone());
+        let launched_at = self.launched_at;
         #[cfg(test)]
         let hold = self.publish_hold.take();
         #[cfg(not(test))]
@@ -2078,8 +2813,12 @@ impl Launcher {
         std::thread::spawn(move || {
             let mut spec = spec;
             let mut written = None;
-            if let Some(Planned { plan, data }) = &planned {
-                match super::launch_plan::write_launched(plan, data, &mission) {
+            if let Some(Planned { plan, data, doc, .. }) = &planned {
+                let made = match doc {
+                    Some(doc) => super::launch_plan::write_launched_doc(doc, data, &mission),
+                    None => super::launch_plan::write_launched(plan, data, &mission),
+                };
+                match made {
                     Ok(file) => {
                         spec.plan = Some(file.clone());
                         written = Some(file);
@@ -2105,15 +2844,37 @@ impl Launcher {
                 if let Some(hold) = &hold {
                     let _ = hold.recv();
                 }
-                if let Some(Planned { plan, data }) = &planned {
-                    let _ = tx.send(Launch::Published(super::launch_plan::record_last_played(plan, data).err()));
+                if let Some(Planned { plan, data, doc, edit: None }) = &planned {
+                    let kept = match doc {
+                        Some(doc) => super::launch_plan::record_last_played_doc(doc, data),
+                        None => super::launch_plan::record_last_played(plan, data),
+                    };
+                    let _ = tx.send(Launch::Published(kept.err()));
                     ctx2.request_repaint();
                 }
             });
+            // What planning left of the plan, before its file goes
+            if let (Some(file), Some(Planned { data, doc: Some(doc), edit: Some(at), .. })) = (&written, &planned) {
+                if matches!(outcome, Outcome::Finished { .. }) {
+                    let mut unread = None;
+                    let left = super::launch_plan::returned(doc, file).unwrap_or_else(|why| {
+                        eprintln!("the edited plan was not read back: {why}");
+                        let kept = super::launch_plan::keep_returned(file, data, &mission, *at).map_err(|e| eprintln!("what came back was not kept: {e}"));
+                        unread = Some(unread_words(kept.ok().as_deref()));
+                        None
+                    });
+                    // The mission played to its results: its plan kept for HOME's START, as PLAY keeps one
+                    let squad_plan = crate::results_file::read_last_for(data, launched_at, Some(&attempt)).and_then(|_| {
+                        let keep = super::recent::squad_file(data, &mission)?;
+                        super::recent::keep_squad(file, &keep).ok().map(|()| keep)
+                    });
+                    let _ = tx.send(Launch::Planned(PlanReturn { left, unread, squad_plan }));
+                }
+            }
             // The squad's plan was this launch's own: the game that read it has ended, or never started (a plan START
             // was given is the launcher's kept one, and stays)
             if let Some(file) = &written {
-                let _ = std::fs::remove_file(file);
+                super::launch_plan::remove_launched(file);
             }
             let _ = tx.send(Launch::Ended(outcome));
             ctx2.request_repaint();
@@ -2121,6 +2882,9 @@ impl Launcher {
         // The window stays, saying so, while the launch files are written and the game starts: it hides once the game runs
         // (`Launch::Started`), and comes back when the start fails
         self.running = Some(rx);
+        // The game's windows take the controllers, and this window may draw no frame while it is hidden
+        self.close_players_pads();
+        self.hold_pictures();
         self.publish_note = None;
         self.last = Some("Starting…".to_string());
         self.last_alert = false;
@@ -2175,7 +2939,7 @@ impl Launcher {
         if let Some(t) = self.textures.get(&key) {
             return t.clone();
         }
-        let dir = thumbs::dir()?;
+        let dir = self.thumbs_dir()?;
         let file = thumbs::path_in(&dir, mission);
         if let Some((w, h, px)) = std::fs::read(&file).ok().and_then(|b| thumbs::decode(&b)) {
             let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
@@ -2186,6 +2950,13 @@ impl Launcher {
         let (rr, game_dir, wake) = (self.rr.clone(), self.game_dir.clone(), ctx.clone());
         self.renderer.get_or_insert_with(|| Renderer::start(rr, game_dir, dir, move || wake.request_repaint())).ask(mission);
         None
+    }
+
+    /// No mission picture is started while a game started from here loads or runs
+    fn hold_pictures(&self) {
+        if let Some(r) = &self.renderer {
+            r.hold(self.running.is_some());
+        }
     }
 
     /// A mission's own picture, else the one rr made of it
@@ -2249,6 +3020,9 @@ impl Launcher {
             self.picked = reconcile_pick(self.picked.as_deref(), &ids);
         }
         let (enter, up, down, esc) = mission_keys(ctx, &self.pad_acts.clone(), self.typed_before);
+        if self.later_controls(ctx, enter, up, down, esc) {
+            return;
+        }
         if up || down {
             let at = self.picked.as_ref().and_then(|p| ids.iter().position(|i| i == p));
             let next = match (at, down) {
@@ -2278,10 +3052,34 @@ impl Launcher {
         }
     }
 
-    fn save_options(&self) {
-        if let Some(p) = self.options_file() {
-            let _ = options::save(&p, &self.options);
+    fn save_options(&mut self) {
+        if let Some(Err(e)) = self.options_file().map(|p| options::save(&p, &self.options)) {
+            self.last = Some(format!("The options were not saved: {e}"));
+            self.last_alert = true;
         }
+    }
+
+    /// MEN PER TEAM as the game saved it (its own options change it too): the roster's teams take it. MORE HUNT TERRORISTS
+    /// with it
+    fn reread_men(&mut self) {
+        self.hunt_uncapped = hunt_uncapped(&self.config);
+        self.menu_music = menu_music_level(&self.config);
+        let Some(size) = crate::config::saved_value(&self.config, "team_size").map(|v| crate::plan::size_of_setting(&v)) else { return };
+        if size == self.men {
+            return;
+        }
+        self.men = size;
+        // A training course's roster keeps its four places a team
+        let course = self.campaign_session.is_none() && self.custom_gear.is_some();
+        let own = self.custom_gear.as_mut().and_then(Option::as_mut);
+        for og in own.into_iter().chain(self.opsgear.as_mut().filter(|_| !course)) {
+            og.set_team_size(size);
+        }
+    }
+
+    /// The folder rr's pictures of this game's levels are kept in
+    fn thumbs_dir(&self) -> Option<PathBuf> {
+        thumbs::dir().map(|d| thumbs::set_dir(&d, &self.dp.roots))
     }
 
     fn modes_column(&mut self, ui: &mut egui::Ui) {
@@ -2292,10 +3090,11 @@ impl Launcher {
         let above = egui::Rect::from_min_max(whole.min, egui::pos2(whole.max.x, foot.top()));
         let mut recent_rect = egui::Rect::NOTHING;
         ui.scope_builder(egui::UiBuilder::new().max_rect(above), |ui| {
-            egui::ScrollArea::vertical().id_salt("modes-column").auto_shrink([false, true]).show(ui, |ui| {
+            let out = egui::ScrollArea::vertical().id_salt("modes-column").auto_shrink([false, true]).show(ui, |ui| {
                 // What of the list shows: the part inside the scroll's window
                 recent_rect = self.modes_top(ui).intersect(ui.clip_rect());
             });
+            crate::launcher::mouse::scroll_area(ui.ctx(), &out);
         });
         #[cfg(test)]
         {
@@ -2328,7 +3127,7 @@ impl Launcher {
             }
             // A later game's list opens on its packs (TRAINING's skill sets are on its own page)
             if mode == Mode::Later && on && !matches!(self.screen, Screen::Options(_)) {
-                egui::ScrollArea::vertical().id_salt("mission-packs").show(ui, |ui: &mut egui::Ui| {
+                let out = egui::ScrollArea::vertical().id_salt("mission-packs").show(ui, |ui: &mut egui::Ui| {
                     for (k, (name, courses)) in self.catalog.groups(mode).iter().enumerate() {
                         if sub_row(ui, self.set == k, name, &courses.len().to_string()).clicked() {
                             self.set = k;
@@ -2337,6 +3136,7 @@ impl Launcher {
                         }
                     }
                 });
+                crate::launcher::mouse::scroll_area(ui.ctx(), &out);
             }
         }
         // Not on OPTIONS: the mission behind it is not changed from there
@@ -2370,7 +3170,7 @@ impl Launcher {
         }
         ui.label(RichText::new("Up/Down pick    Enter play    Esc clear").small().color(DIM));
         ui.add_space(12.0);
-        let set = self.reticle_set.clone();
+        let set = crosshair::set_label(&self.reticle_set).to_string();
         if row_button(ui, false, "Crosshair", &set).clicked() {
             self.open_options(flow::CROSSHAIR_GROUP);
         }
@@ -2429,7 +3229,7 @@ impl Launcher {
         let gap = ui.spacing().item_spacing.x;
         let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), super::prompts::KEYCAP_H * u), egui::Sense::hover());
         let set = self.prompt_set();
-        let addons = self.rr.parent().unwrap_or(Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let face = self.face.get_or_insert_with(|| super::bitmap_text::Typeface::new(self.dp.clone()));
         let glyphs = self.glyphs.get_or_insert_with(|| super::prompts::Glyphs::new(&addons));
         let cx = super::draw::Cx { p: ui.painter().clone(), u, origin: egui::Vec2::ZERO, ctx: ctx.clone() };
@@ -2463,6 +3263,8 @@ impl Launcher {
 
     /// Saves `set` as the game's reticle set (rr reads it at its next start)
     fn choose_set(&mut self, set: &str) {
+        // This choice is the latest: one made before it is not put over it
+        self.xpage.made = None;
         let result = self.config.clone().and_then(|path| crate::config::set_values(&path, &[("reticle_set", set)]));
         match result {
             Ok(()) => {
@@ -2484,25 +3286,22 @@ impl Launcher {
         let size = crosshair::SIZES[self.shape_size].1;
         let colour = self.kenney_look().colour;
         // Written to the engine's data folder, never into the user's install
-        let Some(ours) = self.user.clone() else {
+        let Some(ours) = self.our_sets() else {
             self.crosshair_note = Some("No user data folder to keep the crosshair in (HOME is not set).".to_string());
             return;
         };
+        let (look, bake, markers) = (self.kenney_look(), self.kenney_bake(), self.shape_markers);
+        let mut save = self.set_saver(crosshair::SET);
         let written = match &shape.source {
-            super::kenney::Source::Png(path) => crosshair::write_set(&ours, &list, path, size, colour, self.shape_markers),
-            super::kenney::Source::Vector(v) => match self.kenney_bake() {
-                Some(bake) => crosshair::write_vector_set(&ours, &list, v, &self.kenney_look(), bake),
+            super::kenney::Source::Png(path) => crosshair::write_set(&ours, &list, path, size, colour, markers, &mut save),
+            super::kenney::Source::Vector(v) => match bake {
+                Some(bake) => crosshair::write_vector_set(&ours, &list, v, &look, bake, &mut save),
                 None => Err(anyhow::anyhow!("the game's screen size is not known yet")),
             },
         };
         match written {
-            Ok(()) => {
-                // The set's pictures changed: show the new ones
-                self.textures.remove(&format!("set:{}", crosshair::SET));
-                self.textures.retain(|k, _| !k.contains(&format!("rets/{}/", crosshair::SET)));
-                self.choose_set(crosshair::SET);
-            }
-            Err(e) => self.crosshair_note = Some(format!("Could not make the crosshair: {e:#}")),
+            Ok(()) => self.now_uses(crosshair::SET),
+            Err(e) => self.crosshair_note = Some(format!("Could not make the crosshair: {e:#}.")),
         }
     }
 
@@ -2521,7 +3320,7 @@ impl Launcher {
         let moved = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowDown));
         let mut chosen = None;
         let mut start = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, list.len(), |ui, range| {
+        let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, list.len(), |ui, range| {
             for m in &list[range] {
                 let on = self.picked.as_deref() == Some(m.id.as_str());
                 let thumb = self.picture_of(&ctx, m);
@@ -2540,6 +3339,7 @@ impl Launcher {
                 }
             }
         });
+        crate::launcher::mouse::scroll_area(ui.ctx(), &out);
         if let Some(c) = chosen {
             self.picked = Some(c);
         }
@@ -2563,8 +3363,50 @@ impl Launcher {
                 if let Some(name) = viewer.map.file_name() {
                     ui.label(name.to_string_lossy());
                 }
-                if ui.button("Open map viewer").clicked() {
+                if ctx.input(|i| i.pointer.any_pressed()) {
+                    self.later_ring = None;
+                }
+                let open = ui.button("Open map viewer");
+                self.ring_on(ui, LaterControl::Viewer, open.rect);
+                if open.clicked() {
                     self.play(&ctx, &m.id);
+                }
+                ui.add_space(12.0);
+                let walk = ui.checkbox(&mut self.options.walk_later_levels, "Walk these maps (in progress)");
+                self.ring_on(ui, LaterControl::WalkSetting, walk.rect);
+                if walk.changed() {
+                    self.save_options();
+                }
+                if self.options.walk_later_levels {
+                    let (why_walk, why_hunt) = self.later_refusals(&viewer);
+                    ui.horizontal(|ui| {
+                        let walk = ui.add_enabled(why_walk.is_none(), egui::Button::new("Walk"));
+                        self.ring_on(ui, LaterControl::Walk, walk.rect);
+                        if walk.clicked() {
+                            self.walk(&ctx, viewer.clone(), false);
+                        }
+                        let hunt = ui.add_enabled(why_hunt.is_none(), egui::Button::new("Terrorist Hunt"));
+                        self.later_hunt_button = Some(hunt.id);
+                        self.ring_on(ui, LaterControl::Hunt, hunt.rect);
+                        if hunt.clicked() {
+                            self.walk(&ctx, viewer.clone(), true);
+                        }
+                    });
+                    // A level that cannot be walked or hunted on says why, and its button is greyed
+                    if let Some(why) = why_walk.as_ref().or(why_hunt.as_ref()) {
+                        ui.label(RichText::new(why).color(DIM));
+                    }
+                    if why_hunt.is_none() {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Terrorist Hunt is played by Rogue Spear's rules.").color(DIM));
+                        ui.label(RichText::new("DIFFICULTY").small().strong().color(DIM));
+                        let row = ui.horizontal(|ui| self.difficulty_buttons(ui, &ctx));
+                        self.ring_on(ui, LaterControl::Difficulty, row.response.rect);
+                        let watch = self.watch_box(ui, &ctx);
+                        self.ring_on(ui, LaterControl::Watch, watch);
+                        let slider = self.terrorist_slider(ui, &ctx);
+                        self.ring_on(ui, LaterControl::Terrorists, slider);
+                    }
                 }
             } else {
                 ui.label(RichText::new("Map file could not be resolved.").color(DIM));
@@ -2631,7 +3473,7 @@ impl Launcher {
         meta.push(m.id.clone());
         ui.label(RichText::new(meta.join("   ·   ")).color(DIM));
         ui.add_space(12.0);
-        egui::ScrollArea::vertical().id_salt("brief").auto_shrink([false, false]).show(ui, |ui| match &b {
+        let out = egui::ScrollArea::vertical().id_salt("brief").auto_shrink([false, false]).show(ui, |ui| match &b {
             Some(b) if b.briefs.iter().all(|x| x.text.is_empty()) => {
                 ui.label(RichText::new("No briefing text for this mission.").color(DIM));
             }
@@ -2653,6 +3495,7 @@ impl Launcher {
                 }
             }
         });
+        crate::launcher::mouse::scroll_area(ui.ctx(), &out);
     }
 
     /// The PLAN choice: the mission's own plan, the last played and the saved ones, one row each. A row takes the focus
@@ -2668,11 +3511,13 @@ impl Launcher {
         let ring = plan_flow::focused_row(ui.ctx().memory(|m| m.focused()), &self.plan_flow.list).is_some();
         let mut chosen = None;
         let fresh = ui.ctx().input(|i| i.pointer.any_released() || i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: false, .. })));
-        egui::ScrollArea::vertical().id_salt("plans").max_height(PLAN_LIST_H).auto_shrink([false, true]).show(ui, |ui| {
+        let out = egui::ScrollArea::vertical().id_salt("plans").max_height(PLAN_LIST_H).auto_shrink([false, true]).show(ui, |ui| {
             for (i, e) in self.plan_flow.list.iter().enumerate() {
                 let (label, right) = match (&e.plan, e.kind) {
                     (Err(why), k) if k != Kind::Default || e.path.is_some() => (e.name.clone(), format!("cannot be used: {why}")),
                     (_, Kind::Default) => (e.name.clone(), if e.plan.is_ok() { e.summary() } else { String::new() }),
+                    // A plan of another kind of mission came with the game: its date says nothing
+                    (_, Kind::Map) => (e.name.clone(), e.summary()),
                     (_, _) => {
                         let when = e.modified.map(plan_pick::date_text).unwrap_or_default();
                         (e.name.clone(), format!("{}  ·  {when}", e.summary()))
@@ -2688,6 +3533,7 @@ impl Launcher {
                 }
             }
         });
+        crate::launcher::mouse::scroll_area(ui.ctx(), &out);
         self.plan_scroll = false;
         if let Some(i) = chosen.filter(|_| !self.plan_rehomed) {
             self.plan_flow.cursor = i;
@@ -2696,29 +3542,159 @@ impl Launcher {
         ui.add_space(8.0);
     }
 
+    fn difficulty_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        for (i, (d, name)) in self.difficulties.clone().into_iter().enumerate() {
+            let on = self.difficulty == d;
+            let text = RichText::new(name).color(if on { ON_ACCENT } else { TEXT });
+            let text = if on { text.strong() } else { text };
+            // Ids that do not depend on what else is drawn (the plan list above comes and goes), so the focus stays on them
+            let button = ui.push_id(("difficulty", i), |ui| ui.add(egui::Button::new(text).fill(if on { ACCENT } else { RAISED }).min_size(Vec2::new(110.0, 34.0)))).inner;
+            ops_gear::native_control(ctx, button.id, "difficulty");
+            if button.clicked() {
+                self.difficulty = d;
+            }
+        }
+    }
+
+    fn watch_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> egui::Rect {
+        let watch = ui.push_id("watch", |ui| ui.checkbox(&mut self.observe, "Watch mode")).inner.on_hover_text("Watch the mission played by the AI instead of playing it yourself");
+        ops_gear::native_control(ctx, watch.id, "watch");
+        watch.rect
+    }
+
+    fn terrorist_slider(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> egui::Rect {
+        let (least, most) = (crate::shell::TERRORISTS.0, self.slider_most());
+        let slider = ui.push_id("terrorists", |ui| ui.add(egui::Slider::new(&mut self.terrorists, least..=most).text("Terrorists"))).inner;
+        ops_gear::native_control(ctx, slider.id, "terrorists");
+        slider.rect
+    }
+
+    /// Another mission's page is opened
+    fn refusals_follow_pick(&mut self) {
+        if self.refused_for != self.picked {
+            if self.refused_for.is_some() {
+                self.forget_refusals();
+            }
+            self.refused_for = self.picked.clone();
+        }
+    }
+
+    /// The later maps' refusals are worked out again when a mission's page is next shown: what they go by may have
+    /// changed since
+    fn forget_refusals(&mut self) {
+        self.walk_refusals.clear();
+        self.hunt_refusals.clear();
+        self.no_hunt_roster = None;
+    }
+
+    /// Why the later map at `map` cannot be walked, and why it cannot be hunted on, each read once while its page is open
+    fn later_refusals(&mut self, viewer: &super::run::ViewerSpec) -> (Option<String>, Option<String>) {
+        // (A click in the list picks the mission in the same frame its page is drawn)
+        self.refusals_follow_pick();
+        let walk = self.walk_refusals.entry(viewer.map.clone()).or_insert_with(|| crate::rse::level::walk_refusal_of(&viewer.map)).clone();
+        if !self.hunt_refusals.contains_key(&viewer.mission) {
+            let none = self.no_hunt_roster();
+            let why = crate::rse::level::hunt_refusal_of(&viewer.map, &viewer.install.join(&viewer.mission), none);
+            self.hunt_refusals.insert(viewer.mission.clone(), why);
+        }
+        (walk, self.hunt_refusals[&viewer.mission].clone())
+    }
+
+    /// Whether the `rr` this launcher starts on a later map, which is given no `--game-dir`, finds no hunt roster
+    fn no_hunt_roster(&mut self) -> bool {
+        let config = &self.config;
+        *self.no_hunt_roster.get_or_insert_with(|| {
+            let saved = config.as_ref().ok().and_then(|p| crate::config::saved_game_dir(p));
+            let install = crate::gamedata::find_install(None, saved.as_deref()).ok().flatten();
+            crate::mission::hunt_roster_of(install.as_deref()).is_empty()
+        })
+    }
+
+    /// The most terrorists the slider offers: the menu's, or with MORE HUNT TERRORISTS as many as the engine starts
+    fn slider_most(&self) -> u32 {
+        if self.hunt_uncapped { crate::mission::HUNT_MOST as u32 } else { crate::shell::TERRORISTS.1 }
+    }
+
+    /// The frame round the later page's control the pad or the keys are on
+    fn ring_on(&self, ui: &egui::Ui, control: LaterControl, rect: egui::Rect) {
+        if self.later_ring == Some(control as usize) && self.later_ring_of == self.picked {
+            ui.painter().rect_stroke(rect.expand(3.0), 4.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+        }
+    }
+
+    /// The pad and the keys on a later map's controls: Right goes into them from the mission list, Up and Down move
+    /// between them, Confirm presses one, Left and Right set a value, Back (or Left elsewhere) returns to the list.
+    /// Whether this frame's input was theirs
+    fn later_controls(&mut self, ctx: &egui::Context, enter: bool, up: bool, down: bool, esc: bool) -> bool {
+        use super::focus::{Action, Dir};
+        self.refusals_follow_pick();
+        let row = self.picked.as_deref().and_then(|p| self.mission(p)).filter(|m| m.mode == Mode::Later).map(|m| (m.id.clone(), m.viewer.clone()));
+        let Some((id, Some(viewer))) = row.filter(|_| !ops_gear::typing(ctx) && !self.typed_before) else {
+            self.later_ring = None;
+            return false;
+        };
+        let keys = ctx.input(|i| super::input::key_actions(&i.events));
+        let has = |a: Action| self.pad_acts.contains(&a) || keys.contains(&a);
+        let (left, right) = (has(Action::Move(Dir::Left)), has(Action::Move(Dir::Right)));
+        let Some(at) = self.later_ring.filter(|_| self.later_ring_of.as_ref() == Some(&id)) else {
+            self.later_ring = None;
+            if right {
+                (self.later_ring, self.later_ring_of) = (Some(0), Some(id.clone()));
+            }
+            return right;
+        };
+        let (why_walk, why_hunt) = if self.options.walk_later_levels { self.later_refusals(&viewer) } else { (None, None) };
+        let last = match (self.options.walk_later_levels, &why_hunt) {
+            (false, _) => LaterControl::WalkSetting,
+            (true, Some(_)) => LaterControl::Hunt,
+            (true, None) => LaterControl::Terrorists,
+        } as usize;
+        if up {
+            self.later_ring = Some(at.saturating_sub(1));
+        }
+        if down {
+            self.later_ring = Some((at + 1).min(last));
+        }
+        // Past the last control (the page has lost some since) there is none
+        let control = (at <= last).then(|| LaterControl::ALL[at]);
+        let step: i32 = i32::from(right) - i32::from(left);
+        match control {
+            _ if esc => self.later_ring = None,
+            Some(LaterControl::Difficulty) if step != 0 => {
+                let now = self.difficulties.iter().position(|(d, _)| *d == self.difficulty).unwrap_or(0);
+                let next = now.saturating_add_signed(step as isize).min(self.difficulties.len().saturating_sub(1));
+                if let Some((d, _)) = self.difficulties.get(next) {
+                    self.difficulty = *d;
+                }
+            }
+            Some(LaterControl::Terrorists) if step != 0 => {
+                let (least, most) = (crate::shell::TERRORISTS.0, self.slider_most());
+                self.terrorists = self.terrorists.saturating_add_signed(step).clamp(least, most);
+            }
+            _ if left => self.later_ring = None,
+            Some(LaterControl::Viewer) if enter => self.play(ctx, &id),
+            Some(LaterControl::WalkSetting) if enter => {
+                self.options.walk_later_levels = !self.options.walk_later_levels;
+                self.save_options();
+            }
+            Some(LaterControl::Walk) if enter && why_walk.is_none() => self.walk(ctx, viewer, false),
+            Some(LaterControl::Hunt) if enter && why_hunt.is_none() => self.walk(ctx, viewer, true),
+            Some(LaterControl::Watch) if enter => self.observe = !self.observe,
+            _ => {}
+        }
+        true
+    }
+
     fn options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, m: &MissionRef) {
         self.plan_rows(ui, &m.id);
         ui.label(RichText::new("DIFFICULTY").small().strong().color(DIM));
         ui.horizontal(|ui| {
-            for (i, (d, name)) in self.difficulties.clone().into_iter().enumerate() {
-                let on = self.difficulty == d;
-                let text = RichText::new(name).color(if on { ON_ACCENT } else { TEXT });
-                let text = if on { text.strong() } else { text };
-                // Ids that do not depend on what else is drawn (the plan list above comes and goes), so the focus stays on them
-                let button = ui.push_id(("difficulty", i), |ui| ui.add(egui::Button::new(text).fill(if on { ACCENT } else { RAISED }).min_size(Vec2::new(110.0, 34.0)))).inner;
-                ops_gear::native_control(ctx, button.id, "difficulty");
-                if button.clicked() {
-                    self.difficulty = d;
-                }
-            }
+            self.difficulty_buttons(ui, ctx);
             ui.add_space(24.0);
-            let watch = ui.push_id("watch", |ui| ui.checkbox(&mut self.observe, "Watch mode")).inner.on_hover_text("Watch the mission played by the AI instead of playing it yourself");
-            ops_gear::native_control(ctx, watch.id, "watch");
+            self.watch_box(ui, ctx);
             if m.mode.takes_terrorists(&self.exe) {
                 ui.add_space(24.0);
-                let (least, most, _) = crate::shell::TERRORISTS;
-                let slider = ui.push_id("terrorists", |ui| ui.add(egui::Slider::new(&mut self.terrorists, least..=most).text("Terrorists"))).inner;
-                ops_gear::native_control(ctx, slider.id, "terrorists");
+                self.terrorist_slider(ui, ctx);
             }
         });
         ui.add_space(12.0);
@@ -2738,6 +3714,22 @@ impl Launcher {
             });
         });
     }
+}
+
+/// A later map's controls, in the order the pad and the keys go through them
+#[derive(Clone, Copy)]
+enum LaterControl {
+    Viewer,
+    WalkSetting,
+    Walk,
+    Hunt,
+    Difficulty,
+    Watch,
+    Terrorists,
+}
+
+impl LaterControl {
+    const ALL: [LaterControl; 7] = [Self::Viewer, Self::WalkSetting, Self::Walk, Self::Hunt, Self::Difficulty, Self::Watch, Self::Terrorists];
 }
 
 /// Whether `f` is a regular file that can be opened
@@ -2764,6 +3756,21 @@ pub(super) struct HuntKits {
     pub id: String,
     pub mode: Mode,
     pub kits: Vec<String>,
+}
+
+/// Whether the game's settings in `config` have MORE HUNT TERRORISTS on
+fn hunt_uncapped(config: &Result<PathBuf, String>) -> bool {
+    crate::config::saved_value(config, "hunt_uncapped").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// How loud the settings in `config` have the menus' music, 0 to 1, None when MENU MUSIC is off. A setting not there yet is
+/// as the game starts: on, at full
+fn menu_music_level(config: &Result<PathBuf, String>) -> Option<f32> {
+    let saved = |name| crate::config::saved_value(config, name);
+    if saved("menu_music").is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false")) {
+        return None;
+    }
+    Some(saved("menu_music_volume").and_then(|v| v.parse::<f32>().ok()).filter(|n| n.is_finite()).map_or(1.0, |n| n.clamp(0.0, 1.0)))
 }
 
 /// The campaign kits a flow's added men and AUTO KIT read: the hunt's, while its mission is the one picked in its type
@@ -2874,6 +3881,10 @@ fn mission_keys(ctx: &egui::Context, pad: &[super::focus::Action], typed_before:
 }
 
 impl eframe::App for Launcher {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.pointer_events(input);
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(root, None);
     }
@@ -2902,8 +3913,14 @@ impl Launcher {
     /// it instead of the device's), the keys, then the page
     fn frame(&mut self, root: &mut egui::Ui, scripted_pad: Option<Vec<super::focus::Action>>) {
         self.typed_before = self.typed_at_end;
+        // The setting may have changed: the hunt list follows it
+        self.catalog.set_extra_hunts(self.options.hunt_extra_maps);
         self.frame_body(root, scripted_pad);
+        self.plan_keep(root.ctx());
+        self.keep_sorts();
+        self.keep_count(root.ctx());
         self.follow_pick();
+        self.pointer_draw(root.ctx());
         // A waiting PLAY goes only now, once the page has handled this frame's keys and clicks: an Esc, an arrow, another
         // mission or difficulty in the frame its list came drops it instead
         self.run_queued_play(root.ctx());
@@ -2934,6 +3951,7 @@ impl Launcher {
 
     fn frame_body(&mut self, root: &mut egui::Ui, scripted_pad: Option<Vec<super::focus::Action>>) {
         let ctx = &root.ctx().clone();
+        self.roster_for_mode();
         self.style(ctx);
         // One input policy. On the MISSION screen the native controls (the check boxes, the slider, the difficulty and PLAY
         // buttons) keep the keyboard focus and work by keyboard, Tab walking every one of them; while one holds it its Enter
@@ -2969,7 +3987,7 @@ impl Launcher {
         // A picture rr could not make is not asked for again; one it made is read on the next frame
         if let Some(r) = &self.renderer {
             for mission in r.finished() {
-                let made = thumbs::dir().is_some_and(|d| thumbs::path_in(&d, &mission).exists());
+                let made = self.thumbs_dir().is_some_and(|d| thumbs::path_in(&d, &mission).exists());
                 if !made {
                     self.textures.insert(format!("rr:{}", mission.to_lowercase()), None);
                 }
@@ -2978,12 +3996,14 @@ impl Launcher {
         // The window's close button asks as Back does on HOME (a changed mission asks to leave it first), a launch being
         // started included; once a quit was answered yes the close goes through, as does a headless picture's own close
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing && self.screenshot.is_none() {
+            self.use_made();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.prompt.is_none() {
                 let ask = if self.flow_screen().in_flow() && self.dirty() { Ask::CancelAndQuit } else { Ask::Quit };
                 self.apply(Back::Ask(ask));
             }
         }
+        self.hold_pictures();
         // What the launch thread said, in its order: a start and an end that come in one frame are both read
         while let Some(rx) = &self.running {
             match rx.try_recv() {
@@ -2995,6 +4015,7 @@ impl Launcher {
                 Ok(Launch::Published(note)) => {
                     self.publish_note = note.map(|why| format!("The plan last played was not kept: {why}"));
                 }
+                Ok(Launch::Planned(back)) => self.planned_back(back),
                 Ok(Launch::Refused(why)) => {
                     self.running = None;
                     self.pending_recent = None;
@@ -3005,7 +4026,8 @@ impl Launcher {
                 Ok(Launch::Ended(outcome)) => {
                     self.last_alert = !matches!(outcome, Outcome::Finished { code: 0 });
                     self.plan_failed = None;
-                    let mut said = end_line(&self.start_kind, &outcome);
+                    let why = crate::net::lan::why_file().and_then(|f| std::fs::read_to_string(f).ok());
+                    let mut said = end_line(&self.start_kind, &outcome, why.as_deref());
                     if let Some(note) = self.publish_note.take() {
                         said = format!("{said} {note}");
                         self.last_alert = true;
@@ -3017,11 +4039,17 @@ impl Launcher {
                     self.plan_flow.mark_stale();
                     // and the levels' locks and medals
                     self.mpage.marks = None;
+                    self.reread_men();
                     self.home_lines = None;
-                    // A campaign mission played: its campaign page, read again (rr wrote the saves of what it reached)
+                    // and its crosshair may be another now
+                    self.reread_reticle_set();
+                    // A campaign mission played: its campaign page, read again (rr wrote the saves of what it reached). One
+                    // that crashed, and the game's controls opened from its flow, leave the flow and its squad as they were
                     let back_to = self.screen;
-                    let campaign = self.campaign_session.clone().filter(|_| matches!(outcome, Outcome::Finished { .. }));
-                    if let Some(s) = &campaign {
+                    let state = self.last_launch.as_ref().and_then(|(spec, _)| spec.shell_return.as_deref()).unwrap_or_default();
+                    let play = state.starts_with(super::campaign::PLAY_STATE) || state.starts_with(super::campaign::WATCH_STATE);
+                    let campaign = self.campaign_session.clone().filter(|_| play);
+                    if let Some(s) = campaign.as_ref().filter(|_| outcome == Outcome::Finished { code: 0 }) {
                         self.campaign_read();
                         self.go(Screen::Campaign);
                         // On the campaign and mission played (the next one, when rr reached it)
@@ -3033,13 +4061,17 @@ impl Launcher {
                         let to = if campaign.is_some() { Screen::Campaign } else { back_to };
                         self.results_after_game(to);
                     }
+                    // Still in the campaign's flow: the plan it starts from may be another now
+                    if self.campaign_session.is_some() {
+                        self.campaign_base = self.campaign_base_plan();
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 // Nothing more to read: the frame ends here while the launch runs, the menu music and the advisor's
                 // voice stopped first
                 Err(mpsc::TryRecvError::Empty) => {
-                    self.menu_music();
+                    self.play_menu_music();
                     self.bpage.voice.leave();
                     return;
                 }
@@ -3055,13 +4087,22 @@ impl Launcher {
                 }
             }
         }
+        // Let go in the frame the game's end is read
+        self.hold_pictures();
         if let Some(rx) = &self.tables_job {
             match rx.try_recv() {
                 Ok(note) => {
+                    if let Some(n) = &note {
+                        eprintln!("rrlaunch: {n}");
+                    }
                     crate::exe_tables::reload();
                     self.refresh_tables();
-                    self.last = note;
-                    self.last_alert = false;
+                    // with nothing of its own to say, the missing menus' sentence stays
+                    self.last_alert = self.menus_missing.is_some();
+                    self.last = match (self.menus_missing.clone(), note) {
+                        (Some(menus), Some(note)) => Some(format!("{menus} {note}")),
+                        (menus, note) => menus.or(note),
+                    };
                     self.tables_job = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
@@ -3071,11 +4112,19 @@ impl Launcher {
                     self.home_lines = None;
                 }
             }
+            if self.tables_job.is_none() {
+                if let Some((spec, planned, recent)) = self.waiting_launch.take() {
+                    self.launch(ctx, spec, planned, recent);
+                }
+            }
         }
-        self.menu_music();
+        self.menus_job_poll(ctx);
+        self.mods_reread_poll(ctx);
+        self.play_menu_music();
         // The pad and the shoulder keys, on every page, while the window has the focus (an idle window wakes to look)
         let focused = ctx.input(|i| i.focused);
         if focused && !self.had_focus {
+            self.pad_pointer = mouse::saved_on(&self.config);
             self.plan_flow.mark_stale();
             self.plan_failed = None;
         }
@@ -3087,15 +4136,33 @@ impl Launcher {
         if self.plan_job.is_some() || self.queued_play.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+        self.pad.set_split(self.screen == Screen::Flow(Page::Plan));
+        self.pointer_menu(ctx);
         let scripted = scripted_pad.is_some();
+        // The headless picture of the pointer (`--proof pointer`): the right stick pushed a while from the ring
+        if self.screenshot.is_some() && self.pointer_proof {
+            self.scripted_state = Some(crate::pad::PadState { rx: 0.7, ry: 0.35, now: ctx.input(|i| i.time), ..crate::pad::PadState::default() });
+        }
+        if !self.couch_reads() {
+            self.close_players_pads();
+        }
         let mut pad = match (self.scripted_state.take(), scripted_pad) {
             (Some(s), _) => self.pad.step_state(&s),
             (None, Some(acts)) => acts,
+            // Every player's controller is read on the PLAYERS page, and none while the game has them
+            (None, None) if self.couch_reads() => self.players_pads(focused),
             (None, None) => self.pad.poll(focused),
         };
+        self.pointer_read(ctx);
         let edge = scripted || self.pad.fresh_move();
         let scroll_edge = scripted || self.pad.fresh_scroll();
-        self.device = ctx.input(|i| ops_gear::device_after(self.device, &pad, &i.events, edge, scroll_edge));
+        let own = ctx.input(|i| self.own_events(&i.events));
+        self.device = ops_gear::device_after(self.device, &pad, &own, edge, scroll_edge);
+        // The pointer is the pad's, though it gives the pages no action
+        if self.pad.pointer_at().is_some() {
+            self.device = Device::Pad;
+        }
+        crate::launcher::mouse::showing(ctx, self.pad.pointer_at().is_some());
         note_pad(&mut self.steam, &mut self.pad_seen, self.pad.steam_virtual(), &pad);
         // The pad has no key to type with: its buttons take it out of the Find box (that press does nothing else). The
         // campaign's name entry takes them as its own (A is ENTER, B CANCEL)
@@ -3140,13 +4207,20 @@ impl Launcher {
         if self.screen.in_flow() && self.flow_mark.is_none() {
             self.flow_mark = Some((self.roster_revision(), self.plan_choices));
             self.bpage.new_session();
+            self.plan_ask.new_session();
         }
+        self.plan_ask_keep();
         let asked = self.prompt.is_some();
-        self.asked_this_frame = asked;
+        // "Start from a plan?" holds the page under it as a question does
+        let planq = !asked && self.plan_ask.up.is_some();
+        self.asked_this_frame = asked || planq;
         if asked {
             self.prompt_frame(root, ctx, &pad);
             pad.clear();
-        } else if !matches!(self.screen, Screen::Options(_) | Screen::Flow(Page::Operators | Page::Gear)) && !ops_gear::typing(ctx) && !self.typed_before
+        } else if planq {
+            self.plan_ask_frame(root, ctx, &pad, edge);
+            pad.clear();
+        } else if !matches!(self.screen, Screen::Options(_) | Screen::Flow(Page::Operators | Page::Gear | Page::Plan | Page::Players)) && !ops_gear::typing(ctx) && !self.typed_before
             // The campaign's name entry has every key and button until ENTER or CANCEL
             && !(self.screen == Screen::Campaign && self.campaign.entry.is_some())
         {
@@ -3161,8 +4235,9 @@ impl Launcher {
         let ground_screen = self.screen;
         let ground = matches!(ground_screen, Screen::Home | Screen::Flow(Page::Mission | Page::Briefing) | Screen::Campaign | Screen::Options(_) | Screen::Ratings | Screen::Replays | Screen::Training)
             .then(|| root.interact(ctx.content_rect(), egui::Id::new("launcher-ground"), egui::Sense::click()));
-        let saved = asked.then(|| ctx.input_mut(|i| (std::mem::take(&mut i.events), std::mem::take(&mut i.pointer))));
-        root.add_enabled_ui(!asked, |ui| self.page_body(ui, ctx, pad));
+        let held = asked || planq;
+        let saved = held.then(|| ctx.input_mut(|i| (std::mem::take(&mut i.events), std::mem::take(&mut i.pointer))));
+        root.add_enabled_ui(!held, |ui| self.page_body(ui, ctx, pad));
         if let Some((events, pointer)) = saved {
             ctx.input_mut(|i| {
                 i.events = events;
@@ -3171,7 +4246,7 @@ impl Launcher {
         }
         if let Some(g) = ground {
             let typing = ops_gear::typing(ctx) || self.typed_before;
-            if g.secondary_clicked() && !asked && self.prompt.is_none() && !typing && self.screen == ground_screen {
+            if g.secondary_clicked() && !held && self.prompt.is_none() && !typing && self.screen == ground_screen {
                 self.go_back();
             }
         }
@@ -3180,8 +4255,15 @@ impl Launcher {
             ctx.request_repaint();
         }
         if std::mem::take(&mut self.quit) {
-            self.closing = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            // A draft that cannot be written keeps the window, and asks
+            if self.plan_flush() || self.screenshot.is_some() {
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.prompt = Some(Ask::DraftUnsaved);
+                self.prompt_at = self.frames;
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -3200,6 +4282,8 @@ impl Launcher {
         }
         match self.screen {
             Screen::Flow(Page::Briefing) => return self.briefing_page(root, ctx, pad),
+            Screen::Flow(Page::Plan) => return self.plan_tab_page(root, ctx, pad),
+            Screen::Flow(Page::Players) => return self.players_page(root, ctx, pad),
             Screen::Flow(Page::Operators | Page::Gear) => {
                 self.pad_now = pad;
                 self.tabs_page(root, ctx);
@@ -3351,14 +4435,6 @@ fn mode_of(c: &Catalog, id: &str) -> Option<Mode> {
     all(c).find(|m| m.id == id).map(|m| m.mode)
 }
 
-/// "ASSAULT" -> "Assault", "TERRORIST HUNT" -> "Terrorist Hunt"
-fn title_case(s: &str) -> String {
-    s.split_whitespace().map(|w| {
-        let mut c = w.chars();
-        c.next().map(|f| f.to_uppercase().chain(c.flat_map(|x| x.to_lowercase())).collect::<String>()).unwrap_or_default()
-    }).collect::<Vec<_>>().join(" ")
-}
-
 /// A full-width row with a label on the left and a count on the right; the chosen one is raised
 /// and outlined with the accent
 /// A skill set under Training: indented, smaller, with its course count
@@ -3463,7 +4539,7 @@ fn brief_block(ui: &mut egui::Ui, label: &str, text: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use eframe::egui::Color32;
 
@@ -3528,17 +4604,17 @@ mod tests {
     }
 
     /// One frame of the whole window over `events`, the pad doing nothing
-    fn step(l: &mut Launcher, ctx: &egui::Context, events: Vec<egui::Event>) {
+    pub(super) fn step(l: &mut Launcher, ctx: &egui::Context, events: Vec<egui::Event>) {
         step_with(l, ctx, events, Vec::new());
     }
 
-    fn step_with(l: &mut Launcher, ctx: &egui::Context, events: Vec<egui::Event>, pad: Vec<super::super::focus::Action>) {
+    pub(super) fn step_with(l: &mut Launcher, ctx: &egui::Context, events: Vec<egui::Event>, pad: Vec<super::super::focus::Action>) {
         let input = egui::RawInput { events, focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))), ..Default::default() };
         ctx.run_ui(input, |ui| l.frame(ui, Some(pad.clone())));
     }
 
     /// A launcher over an empty install, its files under the folder `dir`, one mission (`M`) picked
-    fn launcher(dir: &Path) -> Launcher {
+    pub(super) fn launcher(dir: &Path) -> Launcher {
         let mut l = Launcher::new_in(dir.join("no-such-rr"), None, dir, Some(dir.join("scratch")));
         l.mode = Mode::Assault;
         l.catalog.custom = vec![(Mode::Assault, vec![MissionRef { id: "M".into(), title: "Mission".into(), mode: Mode::Assault, picture: None, viewer: None }])];
@@ -3554,6 +4630,22 @@ mod tests {
         l.last_screen = l.screen;
         l.owner_seen.0 = l.screen;
         l
+    }
+
+    #[test]
+    fn the_extra_hunts_are_listed_as_the_setting_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = launcher(dir.path());
+        let hunt = MissionRef { id: "X_lwf_tht".into(), title: "X".into(), mode: Mode::TerroristHunt, picture: None, viewer: None };
+        l.catalog = Catalog::default();
+        l.catalog.custom = vec![(Mode::TerroristHunt, Vec::new())];
+        l.catalog.extra_hunts = vec![hunt];
+        let ctx = egui::Context::default();
+        for on in [true, false, true] {
+            l.options.hunt_extra_maps = on;
+            frame(&ctx, Vec::new(), |ui| l.frame(ui, Some(Vec::new())));
+            assert_eq!(l.catalog.of(Mode::TerroristHunt).len(), usize::from(on), "{on}");
+        }
     }
 
     #[test]
@@ -3590,12 +4682,12 @@ mod tests {
         assert_eq!(l.screen, Screen::Home, "the HOME crumb leaves the flow");
     }
 
-    fn man(name: &str, team: i32, slot: i32) -> crate::plan::Member {
+    pub(super) fn man(name: &str, team: i32, slot: i32) -> crate::plan::Member {
         crate::plan::Member { id: format!("TeamMember{slot}{team}"), name: name.to_string(), actor: format!("{name}.act"), face: "x.bmp".to_string(), team, slot, kit: "Custom Kit".to_string(), kind: "TEAM MEMBER".to_string(), designation: "[ No Designation ]".to_string(), rating: "3".to_string(), tail: vec!["0".to_string(); 3], head_lines: vec!["none.bmp".to_string(), "dummy.txt".to_string()], labels: vec!["Primary+".to_string(), "Secondary+".to_string()], weapons: vec!["pw_m4.wpn".to_string(), "none.wpn".to_string()], magazines: vec![5, 0], ammo: vec!["556".to_string(), String::new()], uniform: "team_hrt".to_string(), models: vec!["black_M_a".to_string()], equipment: vec![("medium_black.eq".to_string(), 1), ("ex_frag.eq".to_string(), 3), ("none.eq".to_string(), 1)], ..Default::default() }
     }
 
     /// A launcher with the saved plan `mine` chosen, its man on the roster, and a plan last played already on disk
-    fn squad_launcher(dir: &Path) -> (Launcher, PathBuf) {
+    pub(super) fn squad_launcher(dir: &Path) -> (Launcher, PathBuf) {
         let mut l = launcher(dir);
         let plan = crate::plan::parse("a.map\nA\nA.THT\n1\n\"TeamMember0\" \"Own, Man\" \"[ No Designation ]\" 0 x.bmp x.act avatar 0 0 0 0 0\n\"TEAM MEMBER\"\n\"Kit\"\n\"NONE\"\n\"NONE\"\n\"a.THT\"\n\n1\n\n0\n1\n1 2 3 0\nBeginPlan\nMoveTo 1 2 3 0\nEndPlan\n").unwrap();
         let entry = |kind, name: &str, path: &str| plan_pick::PlanEntry { kind, name: name.to_string(), path: Some(PathBuf::from(path)), modified: None, plan: Ok(plan.clone()) };
@@ -3610,6 +4702,66 @@ mod tests {
         std::fs::create_dir_all(last.parent().unwrap()).unwrap();
         std::fs::write(&last, b"the plan played before").unwrap();
         (l, last)
+    }
+
+    /// `squad_launcher` on GEAR, frames run so the header is drawn
+    fn gear_launcher(dir: &Path, ctx: &egui::Context) -> Launcher {
+        let (mut l, _) = squad_launcher(dir);
+        l.open_screen(Screen::Flow(Page::Gear));
+        step(&mut l, ctx, vec![]);
+        l
+    }
+
+
+    #[test]
+    fn the_pads_ring_reaches_the_watch_toggle_on_mission_and_briefing() {
+        use super::super::focus::{Action, Dir};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (mut l, _) = squad_launcher(dir.path());
+        for page in [Page::Mission, Page::Briefing] {
+            l.open_screen(Screen::Flow(page));
+            step(&mut l, &ctx, vec![]);
+            assert_eq!(l.screen, Screen::Flow(page));
+            let was = l.observe;
+            for _ in 0..40 {
+                step_with(&mut l, &ctx, vec![], vec![Action::Move(Dir::Up)]);
+            }
+            step_with(&mut l, &ctx, vec![], vec![Action::Confirm]);
+            assert_eq!((l.observe, l.screen), (!was, Screen::Flow(page)), "A on the toggle, {page:?}");
+            step_with(&mut l, &ctx, vec![], vec![Action::Back]);
+            assert_eq!(l.screen, Screen::Flow(page), "B goes back into the page");
+            step_with(&mut l, &ctx, vec![], vec![Action::Confirm]);
+            assert_eq!(l.observe, !was, "A is the page's again, {page:?}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_moves_a_long_plan_list_under_the_mouse() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (mut l, _) = squad_launcher(dir.path());
+        let one = l.plan_flow.list[1].clone();
+        let list: Vec<_> = (0..14).map(|k| plan_pick::PlanEntry { name: format!("p{k}"), path: Some(PathBuf::from(format!("p{k}.pln"))), ..one.clone() }).collect();
+        l.open_screen(Screen::Flow(Page::Mission));
+        ring_plan_row(&mut l, &ctx, 1);
+        l.plan_flow.list = list;
+        step(&mut l, &ctx, vec![]);
+        let row = |ctx: &egui::Context, k: usize| ctx.read_response(egui::Id::new(("mission-plan-list-row", k))).map(|r| r.rect);
+        let over = row(&ctx, 3).expect("the fourth row shows").center();
+        assert!(row(&ctx, 13).is_none(), "the last one is below");
+        for _ in 0..20 {
+            step(&mut l, &ctx, vec![egui::Event::PointerMoved(over), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, -3.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Wheel }]);
+        }
+        assert!(row(&ctx, 13).is_some(), "the wheel shows the last plan");
+        assert_eq!(l.plan_flow.cursor, 1, "the ring stays on its row");
+        // The wheel runs out, then the ring moves: the list follows it again
+        for _ in 0..30 {
+            step(&mut l, &ctx, vec![]);
+        }
+        step_with(&mut l, &ctx, vec![], vec![super::super::focus::Action::Move(super::super::focus::Dir::Down)]);
+        step(&mut l, &ctx, vec![]);
+        assert!(row(&ctx, 2).is_some() && row(&ctx, 13).is_none(), "the ring's row shows");
     }
 
     /// The Find box's centre on the MISSION page of the tests' 1280x800 window
@@ -3832,9 +4984,13 @@ mod tests {
         assert_eq!(l.plan_flow.pick, 1);
         l.choose_plan(2);
         assert_eq!(l.plan_flow.pick, 1, "asked again");
-        // The mission's own plan takes nothing off the player's roster, so it asks nothing
+        // The mission's own plan brings its men as any row does, so it asks too
+        l.choose_plan(0);
+        assert_eq!(l.plan_flow.pick, 1);
+        l.frames += 1;
         l.choose_plan(0);
         assert_eq!(l.plan_flow.pick, 0);
+        assert_eq!(l.opsgear.as_ref().unwrap().plan_members()[0].name, "Own, Man");
     }
 
     #[test]
@@ -3848,7 +5004,7 @@ mod tests {
         l.ensure_plans("M");
         assert!(!l.plan_flow.current(&key), "the call returned without having read the folder");
         assert!(l.plan_job.is_some());
-        for _ in 0..300 {
+        for _ in 0..3000 {
             l.ensure_plans("M");
             if l.plan_flow.current(&key) {
                 break;
@@ -3969,7 +5125,7 @@ mod tests {
         let ctx = egui::Context::default();
         let before = std::fs::read(&last).unwrap();
         l.play(&ctx, "M");
-        for _ in 0..300 {
+        for _ in 0..3000 {
             step(&mut l, &ctx, vec![]);
             if l.running.is_none() {
                 break;
@@ -3982,6 +5138,118 @@ mod tests {
         left.sort();
         // The milestone plan and our copy of it
         assert_eq!(left, [crate::plan::last_played::FILE, "mileston.pln"], "{left:?}");
+    }
+
+    #[test]
+    fn men_per_team_changes_its_own_line_of_the_settings_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = launcher(dir.path());
+        let cfg = dir.path().join("scratch/rr.cfg");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        // A settings file that is not UTF-8 throughout, as every other reader takes it
+        std::fs::write(&cfg, b"bind x \"say \xe9\"\nteam_size 4\nr_fog 0\n").unwrap();
+        l.set_men(5);
+        let text = String::from_utf8_lossy(&std::fs::read(&cfg).unwrap()).into_owned();
+        assert!(text.contains("bind x") && text.contains("r_fog 0") && text.contains("team_size 5"), "{text:?}");
+        assert!(!text.contains("team_size 4"), "{text:?}");
+        // One that cannot be read is left as it is, and the player is told
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::create_dir(&cfg).unwrap();
+        l.set_men(6);
+        assert!(l.last.as_deref().is_some_and(|t| t.contains("Could not")), "{:?}", l.last);
+    }
+
+    #[test]
+    fn the_plan_picked_again_puts_its_men_back_on_an_emptied_roster() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut l, _last) = squad_launcher(dir.path());
+        assert!(l.gear().remove_member(0));
+        assert_eq!((l.plan_flow.pick, l.gear().members()), (1, 0));
+        l.choose_plan(1);
+        assert_eq!(l.gear().members(), 1, "the plan's men did not come back: {:?}", l.gear().note);
+        assert!(l.gear().note.as_deref().is_some_and(|n| n.contains("yours to change")), "{:?}", l.gear().note);
+    }
+
+    #[test]
+    fn the_men_a_chosen_plan_brings_past_the_team_size_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = plan_list_launcher(dir.path(), &["five"]);
+        let plan = l.plan_flow.list[1].plan.as_mut().unwrap();
+        plan.members = ["One", "Two", "Three", "Four", "Fifth"].iter().enumerate().map(|(i, n)| man(n, 0, i as i32)).collect();
+        l.choose_plan(1);
+        assert_eq!(l.gear().members(), 4);
+        let note = l.gear().note.clone().unwrap_or_default();
+        assert!(note.contains("FIFTH") && note.contains("left the roster") && note.contains("yours to change"), "{note:?}");
+    }
+
+    #[test]
+    fn a_plan_the_new_difficulty_does_not_list_is_said_to_be_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = plan_list_launcher(dir.path(), &["mine"]);
+        l.choose_plan(1);
+        l.gear().note = None;
+        let answer = |l: &mut Launcher, d: Difficulty, files: &[&str]| {
+            l.difficulty = d;
+            let (tx, rx) = mpsc::channel::<Vec<plan_pick::PlanEntry>>();
+            l.plan_job = Some((l.plan_key("M"), rx));
+            l.plan_job_at = l.plan_flow.generation;
+            tx.send(plans_named(files)).unwrap();
+            l.poll_plans();
+        };
+        answer(&mut l, Difficulty::Hard, &["other", "mine"]);
+        assert_eq!((l.plan_flow.pick, l.gear().members()), (2, 1), "the same file is in the new list: it stays the choice");
+        assert_eq!(l.gear().note, None);
+        answer(&mut l, Difficulty::Easy, &["other"]);
+        assert_eq!((l.plan_flow.pick, l.gear().members()), (0, 0));
+        assert!(l.gear().note.as_deref().is_some_and(|n| n.contains("mine")), "{:?}", l.gear().note);
+        assert!(l.last.as_deref().is_some_and(|n| n.contains("mine")), "said on MISSION too: {:?}", l.last);
+    }
+
+    #[test]
+    fn the_missions_pictures_wait_while_a_started_game_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = with_man(dir.path());
+        l.renderer = Some(Renderer::start(dir.path().join("no-rr"), None, dir.path().join("thumbs"), || {}));
+        let held = |l: &Launcher| l.renderer.as_ref().unwrap().held();
+        let (tx, rx) = mpsc::channel();
+        l.running = Some(rx);
+        step(&mut l, &ctx, vec![]);
+        assert!(held(&l), "while the game loads and runs");
+        tx.send(Launch::Ended(Outcome::Finished { code: 0 })).unwrap();
+        step(&mut l, &ctx, vec![]);
+        assert!(!held(&l), "let go when it has ended");
+    }
+
+    #[test]
+    fn the_team_size_the_game_saved_is_taken_when_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = with_man(dir.path());
+        assert_eq!((l.men, l.gear().team_size), (4, 4));
+        std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+        std::fs::write(dir.path().join("scratch/rr.cfg"), "team_size 6\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        l.running = Some(rx);
+        tx.send(Launch::Ended(Outcome::Finished { code: 0 })).unwrap();
+        step(&mut l, &ctx, vec![]);
+        assert!(l.running.is_none());
+        assert_eq!((l.men, l.gear().team_size), (6, 6));
+        assert_eq!(l.gear().members(), 1, "the men stay");
+    }
+
+    #[test]
+    fn an_options_or_orders_file_that_cannot_be_written_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = launcher(dir.path());
+        for f in ["options.txt", "sorts.txt"] {
+            std::fs::create_dir_all(dir.path().join("scratch").join(f)).unwrap();
+        }
+        l.save_options();
+        assert!(l.last.take().is_some_and(|t| t.contains("not saved")), "the options");
+        l.mpage.sort = super::mission_page::Sort::Name;
+        l.keep_sorts();
+        assert!(l.last.take().is_some_and(|t| t.contains("not saved")), "the orders");
     }
 
     #[test]
@@ -4104,7 +5372,7 @@ mod tests {
     }
 
     /// CL02's own plan: no men, one team with a start and a step
-    fn campaign_plan() -> crate::plan::Plan {
+    pub(super) fn campaign_plan() -> crate::plan::Plan {
         let team = crate::plan::Team { number: 0, starts: vec![([1.0, 2.0, 3.0], 0)], orders: vec![crate::plan::Step::MoveTo { at: [1.0, 2.0, 3.0], flag: 0 }], has_plan: true, ..Default::default() };
         crate::plan::Plan { map: "cl02.map".into(), dir: "CL02".into(), mission: "CL02.MIS".into(), teams: vec![team], ..Default::default() }
     }
@@ -4120,7 +5388,7 @@ mod tests {
     }
 
     /// The place in the roster screens' operatives of the man of actor file `actor`
-    fn op_at(l: &Launcher, actor: &str) -> usize {
+    pub(super) fn op_at(l: &Launcher, actor: &str) -> usize {
         l.opsgear.as_ref().unwrap().ops.iter().position(|o| o.actor.eq_ignore_ascii_case(actor)).unwrap()
     }
 
@@ -4147,7 +5415,7 @@ mod tests {
         l.play_squad(&ctx);
         assert_eq!(l.specs.last().and_then(|s| s.shell_return.clone()).as_deref(), Some("campaign:play:Rainbow Six:camp0000:CL02.mis"));
         // Once the game has ended the campaign's page shows again, read again
-        for _ in 0..300 {
+        for _ in 0..3000 {
             step(&mut l, &ctx, vec![]);
             if l.running.is_none() {
                 break;
@@ -4209,7 +5477,7 @@ mod tests {
 
     /// `campaign_launcher_with`, RAINBOW's saves holding two men, Alpha (healthy) and Bravo with the health state `bravo`
     /// (0 healthy .. 3 dead), both available; CL02 has a plan of its own
-    fn campaign_launcher_roster(dir: &Path, shipped: bool, bravo: u32) -> Launcher {
+    pub(super) fn campaign_launcher_roster(dir: &Path, shipped: bool, bravo: u32) -> Launcher {
         let write = |rel: &str, text: &[u8]| {
             let p = dir.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -4460,9 +5728,10 @@ mod tests {
         assert_eq!((l.campaign.zone, l.campaign.left), (Zone::Campaigns, 0), "NEW has the focus");
     }
 
-    /// Waits for the launch thread to end (at most three seconds)
+    /// Waits for the launch thread to end (at most half a minute: a busy machine is slow to start it)
     fn wait_launch(l: &mut Launcher, ctx: &egui::Context) {
-        for _ in 0..300 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(30) {
             step(l, ctx, vec![]);
             if l.running.is_none() {
                 break;
@@ -4580,6 +5849,84 @@ mod tests {
         let actors: Vec<String> = l.opsgear.as_ref().unwrap().ops.iter().map(|o| o.actor.clone()).collect();
         assert!(!actors.iter().any(|a| a.eq_ignore_ascii_case("Tango.act")), "{actors:?}");
         assert!(actors.iter().any(|a| a.eq_ignore_ascii_case("Alpha.act")), "{actors:?}");
+    }
+
+    #[test]
+    fn a_campaign_missions_flow_takes_nothing_from_the_custom_pick() {
+        use super::super::focus::Action;
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = campaign_launcher_roster(dir.path(), true, 0);
+        // The level last picked is a LONE WOLF one, its own plan starting every team
+        l.catalog.custom = vec![(Mode::LoneWolf, vec![MissionRef { id: "W_LWF".into(), title: "Wolf".into(), mode: Mode::LoneWolf, picture: None, viewer: None }])];
+        l.textures.insert("rr:w_lwf".to_string(), None);
+        l.mode = Mode::LoneWolf;
+        l.picked = Some("W_LWF".into());
+        let mut own = campaign_plan();
+        own.members = vec![man("Wolf", 0, 0)];
+        own.teams = (0..4).map(|n| crate::plan::Team { number: n, ..own.teams[0].clone() }).collect();
+        let key = l.plan_key("W_LWF");
+        l.plan_flow.refresh(&key, || vec![plan_pick::PlanEntry { kind: Kind::Default, name: "Default plan".into(), path: None, modified: None, plan: Ok(own) }], None);
+        let ctx = egui::Context::default();
+        step(&mut l, &ctx, vec![]);
+        step_with(&mut l, &ctx, vec![], vec![Action::Confirm]);
+        assert!(l.campaign_session.is_some());
+        l.go(Screen::Flow(Page::Operators));
+        step(&mut l, &ctx, vec![]);
+        let og = l.opsgear.as_ref().unwrap();
+        assert_eq!(og.level_cap(), None, "LONE WOLF's one man is not the campaign mission's");
+        assert_eq!(og.auto_mission, Some(("CL02".to_string(), Difficulty::Medium)), "AUTO builds for the campaign mission");
+        assert!(og.auto_men.is_empty(), "the campaign's own plan has no men: {:?}", og.auto_men);
+        assert_eq!([0, 1, 2, 3].map(|t| og.can_start(t)), [true, false, false, false], "the campaign plan's own starts");
+    }
+
+    #[test]
+    fn game_controls_and_a_crash_keep_a_campaign_flows_squad() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut l, ctx) = campaign_flow(dir.path(), 0);
+        let k = op_at(&l, "Alpha.act");
+        l.opsgear.as_mut().unwrap().ops_primary(k);
+        l.open_options(super::super::settings::CONTROLS);
+        let options = l.screen;
+        l.rr = PathBuf::from("true");
+        l.play_game_controls(&ctx);
+        wait_launch(&mut l, &ctx);
+        assert_eq!(l.screen, options, "back where the controls were opened");
+        assert!(l.campaign_session.is_some());
+        assert_eq!(l.opsgear.as_ref().unwrap().members(), 1, "the squad stays");
+        assert!(l.last.as_deref().is_some_and(|t| t.contains("controls") && !t.contains("mission")), "{:?}", l.last);
+        // A campaign mission that crashes: the flow as it was
+        l.go(Screen::Flow(Page::Operators));
+        l.rr = PathBuf::from("false");
+        l.play_squad(&ctx);
+        wait_launch(&mut l, &ctx);
+        assert_eq!(l.screen, Screen::Flow(Page::Operators));
+        assert!(l.campaign_session.is_some());
+        assert_eq!(l.opsgear.as_ref().unwrap().members(), 1, "a crash keeps the squad");
+        assert!(l.last.as_deref().is_some_and(|t| t.contains("crash.log")), "{:?}", l.last);
+    }
+
+    #[test]
+    fn the_custom_squad_is_back_when_a_campaign_flow_is_left() {
+        use super::super::focus::Action;
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = campaign_launcher(dir.path());
+        let ctx = egui::Context::default();
+        l.gear().load_roster(vec![man("Chavez", 0, 0), man("Price", 1, 0)]);
+        l.gear().plan.members[0].kit = "Built by hand".into();
+        step(&mut l, &ctx, vec![]);
+        step_with(&mut l, &ctx, vec![], vec![Action::Confirm]);
+        assert!(l.campaign_session.is_some());
+        assert_eq!(l.gear().members(), 0, "the campaign's squad is its own");
+        // On to the campaign's next planning without leaving the flow
+        let (c, m) = l.campaign_chosen().map(|(c, m)| (c.clone(), m.clone())).unwrap();
+        l.campaign_resume(&c, &m);
+        l.men = 6;
+        l.go(Screen::Home);
+        assert!(l.campaign_session.is_none());
+        let og = l.gear();
+        assert_eq!(og.plan.members.iter().map(|m| (m.name.as_str(), m.kit.as_str())).collect::<Vec<_>>(), [("Chavez", "Built by hand"), ("Price", "Custom Kit")]);
+        assert_eq!(og.team_size, 6, "at MEN PER TEAM as it is now");
+        assert!(!l.dirty());
     }
 
     #[test]
@@ -4819,7 +6166,7 @@ mod tests {
 
     /// Frames until a start was tried (the game is running, or it could not be started); false when none came
     fn wait_tried(l: &mut Launcher, ctx: &egui::Context) -> bool {
-        for _ in 0..300 {
+        for _ in 0..3000 {
             step(l, ctx, vec![]);
             if l.running.is_some() || l.last.as_deref().is_some_and(|t| t.starts_with("Not started: ")) {
                 return true;
@@ -4830,8 +6177,8 @@ mod tests {
     }
 
     /// Frames until the game started by the test has ended and what it did is read
-    fn wait_ended(l: &mut Launcher, ctx: &egui::Context) {
-        for _ in 0..300 {
+    pub(super) fn wait_ended(l: &mut Launcher, ctx: &egui::Context) {
+        for _ in 0..3000 {
             step(l, ctx, vec![]);
             if l.running.is_none() && l.queued_play.is_none() && l.last.is_some() {
                 return;
@@ -4841,7 +6188,7 @@ mod tests {
         panic!("the start never ended: {:?}", l.last);
     }
 
-    fn files_in(dir: &Path) -> Vec<String> {
+    pub(super) fn files_in(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         v.sort();
         v
@@ -5544,7 +6891,7 @@ mod tests {
         let plan = crate::plan::parse("a.map\nA\nA.THT\n1\n\"TeamMember0\" \"Own, Man\" \"[ No Designation ]\" 0 x.bmp x.act avatar 0 0 0 0 0\n\"TEAM MEMBER\"\n\"Kit\"\n\"NONE\"\n\"NONE\"\n\"a.THT\"\n\n1\n\n0\n1\n1 2 3 0\nBeginPlan\nMoveTo 1 2 3 0\nEndPlan\n").unwrap();
         let spec = LaunchSpec { mission: "CL02".into(), shell_return: Some("campaign:play:Alpha:camp0000:CL02.mis".into()), ..Default::default() };
         l.last_launch = Some((spec.clone(), None));
-        l.last_planned = Some(Planned { plan: plan.clone(), data: dir.path().join("scratch/data") });
+        l.last_planned = Some(Planned { plan: plan.clone(), data: dir.path().join("scratch/data"), doc: None, edit: None });
         let won = crate::results_file::Results { campaign: Some(crate::results_file::Campaign { pack: "Alpha".into(), folder: "camp0000".into(), mission: Some("CL02.mis".into()), next_mission: None, last: false, continued: false }), ..one_man(crate::results_file::Outcome::Failed) };
         results_shown(&mut l, dir.path(), won);
         step_with(&mut l, &ctx, vec![], vec![Action::X]);
@@ -5586,6 +6933,30 @@ mod tests {
         assert_eq!(results_page::replan(&results_page::Run::Practice, "CL02"), results_page::Replan::Again);
         assert_eq!(results_page::replan(&results_page::Run::Training { plan: false }, "m00_x"), results_page::Replan::Course("m00_x".into()));
         assert_eq!(results_page::replan(&results_page::Run::Custom, "M"), results_page::Replan::Flow("M".into()));
+    }
+
+    #[test]
+    fn retry_plan_plans_the_run_as_it_was_played() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = hunt_launcher(dir.path());
+        let ctx = egui::Context::default();
+        // A new pick would take the option's difficulty: the run's own mission is no new pick
+        l.options.difficulty_default = Some(Difficulty::Medium);
+        l.picked = None;
+        step(&mut l, &ctx, vec![]);
+        let spec = LaunchSpec { mission: "T_THT".into(), difficulty: Difficulty::Hard, terrorists: Some(22), observe: true, ..Default::default() };
+        l.last_launch = Some((spec, Some(Recent { mission: "T_THT".into(), difficulty: Difficulty::Hard, kind: "terrorist_hunt".into(), ..Default::default() })));
+        l.recent.clear();
+        l.difficulty = Difficulty::Easy;
+        l.observe = false;
+        l.terrorists = 5;
+        results_shown(&mut l, dir.path(), one_man(crate::results_file::Outcome::Aborted));
+        l.retry_plan(&ctx);
+        step(&mut l, &ctx, vec![]);
+        assert_eq!(l.screen, Screen::Flow(Page::Briefing));
+        assert_eq!((l.picked.as_deref(), l.difficulty, l.observe, l.terrorists), (Some("T_THT"), Difficulty::Hard, true, 22));
+        let again = l.spec("T_THT");
+        assert_eq!((again.difficulty, again.observe, again.terrorists), (Difficulty::Hard, true, Some(22)));
     }
 
     // SELECTION MENU (B, Esc) opens the game's SELECT window: RETRY ACTION, RETRY PLAN, MAIN MENU (REPLAYS MENU after
@@ -5881,11 +7252,9 @@ mod tests {
         drop(tx);
         step_focus(&mut l, &ctx, true, vec![]);
         assert_eq!(l.plan_failed, None, "the old reader's death was counted against the new folders");
-        for _ in 0..100 {
+        let since = std::time::Instant::now();
+        while !l.plan_flow.current(&l.plan_key("M")) && since.elapsed().as_secs() < 30 {
             step(&mut l, &ctx, vec![]);
-            if l.plan_flow.current(&l.plan_key("M")) {
-                break;
-            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(l.plan_flow.current(&l.plan_key("M")), "M's list was never read again");
@@ -5953,7 +7322,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut l = launcher(dir.path());
         let ctx = egui::Context::default();
-        l.options.menu_music = true;
+        l.menu_music = Some(1.0);
         step(&mut l, &ctx, vec![]);
         // As if the music was looked for and plays
         l.music_tried = true;
@@ -6173,7 +7542,7 @@ mod tests {
         l.play(&ctx, "M");
         assert!(l.running.is_some(), "{:?}", l.last);
         let mut hidden = false;
-        for _ in 0..300 {
+        for _ in 0..3000 {
             if hides(&step_cmds(&mut l, &ctx)) {
                 hidden = true;
                 break;
@@ -6241,13 +7610,13 @@ mod tests {
     // ---------------------------------------------------------------- the site map
 
     /// One frame, with the pad's actions, and the window commands it gave
-    fn step_out(l: &mut Launcher, ctx: &egui::Context, events: Vec<egui::Event>, pad: Vec<super::super::focus::Action>) -> Vec<egui::ViewportCommand> {
+    pub(super) fn step_out(l: &mut Launcher, ctx: &egui::Context, events: Vec<egui::Event>, pad: Vec<super::super::focus::Action>) -> Vec<egui::ViewportCommand> {
         let input = egui::RawInput { events, focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))), ..Default::default() };
         let out = ctx.run_ui(input, |ui| l.frame(ui, Some(pad.clone())));
         out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
     }
 
-    fn closes(cmds: &[egui::ViewportCommand]) -> bool {
+    pub(super) fn closes(cmds: &[egui::ViewportCommand]) -> bool {
         cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Close))
     }
 
@@ -6539,7 +7908,7 @@ mod tests {
     // ---------------------------------------------------------------- HOME
 
     /// The test launcher on HOME
-    fn home_launcher(dir: &Path) -> Launcher {
+    pub(super) fn home_launcher(dir: &Path) -> Launcher {
         let mut l = launcher(dir);
         l.screen = Screen::Home;
         l.last_screen = Screen::Home;
@@ -6549,6 +7918,112 @@ mod tests {
 
     fn centre(r: egui::Rect) -> egui::Pos2 {
         r.center()
+    }
+
+    fn made() -> crate::menus_make::Made {
+        crate::menus_make::Made { program: "game.exe".into(), file: "data/menus.toml".into(), screens: Vec::new() }
+    }
+
+    #[test]
+    fn menus_being_made_are_said_and_a_failure_is_one_sentence_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut l = home_launcher(dir.path()).with_menus_job(rx);
+        step(&mut l, &ctx, vec![]);
+        assert_eq!(l.home_foot(), MAKING_MENUS);
+        tx.send(Err(crate::menus_make::Missing("The game's menus could not be made.".into()))).unwrap();
+        step(&mut l, &ctx, vec![]);
+        assert_eq!(l.home_foot(), "The game's menus could not be made.");
+        assert!(l.menus_job.is_none());
+    }
+
+    #[test]
+    fn menus_made_in_the_background_are_read_again_and_a_failure_outlasts_the_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut l = home_launcher(dir.path()).with_menus_job(rx);
+        l.game_menus_tried = true;
+        tx.send(Ok(Some(made()))).unwrap();
+        step(&mut l, &ctx, vec![]);
+        assert!(!l.game_menus_tried && l.menus_job.is_none() && !l.last_alert);
+        assert_eq!(l.last.as_deref(), Some(MENUS_MADE));
+        // the tables' job ending later does not take the failure's sentence away
+        let (tx, rx) = mpsc::channel();
+        let (tables, tables_rx) = mpsc::channel();
+        let mut l = home_launcher(dir.path()).with_tables_job(tables_rx).with_menus_job(rx);
+        tx.send(Err(crate::menus_make::Missing("No menus.".into()))).unwrap();
+        step(&mut l, &ctx, vec![]);
+        tables.send(Some("No tables.".to_string())).unwrap();
+        step(&mut l, &ctx, vec![]);
+        assert!(l.home_foot().starts_with("No menus."), "{}", l.home_foot());
+    }
+
+    #[test]
+    fn a_worker_that_ends_with_no_answer_is_a_failure_and_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<Result<Option<crate::menus_make::Made>, crate::menus_make::Missing>>();
+        let mut l = home_launcher(dir.path()).with_menus_job(rx);
+        drop(tx);
+        step(&mut l, &ctx, vec![]);
+        assert!(l.home_foot().contains("could not be made"), "{}", l.home_foot());
+    }
+
+    #[test]
+    fn a_start_while_the_tables_are_read_waits_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        // the job answers, or ends with no word
+        for answers in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let mut l = launcher(dir.path()).with_tables_job(rx);
+            l.play_credits(&ctx);
+            step(&mut l, &ctx, vec![]);
+            assert!(l.specs.is_empty() && l.running.is_none(), "started while they were read");
+            assert_eq!(l.last.as_deref(), Some("The game starts when its tables are read."));
+            if answers {
+                tx.send(None).unwrap();
+            }
+            drop(tx);
+            step(&mut l, &ctx, vec![]);
+            assert_eq!(l.specs.len(), 1, "{answers}");
+        }
+    }
+
+    #[test]
+    fn play_while_the_menus_are_made_waits_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut l = launcher(dir.path()).with_menus_job(rx);
+        let spec = l.spec("M");
+        l.launch(&ctx, spec, None, None);
+        step(&mut l, &ctx, vec![]);
+        assert!(l.specs.is_empty() && l.running.is_none(), "started while they were made");
+        assert_eq!(l.last.as_deref(), Some(WAITING_FOR_MENUS));
+        tx.send(Ok(None)).unwrap();
+        step(&mut l, &ctx, vec![]);
+        assert_eq!(l.specs.len(), 1);
+    }
+
+    #[test]
+    fn with_no_game_home_says_where_to_choose_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = home_launcher(dir.path()).with_no_game(true);
+        step(&mut l, &ctx, vec![]);
+        assert_eq!(l.home_foot(), NO_GAME);
+    }
+
+    #[test]
+    fn home_keeps_saying_a_portable_copy_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = home_launcher(dir.path()).with_warning(Some("Portable: not written".into()));
+        step(&mut l, &ctx, vec![]);
+        assert_eq!(l.home_foot(), "Portable: not written");
     }
 
     #[test]
@@ -6804,6 +8279,181 @@ mod tests {
         assert_eq!((l.screen, l.mode, l.picked.as_deref()), (Screen::Flow(Page::Mission), Mode::Assault, Some("M")));
     }
 
+    // Terrorist Hunt stands beside Walk, and the pad, the keys and the mouse all reach it and its options
+    #[test]
+    fn a_later_maps_refusals_are_worked_out_again_when_its_page_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = later_page(dir.path(), &ctx);
+        let mission = l.hunt_refusals.keys().next().unwrap().clone();
+        let stale = Some("Stale.".to_string());
+        // Another mission picked and back, and another screen and back
+        for away in [true, false] {
+            l.hunt_refusals.insert(mission.clone(), stale.clone());
+            step(&mut l, &ctx, vec![]);
+            assert_eq!(l.hunt_refusals[&mission], stale, "kept while the page stays open");
+            if away {
+                l.picked = Some("B".into());
+                step(&mut l, &ctx, vec![]);
+                l.picked = Some("A".into());
+            } else {
+                let here = l.screen;
+                l.go(Screen::Options(super::super::flow::FIRST_GROUP));
+                l.go(here);
+            }
+            step(&mut l, &ctx, vec![]);
+            assert_ne!(l.hunt_refusals.get(&mission), Some(&stale), "away {away}");
+        }
+    }
+
+    // A click in the list draws the newly picked page before the frame's controls are read
+    #[test]
+    fn a_later_page_drawn_with_a_new_pick_shows_no_old_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = later_page(dir.path(), &ctx);
+        let mission = l.hunt_refusals.keys().next().unwrap().clone();
+        let viewer = l.mission("A").and_then(|m| m.viewer.clone()).unwrap();
+        let stale = Some("Stale.".to_string());
+        l.hunt_refusals.insert(mission.clone(), stale.clone());
+        l.picked = Some("B".into());
+        assert_ne!(l.later_refusals(&viewer).1, stale);
+    }
+
+    #[test]
+    fn a_later_maps_hunt_is_started_by_pad_keys_and_mouse() {
+        use super::super::focus::{Action, Dir};
+        let dir = tempfile::tempdir().unwrap();
+        later_tree(dir.path());
+        let viewer = super::super::run::ViewerSpec { install: dir.path().into(), map: "m.map".into(), mission: "a.mis".into() };
+        let fresh = |ctx: &egui::Context| {
+            let mut l = Launcher::new_in(dir.path().join("no-such-rr"), None, dir.path(), Some(dir.path().join("scratch")));
+            l.catalog.later = vec![("Pack".into(), vec![MissionRef { id: "A".into(), title: "Mission A".into(), mode: Mode::Later, picture: None, viewer: Some(viewer.clone()) }])];
+            l.picked = Some("A".into());
+            l.options.walk_later_levels = true;
+            l.walk_refusals.insert(viewer.map.clone(), None);
+            l.hunt_refusals.insert(viewer.mission.clone(), None);
+            (l.difficulty, l.terrorists, l.observe) = (Difficulty::Medium, 10, false);
+            step(&mut l, ctx, vec![]);
+            l
+        };
+        // The pad: Right goes into the buttons, Down to each, A starts; Left and Right set a value
+        let ctx = egui::Context::default();
+        let mut l = fresh(&ctx);
+        let pad = |l: &mut Launcher, a: Action| {
+            step_with(l, &ctx, vec![], vec![a]);
+        };
+        pad(&mut l, Action::Move(Dir::Right));
+        // Viewer, the walk setting, Walk, Terrorist Hunt, Difficulty, Watch mode, Terrorists
+        for _ in 0..4 {
+            pad(&mut l, Action::Move(Dir::Down));
+        }
+        pad(&mut l, Action::Move(Dir::Right));
+        pad(&mut l, Action::Move(Dir::Down));
+        pad(&mut l, Action::Confirm);
+        pad(&mut l, Action::Move(Dir::Down));
+        pad(&mut l, Action::Move(Dir::Right));
+        assert_eq!((l.difficulty, l.observe, l.terrorists), (Difficulty::Hard, true, 11));
+        for _ in 0..3 {
+            pad(&mut l, Action::Move(Dir::Up));
+        }
+        assert!(l.specs.is_empty());
+        pad(&mut l, Action::Confirm);
+        let spec = l.specs.last().expect("A starts the hunt");
+        assert!(spec.walk && spec.hunt && spec.observe);
+        assert_eq!((spec.difficulty, spec.terrorists), (Difficulty::Hard, Some(11)));
+        // Back leaves the buttons for the list, and asks no question
+        let mut l = fresh(&ctx);
+        pad(&mut l, Action::Move(Dir::Right));
+        pad(&mut l, Action::Back);
+        assert_eq!((l.later_ring, l.prompt.clone()), (None, None));
+        // The keys
+        let mut l = fresh(&ctx);
+        for key in [egui::Key::ArrowRight, egui::Key::ArrowDown, egui::Key::ArrowDown, egui::Key::ArrowDown, egui::Key::Enter] {
+            step(&mut l, &ctx, vec![press(key, false)]);
+            step(&mut l, &ctx, vec![release(key)]);
+        }
+        assert!(l.specs.last().is_some_and(|s| s.hunt), "Enter on Terrorist Hunt");
+        // The mouse
+        let mut l = fresh(&ctx);
+        step(&mut l, &ctx, vec![]);
+        let at = ctx.read_response(l.later_hunt_button.expect("drawn")).expect("it was drawn").rect.center();
+        click_at(&mut l, &ctx, at);
+        assert!(l.specs.last().is_some_and(|s| s.hunt), "a click");
+        // A map that cannot be hunted on starts nothing
+        let mut l = fresh(&ctx);
+        l.hunt_refusals.insert(viewer.mission.clone(), Some("Terrorists have nowhere to start on this level.".into()));
+        for a in [Action::Move(Dir::Right), Action::Move(Dir::Down), Action::Move(Dir::Down), Action::Move(Dir::Down), Action::Confirm] {
+            pad(&mut l, a);
+        }
+        assert!(l.specs.is_empty());
+    }
+
+    /// A launcher on a later map's page with two missions, A picked, its walk and hunt both allowed
+    fn later_page(dir: &Path, ctx: &egui::Context) -> Launcher {
+        later_tree(dir);
+        let viewer = super::super::run::ViewerSpec { install: dir.into(), map: "m.map".into(), mission: "a.mis".into() };
+        let mut l = Launcher::new_in(dir.join("no-such-rr"), None, dir, Some(dir.join("scratch")));
+        let row = |id: &str| MissionRef { id: id.into(), title: id.into(), mode: Mode::Later, picture: None, viewer: Some(viewer.clone()) };
+        l.catalog.later = vec![("Pack".into(), vec![row("A"), row("B")])];
+        l.picked = Some("A".into());
+        l.options.walk_later_levels = true;
+        l.walk_refusals.insert(viewer.map.clone(), None);
+        l.hunt_refusals.insert(viewer.mission.clone(), None);
+        step(&mut l, ctx, vec![]);
+        l
+    }
+
+    #[test]
+    fn a_later_maps_focus_frame_returns_to_the_list_when_the_mission_changes() {
+        use super::super::focus::{Action, Dir};
+        let (dir, ctx) = (tempfile::tempdir().unwrap(), egui::Context::default());
+        let mut l = later_page(dir.path(), &ctx);
+        step_with(&mut l, &ctx, vec![], vec![Action::Move(Dir::Right)]);
+        step_with(&mut l, &ctx, vec![], vec![Action::Move(Dir::Down)]);
+        assert_eq!(l.later_ring, Some(1));
+        // Picked by some other way than the pad
+        l.picked = Some("B".into());
+        step_with(&mut l, &ctx, vec![], vec![Action::Confirm]);
+        assert_eq!((l.later_ring, l.options.walk_later_levels), (None, true));
+    }
+
+    #[test]
+    fn a_focus_past_the_last_control_presses_nothing() {
+        use super::super::focus::{Action, Dir};
+        let (dir, ctx) = (tempfile::tempdir().unwrap(), egui::Context::default());
+        let mut l = later_page(dir.path(), &ctx);
+        step_with(&mut l, &ctx, vec![], vec![Action::Move(Dir::Right)]);
+        // Walking turned off by the mouse with the frame further down
+        l.later_ring = Some(6);
+        l.options.walk_later_levels = false;
+        step_with(&mut l, &ctx, vec![], vec![Action::Confirm]);
+        assert!(!l.options.walk_later_levels && l.specs.is_empty());
+    }
+
+    // The later page offers the terrorists the mission page's slider does with the same settings
+    #[test]
+    fn with_more_hunt_terrorists_on_the_slider_goes_to_120() {
+        use super::super::focus::{Action, Dir};
+        for (saved, most) in [("hunt_uncapped 1\n", 120), ("hunt_uncapped 0\n", 30)] {
+            let (dir, ctx) = (tempfile::tempdir().unwrap(), egui::Context::default());
+            std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+            std::fs::write(dir.path().join("scratch/rr.cfg"), saved).unwrap();
+            let mut l = later_page(dir.path(), &ctx);
+            l.terrorists = 30;
+            step_with(&mut l, &ctx, vec![], vec![Action::Move(Dir::Right)]);
+            for _ in 0..6 {
+                step_with(&mut l, &ctx, vec![], vec![Action::Move(Dir::Down)]);
+            }
+            step_with(&mut l, &ctx, vec![], vec![Action::Move(Dir::Right)]);
+            step(&mut l, &ctx, vec![]);
+            assert_eq!(l.terrorists, most.min(31), "{saved}");
+            l.terrorists = 500;
+            step(&mut l, &ctx, vec![]);
+            assert_eq!(l.terrorists, most, "{saved}");
+        }
+    }
+
     // ---------------------------------------------------------------- HOME degrades: later installs, missing art, gone missions
 
     /// A later-family game's install (its files alone) under `dir`
@@ -6930,8 +8580,10 @@ mod tests {
     fn mp_launcher(dir: &Path) -> Launcher {
         use super::super::multiplayer::{Level, Page as Mp};
         let mut l = launcher(dir);
-        let level = |arg: &str, map: &str| Level { arg: arg.into(), map: map.into(), sub: String::new(), game: String::new() };
-        l.mp = Some(Mp::new(vec![level("Arena/arena", "Arena"), level("Bern/bern", "Bern")]));
+        let level = |arg: &str, map: &str| Level { arg: arg.into(), map: map.into(), sub: String::new(), game: String::new(), cap: 0 };
+        let mut mp = Mp::new(vec![level("Arena/arena", "Arena"), level("Bern/bern", "Bern")]);
+        mp.kind = crate::net::lan::Kind::Team;
+        l.mp = Some(mp);
         l.screen = Screen::Multiplayer;
         l.last_screen = l.screen;
         l.owner_seen.0 = l.screen;
@@ -7133,8 +8785,10 @@ mod tests {
         use super::super::multiplayer::Level;
         let dir = tempfile::tempdir().unwrap();
         let mut l = mp_launcher(dir.path());
-        let levels: Vec<Level> = (0..30).map(|k| Level { arg: format!("L/l{k:02}"), map: format!("Level {k:02}"), sub: String::new(), game: String::new() }).collect();
-        l.mp = Some(super::super::multiplayer::Page::new(levels));
+        let levels: Vec<Level> = (0..30).map(|k| Level { arg: format!("L/l{k:02}"), map: format!("Level {k:02}"), sub: String::new(), game: String::new(), cap: 0 }).collect();
+        let mut mp = super::super::multiplayer::Page::new(levels);
+        mp.show_kind(crate::net::lan::Kind::Team);
+        l.mp = Some(mp);
         let ctx = egui::Context::default();
         step(&mut l, &ctx, vec![]);
         let first_shown = |l: &Launcher| l.mp.as_ref().unwrap().first_shown();
@@ -7174,7 +8828,8 @@ mod tests {
         let ctx = egui::Context::default();
         step(&mut l, &ctx, vec![]);
         assert!(l.mp.as_ref().is_some_and(|m| m.reading), "the page shows while its levels are read");
-        for _ in 0..300 {
+        // (up to 30 s: a machine under load is slow to get to the thread)
+        for _ in 0..3000 {
             step(&mut l, &ctx, vec![]);
             if l.mp.as_ref().is_some_and(|m| !m.reading) {
                 break;
@@ -7195,18 +8850,27 @@ mod tests {
     #[test]
     fn the_end_line_is_worded_by_the_kind_of_start() {
         let ok = Outcome::Finished { code: 0 };
-        assert_eq!(end_line(&StartKind::Mission, &ok), "The mission ended.");
-        assert_eq!(end_line(&StartKind::Host, &ok), "The network game ended.");
-        assert_eq!(end_line(&StartKind::Join("server:4000".into()), &ok), "The network game ended.");
-        assert_eq!(end_line(&StartKind::Credits, &ok), "The credits ended.");
+        assert_eq!(end_line(&StartKind::Mission, &ok, None), "The mission ended.");
+        assert_eq!(end_line(&StartKind::Host, &ok, None), "The network game ended.");
+        assert_eq!(end_line(&StartKind::Join("server:4000".into()), &ok, None), "The network game ended.");
+        assert_eq!(end_line(&StartKind::Credits, &ok, None), "The credits ended.");
+        assert_eq!(end_line(&StartKind::Controls, &ok, None), "The game's controls were closed.");
         let two = Outcome::Finished { code: 2 };
-        let join = end_line(&StartKind::Join("server:4000".into()), &two);
+        let join = end_line(&StartKind::Join("server:4000".into()), &two, None);
         assert!(join.contains("server:4000") && !join.contains("crash.log"), "{join}");
         // rr ends with 1 when the server does not answer or refuses the game: a join's line too
-        let join = end_line(&StartKind::Join("server:4000".into()), &Outcome::Finished { code: 1 });
+        let join = end_line(&StartKind::Join("server:4000".into()), &Outcome::Finished { code: 1 }, None);
         assert!(join.contains("could not join") && join.contains("server:4000") && !join.contains("crash.log"), "{join}");
-        assert!(end_line(&StartKind::Mission, &two).contains("crash.log"));
-        assert!(end_line(&StartKind::Host, &Outcome::FailedToStart("x".into())).starts_with("Not started: "));
+        // A network game that could not start says why
+        use crate::net::lan;
+        let code = |code| Outcome::Finished { code };
+        let join = StartKind::Join("server:4000".into());
+        assert!(end_line(&join, &code(lan::EXIT_NO_ANSWER), None).contains("firewall"));
+        assert!(end_line(&join, &code(lan::EXIT_OTHER_BUILD), None).contains("another version"));
+        assert_eq!(end_line(&join, &code(lan::EXIT_OTHER_MODS), Some("Only this machine has: C.")), "Could not join: Only this machine has: C.");
+        assert!(end_line(&StartKind::Host, &code(lan::EXIT_NO_SERVER), None).contains("hosted"));
+        assert!(end_line(&StartKind::Mission, &two, None).contains("crash.log"));
+        assert!(end_line(&StartKind::Host, &Outcome::FailedToStart("x".into()), None).starts_with("Not started: "));
     }
 
     #[test]
@@ -7215,8 +8879,10 @@ mod tests {
         use super::super::multiplayer::Level;
         let dir = tempfile::tempdir().unwrap();
         let mut l = mp_launcher(dir.path());
-        let levels: Vec<Level> = (0..30).map(|k| Level { arg: format!("L/l{k:02}"), map: format!("Level {k:02}"), sub: String::new(), game: String::new() }).collect();
-        l.mp = Some(super::super::multiplayer::Page::new(levels));
+        let levels: Vec<Level> = (0..30).map(|k| Level { arg: format!("L/l{k:02}"), map: format!("Level {k:02}"), sub: String::new(), game: String::new(), cap: 0 }).collect();
+        let mut mp = super::super::multiplayer::Page::new(levels);
+        mp.show_kind(crate::net::lan::Kind::Team);
+        l.mp = Some(mp);
         let ctx = egui::Context::default();
         step(&mut l, &ctx, vec![]);
         let shown = l.mp.as_ref().unwrap().level_rects.len();
@@ -7230,6 +8896,15 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- headless pages (`rrlaunch --page <word>`)
+
+    #[test]
+    fn a_shoulder_does_not_open_a_plan_tab_that_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = home_launcher(dir.path()).with_page(page_screen("gear"), None, None, None, None);
+        l.picked = None;
+        l.header_out(&egui::Context::default(), ops_gear::Out::Tab(Page::Plan));
+        assert_eq!(l.screen, Screen::Flow(Page::Gear));
+    }
 
     #[test]
     fn with_page_opens_every_screen_named() {
@@ -7248,6 +8923,8 @@ mod tests {
             ("replays", Screen::Replays),
             ("results", Screen::Results),
             ("ratings", Screen::Ratings),
+            ("plan", Screen::Flow(Page::Plan)),
+            ("players", Screen::Flow(Page::Players)),
         ];
         assert_eq!(PAGE_WORDS.len(), named.len(), "every word is tested");
         for (word, screen) in named {
@@ -7267,6 +8944,8 @@ mod tests {
             ("replays", Screen::Replays),
             ("results", Screen::Home),
             ("ratings", Screen::Ratings),
+            ("plan", Screen::Flow(Page::Plan)),
+            ("players", Screen::Flow(Page::Players)),
         ];
         for (word, screen) in shown {
             let l = home_launcher(dir.path()).with_page(page_screen(word), None, None, None, None);
@@ -7349,7 +9028,7 @@ mod tests {
         assert!(!tried(&l), "the queued PLAY started under the question");
         assert!(l.queued_play.is_none(), "the question kept the PLAY waiting");
         // An open question blocks a start queued under it
-        l.queued_play = Some(Queued { mission: "M".into(), spec: l.spec("M"), pick: None, roster: l.roster_revision(), page: l.screen() });
+        l.queued_play = Some(Queued { mission: "M".into(), spec: l.spec("M"), pick: None, roster: l.roster_revision(), page: l.screen(), agreed: None });
         let key = l.plan_key("M");
         l.plan_flow.refresh(&key, Vec::new, None);
         step(&mut l, &ctx, vec![]);
@@ -7584,7 +9263,7 @@ mod tests {
         step_with(&mut l, &ctx, vec![], vec![Action::Start]);
         assert!(l.specs.is_empty(), "HOST started while its levels were read");
         // Bern went: the list comes in the frame of a Start
-        tx.send(vec![Level { arg: "Arena/arena".into(), map: "Arena".into(), sub: String::new(), game: String::new() }]).unwrap();
+        tx.send(vec![Level { arg: "Arena/arena".into(), map: "Arena".into(), sub: String::new(), game: String::new(), cap: 0 }]).unwrap();
         step_with(&mut l, &ctx, vec![], vec![Action::Start]);
         assert!(l.specs.is_empty(), "the Start hosted a level the player did not pick");
         step_with(&mut l, &ctx, vec![], vec![Action::Start]);
@@ -8125,7 +9804,7 @@ mod tests {
     }
 
     /// A launcher on the terrorist hunt T, the game's most terrorists 30
-    fn hunt_launcher(dir: &Path) -> Launcher {
+    pub(super) fn hunt_launcher(dir: &Path) -> Launcher {
         let mut l = launcher(dir);
         l.catalog.custom = vec![(Mode::TerroristHunt, vec![MissionRef { id: "T_THT".into(), title: "Hunt".into(), mode: Mode::TerroristHunt, picture: None, viewer: None }])];
         l.textures.insert("rr:t_tht".to_string(), None);
@@ -8134,6 +9813,49 @@ mod tests {
         l.terror_global = 30;
         assert!(l.mode.takes_terrorists(&l.exe));
         l
+    }
+
+    #[test]
+    fn a_launcher_just_opened_starts_with_the_newest_recent_count() {
+        let opened = |counts: &[Option<u32>]| {
+            let dir = tempfile::tempdir().unwrap();
+            let list: Vec<Recent> = counts.iter().enumerate().map(|(k, n)| Recent { mission: format!("M{k}"), terrorists: *n, ..Recent::default() }).collect();
+            std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+            recent::save(&dir.path().join("scratch/recent.txt"), &list).unwrap();
+            let l = hunt_launcher(dir.path());
+            (l.terrorists, l.spec("T_THT").terrorists)
+        };
+        let start = crate::shell::TERRORISTS.2;
+        assert_eq!(opened(&[Some(25), Some(9)]), (25, Some(25)), "the newest entry's count");
+        assert_eq!(opened(&[None, Some(27)]), (27, Some(27)), "the newest has none: the newest that has one");
+        assert_eq!(opened(&[]).0, start);
+        assert_eq!(opened(&[None]).0, start);
+        assert_eq!(opened(&[Some(50)]).1, Some(30), "held to the level's cap");
+    }
+
+    // As the custom mission screen's stepper: MORE HUNT TERRORISTS takes every level to 120, a level's own count too
+    #[test]
+    fn with_more_hunt_terrorists_on_the_stepper_goes_to_120() {
+        use super::super::focus::{Action, Dir};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+        std::fs::write(dir.path().join("scratch/rr.cfg"), "hunt_uncapped 1\n").unwrap();
+        let mut l = hunt_launcher(dir.path());
+        l.caps.terrorists = vec![("T_THT.THT".to_string(), 12)];
+        assert_eq!(l.terror_cap("T_THT"), 120);
+        let ctx = egui::Context::default();
+        step(&mut l, &ctx, vec![]);
+        l.mpage.zone = mission_page::Zone::Terrorists;
+        step(&mut l, &ctx, vec![egui::Event::Text("120".to_string())]);
+        step_with(&mut l, &ctx, vec![], vec![Action::Move(Dir::Up)]);
+        assert_eq!((l.terrorists, l.spec("T_THT").terrorists), (120, Some(120)), "the hunt is asked for with as many");
+        // Turned off while rr ran: the level's count again once rr has ended
+        std::fs::write(dir.path().join("scratch/rr.cfg"), "hunt_uncapped 0\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        l.running = Some(rx);
+        tx.send(Launch::Ended(Outcome::Finished { code: 0 })).unwrap();
+        step(&mut l, &ctx, vec![]);
+        assert_eq!((l.terror_cap("T_THT"), l.spec("T_THT").terrorists), (12, Some(12)));
     }
 
     #[test]
@@ -8189,6 +9911,35 @@ mod tests {
     }
 
     #[test]
+    fn the_lists_open_in_the_order_last_picked_and_with_the_option_off_in_the_games() {
+        use super::super::{gear_model::GearSort, roster_model::OpsSort};
+        use mission_page::Sort;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let orders = |l: &mut Launcher| (l.gear().sort, l.gear().gsort, l.gear().uni_sort, l.mpage.sort);
+        let first = (OpsSort::Order, GearSort::ListOrder, GearSort::ListOrder, Sort::Game);
+        let mut l = launcher(dir.path());
+        assert_eq!(orders(&mut l), first);
+        l.gear().set_ops_sort(OpsSort::Rating);
+        (l.gear().gsort, l.gear().uni_sort) = (GearSort::Rate, GearSort::Name);
+        l.mpage.sort = Sort::Medal;
+        step(&mut l, &ctx, vec![]);
+        let picked = (OpsSort::Rating, GearSort::Rate, GearSort::Name, Sort::Medal);
+        // The launcher closed and opened again
+        let mut l = launcher(dir.path());
+        assert_eq!(orders(&mut l), picked);
+        // A campaign's own set of men and kits opens in them too
+        let dp = l.dp.clone();
+        l.campaign_gear(dp);
+        assert_eq!(orders(&mut l), picked);
+        // Switched off, the next start has the game's orders
+        l.options.keep_sort = false;
+        l.save_options();
+        let mut l = launcher(dir.path());
+        assert_eq!(orders(&mut l), first);
+    }
+
+    #[test]
     fn auto_squad_on_a_new_pick_runs_auto_kept_when_the_bar_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         let mut l = launcher(dir.path());
@@ -8215,7 +9966,7 @@ mod tests {
     }
 
     #[test]
-    fn men_per_team_cannot_drop_below_the_largest_team() {
+    fn men_per_team_drops_below_the_largest_team_and_names_who_leaves() {
         let dir = tempfile::tempdir().unwrap();
         let mut l = hunt_launcher(dir.path());
         let ctx = egui::Context::default();
@@ -8227,11 +9978,15 @@ mod tests {
             l.gear().plan.members.push(m);
         }
         l.set_men(5);
-        assert_eq!((l.men, l.gear().team_size, l.gear().members()), (6, 6, 6), "nobody is taken off");
-        assert!(l.last.as_deref().is_some_and(|n| n.contains("Take men off") && n.contains("6")), "{:?}", l.last);
-        l.gear().plan.members.truncate(4);
+        assert_eq!((l.men, l.gear().team_size, l.gear().members()), (5, 5, 5), "the sixth man leaves");
+        assert!(l.last.as_deref().is_some_and(|n| n.contains("M5")), "and is named: {:?}", l.last);
         l.set_men(4);
-        assert_eq!(l.men, 4, "with four on the largest team it goes down");
+        assert_eq!((l.men, l.gear().members()), (4, 4));
+        let left: Vec<String> = l.gear().plan.members.iter().map(|m| m.name.clone()).collect();
+        assert_eq!(left, ["M0, X", "M1, X", "M2, X", "M3, X"], "the first four stay, in their order");
+        l.last = None;
+        l.set_men(5);
+        assert_eq!((l.men, l.gear().members(), l.last.as_deref()), (5, 4, None), "up again nobody leaves, and nothing is said");
     }
 
     #[test]
@@ -8263,12 +10018,15 @@ mod tests {
         assert_eq!(l.gear().team_size, 5, "- by the mouse");
         click_at_pos(&mut l, &ctx, centre(men.plus));
         assert_eq!(l.gear().team_size, 6, "+ by the mouse");
-        // X the game's four, Y the most
+        // X the game's four; Y is the plan list's and leaves the size alone
         l.mpage.zone = Zone::Men;
+        step_with(&mut l, &ctx, vec![], vec![Action::Y]);
+        assert_eq!(l.gear().team_size, 6);
         step_with(&mut l, &ctx, vec![], vec![Action::X]);
         assert_eq!(l.gear().team_size, 4);
         step_with(&mut l, &ctx, vec![], vec![Action::Y]);
-        assert_eq!(l.gear().team_size, 6);
+        assert_eq!(l.gear().team_size, 4, "Y is not the most");
+        l.set_men(6);
         // Saved for the game, which reads it at its start
         assert_eq!(crate::config::saved_value(&l.config, "team_size").as_deref(), Some("6"));
         // A launcher made again starts at the saved size
@@ -8287,6 +10045,19 @@ mod tests {
         for events in [vec![egui::Event::PointerMoved(at)], vec![click(true)], vec![click(false)]] {
             step(l, ctx, events);
         }
+    }
+
+    #[test]
+    fn y_on_the_terrorists_row_leaves_the_count_alone() {
+        use super::super::focus::Action;
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = hunt_launcher(dir.path());
+        l.terrorists = 12;
+        let ctx = egui::Context::default();
+        step(&mut l, &ctx, vec![]);
+        l.mpage.zone = mission_page::Zone::Terrorists;
+        step_with(&mut l, &ctx, vec![], vec![Action::Y]);
+        assert_eq!(l.terrorists, 12, "Y is the plan list's");
     }
 
     #[test]
@@ -8327,6 +10098,56 @@ mod tests {
         assert_eq!(l.terrorists, 7, "the typed count was taken before the start");
         let asked = l.queued_play.as_ref().map(|q| q.spec.terrorists).or_else(|| l.specs.last().map(|s| s.terrorists));
         assert_eq!(asked, Some(Some(7)), "PLAY started with the typed count");
+    }
+
+    #[test]
+    fn a_typed_count_is_taken_however_the_page_is_left_with_the_mouse() {
+        // Typed, then a tab of the header or NEXT clicked, then PLAY on the page it opens: the start has the typed count
+        let l0 = super::super::ops_layout::shared([1280.0, 800.0]);
+        let m = super::super::mission_layout::layout([1280.0, 800.0], 6, 1, 0.0, true);
+        let mut at: Vec<egui::Pos2> = (0..64).map(|k| egui::pos2(k as f32 * 20.0 + 10.0, l0.header.y + l0.header.h / 2.0)).collect();
+        // The action row, to its right end
+        at.extend((0..40).map(|k| egui::pos2(m.plan_row.x + k as f32 * 15.0, (m.plan_row.bottom() + l0.strip.y) / 2.0)));
+        let mut left = Vec::new();
+        for at in at {
+            let dir = tempfile::tempdir().unwrap();
+            let mut l = hunt_launcher(dir.path());
+            l.terrorists = 12;
+            let ctx = egui::Context::default();
+            step(&mut l, &ctx, vec![]);
+            l.mpage.zone = mission_page::Zone::Terrorists;
+            step(&mut l, &ctx, vec![egui::Event::Text("7".to_string())]);
+            click_at_pos(&mut l, &ctx, at);
+            if l.screen != Screen::Flow(Page::Mission) {
+                assert_eq!((l.terrorists, l.spec("T_THT").terrorists), (7, Some(7)), "left for {:?} from {at:?}", l.screen);
+                left.push(at.y as i32);
+            }
+        }
+        left.dedup();
+        assert_eq!(left.len(), 2, "the page was left from the header and from the action row: {left:?}");
+    }
+
+    #[test]
+    fn the_count_set_is_there_when_the_launcher_opens_again_without_a_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = hunt_launcher(dir.path());
+        let ctx = egui::Context::default();
+        step(&mut l, &ctx, vec![]);
+        assert!(!dir.path().join("scratch/counts.txt").exists(), "nothing set, nothing written");
+        l.mpage.zone = mission_page::Zone::Terrorists;
+        step(&mut l, &ctx, vec![egui::Event::Text("27".to_string())]);
+        step(&mut l, &ctx, vec![press(egui::Key::Enter, false)]);
+        step(&mut l, &ctx, vec![release(egui::Key::Enter)]);
+        assert_eq!(l.terrorists, 27);
+        // A game played with another number before it does not take it back
+        recent::save(&dir.path().join("scratch/recent.txt"), &[Recent { mission: "M".into(), terrorists: Some(20), ..Recent::default() }]).unwrap();
+        let mut again = hunt_launcher(dir.path());
+        assert_eq!(again.terrorists, 27);
+        // A level that takes fewer lowers it on the page, and what was set stays kept
+        again.terror_global = 9;
+        step(&mut again, &ctx, vec![]);
+        assert_eq!(again.terrorists, 9);
+        assert_eq!(hunt_launcher(dir.path()).terrorists, 27);
     }
 
     #[test]

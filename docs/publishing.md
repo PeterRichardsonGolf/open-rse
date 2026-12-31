@@ -59,9 +59,16 @@ A binary carries the paths it was built from. Build releases with the paths rema
 stripped, then check the result:
 
     RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=." \
-        cargo build --release --no-default-features --features pad
-    strip target/release/rr
-    tools/check_public.sh --binary target/release/rr
+        cargo build --release --no-default-features --features pad,launcher
+    strip target/release/rr target/release/rrlab target/release/rrlaunch target/release/rrsrv
+    tools/check_public.sh --binary target/release/rr    # and rrlab, rrlaunch, rrsrv
+    python3 -I tools/package.py lay linux VERSION target/release dist
+    python3 -I tools/package.py archive dist/open-rse-VERSION-linux-x64
+
+The package is portable: the launcher `open-rse` on top, the other programs in `bin/`, and
+`portable.txt`, which makes everything be written to a `userdata` folder beside it. Add-on pictures
+go in `addons/` on top, added between the two steps. On Windows: `windows` and the built folder of
+`x86_64-pc-windows-gnu`, which gives a `.zip`.
 
 ## CI
 
@@ -80,12 +87,13 @@ in the private repository and in the public fork.
   built from source, since Ubuntu 24.04 has no SDL3 package). There is no game data and no
   display on CI: a test that needs `data/` skips with a `SKIPPED` line. The job fails only on
   failures not listed in `tools/ci-baseline.txt`.
-- Windows: the release build above, for `x86_64-pc-windows-gnu` with `pad-static` (SDL3 is linked
-  in, so no `SDL3.dll`), then `rr.exe --help`. Tests do not run there. The artifact
-  `rr-windows-x64` holds `rogue-reborn-<commit>-windows-x64.zip`: `rr.exe` and any DLL it imports
-  from the MinGW folder. Release assets are named this way (one per platform, OS and architecture in
-  the name), so this zip is what a release would carry. CI publishes no release: those go out only
-  through the owner-approved export. There is no Linux release asset yet (the Linux job does not
-  build a release binary).
-- Before any upload of that exe, download it and run `tools/check_public.sh --binary rr.exe`: the
+- Release builds, for Windows (`x86_64-pc-windows-gnu`) and Linux (built on Ubuntu 22.04, so older
+  systems can run it): the build above with `pad-static,launcher` (SDL3 is linked in), then
+  `rr --help`. Tests do not run there. The artifacts `rr-windows-x64` and `rr-linux-x64` hold
+  `open-rse-<commit>-windows-x64.zip` and `open-rse-<commit>-linux-x64.tar.gz`, laid out by
+  `tools/package.py` as above: the launcher, `bin/` with the game `rr`, `rrlab` and `rrsrv`,
+  `portable.txt`, the licence files and, on Windows, any DLL they import from the MinGW
+  folder. A release carries these two files. CI publishes no release: those go out only through the
+  owner-approved export.
+- Before any upload, download both and run `tools/check_public.sh --binary` on every program: the
   private denylist is not on CI, so the job only checks the binary for the runner's own paths.

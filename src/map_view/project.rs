@@ -47,7 +47,7 @@ mod tests {
     use super::super::*;
 
     fn view(turn: f32) -> MapView {
-        MapView { centre: [1000.0, -500.0], zoom: DEFAULT_ZOOM, turn, levels: vec![1.0], team: 0, selected: false }
+        MapView { centre: [1000.0, -500.0], zoom: DEFAULT_ZOOM, turn, levels: vec![1.0], team: 0, selected: false, pixel: 1.0 }
     }
 
     #[test]

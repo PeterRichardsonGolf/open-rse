@@ -15,6 +15,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 
 use crate::bytes::{Before, Reader, Writer};
+use crate::level::LevelSource;
 use crate::mission::Difficulty;
 use crate::sim::{Input, Sim, TICK};
 
@@ -81,7 +82,11 @@ pub fn live_fear_reactions(rules_off: &[String]) -> bool {
 }
 
 /// The version this build writes: the last byte of the magic
-pub const VERSION: u8 = 106;
+pub const VERSION: u8 = 189;
+/// The first version that can name a later game's level
+const LATER_LEVEL_FROM: u8 = 121;
+/// In the map's place: a later game's level follows, in a file of a version before `LATER_LEVEL_FROM`
+const LATER_MARK: &str = "<later level>";
 
 const MAGIC: &[u8; 8] = &[b'R', b'R', b'D', b'E', b'M', b'O', 0, VERSION];
 const MAGIC_V5: &[u8; 8] = b"RRDEMO\0\x05";
@@ -124,9 +129,37 @@ const MAGIC_V5: &[u8; 8] = b"RRDEMO\0\x05";
 /// GrenadeLocation step ran as the original's, 101), 101 (before the walk sweep read a strip by its floors two units along
 /// the walk, 102), 102 (before a walking terrorist or hostage stood on its `.sht` area's floors, 103), 103 (before men
 /// passed each other as the original's, 104), 104 (before a bot's sight stopped where a bullet does, 105), 105 (before
-/// a mod's lists of sounds, bullets and blasts added to the game's, 106).
+/// a mod's lists of sounds, bullets and blasts added to the game's and open leaves let bodies by, 106), 106 (before doors took
+/// damage, 107), 107 (before blasts and throws went by the original's rules, 108), 108 (before the dead fell and were taken over
+/// after as the original's are, 109).
+/// 109 (before a walker kept its area under a link to an area with no floor there, 110), 110 (before a following
+/// hostage's way went over ladders, 112), 112 (before a mission's vehicles and teams that start inactive were played,
+/// 113), 113 (before play could go on after the end, 114), 114 (before a vehicle could be broken, 115), 115 (before a climb went
+/// before a door out of the original's reach, 116). No build wrote 111.
+/// 116 came before the charge rules of 117.
+/// 117 (before a follower kept to its floor, 119), 119 (before devices broke, 120, and before what a man carried slowed him, 122).
+/// 122 (before the header's rule flags were eight bytes, 123), 123 (before a gun fired the round its kit names, 124), 124 (before a mission's teams started in file, 125), 125 (before what stands on a destroyed object fell, 126), 126 (before a hunt's terrorists could start in fire teams, 127), 127 (before the footsteps could go unheard, 128), 128 (before the small rules of the AI and the voices, 129).
+/// 161 (before a man walked out of a squeeze between two walls, 163).
+/// 165 (before living men were kept clear of the walls, 166),
+/// 166 (before an input could carry the hand on a door, 167),
+/// 167 (before a blast looked for a man by the floor he stands on, 168),
+/// 168 (before the header's rule flags took a second word, 169),
+/// 169 (before the mission's plates were stood on, 174),
+/// 174 (before a plate set off what it names, 175),
+/// 175 (before the mission's placed sounds, 176),
+/// 176 (before a shut door could stand against a hand frag, 177),
+/// 177 (before motions played at the original's clock, 178),
+/// 178 (before a fall from high hurt, 179),
+/// 179 (before the last rules of the stock AI, 180),
+/// 180 (before a hand frag threw fragments, 181),
+/// 181 (before the hidden hunt starts, 182),
+/// 182 (before a round was stopped only by the rooms it flies through, 183),
+/// 183 (before the modern spread went by a man's speed, 184, and a mission's time limits were kept, 186). No file has 184 or 185,
+/// 186 (before a mission was won and lost by its conditions' results, 187),
+/// 187 (before the small sounds: a bounce by its face, a step onto water, a landing from high, 188),
+/// 188 (before only a sprint bloomed under the spread by speed, 189).
 /// No build wrote 9.
-const OLDER: [u8; 98] = [5, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, ADOORS_OPEN_FROM, GLASS_BOUNCE_FROM, THROWN_ONE_ROOM_FROM, PANE_BULLETS_FROM, PANE_BLASTS_FROM, DOOR_GLASS_FROM, EYE_ROOMS_FROM, LOCKED_DOORS_FROM, SHOT_ONE_ROOM_RESERVED, MISSION_OBJECTS_FROM, WEAPON_ZOOMS_FROM, SHOT_ONE_ROOM_FROM, ZOOM_STEPS_FROM, AUTO_DOORS_FROM, FLOOR_BOUND_FROM, HOSTAGE_LEAF_WAIT_FROM, 79, 80, 81, 82, 83, FLOOR_STAND_SAFE_FROM, HOSTAGE_FOLLOW_FROM, 86, 87, 88, 89, 91, TEAM_ZONES_FROM, NO_SURRENDER_FROM, BODY_ROOMS_FROM, CLOSED_HEAD_AIM_FROM, HUNT_ROE_FROM, HOSTAGE_ENEMY_FROM, HUNT_HOLDS_FROM, ADVANCE_RETARGET_FROM, RADIO_LINES_FROM, GRENADE_LOCATION_FROM, WALK_SWEEP_FROM, AREA_FLOORS_FROM, 104, BULLET_SIGHT_FROM];
+const OLDER: [u8; 168] = [5, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, ADOORS_OPEN_FROM, GLASS_BOUNCE_FROM, THROWN_ONE_ROOM_FROM, PANE_BULLETS_FROM, PANE_BLASTS_FROM, DOOR_GLASS_FROM, EYE_ROOMS_FROM, LOCKED_DOORS_FROM, SHOT_ONE_ROOM_RESERVED, MISSION_OBJECTS_FROM, WEAPON_ZOOMS_FROM, SHOT_ONE_ROOM_FROM, ZOOM_STEPS_FROM, AUTO_DOORS_FROM, FLOOR_BOUND_FROM, HOSTAGE_LEAF_WAIT_FROM, 79, 80, 81, 82, 83, FLOOR_STAND_SAFE_FROM, HOSTAGE_FOLLOW_FROM, 86, 87, 88, 89, 91, TEAM_ZONES_FROM, NO_SURRENDER_FROM, BODY_ROOMS_FROM, CLOSED_HEAD_AIM_FROM, HUNT_ROE_FROM, HOSTAGE_ENEMY_FROM, HUNT_HOLDS_FROM, ADVANCE_RETARGET_FROM, RADIO_LINES_FROM, GRENADE_LOCATION_FROM, WALK_SWEEP_FROM, AREA_FLOORS_FROM, 104, BULLET_SIGHT_FROM, OPEN_LEAVES_FROM, DOOR_DESTROYED_FROM, BLAST_RULES_FROM, RAINBOW_DEATHS_FROM, LINK_FLOOR_FROM, HOSTAGE_LADDERS_FROM, VEHICLES_FROM, PLAY_ON_FROM, VEHICLE_DAMAGE_FROM, CLIMB_FIRST_FROM, 117, FOLLOW_FLOOR_FROM, LOAD_PACE_FROM, WIDE_FLAGS_FROM, CHOSEN_AMMO_FROM, FILE_STARTS_FROM, OBJECTS_FALL_FROM, HUNT_TEAMS_FROM, FOOTSTEPS_UNHEARD_FROM, 129, 130, 131, HOSTAGE_BACKS_OUT_FROM, CLIMB_FRONT_FROM, 137, 138, HOSTAGE_SURRENDER_FROM, 140, 141, SHARED_TARGETS_FROM, 143, 144, ELITE_BALANCE_FROM, HELD_AUTO_FROM, SPREAD_BY_GAIT_FROM, 148, 149, 150, 151, 152, 153, 154, 155, QUIET_RIFLES_FROM, 157, 158, TERRORIST_POSTS_FROM, HOSTAGE_RETURNS_FROM, TEAM_PACE_FROM, REAL_FRAGS_FROM, SQUEEZE_OUT_FROM, VIEWER_RAY_FROM, FALLS_KEEP_STOREY_FROM, BODY_CLEARANCE_FROM, 167, 168, 169, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 186, 187, 188];
 
 /// The header's last byte, from version 27, holds the rules added after the byte before it was
 /// full, the first of them how the plan's teams run. Bit 0 is `Rules::plan_execution` (from version
@@ -374,6 +407,50 @@ pub fn live_fall_floor_room() -> bool {
     true
 }
 
+/// `Rules::falls_keep_storey` has no bit: a file of version 165 or later has it, an earlier one not
+const FALLS_KEEP_STOREY_FROM: u8 = 165;
+
+/// Whether a live game's bodies fall on the storey they stood on (`Rules::falls_keep_storey`): always, for a recording has it by
+/// its version alone
+pub fn live_falls_keep_storey() -> bool {
+    true
+}
+
+/// `Rules::men_by_floor` has no bit: a file of version 168 or later has it, an earlier one not
+const MEN_BY_FLOOR_FROM: u8 = 168;
+
+/// Whether a live game's blasts look for a man by the floor he stands on (`Rules::men_by_floor`): always, for a recording has it
+/// by its version alone
+pub fn live_men_by_floor() -> bool {
+    true
+}
+
+/// `Rules::mission_plates` has no bit: a file of version 174 or later has it, an earlier one not
+const MISSION_PLATES_FROM: u8 = 174;
+
+/// Whether a live game has the mission's plates (`Rules::mission_plates`): always, for a recording has it by its version alone
+pub fn live_mission_plates() -> bool {
+    true
+}
+
+/// `Rules::plate_sets_off` has no bit: a file of version 175 or later has it, an earlier one not
+const PLATE_SETS_OFF_FROM: u8 = 175;
+
+/// Whether a live game's plates set off what they name (`Rules::plate_sets_off`): always, for a recording has it by its
+/// version alone
+pub fn live_plate_sets_off() -> bool {
+    true
+}
+
+/// `Rules::mission_sounds` has no bit: a file of version 176 or later has it, an earlier one not
+const MISSION_SOUNDS_FROM: u8 = 176;
+
+/// Whether a live game has the mission's placed sounds (`Rules::mission_sounds`): always, for a recording has it by its
+/// version alone
+pub fn live_mission_sounds() -> bool {
+    true
+}
+
 /// `Rules::fall_pace` has no bit: a file of version 60 or later has it, an earlier one not
 const FALL_PACE_FROM: u8 = 60;
 
@@ -534,9 +611,98 @@ pub fn no_surrender_in(version: u8) -> bool {
 }
 
 /// Whether a live game keeps terrorists from giving up of their own accord (`Rules::no_surrender`):
-/// always, for a recording has it by its version alone
-pub fn live_no_surrender() -> bool {
-    true
+/// only with the rule for hostages and giving up off (`live_hostage_surrender`)
+pub fn live_no_surrender(rules_off: &[String]) -> bool {
+    !live_hostage_surrender(rules_off)
+}
+
+/// Whether a live game has a hostage with nobody left to follow going back to his own team and to cover (`Rules::hostage_returns`)
+pub fn live_hostage_returns(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && live_hostage_fright(rules_off) && !rules_off.iter().any(|r| r == "hostage_returns")
+}
+
+/// Whether a live game plays motions, and moves men by them, at the original's clock (`Rules::motion_clock`)
+pub fn live_motion_clock(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "motion_clock")
+}
+
+/// Whether a live game has a man get on and off a ladder as the original does (`Rules::ladder_motions`)
+pub fn live_ladder_motions(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "ladder_motions")
+}
+
+/// Whether a live game has a team keeping the pace of its slowest man (`Rules::team_pace`)
+pub fn live_team_pace(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "team_pace")
+}
+
+/// Whether a live game's terrorists share out the men they see as the original's do (`Rules::shared_targets`): with the
+/// area floors' rule, as its bit is in the flags
+pub fn live_shared_targets(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "shared_targets")
+}
+
+/// Whether a live game's AI holds a full auto gun down as the original's does (`Rules::held_auto`)
+pub fn live_held_auto(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "held_auto")
+}
+
+/// Whether a live game's AI fights on the move as the original's does (`Rules::fight_on_the_move`)
+pub fn live_fight_on_the_move(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "fight_on_the_move")
+}
+
+/// Whether a live game's terrorists hit each other with their bullets (`Rules::terrorist_crossfire`)
+pub fn live_terrorist_crossfire(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "terrorist_crossfire")
+}
+
+/// Whether a live game's men see nobody their own bullet would not reach (`Rules::viewer_ray`)
+pub fn live_viewer_ray(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "viewer_ray")
+}
+
+/// Whether a live game plays a terrorist team following its leader (`Rules::team_follow`)
+pub fn live_team_follow(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "team_follow")
+}
+
+/// Whether a live game plays a terrorist's post (`Rules::terrorist_posts`)
+pub fn live_terrorist_posts(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "terrorist_posts")
+}
+
+/// Whether a live game's hand frags reach as real ones do under modern handling (`Rules::real_frags`)
+pub fn live_real_frags(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "real_frags")
+}
+
+/// Whether a live game's shut doors stand against hand frags under modern handling (`Rules::frag_doors`): with the
+/// real frags only
+pub fn live_frag_doors(rules_off: &[String]) -> bool {
+    live_real_frags(rules_off) && !rules_off.iter().any(|r| r == "frag_doors")
+}
+
+/// Whether a live game's hand frags kill near and throw fragments farther under modern handling
+/// (`Rules::frag_fragments`): with the real frags only
+pub fn live_frag_fragments(rules_off: &[String]) -> bool {
+    live_real_frags(rules_off) && !rules_off.iter().any(|r| r == "frag_fragments")
+}
+
+/// Whether a live game's quiet rifle rounds hit as the loud ones under modern handling (`Rules::quiet_rifles`)
+pub fn live_quiet_rifles(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "quiet_rifles")
+}
+
+/// Whether a live game's spread goes by the way a man moves as the original's does (`Rules::spread_by_gait`)
+pub fn live_spread_by_gait(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "spread_by_gait")
+}
+
+/// Whether a live game has hostages engaged on sight and terrorists giving up as the original's do
+/// (`Rules::hostage_surrender`): with the area floors' rule, as its bit is in the flags, and the hostage rule
+pub fn live_hostage_surrender(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && live_hostage_enemy(rules_off) && !rules_off.iter().any(|r| r == "hostage_surrender")
 }
 
 /// `Rules::body_rooms` has no bit: a file of version 94 or later has it, an earlier one not
@@ -700,66 +866,380 @@ pub fn live_area_floors(rules_off: &[String]) -> bool {
 /// The first version whose header holds the rule flags (`RuleFlags`): a file before it reads as flags 0
 pub const RULE_FLAGS_FROM: u8 = 104;
 
+/// The first version whose header keeps the rule flags in eight bytes; a file from 104 to the one before has four
+pub const WIDE_FLAGS_FROM: u8 = 123;
+
+/// The first version whose header keeps a second word of eight bytes of rule flags after the first, for bits from 64 on
+pub const TWO_WORDS_FROM: u8 = 169;
+
+/// The first version whose files may hold the bit of the shut doors against hand frags (`RuleFlags::FRAG_DOORS`)
+pub const FRAG_DOORS_FROM: u8 = 177;
+
+/// The first version whose files may hold the bit of the ladder motions (`RuleFlags::LADDER_MOTIONS`)
+pub const LADDER_MOTIONS_FROM: u8 = 169;
+
+/// The first version whose files may hold the bit of the original's motion clock (`RuleFlags::MOTION_CLOCK`)
+pub const MOTION_CLOCK_FROM: u8 = 178;
+
 /// The first version whose files may hold the sight rule's bit (`RuleFlags::BULLET_SIGHT`)
 pub const BULLET_SIGHT_FROM: u8 = 105;
 
-/// The first version whose files may hold the bit of the mods' lists (`RuleFlags::SOUND_LAYERS`)
-pub const SOUND_LAYERS_FROM: u8 = 106;
+/// The first version whose files may hold the open leaves' bit (`RuleFlags::OPEN_LEAVES`)
+pub const OPEN_LEAVES_FROM: u8 = 106;
 
-/// The rules a file keeps one bit each, in one `u32` of its header (owner 2026-12-20): a later rule takes the next bit,
+/// The first version whose files may hold the door damage's bits (`RuleFlags::DOOR_DESTROYED`)
+pub const DOOR_DESTROYED_FROM: u8 = 107;
+
+/// The first version whose files may hold the blasts and throws bit (`RuleFlags::BLAST_RULES`)
+pub const BLAST_RULES_FROM: u8 = 108;
+
+/// The first version whose files may hold the bit of what breaks a vehicle (`RuleFlags::VEHICLE_DAMAGE`)
+pub const VEHICLE_DAMAGE_FROM: u8 = 115;
+
+/// The first version whose files may hold the bit of the climb before a far door (`RuleFlags::CLIMB_FIRST`)
+pub const CLIMB_FIRST_FROM: u8 = 116;
+/// The first version whose files may hold the bit of the charges set and fired as the original's (`RuleFlags::CHARGE_RULES`)
+pub const CHARGE_RULES_FROM: u8 = 117;
+/// The first version whose files may hold the bit of the followers' floors (`RuleFlags::FOLLOW_FLOOR`)
+pub const FOLLOW_FLOOR_FROM: u8 = 119;
+/// The first version whose files may hold the bit of the things that break (`RuleFlags::OBJECTS_BREAK`)
+pub const OBJECTS_BREAK_FROM: u8 = 120;
+
+/// The first version whose files may hold the bit of the load that slows (`RuleFlags::LOAD_PACE`)
+pub const LOAD_PACE_FROM: u8 = 122;
+
+/// The first version whose files may hold the bit of the kit's rounds (`RuleFlags::CHOSEN_AMMO`)
+pub const CHOSEN_AMMO_FROM: u8 = 124;
+
+/// The first version whose files may hold the bit of the start in file (`RuleFlags::FILE_STARTS`)
+pub const FILE_STARTS_FROM: u8 = 125;
+/// The first version whose files may hold the bit of the falling objects (`RuleFlags::OBJECTS_FALL`)
+pub const OBJECTS_FALL_FROM: u8 = 126;
+/// The first version whose files may hold the bit of the hunt's fire teams (`RuleFlags::HUNT_TEAMS`)
+pub const HUNT_TEAMS_FROM: u8 = 127;
+
+/// The first version whose files may hold the bit of the footsteps no terrorist hears (`RuleFlags::FOOTSTEPS_UNHEARD`)
+pub const FOOTSTEPS_UNHEARD_FROM: u8 = 128;
+
+/// The first version whose files may hold the bit of a hostage's fright at shots (`RuleFlags::HOSTAGE_FRIGHT`)
+pub const HOSTAGE_FRIGHT_FROM: u8 = 130;
+/// The first version whose files may hold the bit of a bullet's stun (`RuleFlags::BULLET_STUN`)
+pub const BULLET_STUN_FROM: u8 = 131;
+/// The first version whose files may hold the bit of a hostage that backs out of where it is stuck (`RuleFlags::HOSTAGE_BACKS_OUT`)
+pub const HOSTAGE_BACKS_OUT_FROM: u8 = 132;
+/// The first version whose files may hold the bit of a climb that walls stop from their front side (`RuleFlags::CLIMB_FRONT`)
+pub const CLIMB_FRONT_FROM: u8 = 136;
+/// The first version whose files may hold the bit of the original's rules for hostages under fire and for a terrorist giving up (`RuleFlags::HOSTAGE_SURRENDER`)
+pub const HOSTAGE_SURRENDER_FROM: u8 = 139;
+/// The first version whose files may hold the bit of a terrorist team sharing out the men it sees (`RuleFlags::SHARED_TARGETS`)
+pub const SHARED_TARGETS_FROM: u8 = 142;
+/// The first version whose files may hold the bit of a man seen by whatever part of him shows (`RuleFlags::SHOWN_PARTS`)
+pub const SHOWN_PARTS_FROM: u8 = 140;
+/// The idle life of the original's men (`Rules::idle_life`)
+pub const IDLE_LIFE_FROM: u8 = 143;
+/// The first version whose files may hold the bit and the numbers of the terrorists by difficulty (`RuleFlags::ELITE_BALANCE`)
+pub const ELITE_BALANCE_FROM: u8 = 145;
+/// The first version whose files may hold the bit of the double doors and the leaf a man holds (`RuleFlags::DOUBLE_DOORS`)
+pub const DOUBLE_DOORS_FROM: u8 = 137;
+/// The first version whose files may hold the bit of a full auto gun held down by the AI (`RuleFlags::HELD_AUTO`)
+pub const HELD_AUTO_FROM: u8 = 146;
+/// The first version whose files may hold the bit of the AI's fighting on the move (`RuleFlags::FIGHT_ON_THE_MOVE`)
+pub const FIGHT_ON_THE_MOVE_FROM: u8 = 148;
+/// The first version whose files may hold the bit of terrorists' bullets hitting terrorists (`RuleFlags::TERRORIST_CROSSFIRE`)
+pub const TERRORIST_CROSSFIRE_FROM: u8 = 155;
+/// The first version whose files may hold the bit of the quiet rifle rounds hitting as the loud ones (`RuleFlags::QUIET_RIFLES`)
+pub const QUIET_RIFLES_FROM: u8 = 156;
+/// The first version whose files may hold the bit of leaves as concealment (`RuleFlags::LEAF_CONCEALMENT`)
+pub const LEAF_CONCEALMENT_FROM: u8 = 157;
+/// The first version whose files may hold the bit of a terrorist's post (`RuleFlags::TERRORIST_POSTS`)
+pub const TERRORIST_POSTS_FROM: u8 = 159;
+/// The first version whose files may hold the bit of a terrorist team following its leader (`RuleFlags::TEAM_FOLLOW`)
+pub const TEAM_FOLLOW_FROM: u8 = 158;
+/// The first version whose files may hold the bit of the spread by the way a man moves (`RuleFlags::SPREAD_BY_GAIT`)
+pub const SPREAD_BY_GAIT_FROM: u8 = 147;
+/// The first version whose files may hold the bit of a hostage with nobody left to follow going back to his own team and to cover (`RuleFlags::HOSTAGE_RETURNS`)
+pub const HOSTAGE_RETURNS_FROM: u8 = 160;
+/// The first version whose files may hold the bit of a team keeping the pace of its slowest man (`RuleFlags::TEAM_PACE`)
+pub const TEAM_PACE_FROM: u8 = 161;
+/// The first version whose files may hold the bit of the hand frags reaching as real ones do (`RuleFlags::REAL_FRAGS`)
+pub const REAL_FRAGS_FROM: u8 = 162;
+/// The first version whose files may hold the bit of a hand frag's fragments (`RuleFlags::FRAG_FRAGMENTS`)
+pub const FRAG_FRAGMENTS_FROM: u8 = 181;
+/// The first version whose files may hold the bit of a man walking out of a squeeze (`RuleFlags::SQUEEZE_OUT`)
+pub const SQUEEZE_OUT_FROM: u8 = 163;
+/// The first version whose files may hold the bit of a man's sight stopping where his bullet stops (`RuleFlags::VIEWER_RAY`)
+pub const VIEWER_RAY_FROM: u8 = 164;
+/// The first version whose files may hold the bit of living men kept clear of the walls (`RuleFlags::BODY_CLEARANCE`)
+pub const BODY_CLEARANCE_FROM: u8 = 166;
+/// The first version whose files may hold the bit of the falls that hurt (`RuleFlags::FALLS_HURT`)
+pub const FALLS_HURT_FROM: u8 = 179;
+/// The first version whose files may hold the bit of the last rules of the stock AI (`RuleFlags::STOCK_AI_REST`)
+pub const STOCK_AI_REST_FROM: u8 = 180;
+/// The first version whose files may hold the bit of the mission's time limits (`RuleFlags::TIMED_GOALS`)
+pub const TIMED_GOALS_FROM: u8 = 186;
+/// The first version whose files may hold the bit of a mission decided by its conditions' results (`RuleFlags::MISSION_VERDICTS`)
+pub const MISSION_VERDICTS_FROM: u8 = 187;
+
+/// The first version whose files may hold the bit of the bloom of a sprint alone (`RuleFlags::BLOOM_ON_SPRINT`)
+pub const BLOOM_ON_SPRINT_FROM: u8 = 189;
+/// The first version whose files may hold the bit of the small sounds (`RuleFlags::SMALL_SOUNDS`)
+pub const SMALL_SOUNDS_FROM: u8 = 188;
+
+/// The first version whose files may hold the bit of a round stopped only by the rooms it flies through (`RuleFlags::ROUND_ROOMS`)
+pub const ROUND_ROOMS_FROM: u8 = 183;
+/// The first version whose files may hold the bit of the modern spread that goes by a man's speed (`RuleFlags::BLOOM_BY_SPEED`)
+pub const BLOOM_BY_SPEED_FROM: u8 = 184;
+
+/// The first version whose files may hold the bit of the hidden hunt starts (`RuleFlags::HUNT_HIDDEN`)
+pub const HUNT_HIDDEN_FROM: u8 = 182;
+
+/// The first version whose files may hold the bit of the small rules of the AI and the voices (`RuleFlags::STOCK_AI_LEFTOVERS`)
+pub const STOCK_AI_LEFTOVERS_FROM: u8 = 129;
+
+/// The first version whose files may hold the bit of the deaths (`RuleFlags::RAINBOW_DEATHS`)
+pub const RAINBOW_DEATHS_FROM: u8 = 109;
+
+/// The first version whose files may hold the bit of the link with no floor (`RuleFlags::LINK_FLOOR`)
+pub const LINK_FLOOR_FROM: u8 = 110;
+
+/// The first version whose files may hold the bit of the hostages' ladders (`RuleFlags::HOSTAGE_LADDERS`)
+pub const HOSTAGE_LADDERS_FROM: u8 = 112;
+
+/// The first version whose files may hold the bit of play going on after the end (`RuleFlags::PLAY_ON`)
+pub const PLAY_ON_FROM: u8 = 114;
+
+/// The first version whose files may hold the bit of the mission vehicles (`RuleFlags::VEHICLES`)
+pub const VEHICLES_FROM: u8 = 113;
+
+/// The rules a file keeps one bit each, in one `u64` of its header (owner 2026-12-20): a later rule takes the next bit,
 /// not a new version. A bit this build does not know is refused when the file is read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RuleFlags(u32);
+pub struct RuleFlags(u128);
 
 impl RuleFlags {
     /// Men's bodies block each other and a junior steps aside (`Rules::human_collision`)
-    pub const HUMAN_COLLISION: u32 = 1 << 0;
+    pub const HUMAN_COLLISION: u128 = 1 << 0;
     /// The fire mode (`Rules::fire_select`): the safety, the key's busy states, the option's start mode on
     /// every gun, the AI's presses and the kept mode of a man taken over
-    pub const FIRE_SELECTION: u32 = 1 << 1;
+    pub const FIRE_SELECTION: u128 = 1 << 1;
     /// Gun handling that holds for every man alike (`Rules::gun_handling`): a pad's aim assist is part of the recorded input
     /// and belongs to the man the player plays, an Elite man's shots obey the friendly fire setting, a gun swap starts the
     /// incoming gun's spread afresh, and the scope steps are part of the recorded input
-    pub const GUN_HANDLING: u32 = 1 << 3;
+    pub const GUN_HANDLING: u128 = 1 << 3;
     /// Every bit this build knows; the next rules take the bits after
     /// Terrorists walk at the pace of the motion they play (`Rules::terrorist_pace`)
-    pub const TERRORIST_PACE: u32 = 1 << 2;
+    pub const TERRORIST_PACE: u128 = 1 << 2;
     /// A round fired on Single opens the spread by less under modern handling (`Rules::tap_growth`)
-    pub const TAP_GROWTH: u32 = 1 << 4;
+    pub const TAP_GROWTH: u128 = 1 << 4;
     /// A bot's sight stops where a bullet does (`Rules::bullet_sight`)
-    pub const BULLET_SIGHT: u32 = 1 << 5;
+    pub const BULLET_SIGHT: u128 = 1 << 5;
+    /// An open door's leaf stops no body (`Rules::open_leaves`)
+    pub const OPEN_LEAVES: u128 = 1 << 6;
+    /// A door whose record's axis points down swings the other way (`Rules::swing_axis`)
+    pub const SWING_AXIS: u128 = 1 << 8;
+    /// The level's wall strips stop a walking man, not its rooms' faces (`Rules::wall_strips`)
+    pub const WALL_STRIPS: u128 = 1 << 9;
+    /// Everyone's eyes are at the original's heights (`Rules::eye_heights`)
+    pub const EYE_HEIGHTS: u128 = 1 << 13;
     /// How far each sound carries, and what bullets and blasts do, come from every `soundvol.txt`, `gfcm.txt` and
     /// `ecm.txt` of the search path (`Rules::sound_layers`)
-    pub const SOUND_LAYERS: u32 = 1 << 14;
-    const KNOWN: u32 = Self::HUMAN_COLLISION | Self::FIRE_SELECTION | Self::TERRORIST_PACE | Self::GUN_HANDLING | Self::TAP_GROWTH | Self::BULLET_SIGHT | Self::SOUND_LAYERS;
+    pub const SOUND_LAYERS: u128 = 1 << 14;
+    /// The aim opens wide while a scope moves, a gun is changed or reloaded (`Rules::aim_reopens`)
+    pub const AIM_REOPENS: u128 = 1 << 15;
+    /// The round that breaks a pane goes on to whoever is behind it (`Rules::shot_through_glass`)
+    pub const SHOT_THROUGH_GLASS: u128 = 1 << 16;
+    /// A door takes damage (`Rules::door_destroyed`)
+    pub const DOOR_DESTROYED: u128 = 1 << 7;
+    /// The destroyed door's pieces are counted at DETAIL LEVEL low, or high (`Rules::debris_detail`); neither: medium
+    pub const DEBRIS_LOW: u128 = 1 << 10;
+    pub const DEBRIS_HIGH: u128 = 1 << 11;
+    /// Blasts and throws as the original has them (`Rules::blast_rules`)
+    pub const BLAST_RULES: u128 = 1 << 12;
+    /// A grenade launcher fires rounds that fly and burst (`Rules::launched_rounds`)
+    pub const LAUNCHED_ROUNDS: u128 = 1 << 18;
+    /// The setting `doors_stop_blasts` (`Rules::doors_stop_blasts`)
+    pub const DOORS_STOP_BLASTS: u128 = 1 << 19;
+    /// Bit 17: the dead fall, and are taken over after, as the original's do (`Rules::rainbow_deaths`)
+    pub const RAINBOW_DEATHS: u128 = 1 << 17;
+    /// Bit 20: the use key meets a mission object by its own shape (`Rules::object_shapes`)
+    pub const OBJECT_SHAPES: u128 = 1 << 20;
+    /// Bit 21: a link to an area with no floor under the mover is not taken (`Rules::link_floor`)
+    pub const LINK_FLOOR: u128 = 1 << 21;
+    /// Bit 23: a following hostage's way goes over ladders (`Rules::hostage_ladders`)
+    pub const HOSTAGE_LADDERS: u128 = 1 << 23;
+    /// Bit 22: a mission's vehicles are in play (`Rules::vehicles`)
+    pub const VEHICLES: u128 = 1 << 22;
+    /// Bit 25: a mission vehicle can be broken (`Rules::vehicle_damage`)
+    pub const VEHICLE_DAMAGE: u128 = 1 << 25;
+    /// Bit 26: a climb goes before a door out of the original's reach (`Rules::climb_first`)
+    pub const CLIMB_FIRST: u128 = 1 << 26;
+    /// Bit 27: charges and mines are set and fired as the original's (`Rules::charge_rules`)
+    pub const CHARGE_RULES: u128 = 1 << 27;
+    /// Bit 28: devices put down break when shot or blown up (`Rules::objects_break`)
+    pub const OBJECTS_BREAK: u128 = 1 << 28;
+    /// Bit 30: the level's objects with records are in play (`Rules::map_objects`)
+    pub const MAP_OBJECTS: u128 = 1 << 30;
+    /// Bit 29: a follower keeps to the floors on its way to its man (`Rules::follow_floor`)
+    pub const FOLLOW_FLOOR: u128 = 1 << 29;
+    /// Bit 31: what a man carries slows him (`Rules::load_pace`)
+    pub const LOAD_PACE: u128 = 1 << 31;
+    /// A gun fires the round its kit names (`Rules::chosen_ammo`)
+    pub const CHOSEN_AMMO: u128 = 1 << 32;
+    /// A mission's teams start in file (`Rules::file_starts`)
+    pub const FILE_STARTS: u128 = 1 << 33;
+    /// What stands on a destroyed object comes down (`Rules::objects_fall`)
+    pub const OBJECTS_FALL: u128 = 1 << 34;
+    /// Bit 36: the terrorists do not hear footsteps (`Rules::footsteps_heard` off). Set when the rule is off, so that
+    /// every file without it, of whatever version, plays with the steps heard.
+    pub const FOOTSTEPS_UNHEARD: u128 = 1 << 36;
+    /// A hunt's terrorists start in fire teams (`Rules::hunt_teams`)
+    pub const HUNT_TEAMS: u128 = 1 << 35;
+    /// The top bit, not a rule: the man played started the mission tired (`Rules::tired`), by `STOCK_AI_LEFTOVERS`
+    pub const TIRED: u128 = 1 << 63;
+    /// Bit 37: the small rules of the AI and the voices (`Rules::stock_ai_leftovers`)
+    pub const STOCK_AI_LEFTOVERS: u128 = 1 << 37;
+    /// Bit 38: a hostage takes fright at shots (`Rules::hostage_fright`)
+    pub const HOSTAGE_FRIGHT: u128 = 1 << 38;
+    /// Bit 39: a bullet stuns, and a stunned man is held (`Rules::bullet_stun`)
+    pub const BULLET_STUN: u128 = 1 << 39;
+    /// Bit 40: a hostage stuck on the same way twice backs out of the spot (`Rules::hostage_backs_out`)
+    pub const HOSTAGE_BACKS_OUT: u128 = 1 << 40;
+    /// Bit 45: with the elite team, a man is seen by whatever part of him shows (`Rules::shown_parts`)
+    pub const SHOWN_PARTS: u128 = 1 << 45;
+    /// Bit 48: the idle life of the original's men (`Rules::idle_life`)
+    pub const IDLE_LIFE: u128 = 1 << 48;
+    /// Bit 50: the terrorists' numbers by difficulty under the elite team (`Rules::elite_balance`)
+    pub const ELITE_BALANCE: u128 = 1 << 50;
+    /// Bit 44: a wall stops a ledge climb from its front side alone (`Rules::climb_front`)
+    pub const CLIMB_FRONT: u128 = 1 << 44;
+    /// Bit 43: the original's rules for hostages under fire and for a terrorist giving up (`Rules::hostage_surrender`)
+    pub const HOSTAGE_SURRENDER: u128 = 1 << 43;
+    /// Bit 47: a terrorist team sharing out the men it sees (`Rules::shared_targets`)
+    pub const SHARED_TARGETS: u128 = 1 << 47;
+    /// Bit 41: one use works both leaves, and a man in the way holds a swinging leaf (`Rules::double_doors`)
+    pub const DOUBLE_DOORS: u128 = 1 << 41;
+    /// Bit 51: a full auto gun held down by the AI (`Rules::held_auto`)
+    pub const HELD_AUTO: u128 = 1 << 51;
+    /// Bit 53: the AI fights on the move (`Rules::fight_on_the_move`)
+    pub const FIGHT_ON_THE_MOVE: u128 = 1 << 53;
+    /// Bit 42: a man between two walls closer together than his body walks out (`Rules::squeeze_out`)
+    pub const SQUEEZE_OUT: u128 = 1 << 42;
+    /// Bit 60: terrorists' bullets hit terrorists (`Rules::terrorist_crossfire`)
+    pub const TERRORIST_CROSSFIRE: u128 = 1 << 60;
+    /// Bit 64: under modern handling a shut metal door stops a hand frag's blast and a wooden one weakens it (`Rules::frag_doors`)
+    pub const FRAG_DOORS: u128 = 1 << 64;
+    /// Bit 68: under modern handling a hand frag kills near and throws fragments farther (`Rules::frag_fragments`)
+    pub const FRAG_FRAGMENTS: u128 = 1 << 68;
+    /// Bit 58: under modern handling a hand frag reaches as a real one does (`Rules::real_frags`)
+    pub const REAL_FRAGS: u128 = 1 << 58;
+    /// Bit 61: under modern handling the quiet rifle rounds hit as the loud ones (`Rules::quiet_rifles`)
+    pub const QUIET_RIFLES: u128 = 1 << 61;
+    /// Bit 59: nobody is seen whom the viewer's own bullet would not reach (`Rules::viewer_ray`)
+    pub const VIEWER_RAY: u128 = 1 << 59;
+    /// Bit 46: the setting `leaf_concealment` (`Rules::leaf_concealment`)
+    pub const LEAF_CONCEALMENT: u128 = 1 << 46;
+    /// Bit 54: a hostage with nobody left to follow going back to his own team and to cover (`Rules::hostage_returns`)
+    pub const HOSTAGE_RETURNS: u128 = 1 << 54;
+    /// Bit 49: getting on and off a ladder as the original does (`Rules::ladder_motions`)
+    pub const LADDER_MOTIONS: u128 = 1 << 49;
+    /// Bit 65: motions at the original's clock (`Rules::motion_clock`)
+    pub const MOTION_CLOCK: u128 = 1 << 65;
+    /// Bit 57: a team keeping the pace of its slowest man (`Rules::team_pace`)
+    pub const TEAM_PACE: u128 = 1 << 57;
+    /// Bit 62: the setting `body_clearance` (`Rules::body_clearance`)
+    pub const BODY_CLEARANCE: u128 = 1 << 62;
+    /// Bit 52: the spread by the way a man moves (`Rules::spread_by_gait`)
+    pub const SPREAD_BY_GAIT: u128 = 1 << 52;
+    /// Bit 66: a fall from high takes its man into the air and hurts him as he lands (`Rules::falls_hurt`)
+    pub const FALLS_HURT: u128 = 1 << 66;
+    /// Bit 67: the last rules of the original's AI (`Rules::stock_ai_rest`)
+    pub const STOCK_AI_REST: u128 = 1 << 67;
+    /// Bit 69: a hunt's fire teams take the hidden points first (`Rules::hunt_hidden`)
+    pub const HUNT_HIDDEN: u128 = 1 << 69;
+    /// Bit 73: a mission's time limits are kept (`Rules::timed_goals`)
+    pub const TIMED_GOALS: u128 = 1 << 73;
+    /// Bit 74: a mission is won and lost by its conditions' results (`Rules::mission_verdicts`)
+    pub const MISSION_VERDICTS: u128 = 1 << 74;
+    /// Bit 76: under the spread by speed only a sprint blooms (`Rules::bloom_on_sprint`)
+    pub const BLOOM_ON_SPRINT: u128 = 1 << 76;
+    /// Bit 75: the small sounds (`Rules::small_sounds`)
+    pub const SMALL_SOUNDS: u128 = 1 << 75;
+    /// Bit 70: a round is stopped by the faces of the rooms it flies through alone (`Rules::round_rooms`)
+    pub const ROUND_ROOMS: u128 = 1 << 70;
+    /// Bit 71: the modern handling's spread goes by a man's speed (`Rules::bloom_by_speed`)
+    pub const BLOOM_BY_SPEED: u128 = 1 << 71;
+    /// Bit 24: the setting `unlimited_practice` (`Rules::play_on`)
+    pub const PLAY_ON: u128 = 1 << 24;
+    /// Bit 55: a terrorist team following its leader (`Rules::team_follow`)
+    pub const TEAM_FOLLOW: u128 = 1 << 55;
+    /// Bit 56: a terrorist's post (`Rules::terrorist_posts`)
+    pub const TERRORIST_POSTS: u128 = 1 << 56;
+    const KNOWN: u128 = Self::BLOOM_ON_SPRINT | Self::MISSION_VERDICTS | Self::SMALL_SOUNDS | Self::TIMED_GOALS | Self::FRAG_FRAGMENTS | Self::FRAG_DOORS | Self::FALLS_HURT | Self::STOCK_AI_REST | Self::HUNT_HIDDEN | Self::ROUND_ROOMS | Self::BLOOM_BY_SPEED | Self::MOTION_CLOCK | Self::BODY_CLEARANCE | Self::LADDER_MOTIONS | Self::VIEWER_RAY | Self::SQUEEZE_OUT | Self::REAL_FRAGS | Self::TERRORIST_POSTS | Self::TEAM_FOLLOW | Self::TEAM_PACE | Self::HOSTAGE_RETURNS | Self::LEAF_CONCEALMENT | Self::IDLE_LIFE | Self::FIGHT_ON_THE_MOVE | Self::TERRORIST_CROSSFIRE | Self::QUIET_RIFLES | Self::SPREAD_BY_GAIT | Self::HELD_AUTO | Self::ELITE_BALANCE | Self::DOUBLE_DOORS | Self::SHARED_TARGETS | Self::HOSTAGE_SURRENDER | Self::SHOWN_PARTS | Self::CLIMB_FRONT | Self::HOSTAGE_BACKS_OUT | Self::BULLET_STUN | Self::HOSTAGE_FRIGHT | Self::TIRED | Self::STOCK_AI_LEFTOVERS | Self::FOOTSTEPS_UNHEARD | Self::HUNT_TEAMS | Self::OBJECTS_FALL | Self::FILE_STARTS | Self::CHOSEN_AMMO | Self::LOAD_PACE | Self::MAP_OBJECTS | Self::OBJECTS_BREAK | Self::FOLLOW_FLOOR | Self::CHARGE_RULES | Self::CLIMB_FIRST | Self::VEHICLE_DAMAGE | Self::PLAY_ON | Self::VEHICLES | Self::HOSTAGE_LADDERS | Self::LINK_FLOOR | Self::OBJECT_SHAPES | Self::HUMAN_COLLISION | Self::FIRE_SELECTION | Self::TERRORIST_PACE | Self::GUN_HANDLING | Self::TAP_GROWTH | Self::BULLET_SIGHT | Self::OPEN_LEAVES | Self::SWING_AXIS | Self::WALL_STRIPS | Self::EYE_HEIGHTS | Self::SOUND_LAYERS | Self::AIM_REOPENS | Self::SHOT_THROUGH_GLASS | Self::DOOR_DESTROYED | Self::DEBRIS_LOW | Self::DEBRIS_HIGH | Self::BLAST_RULES | Self::LAUNCHED_ROUNDS | Self::DOORS_STOP_BLASTS | Self::RAINBOW_DEATHS;
+
+    /// Writes the flags to a file in the `bytes` its format has for them: sixteen (two words of eight), eight, or the
+    /// four of the oldest, which has no room for a bit above 31
+    pub(crate) fn put_word(w: &mut Writer, bits: u128, bytes: usize) {
+        assert!(bytes == 16 || bits >> (8 * bytes) == 0, "a rule bit that {bytes} bytes of flags cannot hold");
+        for k in 0..bytes / 4 {
+            w.u32((bits >> (32 * k)) as u32);
+        }
+    }
+
+    pub(crate) fn take_word(r: &mut Reader, bytes: usize) -> Result<u128> {
+        (0..bytes / 4).try_fold(0, |bits, k| Ok(bits | u128::from(r.u32()?) << (32 * k)))
+    }
+
+    /// How many bytes of flags the header of a file of `version` ends in
+    fn len_in(version: u8) -> usize {
+        match version {
+            TWO_WORDS_FROM.. => 16,
+            WIDE_FLAGS_FROM.. => 8,
+            _ => 4,
+        }
+    }
 
     /// The flags as `bits` give them; a bit this build does not know is an error
-    pub fn from_bits(bits: u32) -> Result<RuleFlags> {
+    pub fn from_bits(bits: u128) -> Result<RuleFlags> {
         ensure!(bits & !Self::KNOWN == 0, "the rule flags {bits:#x} hold a rule this build does not know (bits {:#x})", bits & !Self::KNOWN);
         Ok(RuleFlags(bits))
     }
 
-    pub fn bits(self) -> u32 {
+    pub fn bits(self) -> u128 {
         self.0
     }
 
-    pub fn has(self, bit: u32) -> bool {
+    pub fn has(self, bit: u128) -> bool {
         self.0 & bit != 0
+    }
+
+    /// The doors' bits: the rule's, and with it the DETAIL LEVEL where it is not medium
+    fn doors(on: bool, detail: u8) -> u128 {
+        match (on, detail) {
+            (false, _) => 0,
+            (true, 0) => Self::DOOR_DESTROYED | Self::DEBRIS_LOW,
+            (true, 2) => Self::DOOR_DESTROYED | Self::DEBRIS_HIGH,
+            (true, _) => Self::DOOR_DESTROYED,
+        }
+    }
+
+    /// The DETAIL LEVEL the flags count a destroyed door's pieces by
+    pub fn debris_detail(self) -> u8 {
+        if self.has(Self::DEBRIS_LOW) { 0 } else if self.has(Self::DEBRIS_HIGH) { 2 } else { 1 }
     }
 
     /// The flags of the rules a game is played by
     pub fn of(rules: &Rules) -> RuleFlags {
-        RuleFlags(if rules.human_collision { Self::HUMAN_COLLISION } else { 0 } | if rules.fire_select { Self::FIRE_SELECTION } else { 0 } | if rules.gun_handling { Self::GUN_HANDLING } else { 0 } | if rules.terrorist_pace { Self::TERRORIST_PACE } else { 0 } | if rules.tap_growth { Self::TAP_GROWTH } else { 0 } | if rules.bullet_sight { Self::BULLET_SIGHT } else { 0 } | if rules.sound_layers { Self::SOUND_LAYERS } else { 0 })
+        RuleFlags(if rules.bloom_on_sprint { Self::BLOOM_ON_SPRINT } else { 0 } | if rules.mission_verdicts { Self::MISSION_VERDICTS } else { 0 } | if rules.small_sounds { Self::SMALL_SOUNDS } else { 0 } | if rules.timed_goals { Self::TIMED_GOALS } else { 0 } | if rules.frag_fragments { Self::FRAG_FRAGMENTS } else { 0 } | if rules.frag_doors { Self::FRAG_DOORS } else { 0 } | if rules.falls_hurt { Self::FALLS_HURT } else { 0 } | if rules.stock_ai_rest { Self::STOCK_AI_REST } else { 0 } | if rules.round_rooms { Self::ROUND_ROOMS } else { 0 } | if rules.bloom_by_speed { Self::BLOOM_BY_SPEED } else { 0 } | if rules.motion_clock { Self::MOTION_CLOCK } else { 0 } | if rules.body_clearance { Self::BODY_CLEARANCE } else { 0 } | if rules.ladder_motions { Self::LADDER_MOTIONS } else { 0 } | if rules.viewer_ray { Self::VIEWER_RAY } else { 0 } | if rules.human_collision { Self::HUMAN_COLLISION } else { 0 } | if rules.fire_select { Self::FIRE_SELECTION } else { 0 } | if rules.gun_handling { Self::GUN_HANDLING } else { 0 } | if rules.terrorist_pace { Self::TERRORIST_PACE } else { 0 } | if rules.tap_growth { Self::TAP_GROWTH } else { 0 } | if rules.bullet_sight { Self::BULLET_SIGHT } else { 0 } | if rules.open_leaves { Self::OPEN_LEAVES } else { 0 } | if rules.swing_axis { Self::SWING_AXIS } else { 0 } | if rules.wall_strips { Self::WALL_STRIPS } else { 0 } | if rules.eye_heights { Self::EYE_HEIGHTS } else { 0 } | if rules.sound_layers { Self::SOUND_LAYERS } else { 0 } | if rules.aim_reopens { Self::AIM_REOPENS } else { 0 } | if rules.shot_through_glass { Self::SHOT_THROUGH_GLASS } else { 0 } | Self::doors(rules.door_destroyed, rules.debris_detail) | if rules.blast_rules { Self::BLAST_RULES } else { 0 } | if rules.launched_rounds { Self::LAUNCHED_ROUNDS } else { 0 } | if rules.doors_stop_blasts { Self::DOORS_STOP_BLASTS } else { 0 } | if rules.rainbow_deaths { Self::RAINBOW_DEATHS } else { 0 } | if rules.object_shapes { Self::OBJECT_SHAPES } else { 0 } | if rules.link_floor { Self::LINK_FLOOR } else { 0 } | if rules.hostage_ladders { Self::HOSTAGE_LADDERS } else { 0 } | if rules.play_on { Self::PLAY_ON } else { 0 } | if rules.vehicles { Self::VEHICLES } else { 0 } | if rules.vehicle_damage { Self::VEHICLE_DAMAGE } else { 0 } | if rules.climb_first { Self::CLIMB_FIRST } else { 0 } | if rules.charge_rules { Self::CHARGE_RULES } else { 0 } | if rules.follow_floor { Self::FOLLOW_FLOOR } else { 0 } | if rules.objects_break { Self::OBJECTS_BREAK } else { 0 } | if rules.map_objects { Self::MAP_OBJECTS } else { 0 } | if rules.load_pace { Self::LOAD_PACE } else { 0 } | if rules.chosen_ammo { Self::CHOSEN_AMMO } else { 0 } | if rules.file_starts { Self::FILE_STARTS } else { 0 } | if rules.objects_fall { Self::OBJECTS_FALL } else { 0 } | if rules.hunt_teams { Self::HUNT_TEAMS } else { 0 } | if rules.hunt_hidden { Self::HUNT_HIDDEN } else { 0 } | if rules.footsteps_heard { 0 } else { Self::FOOTSTEPS_UNHEARD } | if rules.stock_ai_leftovers { Self::STOCK_AI_LEFTOVERS } else { 0 } | if rules.tired { Self::TIRED } else { 0 } | if rules.hostage_fright { Self::HOSTAGE_FRIGHT } else { 0 } | if rules.bullet_stun { Self::BULLET_STUN } else { 0 } | if rules.hostage_backs_out { Self::HOSTAGE_BACKS_OUT } else { 0 } | if rules.climb_front { Self::CLIMB_FRONT } else { 0 } | if rules.shown_parts { Self::SHOWN_PARTS } else { 0 } | if rules.idle_life { Self::IDLE_LIFE } else { 0 } | if rules.hostage_surrender { Self::HOSTAGE_SURRENDER } else { 0 } | if rules.shared_targets { Self::SHARED_TARGETS } else { 0 } | if rules.double_doors { Self::DOUBLE_DOORS } else { 0 } | if rules.elite_balance.is_some() { Self::ELITE_BALANCE } else { 0 } | if rules.held_auto { Self::HELD_AUTO } else { 0 } | if rules.fight_on_the_move { Self::FIGHT_ON_THE_MOVE } else { 0 } | if rules.spread_by_gait { Self::SPREAD_BY_GAIT } else { 0 } | if rules.terrorist_crossfire { Self::TERRORIST_CROSSFIRE } else { 0 } | if rules.squeeze_out { Self::SQUEEZE_OUT } else { 0 } | if rules.real_frags { Self::REAL_FRAGS } else { 0 } | if rules.quiet_rifles { Self::QUIET_RIFLES } else { 0 } | if rules.terrorist_posts { Self::TERRORIST_POSTS } else { 0 } | if rules.team_follow { Self::TEAM_FOLLOW } else { 0 } | if rules.leaf_concealment { Self::LEAF_CONCEALMENT } else { 0 } | if rules.team_pace { Self::TEAM_PACE } else { 0 } | if rules.hostage_returns { Self::HOSTAGE_RETURNS } else { 0 })
     }
 
     /// The flags of a game whose sim is `sim`
     pub fn of_sim(sim: &crate::sim::Sim) -> RuleFlags {
-        RuleFlags(if sim.human_collision { Self::HUMAN_COLLISION } else { 0 } | if sim.fire_select { Self::FIRE_SELECTION } else { 0 } | if sim.gun_handling { Self::GUN_HANDLING } else { 0 } | if sim.terrorist_pace { Self::TERRORIST_PACE } else { 0 } | if sim.tap_growth { Self::TAP_GROWTH } else { 0 } | if sim.bullet_sight { Self::BULLET_SIGHT } else { 0 } | if sim.sound_layers() { Self::SOUND_LAYERS } else { 0 })
+        RuleFlags(if sim.bloom_on_sprint { Self::BLOOM_ON_SPRINT } else { 0 } | if sim.mission_verdicts { Self::MISSION_VERDICTS } else { 0 } | if sim.small_sounds { Self::SMALL_SOUNDS } else { 0 } | if sim.timed_goals { Self::TIMED_GOALS } else { 0 } | if sim.frag_fragments { Self::FRAG_FRAGMENTS } else { 0 } | if sim.frag_doors { Self::FRAG_DOORS } else { 0 } | if sim.falls_hurt { Self::FALLS_HURT } else { 0 } | if sim.stock_ai_rest { Self::STOCK_AI_REST } else { 0 } | if sim.round_rooms { Self::ROUND_ROOMS } else { 0 } | if sim.bloom_by_speed { Self::BLOOM_BY_SPEED } else { 0 } | if sim.motion_clock { Self::MOTION_CLOCK } else { 0 } | if sim.body_clearance { Self::BODY_CLEARANCE } else { 0 } | if sim.ladder_motions { Self::LADDER_MOTIONS } else { 0 } | if sim.viewer_ray { Self::VIEWER_RAY } else { 0 } | if sim.human_collision { Self::HUMAN_COLLISION } else { 0 } | if sim.fire_select { Self::FIRE_SELECTION } else { 0 } | if sim.gun_handling { Self::GUN_HANDLING } else { 0 } | if sim.terrorist_pace { Self::TERRORIST_PACE } else { 0 } | if sim.tap_growth { Self::TAP_GROWTH } else { 0 } | if sim.bullet_sight { Self::BULLET_SIGHT } else { 0 } | if sim.open_leaves { Self::OPEN_LEAVES } else { 0 } | if sim.swing_axis() { Self::SWING_AXIS } else { 0 } | if sim.wall_strips { Self::WALL_STRIPS } else { 0 } | if sim.eye_heights() { Self::EYE_HEIGHTS } else { 0 } | if sim.sound_layers() { Self::SOUND_LAYERS } else { 0 } | if sim.aim_reopens { Self::AIM_REOPENS } else { 0 } | if sim.shot_through_glass { Self::SHOT_THROUGH_GLASS } else { 0 } | Self::doors(sim.door_destroyed, crate::debris::COUNTS.iter().position(|&c| c == sim.debris_count).map_or(1, |k| k as u8)) | if sim.blast_rules { Self::BLAST_RULES } else { 0 } | if sim.launched_rounds && sim.blast_rules { Self::LAUNCHED_ROUNDS } else { 0 } | if sim.doors_stop_blasts { Self::DOORS_STOP_BLASTS } else { 0 } | if sim.rainbow_deaths { Self::RAINBOW_DEATHS } else { 0 } | if sim.object_shapes { Self::OBJECT_SHAPES } else { 0 } | if sim.link_floor { Self::LINK_FLOOR } else { 0 } | if sim.hostage_ladders { Self::HOSTAGE_LADDERS } else { 0 } | if sim.play_on { Self::PLAY_ON } else { 0 } | if sim.vehicle_rule { Self::VEHICLES } else { 0 } | if sim.vehicle_damage_rule { Self::VEHICLE_DAMAGE } else { 0 } | if sim.climb_first { Self::CLIMB_FIRST } else { 0 } | if sim.charge_rules { Self::CHARGE_RULES } else { 0 } | if sim.follow_floor { Self::FOLLOW_FLOOR } else { 0 } | if sim.objects_break { Self::OBJECTS_BREAK } else { 0 } | if sim.map_objects { Self::MAP_OBJECTS } else { 0 } | if sim.load_pace { Self::LOAD_PACE } else { 0 } | if sim.chosen_ammo { Self::CHOSEN_AMMO } else { 0 } | if sim.file_starts { Self::FILE_STARTS } else { 0 } | if sim.objects_fall { Self::OBJECTS_FALL } else { 0 } | if sim.hunt_teams { Self::HUNT_TEAMS } else { 0 } | if sim.hunt_hidden { Self::HUNT_HIDDEN } else { 0 } | if sim.footsteps_heard { 0 } else { Self::FOOTSTEPS_UNHEARD } | if sim.stock_ai_leftovers { Self::STOCK_AI_LEFTOVERS } else { 0 } | if sim.hostage_fright { Self::HOSTAGE_FRIGHT } else { 0 } | if sim.bullet_stun { Self::BULLET_STUN } else { 0 } | if sim.hostage_backs_out { Self::HOSTAGE_BACKS_OUT } else { 0 } | if sim.climb_front { Self::CLIMB_FRONT } else { 0 } | if sim.shown_parts { Self::SHOWN_PARTS } else { 0 } | if sim.idle_life { Self::IDLE_LIFE } else { 0 } | if sim.hostage_surrender { Self::HOSTAGE_SURRENDER } else { 0 } | if sim.shared_targets { Self::SHARED_TARGETS } else { 0 } | if sim.double_doors { Self::DOUBLE_DOORS } else { 0 } | if sim.elite_balance.is_some() { Self::ELITE_BALANCE } else { 0 } | if sim.held_auto { Self::HELD_AUTO } else { 0 } | if sim.fight_on_the_move { Self::FIGHT_ON_THE_MOVE } else { 0 } | if sim.spread_by_gait { Self::SPREAD_BY_GAIT } else { 0 } | if sim.terrorist_crossfire { Self::TERRORIST_CROSSFIRE } else { 0 } | if sim.squeeze_out { Self::SQUEEZE_OUT } else { 0 } | if sim.real_frags { Self::REAL_FRAGS } else { 0 } | if sim.quiet_rifles { Self::QUIET_RIFLES } else { 0 } | if sim.terrorist_posts { Self::TERRORIST_POSTS } else { 0 } | if sim.team_follow { Self::TEAM_FOLLOW } else { 0 } | if sim.leaf_concealment() { Self::LEAF_CONCEALMENT } else { 0 } | if sim.team_pace { Self::TEAM_PACE } else { 0 } | if sim.hostage_returns { Self::HOSTAGE_RETURNS } else { 0 })
     }
 
     /// The flags of a live game with the rules `rules_off` turned off
     pub fn live(rules_off: &[String]) -> RuleFlags {
-        RuleFlags(if live_human_collision(rules_off) { Self::HUMAN_COLLISION } else { 0 } | if live_fire_select(rules_off) { Self::FIRE_SELECTION } else { 0 } | if live_gun_handling(rules_off) { Self::GUN_HANDLING } else { 0 } | if live_terrorist_pace(rules_off) { Self::TERRORIST_PACE } else { 0 } | if live_tap_growth(rules_off) { Self::TAP_GROWTH } else { 0 } | if live_bullet_sight(rules_off) { Self::BULLET_SIGHT } else { 0 } | if live_sound_layers(rules_off) { Self::SOUND_LAYERS } else { 0 })
+        RuleFlags(if live_bloom_on_sprint(rules_off) { Self::BLOOM_ON_SPRINT } else { 0 } | if live_mission_verdicts(rules_off) { Self::MISSION_VERDICTS } else { 0 } | if live_small_sounds(rules_off) { Self::SMALL_SOUNDS } else { 0 } | if live_timed_goals(rules_off) { Self::TIMED_GOALS } else { 0 } | if live_frag_fragments(rules_off) { Self::FRAG_FRAGMENTS } else { 0 } | if live_frag_doors(rules_off) { Self::FRAG_DOORS } else { 0 } | if live_falls_hurt(rules_off) { Self::FALLS_HURT } else { 0 } | if live_stock_ai_rest(rules_off) { Self::STOCK_AI_REST } else { 0 } | if live_round_rooms(rules_off) { Self::ROUND_ROOMS } else { 0 } | if live_bloom_by_speed(rules_off) { Self::BLOOM_BY_SPEED } else { 0 } | if live_motion_clock(rules_off) { Self::MOTION_CLOCK } else { 0 } | if live_ladder_motions(rules_off) { Self::LADDER_MOTIONS } else { 0 } | if live_viewer_ray(rules_off) { Self::VIEWER_RAY } else { 0 } | if live_human_collision(rules_off) { Self::HUMAN_COLLISION } else { 0 } | if live_fire_select(rules_off) { Self::FIRE_SELECTION } else { 0 } | if live_gun_handling(rules_off) { Self::GUN_HANDLING } else { 0 } | if live_terrorist_pace(rules_off) { Self::TERRORIST_PACE } else { 0 } | if live_tap_growth(rules_off) { Self::TAP_GROWTH } else { 0 } | if live_bullet_sight(rules_off) { Self::BULLET_SIGHT } else { 0 } | if live_open_leaves(rules_off) { Self::OPEN_LEAVES } else { 0 } | if live_swing_axis(rules_off) { Self::SWING_AXIS } else { 0 } | if live_wall_strips(rules_off) { Self::WALL_STRIPS } else { 0 } | if live_eye_heights(rules_off) { Self::EYE_HEIGHTS } else { 0 } | if live_sound_layers(rules_off) { Self::SOUND_LAYERS } else { 0 } | if live_aim_reopens(rules_off) { Self::AIM_REOPENS } else { 0 } | if live_shot_through_glass(rules_off) { Self::SHOT_THROUGH_GLASS } else { 0 } | Self::doors(live_door_destroyed(rules_off), 1) | if live_blast_rules(rules_off) { Self::BLAST_RULES } else { 0 } | if live_launched_rounds(rules_off) { Self::LAUNCHED_ROUNDS } else { 0 } | if live_rainbow_deaths(rules_off) { Self::RAINBOW_DEATHS } else { 0 } | if live_object_shapes(rules_off) { Self::OBJECT_SHAPES } else { 0 } | if live_link_floor(rules_off) { Self::LINK_FLOOR } else { 0 } | if live_hostage_ladders(rules_off) { Self::HOSTAGE_LADDERS } else { 0 } | if live_vehicles(rules_off) { Self::VEHICLES } else { 0 } | if live_vehicle_damage(rules_off) { Self::VEHICLE_DAMAGE } else { 0 } | if live_climb_first(rules_off) { Self::CLIMB_FIRST } else { 0 } | if live_charge_rules(rules_off) { Self::CHARGE_RULES } else { 0 } | if live_follow_floor(rules_off) { Self::FOLLOW_FLOOR } else { 0 } | if live_objects_break(rules_off) { Self::OBJECTS_BREAK } else { 0 } | if live_map_objects(rules_off) { Self::MAP_OBJECTS } else { 0 } | if live_load_pace(rules_off) { Self::LOAD_PACE } else { 0 } | if live_chosen_ammo(rules_off) { Self::CHOSEN_AMMO } else { 0 } | if live_file_starts(rules_off) { Self::FILE_STARTS } else { 0 } | if live_objects_fall(rules_off) { Self::OBJECTS_FALL } else { 0 } | if live_stock_ai_leftovers(rules_off) { Self::STOCK_AI_LEFTOVERS } else { 0 } | if live_hostage_fright(rules_off) { Self::HOSTAGE_FRIGHT } else { 0 } | if live_bullet_stun(rules_off) { Self::BULLET_STUN } else { 0 } | if live_hostage_backs_out(rules_off) { Self::HOSTAGE_BACKS_OUT } else { 0 } | if live_climb_front(rules_off) { Self::CLIMB_FRONT } else { 0 } | if live_shown_parts(rules_off) { Self::SHOWN_PARTS } else { 0 } | if live_idle_life(rules_off) { Self::IDLE_LIFE } else { 0 } | if live_hostage_surrender(rules_off) { Self::HOSTAGE_SURRENDER } else { 0 } | if live_shared_targets(rules_off) { Self::SHARED_TARGETS } else { 0 } | if live_double_doors(rules_off) { Self::DOUBLE_DOORS } else { 0 } | if live_held_auto(rules_off) { Self::HELD_AUTO } else { 0 } | if live_fight_on_the_move(rules_off) { Self::FIGHT_ON_THE_MOVE } else { 0 } | if live_spread_by_gait(rules_off) { Self::SPREAD_BY_GAIT } else { 0 } | if live_terrorist_crossfire(rules_off) { Self::TERRORIST_CROSSFIRE } else { 0 } | if live_squeeze_out(rules_off) { Self::SQUEEZE_OUT } else { 0 } | if live_real_frags(rules_off) { Self::REAL_FRAGS } else { 0 } | if live_quiet_rifles(rules_off) { Self::QUIET_RIFLES } else { 0 } | if live_terrorist_posts(rules_off) { Self::TERRORIST_POSTS } else { 0 } | if live_team_follow(rules_off) { Self::TEAM_FOLLOW } else { 0 } | if live_hostage_returns(rules_off) { Self::HOSTAGE_RETURNS } else { 0 } | if live_team_pace(rules_off) { Self::TEAM_PACE } else { 0 })
     }
 }
 
@@ -804,9 +1284,254 @@ pub fn live_bullet_sight(rules_off: &[String]) -> bool {
     live_area_floors(rules_off)
 }
 
-/// Whether a live game takes how far each sound carries and what bullets and blasts do from every list of the search path
-/// (`Rules::sound_layers`): with the area floors' rule, as `live_bullet_sight`
+/// Whether a live game's open door leaves stop no body (`Rules::open_leaves`): with the area floors' rule
+/// (`live_area_floors`) only, as `live_bullet_sight`
+pub fn live_open_leaves(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether a live game's doors swing about the axis their record names (`Rules::swing_axis`): as `live_open_leaves`
+pub fn live_swing_axis(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether a live game's walking men are stopped by the level's wall strips (`Rules::wall_strips`): as `live_open_leaves`
+pub fn live_wall_strips(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether a live game has a man walk out of a squeeze (`Rules::squeeze_out`): where the level's wall strips are in force
+pub fn live_squeeze_out(rules_off: &[String]) -> bool {
+    live_wall_strips(rules_off) && !rules_off.iter().any(|r| r == "squeeze_out")
+}
+
+/// Whether a live game puts everyone's eyes at the original's heights (`Rules::eye_heights`): as `live_open_leaves`
+pub fn live_eye_heights(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether a live game takes how far each sound carries from every `soundvol.txt` (`Rules::sound_layers`): as `live_open_leaves`
 pub fn live_sound_layers(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether in a live game the aim opens wide while a scope moves, a gun is changed or reloaded (`Rules::aim_reopens`): as `live_open_leaves`
+pub fn live_aim_reopens(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether in a live game the round that breaks a pane goes on to whoever is behind it (`Rules::shot_through_glass`): as `live_open_leaves`
+pub fn live_shot_through_glass(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether a live game's doors take damage (`Rules::door_destroyed`): with the area floors' rule (`live_area_floors`)
+/// only, as `live_bullet_sight`
+pub fn live_door_destroyed(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether a live game's blasts and throws follow the original's (`Rules::blast_rules`): with the area floors' rule
+/// (`live_area_floors`) only, as `live_door_destroyed`
+pub fn live_blast_rules(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether a live game's grenade launchers fire rounds (`Rules::launched_rounds`): with the blasts and throws' rule only,
+/// for a round flies as a thrown grenade does
+pub fn live_launched_rounds(rules_off: &[String]) -> bool {
+    live_blast_rules(rules_off)
+}
+
+/// Whether the dead fall, and are taken over and watched after, as the original's in games made now (`Rules::rainbow_deaths`):
+/// with the area floors' rule, as `live_bullet_sight`
+pub fn live_rainbow_deaths(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether a live game has a walker keep its area under a link to an area with no floor there (`Rules::link_floor`): with
+/// the area floors' rule (`live_area_floors`) only, as `live_object_shapes`
+pub fn live_link_floor(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off)
+}
+
+/// Whether a following hostage goes over ladders in games made now (`Rules::hostage_ladders`): where the level's wall strips
+/// are in force (`live_wall_strips`) and ledges are climbed, for the hostages' way is the grid that climbs them
+pub fn live_hostage_ladders(rules_off: &[String]) -> bool {
+    live_wall_strips(rules_off) && live_ledge_climb()
+}
+
+/// Whether a live game puts a mission's vehicles into play (`Rules::vehicles`): with the area floors'
+/// rule (`live_area_floors`) only, as `live_link_floor`
+pub fn live_vehicles(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "vehicles")
+}
+
+/// Whether a vehicle of a live game can be broken (`Rules::vehicle_damage`): with the vehicles' rule only
+pub fn live_vehicle_damage(rules_off: &[String]) -> bool {
+    live_vehicles(rules_off) && !rules_off.iter().any(|r| r == "vehicle_damage")
+}
+
+/// Whether devices break when shot or blown up in games made now (`Rules::objects_break`): with the area floors'
+/// rule, as `live_bullet_sight`
+pub fn live_objects_break(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "objects_break")
+}
+
+/// Whether the level's objects with records are in play in games made now (`Rules::map_objects`): with the area floors'
+pub fn live_map_objects(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "map_objects")
+}
+
+/// Whether charges are set and fired as the original's in games made now (`Rules::charge_rules`): with the area floors'
+/// rule, as `live_bullet_sight`
+pub fn live_charge_rules(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "charge_rules")
+}
+
+/// Whether a follower keeps to the floors on its way to its man in games made now (`Rules::follow_floor`): with the area
+/// floors' rule, as `live_bullet_sight`
+pub fn live_follow_floor(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "follow_floor")
+}
+
+/// Whether games made now have the small rules of the original's AI and voices (`Rules::stock_ai_leftovers`): with the area
+/// floors' rule, as their bit is in the rule flags
+pub fn live_stock_ai_leftovers(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "stock_ai_leftovers")
+}
+
+/// Whether a hostage stuck on the same way twice backs out of the spot in games made now (`Rules::hostage_backs_out`): with the
+/// area floors' rule, which finds it stuck
+pub fn live_hostage_backs_out(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "hostage_backs_out")
+}
+
+/// Whether a wall stops a ledge climb from its front side alone in games made now (`Rules::climb_front`): with the area
+/// floors' rule, as its bit is in the flags
+pub fn live_climb_front(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "climb_front")
+}
+
+/// Whether a live game's men have the original's idle life (`Rules::idle_life`)
+pub fn live_idle_life(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "idle_life")
+}
+
+/// Whether, in games made now with the elite team, a man is seen by whatever part of him shows (`Rules::shown_parts`):
+/// with the area floors' rule, as its bit is in the rule flags
+pub fn live_shown_parts(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "shown_parts")
+}
+
+/// Whether, in games made now with the elite team and the setting `elite_balance`, the terrorists go by the difficulty's
+/// numbers (`Rules::elite_balance`): off when a test card turns it off by name
+pub fn live_elite_balance(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "elite_balance")
+}
+
+/// Whether one use works both leaves and a man holds a swinging leaf in games made now (`Rules::double_doors`)
+pub fn live_double_doors(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "double_doors")
+}
+
+/// Whether a fall from high hurts in games made now (`Rules::falls_hurt`): with the area floors' rule, as its bit is in
+/// the rule flags
+pub fn live_falls_hurt(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "falls_hurt")
+}
+
+/// Whether games made now have the last rules of the original's AI (`Rules::stock_ai_rest`): with the area floors' rule,
+/// as their bit is in the rule flags
+pub fn live_stock_ai_rest(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "stock_ai_rest")
+}
+
+/// Whether games made now stop a round, and the look that goes by it, at the faces of the rooms it flies through alone
+/// (`Rules::round_rooms`): with the area floors' rule, as their bit is in the rule flags
+pub fn live_round_rooms(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "round_rooms")
+}
+
+/// Whether games made now decide a mission by its conditions' results (`Rules::mission_verdicts`): with the area floors'
+/// rule, as their bit is in the rule flags
+pub fn live_mission_verdicts(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "mission_verdicts")
+}
+
+/// Whether games made now have only a sprint bloom (`Rules::bloom_on_sprint`): with the spread by speed, unless ruled out
+pub fn live_bloom_on_sprint(rules_off: &[String]) -> bool {
+    live_bloom_by_speed(rules_off) && !rules_off.iter().any(|r| r == "bloom_on_sprint")
+}
+
+/// Whether games made now make the small sounds (`Rules::small_sounds`)
+pub fn live_small_sounds(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "small_sounds")
+}
+
+/// Whether games made now keep a mission's time limits (`Rules::timed_goals`)
+pub fn live_timed_goals(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "timed_goals")
+}
+
+/// Whether games made now have the modern handling's spread go by a man's speed (`Rules::bloom_by_speed`): with the area
+/// floors' rule, as their bit is in the rule flags
+pub fn live_bloom_by_speed(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "bloom_by_speed")
+}
+
+/// Whether a bullet stuns in games made now (`Rules::bullet_stun`): with the area floors' rule, as its bit is in the
+/// rule flags, and with the stun's reaction, which it works through
+pub fn live_bullet_stun(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && live_stun_reaction() && !rules_off.iter().any(|r| r == "bullet_stun")
+}
+
+/// Whether a hostage takes fright at shots in games made now (`Rules::hostage_fright`): with the area floors' rule, as its
+/// bit is in the rule flags
+pub fn live_hostage_fright(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "hostage_fright")
+}
+
+/// Whether what stands on a destroyed object comes down in games made now (`Rules::objects_fall`): with the area floors'
+pub fn live_objects_fall(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "objects_fall")
+}
+
+/// Whether games made now may start a hunt's terrorists in fire teams (`Rules::hunt_teams`), when the player has the
+/// setting on: with the area floors' rule, as `live_bullet_sight`
+pub fn live_hunt_teams(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "hunt_teams")
+}
+
+/// Whether games made now take the hidden points first for a hunt's fire teams (`Rules::hunt_hidden`)
+pub fn live_hunt_hidden(rules_off: &[String]) -> bool {
+    !rules_off.iter().any(|r| r == "hunt_hidden")
+}
+
+/// Whether a mission's teams start in file in games made now (`Rules::file_starts`)
+pub fn live_file_starts(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "file_starts")
+}
+
+/// Whether a gun fires the round its kit names in games made now (`Rules::chosen_ammo`)
+pub fn live_chosen_ammo(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "chosen_ammo")
+}
+
+/// Whether what a man carries slows him in games made now (`Rules::load_pace`)
+pub fn live_load_pace(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "load_pace")
+}
+
+/// Whether the use key climbs before it works a far door in games made now (`Rules::climb_first`): with the area floors'
+/// rule, as `live_bullet_sight`
+pub fn live_climb_first(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "climb_first")
+}
+
+/// Whether the use key meets a mission object by its own shape in games made now (`Rules::object_shapes`): with the area
+/// floors' rule, as `live_bullet_sight`
+pub fn live_object_shapes(rules_off: &[String]) -> bool {
     live_area_floors(rules_off)
 }
 
@@ -1004,8 +1729,10 @@ pub const HUNT_DEFAULT_BEFORE_V12: u32 = 20;
 pub struct Header {
     /// The build that recorded it, which may not play it back the same if it differs
     pub build: String,
-    /// The level's MAP file, or "demo" for the built-in box room
+    /// The level's MAP file, or "demo" for the built-in box room; empty for a later game's level (`later`)
     pub map: String,
+    /// A later game's level, named by its game and the map's path under that install. From version 121.
+    pub later: Option<LevelSource>,
     /// The `--npcs` cap, or `u32::MAX` for none
     pub npcs: u32,
     /// Set for version 5 files, whose cap counted the player's own spawn point. Never written.
@@ -1343,6 +2070,17 @@ pub struct Rules {
     /// them, as the original's are. Not in the header: on for a file of version 59 or later, off on
     /// an earlier one; a live game always has it.
     pub fall_floor_room: bool,
+    /// A body's fall is fitted to the storey it stood on (`Sim::falls_keep_storey`): by the file's version alone, from 165 on
+    pub falls_keep_storey: bool,
+    /// A blast and a flash look for a man in the room whose floor he stands on (`Sim::men_by_floor`): by the file's version alone,
+    /// from 168 on
+    pub men_by_floor: bool,
+    /// The mission file's plates are stood on and speak (`Sim::mission_plates`): by the file's version alone, from 174 on
+    pub mission_plates: bool,
+    /// A plate also sets off what it names (`Sim::plate_sets_off`): by the file's version alone, from 175 on
+    pub plate_sets_off: bool,
+    /// The mission's placed sounds play (`Sim::mission_sounds`): by the file's version alone, from 176 on
+    pub mission_sounds: bool,
     /// A motion plays at the original's rate, one frame to each 0.03 s of game time, and a death
     /// fall with it (`Sim::fall_clock`); before, at 30 frames a second, a tenth slow. A file of
     /// version 60 or later has it.
@@ -1503,10 +2241,200 @@ pub struct Rules {
     /// not only those of the rooms about it (`Sim::bullet_sight`). Bit 5 of the rule flags: off before version 105 and
     /// where the bit is clear.
     pub bullet_sight: bool,
+    /// A swinging door's leaf stops bodies only for the first part of its swing, and a sliding one until it is all the way
+    /// open (`Sim::open_leaves`), and a terrorist does not try to open a part of the level that moves by itself. Bit 6 of the
+    /// rule flags: off before version 106 and where the bit is clear.
+    pub open_leaves: bool,
+    /// A swinging door turns about the axis its record names: the other way where that points down (`Sim::set_swing_axis`).
+    /// Bit 8 of the rule flags: off before version 106 and where the bit is clear.
+    pub swing_axis: bool,
+    /// A man on his feet is stopped by the wall strips of the level's `.sht`, each only from the side it faces, and not by its
+    /// rooms' faces; a hostage held up by people walks on through them; a kneeling hostage sees who comes for it, and further than a standing one; a following hostage climbs the ledges on its way; an automatic door stays open while anyone is on any of its plates; and a glass door's pane is in its leaf (`Sim::wall_strips`). Bit 9 of the rule flags: off before version 106 and where the bit is clear.
+    pub wall_strips: bool,
+    /// Everyone's eyes are at the original's heights over their feet, standing, crouched and crouched on the move, and rise
+    /// and sink between them (`collision::Params::step_eye`). Bit 13 of the rule flags: off before version 106 and where the
+    /// bit is clear.
+    pub eye_heights: bool,
     /// How far each sound carries, and what bullets and blasts do, come from every `soundvol.txt`, `gfcm.txt` and `ecm.txt`
     /// of the search path, a mod's lines over the game's (`Sim::set_sound_layers`), not from the first file alone. Bit 14
     /// of the rule flags: off before version 106 and where the bit is clear.
     pub sound_layers: bool,
+    /// While his scope moves, he changes his gun or reloads, a man's spread stays open at its widest, and closes only
+    /// from then on (`Sim::aim_reopens`). Bit 15 of the rule flags: off before version 106 and where `area_floors` is.
+    pub aim_reopens: bool,
+    /// The round that breaks a pane of glass goes on with its energy and strikes whoever is behind it
+    /// (`Sim::shot_through_glass`). Bit 16 of the rule flags: off before version 106 and where `area_floors` is.
+    pub shot_through_glass: bool,
+    /// A door takes damage as its record says: kicked open or destroyed (`Sim::door_destroyed`). Bit 7 of the rule
+    /// flags: off before version 107 and where the bit is clear.
+    pub door_destroyed: bool,
+    /// The DETAIL LEVEL (0 low, 1 medium, 2 high) the pieces of a destroyed door are counted by (`Sim::debris_count`).
+    /// Bits 10 and 11 of the rule flags, none for medium; it matters only with `door_destroyed`.
+    pub debris_detail: u8,
+    /// A blast is stopped by what stops it in the original, its men are sampled and reached as there, and a grenade
+    /// is thrown, flies and bounces as there (`Sim::blast_rules`). Bit 12 of the rule flags: off before version 108.
+    pub blast_rules: bool,
+    /// A grenade launcher fires a round that flies as a grenade does and goes off where it strikes
+    /// (`Sim::launched_rounds`). Bit 18 of the rule flags: off before version 108, when no one carried such a gun.
+    pub launched_rounds: bool,
+    /// The setting `doors_stop_blasts`: a shut door that still stands keeps blasts and flashes from the men behind it
+    /// (`Sim::doors_stop_blasts`). Bit 19 of the rule flags: off before version 108.
+    pub doors_stop_blasts: bool,
+    /// A man shot dead falls by his posture, his side and whether he ran, a fall that does not fit on a stair gives way to a
+    /// second one, one on a ladder drops off it, no one dead falls as the wounded do, and the player takes over the next man,
+    /// or watches him, by the original's times and order (`Sim::rainbow_deaths`). Bit 17 of the rule flags: off before
+    /// version 109 and where the bit is clear.
+    pub rainbow_deaths: bool,
+    /// The use key meets a mission object by its own shape (`Sim::object_shapes`), not by a clear line to its origin. Bit 20
+    /// of the rule flags: off before version 109 and where the bit is clear.
+    pub object_shapes: bool,
+    /// A crossed link whose other area has no floor under a walking terrorist or hostage leaves it in its own
+    /// (`Sim::link_floor`). Bit 21 of the rule flags: off before version 110 and where `area_floors` is.
+    pub link_floor: bool,
+    /// A following hostage's way goes over the level's ladders as a team man's does, and she climbs them as he does
+    /// (`Sim::hostage_ladders`). Bit 23 of the rule flags: off before version 112 and where `wall_strips` is.
+    pub hostage_ladders: bool,
+    /// The setting `leaf_concealment`: bullets go by leaf cards and sight by their gaps (`Sim::set_leaf_concealment`). Bit
+    /// 46 of the rule flags, from version 157.
+    pub leaf_concealment: bool,
+    /// The setting `body_clearance`: a hit past a wall from its man's body does not count, and men stand clear
+    /// par+: body_clearance
+    pub body_clearance: bool,
+    /// The setting `unlimited_practice`: play goes on after the mission is won or lost (`Sim::play_on`). Bit 24 of the rule
+    /// flags: off before version 114.
+    pub play_on: bool,
+    /// Whether a mission's vehicles are put into play (`Sim::vehicle_rule`). Bit 22 of the rule flags: off before
+    /// version 113.
+    pub vehicles: bool,
+    /// What breaks a mission vehicle: its engines and wheels, blasts, and the leader who gets out. Bit 25 of the rule
+    /// flags: off before version 115.
+    pub vehicle_damage: bool,
+    /// Whether the use key takes the ladder wall or ledge in front before a door past the original's reach
+    /// (`Sim::climb_first`). Bit 26 of the rule flags: off before version 116.
+    pub climb_first: bool,
+    /// Charges and mines are set and fired, and the use key picks what it works, as the original does (`Sim::charge_rules`). Bit 27 of the rule
+    /// flags: off before version 117.
+    pub charge_rules: bool,
+    /// A following hostage goes for where its man last stood while he is on a ladder, and walking straight to him never
+    /// steps off a floor on to one further down (`Sim::follow_floor`). Bit 29 of the rule flags: off before version 119.
+    pub follow_floor: bool,
+    /// Devices put down break when shot or blown up (`Sim::objects_break`). Bit 28 of the rule flags: off before
+    /// version 120.
+    pub objects_break: bool,
+    /// The level's objects with records stand, stop men and rays and break (`Sim::map_objects`). Bit 30 of the rule
+    /// flags: off before version 120.
+    pub map_objects: bool,
+    /// What a man carries slows him and a blast's lowest stun goes by the way he faces (`Sim::load_pace`). Bit 31 of
+    /// the rule flags: off before version 122.
+    pub load_pace: bool,
+    /// A gun fires the round its kit names (`Sim::chosen_ammo`). Bit 32 of the rule flags: off before version 124.
+    pub chosen_ammo: bool,
+    /// A mission's teams start in file (`Sim::file_starts`). Bit 33 of the rule flags: off before version 125.
+    pub file_starts: bool,
+    /// Objects and put-down devices on a destroyed one come down (`Sim::objects_fall`). Bit 34 of the rule flags: off
+    /// before version 126.
+    pub objects_fall: bool,
+    /// The setting `footsteps_heard`: the terrorists hear the operatives' footsteps (`Sim::footsteps_heard`). Bit 36 of
+    /// the rule flags, set when it is off: on before version 128.
+    pub footsteps_heard: bool,
+    /// A hunt's terrorists start in fire teams, off the insertion zones (`sim::hunt_spawn`), in place of the game's
+    /// draw. Bit 35 of the rule flags: off before version 127.
+    pub hunt_teams: bool,
+    /// With `hunt_teams`, the fire teams take the points nobody sees first, the zones' and the team's places, and give
+    /// up sight and distance only for the men who do not fit. Bit 69 of the rule flags: off before version 182.
+    pub hunt_hidden: bool,
+    /// Reloads and falling bodies are heard, and cries, voices and tiredness are the original's
+    /// (`Sim::stock_ai_leftovers`). Bit 37 of the rule flags: off before version 129.
+    pub stock_ai_leftovers: bool,
+    /// A hostage takes fright at shots as the original's does: its near misses, fear, scream, startle and panic
+    /// (`Sim::hostage_fright`). Bit 38 of the rule flags: off before version 130.
+    pub hostage_fright: bool,
+    /// A bullet stuns as the original's does, with or without armor, and a stunned or dazed man cannot shoot, throw,
+    /// reload, change gun, work a door or device or climb (`Sim::bullet_stun`). Bit 39 of the rule flags: off before
+    /// version 131.
+    pub bullet_stun: bool,
+    /// A following hostage that is given the way it was stuck on the time before backs out to a clear spot near it and
+    /// goes on from there, where it stood for good (`Sim::hostage_backs_out`). Bit 40 of the rule flags: off before version 132.
+    pub hostage_backs_out: bool,
+    /// A wall stops the carried move of a ledge climb from its front side alone, on the level's wall strips where it has
+    /// them (`Sim::climb_front`); before, from either side, on its faces. Bit 44 of the rule flags: off before version 136.
+    pub climb_front: bool,
+    /// A hostage who counts as an enemy is a sighting like an operative and is engaged on sight, and a terrorist gives up of
+    /// his own accord again, by nothing left to use or by fear. Bit 43 of the rule flags: off before version 139.
+    pub hostage_surrender: bool,
+    /// Whom a terrorist fights and whom his gun is on are two choices, his team shares out the men it sees, and a threat
+    /// slot refreshed is rewritten whole. Bit 47 of the rule flags: off before version 142.
+    pub shared_targets: bool,
+    /// A team keeping the pace of its slowest man (`Sim::team_pace`)
+    pub team_pace: bool,
+    /// Getting on and off a ladder as the original does (`Sim::ladder_motions`)
+    pub ladder_motions: bool,
+    /// Motions at the original's clock (`Sim::motion_clock`)
+    pub motion_clock: bool,
+    /// A hostage with nobody left to follow going back to his own team and to cover (`Sim::hostage_returns`)
+    pub hostage_returns: bool,
+    /// A man between two walls closer together than his body walks out along them (`Sim::squeeze_out`)
+    pub squeeze_out: bool,
+    /// The idle life of the original's men: fidgets, the cigarette, the flask and talk
+    pub idle_life: bool,
+    /// With the elite team, Rainbow and terrorists alike see a man by whatever part of him shows, the top of his head
+    /// included (`Sim::shown_parts`). Bit 45 of the rule flags: off before version 140.
+    pub shown_parts: bool,
+    /// The terrorists' numbers for the difficulty played (`Sim::elite_balance`), the setting `elite_balance` under the elite
+    /// team: none when off. Bit 50 of the rule flags, the numbers after them in the header: off before version 145.
+    /// par+: elite_balance
+    pub elite_balance: Option<crate::sim::brain::balance::Balance>,
+    /// One use works every linked leaf, a pressed leaf is busy a while, and a man ahead of a swinging leaf holds it
+    /// (`Sim::double_doors`). Bit 41 of the rule flags: off before version 137.
+    pub double_doors: bool,
+    pub held_auto: bool,
+    /// The original's AI fights on the move: by its team's mode at the sight of an enemy, walking at him and firing as it
+    /// walks, keeping a glimpsed man, and going on through a wound that does not stun
+    pub fight_on_the_move: bool,
+    pub spread_by_gait: bool,
+    /// A terrorist's bullet hits another terrorist as anyone else (`Sim::terrorist_crossfire`)
+    pub terrorist_crossfire: bool,
+    /// Nobody is seen whom the viewer's own bullet would not reach (`Sim::viewer_ray`)
+    pub viewer_ray: bool,
+    /// Under modern handling the quiet rifle rounds hit as the loud ones (`Sim::quiet_rifles`)
+    pub quiet_rifles: bool,
+    /// Under modern handling a hand frag reaches as a real one does (`Sim::real_frags`)
+    pub real_frags: bool,
+    /// Under modern handling shut doors stand against hand frags by what they are made of (`Sim::frag_doors`)
+    pub frag_doors: bool,
+    /// Under modern handling a hand frag kills near and throws fragments farther (`Sim::frag_fragments`)
+    pub frag_fragments: bool,
+    /// A terrorist's post is held as the game has it: the leader hands its spots and looks to his team (`Sim::terrorist_posts`)
+    pub terrorist_posts: bool,
+    /// A terrorist team's leader alone has its plan, and each later man walks behind the man in front (`Sim::team_follow`)
+    pub team_follow: bool,
+    /// A drop of over 175 is a fall: in the air nothing steers him, and the landing hurts and kills, for every man
+    /// alike (`Sim::falls_hurt`). Bit 66 of the rule flags: off before version 179.
+    pub falls_hurt: bool,
+    /// The last rules of the original's AI: who yields at a post, the walk to cover after a near miss, the noise of a
+    /// man's gear, who followers behind a captive follow. Bit 67 of the rule flags: off before version 180.
+    pub stock_ai_rest: bool,
+    /// A round is stopped by the faces of the rooms it flies through by their doorways, and by no others; a man's look goes by it.
+    /// Bit 70 of the rule flags: off before version 183.
+    pub round_rooms: bool,
+    /// A timed condition of the mission still not met when its time is over loses it (`Sim::timed_goals`). Bit 73 of the
+    /// rule flags: off before version 186.
+    pub timed_goals: bool,
+    /// A mission is won when a `SUCCESS` condition is met or every `PARTIAL_SUCCESS` one is; a failing link only marks;
+    /// a hostage's look counts as being seen, and only an operative's kills are the team's (`Sim::mission_verdicts`).
+    /// Bit 74 of the rule flags: off before version 187.
+    pub mission_verdicts: bool,
+    /// A grenade bounces by the material of the face it strikes, water and the landing of a fall
+    /// sound (`Sim::small_sounds`). Bit 75 of the rule flags: off before version 188.
+    pub small_sounds: bool,
+    /// Under the spread by speed only a sprint blooms (`Sim::bloom_on_sprint`). Bit 76 of the rule flags: off before
+    /// version 189.
+    pub bloom_on_sprint: bool,
+    /// Under the modern handling, a gun's spread goes by how fast a man goes over the ground and moves smoothly to it.
+    /// Bit 71 of the rule flags: off before version 184.
+    pub bloom_by_speed: bool,
+    /// The man played starts the mission tired, as his campaign's roster has him
+    pub tired: bool,
     /// Automatic doors (`flag & 0x4`) are driven by MAP touchplates, keep "NONE" sounds silent,
     /// and refuse manual use, lockpick, breach and latch shots. Off before version 76.
     pub auto_doors: bool,
@@ -1515,7 +2443,7 @@ pub struct Rules {
 impl Default for Rules {
     /// As the settings start: every addition off, friendly fire on as in the original
     fn default() -> Rules {
-        Rules { climb: false, effective_flashes: false, lean_move: false, smoke_cloud: false, corpse_settle: false, friendly_fire: true, room_entry: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, player_bodies: false, ladder_run: false, start_modes: crate::sim::arms::StartModes::default(), free_doors: false, thrown_collision: false, rainbow_ai_elite: false, original_brain: false, analog_walk: false, smart_aim: false, terrorist_doors: false, fear_and_stealth: false, team_search: false, ladder_walls: false, plan_execution: false, aim_at_seen_part: false, difficulty_skills: false, armour_damage: false, heard_look: false, spaced_starts: false, scaled_starts: false, steady_follow: false, smooth_turns: false, insertion_facing: false, zone_box: false, rooms_fully_seen: false, walk_by_route: false, search_mend: false, ordered_search: false, safe_put_back: false, terrorist_barks: false, original_hearing: false, heard_reaction: false, original_terrorists: false, fear_reactions: false, hear_through_walls: false, walk_to_any_sound: false, room_centre_patrol: false, bored_body_notice: false, panic_to_cover: false, generated_cover: false, operative_sight: false, room_starts: false, node_height_starts: false, contact_return_fire: false, original_slopes: false, stair_floor_fix: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, gun_handling: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, fire_select: false, start_global: crate::sim::arms::StartPref::Inherit, hostage_flash: false, ledge_measure: false }
+        Rules { climb: false, falls_hurt: false, stock_ai_rest: false, round_rooms: false, timed_goals: false, mission_verdicts: false, small_sounds: false, bloom_by_speed: false, bloom_on_sprint: false, body_clearance: false, motion_clock: false, ladder_motions: false, men_by_floor: false, viewer_ray: false, effective_flashes: false, lean_move: false, smoke_cloud: false, corpse_settle: false, friendly_fire: true, room_entry: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, player_bodies: false, ladder_run: false, start_modes: crate::sim::arms::StartModes::default(), free_doors: false, thrown_collision: false, rainbow_ai_elite: false, original_brain: false, analog_walk: false, smart_aim: false, terrorist_doors: false, fear_and_stealth: false, team_search: false, ladder_walls: false, plan_execution: false, aim_at_seen_part: false, difficulty_skills: false, armour_damage: false, heard_look: false, spaced_starts: false, scaled_starts: false, steady_follow: false, smooth_turns: false, insertion_facing: false, zone_box: false, rooms_fully_seen: false, walk_by_route: false, search_mend: false, ordered_search: false, safe_put_back: false, terrorist_barks: false, original_hearing: false, heard_reaction: false, original_terrorists: false, fear_reactions: false, hear_through_walls: false, walk_to_any_sound: false, room_centre_patrol: false, bored_body_notice: false, panic_to_cover: false, generated_cover: false, operative_sight: false, room_starts: false, node_height_starts: false, contact_return_fire: false, original_slopes: false, stair_floor_fix: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, squeeze_out: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, gun_handling: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, launched_rounds: false, doors_stop_blasts: false, debris_detail: 1, rainbow_deaths: false, object_shapes: false, fire_select: false, start_global: crate::sim::arms::StartPref::Inherit, hostage_flash: false, ledge_measure: false, link_floor: false, hostage_ladders: false, play_on: false, vehicles: false, vehicle_damage: false, climb_first: false, leaf_concealment: false, charge_rules: false, follow_floor: false, objects_break: false, map_objects: false, load_pace: false, chosen_ammo: false, file_starts: false, objects_fall: false, footsteps_heard: true, hunt_teams: false, hunt_hidden: false, stock_ai_leftovers: false, tired: false, hostage_fright: false, bullet_stun: false, hostage_backs_out: false, climb_front: false, shown_parts: false, elite_balance: None, hostage_surrender: false, shared_targets: false, double_doors: false, held_auto: false, fight_on_the_move: false, spread_by_gait: false, terrorist_crossfire: false, quiet_rifles: false, real_frags: false, frag_doors: false, frag_fragments: false, team_follow: false, terrorist_posts: false, idle_life: false, team_pace: false, hostage_returns: false }
     }
 }
 
@@ -1540,6 +2468,25 @@ pub struct LiveSettings {
     pub effective_flashes: bool,
     pub start_modes: crate::sim::arms::StartModes,
     pub start_global: crate::sim::arms::StartPref,
+    /// The setting `detail_level`
+    pub detail_level: u8,
+    /// The setting `doors_stop_blasts`
+    pub doors_stop_blasts: bool,
+    /// The setting `fluid_doors`
+    /// par+: fluid_doors
+    pub fluid_doors: bool,
+    /// The setting `leaf_concealment`
+    /// par+: leaf_concealment
+    pub leaf_concealment: bool,
+    /// The setting `body_clearance`
+    /// par+: body_clearance
+    pub body_clearance: bool,
+    /// The setting `unlimited_practice`
+    pub unlimited_practice: bool,
+    /// The setting `footsteps_heard`
+    pub footsteps_heard: bool,
+    /// The setting `hunt_teams`
+    pub hunt_teams: bool,
 }
 
 impl Default for LiveSettings {
@@ -1549,6 +2496,14 @@ impl Default for LiveSettings {
             lean_move: false, smoke_cloud: false, friendly_fire: true, room_entry: false, death_fall_speed: 1.0, modern_handling: false, analog_walk: false,
             hear_through_walls: false, walk_to_any_sound: false, room_centre_patrol: false, panic_to_cover: false, hostage_flash: false, effective_flashes: false,
             start_modes: crate::sim::arms::StartModes::default(), start_global: crate::sim::arms::StartPref::Inherit,
+            detail_level: 1,
+            doors_stop_blasts: false,
+            fluid_doors: false,
+            leaf_concealment: false,
+            body_clearance: false,
+            unlimited_practice: false,
+            footsteps_heard: false,
+            hunt_teams: false,
         }
     }
 }
@@ -1560,6 +2515,7 @@ impl Rules {
     /// game's every frame and `rrlab campaign` both take them from here.
     pub fn live(s: &LiveSettings, elite_team: bool, rules_off: &[String]) -> Rules {
         Rules {
+            tired: false,
             // Our old climb is no more: the ledge climb is on in every game
             climb: false,
             ledge_climb: live_ledge_climb(),
@@ -1637,8 +2593,82 @@ impl Rules {
             terrorist_pace: live_terrorist_pace(rules_off),
             tap_growth: live_tap_growth(rules_off),
             bullet_sight: live_bullet_sight(rules_off),
+            open_leaves: live_open_leaves(rules_off),
+            swing_axis: live_swing_axis(rules_off),
+            wall_strips: live_wall_strips(rules_off),
+            eye_heights: live_eye_heights(rules_off),
             sound_layers: live_sound_layers(rules_off),
+            aim_reopens: live_aim_reopens(rules_off),
+            shot_through_glass: live_shot_through_glass(rules_off),
+            door_destroyed: live_door_destroyed(rules_off),
+            debris_detail: s.detail_level,
+            blast_rules: live_blast_rules(rules_off),
+            launched_rounds: live_launched_rounds(rules_off),
+            doors_stop_blasts: s.doors_stop_blasts && live_blast_rules(rules_off),
+            rainbow_deaths: live_rainbow_deaths(rules_off),
+            object_shapes: live_object_shapes(rules_off),
+            hostage_ladders: live_hostage_ladders(rules_off),
+            play_on: s.unlimited_practice,
+            leaf_concealment: s.leaf_concealment,
+            body_clearance: s.body_clearance,
+            link_floor: live_link_floor(rules_off),
+            vehicles: live_vehicles(rules_off),
+            vehicle_damage: live_vehicle_damage(rules_off),
+            climb_first: live_climb_first(rules_off),
+            charge_rules: live_charge_rules(rules_off),
+            follow_floor: live_follow_floor(rules_off),
+            objects_break: live_objects_break(rules_off),
+            map_objects: live_map_objects(rules_off),
+            load_pace: live_load_pace(rules_off),
+            chosen_ammo: live_chosen_ammo(rules_off),
+            file_starts: live_file_starts(rules_off),
+            objects_fall: live_objects_fall(rules_off),
+            stock_ai_leftovers: live_stock_ai_leftovers(rules_off),
+            hostage_fright: live_hostage_fright(rules_off),
+            bullet_stun: live_bullet_stun(rules_off),
+            hostage_backs_out: live_hostage_backs_out(rules_off),
+            climb_front: live_climb_front(rules_off),
+            hostage_surrender: live_hostage_surrender(rules_off),
+            shared_targets: live_shared_targets(rules_off),
+            team_pace: live_team_pace(rules_off),
+            ladder_motions: live_ladder_motions(rules_off),
+            motion_clock: live_motion_clock(rules_off),
+            hostage_returns: live_hostage_returns(rules_off),
+            squeeze_out: live_squeeze_out(rules_off),
+            idle_life: live_idle_life(rules_off),
+            shown_parts: elite_team && live_shown_parts(rules_off),
+            // Set for a game by `with_elite_balance`, which has the difficulty
+            elite_balance: None,
+            double_doors: live_double_doors(rules_off),
+            held_auto: live_held_auto(rules_off),
+            fight_on_the_move: live_fight_on_the_move(rules_off),
+            spread_by_gait: live_spread_by_gait(rules_off),
+            terrorist_crossfire: live_terrorist_crossfire(rules_off),
+            viewer_ray: live_viewer_ray(rules_off),
+            quiet_rifles: live_quiet_rifles(rules_off),
+            real_frags: live_real_frags(rules_off),
+            frag_doors: live_frag_doors(rules_off),
+            frag_fragments: live_frag_fragments(rules_off),
+            terrorist_posts: live_terrorist_posts(rules_off),
+            team_follow: live_team_follow(rules_off),
+            falls_hurt: live_falls_hurt(rules_off),
+            stock_ai_rest: live_stock_ai_rest(rules_off),
+            round_rooms: live_round_rooms(rules_off),
+            timed_goals: live_timed_goals(rules_off),
+            mission_verdicts: live_mission_verdicts(rules_off),
+            small_sounds: live_small_sounds(rules_off),
+            bloom_on_sprint: live_bloom_on_sprint(rules_off),
+            bloom_by_speed: live_bloom_by_speed(rules_off),
+            // A file without the area floors' rule has no flags to hold the setting
+            footsteps_heard: s.footsteps_heard || !live_area_floors(rules_off),
+            hunt_teams: s.hunt_teams && live_hunt_teams(rules_off),
+            hunt_hidden: s.hunt_teams && live_hunt_teams(rules_off) && live_hunt_hidden(rules_off),
             fall_floor_room: live_fall_floor_room(),
+            falls_keep_storey: live_falls_keep_storey(),
+            men_by_floor: live_men_by_floor(),
+            mission_plates: live_mission_plates(),
+            plate_sets_off: live_plate_sets_off(),
+            mission_sounds: live_mission_sounds(),
             fall_pace: live_fall_pace(),
             portal_lines: live_portal_lines(),
             door_sounds: live_door_sounds(),
@@ -1664,13 +2694,14 @@ impl Rules {
             plan_steps_more: live_plan_steps_more(),
             escort_sight: live_escort_sight(),
             team_zones: live_team_zones(),
-            no_surrender: live_no_surrender(),
+            no_surrender: live_no_surrender(rules_off),
             body_rooms: live_body_rooms(),
             auto_doors: live_auto_doors(),
             thrown_collision: true,
             start_modes: s.start_modes,
             start_global: s.start_global,
-            free_doors: false,
+            // The player's hand on a door (`Input::door`); the elite team frees them too (`apply`)
+            free_doors: s.fluid_doors,
             rainbow_ai_elite: elite_team,
             original_brain: true,
         }
@@ -1734,6 +2765,11 @@ impl Rules {
         sim.hostage_flash = self.hostage_flash && self.original_flash;
         sim.effective_flashes = self.effective_flashes && self.stun_reaction;
         sim.fall_floor_room = self.fall_floor_room;
+        sim.falls_keep_storey = self.falls_keep_storey;
+        sim.men_by_floor = self.men_by_floor;
+        sim.mission_plates = self.mission_plates;
+        sim.plate_sets_off = self.plate_sets_off;
+        sim.mission_sounds = self.mission_sounds;
         sim.fall_pace = self.fall_pace;
         sim.portal_lines = self.portal_lines;
         sim.door_sounds = self.door_sounds;
@@ -1775,7 +2811,74 @@ impl Rules {
         sim.terrorist_pace = self.terrorist_pace;
         sim.tap_growth = self.tap_growth;
         sim.bullet_sight = self.bullet_sight;
+        sim.open_leaves = self.open_leaves;
+        sim.set_swing_axis(self.swing_axis);
+        sim.wall_strips = self.wall_strips;
+        sim.set_eye_heights(self.eye_heights);
         sim.set_sound_layers(self.sound_layers);
+        sim.aim_reopens = self.aim_reopens;
+        sim.shot_through_glass = self.shot_through_glass;
+        sim.door_destroyed = self.door_destroyed;
+        sim.blast_rules = self.blast_rules;
+        sim.set_launched_rounds(self.launched_rounds && self.blast_rules);
+        sim.doors_stop_blasts = self.doors_stop_blasts && self.blast_rules;
+        sim.footsteps_heard = self.footsteps_heard;
+        sim.stock_ai_leftovers = self.stock_ai_leftovers;
+        sim.hostage_fright = self.hostage_fright;
+        sim.bullet_stun = self.bullet_stun;
+        sim.hostage_backs_out = self.hostage_backs_out;
+        sim.climb_front = self.climb_front;
+        sim.hostage_surrender = self.hostage_surrender;
+        sim.shared_targets = self.shared_targets;
+        sim.team_pace = self.team_pace;
+        sim.ladder_motions = self.ladder_motions;
+        sim.motion_clock = self.motion_clock;
+        sim.hostage_returns = self.hostage_returns;
+        sim.squeeze_out = self.squeeze_out;
+        sim.idle_life = self.idle_life;
+        sim.shown_parts = self.shown_parts;
+        sim.elite_balance = self.elite_balance;
+        sim.double_doors = self.double_doors;
+        sim.held_auto = self.held_auto;
+        sim.fight_on_the_move = self.fight_on_the_move;
+        sim.spread_by_gait = self.spread_by_gait;
+        sim.terrorist_crossfire = self.terrorist_crossfire;
+        sim.viewer_ray = self.viewer_ray;
+        sim.quiet_rifles = self.quiet_rifles;
+        sim.real_frags = self.real_frags;
+        sim.frag_doors = self.frag_doors;
+        sim.frag_fragments = self.frag_fragments;
+        sim.terrorist_posts = self.terrorist_posts;
+        sim.team_follow = self.team_follow;
+        sim.falls_hurt = self.falls_hurt;
+        sim.stock_ai_rest = self.stock_ai_rest;
+        sim.round_rooms = self.round_rooms;
+        sim.timed_goals = self.timed_goals;
+        sim.mission_verdicts = self.mission_verdicts;
+        sim.small_sounds = self.small_sounds;
+        sim.bloom_on_sprint = self.bloom_on_sprint;
+        sim.bloom_by_speed = self.bloom_by_speed;
+        sim.debris_count = crate::debris::COUNTS[usize::from(self.debris_detail.min(2))];
+        sim.rainbow_deaths = self.rainbow_deaths;
+        sim.object_shapes = self.object_shapes;
+        sim.link_floor = self.link_floor;
+        sim.hostage_ladders = self.hostage_ladders && self.wall_strips;
+        sim.play_on = self.play_on;
+        sim.set_leaf_concealment(self.leaf_concealment);
+        sim.body_clearance = self.body_clearance;
+        sim.set_vehicle_rule(self.vehicles);
+        sim.set_vehicle_damage_rule(self.vehicle_damage);
+        sim.climb_first = self.climb_first;
+        sim.charge_rules = self.charge_rules;
+        sim.follow_floor = self.follow_floor && self.area_floors;
+        sim.objects_break = self.objects_break;
+        sim.set_map_objects(self.map_objects);
+        sim.load_pace = self.load_pace;
+        sim.chosen_ammo = self.chosen_ammo;
+        sim.file_starts = self.file_starts;
+        sim.objects_fall = self.objects_fall;
+        sim.hunt_teams = self.hunt_teams;
+        sim.hunt_hidden = self.hunt_hidden;
         sim.auto_doors = self.auto_doors;
         sim.set_start_global(self.start_global);
         sim.set_start_modes(self.start_modes);
@@ -1815,12 +2918,20 @@ impl Rules {
             (Some(p), _) => p.header().rules,
             (None, Some(r)) => {
                 if r.ticks() == 0 {
-                    r.rec.header.rules = live;
+                    // Whether the man played is tired is the game's, not a setting's: it was set as he was dealt
+                    let tired = r.rec.header.rules.tired && live.stock_ai_leftovers;
+                    r.rec.header.rules = Rules { tired, ..live };
                 }
                 r.rec.header.rules
             }
             (None, None) => live,
         }
+    }
+
+    /// These rules with the terrorists' numbers for `difficulty` where the setting `elite_balance`, at `setting`, has them
+    pub fn with_elite_balance(self, setting: &str, difficulty: Difficulty, rules_off: &[String]) -> Rules {
+        let on = self.rainbow_ai_elite && self.area_floors && live_elite_balance(rules_off);
+        Rules { elite_balance: on.then(|| crate::sim::brain::balance::for_setting(setting, difficulty)).flatten(), ..self }
     }
 
     /// Whether a file can keep these rules. The rules that have no bit are kept by the file's version alone, each on
@@ -1841,10 +2952,86 @@ impl Rules {
             && !(self.gun_handling && !self.area_floors)
             && !(self.human_collision && !self.area_floors)
             && !(self.terrorist_pace && !self.area_floors)
+            && !(self.hunt_teams && !self.area_floors)
+            && !(self.hunt_hidden && !self.hunt_teams)
             && !(self.tap_growth && !self.area_floors)
             && !(self.bullet_sight && !self.area_floors)
+            && !(self.open_leaves && !self.area_floors)
+            && !(self.swing_axis && !self.area_floors)
+            && !(self.wall_strips && !self.area_floors)
+            && !(self.eye_heights && !self.area_floors)
             && !(self.sound_layers && !self.area_floors)
+            && !(self.aim_reopens && !self.area_floors)
+            && !(self.shot_through_glass && !self.area_floors)
+            && !(self.door_destroyed && !self.area_floors)
+            && !(self.blast_rules && !self.area_floors)
+            && !(self.launched_rounds && !self.blast_rules)
+            && !(self.doors_stop_blasts && !self.blast_rules)
+            && !(!self.footsteps_heard && !self.area_floors)
+            && !(self.stock_ai_leftovers && !self.area_floors)
+            && !(self.tired && !self.stock_ai_leftovers)
+            && !(self.hostage_fright && !self.area_floors)
+            && !(self.bullet_stun && !(self.area_floors && self.stun_reaction))
+            && !(self.hostage_backs_out && !self.area_floors)
+            && !(self.climb_front && !self.area_floors)
+            && !(self.hostage_surrender && !(self.area_floors && !self.no_surrender))
+            && !(self.shared_targets && !self.area_floors)
+            && !(self.team_pace && !(self.area_floors))
+            && !(self.ladder_motions && !self.area_floors)
+            && !(self.motion_clock && !self.area_floors)
+            && !(self.hostage_returns && !(self.area_floors && self.hostage_fright))
+            && !(self.shown_parts && !(self.area_floors && self.rainbow_ai_elite))
+            && !(self.double_doors && !self.area_floors)
+            && !(self.elite_balance.is_some() && !(self.area_floors && self.rainbow_ai_elite))
+            && !(self.held_auto && !self.area_floors)
+            && !(self.fight_on_the_move && !self.area_floors)
+            && !(self.spread_by_gait && !self.area_floors)
+            && !(self.terrorist_crossfire && !self.area_floors)
+            && !(self.squeeze_out && !self.wall_strips)
+            && !(self.viewer_ray && !self.area_floors)
+            && !(self.quiet_rifles && !self.area_floors)
+            && !(self.real_frags && !self.area_floors)
+            && !(self.frag_doors && !self.real_frags)
+            && !(self.frag_fragments && !self.real_frags)
+            && !(self.terrorist_posts && !self.area_floors)
+            && !(self.team_follow && !self.area_floors)
+            && !(self.falls_hurt && !self.area_floors)
+            && !(self.stock_ai_rest && !self.area_floors)
+            && !(self.round_rooms && !self.area_floors)
+            && !(self.timed_goals && !self.area_floors)
+            && !(self.mission_verdicts && !self.area_floors)
+            && !(self.small_sounds && !self.area_floors)
+            && !(self.bloom_on_sprint && !self.bloom_by_speed)
+            && !(self.bloom_by_speed && !self.area_floors)
+            && !(self.rainbow_deaths && !self.area_floors)
+            && !(self.object_shapes && !self.area_floors)
+            && !(self.link_floor && !self.area_floors)
+            && !(self.hostage_ladders && !self.wall_strips)
+            && !(self.follow_floor && !self.area_floors)
     }
+}
+
+/// Writes the terrorists' numbers by difficulty (`Rules::elite_balance`), five floats
+pub(crate) fn put_balance(w: &mut Writer, b: crate::sim::brain::balance::Balance) {
+    for v in [b.notice, b.reaction, b.spread, b.near, b.settle] {
+        w.f32(v);
+    }
+}
+
+/// The most a file's terrorist numbers may be: a time in seconds, the first-shot spread's factor, a distance in units
+const BALANCE_SECONDS: f32 = 5.0;
+const BALANCE_SPREAD: f32 = 10.0;
+const BALANCE_NEAR: f32 = 100_000.0;
+
+/// Reads what `put_balance` wrote
+pub(crate) fn take_balance(r: &mut Reader) -> Result<crate::sim::brain::balance::Balance> {
+    let [notice, reaction, spread, near, settle] = [r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+    // Numbers outside these would leave a man never noticed or never fired at, or a shot with no direction
+    let times = 0.0..=BALANCE_SECONDS;
+    ensure!(times.contains(&notice) && times.contains(&reaction) && times.contains(&settle) && settle > 0.0
+        && (1.0..=BALANCE_SPREAD).contains(&spread) && (0.0..=BALANCE_NEAR).contains(&near),
+        "terrorist numbers of {notice}, {reaction}, {spread}, {near}, {settle}");
+    Ok(crate::sim::brain::balance::Balance { notice, reaction, spread, near, settle })
 }
 
 fn difficulty_code(d: Difficulty) -> u8 {
@@ -1920,6 +3107,8 @@ impl Recording {
         // one included, would lose them
         let written = if self.header.cap_counts_player { 5 } else { self.written_version() };
         ensure!(RuleFlags::of(&self.header.rules).bits() == 0 || written >= RULE_FLAGS_FROM, "a recording with a rule that has a rule flag cannot be written as version {written}: the flags come with version {RULE_FLAGS_FROM}");
+        ensure!(written >= WIDE_FLAGS_FROM || u32::try_from(RuleFlags::of(&self.header.rules).bits()).is_ok(), "a recording with a rule whose flag is above bit 31 cannot be written as version {written}: the wide flags come with version {WIDE_FLAGS_FROM}");
+        ensure!(written >= TWO_WORDS_FROM || u64::try_from(RuleFlags::of(&self.header.rules).bits()).is_ok(), "a recording with a rule whose flag is in the second word cannot be written as version {written}: that comes with version {TWO_WORDS_FROM}");
         Ok(self.bytes())
     }
 
@@ -1964,7 +3153,17 @@ impl Recording {
         w.0.extend_from_slice(&magic);
         let h = &self.header;
         w.string(&h.build);
-        w.string(&h.map);
+        // Only a header with no MAP file of its own has a later game's level after it. One written as a version from before
+        // there were such levels (for a rule that is off) says so in the map's place.
+        let later = h.later.as_ref().filter(|_| h.map.is_empty());
+        let marked = later.is_some() && magic[MAGIC.len() - 1] < LATER_LEVEL_FROM;
+        w.string(if marked { LATER_MARK } else { &h.map });
+        if let Some(later) = later {
+            w.string(&later.game);
+            w.u32(later.mods.len() as u32);
+            later.mods.iter().for_each(|m| w.string(m));
+            w.string(&later.map.to_string_lossy());
+        }
         w.u32(h.npcs);
         w.opt_u32(h.own_spawn);
         h.camera.iter().for_each(|&c| w.f32(c));
@@ -2015,7 +3214,11 @@ impl Recording {
                 | (r.room_starts as u8) << ROOM_STARTS_BIT);
             // From version 104 the rule flags end the header
             if magic[MAGIC.len() - 1] >= RULE_FLAGS_FROM {
-                w.u32(RuleFlags::of(&r).bits());
+                RuleFlags::put_word(&mut w, RuleFlags::of(&r).bits(), RuleFlags::len_in(magic[MAGIC.len() - 1]));
+            }
+            // From version 145 the numbers of the terrorists by difficulty, where their bit is set
+            if let Some(balance) = r.elite_balance.filter(|_| magic[MAGIC.len() - 1] >= ELITE_BALANCE_FROM) {
+                put_balance(&mut w, balance);
             }
         }
 
@@ -2044,7 +3247,18 @@ impl Recording {
         ensure!(magic[..MAGIC.len() - 1] == MAGIC[..MAGIC.len() - 1] && (magic == MAGIC || OLDER.contains(&version)), "not a recording (or one from another version)");
         let v5 = magic == MAGIC_V5;
         let build = r.string()?;
-        let map = r.string()?;
+        let mut map = r.string()?;
+        let marked = map == LATER_MARK;
+        if marked {
+            map.clear();
+        }
+        let later = if marked || (map.is_empty() && version >= LATER_LEVEL_FROM) {
+            let game = r.string()?;
+            let mods = (0..r.u32()?).map(|_| r.string()).collect::<Result<_>>()?;
+            Some(LevelSource { game, mods, map: r.string()?.into() })
+        } else {
+            None
+        };
         let mut npcs = r.u32()?;
         let own_spawn = r.opt_u32()?;
         let cap_counts_player = v5 && npcs_from_v5(&map, npcs) != u32::MAX;
@@ -2229,7 +3443,9 @@ impl Recording {
             rules.stair_floor_fix = rules.room_starts && version >= STAIR_FLOOR_FIX_FROM;
         }
         // Before version 104 the header had no rule flags: they read as none
-        let flags = if !v5 && version >= RULE_FLAGS_FROM { RuleFlags::from_bits(r.u32()?)? } else { RuleFlags::default() };
+        let flags = if !v5 && version >= RULE_FLAGS_FROM { RuleFlags::from_bits(RuleFlags::take_word(&mut r, RuleFlags::len_in(version))?)? } else { RuleFlags::default() };
+        // Before version 145 the terrorists were the same on every difficulty but for their skills
+        rules.elite_balance = if !v5 && version >= ELITE_BALANCE_FROM && flags.has(RuleFlags::ELITE_BALANCE) { Some(take_balance(&mut r)?) } else { None };
         // Before version 45 the terrorists had no taunt, grenade shout, suspicious line or alarm
         rules.terrorist_barks = !v5 && version >= TERRORIST_BARKS_FROM;
         // Before version 46 a hunt's terrorists were put on the highest floor within 100 units above their point
@@ -2250,6 +3466,16 @@ impl Recording {
         rules.ledge_measure = !v5 && version >= LEDGE_MEASURE_FROM;
         // Before version 59 a fallen body read its floor among every room's sections holding the point
         rules.fall_floor_room = !v5 && version >= FALL_FLOOR_ROOM_FROM;
+        // Before version 165 a body under a low ceiling could be lowered through its floor
+        rules.falls_keep_storey = !v5 && version >= FALLS_KEEP_STOREY_FROM;
+        // Before version 168 a man was looked for in the smallest room volume round his chest
+        rules.men_by_floor = !v5 && version >= MEN_BY_FLOOR_FROM;
+        // Before version 174 the mission's plates did nothing
+        rules.mission_plates = !v5 && version >= MISSION_PLATES_FROM;
+        // Before version 175 a plate set nothing off
+        rules.plate_sets_off = !v5 && version >= PLATE_SETS_OFF_FROM;
+        // Before version 176 the mission's placed sounds were not there
+        rules.mission_sounds = !v5 && version >= MISSION_SOUNDS_FROM;
         // Before version 60 a fall played at 30 frames a second
         rules.fall_pace = !v5 && version >= FALL_PACE_FROM;
         // Before version 61 a shot struck the faces of every room round the shooter
@@ -2347,12 +3573,115 @@ impl Recording {
         rules.tap_growth = !v5 && flags.has(RuleFlags::TAP_GROWTH);
         // Without its bit, and before version 105, a bot's sight took only the faces of the rooms about it
         rules.bullet_sight = !v5 && version >= BULLET_SIGHT_FROM && flags.has(RuleFlags::BULLET_SIGHT);
-        // Likewise, before version 106, a mod's list took the place of the game's
-        rules.sound_layers = !v5 && version >= SOUND_LAYERS_FROM && flags.has(RuleFlags::SOUND_LAYERS);
+        // Without its bit, and before version 106, an open leaf stopped bodies as a shut one
+        rules.open_leaves = !v5 && version >= OPEN_LEAVES_FROM && flags.has(RuleFlags::OPEN_LEAVES);
+        // Likewise every door swung as if its axis pointed up
+        rules.swing_axis = !v5 && version >= OPEN_LEAVES_FROM && flags.has(RuleFlags::SWING_AXIS);
+        // Likewise the rooms' faces stopped a walking man, from either side
+        rules.wall_strips = !v5 && version >= OPEN_LEAVES_FROM && flags.has(RuleFlags::WALL_STRIPS);
+        // Likewise everyone's eyes were higher
+        rules.eye_heights = !v5 && version >= OPEN_LEAVES_FROM && flags.has(RuleFlags::EYE_HEIGHTS);
+        rules.sound_layers = !v5 && version >= OPEN_LEAVES_FROM && flags.has(RuleFlags::SOUND_LAYERS);
+        rules.aim_reopens = !v5 && version >= OPEN_LEAVES_FROM && flags.has(RuleFlags::AIM_REOPENS);
+        rules.shot_through_glass = !v5 && version >= OPEN_LEAVES_FROM && flags.has(RuleFlags::SHOT_THROUGH_GLASS);
+        // Without its bit, and before version 107, a charge on a door only opened it
+        rules.door_destroyed = !v5 && version >= DOOR_DESTROYED_FROM && flags.has(RuleFlags::DOOR_DESTROYED);
+        rules.debris_detail = if rules.door_destroyed { flags.debris_detail() } else { 1 };
+        // before version 108 blasts and throws went by the older rules
+        rules.blast_rules = !v5 && version >= BLAST_RULES_FROM && flags.has(RuleFlags::BLAST_RULES);
+        rules.launched_rounds = rules.blast_rules && flags.has(RuleFlags::LAUNCHED_ROUNDS);
+        rules.doors_stop_blasts = rules.blast_rules && flags.has(RuleFlags::DOORS_STOP_BLASTS);
+        // Likewise, before version 109, the dead fell, and the next man was taken over, by the older rules
+        rules.rainbow_deaths = !v5 && version >= RAINBOW_DEATHS_FROM && flags.has(RuleFlags::RAINBOW_DEATHS);
+        // and the use key took a mission object by a clear line to its origin
+        rules.object_shapes = !v5 && version >= RAINBOW_DEATHS_FROM && flags.has(RuleFlags::OBJECT_SHAPES);
+        // Before version 110 a walker took every link it crossed
+        rules.link_floor = !v5 && version >= LINK_FLOOR_FROM && flags.has(RuleFlags::LINK_FLOOR);
+        // Before version 112 a hostage's way went over no ladder
+        rules.hostage_ladders = !v5 && version >= HOSTAGE_LADDERS_FROM && flags.has(RuleFlags::HOSTAGE_LADDERS) && rules.wall_strips;
+        // Before version 114 the end stopped play, whatever the setting
+        rules.play_on = !v5 && version >= PLAY_ON_FROM && flags.has(RuleFlags::PLAY_ON);
+        // Before version 113 there were no vehicles
+        rules.vehicles = !v5 && version >= VEHICLES_FROM && flags.has(RuleFlags::VEHICLES);
+        // Before version 115 nothing broke a vehicle
+        rules.vehicle_damage = !v5 && version >= VEHICLE_DAMAGE_FROM && flags.has(RuleFlags::VEHICLE_DAMAGE) && rules.vehicles;
+        // Before version 116 a door in our reach went before every climb
+        rules.climb_first = !v5 && version >= CLIMB_FIRST_FROM && flags.has(RuleFlags::CLIMB_FIRST);
+        rules.charge_rules = !v5 && version >= CHARGE_RULES_FROM && flags.has(RuleFlags::CHARGE_RULES);
+        // Before version 119 a follower walked straight at its man over any edge
+        rules.follow_floor = !v5 && version >= FOLLOW_FLOOR_FROM && flags.has(RuleFlags::FOLLOW_FLOOR) && rules.area_floors;
+        // Before version 120 nothing put down broke
+        rules.objects_break = !v5 && version >= OBJECTS_BREAK_FROM && flags.has(RuleFlags::OBJECTS_BREAK);
+        rules.map_objects = !v5 && version >= OBJECTS_BREAK_FROM && flags.has(RuleFlags::MAP_OBJECTS);
+        // Before version 122 what a man carried slowed nobody
+        rules.load_pace = !v5 && version >= LOAD_PACE_FROM && flags.has(RuleFlags::LOAD_PACE);
+        // Before version 124 every gun fired its own round
+        rules.chosen_ammo = !v5 && version >= CHOSEN_AMMO_FROM && flags.has(RuleFlags::CHOSEN_AMMO);
+        // Before version 125 a mission's teams stood side by side
+        rules.file_starts = !v5 && version >= FILE_STARTS_FROM && flags.has(RuleFlags::FILE_STARTS);
+        rules.objects_fall = !v5 && version >= OBJECTS_FALL_FROM && flags.has(RuleFlags::OBJECTS_FALL);
+        // Before version 128 the terrorists heard every footstep
+        rules.footsteps_heard = !(!v5 && version >= FOOTSTEPS_UNHEARD_FROM && flags.has(RuleFlags::FOOTSTEPS_UNHEARD));
+        // Before version 127 a hunt's terrorists started by the game's draw
+        rules.hunt_teams = !v5 && version >= HUNT_TEAMS_FROM && flags.has(RuleFlags::HUNT_TEAMS);
+        // Before version 182 the fire teams took what points they found, in sight or not
+        rules.hunt_hidden = !v5 && version >= HUNT_HIDDEN_FROM && flags.has(RuleFlags::HUNT_HIDDEN) && rules.hunt_teams;
+        // Before version 130 a hostage takes no fright
+        rules.hostage_fright = !v5 && version >= HOSTAGE_FRIGHT_FROM && flags.has(RuleFlags::HOSTAGE_FRIGHT);
+        rules.bullet_stun = !v5 && version >= BULLET_STUN_FROM && flags.has(RuleFlags::BULLET_STUN);
+        // Before version 132 a hostage given the same way again stood for good
+        rules.hostage_backs_out = !v5 && version >= HOSTAGE_BACKS_OUT_FROM && flags.has(RuleFlags::HOSTAGE_BACKS_OUT);
+        // Before version 136 the walls stopped a climbing man from either side
+        rules.climb_front = !v5 && version >= CLIMB_FRONT_FROM && flags.has(RuleFlags::CLIMB_FRONT);
+        // From version 139 the bit has them give up again
+        rules.hostage_surrender = !v5 && version >= HOSTAGE_SURRENDER_FROM && flags.has(RuleFlags::HOSTAGE_SURRENDER);
+        rules.shared_targets = !v5 && version >= SHARED_TARGETS_FROM && flags.has(RuleFlags::SHARED_TARGETS);
+        rules.team_pace = !v5 && version >= TEAM_PACE_FROM && flags.has(RuleFlags::TEAM_PACE);
+        rules.ladder_motions = !v5 && version >= LADDER_MOTIONS_FROM && flags.has(RuleFlags::LADDER_MOTIONS);
+        rules.motion_clock = !v5 && version >= MOTION_CLOCK_FROM && flags.has(RuleFlags::MOTION_CLOCK);
+        rules.hostage_returns = !v5 && version >= HOSTAGE_RETURNS_FROM && flags.has(RuleFlags::HOSTAGE_RETURNS);
+        rules.held_auto = !v5 && version >= HELD_AUTO_FROM && flags.has(RuleFlags::HELD_AUTO);
+        rules.fight_on_the_move = !v5 && version >= FIGHT_ON_THE_MOVE_FROM && flags.has(RuleFlags::FIGHT_ON_THE_MOVE);
+        rules.spread_by_gait = !v5 && version >= SPREAD_BY_GAIT_FROM && flags.has(RuleFlags::SPREAD_BY_GAIT);
+        rules.terrorist_crossfire = !v5 && version >= TERRORIST_CROSSFIRE_FROM && flags.has(RuleFlags::TERRORIST_CROSSFIRE);
+        rules.squeeze_out = !v5 && version >= SQUEEZE_OUT_FROM && flags.has(RuleFlags::SQUEEZE_OUT);
+        rules.viewer_ray = !v5 && version >= VIEWER_RAY_FROM && flags.has(RuleFlags::VIEWER_RAY);
+        rules.team_follow = !v5 && version >= TEAM_FOLLOW_FROM && flags.has(RuleFlags::TEAM_FOLLOW);
+        rules.terrorist_posts = !v5 && version >= TERRORIST_POSTS_FROM && flags.has(RuleFlags::TERRORIST_POSTS);
+        rules.quiet_rifles = !v5 && version >= QUIET_RIFLES_FROM && flags.has(RuleFlags::QUIET_RIFLES);
+        rules.real_frags = !v5 && version >= REAL_FRAGS_FROM && flags.has(RuleFlags::REAL_FRAGS);
+        rules.frag_doors = !v5 && version >= FRAG_DOORS_FROM && flags.has(RuleFlags::FRAG_DOORS) && rules.real_frags;
+        rules.frag_fragments = !v5 && version >= FRAG_FRAGMENTS_FROM && flags.has(RuleFlags::FRAG_FRAGMENTS) && rules.real_frags;
+        rules.leaf_concealment = !v5 && version >= LEAF_CONCEALMENT_FROM && flags.has(RuleFlags::LEAF_CONCEALMENT);
+        rules.body_clearance = !v5 && version >= BODY_CLEARANCE_FROM && flags.has(RuleFlags::BODY_CLEARANCE);
+        rules.no_surrender &= !rules.hostage_surrender;
+        // Before version 140 the top of a head showed no one
+        rules.shown_parts = !v5 && version >= SHOWN_PARTS_FROM && flags.has(RuleFlags::SHOWN_PARTS);
+        // Before version 143 the men stood as they were
+        rules.idle_life = !v5 && version >= IDLE_LIFE_FROM && flags.has(RuleFlags::IDLE_LIFE);
+        // Before version 137 a use worked one leaf, and no man held a swinging one
+        rules.double_doors = !v5 && version >= DOUBLE_DOORS_FROM && flags.has(RuleFlags::DOUBLE_DOORS);
+        // Before version 138 a fall never hurt
+        rules.falls_hurt = !v5 && version >= FALLS_HURT_FROM && flags.has(RuleFlags::FALLS_HURT);
+        rules.stock_ai_rest = !v5 && version >= STOCK_AI_REST_FROM && flags.has(RuleFlags::STOCK_AI_REST);
+        // Before version 183 a face of any room about stopped a round
+        rules.round_rooms = !v5 && version >= ROUND_ROOMS_FROM && flags.has(RuleFlags::ROUND_ROOMS);
+        // Before version 188 the small sounds were as they had been
+        rules.small_sounds = !v5 && version >= SMALL_SOUNDS_FROM && flags.has(RuleFlags::SMALL_SOUNDS) && rules.area_floors;
+        // Before version 186 no time limit of a mission ran out
+        rules.timed_goals = !v5 && version >= TIMED_GOALS_FROM && flags.has(RuleFlags::TIMED_GOALS) && rules.area_floors;
+        // Before version 187 a mission was won by its goals, and a failed goal lost it
+        rules.mission_verdicts = !v5 && version >= MISSION_VERDICTS_FROM && flags.has(RuleFlags::MISSION_VERDICTS) && rules.area_floors;
+        // Before version 184 the modern spread went by the keys held
+        rules.bloom_by_speed = !v5 && version >= BLOOM_BY_SPEED_FROM && flags.has(RuleFlags::BLOOM_BY_SPEED);
+        rules.bloom_on_sprint = !v5 && version >= BLOOM_ON_SPRINT_FROM && flags.has(RuleFlags::BLOOM_ON_SPRINT) && rules.bloom_by_speed;
+        // Before version 129 none of the small rules of the AI and the voices
+        rules.stock_ai_leftovers = !v5 && version >= STOCK_AI_LEFTOVERS_FROM && flags.has(RuleFlags::STOCK_AI_LEFTOVERS);
+        rules.tired = !v5 && version >= STOCK_AI_LEFTOVERS_FROM && flags.has(RuleFlags::TIRED);
         // Before version 76 automatic doors were treated as manual doors and touchplates were inactive
         rules.auto_doors = !v5 && version >= AUTO_DOORS_FROM;
         let header = Header {
-            build, map, npcs, cap_counts_player, own_spawn, camera, yaw, pitch, seed, magazine, ammo, reserve, grenades,
+            build, map, later, npcs, cap_counts_player, own_spawn, camera, yaw, pitch, seed, magazine, ammo, reserve, grenades,
             speed_scale, culling, doors_open, model, no_models, model_yaw, actor, mission, god, difficulty, rules, terrorists, hunt,
         };
 
@@ -2404,6 +3733,11 @@ impl Recorder {
         if ticks % CHECK_EVERY == 0 {
             self.rec.checks.push((ticks, sim.checksum()));
         }
+    }
+
+    /// Whether the man played was dealt tired, for the header
+    pub fn set_tired(&mut self, tired: bool) {
+        self.rec.header.rules.tired = tired;
     }
 
     pub fn ticks(&self) -> usize {
@@ -2525,26 +3859,53 @@ pub fn tests_bytes_with_mission(mission: &str) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::collision::{CollisionWorld, Params};
     use crate::sim::Config;
     use std::rc::Rc;
 
-    pub(super) fn header() -> Header {
+    pub(crate) fn header() -> Header {
         Header {
-            build: "abc1234".to_string(), map: "demo".to_string(), npcs: 8, cap_counts_player: false, own_spawn: Some(0),
+            build: "abc1234".to_string(), map: "demo".to_string(), later: None, npcs: 8, cap_counts_player: false, own_spawn: Some(0),
             camera: [0.0, 165.0, 350.0], yaw: 12.5, pitch: -3.0, seed: 7, magazine: 30, ammo: 30,
             reserve: 90, grenades: 3, speed_scale: 1.0, culling: true, doors_open: Some(0.5),
             model: "data/character/team_hrt/blue_M_a.CRP".to_string(), no_models: false, model_yaw: None,
             actor: Some("ding".to_string()), mission: Some("data/mission/RM01Med.mdf".to_string()), god: true,
             // (and the barks and the original's slopes, which every file of this version has)
-            difficulty: Difficulty::Hard, rules: Rules { fire_select: true, terrorist_pace: true, tap_growth: true, bullet_sight: true, sound_layers: true, corpse_settle: true, corpse_clear: true, friendly_fire: false, player_bodies: false, terrorist_barks: true, original_slopes: true, lost_target: true, ledge_climb: true, stun_reaction: true, leader_carries: true, original_flash: true, fall_floor_room: true, fall_pace: true, portal_lines: true, door_sounds: true, adoors_open: true, glass_bounce: true, thrown_one_room: true, pane_bullets: true, pane_blasts: true, door_glass: true, eye_rooms: true, locked_doors: true, mission_objects: true, weapon_zooms: true, shot_one_room: true, zoom_steps: true, auto_doors: true, floor_bound: true, hostage_leaf_wait: true, floor_stand_safe: true, hostage_follow: true, animated_doors: true, track_loops: true, plan_steps: true, plan_steps_more: true, escort_sight: true, team_zones: true, no_surrender: true, body_rooms: true, closed_head_aim: true, hunt_roe: true, hostage_enemy: true, hunt_holds: true, advance_retarget: true, radio_lines: true, grenade_location: true, walk_sweep: true, area_floors: true, human_collision: true, ledge_measure: true, ..Rules::default() },
+            difficulty: Difficulty::Hard, rules: Rules { fire_select: true, terrorist_pace: true, tap_growth: true, bullet_sight: true, open_leaves: true, swing_axis: true, wall_strips: true, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: true, corpse_settle: true, corpse_clear: true, friendly_fire: false, player_bodies: false, terrorist_barks: true, original_slopes: true, lost_target: true, ledge_climb: true, stun_reaction: true, leader_carries: true, original_flash: true, fall_floor_room: true, falls_keep_storey: true, men_by_floor: true, mission_plates: true, plate_sets_off: true, mission_sounds: true, fall_pace: true, portal_lines: true, door_sounds: true, adoors_open: true, glass_bounce: true, thrown_one_room: true, pane_bullets: true, pane_blasts: true, door_glass: true, eye_rooms: true, locked_doors: true, mission_objects: true, weapon_zooms: true, shot_one_room: true, zoom_steps: true, auto_doors: true, floor_bound: true, hostage_leaf_wait: true, floor_stand_safe: true, hostage_follow: true, animated_doors: true, track_loops: true, plan_steps: true, plan_steps_more: true, escort_sight: true, team_zones: true, no_surrender: true, body_rooms: true, closed_head_aim: true, hunt_roe: true, hostage_enemy: true, hunt_holds: true, advance_retarget: true, radio_lines: true, grenade_location: true, walk_sweep: true, area_floors: true, human_collision: true, ledge_measure: true, ..Rules::default() },
             // As files before version 12 read, so that those tests compare whole headers
             terrorists: Some(HUNT_DEFAULT_BEFORE_V12),
             // And as files before version 13 read
             hunt: crate::mission::HuntOptions::default(),
         }
+    }
+
+    #[test]
+    fn a_later_games_level_is_named_by_its_game_and_map_and_reads_back() {
+        let source = crate::level::LevelSource { game: "Ghost Recon".into(), mods: vec!["Mp1".into()], map: "Mods/Mp1/Map/a/a.map".into() };
+        let rec = Recording { version: VERSION, header: Header { map: String::new(), later: Some(source.clone()), ..header() }, inputs: Vec::new(), checks: Vec::new(), radio: None };
+        let bytes = rec.to_bytes();
+        assert_eq!(bytes[7], VERSION);
+        assert_eq!(Recording::from_bytes(&bytes).unwrap().header.later, Some(source));
+        // A file of the version before reads as it did
+        let mut old = Recording { version: VERSION, header: header(), inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
+        old = older_form(&old, 119);
+        let old = Recording::from_bytes(&old).unwrap();
+        assert_eq!((old.header.map.as_str(), old.header.later), ("demo", None));
+    }
+
+    #[test]
+    fn a_later_level_recorded_with_an_older_rule_off_reads_back() {
+        let source = crate::level::LevelSource { game: "Ghost Recon".into(), mods: vec![], map: "Map/a/a.map".into() };
+        let header = Header { map: String::new(), later: Some(source.clone()), rules: Rules::default(), ..header() };
+        let rec = Recording { version: VERSION, header: header.clone(), inputs: vec![Input::default(); 3], checks: vec![(3, 1)], radio: None };
+        let bytes = rec.try_to_bytes().unwrap();
+        assert!(bytes[7] < LATER_LEVEL_FROM, "written lower for its rules: {}", bytes[7]);
+        let back = Recording::from_bytes(&bytes).unwrap();
+        assert_eq!((back.header.map.as_str(), back.header.later, back.header.npcs), ("", Some(source), header.npcs));
+        assert_eq!((back.inputs.len(), back.checks), (3, vec![(3, 1)]));
+        assert!(!back.header.rules.body_rooms);
     }
 
     /// As `demo_sim`, its level with a wall strip loaded among its ladders (not the rule on)
@@ -2567,7 +3928,7 @@ mod tests {
 
     /// A header as a file before version 48 reads back: without the original's slopes
     fn before_slopes(h: Header) -> Header {
-        Header { rules: Rules { original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ledge_measure: false, ..h.rules }, ..h }
+        Header { rules: Rules { original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, rainbow_deaths: false, object_shapes: false, ledge_measure: false, ..h.rules }, ..h }
     }
 
     /// A header as a file before version 45 reads back: without the terrorists' barks
@@ -2739,7 +4100,7 @@ mod tests {
             let mut chars = Characters::load(model, "up_none_cyc").unwrap();
             let file = Path::new(h.mission.as_deref().unwrap());
             let mut teams = crate::mission::read(file).unwrap();
-            crate::mission::place_hunt(&mut teams, 30, &map, level.portals.portals.len(), h.seed).unwrap();
+            crate::mission::place_hunt(&mut teams, 30, &level, h.seed).unwrap();
             let setting = crate::mission::Setting { difficulty: h.difficulty, hunt_roe: h.rules.hunt_roe, ..crate::mission::setting(file) };
             let npcs = place_terrorists(&teams, h.seed, &setting, &world, &mut chars);
             let config = Config { magazine: h.magazine, ammo: h.ammo, reserve: h.reserve, grenades: h.grenades, speed_scale: h.speed_scale, seed: h.seed, culling: h.culling };
@@ -2754,7 +4115,7 @@ mod tests {
         };
         let fire = Input { fire: true, ..Input::default() };
         let record = |closed_head_aim: bool, hunt_roe: bool| -> (Recording, Sim) {
-            let rules = Rules { closed_head_aim, hunt_roe, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, original_hearing: true, heard_reaction: true, original_terrorists: true, ..header().rules };
+            let rules = Rules { closed_head_aim, hunt_roe, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, original_hearing: true, heard_reaction: true, original_terrorists: true, ..header().rules };
             let header = Header { map: map.display().to_string(), mission: Some(file.display().to_string()), difficulty: Difficulty::Medium, rules, ..header() };
             let mut sim = build(&header);
             let mut recorder = Recorder::new(header.clone());
@@ -2870,7 +4231,7 @@ mod tests {
             let back = Recording::from_bytes(&bytes);
             assert_eq!(back.is_ok(), read, "version {old}");
             if let Ok(back) = back {
-                assert_eq!(back.header, Header { rules: Rules { modern_handling: false, terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ledge_measure: false, corpse_clear: false, ..rules }, ..header() }, "version {old}");
+                assert_eq!(back.header, Header { rules: Rules { modern_handling: false, terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, rainbow_deaths: false, object_shapes: false, ledge_measure: false, corpse_clear: false, ..rules }, ..header() }, "version {old}");
             }
         }
         // A handling that is neither is refused, and so is a version after this one
@@ -2888,13 +4249,42 @@ mod tests {
         Recording { version: VERSION, header: rec.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes().len() - 8
     }
 
+    /// How many bytes of rule flags end the header of a file of `version`
+    fn flag_len(version: u8) -> usize {
+        match version {
+            TWO_WORDS_FROM.. => 16,
+            WIDE_FLAGS_FROM.. => 8,
+            RULE_FLAGS_FROM.. => 4,
+            _ => 0,
+        }
+    }
+
+    /// The file marked as `version`, one that has rule flags, with them in that version's four bytes
+    pub(crate) fn older_form(bytes: &[u8], version: u8) -> Vec<u8> {
+        assert!((RULE_FLAGS_FROM..WIDE_FLAGS_FROM).contains(&version));
+        let mut out = bytes.to_vec();
+        if out[7] >= WIDE_FLAGS_FROM {
+            let end = header_len_of(&Recording::from_bytes(bytes).unwrap());
+            out.drain(end - (flag_len(out[7]) - 4)..end);
+        }
+        out[7] = version;
+        out
+    }
+
+    /// The file marked as `version`, one that has rule flags, with as many of them as that version writes
+    pub(super) fn marked(bytes: &[u8], version: u8) -> Vec<u8> {
+        let end = header_len_of(&Recording::from_bytes(bytes).unwrap());
+        let mut out = bytes.to_vec();
+        out.drain(end - (flag_len(bytes[7]) - flag_len(version))..end);
+        out[7] = version;
+        out
+    }
+
     /// The bytes of a file of this version without the rule flags that end its header (as a file of an older version has it)
     fn drop_flags(rec: &Recording, bytes: &[u8]) -> Vec<u8> {
         let end = header_len_of(rec);
         let mut out = bytes.to_vec();
-        if out[7] >= RULE_FLAGS_FROM {
-            out.drain(end - 4..end);
-        }
+        out.drain(end - flag_len(out[7])..end);
         out
     }
 
@@ -2910,7 +4300,9 @@ mod tests {
         let header_len = header_len_of(rec);
         let mut bytes = without_radio(rec);
         // Without the rule flags (version 104), which end the header
-        let header_len = if bytes[7] >= RULE_FLAGS_FROM { bytes.drain(header_len - 4..header_len); header_len - 4 } else { header_len };
+        let flags = flag_len(bytes[7]);
+        bytes.drain(header_len - flags..header_len);
+        let header_len = header_len - flags;
         bytes.drain(header_len - 4..header_len);
         bytes[7] = 18;
         bytes
@@ -2920,12 +4312,14 @@ mod tests {
     /// the stand-in rules' byte, which is its last, before 31 without the heard-look rules' byte
     /// before it, and before 27 without the plan rules' byte before that; the other bytes are this
     /// version's (the rules after the version's own are off in `rec`)
-    fn as_version(rec: &Recording, version: u8) -> Vec<u8> {
+    pub(super) fn as_version(rec: &Recording, version: u8) -> Vec<u8> {
         assert!((19..VERSION).contains(&version));
         let header_len = header_len_of(rec);
         let mut bytes = without_radio(rec);
         // Without the rule flags (version 104), which end the header
-        let header_len = if bytes[7] >= RULE_FLAGS_FROM { bytes.drain(header_len - 4..header_len); header_len - 4 } else { header_len };
+        let flags = flag_len(bytes[7]);
+        bytes.drain(header_len - flags..header_len);
+        let header_len = header_len - flags;
         if version < STAND_INS_FROM {
             bytes.remove(header_len - 1);
         }
@@ -2970,7 +4364,7 @@ mod tests {
         bytes.drain(end - 4..end + 5);
         bytes[7] = 13;
         let back = Recording::from_bytes(&bytes).unwrap();
-        assert_eq!(back.header, Header { rules: Rules { start_modes: StartModes::default(), terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ledge_measure: false, ..rules }, ..header() });
+        assert_eq!(back.header, Header { rules: Rules { start_modes: StartModes::default(), terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, rainbow_deaths: false, object_shapes: false, ledge_measure: false, ..rules }, ..header() });
         assert_eq!(back.header.rules.start_modes, StartModes([StartPref::Inherit; 4]));
         // A start mode that is none is refused
         let mut bad = as_version(&rec, 41);
@@ -3089,12 +4483,12 @@ mod tests {
         let rec = Recording { version: VERSION, header: Header { rules, ..header() }, inputs: Vec::new(), checks: Vec::new(), radio: None };
         let mut bytes = as_version(&rec, 41);
         assert_eq!(rec.to_bytes()[7], VERSION);
-        assert_eq!(Recording::from_bytes(&bytes).unwrap().header.rules, Rules { terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ledge_measure: false, ..rules });
+        assert_eq!(Recording::from_bytes(&bytes).unwrap().header.rules, Rules { terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, rainbow_deaths: false, object_shapes: false, ledge_measure: false, ..rules });
         let end = bytes.len() - 8 - COUNT;
         bytes.drain(end - 1..end + COUNT);
         bytes[7] = 10;
         let back = Recording::from_bytes(&bytes).unwrap();
-        assert_eq!(back.header, Header { rules: Rules { corpse_clear: false, terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ledge_measure: false, ..rules }, ..header() });
+        assert_eq!(back.header, Header { rules: Rules { corpse_clear: false, terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, rainbow_deaths: false, object_shapes: false, ledge_measure: false, ..rules }, ..header() });
         // A corpse_clear that is neither is refused
         let mut bad = as_version(&rec, 41);
         let end = bad.len() - 8 - COUNT;
@@ -3115,7 +4509,7 @@ mod tests {
         bytes.drain(end - 6..end + COUNT);
         bytes[7] = 7;
         let back = Recording::from_bytes(&bytes).unwrap();
-        assert_eq!(back.header, Header { rules: Rules { death_fall_speed: 1.0, terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ledge_measure: false, modern_handling: false, corpse_clear: false, ..header().rules }, ..header() });
+        assert_eq!(back.header, Header { rules: Rules { death_fall_speed: 1.0, terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, rainbow_deaths: false, object_shapes: false, ledge_measure: false, modern_handling: false, corpse_clear: false, ..header().rules }, ..header() });
         // A speed that is no speed is refused
         let mut bad = as_version(&rec, 41);
         let end = bad.len() - 8 - COUNT - 2;
@@ -3270,7 +4664,7 @@ mod tests {
         // only seven
         let rec = Recording { version: VERSION, header: header(), inputs: Vec::new(), checks: Vec::new(), radio: None };
         let mut bad = rec.to_bytes();
-        let end = bad.len() - 14 - 2;
+        let end = bad.len() - 26 - 2;
         bad[end] = 128;
         assert!(Recording::from_bytes(&bad).is_ok());
         let mut bad = as_version(&rec, 26);
@@ -3306,6 +4700,33 @@ mod tests {
     }
 
     #[test]
+    fn the_fluid_doors_setting_frees_the_doors_and_is_kept_from_version_167() {
+        assert!(!Rules::live(&LiveSettings::default(), false, &[]).free_doors, "off until it is set");
+        let on = Rules::live(&LiveSettings { fluid_doors: true, ..LiveSettings::default() }, false, &[]);
+        assert!(on.free_doors);
+        let mut sim = demo_sim();
+        on.apply(&mut sim);
+        assert!(sim.free_doors);
+        let rec = |rules| Recording { version: VERSION, header: Header { rules: Rules { free_doors: rules, ..header().rules }, ..header() }, inputs: vec![Input { door: 10, ..Input::default() }], checks: Vec::new(), radio: None };
+        let back = Recording::from_bytes(&rec(true).to_bytes()).unwrap();
+        assert_eq!((VERSION, back.header.rules.free_doors, back.inputs[0].door), (189, true, 10));
+    }
+
+    #[test]
+    fn a_version_165_recording_reads_as_before_with_and_without_the_elite_team() {
+        for elite in [false, true] {
+            let rules = Rules { rainbow_ai_elite: elite, ..header().rules };
+            let rec = Recording { version: VERSION, header: Header { rules, ..header() }, inputs: vec![Input { forward: true, ..Input::default() }], checks: Vec::new(), radio: None };
+            let bytes = marked(&rec.to_bytes(), 165);
+            let back = Recording::from_bytes(&bytes).unwrap();
+            assert_eq!((back.header.rules.free_doors, back.header.rules.rainbow_ai_elite, back.inputs[0].door), (false, elite, 0));
+            let mut sim = demo_sim();
+            Rules::for_frame(Some(&Playback::new(back)), None, Rules { free_doors: true, ..Rules::default() }).apply(&mut sim);
+            assert_eq!(sim.free_doors, elite);
+        }
+    }
+
+    #[test]
     fn rainbow_ai_elite_turns_the_doors_free_in_the_rules() {
         let mut sim = demo_sim();
         assert!(!sim.free_doors);
@@ -3325,7 +4746,7 @@ mod tests {
             let rec = Recording { version: VERSION, header: Header { rules, ..header() }, inputs: Vec::new(), checks: Vec::new(), radio: None };
             let bytes = rec.to_bytes();
             assert_eq!(bytes[7], VERSION);
-            assert_eq!(bytes[bytes.len() - 14 - 2], elite as u8 | (brain as u8) << 1);
+            assert_eq!(bytes[bytes.len() - 26 - 2], elite as u8 | (brain as u8) << 1);
             let back = Recording::from_bytes(&bytes).unwrap();
             assert_eq!((back.header.rules.rainbow_ai_elite, back.header.rules.original_brain), (elite, brain));
             assert_eq!(back, rec);
@@ -3534,7 +4955,7 @@ mod tests {
         assert!(Recording::from_bytes(&bytes).unwrap().header.rules.team_search);
         // The rule is bit 6 (value 64) of the byte that holds the elite team's bit, which is last
         let empty = Recording { inputs: Vec::new(), checks: Vec::new(), ..rec.clone() }.to_bytes();
-        assert_eq!(empty[empty.len() - 14 - 2] & 64, 64);
+        assert_eq!(empty[empty.len() - 26 - 2] & 64, 64);
         // Version 24 knew six bits there, and refuses the seventh
         let v24 = as_version(&Recording { inputs: Vec::new(), checks: Vec::new(), ..rec.clone() }, 24);
         assert!(Recording::from_bytes(&v24).is_err());
@@ -3732,11 +5153,11 @@ mod tests {
         let (a, b) = (empty(header().rules), empty(Rules { plan_execution: true, ..header().rules }));
         assert_eq!(a.len(), b.len());
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 14 - 1, 1)]);
+        assert_eq!(differing, [(a.len() - 26 - 1, 1)]);
         // With every rule of the byte before it on, both bytes are whole
         let all = Rules { rainbow_ai_elite: true, original_brain: true, analog_walk: true, smart_aim: true, terrorist_doors: true, fear_and_stealth: true, team_search: true, contact_return_fire: true, ladder_walls: true, plan_execution: true, ..header().rules };
         let full = empty(all);
-        assert_eq!((full[full.len() - 14 - 2], full[full.len() - 14 - 1]), (255, 1));
+        assert_eq!((full[full.len() - 26 - 2], full[full.len() - 26 - 1]), (255, 1));
         assert_eq!(Recording::from_bytes(&full).unwrap().header.rules, all);
         // A bit of the byte no rule had in version 27 is refused in a file of it
         for bit in 1..8 {
@@ -3795,7 +5216,7 @@ mod tests {
         let empty = |rules: Rules| Recording { version: VERSION, header: Header { rules, ..header() }, inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
         let (a, b) = (empty(header().rules), empty(Rules { difficulty_skills: true, ..header().rules }));
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 14 - 1, 4)]);
+        assert_eq!(differing, [(a.len() - 26 - 1, 4)]);
         // A version 27 file (its byte as now) refuses the bit, which it never had, and reads without it
         let v27_with = as_version(&on, 27);
         assert!(Recording::from_bytes(&v27_with).is_err());
@@ -3840,9 +5261,9 @@ mod tests {
         let (a, b) = (empty(header().rules), empty(Rules { armour_damage: true, ..header().rules }));
         assert_eq!(a.len(), b.len());
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 14 - 1, 1 << ARMOUR_DAMAGE_BIT)]);
+        assert_eq!(differing, [(a.len() - 26 - 1, 1 << ARMOUR_DAMAGE_BIT)]);
         let both = empty(Rules { armour_damage: true, plan_execution: true, ..header().rules });
-        assert_eq!(both[both.len() - 14 - 1], 1 | 1 << ARMOUR_DAMAGE_BIT);
+        assert_eq!(both[both.len() - 26 - 1], 1 | 1 << ARMOUR_DAMAGE_BIT);
         assert_eq!(Recording::from_bytes(&both).unwrap().header.rules, Rules { armour_damage: true, plan_execution: true, ..header().rules });
         // Files of versions 27 to 29 had no such bit in that byte, and refuse it
         for old in [27, 28, 29] {
@@ -3890,10 +5311,10 @@ mod tests {
         let (a, b) = (empty(header().rules), empty(Rules { heard_look: true, ..header().rules }));
         assert_eq!(a.len(), b.len());
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 13 - 1, 1 << HEARD_LOOK_BIT)]);
+        assert_eq!(differing, [(a.len() - 25 - 1, 1 << HEARD_LOOK_BIT)]);
         // A bit the version does not have is refused
         let mut bad = b.clone();
-        let at = bad.len() - 13 - 1;
+        let at = bad.len() - 25 - 1;
         bad[at] = 128;
         assert!(Recording::from_bytes(&bad).is_ok(), "bit 7 is the zone box rule's now");
         bad[7] = 40;
@@ -3938,13 +5359,13 @@ mod tests {
         let empty = |rules: Rules| Recording { version: VERSION, header: Header { rules, ..header() }, inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
         let (a, b) = (empty(header().rules), empty(Rules { steady_follow: true, ..header().rules }));
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 13 - 1, 1 << STEADY_FOLLOW_BIT)]);
+        assert_eq!(differing, [(a.len() - 25 - 1, 1 << STEADY_FOLLOW_BIT)]);
         // A version 32 file may not carry the bit, and replays with the rule off
         let v32 = as_version(&plain, 32);
         assert!(!Recording::from_bytes(&v32).unwrap().header.rules.steady_follow);
         let mut bad = v32.clone();
-        let header_len = Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes().len() - 8;
-        bad[header_len - 2] |= 1 << STEADY_FOLLOW_BIT;
+        let header_len = as_version(&Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }, 32).len() - 8;
+        bad[header_len - 1] |= 1 << STEADY_FOLLOW_BIT;
         assert!(Recording::from_bytes(&bad).is_err());
         let mut sim = demo_sim();
         sim.steady_follow = true;
@@ -3970,13 +5391,13 @@ mod tests {
         let empty = |rules: Rules| Recording { version: VERSION, header: Header { rules, ..header() }, inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
         let (a, b) = (empty(header().rules), empty(Rules { smooth_turns: true, ..header().rules }));
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 13 - 1, 1 << SMOOTH_TURNS_BIT)]);
+        assert_eq!(differing, [(a.len() - 25 - 1, 1 << SMOOTH_TURNS_BIT)]);
         // A version 35 file may not carry the bit, and replays with the rule off
         let v35 = as_version(&plain, 35);
         assert!(!Recording::from_bytes(&v35).unwrap().header.rules.smooth_turns);
         let mut bad = v35.clone();
-        let header_len = Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes().len() - 8;
-        bad[header_len - 2] |= 1 << SMOOTH_TURNS_BIT;
+        let header_len = as_version(&Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }, 35).len() - 8;
+        bad[header_len - 1] |= 1 << SMOOTH_TURNS_BIT;
         assert!(Recording::from_bytes(&bad).is_err());
         let mut sim = demo_sim();
         sim.smooth_turns = true;
@@ -4022,13 +5443,13 @@ mod tests {
             let bytes = empty(rules);
             assert_eq!(bytes.len(), plain.len());
             let differing: Vec<(usize, u8)> = plain.iter().zip(&bytes).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-            assert_eq!(differing, [(plain.len() - 14 - 1, 1 << (4 + k))], "rule {k}");
+            assert_eq!(differing, [(plain.len() - 26 - 1, 1 << (4 + k))], "rule {k}");
             assert_eq!(Recording::from_bytes(&bytes).unwrap().header.rules, rules, "rule {k}");
         }
         // All four beside the plan rules before them: the byte is full
         let all = four(true, Rules { plan_execution: true, aim_at_seen_part: true, difficulty_skills: true, armour_damage: true, ..header().rules });
         let full = empty(all);
-        assert_eq!(full[full.len() - 14 - 1], 0xff);
+        assert_eq!(full[full.len() - 26 - 1], 0xff);
         assert_eq!(Recording::from_bytes(&full).unwrap().header.rules, all);
         // A file of version 41 (or 40) knew none of them, and refuses each; a later version is refused
         for old in [40u8, 41] {
@@ -4094,7 +5515,7 @@ mod tests {
             let bytes = empty(rules);
             assert_eq!(bytes.len(), plain.len());
             let differing: Vec<(usize, u8)> = plain.iter().zip(&bytes).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-            assert_eq!(differing, [(plain.len() - 12 - 1, 1 << (1 + k))], "rule {k}");
+            assert_eq!(differing, [(plain.len() - 24 - 1, 1 << (1 + k))], "rule {k}");
             let back = Recording::from_bytes(&bytes).unwrap().header.rules;
             assert_eq!(back, rules, "rule {k}");
             let mut sim = demo_sim();
@@ -4114,10 +5535,10 @@ mod tests {
         let (game, sum) = play();
         let rich = Recording { header: Header { rules: Rules { heard_look: true, rooms_fully_seen: true, ..game.header.rules }, ..game.header.clone() }, ..game.clone() };
         let v41 = as_version(&rich, 41);
-        assert_eq!(v41.len() + 5, rich.to_bytes().len());
+        assert_eq!(v41.len() + 17, rich.to_bytes().len());
         let back = Recording::from_bytes(&v41).unwrap();
         assert_eq!((&back.inputs, &back.checks), (&rich.inputs, &rich.checks));
-        assert_eq!(back.header.rules, Rules { terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ledge_measure: false, ..rich.header.rules });
+        assert_eq!(back.header.rules, Rules { terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, rainbow_deaths: false, object_shapes: false, ledge_measure: false, ..rich.header.rules });
         assert_eq!(six(&back.header.rules), [false; 6]);
         let mut again = demo_sim();
         assert_eq!(Recording::from_bytes(&as_version(&game, 41)).unwrap().replay(&mut again), Ok(()));
@@ -4139,7 +5560,7 @@ mod tests {
         let (plain, on) = (empty(header().rules), empty(Rules { operative_sight: true, ..header().rules }));
         assert_eq!(plain.len(), on.len());
         let differing: Vec<(usize, u8)> = plain.iter().zip(&on).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(plain.len() - 12 - 1, 128)]);
+        assert_eq!(differing, [(plain.len() - 24 - 1, 128)]);
         assert!(Recording::from_bytes(&on).unwrap().header.rules.operative_sight);
         assert!(!Recording::from_bytes(&plain).unwrap().header.rules.operative_sight);
         // A file with the bit clear, a live game's rules notwithstanding, plays with the old field
@@ -4243,7 +5664,7 @@ mod tests {
         let empty = |rules: Rules| Recording { version: VERSION, header: Header { rules, ..header() }, inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
         let (a, b) = (empty(header().rules), empty(Rules { room_starts: true, ..header().rules }));
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 12 - 1, 1 << ROOM_STARTS_BIT)]);
+        assert_eq!(differing, [(a.len() - 24 - 1, 1 << ROOM_STARTS_BIT)]);
         let (plain, sum) = play();
         // A file of this version has the hunt start heights and the stair floor fix with it
         let on = Recording { header: Header { rules: Rules { room_starts: true, node_height_starts: true, stair_floor_fix: true, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
@@ -4323,13 +5744,13 @@ mod tests {
         let empty = |rules: Rules| Recording { version: VERSION, header: Header { rules, ..header() }, inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
         let (a, b) = (empty(header().rules), empty(Rules { rooms_fully_seen: true, ..header().rules }));
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 13 - 1, 1 << ROOMS_FULLY_SEEN_BIT)]);
+        assert_eq!(differing, [(a.len() - 25 - 1, 1 << ROOMS_FULLY_SEEN_BIT)]);
         // A version 39 file may not carry the bit, and replays with the rule off
         let v39 = as_version(&plain, 39);
         assert!(!Recording::from_bytes(&v39).unwrap().header.rules.rooms_fully_seen);
         let mut bad = v39.clone();
-        let header_len = Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes().len() - 8;
-        bad[header_len - 2] |= 1 << ROOMS_FULLY_SEEN_BIT;
+        let header_len = as_version(&Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }, 39).len() - 8;
+        bad[header_len - 1] |= 1 << ROOMS_FULLY_SEEN_BIT;
         assert!(Recording::from_bytes(&bad).is_err());
         let mut sim = demo_sim();
         sim.rooms_fully_seen = true;
@@ -4516,7 +5937,7 @@ mod tests {
         let back = Recording::from_bytes(&plain.to_bytes()).unwrap();
         assert!(back.header.rules.original_flash);
         // No bit: a file without it of this version still has it
-        let off = Recording { header: Header { rules: Rules { original_flash: false, fall_floor_room: false, ledge_measure: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let off = Recording { header: Header { rules: Rules { original_flash: false, fall_floor_room: false, falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, ledge_measure: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         assert_eq!(off.to_bytes(), plain.to_bytes());
         // The oldest files the build reads, and the versions up to 55, have it off and replay so
         for old in [19, 40, 47, 53, 54, 55] {
@@ -4652,6 +6073,112 @@ mod tests {
     }
 
     #[test]
+    fn mission_plates_speak_from_version_174_and_older_files_replay_without_them() {
+        assert!(!Rules::default().mission_plates && live_mission_plates() && MISSION_PLATES_FROM == 174);
+        assert!(VERSION >= MISSION_PLATES_FROM);
+        let (plain, _) = play();
+        let back = Recording::from_bytes(&plain.to_bytes()).unwrap();
+        assert!(back.header.rules.mission_plates);
+        let mut sim = demo_sim();
+        Rules::for_frame(Some(&Playback::new(back)), None, Rules::default()).apply(&mut sim);
+        assert!(sim.mission_plates);
+        let as_169 = marked(&plain.to_bytes(), 169);
+        for (what, file) in [("version 169", as_169), ("version 168", marked(&plain.to_bytes(), 168)), ("version 58", as_version(&plain, 58)), ("version 19", as_version(&plain, 19))] {
+            let rec = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(!rec.header.rules.mission_plates, "{what}");
+            let mut sim = demo_sim();
+            sim.mission_plates = true;
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.mission_plates, "{what}");
+        }
+    }
+
+    #[test]
+    fn plates_set_off_what_they_name_from_version_175_and_older_files_replay_without_it() {
+        assert!(!Rules::default().plate_sets_off && live_plate_sets_off() && PLATE_SETS_OFF_FROM == 175);
+        assert!(VERSION >= PLATE_SETS_OFF_FROM);
+        let (plain, _) = play();
+        let back = Recording::from_bytes(&plain.to_bytes()).unwrap();
+        assert!(back.header.rules.plate_sets_off);
+        let mut sim = demo_sim();
+        Rules::for_frame(Some(&Playback::new(back)), None, Rules::default()).apply(&mut sim);
+        assert!(sim.plate_sets_off);
+        let mut as_174 = plain.to_bytes();
+        as_174[7] = 174;
+        for (what, file, plates) in [("version 174", as_174, true), ("version 58", as_version(&plain, 58), false)] {
+            let rec = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((rec.header.rules.mission_plates, rec.header.rules.plate_sets_off), (plates, false), "{what}");
+            let mut sim = demo_sim();
+            sim.plate_sets_off = true;
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.plate_sets_off, "{what}");
+        }
+    }
+
+    #[test]
+    fn mission_sounds_play_from_version_176_and_older_files_replay_without_them() {
+        assert!(!Rules::default().mission_sounds && live_mission_sounds() && MISSION_SOUNDS_FROM == 176);
+        assert!(VERSION >= MISSION_SOUNDS_FROM);
+        let (plain, _) = play();
+        let back = Recording::from_bytes(&plain.to_bytes()).unwrap();
+        assert!(back.header.rules.mission_sounds);
+        let mut sim = demo_sim();
+        Rules::for_frame(Some(&Playback::new(back)), None, Rules::default()).apply(&mut sim);
+        assert!(sim.mission_sounds);
+        let mut as_175 = plain.to_bytes();
+        as_175[7] = 175;
+        for (what, file, sets) in [("version 175", as_175, true), ("version 58", as_version(&plain, 58), false)] {
+            let rec = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((rec.header.rules.plate_sets_off, rec.header.rules.mission_sounds), (sets, false), "{what}");
+            let mut sim = demo_sim();
+            sim.mission_sounds = true;
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.mission_sounds, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_blast_finds_men_by_their_floor_from_version_168_and_older_files_replay_without_it() {
+        assert!(!Rules::default().men_by_floor && live_men_by_floor() && MEN_BY_FLOOR_FROM == 168);
+        let (plain, _) = play();
+        let back = Recording::from_bytes(&plain.to_bytes()).unwrap();
+        assert!(back.header.rules.men_by_floor);
+        let mut sim = demo_sim();
+        Rules::for_frame(Some(&Playback::new(back)), None, Rules::default()).apply(&mut sim);
+        assert!(sim.men_by_floor);
+        let as_167 = marked(&plain.to_bytes(), 167);
+        for (what, file) in [("version 167", as_167), ("version 58", as_version(&plain, 58)), ("version 19", as_version(&plain, 19))] {
+            let rec = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(!rec.header.rules.men_by_floor, "{what}");
+            let mut sim = demo_sim();
+            sim.men_by_floor = true;
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.men_by_floor, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_fall_keeps_its_storey_from_version_165_and_older_files_replay_without_it() {
+        assert!(!Rules::default().falls_keep_storey && live_falls_keep_storey());
+        assert!(VERSION >= FALLS_KEEP_STOREY_FROM && FALLS_KEEP_STOREY_FROM == 165);
+        let (plain, _) = play();
+        let back = Recording::from_bytes(&plain.to_bytes()).unwrap();
+        assert!(back.header.rules.falls_keep_storey);
+        let mut sim = demo_sim();
+        Rules::for_frame(Some(&Playback::new(back)), None, Rules::default()).apply(&mut sim);
+        assert!(sim.falls_keep_storey);
+        let as_161 = marked(&plain.to_bytes(), 161);
+        for (what, file) in [("version 161", as_161), ("version 58", as_version(&plain, 58)), ("version 19", as_version(&plain, 19))] {
+            let rec = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(!rec.header.rules.falls_keep_storey, "{what}");
+            let mut sim = demo_sim();
+            sim.falls_keep_storey = true;
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.falls_keep_storey, "{what}");
+        }
+    }
+
+    #[test]
     fn the_fall_pace_rule_comes_with_version_60_and_older_files_replay_without_it() {
         assert!(!Rules::default().fall_pace);
         assert!(live_fall_pace());
@@ -4765,14 +6292,14 @@ mod tests {
         let empty = |rules: Rules| Recording { version: VERSION, header: Header { rules, ..header() }, inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
         let (a, b) = (empty(header().rules), empty(Rules { insertion_facing: true, ..header().rules }));
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 13 - 1, 1 << INSERTION_FACING_BIT)]);
+        assert_eq!(differing, [(a.len() - 25 - 1, 1 << INSERTION_FACING_BIT)]);
         // Versions 37 and 38 are read, may not carry the bit, and replay with the rule off
-        let header_len = Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes().len() - 8;
         for old in [37u8, 38] {
             let file = as_version(&plain, old);
             assert!(!Recording::from_bytes(&file).unwrap().header.rules.insertion_facing);
+            let header_len = as_version(&Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }, old).len() - 8;
             let mut bad = file.clone();
-            bad[header_len - 2] |= 1 << INSERTION_FACING_BIT;
+            bad[header_len - 1] |= 1 << INSERTION_FACING_BIT;
             assert!(Recording::from_bytes(&bad).is_err());
             let mut sim = demo_sim();
             Rules::for_frame(Some(&Playback::new(Recording::from_bytes(&file).unwrap())), None, Rules { insertion_facing: true, ..Rules::default() }).apply(&mut sim);
@@ -4799,7 +6326,7 @@ mod tests {
         let (a, b) = (empty(header().rules), empty(Rules { zone_box: true, ..header().rules }));
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
         // Bit 7 of the heard-look rules' byte, the one before the stand-in rules' byte
-        assert_eq!(differing, [(a.len() - 12 - 2, 1 << ZONE_BOX_BIT)]);
+        assert_eq!(differing, [(a.len() - 24 - 2, 1 << ZONE_BOX_BIT)]);
         // A version 40 file is read, may not carry the bit, and replays with the rule off
         let header_len = as_version(&Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }, 40).len() - 8;
         let v40 = as_version(&plain, 40);
@@ -4830,11 +6357,11 @@ mod tests {
         let (a, b) = (empty(header().rules), empty(Rules { spaced_starts: true, ..header().rules }));
         assert_eq!(a.len(), b.len());
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 13 - 1, 1 << SPACED_STARTS_BIT)]);
+        assert_eq!(differing, [(a.len() - 25 - 1, 1 << SPACED_STARTS_BIT)]);
         assert_eq!(1 << SPACED_STARTS_BIT, 2);
         // A bit the version does not have is refused
         let mut bad = b.clone();
-        let at = bad.len() - 13 - 1;
+        let at = bad.len() - 25 - 1;
         bad[at] = 128;
         assert!(Recording::from_bytes(&bad).is_ok(), "bit 7 is the zone box rule's now");
         bad[7] = 40;
@@ -4844,8 +6371,8 @@ mod tests {
         assert_eq!(v31[7], 31);
         let back = Recording::from_bytes(&v31).unwrap();
         assert!(!back.header.rules.spaced_starts);
-        let header_len = Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes().len() - 8;
-        v31[header_len - 2] |= 1 << SPACED_STARTS_BIT;
+        let header_len = as_version(&Recording { version: VERSION, header: plain.header.clone(), inputs: Vec::new(), checks: Vec::new(), radio: None }, 31).len() - 8;
+        v31[header_len - 1] |= 1 << SPACED_STARTS_BIT;
         assert!(Recording::from_bytes(&v31).is_err());
         // Older files (31, 30, 29, 28, 27, 26, 18, and the oldest kept, 5) play with the rule off,
         // whatever a live game would set, and to the same checksums
@@ -4910,11 +6437,11 @@ mod tests {
         let (plain, sum) = play();
         let rec = Recording { header: Header { rules: Rules { ladder_walls: true, team_search: true, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         let v26 = as_version(&rec, 26);
-        assert_eq!(v26.len() + 7, rec.to_bytes().len(), "one byte fewer than version 27 to 30, two than 31 to 41, three than this");
+        assert_eq!(v26.len() + 19, rec.to_bytes().len(), "one byte fewer than version 27 to 30, two than 31 to 41, three than this");
         let back = Recording::from_bytes(&v26).unwrap();
         assert_eq!(back.inputs, rec.inputs, "every input read, none taken for a plan byte");
         assert_eq!(back.checks, rec.checks);
-        assert_eq!(back.header.rules, Rules { plan_execution: false, terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ledge_measure: false, ..rec.header.rules });
+        assert_eq!(back.header.rules, Rules { plan_execution: false, terrorist_barks: false, original_slopes: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, rainbow_deaths: false, object_shapes: false, ledge_measure: false, ..rec.header.rules });
         let mut sim = demo_sim();
         back.header.rules.apply(&mut sim);
         assert_eq!(back.replay(&mut sim), Ok(()));
@@ -4946,9 +6473,9 @@ mod tests {
         let (a, b) = (empty(header().rules), empty(Rules { aim_at_seen_part: true, ..header().rules }));
         assert_eq!(a.len(), b.len());
         let differing: Vec<(usize, u8)> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, x ^ y)).collect();
-        assert_eq!(differing, [(a.len() - 14 - 1, 2)]);
+        assert_eq!(differing, [(a.len() - 26 - 1, 2)]);
         let both = empty(Rules { aim_at_seen_part: true, plan_execution: true, ..header().rules });
-        assert_eq!(both[both.len() - 14 - 1], 3);
+        assert_eq!(both[both.len() - 26 - 1], 3);
         let back = Recording::from_bytes(&both).unwrap();
         assert!(back.header.rules.aim_at_seen_part && back.header.rules.plan_execution);
         // A bit of the byte no rule had in version 41 (bits 0 to 3 were rules) is refused in a file
@@ -5019,7 +6546,7 @@ mod tests {
         };
         for rule in [true, false] {
             // Without the closed head aim, under which this poor shot does not fire at a head alone (a file of version 94)
-            let rules = Rules { aim_at_seen_part: rule, original_brain: true, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..header().rules };
+            let rules = Rules { aim_at_seen_part: rule, original_brain: true, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..header().rules };
             let mut sim = stairs(rules);
             let mut recorder = Recorder::new(Header { rules, ..header() });
             let mut shots = 0;
@@ -5069,7 +6596,7 @@ mod tests {
             sim.add_player([0.0, 0.0, -350.0]);
             sim
         };
-        let rules = Rules { original_terrorists: true, original_brain: true, fear_and_stealth: true, no_surrender: false, body_rooms: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..header().rules };
+        let rules = Rules { original_terrorists: true, original_brain: true, fear_and_stealth: true, no_surrender: false, body_rooms: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..header().rules };
         let mut sim = standoff(rules);
         let mut recorder = Recorder::new(Header { rules, ..header() });
         let mut shots = 0;
@@ -5130,7 +6657,7 @@ mod tests {
         };
         let mut second_heights = Vec::new();
         for closed in [true, false] {
-            let rules = Rules { original_terrorists: true, original_brain: true, closed_head_aim: closed, hunt_roe: closed, hostage_enemy: closed, hunt_holds: closed, advance_retarget: closed, radio_lines: closed, grenade_location: closed, walk_sweep: closed, area_floors: closed, human_collision: closed, fire_select: closed, terrorist_pace: closed, tap_growth: closed, bullet_sight: closed, sound_layers: closed, ..header().rules };
+            let rules = Rules { original_terrorists: true, original_brain: true, closed_head_aim: closed, hunt_roe: closed, hostage_enemy: closed, hunt_holds: closed, advance_retarget: closed, radio_lines: closed, grenade_location: closed, walk_sweep: closed, area_floors: closed, human_collision: closed, fire_select: closed, terrorist_pace: closed, tap_growth: closed, bullet_sight: closed, open_leaves: closed, swing_axis: closed, wall_strips: closed, eye_heights: closed, sound_layers: closed, rainbow_deaths: closed, ..header().rules };
             let mut sim = standoff(rules);
             let mut recorder = Recorder::new(Header { rules, ..header() });
             let mut heights = Vec::new();
@@ -5660,7 +7187,7 @@ mod tests {
     #[test]
     fn the_no_surrender_rule_comes_with_version_93_and_older_files_are_unchanged() {
         assert!(!Rules::default().no_surrender);
-        assert!(live_no_surrender());
+        assert!(!live_no_surrender(&[]));
         assert!(VERSION >= NO_SURRENDER_FROM && NO_SURRENDER_FROM == 93);
         let (plain, _) = play();
         let back = Recording::from_bytes(&plain.to_bytes()).unwrap();
@@ -5691,7 +7218,7 @@ mod tests {
         let (plain, _) = play();
         let back = Recording::from_bytes(&plain.to_bytes()).unwrap();
         assert!(back.header.rules.body_rooms);
-        let off = Recording { header: Header { rules: Rules { body_rooms: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let off = Recording { header: Header { rules: Rules { body_rooms: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         // No bit of its own: with the rule off the file is the same but for its version, 93 (one made now is this build's)
         let (off_bytes, plain_bytes) = (off.to_bytes(), plain.to_bytes());
         assert_eq!((off_bytes[7], plain_bytes[7]), (93, VERSION));
@@ -5721,12 +7248,12 @@ mod tests {
         let back = Recording::from_bytes(&plain.to_bytes()).unwrap();
         assert!(back.header.rules.closed_head_aim);
         // (the hunt's drawn rules of engagement, of the next version, go with it: see `Rules::storable`)
-        let off = Recording { header: Header { rules: Rules { closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let off = Recording { header: Header { rules: Rules { closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         // No bit of its own: with the rule off the file is the same but for its version, 94 (one made now is this build's)
         let (off_bytes, plain_bytes) = (off.to_bytes(), plain.to_bytes());
         assert_eq!((off_bytes[7], plain_bytes[7]), (94, VERSION));
         // With it on and only the hunt's rule off, 95
-        let head_only = Recording { header: Header { rules: Rules { hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let head_only = Recording { header: Header { rules: Rules { hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         let head_bytes = head_only.to_bytes();
         assert_eq!(head_bytes[7], 95);
         assert_eq!(head_bytes[8..], drop_flags(&plain, &plain_bytes)[8..]);
@@ -5763,7 +7290,7 @@ mod tests {
         // aim off too, 94
         let off = |rules: Rules| Recording { header: Header { rules, ..plain.header.clone() }, ..plain.clone() };
         let plain_bytes = plain.to_bytes();
-        for (rules, version) in [(Rules { hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, 95), (Rules { hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, closed_head_aim: false, ..plain.header.rules }, 94)] {
+        for (rules, version) in [(Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, 95), (Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, closed_head_aim: false, ..plain.header.rules }, 94)] {
             let bytes = off(rules).to_bytes();
             assert_eq!((bytes[7], plain_bytes[7]), (version, VERSION));
             assert_eq!(bytes[8..], drop_flags(&plain, &plain_bytes)[8..]);
@@ -5819,11 +7346,11 @@ mod tests {
         // No bit of its own: with the rule off the file is the same but for its version, 96, and lower with the rules
         // before it off
         let (plain, _) = play();
-        let plain = Recording { header: Header { rules: Rules { hostage_enemy: true, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
+        let plain = Recording { header: Header { rules: Rules { hostage_enemy: true, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
         let plain_bytes = plain.to_bytes();
         assert_eq!(plain_bytes[7], 97);
         let off = |rules: Rules| Recording { header: Header { rules, ..plain.header.clone() }, ..plain.clone() };
-        for (rules, version) in [(Rules { hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, 96), (Rules { hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, hunt_roe: false, ..plain.header.rules }, 95)] {
+        for (rules, version) in [(Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, 96), (Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, hunt_roe: false, ..plain.header.rules }, 95)] {
             let bytes = off(rules).to_bytes();
             assert_eq!(bytes[7], version);
             assert_eq!(bytes[8..], drop_flags(&plain, &plain_bytes)[8..]);
@@ -5843,7 +7370,7 @@ mod tests {
         let free = Input { observer: Some([0.0, 0.0, -350.0]), ..Input::default() };
         let record = |hostage_enemy: bool| -> (Recording, Sim) {
             let mut sim = targeted_hostage().unwrap();
-            let rules = Rules { hostage_enemy, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..header().rules };
+            let rules = Rules { hostage_enemy, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..header().rules };
             let mut recorder = Recorder::new(Header { rules, ..header() });
             for _ in 0..(8.0 / TICK) as usize {
                 Rules::for_frame(None, Some(&mut recorder), rules).apply(&mut sim);
@@ -5897,11 +7424,11 @@ mod tests {
         // before it off
         let (plain, _) = play();
         assert!(plain.header.rules.hunt_holds);
-        let plain = Recording { header: Header { rules: Rules { advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
+        let plain = Recording { header: Header { rules: Rules { advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
         let plain_bytes = plain.to_bytes();
         assert_eq!(plain_bytes[7], 98);
         let off = |rules: Rules| Recording { header: Header { rules, ..plain.header.clone() }, ..plain.clone() };
-        for (rules, version) in [(Rules { hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, 97), (Rules { hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, hostage_enemy: false, ..plain.header.rules }, 96)] {
+        for (rules, version) in [(Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, 97), (Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, hostage_enemy: false, ..plain.header.rules }, 96)] {
             let bytes = off(rules).to_bytes();
             assert_eq!(bytes[7], version);
             assert_eq!(bytes[8..], drop_flags(&plain, &plain_bytes)[8..]);
@@ -5924,7 +7451,7 @@ mod tests {
         let free = Input { observer: Some([0.0, 0.0, -350.0]), ..Input::default() };
         let record = |hunt_holds: bool| -> (Recording, Sim) {
             let mut sim = hunted_hostage().unwrap();
-            let rules = Rules { hunt_holds, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..header().rules };
+            let rules = Rules { hunt_holds, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..header().rules };
             let mut recorder = Recorder::new(Header { rules, ..header() });
             for _ in 0..(8.0 / TICK) as usize {
                 Rules::for_frame(None, Some(&mut recorder), rules).apply(&mut sim);
@@ -5987,7 +7514,7 @@ mod tests {
         let plain_bytes = plain.to_bytes();
         assert_eq!(plain_bytes[7], VERSION);
         let off = |rules: Rules| Recording { header: Header { rules, ..plain.header.clone() }, ..plain.clone() };
-        for (rules, version) in [(Rules { advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, 98), (Rules { advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, hunt_holds: false, ..plain.header.rules }, 97)] {
+        for (rules, version) in [(Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, 98), (Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, hunt_holds: false, ..plain.header.rules }, 97)] {
             let bytes = off(rules).to_bytes();
             assert_eq!(bytes[7], version);
             assert_eq!(bytes[8..], drop_flags(&plain, &plain_bytes)[8..]);
@@ -6011,7 +7538,7 @@ mod tests {
             let input = if observer { Input { observer: Some([0.0, 0.0, -350.0]), ..Input::default() } } else { Input::default() };
             let record = |advance_retarget: bool| -> (Recording, Sim) {
                 let mut sim = remembering_advancer();
-                let rules = Rules { advance_retarget, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, original_hearing: true, heard_reaction: true, original_terrorists: true, ..header().rules };
+                let rules = Rules { advance_retarget, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, original_hearing: true, heard_reaction: true, original_terrorists: true, ..header().rules };
                 let mut recorder = Recorder::new(Header { rules, ..header() });
                 for _ in 0..(3.0 / TICK) as usize {
                     Rules::for_frame(None, Some(&mut recorder), rules).apply(&mut sim);
@@ -6073,13 +7600,13 @@ mod tests {
         // (with the GrenadeLocation rule of version 101 off, which goes with it: see `Rules::storable`)
         let (plain, _) = play();
         assert!(plain.header.rules.radio_lines);
-        let plain = Recording { header: Header { rules: Rules { grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
+        let plain = Recording { header: Header { rules: Rules { grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
         // (a game whose sim ran without the rule keeps no lengths: see the game below for one that did)
         assert_eq!(plain.radio, None);
         let plain_bytes = plain.to_bytes();
         assert_eq!(plain_bytes[7], 100);
         let off = |rules: Rules| Recording { header: Header { rules, ..plain.header.clone() }, ..plain.clone() };
-        for (rules, version) in [(Rules { radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, 99), (Rules { radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, advance_retarget: false, ..plain.header.rules }, 98)] {
+        for (rules, version) in [(Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, 99), (Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, advance_retarget: false, ..plain.header.rules }, 98)] {
             let bytes = off(rules).to_bytes();
             assert_eq!(bytes[7], version);
             assert_eq!(bytes[8..], drop_flags(&plain, &plain_bytes)[8..]);
@@ -6101,7 +7628,7 @@ mod tests {
         let free = Input { observer: Some([0.0, 0.0, -350.0]), ..Input::default() };
         let record = |radio_lines: bool| -> (Recording, Sim, Vec<f32>) {
             let mut sim = radio_check_in();
-            let rules = Rules { radio_lines, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..header().rules };
+            let rules = Rules { radio_lines, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..header().rules };
             let mut recorder = Recorder::new(Header { rules, ..header() });
             let mut calls = Vec::new();
             for _ in 0..(8.0 / TICK) as usize {
@@ -6176,21 +7703,21 @@ mod tests {
     fn men_passing_as_the_original_is_bit_0_of_the_rule_flags_from_version_104_and_older_files_replay_without_it() {
         assert!(!Rules::default().human_collision);
         assert!(live_human_collision(&[]) && !live_human_collision(&["hunt_roe".to_string()]));
-        assert!(VERSION == SOUND_LAYERS_FROM && RULE_FLAGS_FROM == 104);
+        assert!(VERSION >= FOLLOW_FLOOR_FROM && RULE_FLAGS_FROM == 104);
         assert_eq!(OLDER.iter().filter(|&&o| o == AREA_FLOORS_FROM).count(), 1, "103 is read, once");
         assert_eq!(RuleFlags::HUMAN_COLLISION, 1);
         assert!(RuleFlags::live(&[]).has(RuleFlags::HUMAN_COLLISION) && !RuleFlags::live(&["hunt_roe".to_string()]).has(RuleFlags::HUMAN_COLLISION));
         let (plain, _) = play();
         assert!(plain.header.rules.human_collision);
         let bytes = plain.to_bytes();
-        assert_eq!(bytes[7], 106);
-        let at = header_len_of(&plain) - 4;
-        assert_eq!(bytes[at..at + 4], 16439u32.to_le_bytes(), "bits 0, 1, 2, 4, 5 and 14 are set");
+        assert_eq!(bytes[7], VERSION);
+        let at = header_len_of(&plain) - 16;
+        assert_eq!(bytes[at..at + 4], (887u32 | 131072).to_le_bytes(), "bits 0 to 9 but 3 and 7, and 17, are set");
         // The rule off: the same file at version 104, the bit clear
-        let off = Recording { header: Header { rules: Rules { human_collision: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let off = Recording { header: Header { rules: Rules { human_collision: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         let off_bytes = off.to_bytes();
-        assert_eq!(off_bytes[7], 106);
-        assert_eq!(off_bytes[at..at + 4], 2u32.to_le_bytes());
+        assert_eq!(off_bytes[7], VERSION);
+        assert_eq!(off_bytes[at..at + 8], 2u64.to_le_bytes());
         assert_eq!(off_bytes[8..at], bytes[8..at]);
         let back = Recording::from_bytes(&off_bytes).unwrap();
         assert!(!back.header.rules.human_collision && back.header.rules.area_floors);
@@ -6198,11 +7725,8 @@ mod tests {
         // A version 103 file has no flags field: it reads as flags 0
         let old = Recording::from_bytes(&as_version(&plain, 103)).unwrap();
         assert!(!old.header.rules.human_collision && old.header.rules.area_floors);
-        // A bit this build does not know is refused
-        let mut unknown = bytes.clone();
-        unknown[at..at + 4].copy_from_slice(&(1u32 | 1 << 20).to_le_bytes());
-        let err = Recording::from_bytes(&unknown).unwrap_err().to_string();
-        assert!(err.contains("rule flag"), "{err}");
+        // Every bit up to the last rule's is a rule, and the top one the tired man
+        assert_eq!(RuleFlags::KNOWN, (1 << 43) - 1 | RuleFlags::MISSION_VERDICTS | RuleFlags::BLOOM_ON_SPRINT | RuleFlags::SMALL_SOUNDS | RuleFlags::TIMED_GOALS | RuleFlags::FRAG_FRAGMENTS | RuleFlags::FRAG_DOORS | RuleFlags::MOTION_CLOCK | RuleFlags::FALLS_HURT | RuleFlags::STOCK_AI_REST | RuleFlags::HUNT_HIDDEN | RuleFlags::ROUND_ROOMS | RuleFlags::BLOOM_BY_SPEED | RuleFlags::BODY_CLEARANCE | RuleFlags::LADDER_MOTIONS | RuleFlags::VIEWER_RAY | RuleFlags::REAL_FRAGS | RuleFlags::TERRORIST_POSTS | RuleFlags::TEAM_FOLLOW | RuleFlags::TEAM_PACE | RuleFlags::HOSTAGE_RETURNS | RuleFlags::LEAF_CONCEALMENT | RuleFlags::IDLE_LIFE | RuleFlags::FIGHT_ON_THE_MOVE | RuleFlags::TERRORIST_CROSSFIRE | RuleFlags::QUIET_RIFLES | RuleFlags::SPREAD_BY_GAIT | RuleFlags::HELD_AUTO | RuleFlags::SHARED_TARGETS | RuleFlags::HOSTAGE_SURRENDER | RuleFlags::CLIMB_FRONT | RuleFlags::SHOWN_PARTS | RuleFlags::ELITE_BALANCE | RuleFlags::TIRED);
         // The rule without the area floors' rule has no version: it is refused
         let lone = Recording { header: Header { rules: Rules { area_floors: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         assert!(!lone.header.rules.storable() && lone.try_to_bytes().is_err());
@@ -6216,10 +7740,10 @@ mod tests {
         let (base, _) = play();
         let plain = Recording { header: Header { rules: Rules { gun_handling: true, ..base.header.rules }, ..base.header.clone() }, ..base.clone() };
         let bytes = plain.to_bytes();
-        let at = header_len_of(&plain) - 4;
-        assert_eq!(bytes[at..at + 4], 16447u32.to_le_bytes(), "bits 0, 1, 2, 3, 4, 5 and 14 are set");
+        let at = header_len_of(&plain) - 16;
+        assert_eq!(bytes[at..at + 8], (895u64 | 131072).to_le_bytes(), "bits 0 to 6, 8, 9 and 17 are set");
         let off_bytes = base.to_bytes();
-        assert_eq!(off_bytes[at..at + 4], 16439u32.to_le_bytes());
+        assert_eq!(off_bytes[at..at + 8], (887u64 | 131072).to_le_bytes());
         let back = Recording::from_bytes(&off_bytes).unwrap();
         assert!(!back.header.rules.gun_handling && back.header.rules.human_collision);
         assert!(Recording::from_bytes(&bytes).unwrap().header.rules.gun_handling);
@@ -6287,7 +7811,7 @@ mod tests {
     #[test]
     fn a_version_103_file_plays_with_teammates_passing_through_each_other_and_104_with_them_blocking() {
         let (plain, _) = play();
-        let bit_clear = Recording { header: Header { rules: Rules { human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let bit_clear = Recording { header: Header { rules: Rules { human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         // 104 with its bit 0 clear plays it off too
         for (version, bytes, blocked) in [("103", as_version(&plain, 103), false), ("104", plain.to_bytes(), true), ("104, bit 0 clear", bit_clear.to_bytes(), false)] {
             let rules = Recording::from_bytes(&bytes).unwrap().header.rules;
@@ -6324,7 +7848,7 @@ mod tests {
             rec.header.rules = Rules { fire_select: fire, human_collision: collision, terrorist_pace: pace, ..rec.header.rules };
             assert!(rec.try_to_bytes().is_err(), "fire {fire}, collision {collision}, pace {pace}");
         }
-        rec.header.rules = Rules { fire_select: false, human_collision: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..rec.header.rules };
+        rec.header.rules = Rules { fire_select: false, human_collision: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..rec.header.rules };
         assert_eq!(rec.to_bytes()[7], 5);
     }
 
@@ -6337,16 +7861,16 @@ mod tests {
         let (plain, _) = play();
         assert!(plain.header.rules.fire_select && plain.header.rules.human_collision);
         let bytes = plain.to_bytes();
-        let at = header_len_of(&plain) - 4;
+        let at = header_len_of(&plain) - 16;
         // Bits 0 and 1 both set round-trip, with the terrorists' pace in bit 2
-        assert_eq!((bytes[7], bytes[at..at + 4].to_vec()), (106, 16439u32.to_le_bytes().to_vec()));
+        assert_eq!((bytes[7], bytes[at..at + 8].to_vec()), (VERSION, (887u64 | 131072).to_le_bytes().to_vec()));
         let back = Recording::from_bytes(&bytes).unwrap().header.rules;
         assert!(back.fire_select && back.human_collision);
         // The fire mode alone is bit 1, the other alone bit 0
-        let only = |fire: bool, collision: bool| Recording { header: Header { rules: Rules { fire_select: fire, human_collision: collision, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
-        for (fire, collision, bits) in [(true, false, 2u32), (false, true, 1), (false, false, 0)] {
+        let only = |fire: bool, collision: bool| Recording { header: Header { rules: Rules { fire_select: fire, human_collision: collision, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        for (fire, collision, bits) in [(true, false, 2u64), (false, true, 1), (false, false, 0)] {
             let b = only(fire, collision).to_bytes();
-            assert_eq!((b[7], b[at..at + 4].to_vec()), (106, bits.to_le_bytes().to_vec()), "fire {fire}, collision {collision}");
+            assert_eq!((b[7], b[at..at + 8].to_vec()), (VERSION, bits.to_le_bytes().to_vec()), "fire {fire}, collision {collision}");
             let rules = Recording::from_bytes(&b).unwrap().header.rules;
             assert_eq!((rules.fire_select, rules.human_collision), (fire, collision));
         }
@@ -6445,7 +7969,7 @@ mod tests {
         let plain_bytes = plain.to_bytes();
         assert_eq!(plain_bytes[7], VERSION);
         let off = |rules: Rules| Recording { header: Header { rules, ..plain.header.clone() }, ..plain.clone() };
-        for (rules, version) in [(Rules { area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, 102), (Rules { area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, walk_sweep: false, ..plain.header.rules }, 101)] {
+        for (rules, version) in [(Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, 102), (Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, walk_sweep: false, ..plain.header.rules }, 101)] {
             let bytes = off(rules).to_bytes();
             assert_eq!(bytes[7], version);
             assert_eq!(bytes[8..], drop_flags(&plain, &plain_bytes)[8..]);
@@ -6466,7 +7990,7 @@ mod tests {
         let mut sim = Sim::new(Rc::new(crate::demo::map()), CollisionWorld::from_map(&crate::demo::map(), Params::default()), Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true }, None, vec![]);
         Rules { area_floors: true, human_collision: true, ..header().rules }.apply(&mut sim);
         assert!(sim.area_floors);
-        Rules { area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, walk_sweep: false, ..header().rules }.apply(&mut sim);
+        Rules { area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, walk_sweep: false, ..header().rules }.apply(&mut sim);
         assert!(!sim.area_floors);
     }
 
@@ -6480,12 +8004,12 @@ mod tests {
         // No bit of its own: with the rule off the file is the same but for its version, 101, and lower with the rules
         // before it off
         let (plain, _) = play();
-        let plain = Recording { header: Header { rules: Rules { area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
+        let plain = Recording { header: Header { rules: Rules { area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
         assert!(plain.header.rules.walk_sweep);
         let plain_bytes = plain.to_bytes();
         assert_eq!(plain_bytes[7], 102);
         let off = |rules: Rules| Recording { header: Header { rules, ..plain.header.clone() }, ..plain.clone() };
-        for (rules, version) in [(Rules { walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, 101), (Rules { walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, grenade_location: false, ..plain.header.rules }, 100)] {
+        for (rules, version) in [(Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, 101), (Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, grenade_location: false, ..plain.header.rules }, 100)] {
             let bytes = off(rules).to_bytes();
             assert_eq!(bytes[7], version);
             assert_eq!(bytes[8..], drop_flags(&plain, &plain_bytes)[8..]);
@@ -6508,7 +8032,7 @@ mod tests {
         let (a, b) = ([500.0, 0.0, 200.0], [500.0, 96.0, 800.0]);
         Rules { walk_sweep: true, ..header().rules }.apply(&mut sim);
         assert_eq!(sim.walk_sweep(None, a, b, crate::sim::sweep::RADIUS), Some(crate::sim::sweep::Sweep::Ledge));
-        Rules { walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..header().rules }.apply(&mut sim);
+        Rules { walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..header().rules }.apply(&mut sim);
         assert_eq!(sim.walk_sweep(None, a, b, crate::sim::sweep::RADIUS), Some(crate::sim::sweep::Sweep::Blocked));
         sim.sht = None;
         assert_eq!(sim.walk_sweep(None, a, b, crate::sim::sweep::RADIUS), None);
@@ -6527,12 +8051,12 @@ mod tests {
         // before it off
         let (plain, _) = play();
         // (with the walk sweep's rule of version 102 off, which goes with it: see `Rules::storable`)
-        let plain = Recording { header: Header { rules: Rules { walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
+        let plain = Recording { header: Header { rules: Rules { walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, sound_layers: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain };
         assert!(plain.header.rules.grenade_location);
         let plain_bytes = plain.to_bytes();
         assert_eq!(plain_bytes[7], 101);
         let off = |rules: Rules| Recording { header: Header { rules, ..plain.header.clone() }, ..plain.clone() };
-        for (rules, version) in [(Rules { grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, 100), (Rules { grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, radio_lines: false, ..plain.header.rules }, 99), (Rules { grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, radio_lines: false, advance_retarget: false, hunt_holds: false, ..plain.header.rules }, 97)] {
+        for (rules, version) in [(Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..plain.header.rules }, 100), (Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, radio_lines: false, ..plain.header.rules }, 99), (Rules { falls_keep_storey: false, men_by_floor: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, radio_lines: false, advance_retarget: false, hunt_holds: false, ..plain.header.rules }, 97)] {
             let bytes = off(rules).to_bytes();
             assert_eq!(bytes[7], version);
             assert_eq!(bytes[8..], drop_flags(&plain, &plain_bytes)[8..]);
@@ -6554,7 +8078,7 @@ mod tests {
         let free = Input { observer: Some([0.0, 0.0, -350.0]), ..Input::default() };
         let record = |grenade_location: bool| -> (Recording, Sim, Option<f32>) {
             let mut sim = lobbing();
-            let rules = Rules { grenade_location, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, ..header().rules };
+            let rules = Rules { grenade_location, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, ..header().rules };
             let mut recorder = Recorder::new(Header { rules, ..header() });
             let mut thrown = None;
             for _ in 0..(8.0 / TICK) as usize {
@@ -6702,14 +8226,14 @@ mod tests {
         let (plain, _) = play();
         assert!(plain.header.rules.tap_growth);
         let bytes = plain.to_bytes();
-        let at = header_len_of(&plain) - 4;
-        let flags = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let at = header_len_of(&plain) - 16;
+        let flags = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
         assert_eq!(flags & RuleFlags::TAP_GROWTH, RuleFlags::TAP_GROWTH, "bit 4 is set");
         // The bit clear: the same version, and it plays without the rule
         let off = Recording { header: Header { rules: Rules { tap_growth: false, bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         let off_bytes = off.to_bytes();
-        assert_eq!(off_bytes[7], 106);
-        assert_eq!(u32::from_le_bytes(off_bytes[at..at + 4].try_into().unwrap()), flags & !RuleFlags::TAP_GROWTH & !RuleFlags::BULLET_SIGHT & !RuleFlags::SOUND_LAYERS);
+        assert_eq!(off_bytes[7], VERSION);
+        assert_eq!(u128::from_le_bytes(off_bytes[at..at + 16].try_into().unwrap()), flags & !RuleFlags::TAP_GROWTH & !RuleFlags::BULLET_SIGHT);
         assert!(!Recording::from_bytes(&off_bytes).unwrap().header.rules.tap_growth);
         assert!(Recording::from_bytes(&bytes).unwrap().header.rules.tap_growth);
         // A file before the flags has none
@@ -6739,7 +8263,7 @@ mod tests {
         let bytes = plain.to_bytes();
         assert!(Recording::from_bytes(&bytes).unwrap().header.rules.sound_layers);
         let mut as_105 = bytes.clone();
-        as_105[7] = 105;
+        as_105 = older_form(&as_105, 105);
         for (what, file) in [("version 105", as_105), ("version 103", as_version(&plain, 103))] {
             let rec = Recording::from_bytes(&file).unwrap();
             assert!(!rec.header.rules.sound_layers, "{what}");
@@ -6762,20 +8286,20 @@ mod tests {
         let (plain, _) = play();
         assert!(plain.header.rules.bullet_sight);
         let bytes = plain.to_bytes();
-        assert_eq!(bytes[7], 106);
-        let at = header_len_of(&plain) - 4;
-        let flags = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(bytes[7], VERSION);
+        let at = header_len_of(&plain) - 16;
+        let flags = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
         assert_eq!(flags & RuleFlags::BULLET_SIGHT, RuleFlags::BULLET_SIGHT, "bit 5 is set");
         assert!(Recording::from_bytes(&bytes).unwrap().header.rules.bullet_sight);
         // The bit clear: the same version, and it plays without the rule
         let off = Recording { header: Header { rules: Rules { bullet_sight: false, sound_layers: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         let off_bytes = off.to_bytes();
-        assert_eq!(off_bytes[7], 106);
-        assert_eq!(u32::from_le_bytes(off_bytes[at..at + 4].try_into().unwrap()), flags & !RuleFlags::BULLET_SIGHT & !RuleFlags::SOUND_LAYERS);
+        assert_eq!(off_bytes[7], VERSION);
+        assert_eq!(u128::from_le_bytes(off_bytes[at..at + 16].try_into().unwrap()), flags & !RuleFlags::BULLET_SIGHT);
         assert!(!Recording::from_bytes(&off_bytes).unwrap().header.rules.bullet_sight);
         // The last older version keeps its flags and plays without the rule, even with the bit set; one before the flags has none
         let mut as_104 = bytes.clone();
-        as_104[7] = 104;
+        as_104 = older_form(&as_104, 104);
         for (old, file) in [(104, as_104), (103, as_version(&plain, 103))] {
             let rec = Recording::from_bytes(&file).unwrap();
             assert!(!rec.header.rules.bullet_sight, "version {old}");
@@ -6797,6 +8321,266 @@ mod tests {
     }
 
     #[test]
+    fn an_open_leaf_stopping_no_body_is_bit_6_of_the_rule_flags_from_version_106_and_older_files_play_without_it() {
+        assert!(!Rules::default().open_leaves);
+        assert_eq!(RuleFlags::OPEN_LEAVES, 64);
+        assert_eq!(OPEN_LEAVES_FROM, 106);
+        assert!(live_open_leaves(&[]) && !live_open_leaves(&["hunt_roe".to_string()]));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::OPEN_LEAVES));
+        let (plain, _) = play();
+        assert!(plain.header.rules.open_leaves);
+        let bytes = plain.to_bytes();
+        assert_eq!(bytes[7], VERSION);
+        let at = header_len_of(&plain) - 16;
+        let flags = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
+        assert_eq!(flags & RuleFlags::OPEN_LEAVES, RuleFlags::OPEN_LEAVES, "bit 6 is set");
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.open_leaves);
+        // The bit clear: the same version, and it plays without the rule
+        let off = Recording { header: Header { rules: Rules { open_leaves: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let off_bytes = off.to_bytes();
+        assert_eq!(off_bytes[7], VERSION);
+        assert_eq!(u128::from_le_bytes(off_bytes[at..at + 16].try_into().unwrap()), flags & !RuleFlags::OPEN_LEAVES);
+        assert!(!Recording::from_bytes(&off_bytes).unwrap().header.rules.open_leaves);
+        // The last older version keeps its flags and plays without the rule, even with the bit set; one before the flags has none
+        let mut as_105 = bytes.clone();
+        as_105 = older_form(&as_105, 105);
+        for (old, file) in [(105, as_105), (103, as_version(&plain, 103))] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.open_leaves, "version {old}");
+            assert_eq!(rec.replay(&mut demo_sim()), Ok(()), "version {old}");
+        }
+        // The sim takes it from the rules, and a bit-clear file plays with solid leaves as before
+        let map = Rc::new(crate::demo::map());
+        let world = CollisionWorld::from_map(&map, Params::default());
+        let mut sim = Sim::new(map, world, Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true }, None, vec![]);
+        plain.header.rules.apply(&mut sim);
+        assert!(sim.open_leaves);
+        assert!(RuleFlags::of_sim(&sim).has(RuleFlags::OPEN_LEAVES));
+        Recording::from_bytes(&off_bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(!sim.open_leaves);
+        assert!(RuleFlags::of_sim(&sim).bits() & RuleFlags::OPEN_LEAVES == 0);
+        // Not kept without the chain it follows
+        let lone = Recording { header: Header { rules: Rules { area_floors: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        assert!(!lone.header.rules.storable());
+    }
+
+    #[test]
+    fn a_door_swinging_about_its_own_axis_is_bit_8_of_the_rule_flags_from_version_106_and_older_files_play_without_it() {
+        assert!(!Rules::default().swing_axis);
+        assert_eq!(RuleFlags::SWING_AXIS, 256);
+        assert_eq!(OPEN_LEAVES_FROM, 106);
+        assert!(live_swing_axis(&[]) && !live_swing_axis(&["hunt_roe".to_string()]));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::SWING_AXIS));
+        let (plain, _) = play();
+        assert!(plain.header.rules.swing_axis);
+        let bytes = plain.to_bytes();
+        assert_eq!(bytes[7], VERSION);
+        let at = header_len_of(&plain) - 16;
+        let flags = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
+        assert_eq!(flags & RuleFlags::SWING_AXIS, RuleFlags::SWING_AXIS, "bit 8 is set");
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.swing_axis);
+        // The bit clear: the same version, and it plays without the rule
+        let off = Recording { header: Header { rules: Rules { swing_axis: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let off_bytes = off.to_bytes();
+        assert_eq!(off_bytes[7], VERSION);
+        assert_eq!(u128::from_le_bytes(off_bytes[at..at + 16].try_into().unwrap()), flags & !RuleFlags::SWING_AXIS);
+        assert!(!Recording::from_bytes(&off_bytes).unwrap().header.rules.swing_axis);
+        // The last older version keeps its flags and plays without the rule, even with the bit set; one before the flags has none
+        let mut as_105 = bytes.clone();
+        as_105 = older_form(&as_105, 105);
+        for (old, file) in [(105, as_105), (103, as_version(&plain, 103))] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.swing_axis, "version {old}");
+            assert_eq!(rec.replay(&mut demo_sim()), Ok(()), "version {old}");
+        }
+        // The sim takes it from the rules, and a bit-clear file plays with every axis up as before
+        let map = Rc::new(crate::demo::map());
+        let world = CollisionWorld::from_map(&map, Params::default());
+        let mut sim = Sim::new(map, world, Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true }, None, vec![]);
+        plain.header.rules.apply(&mut sim);
+        assert!(sim.swing_axis());
+        assert!(RuleFlags::of_sim(&sim).has(RuleFlags::SWING_AXIS));
+        Recording::from_bytes(&off_bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(!sim.swing_axis());
+        assert!(RuleFlags::of_sim(&sim).bits() & RuleFlags::SWING_AXIS == 0);
+        // Not kept without the chain it follows
+        let lone = Recording { header: Header { rules: Rules { area_floors: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        assert!(!lone.header.rules.storable());
+    }
+
+    #[test]
+    fn the_eye_heights_are_bit_13_of_the_rule_flags_from_version_106_and_older_files_play_without_them() {
+        assert!(!Rules::default().eye_heights);
+        assert_eq!(RuleFlags::EYE_HEIGHTS, 8192);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::EYE_HEIGHTS));
+        // The demo's games are played without the rule
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { eye_heights: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.eye_heights);
+        let at = header_len_of(&plain) - 16;
+        let flags = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
+        let mut off = bytes.clone();
+        off[at..at + 16].copy_from_slice(&(flags & !RuleFlags::EYE_HEIGHTS).to_le_bytes());
+        let mut as_105 = bytes.clone();
+        as_105 = older_form(&as_105, 105);
+        for (what, file) in [("bit clear", off), ("version 105", as_105), ("version 103", as_version(&plain, 103))] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.eye_heights, "{what}");
+            let mut sim = demo_sim();
+            rec.header.rules.apply(&mut sim);
+            assert_eq!(sim.world.params().eye(false), 165.0, "{what}");
+            assert!(!RuleFlags::of_sim(&sim).has(RuleFlags::EYE_HEIGHTS), "{what}");
+        }
+        let mut sim = demo_sim();
+        plain.header.rules.apply(&mut sim);
+        assert_eq!(sim.world.params().eye(false), 150.0);
+        assert!(RuleFlags::of_sim(&sim).has(RuleFlags::EYE_HEIGHTS));
+    }
+
+    /// A recording of now keeps the deaths' rule in its bit; one of version 106, one of 103 and the oldest read replay without
+    /// it, and a tape's own bit says it
+    #[test]
+    fn the_deaths_are_bit_17_of_the_rule_flags_from_version_109_and_older_files_play_without_them() {
+        assert!(!Rules::default().rainbow_deaths);
+        assert_eq!(RuleFlags::RAINBOW_DEATHS, 131072);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::RAINBOW_DEATHS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { rainbow_deaths: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert_eq!(bytes[7], VERSION);
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.rainbow_deaths);
+        let mut as_106 = bytes.clone();
+        as_106 = older_form(&as_106, 106);
+        for (what, file) in [("version 106", as_106), ("version 103", as_version(&plain, 103))] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.rainbow_deaths, "{what}");
+            let mut sim = demo_sim();
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.rainbow_deaths && !RuleFlags::of_sim(&sim).has(RuleFlags::RAINBOW_DEATHS), "{what}");
+        }
+        let mut sim = demo_sim();
+        plain.header.rules.apply(&mut sim);
+        assert!(sim.rainbow_deaths && RuleFlags::of_sim(&sim).has(RuleFlags::RAINBOW_DEATHS));
+    }
+
+    /// A recording of now keeps the object shapes' rule in its bit; ones of versions 106 and 103 and the oldest read replay
+    /// by the line to the object's origin, and a tape's own bit says it
+    #[test]
+    fn the_object_shapes_are_bit_20_of_the_rule_flags_from_version_109_and_older_files_play_without_them() {
+        assert!(!Rules::default().object_shapes);
+        assert_eq!(RuleFlags::OBJECT_SHAPES, 1 << 20);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::OBJECT_SHAPES));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { object_shapes: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.object_shapes);
+        let mut as_106 = bytes.clone();
+        as_106 = older_form(&as_106, 106);
+        // 19: the oldest layout a test can write
+        for (what, file) in [("version 106", as_106), ("version 103", as_version(&plain, 103)), ("version 19", as_version(&plain, 19))] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.object_shapes, "{what}");
+            let mut sim = demo_sim();
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.object_shapes && !RuleFlags::of_sim(&sim).has(RuleFlags::OBJECT_SHAPES), "{what}");
+        }
+        let mut sim = demo_sim();
+        plain.header.rules.apply(&mut sim);
+        assert!(sim.object_shapes && RuleFlags::of_sim(&sim).has(RuleFlags::OBJECT_SHAPES));
+    }
+
+    #[test]
+    fn the_reopened_aim_is_bit_15_of_the_rule_flags_from_version_106_and_older_files_play_without_them() {
+        assert!(!Rules::default().aim_reopens);
+        assert_eq!(RuleFlags::AIM_REOPENS, 32768);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::AIM_REOPENS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { aim_reopens: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.aim_reopens);
+        let mut as_105 = bytes.clone();
+        as_105 = older_form(&as_105, 105);
+        for (what, file) in [("version 105", as_105), ("version 103", as_version(&plain, 103))] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.aim_reopens, "{what}");
+            let mut sim = demo_sim();
+            rec.header.rules.apply(&mut sim);
+            assert!(!RuleFlags::of_sim(&sim).has(RuleFlags::AIM_REOPENS), "{what}");
+        }
+        let mut sim = demo_sim();
+        plain.header.rules.apply(&mut sim);
+        assert!(RuleFlags::of_sim(&sim).has(RuleFlags::AIM_REOPENS));
+    }
+
+    #[test]
+    fn the_shot_through_glass_is_bit_16_of_the_rule_flags_from_version_106_and_older_files_play_without_them() {
+        assert!(!Rules::default().shot_through_glass);
+        assert_eq!(RuleFlags::SHOT_THROUGH_GLASS, 65536);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::SHOT_THROUGH_GLASS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { shot_through_glass: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.shot_through_glass);
+        let mut as_105 = bytes.clone();
+        as_105 = older_form(&as_105, 105);
+        for (what, file) in [("version 105", as_105), ("version 103", as_version(&plain, 103))] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.shot_through_glass, "{what}");
+            let mut sim = demo_sim();
+            rec.header.rules.apply(&mut sim);
+            assert!(!RuleFlags::of_sim(&sim).has(RuleFlags::SHOT_THROUGH_GLASS), "{what}");
+        }
+        let mut sim = demo_sim();
+        plain.header.rules.apply(&mut sim);
+        assert!(RuleFlags::of_sim(&sim).has(RuleFlags::SHOT_THROUGH_GLASS));
+    }
+
+    #[test]
+    fn the_wall_strips_that_stop_a_walking_man_are_bit_9_of_the_rule_flags_from_version_106_and_older_files_play_without_it() {
+        assert!(!Rules::default().wall_strips);
+        assert_eq!(RuleFlags::WALL_STRIPS, 512);
+        assert_eq!(OPEN_LEAVES_FROM, 106);
+        assert!(live_wall_strips(&[]) && !live_wall_strips(&["hunt_roe".to_string()]));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::WALL_STRIPS));
+        let (plain, _) = play();
+        assert!(plain.header.rules.wall_strips);
+        let bytes = plain.to_bytes();
+        assert_eq!(bytes[7], VERSION);
+        let at = header_len_of(&plain) - 16;
+        let flags = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
+        assert_eq!(flags & RuleFlags::WALL_STRIPS, RuleFlags::WALL_STRIPS, "bit 9 is set");
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.wall_strips);
+        // The bit clear: the same version, and it plays without the rule
+        let off = Recording { header: Header { rules: Rules { wall_strips: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let off_bytes = off.to_bytes();
+        assert_eq!(off_bytes[7], VERSION);
+        assert_eq!(u128::from_le_bytes(off_bytes[at..at + 16].try_into().unwrap()), flags & !RuleFlags::WALL_STRIPS);
+        assert!(!Recording::from_bytes(&off_bytes).unwrap().header.rules.wall_strips);
+        // The last older version keeps its flags and plays without the rule, even with the bit set; one before the flags has none
+        let mut as_105 = bytes.clone();
+        as_105 = older_form(&as_105, 105);
+        for (old, file) in [(105, as_105), (103, as_version(&plain, 103))] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.wall_strips, "version {old}");
+            assert_eq!(rec.replay(&mut demo_sim()), Ok(()), "version {old}");
+        }
+        // The sim takes it from the rules, and a bit-clear file plays with the faces as before
+        let map = Rc::new(crate::demo::map());
+        let world = CollisionWorld::from_map(&map, Params::default());
+        let mut sim = Sim::new(map, world, Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true }, None, vec![]);
+        plain.header.rules.apply(&mut sim);
+        assert!(sim.wall_strips);
+        assert!(RuleFlags::of_sim(&sim).has(RuleFlags::WALL_STRIPS));
+        Recording::from_bytes(&off_bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(!sim.wall_strips);
+        assert!(RuleFlags::of_sim(&sim).bits() & RuleFlags::WALL_STRIPS == 0);
+        // Not kept without the chain it follows
+        let lone = Recording { header: Header { rules: Rules { area_floors: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        assert!(!lone.header.rules.storable());
+    }
+
+    #[test]
     fn terrorists_walking_as_the_original_is_bit_2_of_the_rule_flags_and_files_without_it_keep_the_old_pace() {
         assert!(!Rules::default().terrorist_pace);
         assert_eq!(RuleFlags::TERRORIST_PACE, 4);
@@ -6805,14 +8589,14 @@ mod tests {
         let (plain, _) = play();
         assert!(plain.header.rules.terrorist_pace);
         let bytes = plain.to_bytes();
-        let at = header_len_of(&plain) - 4;
-        let flags = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let at = header_len_of(&plain) - 16;
+        let flags = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
         assert_eq!(flags & RuleFlags::TERRORIST_PACE, RuleFlags::TERRORIST_PACE, "bit 2 is set");
         // The bit clear: the same file, and it plays without the rule
         let off = Recording { header: Header { rules: Rules { terrorist_pace: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         let off_bytes = off.to_bytes();
-        assert_eq!(off_bytes[7], 106);
-        assert_eq!(u32::from_le_bytes(off_bytes[at..at + 4].try_into().unwrap()), flags & !RuleFlags::TERRORIST_PACE);
+        assert_eq!(off_bytes[7], VERSION);
+        assert_eq!(u128::from_le_bytes(off_bytes[at..at + 16].try_into().unwrap()), flags & !RuleFlags::TERRORIST_PACE);
         let back = Recording::from_bytes(&off_bytes).unwrap();
         assert!(!back.header.rules.terrorist_pace && back.header.rules.human_collision);
         assert!(Recording::from_bytes(&bytes).unwrap().header.rules.terrorist_pace);
@@ -6843,9 +8627,1617 @@ mod tests {
         let lone = Recording { header: Header { rules: Rules { area_floors: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         assert!(lone.header.rules.terrorist_pace && !lone.header.rules.storable() && lone.try_to_bytes().is_err());
         // The one a live game with the card off makes is written as the older version and reads back as it was
-        let with_card_off = Recording { header: Header { rules: Rules { terrorist_pace: false, tap_growth: false, bullet_sight: false, sound_layers: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
+        let with_card_off = Recording { header: Header { rules: Rules { terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, rainbow_deaths: false, object_shapes: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, fire_select: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         let back = Recording::from_bytes(&with_card_off.try_to_bytes().unwrap()).unwrap();
         assert!(!back.header.rules.terrorist_pace);
     }
 
+
+    /// A recording of now keeps the rule of the mission vehicles in its bit; ones of version 112 and older
+    /// replay with no vehicles
+    #[test]
+    fn the_vehicles_rule_is_bit_22_of_the_rule_flags_from_version_113_and_older_files_play_without_them() {
+        assert!(live_vehicles(&[]) && !live_vehicles(&["vehicles".to_string()]));
+        assert!(!live_vehicles(&["hunt_roe".to_string()]), "it follows the area floors' rule");
+        assert!(!Rules::default().vehicles);
+        assert_eq!(RuleFlags::VEHICLES, 1 << 22);
+        assert_eq!(VEHICLES_FROM, 113);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::VEHICLES));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { vehicles: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.vehicles);
+        let mut as_112 = bytes.clone();
+        as_112 = older_form(&as_112, 112);
+        let oldest = Recording { version: VERSION, header: Header { cap_counts_player: true, rules: Rules::default(), ..plain.header.clone() }, inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
+        assert_eq!(oldest[7], 5);
+        for (what, file) in [("version 112", as_112), ("version 19", as_version(&plain, 19)), ("version 5", oldest)] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.vehicles, "{what}");
+            let mut sim = demo_sim();
+            sim.vehicle_rule = true;
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.vehicle_rule && !RuleFlags::of_sim(&sim).has(RuleFlags::VEHICLES), "{what}");
+        }
+        let mut sim = demo_sim();
+        plain.header.rules.apply(&mut sim);
+        assert!(sim.vehicle_rule && RuleFlags::of_sim(&sim).has(RuleFlags::VEHICLES));
+    }
+
+    /// A recording of now keeps the rule of the load in its bit; ones of version 119 and older replay without it
+    #[test]
+    fn the_load_that_slows_is_bit_31_of_the_rule_flags_from_version_122_and_older_files_play_without_it() {
+        assert!(live_load_pace(&[]) && !live_load_pace(&["load_pace".to_string()]));
+        assert!(!Rules::default().load_pace);
+        assert_eq!((RuleFlags::LOAD_PACE, VERSION, LOAD_PACE_FROM), (1 << 31, 189, 122));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::LOAD_PACE));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { load_pace: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.load_pace && RuleFlags::of_sim(&sim).has(RuleFlags::LOAD_PACE));
+        let mut as_119 = bytes.clone();
+        as_119 = older_form(&as_119, 119);
+        for (what, file) in [("version 119", as_119), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.load_pace = true;
+            Recording::from_bytes(&file).unwrap().header.rules.apply(&mut sim);
+            assert!(!sim.load_pace, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of the kit's rounds in its bit; one of version 123 and older replays without it
+    #[test]
+    fn the_chosen_ammunition_is_bit_32_of_the_rule_flags_from_version_124_and_older_files_play_without_it() {
+        assert!(live_chosen_ammo(&[]) && !live_chosen_ammo(&["chosen_ammo".to_string()]));
+        assert!(!Rules::default().chosen_ammo);
+        assert_eq!((RuleFlags::CHOSEN_AMMO, CHOSEN_AMMO_FROM), (1 << 32, 124));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::CHOSEN_AMMO));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { chosen_ammo: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.chosen_ammo && RuleFlags::of_sim(&sim).has(RuleFlags::CHOSEN_AMMO));
+        let as_123 = marked(&bytes, 123);
+        for (what, file) in [("version 123", as_123), ("version 119", older_form(&bytes, 119)), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.chosen_ammo = true;
+            Recording::from_bytes(&file).unwrap().header.rules.apply(&mut sim);
+            assert!(!sim.chosen_ammo, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of the start in file in its bit; one of version 124 and older replays without it
+    #[test]
+    fn the_start_in_file_is_bit_33_of_the_rule_flags_from_version_125_and_older_files_play_without_it() {
+        assert!(live_file_starts(&[]) && !live_file_starts(&["file_starts".to_string()]));
+        assert!(!Rules::default().file_starts);
+        assert_eq!((RuleFlags::FILE_STARTS, FILE_STARTS_FROM), (1 << 33, 125));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::FILE_STARTS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { file_starts: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.file_starts && RuleFlags::of_sim(&sim).has(RuleFlags::FILE_STARTS));
+        let as_124 = marked(&bytes, 124);
+        for (what, file) in [("version 124", as_124), ("version 119", older_form(&bytes, 119)), ("version 19", as_version(&plain, 19))] {
+            assert!(!Recording::from_bytes(&file).unwrap().header.rules.file_starts, "{what}");
+        }
+    }
+
+    /// A recording keeps the setting of the footsteps in bit 36, set when no terrorist hears them; one of version
+    /// 127 and older, of whatever form, was recorded with them heard and plays so
+    #[test]
+    fn unheard_footsteps_are_bit_36_of_the_rule_flags_from_version_128_and_older_files_hear_them() {
+        assert_eq!((RuleFlags::FOOTSTEPS_UNHEARD, VERSION, FOOTSTEPS_UNHEARD_FROM), (1 << 36, 189, 128));
+        assert!(Rules::default().footsteps_heard, "as every older file");
+        let live = |on, off: &[String]| Rules::live(&LiveSettings { footsteps_heard: on, ..LiveSettings::default() }, false, off);
+        assert!(!LiveSettings::default().footsteps_heard && !live(false, &[]).footsteps_heard, "stock: not heard");
+        assert!(live(true, &[]).footsteps_heard);
+        // A file that cannot hold the flags has them heard, and is one that can be written
+        let off = ["hunt_roe".to_string()];
+        assert!(!live(false, &off).area_floors && live(false, &off).footsteps_heard);
+        assert!(!Rules { footsteps_heard: false, ..Rules::default() }.storable());
+        let (played, _) = play();
+        for heard in [false, true] {
+            let rec = Recording { header: Header { rules: Rules { footsteps_heard: heard, ..played.header.rules }, ..played.header.clone() }, ..played.clone() };
+            let bytes = rec.to_bytes();
+            assert_eq!(bytes[7], VERSION);
+            let back = Recording::from_bytes(&bytes).unwrap();
+            assert_eq!(back.header.rules.footsteps_heard, heard);
+            assert_eq!(RuleFlags::of(&back.header.rules).has(RuleFlags::FOOTSTEPS_UNHEARD), !heard);
+            let mut sim = demo_sim();
+            sim.footsteps_heard = !heard;
+            back.header.rules.apply(&mut sim);
+            assert_eq!(sim.footsteps_heard, heard);
+            assert_eq!(RuleFlags::of_sim(&sim).has(RuleFlags::FOOTSTEPS_UNHEARD), !heard);
+        }
+        // Recorded with them heard: the same file under each older version, the oldest among them
+        let plain = Recording { header: Header { rules: Rules { footsteps_heard: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        // (127 is the hunt's fire teams' version: such a file has no bit for this rule)
+        let (as_127, as_126) = (marked(&bytes, 127), marked(&bytes, 126));
+        for (what, file) in [("version 127", as_127), ("version 126", as_126), ("version 119", older_form(&bytes, 119)), ("version 19", as_version(&plain, 19)), ("version 5", { let mut v5 = plain.clone(); (v5.header.difficulty, v5.header.rules, v5.header.cap_counts_player) = (Difficulty::Medium, Rules::default(), true); v5.to_bytes() })] {
+            assert!(Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules.footsteps_heard, "{what}");
+        }
+        // A bit no rule has is refused
+        // (bit 62, the last free one, is the clearance's now: a file of a version before it holds it in vain)
+        assert!(RuleFlags::from_bits(1 << 62).is_ok());
+    }
+
+    /// The small rules of the original's AI and voices are bit 37 from version 129, and every older file plays without them
+    #[test]
+    fn a_tired_man_played_is_kept_in_the_rule_flags_from_the_same_version() {
+        let (played, _) = play();
+        let base = Rules { area_floors: true, walk_sweep: true, stock_ai_leftovers: true, ..played.header.rules };
+        for tired in [false, true] {
+            let rec = Recording { header: Header { rules: Rules { tired, ..base }, ..played.header.clone() }, ..played.clone() };
+            let bytes = rec.to_bytes();
+            assert_eq!(Recording::from_bytes(&bytes).unwrap().header.rules.tired, tired);
+        }
+        assert!(!Rules { tired: true, ..Rules::default() }.storable(), "only with its rule");
+        // The rules of the first frame keep what the man was dealt, under the rule alone
+        for (rule, want) in [(true, true), (false, false)] {
+            let mut recorder = Recorder::new(Header { rules: Rules { tired: true, ..base }, ..played.header.clone() });
+            let live = Rules { tired: false, stock_ai_leftovers: rule, ..base };
+            assert_eq!(Rules::for_frame(None, Some(&mut recorder), live).tired, want, "rule {rule}");
+        }
+    }
+
+    #[test]
+    fn the_stock_ai_leftovers_are_bit_37_of_the_rule_flags_from_version_129_and_older_files_play_without_them() {
+        assert!(live_stock_ai_leftovers(&[]) && !live_stock_ai_leftovers(&["stock_ai_leftovers".to_string()]));
+        assert!(!Rules::default().stock_ai_leftovers);
+        assert_eq!((RuleFlags::STOCK_AI_LEFTOVERS, STOCK_AI_LEFTOVERS_FROM, VERSION), (1 << 37, 129, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::STOCK_AI_LEFTOVERS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { stock_ai_leftovers: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.stock_ai_leftovers && RuleFlags::of_sim(&sim).has(RuleFlags::STOCK_AI_LEFTOVERS));
+        let (as_128, as_126) = (marked(&bytes, 128), marked(&bytes, 126));
+        for (what, file) in [("version 128", as_128), ("version 126", as_126), ("version 19", as_version(&plain, 19)), ("version 5", { let mut v5 = plain.clone(); (v5.header.difficulty, v5.header.rules, v5.header.cap_counts_player) = (Difficulty::Medium, Rules::default(), true); v5.to_bytes() })] {
+            assert!(!Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules.stock_ai_leftovers, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_hostages_fright_is_bit_38_of_the_rule_flags_from_version_130_and_older_files_play_without_it() {
+        assert!(live_hostage_fright(&[]) && !live_hostage_fright(&["hostage_fright".to_string()]));
+        assert!(!Rules::default().hostage_fright);
+        assert_eq!((RuleFlags::HOSTAGE_FRIGHT, HOSTAGE_FRIGHT_FROM), (1 << 38, 130));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::HOSTAGE_FRIGHT));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 129).count(), 1, "129 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, hostage_fright: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.hostage_fright && RuleFlags::of_sim(&sim).has(RuleFlags::HOSTAGE_FRIGHT));
+        let as_129 = marked(&bytes, 129);
+        let oldest = { let mut v5 = plain.clone(); (v5.header.difficulty, v5.header.rules, v5.header.cap_counts_player) = (Difficulty::Medium, Rules::default(), true); v5.to_bytes() };
+        for (what, file) in [("version 129", as_129), ("version 19", as_version(&plain, 19)), ("version 5", oldest)] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.hostage_fright, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.hostage_fright, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_bullets_stun_is_bit_39_of_the_rule_flags_from_version_131_and_older_files_play_without_it() {
+        assert!(live_bullet_stun(&[]) && !live_bullet_stun(&["bullet_stun".to_string()]));
+        assert!(!Rules::default().bullet_stun);
+        assert_eq!((RuleFlags::BULLET_STUN, BULLET_STUN_FROM, VERSION), (1 << 39, 131, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::BULLET_STUN));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 130).count(), 1, "130 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, stun_reaction: true, bullet_stun: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.bullet_stun && RuleFlags::of_sim(&sim).has(RuleFlags::BULLET_STUN));
+        let as_130 = marked(&bytes, 130);
+        let oldest = { let mut v5 = plain.clone(); (v5.header.difficulty, v5.header.rules, v5.header.cap_counts_player) = (Difficulty::Medium, Rules::default(), true); v5.to_bytes() };
+        for (what, file) in [("version 130", as_130), ("version 19", as_version(&plain, 19)), ("version 5", oldest)] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.bullet_stun, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.bullet_stun, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_man_seen_by_what_shows_is_bit_45_of_the_rule_flags_from_version_140_with_the_elite_team_only() {
+        assert!(live_shown_parts(&[]) && !live_shown_parts(&["shown_parts".to_string()]));
+        assert!(!Rules::default().shown_parts);
+        assert_eq!((RuleFlags::SHOWN_PARTS, SHOWN_PARTS_FROM), (1 << 45, 140));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 132).count(), 1, "132 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, rainbow_ai_elite: true, shown_parts: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.shown_parts && RuleFlags::of_sim(&sim).has(RuleFlags::SHOWN_PARTS));
+        let as_132 = marked(&bytes, 132);
+        let oldest = { let mut v5 = plain.clone(); (v5.header.difficulty, v5.header.rules, v5.header.cap_counts_player) = (Difficulty::Medium, Rules::default(), true); v5.to_bytes() };
+        for (what, file) in [("version 132", as_132), ("version 19", as_version(&plain, 19)), ("version 5", oldest)] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.shown_parts, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_hostage_that_backs_out_is_bit_40_of_the_rule_flags_from_version_132_and_older_files_play_without_it() {
+        assert!(live_hostage_backs_out(&[]) && !live_hostage_backs_out(&["hostage_backs_out".to_string()]));
+        assert!(!Rules::default().hostage_backs_out);
+        assert_eq!((RuleFlags::HOSTAGE_BACKS_OUT, HOSTAGE_BACKS_OUT_FROM, VERSION), (1 << 40, 132, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::HOSTAGE_BACKS_OUT));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 131).count(), 1, "131 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, hostage_backs_out: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.hostage_backs_out && RuleFlags::of_sim(&sim).has(RuleFlags::HOSTAGE_BACKS_OUT));
+        let as_131 = marked(&bytes, 131);
+        for (what, file) in [("version 131", as_131), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.hostage_backs_out, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.hostage_backs_out, "{what}");
+        }
+    }
+
+    #[test]
+    fn hostages_and_giving_up_are_bit_43_of_the_rule_flags_from_version_139_and_older_files_play_without_them() {
+        let off = ["hostage_surrender".to_string()];
+        assert!(live_hostage_surrender(&[]) && !live_hostage_surrender(&off));
+        // A game with the rule has terrorists give up; one without it does not
+        assert!(!live_no_surrender(&[]) && live_no_surrender(&off));
+        assert!(!Rules::default().hostage_surrender);
+        assert_eq!((RuleFlags::HOSTAGE_SURRENDER, HOSTAGE_SURRENDER_FROM), (1 << 43, 139));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::HOSTAGE_SURRENDER));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 178).count(), 1, "178 is read, once");
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, hostage_surrender: true, no_surrender: false, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.hostage_surrender && !sim.no_surrender && RuleFlags::of_sim(&sim).has(RuleFlags::HOSTAGE_SURRENDER));
+        // Versions 93 to 138 keep no surrender; older ones the old form
+        for (version, no_surrender) in [(138, true), (93, true), (92, false), (19, false)] {
+            let file = if version >= 104 {
+                marked(&bytes, version)
+            } else {
+                as_version(&plain, version)
+            };
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{version}: {e}")).header.rules;
+            assert_eq!((rules.hostage_surrender, rules.no_surrender), (false, no_surrender), "version {version}");
+        }
+    }
+
+    #[test]
+    fn the_idle_life_is_bit_48_of_the_rule_flags_from_version_143_and_files_without_it_play_without_it() {
+        assert!(live_idle_life(&[]) && !live_idle_life(&["idle_life".to_string()]));
+        assert!(!Rules::default().idle_life);
+        assert_eq!((RuleFlags::IDLE_LIFE, IDLE_LIFE_FROM, VERSION), (1 << 48, 143, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::IDLE_LIFE));
+        let (played, _) = play();
+        let with = |idle_life| {
+            let rules = Rules { idle_life, ..played.header.rules };
+            Recording { header: Header { rules, ..played.header.clone() }, ..played.clone() }
+        };
+        let mut sim = demo_sim();
+        Recording::from_bytes(&with(true).to_bytes()).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.idle_life && RuleFlags::of_sim(&sim).has(RuleFlags::IDLE_LIFE));
+        let before = marked(&with(true).to_bytes(), 142);
+        // A file of this version written before the rule has no bit for it
+        for (what, file) in [("no bit", with(false).to_bytes()), ("version 142", before), ("version 19", as_version(&with(true), 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.idle_life, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_team_sharing_its_targets_is_bit_47_of_the_rule_flags_from_version_142_and_older_files_play_without_it() {
+        assert!(live_shared_targets(&[]) && !live_shared_targets(&["shared_targets".to_string()]));
+        assert!(!Rules::default().shared_targets);
+        assert_eq!((RuleFlags::SHARED_TARGETS, SHARED_TARGETS_FROM, VERSION), (1 << 47, 142, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::SHARED_TARGETS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 139).count(), 1, "139 is read, once");
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, shared_targets: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.shared_targets && RuleFlags::of_sim(&sim).has(RuleFlags::SHARED_TARGETS));
+        let as_141 = marked(&bytes, 141);
+        for (what, file) in [("version 141", as_141), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.shared_targets, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_hostage_going_back_to_his_team_is_bit_54_of_the_rule_flags_from_version_160_and_older_files_play_without_it() {
+        assert!(live_hostage_returns(&[]) && !live_hostage_returns(&["hostage_returns".to_string()]));
+        assert!(!Rules::default().hostage_returns);
+        assert_eq!((RuleFlags::HOSTAGE_RETURNS, HOSTAGE_RETURNS_FROM), (1 << 54, 160));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::HOSTAGE_RETURNS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 157).count(), 1, "157 is read, once");
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, hostage_fright: true, hostage_returns: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.hostage_returns && RuleFlags::of_sim(&sim).has(RuleFlags::HOSTAGE_RETURNS));
+        let as_157 = marked(&bytes, 157);
+        for (what, file) in [("version 157", as_157), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.hostage_returns, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_teams_pace_is_bit_57_of_the_rule_flags_from_version_161_and_older_files_play_without_it() {
+        assert!(live_team_pace(&[]) && !live_team_pace(&["team_pace".to_string()]));
+        assert!(!Rules::default().team_pace);
+        assert_eq!((RuleFlags::TEAM_PACE, TEAM_PACE_FROM), (1 << 57, 161));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::TEAM_PACE));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 160).count(), 1, "160 is read, once");
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, team_pace: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.team_pace && RuleFlags::of_sim(&sim).has(RuleFlags::TEAM_PACE));
+        let as_160 = marked(&bytes, 160);
+        for (what, file) in [("version 160", as_160), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.team_pace, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_held_full_auto_is_bit_51_of_the_rule_flags_from_version_146_and_older_files_play_without_it() {
+        assert!(live_held_auto(&[]) && !live_held_auto(&["held_auto".to_string()]));
+        assert!(!Rules::default().held_auto);
+        assert_eq!((RuleFlags::HELD_AUTO, HELD_AUTO_FROM), (1 << 51, 146));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::HELD_AUTO));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, held_auto: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.held_auto && RuleFlags::of_sim(&sim).has(RuleFlags::HELD_AUTO));
+        let as_145 = marked(&bytes, 145);
+        for (what, file) in [("version 145", as_145), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.held_auto, "{what}");
+        }
+    }
+
+    #[test]
+    fn fighting_on_the_move_is_bit_53_of_the_rule_flags_from_version_148_and_older_files_play_without_it() {
+        assert!(live_fight_on_the_move(&[]) && !live_fight_on_the_move(&["fight_on_the_move".to_string()]));
+        assert!(!Rules::default().fight_on_the_move);
+        assert_eq!((RuleFlags::FIGHT_ON_THE_MOVE, FIGHT_ON_THE_MOVE_FROM), (1 << 53, 148));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::FIGHT_ON_THE_MOVE));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, fight_on_the_move: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.fight_on_the_move && RuleFlags::of_sim(&sim).has(RuleFlags::FIGHT_ON_THE_MOVE));
+        let as_147 = marked(&bytes, 147);
+        for (what, file) in [("version 147", as_147), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.fight_on_the_move, "{what}");
+        }
+    }
+
+    #[test]
+    fn men_kept_out_of_walls_are_bit_62_of_the_rule_flags_from_version_166_and_older_files_play_without_it() {
+        assert_eq!((RuleFlags::BODY_CLEARANCE, BODY_CLEARANCE_FROM), (1 << 62, 166));
+        let live = |on| Rules::live(&LiveSettings { body_clearance: on, ..LiveSettings::default() }, false, &[]);
+        assert!(live(true).body_clearance && !live(false).body_clearance && !Rules::default().body_clearance);
+        let (played, _) = play();
+        let rules = Rules { body_clearance: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.body_clearance && RuleFlags::of_sim(&sim).has(RuleFlags::BODY_CLEARANCE));
+        let as_161 = marked(&bytes, 161);
+        for (what, file) in [("version 161", as_161), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.body_clearance = true;
+            Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules.apply(&mut sim);
+            assert!(!sim.body_clearance, "{what}");
+        }
+    }
+
+    #[test]
+    fn leaves_as_concealment_are_bit_46_of_the_rule_flags_from_version_157_and_older_files_play_without_them() {
+        assert_eq!((RuleFlags::LEAF_CONCEALMENT, LEAF_CONCEALMENT_FROM, VERSION), (1 << 46, 157, 189));
+        let live = |on| Rules::live(&LiveSettings { leaf_concealment: on, ..LiveSettings::default() }, false, &[]);
+        assert!(live(true).leaf_concealment && !live(false).leaf_concealment && !Rules::default().leaf_concealment);
+        let (played, _) = play();
+        let rules = Rules { leaf_concealment: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert_eq!(bytes[7], VERSION);
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.leaf_concealment() && RuleFlags::of_sim(&sim).has(RuleFlags::LEAF_CONCEALMENT));
+        let as_155 = marked(&bytes, 155);
+        for (what, file) in [("version 155", as_155), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.set_leaf_concealment(true);
+            Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules.apply(&mut sim);
+            assert!(!sim.leaf_concealment(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_viewers_ray_is_bit_59_of_the_rule_flags_from_version_164_and_older_files_play_without_it() {
+        assert!(live_viewer_ray(&[]) && !live_viewer_ray(&["viewer_ray".to_string()]));
+        assert!(!Rules::default().viewer_ray);
+        assert_eq!((RuleFlags::VIEWER_RAY, VIEWER_RAY_FROM), (1 << 59, 164));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::VIEWER_RAY));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, viewer_ray: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.viewer_ray && RuleFlags::of_sim(&sim).has(RuleFlags::VIEWER_RAY));
+        let as_161 = marked(&bytes, 161);
+        for (what, file) in [("version 161", as_161), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.viewer_ray, "{what}");
+        }
+    }
+
+    #[test]
+    fn terrorists_crossfire_is_bit_60_of_the_rule_flags_from_version_155_and_older_files_play_without_it() {
+        assert!(live_terrorist_crossfire(&[]) && !live_terrorist_crossfire(&["terrorist_crossfire".to_string()]));
+        assert!(!Rules::default().terrorist_crossfire);
+        assert_eq!((RuleFlags::TERRORIST_CROSSFIRE, TERRORIST_CROSSFIRE_FROM, VERSION), (1 << 60, 155, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::TERRORIST_CROSSFIRE));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, terrorist_crossfire: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.terrorist_crossfire && RuleFlags::of_sim(&sim).has(RuleFlags::TERRORIST_CROSSFIRE));
+        let as_154 = marked(&bytes, 154);
+        for (what, file) in [("version 154", as_154), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.terrorist_crossfire, "{what}");
+        }
+    }
+
+    #[test]
+    fn walking_out_of_a_squeeze_is_bit_42_of_the_rule_flags_from_version_163_and_older_files_play_without_it() {
+        assert!(live_squeeze_out(&[]) && !live_squeeze_out(&["squeeze_out".to_string()]));
+        assert!(!Rules::default().squeeze_out);
+        assert_eq!((RuleFlags::SQUEEZE_OUT, SQUEEZE_OUT_FROM), (1 << 42, 163));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::SQUEEZE_OUT));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, wall_strips: true, squeeze_out: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.squeeze_out && RuleFlags::of_sim(&sim).has(RuleFlags::SQUEEZE_OUT));
+        let as_161 = marked(&bytes, 161);
+        for (what, file) in [("version 161", as_161), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.squeeze_out, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_team_following_its_leader_is_bit_55_of_the_rule_flags_from_version_158_and_older_files_play_without_it() {
+        assert!(live_team_follow(&[]) && !live_team_follow(&["team_follow".to_string()]));
+        assert!(!Rules::default().team_follow);
+        assert_eq!((RuleFlags::TEAM_FOLLOW, TEAM_FOLLOW_FROM), (1 << 55, 158));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::TEAM_FOLLOW));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, team_follow: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.team_follow && RuleFlags::of_sim(&sim).has(RuleFlags::TEAM_FOLLOW));
+        let as_157 = marked(&bytes, 157);
+        for (what, file) in [("version 157", as_157), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.team_follow, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_terrorists_post_is_bit_56_of_the_rule_flags_from_version_159_and_older_files_play_without_it() {
+        assert!(live_terrorist_posts(&[]) && !live_terrorist_posts(&["terrorist_posts".to_string()]));
+        assert!(!Rules::default().terrorist_posts);
+        assert_eq!((RuleFlags::TERRORIST_POSTS, TERRORIST_POSTS_FROM), (1 << 56, 159));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::TERRORIST_POSTS));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, terrorist_posts: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.terrorist_posts && RuleFlags::of_sim(&sim).has(RuleFlags::TERRORIST_POSTS));
+        let as_158 = marked(&bytes, 158);
+        for (what, file) in [("version 158", as_158), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.terrorist_posts, "{what}");
+        }
+    }
+
+    #[test]
+    fn real_frags_are_bit_58_of_the_rule_flags_from_version_162_and_older_files_play_without_them() {
+        assert!(live_real_frags(&[]) && !live_real_frags(&["real_frags".to_string()]));
+        assert!(!Rules::default().real_frags);
+        assert_eq!((RuleFlags::REAL_FRAGS, REAL_FRAGS_FROM, VERSION), (1 << 58, 162, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::REAL_FRAGS));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, real_frags: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.real_frags && RuleFlags::of_sim(&sim).has(RuleFlags::REAL_FRAGS));
+        let as_161 = marked(&bytes, 161);
+        for (what, file) in [("version 161", as_161), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.real_frags, "{what}");
+        }
+    }
+
+    #[test]
+    fn quiet_rifles_are_bit_61_of_the_rule_flags_from_version_156_and_older_files_play_without_them() {
+        assert!(live_quiet_rifles(&[]) && !live_quiet_rifles(&["quiet_rifles".to_string()]));
+        assert!(!Rules::default().quiet_rifles);
+        assert_eq!((RuleFlags::QUIET_RIFLES, QUIET_RIFLES_FROM, VERSION), (1 << 61, 156, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::QUIET_RIFLES));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, quiet_rifles: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.quiet_rifles && RuleFlags::of_sim(&sim).has(RuleFlags::QUIET_RIFLES));
+        let as_155 = marked(&bytes, 155);
+        for (what, file) in [("version 155", as_155), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.quiet_rifles, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_spread_by_gait_is_bit_52_of_the_rule_flags_from_version_147_and_older_files_play_without_it() {
+        assert!(live_spread_by_gait(&[]) && !live_spread_by_gait(&["spread_by_gait".to_string()]));
+        assert!(!Rules::default().spread_by_gait);
+        assert_eq!((RuleFlags::SPREAD_BY_GAIT, SPREAD_BY_GAIT_FROM), (1 << 52, 147));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::SPREAD_BY_GAIT));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, spread_by_gait: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.spread_by_gait && RuleFlags::of_sim(&sim).has(RuleFlags::SPREAD_BY_GAIT));
+        let as_146 = marked(&bytes, 146);
+        for (what, file) in [("version 146", as_146), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.spread_by_gait, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_climb_stopped_from_the_front_alone_is_bit_44_of_the_rule_flags_from_version_136_and_older_files_play_without_it() {
+        assert!(live_climb_front(&[]) && !live_climb_front(&["climb_front".to_string()]));
+        assert!(!Rules::default().climb_front);
+        assert_eq!((RuleFlags::CLIMB_FRONT, CLIMB_FRONT_FROM, VERSION), (1 << 44, 136, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::CLIMB_FRONT));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 132).count(), 1, "132 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, climb_front: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.climb_front && RuleFlags::of_sim(&sim).has(RuleFlags::CLIMB_FRONT));
+        let as_132 = marked(&bytes, 132);
+        for (what, file) in [("version 132", as_132), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.climb_front, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.climb_front, "{what}");
+        }
+    }
+
+    #[test]
+    fn double_doors_are_bit_41_of_the_rule_flags_from_version_137_and_older_files_play_without_them() {
+        assert!(live_double_doors(&[]) && !live_double_doors(&["double_doors".to_string()]));
+        assert!(!live_double_doors(&["hunt_roe".to_string()]), "off with the hunt's rule, as the rules after it");
+        assert!(!Rules::default().double_doors);
+        assert_eq!((RuleFlags::DOUBLE_DOORS, DOUBLE_DOORS_FROM, VERSION), (1 << 41, 137, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::DOUBLE_DOORS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 178).count(), 1, "178 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { double_doors: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.double_doors && RuleFlags::of_sim(&sim).has(RuleFlags::DOUBLE_DOORS));
+        let as_136 = marked(&bytes, 136);
+        for (what, file) in [("version 136", as_136), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.double_doors, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.double_doors, "{what}");
+        }
+    }
+
+    #[test]
+    fn falls_that_hurt_are_bit_66_of_the_rule_flags_from_version_179_and_older_files_play_without_them() {
+        assert!(live_falls_hurt(&[]) && !live_falls_hurt(&["falls_hurt".to_string()]));
+        assert!(!Rules::default().falls_hurt);
+        assert_eq!((RuleFlags::FALLS_HURT, FALLS_HURT_FROM, VERSION), (1 << 66, 179, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::FALLS_HURT));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 178).count(), 1, "178 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, falls_hurt: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.falls_hurt && RuleFlags::of_sim(&sim).has(RuleFlags::FALLS_HURT));
+        let as_178 = marked(&bytes, 178);
+        for (what, file) in [("version 178", as_178), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.falls_hurt, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.falls_hurt, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_spread_by_speed_is_bit_71_of_the_rule_flags_from_version_184_and_older_files_play_without_it() {
+        assert!(live_bloom_by_speed(&[]) && !live_bloom_by_speed(&["bloom_by_speed".to_string()]));
+        assert!(!Rules::default().bloom_by_speed);
+        assert_eq!((RuleFlags::BLOOM_BY_SPEED, BLOOM_BY_SPEED_FROM, VERSION), (1 << 71, 184, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::BLOOM_BY_SPEED));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 183).count(), 1, "183 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, bloom_by_speed: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.bloom_by_speed && RuleFlags::of_sim(&sim).has(RuleFlags::BLOOM_BY_SPEED));
+        for (what, file) in [("version 183", marked(&bytes, 183)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.bloom_by_speed, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.bloom_by_speed, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_rooms_a_round_flies_through_are_bit_70_of_the_rule_flags_from_version_183_and_older_files_play_without_it() {
+        assert!(live_round_rooms(&[]) && !live_round_rooms(&["round_rooms".to_string()]));
+        assert!(!Rules::default().round_rooms);
+        assert_eq!((RuleFlags::ROUND_ROOMS, ROUND_ROOMS_FROM, VERSION), (1 << 70, 183, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::ROUND_ROOMS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 180).count(), 1, "180 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, round_rooms: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.round_rooms && RuleFlags::of_sim(&sim).has(RuleFlags::ROUND_ROOMS));
+        for (what, file) in [("version 180", marked(&bytes, 180)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.round_rooms, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.round_rooms, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_missions_verdicts_are_bit_74_of_the_rule_flags_from_version_187_and_older_files_play_without_them() {
+        assert!(live_mission_verdicts(&[]) && !live_mission_verdicts(&["mission_verdicts".to_string()]));
+        assert!(!Rules::default().mission_verdicts);
+        assert_eq!((RuleFlags::MISSION_VERDICTS, MISSION_VERDICTS_FROM, VERSION), (1 << 74, 187, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::MISSION_VERDICTS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 186).count(), 1, "186 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, mission_verdicts: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.mission_verdicts && RuleFlags::of_sim(&sim).has(RuleFlags::MISSION_VERDICTS));
+        for (what, file) in [("version 186", marked(&bytes, 186)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.mission_verdicts, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.mission_verdicts, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_bloom_of_a_sprint_alone_is_bit_76_from_version_189_and_older_files_play_without_it() {
+        assert!(live_bloom_on_sprint(&[]) && !live_bloom_on_sprint(&["bloom_on_sprint".to_string()]) && !live_bloom_on_sprint(&["bloom_by_speed".to_string()]));
+        assert!(!Rules::default().bloom_on_sprint);
+        assert_eq!((RuleFlags::BLOOM_ON_SPRINT, BLOOM_ON_SPRINT_FROM, VERSION), (1 << 76, 189, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::BLOOM_ON_SPRINT));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 188).count(), 1, "188 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, bloom_by_speed: true, bloom_on_sprint: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.bloom_on_sprint && RuleFlags::of_sim(&sim).has(RuleFlags::BLOOM_ON_SPRINT));
+        let rules = Recording::from_bytes(&marked(&bytes, 188)).expect("version 188").header.rules;
+        assert!(!rules.bloom_on_sprint && rules.bloom_by_speed, "a file of 188 keeps the spread by speed as it was");
+    }
+
+    #[test]
+    fn the_small_sounds_are_bit_75_of_the_rule_flags_from_version_188_and_older_files_play_without_them() {
+        assert!(live_small_sounds(&[]) && !live_small_sounds(&["small_sounds".to_string()]));
+        assert!(!Rules::default().small_sounds);
+        assert_eq!((RuleFlags::SMALL_SOUNDS, SMALL_SOUNDS_FROM, VERSION), (1 << 75, 188, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::SMALL_SOUNDS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 186).count(), 1, "186 is read, once");
+        assert_eq!(OLDER.iter().filter(|&&v| v == 187).count(), 1, "and so is 187");
+        // One of today's replays with what it was made with, the older ones without the rule
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, small_sounds: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.small_sounds && RuleFlags::of_sim(&sim).has(RuleFlags::SMALL_SOUNDS));
+        for (what, file) in [("version 187", marked(&bytes, 187)), ("version 186", marked(&bytes, 186)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.small_sounds, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.small_sounds, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_missions_time_limits_are_bit_73_of_the_rule_flags_from_version_186_and_older_files_play_without_them() {
+        assert!(live_timed_goals(&[]) && !live_timed_goals(&["timed_goals".to_string()]));
+        assert!(!Rules::default().timed_goals);
+        assert_eq!((RuleFlags::TIMED_GOALS, TIMED_GOALS_FROM, VERSION), (1 << 73, 186, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::TIMED_GOALS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 183).count(), 1, "183 is read, once");
+        assert!(!OLDER.contains(&184) && !OLDER.contains(&185), "other branches' versions");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, timed_goals: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.timed_goals && RuleFlags::of_sim(&sim).has(RuleFlags::TIMED_GOALS));
+        for (what, file) in [("version 183", marked(&bytes, 183)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.timed_goals, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.timed_goals, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_last_stock_ai_rules_are_bit_67_of_the_rule_flags_from_version_180_and_older_files_play_without_them() {
+        assert!(live_stock_ai_rest(&[]) && !live_stock_ai_rest(&["stock_ai_rest".to_string()]));
+        assert!(!Rules::default().stock_ai_rest);
+        assert_eq!((RuleFlags::STOCK_AI_REST, STOCK_AI_REST_FROM, VERSION), (1 << 67, 180, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::STOCK_AI_REST));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 179).count(), 1, "179 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, stock_ai_rest: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.stock_ai_rest && RuleFlags::of_sim(&sim).has(RuleFlags::STOCK_AI_REST));
+        let as_179 = marked(&bytes, 179);
+        for (what, file) in [("version 179", as_179), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.stock_ai_rest, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.stock_ai_rest, "{what}");
+        }
+    }
+
+    #[test]
+    fn hidden_hunt_starts_are_bit_69_of_the_rule_flags_from_version_182_and_older_files_play_without_them() {
+        assert!(live_hunt_hidden(&[]) && !live_hunt_hidden(&["hunt_hidden".to_string()]));
+        assert!(!Rules::default().hunt_hidden);
+        assert_eq!((RuleFlags::HUNT_HIDDEN, HUNT_HIDDEN_FROM, VERSION), (1 << 69, 182, 189));
+        // It goes with the fire teams, which are the player's setting
+        let live = |on, off: &[String]| Rules::live(&LiveSettings { hunt_teams: on, ..LiveSettings::default() }, false, off).hunt_hidden;
+        assert_eq!((live(false, &[]), live(true, &[]), live(true, &["hunt_hidden".to_string()])), (false, true, false));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 180).count(), 1, "180 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, hunt_teams: true, hunt_hidden: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.hunt_hidden && RuleFlags::of_sim(&sim).has(RuleFlags::HUNT_HIDDEN));
+        let as_180 = marked(&bytes, 180);
+        for (what, file) in [("version 180", as_180), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.hunt_hidden, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of the falling objects in its bit; one of version 125 and older replays without it
+    #[test]
+    fn falling_objects_are_bit_34_of_the_rule_flags_from_version_126_and_older_files_play_without_them() {
+        assert!(live_objects_fall(&[]) && !live_objects_fall(&["objects_fall".to_string()]));
+        assert!(!Rules::default().objects_fall);
+        assert_eq!((RuleFlags::OBJECTS_FALL, OBJECTS_FALL_FROM), (1 << 34, 126));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::OBJECTS_FALL));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { objects_fall: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.objects_fall && RuleFlags::of_sim(&sim).has(RuleFlags::OBJECTS_FALL));
+        let as_125 = marked(&bytes, 125);
+        for (what, file) in [("version 125", as_125), ("version 119", older_form(&bytes, 119)), ("version 19", as_version(&plain, 19))] {
+            assert!(!Recording::from_bytes(&file).unwrap().header.rules.objects_fall, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the hunt's fire teams in its bit; one of version 126 and older replays with the game's own draw
+    #[test]
+    fn hunt_fire_teams_are_bit_35_of_the_rule_flags_from_version_127_and_older_files_play_without_them() {
+        assert!(live_hunt_teams(&[]) && !live_hunt_teams(&["hunt_teams".to_string()]));
+        assert!(!Rules::default().hunt_teams);
+        assert_eq!((RuleFlags::HUNT_TEAMS, VERSION, HUNT_TEAMS_FROM), (1 << 35, 189, 127));
+        // The setting is the player's: off as it starts, on only where he has it on and the card does not turn it off
+        let live = |on, off: &[String]| Rules::live(&LiveSettings { hunt_teams: on, ..LiveSettings::default() }, false, off).hunt_teams;
+        assert_eq!((live(false, &[]), live(true, &[]), live(true, &["hunt_teams".to_string()])), (false, true, false));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { hunt_teams: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.hunt_teams && RuleFlags::of_sim(&sim).has(RuleFlags::HUNT_TEAMS));
+        let as_126 = marked(&bytes, 126);
+        for (what, file) in [("version 126", as_126), ("version 119", older_form(&bytes, 119)), ("version 19", as_version(&plain, 19))] {
+            assert!(!Recording::from_bytes(&file).unwrap().header.rules.hunt_teams, "{what}");
+        }
+    }
+
+    /// From version 123 the header ends in eight bytes of rule flags; a file of 122 has four and reads as it did, and is
+    /// written again in four
+    #[test]
+    fn the_rule_word_is_eight_bytes_from_version_123_and_four_before() {
+        assert_eq!(VERSION, 189);
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { load_pace: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let word = RuleFlags::of(&plain.header.rules).bits();
+        let end = 8 + Recording { inputs: Vec::new(), checks: Vec::new(), radio: None, ..plain.clone() }.to_bytes().len() - 16;
+        assert_eq!(bytes[end - 16..end], word.to_le_bytes());
+        // The same file as version 122 wrote it: the word's low four bytes
+        let mut old = bytes.clone();
+        old.drain(end - 12..end);
+        old[7] = 122;
+        let back = Recording::from_bytes(&old).unwrap();
+        assert_eq!((back.version, RuleFlags::of(&back.header.rules).bits()), (122, word));
+        assert!(back.header.rules.load_pace);
+        assert_eq!(back.to_bytes(), old);
+        // A bit this build does not know is refused, in the low half of the word and in the high
+        let mut unknown = bytes.clone();
+        unknown[end - 2] = 0x02;
+        assert!(Recording::from_bytes(&unknown).unwrap_err().to_string().contains("does not know"));
+    }
+
+    /// A recording of now keeps the ladder motions in their bit; ones of 167 and older replay without them
+    #[test]
+    fn the_ladder_motions_are_bit_49_from_version_169_and_older_files_play_without_them() {
+        assert!(live_ladder_motions(&[]) && !live_ladder_motions(&["ladder_motions".to_string()]));
+        assert!(!Rules::default().ladder_motions);
+        assert_eq!((RuleFlags::LADDER_MOTIONS, LADDER_MOTIONS_FROM), (1 << 49, 169));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::LADDER_MOTIONS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { ladder_motions: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.ladder_motions && RuleFlags::of_sim(&sim).has(RuleFlags::LADDER_MOTIONS));
+        // As 168 down to 165 and 122 wrote a file: a game without the rule, its ticks' checksums matched on playback
+        let (old_game, _) = play();
+        assert!(!old_game.header.rules.ladder_motions && !old_game.checks.is_empty());
+        for version in [168, 167, 166, 165, 122] {
+            let old = marked(&old_game.to_bytes(), version);
+            let back = Recording::from_bytes(&old).unwrap();
+            if version >= 123 {
+                assert!(!RuleFlags::of(&back.header.rules).has(RuleFlags::LADDER_MOTIONS), "version {version}");
+            }
+            let mut sim = demo_sim();
+            back.header.rules.apply(&mut sim);
+            assert!(!sim.ladder_motions, "version {version}");
+            assert_eq!(back.replay(&mut demo_sim()), Ok(()), "version {version}");
+        }
+    }
+
+    // A file of 166, 167 or 168 ends its header in one word of rule flags. It keeps the rules of its own time (the men
+    // clear of walls from 166, the hand on a door from 167, the floor a blast finds a man by from 168) and climbs as it did
+    #[test]
+    fn files_of_166_to_168_keep_their_own_rules_and_climb_without_the_ladder_motions() {
+        for (version, door, by_floor) in [(166, 0, false), (167, 10, false), (168, 10, true)] {
+            let rules = Rules { body_clearance: true, free_doors: door != 0, ladder_motions: false, ..header().rules };
+            let rec = Recording { version: VERSION, header: Header { rules, ..header() }, inputs: vec![Input { door, ..Input::default() }], checks: Vec::new(), radio: None };
+            let mut bytes = rec.to_bytes();
+            let end = header_len_of(&rec);
+            bytes.drain(end - 8..end);
+            bytes[7] = version;
+            let back = Recording::from_bytes(&bytes).unwrap_or_else(|e| panic!("version {version}: {e}"));
+            let read = &back.header.rules;
+            assert_eq!((read.body_clearance, read.free_doors, back.inputs[0].door, read.men_by_floor, read.ladder_motions), (true, door != 0, door, by_floor, false), "version {version}");
+            assert_eq!(back.to_bytes(), bytes, "version {version}");
+        }
+    }
+
+    #[test]
+    fn the_shut_doors_against_frags_are_bit_64_from_version_177_and_older_files_play_without_them() {
+        assert!(live_frag_doors(&[]) && !live_frag_doors(&["frag_doors".to_string()]) && !live_frag_doors(&["real_frags".to_string()]));
+        assert!(!Rules::default().frag_doors);
+        assert_eq!((RuleFlags::FRAG_DOORS, FRAG_DOORS_FROM), (1 << 64, 177));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::FRAG_DOORS));
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, real_frags: true, frag_doors: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.frag_doors && RuleFlags::of_sim(&sim).has(RuleFlags::FRAG_DOORS));
+        // Versions 176 and 169 have the second word and not this rule; a much older one has no flags
+        for (what, file) in [("version 176", marked(&bytes, 176)), ("version 169", marked(&bytes, 169)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.frag_doors, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.frag_doors, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_fragments_of_a_frag_are_bit_68_of_the_rule_flags_from_version_181_and_older_files_play_without_them() {
+        assert!(live_frag_fragments(&[]) && !live_frag_fragments(&["frag_fragments".to_string()]) && !live_frag_fragments(&["real_frags".to_string()]));
+        assert!(!Rules::default().frag_fragments);
+        assert_eq!((RuleFlags::FRAG_FRAGMENTS, FRAG_FRAGMENTS_FROM, VERSION), (1 << 68, 181, 189));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::FRAG_FRAGMENTS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 179).count(), 1, "179 is read, once");
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, real_frags: true, frag_fragments: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.frag_fragments && RuleFlags::of_sim(&sim).has(RuleFlags::FRAG_FRAGMENTS));
+        // A version 179 file has the second word and not this rule; the oldest with flags of their own has none
+        for (what, file) in [("version 179", marked(&bytes, 179)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.frag_fragments, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.frag_fragments, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_version_179_recording_of_a_frag_plays_back_as_it_was_made() {
+        use crate::sim::frag_doors_tests::made_with;
+        let rules = Rules { modern_handling: true, real_frags: true, frag_doors: true, blast_rules: true, area_floors: true, walk_sweep: true, ..header().rules };
+        let still = Input { observer: None, ..Input::default() };
+        // A frag 8 m before the man with the leaf open: the old table hurts him there and the fragments do not reach
+        let game = || {
+            let (mut sim, _) = made_with(crate::door::Toughness::Indestructible, "wod", 200.0)?;
+            sim.door_states[0].open = 1.0;
+            sim.world.set_door_open(0, 1.0);
+            sim.god = false;
+            let grenade = crate::grenade::Grenade { pos: [0.0, 100.0, -700.0], vel: [0.0; 3], fuse: 0.5, spin: 0.0, at_rest: true };
+            let by = crate::sim::Occupant { slot: usize::MAX, joined: 0 };
+            sim.thrown.push(crate::sim::Thrown { grenade, owner: 0, by, side: None, def: None, room: None, flying: Default::default() });
+            Some(sim)
+        };
+        let record = |rules: Rules| {
+            let mut sim = game()?;
+            let mut recorder = Recorder::new(Header { rules, god: false, ..header() });
+            for _ in 0..(2.0 / TICK) as usize {
+                Rules::for_frame(None, Some(&mut recorder), rules).apply(&mut sim);
+                sim.tick(&[still], TICK);
+                recorder.after_tick(&still, &sim);
+            }
+            let hurt = sim.players[0].hp;
+            Some((recorder.finish(&sim), sim, hurt))
+        };
+        let Some((made, sim, hurt)) = record(rules) else { return };
+        let spared = record(Rules { frag_fragments: true, ..rules }).unwrap().2;
+        assert!(hurt < spared, "the rule changes nothing in this game, so the test shows little: {hurt} {spared}");
+        let old = Recording::from_bytes(&marked(&made.to_bytes(), 179)).unwrap();
+        assert!(!old.header.rules.frag_fragments);
+        let mut back = game().unwrap();
+        let mut playback = Playback::new(old);
+        let mut desync = None;
+        while let Some(input) = {
+            Rules::for_frame(Some(&playback), None, Rules { frag_fragments: true, ..rules }).apply(&mut back);
+            playback.next_input()
+        } {
+            back.tick(&[input], TICK);
+            desync = desync.or(playback.after_tick(&back));
+        }
+        assert_eq!(desync, None);
+        assert_eq!(back.checksum(), sim.checksum());
+    }
+
+    #[test]
+    fn a_version_176_recording_of_a_frag_beside_a_metal_door_plays_back_as_it_was_made() {
+        use crate::sim::frag_doors_tests::made_with;
+        let rules = Rules { modern_handling: true, real_frags: true, blast_rules: true, area_floors: true, walk_sweep: true, ..header().rules };
+        let still = Input { observer: None, ..Input::default() };
+        // A frag lying 3 m before the shut metal leaf, too far to break it, the man behind it
+        let game = || {
+            let (mut sim, _) = made_with(crate::door::Toughness::Heavy, "met", 200.0)?;
+            sim.frag_doors = false;
+            sim.god = false;
+            let grenade = crate::grenade::Grenade { pos: [0.0, 100.0, -300.0], vel: [0.0; 3], fuse: 0.5, spin: 0.0, at_rest: true };
+            let by = crate::sim::Occupant { slot: usize::MAX, joined: 0 };
+            sim.thrown.push(crate::sim::Thrown { grenade, owner: 0, by, side: None, def: None, room: None, flying: Default::default() });
+            Some(sim)
+        };
+        let record = |rules: Rules| {
+            let mut sim = game()?;
+            let mut recorder = Recorder::new(Header { rules, god: false, ..header() });
+            for _ in 0..(2.0 / TICK) as usize {
+                Rules::for_frame(None, Some(&mut recorder), rules).apply(&mut sim);
+                sim.tick(&[still], TICK);
+                recorder.after_tick(&still, &sim);
+            }
+            let hurt = sim.players[0].hp;
+            Some((recorder.finish(&sim), sim, hurt))
+        };
+        let Some((made, sim, hurt)) = record(rules) else { return };
+        let shielded = record(Rules { frag_doors: true, ..rules }).unwrap().2;
+        assert!(hurt < shielded, "the rule changes nothing in this game, so the test shows little: {hurt} {shielded}");
+        let old = Recording::from_bytes(&marked(&made.to_bytes(), 176)).unwrap();
+        assert!(!old.header.rules.frag_doors);
+        let mut back = game().unwrap();
+        let mut playback = Playback::new(old);
+        let mut desync = None;
+        while let Some(input) = {
+            Rules::for_frame(Some(&playback), None, Rules { frag_doors: true, ..rules }).apply(&mut back);
+            playback.next_input()
+        } {
+            back.tick(&[input], TICK);
+            desync = desync.or(playback.after_tick(&back));
+        }
+        assert_eq!(desync, None);
+        assert_eq!(back.checksum(), sim.checksum());
+    }
+
+    /// A recording of now keeps the motion clock in its bit; ones of 177 and older replay without it
+    #[test]
+    fn the_motion_clock_is_bit_65_from_version_178_and_older_files_play_without_it() {
+        assert!(live_motion_clock(&[]) && !live_motion_clock(&["motion_clock".to_string()]));
+        assert!(!Rules::default().motion_clock);
+        assert_eq!((RuleFlags::MOTION_CLOCK, VERSION, MOTION_CLOCK_FROM), (1 << 65, 189, 178));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::MOTION_CLOCK));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { motion_clock: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.motion_clock && RuleFlags::of_sim(&sim).has(RuleFlags::MOTION_CLOCK));
+        for version in [177, 169, 168, 165, 122] {
+            let mut old = bytes.clone();
+            old.drain(header_len_of(&plain) - (16 - flag_len(version))..header_len_of(&plain));
+            old[7] = version;
+            let mut sim = demo_sim();
+            sim.motion_clock = true;
+            Recording::from_bytes(&old).unwrap_or_else(|e| panic!("version {version}: {e}")).header.rules.apply(&mut sim);
+            assert!(!sim.motion_clock, "version {version}");
+        }
+    }
+
+    /// The word itself: a high bit goes round in the form that has room for it, and cannot go into a narrower one
+    #[test]
+    fn a_high_bit_of_the_rule_word_goes_round_only_in_a_form_that_holds_it() {
+        let high: u128 = 1 << 64 | 1 << 49 | 1 << 31 | 1;
+        for (bits, bytes) in [(high, 16), (1 << 49 | 1 << 31 | 1, 8), (1 << 31 | 1, 4)] {
+            let mut w = Writer(Vec::new());
+            RuleFlags::put_word(&mut w, bits, bytes);
+            assert_eq!(w.0, bits.to_le_bytes()[..bytes]);
+            assert_eq!(RuleFlags::take_word(&mut Reader::new(&w.0), bytes).unwrap(), bits);
+        }
+        assert!(std::panic::catch_unwind(|| RuleFlags::put_word(&mut Writer(Vec::new()), 1 << 64, 8)).is_err());
+        assert!(std::panic::catch_unwind(|| RuleFlags::put_word(&mut Writer(Vec::new()), 1 << 32, 4)).is_err());
+        assert!(RuleFlags::from_bits(1 << 127).is_err());
+    }
+
+    /// From version 169 the header ends in a second word of rule flags after the first; a file of 168 has the first alone
+    #[test]
+    fn the_rule_flags_are_two_words_from_version_169_and_one_before() {
+        assert_eq!(TWO_WORDS_FROM, 169);
+        assert!(OLDER.contains(&165));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { load_pace: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let end = header_len_of(&plain);
+        let word = RuleFlags::of(&plain.header.rules).bits();
+        assert_eq!(bytes[end - 16..end], word.to_le_bytes());
+        for version in [165, 123] {
+            let mut old = bytes.clone();
+            old.drain(end - 8..end);
+            old[7] = version;
+            let back = Recording::from_bytes(&old).unwrap();
+            assert_eq!((back.version, RuleFlags::of(&back.header.rules).bits()), (version, word));
+            assert_eq!(back.to_bytes(), old);
+        }
+    }
+
+    /// A recording of now keeps the rule of a follower's floors in its bit; ones of version 117 and older replay without it
+    #[test]
+    fn a_followers_floor_rule_is_bit_29_of_the_rule_flags_from_version_119_and_older_files_play_without_it() {
+        assert!(live_follow_floor(&[]) && !live_follow_floor(&["follow_floor".to_string()]));
+        assert!(!Rules::default().follow_floor);
+        assert_eq!((RuleFlags::FOLLOW_FLOOR, VERSION, FOLLOW_FLOOR_FROM), (1 << 29, 189, 119));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::FOLLOW_FLOOR));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { follow_floor: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.follow_floor && RuleFlags::of_sim(&sim).has(RuleFlags::FOLLOW_FLOOR));
+        let mut as_117 = bytes.clone();
+        as_117 = older_form(&as_117, 117);
+        for (what, file) in [("version 117", as_117), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.follow_floor = true;
+            Recording::from_bytes(&file).unwrap().header.rules.apply(&mut sim);
+            assert!(!sim.follow_floor, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of the things that break in its bit; ones of version 119 and older replay
+    /// without it
+    #[test]
+    fn things_that_break_are_bit_28_of_the_rule_flags_from_version_120_and_older_files_play_without_them() {
+        assert!(live_objects_break(&[]) && !live_objects_break(&["objects_break".to_string()]));
+        assert!(!Rules::default().objects_break);
+        assert_eq!((RuleFlags::OBJECTS_BREAK, VERSION, OBJECTS_BREAK_FROM), (1 << 28, 189, 120));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::OBJECTS_BREAK));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { objects_break: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.objects_break && RuleFlags::of_sim(&sim).has(RuleFlags::OBJECTS_BREAK));
+        let (mut as_119, mut as_117) = (bytes.clone(), bytes.clone());
+        as_119 = older_form(&as_119, 119);
+        as_117 = older_form(&as_117, 117);
+        for (what, file) in [("version 119", as_119), ("version 117", as_117), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.objects_break = true;
+            Recording::from_bytes(&file).unwrap().header.rules.apply(&mut sim);
+            assert!(!sim.objects_break, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of the level's objects in its bit; ones of version 119 and older replay without it
+    #[test]
+    fn the_levels_objects_are_bit_30_of_the_rule_flags_from_version_120_and_older_files_play_without_them() {
+        assert!(live_map_objects(&[]) && !live_map_objects(&["map_objects".to_string()]));
+        assert!(!Rules::default().map_objects);
+        assert_eq!(RuleFlags::MAP_OBJECTS, 1 << 30);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::MAP_OBJECTS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { map_objects: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.map_objects && RuleFlags::of_sim(&sim).has(RuleFlags::MAP_OBJECTS));
+        let (mut as_119, mut as_117) = (bytes.clone(), bytes.clone());
+        as_119 = older_form(&as_119, 119);
+        as_117 = older_form(&as_117, 117);
+        for (what, file) in [("version 119", as_119), ("version 117", as_117), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.set_map_objects(true);
+            Recording::from_bytes(&file).unwrap().header.rules.apply(&mut sim);
+            assert!(!sim.map_objects, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of the charges in its bit; ones of version 116 and older replay without it
+    #[test]
+    fn the_charges_as_the_originals_are_bit_27_of_the_rule_flags_from_version_117_and_older_files_play_without_them() {
+        assert!(live_charge_rules(&[]) && !live_charge_rules(&["charge_rules".to_string()]));
+        assert!(!Rules::default().charge_rules);
+        assert_eq!((RuleFlags::CHARGE_RULES, VERSION, CHARGE_RULES_FROM), (1 << 27, 189, 117));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::CHARGE_RULES));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { charge_rules: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.charge_rules && RuleFlags::of_sim(&sim).has(RuleFlags::CHARGE_RULES));
+        let mut as_116 = bytes.clone();
+        as_116 = older_form(&as_116, 116);
+        for (what, file) in [("version 116", as_116), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.charge_rules = true;
+            Recording::from_bytes(&file).unwrap().header.rules.apply(&mut sim);
+            assert!(!sim.charge_rules, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of the climb before a far door in its bit; ones of version 115 and older replay
+    /// without it
+    #[test]
+    fn a_climb_before_a_far_door_is_bit_26_of_the_rule_flags_from_version_116_and_older_files_play_without_it() {
+        assert!(live_climb_first(&[]) && !live_climb_first(&["climb_first".to_string()]));
+        assert!(!Rules::default().climb_first);
+        assert_eq!((RuleFlags::CLIMB_FIRST, CLIMB_FIRST_FROM), (1 << 26, 116));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::CLIMB_FIRST));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { climb_first: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.climb_first && RuleFlags::of_sim(&sim).has(RuleFlags::CLIMB_FIRST));
+        let mut as_115 = bytes.clone();
+        as_115 = older_form(&as_115, 115);
+        for (what, file) in [("version 115", as_115), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.climb_first = true;
+            Recording::from_bytes(&file).unwrap().header.rules.apply(&mut sim);
+            assert!(!sim.climb_first, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of what breaks a vehicle in its bit; ones of version 114 and older replay with
+    /// vehicles that only bullets through them harm
+    #[test]
+    fn what_breaks_a_vehicle_is_bit_25_of_the_rule_flags_from_version_115_and_older_files_play_without_it() {
+        assert!(live_vehicle_damage(&[]) && !live_vehicle_damage(&["vehicle_damage".to_string()]));
+        assert!(!live_vehicle_damage(&["vehicles".to_string()]), "it follows the vehicles' rule");
+        assert!(!Rules::default().vehicle_damage);
+        assert_eq!((RuleFlags::VEHICLE_DAMAGE, VEHICLE_DAMAGE_FROM), (1 << 25, 115));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::VEHICLE_DAMAGE));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { vehicles: true, vehicle_damage: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert_eq!(bytes[7], VERSION);
+        let now = Recording::from_bytes(&bytes).unwrap();
+        let mut sim = demo_sim();
+        now.header.rules.apply(&mut sim);
+        assert!(sim.vehicle_damage_rule && RuleFlags::of_sim(&sim).has(RuleFlags::VEHICLE_DAMAGE));
+        let mut as_114 = bytes.clone();
+        as_114 = older_form(&as_114, 114);
+        for (what, file) in [("version 114", as_114), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.vehicle_damage_rule = true;
+            Recording::from_bytes(&file).unwrap().header.rules.apply(&mut sim);
+            assert!(!sim.vehicle_damage_rule, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of the link with no floor under it in its bit; ones of version 109 and of the
+    /// oldest layouts replay with every crossed link taken
+    #[test]
+    fn a_hostage_link_floor_rule_is_bit_21_of_the_rule_flags_from_version_110_and_older_files_play_without_it() {
+        assert!(!Rules::default().link_floor);
+        assert_eq!(RuleFlags::LINK_FLOOR, 1 << 21);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::LINK_FLOOR));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { link_floor: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.link_floor);
+        let mut as_109 = bytes.clone();
+        as_109 = older_form(&as_109, 109);
+        let oldest = Recording { version: VERSION, header: Header { cap_counts_player: true, rules: Rules::default(), ..plain.header.clone() }, inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
+        assert_eq!(oldest[7], 5);
+        // 19: the oldest layout with today's header a test can write
+        for (what, file) in [("version 109", as_109), ("version 19", as_version(&plain, 19)), ("version 5", oldest)] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.link_floor, "{what}");
+            let mut sim = demo_sim();
+            sim.link_floor = true;
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.link_floor && !RuleFlags::of_sim(&sim).has(RuleFlags::LINK_FLOOR), "{what}");
+        }
+        let mut sim = demo_sim();
+        plain.header.rules.apply(&mut sim);
+        assert!(sim.link_floor && RuleFlags::of_sim(&sim).has(RuleFlags::LINK_FLOOR));
+    }
+
+    /// A recording made with UNLIMITED PRACTICE on keeps it in its bit; ones of version 112 and of the oldest layouts replay
+    /// without it, and so do ones of version 113
+    #[test]
+    fn play_going_on_after_the_end_is_bit_24_of_the_rule_flags_from_version_114_and_older_files_stop_at_the_end() {
+        assert_eq!((RuleFlags::PLAY_ON, PLAY_ON_FROM), (1 << 24, 114));
+        let live = |on| Rules::live(&LiveSettings { unlimited_practice: on, ..LiveSettings::default() }, false, &[]);
+        assert!(live(true).play_on && !live(false).play_on && !Rules::default().play_on);
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { play_on: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert_eq!(bytes[7], VERSION);
+        let now = Recording::from_bytes(&bytes).unwrap();
+        let mut sim = demo_sim();
+        now.header.rules.apply(&mut sim);
+        assert!(sim.play_on && RuleFlags::of_sim(&sim).has(RuleFlags::PLAY_ON));
+        let mut as_112 = bytes.clone();
+        as_112 = older_form(&as_112, 112);
+        let mut as_113 = bytes.clone();
+        as_113 = older_form(&as_113, 113);
+        for (what, file) in [("version 113", as_113), ("version 112", as_112), ("version 19", as_version(&plain, 19))] {
+            let mut sim = demo_sim();
+            sim.play_on = true;
+            Recording::from_bytes(&file).unwrap().header.rules.apply(&mut sim);
+            assert!(!sim.play_on, "{what}");
+        }
+    }
+
+    /// A recording of now keeps the rule of the hostages' ladders in its bit; ones of version 110 and of the oldest layouts
+    /// replay without it. No build wrote version 111
+    #[test]
+    fn a_hostage_ladder_rule_is_bit_23_of_the_rule_flags_from_version_112_and_older_files_play_without_it() {
+        assert!(!Rules::default().hostage_ladders);
+        assert_eq!(RuleFlags::HOSTAGE_LADDERS, 1 << 23);
+        assert_eq!(HOSTAGE_LADDERS_FROM, 112);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::HOSTAGE_LADDERS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { hostage_ladders: true, wall_strips: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        assert_eq!(bytes[7], VERSION);
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.hostage_ladders);
+        let mut as_111 = bytes.clone();
+        as_111 = older_form(&as_111, 111);
+        assert!(Recording::from_bytes(&as_111).is_err());
+        let mut as_110 = bytes.clone();
+        as_110 = older_form(&as_110, 110);
+        let oldest = Recording { version: VERSION, header: Header { cap_counts_player: true, rules: Rules::default(), ..plain.header.clone() }, inputs: Vec::new(), checks: Vec::new(), radio: None }.to_bytes();
+        assert_eq!(oldest[7], 5);
+        for (what, file) in [("version 110", as_110), ("version 19", as_version(&plain, 19)), ("version 5", oldest)] {
+            let rec = Recording::from_bytes(&file).unwrap();
+            assert!(!rec.header.rules.hostage_ladders, "{what}");
+            let mut sim = demo_sim();
+            sim.hostage_ladders = true;
+            rec.header.rules.apply(&mut sim);
+            assert!(!sim.hostage_ladders && !RuleFlags::of_sim(&sim).has(RuleFlags::HOSTAGE_LADDERS), "{what}");
+        }
+        let mut sim = demo_sim();
+        plain.header.rules.apply(&mut sim);
+        assert!(sim.hostage_ladders && RuleFlags::of_sim(&sim).has(RuleFlags::HOSTAGE_LADDERS));
+    }
+}
+
+#[cfg(test)]
+mod door_destroyed_rule {
+    use super::*;
+    use super::tests::older_form;
+
+    #[test]
+    fn doors_taking_damage_is_bit_7_of_the_rule_flags_from_version_107_and_older_files_play_without_it() {
+        assert!(!Rules::default().door_destroyed);
+        assert_eq!(RuleFlags::DOOR_DESTROYED, 128);
+        assert_eq!(DOOR_DESTROYED_FROM, 107);
+        assert!(live_door_destroyed(&[]) && !live_door_destroyed(&["hunt_roe".to_string()]));
+        let on = Rules::live(&LiveSettings::default(), false, &[]);
+        assert!(on.door_destroyed && RuleFlags::live(&[]).has(RuleFlags::DOOR_DESTROYED));
+        let header = |rules| Recording { version: VERSION, header: Header { rules, ..tests::header() }, inputs: Vec::new(), checks: Vec::new(), radio: None };
+        for detail in [0u8, 1, 2] {
+            let rec = header(Rules { debris_detail: detail, ..on });
+            let back = Recording::from_bytes(&rec.to_bytes()).unwrap().header.rules;
+            assert!(back.door_destroyed);
+            assert_eq!(back.debris_detail, detail);
+        }
+        let bytes = header(on).to_bytes();
+        let flags = RuleFlags::of(&on);
+        assert!(flags.has(RuleFlags::DOOR_DESTROYED) && RuleFlags::from_bits(flags.bits()).is_ok());
+        let off = header(Rules { door_destroyed: false, blast_rules: false, launched_rounds: false, ..on });
+        assert!(!Recording::from_bytes(&off.to_bytes()).unwrap().header.rules.door_destroyed);
+        // The last older version keeps its flags and plays without the rule, even with the bit set
+        let mut as_106 = bytes.clone();
+        as_106 = older_form(&as_106, 106);
+        assert!(!Recording::from_bytes(&as_106).unwrap().header.rules.door_destroyed);
+        // Not kept without the chain it follows
+        assert!(!Rules { area_floors: false, ..on }.storable());
+    }
+
+    #[test]
+    fn the_sim_takes_the_doors_rule_and_the_piece_count_from_the_rules() {
+        let level = std::rc::Rc::new(crate::demo::map());
+        let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
+        let mut sim = crate::sim::Sim::new(level, world, crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true }, None, vec![]);
+        let on = Rules::live(&LiveSettings { detail_level: 2, ..LiveSettings::default() }, false, &[]);
+        on.apply(&mut sim);
+        assert!(sim.door_destroyed && sim.debris_count == 5);
+        assert!(RuleFlags::of_sim(&sim).has(RuleFlags::DOOR_DESTROYED | RuleFlags::DEBRIS_HIGH));
+        Rules { door_destroyed: false, blast_rules: false, launched_rounds: false, ..on }.apply(&mut sim);
+        assert!(!sim.door_destroyed && RuleFlags::of_sim(&sim).bits() & RuleFlags::DOOR_DESTROYED == 0);
+    }
+}
+
+#[cfg(test)]
+mod blast_rules_rule {
+    use super::*;
+    use super::tests::older_form;
+
+    #[test]
+    fn blasts_and_throws_are_bit_12_of_the_rule_flags_from_version_108_and_older_files_play_without_them() {
+        assert!(!Rules::default().blast_rules);
+        assert_eq!(RuleFlags::BLAST_RULES, 4096);
+        assert_eq!(BLAST_RULES_FROM, 108);
+        assert!(live_blast_rules(&[]) && !live_blast_rules(&["hunt_roe".to_string()]));
+        let on = Rules::live(&LiveSettings::default(), false, &[]);
+        assert!(on.blast_rules && RuleFlags::live(&[]).has(RuleFlags::BLAST_RULES));
+        let header = |rules| Recording { version: VERSION, header: Header { rules, ..tests::header() }, inputs: Vec::new(), checks: Vec::new(), radio: None };
+        let bytes = header(on).to_bytes();
+        assert!(Recording::from_bytes(&bytes).unwrap().header.rules.blast_rules);
+        let off = header(Rules { blast_rules: false, launched_rounds: false, ..on });
+        assert!(!Recording::from_bytes(&off.to_bytes()).unwrap().header.rules.blast_rules);
+        // Older versions keep their flags and play without the rule, even with the bit set
+        for old in [104u8, 107] {
+            let mut as_old = bytes.clone();
+            as_old = older_form(&as_old, old);
+            assert!(!Recording::from_bytes(&as_old).unwrap().header.rules.blast_rules, "version {old}");
+        }
+        assert!(!Rules { area_floors: false, ..on }.storable());
+    }
+    #[test]
+    fn a_launchers_rounds_are_bit_18_and_doors_that_stop_blasts_bit_19_from_version_108() {
+        assert_eq!((RuleFlags::LAUNCHED_ROUNDS, RuleFlags::DOORS_STOP_BLASTS), (262_144, 524_288));
+        assert!(!Rules::default().launched_rounds && !Rules::default().doors_stop_blasts);
+        let on = Rules::live(&LiveSettings { doors_stop_blasts: true, ..LiveSettings::default() }, false, &[]);
+        assert!(on.launched_rounds && on.doors_stop_blasts);
+        assert!(!Rules::live(&LiveSettings::default(), false, &[]).doors_stop_blasts, "off until it is set");
+        assert!(RuleFlags::live(&[]).has(RuleFlags::LAUNCHED_ROUNDS) && !RuleFlags::live(&["hunt_roe".to_string()]).has(RuleFlags::LAUNCHED_ROUNDS));
+        let header = |rules| Recording { version: VERSION, header: Header { rules, ..tests::header() }, inputs: Vec::new(), checks: Vec::new(), radio: None };
+        let read = |bytes: &[u8]| {
+            let r = Recording::from_bytes(bytes).unwrap().header.rules;
+            (r.launched_rounds, r.doors_stop_blasts)
+        };
+        assert_eq!(read(&header(on).to_bytes()), (true, true));
+        assert_eq!(read(&header(Rules { launched_rounds: false, ..on }).to_bytes()), (false, true));
+        assert_eq!(read(&header(Rules { doors_stop_blasts: false, ..on }).to_bytes()), (true, false));
+        for old in [104u8, 107] {
+            let mut bytes = header(on).to_bytes();
+            bytes = older_form(&bytes, old);
+            assert_eq!(read(&bytes), (false, false), "version {old}");
+        }
+        assert!(!Rules { blast_rules: false, ..on }.storable());
+        let level = std::rc::Rc::new(crate::demo::map());
+        let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
+        let mut sim = crate::sim::Sim::new(level, world, crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true }, None, vec![]);
+        on.apply(&mut sim);
+        assert!(sim.launched_rounds && sim.doors_stop_blasts);
+        assert_eq!(RuleFlags::of_sim(&sim).bits() & (3 << 18), 3 << 18);
+        Rules { launched_rounds: false, doors_stop_blasts: false, ..on }.apply(&mut sim);
+        assert_eq!(RuleFlags::of_sim(&sim).bits() & (3 << 18), 0);
+    }
+}
+
+#[cfg(test)]
+mod elite_balance_tests {
+    use super::*;
+    use crate::sim::brain::balance::{Balance, row};
+
+    fn demo() -> crate::sim::Sim {
+        let level = std::rc::Rc::new(crate::demo::map());
+        let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
+        let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 1, culling: true };
+        crate::sim::Sim::new(level, world, config, None, Vec::new())
+    }
+
+    fn elite() -> Rules {
+        Rules { rainbow_ai_elite: true, ..Rules::live(&LiveSettings::default(), false, &[]) }
+    }
+
+    fn file(rules: Rules) -> Recording {
+        let header = Header { rules: Rules::default(), ..super::tests::header() };
+        Recording { version: VERSION, header: Header { rules, ..header }, inputs: Vec::new(), checks: Vec::new(), radio: None }
+    }
+
+    #[test]
+    fn a_game_has_the_difficultys_row_only_as_the_setting_says_under_the_elite_team() {
+        for d in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
+            assert_eq!(elite().with_elite_balance("all", d, &[]).elite_balance, Some(row(d)));
+            assert_eq!(elite().with_elite_balance("off", d, &[]).elite_balance, None);
+            let recruit = (d == Difficulty::Easy).then(|| row(d));
+            assert_eq!(elite().with_elite_balance("recruit", d, &[]).elite_balance, recruit, "Recruit only: {d:?}");
+            let original = Rules { rainbow_ai_elite: false, ..elite() };
+            for setting in crate::sim::brain::balance::SETTINGS {
+                assert_eq!(original.with_elite_balance(setting, d, &[]).elite_balance, None, "the original AI");
+            }
+            assert_eq!(elite().with_elite_balance("all", d, &["elite_balance".to_string()]).elite_balance, None, "a card turns it off");
+        }
+        assert_eq!(Rules::live(&LiveSettings::default(), true, &[]).elite_balance, None);
+    }
+
+    #[test]
+    fn a_recording_keeps_the_rows_numbers_in_bit_50_from_version_145_and_older_files_play_without_them() {
+        assert_eq!((RuleFlags::ELITE_BALANCE, ELITE_BALANCE_FROM, VERSION), (1 << 50, 145, 189));
+        assert!(!RuleFlags::live(&[]).has(RuleFlags::ELITE_BALANCE), "a setting, not a rule of every game");
+        // Numbers no row has: the file's are kept, whatever the table says by then
+        let numbers = Balance { notice: 0.7, reaction: 0.2, spread: 1.4, near: 900.0, settle: 0.8 };
+        let plain = file(Rules { elite_balance: Some(numbers), ..elite() });
+        let bytes = plain.to_bytes();
+        let back = Recording::from_bytes(&bytes).unwrap();
+        assert_eq!(back.header.rules.elite_balance, Some(numbers));
+        assert_eq!(back.to_bytes(), bytes);
+        let mut sim = demo();
+        back.header.rules.apply(&mut sim);
+        assert_eq!(sim.elite_balance, Some(numbers));
+        assert!(RuleFlags::of_sim(&sim).has(RuleFlags::ELITE_BALANCE));
+
+        let off = file(elite());
+        for (what, bytes) in [("version 142", { super::tests::marked(&off.to_bytes(), 142) }), ("version 19", super::tests::as_version(&file(Rules::default()), 19)), ("version 5", {
+            let mut v5 = off.clone();
+            (v5.header.difficulty, v5.header.rules, v5.header.cap_counts_player) = (Difficulty::Medium, Rules::default(), true);
+            v5.to_bytes()
+        })] {
+            let rules = Recording::from_bytes(&bytes).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert_eq!(rules.elite_balance, None, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_row_out_of_range_is_refused_from_either_file() {
+        use crate::net::record::{ServerRecorder, ServerRecording};
+        let good = row(Difficulty::Easy);
+        let bad = [Balance { settle: 0.0, ..good }, Balance { settle: 60.0, ..good }, Balance { spread: 0.0, ..good }, Balance { spread: 0.5, ..good },
+            Balance { spread: 100.0, ..good }, Balance { notice: 1e20, ..good }, Balance { reaction: 60.0, ..good }, Balance { notice: -1.0, ..good },
+            Balance { near: 1e20, ..good }, Balance { reaction: f32::NAN, ..good }];
+        let tape = |balance| {
+            let setup = crate::net::proto::Setup { elite_balance: Some(balance), ..crate::net::lab::demo_setup() };
+            let sim = crate::net::setup::build_sim(&setup).unwrap();
+            ServerRecorder::new("test", setup, Vec::new(), RuleFlags::of_sim(&sim)).recording(&sim).to_bytes()
+        };
+        let solo = |balance| file(Rules { elite_balance: Some(balance), ..elite() }).to_bytes();
+        assert!(Recording::from_bytes(&solo(good)).is_ok() && ServerRecording::from_bytes(&tape(good)).is_ok());
+        for balance in bad {
+            assert!(Recording::from_bytes(&solo(balance)).is_err(), "{balance:?}");
+            assert!(ServerRecording::from_bytes(&tape(balance)).is_err(), "{balance:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_game_with_the_elite_team_can_keep_the_rule() {
+        let rules = Rules { elite_balance: Some(row(Difficulty::Easy)), ..elite() };
+        assert!(rules.storable());
+        assert!(!Rules { rainbow_ai_elite: false, ..rules }.storable());
+    }
 }

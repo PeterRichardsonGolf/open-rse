@@ -362,7 +362,7 @@ use super::super::ops_layout::{self as lay, R};
 use super::super::plan_flow::Nav;
 use super::super::plan_pick::Kind;
 use super::super::prompts::{self, Glyphs};
-use super::super::tokens::{ACCENT, BG, BODY, DIM, HOVER, LINE, MENU_EDGE, PANEL, RADIUS, RAISED, SELECTED, TAG_RADIUS, TEXT};
+use super::super::tokens::{ACCENT, BG, BODY, DIM, HOVER, LINE, MENU_EDGE, PANEL, RADIUS, RAISED, SELECTED, SPACE, TAG_RADIUS, TEXT};
 use super::super::widgets::{self, MenuItem, WellPicture};
 use crate::shell::rewards::{self, Rewards};
 
@@ -387,6 +387,11 @@ pub struct State {
     /// the row's file): a list read again under the ring moves it, and that frame's A picks nothing
     pub plan_open: bool,
     pub plan_ring: Option<(u64, Option<PathBuf>)>,
+    /// The first row the plan list shows, the wheel turned over it so far (in points, less than a row), and the row the
+    /// ring was on when the list last followed it
+    pub plan_first: usize,
+    pub plan_wheel: f32,
+    pub plan_followed: Option<usize>,
     pub sort: Sort,
     /// The level a right-click menu is open over, and where
     pub menu: Option<(String, Pos2)>,
@@ -480,8 +485,8 @@ const GAP: f32 = 8.0;
 const TRACK_H: f32 = GAP / 2.0;
 const THUMB_R: f32 = 8.0;
 /// The plan list's rows over the PLAN row, and the most shown at once
-const PLAN_LIST_ROW: f32 = 36.0;
-const PLAN_LIST_MOST: usize = 8;
+pub(super) const PLAN_LIST_ROW: f32 = 36.0;
+pub(super) const PLAN_LIST_MOST: usize = 8;
 /// The right-click menu's width, the tooltip's place from the pointer
 const MENU_W: f32 = 220.0;
 const TIP_AT: f32 = 16.0;
@@ -543,8 +548,17 @@ impl super::Launcher {
         self.caps.listed_operatives(&self.level_key(id)).map(|n| n.max(1))
     }
 
-    /// The most terrorists the level `id` takes
+    /// The most terrorists with no level picked, and the most any level takes
+    fn terror_most(&self) -> u32 {
+        if self.hunt_uncapped { crate::mission::HUNT_MOST as u32 } else { self.terror_global }
+    }
+
+    /// The most terrorists the level `id` takes: with MORE HUNT TERRORISTS on as many as the engine starts, as the custom
+    /// mission screen's stepper goes to, whatever the level's own count
     pub(super) fn terror_cap(&self, id: &str) -> u32 {
+        if self.hunt_uncapped {
+            return self.terror_most();
+        }
         self.caps.terrorists(&self.level_key(id), self.terror_global).max(LEAST)
     }
 
@@ -583,7 +597,8 @@ impl super::Launcher {
 
     /// The custom types the left column lists, with their names
     fn custom_types(&self) -> Vec<(Mode, String)> {
-        self.modes.iter().filter(|(m, _)| Mode::CUSTOM.contains(m)).cloned().collect()
+        // A split screen plays hunts only
+        self.modes.iter().filter(|(m, _)| Mode::CUSTOM.contains(m) && (!self.couch || *m == Mode::TerroristHunt)).cloned().collect()
     }
 
     /// The type `delta` rows from the one shown (staying at the ends)
@@ -614,7 +629,7 @@ impl super::Launcher {
     pub(super) fn commit_typed(&mut self) {
         // Nothing typed (a stray click into the field) keeps the count
         if let Some(t) = self.mpage.typed.take().filter(|t| t.chars().any(|c| c.is_ascii_digit())) {
-            let cap = self.shown_pick().map_or(self.terror_global, |p| self.terror_cap(&p));
+            let cap = self.shown_pick().map_or(self.terror_most(), |p| self.terror_cap(&p));
             self.terrorists = typed_count(&t, cap);
         }
     }
@@ -675,6 +690,8 @@ impl super::Launcher {
             Action::Watch => return Out::Watch,
             Action::Options => return Out::Options,
             Action::Move(d) => match moved(self.mpage.zone, d, shape) {
+                // Nothing above on the page: the header's Watch toggle
+                Move::Stay if d == Dir::Up => self.gear().watch_ring = true,
                 Move::Stay => {}
                 Move::To(z) => {
                     if z == Zone::Bar {
@@ -752,12 +769,7 @@ impl super::Launcher {
                 self.terrorists = stepped(self.terrorists, Stepper::Begin, cap);
                 self.mpage.lit = Some(Stepper::Begin);
             }
-            Action::Y if self.mpage.zone == Zone::Terrorists => {
-                self.terrorists = stepped(self.terrorists, Stepper::End, cap);
-                self.mpage.lit = Some(Stepper::End);
-            }
             Action::X if self.mpage.zone == Zone::Men => self.set_men(crate::plan::TEAM_SIZE),
-            Action::Y if self.mpage.zone == Zone::Men => self.set_men(crate::plan::MOST_TEAM_SIZE),
             Action::X if self.mpage.zone == Zone::Levels => self.mpage.sort = self.mpage.sort.next(),
             Action::Y => self.open_plans(),
             _ => {}
@@ -769,6 +781,7 @@ impl super::Launcher {
     fn open_plans(&mut self) {
         if self.live_rows() > 1 {
             self.mpage.plan_open = true;
+            (self.mpage.plan_followed, self.mpage.plan_wheel) = (None, 0.0);
             self.mpage.zone = Zone::Plan;
             self.plan_flow.cursor = self.plan_flow.pick;
         }
@@ -777,7 +790,7 @@ impl super::Launcher {
     /// The MISSION page for a custom type: its keys, pad and mouse, then where they lead
     pub(super) fn mission_page(&mut self, root: &mut egui::Ui, ctx: &egui::Context, pad: Vec<Action>) {
         // The roster's teams take MEN PER TEAM whenever they differ (another page may have set another size)
-        if self.gear().team_size != self.men {
+        if self.mode != Mode::Training && self.gear().team_size != self.men {
             let men = self.men;
             self.gear().set_team_size(men);
         }
@@ -811,12 +824,24 @@ impl super::Launcher {
         }
         // AUTO and its proposal's answers (A, X, B) come first while the page's own lists are shut
         let mut auto_out = None;
+        if self.mpage.plan_open || self.mpage.menu.is_some() {
+            self.gear().watch_ring = false;
+        }
+        let (rest, watch) = self.gear().watch_acts(ctx, acts);
+        acts = rest;
+        if watch != Out::Stay {
+            auto_out = Some(watch);
+        }
         if !self.mpage.plan_open && self.mpage.menu.is_none() {
             let (rest, o) = self.gear().auto_actions(acts);
             acts = rest;
-            auto_out = o;
+            auto_out = o.or(auto_out);
         }
         let out = self.mission_show(root, ctx, acts, typing);
+        // However the page is left or the game started, what was typed into the terrorists' field counts
+        if out != Out::Stay {
+            self.commit_typed();
+        }
         let out = auto_out.unwrap_or(out);
         match out {
             Out::Stay => {}
@@ -833,8 +858,13 @@ impl super::Launcher {
         }
     }
 
+    /// The page draws its own ring: it is not on the header's Watch toggle
+    pub(super) fn ring_on_page(&self) -> bool {
+        self.opsgear.as_ref().is_none_or(|og| !og.watch_ring)
+    }
+
     /// A stepper button's frame 0 (the bitmap holds its frames stacked)
-    fn stepper_texture(&mut self, ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle> {
+    pub(super) fn stepper_texture(&mut self, ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle> {
         let key = format!("step:{name}");
         if !self.textures.contains_key(&key) {
             let t = self.dp.find_in(&crate::shell::assets::BITMAP_DIRS, name, "rsb").and_then(|p| crate::rsb::read(&p).ok()).and_then(|rsb| {
@@ -856,7 +886,7 @@ impl super::Launcher {
         self.mpage.wells.get(name).cloned().flatten()
     }
 
-    fn medal_tex(&mut self, ctx: &egui::Context, row: u32) -> Option<egui::TextureHandle> {
+    pub(super) fn medal_tex(&mut self, ctx: &egui::Context, row: u32) -> Option<egui::TextureHandle> {
         self.gear().medal(ctx, row)
     }
 
@@ -874,10 +904,12 @@ impl super::Launcher {
         if let Some(p) = &pick {
             self.ensure_plans(p);
         }
-        let cap = pick.as_deref().map_or(self.terror_global, |p| self.terror_cap(p));
+        let cap = pick.as_deref().map_or(self.terror_most(), |p| self.terror_cap(p));
         // A level that takes fewer terrorists lowers the count to its most
         if takes && pick.is_some() && self.terrorists > cap {
             self.terrorists = cap;
+            // The level's doing, not the player's: what they set stays kept
+            self.kept_count = cap;
         }
         if !takes && self.mpage.zone == Zone::Terrorists {
             self.mpage.zone = Zone::Levels;
@@ -964,7 +996,7 @@ impl super::Launcher {
         }
         // What the actions changed: the list and the pick are read again for the draw
         let pick = self.shown_pick();
-        let cap = pick.as_deref().map_or(self.terror_global, |p| self.terror_cap(p));
+        let cap = pick.as_deref().map_or(self.terror_most(), |p| self.terror_cap(p));
         levels = self.levels();
         let mission_note = self.mission_note();
         if self.mpage.zone != Zone::Terrorists {
@@ -972,7 +1004,7 @@ impl super::Launcher {
             self.mpage.lit = None;
         }
 
-        let addons = self.rr.parent().unwrap_or(std::path::Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let set = self.prompt_set();
         let face = self.face.take().unwrap_or_else(|| Typeface::new(self.dp.clone()));
         let mut glyphs = self.glyphs.take().unwrap_or_else(|| Glyphs::new(&addons));
@@ -983,6 +1015,8 @@ impl super::Launcher {
         let header = {
             let m = pick.as_deref().and_then(|p| self.mission(p)).cloned();
             Header {
+                players_tab: false,
+                plan_tab: self.plannable(),
                 mission: m.as_ref().map(|m| names::level_name(&m.id, &m.title, &self.strings, None).map).unwrap_or_default(),
                 mode: self.mode_word(self.mode),
                 difficulty: self.difficulty_name(self.difficulty),
@@ -1060,8 +1094,6 @@ impl super::Launcher {
         }
         let header_out = self.opsgear.as_ref().expect("made above").draw_header(ui, ink, g, set, Page::Mission);
         if header_out == Out::Play {
-            // What was typed into the terrorists' field counts for this start
-            self.commit_typed();
             out = self.play_out();
         } else if header_out != Out::Stay {
             out = header_out;
@@ -1080,7 +1112,11 @@ impl super::Launcher {
             let r = cx.rect(r);
             let on = *mode == self.mode;
             let resp = ui.interact(r, egui::Id::new(("mission-type", name.as_str())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            let ringed = self.mpage.zone == Zone::Type && types.get(self.mpage.type_ring).is_some_and(|(m, _)| m == mode);
+            if crate::launcher::mouse::adopts(ui.ctx(), r) {
+                self.mpage.zone = Zone::Type;
+                self.mpage.type_ring = types.iter().position(|(m, _)| m == mode).unwrap_or(0);
+            }
+            let ringed = self.ring_on_page() && self.mpage.zone == Zone::Type && types.get(self.mpage.type_ring).is_some_and(|(m, _)| m == mode);
             self.pick_row(ink, r, on, resp.hovered(), ringed);
             ink.say_in(NAME_TEXT, r, Align::Min, ROW_PAD * u, &name.to_uppercase(), if on { TEXT } else { BODY });
             ink.say_in(COUNT_TEXT, r, Align::Max, ROW_PAD * u, &self.catalog.of(*mode).len().to_string(), DIM);
@@ -1199,7 +1235,7 @@ impl super::Launcher {
                     hovered = Some((lv.clone(), p));
                 }
             }
-            if on && self.mpage.zone == Zone::Levels {
+            if on && self.mpage.zone == Zone::Levels && self.ring_on_page() {
                 ink_clip.ring(row.shrink(GAP * u / 2.0));
             }
         }
@@ -1431,20 +1467,23 @@ impl super::Launcher {
         if size == self.men {
             return;
         }
-        // Never below the largest team on the roster: its men come off on OPERATORS first, by the player's own hand
-        let biggest = (0..crate::shell::roster_page::TEAMS).map(|t| (t, crate::shell::roster_page::team_members(&self.gear().plan, t).len())).max_by_key(|(_, n)| *n);
-        if let Some((team, n)) = biggest.filter(|(_, n)| *n > size) {
-            let word = self.gear().team_word(team);
-            self.last = Some(format!("Take men off {word} first: it holds {n}"));
+        // A course's roster is not the custom missions', which the size is for
+        if self.mode == Mode::Training {
+            self.last = Some("A training course takes four men a team".to_string());
             return;
         }
         self.men = size;
-        self.gear().set_team_size(size);
+        let og = self.gear();
+        let before = og.members();
+        og.set_team_size(size);
+        // Whoever has no place left is named here too: OPERATORS' own note is not on this page
+        if og.members() < before {
+            self.last = og.note.clone();
+        }
         let Ok(path) = self.config.clone() else { return };
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, super::super::crosshair::set_value(&text, "team_size", &size.to_string())));
-        if let Err(e) = written {
-            self.last = Some(format!("Could not save the setting: {e}"));
+        // Its own line alone, as every other setting is saved: a file that cannot be read is left as it is
+        if let Err(e) = crate::config::set_values(&path, &[("team_size", &size.to_string())]) {
+            self.last = Some(e);
         }
     }
 
@@ -1532,11 +1571,15 @@ impl super::Launcher {
             cx.p.rect_stroke(r, RADIUS * u, Stroke::new(u.max(1.0), HOVER), StrokeKind::Inside);
         }
         let list = self.live_list();
-        let (name, sub) = match list.get(self.plan_flow.pick) {
-            Some(e) => (e.name.clone(), plan_line(e)),
+        let chosen = list.get(self.plan_flow.pick).cloned();
+        let choice = list.len() > 1;
+        let (name, sub) = match chosen {
+            Some(e) => {
+                let small: String = self.row_small(&e).into_iter().map(|p| p.0).collect();
+                (e.name, small)
+            }
             None => (READING_PLANS.to_string(), String::new()),
         };
-        let choice = list.len() > 1;
         ink.say_in(NAME_TEXT, r, Align::Min, ROW_PAD * u, &name, TEXT);
         let nx = r.left() + ROW_PAD * u + ink.text_w(NAME_TEXT, &name) + ROW_PAD * u;
         // Change and its key at the row's right end
@@ -1550,7 +1593,7 @@ impl super::Launcher {
         }
         let room = (cx_change - GAP * u - kw - ROW_PAD * u - nx).max(0.0);
         body_mid(ink, Rect::from_min_max(Pos2::new(nx, r.top()), Pos2::new(nx + room, r.bottom())), SMALL_TEXT, &sub, DIM);
-        if self.mpage.zone == Zone::Plan {
+        if self.mpage.zone == Zone::Plan && self.ring_on_page() {
             ink.ring(r);
         }
         if resp.clicked() {
@@ -1567,10 +1610,25 @@ impl super::Launcher {
     fn draw_plan_list(&mut self, ui: &egui::Ui, ink: &Ink, row: Rect) {
         let u = ink.cx.u;
         let list: Vec<_> = self.live_list().to_vec();
+        let small: Vec<_> = list.iter().map(|e| self.row_small(e)).collect();
         let shown = list.len().min(PLAN_LIST_MOST);
-        let first = self.plan_flow.cursor.saturating_sub(shown.saturating_sub(1)).min(list.len().saturating_sub(shown));
         let h = shown as f32 * PLAN_LIST_ROW * u;
         let area = Rect::from_min_size(Pos2::new(row.left(), row.top() - h - GAP * u), egui::vec2(row.width(), h));
+        // The rows follow the ring when it moves; the wheel over the list moves them without it
+        let cursor = self.plan_flow.cursor;
+        if self.mpage.plan_followed != Some(cursor) {
+            self.mpage.plan_followed = Some(cursor);
+            self.mpage.plan_first = self.mpage.plan_first.clamp((cursor + 1).saturating_sub(shown), cursor);
+        }
+        if ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| area.contains(p)) {
+            self.mpage.plan_wheel -= ui.input(|i| i.smooth_scroll_delta.y);
+            let rows = (self.mpage.plan_wheel / (PLAN_LIST_ROW * u)).trunc();
+            self.mpage.plan_wheel -= rows * PLAN_LIST_ROW * u;
+            self.mpage.plan_first = self.mpage.plan_first.saturating_add_signed(rows as isize);
+        }
+        let first = self.mpage.plan_first.min(list.len().saturating_sub(shown));
+        self.mpage.plan_first = first;
+        crate::launcher::mouse::scrolls(ui.ctx(), area, first > 0, first + shown < list.len());
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mission-plan-list"));
         let p = ink.cx.ctx.layer_painter(layer);
         let over = Cx { ctx: ink.cx.ctx.clone(), p, u, origin: ink.cx.origin };
@@ -1584,10 +1642,10 @@ impl super::Launcher {
             if k == self.plan_flow.pick {
                 over.p.rect_filled(r, RADIUS * u, SELECTED);
             }
-            let colour = if e.usable() { TEXT } else { DIM };
-            oink.say_in(NAME_TEXT, r, Align::Min, ROW_PAD * u, &e.name, colour);
-            let nx = r.left() + ROW_PAD * u + oink.text_w(NAME_TEXT, &e.name) + ROW_PAD * u;
-            body_mid(&oink, Rect::from_min_max(Pos2::new(nx, r.top()), r.max), SMALL_TEXT, &plan_line(e), DIM);
+            plan_list_row(&oink, r, &e.name, e.usable(), &small[k]);
+            if e.usable() && crate::launcher::mouse::adopts(ui.ctx(), r) {
+                self.plan_flow.cursor = k;
+            }
             if k == self.plan_flow.cursor {
                 oink.ring(r.shrink(GAP * u / 2.0));
             }
@@ -1618,16 +1676,58 @@ fn body_mid(ink: &Ink, r: Rect, size: f32, text: &str, colour: Color32) {
     ink.body(Rect::from_min_max(Pos2::new(r.left(), r.center().y - h / 2.0), r.max), size, 1, text, colour);
 }
 
-/// A plan row's small line: its teams and men and where it comes from, or why it cannot be used
-fn plan_line(e: &super::super::plan_pick::PlanEntry) -> String {
-    match (&e.plan, e.kind) {
-        (Err(why), _) => format!("cannot be used: {why}"),
-        (Ok(_), Kind::Default) => e.summary(),
-        (Ok(_), _) => match e.modified.map(super::super::plan_pick::date_text) {
-            Some(when) => format!("{}  \u{b7}  {when}", e.summary()),
-            None => e.summary(),
-        },
+/// A plan row's small line, in parts (true: in ACCENT): its teams and men and where it comes from, or why it cannot be
+/// used. `saved_as`: the saved plan the draft still is; `over`: the men the roster cannot take
+pub(super) fn plan_small(e: &super::super::plan_pick::PlanEntry, saved_as: Option<&str>, over: usize) -> Vec<(String, bool)> {
+    let plain = |t: String| (t, false);
+    if let Err(why) = &e.plan {
+        return vec![plain(format!("cannot be used: {why}"))];
     }
+    let mut parts = Vec::new();
+    match e.kind {
+        Kind::Fresh => return vec![plain("an empty plan".to_string())],
+        Kind::Draft => parts.push(plain(format!("{}  \u{b7}  ", saved_as.map_or_else(|| "not saved".to_string(), |n| format!("saved as {n}"))))),
+        _ => {}
+    }
+    parts.push(plain(e.summary()));
+    if over > 0 {
+        parts.push(plain(", ".to_string()));
+        parts.push((format!("{over} will not fit"), true));
+    }
+    if matches!(e.kind, Kind::Saved | Kind::Last) {
+        if let Some(when) = e.modified.map(super::super::plan_pick::date_text) {
+            parts.push(plain(format!("  \u{b7}  {when}")));
+        }
+    }
+    parts
+}
+
+/// `name`, cut and ended with "..." when wider than `room`
+pub(super) fn cut_name(name: &str, room: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(name) <= room {
+        return name.to_string();
+    }
+    let mut start = name.to_string();
+    while !start.is_empty() && measure(&format!("{start}...")) > room {
+        start.pop();
+    }
+    format!("{}...", start.trim_end())
+}
+
+/// A plan list's row in `r`, here and in the question on the way out of BRIEFING: the name at the left, the small line
+/// at the right end, the name cut before it
+pub(super) fn plan_list_row(ink: &Ink, r: Rect, name: &str, usable: bool, small: &[(String, bool)]) {
+    let u = ink.cx.u;
+    let mut job = egui::text::LayoutJob::default();
+    for (text, accent) in small {
+        job.append(text, 0.0, egui::TextFormat::simple(ink.body_font(SMALL_TEXT), if *accent { ACCENT } else { DIM }));
+    }
+    let galley = ink.cx.p.layout_job(job);
+    let room = r.width() - 2.0 * ROW_PAD * u - galley.size().x - SPACE[2] * u;
+    let name = cut_name(name, room, |t| ink.text_w(NAME_TEXT, t));
+    ink.say_in(NAME_TEXT, r, Align::Min, ROW_PAD * u, &name, if usable { TEXT } else { DIM });
+    let at = Pos2::new(r.right() - ROW_PAD * u - galley.size().x, r.center().y - galley.size().y / 2.0);
+    ink.cx.p.galley(at, galley, DIM);
 }
 
 /// The page's own words (the game's string table has none for these)
@@ -1639,7 +1739,7 @@ const LOCKED_WORD: &str = "LOCKED";
 pub(super) const NO_PICTURE: &str = "No picture";
 const WINS_WORD: &str = "Wins";
 const CHANGE_WORD: &str = "Change";
-const READING_PLANS: &str = "Reading the plans";
+pub(super) const READING_PLANS: &str = "Reading the plans";
 const NEXT_WORD: &str = "NEXT: BRIEFING";
 const MENU_PICK: &str = "Pick";
 const MENU_PLAY: &str = "Play now";

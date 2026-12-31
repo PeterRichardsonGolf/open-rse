@@ -35,6 +35,11 @@ pub const PULL_RECOVER: f32 = 6.0;
 pub const AIM_REACH: f32 = 20000.0;
 /// A point the head's line stops this far short of is blocked
 pub const BLOCK_STEP: f32 = 10.0;
+/// A man whose middle is this near the camera to the side, and who is as high, fills the view: the next man of a file
+/// walks about where the camera is
+pub const MAN_NEAR: f32 = 60.0;
+/// How far over a man's feet the camera still looks through him
+pub const MAN_TALL: f32 = 240.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct State {
@@ -109,6 +114,12 @@ pub fn place(sim: &Sim, head: V3, yaw: f32, pitch: f32, orbit: (f32, f32), p: &P
     };
     let go = st.pull.min(reach);
     (Pose { eye: [0, 1, 2].map(|k| head[k] + line[k] * go), yaw, pitch }, reach)
+}
+
+/// Whether the man whose feet are at `feet` stands where the camera is, `eye`, and is left out of the picture
+pub fn in_the_way(eye: V3, feet: V3) -> bool {
+    let (x, z) = (eye[0] - feet[0], eye[2] - feet[2]);
+    x * x + z * z < MAN_NEAR * MAN_NEAR && (0.0..MAN_TALL).contains(&(eye[1] - feet[1]))
 }
 
 /// What the man aims at: the heading and pitch from his head to the point the camera aims at
@@ -230,6 +241,19 @@ mod tests {
         assert!((orbited.yaw - plain.yaw - 40.0).abs() < 0.01 && (orbited.pitch - plain.pitch - 10.0).abs() < 0.01);
         assert!(dist(orbited.eye, plain.eye) > 50.0, "the camera moved round the man");
         assert!(dist(orbited.eye, head) > 100.0 && dist(plain.eye, head) > 100.0);
+    }
+
+    #[test]
+    fn the_next_man_of_the_file_does_not_fill_the_view() {
+        let sim = sim();
+        let head = [0.0, 165.0, 0.0];
+        let (pose, _) = place(&sim, head, 20.0, 0.0, (0.0, 0.0), &P, &State::new(), 0.0);
+        let level = (pose.eye[0] * pose.eye[0] + pose.eye[2] * pose.eye[2]).sqrt();
+        let behind = |far: f32| [pose.eye[0] / level * far, 0.0, pose.eye[2] / level * far];
+        assert!(in_the_way(pose.eye, behind(130.0)), "a file's step behind the man");
+        assert!(!in_the_way(pose.eye, [0.0; 3]), "the man himself is seen");
+        assert!(!in_the_way(pose.eye, behind(260.0)), "the one after him is behind the camera");
+        assert!(!in_the_way(pose.eye, [pose.eye[0], -300.0, pose.eye[2]]), "a man on the floor below");
     }
 
     #[test]

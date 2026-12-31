@@ -29,6 +29,18 @@ pub fn slot_icon(wpn: &str) -> Option<String> {
     (!stem.is_empty()).then(|| stem.to_ascii_lowercase())
 }
 
+/// The class a gun is listed under: its slot icon's, but a mod gives some machine guns and sniper rifles the rifles'
+/// icon. Those go by how the gun is held (`GunClass`); one held as a machine gun with a scope of several powers is a
+/// marksman's rifle and stays with the rifles
+fn listed_class(icon: String, weapon: Option<&Weapon>) -> String {
+    use crate::fov::GunClass;
+    match weapon.filter(|_| icon == "act_inv_rifle").map(|w| (w.gun_class(), w.zooms.len())) {
+        Some((GunClass::Lmg, 0 | 1)) => "act_inv_mg".to_string(),
+        Some((GunClass::Sniper, _)) => "act_inv_sniper".to_string(),
+        _ => icon,
+    }
+}
+
 /// The word of a class: the launcher's own English words for the game's icons, and for any other
 /// icon (a mod's) its stem without the `act_inv_` the game's carry
 pub fn class_word(icon: &str) -> String {
@@ -51,10 +63,11 @@ fn ammo_display(tables: &Tables, name: &str) -> String {
 pub fn load_entries(cat: &Catalogue, tables: &Tables, list: &[Item]) -> Vec<GearEntry> {
     list.iter().map(|item| {
         let text = cat.weapon_text(&item.file);
+        let weapon = text.as_deref().and_then(|t| crate::weapon::parse(t).ok());
         GearEntry {
-            class: text.as_deref().and_then(slot_icon).unwrap_or_default(),
+            class: listed_class(text.as_deref().and_then(slot_icon).unwrap_or_default(), weapon.as_ref()),
             name: tables.text(&item.token),
-            weapon: text.as_deref().and_then(|t| crate::weapon::parse(t).ok()),
+            weapon,
             ammo: item.ammo.iter().filter_map(|f| cat.ammo_file(f)).map(|a| ammo_display(tables, &a.name)).collect(),
             item: item.clone(),
         }
@@ -180,6 +193,138 @@ pub fn split_ammo(display: &str) -> (String, String) {
     }
 }
 
+/// The calibre and the kind of each of a weapon's ammunitions, from their names together: `9x19mm (FMJ)` says both;
+/// names without parentheses have for calibre the leading words they all share. With nothing shared, or a kind left
+/// empty, the whole names are the kinds
+pub fn ammo_words(names: &[String]) -> Vec<(String, String)> {
+    let split: Vec<(String, String)> = names.iter().map(|n| split_ammo(n)).collect();
+    if split.iter().all(|(c, k)| !c.is_empty() && !k.is_empty()) {
+        return split;
+    }
+    let words: Vec<Vec<&str>> = names.iter().map(|n| n.split_whitespace().collect()).collect();
+    let first = words.first().map(Vec::as_slice).unwrap_or_default();
+    let shared = (0..first.len()).take_while(|&k| words.iter().all(|w| w.get(k) == first.get(k))).count();
+    let whole = shared == 0 || words.iter().any(|w| w.len() <= shared);
+    words.iter().zip(names).map(|(w, n)| if whole { (String::new(), n.trim().to_string()) } else { (w[..shared].join(" "), w[shared..].join(" ")) }).collect()
+}
+
+/// One kind of ammunition the weapon in a slot takes
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kind {
+    /// As a kit holds it: the name in the ammunition's file
+    pub name: String,
+    /// The name as the game shows it
+    pub display: String,
+    pub calibre: String,
+    /// The kind alone
+    pub word: String,
+}
+
+fn ammo_slot(slot: usize) -> Option<kit_page::Slot> {
+    [kit_page::Slot::PrimaryAmmo, kit_page::Slot::SecondaryAmmo].get(slot).copied()
+}
+
+/// The kinds the weapon man `m` has in `slot` (0, 1) takes, in its list's order; none with no weapon
+pub fn kinds(m: &Member, slot: usize, cat: &Catalogue, tables: &Tables) -> Vec<Kind> {
+    let Some(open) = ammo_slot(slot).and_then(|s| kit_page::open(s, m, cat, tables)) else { return Vec::new() };
+    let words = ammo_words(&open.rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>());
+    open.rows.into_iter().zip(words).map(|(r, (calibre, word))| Kind { name: r.file, display: r.label, calibre, word }).collect()
+}
+
+/// Which of `kinds` he carries in `slot`; none for a plan's kind the weapon does not take
+pub fn kind_of(m: &Member, slot: usize, kinds: &[Kind]) -> Option<usize> {
+    let have = m.ammo.get(slot)?;
+    kinds.iter().position(|k| k.name.eq_ignore_ascii_case(have))
+}
+
+/// Chooses kind `k` for the weapon in `slot`, as the game's ammunition list does; false when there is none such
+pub fn set_kind(m: &mut Member, slot: usize, k: usize, cat: &Catalogue, tables: &Tables) -> bool {
+    let Some((s, open)) = ammo_slot(slot).and_then(|s| Some((s, kit_page::open(s, m, cat, tables)?))) else { return false };
+    if k >= open.rows.len() {
+        return false;
+    }
+    kit_page::assign(m, cat, s, k, &open.rows);
+    true
+}
+
+/// Chooses the kind called `word`, in any case, for the weapon in `slot`; false when it takes none
+pub fn set_kind_word(m: &mut Member, slot: usize, word: &str, cat: &Catalogue, tables: &Tables) -> bool {
+    let at = kinds(m, slot, cat, tables).iter().position(|k| k.word.eq_ignore_ascii_case(word));
+    at.is_some_and(|k| set_kind(m, slot, k, cat, tables))
+}
+
+/// The word of the kind he carries in `slot`
+pub fn word_of(m: &Member, slot: usize, cat: &Catalogue, tables: &Tables) -> Option<String> {
+    let kinds = kinds(m, slot, cat, tables);
+    kind_of(m, slot, &kinds).map(|k| kinds[k].word.clone())
+}
+
+/// Gives the kind `word` in `slot` to the men `to` names whose weapon there takes it; those who got it
+pub fn give_kind(members: &mut [Member], to: &[usize], slot: usize, word: &str, cat: &Catalogue, tables: &Tables) -> Vec<usize> {
+    to.iter().copied().filter(|&k| members.get_mut(k).is_some_and(|m| set_kind_word(m, slot, word, cat, tables))).collect()
+}
+
+/// The damage chart as a mission reads it: every layer of the data folders `roots`
+pub fn read_chart(roots: &[std::path::PathBuf]) -> Option<crate::gfcm::Gunfire> {
+    crate::gfcm::layered(&crate::gamedata::read_every_from(roots, "data/kit/gfcm.txt"))
+}
+
+/// The compare of a weapon's kinds: a row's label and a cell for each of `names`, from the kind's record in the chart
+/// (by name and the weapon's suppressor) and the weapon's shell list
+pub fn kind_table(names: &[String], suppressed: bool, modern: bool, shells: Option<&[(String, u32)]>, chart: Option<&crate::gfcm::Gunfire>) -> Vec<(&'static str, Vec<String>)> {
+    type Cell = fn(&crate::gfcm::Ammo) -> String;
+    fn taken(a: &crate::gfcm::Ammo, armor: crate::gfcm::Armor) -> String {
+        // The chest is the second of the body's parts
+        format!("{}%", (a.armor[armor as usize][1].0 * 100.0).round())
+    }
+    let rows: [(&str, Cell); 6] = [
+        ("KILL ENERGY", |a| format!("{}", a.kill_energy)),
+        ("STUN ENERGY", |a| format!("{}", a.stun_energy)),
+        ("KILL RANGE", |a| format!("{} m", a.max_kill_range)),
+        ("STANDARD ARMOR TAKES", |a| taken(a, crate::gfcm::Armor::Standard)),
+        ("HEAVY ARMOR TAKES", |a| taken(a, crate::gfcm::Armor::Heavy)),
+        ("DOORS TAKE", |a| format!("x {}", a.penetration)),
+    ];
+    let pellets: Vec<u32> = names.iter().map(|n| shells.and_then(|l| l.iter().find(|s| s.0.eq_ignore_ascii_case(n))).map_or(1, |s| s.1)).collect();
+    let mut out = Vec::new();
+    if pellets.iter().any(|&n| n > 1) {
+        out.push(("PELLETS", pellets.iter().map(u32::to_string).collect()));
+    }
+    // Under modern handling a quiet rifle kind does what the loud one of its name does
+    let records: Vec<_> = names.iter().map(|n| chart.and_then(|c| match c.loud_of(n).filter(|_| modern && suppressed) {
+        Some(loud) => c.ammo(loud, false),
+        None => c.ammo(n, suppressed),
+    })).collect();
+    out.extend(rows.map(|(label, cell)| (label, records.iter().map(|r| r.map_or_else(|| "-".to_string(), cell)).collect())));
+    out
+}
+
+/// Whether the kinds' table lays each row's label over its values: `row` is the table's width, `labels` the label
+/// column's and `cell` the widest value's, for `columns` kinds side by side
+pub fn kinds_stacked(row: f32, labels: f32, cell: f32, columns: usize) -> bool {
+    labels + cell * columns as f32 > row
+}
+
+/// Which of `n` kinds have a column in the compare, three at most, in the list's order: his, the ringed one and the next
+/// after them
+pub fn kind_columns(n: usize, his: Option<usize>, ringed: Option<usize>) -> Vec<usize> {
+    let mut shown: Vec<usize> = [his, ringed].into_iter().flatten().filter(|&k| k < n).collect();
+    shown.dedup();
+    let from = shown.last().copied().unwrap_or(0);
+    let mut k = from;
+    for _ in 0..n {
+        if shown.len() >= n.min(3) {
+            break;
+        }
+        if !shown.contains(&k) {
+            shown.push(k);
+        }
+        k = (k + 1) % n;
+    }
+    shown.sort_unstable();
+    shown
+}
+
 /// What one side of the compare shows
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Side {
@@ -199,7 +344,7 @@ impl Side {
     /// The side for `entry`; `spare` the magazines he carries of it (None: the entry's own count)
     pub fn of(entry: &GearEntry, spare: Option<u32>) -> Side {
         let w = entry.weapon.as_ref();
-        let split: Vec<(String, String)> = entry.ammo.iter().map(|a| split_ammo(a)).collect();
+        let split = ammo_words(&entry.ammo);
         let mut kinds: Vec<String> = Vec::new();
         for (_, k) in &split {
             if !k.is_empty() && !kinds.contains(k) {
@@ -286,7 +431,8 @@ pub fn load_kit_checked(member: &Member, text: &str, cat: &Catalogue) -> Result<
     }
     // An ammunition must be one its weapon's list entry offers
     for (list, weapon, wanted, what) in [(&cat.primary, primary, primary_ammo, "primary weapon"), (&cat.secondary, secondary, secondary_ammo, "secondary weapon")] {
-        let offered = Catalogue::find(list, weapon).is_some_and(|i| i.ammo.iter().any(|a| a.eq_ignore_ascii_case(wanted)));
+        // The kit holds the name in the ammunition's file, where the list gives the files
+        let offered = Catalogue::find(list, weapon).is_some_and(|i| i.ammo.iter().any(|f| f.eq_ignore_ascii_case(wanted) || cat.ammo_file(f).is_some_and(|a| a.name.eq_ignore_ascii_case(wanted))));
         if !none(wanted) && !offered {
             return Err(format!("this game has no ammunition \"{wanted}\" for the {what}"));
         }
@@ -343,6 +489,26 @@ pub fn slot_takes(cat: &Catalogue, slot: usize, file: &str) -> bool {
     (!empty.is_empty() && file.eq_ignore_ascii_case(empty)) || Catalogue::find(list, file).is_some()
 }
 
+/// Takes off man `m` each weapon and item the lists had (`old`) and now lack (`new`). A uniform stays on him, as a man
+/// cannot go without one: the player chooses another. The name tokens of all that the lists now lack
+pub fn drop_lost(m: &mut Member, old: &Catalogue, new: &Catalogue) -> Vec<String> {
+    let mut gone = Vec::new();
+    for slot in 0..Part::SLOTS.len() {
+        let file = file_of(m, slot);
+        if is_empty_file(&file) || !slot_takes(old, slot, &file) || slot_takes(new, slot, &file) {
+            continue;
+        }
+        let list = [&old.primary, &old.secondary, &old.special, &old.special, &old.uniforms][slot];
+        gone.push(Catalogue::find(list, &file).map_or(file, |i| i.token.clone()));
+        match slot {
+            0 | 1 => drop(give_file(std::slice::from_mut(m), &[0], slot, "none.wpn", new)),
+            2 | 3 => drop(give_file(std::slice::from_mut(m), &[0], slot, "none.eq", new)),
+            _ => {}
+        }
+    }
+    gone
+}
+
 /// What a man has in a slot (0 primary .. 4 uniform), as its file
 pub fn file_of(m: &Member, slot: usize) -> String {
     match slot {
@@ -355,6 +521,12 @@ pub fn file_of(m: &Member, slot: usize) -> String {
 /// Gives one part of member `from`'s kit to the others of `team` (None: every team), checked: a man whose slot
 /// cannot take what `from` has there is skipped and named
 pub fn give_checked(members: &mut [Member], from: usize, team: Option<i32>, part: Part, cat: &Catalogue) -> Given {
+    let to: Vec<usize> = (0..members.len()).filter(|&k| k != from && team.is_none_or(|t| members[k].team == t)).collect();
+    give_part(members, from, &to, part, cat)
+}
+
+/// Gives one part of member `from`'s kit to the men `to` names, checked as `give_checked`; `from` among them has it
+pub fn give_part(members: &mut [Member], from: usize, to: &[usize], part: Part, cat: &Catalogue) -> Given {
     let Some(src) = members.get(from).map(whole_kit) else { return Given::default() };
     let slots: Vec<usize> = match part {
         Part::All => (0..5).collect(),
@@ -365,10 +537,12 @@ pub fn give_checked(members: &mut [Member], from: usize, team: Option<i32>, part
         slot_takes(cat, s, &f) || (s == 4 && is_empty_file(&f))
     });
     let mut g = Given::default();
-    for (k, m) in members.iter_mut().enumerate() {
-        if k == from || team.is_some_and(|t| m.team != t) {
+    for &k in to {
+        if k == from {
+            g.to.push(k);
             continue;
         }
+        let Some(m) = members.get_mut(k) else { continue };
         // Given to a copy of him and tidied as a choice is: he takes it only when he keeps all of it
         let mut after = m.clone();
         kit_page::copy_part(&mut after, &src, part);
@@ -573,7 +747,7 @@ pub fn weapon_of(part: Part) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::launcher) mod tests {
     use super::*;
     use crate::datapath::DataPath;
 
@@ -593,8 +767,166 @@ mod tests {
         Weapon {
             id: String::new(), file: String::new(), magazine: 0, rate: 0, modes: Default::default(), burst_sound: None, auto_sound: None, end_sound: None, mag_sound: None,
             reticle: String::new(), model: String::new(), muzzle: [0.0; 3], sound: None, shell_sound: None, class: String::new(), reload_class: String::new(), hold: String::new(),
-            ammo: None, pellets: 1, pellet_spread: 0.0, gun: None, flash_scale: 0.0, zooms: Vec::new(), suppressed: false,
+            ammo: None, chosen: None, shells: None, pellets: 1, pellet_spread: 0.0, gun: None, flash_scale: 0.0, zooms: Vec::new(), suppressed: false, encumbrance: 0, launch: None,
         }
+    }
+
+    fn words_of(names: &[&str]) -> Vec<(String, String)> {
+        ammo_words(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+    }
+
+    fn pairs(p: &[(&str, &str)]) -> Vec<(String, String)> {
+        p.iter().map(|(c, k)| (c.to_string(), k.to_string())).collect()
+    }
+
+    #[test]
+    fn an_ammunitions_words_are_its_calibre_and_kind() {
+        assert_eq!(words_of(&["9x19mm (FMJ)", "9x19mm (JHP)"]), pairs(&[("9x19mm", "FMJ"), ("9x19mm", "JHP")]));
+        assert_eq!(words_of(&["9x19mm (FMJ)"]), pairs(&[("9x19mm", "FMJ")]));
+        // No parentheses: the leading words all share are the calibre
+        assert_eq!(words_of(&["12-ga. 00 Buckshot", "12-ga. Rubber Baton", "12-ga. Slug"]), pairs(&[("12-ga.", "00 Buckshot"), ("12-ga.", "Rubber Baton"), ("12-ga.", "Slug")]));
+        // Nothing shared, or a kind left empty (one kind, or one name the start of another): whole names
+        assert_eq!(words_of(&["Slug", "Buckshot"]), pairs(&[("", "Slug"), ("", "Buckshot")]));
+        assert_eq!(words_of(&["12-ga. Slug"]), pairs(&[("", "12-ga. Slug")]));
+        assert_eq!(words_of(&["40mm HE", "40mm HE Long"]), pairs(&[("", "40mm HE"), ("", "40mm HE Long")]));
+        assert_eq!(words_of(&[]), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn the_compare_names_a_shotguns_kinds() {
+        let e = entry("sg.wpn", "c", "SG", 7, 1, false, &["12-ga. 00 Buckshot", "12-ga. Slug"], 5);
+        let side = Side::of(&e, None);
+        assert_eq!((side.kinds.clone(), side.calibre.as_str()), (vec!["00 Buckshot".to_string(), "Slug".to_string()], "12-ga."));
+    }
+
+    /// An install's kit with ammunition files: an SMG and a second one of 9mm (FMJ, JHP), a shotgun of three shells,
+    /// a gun of one kind, a .45 pistol (FMJ, JHP) and a 9mm pistol of one kind
+    pub(in crate::launcher) fn ammo_install(root: &std::path::Path) -> (DataPath, Catalogue) {
+        let kit = root.join("data/kit");
+        std::fs::create_dir_all(&kit).unwrap();
+        let ammo = [("9fmj", "9x19mm(FMJ)"), ("9jhp", "9x19mm(JHP)"), ("buck", "12-ga. 00 Buckshot"), ("baton", "12-ga. Rubber Baton"), ("slug", "12-ga. Slug"), ("45fmj", ".45 ACP (FMJ)"), ("45jhp", ".45 ACP (JHP)")];
+        for (f, name) in ammo {
+            std::fs::write(kit.join(format!("{f}.amo")), format!("RSS_AMMO\r\n\"{f}.bmp\"\r\n\"{name}\"\r\n")).unwrap();
+        }
+        let list = |file: &str, guns: &[(&str, u32, &[&str])]| {
+            let mut itm = format!("{}\n", guns.len());
+            for (f, mags, kinds) in guns {
+                let amo: Vec<String> = kinds.iter().map(|k| format!("\"{k}.amo\"")).collect();
+                itm += &format!("\"{f}\" \"{f}.txt\" \"pic\" 1 \"{f}.wpn\" {mags} 0 {} {}\n", amo.len(), amo.join(" "));
+                std::fs::write(kit.join(format!("{f}.wpn")), format!("ST\r\n\"x.rsb\"\r\n\"act_inv_assault.rsb\"\r\n30\r\n600\r\n")).unwrap();
+            }
+            std::fs::write(kit.join(file), itm).unwrap();
+        };
+        list("primary.itm", &[("smg", 5, &["9fmj", "9jhp"]), ("smg2", 4, &["9fmj", "9jhp"]), ("sg", 6, &["buck", "baton", "slug"]), ("one", 3, &["9fmj"])]);
+        list("secondary.itm", &[("p45", 3, &["45fmj", "45jhp"]), ("p9", 2, &["9fmj"])]);
+        let dp = DataPath::plain(root);
+        let cat = Catalogue::load(&dp);
+        (dp, cat)
+    }
+
+    fn armed(primary: &str, kind: &str, secondary: &str, kind2: &str) -> Member {
+        Member { weapons: vec![primary.to_string(), secondary.to_string()], magazines: vec![9, 8], ammo: vec![kind.to_string(), kind2.to_string()], ..Member::default() }
+    }
+
+    #[test]
+    fn a_kind_is_set_by_its_row_and_leaves_the_magazines_and_the_other_gun() {
+        let d = tempfile::tempdir().unwrap();
+        let (_dp, cat) = ammo_install(d.path());
+        let t = Tables::default();
+        let mut m = armed("smg.wpn", "9x19mm(FMJ)", "p45.wpn", ".45 ACP (FMJ)");
+        let k = kinds(&m, 0, &cat, &t);
+        assert_eq!(k.iter().map(|k| (k.calibre.as_str(), k.word.as_str())).collect::<Vec<_>>(), [("9x19mm", "FMJ"), ("9x19mm", "JHP")]);
+        assert_eq!(kind_of(&m, 0, &k), Some(0));
+        assert!(set_kind(&mut m, 0, 1, &cat, &t));
+        assert_eq!((m.ammo[0].as_str(), m.ammo[1].as_str(), m.magazines.clone()), ("9x19mm(JHP)", ".45 ACP (FMJ)", vec![9, 8]));
+        assert!(set_kind_word(&mut m, 1, "jhp", &cat, &t), "the word in any case");
+        assert_eq!(m.ammo[1], ".45 ACP (JHP)");
+        assert!(!set_kind_word(&mut m, 0, "Slug", &cat, &t));
+        assert_eq!(m.ammo[0], "9x19mm(JHP)");
+        // A plan's kind the weapon does not take, and no weapon
+        let odd = armed("sg.wpn", "9x19mm(JHP)", "none.wpn", "");
+        assert_eq!(kind_of(&odd, 0, &kinds(&odd, 0, &cat, &t)), None);
+        assert!(kinds(&odd, 1, &cat, &t).is_empty());
+    }
+
+    #[test]
+    fn a_man_takes_a_kinds_word_only_in_the_weapon_he_has() {
+        let d = tempfile::tempdir().unwrap();
+        let (_dp, cat) = ammo_install(d.path());
+        let t = Tables::default();
+        let mut men = vec![armed("smg.wpn", "9x19mm(FMJ)", "p45.wpn", ".45 ACP (FMJ)"), armed("sg.wpn", "12-ga. Slug", "p9.wpn", "9x19mm(FMJ)"), armed("none.wpn", "", "none.wpn", "")];
+        assert_eq!(give_kind(&mut men, &[0, 1, 2, 9], 1, "JHP", &cat, &t), [0]);
+        assert_eq!(men[0].ammo[1], ".45 ACP (JHP)");
+        assert_eq!(men[1].ammo[1], "9x19mm(FMJ)", "his gun does not take it");
+        assert_eq!((men[2].weapons[1].as_str(), men[2].ammo[1].as_str()), ("none.wpn", ""));
+    }
+
+    fn chart(records: &[(&str, u8, f32, f32)]) -> Vec<u8> {
+        let mut text = String::from("BeginList\n");
+        for (name, quiet, door, kill) in records {
+            // door, then kill and stun energy, their ranges, the losses, and the chest under standard and heavy armour
+            text += &format!("{name} {quiet} 0\n{door}\n{kill} 476\n250 250\n0.01 1.0 0.4\n0.02 2.0\nBeginList\n\"standard armor\"\nBeginList\nchest 0.76 0\nEndList\n\"heavy armor\"\nBeginList\nchest 1 0\nEndList\nEndList\n");
+        }
+        // Each chart needs a row
+        text += "EndList\nBeginChart\n1 1000\nBeginList\nhead\nBeginList\n\"no effect\" 1 100\nEndList\nEndList\nEndChart\n";
+        text += "BeginChart\n10 100\n0\nBeginList\nhead\nBeginList\nwounded 1 50\ndead 51 100\nEndList\nEndList\nEndChart\n";
+        text.into_bytes()
+    }
+
+    #[test]
+    fn the_kinds_table_reads_each_kinds_record_by_name_and_suppressor() {
+        let g = crate::gfcm::layered(&[chart(&[("A", 0, 0.26, 204.0), ("B", 0, 3.0, 544.0), ("A", 1, 0.5, 90.0)])]).unwrap();
+        let names = vec!["A".to_string(), "B".to_string()];
+        let t = kind_table(&names, false, false, None, Some(&g));
+        assert_eq!(t.iter().map(|r| r.0).collect::<Vec<_>>(), ["KILL ENERGY", "STUN ENERGY", "KILL RANGE", "STANDARD ARMOR TAKES", "HEAVY ARMOR TAKES", "DOORS TAKE"]);
+        let column = |k: usize| t.iter().map(|r| r.1[k].as_str()).collect::<Vec<_>>();
+        assert_eq!(column(0), ["204", "476", "250 m", "76%", "100%", "x 0.26"]);
+        assert_eq!(column(1), ["544", "476", "250 m", "76%", "100%", "x 3"]);
+        let quiet = kind_table(&names, true, false, None, Some(&g));
+        assert_eq!((quiet[0].1[0].as_str(), quiet[0].1[1].as_str()), ("90", "-"), "the suppressed record, and none for B");
+        assert!(kind_table(&names, false, false, None, None).iter().all(|r| r.1 == ["-", "-"]));
+        // PELLETS only where a kind fires more than one
+        let shells = [("A".to_string(), 9), ("B".to_string(), 1)];
+        let t = kind_table(&names, false, false, Some(&shells), Some(&g));
+        assert_eq!((t[0].0, t[0].1.clone()), ("PELLETS", vec!["9".to_string(), "1".to_string()]));
+        let single = [("A".to_string(), 1)];
+        assert_eq!(kind_table(&names, false, false, Some(&single), Some(&g))[0].0, "KILL ENERGY");
+    }
+
+    #[test]
+    fn under_modern_handling_a_quiet_rifle_kind_shows_what_the_loud_one_does() {
+        let g = crate::gfcm::layered(&[chart(&[("9xSS(A)", 1, 0.5, 90.0), ("9x(A)", 0, 0.26, 900.0)])]).unwrap();
+        let names = ["9xSS(A)".to_string()];
+        assert_eq!(kind_table(&names, true, false, None, Some(&g))[0].1, ["90"]);
+        assert_eq!(kind_table(&names, true, true, None, Some(&g))[0].1, ["900"]);
+    }
+
+    #[test]
+    fn a_narrow_table_puts_the_labels_over_the_values() {
+        assert!(!kinds_stacked(536.0, 148.0, 60.0, 3), "1600x900");
+        assert!(kinds_stacked(201.0, 110.0, 50.0, 3), "1024x640");
+    }
+
+    #[test]
+    fn a_mods_chart_counts_in_the_kinds_table() {
+        let (game, over) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (d, kill) in [(&game, 204.0), (&over, 999.0)] {
+            std::fs::create_dir_all(d.path().join("data/kit")).unwrap();
+            std::fs::write(d.path().join("data/kit/gfcm.txt"), chart(&[("A", 0, 0.26, kill)])).unwrap();
+        }
+        let g = read_chart(&[over.path().join("data"), game.path().join("data")]).unwrap();
+        assert_eq!(kind_table(&["A".to_string()], false, false, None, Some(&g))[0].1, ["999"]);
+    }
+
+    #[test]
+    fn three_columns_show_his_kind_the_ringed_one_and_the_next() {
+        assert_eq!(kind_columns(2, Some(0), None), [0, 1]);
+        assert_eq!(kind_columns(5, Some(0), None), [0, 1, 2]);
+        assert_eq!(kind_columns(5, Some(4), None), [0, 1, 4], "his and the next two, round the end");
+        assert_eq!(kind_columns(5, Some(1), Some(4)), [0, 1, 4]);
+        assert_eq!(kind_columns(5, Some(2), Some(2)), [2, 3, 4]);
+        assert_eq!(kind_columns(4, None, None), [0, 1, 2]);
+        assert_eq!(kind_columns(0, None, None), Vec::<usize>::new());
     }
 
     #[test]
@@ -655,6 +987,23 @@ mod tests {
             ClassTab { icon: "act_inv_assault".to_string(), word: "SMG".to_string(), count: 1 },
             ClassTab { icon: "act_inv_sniper".to_string(), word: "SNIPER".to_string(), count: 2 },
         ]);
+    }
+
+    /// A mod gives some machine guns and sniper rifles the assault rifles' icon: how the gun is held says what it is
+    #[test]
+    fn a_machine_gun_with_a_rifles_icon_is_listed_with_the_machine_guns() {
+        let gun = |class: &str, hold: &str, zooms: &[f32]| Weapon { class: class.to_string(), reload_class: "subgun".to_string(), hold: hold.to_string(), zooms: zooms.to_vec(), ..test_weapon() };
+        let listed = |icon: &str, w: &Weapon| listed_class(icon.to_string(), Some(w));
+        let machine_gun = gun("long arm", "sniper", &[1.25]);
+        assert_eq!(listed("act_inv_rifle", &machine_gun), "act_inv_mg");
+        assert_eq!(listed("act_inv_rifle", &gun("sniper", "sniper", &[10.0])), "act_inv_sniper");
+        // A rifle on a bipod with a sniper's scope of two powers is no machine gun
+        assert_eq!(listed("act_inv_rifle", &gun("long arm", "sniper", &[1.5, 6.0])), "act_inv_rifle");
+        assert_eq!(listed("act_inv_rifle", &gun("long arm", "long arm", &[1.25])), "act_inv_rifle");
+        // Every other icon stands
+        assert_eq!(listed("act_inv_mg", &gun("sniper", "sniper", &[1.5])), "act_inv_mg");
+        assert_eq!(listed("act_inv_sniper", &machine_gun), "act_inv_sniper");
+        assert_eq!(listed_class("act_inv_rifle".to_string(), None), "act_inv_rifle");
     }
 
     #[test]
@@ -786,6 +1135,18 @@ mod tests {
             vec![item("none.eq"), item("ex_frag.eq")],
             vec![item("uni.eq")],
         )
+    }
+
+    #[test]
+    fn an_item_the_new_lists_lack_leaves_the_man_and_his_uniform_stays_on_him() {
+        let item = |f: &str| Item { token: f.to_uppercase(), file: f.to_string(), count: 1, ..Item::default() };
+        let old = Catalogue::of(vec![item("pw_a.wpn")], vec![item("sw_a.wpn")], vec![item("ex_frag.eq")], vec![item("uni.eq"), item("mod.eq")]);
+        let new = Catalogue::of(vec![item("pw_a.wpn")], vec![], vec![], vec![item("uni.eq")]);
+        // An item neither list ever had is the plan's own: it stays
+        let mut m = Member { weapons: vec!["pw_a.wpn".into(), "sw_a.wpn".into()], magazines: vec![5, 3], ammo: vec![String::new(); 2], equipment: vec![("mod.eq".into(), 1), ("ex_frag.eq".into(), 3), ("own.eq".into(), 1)], ..Member::default() };
+        assert_eq!(drop_lost(&mut m, &old, &new), ["SW_A.WPN", "EX_FRAG.EQ", "MOD.EQ"]);
+        assert_eq!((0..5).map(|s| file_of(&m, s)).collect::<Vec<_>>(), ["pw_a.wpn", "none.wpn", "none.eq", "own.eq", "mod.eq"]);
+        assert!(drop_lost(&mut m, &new, &new).is_empty());
     }
 
     /// A default kit file of the game's shape: the member block's head, the two weapons, the uniform's models, the items

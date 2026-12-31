@@ -11,16 +11,25 @@ use anyhow::{Context, Result};
 pub struct Kit {
     /// The most detailed model the kit dresses its character in, if it is in the game
     pub model: Option<PathBuf>,
+    /// The same body in less and less detail, those of the kit's other models that are in the game
+    pub coarser: Vec<PathBuf>,
     /// The weapon in their hands: the primary, or else the secondary (`tw_ak47.wpn`), and how
     /// many magazines they carry for it
     pub weapon: Option<(String, u32)>,
     /// The secondary, when the primary is in their hands, and its magazines
     pub sidearm: Option<(String, u32)>,
+    /// The rounds its lines name for `weapon` and `sidearm`
+    pub rounds: [Option<String>; 2],
     /// The frag grenades (`"ex_frag.eq" 3`) and flashbangs (`"ex_flash.eq"`) they carry
     pub frags: u32,
     pub flashbangs: u32,
     /// The body armor its armor file (`"tr_arm1.eq" 1`) puts on them: light all over without one
     pub armor: crate::gfcm::BodyArmor,
+    /// What the armor, the items and the grenades it never throws weigh, and what one frag grenade and one
+    /// flashbang do, by their files
+    pub weight: u32,
+    pub frag_weight: u32,
+    pub flash_weight: u32,
     /// The motions its uniform (an equipment file's `MotionType`) has it play: a team's without one
     pub motion: crate::equipment::MotionClass,
 }
@@ -28,12 +37,16 @@ pub struct Kit {
 pub fn read(kit: &Path) -> Result<Kit> {
     let bytes = crate::gamedata::read(kit).with_context(|| format!("could not read {}", kit.display()))?;
     let text = String::from_utf8_lossy(&bytes);
-    let (model, weapon) = parse(&text);
-    let model = model.and_then(|(dir, name)| crate::util::find_model(Path::new("data/character"), &dir, &name));
+    let (_, weapon) = parse(&text);
+    let named = models(&text);
+    let find = |k: usize| named.as_ref().and_then(|(dir, names)| crate::util::find_model(Path::new("data/character"), dir, names.get(k)?));
+    let model = find(0);
+    let coarser = (1..named.as_ref().map_or(0, |n| n.1.len())).filter_map(find).collect();
     let dir = kit.parent().unwrap_or(Path::new("."));
     let armor = crate::equipment::read_armor(dir, &equipment(&text)).unwrap_or_default();
     let motion = crate::equipment::read_motion_class(dir, &equipment(&text)).unwrap_or_default();
-    Ok(Kit { model, weapon, sidearm: sidearm(&text), frags: gadget(&text, "ex_frag.eq"), flashbangs: gadget(&text, "ex_flash.eq"), armor, motion })
+    let [weight, frag_weight, flash_weight] = crate::equipment::kit_weights(dir, &equipment(&text));
+    Ok(Kit { model, coarser, weapon, sidearm: sidearm(&text), rounds: rounds(&text), frags: gadget(&text, "ex_frag.eq"), flashbangs: gadget(&text, "ex_flash.eq"), armor, weight, frag_weight, flash_weight, motion })
 }
 
 /// The kit's equipment files (`"tr_arm1.eq" 1`), each with its count, in the kit's order
@@ -50,16 +63,44 @@ pub fn gadget(text: &str, file: &str) -> u32 {
         .filter_map(|l| l[1].chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok()).sum()
 }
 
-/// The model's directory and the name of its first model, and the weapon in hand
-pub fn parse(text: &str) -> (Option<(String, String)>, Option<(String, u32)>) {
+/// The models' directory and their names, the most detailed first
+pub fn models(text: &str) -> Option<(String, Vec<String>)> {
     let lines = words(text);
     // The directory is a word alone on its line, then a count, then that many names
-    let model = (0..lines.len()).find_map(|i| {
+    (0..lines.len()).find_map(|i| {
         let [dir] = lines[i][..] else { return None };
         let n: usize = lines.get(i + 1).filter(|l| l.len() == 1)?[0].parse().ok()?;
         let names = lines.get(i + 2..i + 2 + n)?;
-        (n > 0 && names.iter().all(|l| l.len() == 1)).then(|| (dir.to_string(), names[0][0].to_string()))
-    });
+        (n > 0 && names.iter().all(|l| l.len() == 1)).then(|| (dir.to_string(), names.iter().map(|l| l[0].to_string()).collect()))
+    })
+}
+
+pub fn rounds(text: &str) -> [Option<String>; 2] {
+    let lines = words(text);
+    let named = |slot: &str| {
+        let line = text.lines().find(|l| {
+            let label = l.split_whitespace().next().unwrap_or("").trim_matches('"');
+            is_slot(label, slot) && l.split_whitespace().count() > 1
+        })?;
+        // Only the label with a plus has a round, the fourth value: `"Primary+" "x.wpn" 5 "12ga. Slug"`
+        line.split_whitespace().next()?.trim_matches('"').ends_with('+').then(|| line.split('"').nth(5).map(str::to_string)).flatten()
+    };
+    let has = |slot| carried(&lines, slot).is_some();
+    match (has("Primary"), has("Secondary")) {
+        (true, second) => [named("Primary"), second.then(|| named("Secondary")).flatten()],
+        (false, _) => [named("Secondary"), None],
+    }
+}
+
+/// Whether a line's label is `slot`'s, with or without the plus of a line that names its round
+fn is_slot(label: &str, slot: &str) -> bool {
+    label.strip_suffix('+').unwrap_or(label).eq_ignore_ascii_case(slot)
+}
+
+/// The model's directory and the name of its first model, and the weapon in hand
+pub fn parse(text: &str) -> (Option<(String, String)>, Option<(String, u32)>) {
+    let lines = words(text);
+    let model = models(text).map(|(dir, mut names)| (dir, names.swap_remove(0)));
     (model, carried(&lines, "Primary").or_else(|| carried(&lines, "Secondary")))
 }
 
@@ -78,13 +119,26 @@ fn words(text: &str) -> Vec<Vec<&str>> {
 
 /// The weapon in a slot (`Primary` or `Secondary`) and its magazines
 fn carried(lines: &[Vec<&str>], slot: &str) -> Option<(String, u32)> {
-    lines.iter().find(|l| l.len() >= 2 && l[0].eq_ignore_ascii_case(slot))
+    lines.iter().find(|l| l.len() >= 2 && is_slot(l[0], slot))
         .map(|l| (l[1].to_string(), l.get(2).and_then(|n| n.parse().ok()).unwrap_or(1)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The label with a plus carries the round after the magazines; the plain label none
+    #[test]
+    fn a_kit_line_with_a_plus_names_its_guns_round() {
+        let kit = "\"TERRORIST\"\n\"Primary+\" \"tw_ak47.wpn\" 5 \"12ga. 00 Buckshot\"\n\"Secondary+\"\t\"sw_45.wpn\"\t2\t\"default\"\n";
+        assert_eq!(parse(kit).1, Some(("tw_ak47.wpn".to_string(), 5)));
+        assert_eq!(sidearm(kit), Some(("sw_45.wpn".to_string(), 2)));
+        assert_eq!(rounds(kit), [Some("12ga. 00 Buckshot".to_string()), Some("default".to_string())]);
+        let plain = "\"TERRORIST\"\n\"Primary\" \"tw_ak47.wpn\" 5 \"9mmP(JHP)\"\n";
+        assert_eq!(rounds(plain), [None, None]);
+        // With no primary the sidearm is the weapon in hand, and its round with it
+        assert_eq!(rounds("\"Secondary+\" \"sw_45.wpn\" 2 \"0.45(JHP)\"\n"), [Some("0.45(JHP)".to_string()), None]);
+    }
 
     #[test]
     fn a_kit_counts_its_grenades() {
@@ -107,12 +161,40 @@ mod tests {
         assert_eq!(read(&heavy).unwrap().armor.head, Armor::Standard);
     }
 
+    // The coarser models have no skeleton file: they are posed on the finest one's
+    #[test]
+    fn a_uniforms_coarser_models_have_fewer_faces_and_fit_the_finest_ones_skeleton() {
+        let root = Path::new("data/character");
+        if !root.is_dir() {
+            return;
+        }
+        let [fine, middle, coarse] = ["hos_scientist_a", "hos_scientist_b", "hos_scientist_c"].map(|n| crate::util::find_model(root, "HOS_EW", n).unwrap());
+        let skl = crate::util::find_file(fine.parent().unwrap(), "hos_scientist_a", "skl").unwrap();
+        let skeleton = crate::skeleton::read(&skl).unwrap();
+        let faces = |p: &Path| crate::crp::read(p).unwrap().parts.iter().map(|p| p.triangles.len()).sum::<usize>();
+        let counts = [&fine, &middle, &coarse].map(|p| faces(p));
+        assert!(counts.windows(2).all(|w| w[0] > w[1]), "{counts:?}");
+        assert!([&middle, &coarse].iter().all(|p| crate::crp::read(p).unwrap().skin(&skeleton).is_some()));
+    }
+
+    #[test]
+    fn a_kit_gives_its_coarser_models_in_their_order() {
+        if !Path::new("data/kit").is_dir() {
+            return;
+        }
+        let kit = crate::util::find_file(Path::new("data/kit"), "TER_bt01_heavy_01_mp5", "kit").unwrap();
+        let k = read(&kit).unwrap();
+        let ends: Vec<String> = k.model.iter().chain(&k.coarser).map(|p| p.file_stem().unwrap().to_string_lossy().to_lowercase()).collect();
+        assert!(ends.len() == 3 && ["_a", "_b", "_c"].iter().zip(&ends).all(|(e, n)| n.ends_with(e)), "{ends:?}");
+    }
+
     #[test]
     fn reads_the_model_after_the_weapons() {
         let kit = "\"TERRORIST\"\n\"TER_arab_cat1\"\n\"NONE\"\n\"NONE\"\n\"Primary\" \"tw_ak47.wpn\" 5\n\
             \"Secondary\" \"sw_de357.wpn\" 5\n\"TER_arabturk\"\n3\n\"arab_cat1_a\"\n\"arab_cat1_b\"\n\"arab_cat1_c\"\n1\n\"TR_ARM1.eq\" 1\n";
         assert_eq!(parse(kit), (Some(("TER_arabturk".to_string(), "arab_cat1_a".to_string())), Some(("tw_ak47.wpn".to_string(), 5))));
         assert_eq!(sidearm(kit), Some(("sw_de357.wpn".to_string(), 5)));
+        assert_eq!(models(kit), Some(("TER_arabturk".to_string(), ["arab_cat1_a", "arab_cat1_b", "arab_cat1_c"].map(str::to_string).to_vec())));
         // A hostage's kit has no weapons
         let kit = "\"OTHER\"\n\"hsm_waiter\"\n\"NONE\"\n\"NONE\"\n\"HOS_male\"\n3\n\"hsm_waiter_a\"\n\"hsm_waiter_b\"\n\"hsm_waiter_c\"\n1\n\"H_ARM1.eq\" 1\n";
         assert_eq!(parse(kit), (Some(("HOS_male".to_string(), "hsm_waiter_a".to_string())), None));

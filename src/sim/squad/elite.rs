@@ -15,15 +15,21 @@
 
 mod act;
 mod aim;
+mod census;
 mod cover;
 mod engage;
+mod far;
+mod farstop;
 mod entry;
 mod moving;
+mod pinned;
 mod muzzle;
 mod react;
 mod sense;
 mod shooter;
 mod teamwork;
+
+pub use census::{Crossing, EntryCensus};
 
 use super::{Squad, Thought};
 pub(super) use entry::DoorWay;
@@ -51,16 +57,42 @@ pub struct TeamSettings {
     pub wait_arcs: bool,
     /// `snipe_anywhere`
     pub snipe_anywhere: bool,
-    /// `team_search_hint`
+    /// `team_search_help`
     pub search_hint: bool,
-    /// `team_search_known`
+    /// `team_search_help`
     pub search_known: bool,
+    /// `watch_late_finish`
+    pub late_finish: bool,
+    /// `team_walk_through`
+    pub walk_through: bool,
 }
 
 impl TeamSettings {
     /// The settings as a game starts them, the team driven by `ai` with `switches`' parts
     pub fn starting(ai: RainbowAi, switches: Switches) -> TeamSettings {
-        TeamSettings { ai, switches, tactical_maps: ai == RainbowAi::Elite, wait_arcs: false, snipe_anywhere: false, search_hint: true, search_known: true }
+        TeamSettings { ai, switches, tactical_maps: ai == RainbowAi::Elite, wait_arcs: false, snipe_anywhere: false, search_hint: true, search_known: true, late_finish: true, walk_through: true }
+    }
+
+    /// The settings these are read from, by their names
+    pub const NAMES: [&'static str; 9] = ["rainbow_ai", "elite_off", "elite_player_senses", "tactical_maps", "team_wait_arcs", "snipe_anywhere", "team_search_help", "watch_late_finish", "team_walk_through"];
+
+    /// The settings by their saved values, `saved` giving one by its name: one not saved is as a game starts it
+    pub fn from_saved(saved: impl Fn(&str) -> Option<String>) -> TeamSettings {
+        let ai = saved("rainbow_ai").and_then(|v| RainbowAi::of(&v)).unwrap_or_default();
+        let switches = saved("elite_off").and_then(|v| Switches::parse(&v).ok()).unwrap_or(Switches::STARTING);
+        let on = |name: &str, unsaved: bool| saved(name).map_or(unsaved, |v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let start = TeamSettings::starting(ai, Switches { player_senses: on("elite_player_senses", false), ..switches });
+        let (search_hint, search_known) = saved("team_search_help").map_or((start.search_hint, start.search_known), |v| super::search_help(&v));
+        TeamSettings {
+            tactical_maps: start.tactical_maps || on("tactical_maps", false),
+            wait_arcs: on("team_wait_arcs", start.wait_arcs),
+            snipe_anywhere: on("snipe_anywhere", start.snipe_anywhere),
+            search_hint,
+            search_known,
+            late_finish: on("watch_late_finish", start.late_finish),
+            walk_through: on("team_walk_through", start.walk_through),
+            ..start
+        }
     }
 }
 
@@ -142,6 +174,25 @@ pub struct Switches {
     /// After an elite room entry the team holds until every live man in the room has made his
     /// clear call (or the classic limit has passed), then the room is cleared and it goes on
     pub clearwait: bool,
+    /// Contact beyond the terrorists' own sight (`far`)
+    pub reach: bool,
+    /// A team on its plan stops for a terrorist it has far off (`farstop`)
+    pub farstop: bool,
+    /// A team at a room step's doorway fights the man who comes out at it (`team::doorguard`)
+    pub doorguard: bool,
+    /// par+: rainbow_ai
+    /// When one of ours is hit, mates near him look where it came from (`teamwork::alert`)
+    pub alert: bool,
+    /// One man of a room entry's stack owns the opening until he goes in, and goes in first
+    pub coverlead: bool,
+    /// par+: rainbow_ai
+    /// A team on its plan goes into a room by its entry: the doorway is taken from the plan's
+    /// points, and a room under a roof is a room however large
+    pub routeentry: bool,
+    /// par+: rainbow_ai
+    /// A searching team goes through a doorway by the same entry as a team on its plan: the search
+    /// hands it the doorway and waits for it to end
+    pub searchentry: bool,
     /// Whether what the player sees and hears goes into the team's record, as a teammate's call
     /// (the `elite_player_senses` setting). It is a setting, not a part to measure, so `parse`
     /// leaves it alone.
@@ -152,17 +203,21 @@ impl Switches {
     /// Every part on
     pub const ALL: Switches = Switches {
         sight: true, hearing: true, targets: true, fire: true, watch: true, react: true, cover: true, reload: true, mate: true, lanes: true, roles: true,
-        entries: true, shooter: true, stun: true, friends: true, push: true, handling: true, clearwait: true, player_senses: true,
+        entries: true, shooter: true, stun: true, friends: true, push: true, handling: true, clearwait: true, reach: true, farstop: true, doorguard: true, alert: true, coverlead: true, routeentry: true, searchentry: true, player_senses: true,
     };
 
-    /// The parts' names, as `parse` takes them
-    pub const NAMES: [&'static str; 18] = ["sight", "hearing", "targets", "fire", "watch", "react", "cover", "reload", "mate", "lanes", "roles", "entries", "shooter", "stun", "friends", "push", "handling", "clearwait"];
+    /// The parts as a game starts: every one on but `routeentry`, which is asked for as `+routeentry`
+    pub const STARTING: Switches = Switches { routeentry: false, ..Switches::ALL };
 
-    /// Every part on but those named in `list` (separated by commas or spaces), which are off.
-    /// `player_senses` is as `ALL` has it.
+    /// The parts' names, as `parse` takes them
+    pub const NAMES: [&'static str; 25] = ["sight", "hearing", "targets", "fire", "watch", "react", "cover", "reload", "mate", "lanes", "roles", "entries", "shooter", "stun", "friends", "push", "handling", "clearwait", "reach", "farstop", "doorguard", "alert", "coverlead", "routeentry", "searchentry"];
+
+    /// The starting parts but those named in `list` (separated by commas or spaces), which are off;
+    /// a name with `+` before it is on. `player_senses` is as `ALL` has it.
     pub fn parse(list: &str) -> Result<Switches, String> {
-        let mut s = Switches::ALL;
+        let mut s = Switches::STARTING;
         for name in list.split([',', ' ', '\t']).map(str::trim).filter(|n| !n.is_empty()) {
+            let (name, on) = name.strip_prefix('+').map_or((name, false), |n| (n, true));
             let part = match name.to_ascii_lowercase().as_str() {
                 "sight" => &mut s.sight,
                 "hearing" => &mut s.hearing,
@@ -182,18 +237,25 @@ impl Switches {
                 "push" => &mut s.push,
                 "handling" => &mut s.handling,
                 "clearwait" => &mut s.clearwait,
+                "reach" => &mut s.reach,
+                "farstop" => &mut s.farstop,
+                "doorguard" => &mut s.doorguard,
+                "alert" => &mut s.alert,
+                "coverlead" => &mut s.coverlead,
+                "routeentry" => &mut s.routeentry,
+                "searchentry" => &mut s.searchentry,
                 _ => return Err(format!("no elite part is called {name:?}; the parts are {}", Switches::NAMES.join(", "))),
             };
-            *part = false;
+            *part = on;
         }
         Ok(s)
     }
 }
 
 impl Default for Switches {
-    /// Every part on; the player's senses off, as the setting starts
+    /// The starting parts; the player's senses off, as the setting starts
     fn default() -> Switches {
-        Switches { player_senses: false, ..Switches::ALL }
+        Switches { player_senses: false, ..Switches::STARTING }
     }
 }
 
@@ -249,13 +311,32 @@ pub(super) struct Decision {
     /// Whether the step he takes is made with the gun kept on `look`, the legs walking under it
     /// (a step aside from a friend, which an elite member fires through)
     pub strafe: bool,
+    /// Whether the step is one aside from a friend, out of his own line of fire: a hold under fire
+    /// leaves it
+    pub aside: bool,
+    /// par+: rainbow_ai
+    /// A look given for a moment to where a man of ours was hit from (`teamwork`): his legs go on as they were
+    pub glance: Option<V3>,
+    /// For the log: what pulled the trigger, and whether no round could reach the man's chest
+    pub path: &'static str,
+    pub head_only: bool,
+    /// He is on a run that no shot slows: through the doorway of a room entry
+    pub must_run: bool,
+}
+
+impl Decision {
+    /// Whether he is on a move of his own, to cover, away from a grenade or out of a line of fire, or any other but
+    /// keeping his place in the file
+    fn moves_on_his_own(&self) -> bool {
+        self.legs != Behaviour::Follow || self.aside || self.strafe
+    }
 }
 
 impl Default for Decision {
     fn default() -> Decision {
         Decision {
             legs: Behaviour::Follow, goal: None, short: false, gait: Gait::Run, look: None, target: None, fire: false, mode: None, stop: true, crouch: false,
-            peek: 0, door: None, reload: false, gun: false, strafe: false,
+            peek: 0, door: None, reload: false, gun: false, strafe: false, aside: false, glance: None, path: "other", head_only: false, must_run: false,
         }
     }
 }
@@ -275,6 +356,9 @@ pub struct MemberMind {
     react: react::ReactState,
     cover: cover::CoverState,
     shooter: shooter::ShooterState,
+    pinned: pinned::PinState,
+    /// For the log: his rounds at the last tick, and what his trigger was last pulled for
+    shots: act::ShotLog,
 }
 
 /// The team's mind: its roles and its entry planner (empty until they are built)
@@ -297,6 +381,8 @@ pub struct EliteState {
     built_at: u64,
     /// The player's slot this tick
     human: usize,
+    /// The team's hold on its plan's leg under fire (`pinned`)
+    pin: pinned::TeamPin,
     /// Members to be put somewhere else, and doors aimed, this tick
     moves: Vec<(usize, V3)>,
     door_aims: Vec<(usize, usize, f32)>,
@@ -306,7 +392,14 @@ pub struct EliteState {
 
 impl EliteState {
     fn new(built_at: u64) -> EliteState {
-        EliteState { minds: Vec::new(), team: TeamMind::default(), built_at, human: usize::MAX, moves: Vec::new(), door_aims: Vec::new(), marks: Default::default() }
+        EliteState { minds: Vec::new(), team: TeamMind::default(), built_at, human: usize::MAX, moves: Vec::new(), door_aims: Vec::new(), marks: Default::default(), pin: Default::default() }
+    }
+
+    /// Each gunner takes the kick the sim gave its man's look (`Bot::take_kick`)
+    pub(super) fn take_kicks(&mut self, sim: &Sim) {
+        for m in &mut self.minds {
+            m.gunner.take_kick(sim, m.slot);
+        }
     }
 
     /// Every member's mind, in the squad's order
@@ -335,7 +428,7 @@ impl MemberMind {
         gunner.face_now(facing.0, facing.1);
         MemberMind {
             slot, skill, held: None, gunner, sense: Default::default(), engage: Default::default(), moving: Default::default(), react: Default::default(),
-            cover: Default::default(), shooter: Default::default(),
+            cover: Default::default(), shooter: Default::default(), pinned: Default::default(), shots: Default::default(),
         }
     }
 
@@ -407,13 +500,16 @@ impl Squad {
         self.tactical_on = s.tactical_maps;
         self.set_wait_arcs(s.wait_arcs);
         self.set_snipe_anywhere(s.snipe_anywhere);
+        self.walk_through = s.walk_through;
+        self.others.iter_mut().for_each(|t| t.walk_through = s.walk_through);
         self.set_search_hint(s.search_hint);
         self.set_search_known(s.search_known);
+        self.set_late_finish(s.late_finish);
     }
 
     /// The settings the team has now (`take_settings`)
     pub fn team_settings(&self) -> TeamSettings {
-        TeamSettings { ai: self.ai, switches: self.switches, tactical_maps: self.tactical_on, wait_arcs: self.wait_arcs, snipe_anywhere: self.snipe_anywhere, search_hint: self.search_hint, search_known: self.search_known }
+        TeamSettings { ai: self.ai, switches: self.switches, tactical_maps: self.tactical_on, wait_arcs: self.wait_arcs, snipe_anywhere: self.snipe_anywhere, search_hint: self.search_hint, search_known: self.search_known, late_finish: self.late_finish, walk_through: self.walk_through }
     }
 
     /// Turn the team (and every other team) to `ai`, with the run's `seed` for the brain's draws.
@@ -423,6 +519,7 @@ impl Squad {
         if self.ai != ai || (ai == RainbowAi::Elite) != self.elite.is_some() {
             self.ai = ai;
             self.seed = seed;
+            entry::lift(self);
             self.elite = (ai == RainbowAi::Elite).then(|| EliteState::new(self.ticks));
             self.planner.per_tick = if ai == RainbowAi::Elite { ELITE_WORK } else { crate::sim::tactical::planner::WORK_PER_TICK };
         }
@@ -448,7 +545,7 @@ impl Squad {
         }
     }
 
-    /// Whether a searching team is given rough areas to clear first (`team_search_hint`), for this
+    /// Whether a searching team is given rough areas to clear first (`team_search_help`), for this
     /// team and every other
     pub fn set_search_hint(&mut self, on: bool) {
         self.search_hint = on;
@@ -457,7 +554,7 @@ impl Squad {
         }
     }
 
-    /// Whether a searching team knows where the last two terrorists are (`team_search_known`), for
+    /// Whether a searching team knows where the last two terrorists are (`team_search_help`), for
     /// this team and every other
     pub fn set_search_known(&mut self, on: bool) {
         self.search_known = on;
@@ -469,6 +566,12 @@ impl Squad {
     /// Set which parts of the elite brain are on, for this team and every other
     pub fn set_switches(&mut self, switches: Switches) {
         self.switches = switches;
+        if !switches.reach {
+            far::forget(self);
+        }
+        if !switches.routeentry || !switches.entries {
+            entry::lift(self);
+        }
         for t in &mut self.others {
             t.set_switches(switches);
         }
@@ -510,16 +613,19 @@ impl Squad {
     /// over it, the guards, and the keys
     pub(super) fn think_elite(&mut self, sim: &Sim, human: usize) -> Thought {
         let now = sim.time;
-        let mut thought = Thought { inputs: vec![Input::default(); sim.players.len()], moves: Vec::new(), door_aims: Vec::new() };
+        let mut thought = Thought { inputs: vec![Input::default(); sim.players.len()], free: Vec::new(), follows: Vec::new(), moves: Vec::new(), door_aims: Vec::new() };
         if self.elite.is_none() {
             self.elite = Some(EliteState::new(self.ticks));
         }
         self.sync_minds(sim);
         let up: Vec<usize> = (0..self.members.len()).filter(|&k| super::alive(sim, self.members[k].slot)).collect();
         {
+            // On recon they fire only when fired upon
+            let may_fight = self.team.mode != crate::plan::RoeMode::Recon || self.fired_upon(now);
             let st = self.elite.as_mut().expect("the elite state");
             st.human = human;
             for (k, m) in self.members.iter_mut().enumerate() {
+                (m.refuge, m.may_fight) = (None, may_fight);
                 if !up.contains(&k) {
                     m.doing = super::Doing::Down;
                 } else {
@@ -527,13 +633,14 @@ impl Squad {
                 }
             }
         }
-        let seen = sense::sense(self, sim, human);
+        let mut seen = sense::sense(self, sim, human);
         if self.switches.roles {
             teamwork::roles(self, sim);
         }
         if self.switches.entries {
             entry::step(self, sim);
         }
+        pinned::step(self, sim);
         // The legs: each behaviour scores itself, and the held choice is kept or changed
         let mut decisions = vec![Decision::default(); self.members.len()];
         for &k in &up {
@@ -561,7 +668,8 @@ impl Squad {
         if self.switches.entries {
             entry::apply(self, sim, &mut decisions);
         }
-        engage::engage(self, sim, &seen, &mut decisions);
+        let far = far::offer(self, sim, &mut seen, &decisions);
+        engage::engage(self, sim, &seen, &far, &mut decisions);
         if self.switches.cover || self.switches.reload {
             cover::apply(self, sim, &mut decisions);
         }
@@ -574,12 +682,29 @@ impl Squad {
         if self.switches.shooter {
             shooter::apply(self, sim, &mut decisions);
         }
+        pinned::apply(self, sim, &mut decisions);
         if self.switches.lanes {
             teamwork::guard(self, sim, &mut decisions);
         }
+        far::hold(self, sim, &far, &mut decisions);
+        if self.switches.alert {
+            teamwork::apply(self, sim, &mut decisions);
+        }
+        // The player's line of fire, and the leader's: no man walks across one just fired along
+        let shooters: Vec<usize> = std::iter::once(human).chain(up.first().map(|&k| self.members[k].slot)).filter(|&s| s < sim.players.len() && sim.players[s].active).collect();
         for &k in &up {
-            let input = act::act(self, sim, k, &decisions[k]);
+            let mut input = act::act(self, sim, k, &decisions[k]);
+            // One getting away from a grenade, or on a step's job, is left to it
+            let slot = self.members[k].slot;
+            if !react::from_grenade(self, k) && !self.scripts.iter().any(|sc| sc.slot == slot) {
+                muzzle::keep_out_of_fire(sim, slot, &shooters, &mut input);
+            }
             thought.inputs[self.members[k].slot] = input;
+            if decisions[k].moves_on_his_own() {
+                thought.free.push(self.members[k].slot);
+            } else {
+                thought.follows.push(self.members[k].slot);
+            }
         }
         let st = self.elite.as_mut().expect("the elite state");
         thought.moves.append(&mut st.moves);
@@ -589,11 +714,41 @@ impl Squad {
 
     /// After the game's tick: what the members heard of this tick's shots and sounds, and where the
     /// shots of a shooter they may not see came from
-    pub(super) fn elite_after_tick(&mut self, sim: &Sim, human: usize, events: &[Event]) {
+    pub(super) fn elite_after_tick(&mut self, sim: &Sim, human: usize, events: &[Event], shots: &std::cell::OnceCell<Vec<sense::TerroristShot>>) {
         sense::hear(self, sim, human, events);
+        if self.switches.alert {
+            teamwork::alert(self, sim, human, events, shots);
+        }
+        farstop::note_shots(self, sim, events);
         if self.switches.shooter {
             shooter::note(self, sim, events);
         }
+    }
+
+    /// The places the elite brain has member `k` at, each with how near counts as there
+    pub(super) fn elite_places(&self, k: usize) -> Vec<(V3, f32)> {
+        let Some(mind) = self.elite.as_ref().and_then(|st| st.minds.get(k)) else { return Vec::new() };
+        // (at his cover counts only nearer than its reach)
+        let cover = mind.cover.spot.map(|s| (s, cover::REACHED.next_down()));
+        cover.into_iter().chain(mind.moving.guard.map(|s| (s, moving::GUARD_ARRIVE))).collect()
+    }
+
+    /// Member `k`'s place of cover is `at`, for a test of what keeps him on it
+    #[cfg(test)]
+    pub(crate) fn test_cover_spot(&mut self, k: usize, at: V3) {
+        self.elite.as_mut().expect("the elite state").minds[k].cover.spot = Some(at);
+    }
+
+    /// Whether member `k` is at his place of cover, by the check the brain uses
+    #[cfg(test)]
+    pub(crate) fn test_at_cover(&self, sim: &Sim, k: usize) -> bool {
+        cover::at_spot(self, sim, k)
+    }
+
+    /// What the team's entries went through: when, at which edge, which step
+    #[cfg(test)]
+    pub(in crate::sim::squad) fn entry_steps(&self) -> Vec<(f32, u32, String)> {
+        self.elite.as_ref().map_or_else(Vec::new, |st| st.team.entry.log.iter().map(|l| (l.0, l.1, format!("{:?}", l.2))).collect())
     }
 
     /// The elite brain's state, for the debug view: none under the original
@@ -602,8 +757,83 @@ impl Squad {
     }
 
     /// Whether an elite team holds at a door for the player's go (its status says HOLDING)
+    /// Whether a man of the team is held on its plan by fire (`pinned`): the leg's clock of headway waits
+    pub(super) fn held_by_fire(&self) -> bool {
+        self.elite.as_ref().is_some_and(|st| st.minds.iter().any(|m| m.pinned.held))
+    }
+
+    /// Whether the man at `slot` is held by fire with no one in view: he looks for the shooter through
+    /// his scope, if his gun has one
+    pub(super) fn held_under_fire(&self, slot: usize) -> bool {
+        let unseen = |m: &super::Member| m.slot == slot && m.target.is_none();
+        self.elite.as_ref().is_some_and(|st| self.members.iter().zip(&st.minds).any(|(m, mind)| unseen(m) && mind.pinned.held))
+    }
+
+    /// Whether the team is stopped on its plan for a terrorist far off (`farstop`)
+    pub(super) fn held_by_far_stop(&self) -> bool {
+        self.elite.as_ref().is_some_and(|st| st.pin.far.under_way())
+    }
+
+    /// Lets go of every question still waiting, to be asked again: the team goes on in another `Squad`,
+    /// whose queues know nothing of the numbers
+    pub(super) fn drop_asks(&mut self) {
+        for k in 0..self.members.len() {
+            cover::cancel(self, k, true);
+            let Some(mind) = self.elite.as_mut().and_then(|st| st.minds.get_mut(k)) else { continue };
+            let away = &mut mind.pinned.away;
+            if let Some(id) = away.ask.take() {
+                away.asked = false;
+                self.lines.cancel(id);
+            }
+        }
+        moving::drop_route(self);
+    }
+
+    /// For each room entry of every team a man went through: the seconds from its start to him
+    /// (a measure for `rrlab pairs`)
+    pub fn entry_times(&self) -> Vec<f32> {
+        self.teams().filter_map(|t| t.elite.as_ref()).flat_map(|st| st.team.entry.through.iter().copied()).collect()
+    }
+
     pub(super) fn entry_holds(&self) -> bool {
         self.elite.as_ref().is_some_and(|st| st.team.entry.holding())
+    }
+
+    /// par+: rainbow_ai
+    /// Whether an entry the team's way called for is under way (`routeentry`)
+    pub(super) fn route_entry_runs(&self) -> bool {
+        self.switches.routeentry && self.elite.as_ref().is_some_and(|st| st.team.entry.on_route())
+    }
+
+    /// par+: rainbow_ai
+    /// An entry for the searching team at doorway `portal` (`door`: its leaf, if it has one), if
+    /// the planner has one for it (`searchentry`)
+    pub(super) fn ask_entry(&mut self, sim: &Sim, portal: u32, door: Option<usize>) -> bool {
+        entry::ask(self, sim, portal, door)
+    }
+
+    /// par+: rainbow_ai
+    /// Whether the searching team's entry is under way (`searchentry`)
+    pub(super) fn search_entry_runs(&self) -> bool {
+        self.switches.searchentry && self.elite.as_ref().is_some_and(|st| st.team.entry.running.is_some())
+    }
+
+    /// par+: rainbow_ai
+    /// Whether a man of the team is down at the doorway of its search's entry, or of the drill its
+    /// search queued: the rest do not follow him into it (`searchentry`). A drill the player orders
+    /// is not ended by this
+    pub(super) fn entry_man_down(&self, sim: &Sim) -> bool {
+        self.switches.searchentry && self.elite.as_ref().and_then(|st| st.team.entry.running.as_ref()).is_some_and(|e| (e.why == entry::Why::Search || e.of_search) && entry::man_down(sim, e))
+    }
+
+    /// par+: rainbow_ai
+    /// The entry under way is given up, and its doorway is not taken again
+    pub(super) fn break_off_entry(&mut self) {
+        if let Some(es) = self.elite.as_mut().map(|st| &mut st.team.entry) {
+            if let Some(e) = es.running.take() {
+                es.done.push(e.edge);
+            }
+        }
     }
 
     /// Whether an elite team's entry holds the team for the clear calls: its plan waits too

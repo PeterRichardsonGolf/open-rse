@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::collision::{Cut, SolidRoom};
-use crate::map::Map;
+use crate::level::Level;
 
 /// A screen rectangle in normalized device coordinates: min x, min y, max x, max y
 pub type Rect = [f32; 4];
@@ -60,12 +60,65 @@ pub struct Visibility {
     /// How low and how high each room's shell goes (the object named after the room, which
     /// every room has; its door leaves and panes are kept near the origin)
     heights: HashMap<u32, [f32; 2]>,
+    /// Every volume of every room with the box in map space it lies in, in room order: most volumes are far from any
+    /// one point or line, and their box says so for far less than the volume itself
+    volumes: Vec<Volume>,
+    /// Every room, where the level is one whose rooms cannot be told apart (`Level::every_room`); else none
+    every: Vec<u32>,
+}
+
+/// One volume of a room: where it is in the level, its box in map space, and that box with the volume stood up to the
+/// room's heights (`TransformationWithAABB::crossed_up_to`)
+struct Volume {
+    room: usize,
+    level: usize,
+    at: usize,
+    flat: [f32; 6],
+    up: [f32; 6],
+}
+
+/// How much wider than its volume a box is taken, so that the rounding of the two never tells them apart, units
+const BOX_SLACK: f32 = 1.0;
+
+fn widened(b: [f32; 6]) -> [f32; 6] {
+    std::array::from_fn(|i| if i < 3 { b[i] - BOX_SLACK } else { b[i] + BOX_SLACK })
+}
+
+/// Whether `p` lies in the box
+fn holds(b: &[f32; 6], p: [f32; 3]) -> bool {
+    (0..3).all(|i| p[i] >= b[i] && p[i] <= b[i + 3])
+}
+
+/// The box round the segment from `a` to `b`
+fn span(a: [f32; 3], b: [f32; 3]) -> [f32; 6] {
+    std::array::from_fn(|i| if i < 3 { a[i].min(b[i]) } else { a[i - 3].max(b[i - 3]) })
+}
+
+fn meet(a: &[f32; 6], b: &[f32; 6]) -> bool {
+    (0..3).all(|i| a[i] <= b[i + 3] && b[i] <= a[i + 3])
 }
 
 impl Visibility {
-    pub fn new(map: &Map) -> Self {
+    /// Everything held, in an order that does not change from run to run, for comparing two builds of it
+    pub(crate) fn canon(&self) -> String {
+        // (Every field named, so that a new one has to be placed: a walk grid kept on disk is keyed by this)
+        let Visibility { by_room, outdoors, centers, numbers, index, corners, polygons, sides, footprints, objects, unowned, object_rooms, heights, every,
+            // (made of the level's volumes and the fields above, and only spares work)
+            volumes: _ } = self;
+        fn sorted<K: Ord + Copy, V: std::fmt::Debug>(m: &HashMap<K, V>) -> std::collections::BTreeMap<K, &V> {
+            m.iter().map(|(k, v)| (*k, v)).collect()
+        }
+        let outdoors: std::collections::BTreeSet<u32> = outdoors.iter().copied().collect();
+        format!("{:?}", ((sorted(by_room), outdoors, sorted(centers), numbers, sorted(index)),
+            (corners, polygons, sides, sorted(footprints)),
+            (sorted(objects), unowned, object_rooms, sorted(heights))))
+            // Said only where it holds, so that a walk grid kept of any other level is still its
+            + if every.is_empty() { "" } else { " every room" }
+    }
+
+    pub fn new(map: &dyn Level) -> Self {
         let mut by_room: HashMap<u32, Vec<usize>> = HashMap::new();
-        for (i, p) in map.portals.portals.iter().enumerate() {
+        for (i, p) in map.portals().iter().enumerate() {
             by_room.entry(p.room).or_default().push(i);
             if p.opposite_room != p.room {
                 by_room.entry(p.opposite_room).or_default().push(i);
@@ -80,18 +133,19 @@ impl Visibility {
         let extent = |vertices: &[crate::map::Vertex]| {
             vertices.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |e, v| [e[0].min(v.x), e[1].min(v.z), e[2].max(v.x), e[3].max(v.z)])
         };
-        let all: Vec<_> = map.geometries.objects.iter().flat_map(|o| o.vertices.iter().cloned()).collect();
+        let objects_of_level = map.room_bounds();
+        let all: Vec<_> = objects_of_level.iter().flat_map(|o| o.vertices.iter().cloned()).collect();
         let whole = extent(&all);
         let (width, depth) = (whole[2] - whole[0], whole[3] - whole[1]);
-        let outdoors = map.geometries.objects.iter()
+        let outdoors = objects_of_level.iter()
             .filter(|o| {
-                let e = extent(&o.vertices);
+                let e = extent(o.vertices);
                 e[2] - e[0] >= width * 0.5 && e[3] - e[1] >= depth * 0.5
             })
-            .filter_map(|o| crate::map::object_room(&o.name))
+            .filter_map(|o| crate::map::object_room(o.name))
             .collect();
         let mut centers = HashMap::new();
-        for room in &map.rooms.rooms {
+        for room in &map.rooms().rooms {
             let Ok(number) = room.section_name.parse::<u32>() else { continue };
             let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
             for b in room.sherman_levels.iter().flat_map(|l| &l.tm_with_aabb) {
@@ -114,33 +168,81 @@ impl Visibility {
             }
         }
 
-        let numbers: Vec<Option<u32>> = map.rooms.rooms.iter().map(|r| r.section_name.parse().ok()).collect();
+        let numbers: Vec<Option<u32>> = map.rooms().rooms.iter().map(|r| r.section_name.parse().ok()).collect();
         let index: HashMap<u32, usize> = numbers.iter().enumerate().filter_map(|(i, n)| n.map(|n| (n, i))).collect();
-        let corners: Vec<Vec<[f32; 3]>> = map.portals.portals.iter()
+        let corners: Vec<Vec<[f32; 3]>> = map.portals().iter()
             .map(|p| p.coordinates.iter().map(|v| [v.x, v.y, v.z]).collect())
             .collect();
         let polygons = corners.iter().map(|c| ordered(c)).collect();
-        let sides = map.portals.portals.iter().zip(&corners).map(|(p, c)| owned_sides(map, &index, c, p.room, p.opposite_room)).collect();
-        let footprints: HashMap<u32, Vec<[f32; 4]>> = map.rooms.rooms.iter().zip(&numbers)
+        let sides = map.portals().iter().zip(&corners).map(|(p, c)| owned_sides(map, &index, c, p.room, p.opposite_room)).collect();
+        let footprints: HashMap<u32, Vec<[f32; 4]>> = map.rooms().rooms.iter().zip(&numbers)
             .filter_map(|(r, n)| n.map(|n| (n, r.footprints())))
             .collect();
         let mut objects: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut unowned = Vec::new();
-        let mut object_rooms = Vec::with_capacity(map.geometries.objects.len());
-        for (i, o) in map.geometries.objects.iter().enumerate() {
-            let room = crate::map::object_room(&o.name).filter(|n| index.contains_key(n));
+        let mut object_rooms = Vec::with_capacity(objects_of_level.len());
+        for (i, o) in objects_of_level.iter().enumerate() {
+            let room = crate::map::object_room(o.name).filter(|n| index.contains_key(n));
             match room {
                 Some(n) => objects.entry(n).or_default().push(i),
                 None => unowned.push(i),
             }
             object_rooms.push(room);
         }
-        let heights = map.geometries.objects.iter()
+        let heights: HashMap<u32, [f32; 2]> = objects_of_level.iter()
             .filter_map(|o| Some((o.name.parse::<u32>().ok().filter(|n| index.contains_key(n))?, o)))
             .filter(|(_, o)| !o.vertices.is_empty())
             .map(|(n, o)| (n, o.vertices.iter().fold([f32::MAX, f32::MIN], |h, v| [h[0].min(v.y), h[1].max(v.y)])))
             .collect();
-        Self { by_room, outdoors, centers, numbers, index, corners, polygons, sides, footprints, objects, unowned, object_rooms, heights }
+        let mut volumes = Vec::new();
+        for (room, r) in map.rooms().rooms.iter().enumerate() {
+            let stood = numbers[room].and_then(|n| heights.get(&n).copied());
+            for (level, l) in r.sherman_levels.iter().enumerate() {
+                for (at, v) in l.tm_with_aabb.iter().enumerate() {
+                    let boxed = |h| if v.square() { widened(v.bounds_up_to(h)) } else { [f32::MIN, f32::MIN, f32::MIN, f32::MAX, f32::MAX, f32::MAX] };
+                    volumes.push(Volume { room, level, at, flat: boxed(None), up: boxed(stood) });
+                }
+            }
+        }
+        let mut every: Vec<u32> = if map.every_room() { index.keys().copied().collect() } else { Vec::new() };
+        every.sort_unstable();
+        Self { by_room, outdoors, centers, numbers, index, corners, polygons, sides, footprints, objects, unowned, object_rooms, heights, volumes, every }
+    }
+
+    /// The rooms, as places in `map.rooms.rooms` and in that order, with a volume that `near` lets through and `is` holds of
+    fn rooms_where(&self, map: &dyn Level, near: impl Fn(&Volume) -> bool, is: impl Fn(usize, &crate::map::TransformationWithAABB) -> bool) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for v in &self.volumes {
+            if out.last() != Some(&v.room) && near(v) && is(v.room, &map.rooms().rooms[v.room].sherman_levels[v.level].tm_with_aabb[v.at]) {
+                out.push(v.room);
+            }
+        }
+        out
+    }
+
+    /// `Rooms::containing`
+    fn containing(&self, map: &dyn Level, p: [f32; 3]) -> Vec<usize> {
+        self.rooms_where(map, |v| holds(&v.flat, p), |_, v| v.measure(p).0 == 0.0)
+    }
+
+    /// `Rooms::well_inside`
+    fn well_inside(&self, map: &dyn Level, p: [f32; 3], fraction: f32, max: f32) -> Vec<usize> {
+        self.rooms_where(map, |v| holds(&v.flat, p), |_, v| v.depth(p).is_some_and(|d| d >= (v.narrowest() * fraction).min(max)))
+    }
+
+    /// The numbers of the rooms whose volumes the segment from `a` to `b` passes through (`Rooms::crossing`)
+    pub(crate) fn crossing(&self, map: &dyn Level, a: [f32; 3], b: [f32; 3]) -> Vec<u32> {
+        let line = span(a, b);
+        self.rooms_where(map, |v| meet(&v.flat, &line), |_, v| v.crossed(a, b)).into_iter().filter_map(|i| self.numbers[i]).collect()
+    }
+
+    /// The numbers of the rooms with walls round them (not open to the sky) whose volumes, stood up to the height of
+    /// their walls, the segment from `a` to `b` passes through
+    pub(crate) fn crossing_stood_up(&self, map: &dyn Level, a: [f32; 3], b: [f32; 3]) -> Vec<u32> {
+        let line = span(a, b);
+        let walled = |i: usize| map.rooms().rooms[i].flash_space != crate::map::FlashSpace::Open && self.numbers[i].is_some();
+        let crossed = |i: usize, v: &crate::map::TransformationWithAABB| v.crossed_up_to(a, b, self.numbers[i].and_then(|n| self.height(n)));
+        self.rooms_where(map, |v| meet(&v.up, &line) && walled(v.room), crossed).into_iter().filter_map(|i| self.numbers[i]).collect()
     }
 
     /// The volume of a room that meets a portal, floor plan only (min x, min z, max x,
@@ -180,9 +282,9 @@ impl Visibility {
     /// surfaces are not really there. A volume that holds most of `other` where they meet is
     /// only a rough box around both, as a hall's is around the room in its corner: `other`'s
     /// walls inside it are real.
-    fn reaching_through(&self, map: &Map, room: u32, other: u32, touch: &[[f32; 3]]) -> Vec<[f32; 6]> {
+    fn reaching_through(&self, map: &dyn Level, room: u32, other: u32, touch: &[[f32; 3]]) -> Vec<[f32; 6]> {
         let (Some(&mine), Some(&theirs)) = (self.index.get(&room), self.index.get(&other)) else { return Vec::new() };
-        let volumes = |i: usize| map.rooms.rooms[i].sherman_levels.iter().flat_map(|l| &l.tm_with_aabb);
+        let volumes = |i: usize| map.rooms().rooms[i].sherman_levels.iter().flat_map(|l| &l.tm_with_aabb);
         let overlap = |a: &[f32; 6], b: &[f32; 6]| (0..3).all(|i| a[i] < b[i + 3] && b[i] < a[i + 3]);
         let plan = |b: &[f32; 6]| [b[0], b[2], b[3], b[5]];
         let mut holes = Vec::new();
@@ -206,11 +308,19 @@ impl Visibility {
         self.sides.get(portal)?.iter().find(|(r, _)| *r == room).and_then(|(_, p)| *p)
     }
 
+    /// Every room, where the level is one whose rooms cannot be told apart (`Level::every_room`); else none
+    pub fn every(&self) -> &[u32] {
+        &self.every
+    }
+
     /// The rooms a straight line from `a`, in one of the rooms `from`, passes through to reach
     /// `b`, in one of the rooms `to`: from room to room through the portals it crosses (not those
     /// `blocked` by a closed door), as the original's sight follows a line out through its room's
     /// portals. None when it never gets there: a wall is in the way.
     pub fn rooms_along(&self, from: &[u32], to: &[u32], a: [f32; 3], b: [f32; 3], blocked: &[bool]) -> Option<Vec<u32>> {
+        if !self.every.is_empty() {
+            return Some(self.every.clone());
+        }
         let mut seen: Vec<u32> = from.to_vec();
         let mut at = 0;
         while at < seen.len() {
@@ -402,6 +512,25 @@ impl Visibility {
         }).collect()
     }
 
+    /// `room` and the rooms its portals lead to, upright or not
+    pub fn with_joined_rooms(&self, room: u32) -> Vec<u32> {
+        let mut rooms = vec![room];
+        rooms.extend(self.by_room.get(&room).into_iter().flatten().flat_map(|&i| self.sides[i].iter().map(|(r, _)| *r)).filter(|&r| r != room));
+        rooms
+    }
+
+    /// How far (x, z) is, across the floor, from the nearest point of the edge of portal `portal`'s opening
+    pub fn opening_distance(&self, portal: usize, x: f32, z: f32) -> f32 {
+        let c = self.polygon(portal);
+        (0..c.len()).map(|k| {
+            let (a, b) = (c[k], c[(k + 1) % c.len()]);
+            let (ex, ez) = (b[0] - a[0], b[2] - a[2]);
+            let long = ex * ex + ez * ez;
+            let t = if long > 0.0 { (((x - a[0]) * ex + (z - a[2]) * ez) / long).clamp(0.0, 1.0) } else { 0.0 };
+            (x - a[0] - ex * t).hypot(z - a[2] - ez * t)
+        }).fold(f32::MAX, f32::min)
+    }
+
     /// The middle of a room, by number
     pub fn center(&self, room: u32) -> Option<[f32; 3]> {
         self.centers.get(&room).copied()
@@ -442,19 +571,19 @@ impl Visibility {
     /// level. Rooms overlap each other in places (a hall and the gallery above it), and
     /// each has to count or its floor or walls would vanish. Standing outside, or in no
     /// volume at all, gives the outdoors or the nearest room.
-    pub fn player_rooms(&self, map: &Map, p: [f32; 3], prev: Option<usize>) -> Vec<u32> {
+    pub fn player_rooms(&self, map: &dyn Level, p: [f32; 3], prev: Option<usize>) -> Vec<u32> {
         let number = |i: usize| self.numbers[i];
-        let deep = map.rooms.well_inside(p, 0.2, 100.0);
+        let deep = self.well_inside(map, p, 0.2, 100.0);
         let mut rooms: Vec<u32> = deep.iter().filter_map(|&i| number(i)).filter(|n| !self.outdoors.contains(n)).collect();
         if rooms.is_empty() {
-            let inside = map.rooms.containing(p);
+            let inside = self.containing(map, p);
             rooms = inside.iter().filter_map(|&i| number(i)).filter(|n| !self.outdoors.contains(n)).collect();
             if rooms.is_empty() {
                 rooms = inside.iter().filter_map(|&i| number(i)).collect();
             }
         }
         if rooms.is_empty() {
-            rooms = map.rooms.locate(p, prev).and_then(number).into_iter().collect();
+            rooms = map.rooms().locate(p, prev).and_then(number).into_iter().collect();
         }
         rooms.sort();
         rooms
@@ -479,8 +608,8 @@ impl Visibility {
     /// `blocked`, the room opposite, when `p` is on that room's side of the portal's plane and in
     /// that room's volume. One standing just through a doorway, his floor still the room before it,
     /// is in these too
-    pub fn rooms_past(&self, map: &Map, room: u32, p: [f32; 3], blocked: &[bool]) -> Vec<u32> {
-        let holding: Vec<u32> = map.rooms.containing(p).into_iter().filter_map(|i| self.numbers[i]).collect();
+    pub fn rooms_past(&self, map: &dyn Level, room: u32, p: [f32; 3], blocked: &[bool]) -> Vec<u32> {
+        let holding: Vec<u32> = self.containing(map, p).into_iter().filter_map(|i| self.numbers[i]).collect();
         let mut out = Vec::new();
         for &i in self.by_room.get(&room).map(Vec::as_slice).unwrap_or_default() {
             if blocked.get(i).copied().unwrap_or(false) {
@@ -503,9 +632,9 @@ impl Visibility {
 
     /// `player_rooms`, and every room whose volume holds `p`: one well inside rm16's grounds
     /// near the wall of a room of the house is in both, and is seen, and seen from, in either
-    pub fn rooms_holding(&self, map: &Map, p: [f32; 3], prev: Option<usize>) -> Vec<u32> {
+    pub fn rooms_holding(&self, map: &dyn Level, p: [f32; 3], prev: Option<usize>) -> Vec<u32> {
         let mut rooms = self.player_rooms(map, p, prev);
-        for n in map.rooms.containing(p).into_iter().filter_map(|i| self.numbers[i]) {
+        for n in self.containing(map, p).into_iter().filter_map(|i| self.numbers[i]) {
             if !rooms.contains(&n) {
                 rooms.push(n);
             }
@@ -516,8 +645,8 @@ impl Visibility {
 
     /// The rooms whose volumes hold `p`, the outdoors only when nothing else does; none when no volume holds it,
     /// however near one is
-    pub fn rooms_in_volumes(&self, map: &Map, p: [f32; 3]) -> Vec<u32> {
-        let all: Vec<u32> = map.rooms.containing(p).into_iter().filter_map(|i| self.numbers[i]).collect();
+    pub fn rooms_in_volumes(&self, map: &dyn Level, p: [f32; 3]) -> Vec<u32> {
+        let all: Vec<u32> = self.containing(map, p).into_iter().filter_map(|i| self.numbers[i]).collect();
         let mut rooms: Vec<u32> = all.iter().copied().filter(|n| !self.outdoors.contains(n)).collect();
         if rooms.is_empty() {
             rooms = all;
@@ -534,13 +663,13 @@ impl Visibility {
     ///
     /// Standing in a portal (a `touch` point in its opening, see `stands_in`), the player's own room is
     /// cut at the portal too, as it overlaps the room beyond.
-    pub fn solid_rooms(&self, map: &Map, starts: &[u32], around: &[u32], touch: &[[f32; 3]]) -> Vec<SolidRoom> {
+    pub fn solid_rooms(&self, map: &dyn Level, starts: &[u32], around: &[u32], touch: &[[f32; 3]]) -> Vec<SolidRoom> {
         let mut rooms: Vec<SolidRoom> = starts.iter().map(|&r| SolidRoom::whole(r)).collect();
         let mut neighbors: Vec<SolidRoom> = Vec::new();
         for &start in starts {
             let Some(&center) = self.centers.get(&start) else { continue };
             for &i in self.by_room.get(&start).map(Vec::as_slice).unwrap_or_default() {
-                let portal = &map.portals.portals[i];
+                let portal = &map.portals()[i];
                 let other = if portal.room == start { portal.opposite_room } else { portal.room };
                 if starts.contains(&other) {
                     continue;
@@ -597,6 +726,17 @@ impl Visibility {
         rooms
     }
 
+    /// Whether the walls of `other` stand in the way of someone in `room` whom the volume of `other` holds too, by the
+    /// rooms `solid_rooms` takes: where a portal joins the two, or where `room` stands mostly within `other` and `other`
+    /// is not the outdoors, which holds the whole level
+    pub fn walls_count(&self, room: u32, other: u32) -> bool {
+        other == room
+            || !self.every.is_empty()
+            || self.doorways_of(room).iter().any(|&(_, o, _)| o == other)
+            || !self.outdoors.contains(&other)
+                && self.footprints.get(&room).zip(self.footprints.get(&other)).is_some_and(|(inner, outer)| crate::map::nested_fraction(inner, outer) >= NESTED)
+    }
+
     /// The drawing before `walk` (`--portal-paths`): what to draw from `start`, a room the
     /// player is in: the room, and for each portal of it that is in view the room beyond, and
     /// so on, once for each path through portals. `clip` takes a map-space point
@@ -612,7 +752,7 @@ impl Visibility {
     ///
     /// `blocked` says, for each portal, whether it is shut (a closed door): nothing is seen
     /// through it.
-    pub fn plan<'a>(&'a self, map: &Map, start: u32, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool], clip: &dyn Fn([f32; 3]) -> [f32; 4]) -> PlanNode<'a> {
+    pub fn plan<'a>(&'a self, map: &dyn Level, start: u32, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool], clip: &dyn Fn([f32; 3]) -> [f32; 4]) -> PlanNode<'a> {
         let mut budget = MAX_NODES;
         let mut node = PlanNode { room: start, plane: None, polygon: &[], touched: false, cut_in_self: None, cut_in_parent: None, cut_in_self_height: None, cut_in_parent_height: None, also: Vec::new(), children: Vec::new() };
         self.grow(map, &mut node, FULL, touch, eye, blocked, clip, &mut vec![start], &mut budget);
@@ -676,9 +816,9 @@ impl Visibility {
     /// camera is on `other`'s side of it; where they are not known, the camera is taken to be on
     /// `room`'s side, as `grow` takes it.
     #[allow(clippy::too_many_arguments)]
-    fn other_doorways(&self, map: &Map, room: u32, other: u32, touched: usize, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool]) -> Vec<Vec<[f32; 4]>> {
+    fn other_doorways(&self, map: &dyn Level, room: u32, other: u32, touched: usize, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool]) -> Vec<Vec<[f32; 4]>> {
         self.by_room.get(&room).map(Vec::as_slice).unwrap_or_default().iter().filter_map(|&i| {
-            let p = &map.portals.portals[i];
+            let p = &map.portals()[i];
             let joins = (p.room == room && p.opposite_room == other) || (p.room == other && p.opposite_room == room);
             if i == touched || !joins || blocked.get(i).copied().unwrap_or(false) || stands_in(&self.corners[i], touch) {
                 return None;
@@ -705,12 +845,12 @@ impl Visibility {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn grow<'a>(&'a self, map: &Map, node: &mut PlanNode<'a>, rect: Rect, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool], clip: &dyn Fn([f32; 3]) -> [f32; 4], path: &mut Vec<u32>, budget: &mut usize) {
+    fn grow<'a>(&'a self, map: &dyn Level, node: &mut PlanNode<'a>, rect: Rect, touch: &[[f32; 3]], eye: [f32; 3], blocked: &[bool], clip: &dyn Fn([f32; 3]) -> [f32; 4], path: &mut Vec<u32>, budget: &mut usize) {
         if path.len() > MAX_DEPTH {
             return;
         }
         for &i in self.by_room.get(&node.room).map(Vec::as_slice).unwrap_or_default() {
-            let portal = &map.portals.portals[i];
+            let portal = &map.portals()[i];
             let other = if portal.room == node.room { portal.opposite_room } else { portal.room };
             if path.contains(&other) || *budget == 0 || blocked.get(i).copied().unwrap_or(false) {
                 continue;
@@ -985,7 +1125,7 @@ const SIDE_DISTANCE: f32 = 20.0;
 /// so a point near the portal is often in both; but a stairwell's volume ends at the portal's
 /// plane and the hall's floor goes on past it, so a point on one side is in the hall alone.
 /// Each point in one room only is a vote for that room's side. None when the votes do not say.
-fn owned_sides(map: &Map, index: &HashMap<u32, usize>, corners: &[[f32; 3]], a: u32, b: u32) -> [(u32, Option<[f32; 3]>); 2] {
+fn owned_sides(map: &dyn Level, index: &HashMap<u32, usize>, corners: &[[f32; 3]], a: u32, b: u32) -> [(u32, Option<[f32; 3]>); 2] {
     let unknown = [(a, None), (b, None)];
     let (Some(n), Some(&ia), Some(&ib)) = (plane_normal(corners), index.get(&a), index.get(&b)) else { return unknown };
     let lo = |axis: usize| corners.iter().map(|c| c[axis]).fold(f32::MAX, f32::min);
@@ -1003,7 +1143,7 @@ fn owned_sides(map: &Map, index: &HashMap<u32, usize>, corners: &[[f32; 3]], a: 
     for s in [1.0, -1.0] {
         for d in PROBES {
             let p = at(s, d);
-            match (map.rooms.rooms[ia].contains(p, 50.0), map.rooms.rooms[ib].contains(p, 50.0)) {
+            match (map.rooms().rooms[ia].contains(p, 50.0), map.rooms().rooms[ib].contains(p, 50.0)) {
                 (true, false) => score_a += s,
                 (false, true) => score_b += s,
                 _ => {}
@@ -1028,9 +1168,9 @@ fn owned_sides(map: &Map, index: &HashMap<u32, usize>, corners: &[[f32; 3]], a: 
 /// the portal (the nearest, and the smallest of those it is inside), by where its middle is.
 /// 1.0 when room `ia` is on the side `n` points to, -1.0 when it is on the other side, and
 /// None unless the two middles are on opposite sides.
-fn sides_by_volumes(map: &Map, ia: usize, ib: usize, center: [f32; 3], n: [f32; 3]) -> Option<f32> {
+fn sides_by_volumes(map: &dyn Level, ia: usize, ib: usize, center: [f32; 3], n: [f32; 3]) -> Option<f32> {
     let middle_side = |i: usize| {
-        let at = map.rooms.rooms[i].sherman_levels.iter().flat_map(|l| &l.tm_with_aabb)
+        let at = map.rooms().rooms[i].sherman_levels.iter().flat_map(|l| &l.tm_with_aabb)
             .map(|v| (v.outside(center), v.bounds()))
             .min_by(|(d, b), (e, c)| d.total_cmp(e).then(size(b).total_cmp(&size(c))))?.1;
         let middle = [(at[0] + at[3]) / 2.0, (at[1] + at[4]) / 2.0, (at[2] + at[5]) / 2.0];
@@ -1218,6 +1358,7 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::map::Map;
 
     // The rooms whose volumes hold a point, and none for a point no volume holds, however near one is
     #[test]
@@ -1565,9 +1706,44 @@ mod tests {
         Visibility {
             by_room, outdoors: HashSet::new(), centers: HashMap::new(), numbers: Vec::new(), index: HashMap::new(),
             polygons: corners.clone(), corners, sides, footprints: HashMap::new(), objects: HashMap::new(),
-            unowned: Vec::new(), object_rooms: Vec::new(), heights: HashMap::new(),
+            unowned: Vec::new(), object_rooms: Vec::new(), heights: HashMap::new(), volumes: Vec::new(), every: Vec::new(),
         }
     }
+    // The boxes only spare work: what they let through is what every volume of the level, asked
+    // one by one (`Rooms`), answers, with a room turned on the slant too
+    #[test]
+    fn the_volumes_boxes_answer_as_every_volume_asked_does() {
+        let mut map = crate::demo::map();
+        let mut second = map.rooms.rooms[0].clone();
+        second.section_name = "2".to_string();
+        for b in second.sherman_levels.iter_mut().flat_map(|l| &mut l.tm_with_aabb) {
+            let (s, c) = 0.6f32.sin_cos();
+            (b.tm.x_axis.x, b.tm.x_axis.y, b.tm.x_axis.z) = (c, 0.0, s);
+            (b.tm.z_axis.x, b.tm.z_axis.y, b.tm.z_axis.z) = (-s, 0.0, c);
+            b.tm.position.x = 700.0;
+            b.aabb = [-200.0, 0.0, -90.0, 200.0, 250.0, 90.0];
+        }
+        map.rooms.rooms.push(second);
+        let vis = Visibility::new(&map);
+        let numbers = |found: Vec<usize>| found.into_iter().filter_map(|i| map.rooms.rooms[i].section_name.parse::<u32>().ok()).collect::<Vec<_>>();
+        let mut dice = 1u64;
+        let mut roll = |span: f32| {
+            dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (dice >> 40) as f32 / (1u64 << 24) as f32 * span - span / 2.0
+        };
+        let (mut held, mut crossed) = (0, 0);
+        for _ in 0..4000 {
+            let a = [roll(2400.0), roll(800.0), roll(2400.0)];
+            let b = [a[0] + roll(900.0), a[1] + roll(200.0), a[2] + roll(900.0)];
+            assert_eq!(vis.containing(&map, a), map.rooms.containing(a), "{a:?}");
+            assert_eq!(vis.well_inside(&map, a, 0.2, 100.0), map.rooms.well_inside(a, 0.2, 100.0), "{a:?}");
+            assert_eq!(vis.crossing(&map, a, b), numbers(map.rooms.crossing(a, b)), "{a:?} {b:?}");
+            held += vis.containing(&map, a).len();
+            crossed += vis.crossing(&map, a, b).len();
+        }
+        assert!(held > 100 && crossed > 100, "{held} {crossed}: the lines met the rooms");
+    }
+
     const VIEWPORT: [f32; 2] = [640.0, 480.0];
 
     #[test]

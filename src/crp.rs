@@ -89,6 +89,18 @@ impl Skin {
         }).collect()
     }
 
+    /// As `apply`, with the vertices of `bone` alone scaled about it, along its own axes
+    pub fn apply_scaled(&self, pose: &[Transform], bone: usize, scale: [f32; 3]) -> Vec<[f32; 3]> {
+        let mut out = self.apply(pose);
+        let Skin { bone: bones, local: offsets } = self;
+        for (v, (_, l)) in out.iter_mut().zip(bones.iter().zip(offsets)).filter(|(_, (b, _))| **b == bone) {
+            let t = &pose[bone];
+            let r = quat_rotate(t.rot, std::array::from_fn(|k| l[k] * scale[k]));
+            *v = std::array::from_fn(|k| t.pos[k] + r[k]);
+        }
+        out
+    }
+
     /// The rotation each vertex has been turned by in a posed skeleton
     pub fn turns(&self, pose: &[Transform]) -> Vec<[f32; 4]> {
         self.bone.iter().map(|&b| pose[b].rot).collect()
@@ -555,5 +567,14 @@ mod tests {
             eprintln!("  {b}");
         }
         assert!(bad.is_empty(), "{} files failed", bad.len());
+    }
+
+    #[test]
+    fn a_breath_scales_the_vertices_of_one_bone_alone_about_it() {
+        let skin = Skin { bone: vec![0, 1], local: vec![[10.0, 10.0, 10.0], [10.0, 10.0, 10.0]] };
+        let at = |x| crate::skeleton::Transform { rot: [0.0, 0.0, 0.0, 1.0], pos: [x, 0.0, 0.0] };
+        let got = skin.apply_scaled(&[at(100.0), at(200.0)], 1, [1.02, 1.016, 1.02]);
+        assert_eq!(got[0], [110.0, 10.0, 10.0]);
+        assert!((got[1][0] - 210.2).abs() < 1e-3 && (got[1][1] - 10.16).abs() < 1e-3 && (got[1][2] - 10.2).abs() < 1e-3, "{got:?}");
     }
 }

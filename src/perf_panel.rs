@@ -1,6 +1,6 @@
 //! The performance readout: frame rate, frame time, slowest frame and scene draw time, taken over
-//! half-second windows of real frame intervals, and the rows the HUD shows them in. Pure
-//! bookkeeping and text, with no window; display only.
+//! half-second windows of real frame intervals, the rows each choice of `hud_dev` shows them in and where
+//! their characters stand. Pure bookkeeping and text, with no window; display only.
 
 /// A window is complete once its frame intervals add up to this many seconds
 pub const WINDOW_SECS: f32 = 0.5;
@@ -8,13 +8,9 @@ pub const WINDOW_SECS: f32 = 0.5;
 pub const GOOD_MS: f32 = 16.7;
 pub const SLOW_MS: f32 = 33.3;
 
-/// The panel's colours: the dark backing, the labels and notes, the plain values and the three cues
-pub const BACK: [f32; 4] = [0.07, 0.08, 0.09, 0.92];
-pub const LABEL: [f32; 3] = [0.85, 0.87, 0.89];
-pub const INK: [f32; 3] = [0.96, 0.96, 0.96];
-pub const GOOD: [f32; 3] = [0.40, 0.88, 0.50];
-pub const SLOW: [f32; 3] = [0.98, 0.78, 0.27];
-pub const BAD: [f32; 3] = [1.0, 0.50, 0.47];
+/// The two slow frames' colours on the modern HUD
+pub const SLOW: [f32; 4] = [0.98, 0.78, 0.27, 1.0];
+pub const BAD: [f32; 4] = [1.0, 0.50, 0.47, 1.0];
 
 /// What one completed window says
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,6 +18,8 @@ pub struct Sample {
     pub fps: f32,
     pub avg_ms: f32,
     pub slowest_ms: f32,
+    /// The slowest frame of the last `HELD_WINDOWS` windows
+    pub held_ms: f32,
     pub draw_ms: f32,
 }
 
@@ -34,6 +32,8 @@ pub struct Window {
     slowest: f32,
     shown: bool,
     sample: Option<Sample>,
+    /// The last windows' slowest frames, the newest last
+    recent: std::collections::VecDeque<f32>,
 }
 
 impl Window {
@@ -49,7 +49,12 @@ impl Window {
         self.slowest = self.slowest.max(interval * 1000.0);
         if self.span >= WINDOW_SECS {
             let n = self.frames as f32;
-            self.sample = Some(Sample { fps: n / self.span, avg_ms: self.span / n * 1000.0, slowest_ms: self.slowest, draw_ms: self.draw_sum / n });
+            self.recent.push_back(self.slowest);
+            while self.recent.len() > HELD_WINDOWS {
+                self.recent.pop_front();
+            }
+            let held = self.recent.iter().copied().fold(0.0, f32::max);
+            self.sample = Some(Sample { fps: n / self.span, avg_ms: self.span / n * 1000.0, slowest_ms: self.slowest, held_ms: held, draw_ms: self.draw_sum / n });
             self.gather_again();
         }
     }
@@ -60,6 +65,7 @@ impl Window {
         if shown && !self.shown {
             self.gather_again();
             self.sample = None;
+            self.recent.clear();
         }
         self.shown = shown;
     }
@@ -74,9 +80,40 @@ impl Window {
     }
 }
 
-/// How a frame length reads: the colour and the words carry the same cue
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The slow frames' windows the slowest frame is held over: three seconds
+pub const HELD_WINDOWS: usize = 6;
+
+/// The readout's settings (`hud_dev`), the words its list shows, and what an older config's on and off mean
+pub const MODE_NAMES: [&str; 4] = ["off", "fps", "compact", "full"];
+pub const MODE_CHOICES: [&str; 4] = ["OFF", "FPS", "COMPACT", "FULL"];
+pub const MODE_ALIASES: [(&str, &str); 4] = [("0", "off"), ("false", "off"), ("1", "full"), ("true", "full")];
+
+/// Which readout is shown
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Off,
+    Fps,
+    Compact,
+    Full,
+}
+
+impl Mode {
+    /// The mode of one of `MODE_NAMES`
+    pub fn from_name(name: &str) -> Mode {
+        match name {
+            "fps" => Mode::Fps,
+            "compact" => Mode::Compact,
+            "full" => Mode::Full,
+            _ => Mode::Off,
+        }
+    }
+}
+
+/// How a frame length reads
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Cue {
+    #[default]
     Neutral,
     Good,
     Slow,
@@ -95,33 +132,29 @@ pub fn cue(ms: f32) -> Cue {
     }
 }
 
-/// The words for a cue
-pub fn cue_words(c: Cue) -> &'static str {
+/// The mark that says a slow frame beside its value, for a reader the colour does not reach
+pub fn mark(c: Cue) -> &'static str {
     match c {
-        Cue::Neutral => "",
-        Cue::Good => "60 fps or better",
-        Cue::Slow => "Below 60 fps",
-        Cue::Bad => "Below 30 fps",
+        Cue::Slow => "!",
+        Cue::Bad => "!!",
+        Cue::Neutral | Cue::Good => "",
     }
 }
 
-/// The note on the frame rate row when a cap is set
-pub fn cap_note(cap: Option<f32>) -> String {
-    cap.map_or(String::new(), |c| format!("(cap {})", number(c)))
+/// One row: its label, the rate that follows the label (Compact's first row), the value at the right and its cue
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub label: &'static str,
+    pub rate: Option<String>,
+    pub value: String,
+    pub cue: Cue,
 }
 
-/// The rows that are always there: the rate, the frame time, the slowest frame, the scene draw and the floor
-pub const BASE_ROWS: usize = 5;
-
-/// One line of the panel
+/// The room view's two facts: the rooms the man is in, and how many are drawn (None: filtering is off)
 #[derive(Clone, Debug, PartialEq)]
-pub struct Row {
-    pub label: &'static str,
-    pub value: String,
-    pub note: String,
-    pub cue: Cue,
-    /// A number in fixed-width digits, right-aligned; else words, set from the left
-    pub numeric: bool,
+pub struct Rooms {
+    pub current: Vec<String>,
+    pub drawn: Option<usize>,
 }
 
 /// What the rows are made from
@@ -133,8 +166,9 @@ pub struct Facts {
     pub cap: Option<f32>,
     /// The planning floor's index; None when the level has no floors
     pub floor: Option<usize>,
-    pub online: Option<String>,
-    pub rooms: Option<String>,
+    /// The connection's word and how many players there are
+    pub online: Option<(&'static str, usize)>,
+    pub rooms: Option<Rooms>,
     /// The recording's or replay's row: its label and its clock
     pub clock: Option<(&'static str, String)>,
 }
@@ -144,41 +178,40 @@ fn number(v: f32) -> String {
     if (v - v.round()).abs() < 0.05 { format!("{:.0}", v) } else { format!("{v:.1}") }
 }
 
-pub fn rows(f: &Facts) -> Vec<Row> {
-    let row = |label: &'static str, value: String, note: String, cue: Cue, numeric: bool| Row { label, value, note, cue, numeric };
-    let mut out = Vec::new();
-    let cap_note = cap_note(f.cap);
-    let timing = |label: &'static str, shown: Option<(String, String, Cue)>, numeric_dash: &str| match shown {
-        Some((v, n, c)) => row(label, v, n, c, true),
-        None => row(label, numeric_dash.to_string(), String::new(), Cue::Neutral, true),
-    };
+/// A frame time: one decimal under 100 ms, whole from where it would read 100.0
+pub fn ms_text(ms: f32) -> String {
+    if ms >= 99.95 { format!("{ms:.0} MS") } else { format!("{ms:.1} MS") }
+}
+
+/// The rows a mode shows
+pub fn lines(mode: Mode, f: &Facts) -> Vec<Line> {
+    let row = |label: &'static str, value: String| Line { label, rate: None, value, cue: Cue::Neutral };
     let live = if f.steady { None } else { f.sample };
-    let waiting = |unit: &str| if f.steady { format!("-- {unit}") } else { "Measuring...".to_string() };
-    out.push(timing("Frame rate", live.map(|s| (format!("{:.0} fps", s.fps), cap_note.clone(), Cue::Neutral)), &waiting("fps")));
-    // A rate the player capped below 60 reads amber for its frame time; the note says why
-    let capped_low = f.cap.is_some_and(|c| c < 60.0);
-    let timed = |ms: f32| {
-        let c = cue(ms);
-        let mut note = cue_words(c).to_string();
-        if c != Cue::Good && capped_low {
-            note = format!("{note} (your cap is {})", number(f.cap.unwrap_or(0.0)));
+    let fps = live.map_or("--".to_string(), |s| format!("{:.0}", s.fps));
+    // A frame time that is judged: its value and, when it is slow, its colour and mark
+    let judged = |label: &'static str, ms: Option<f32>| Line { label, rate: None, value: ms.map_or("-- MS".to_string(), ms_text), cue: ms.map_or(Cue::Neutral, cue) };
+    let average = judged("AVERAGE", live.map(|s| s.avg_ms));
+    let slowest = judged("SLOWEST", live.map(|s| s.held_ms));
+    match mode {
+        Mode::Off => Vec::new(),
+        Mode::Fps => vec![row("", fps)],
+        Mode::Compact => vec![Line { label: "FPS", rate: Some(fps), ..average }, slowest],
+        Mode::Full => {
+            let mut out = vec![row("FPS", fps)];
+            out.extend(f.cap.map(|c| row("FPS LIMIT", number(c))));
+            out.extend([average, slowest, row("SCENE DRAW", live.map_or("-- MS".to_string(), |s| ms_text(s.draw_ms)))]);
+            out.push(row("PLANNING FLOOR", f.floor.map_or("NONE".to_string(), |i| i.to_string())));
+            if let Some((state, players)) = f.online {
+                out.extend([row("ONLINE", state.to_string()), row("PLAYERS", players.to_string())]);
+            }
+            if let Some(r) = &f.rooms {
+                let here = if r.current.is_empty() { "NONE".to_string() } else { r.current.join(" ").to_uppercase() };
+                out.extend([row("ROOM", here), row("ROOMS DRAWN", r.drawn.map_or("ALL".to_string(), |n| n.to_string()))]);
+            }
+            out.extend(f.clock.as_ref().map(|(label, clock)| row(label, clock.clone())));
+            out
         }
-        (format!("{ms:.1} ms"), note, c)
-    };
-    out.push(timing("Frame time", live.map(|s| timed(s.avg_ms)), &waiting("ms")));
-    out.push(timing("Slowest frame", live.map(|s| timed(s.slowest_ms)), &waiting("ms")));
-    out.push(timing("Scene draw", live.map(|s| (format!("{:.1} ms", s.draw_ms), String::new(), Cue::Neutral)), &waiting("ms")));
-    out.push(row("Planning floor", f.floor.map_or("Unavailable".to_string(), |i| i.to_string()), String::new(), Cue::Neutral, f.floor.is_some()));
-    if let Some(o) = &f.online {
-        out.push(row("Online", o.clone(), String::new(), Cue::Neutral, false));
     }
-    if let Some(r) = &f.rooms {
-        out.push(row("Rooms", r.clone(), String::new(), Cue::Neutral, false));
-    }
-    if let Some((label, c)) = &f.clock {
-        out.push(row(label, c.clone(), String::new(), Cue::Neutral, false));
-    }
-    out
 }
 
 /// `m:ss` for a whole number of seconds
@@ -187,18 +220,9 @@ pub fn clock_text(secs: f32) -> String {
     format!("{}:{:02}", whole / 60, whole % 60)
 }
 
-/// The online row's words
-pub fn online_text(state: &str, active: usize) -> String {
-    format!("{state} / {active} active player{}", if active == 1 { "" } else { "s" })
-}
-
-/// The rooms row's words: the room the man is in, and how many are drawn (None: filtering is off)
-pub fn rooms_text(current: &[&str], drawn: Option<usize>) -> String {
-    let here = if current.is_empty() { "no room".to_string() } else { format!("room {}", current.join(" ")) };
-    match drawn {
-        Some(n) => format!("In {here} / {n} drawn"),
-        None => format!("Room filtering off / in {here}"),
-    }
+/// The clock's text: the seconds done, and of how many in a replay
+pub fn replay_text(done: f32, all: Option<f32>) -> String {
+    all.map_or_else(|| clock_text(done), |all| format!("{}/{}", clock_text(done), clock_text(all)))
 }
 
 /// The text cut to `room` units with `..` at its end
@@ -216,45 +240,62 @@ pub fn cut_to(text: &str, room: f32, width: &dyn Fn(&str) -> f32) -> String {
     String::new()
 }
 
-/// Each character's offset from the left in a value set in fixed-width digits, and the whole
-/// width: every digit takes the width of the widest, a zero
+/// Each character's offset from the left in a value set in fixed-width digits, and the whole width
+/// Every digit takes the width of the widest one (in some of the fonts a 9 is a pixel wider than a zero), and the
+/// font's own gap stands between two characters, so that fixed digits are spaced as text drawn whole
 pub fn slots(text: &str, width: &dyn Fn(&str) -> f32) -> (Vec<(char, f32)>, f32) {
-    let digit = width("0");
+    let gap = (width("00") - 2.0 * width("0")).max(0.0);
+    let digit = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"].iter().map(|d| width(d)).fold(0.0, f32::max);
     let (mut at, mut x) = (Vec::new(), 0.0);
     for c in text.chars() {
         at.push((c, x));
         x += if c.is_ascii_digit() { digit } else { width(&c.to_string()) };
+        x += gap;
     }
-    (at, x)
+    let total = if at.is_empty() { 0.0 } else { x - gap };
+    (at, total)
 }
 
-/// Where the panel's columns stand, in units from its left edge
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Geometry {
-    /// Where the values start (the words rows are set from here)
-    pub value_x: f32,
-    /// The right edge of the numeric values
-    pub num_edge: f32,
-    /// Where the notes start; None when they do not fit the room and are left off
-    pub note_x: Option<f32>,
-    pub width: f32,
+/// A text to draw: its left edge, its row and its cue's colour
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub text: String,
+    pub x: f32,
+    pub row: usize,
+    pub cue: Cue,
 }
 
-/// The panel's columns: the labels' column, the values (numbers in fixed-width digits, `num` their
-/// width, words in `text`), then the notes when the whole fits in `room`
-pub fn geometry(rows: &[Row], label: &dyn Fn(&str) -> f32, num: &dyn Fn(&str) -> f32, text: &dyn Fn(&str) -> f32, gap: f32, room: f32) -> Geometry {
-    let widest = |f: &dyn Fn(&Row) -> f32| rows.iter().map(f).fold(0.0, f32::max);
-    let value_x = widest(&|r| label(r.label)) + gap;
-    let numbers = widest(&|r| if r.numeric { slots(&r.value, num).1 } else { 0.0 });
-    let num_edge = value_x + numbers;
-    let words = widest(&|r| if r.numeric { 0.0 } else { value_x + text(&r.value) });
-    let notes = widest(&|r| text(&r.note));
-    let with_notes = num_edge + gap + notes;
-    if notes > 0.0 && with_notes.max(words) <= room {
-        Geometry { value_x, num_edge, note_x: Some(num_edge + gap), width: with_notes.max(words) }
-    } else {
-        Geometry { value_x, num_edge, note_x: None, width: num_edge.max(words).min(room.max(num_edge)) }
+/// The texts of `lines` between the edges `left` and `right`
+/// Labels stand at `left`, a rate `rate_gap` after its label, values in fixed digits against `right`, and a slow
+/// frame's mark ends `mark_gap` left of the widest time's place, whatever the value is
+pub fn pieces(lines: &[Line], left: f32, right: f32, rate_gap: f32, mark_gap: f32, width: &dyn Fn(&str) -> f32) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let fixed = |t: &str| slots(t, width).1;
+    let mark_end = right - fixed("00.0 MS") - mark_gap;
+    for (row, line) in lines.iter().enumerate() {
+        let mut put = |text: String, x: f32, cue: Cue| {
+            if !text.is_empty() && text != " " {
+                out.push(Piece { text, x, row, cue });
+            }
+        };
+        let after_label = if line.label.is_empty() { left } else { left + width(line.label) + rate_gap };
+        put(line.label.to_string(), left, Cue::Neutral);
+        if let Some(rate) = &line.rate {
+            for (c, dx) in slots(rate, width).0 {
+                put(c.to_string(), after_label + dx, Cue::Neutral);
+            }
+        }
+        let value = cut_to(&line.value, right - after_label, &fixed);
+        let (at, total) = slots(&value, width);
+        for (c, dx) in at {
+            put(c.to_string(), right - total + dx, line.cue);
+        }
+        let mark = mark(line.cue);
+        if !mark.is_empty() {
+            put(mark.to_string(), mark_end - width(mark), line.cue);
+        }
     }
+    out
 }
 
 /// The F2 dump's first two lines
@@ -339,98 +380,171 @@ mod tests {
     }
 
     #[test]
-    fn the_colour_classes_change_at_16_7_and_33_3_ms_on_the_displayed_value() {
-        assert_eq!(cue(16.0), Cue::Good);
-        assert_eq!(cue(16.7), Cue::Good);
-        assert_eq!(cue(16.74), Cue::Good, "shows as 16.7");
-        assert_eq!(cue(16.76), Cue::Slow, "shows as 16.8");
-        assert_eq!(cue(33.3), Cue::Slow);
-        assert_eq!(cue(33.34), Cue::Slow);
-        assert_eq!(cue(33.36), Cue::Bad);
-        assert_eq!(cue(120.0), Cue::Bad);
-        assert_eq!(cue_words(Cue::Good), "60 fps or better");
-        assert_eq!(cue_words(Cue::Slow), "Below 60 fps");
-        assert_eq!(cue_words(Cue::Bad), "Below 30 fps");
+    fn the_slowest_frame_is_held_for_six_windows_and_the_windows_own_stays_as_it_was() {
+        let mut w = Window::new();
+        w.set_shown(true);
+        let quiet = |w: &mut Window| w.push(0.5, 1.0);
+        for _ in 0..40 {
+            w.push(0.0126, 1.0);
+        }
+        // one window with a 120 ms frame in it
+        w.push(0.120, 1.0);
+        for _ in 0..40 {
+            w.push(0.0126, 1.0);
+        }
+        // that window and five more hold it
+        for k in 0..5 {
+            for _ in 0..40 {
+                w.push(0.0126, 1.0);
+            }
+            let s = w.sample().expect("sample");
+            assert!((s.held_ms - 120.0).abs() < 0.01, "window {k}: {}", s.held_ms);
+            assert!((s.slowest_ms - 12.6).abs() < 0.01, "the window's own: {}", s.slowest_ms);
+        }
+        for _ in 0..40 {
+            w.push(0.0126, 1.0);
+        }
+        assert!((w.sample().expect("sample").held_ms - 12.6).abs() < 0.01, "let go after six");
+        // Switched off and on: the held frame is gone
+        quiet(&mut w);
+        w.set_shown(false);
+        w.set_shown(true);
+        for _ in 0..40 {
+            w.push(0.0126, 1.0);
+        }
+        assert!((w.sample().expect("sample").held_ms - 12.6).abs() < 0.01);
+    }
+
+    fn sample(fps: f32, avg: f32, held: f32, draw: f32) -> Option<Sample> {
+        Some(Sample { fps, avg_ms: avg, slowest_ms: 1.0, held_ms: held, draw_ms: draw })
+    }
+
+    fn text(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| format!("{}|{}|{}", l.label, l.rate.as_deref().unwrap_or(""), l.value)).collect()
     }
 
     #[test]
-    fn the_cap_note_names_the_cap_and_is_empty_without_one() {
-        assert_eq!(cap_note(None), "");
-        assert_eq!(cap_note(Some(144.0)), "(cap 144)");
-        assert_eq!(cap_note(Some(30.0)), "(cap 30)");
-        assert_eq!(cap_note(Some(59.9)), "(cap 59.9)");
-    }
-
-    fn sample(fps: f32, avg: f32, slow: f32, draw: f32) -> Option<Sample> {
-        Some(Sample { fps, avg_ms: avg, slowest_ms: slow, draw_ms: draw })
-    }
-
-    fn text(r: &[Row]) -> Vec<String> {
-        r.iter().map(|r| format!("{}|{}|{}|{:?}", r.label, r.value, r.note, r.cue)).collect()
+    fn a_mode_is_read_from_its_name_and_off_shows_nothing() {
+        let f = Facts { sample: sample(120.0, 8.3, 8.6, 8.1), ..Facts::default() };
+        assert_eq!(MODE_NAMES.map(Mode::from_name), [Mode::Off, Mode::Fps, Mode::Compact, Mode::Full]);
+        assert!(lines(Mode::Off, &f).is_empty());
     }
 
     #[test]
-    fn the_timing_rows_read_in_plain_words_with_whole_rates_and_one_decimal_times() {
-        let f = Facts { sample: sample(58.1, 17.2, 41.04, 9.43), floor: Some(2), ..Facts::default() };
-        assert_eq!(text(&rows(&f)), vec![
-            "Frame rate|58 fps||Neutral",
-            "Frame time|17.2 ms|Below 60 fps|Slow",
-            "Slowest frame|41.0 ms|Below 30 fps|Bad",
-            "Scene draw|9.4 ms||Neutral",
-            "Planning floor|2||Neutral",
-        ]);
+    fn fps_is_the_number_alone_and_compact_is_two_rows() {
+        let f = Facts { sample: sample(119.6, 8.3, 8.6, 8.1), cap: Some(144.0), floor: Some(0), ..Facts::default() };
+        assert_eq!(text(&lines(Mode::Fps, &f)), ["||120"]);
+        assert_eq!(text(&lines(Mode::Compact, &f)), ["FPS|120|8.3 MS", "SLOWEST||8.6 MS"]);
     }
 
     #[test]
-    fn a_rate_held_at_a_cap_shows_the_cap_and_a_30_fps_cap_explains_its_amber() {
-        let f = Facts { sample: sample(143.6, 6.9, 7.4, 2.0), cap: Some(144.0), floor: Some(0), ..Facts::default() };
-        let r = rows(&f);
-        assert_eq!(r[0].value, "144 fps");
-        assert_eq!(r[0].note, "(cap 144)");
-        assert_eq!(r[0].cue, Cue::Neutral, "a rate at its cap is never a problem");
-        assert_eq!(r[1].cue, Cue::Good);
-        let f = Facts { sample: sample(30.0, 33.3, 34.0, 2.0), cap: Some(30.0), floor: Some(0), ..Facts::default() };
-        let r = rows(&f);
-        assert_eq!(r[0].note, "(cap 30)");
-        assert_eq!(r[1].cue, Cue::Slow);
-        assert_eq!(r[1].note, "Below 60 fps (your cap is 30)");
+    fn full_is_every_row_label_and_value_with_the_optional_ones_after_the_floor() {
+        let plain = Facts { sample: sample(120.0, 8.3, 8.6, 8.1), floor: Some(0), ..Facts::default() };
+        let base = ["FPS||120", "AVERAGE||8.3 MS", "SLOWEST||8.6 MS", "SCENE DRAW||8.1 MS", "PLANNING FLOOR||0"];
+        assert_eq!(text(&lines(Mode::Full, &plain)), base);
+        let limit = Facts { cap: Some(59.9), ..plain.clone() };
+        assert_eq!(text(&lines(Mode::Full, &limit))[..3], ["FPS||120", "FPS LIMIT||59.9", "AVERAGE||8.3 MS"]);
+        assert_eq!(text(&lines(Mode::Full, &Facts { cap: Some(144.0), ..plain.clone() }))[1], "FPS LIMIT||144");
+        let online = Facts { online: Some(("CONNECTED", 8)), ..plain.clone() };
+        assert_eq!(text(&lines(Mode::Full, &online))[5..], ["ONLINE||CONNECTED", "PLAYERS||8"]);
+        let room = |current: &[&str], drawn| Facts { rooms: Some(Rooms { current: current.iter().map(|s| s.to_string()).collect(), drawn }), ..plain.clone() };
+        assert_eq!(text(&lines(Mode::Full, &room(&["12"], Some(7))))[5..], ["ROOM||12", "ROOMS DRAWN||7"]);
+        assert_eq!(text(&lines(Mode::Full, &room(&["12", "14"], None)))[5..], ["ROOM||12 14", "ROOMS DRAWN||ALL"]);
+        assert_eq!(text(&lines(Mode::Full, &room(&[], Some(3))))[5..], ["ROOM||NONE", "ROOMS DRAWN||3"]);
+        let replay = Facts { clock: Some(("REPLAY", replay_text(18.4, Some(65.0)))), ..plain.clone() };
+        assert_eq!(text(&lines(Mode::Full, &replay))[5..], ["REPLAY||0:18/1:05"]);
+        assert_eq!(replay_text(18.4, None), "0:18");
+        let all = Facts { cap: Some(144.0), floor: None, online: Some(("LOST", 2)), rooms: room(&["3"], Some(2)).rooms, clock: Some(("RECORDING", "0:18".into())), ..plain.clone() };
+        let labels: Vec<&str> = lines(Mode::Full, &all).iter().map(|l| l.label).collect();
+        assert_eq!(labels, ["FPS", "FPS LIMIT", "AVERAGE", "SLOWEST", "SCENE DRAW", "PLANNING FLOOR", "ONLINE", "PLAYERS", "ROOM", "ROOMS DRAWN", "RECORDING"]);
+        assert_eq!(lines(Mode::Full, &all)[5].value, "NONE");
     }
 
     #[test]
-    fn before_a_window_the_timing_rows_say_measuring_and_a_steady_picture_shows_dashes() {
-        let f = Facts { floor: None, ..Facts::default() };
-        assert_eq!(text(&rows(&f)), vec![
-            "Frame rate|Measuring...||Neutral",
-            "Frame time|Measuring...||Neutral",
-            "Slowest frame|Measuring...||Neutral",
-            "Scene draw|Measuring...||Neutral",
-            "Planning floor|Unavailable||Neutral",
-        ]);
-        let f = Facts { sample: sample(58.0, 99.0, 99.0, 9.0), steady: true, floor: Some(1), ..Facts::default() };
-        assert_eq!(text(&rows(&f)), vec![
-            "Frame rate|-- fps||Neutral",
-            "Frame time|-- ms||Neutral",
-            "Slowest frame|-- ms||Neutral",
-            "Scene draw|-- ms||Neutral",
-            "Planning floor|1||Neutral",
-        ]);
+    fn before_a_window_and_in_a_steady_picture_the_numbers_are_dashes_with_no_mark() {
+        for f in [Facts::default(), Facts { sample: sample(10.0, 100.0, 100.0, 9.0), steady: true, ..Facts::default() }] {
+            assert_eq!(text(&lines(Mode::Compact, &f)), ["FPS|--|-- MS", "SLOWEST||-- MS"]);
+            assert_eq!(text(&lines(Mode::Full, &f))[..4], ["FPS||--", "AVERAGE||-- MS", "SLOWEST||-- MS", "SCENE DRAW||-- MS"]);
+            assert!(lines(Mode::Full, &f).iter().all(|l| l.cue == Cue::Neutral));
+        }
     }
 
     #[test]
-    fn the_optional_rows_come_after_the_floor_in_the_order_online_rooms_clock() {
-        let f = Facts { floor: Some(0), online: Some(online_text("Connected", 8)), rooms: Some(rooms_text(&["12"], Some(7))), clock: Some(("Replay", format!("{} / {}", clock_text(18.4), clock_text(65.0)))), ..Facts::default() };
-        let r = rows(&f);
-        let labels: Vec<&str> = r.iter().map(|r| r.label).collect();
-        assert_eq!(labels, ["Frame rate", "Frame time", "Slowest frame", "Scene draw", "Planning floor", "Online", "Rooms", "Replay"]);
-        assert_eq!(r[5].value, "Connected / 8 active players");
-        assert_eq!(r[6].value, "In room 12 / 7 drawn");
-        assert_eq!(r[7].value, "0:18 / 1:05");
-        assert!(!r[5].numeric && !r[6].numeric && !r[7].numeric && r[0].numeric);
-        assert_eq!(online_text("Connecting", 1), "Connecting / 1 active player");
-        assert_eq!(rooms_text(&["12"], None), "Room filtering off / in room 12");
-        assert_eq!(rooms_text(&[], Some(3)), "In no room / 3 drawn");
-        assert_eq!(clock_text(0.0), "0:00");
-        assert_eq!(clock_text(3725.0), "62:05");
+    fn times_have_one_decimal_under_100_ms_and_none_from_there() {
+        assert_eq!(ms_text(8.3), "8.3 MS");
+        assert_eq!(ms_text(99.94), "99.9 MS");
+        assert_eq!(ms_text(99.96), "100 MS");
+        assert_eq!(ms_text(120.2), "120 MS");
+    }
+
+    #[test]
+    fn slow_frames_are_marked_at_16_8_and_33_4_ms_and_only_average_and_slowest_are() {
+        for (ms, cue_is, mark_is) in [(16.7, Cue::Good, ""), (16.8, Cue::Slow, "!"), (33.3, Cue::Slow, "!"), (33.4, Cue::Bad, "!!")] {
+            assert_eq!((cue(ms), mark(cue(ms))), (cue_is, mark_is), "{ms}");
+            let f = Facts { sample: sample(30.0, ms, ms, ms), cap: Some(30.0), floor: Some(0), ..Facts::default() };
+            let marked: Vec<(&str, Cue)> = lines(Mode::Full, &f).iter().filter(|l| l.cue != Cue::Neutral).map(|l| (l.label, l.cue)).collect();
+            assert_eq!(marked, [("AVERAGE", cue_is), ("SLOWEST", cue_is)]);
+            let compact: Vec<Cue> = lines(Mode::Compact, &f).iter().map(|l| l.cue).collect();
+            assert_eq!(compact, [cue_is, cue_is]);
+            assert!(lines(Mode::Fps, &f).iter().all(|l| l.cue == Cue::Neutral), "none in FPS mode");
+        }
+        assert_eq!(mark(Cue::Neutral), "");
+    }
+
+    /// A font as the game's are: each glyph its own width, one pixel between two
+    fn font(t: &str) -> f32 {
+        let n = t.chars().count() as f32;
+        t.chars().map(|c| match c { '1' => 3.0, '.' | '!' => 2.0, _ => 6.0 }).sum::<f32>() + (n - 1.0).max(0.0)
+    }
+
+    #[test]
+    fn a_value_in_fixed_digits_is_as_wide_as_the_same_text_drawn_whole() {
+        assert_eq!(slots("00.0 MS", &font).1, font("00.0 MS"));
+        assert_eq!(slots("11.1 MS", &font).1, font("00.0 MS"), "every digit the widest one's width");
+        let wide_nine = |t: &str| font(t) + t.matches('9').count() as f32;
+        assert_eq!(slots("00", &wide_nine).1, slots("99", &wide_nine).1);
+        assert_eq!(slots("00", &wide_nine).1, wide_nine("99"), "room for the widest");
+        assert_eq!(slots("8.3", &font).0[1], ('.', font("0") + 1.0), "the font's gap is between them");
+        assert_eq!(slots("", &font).1, 0.0);
+    }
+
+    #[test]
+    fn the_right_edge_and_the_marks_place_do_not_move_with_the_value() {
+        let (left, right) = (10.0, 200.0);
+        let mut marks = Vec::new();
+        for ms in [1.1, 8.3, 41.0, 120.0] {
+            let f = Facts { sample: sample(9.0, ms, ms, ms), ..Facts::default() };
+            let p = pieces(&lines(Mode::Compact, &f), left, right, 6.0, 4.0, &font);
+            let row: Vec<&Piece> = p.iter().filter(|p| p.row == 1).collect();
+            assert_eq!(row[0], &Piece { text: "SLOWEST".into(), x: left, row: 1, cue: Cue::Neutral });
+            let last = row.iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+            assert_eq!((last.text.as_str(), last.x + font("S")), ("S", right), "{ms}");
+            marks.extend(row.iter().filter(|p| p.text.starts_with('!')).map(|p| p.x + font(&p.text)));
+        }
+        let edge = right - font("00.0 MS") - 4.0;
+        assert_eq!(marks, [edge, edge], "41.0 and 120");
+    }
+
+    #[test]
+    fn the_rate_follows_its_label_so_nothing_moves_from_99_to_100() {
+        let at = |fps: f32| {
+            let f = Facts { sample: sample(fps, 8.0, 8.0, 8.0), ..Facts::default() };
+            pieces(&lines(Mode::Compact, &f), 10.0, 200.0, 6.0, 4.0, &font).into_iter().filter(|p| p.row == 0 && p.x < 100.0).map(|p| (p.text, p.x)).collect::<Vec<_>>()
+        };
+        assert_eq!(at(99.0)[0], at(100.0)[0]);
+        assert_eq!(at(99.0)[1].1, at(100.0)[1].1, "the first digit starts where it did");
+        assert_eq!(at(100.0)[0], ("FPS".to_string(), 10.0));
+        assert_eq!(at(100.0)[1], ("1".to_string(), 10.0 + font("FPS") + 6.0));
+        assert_eq!(at(100.0)[2].1, 10.0 + font("FPS") + 6.0 + font("0") + 1.0);
+    }
+
+    #[test]
+    fn a_word_value_too_wide_is_cut() {
+        let f = Facts { clock: Some(("REPLAY", "12:34/56:78".into())), ..Facts::default() };
+        let p = pieces(&lines(Mode::Full, &f), 0.0, 90.0, 6.0, 4.0, &font);
+        let value: String = p.iter().filter(|p| p.row == 5 && p.x > 0.0).map(|p| p.text.as_str()).collect();
+        assert!(value.ends_with("..") && value.len() < 11, "{value}");
+        assert!(p.iter().filter(|p| p.row == 5 && p.text != "REPLAY").all(|p| p.x >= font("REPLAY") + 6.0));
     }
 
     #[test]
@@ -442,22 +556,6 @@ mod tests {
         let (_, a) = slots("111", &w);
         let (_, b) = slots("000", &w);
         assert_eq!(a, b, "same digits count, same width");
-    }
-
-    #[test]
-    fn the_columns_line_up_and_the_notes_are_left_off_when_they_do_not_fit() {
-        let w = |t: &str| t.chars().count() as f32;
-        let f = Facts { sample: sample(58.0, 17.2, 41.0, 9.4), floor: Some(2), online: Some(online_text("Connected", 8)), ..Facts::default() };
-        let r = rows(&f);
-        let g = geometry(&r, &w, &w, &w, 2.0, 100.0);
-        // "Planning floor" is the longest label (14), "Scene draw" etc. shorter
-        assert_eq!(g.value_x, 16.0);
-        assert_eq!(g.num_edge, 16.0 + 7.0, "\"41.0 ms\" and \"17.2 ms\" are the widest numbers: 7");
-        assert_eq!(g.note_x, Some(g.num_edge + 2.0));
-        assert!(g.width >= 16.0 + w("Connected / 8 active players"), "the words row fits: {}", g.width);
-        let tight = geometry(&r, &w, &w, &w, 2.0, 30.0);
-        assert_eq!(tight.note_x, None);
-        assert!(tight.width <= 30.0 || tight.width <= tight.num_edge);
     }
 
     #[test]

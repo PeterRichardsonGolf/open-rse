@@ -3,14 +3,18 @@
 //! (see `idle`); it holds no gun, so it plays no carry pose over a walk, whose own arms go with
 //! its legs.
 
-use crate::mission::Stance;
+use crate::mission::{Difficulty, Stance};
 use crate::sim::characters::Gait;
+use crate::sim::original_ai::CoverId;
+use crate::sim::rules::Care;
+use crate::sim::terrorist::CoverRun;
 
-/// Every motion the hostage's walk, its arms and its getting up play, to load
-pub const MOTIONS: [&str; 12] = [
+/// Every motion the hostage's walk, its arms, its getting up and its startles play, to load
+pub const MOTIONS: [&str; 24] = [
     "rmu_wk3", "rmu_wk2", "rmu_wk1", "rmu_wrn", "rmu_wwk2", "rmu_wwk1",
-    "rmr_up", "rmr_cr", "rmr_s1",
+    "rmr_up", "rmr_cr", "rmr_s1", "rmr_st", "hmr_up",
     "hmt_knup", "cr_up", "tmt_snup",
+    "hrk_3", "hrk_4", "hrk_5", "hrc_3", "hrc_4", "hrc_5", "hru_2", "hru_1", "hru_4", "rr_6",
 ];
 
 /// The motion a standing hostage's legs play walking at `gait`: the terrorists' column, the
@@ -68,6 +72,112 @@ impl LineGuard {
     pub fn tick(&mut self, dt: f32) {
         self.countdown = (self.countdown - dt).max(0.0);
     }
+}
+
+/// A hostage's panic: when it began (a near miss a while into it starts it over) and the run to cover it is on
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panic {
+    pub since: f32,
+    pub run: Option<CoverRun>,
+}
+
+/// What a hostage's fright at shots keeps of it (`Sim::hostage_fright`)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fright {
+    pub fear: f32,
+    /// Its health and wounds at the last look
+    pub seen: Option<(f32, u8)>,
+    /// Whether it has seen a man go down, and whether its one fear check has run
+    pub seen_a_fall: bool,
+    pub checked: bool,
+    pub panic: Option<Panic>,
+    /// Seconds since its first panic began, counted from then on whatever it does
+    pub panicked: Option<f32>,
+    /// Stopped by a startle until then
+    pub startled_until: f32,
+    /// The guard its scream and panic lines wait for
+    pub guard: LineGuard,
+    /// The last three cover points its runs took, the newest first
+    pub cover_history: [Option<CoverId>; 3],
+}
+
+/// Fear level from which the one fear check panics a hostage; below it, it screams and startles
+pub const PANIC_LEVEL: i32 = 25;
+/// The chance a near miss panics a hostage
+pub const NEAR_MISS_PANICS: f32 = 0.75;
+/// Seconds into a panic after which terrorists may fire on the hostage
+pub const FAIR_GAME_AFTER: f32 = 2.0;
+
+/// A hostage's fear, `dt` on: a hit this tick (its wounds now) by 5 to 20 a wound; each man it sees gone down this tick
+/// (`downs`), by 5 to 70 the first it ever saw and 5 to 30 after, a captive by 5 to 40 and 2 to 20; and it wears off by
+/// 0.5 to 1.5 a second, a captive's by 1 to 5, never below nothing. `u` draws from 0 to 1.
+pub fn frighten(fear: &mut f32, hit_wounds: Option<u8>, downs: u32, seen_a_fall: &mut bool, captive: bool, dt: f32, u: &mut impl FnMut() -> f32) {
+    let mut between = |lo: f32, hi: f32| lo + (hi - lo) * u();
+    if let Some(wounds) = hit_wounds {
+        *fear += between(5.0, 20.0) * f32::from(wounds);
+    }
+    for _ in 0..downs {
+        let (lo, hi) = match (*seen_a_fall, captive) {
+            (false, false) => (5.0, 70.0),
+            (false, true) => (5.0, 40.0),
+            (true, false) => (5.0, 30.0),
+            (true, true) => (2.0, 20.0),
+        };
+        *fear += between(lo, hi);
+        *seen_a_fall = true;
+    }
+    let (lo, hi) = if captive { (1.0, 5.0) } else { (0.5, 1.5) };
+    *fear = (*fear - dt * between(lo, hi)).max(0.0);
+}
+
+/// A hostage's Self-control or Stamina as the difficulty leaves it: a fifth of the way to 100 more on Easy, four fifths
+/// of it on Hard, held to 0 to 100
+pub fn skill(value: i32, difficulty: Difficulty) -> i32 {
+    match difficulty {
+        Difficulty::Easy => value + (100 - value) * 2 / 10,
+        Difficulty::Medium => value,
+        Difficulty::Hard => value * 8 / 10,
+    }
+    .clamp(0, 100)
+}
+
+/// The motion a hostage startles with: by sixths standing, by thirds kneeling, one in any other posture
+pub fn startle_motion(stance: Option<Stance>, u: f32) -> &'static str {
+    match stance {
+        Some(Stance::Kneel) => ["hrk_3", "hrk_4", "hrk_5"][usize::from(u >= 0.33) + usize::from(u >= 0.66)],
+        None | Some(Stance::Stand) => {
+            let sixth = [0.166, 0.333, 0.499, 0.666, 0.833].iter().filter(|&&t| u >= t).count();
+            ["hrc_3", "hrc_4", "hrc_5", "hru_2", "hru_1", "hru_4"][sixth]
+        }
+        _ => "rr_6",
+    }
+}
+
+/// The cues (of `original_ai::HOSTAGE_CUES`) of its scream and startle lines, by a coin, and of its panic lines
+pub fn scream_cue(coin: bool) -> usize {
+    10 + usize::from(coin)
+}
+
+pub fn startle_cue(coin: bool) -> usize {
+    8 + usize::from(coin)
+}
+
+pub fn panic_cue(u: f32) -> usize {
+    12 + usize::from(u >= 0.33) + usize::from(u >= 0.67)
+}
+
+/// Whether a hostage is a captive: one that is no terrorist threat while an operative's team has it; a threat, until it
+/// has panicked long enough (`panicked_long`), while a terrorist's team has it or its own plan holds it captive
+pub fn captive(threat: bool, held_by_plan: bool, care: Care, panicked_long: bool) -> bool {
+    if !threat {
+        return matches!(care, Care::Following(_));
+    }
+    !panicked_long
+        && match care {
+            Care::Taken(_) => true,
+            Care::Waiting | Care::Staying => held_by_plan,
+            _ => false,
+        }
 }
 
 #[cfg(test)]

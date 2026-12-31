@@ -55,6 +55,27 @@ pub enum Outcome {
     Draw,
     /// A side had no one when the round began, so it did not count
     CalledOff,
+    /// A split-screen hunt with no terrorist left (par+: splitscreen)
+    HuntWon,
+    /// A split-screen hunt with every man of the players' side down (par+: splitscreen)
+    HuntLost,
+}
+
+/// Why a split-screen hunt stands still, and whose place it is about (par+: splitscreen)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    /// He has his menu open: he alone ends it
+    Menu(u8),
+    /// His controller is gone: it goes on when he has one again
+    PadLost(u8),
+}
+
+impl Pause {
+    pub fn place(self) -> u8 {
+        match self {
+            Pause::Menu(p) | Pause::PadLost(p) => p,
+        }
+    }
 }
 
 /// The rounds as a snapshot tells them
@@ -68,6 +89,7 @@ pub struct RoundState {
     /// Rounds each side has won
     pub wins: [u16; 2],
     pub last: Option<Outcome>,
+    pub paused: Option<Pause>,
 }
 
 /// One side, or one player with no side

@@ -37,11 +37,14 @@ pub const AFTER_LOSS: f32 = 6.0;
 /// in its scene, and its lines read the words it would have left with).
 pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args, overlay: &mut Overlay, audio: &mut Audio, c: &mut Controls, world: &World) {
     quick.from_campaign = campaign_start(args.from_shell.as_deref());
+    quick.course = args.course();
     // The man the player drives now, unless he is watching
     if !world.squad.is_some_and(|q| q.observing()) && !quick.played.contains(&world.me) {
         quick.played.push(world.me);
     }
     let alone = c.session.net.is_none() && c.session.playback.is_none();
+    // In a split screen's window it opens too, and the server stands still for everyone
+    let couch = crate::split::window().is_some() && c.session.net.as_ref().is_some_and(|(client, _)| client.round.phase == rogue_reborn::net::round::Phase::Open);
     // A new mission played alone waits behind the original's start prompt, the game standing still,
     // while the setting is on: the game's first frame (a restart's too), or in a test run the
     // scene's start. Not in a replay: whether the original shows it there is not known
@@ -49,6 +52,16 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
     if starts && alone && c.toggles.start_prompt && !quick.is_open() && quick.open_start_prompt() {
         c.toggles.menu_open = true;
         hand_off(overlay, c);
+    }
+    // A hunt that ends under the open menu closes it, so that its results are answered by a press made for them
+    if crate::split::window().is_some() && !couch && quick.is_open() {
+        quick.close();
+        c.toggles.menu_open = false;
+        hand_off(overlay, c);
+    }
+    // The pad's pointer first: a button that hides it then acts on the ring
+    for ev in overlay.pad.take_pointer() {
+        quick.pointer(ev);
     }
     for (input, down) in std::mem::take(&mut c.pressed.menu_keys) {
         if quick.is_open() {
@@ -59,12 +72,16 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
             continue;
         }
         // In a server's game and in a replay Esc quits as before; the pad's Menu does nothing there
-        if alone && quick.open(crate::shell_run::cvars_of(c.console, c.toggles)) {
+        if (alone || couch) && quick.open(crate::shell_run::cvars_of(c.console, c.toggles)) {
             c.toggles.menu_open = true;
             hand_off(overlay, c);
         } else if input == Input::Escape {
             c.window.set_should_close(true);
         }
+    }
+    // The `status` command: STATUS DISPLAY over the game, which CONTINUE goes back to
+    if std::mem::take(&mut c.pressed.status) && !quick.is_open() {
+        open_results(quick, Outcome::Failure, true, overlay, c, world, args, false);
     }
     // God mode at any time in the mission is a cheat: its win wins no medal
     quick.cheated |= world.sim.god || world.sim.cheats.cheated;
@@ -75,6 +92,11 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
         let ran_out = replaying && c.session.playback.as_ref().is_some_and(|p| p.finished());
         let status = world.sim.mission_status().map(|s| s.outcome);
         let end = if replaying { replay_end(status, ran_out) } else { replay_debrief(status, false) };
+        // The wait runs from the end itself, also where unlimited practice lets the mission go on past it
+        if end.is_some() {
+            quick.ended_at.get_or_insert(world.sim.time);
+        }
+        let end = practice_end(end, world.sim.play_on && !replaying, world.sim.men_standing() as u32);
         if let Some(o) = end {
             let since = *quick.ended_at.get_or_insert(world.sim.time);
             let wait = if ran_out { 0.0 } else if o == Outcome::Success { AFTER_WIN } else { AFTER_LOSS };
@@ -93,6 +115,12 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
     let mut preset = false;
     for e in quick.frame([ww, wh], [fw, fh], overlay.menu_pointer.take(), 1.0 / 60.0) {
         match e {
+            // In a split screen leaving is for everyone, and so is another go; the results come at the hunt's end
+            Effect::Abort | Effect::MainMenu | Effect::Quit | Effect::Retry | Effect::Status if crate::split::window().is_some() => {
+                if let (Some((client, _)), true) = (c.session.net.as_mut(), e != Effect::Status) {
+                    client.ask_once(if e == Effect::Retry { rogue_reborn::net::proto::LobbyCommand::Again } else { rogue_reborn::net::proto::LobbyCommand::EndHunt });
+                }
+            }
             // The options window's changes take at once, through the console
             Effect::Cvar(line) => {
                 // DETAIL LEVEL writes its preset's rows right after it: they are the preset's
@@ -104,7 +132,15 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
             Effect::StartMission { prompt_again } => c.run_as(&format!("start_prompt {}", prompt_again as u8), "menu"),
             Effect::Sound(name) => {
                 if let (Some(snd), Some(path)) = (audio.sound.as_mut(), quick.sound_path(&name)) {
-                    snd.play_path(&path, 1.0);
+                    snd.from("menu").play_path(&path, 1.0);
+                }
+            }
+            Effect::TestSound(left) => {
+                if let Some((row, file)) = rogue_reborn::sound::test_sound(left)
+                    && let (Some(snd), Some(path)) = (audio.sound.as_mut(), rogue_reborn::langpath::find_with(file, |f| quick.sound_path(f)))
+                {
+                    snd.levels = c.toggles.sound_levels;
+                    snd.play_test(row, &path, rogue_reborn::sound::test_level(&c.toggles.sound_levels, row));
                 }
             }
             // STATUS DISPLAY: the results so far, over the game
@@ -152,6 +188,10 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
         c.toggles.menu_open = false;
         hand_off(overlay, c);
     }
+    overlay.pad.set_menu(quick.pointer_menu());
+    if let (Some(_), Some((client, _))) = (crate::split::window(), c.session.net.as_mut()) {
+        overlay.told.tell(client, c.toggles.menu_open, overlay.pad.lost());
+    }
 }
 
 /// Whether a mission's end goes straight back to the launcher, which shows the results file on its RESULTS page (every
@@ -186,6 +226,31 @@ pub fn custom_win_key(from_shell: Option<&str>, mission: Option<&str>, types: &[
     Some(rogue_reborn::shell::rewards::key(mission.filter(|m| !m.is_empty())?, &ext))
 }
 
+/// The name this game's win goes by in the wins file: a custom mission's, started from the menus' screen
+/// (`custom_win_key`) or by the launcher (`attempt`, the word it gives each start), whose words name the mission alone:
+/// its type is then the one whose files have the ending of the mission's definition (`file`, the mission's difficulty
+/// file or its definition). None for every other game: the launcher's campaign missions start in the menus, a training
+/// course's file is of no custom type, and a replay or a server's game names no mission of its own
+pub fn win_key(args: &Args, attempt: Option<&str>, file: Option<&Path>, types: &[rogue_reborn::exe_tables::MissionType]) -> Option<String> {
+    // The launcher's PLAN goes through the menus' planning, but is the launcher's start
+    let planned = args.from_shell.as_deref().is_some_and(|s| s.starts_with(rogue_reborn::shell::LAUNCHER_PLAN));
+    if args.from_shell.is_some() && !planned {
+        return custom_win_key(args.from_shell.as_deref(), args.mission.as_deref(), types);
+    }
+    if attempt.is_none() || args.shell_return.is_some() || args.play.is_some() || args.connect.is_some() || args.host {
+        return None;
+    }
+    let mission = args.mission.as_deref().filter(|m| !m.is_empty())?;
+    Some(rogue_reborn::shell::rewards::key(mission, &type_of(file?, types)?.ext))
+}
+
+/// The custom mission type a mission's file (its difficulty file or its definition) is of
+fn type_of<'a>(file: &Path, types: &'a [rogue_reborn::exe_tables::MissionType]) -> Option<&'a rogue_reborn::exe_tables::MissionType> {
+    let definition = rogue_reborn::mission::definition(file)?;
+    let ext = definition.extension()?;
+    types.iter().find(|t| ext.eq_ignore_ascii_case(t.ext.as_str()))
+}
+
 /// Whether the state a game was started with is a campaign mission's (`Some(true)`) or a practice of one
 /// (`Some(false)`): `campaign:at:PACK:FOLDER:MISSION` or without the mission
 pub fn campaign_start(from_shell: Option<&str>) -> Option<bool> {
@@ -200,7 +265,9 @@ pub fn campaign_start(from_shell: Option<&str>) -> Option<bool> {
 /// A custom mission won: one more win at its difficulty in the wins file, whose medals the
 /// custom mission's level list shows. Whether the win was written.
 fn record_custom_win(args: &Args) -> bool {
-    let Some(key) = custom_win_key(args.from_shell.as_deref(), args.mission.as_deref(), &rogue_reborn::shell::content::mission_types()) else { return false };
+    let file = args.mission.as_deref().and_then(|n| rogue_reborn::mission::named(n, args.difficulty));
+    let attempt = rogue_reborn::results_file::attempt_from_env();
+    let Some(key) = win_key(args, attempt.as_deref(), file.as_deref(), &rogue_reborn::shell::content::mission_types()) else { return false };
     let Some(path) = rogue_reborn::shell::rewards::path() else { return false };
     match rogue_reborn::shell::rewards::record_win(&path, &key, args.difficulty) {
         Ok(()) => {
@@ -270,8 +337,8 @@ pub fn results_record(quick: &QuickMenu, d: &Debrief, c: &Controls, world: &Worl
     let mission_file = args.mission.as_deref().and_then(|n| rogue_reborn::mission::named(n, args.difficulty))
         .or_else(|| rogue_reborn::mission::find(&c.session.map_path, args.difficulty));
     let types = rogue_reborn::shell::content::mission_types();
-    // The type whose mission files have the played file's extension, else the custom mission screen's type
-    let kind = mission_file.as_deref().and_then(|p| p.extension()).and_then(|e| types.iter().find(|t| e.eq_ignore_ascii_case(t.ext.as_str())))
+    // The type whose mission files have the ending of the played mission's definition, else the custom mission screen's type
+    let kind = mission_file.as_deref().and_then(|p| type_of(p, &types))
         .or_else(|| {
             let mut parts = args.from_shell.as_deref()?.split(':');
             (parts.next()? == "custom_mission").then_some(())?;
@@ -279,7 +346,7 @@ pub fn results_record(quick: &QuickMenu, d: &Debrief, c: &Controls, world: &Worl
         })
         .map(|t| t.key.clone());
     let difficulty = format!("{:?}", args.difficulty).to_ascii_lowercase();
-    let medal = custom_win_key(args.from_shell.as_deref(), args.mission.as_deref(), &types).and_then(|key| {
+    let medal = win_key(args, rf::attempt_from_env().as_deref(), mission_file.as_deref(), &types).and_then(|key| {
         let at = [rogue_reborn::mission::Difficulty::Easy, rogue_reborn::mission::Difficulty::Medium, rogue_reborn::mission::Difficulty::Hard].iter().position(|x| *x == args.difficulty)?;
         let after = rogue_reborn::shell::rewards::Rewards::load(&rogue_reborn::shell::rewards::path()?).wins(&key)[at];
         Some(rf::Medal { difficulty: difficulty.clone(), wins_before: after - u32::from(recorded && after > 0), wins_after: after })
@@ -358,6 +425,15 @@ pub fn replay_debrief(status: Option<rogue_reborn::objectives::Outcome>, ran_out
         _ if ran_out => Some(Outcome::Aborted),
         _ => None,
     }
+}
+
+/// Whether the mission's `end` ends the game: with UNLIMITED PRACTICE it goes on, won or lost,
+/// while any of the team stands, and with none left it is lost
+pub fn practice_end(end: Option<Outcome>, practice: bool, standing: u32) -> Option<Outcome> {
+    if !practice {
+        return end;
+    }
+    end.filter(|_| standing == 0).map(|_| Outcome::Failure)
 }
 
 /// How a replay ends: only once its file is played to the end, so every checksum it holds is checked; won or lost as
@@ -528,8 +604,12 @@ pub struct QuickMenu {
     pub cheated: bool,
     /// In a test run, whether the scene was under way the frame before
     under_way: bool,
+    /// The RESOLUTION set in our options, when one is: the mode before the original's settings'
+    pub chosen_mode: Option<[u32; 2]>,
     /// The game came from a campaign mission's planning (`Some(true)`) or a practice of one (`Some(false)`)
     pub from_campaign: Option<bool>,
+    /// The mission was entered as a training course
+    pub course: bool,
     /// Where CONTINUE sends the shell after a won campaign mission: the next mission's planning, or the credits
     pub next_state: Option<String>,
     /// The slots of the men the player has driven in this mission, for the results file (`was_player`)
@@ -542,12 +622,14 @@ pub const DEFAULT_MODE: [u32; 2] = [640, 480];
 /// The shell's screens' mode, whatever the game's
 pub const SHELL_MODE: [u32; 2] = [640, 480];
 
-/// The video mode the original's settings keep (its VIDEO RESOLUTION, as "1280x720")
-pub fn video_mode(registry: &HashMap<String, rogue_reborn::winreg::RegValue>) -> [u32; 2] {
-    registry.get("VideoResolution").and_then(|v| v.as_str()).and_then(|t| {
+/// The video mode a unit of the original's windows over a game comes from: the RESOLUTION the
+/// player set in our options (`chosen`), else the one the original's settings keep (its VIDEO
+/// RESOLUTION, as "1280x720"), else the original's first-run one
+pub fn video_mode(chosen: Option<[u32; 2]>, registry: &HashMap<String, rogue_reborn::winreg::RegValue>) -> [u32; 2] {
+    chosen.or_else(|| registry.get("VideoResolution").and_then(|v| v.as_str()).and_then(|t| {
         let (w, h) = t.trim().split_once(['x', 'X'])?;
         Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
-    }).filter(|[w, h]: &[u32; 2]| *w > 0 && *h > 0).unwrap_or(DEFAULT_MODE)
+    })).filter(|[w, h]: &[u32; 2]| *w > 0 && *h > 0).unwrap_or(DEFAULT_MODE)
 }
 
 impl QuickMenu {
@@ -556,6 +638,13 @@ impl QuickMenu {
     pub fn restage(&mut self) {
         (self.ended_at, self.debriefed, self.cheated) = (None, false, false);
         self.played.clear();
+        if let Some(s) = self.shell.as_mut() {
+            s.close_for_new_scene();
+        }
+    }
+
+    /// The menu goes, unanswered
+    fn close(&mut self) {
         if let Some(s) = self.shell.as_mut() {
             s.close_for_new_scene();
         }
@@ -574,7 +663,7 @@ impl QuickMenu {
         s.set_cvars(cvars);
         // The mission's name, location and date: its own briefing's, blank without one
         let stem = self.mission.clone().unwrap_or_default();
-        apply_briefing(&mut d, Some(stem.as_str()).filter(|n| !n.is_empty()).and_then(|n| s.briefing(n)));
+        apply_briefing(&mut d, Some(stem.as_str()).filter(|n| !n.is_empty()).and_then(|n| s.briefing(n, self.course)));
         if !d.in_game {
             // The mission file's splash list: line 3 for a win (loaded only then), none for a loss
             let won = d.outcome == Outcome::Success;
@@ -582,9 +671,10 @@ impl QuickMenu {
             d.picture = list.debrief_picture(won, &rogue_reborn::splash::defaults_of(&s.assets.dp)).filter(|n| s.assets.bitmap_path(n).is_some());
         }
         s.results_campaign = self.from_campaign;
+        s.results_plan_course = self.course && s.plan_course(&stem);
         let opened = s.open_debrief(d);
         if !opened {
-            eprintln!("data/menus.toml has no results window: make it again with tools/menus_extract.py");
+            eprintln!("data/menus.toml has no results window: make it again with rr --make-menus");
         }
         opened
     }
@@ -650,7 +740,7 @@ impl QuickMenu {
                             s.registry = rogue_reborn::winreg::game_settings(Path::new("."), &prefix);
                         }
                     }
-                    self.mode = video_mode(&s.registry);
+                    self.mode = video_mode(self.chosen_mode, &s.registry);
                     self.shell = Some(s);
                 }
                 Err(e) => eprintln!("no quick menu: {e}"),
@@ -666,7 +756,7 @@ impl QuickMenu {
         s.set_cvars(cvars);
         let opened = s.open_quick_menu();
         if !opened {
-            eprintln!("data/menus.toml has no quick menu: make it again with tools/menus_extract.py");
+            eprintln!("data/menus.toml has no quick menu: make it again with rr --make-menus");
         }
         opened
     }
@@ -689,6 +779,18 @@ impl QuickMenu {
         }
     }
 
+    /// The pad's pointer over it
+    pub fn pointer(&mut self, ev: rogue_reborn::pad::pointer::Ev) {
+        if let Some(s) = self.shell.as_mut().filter(|s| s.quick_menu_open()) {
+            crate::shell_run::pointer_event(s, ev);
+        }
+    }
+
+    /// What the pad's pointer goes over, while it is open
+    pub fn pointer_menu(&self) -> Option<rogue_reborn::shell::pointer::PointerMenu> {
+        self.shell.as_ref().filter(|s| s.quick_menu_open()).and_then(Shell::pointer_menu)
+    }
+
     /// The frame: what of the grid the display shows, the pointer (in the window's units) if it
     /// moved, the time; what the menu asks of the game
     pub fn frame(&mut self, window: [i32; 2], framebuffer: [i32; 2], pointer: Option<(f64, f64)>, dt: f32) -> Vec<Effect> {
@@ -702,17 +804,18 @@ impl QuickMenu {
         s.take_effects()
     }
 
-    /// The map's scale the player saved in the original's settings, or the default
-    pub fn map_zoom(&mut self) -> f32 {
-        self.load();
-        self.shell.as_ref().map_or(rogue_reborn::map_view::DEFAULT_ZOOM, |s| rogue_reborn::map_view::MapView::saved_zoom(&s.registry))
-    }
-
-    /// The original's video mode, which a unit of its windows over a game comes from: the
-    /// settings' own, or its first-run one
+    /// The video mode a unit of the original's windows over a game comes from (see `video_mode`)
     pub fn video_mode(&mut self) -> [u32; 2] {
         self.load();
-        if self.mode[1] == 0 { DEFAULT_MODE } else { self.mode }
+        self.mode_now()
+    }
+
+    /// The same without reading the menus: without them the player's RESOLUTION still counts
+    fn mode_now(&self) -> [u32; 2] {
+        match self.mode {
+            [_, 0] => video_mode(self.chosen_mode, &HashMap::new()),
+            mode => mode,
+        }
     }
 
     /// Where its grid goes: in the middle of the display, as large as the original's window comes
@@ -724,7 +827,7 @@ impl QuickMenu {
         } else if self.debrief_outcome().is_some() {
             Fit::for_mode(framebuffer, SHELL_MODE)
         } else {
-            Fit::for_mode(framebuffer, if self.mode[1] == 0 { DEFAULT_MODE } else { self.mode })
+            Fit::for_mode(framebuffer, self.mode_now())
         }
     }
 
@@ -737,19 +840,7 @@ impl QuickMenu {
     /// The panel along the bottom of a mission, at the unit of the original's video mode: its fit,
     /// and so the pixels a unit is and the panel's height are
     pub fn panel_fit(&self, framebuffer: [i32; 2]) -> Fit {
-        Fit::panel(framebuffer, if self.mode[1] == 0 { DEFAULT_MODE } else { self.mode })
-    }
-
-    /// The original's fullscreen ammo counter's icon, in the corner of a view that is the whole
-    /// window, in the units of the video mode
-    pub fn draw_ammo_icon(&mut self, framebuffer: [i32; 2]) {
-        self.load();
-        let unit = self.panel_fit(framebuffer).scale;
-        let Some(s) = self.shell.as_ref() else { return };
-        let at = rogue_reborn::viewport::ammo_icon_at([framebuffer[0] as f32 / unit, framebuffer[1] as f32 / unit]);
-        let draws = [rogue_reborn::shell::Draw::Bitmap { name: rogue_reborn::viewport::AMMO_ICON.to_string(), frame: 0, frames: 1, x: at[0], y: at[1], src: None, size: None, alpha: 1.0 }];
-        let gl = self.gl.get_or_insert_with(|| ShellGl::new(s));
-        gl.draw_over(s, &draws, framebuffer, Fit::at(unit, [0.0, 0.0], [0.0, 0.0]));
+        Fit::panel(framebuffer, self.mode_now())
     }
 
     /// Under the HUD, while it is open: the view all but blacked out, the haze over it
@@ -811,6 +902,49 @@ mod tests {
         assert_eq!(custom_win_key(Some("custom_mission:2:1:0:20"), None, types), None);
     }
 
+    // A custom mission started by the launcher's own words counts by its file's type, as one started from the custom
+    // mission screen does; what else the launcher or a player starts wins no medal
+    #[test]
+    fn a_custom_mission_won_from_the_launcher_goes_by_its_files_name() {
+        use rogue_reborn::launcher::run::{command_line, LaunchSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("mission");
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in ["CL01_THT.tht", "CL01_THTMed.mdf", "BT08_THT.tht", "BT08_THT.mdf", "cl01.mis", "cl01Med.mdf", "m00_range.mis"] {
+            std::fs::write(folder.join(f), "x").unwrap();
+        }
+        let exe = rogue_reborn::exe_tables::ExeTables::none_for(true);
+        let words = |spec: &LaunchSpec| command_line(spec).into_iter().map(|w| w.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let key = |words: Vec<String>, attempt: Option<&str>, file: Option<&str>| {
+            let file = file.map(|f| folder.join(f));
+            win_key(&crate::args::parse(words.into_iter()), attempt, file.as_deref(), exe.mission_types())
+        };
+        let custom = |m: &str| LaunchSpec { mission: m.into(), plan: Some("squad.pln".into()), exit_after: true, ..Default::default() };
+        assert_eq!(key(words(&custom("cl01_tht")), Some("a-1"), Some("CL01_THTMed.mdf")).as_deref(), Some("CL01_THT.THT"));
+        assert_eq!(key(words(&custom("BT08_THT")), Some("a-1"), Some("BT08_THT.mdf")).as_deref(), Some("BT08_THT.THT"), "a file that names no difficulty");
+        let stays = LaunchSpec { exit_after: false, ..custom("cl01_tht") };
+        assert_eq!(key(words(&stays), Some("a-1"), Some("CL01_THTMed.mdf")).as_deref(), Some("CL01_THT.THT"), "whether or not the launcher shows again");
+        // Not the launcher's start, or no custom mission
+        assert_eq!(key(words(&custom("cl01_tht")), None, Some("CL01_THTMed.mdf")), None, "a start by hand");
+        assert_eq!(key(words(&custom("cl01")), Some("a-1"), Some("cl01Med.mdf")), None, "a campaign mission's file");
+        assert_eq!(key(words(&custom("m00_range")), Some("a-1"), Some("m00_range.mis")), None, "a training course");
+        assert_eq!(key(words(&custom("gone")), Some("a-1"), None), None, "a mission with no file");
+        for spec in [
+            LaunchSpec { play: Some("a.rrd".into()), ..custom("cl01_tht") },
+            LaunchSpec { host: true, level: Some("Arena/arena".into()), ..custom("cl01_tht") },
+            LaunchSpec { connect: Some("server:4000".into()), ..custom("cl01_tht") },
+            LaunchSpec { shell_return: Some("campaign:play:Alpha:camp0000:CL02.mis".into()), ..custom("cl01_tht") },
+        ] {
+            assert_eq!(key(words(&spec), Some("a-1"), Some("CL01_THTMed.mdf")), None, "{spec:?}");
+        }
+        let with = |more: &[&str]| words(&custom("cl01_tht")).into_iter().chain(more.iter().map(|w| w.to_string())).collect::<Vec<_>>();
+        assert_eq!(key(with(&["--connect", "server:4000"]), Some("a-1"), Some("CL01_THTMed.mdf")), None, "a server's game");
+        assert_eq!(key(with(&["--from-shell", "campaign:at:Alpha:camp0000:CL01.mis"]), Some("a-1"), Some("CL01_THTMed.mdf")), None, "the menus' campaign");
+        assert_eq!(key(with(&["--from-shell", "custom_mission:2:1:0:20"]), None, None).as_deref(), Some("CL01_THT.THT"), "the custom mission screen's, as before");
+        // The launcher's PLAN: the menus' planning, the launcher's start
+        assert_eq!(key(with(&["--from-shell", "launcher_plan:CL01_THT:medium:-:0:p.pln"]), Some("a-1"), Some("CL01_THTMed.mdf")).as_deref(), Some("CL01_THT.THT"));
+    }
+
     // A won mission goes on 3 seconds of game time before the debriefing, a lost one 6, whatever the
     // mission file says about the extraction zone being required (the original never reads it)
     #[test]
@@ -827,13 +961,26 @@ mod tests {
     }
 
     #[test]
-    fn the_video_mode_is_the_originals_setting_else_its_first_run_one() {
+    fn the_video_mode_is_the_players_resolution_else_the_originals_setting_else_its_first_run_one() {
         let mut reg = HashMap::new();
-        assert_eq!(video_mode(&reg), DEFAULT_MODE);
+        // Nothing set anywhere: the original's first-run mode
+        assert_eq!(video_mode(None, &reg), DEFAULT_MODE);
+        // The original's own setting
         reg.insert("VideoResolution".to_string(), RegValue::Str("1280x720".to_string()));
-        assert_eq!(video_mode(&reg), [1280, 720]);
+        assert_eq!(video_mode(None, &reg), [1280, 720]);
+        // The RESOLUTION set in our options goes before it
+        assert_eq!(video_mode(Some([3840, 2160]), &reg), [3840, 2160]);
+        assert_eq!(video_mode(Some([3840, 2160]), &HashMap::new()), [3840, 2160]);
         reg.insert("VideoResolution".to_string(), RegValue::Str("nonsense".to_string()));
-        assert_eq!(video_mode(&reg), DEFAULT_MODE);
+        assert_eq!(video_mode(None, &reg), DEFAULT_MODE);
+    }
+
+    #[test]
+    fn a_chosen_resolution_sizes_the_strip_and_the_quick_menu_without_the_menus() {
+        let mut quick = QuickMenu { chosen_mode: Some([1920, 1080]), tried: true, ..QuickMenu::default() };
+        assert_eq!(quick.video_mode(), [1920, 1080]);
+        assert_eq!(quick.panel_fit([1920, 1080]).scale, 1.0);
+        assert_eq!(quick.fit([3840, 2160]).scale, 2.0);
     }
 
     #[test]
@@ -849,7 +996,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("pfx")).unwrap();
         std::fs::write(dir.path().join("pfx/system.reg"), "WINE REGISTRY Version 2\n\n[Software\\\\Classes\\\\VirtualStore\\\\MACHINE\\\\SOFTWARE\\\\Red Storm Entertainment\\\\Black Ops] 1\n\"VideoResolution\"=\"1280x720\"\n\n[Software\\\\Wow6432Node\\\\Red Storm Entertainment\\\\Black Ops] 2\n\"VideoResolution\"=\"1920x1080\"\n").unwrap();
         let prefix = rogue_reborn::winreg::prefix_for(&ours).expect("the prefix beside our folder");
-        let mode = video_mode(&rogue_reborn::winreg::game_settings(&ours, &prefix));
+        let mode = video_mode(None, &rogue_reborn::winreg::game_settings(&ours, &prefix));
         assert_eq!(mode, [1920, 1080]);
         // On a 3360x1890 panel the 239x179 quick menu comes out 1.75 times as large, as the
         // original's 1920x1080 picture does on it
@@ -951,6 +1098,17 @@ mod tests {
         assert_eq!(replay_debrief(Some(End::Failed(None)), true), Some(Outcome::Failure));
         assert_eq!(replay_debrief(None, false), None, "still playing");
         assert_eq!(replay_debrief(Some(End::Going), false), None);
+    }
+
+    #[test]
+    fn unlimited_practice_goes_on_while_a_man_stands() {
+        let (won, lost) = (Some(Outcome::Success), Some(Outcome::Failure));
+        assert_eq!(practice_end(won, false, 8), won, "off: a win ends it");
+        assert_eq!(practice_end(won, true, 1), None);
+        assert_eq!(practice_end(lost, true, 3), None);
+        assert_eq!(practice_end(lost, true, 0), lost, "the whole team down ends it");
+        assert_eq!(practice_end(won, true, 0), lost, "won before, but no one is left");
+        assert_eq!(practice_end(None, true, 0), None);
     }
 
     // rr's own results and the launcher's list the same goals, the listed ones (an additional goal too), and a goal

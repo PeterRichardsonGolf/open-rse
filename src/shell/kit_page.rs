@@ -152,8 +152,8 @@ pub struct Catalogue {
     pub secondary: Vec<Item>,
     pub special: Vec<Item>,
     pub uniforms: Vec<Item>,
-    /// The models of each uniform, by the uniform's place in its list: the layers' lists end to
-    /// end, with no entry replaced
+    /// The models of each uniform, by the uniform's place in its list: the ones its own layer's models file has at the
+    /// uniform's place in that layer (none: the file is short of it)
     pub models: Vec<(String, Vec<String>)>,
     texts: RefCell<HashMap<String, String>>,
     rounds: RefCell<HashMap<String, Option<u32>>>,
@@ -173,13 +173,36 @@ impl Catalogue {
             }
             all
         };
+        // The original folds a uniform two layers list and not its model, so every uniform after it wore another's
+        // model: fixed, the two files of a layer are paired before the layers are put together
+        let (mut uniforms, mut models) = (Vec::<Item>::new(), Vec::new());
+        for root in dp.kit_roots(3).iter().rev() {
+            let file = |rel: &str| crate::util::find_path(root, rel).filter(|p| p.is_file()).and_then(|p| std::fs::read(p).ok());
+            let Some(text) = file("kit/uniforms.itm") else { continue };
+            let own = file("kit/models.itm").map(|b| parse_models(&String::from_utf8_lossy(&b))).unwrap_or_default();
+            for (k, item) in parse_uniforms(&String::from_utf8_lossy(&text)).into_iter().enumerate() {
+                let model = own.get(k).cloned();
+                match uniforms.iter().position(|u| u.file.eq_ignore_ascii_case(&item.file)) {
+                    Some(at) => {
+                        uniforms[at] = item;
+                        if let Some(model) = model {
+                            models[at] = model;
+                        }
+                    }
+                    None => {
+                        uniforms.push(item);
+                        models.push(model.unwrap_or_default());
+                    }
+                }
+            }
+        }
         Catalogue {
             dp: dp.clone(),
             primary: read(0, "kit/primary.itm", parse_weapons),
             secondary: read(1, "kit/secondary.itm", parse_weapons),
             special: read(2, "kit/special.itm", parse_specials),
-            uniforms: read(3, "kit/uniforms.itm", parse_uniforms),
-            models: dp.kit_roots(3).iter().rev().filter_map(|root| crate::util::find_path(root, "kit/models.itm").filter(|p| p.is_file()).and_then(|p| std::fs::read(p).ok())).flat_map(|b| parse_models(&String::from_utf8_lossy(&b))).collect(),
+            uniforms,
+            models,
             texts: RefCell::default(),
             rounds: RefCell::default(),
             ammo: RefCell::default(),
@@ -272,6 +295,8 @@ pub struct ItemSlot {
     pub name: String,
     pub picture: Option<String>,
     pub count: String,
+    /// How many are carried
+    pub number: u32,
 }
 
 /// The selected operative's slots
@@ -347,11 +372,32 @@ fn weapon_slot(cat: &Catalogue, tables: &Tables, m: &Member, n: usize) -> Weapon
 fn item_slot(cat: &Catalogue, tables: &Tables, m: &Member, n: usize) -> ItemSlot {
     let empty = || {
         let (name, picture) = empty_slot(&cat.special, "none.eq", tables);
-        ItemSlot { name, picture, count: String::new() }
+        ItemSlot { name, picture, ..ItemSlot::default() }
     };
     let Some((file, count)) = m.equipment.get(1 + n).filter(|(f, _)| !is_none(f)) else { return empty() };
     let Some(e) = Catalogue::find(&cat.special, file) else { return empty() };
-    ItemSlot { name: tables.text(&e.token), picture: Some(e.picture.clone()), count: count.to_string() }
+    // A magazine pouch shows its magazines by the rounds of its own gun's, as a gun's slot does
+    let gun = ["ex_primmags.eq", "ex_secmags.eq"].iter().position(|p| p.eq_ignore_ascii_case(file)).and_then(|n| m.weapons.get(n)).filter(|w| !is_none(w));
+    let label = match gun.and_then(|w| cat.rounds(w)) {
+        Some(rounds) => format!("{count}x{rounds}"),
+        None => count.to_string(),
+    };
+    ItemSlot { name: tables.text(&e.token), picture: Some(e.picture.clone()), count: label, number: *count }
+}
+
+impl Slots {
+    /// A slot's name in capitals and its picture: primary, secondary, the two items, uniform
+    pub fn face(&self, slot: usize) -> (String, Option<String>) {
+        let (name, picture) = match slot {
+            0 | 1 => {
+                let w = if slot == 0 { &self.primary } else { &self.secondary };
+                (&w.name, &w.picture)
+            }
+            2 | 3 => (&self.items[slot - 2].name, &self.items[slot - 2].picture),
+            _ => (&self.uniform.name, &self.uniform.picture),
+        };
+        (name.to_ascii_uppercase(), picture.clone())
+    }
 }
 
 /// The slots of one operative
@@ -360,7 +406,7 @@ pub fn slots(m: &Member, cat: &Catalogue, tables: &Tables) -> Slots {
         primary: weapon_slot(cat, tables, m, 0),
         secondary: weapon_slot(cat, tables, m, 1),
         items: [item_slot(cat, tables, m, 0), item_slot(cat, tables, m, 1)],
-        uniform: uniform_of(cat, m).map(|u| ItemSlot { name: tables.text(&u.token), picture: Some(u.picture.clone()), count: String::new() }).unwrap_or_default(),
+        uniform: uniform_of(cat, m).map(|u| ItemSlot { name: tables.text(&u.token), picture: Some(u.picture.clone()), ..ItemSlot::default() }).unwrap_or_default(),
     }
 }
 
@@ -414,10 +460,10 @@ impl Slot {
             Slot::Primary => &[[388.0, 44.0, 170.0, 20.0], [376.0, 85.0, 241.0, 77.0]],
             Slot::PrimaryAmmo => &[[389.0, 66.0, 107.0, 17.0], [561.0, 66.0, 43.0, 17.0]],
             Slot::Secondary => &[[388.0, 173.0, 170.0, 17.0], [376.0, 192.0, 119.0, 73.0]],
-            Slot::SecondaryAmmo => &[[498.0, 212.0, 105.0, 16.0], [560.0, 193.0, 43.0, 17.0]],
-            Slot::Item1 => &[[389.0, 296.0, 105.0, 15.0], [376.0, 314.0, 120.0, 74.0]],
-            Slot::Item2 => &[[498.0, 296.0, 105.0, 15.0], [498.0, 314.0, 120.0, 74.0]],
-            Slot::Uniform => &[[196.0, 44.0, 117.0, 20.0], [184.0, 66.0, 187.0, 320.0]],
+            Slot::SecondaryAmmo => &[[498.0, 212.0, 105.0, 16.0], [561.0, 192.0, 43.0, 17.0]],
+            Slot::Item1 => &[[389.0, 296.0, 105.0, 15.0], [376.0, 314.0, 119.0, 73.0]],
+            Slot::Item2 => &[[498.0, 296.0, 105.0, 15.0], [498.0, 314.0, 119.0, 73.0]],
+            Slot::Uniform => &[[196.0, 44.0, 117.0, 20.0], [184.0, 66.0, 187.0, 321.0]],
         }
     }
 
@@ -550,7 +596,7 @@ pub fn assign(m: &mut Member, cat: &Catalogue, slot: Slot, row: usize, rows: &[C
             pad(&mut m.equipment, 1, ("none.eq".to_string(), 1));
             m.equipment[0] = (cat.uniforms[at].file.clone(), 1);
             // The models list is read in step with the uniforms: the same place
-            if let Some((folder, lods)) = cat.models.get(at) {
+            if let Some((folder, lods)) = cat.models.get(at).filter(|(_, lods)| !lods.is_empty()) {
                 m.uniform = folder.clone();
                 m.models = lods.clone();
             }
@@ -652,6 +698,7 @@ pub fn assign_to_all(members: &mut [Member], from: usize, part: Part) {
     let Some(src) = members.get(from).cloned() else { return };
     for m in members.iter_mut().take(ROSTER_MOST) {
         copy_part(m, &src, part);
+        tidy(m);
     }
 }
 
@@ -776,10 +823,63 @@ pub fn saved_user_kits(root: &std::path::Path) -> [bool; USER_KITS] {
 /// (the ten, then CANCEL as 10)
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserKitWindow {
+    pub places: KitPlaces,
     pub save: bool,
     pub at: usize,
     /// The slots that can be picked: all to save, the ones with a kit to load
     pub avail: [bool; USER_KITS],
+}
+
+/// Where the window's parts go and how its words look, on the screen: from the menus' `kit_window`,
+/// whose places are from the window's corner; `UserKitWindow`'s numbers where the menus list none
+#[derive(Clone, Debug, PartialEq)]
+pub struct KitPlaces {
+    title: [f32; 4],
+    title_look: (String, String),
+    /// The ten slots, then CANCEL
+    buttons: [[f32; 4]; USER_KITS + 1],
+    font: String,
+    /// The buttons' words: at rest, pointed at, held
+    colours: [String; 3],
+}
+
+impl KitPlaces {
+    fn of(menus: &super::layout::Menus, assets: &super::assets::Assets) -> KitPlaces {
+        let mut buttons = [[0.0; 4]; USER_KITS + 1];
+        for (n, r) in buttons.iter_mut().enumerate() {
+            *r = match n {
+                USER_KITS => [UserKitWindow::CANCEL_AT[0], UserKitWindow::CANCEL_AT[1], UserKitWindow::CANCEL_SIZE[0], UserKitWindow::CANCEL_SIZE[1]],
+                _ => [UserKitWindow::SLOT_X[n % 5], UserKitWindow::SLOT_Y[n / 5], UserKitWindow::SLOT_SIZE, UserKitWindow::SLOT_SIZE],
+            };
+        }
+        let [ox, oy] = UserKitWindow::origin();
+        let mut p = KitPlaces {
+            title: [ox, UserKitWindow::TITLE_Y, UserKitWindow::SIZE[0], assets.text_height("IMPACT14_A")],
+            title_look: ("IMPACT14_A".into(), "RSC_PMC_TEXT_ROSTER_TITLE".into()),
+            buttons,
+            font: "IMPACT14_A".into(),
+            colours: ["RSC_UKD_AVAILABLE"; 3].map(String::from),
+        };
+        let Some(screen) = menus.screen("kit_window") else { return p };
+        for w in &screen.widgets {
+            let (x, y) = (ox + w.x as f32, oy + w.y as f32);
+            match w.kind {
+                super::layout::Kind::Label => {
+                    p.title = [x, y, w.w as f32, w.h as f32];
+                    p.title_look = (w.font.clone().unwrap_or_default(), w.colour.clone().unwrap_or_default());
+                }
+                super::layout::Kind::TextButton if (0..=USER_KITS as i64).contains(&w.id) => {
+                    let n = w.id as usize;
+                    let size = w.bitmap.as_deref().and_then(|b| assets.bitmap_size(b)).map_or([p.buttons[n][2], p.buttons[n][3]], |(bw, bh)| [bw as f32, bh as f32 / w.frames.max(1) as f32]);
+                    p.buttons[n] = [x, y, size[0], size[1]];
+                    p.font = w.font.clone().unwrap_or_default();
+                    p.colours = [&w.colour_normal, &w.colour_highlighted, &w.colour_pressed].map(|c| c.clone().unwrap_or_default());
+                }
+                _ => {}
+            }
+        }
+        p
+    }
 }
 
 impl UserKitWindow {
@@ -802,11 +902,8 @@ impl UserKitWindow {
     }
 
     /// The rectangle of slot or cancel `n`
-    pub fn rect(n: usize) -> [f32; 4] {
-        if n == Self::CANCEL {
-            return [Self::CANCEL_AT[0], Self::CANCEL_AT[1], Self::CANCEL_SIZE[0], Self::CANCEL_SIZE[1]];
-        }
-        [Self::SLOT_X[n % 5], Self::SLOT_Y[n / 5], Self::SLOT_SIZE, Self::SLOT_SIZE]
+    pub fn rect(&self, n: usize) -> [f32; 4] {
+        self.places.buttons[n]
     }
 
     /// What can be picked: the slots available, and CANCEL
@@ -817,7 +914,7 @@ impl UserKitWindow {
     /// The pickable slot or CANCEL under a point
     pub fn at_point(&self, p: [f32; 2]) -> Option<usize> {
         (0..=Self::CANCEL).filter(|n| self.pickable(*n)).find(|n| {
-            let r = Self::rect(*n);
+            let r = self.rect(*n);
             p[0] >= r[0] && p[0] < r[0] + r[2] && p[1] >= r[1] && p[1] < r[1] + r[3]
         })
     }
@@ -831,6 +928,11 @@ pub const ROW_TOP: f32 = 67.0;
 pub const ROW_LEFT: f32 = 25.0;
 /// The row's art is this wide and high
 pub const ROW_SIZE: [f32; 2] = [154.0, 35.0];
+
+/// The colour of line `line` (from 1) of a roster row, the picked row's lit
+fn roster_text(line: usize, picked: bool) -> String {
+    format!("RSC_ACTORSW_TEXT_{line}{}", if picked { "_HIGHLIGHTED" } else { "" })
+}
 
 /// The roster row's rectangle (x, y, w, h)
 pub fn row_rect(n: usize) -> [f32; 4] {
@@ -862,6 +964,8 @@ const NAME: &str = "RSC_PMK_WEAPON_NAME_TEXT";
 const AMMO: &str = "RSC_PMK_AMMO_NAME_TEXT";
 const ROUNDS: &str = "RSC_PMK_ROUNDS_TEXT";
 const OUTLINE: &str = "RSC_PMK_RECT_BUTTON";
+const OUTLINE_LIT: &str = "RSC_PMK_RECT_BUTTON_HIGHLIGHTED";
+const OUTLINE_HELD: &str = "RSC_PMK_RECT_BUTTON_PRESSED";
 
 /// The lists a choice is made from, their accept and cancel buttons and their panes are not
 /// drawn until a slot is opened to choose from: their widgets are held back until then. The
@@ -1026,7 +1130,7 @@ impl super::Shell {
     pub(super) fn kit_open_window(&mut self, save: bool) {
         let avail = if save { [true; USER_KITS] } else { self.kit_user_root().map_or([false; USER_KITS], |r| saved_user_kits(&r)) };
         let at = avail.iter().position(|a| *a).unwrap_or(UserKitWindow::CANCEL);
-        self.kit_window = Some(UserKitWindow { save, at, avail });
+        self.kit_window = Some(UserKitWindow { places: KitPlaces::of(&self.menus, &self.assets), save, at, avail });
         self.kit_focus = None;
         self.focus = None;
     }
@@ -1059,7 +1163,7 @@ impl super::Shell {
     pub(super) fn kit_window_nav(&mut self, dir: super::Dir) {
         let Some(w) = self.kit_window.as_mut() else { return };
         let spots: Vec<usize> = (0..=UserKitWindow::CANCEL).filter(|n| w.pickable(*n)).collect();
-        let list: Vec<super::Spot> = spots.iter().map(|n| UserKitWindow::rect(*n)).map(|r| super::Spot { x: r[0], y: r[1], w: r[2], h: r[3] }).collect();
+        let list: Vec<super::Spot> = spots.iter().map(|n| w.rect(*n)).map(|r| super::Spot { x: r[0], y: r[1], w: r[2], h: r[3] }).collect();
         let Some(here) = spots.iter().position(|n| *n == w.at) else {
             w.at = UserKitWindow::CANCEL;
             return;
@@ -1127,6 +1231,8 @@ impl super::Shell {
             return true;
         }
         if let Some(slot) = Slot::at(self.pointer, |s| self.kit_slot_shown(s)) {
+            // The outline button under the pointer shows held down till the release
+            self.kit_held = slot.hit_rects().iter().copied().find(|r| super::contains(*r, self.pointer));
             if self.kit_open.as_ref().is_none_or(|o| o.slot != slot) && self.kit_open_slot(slot) {
                 self.effects.push(super::Effect::Sound("I_Select.wav".to_string()));
             }
@@ -1301,7 +1407,7 @@ impl super::Shell {
 
     /// How many rows the page's roster is laid out for: the eight, at their full size, until more
     /// than that are on the mission
-    fn kit_room(&self) -> usize {
+    pub(super) fn kit_room(&self) -> usize {
         let eight = super::roster_page::MOST_ON_ROSTER;
         if self.plan_members().len() <= eight { eight } else { self.plan_room() }
     }
@@ -1318,6 +1424,19 @@ impl super::Shell {
 
     fn outline(&self, out: &mut Vec<super::Draw>, rect: [f32; 4]) {
         out.push(super::Draw::Outline { rect, colour: self.tables.colour(Some(OUTLINE)) });
+    }
+
+    /// A picture's or an ammunition's outline button: the game's highlighted colour under the mouse's pointer, its
+    /// pressed colour while held down there
+    fn slot_box(&self, out: &mut Vec<super::Draw>, rect: [f32; 4]) {
+        // (the pad and the keys leave the pointer where it was: it lights nothing then)
+        let over = self.kit_window.is_none() && !self.steered && super::contains(rect, self.pointer);
+        let key = match self.kit_held {
+            Some(held) if held == rect => if over { OUTLINE_HELD } else { OUTLINE },
+            _ if over => OUTLINE_LIT,
+            _ => OUTLINE,
+        };
+        out.push(super::Draw::Outline { rect, colour: self.tables.colour(Some(key)) });
     }
 
     /// The roster and the selected operative's slots
@@ -1338,21 +1457,23 @@ impl super::Shell {
             let t = &self.tables;
             if !full {
                 self.bitmap_scaled(out, "kit_roster_select2", u32::from(lit), 4, x, y, rh / ROW_SIZE[1]);
-                self.text(out, font, None, &row.name, x + 46.0, (y + rh / 2.0 - h / 2.0).round(), t.colour(Some("RSC_PMR_STAT_LIST")));
+                self.text(out, font, None, &row.name, x + 46.0, (y + rh / 2.0 - h / 2.0).round(), t.colour(Some(&roster_text(1, lit))));
                 continue;
             }
             self.bitmap(out, "kit_roster_select2", u32::from(lit), 4, x, y);
             if let Some(p) = &row.portrait {
-                self.bitmap(out, p, 0, 3, x + 8.0, y + 2.0);
+                self.bitmap(out, p, if lit { 2 } else { 0 }, 3, x + 7.0, y + 2.0);
             }
-            let line = if lit { "RSC_PMR_HEALTH_HEALTHY" } else { "RSC_PMR_HEALTH_HEALTHY_DISABLED" };
-            self.text(out, font, None, &row.name, x + 46.0, (y + 6.5 - h / 2.0).round(), t.colour(Some("RSC_PMR_STAT_LIST")));
-            self.text(out, font, None, &row.primary, x + 46.0, (y + 17.5 - h / 2.0).round(), t.colour(Some(line)));
-            self.text(out, font, None, &row.uniform, x + 46.0, (y + 29.0 - h / 2.0).round(), t.colour(Some(line)));
+            // Three lines, each in the middle of its own band
+            for (n, (text, (top, bottom))) in [(&row.name, (0.0, 10.0)), (&row.primary, (12.0, 22.0)), (&row.uniform, (24.0, 34.0))].into_iter().enumerate() {
+                self.text(out, font, None, text, x + 46.0, (y + (top + bottom) / 2.0 - h / 2.0).round(), t.colour(Some(&roster_text(n + 1, lit))));
+            }
         }
         let Some(member) = planner.plan.members.get(pick) else { return };
         let s = slots(member, cat, &self.tables);
         let (font, small) = ("OCRB12", "OCRB10");
+        // A slot's art is gold while one of its lists is open
+        let gold = |of: &[Slot]| u32::from(self.kit_open.as_ref().is_some_and(|o| of.contains(&o.slot)));
         // The uniform in the middle: its name over its picture. While the uniforms' list is open
         // it is the lit uniform's; a list open in the middle covers it
         if self.kit_slot_shown(Slot::Uniform) {
@@ -1361,11 +1482,11 @@ impl super::Shell {
                 Some(u) => (self.tables.text(&u.token), Some(u.picture.clone())),
                 None => (s.uniform.name.clone(), s.uniform.picture.clone()),
             };
-            self.bitmap(out, "pmw_kit_uniformtop", 0, 2, 184.0, 42.0);
+            self.bitmap(out, "pmw_kit_uniformtop", gold(&[Slot::Uniform]), 2, 184.0, 42.0);
             self.assign_button(out, Part::Uniform);
             self.centred_in(out, font, &name, [196.0, 44.0, 117.0, 20.0], NAME);
             self.picture_in(out, &picture, [185.0, 66.0, 185.0, 319.0]);
-            self.outline(out, [184.0, 66.0, 187.0, 320.0]);
+            self.slot_box(out, [184.0, 66.0, 187.0, 321.0]);
         }
         // The right column is the uniforms' list while that is open
         if !self.kit_slot_shown(Slot::Primary) {
@@ -1373,34 +1494,34 @@ impl super::Shell {
             return;
         }
         // The primary weapon. Each frame lies over its picture, which can be as large as the frame
-        self.bitmap(out, "pmw_kit_primarytop", 0, 2, 376.0, 42.0);
+        self.bitmap(out, "pmw_kit_primarytop", gold(&[Slot::Primary, Slot::PrimaryAmmo]), 2, 376.0, 42.0);
         self.assign_button(out, Part::Primary);
         self.centred_in(out, font, &s.primary.name, [388.0, 44.0, 170.0, 20.0], NAME);
         self.centred_in(out, small, &s.primary.ammo, [389.0, 66.0, 107.0, 17.0], AMMO);
         self.centred_in(out, small, &s.primary.magazines, [508.0, 66.0, 39.0, 17.0], ROUNDS);
         self.picture_in(out, &s.primary.ammo_picture, [561.0, 66.0, 43.0, 17.0]);
-        self.outline(out, [561.0, 66.0, 43.0, 17.0]);
+        self.slot_box(out, [561.0, 66.0, 43.0, 17.0]);
         self.picture_in(out, &s.primary.picture, [377.0, 86.0, 239.0, 76.0]);
-        self.outline(out, [376.0, 85.0, 241.0, 77.0]);
+        self.slot_box(out, [376.0, 85.0, 241.0, 77.0]);
         // The secondary
-        self.bitmap(out, "pmw_kit_secondarybg", 0, 2, 376.0, 173.0);
+        self.bitmap(out, "pmw_kit_secondarybg", gold(&[Slot::Secondary, Slot::SecondaryAmmo]), 2, 376.0, 173.0);
         self.assign_button(out, Part::Secondary);
         self.centred_in(out, font, &s.secondary.name, [388.0, 173.0, 170.0, 17.0], NAME);
         self.centred_in(out, small, &s.secondary.magazines, [509.0, 193.0, 39.0, 16.0], ROUNDS);
-        self.picture_in(out, &s.secondary.ammo_picture, [560.0, 193.0, 43.0, 17.0]);
-        self.outline(out, [560.0, 193.0, 43.0, 17.0]);
+        self.picture_in(out, &s.secondary.ammo_picture, [561.0, 192.0, 43.0, 17.0]);
+        self.slot_box(out, [561.0, 192.0, 43.0, 17.0]);
         self.centred_in(out, small, &s.secondary.ammo, [498.0, 212.0, 105.0, 16.0], AMMO);
         self.picture_in(out, &s.secondary.picture, [376.0, 192.0, 119.0, 73.0]);
-        self.outline(out, [376.0, 192.0, 119.0, 73.0]);
+        self.slot_box(out, [376.0, 192.0, 119.0, 73.0]);
         // The two items
         for (k, (art, left)) in [("pmw_kit_item1top", 376.0), ("pmw_kit_item2top", 498.0)].into_iter().enumerate() {
-            self.bitmap(out, art, 0, 2, left, 276.0);
+            self.bitmap(out, art, gold(&[if k == 0 { Slot::Item1 } else { Slot::Item2 }]), 2, left, 276.0);
             self.assign_button(out, if k == 0 { Part::Item1 } else { Part::Item2 });
             let (count, label) = if k == 0 { ([445.0, 277.0, 39.0, 16.0], [389.0, 296.0, 105.0, 15.0]) } else { ([509.0, 277.0, 39.0, 16.0], [498.0, 296.0, 105.0, 15.0]) };
             self.centred_in(out, small, &s.items[k].count, count, ROUNDS);
             self.centred_in(out, font, &s.items[k].name, label, NAME);
             self.picture_in(out, &s.items[k].picture, [left + 1.0, 315.0, 118.0, 72.0]);
-            self.outline(out, [left, 314.0, 120.0, 74.0]);
+            self.slot_box(out, [left, 314.0, 119.0, 73.0]);
         }
         self.draw_kit_focus(out);
     }
@@ -1431,9 +1552,12 @@ impl super::Shell {
 
     /// A slot's button that gives it to everyone: lit while the focus or the pointer is on it
     fn assign_button(&self, out: &mut Vec<super::Draw>, part: Part) {
-        let Some([x, y]) = part.button_at() else { return };
-        let lit = self.kit_window.is_none() && self.kit_focus == Some(Target::Assign(part));
-        self.bitmap(out, "pmw_kit_assign_btn", u32::from(lit), 4, x, y);
+        let (Some([x, y]), Some(rect)) = (part.button_at(), self.kit_assign_rect(part)) else { return };
+        let frame = match self.kit_window {
+            Some(_) => 0,
+            None => super::button_frame(self.own_look(rect, true, self.kit_focus == Some(Target::Assign(part))), false, false),
+        };
+        self.bitmap(out, "pmw_kit_assign_btn", frame, 4, x, y);
     }
 
     /// The line over the foot of the page that says what the control under the pointer or the
@@ -1458,9 +1582,7 @@ impl super::Shell {
                 }
             }
         };
-        let font = "OCRB10";
-        let h = self.assets.text_height(font);
-        self.text(out, font, None, &self.tables.text(&key), 28.0, (400.0 + (15.0 - h) / 2.0).round(), self.tables.colour(Some("RSC_HT_TEXT_NORMAL")));
+        self.draw_help_strip(out, &self.tables.text(&key));
     }
 
     /// The user kits' window over the page: its frame and title, the ten slots (the ones that
@@ -1469,21 +1591,29 @@ impl super::Shell {
         let Some(w) = &self.kit_window else { return };
         let [ox, oy] = UserKitWindow::origin();
         self.bitmap(out, "dial1_bg", 0, 1, ox, oy);
+        let p = &w.places;
         let title = self.tables.text("UKW_TITLE");
-        let font = "IMPACT14_A";
+        let (font, colour) = (p.title_look.0.as_str(), self.tables.colour(Some(&p.title_look.1)));
         let tw = self.assets.text_width(font, None, &title);
-        self.text(out, font, Some(1), &title, ox + ((UserKitWindow::SIZE[0] - tw) / 2.0).round(), UserKitWindow::TITLE_Y, self.tables.colour(Some("RSC_PMC_TEXT_ROSTER_TITLE")));
+        let [x, y, bw, bh] = p.title;
+        let top = (y + (bh - self.assets.text_height(font)) / 2.0).round();
+        self.text(out, font, Some(1), &title, (x + (bw - tw) / 2.0).round(), top, colour);
         self.outline(out, UserKitWindow::BOX);
-        for n in 0..UserKitWindow::CANCEL {
-            let r = UserKitWindow::rect(n);
-            let frame = if !w.avail[n] { 3 } else if w.at == n { 1 } else { 0 };
-            self.bitmap(out, "pmw_userkit_btn", frame, 4, r[0], r[1]);
-            let colour = if w.avail[n] { "RSC_UKD_AVAILABLE" } else { "RSC_UKD_UNAVAILABLE" };
-            self.centred_in(out, font, &self.tables.text(&format!("UKW_BUTTON_{n}")), r, colour);
+        let [normal, pointed, held] = &p.colours;
+        let words = |look| match look {
+            super::Look::Pressed => held.as_str(),
+            super::Look::Highlighted => pointed.as_str(),
+            super::Look::Disabled => "RSC_UKD_UNAVAILABLE",
+            super::Look::Normal => normal.as_str(),
+        };
+        for n in 0..=UserKitWindow::CANCEL {
+            let r = w.rect(n);
+            let cancel = n == UserKitWindow::CANCEL;
+            let look = self.own_look(r, cancel || w.avail[n], w.at == n);
+            let (art, key) = if cancel { ("dial1_btn", "UKW_CANCEL".to_string()) } else { ("pmw_userkit_btn", format!("UKW_BUTTON_{n}")) };
+            self.bitmap(out, art, super::button_frame(look, false, false), 4, r[0], r[1]);
+            self.centred_in(out, &p.font, &self.tables.text(&key), r, words(look));
         }
-        let r = UserKitWindow::rect(UserKitWindow::CANCEL);
-        self.bitmap(out, "dial1_btn", u32::from(w.at == UserKitWindow::CANCEL), 4, r[0], r[1]);
-        self.centred_in(out, font, &self.tables.text("UKW_CANCEL"), r, "RSC_UKD_AVAILABLE");
     }
 }
 
@@ -1519,6 +1649,35 @@ mod tests {
             equipment: vec![(uniform.to_string(), 1), ("ex_flash.eq".to_string(), 3), ("ex_hbsensor.eq".to_string(), 1)],
             ..Member::default()
         }
+    }
+
+    #[test]
+    fn a_mods_uniform_has_its_own_model_when_another_layer_repeats_uniforms() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = |name: &str, uniforms: &[&str], models: &[&str]| {
+            let kit = dir.path().join(name).join("kit");
+            std::fs::create_dir_all(&kit).unwrap();
+            let rows: String = uniforms.iter().map(|u| format!("\"T\" \"t.txt\" \"p.bmp\" \"{u}\"\n")).collect();
+            std::fs::write(kit.join("uniforms.itm"), format!("{}\n{rows}", uniforms.len())).unwrap();
+            let rows: String = models.iter().map(|m| format!("\"team\" 1 \"{m}\"\n")).collect();
+            std::fs::write(kit.join("models.itm"), format!("{}\n{rows}", models.len())).unwrap();
+            dir.path().join(name)
+        };
+        let base = layer("data", &["a.eq", "b.eq"], &["a_0", "b_0"]);
+        let pack = layer("pack", &["a.eq", "b.eq"], &["a_1", "b_1"]);
+        let camo = layer("camo", &["c.eq", "d.eq"], &["c_2", "d_2"]);
+        // A layer whose models file is short: its last uniform has none, never the next layer's
+        let short = layer("short", &["e.eq", "f.eq"], &["e_3"]);
+        let last = layer("last", &["g.eq"], &["g_4"]);
+        let dp = DataPath::from_parts(vec![last, short, camo, pack, base.clone()], Vec::new(), base);
+        let cat = Catalogue::load(&dp);
+        let of = |file: &str| {
+            let at = cat.uniforms.iter().position(|u| u.file == file).unwrap();
+            cat.models[at].1.first().cloned()
+        };
+        assert_eq!(["a.eq", "b.eq", "c.eq", "d.eq", "e.eq", "g.eq"].map(of), ["a_1", "b_1", "c_2", "d_2", "e_3", "g_4"].map(|m| Some(m.to_string())));
+        assert_eq!(of("f.eq"), None);
+        assert_eq!(cat.models.len(), cat.uniforms.len());
     }
 
     #[test]
@@ -1596,6 +1755,14 @@ mod tests {
         t.strings.insert("\"10mm(FMJ)\"".into(), "10mm Auto (FMJ)".into());
         let s = slots(&member("A", "light_grey.eq", "pw_mp10sd.wpn"), &cat, &t);
         assert_eq!((s.primary.magazines.as_str(), s.secondary.magazines.as_str()), ("5x30", "3x12"));
+        // A pouch counts its magazines the same way, by its own gun; without the gun it has the number alone
+        cat.special.extend(["ex_primmags.eq", "ex_secmags.eq"].map(|f| Item { file: f.into(), count: 3, ..Item::default() }));
+        let mut pouched = member("A", "light_grey.eq", "pw_mp10sd.wpn");
+        pouched.equipment = vec![("light_grey.eq".into(), 1), ("ex_primmags.eq".into(), 3), ("ex_secmags.eq".into(), 2)];
+        let counts = |m: &Member| slots(m, &cat, &t).items.map(|i| (i.count, i.number));
+        assert_eq!(counts(&pouched), [("3x30".to_string(), 3), ("2x12".to_string(), 2)]);
+        pouched.weapons[0] = "none.wpn".into();
+        assert_eq!(counts(&pouched)[0], ("3".to_string(), 3));
         assert_eq!((s.primary.ammo.as_str(), s.primary.ammo_picture.as_deref()), ("10mm Auto (FMJ)", Some("pmw_kit_ammo_p_fmj")));
         // Without a string the file's plain name shows
         assert_eq!((s.secondary.ammo.as_str(), s.secondary.ammo_picture.as_deref()), ("0.45(FMJ)", Some("pmw_kit_ammo_p_fmj")));
@@ -1704,6 +1871,19 @@ mod tests {
         assert_eq!((m.weapons[0].as_str(), m.magazines[0]), ("none.wpn", 0));
         assert_eq!(m.equipment[1], ("none.eq".to_string(), 1));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The spare magazines another man's item slot brings to a man with no such gun are no item
+    #[test]
+    fn assign_to_all_leaves_no_spare_magazines_for_a_missing_gun() {
+        let mut from = member("A", "light_grey.eq", "pw_mp10sd.wpn");
+        from.equipment[1] = ("ex_primmags.eq".to_string(), 3);
+        let mut bare = member("B", "light_grey.eq", "none.wpn");
+        bare.magazines[0] = 0;
+        let mut all = [from, bare];
+        assign_to_all(&mut all, 0, Part::Item1);
+        assert_eq!(all[0].equipment[1].0, "ex_primmags.eq");
+        assert_eq!((all[1].equipment[1].clone(), all[1].magazines[0]), (("none.eq".to_string(), 1), 0));
     }
 
     #[test]

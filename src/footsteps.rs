@@ -2,11 +2,14 @@
 //! hostages. A step is heard every stride of ground covered (so it follows the pace they really
 //! keep, and stops when a wall stops them), and its sound is the one the floor under the feet
 //! calls for (see `stp`). The player's own steps follow the walking animation instead (`main`),
-//! and use `step_sound` for the file.
+//! and use `step_sound` for the file. Which floors an operative is heard on in a game played alone
+//! is `stp::footstep`'s.
 
 use std::collections::HashMap;
 
-use crate::map::Map;
+use crate::eventlog::Actor;
+use crate::level::Level;
+use crate::net::animation::still_below;
 use crate::sim::characters::Gait;
 use crate::sim::Sim;
 use crate::stp::{footstep, Floor, Pace, Surfaces, Walker};
@@ -18,7 +21,6 @@ type V3 = [f32; 3];
 pub struct Stride {
     last: Option<V3>,
     covered: f32,
-    steps: u32,
 }
 
 impl Stride {
@@ -34,15 +36,9 @@ impl Stride {
         self.covered += d;
         if self.covered >= pace.stride() {
             self.covered -= pace.stride();
-            self.steps = self.steps.wrapping_add(1);
             return true;
         }
         false
-    }
-
-    /// Which step it is, to vary a sound that has variants
-    pub fn count(&self) -> u32 {
-        self.steps
     }
 }
 
@@ -53,11 +49,13 @@ pub struct Step {
     pub at: V3,
     /// Next to the sound's own volume: creeping is quieter
     pub gain: f32,
+    /// Who took it, for the session log
+    pub by: String,
 }
 
 /// The sound of a step, and how loud: for the player's own, whose rhythm is the animation's
-pub fn step_sound(floor: Floor, who: Walker, pace: Pace, count: u32) -> (String, f32) {
-    (footstep(floor, who, pace, count), pace.loudness())
+pub fn step_sound(code: Option<&str>, who: Walker, alone: bool, pace: Pace) -> Option<(String, f32)> {
+    footstep(code, who, alone, pace).map(|name| (name, pace.loudness()))
 }
 
 pub struct Footsteps {
@@ -82,15 +80,20 @@ impl Footsteps {
         &self.surfaces
     }
 
-    /// The floor under `feet`: what the face below is made of, by the map's `.stp`; concrete
-    /// where there is no file or no face
-    pub fn floor_at(&mut self, sim: &Sim, level: &Map, feet: V3) -> Floor {
-        self.floor_hit(sim, level, feet).0
+    /// The `.stp` code of the floor under `feet`; none without a floor or without the texture in the table
+    pub fn code_at(&self, sim: &Sim, level: &dyn Level, who: Actor, feet: V3) -> Option<&str> {
+        // The floor he stands on as the sim has it, not a face drawn over it
+        if let Some(picture) = sim.man_floor_picture(who, feet) {
+            return self.surfaces.code_of(level.picture(picture?)?);
+        }
+        let origin = [feet[0], feet[1] + PROBE_UP, feet[2]];
+        let hit = sim.world.raycast_hit(origin, [0.0, -1.0, 0.0], PROBE_UP + PROBE_DOWN)?;
+        self.surfaces.code_of(level.picture(hit.material?)?)
     }
 
-    /// The same, and where the face below is and how it lies: the point on it under `feet` and its
-    /// unit normal
-    pub fn floor_hit(&mut self, sim: &Sim, level: &Map, feet: V3) -> (Floor, Option<(V3, V3)>) {
+    /// The floor under `feet`: what the face below is made of, by the map's `.stp` (concrete where there is no file
+    /// or no face), and where that face is and how it lies: the point on it under `feet` and its unit normal
+    pub fn floor_hit(&mut self, sim: &Sim, level: &dyn Level, feet: V3) -> (Floor, Option<(V3, V3)>) {
         let origin = [feet[0], feet[1] + PROBE_UP, feet[2]];
         let Some(hit) = sim.world.raycast_hit(origin, [0.0, -1.0, 0.0], PROBE_UP + PROBE_DOWN) else { return (Floor::Concrete, None) };
         let place = Some(([origin[0], origin[1] - hit.dist, origin[2]], hit.normal));
@@ -98,15 +101,20 @@ impl Footsteps {
         if let Some(f) = self.floors.get(&m) {
             return (*f, place);
         }
-        let floor = level.materials.materials.get(m).map_or(Floor::Concrete, |mat| self.surfaces.floor_of(&mat.filename));
+        let floor = level.picture(m).map_or(Floor::Concrete, |picture| self.surfaces.floor_of(picture));
         self.floors.insert(m, floor);
         (floor, place)
+    }
+
+    /// The material of the floor under `feet`, by the surface table; none without a floor or without the texture in the table
+    pub fn material_at(&self, sim: &Sim, level: &dyn Level, who: Actor, feet: V3) -> Option<u32> {
+        self.code_at(sim, level, who, feet).and_then(crate::stp::material)
     }
 
     /// The steps landing this frame: for every player but `me` (whose steps follow the
     /// animation), and for the characters of the level. `walker_of` says which kind of
     /// operative or bystander a character is.
-    pub fn update(&mut self, sim: &Sim, level: &Map, me: usize) -> Vec<Step> {
+    pub fn update(&mut self, sim: &Sim, level: &dyn Level, me: usize, alone: bool) -> Vec<Step> {
         let mut out = Vec::new();
         for (slot, p) in sim.players.iter().enumerate() {
             if slot == me || !p.active || p.respawn_at.is_some() {
@@ -116,16 +124,18 @@ impl Footsteps {
             // A creep at the stick's light push sounds as the walk it is a share of
             let pace = Pace::of_speed(p.moved_speed / p.walk_share, p.player.crouched);
             let stride = self.players.entry(slot).or_default();
-            if p.moved_speed < 30.0 {
+            // The same pace that is drawn standing still (`net::animation`)
+            let still = still_below(p.player.crouched, sim.paced_load(Actor::Player(slot)), p.wounds, p.leg_wounds, sim.tired(slot));
+            if p.moved_speed < still {
                 // Standing: no step, but the place is kept so that starting off is one
                 stride.advance(p.player.pos, pace, false);
                 continue;
             }
             if stride.advance(p.player.pos, pace, p.player.on_ground) {
-                let n = stride.count();
-                let floor = self.floor_at(sim, level, p.player.pos);
-                let (name, gain) = step_sound(floor, Walker::Operative, pace, n);
-                out.push(Step { name, at: p.player.pos, gain });
+                let code = self.code_at(sim, level, Actor::Player(slot), p.player.pos);
+                if let Some((name, gain)) = step_sound(code, Walker::Operative, alone, pace) {
+                    out.push(Step { name, at: p.player.pos, gain, by: format!("p{slot}") });
+                }
             }
         }
         for (i, npc) in sim.npcs.iter().enumerate() {
@@ -141,11 +151,10 @@ impl Footsteps {
             let feet = [npc.pos[0], npc.floor, npc.pos[2]];
             let stride = self.npcs.entry(i).or_default();
             if stride.advance(feet, pace, true) {
-                let n = stride.count().wrapping_add(i as u32);
                 let who = if npc.mind.is_some() { Walker::Terrorist } else { Walker::Bystander };
-                let floor = self.floor_at(sim, level, feet);
-                let (name, gain) = step_sound(floor, who, pace, n);
-                out.push(Step { name, at: feet, gain });
+                if let Some((name, gain)) = step_sound(self.code_at(sim, level, Actor::Npc(i), feet), who, alone, pace) {
+                    out.push(Step { name, at: feet, gain, by: format!("n{i}") });
+                }
             }
         }
         out
@@ -203,9 +212,69 @@ mod tests {
 
     #[test]
     fn the_players_step_is_louder_walking_than_creeping() {
-        let (walk, wg) = step_sound(Floor::Wood, Walker::Operative, Pace::Walk, 0);
-        let (creep, cg) = step_sound(Floor::Wood, Walker::Operative, Pace::Creep, 0);
+        let (walk, wg) = step_sound(Some("SNW"), Walker::Operative, true, Pace::Walk).unwrap();
+        let (creep, cg) = step_sound(Some("SNW"), Walker::Operative, true, Pace::Creep).unwrap();
         assert_eq!(walk, creep, "a creep takes a walk's steps");
         assert!(cg < wg);
+        assert_eq!(step_sound(Some("CON"), Walker::Operative, true, Pace::Walk), None);
+    }
+
+    /// A player, a teammate, a terrorist and a hostage all walking for a while: who is heard
+    fn heard(alone: bool, code: &str) -> Vec<String> {
+        let level = std::rc::Rc::new(crate::demo::map());
+        let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
+        let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(level.clone(), world, config, None, Vec::new());
+        sim.add_player([0.0, 0.0, -350.0]);
+        sim.add_player([100.0, 0.0, -350.0]);
+        sim.npcs.push(crate::sim::characters::Npc { terrorist: true, mind: Some(crate::sim::terrorist::Mind::new(crate::mission::Alertness::Alert, 0.4, 0.3, 4000.0, crate::sim::aim::MP5K, 30, 3)), walking: true, ..Default::default() });
+        sim.npcs.push(crate::sim::characters::Npc { walking: true, ..Default::default() });
+        let mut steps = Footsteps::new(Surfaces::parse(&format!("bunker_slab_01.bmp {code}")));
+        let mut by: Vec<String> = Vec::new();
+        for i in 0..60 {
+            let z = -350.0 + i as f32 * 10.0;
+            for (k, p) in sim.players.iter_mut().enumerate() {
+                p.player.pos = [k as f32 * 100.0, 0.0, z];
+                (p.moved_speed, p.walk_share, p.player.on_ground) = (240.0, 1.0, true);
+            }
+            for (k, n) in sim.npcs.iter_mut().enumerate() {
+                (n.pos, n.floor) = ([300.0 + k as f32 * 100.0, 0.0, z], 0.0);
+            }
+            // The player in slot 0 is watched: not the man this machine plays, so his steps come from here
+            by.extend(steps.update(&sim, level.as_ref(), 5, alone).into_iter().map(|s| s.by));
+        }
+        by.sort();
+        by.dedup();
+        by
+    }
+
+    #[test]
+    fn a_crouched_man_going_his_slowest_is_heard_to_step() {
+        use crate::sim::movement::{Movement, loaded_pace};
+        let level = std::rc::Rc::new(crate::demo::map());
+        let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
+        let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(level.clone(), world, config, None, Vec::new());
+        sim.add_player([0.0, 0.0, -350.0]);
+        let slow = loaded_pace(Movement::WalkLeft, true, Some(1000), 3, 1, true);
+        let mut steps = Footsteps::new(Surfaces::parse("bunker_slab_01.bmp CON"));
+        let mut taken = 0;
+        for i in 0..600 {
+            let p = &mut sim.players[0];
+            p.player.pos = [0.0, 0.0, -350.0 + i as f32 * slow / 60.0];
+            (p.moved_speed, p.walk_share, p.player.on_ground, p.player.crouched, p.wounds, p.leg_wounds) = (slow, 1.0, true, true, 3, 1);
+            taken += steps.update(&sim, level.as_ref(), 5, false).len();
+        }
+        // ten seconds of it covers more than one stride
+        assert!(taken >= 2, "{taken} steps at {slow} units a second");
+    }
+
+    // Slot 0 is the player's man (here watched, so heard from this list), slot 1 a teammate
+    #[test]
+    fn in_a_game_alone_operatives_are_silent_on_concrete_and_heard_on_snow() {
+        assert_eq!(heard(true, "CON"), ["n0", "n1"]);
+        assert_eq!(heard(true, "SNW"), ["n0", "n1", "p0", "p1"]);
+        assert_eq!(heard(false, "CON"), ["n0", "n1", "p0", "p1"]);
+        assert_eq!(heard(true, "DRY"), Vec::<String>::new(), "a floor with no step of its own");
     }
 }

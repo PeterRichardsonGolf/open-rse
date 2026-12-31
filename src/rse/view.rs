@@ -50,7 +50,7 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     gamedata::resolve_from(&[], &std::path::absolute(path).ok()?)
 }
 
-fn texture_dirs(install: &Path, map: &Path) -> Vec<PathBuf> {
+pub(crate) fn texture_dirs(install: &Path, map: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(relative) = map.strip_prefix(install) {
         let mut parts = relative.components();
@@ -71,7 +71,7 @@ fn texture_basename(name: &str) -> Option<&str> {
         .to_str()
 }
 
-fn find_texture(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+pub(crate) fn find_texture(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     let name = texture_basename(name)?;
     dirs.iter()
         .find_map(|dir| resolve(&dir.join(name)).filter(|path| path.is_file()))
@@ -374,9 +374,9 @@ fn fly_with(camera: &mut Camera, motion: &PadMotion, speed: f32, seconds: f32) {
     camera.position[1] += motion.up * speed * seconds;
 }
 
-type ClientActiveTexture = unsafe extern "system" fn(u32);
+pub(crate) type ClientActiveTexture = unsafe extern "system" fn(u32);
 
-fn darkmap_unit(window: &mut glfw::Window) -> Result<ClientActiveTexture> {
+pub(crate) fn darkmap_unit(window: &mut glfw::Window) -> Result<ClientActiveTexture> {
     let address = window.get_proc_address("glClientActiveTexture");
     ensure!(
         !address.is_null(),
@@ -402,17 +402,17 @@ fn vertical_fov(aspect: f32) -> f32 {
 }
 
 /// The camera's far plane: the level's FarPlane, 100 when its .env has none; 1000 with no .env
-fn far_plane(env: Option<&Env>) -> f32 {
+pub(crate) fn far_plane(env: Option<&Env>) -> f32 {
     env.map_or(DEFAULT_FAR, |e| e.far_plane.unwrap_or(ENV_DEFAULT_FAR))
 }
 
 /// The fog colour (the file's bytes are 0 to 255), black without fog
-fn fog_colour(fog: Option<&Fog>) -> [f32; 3] {
+pub(crate) fn fog_colour(fog: Option<&Fog>) -> [f32; 3] {
     fog.map_or([0.0; 3], |f| f.colour.map(|c| f32::from(c) / 255.0))
 }
 
 /// A sky model names its pictures as bitmaps; the install stores them as RSB files of the same name
-fn sky_picture(name: &str) -> String {
+pub(crate) fn sky_picture(name: &str) -> String {
     match name.rsplit_once('.') {
         Some((_, extension)) if extension.eq_ignore_ascii_case("rsb") => name.to_owned(),
         Some((stem, _)) => format!("{stem}.rsb"),
@@ -1179,6 +1179,7 @@ mod tests {
                     uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 0.5]],
                     darkmap_uvs: vec![[0.25, 0.25], [0.5, 0.25], [0.5, 0.5], [0.25, 0.5]],
                     colours: vec![],
+                    planes: vec![],
                 }],
             }],
             instances: vec![],
@@ -1254,6 +1255,7 @@ mod tests {
             uvs: vec![[0.; 2], [1.; 2], [2.; 2]],
             darkmap_uvs: vec![[5.; 2], [6.; 2], [7.; 2]],
             colours: vec![],
+            planes: vec![],
         };
         let level = |part| Map4 {
             textures: vec!["a".into(), "b".into(), "c".into()],
@@ -1289,6 +1291,7 @@ mod tests {
                     uvs: vec![],
                     darkmap_uvs: vec![],
                     colours: vec![],
+                    planes: vec![],
                 }],
             }],
             instances: vec![at(10.), at(20.)],

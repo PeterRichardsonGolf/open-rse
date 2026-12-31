@@ -394,7 +394,7 @@ const CHIP_KEYS_W: f32 = 28.0;
 const CHIP_LT_ROOM: f32 = 41.0;
 const CHIP_KEY_GAP: f32 = 11.0;
 const SCROLL_BAR_X: f32 = 6.0;
-const SCROLL_BAR_W: f32 = 10.0;
+pub(super) const SCROLL_BAR_W: f32 = 10.0;
 const DOSSIER_TAB: [f32; 2] = [96.0, 24.0];
 const DOSSIER_TAB_GAP: f32 = 6.0;
 const DOSSIER_TABS_Y: f32 = 436.0;
@@ -654,7 +654,7 @@ const FAVS_STAR_ROOM: f32 = 32.0;
 const FAVS_END_ROOM: f32 = 16.0;
 
 /// The gear screen's weapon slots, top to bottom, with their heights
-pub const SLOT_H: [f32; 5] = [128.0, 104.0, 84.0, 84.0, 84.0];
+pub const SLOT_H: [f32; 5] = [152.0, 104.0, 84.0, 84.0, 84.0];
 
 /// The GEAR screen
 #[derive(Clone, Debug)]
@@ -895,6 +895,34 @@ pub fn fit(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
         t.pop();
     }
     t
+}
+
+/// `text`, or its start and two dots when it is wider than `max_w`
+pub fn shorten(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let start = fit(text, max_w - measure(CARD_NAME_ELLIPSIS), measure);
+    format!("{}{CARD_NAME_ELLIPSIS}", start.trim_end())
+}
+
+/// The listed sizes tried for an operator card's surname: the card's normal size down to the smallest readable OCRB size
+pub const CARD_NAME_SIZE: u32 = 16;
+pub const CARD_NAME_FLOOR: u32 = 10;
+const CARD_NAME_SIZES: [u32; 3] = [CARD_NAME_SIZE, 12, CARD_NAME_FLOOR];
+const CARD_NAME_ELLIPSIS: &str = "..";
+
+/// Fits an operator card's surname into `max_w`: tries the card's normal size down to a readable floor, keeping the
+/// whole name at the largest size that fits, and only cutting with an ellipsis at the floor
+pub fn fit_card_name(name: &str, max_w: f32, measure: impl Fn(u32, &str) -> f32) -> (u32, String) {
+    for size in CARD_NAME_SIZES {
+        if measure(size, name) <= max_w {
+            return (size, name.to_string());
+        }
+    }
+    let cut = fit(name, max_w, |t| measure(CARD_NAME_FLOOR, &format!("{t}{CARD_NAME_ELLIPSIS}")));
+    let text = if cut.is_empty() { fit(name, max_w, |t| measure(CARD_NAME_FLOOR, t)) } else { format!("{cut}{CARD_NAME_ELLIPSIS}") };
+    (CARD_NAME_FLOOR, text)
 }
 
 #[cfg(test)]
@@ -1252,7 +1280,7 @@ mod tests {
         let g = gear([1920.0, 1080.0]);
         assert_eq!(g.column, R::new(32.0, 96.0, 368.0, g.shared.body.h));
         assert_eq!(g.slots[0].y, 184.0);
-        assert_eq!(g.slots[1].y, 184.0 + 128.0 + 8.0);
+        assert_eq!(g.slots[1].y, 184.0 + 152.0 + 8.0);
         assert_eq!(g.picker.x, 424.0);
         assert_eq!(g.picker.right(), 1296.0);
         assert_eq!(g.tabs[5].right(), 424.0 + 5.0 * 147.0 + 136.0);
@@ -1452,5 +1480,40 @@ mod tests {
             assert!(h.crumb.x < h.divider.x && h.divider.x < h.lb.x && h.lb.x < h.tabs[0].x && h.tabs[3].x < h.rb.x, "HOME | LB tabs RB");
             assert!(watch.right() <= b.well.x && b.well.right() <= h.play.x, "the watch toggle and the block sit left of PLAY");
         }
+    }
+
+    #[test]
+    fn card_name_shrinks_long_surnames_to_fit_and_ellipsises_only_below_the_floor() {
+        let size = [1280.0, 720.0];
+        let l = ops(size);
+        let u = l.shared.u;
+        let parts = card_parts(l.card_rect(0, 0.0), l.card_u);
+        let room = parts.name.w - 16.0 * u;
+        let ocrb = |listed: u32, t: &str| {
+            let (s, k) = crate::launcher::bitmap_text::scale_for(listed, u);
+            measure(t, s as f32) * k as f32
+        };
+
+        let (short_sz, short_text) = fit_card_name("CHAVEZ", room, ocrb);
+        assert_eq!(short_sz, CARD_NAME_SIZE, "a short name keeps the card's normal size");
+        assert_eq!(short_text, "CHAVEZ");
+
+        let (long_sz, long_text) = fit_card_name("BECKENBAUER", room, ocrb);
+        assert!(long_sz < CARD_NAME_SIZE && long_sz >= CARD_NAME_FLOOR, "BECKENBAUER shrinks within readable bounds: {long_sz}");
+        assert_eq!(long_text, "BECKENBAUER", "BECKENBAUER fits whole without being cut");
+        assert!(ocrb(long_sz, &long_text) <= room);
+
+        let (very_sz, very_text) = fit_card_name("WOLFSCHLEGELSTEINHAUSEN", room, ocrb);
+        assert_eq!(very_sz, CARD_NAME_FLOOR, "a very long name stops at the readable floor");
+        assert!(very_text.ends_with(".."), "only below the floor does it take an ellipsis: {very_text}");
+        assert!(very_text.len() > 2 && ocrb(very_sz, &very_text) <= room);
+    }
+
+    #[test]
+    fn a_cut_word_ends_in_two_dots() {
+        let w = |t: &str| t.chars().count() as f32;
+        assert_eq!(shorten("Arnavisca", 9.0, w), "Arnavisca");
+        assert_eq!(shorten("Arnavisca", 7.0, w), "Arnav..");
+        assert_eq!(shorten("Van Der Berg", 6.0, w), "Van..");
     }
 }

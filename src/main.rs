@@ -9,10 +9,12 @@ mod events;
 mod frame;
 mod hud;
 mod modern_draw;
+mod perf_gl;
 mod input;
 mod keys;
 #[path = "rse/view.rs"]
 mod later_view;
+mod later_walk;
 mod loading_gl;
 mod map_window;
 mod opengl;
@@ -23,6 +25,7 @@ mod quick_menu;
 mod render;
 mod scene;
 mod session;
+mod split;
 mod settinglog;
 mod shell_gl;
 mod shell_run;
@@ -37,7 +40,6 @@ mod view;
 use std::collections::HashMap;
 use std::time::Instant;
 use glfw::{Context, CursorMode};
-use rogue_reborn::motion::MOTION_FPS;
 use rogue_reborn::{sim, casings};
 use rogue_reborn::hitch::Phase;
 use rogue_reborn::binds::Action;
@@ -47,7 +49,7 @@ use rogue_reborn::net::client::Status;
 use rogue_reborn::sim::movement::{Movement, animation_pace, hip_turn, movement_from_keys};
 use crate::args::parse_args;
 use crate::render::characters::{CharacterPass, FrameOutput, draw_characters};
-use crate::render::effects::{CasingPass, GlassPass, OutlinePass, draw_blast_lights, draw_casings, draw_flashes, draw_marks, draw_outlines, draw_panes};
+use crate::render::effects::{CasingPass, GlassPass, OutlinePass, draw_blast_lights, draw_casings, draw_flashes, draw_hit_bits, draw_marks, draw_outlines, draw_panes};
 #[cfg(feature = "viewmodel")]
 use crate::render::view_model::{ViewModelPass, draw_view_model};
 use crate::render::level::LevelDraw;
@@ -110,12 +112,44 @@ fn main() {
     }
 }
 
+// `--make-menus`: the program file's menus written to the game folder, said plainly; the exit code
+fn make_menus(args: &args::Args, game_dir: Option<&std::path::Path>, saved: Option<&std::path::Path>) -> i32 {
+    // a folder named is the folder used, whatever it holds; else the one a game would be read from
+    let root = match game_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => rogue_reborn::gamedata::find_install(None, saved).ok().flatten().unwrap_or_else(|| ".".into()),
+    };
+    let Some(program) = args.exe.clone().or_else(|| rogue_reborn::exe_tables::program_of(&root)) else {
+        eprintln!("No program file (the game's .exe) in {}: name it with --exe FILE.", root.display());
+        return 1;
+    };
+    match rogue_reborn::menus_make::make(&root, &program, rogue_reborn::shell::layout::menus_cache_dir().as_deref()) {
+        Ok(made) => {
+            println!("{}", made.says());
+            let read = rogue_reborn::shell::layout::Menus::file_for(&root);
+            if read != made.file {
+                println!("{} is read before it.", read.display());
+            }
+            0
+        }
+        Err(why) => {
+            eprintln!("{}", why.0);
+            1
+        }
+    }
+}
+
 // The game, to its end: the words and name of the game to start in its place when it restarted
 fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     // A panic is written to crash.log in the data folder as well as to stderr
     rogue_reborn::crashlog::install();
     let mut args = parse_args();
-    if args.later_game.is_some() || args.later_map.is_some() {
+    // A portable copy that cannot write its own folder says so
+    if let Some(line) = rogue_reborn::portable::warning() {
+        eprintln!("{line}");
+    }
+    // A walk on a later game's level, and a recording of one, are games, not the map viewer
+    if (args.later_game.is_some() || args.later_map.is_some()) && !args.later_walk && args.play.is_none() {
         if let Err(error) = later_view::run(&args) {
             eprintln!("{error:#}");
             std::process::exit(1);
@@ -125,6 +159,9 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     // The game's data, which the config can name
     let saved = args.config_path().as_ref().ok().and_then(|p| rogue_reborn::config::saved_game_dir(p));
     let game_dir = args.game_dir.as_ref().map(|d| std::path::absolute(d).unwrap_or_else(|_| d.clone()));
+    if args.make_menus {
+        std::process::exit(make_menus(&args, game_dir.as_deref(), saved.as_deref()));
+    }
     match rogue_reborn::gamedata::find_install(game_dir.as_deref(), saved.as_deref()) {
         Ok(Some(dir)) => {
             println!("reading the game from {}", dir.display());
@@ -146,8 +183,23 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     if args.cvar_table {
         let mut toggles = Toggles::new(&args, 0);
         let console = state::console(&mut toggles);
-        print!("{}", rogue_reborn::cvar::Table::of(console.cvars(), &mut toggles).text());
+        let mut table = rogue_reborn::cvar::Table::of(console.cvars(), &mut toggles);
+        window::list_sizes(&mut table);
+        print!("{}", table.text());
         return None;
+    }
+    // Split screen: this program only starts the server and the windows, and waits
+    if args.couch {
+        let rules = session::host_rules(&args);
+        if let Err(e) = split::run(&args, rules) {
+            eprintln!("split screen: {e:#}");
+            std::process::exit(rogue_reborn::net::lan::EXIT_NO_SERVER);
+        }
+        return None;
+    }
+    // The menu screens are about to open: what the game reads from its program is made first
+    for line in shell_run::game_files(&args, &rogue_reborn::gamedata::root_or_here(), rogue_reborn::shell::layout::menus_cache_dir().as_deref()) {
+        println!("{line}");
     }
     // Nothing to play, or a shell card of a test list: the original's menus
     let card = shell_run::card(&args);
@@ -158,6 +210,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             shell_run::Ended::NoShell => {}
         }
     }
+    split::set_up_window(&args);
     // A plan file the game was given and cannot read stops it, said loudly: the squad it names must
     // not quietly become another
     if let Some(why) = session::plan_problem(&args) {
@@ -172,9 +225,13 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     // display holds the screen for as long as the level takes to read
     let mut early = loading_wanted(&args).then(|| {
         let (mut glfw, mut window, events) = window::open(&args);
-        loading_gl::show(&mut window, &mut glfw, args.mission.as_deref(), args.difficulty, args.loading_screenshot.as_deref(), std::time::Duration::from_millis(args.loading_at_ms));
+        loading_gl::show(&mut window, &mut glfw, args.mission.as_deref(), args.difficulty, args.course(), args.loading_screenshot.as_deref(), std::time::Duration::from_millis(args.loading_at_ms), args.loading_percent);
         // The shell's window, waiting for this one, may go
         loading_handoff();
+        // A picture of the screen is silent; else the track runs until `finish`
+        if args.loading_screenshot.is_none() {
+            loading_gl::music(&args);
+        }
         (glfw, window, events)
     });
     if args.loading_screenshot.is_some() {
@@ -190,11 +247,11 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
 
     let (mut glfw, mut window, events) = early.take().unwrap_or_else(|| window::open(&args));
 
-    let Game { camera, mut assets, mut sim, mut me, mut npc_actor, eye_height, crouch_eye_height, mut squad } = session.start_game(&args, world);
-    // The level is read: the loading screen's art goes
-    loading_gl::finish();
+    let Game { camera, mut assets, mut sim, mut me, mut npc_actor, eye_height, mut squad } = session.start_game(&args, world);
     // The sim notes shots, hits and kills for the event log (see `eventlog`)
     sim.trace_on = !args.no_telemetry;
+    // Kept with no log too: the drawing reads who opened a door
+    sim.door_notes.on = true;
     // Alone, what each operative does counts for the mission's results
     if session.net.is_none() {
         sim.count_alone();
@@ -205,11 +262,15 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     let start_respawn = sim.respawn;
     let mut scene = Scene::default();
     let mut pview = PlayerView::new(camera, eye_height, sim.players[me].player.pos);
+    // The arms of the men at work: drawing only, told from the sim each frame
+    let mut work_arms = rogue_reborn::work_anim::WorkArms::default();
     // The elite operatives' own night vision (par+): view only, never the sim's
     let mut elite_eyes = rogue_reborn::elite_night::EliteEyes::default();
     // The level's sky says whether it is night; under a day sky no place asks for night vision (see `dark_limit`)
     let level_sky = rogue_reborn::mission::sky(&session.map_path);
-    window.set_cursor_mode(CursorMode::Disabled);
+    input::grab_cursor(&mut window, true);
+    let mut split_rate = split::Rate::default();
+    let mut split_marks = split::window().map(|(_, folder)| split::Marks::new(folder));
     // The lobby between rounds (see lobby.rs), drawn over everything with the original's art.
     // While it shows, the keys and mouse are its, and the pointer is free.
     let mut overlay = Overlay::new(session.joined.as_ref());
@@ -218,7 +279,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         overlay.pad = pad_input::PadInput::on();
     }
     let mut textures = HashMap::new();
-    let mut toggles = Toggles::new(&args, level.planning_levels.levels.len());
+    let mut toggles = Toggles::new(&args, level.planning_levels().levels.len());
     // A test run keeps what it needs to write a mark's recording and clip, or plays a recording back
     let build = option_env!("GIT_HASH").unwrap_or("unknown");
     session.scene_log = testrun.new_log(build);
@@ -228,7 +289,10 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     // What a reader outside is told of the game, in live.json, once a second (see live.rs)
     testrun.info = LiveInfo {
         level: args.level.clone().unwrap_or_else(|| session.map_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()),
-        mission: rogue_reborn::mission::find(&session.map_path, args.difficulty).and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())),
+        mission: match &args.mission {
+            Some(name) => rogue_reborn::mission::named(name, args.difficulty),
+            None => rogue_reborn::mission::find(&session.map_path, args.difficulty),
+        }.and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())),
         difficulty: format!("{:?}", args.difficulty).to_ascii_lowercase(),
     };
     let mut live = rogue_reborn::testrun::data_dir().map(|d| rogue_reborn::live::Live::new(rogue_reborn::live::dir_for(&d)));
@@ -255,28 +319,55 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     }
     // WATCH MODE (the EXECUTE page's box): the mission starts in the original's observer mode, every
     // team under the AI and no one controlled, before the game-start prompt shows
-    if let (true, Some(squad)) = (args.observe, squad.as_mut()) {
-        if squad.observe(&mut sim, me).is_some() {
-            toggles.third_person = true;
-        }
+    if let (true, Some(squad)) = (args.observe, squad.as_mut())
+        && let Some(to) = squad.watch_from_start(&mut sim, me)
+    {
+        me = to;
+        pview.follow(&sim, to);
     }
+    // The level starts at the DETAIL LEVEL set, and with no blood where its mission file turns gore off
+    scene.set_detail(toggles.detail_level);
+    toggles.mission_gore_off = session.gore_off;
+    // The rooms whose air moves, for the smoke grenade's cloud
+    scene.drift_rooms = match &args.mission {
+        Some(name) => rogue_reborn::mission::named(name, args.difficulty),
+        None => rogue_reborn::mission::find(&session.map_path, args.difficulty),
+    }.map(|f| rogue_reborn::mission::room_flags(&f).into_iter().filter(|(_, flags)| flags & rogue_reborn::impact::DRIFT_ROOM_FLAG != 0).map(|(room, _)| room).collect()).unwrap_or_default();
+    // The map's steam vents and smoke stacks
+    scene.sprays.set_static(&level.static_effects(), &scene.drift_rooms);
     // The bullet holes a level keeps are read now, as the mission starts
     scene.hole_cap = rogue_reborn::impact::hole_ring_size(toggles.bullet_holes);
     // The tactical maps the settings ask for are built with the mission, not in its first tick
     if let (true, Some(squad)) = (toggles.wants_tactical_maps(), squad.as_mut()) {
         squad.tactical_on = true;
         squad.build_tactical(&sim, me);
+        if let Some((read, ms)) = squad.walk_grid_made() {
+            println!("walk grid {} in {ms:.0} ms", if read { "loaded from the cache" } else { "built" });
+        }
         if let Some(t) = squad.tactical() {
             println!("tactical maps {} in {:.0} ms", if t.maps.cached { "loaded from the cache" } else { "built" }, t.maps.built_ms);
         }
     }
+    // So is the terrorists' walk grid, where this game is the one that runs them
+    if session.net.is_none() {
+        sim.ready_nav();
+    }
+    // The level is read and its maps are made: the loading screen's art goes
+    loading_gl::finish();
     testrun.settings = if testrun.on() { console.snapshot(&mut toggles) } else { Vec::new() };
     testrun.bindings = testrun.on().then(|| console.bindings_snapshot());
     let last_step = Instant::now();
-    let level_draw = LevelDraw::new(&level, &sim, &session.map_num, &session.map_path, args.demo);
+    let mut level_draw = LevelDraw::new(level.as_ref(), &sim, &session.map_num, args.demo, session.later.as_ref());
+    if let Some(walk) = &session.later {
+        walk.load_textures(&mut textures);
+        level_draw.second_uv = later_walk::second_layer(&mut window);
+    }
     let mut pressed = Pressed::default();
     let rain_loops = if toggles.show_weatherfx { crate::render::weather::rain_loops(&args, &session, &sim, &level) } else { Vec::new() };
     let mut audio = Audio::new(&args, &session.map_path, toggles.max_sounds, rain_loops);
+    if let (Some(walk), Some(sound)) = (&session.later, audio.sound.as_mut()) {
+        sound.add_files(walk.sound_files());
+    }
     // A scripted run, or a replay, takes one tick a frame instead of keeping time
     let scripted = args.walk.is_some() || ((!args.keys.is_empty() || !args.typed.is_empty()) && session.net.is_none()) || args.testrun_setup.is_some();
     let mut timing = Timing::new(scripted || (session.playback.is_some() && args.screenshot.is_some()), last_step);
@@ -305,6 +396,8 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     // has stood still under it (the game time last seen, and the wall seconds since it last moved)
     let mut quick = quick_menu::QuickMenu::default();
     quick.hidden = args.screenshot.is_some() || args.dump || args.testrun_check;
+    // The RESOLUTION set in our options sizes the original's windows over the game, as it sizes the window
+    quick.chosen_mode = crate::args::size_of(toggles.video_resolution);
     // A scripted run's keys play the mission at once: no start prompt waits for them
     quick.begun = scripted;
     // The mission played, whose briefing gives the results its location and date
@@ -334,6 +427,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         if let Some(seed) = controls.testrun.restage.take() {
             args.seed = Some(seed);
             squad = controls.session.restage(&args, &mut sim, &mut assets, first_me);
+            audio.restage();
             me = first_me;
             sim.respawn = start_respawn;
             npc_actor.truncate(sim.npcs.len());
@@ -342,13 +436,19 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             quick.restage();
             bodies.clear();
             scene.restart();
+            scene.set_detail(controls.toggles.detail_level);
+            controls.toggles.auto_aim_key = None;
             overlay.feed.clear();
+            *overlay.notice.get_mut() = Default::default();
             // A new scene's map windows start as a new mission's: closed, at the saved scale
             controls.toggles.map = Default::default();
+            // and going, at its own speed
+            controls.toggles.stopped = false;
+            controls.toggles.speed = 1.0;
         }
         quick_menu::in_game(&mut quick, &mut leaving, &args, &mut overlay, &mut audio, &mut controls, &quick_menu::World { sim: &sim, squad: squad.as_ref(), me });
         // Alone, the game stands still under it (a server's game goes on)
-        timing.paused = toggles.menu_open && session.net.is_none();
+        timing.paused = toggles.stands(session.net.is_some());
 
         // The `arm` command, alone only (a server's game gives everyone the one gun)
         if let (Some((kit, team)), None) = (pressed.arm.take(), session.net.as_ref()) {
@@ -402,11 +502,12 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         // Alone, a fall is said in a status line only with the setting on (the original says nothing)
         sim.fall_lines = toggles.says_falls(session.net.is_some());
         sim.fire_mode_announce = toggles.fire_mode_announce;
+        sim.dark_below = rogue_reborn::elite_night::dark_limit(level_sky.as_deref(), toggles.elite_night_dark);
         timing.fast = testrun.fast;
         hitches.skip();
-        let ticked = run_ticks(TickPass { me, base_speed }, &mut sim, &mut session, &mut squad, &mut toggles, &mut timing, &console, &mut pview, &mut pressed);
+        let ticked = run_ticks(TickPass { me, base_speed, hard: args.difficulty == rogue_reborn::mission::Difficulty::Hard }, &mut sim, &mut session, &mut squad, &mut toggles, &mut timing, &console, &mut pview, &mut pressed);
         hitches.lap(Phase::Ticks);
-        let FrameTicks { me: controlled, raw_dt, step_dt, events, shown, ticks: sim_ticks } = ticked;
+        let FrameTicks { me: controlled, raw_dt, step_dt, mut events, shown, ticks: sim_ticks } = ticked;
         // The player's operative fell this frame (the next one may have taken over by now)
         for slot in [me, controlled] {
             if !bodies.contains(&slot) {
@@ -423,7 +524,9 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         {
             let active = map_window::map_drawn(toggles.hud_style, toggles.hud_map, session.net.is_some());
             if active {
-                toggles.map.read_zoom(|| quick.map_zoom());
+                let zoom = rogue_reborn::map_view::MapView::start_zoom(toggles.map_zoom);
+                toggles.map.read_zoom(|| zoom);
+                toggles.start_view();
             }
             let teams = map_window::teams_of(&sim, me, squad.as_ref());
             let leaving = quick.debrief_outcome().is_some() || !active;
@@ -497,6 +600,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
                 }
             }
         }
+        work_arms.step(&sim);
         testrun.record(&mut sim, squad.as_ref(), me);
         let feed_shown: Vec<String> = overlay.feed.iter().map(|(_, line, _)| line.clone()).collect();
         testrun.observe(&sim, squad.as_mut(), me, &events, raw_dt, &out.drawn, overlay.waypoint_shown(), &feed_shown);
@@ -511,7 +615,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
                 for command in l.take_control() {
                     match command {
                         rogue_reborn::live::Control::Mark if testrun.on() => testrun.request_mark(),
-                        rogue_reborn::live::Control::Mark => toggles.mark = Some((format!("debug/mark-{}", crate::debug::stamp()), String::new())),
+                        rogue_reborn::live::Control::Mark => toggles.mark = Some((format!("{}/mark-{}", rogue_reborn::portable::debug_dir(), crate::debug::stamp()), String::new())),
                         rogue_reborn::live::Control::Dump => toggles.dump_requested = true,
                         rogue_reborn::live::Control::Skip if testrun.on() => testrun.request_skip(),
                         rogue_reborn::live::Control::Skip => {}
@@ -564,7 +668,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             }
         }
 
-        let view_pass = ViewPass { sim: &sim, me, game_time, step_dt, eye_height, crouch_eye_height, team_game };
+        let view_pass = ViewPass { sim: &sim, me, game_time, step_dt, team_game };
         let draw_feet = pview.eyes(&view_pass, &toggles, &timing);
 
         overlay.feed.retain(|(until, ..)| *until > game_time);
@@ -572,17 +676,13 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         if let Some((client, _)) = &session.net {
             if client.round.number != session.round_seen {
                 session.round_seen = client.round.number;
-                scene.decals.clear();
-                scene.pools.clear();
-                scene.player_pools.clear();
-                scene.wounds.clear();
-                scene.corpses.clear();
+                crate::events::leave_round(&mut scene, &mut events);
                 overlay.feed.clear();
             }
         }
 
         // Holding +walk aims, in the third-person view too: both views narrow and the gun comes to the middle, over aim_time
-        let aiming = state::aim_wanted(console.down(Action::Walk), toggles.first_person, pview.watch.watching(), sim.players[me].respawn_at.is_some(), overlay.gate.showing() || prompt.is_open());
+        let aiming = state::aim_wanted(console.down(Action::Walk), toggles.first_person, pview.watches(), sim.players[me].respawn_at.is_some(), overlay.gate.showing() || prompt.is_open());
         // Under modern handling the shoulder, the view's narrowing and the look's slowing are one transition, pinned to the optic's move under
         // way (`fov::AimMotion`); the look follows the view as shown (`Toggles::look_sensitivity`)
         toggles.modern_view = sim.modern_handling;
@@ -595,35 +695,50 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
 
         let watched = pview.dead_and_watching(&view_pass, &session, &toggles, &frame);
         let Watched { watch_pose, watched_body, camera_feet } = watched;
-        // Fallen alone, the eye is the head of the body as it goes down (see death_view.rs)
-        if session.net.is_none() && toggles.first_person && watch_pose.is_none() {
-            if let Some(eye) = crate::render::characters::fallen_eye(&sim, &assets, me, game_time) {
-                // Ours: a body that slides up a slope as it falls is drawn into the ground, and the
-                // eye is kept out of it (the original keeps the body on the floor, how is not known).
-                // The floor is looked for from as high as the head was standing.
-                let top = sim.players[me].player.pos[1] + eye_height + FALLEN_EYE_SEARCH;
-                let floor = sim.world.ground_at(eye[0], eye[2], top).map_or(f32::MIN, |f| f + FALLEN_EYE_CLEARANCE);
-                pview.camera.position = [eye[0], eye[1].max(floor), -eye[2]];
-            }
+        // While the player's operative is down in a game of their own, the mouse and the pad no longer turn the view: the aim
+        // he was hit with is held until someone takes over. Out of his eyes the view goes with the head of the body as it
+        // falls, and behind him it is centred on the head (see death_view.rs); the same for a man watched, and in a game on a
+        // server until the view goes to a teammate
+        pview.fallen_head = None;
+        let alone = session.net.is_none();
+        let head = sim.players[me].respawn_at.filter(|_| toggles.first_person && watch_pose.is_none())
+            .and_then(|_| crate::render::characters::fallen_head(&sim, &assets, me, game_time));
+        // On a ladder the view is square to the wall: the mouse turns it up and down alone
+        if let Some(yaw) = sim.held_yaw(me).filter(|_| view::view_is_his_own(&toggles, watch_pose.is_some() || pview.watches())) {
+            pview.camera.yaw = yaw;
         }
-        // While the player's operative is down in a game of their own, the mouse and the pad no
-        // longer turn the view: it stays where they were looking until someone takes over
-        if session.net.is_none() && sim.players[me].respawn_at.is_some() {
-            let (yaw, pitch) = *pview.down_look.get_or_insert((pview.camera.yaw, pview.camera.pitch));
-            (pview.camera.yaw, pview.camera.pitch) = (yaw, pitch);
+        let held = if alone && sim.players[me].respawn_at.is_some() {
+            let held = *pview.down_look.get_or_insert((pview.camera.yaw, pview.camera.pitch));
+            (pview.camera.yaw, pview.camera.pitch) = held;
+            held
         } else {
             pview.down_look = None;
+            pview.alive_look.unwrap_or((pview.camera.yaw, pview.camera.pitch))
+        };
+        if let Some(head) = head {
+            if sim.rainbow_deaths {
+                pview.look_from_fallen(&head, held, toggles.behind());
+                pview.fallen_head = Some((head.at, sim.fall_over_at(me).is_some_and(|end| game_time >= end)));
+            } else if alone {
+                use rogue_reborn::death_view::{LEGACY_EYE_SEARCH, legacy_eye};
+                let top = sim.players[me].player.pos[1] + eye_height + LEGACY_EYE_SEARCH;
+                let eye = legacy_eye(head.at, sim.world.ground_at(head.at[0], head.at[2], top));
+                pview.camera.position = [eye[0], eye[1], -eye[2]];
+            }
         }
 
+        pview.viewed = me;
         pview.fade_blast(&mut audio, step_dt);
 
         // What happened in the ticks: sounds to play, effects to draw, lines for the log
-        let team_now: Vec<usize> = squad.as_ref().map_or_else(Vec::new, |squad| squad.team_slots(me));
-        let others_now: Vec<(u32, Vec<usize>)> = squad.as_ref().map_or_else(Vec::new, |squad| squad.other_team_slots(me));
+        let told = session.told_of_teams();
+        let team_now: Vec<usize> = squad.as_ref().map(|squad| squad.team_slots(me)).or_else(|| told.map(|t| t.men.clone())).unwrap_or_default();
+        let others_now: Vec<(u32, Vec<usize>)> = squad.as_ref().map(|squad| squad.other_team_slots(me))
+            .or_else(|| told.map(|t| t.others.iter().map(|o| (o.number, o.men.clone())).collect())).unwrap_or_default();
         let sex_now = |slot: usize| squad.as_ref().map_or(rogue_reborn::actor::Sex::Male, |squad| squad.sex_of(slot));
         let pitch_now = |slot: usize| squad.as_ref().and_then(|squad| squad.pitch_of(slot));
-        let pass = EventPass { args: &args, assets: &assets, me, team: &team_now, others: &others_now, sex_of: &sex_now, pitch_of: &pitch_now, game_time, watch_pose, player_ejector: player_ejector.as_ref(), blood: toggles.blood, fx_extras: toggles.fx_extras, blast_whiteout: toggles.blast_whiteout, near_miss_whiz: toggles.near_miss_whiz, corpse_wounds: toggles.corpse_wounds,
-            says_falls: toggles.says_falls(session.net.is_some()), man_down_call: toggles.man_down_call, alone: session.net.is_none() };
+        let pass = EventPass { args: &args, assets: &assets, me, team: &team_now, others: &others_now, sex_of: &sex_now, pitch_of: &pitch_now, game_time, watch_pose, player_ejector: player_ejector.as_ref(), blood: toggles.blood_on(), projected: toggles.projected_textures, fx_extras: toggles.fx_extras, blast_whiteout: toggles.blast_whiteout, near_miss_whiz: toggles.near_miss_whiz, corpse_wounds: toggles.corpse_wounds,
+            says_falls: toggles.says_falls(session.net.is_some()), man_down_call: toggles.calls_man_down(), alone: session.net.is_none() };
         // The wounds stay on the bodies they were laid on, for as long as those are the same ones
         scene.wounds.track(sim.npcs.iter().map(|n| (n.health.is_dead(), n.health.hp)));
         scene.wounds.track_players(sim.players.iter().map(|p| (p.respawn_at.is_some(), p.hp)));
@@ -632,9 +747,10 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         hitches.skip();
         handle_events(events, pass, &mut sim, &mut audio, &mut pview, &mut overlay, &mut scene);
         hitches.lap(Phase::Events);
-        // Dead or watching, the view is not the player's own: nothing of a flash stays on it
-        if sim.players[me].respawn_at.is_some() || watch_pose.is_some() {
-            pview.clear_flash();
+        // Nothing of a flash stays on a man who is down, nor on the view of one dead and watching a round
+        pview.sights.retain(|&slot, _| sim.players.get(slot).is_some_and(|p| p.respawn_at.is_none()));
+        if watch_pose.is_some() {
+            pview.sights.clear();
         }
         // The pool under each body that has finished falling: drawn only, from the bodies' own state
         if let Some(chars) = sim.characters.as_ref() {
@@ -656,7 +772,6 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             scene.pools.update(&sim.npcs, game_time, toggles.blood_pools(), sim.fall_clock(), &|m| chars.frames_of(m), &anchor);
             // The same under each player's own body once it has fallen, by slot, with the body as it is drawn.
             // The fall speed is 1: `death_fall_speed` applies to terrorists only, operatives always fall at 1.
-            // (A network client does not lay these for other players: their zone is not sent.)
             let fallen = scene.player_falls(sim.players.len(), |slot| crate::render::characters::fallen_body(&sim, &assets, slot), |slot| chars.worn.get(&slot).copied());
             scene.player_pools.update(&fallen, game_time, toggles.blood_pools(), 1.0, &|m| chars.frames_of(m), &anchor);
         }
@@ -702,7 +817,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             };
             let crouched = sim.players[me].player.crouched;
             let limp = sim.players[me].leg_wounds > 0;
-            let pace = animation_pace(pview.movement, crouched, limp);
+            let pace = animation_pace(pview.movement, crouched, limp) * rogue_reborn::motion::scale(sim.motion_clock);
             let rate = if matches!(pview.movement, Movement::Idle | Movement::Fire | Movement::Reload | Movement::Throw) { 1.0 } else { (moved / (pace * args.speed_scale.unwrap_or(1.0))).clamp(0.5, 3.0) * args.anim_scale.unwrap_or(1.0) };
             let frames = assets.player_motions.get(pview.movement, crouched, limp).map_or(1, |m| m.frames.max(1)) as f32;
             // A reload's frame follows its progress, and is picked where the body is drawn
@@ -711,7 +826,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             } else if let (Movement::Throw, Some(th)) = (pview.movement, sim.players[me].throw) {
                 ((game_time - th.start) / sim::THROW_SECONDS).clamp(0.0, 1.0) * (frames - 1.0)
             } else {
-                (pview.player_frame + rate * MOTION_FPS * dt) % frames
+                (pview.player_frame + rate * rogue_reborn::motion::rate(sim.motion_clock) * dt) % frames
             };
             // A footstep at the start of each half of a walk or run cycle
             let phase = (pview.player_frame / (frames / 2.0).max(1.0)) as i32;
@@ -720,11 +835,11 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
                 if walking && sim.players[me].player.on_ground {
                     // The step is the floor's, by the map's .stp; a crouch is a creep, quieter
                     let feet = sim.players[me].player.pos;
-                    let floor = audio.footsteps.floor_at(&sim, &level, feet);
                     let pace = if crouched { rogue_reborn::stp::Pace::Creep } else if matches!(pview.movement, Movement::Run | Movement::RunBack) { rogue_reborn::stp::Pace::Run } else { rogue_reborn::stp::Pace::Walk };
-                    let (name, gain) = rogue_reborn::footsteps::step_sound(floor, rogue_reborn::stp::Walker::Operative, pace, phase as u32);
-                    if let Some(snd) = audio.sound.as_mut() {
-                        snd.play_as(rogue_reborn::sound::Class::Footstep, &name, gain);
+                    let code = audio.footsteps.code_at(&sim, &level, rogue_reborn::eventlog::Actor::Player(me), feet);
+                    let step = rogue_reborn::footsteps::step_sound(code, rogue_reborn::stp::Walker::Operative, session.net.is_none(), pace);
+                    if let (Some((name, gain)), Some(snd)) = (step, audio.sound.as_mut()) {
+                        snd.from(format!("p{me}")).play_as(rogue_reborn::sound::Class::Footstep, &name, gain);
                     }
                 }
             }
@@ -734,18 +849,39 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         // Under the lobby or the quick menu the game's own sounds stop
         hitches.skip();
         audio.apply_settings(toggles.sound_levels, toggles.sound_extras, toggles.room_reverb, rogue_reborn::reverb::echo_level_gain(toggles.room_echo_level), toggles.sound_hrtf, toggles.hrtf_low_angle);
-        audio.play_frame(&sim, me, &level, &pview, overlay.gate.showing() || timing.paused, session.net.is_none(), game_time, step_dt);
+        // The mission's notices and the narrator, alone in a game (and in a replay of one)
+        if session.net.is_none() {
+            let now = overlay.plate_clock.elapsed().as_secs_f64();
+            let board = overlay.notice.get_mut();
+            for notice in sim.take_notices() {
+                board.push(notice, now);
+            }
+            if let Some(file) = board.sound(now, |name| audio.sound.as_mut().and_then(|s| s.length(name))) {
+                if let Some(snd) = audio.sound.as_mut() {
+                    snd.from("narrator").play_as(rogue_reborn::sound::Class::Interface, &file, 1.0);
+                }
+            }
+        }
+        let stealth = |slot: usize| {
+            let of_team = squad.as_ref().and_then(|s| s.stealth_of(slot));
+            of_team.or_else(|| sim.players.get(slot).and_then(|p| p.operative).map(|o| o.stealth)).unwrap_or(rogue_reborn::actor::DEFAULT_SKILL) as i32
+        };
+        audio.play_frame(&sim, me, &level, &pview, overlay.gate.showing() || timing.paused, session.net.is_none(), &stealth, game_time, step_dt);
         let music_team = if team_now.is_empty() { vec![me] } else { team_now.clone() };
         let (down, _) = crate::overlay::mission_music(&sim, &music_team, me, fell, session.net.is_some());
         // The debrief's track plays when the debriefing comes up, as the original's does
         let end = quick.debrief_end();
-        audio.update_music(toggles.music, toggles.music_volume, toggles.menu_music, toggles.menu_music_volume, rogue_reborn::music::MissionMusic::from_index(toggles.music_mission), down, end, sim.time);
+        audio.update_music(toggles.music, toggles.music_volume, toggles.menu_music, toggles.menu_music_volume, rogue_reborn::music::MissionMusic::from_index(toggles.music_mission), down, end, sim.time, &mut || {
+            // The man the player plays, watching him or not, and every terrorist there is
+            let man = sim.players.get(me).filter(|p| p.active).map(|p| p.player.pos);
+            rogue_reborn::music::terrorist_near(man, sim.npcs.iter().filter(|n| n.mind.is_some()).map(|n| n.pos))
+        });
         for file in audio.take_music_started() {
             testrun.note_music(file);
         }
 
         hitches.lap(Phase::Audio);
-        let current_rooms: Vec<&str> = sim.players[me].current_room.map(|i| level.rooms.rooms[i].section_name.as_str()).into_iter().collect();
+        let current_rooms: Vec<&str> = sim.players[me].current_room.map(|i| level.rooms().rooms[i].section_name.as_str()).into_iter().collect();
         if toggles.room_debug && current_rooms != toggles.last_rooms {
             println!("in rooms: {current_rooms:?}");
             toggles.last_rooms = current_rooms.iter().map(|s| s.to_string()).collect();
@@ -764,13 +900,17 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         let view = toggles.view_rect([w, h], panel_h);
         let (half_tan, aspect) = rogue_reborn::viewport::projection(view, toggles.world_fov(pview.aim));
         // A flashbang just seen goes where it was on the screen, as the view looks now
-        pview.place_flash(half_tan, aspect);
+        pview.place_flash(half_tan, aspect, &|slot| {
+            let (yaw, pitch) = sim.players[slot].look;
+            (sim.eye(slot), sim::dequantize(yaw), sim::dequantize(pitch))
+        });
         // The near plane stays well inside the player's 30 units from a wall, and inside the
         // distance at which a doorway counts as one the player stands in: past it, the wall
         // is cut open, or the doorway's opening is cut and the room beyond goes missing
         const MAX_Z_NEAR: f32 = 4.0;
         let z_near = (level_radius / 1000.0).clamp(0.05, MAX_Z_NEAR);
-        let z_far = (level_radius * 10.0 + 100.0).max(z_near + 1.0);
+        // A later level says how far it is seen
+        let z_far = session.later.as_ref().map_or_else(|| (level_radius * 10.0 + 100.0).max(z_near + 1.0), later_walk::Walk::far_plane);
 
         // Frame timing for FPS
         let fps = if raw_dt > 0.0 { 1.0 / raw_dt } else { 0.0 };
@@ -799,16 +939,45 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
                 elite_eyes.step(slot, level_here, dark, toggles.elite_night_hold, step_dt);
             }
         }
-        let shown = rogue_reborn::elite_night::view_night(sim.gadgets.night(me), squad.as_ref().is_some_and(|s| s.observing()), elite_eyes.on(me));
-        let night_wanted = toggles.first_person && session.net.is_none() && watch_pose.is_none() && shown;
-        pview.night_fade = rogue_reborn::gadget::night_fade_step(pview.night_fade, night_wanted, step_dt);
+        // Playing alone, and in a network game with seats, each man has his own items
+        let own_items = session.net.is_none() || !sim.seats.is_empty();
+        // Each man's own, so that a flash finds it on or off whoever the view is on
+        let observing = squad.as_ref().is_some_and(|s| s.observing());
+        for slot in 0..sim.players.len() {
+            let on = own_items && rogue_reborn::elite_night::view_night(sim.gadgets.night(slot), observing, elite_eyes.on(slot));
+            pview.sight_mut(slot).set_night(on);
+        }
+        // A wound's red, or the darkening over a fallen man, comes before night vision and the flash's fade
+        let hurt = view_filter(&sim, me, game_time);
+        let night_seen = toggles.first_person && own_items && watch_pose.is_none() && hurt.is_none();
+        pview.night_fade = pview.sight().filter(|s| night_seen && !s.white()).map_or(0.0, |s| s.green());
         toggles.night = pview.night_fade > 0.0;
-        let world = WorldPass { args: &args, level: &level, sim: &sim, session: &session, level_draw: &level_draw, me, game_time, aspect, z_near, z_far, watch_pose, camera_feet, current_rooms: &current_rooms };
+        let world = WorldPass { args: &args, level: &level, sim: &sim, session: &session, level_draw: &level_draw, me, game_time, step_dt, aspect, z_near, z_far, watch_pose, camera_feet, current_rooms: &current_rooms };
         crate::render::window::set_view(&window, view);
         let drawn = draw_world(world, &toggles, &mut pview, &mut textures);
-        let characters = CharacterPass { args: &args, assets: &assets, level: &level, sim: &sim, session: &session, toggles: &toggles, timing: &timing, drawn: &drawn, frame: frame.as_ref(), me, game_time, step_dt, npc_actor: &npc_actor, player_flash: &player_flash, npc_flash: &npc_flash, watched_body, draw_feet, player_ejector: player_ejector.as_ref() };
+        // The view of a man who is down goes into the run's log as his fall begins and as it ends
+        if let (Some((_, lies)), Some(hit)) = (pview.fallen_head, sim.players[me].hit) {
+            let this = (me, hit.start.to_bits(), lies);
+            if pview.fall_logged != Some(this) {
+                pview.fall_logged = Some(this);
+                testrun.log_death_view(sim.time, rogue_reborn::death_view::view_json(sim.time, me, hit.motion, pview.fallen_room, toggles.behind(), pview.watching, lies));
+            }
+        }
+        let characters = CharacterPass { args: &args, assets: &assets, level: &level, sim: &sim, session: &session, toggles: &toggles, timing: &timing, drawn: &drawn, frame: frame.as_ref(), me, game_time, step_dt, npc_actor: &npc_actor, player_flash: &player_flash, npc_flash: &npc_flash, watched_body, draw_feet, player_ejector: player_ejector.as_ref(), work: &work_arms };
         draw_characters(&characters, &pview, &mut scene, &mut out);
         crate::render::footprints::track(&mut scene.prints, &mut out.feet, &sim, &level, &mut audio.footsteps, step_dt);
+        for at in out.breaths.drain(..) {
+            let drift = if sim.room_number(at).is_some_and(|r| scene.drift_rooms.contains(&r)) { rogue_reborn::impact::ROOM_DRIFT } else { [0.0; 3] };
+            scene.effects.puffs.push(rogue_reborn::impact::breath_puff(at, drift));
+        }
+        for (at, tip) in std::mem::take(&mut sim.smoke_puffs) {
+            let drift = if sim.room_number(at).is_some_and(|r| scene.drift_rooms.contains(&r)) { rogue_reborn::impact::ROOM_DRIFT } else { [0.0; 3] };
+            if tip {
+                scene.effects.puffs.extend(rogue_reborn::impact::tip_puffs(at, drift));
+            } else {
+                scene.effects.puffs.push(rogue_reborn::impact::smoke_out_puff(at, drift));
+            }
+        }
         let textured = toggles.textured;
         // Additive light sprites are drawn unfogged
         crate::render::world::set_fog(&level_draw, &toggles, false);
@@ -820,6 +989,8 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             scene.blast_lights.clear();
         }
         crate::render::world::set_fog(&level_draw, &toggles, false);
+        // What was on a destroyed leaf went with it
+        scene.decals.retain(|d| !d.door().is_some_and(|i| sim.door_gone(i)));
         for d in scene.decals.iter_mut() {
             if let Some(i) = d.door() {
                 if let (Some(door), Some(state)) = (sim.doors.get(i), sim.door_states.get(i)) {
@@ -830,11 +1001,19 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         // What stands in front of a door seen through is drawn after it, over it
         let paper_front = crate::render::world::paper_front(&sim, &level_draw, &drawn);
         let flash_in_front = |s: &crate::render::draw::FlashSpot| crate::render::world::flash_place(s, &drawn).is_some_and(|p| paper_front(p));
-        draw_marks(&mut scene, &assets, textured, &pview.camera, step_dt, game_time, toggles.blood, &level_draw.see_through, &paper_front);
+        // The smoke grenades' clouds, by the original's rules (before them a smoke grenade goes off as a frag)
+        if sim.blast_rules {
+            crate::render::effects::step_smoke(&mut scene, &sim, level.as_ref(), step_dt);
+        }
+        let bursts = scene.sprays.update(step_dt, &sim.objects, |k| (sim.object_stage(k), sim.object_fallen(k)));
+        audio.sprays(&bursts, &scene.sprays.loops(), pview.ears());
+        scene.sprays.see(game_time, &drawn.visible_rooms);
+        draw_marks(&mut scene, &assets, textured, &pview.camera, step_dt, game_time, toggles.blood_on(), &level_draw.see_through, &paper_front);
         let glass = GlassPass { sim: &sim, level: &level, session: &session, drawn: &drawn, textured, step_dt };
-        draw_panes(glass, &mut scene.fractures, &mut textures);
-        let casings = CasingPass { sim: &sim, assets: &assets, level: &level, session: &session, toggles: &toggles, drawn: &drawn, camera: &pview.camera, view_to_map: drawn.view_to_map, me, game_time, step_dt, gate_showing: overlay.gate.showing() };
-        draw_casings(casings, &mut scene, &mut audio, &mut out);
+        draw_panes(glass, &mut scene.fractures, &scene.cracks, &mut textures);
+        draw_hit_bits(&scene, &assets, level.as_ref(), &session.map_num, &mut textures, textured, &pview.camera);
+        let casings = CasingPass { sim: &sim, assets: &assets, level: &level, session: &session, toggles: &toggles, drawn: &drawn, camera: pview.ears(), view_to_map: drawn.view_to_map, me, game_time, step_dt, gate_showing: overlay.gate.showing() };
+        draw_casings(casings, &mut scene, &mut out);
         if textured && !scene.prints.is_empty() {
             let art = scene.footprint_art.get_or_insert_with(crate::render::footprints::FootprintArt::load);
             crate::render::footprints::draw(&scene.prints, art);
@@ -846,18 +1025,21 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         let tactical = squad.as_ref().and_then(|s| s.tactical());
         let sightings = squad.as_ref().map_or_else(Vec::new, |s| s.team_sightings().map(|(_, store)| store).collect());
         draw_outlines(OutlinePass { level: &level, sim: &sim, frame: frame.as_ref(), me, draw_feet, tactical, sightings }, &toggles);
-        // Ours: the charges and the mission's objects take the light a character standing there would;
-        // how the original lights them is not known
         let lit = |at: [f32; 3]| session.lighting.as_ref().map_or([1.0; 3], |l| crate::render::characters::standing_light(l, &level, &sim.visibility, at).tint);
-        let modern_hud = rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style) == rogue_reborn::hud_modern::HudStyle::Modern;
-        crate::render::gadgets::draw_world(&sim, me, &session.map_num, textured, modern_hud, &lit);
+        // Charges and objects are lit corner by corner, by the ambient and their own room's lights
+        let baked = |at: [f32; 3], corners: &[([f32; 3], [f32; 3])]| session.lighting.as_ref().map_or_else(|| vec![[1.0; 3]; corners.len()], |l| {
+            l.object_colors(crate::render::characters::room_at(&level, &sim.visibility, at), corners)
+        });
+        crate::render::gadgets::draw_vehicles(&sim, &session.map_num, textured, &lit);
+        crate::render::gadgets::draw_world(&sim, &session.map_num, textured, &baked);
+        crate::render::gadgets::draw_debris(&sim, &session.map_num, textured, toggles.detail_level, &lit);
         // The doors seen through (BT02's paper doors) over everything behind them: the rooms, the
         // characters, the marks, panes, casings, flashes and objects; then the holes in them, and
         // the dust, sparks and flashes in front of them
         crate::render::world::set_fog(&level_draw, &toggles, false);
         crate::render::world::draw_see_through_leaves(&level, &sim, &session, &level_draw, &toggles, &drawn, &mut textures);
-        crate::render::effects::draw_door_holes(&scene, &assets, textured, &level_draw.see_through, toggles.blood);
-        crate::render::effects::draw_front_effects(&scene, &assets, &pview.camera, toggles.blood, &paper_front);
+        crate::render::effects::draw_door_holes(&scene, &assets, textured, &level_draw.see_through, toggles.blood_on());
+        crate::render::effects::draw_front_effects(&scene, &assets, &pview.camera, toggles.blood_on(), &paper_front);
         crate::render::world::set_fog(&level_draw, &toggles, false);
         draw_flashes(&assets, textured, &mut out, &|_| true);
         #[cfg(feature = "viewmodel")]
@@ -866,22 +1048,29 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         draw_view_model(view_model, &mut scene, &mut out);
 
         // The gadgets' effects go under the HUD: night vision, the scope, the sensor, a timed action's bar
-        if toggles.first_person && session.net.is_none() && watch_pose.is_none() {
-            let mut gadgets = sim.gadget_view(me);
+        // (what is in hand is looked at once a frame, for the HUD's reticle too)
+        let mut gadgets = if toggles.first_person { sim.gadget_view(me) } else { Default::default() };
+        if toggles.first_person && own_items && watch_pose.is_none() {
             gadgets.night_fade = pview.night_fade;
             gadgets.night = pview.night_fade > 0.0;
             let modern = rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style) == rogue_reborn::hud_modern::HudStyle::Modern;
             let panel = rogue_reborn::hud_modern::sensor_panel_shown(toggles.sensor_panel, toggles.hud_style);
             let scope_sight = sim.players[me].arms.weapon().is_some_and(|w| rogue_reborn::reticle::is_scope(&w.reticle));
-            crate::render::gadgets::draw_screen(view[2], view[3], &gadgets, game_time, modern, panel, scope_sight, !toggles.third_person);
+            crate::render::gadgets::draw_screen(view[2], view[3], &gadgets, game_time, modern, panel, scope_sight, !toggles.behind());
         }
         // A wound reddens the view for a moment; once a fallen operative's body is down the view
         // darkens. The HUD is drawn over it as it is. (See death_view.rs.)
-        if session.net.is_none() && toggles.first_person && watch_pose.is_none() {
-            if let Some(filter) = view_filter(&sim, me, game_time) {
+        // After a flash, and when night vision goes off, the picture comes back from black
+        if watch_pose.is_none() {
+            let hurt = view_filter(&sim, me, game_time).filter(|_| own_items && toggles.first_person);
+            let light = pview.sight().and_then(|s| s.light());
+            if let Some(filter) = rogue_reborn::flash::scene_filter(hurt, light) {
                 crate::render::gadgets::draw_filter(view[2], view[3], filter);
             }
         }
+
+        // Casings are owed only for this frame: a gun not drawn by now throws none later
+        scene.casing_pending.clear();
 
         // The 2D passes that follow are the window's
         hitches.lap(Phase::World);
@@ -893,9 +1082,9 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         overlay.refresh_fonts();
 
         // Debug text and the HUD
-        let team: Vec<usize> = squad.as_ref().map_or_else(|| vec![me], |squad| squad.team_slots(me));
+        let team: Vec<usize> = squad.as_ref().map(|squad| squad.team_slots(me)).or_else(|| session.told_of_teams().map(|t| t.men.clone())).unwrap_or_else(|| vec![me]);
         let selected: Vec<(usize, String)> = squad.as_ref().map_or_else(Vec::new, |squad| squad.tags(&sim));
-        let hud = HudPass { args: &args, assets: &assets, level: &level, sim: &sim, me, team: &team, squad: squad.as_ref(), style: rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style), selected: &selected, game_time, w, h, fps, perf: perf.sample(), render_time, watch_pose, current_rooms: &current_rooms, drawn_rooms: &drawn.drawn_rooms, view, unit, framebuffer: window.get_framebuffer_size().into(), mode: if rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style) == rogue_reborn::hud_modern::HudStyle::Original { quick.video_mode() } else { [0, 0] } };
+        let hud = HudPass { args: &args, assets: &assets, level: &level, sim: &sim, me, team: &team, squad: squad.as_ref(), style: rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style), selected: &selected, game_time, w, h, fps, perf: perf.sample(), render_time, watch_pose, current_rooms: &current_rooms, drawn_rooms: &drawn.drawn_rooms, view, unit, framebuffer: window.get_framebuffer_size().into(), mode: if rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style) == rogue_reborn::hud_modern::HudStyle::Original { quick.video_mode() } else { [0, 0] }, in_hand: &gadgets };
         // Under the quick menu the view goes dark and its haze covers it; the HUD stays clear on top
         {
             let (fw, fh) = window.get_framebuffer_size();
@@ -903,13 +1092,22 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         }
         // A picture asked for without the HUD (the launcher's mission pictures) shows the view alone
         let render_ms = if args.no_hud { 0.0 } else { overlay.draw_hud_and_debug(hud, &toggles, &timing, &pview, &session) };
-        // The panel's windows run while it is on screen: always in the classic HUD, with `hud_dev` in the modern
-        perf.set_shown(!args.no_hud && (!modern_hud || toggles.hud_dev));
-        perf.push(raw_dt, render_ms);
-        // The view that is the whole window has the ammo counter's icon in its corner, with a weapon in hand
-        if !args.no_hud && view[3] == h && rogue_reborn::viewport::level_of_setting(toggles.view_level) == rogue_reborn::viewport::MAX_LEVEL && !modern_hud && !toggles.map.is_open() && toggles.first_person && watch_pose.is_none() && sim.players[me].arms.weapon().is_some() {
-            let (fw, fh) = window.get_framebuffer_size();
-            quick.draw_ammo_icon([fw, fh]);
+        // The readout's windows run while it is on screen, in either HUD: any choice of `hud_dev` but off
+        perf.set_shown(!args.no_hud && toggles.hud_dev != "off");
+        // The first two frames' intervals are the level's loading and its first drawing, which the held slowest frame
+        // would show for seconds
+        if timing.frames_drawn > 1 {
+            perf.push(raw_dt, render_ms);
+        }
+
+        // A hunt played together: how many are left
+        if !args.no_hud && toggles.lan_hunt && session.joined.as_ref().and_then(|s| s.mission.as_deref()).and_then(rogue_reborn::net::setup::hunt_of).is_some() {
+            let up = sim.npcs.iter().filter(|n| n.terrorist && n.health.hp > 0.0).count();
+            // In a split screen the HUD's own box counts them, and only the end is said here
+            if up == 0 || split::window().is_none() {
+                let (fw, fh) = window.get_framebuffer_size();
+                hud::draw_count(fw, fh, up);
+            }
         }
 
         // The lobby, the results and the chat, over the game, and the console over all
@@ -947,15 +1145,21 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             let (fw, fh) = window.get_framebuffer_size();
             let modern = rogue_reborn::hud_modern::ModernLayout::new(fw as f32, fh as f32, toggles.hud_scale, toggles.hud_max_aspect);
             let others = squad.as_ref().map_or(0, |s| s.team_lines(&sim, me).iter().filter(|l| !l.player).count().min(3));
-            let dev_lines = if toggles.hud_dev { rogue_reborn::perf_panel::BASE_ROWS + toggles.room_debug as usize + session.net.is_some() as usize + (session.recorder.is_some() || session.playback.is_some()) as usize } else { 0 };
-            crate::testrun_card::Clear { clearance: modern.card_clearance(others, dev_lines, 4), modern_scale: modern.scale }
+            crate::testrun_card::Clear { clearance: modern.card_clearance(others, overlay.readout_bottom.get(), 4), modern_scale: modern.scale }
         });
         if let Some(card) = card.as_ref().filter(|_| card_in_picture) {
             draw_card_over(&window, toggles.hud_scale, crate::testrun_card::size(toggles.testrun_card_size), card, card_clear.as_ref());
         }
         let mut team_lines: Vec<String> = squad.as_ref().map_or_else(Vec::new, |s| s.team_lines(&sim, me).iter().map(|l| format!("{} (team {}{}): step {}, {}", rogue_reborn::sim::squad::team::colour(l.number), l.number, if l.player { ", yours" } else { "" }, l.step, l.report())).collect());
+        // What sounded this frame goes to the session log
+        if let Some(snd) = audio.sound.as_mut() {
+            testrun.heard(sim.time, snd.take_notes());
+        }
         // The roster and the round's kills go in a dump, which is rare: they are made only for one
+        toggles.dump_requested |= split_marks.as_mut().is_some_and(split::Marks::asked);
         let dumping = toggles.dump_requested || toggles.mark.is_some();
+        let sound_lines = if dumping { audio.sound.as_ref().map_or_else(Vec::new, |s| s.dump_lines()) } else { Vec::new() };
+        let session_name = if dumping { testrun.session_name() } else { None };
         // A dump also has each team's file: who is ahead of the point man and each man's line of fire
         if dumping && let Some(s) = squad.as_ref() {
             team_lines.extend(rogue_reborn::telemetry::files(&sim, s, me).iter().map(|e| e.to_json()));
@@ -963,8 +1167,12 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         let roster_lines: Vec<String> = if dumping { rogue_reborn::roster::rows(&sim, squad.as_ref(), me).iter().map(|r| r.line()).collect() } else { Vec::new() };
         let settings_lines = if dumping || toggles.clip.is_some() { settinglog::dump_lines(&settinglog::settings(&console, &mut toggles), &frame::rules_in_force(&toggles, squad.as_ref(), &session, &sim)) } else { Vec::new() };
         let timing_lines = hitches.dump_text();
-        let capture = CapturePass { settings: &settings_lines, frame_timing: &timing_lines, args: &args, level: &level, sim: &sim, me, fps, render_ms, raw_dt, current_rooms: &current_rooms, drawn_rooms: &drawn.drawn_rooms, teams: &team_lines, roster: &roster_lines, kills: testrun.kill_feed(), staging: testrun.staging(), clip_over: testrun.clip_over, clip_live: testrun.clip_live(), clip_time: sim.time + testrun.held };
-        if capture_frame(capture, &mut toggles, &mut timing, &mut overlay, &scene, &pview, &session, &mut window) {
+        let capture = CapturePass { sounds: &sound_lines, session_name: session_name.as_deref(), settings: &settings_lines, frame_timing: &timing_lines, args: &args, level: &level, sim: &sim, me, fps, render_ms, raw_dt, current_rooms: &current_rooms, drawn_rooms: &drawn.drawn_rooms, teams: &team_lines, roster: &roster_lines, kills: testrun.kill_feed(), staging: testrun.staging(), clip_over: testrun.clip_over, clip_live: testrun.clip_live(), clip_time: sim.time + testrun.held };
+        let done = capture_frame(capture, &mut toggles, &mut timing, &mut overlay, &scene, &pview, &session, &mut window);
+        let mut lines = std::mem::take(&mut toggles.mark_lines);
+        lines.extend(toggles.order_presses.lines(sim.time));
+        testrun.session_lines(sim.time, lines);
+        if done {
             break;
         }
         hitches.lap(Phase::Capture);
@@ -981,6 +1189,9 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
 
         hitches.skip();
         window.swap_buffers();
+        if split::window().is_some() {
+            split_rate.frame();
+        }
         hitches.lap(Phase::Swap);
         if let Some(max) = args.max_fps {
             // Sleep most of the remaining frame time, then spin for accuracy
@@ -1051,9 +1262,3 @@ fn view_filter(sim: &sim::Sim, me: usize, now: f32) -> Option<[f32; 3]> {
         None => hit_tint(now, sim.players.get(me)?.hit.map(|h| h.start)),
     }
 }
-
-// Ours: how far above a fallen operative's standing eye the floor under its eye is looked for, and
-// how far above that floor the eye is kept, so that a body drawn into a slope does not put the view
-// inside it
-const FALLEN_EYE_SEARCH: f32 = 20.0;
-const FALLEN_EYE_CLEARANCE: f32 = 10.0;

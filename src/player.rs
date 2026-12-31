@@ -45,6 +45,8 @@ pub struct BodyState {
     turned: f32,
     /// When its feet last began to step round
     shuffle_at: Option<f32>,
+    /// The fidgets of a man a human plays, seen from outside
+    pub outside: Option<crate::sim::idle_life::Outside>,
 }
 
 impl BodyState {

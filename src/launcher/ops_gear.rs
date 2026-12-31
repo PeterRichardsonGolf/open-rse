@@ -40,10 +40,13 @@ pub enum Page {
     Briefing,
     Operators,
     Gear,
+    Plan,
+    /// The players of a split screen (par+: splitscreen), last and only while the mission is set up for them
+    Players,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::Mission, Page::Briefing, Page::Operators, Page::Gear];
+    pub const ALL: [Page; 5] = [Page::Mission, Page::Briefing, Page::Operators, Page::Gear, Page::Plan];
 
     pub fn word(self) -> &'static str {
         match self {
@@ -51,6 +54,8 @@ impl Page {
             Page::Briefing => "BRIEFING",
             Page::Operators => "OPERATORS",
             Page::Gear => "GEAR",
+            Page::Plan => "PLAN",
+            Page::Players => "PLAYERS",
         }
     }
 
@@ -84,6 +89,10 @@ impl Page {
 /// What the header says of the mission picked
 #[derive(Clone, Debug, Default)]
 pub struct Header {
+    /// Whether the PLAN tab is there (a mission with planning)
+    pub plan_tab: bool,
+    /// Whether the PLAYERS tab is there (par+: splitscreen)
+    pub players_tab: bool,
     pub mission: String,
     pub mode: String,
     pub difficulty: String,
@@ -188,6 +197,8 @@ pub struct Owner {
     swap: Option<usize>,
     /// The action row holds the ring
     row: bool,
+    /// The header's Watch toggle does
+    watch: bool,
 }
 
 /// The give menu (X on GEAR) and the kit picker (R3 and L3)
@@ -256,6 +267,8 @@ pub struct OpsGear {
     /// The OPERATORS action row's item a left press went down on: its action and place, kept until the release
     pub(super) row_press: Option<(Action, Rect)>,
     pub(super) prompt_set: prompts::Set,
+    /// The header is PLAN's: the watch toggle has no key
+    watch_unkeyed: std::cell::Cell<bool>,
     pub(super) header: Header,
     /// The line of news in the bar's title row
     pub(super) note: Option<String>,
@@ -272,6 +285,8 @@ pub struct OpsGear {
     pub(super) bio_open: bool,
     /// The action row's item with the pad's ring (None: the ring is in the page's zones)
     pub(super) row_focus: Option<usize>,
+    /// The header's Watch toggle has the pad's ring (the page's own is not drawn meanwhile)
+    pub(super) watch_ring: bool,
     /// The strip's place with MISSION's ring (None: the ring is elsewhere on that page)
     pub(super) mission_cell: Option<usize>,
     // The gear screen
@@ -312,6 +327,19 @@ pub struct OpsGear {
     /// GEAR shows AUTO KIT (the launcher option, par+: auto_kit), and its menu is open
     pub auto_kit: bool,
     pub(super) auto_kit_menu: bool,
+    /// How far GEAR's description and OPERATORS' history are scrolled, the text each was scrolled on, and whether the
+    /// history has more than shows
+    pub(super) desc_at: (String, f32),
+    pub(super) history_at: (usize, f32),
+    pub(super) history_more: bool,
+    /// A change of weapon keeps the kind of ammunition (the launcher option, par+: keep_ammo)
+    pub keep_ammo: bool,
+    /// The game's settings have the squad's guns handle as modern (the kinds' compare reads the rounds so)
+    pub modern_handling: bool,
+    /// The man, slot and weapon the ring is on the ammunition of
+    pub(super) ammo_at: Option<(usize, usize, String)>,
+    /// The damage chart of the data folders read, for the compare of kinds
+    pub(super) chart: Option<(Vec<std::path::PathBuf>, Option<std::rc::Rc<crate::gfcm::Gunfire>>)>,
     /// The UNIFORM showcase's turnaround step (0 the front, one of `uniform::ANGLES`)
     pub(super) uni_angle: usize,
     /// The turnaround shots (par+: launcher_uniform): the tool that makes them, the uniforms waiting, the one being
@@ -359,7 +387,7 @@ pub struct OpsGear {
     /// difficulty (its victory conditions name the specialists it needs)
     pub(super) auto_men: Vec<crate::plan::Member>,
     auto_cap: Option<usize>,
-    auto_mission: Option<(String, crate::mission::Difficulty)>,
+    pub(super) auto_mission: Option<(String, crate::mission::Difficulty)>,
     /// The men an AUTO proposal put on the roster, by actor file and name, while it waits for A, X or B
     auto_added: Option<Vec<(String, String)>>,
     /// The player's favourites and the file they are kept in (None: not kept, as in a test)
@@ -391,6 +419,27 @@ pub struct OpsGear {
     /// The man last put down and when (the fade-in), and the frame's time
     landed: Option<(usize, f64)>,
     now: f64,
+}
+
+/// What the screens read of the game's files
+pub(super) struct Lists {
+    dp: DataPath,
+    tables: Tables,
+    cat: Catalogue,
+    ops: Vec<Operative>,
+    headings: Vec<String>,
+    entries: [Vec<GearEntry>; 2],
+}
+
+impl Lists {
+    pub(super) fn read(dp: DataPath) -> Lists {
+        let tables = Tables::load_filled(&dp);
+        let cat = Catalogue::load(&dp);
+        let ops = rp::load(&dp);
+        let headings = SPECIALTIES.iter().map(|(k, _)| tables.text(k).to_ascii_uppercase()).collect();
+        let entries = [gear_model::load_entries(&cat, &tables, &cat.primary), gear_model::load_entries(&cat, &tables, &cat.secondary)];
+        Lists { dp, tables, cat, ops, headings, entries }
+    }
 }
 
 /// What makes the UNIFORM showcase's turnaround shots: rrlab beside rr, the install it draws from, and the folder its
@@ -442,7 +491,7 @@ const SHOT_JOB_SECONDS: u64 = 120;
 
 /// Whether a drag's payload is GEAR's (a tile, a loadout slot, a kit key, a loadout) rather than OPERATORS'
 pub(super) fn is_gear_payload(p: &dnd::Payload) -> bool {
-    matches!(p, dnd::Payload::Item { .. } | dnd::Payload::Slot { .. } | dnd::Payload::Kit(_) | dnd::Payload::Loadout(_))
+    matches!(p, dnd::Payload::Item { .. } | dnd::Payload::Slot { .. } | dnd::Payload::Kit(_) | dnd::Payload::Loadout(_) | dnd::Payload::Kind { .. })
 }
 
 /// GEAR's lists that open under the filter row
@@ -468,13 +517,49 @@ fn left_note(left: &[String], size: usize) -> String {
 }
 
 impl OpsGear {
+    /// The game's lists read again (`lists`), the men kept. A weapon or item a man carries that the lists had and now
+    /// lack is taken off him (a uniform he keeps, to be changed), and the bar says whose and what
+    pub(super) fn take_lists(&mut self, lists: Lists) {
+        let old = std::mem::replace(&mut self.cat, lists.cat);
+        let names = std::mem::replace(&mut self.tables, lists.tables);
+        let chosen = self.sel.and_then(|k| self.ops.get(k)).map(|o| o.actor.clone());
+        (self.dp, self.ops, self.headings, self.entries) = (lists.dp, lists.ops, lists.headings, lists.entries);
+        self.sel = chosen.and_then(|a| self.ops.iter().position(|o| o.actor == a));
+        self.face = Typeface::new(self.dp.clone());
+        let mut gone = Vec::new();
+        for m in &mut self.plan.members {
+            gone.extend(gear_model::drop_lost(m, &old, &self.cat).into_iter().map(|token| format!("{} ({})", m.name.to_uppercase(), names.text(&token))));
+        }
+        // The men a plan brought are compared with the roster as they were brought: they lose the same
+        for m in self.imported.iter_mut().flatten().chain(&mut self.auto_men) {
+            gear_model::drop_lost(m, &old, &self.cat);
+        }
+        if !gone.is_empty() {
+            self.revision += 1;
+            self.note = Some(format!("No longer in the game's lists (weapons and items are taken off, a uniform stays on): {}", gone.join(", ")));
+        }
+        // Menus over things that may be gone, the filters that name one, and what was drawn from the old files
+        (self.item_menu, self.card_menu, self.tile_menu, self.give, self.kits, self.kit_pop, self.swap, self.give_pick, self.drag) = (None, None, None, None, None, None, None, None, None);
+        (self.bio_open, self.sort_open, self.country_open, self.auto_kit_menu) = (false, false, false, false);
+        (self.help, self.uni_pattern, self.calibre, self.country, self.pin, self.synced) = (None, None, None, None, None, None);
+        (self.tile_scroll, self.scroll, self.follow, self.tile_follow) = (0.0, 0.0, true, true);
+        self.tex.clear();
+        self.fits.clear();
+        self.grounds.clear();
+        self.medals.borrow_mut().clear();
+        self.armour.clear();
+        self.figures.clear();
+        self.stop_shot_job();
+        (self.shot_tool, self.shot_checked, self.shots_asked) = (None, false, false);
+        self.shot_queue = super::uniform::ShotQueue::default();
+        self.shot_stamps.clear();
+        self.shot_tex.clear();
+        self.shot_focused.clear();
+    }
+
     /// The screens for the install `dp` reads
     pub fn new(dp: DataPath) -> OpsGear {
-        let tables = Tables::load_filled(&dp);
-        let cat = Catalogue::load(&dp);
-        let ops = rp::load(&dp);
-        let headings = SPECIALTIES.iter().map(|(k, _)| tables.text(k).to_ascii_uppercase()).collect();
-        let entries = [gear_model::load_entries(&cat, &tables, &cat.primary), gear_model::load_entries(&cat, &tables, &cat.secondary)];
+        let Lists { dp, tables, cat, ops, headings, entries } = Lists::read(dp);
         OpsGear {
             face: Typeface::new(dp.clone()),
             dp,
@@ -490,15 +575,17 @@ impl OpsGear {
             item_menu: None,
             pending_pad: Vec::new(),
             device: Device::default(),
-            glyphs: RefCell::new(Glyphs::new(Path::new("addons"))),
+            glyphs: RefCell::new(Glyphs::new(&crate::portable::addon("addons"))),
             medals: RefCell::new(HashMap::new()),
             medal_strip: None,
             sort_open: false,
             row_focus: None,
+            watch_ring: false,
             mission_cell: None,
             sort_fresh: false,
             row_press: None,
             prompt_set: prompts::Set::Keys,
+            watch_unkeyed: Default::default(),
             header: Header::default(),
             note: None,
             target: 0,
@@ -536,6 +623,13 @@ impl OpsGear {
             open_before: OpenBefore::default(),
             auto_kit: false,
             auto_kit_menu: false,
+            desc_at: (String::new(), 0.0),
+            history_at: (usize::MAX, 0.0),
+            history_more: false,
+            keep_ammo: false,
+            modern_handling: false,
+            ammo_at: None,
+            chart: None,
             uni_angle: 0,
             shot_tool: None,
             shot_queue: super::uniform::ShotQueue::default(),
@@ -653,6 +747,11 @@ impl OpsGear {
             }
             // GEAR's primary picker with a tile under a still pointer (its EQUIP and tooltip), two weapons starred
             "hover" => self.proof_gear_tiles(true),
+            // GEAR: the weapon he has lit, so its kinds of ammunition are side by side
+            "ammo" => self.proof_ammo(2),
+            // GEAR: a weapon of three kinds, the ring on the third
+            "ammo-ring" => self.proof_ammo(3),
+            // AUTO's proposal over the roster the picture asked for
             // AUTO's proposal over the roster the picture asked for
             "auto" => self.run_auto(None, false),
             // A card held over GREEN's first place (a headless picture has no pointer: the drag stands there)
@@ -787,7 +886,7 @@ impl OpsGear {
 
     /// Who has the pad's input now (see `Owner`)
     pub fn input_owner(&self) -> Owner {
-        Owner { give: self.give.is_some(), kits: self.kits.map(|k| k.save), bio: self.bio_open, item_menu: self.item_menu, sort: self.sort_open, card_menu: self.card_menu.map(|m| m.op), tile_menu: self.tile_menu.map(|m| m.tile), kit_pop: self.kit_pop, country: self.country_open, help: self.help.is_some(), carry: self.of.carry, drag: self.drag.is_some(), swap: self.swap, row: self.row_focus.is_some() }
+        Owner { give: self.give.is_some(), kits: self.kits.map(|k| k.save), bio: self.bio_open, item_menu: self.item_menu, sort: self.sort_open, card_menu: self.card_menu.map(|m| m.op), tile_menu: self.tile_menu.map(|m| m.tile), kit_pop: self.kit_pop, country: self.country_open, help: self.help.is_some(), carry: self.of.carry, drag: self.drag.is_some(), swap: self.swap, watch: self.watch_ring, row: self.row_focus.is_some() }
     }
 
     /// A press and release of the left button inside `r` this frame (its release now): a click the page takes before its
@@ -949,6 +1048,17 @@ impl OpsGear {
         true
     }
 
+    /// Show GEAR on the man in place `i` of a team
+    pub fn show_man(&mut self, team: usize, i: usize) {
+        let mut of_team: Vec<(i32, usize)> = self.plan.members.iter().enumerate().filter(|(_, m)| m.team == team as i32).map(|(k, m)| (m.slot, k)).collect();
+        of_team.sort_unstable();
+        if let Some(&(_, k)) = of_team.get(i) {
+            self.member = k;
+            self.synced = None;
+            self.pin = None;
+        }
+    }
+
     /// The men on the roster, as the plan holds them
     pub fn plan_members(&self) -> Vec<crate::plan::Member> {
         self.plan.members.clone()
@@ -994,6 +1104,20 @@ impl OpsGear {
             self.note = Some(left_note(&left, self.team_size));
         }
         let members = fits.members;
+        self.put_roster(members);
+    }
+
+    /// The team size, from the one in force up, that holds `members` as the game's planning left them
+    pub fn size_holding(&self, members: &[crate::plan::Member]) -> usize {
+        let plan = Plan { members: members.to_vec(), ..Plan::default() };
+        let bar = roster_model::bar(&plan);
+        let fits = |size: &usize| bar.iter().all(|t| t.len() <= *size) && members.len() <= rp::roster_cap(*size, rp::MOST_ON_ROSTER);
+        (self.team_size..=crate::plan::MOST_TEAM_SIZE).find(fits).unwrap_or(crate::plan::MOST_TEAM_SIZE)
+    }
+
+    /// `load_roster` with nobody left off: the squad as it comes back from planning
+    pub fn put_roster(&mut self, members: Vec<crate::plan::Member>) {
+        self.auto_added = None;
         self.pick_kit.clear();
         for m in members.iter().filter(|m| m.weapons.iter().any(|w| !w.eq_ignore_ascii_case("none.wpn"))) {
             let Some(op) = rp::operative_of(&self.ops, m).and_then(|k| self.ops.get(k)) else { continue };
@@ -1012,6 +1136,13 @@ impl OpsGear {
         self.pin = None;
     }
 
+    /// Men put on as AUTO puts them: a change of the roster that is no plan's
+    #[cfg(test)]
+    pub(super) fn put_men(&mut self, members: Vec<crate::plan::Member>) {
+        self.plan.members = members;
+        self.revision += 1;
+    }
+
     pub fn members(&self) -> usize {
         self.plan.members.len()
     }
@@ -1019,6 +1150,24 @@ impl OpsGear {
     /// Whether the roster has anyone to play
     pub fn can_play(&self) -> bool {
         self.header.play_ready.unwrap_or(!self.plan.members.is_empty() && !self.header.mission.is_empty())
+    }
+
+    /// What AUTO takes a weapon file for, by the slot icon it names
+    fn gun_of(&self, file: Option<&String>) -> super::auto_squad::Gun {
+        use super::auto_squad::Gun;
+        let icon = file.and_then(|f| self.cat.weapon_text(f)).and_then(|t| super::gear_model::slot_icon(&t));
+        match icon.map(|i| super::gear_model::class_word(&i)).as_deref() {
+            Some("SHOTGUN") => Gun::Shotgun,
+            Some("SNIPER") => Gun::Sniper,
+            _ => Gun::Long,
+        }
+    }
+
+    /// The gun operative `k` would be added with: the first of the kit `kit_text` gives him
+    fn gun_of_kit(&self, k: usize) -> super::auto_squad::Gun {
+        let mut man = crate::plan::Member::default();
+        let read = self.kit_text(k).is_some_and(|text| crate::shell::kit_page::apply_kit_file(&mut man, &text, &self.cat));
+        self.gun_of(man.weapons.first().filter(|_| read))
     }
 
     pub(super) fn kit_text(&self, k: usize) -> Option<String> {
@@ -1162,6 +1311,21 @@ impl OpsGear {
         self.ink(cx).body(rect, size, rows, text, colour);
     }
 
+    /// A long text in `area`, with a scroll bar at its right when it does not fit (the wheel over it, a drag of the
+    /// thumb). Whether it has more than shows
+    pub(super) fn text_scroll(&self, ui: &egui::Ui, cx: &Cx, id: &str, area: Rect, size: f32, text: &str, colour: Color32, top: &mut f32) -> bool {
+        let u = cx.u;
+        let track = Rect::from_min_max(Pos2::new(area.right() - lay::SCROLL_BAR_W * u, area.top()), area.max);
+        let words = Rect::from_min_max(area.min, Pos2::new(track.left() - lay::SCROLL_BAR_W * u, area.bottom()));
+        let height = self.ink(cx).body_scrolled(words, size, text, colour, *top);
+        let more = height > area.height();
+        *top = top.clamp(0.0, (height - area.height()).max(0.0));
+        if more && !self.overlay_open() {
+            widgets::scrollbar(&self.ink(cx), ui, egui::Id::new(id), area, track, area.height(), height, top, &[]);
+        }
+        more
+    }
+
     /// A line of the game's font in a box, centred up and down
     pub(super) fn say_in(&self, cx: &Cx, listed: u32, r: Rect, align: Align, pad: f32, text: &str, colour: Color32) {
         self.ink(cx).say_in(listed, r, align, pad, text, colour);
@@ -1181,7 +1345,30 @@ impl OpsGear {
 
     /// The one focus ring: 2u FOCUS, 3u outside the element
     pub(super) fn ring(&self, cx: &Cx, r: Rect) {
-        self.ink(cx).ring(r);
+        if !self.watch_ring {
+            self.ink(cx).ring(r);
+        }
+    }
+
+    /// The frame's actions while the ring is on the header's Watch toggle: A switches it, Down and B go back into the page,
+    /// the page's own moves and buttons wait. A press of the mouse, and an AUTO squad waiting for its answer, take the ring
+    /// off it. What is left for the page, and what was asked
+    pub(super) fn watch_acts(&mut self, ctx: &egui::Context, acts: Vec<Action>) -> (Vec<Action>, Out) {
+        if self.overlay_open() || self.auto_pending() || ctx.input(|i| i.pointer.any_pressed()) {
+            self.watch_ring = false;
+        }
+        let mut out = Out::Stay;
+        let mut rest = Vec::new();
+        for a in acts {
+            match a {
+                a if !self.watch_ring => rest.push(a),
+                Action::Confirm => out = Out::Watch,
+                Action::Move(focus::Dir::Down) | Action::Back => self.watch_ring = false,
+                Action::Move(_) | Action::X | Action::Y | Action::Menu => {}
+                a => rest.push(a),
+            }
+        }
+        (rest, out)
     }
 
     /// A picture in a rectangle, kept in proportion and centred
@@ -1206,8 +1393,8 @@ impl OpsGear {
     }
 
     fn prompt(&self, cx: &Cx, at: Pos2, key: &str, on_accent: bool, paint: bool) -> f32 {
-        let Some(acts) = label_actions(key) else { return self.text_keycap(cx, at, key, paint) };
         let set = self.prompt_set;
+        let Some(acts) = prompt_actions(key, set) else { return self.text_keycap(cx, at, key, paint) };
         // A pad set shows a label only when it has a picture for each of its parts
         if set != prompts::Set::Keys && acts.iter().any(|&a| prompts::file(set, a).is_none()) {
             return 0.0;
@@ -1232,22 +1419,30 @@ impl OpsGear {
 
     // ------------------------------------------------------------------------ the header
 
+    /// The tabs the header shows
+    fn header_tabs(&self) -> Vec<Page> {
+        let mut tabs = Page::ALL[..if self.header.plan_tab { 5 } else { 4 }].to_vec();
+        tabs.extend(self.header.players_tab.then_some(Page::Players));
+        tabs
+    }
+
     /// Where the header's parts are at a window size, with the labels and prompts measured
     pub(super) fn header_parts(&self, ink: &Ink, g: &mut Glyphs, set: prompts::Set, size: [f32; 2]) -> HeaderParts {
         let u = ink.cx.u;
         let mut key_w = |a: Action| prompts::width(ink, g, set, a, input::binding(a).label);
         let keys = [key_w(Action::LB), key_w(Action::RB)];
-        let (watch_key, play_key) = (key_w(Action::Watch), key_w(Action::Start));
-        let widths: Vec<f32> = Page::ALL.iter().map(|p| ink.text_w(TAB_TEXT, p.word())).collect();
+        let (watch_key, play_key) = (if self.watch_unkeyed.get() { 0.0 } else { key_w(Action::Watch) }, key_w(Action::Start));
+        let widths: Vec<f32> = self.header_tabs().iter().map(|p| ink.text_w(TAB_TEXT, p.word())).collect();
         let l = lay::header(size, &widths, ink.text_w(TAB_TEXT, HOME_WORD), keys);
         // The watch toggle sits left of the block, and both right of RB: the block's texts are cut to the room left
         let gap = if watch_key > 0.0 { INSET * u } else { 0.0 };
         let watch_w = INSET * u + watch_key + gap + ink.text_w(WATCH_TEXT, WATCH_WORD) + INSET * u;
-        let right = l.play.x - GROUP_GAP * u;
+        let play_left = l.play.x;
+        let right = play_left - GROUP_GAP * u;
         let left = l.rb.right() + GROUP_GAP * u + watch_w + GROUP_GAP * u;
         let texts = self.block_texts(ink, size, right, left);
         let block = texts.as_ref().map(|t| lay::mission_block(size, right, self.block_widths(ink, t)));
-        let watch_right = block.map_or(l.play.x, |b| b.well.x) - GROUP_GAP * u;
+        let watch_right = block.map_or(play_left, |b| b.well.x) - GROUP_GAP * u;
         let watch = lay::watch_toggle(size, watch_right, watch_w);
         HeaderParts { lay: l, block, watch, play_key, texts }
     }
@@ -1306,6 +1501,8 @@ impl OpsGear {
         let cx = ink.cx;
         let u = cx.u;
         let size = [ui.max_rect().width(), ui.max_rect().height()];
+        // On PLAN the watch key is the view's, so the toggle shows no key there
+        self.watch_unkeyed.set(page == Page::Plan);
         let parts = self.header_parts(ink, g, set, size);
         let l = &parts.lay;
         let mut out = Out::Stay;
@@ -1324,7 +1521,7 @@ impl OpsGear {
         ink.fill(cx.rect(&l.divider), LINE);
         prompts::draw(ink, g, set, key_at(cx.rect(&l.lb)), Action::LB, input::binding(Action::LB).label, false);
         prompts::draw(ink, g, set, key_at(cx.rect(&l.rb)), Action::RB, input::binding(Action::RB).label, false);
-        for (w, r) in Page::ALL.iter().zip(&l.tabs) {
+        for (w, r) in self.header_tabs().iter().zip(&l.tabs) {
             let rect = cx.rect(r);
             let on = *w == page;
             ink.say(TAB_TEXT, word_at(rect, TAB_TEXT), Align::Min, w.word(), if on { TEXT } else { DIM });
@@ -1339,6 +1536,10 @@ impl OpsGear {
                 out = Out::Tab(*w);
             }
         }
+        // PLAYERS has the mission on the page and a PLAY of its own
+        if page == Page::Players {
+            return out;
+        }
         // The watch toggle: chosen when on
         let watch = cx.rect(&parts.watch);
         let resp = ui.interact(watch, egui::Id::new("header-watch"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
@@ -1349,11 +1550,14 @@ impl OpsGear {
         } else if resp.hovered() {
             cx.p.rect_stroke(watch, super::tokens::RADIUS * u, Stroke::new(u.max(1.0), super::tokens::HOVER), StrokeKind::Inside);
         }
-        let kw = prompts::draw(ink, g, set, key_at(watch) + egui::vec2(INSET * u, 0.0), Action::Watch, input::binding(Action::Watch).label, false);
+        let kw = if self.watch_unkeyed.get() { 0.0 } else { prompts::draw(ink, g, set, key_at(watch) + egui::vec2(INSET * u, 0.0), Action::Watch, input::binding(Action::Watch).label, false) };
         let tx = watch.left() + INSET * u + kw + if kw > 0.0 { INSET * u } else { 0.0 };
         ink.say(WATCH_TEXT, Pos2::new(tx, word_at(watch, WATCH_TEXT).y), Align::Min, WATCH_WORD, if on { TEXT } else { DIM });
         if resp.clicked() && self.tabs_live() {
             out = Out::Watch;
+        }
+        if self.watch_ring {
+            ink.ring(watch);
         }
         // The mission block: name over type (one line on small windows), a rule, the medal and the difficulty
         if let (Some(b), Some((name, kind, word, name_size))) = (parts.block, parts.texts.clone()) {
@@ -1394,6 +1598,9 @@ impl OpsGear {
         // A dialog shows only its own keys: the screen under it takes none
         if self.bio_open {
             return vec![("B", "Close")];
+        }
+        if self.watch_ring {
+            return vec![("A", "Watch mode"), ("B", "Back")];
         }
         if page == Page::Gear && self.kits.is_some() {
             return vec![("A", "Confirm"), ("B", "Cancel")];
@@ -1451,6 +1658,7 @@ impl OpsGear {
             _ => match self.gf.zone {
                 focus::GearZone::Bar => vec![("A", "Operator"), ("Y", "Pin to compare"), ("B", "Back"), ("LT RT", "Operator")],
                 focus::GearZone::Slots => vec![("A", "Choose"), ("X", "Give to team"), ("LT RT", "Operator")],
+                focus::GearZone::Ammo => vec![("A", "Choose"), ("X", "Give to team"), ("LT RT", "Operator")],
                 focus::GearZone::Tabs => vec![("A", "Choose class"), ("X", "Give to team"), ("LT RT", "Operator")],
                 focus::GearZone::Compare if self.gf.button == 1 => vec![("A", "Give to team"), ("X", "Give to team"), ("LT RT", "Operator")],
                 _ => vec![("A", "Equip"), ("X", "Give to team"), ("Y", "Pin to compare"), ("LT RT", "Operator")],
@@ -1487,12 +1695,17 @@ impl OpsGear {
             return out;
         }
         // The uniform shown turns by the right stick, or A and D (the device used last draws it)
-        let turn = (page == Page::Gear && self.gf.slot.min(4) == 4).then_some((input::binding(Action::Turn(1)).label, "Turn"));
+        // A weapon with a choice of ammunition takes the same keys
+        let turn = match (page, self.gf.slot.min(4)) {
+            (Page::Gear, 4) => Some((input::binding(Action::Turn(1)).label, "Turn")),
+            (Page::Gear, slot @ (0 | 1)) if self.kinds_of(slot).len() > 1 => Some((input::binding(Action::Turn(1)).label, "Ammunition")),
+            _ => None,
+        };
         let mut out = match page {
             // On a tile, A held opens its menu
             Page::Gear if self.gf.zone == focus::GearZone::Tiles => vec![("Y", "Pin to compare"), (input::binding(Action::Menu).label, "Menu"), ("LT RT", "Operator")],
-            // On a loadout slot, A held opens its give menu (the whole kit, all teams, save)
-            Page::Gear if self.gf.zone == focus::GearZone::Slots => vec![("Y", "Pin to compare"), (input::binding(Action::Menu).label, "Give menu"), ("LT RT", "Operator")],
+            // On a loadout slot or its ammunition, A held opens its give menu (the whole kit, all teams, save)
+            Page::Gear if matches!(self.gf.zone, focus::GearZone::Slots | focus::GearZone::Ammo) => vec![("Y", "Pin to compare"), (input::binding(Action::Menu).label, "Give menu"), ("LT RT", "Operator")],
             Page::Gear => vec![("Y", "Pin to compare"), ("LT RT", "Operator")],
             _ => Vec::new(),
         };
@@ -1666,7 +1879,7 @@ impl OpsGear {
     pub(super) fn toggle_favourite(&mut self, k: usize) {
         let Some(op) = self.ops.get(k) else { return };
         let name = Self::surname(&op.name);
-        // A file that could not be read (or a newer launcher's) is replaced by this star: the note says so
+        // A file that could not be read (or a newer launcher's) is put aside by this star: the note says so
         let replacing = !self.favs.writable() && self.favs_path.is_some();
         let on = self.favs.toggle_operator(&op.actor.clone());
         if let Err(e) = self.save_favourites() {
@@ -1674,7 +1887,7 @@ impl OpsGear {
             return;
         }
         let said = if on { format!("{name} added to favorites") } else { format!("{name} removed from favorites") };
-        self.note = Some(if replacing { format!("{said}; the favourites file this launcher could not read was replaced") } else { said });
+        self.note = Some(if replacing { format!("{said}; the favourites file this launcher could not read was replaced, and kept beside the new one") } else { said });
     }
 
     /// The teams' words, for the drop notes ("GREEN is full")
@@ -1773,7 +1986,7 @@ impl OpsGear {
     /// A drag under way, each frame: Esc (taken as B before the page's actions), a right click or a release end it; a
     /// release on a target that takes it does the drop, on one that refuses says why. Drawn: the targets that can take
     /// it, the one under the pointer with its DROP label and the place lit, and the ghost under the pointer
-    pub(super) fn drag_frame(&mut self, cx: &Cx, size: [f32; 2]) {
+    pub(super) fn drag_frame(&mut self, cx: &Cx, size: [f32; 2], page: Page) {
         // Esc, a right press, the pointer leaving the window or the window losing the focus end a drag
         let (pos, released, cancel, down, right_down) = cx.ctx.input(|i| {
             let gone = i.events.iter().any(|e| matches!(e, egui::Event::PointerGone | egui::Event::WindowFocused(false)));
@@ -1803,7 +2016,8 @@ impl OpsGear {
             return;
         }
         let at = pos.map(|p| p - cx.origin);
-        let target = at.and_then(|p| if gear { self.gear_target_at(size, p) } else { self.target_at(size, p) });
+        // A face on GEAR has the teams' strip only: the grid and the FAVORITES chip are OPERATORS'
+        let target = at.and_then(|p| if gear || page != Page::Operators { self.gear_target_at(size, p) } else { self.target_at(size, p) });
         let answer = target.map(|t| self.drop_answer(&payload, &t));
         if released {
             self.drag = None;
@@ -1820,10 +2034,11 @@ impl OpsGear {
                 self.note = Some(why.clone());
             }
         }
-        self.draw_drag(cx, size, &payload, target, answer.as_ref(), pos);
+        self.draw_drag(cx, size, page, &payload, target, answer.as_ref(), pos);
     }
 
-    fn draw_drag(&self, cx: &Cx, size: [f32; 2], payload: &dnd::Payload, target: Option<dnd::Target>, answer: Option<&dnd::Drop>, pos: Option<Pos2>) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_drag(&self, cx: &Cx, size: [f32; 2], page: Page, payload: &dnd::Payload, target: Option<dnd::Target>, answer: Option<&dnd::Drop>, pos: Option<Pos2>) {
         let u = cx.u;
         let p = egui::Painter::new(cx.ctx.clone(), egui::LayerId::new(egui::Order::Foreground, egui::Id::new("ops-drag")), egui::Rect::EVERYTHING);
         let fg = Cx { ctx: cx.ctx.clone(), p, u, origin: cx.origin };
@@ -1863,7 +2078,7 @@ impl OpsGear {
                 fg.p.rect_stroke(col, 0.0, Stroke::new(u.max(1.0), colour), StrokeKind::Inside);
             }
         }
-        if matches!(payload, dnd::Payload::Face { .. }) {
+        if matches!(payload, dnd::Payload::Face { .. }) && page == Page::Operators {
             let grid = fg.rect(&lay::ops(size).grid);
             let w = if target == Some(dnd::Target::Grid) { DROP_BORDER * u } else { u.max(1.0) };
             fg.p.rect_stroke(grid, 0.0, Stroke::new(w, LINE), StrokeKind::Inside);
@@ -1894,7 +2109,8 @@ impl OpsGear {
         self.auto_cap
     }
 
-    /// What AUTO builds from: the picked plan's men (none: the level's most men spread over the teams with a start),
+    /// What AUTO builds from: the picked plan's men, for its teams, places and specialties (none: the level's most men
+    /// spread over the teams with a start),
     /// the level's most men (None: the roster's), the mission and difficulty whose objectives ask for specialists
     pub fn set_auto_source(&mut self, men: Vec<crate::plan::Member>, cap: Option<usize>, mission: Option<(String, crate::mission::Difficulty)>) {
         // Another mission: a proposal made for the one before is gone
@@ -1933,7 +2149,7 @@ impl OpsGear {
         let read = self.auto_mission.as_ref().map(|(m, d)| super::auto_squad::needs_for(m, *d));
         let unread = matches!(read, Some(None));
         let needs = read.flatten().unwrap_or_default();
-        let p = super::auto_squad::auto_squad(&self.auto_men, &self.plan, &self.ops, &self.headings, cap, self.team_size, &teams, &needs, only_team);
+        let p = super::auto_squad::auto_squad(&self.auto_men, &self.plan, &self.ops, &self.headings, cap, self.team_size, &teams, &needs, only_team, &super::auto_squad::Guns { of: &|k| self.gun_of_kit(k), held: &|m| self.gun_of(m.weapons.first()) });
         let mut added = Vec::new();
         for &(team, _, k) in &p.places {
             let kit = self.kit_text(k);
@@ -2247,10 +2463,10 @@ impl OpsGear {
                 let member = men.get(p).copied();
                 let focused = focus_cell == Some(n) && !self.overlay_open();
                 let hit = face.union(name_r);
-                // OPERATORS' faces can be dragged (to another place, another team, or the grid)
-                let sense = if page == Page::Operators && member.is_some() { Sense::click_and_drag() } else { Sense::click() };
+                // A face can be dragged to another place or another team (on OPERATORS to the grid as well)
+                let sense = if member.is_some() { Sense::click_and_drag() } else { Sense::click() };
                 let resp = ui.interact(hit, egui::Id::new(("cell", n)), sense).on_hover_cursor(CursorIcon::PointingHand);
-                if let Some(m) = member.filter(|_| resp.drag_started() && page == Page::Operators && !self.overlay_open() && self.of.carry.is_none() && !self.drag_spent) {
+                if let Some(m) = member.filter(|_| resp.drag_started() && !self.overlay_open() && self.of.carry.is_none() && !self.drag_spent) {
                     self.drag = Some(dnd::Payload::Face { member: m });
                 }
                 match member {
@@ -2290,7 +2506,8 @@ impl OpsGear {
                 }
                 if let Some(m) = member {
                     // A small x on the face under the pointer or the ring: the mouse's quick way to remove him
-                    if resp.hovered() || focused {
+                    // (by where the pointer is: on the x itself the face under it is no longer the hovered one)
+                    if ui.rect_contains_pointer(hit) || focused {
                         let x = Rect::from_min_size(Pos2::new(face.right() - REMOVE_X * u, face.top()), egui::vec2(REMOVE_X * u, REMOVE_X * u));
                         self.fill(cx, x, Color32::from_black_alpha(210));
                         self.say_in(cx, SMALL_TEXT, x, Align::Center, 0.0, "x", TEXT);
@@ -2322,21 +2539,30 @@ impl OpsGear {
     }
 
     /// Where the head is in a headshot already loaded (its box, and the picture's width and height)
-    fn head_of(&self, name: &str) -> Option<([u32; 4], u32, u32)> {
+    pub(super) fn head_of(&self, name: &str) -> Option<([u32; 4], u32, u32)> {
         self.fits.get(&name.to_ascii_lowercase()).copied().flatten()
     }
 
     /// One face of the strip: the headshot cut to the same head size as every other face, LEAD, health, the chosen
     /// man's ACCENT foot, and on GEAR the class icon of his primary
+    /// A man's face cut square, on his picture's own ground (a face cut past the picture's edge shows that there, not
+    /// black); grey when he is not fit
+    pub(super) fn face_picture(&mut self, cx: &Cx, face: Rect, op: Option<&Operative>, tint: Color32) {
+        let head_name = op.map(|o| o.headshot.clone()).unwrap_or_default();
+        let unfit = op.is_some_and(|o| !roster_model::fit(o));
+        let tex = if unfit { self.tex_grey(&cx.ctx, &head_name) } else { self.tex(&cx.ctx, &head_name, false) };
+        let ground = self.grounds.get(&(head_name.clone(), u8::from(unfit) << 1)).copied().unwrap_or(Color32::BLACK);
+        cx.p.rect_filled(face, 0.0, ground);
+        if let (Some(t), Some((b, w, h))) = (&tex, self.head_of(&head_name)) {
+            if let Some((dest, uv)) = facefit::clip(facefit::square_uv(b, w, h), face) {
+                cx.p.image(t.id(), dest, uv, tint);
+            }
+        }
+    }
+
     fn draw_face(&mut self, cx: &Cx, face: Rect, place: usize, member: usize, selected: bool, page: Page) {
         let u = cx.u;
         let op = rp::operative_of(&self.ops, &self.plan.members[member]).and_then(|k| self.ops.get(k)).cloned();
-        let head_name = op.as_ref().map(|o| o.headshot.clone()).unwrap_or_default();
-        let unfit = op.as_ref().is_some_and(|o| !roster_model::fit(o));
-        let tex = if unfit { self.tex_grey(&cx.ctx, &head_name) } else { self.tex(&cx.ctx, &head_name, false) };
-        // A face cut past the picture's edge shows the picture's own ground there, not black
-        let ground = self.grounds.get(&(head_name.clone(), u8::from(unfit) << 1)).copied().unwrap_or(Color32::BLACK);
-        cx.p.rect_filled(face, 0.0, ground);
         // A man AUTO proposes: the face at 55%, a dashed outline in the accent and the AUTO tag (the launcher's own look)
         let proposed = self.auto_shown().contains(&member);
         // A man just put down fades in (no fade when the style's animation time is nothing: reduced motion)
@@ -2345,11 +2571,7 @@ impl OpsGear {
             cx.ctx.request_repaint();
         }
         let tint = if proposed { Color32::from_white_alpha(PROPOSED_ALPHA) } else { Color32::from_white_alpha(fade.map_or(u8::MAX, |f| (f * u8::MAX as f32) as u8)) };
-        if let (Some(t), Some((b, w, h))) = (&tex, self.head_of(&head_name)) {
-            if let Some((dest, uv)) = facefit::clip(facefit::square_uv(b, w, h), face) {
-                cx.p.image(t.id(), dest, uv, tint);
-            }
-        }
+        self.face_picture(cx, face, op.as_ref(), tint);
         if proposed {
             let r = face.shrink(u.max(1.0) / 2.0);
             let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
@@ -2438,7 +2660,9 @@ impl OpsGear {
             }
         }
         let gear_drag = self.drag.as_ref().is_some_and(is_gear_payload);
-        if (page == Page::Operators) == gear_drag {
+        // A face moves in the teams' strip on both pages
+        let face_drag = matches!(self.drag, Some(dnd::Payload::Face { .. }));
+        if (page == Page::Operators) == gear_drag && !face_drag {
             self.drag = None;
         }
         if page != Page::Operators {
@@ -2654,6 +2878,14 @@ pub(super) struct OpenBefore {
     pub kit_pop: bool,
 }
 
+/// The actions a prompt's label pictures. The keyboard turns both ways with two keys, and shows both
+fn prompt_actions(key: &str, set: prompts::Set) -> Option<Vec<Action>> {
+    if set == prompts::Set::Keys && key == input::binding(Action::Turn(1)).label {
+        return Some(vec![Action::Turn(-1), Action::Turn(1)]);
+    }
+    label_actions(key)
+}
+
 /// The room between two pictures of one prompt ("LT RT"), in units
 const PROMPT_GAP: f32 = 2.0;
 
@@ -2774,14 +3006,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn tabs_step_through_four_pages_and_stop_at_the_ends() {
-        assert_eq!(Page::ALL, [Page::Mission, Page::Briefing, Page::Operators, Page::Gear]);
+    fn tabs_step_through_five_pages_and_stop_at_the_ends() {
+        assert_eq!(Page::ALL, [Page::Mission, Page::Briefing, Page::Operators, Page::Gear, Page::Plan]);
         assert_eq!(Page::Mission.step(1), Page::Briefing);
         assert_eq!(Page::Briefing.step(1), Page::Operators);
         assert_eq!(Page::Operators.step(1), Page::Gear);
-        assert_eq!(Page::Gear.step(1), Page::Gear);
+        assert_eq!(Page::Gear.step(1), Page::Plan);
+        assert_eq!(Page::Plan.step(1), Page::Plan);
         assert_eq!(Page::Mission.step(-1), Page::Mission);
-        assert_eq!(Page::Gear.step(-1), Page::Operators);
+        assert_eq!(Page::Plan.step(-1), Page::Gear);
         assert_eq!(Page::Operators.step(-1), Page::Briefing);
     }
 
@@ -2790,7 +3023,7 @@ pub(super) mod tests {
         assert!(Page::Briefing.live());
         assert_eq!(Page::Mission.step_live(1), Page::Briefing);
         assert_eq!(Page::Operators.step_live(-1), Page::Briefing);
-        assert_eq!(Page::Gear.step_live(1), Page::Gear);
+        assert_eq!(Page::Plan.step_live(1), Page::Plan);
     }
 
     #[test]
@@ -2798,7 +3031,8 @@ pub(super) mod tests {
         assert_eq!(tab_for(Page::Mission, &[Action::RB]), Some(Page::Briefing));
         assert_eq!(tab_for(Page::Operators, &[Action::LB]), Some(Page::Briefing));
         assert_eq!(tab_for(Page::Mission, &[Action::LB]), None);
-        assert_eq!(tab_for(Page::Gear, &[Action::RB]), None);
+        assert_eq!(tab_for(Page::Gear, &[Action::RB]), Some(Page::Plan));
+        assert_eq!(tab_for(Page::Plan, &[Action::RB]), None);
         assert_eq!(tab_for(Page::Gear, &[Action::Confirm, Action::LB]), Some(Page::Operators));
     }
 
@@ -2938,6 +3172,13 @@ pub(super) mod tests {
         all.sort();
         all.dedup();
         all
+    }
+
+    #[test]
+    fn the_keyboards_turn_prompt_shows_both_keys() {
+        let right = input::binding(Action::Turn(1)).label;
+        assert_eq!(prompt_actions(right, prompts::Set::Keys), Some(vec![Action::Turn(-1), Action::Turn(1)]));
+        assert_eq!(prompt_actions("A", prompts::Set::Keys), label_actions("A"));
     }
 
     #[test]
@@ -3158,12 +3399,32 @@ pub(super) mod tests {
         assert_eq!(show_with(&mut og, &ctx, tap(Key::Q), Page::Operators, &header), Out::Tab(Page::Briefing));
         assert_eq!(show_with(&mut og, &ctx, tap(Key::E), Page::Operators, &header), Out::Tab(Page::Gear));
         assert_eq!(show_with(&mut og, &ctx, tap(Key::Escape), Page::Operators, &header), Out::Back);
-        // Pad: Start PLAY, LB / RB the tabs, B back; the watch toggle has no pad button (OPTIONS holds its default)
+        // Pad: Start PLAY, LB / RB the tabs, B back; the watch toggle has no pad button of its own: the ring goes up to it
         for (pad, page, want) in [(Action::Start, Page::Gear, Out::Play), (Action::LB, Page::Operators, Out::Tab(Page::Briefing)), (Action::RB, Page::Operators, Out::Tab(Page::Gear)), (Action::LB, Page::Gear, Out::Tab(Page::Operators)), (Action::Back, Page::Operators, Out::Back)] {
             og.set_pad(vec![pad]);
             assert_eq!(show_with(&mut og, &ctx, vec![], page, &header), want, "{pad:?} on {page:?}");
         }
         assert!(input::binding(Action::Watch).pad.is_none());
+        for page in [Page::Operators, Page::Gear] {
+            let mut press = |a: Action| {
+                og.set_pad(vec![a]);
+                show_with(&mut og, &ctx, vec![], page, &header)
+            };
+            for _ in 0..12 {
+                assert_eq!(press(Action::Move(focus::Dir::Up)), Out::Stay);
+            }
+            assert_eq!(press(Action::Confirm), Out::Watch, "A on the toggle, {page:?}");
+            assert_eq!(press(Action::Confirm), Out::Watch, "the ring stays on it, {page:?}");
+            // B goes back into the page, not off it; Down does the same
+            assert_eq!(press(Action::Back), Out::Stay, "{page:?}");
+            assert_eq!(press(Action::Back), Out::Back, "{page:?}");
+            for _ in 0..12 {
+                press(Action::Move(focus::Dir::Up));
+            }
+            press(Action::Move(focus::Dir::Down));
+            assert_ne!(press(Action::Start), Out::Watch, "{page:?}");
+            assert_eq!(press(Action::Back), Out::Back, "Down left the toggle, {page:?}");
+        }
     }
 
     #[test]
@@ -3907,12 +4168,12 @@ pub(super) mod tests {
             let (_d, mut og) = many(10);
             let ctx = egui::Context::default();
             show_frame(&mut og, &ctx, vec![], page);
-            // G proposes eight from the game's order, drawn as a proposal
+            // G proposes eight, drawn as a proposal
             show_frame(&mut og, &ctx, vec![key(Key::G, false)], page);
             assert_eq!(og.members(), 8, "{page:?}");
             assert!(og.auto_pending());
             assert_eq!(og.auto_shown().len(), 8, "each proposed man is drawn as proposed");
-            assert_eq!(og.note.as_deref(), Some("Auto squad: 8 men proposed from the roster order"));
+            assert_eq!(og.note.as_deref(), Some("Auto squad: 8 men proposed over the teams that can start, the best rated for each place"));
             pad_frame(&mut og, &ctx, vec![Action::Back], page);
             assert_eq!((og.members(), og.auto_pending()), (0, false), "{page:?}: B undid it");
             // The pad's View proposes; A keeps
@@ -4673,6 +4934,34 @@ pub(super) mod tests {
         assert!(rp::on_roster(&og.plan, &og.ops[5]).is_none(), "the click did not put the selected man in the place he left");
     }
 
+    #[test]
+    fn the_x_on_a_strip_face_takes_every_click() {
+        // However many frames the pointer has rested on it before the button goes down, and however long it is held
+        for (rest, held) in [(1, 1), (2, 1), (1, 2), (2, 2), (3, 1), (3, 3)] {
+            let (_d, mut og) = many(6);
+            og.fill_roster(3);
+            let ctx = egui::Context::default();
+            show_frame(&mut og, &ctx, vec![], Page::Operators);
+            let (men, who) = (og.members(), surnames(&og, 0)[0].clone());
+            let slot = og.strip_layout([1280.0, 800.0]).slots[0][0];
+            let at = egui::pos2(slot.right() - 4.0, slot.y + 4.0);
+            let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let face = strip_slot(&og, 0, 0);
+            show_frame(&mut og, &ctx, vec![Event::PointerMoved(face)], Page::Operators);
+            show_frame(&mut og, &ctx, vec![Event::PointerMoved(at)], Page::Operators);
+            for _ in 0..rest {
+                show_frame(&mut og, &ctx, vec![], Page::Operators);
+            }
+            show_frame(&mut og, &ctx, vec![button(true)], Page::Operators);
+            for _ in 0..held {
+                show_frame(&mut og, &ctx, vec![], Page::Operators);
+            }
+            show_frame(&mut og, &ctx, vec![button(false)], Page::Operators);
+            assert_eq!(og.members(), men - 1, "{rest} frames of rest, {held} held: the click was lost");
+            assert!(!surnames(&og, 0).contains(&who));
+        }
+    }
+
     /// Two clicks at `at` close together in time: a double-click
     fn double_click(og: &mut OpsGear, ctx: &egui::Context, at: egui::Pos2, page: Page, button: impl Fn(bool) -> Event) {
         let timed = |og: &mut OpsGear, events: Vec<Event>, t: f64| {
@@ -4731,6 +5020,23 @@ pub(super) mod tests {
         show_frame(og, ctx, before_release, Page::Gear);
         show_frame(og, ctx, vec![button(to, false)], Page::Gear);
         show_frame(og, ctx, vec![], Page::Gear);
+    }
+
+    #[test]
+    fn a_face_dragged_on_gear_takes_its_new_place_in_the_team_and_is_never_removed_there() {
+        let (_d, mut og, ctx) = on_strip(Page::Gear, 0);
+        let me = og.member;
+        let t = (0..TEAMS).find(|t| roster_model::bar(&og.plan)[*t].len() >= 2).expect("a team of two or more");
+        let men = roster_model::bar(&og.plan)[t].clone();
+        let (from, to) = (strip_slot(&og, t, 1), strip_slot(&og, t, 0));
+        gear_drag(&mut og, &ctx, from, to, vec![]);
+        assert_eq!(roster_model::bar(&og.plan)[t][..2], [men[1], men[0]], "the second man leads now");
+        assert_eq!(og.member, me, "the man kitted stays");
+        // Let go over the weapons, where OPERATORS has its grid: nothing changes, and he is still on the team
+        let before = og.plan.members.clone();
+        let first = strip_slot(&og, t, 0);
+        gear_drag(&mut og, &ctx, first, card_centre(5), vec![]);
+        assert_eq!(og.plan.members, before);
     }
 
     #[test]
@@ -4847,5 +5153,35 @@ pub(super) mod tests {
         // A star after that says nothing of it
         og.toggle_favourite(2);
         assert!(og.note.as_deref().is_some_and(|n| !n.contains("replaced")));
+    }
+
+    #[test]
+    fn card_names_shrink_to_fit_at_1280_and_ellipsis_only_below_floor() {
+        let (_d, og) = bare(&[("Chavez, Domingo", "ASSAULT"), ("Beckenbauer, Karl", "SNIPER"), ("Wolfschlegelsteinhausen, Hans", "RECON")]);
+        let ctx = egui::Context::default();
+        let size = [1280.0, 720.0];
+        frame_sized(&ctx, size, vec![], |ui| {
+            let u = lay::unit(size);
+            let cx = Cx { ctx: ctx.clone(), p: ui.painter().clone(), u, origin: egui::Vec2::ZERO };
+            let l = lay::ops(size);
+            let parts = lay::card_parts(l.card_rect(0, 0.0), l.card_u);
+            let name_r = cx.rect(&parts.name);
+            let room = name_r.width() - 16.0 * u;
+
+            let (short_sz, short_text) = og.card_name(&cx, name_r, "Chavez, Domingo");
+            assert_eq!(short_sz, lay::CARD_NAME_SIZE, "a short surname keeps the card's normal size");
+            assert_eq!(short_text, "CHAVEZ");
+            assert!(og.text_w(&cx, short_sz, &short_text) <= room + 0.01);
+
+            let (becken_sz, becken_text) = og.card_name(&cx, name_r, "Beckenbauer, Karl");
+            assert!(becken_sz < lay::CARD_NAME_SIZE && becken_sz >= lay::CARD_NAME_FLOOR, "BECKENBAUER shrinks to fit: {becken_sz}");
+            assert_eq!(becken_text, "BECKENBAUER", "BECKENBAUER is not cut");
+            assert!(og.text_w(&cx, becken_sz, &becken_text) <= room + 0.01);
+
+            let (long_sz, long_text) = og.card_name(&cx, name_r, "Wolfschlegelsteinhausen, Hans");
+            assert_eq!(long_sz, lay::CARD_NAME_FLOOR, "a very long surname stops at the readable floor");
+            assert!(long_text.ends_with(".."), "a surname cut at the floor takes an ellipsis: {long_text}");
+            assert!(long_text.len() > 2 && og.text_w(&cx, long_sz, &long_text) <= room + 0.01);
+        });
     }
 }

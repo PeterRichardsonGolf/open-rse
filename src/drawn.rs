@@ -26,6 +26,12 @@ fn times(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
 }
 
 impl View {
+    /// Where the camera is, its modelview being a turn and a move only
+    pub fn eye(&self) -> [f32; 3] {
+        let m = &self.modelview;
+        [0, 1, 2].map(|k| -(0..3).map(|row| m[k * 4 + row] * m[12 + row]).sum::<f32>())
+    }
+
     /// Where a point lands on the screen, in -1 to 1 on each side, if it is in front of the camera
     pub fn project(&self, at: [f32; 3]) -> Option<[f32; 2]> {
         let eye = times(&self.modelview, [at[0], at[1], at[2], 1.0]);
@@ -152,7 +158,7 @@ pub fn facing_error(yaw_deg: f32, want: [f32; 2]) -> f32 {
 /// The flat direction from player `slot` to the rungs of the ladder it is climbing: a body on a
 /// ladder is on its `out` side, and faces the rungs
 pub fn toward_ladder(sim: &Sim, slot: usize) -> Option<[f32; 2]> {
-    let on = sim.players.get(slot)?.ladder.filter(|l| matches!(l.phase, crate::ladder::Phase::On { .. }))?;
+    let on = sim.players.get(slot)?.ladder.filter(|l| l.phase.height().is_some())?;
     let ladder = sim.ladders.get(on.index)?;
     Some([-ladder.out[0], -ladder.out[1]])
 }
@@ -216,6 +222,15 @@ mod tests {
         projection[11] = -1.0;
         projection[14] = -0.2;
         View { modelview, projection }
+    }
+
+    #[test]
+    fn the_view_says_where_the_eye_is() {
+        // Turned a quarter about the height, then moved: the eye is what the matrix takes to the middle
+        let modelview = [0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -30.0, -5.0, 7.0, 1.0];
+        let view = View { modelview, projection: [0.0; 16] };
+        let [x, y, z] = view.eye();
+        assert_eq!(times(&modelview, [x, y, z, 1.0]), [0.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]

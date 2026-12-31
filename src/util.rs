@@ -23,12 +23,20 @@ pub fn find_path(dir: &Path, rel: &str) -> Option<PathBuf> {
 
 /// A character model by the folder and name a kit or plan gives (`"TER"`, `"TER_security_a"`):
 /// in that folder of `root` whatever its case, else in any folder of `root` (the data keeps
-/// some models apart from the folder their kits name)
+/// some models apart from the folder their kits name). A mod can bring a folder of the same name
+/// with only its own models in it, so each is looked for by its whole path, through every mod and the game.
 pub fn find_model(root: &Path, dir: &str, name: &str) -> Option<PathBuf> {
-    find_named(root, dir).and_then(|d| find_file(&d, name, "crp")).or_else(|| {
-        let mut dirs: Vec<PathBuf> = crate::gamedata::files(root).into_iter().filter(|p| p.is_dir()).collect();
+    find_model_among(root, dir, name, crate::gamedata::resolve, crate::gamedata::files)
+}
+
+// As `find_model`, with what finds a file and what lists a folder
+fn find_model_among(root: &Path, dir: &str, name: &str, resolve: impl Fn(&Path) -> Option<PathBuf>, files: impl Fn(PathBuf) -> Vec<PathBuf>) -> Option<PathBuf> {
+    let file = format!("{name}.crp");
+    let in_dir = |d: &std::ffi::OsStr| resolve(&root.join(d).join(&file));
+    in_dir(dir.as_ref()).or_else(|| {
+        let mut dirs: Vec<PathBuf> = files(root.to_path_buf()).into_iter().filter(|p| p.is_dir()).collect();
         dirs.sort();
-        dirs.iter().find_map(|d| find_file(d, name, "crp"))
+        dirs.iter().filter_map(|d| d.file_name()).find_map(in_dir)
     })
 }
 
@@ -79,5 +87,25 @@ mod tests {
         // The game's own files name paths with backslashes
         assert_eq!(find_path(&dir, "ENGLISH\\tm_inc1.WAV"), Some(dir.join("english").join("tm_inc1.wav")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A uniform mod brings a folder of the same name as the game's with only its own suits in it:
+    // the game's suits, and one a kit names by the wrong folder, are still found
+    #[test]
+    fn a_mods_folder_of_the_same_name_does_not_hide_the_games_models() {
+        let top = std::env::temp_dir().join(format!("rr-find-model-{}", std::process::id()));
+        let (m, base) = (top.join("mod"), top.join("base"));
+        std::fs::create_dir_all(m.join("character/team_a")).unwrap();
+        std::fs::create_dir_all(base.join("character/Team_A")).unwrap();
+        std::fs::write(m.join("character/team_a/Vest_a.CRP"), b"").unwrap();
+        std::fs::write(base.join("character/Team_A/plain_a.CRP"), b"").unwrap();
+        let layers = [m.clone(), base.clone()];
+        let find = |dir: &str, name: &str| find_model_among(Path::new("data/character"), dir, name,
+            |p| crate::gamedata::resolve_from(&layers, p), |d| crate::gamedata::list_from(&layers, d));
+        assert_eq!(find("team_a", "vest_a"), Some(m.join("character/team_a/Vest_a.CRP")));
+        assert_eq!(find("team_a", "plain_a"), Some(base.join("character/Team_A/plain_a.CRP")));
+        assert_eq!(find("team_b", "plain_a"), Some(base.join("character/Team_A/plain_a.CRP")));
+        assert_eq!(find("team_a", "other_a"), None);
+        std::fs::remove_dir_all(&top).unwrap();
     }
 }

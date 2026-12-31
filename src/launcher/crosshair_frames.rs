@@ -20,11 +20,14 @@ pub const VIEWS: [View; 3] = [
     View { level: "CL08", yaw: None, name: "Dusk yard" },
 ];
 
-/// The frames' folder in the user data folder, one for each install (`root`): another install's levels look
-/// otherwise
-pub fn dir(user: &Path, root: &Path) -> PathBuf {
-    user.join("crosshair-frames").join(crate::datapath::install_key(root))
+/// The frames' folder in the user data folder, one for each install (`root`: another install's levels look otherwise),
+/// window size and field of view: a frame is shown a pixel of it a pixel of the game's
+pub fn dir(user: &Path, root: &Path, size: [u32; 2], fov: f32) -> PathBuf {
+    user.join("crosshair-frames").join(crate::datapath::install_key(root)).join(format!("{}x{}-{fov}", size[0], size[1]))
 }
+
+/// The settings `rr` takes the frames with, in a file of the frames' folder: a run for a picture reads no other
+const SETTINGS: &str = "frames.cfg";
 
 /// The `k`-th view's frame
 pub fn path(dir: &Path, k: usize) -> PathBuf {
@@ -42,6 +45,9 @@ pub fn command_line(v: &View, game_dir: Option<&Path>, size: [u32; 2], out: &Pat
         w.extend(["--yaw".into(), format!("{y}").into()]);
     }
     w.extend(["--screenshot".into(), out.as_os_str().to_owned()]);
+    if let Some(d) = out.parent() {
+        w.extend(["--config".into(), d.join(SETTINGS).into_os_string()]);
+    }
     if let Some(g) = game_dir {
         w.extend(["--game-dir".into(), g.as_os_str().to_owned()]);
     }
@@ -55,22 +61,25 @@ pub struct Maker {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Each view: its frame was tried (made or not)
     pub tried: Vec<bool>,
+    /// The folder they are for
+    pub dir: PathBuf,
 }
 
 impl Maker {
-    /// Starts taking every missing frame of `dir`; `wake` is called after each
-    pub fn start(rr: PathBuf, game_dir: Option<PathBuf>, dir: PathBuf, size: [u32; 2], wake: impl Fn() + Send + 'static) -> Maker {
+    /// Starts taking every missing frame of `dir` at the field of view `fov`; `wake` is called after each
+    pub fn start(rr: PathBuf, game_dir: Option<PathBuf>, dir: PathBuf, size: [u32; 2], fov: f32, wake: impl Fn() + Send + 'static) -> Maker {
         let (tx, done) = mpsc::channel();
         let tried = (0..VIEWS.len()).map(|k| path(&dir, k).exists()).collect();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
+        let of = dir.clone();
         std::thread::spawn(move || {
             for (k, v) in VIEWS.iter().enumerate() {
                 if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
                 let out = path(&dir, k);
-                if !out.exists() && std::fs::create_dir_all(&dir).is_ok() {
+                if !out.exists() && std::fs::create_dir_all(&dir).is_ok() && std::fs::write(dir.join(SETTINGS), format!("fov {fov}\n")).is_ok() {
                     // Written beside it first, so a frame is either whole or not there
                     let part = out.with_extension("part.png");
                     let made = std::process::Command::new(&rr)
@@ -93,7 +102,7 @@ impl Maker {
                 wake();
             }
         });
-        Maker { done, stop, tried }
+        Maker { done, stop, tried, dir: of }
     }
 
     /// Stops taking frames: the view being taken ends, no other is begun
@@ -136,11 +145,11 @@ mod tests {
 
     #[test]
     fn rr_takes_each_view_without_its_hud_at_the_games_size() {
-        let words = |v: &View, g: Option<&Path>| command_line(v, g, [1920, 1080], Path::new("o.png")).into_iter().map(|w| w.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert_eq!(words(&VIEWS[0], Some(Path::new("g"))), ["--level", "BT09", "--resolution", "1920x1080", "--no-hud", "--first-person", "--screenshot", "o.png", "--game-dir", "g"]);
-        assert_eq!(words(&VIEWS[1], None), ["--level", "BT02", "--resolution", "1920x1080", "--no-hud", "--first-person", "--yaw", "90", "--screenshot", "o.png"]);
+        let words = |v: &View, g: Option<&Path>| command_line(v, g, [1920, 1080], Path::new("f/o.png")).into_iter().map(|w| w.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(words(&VIEWS[0], Some(Path::new("g"))), ["--level", "BT09", "--resolution", "1920x1080", "--no-hud", "--first-person", "--screenshot", "f/o.png", "--config", "f/frames.cfg", "--game-dir", "g"]);
+        assert_eq!(words(&VIEWS[1], None), ["--level", "BT02", "--resolution", "1920x1080", "--no-hud", "--first-person", "--yaw", "90", "--screenshot", "f/o.png", "--config", "f/frames.cfg"]);
         assert_eq!(path(Path::new("/u/crosshair-frames"), 2), PathBuf::from("/u/crosshair-frames/2.png"));
-        assert!(dir(Path::new("/u"), Path::new("/g")).starts_with("/u/crosshair-frames"));
+        assert!(dir(Path::new("/u"), Path::new("/g"), [64, 48], 90.0).starts_with("/u/crosshair-frames"));
     }
 
     #[test]
@@ -154,7 +163,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&rr, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let m = Maker::start(rr, None, dir.path().join("frames"), [64, 48], || {});
+        let m = Maker::start(rr, None, dir.path().join("frames"), [64, 48], 90.0, || {});
         std::thread::sleep(std::time::Duration::from_millis(100));
         m.stop();
         std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -165,6 +174,10 @@ mod tests {
     #[test]
     fn each_install_keeps_its_own_frames() {
         let user = Path::new("/u");
-        assert_ne!(dir(user, Path::new("/games/a")), dir(user, Path::new("/games/b")));
+        let of = |g: &str, size, fov| dir(user, Path::new(g), size, fov);
+        assert_ne!(of("/games/a", [64, 48], 90.0), of("/games/b", [64, 48], 90.0));
+        // And each window size and field of view its own
+        assert_ne!(of("/games/a", [64, 48], 90.0), of("/games/a", [96, 48], 90.0));
+        assert_ne!(of("/games/a", [64, 48], 90.0), of("/games/a", [64, 48], 75.0));
     }
 }

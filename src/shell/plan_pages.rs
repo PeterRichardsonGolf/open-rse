@@ -15,10 +15,10 @@
 use std::path::{Path, PathBuf};
 
 use super::layout::{Kind, Menus};
-use super::roster_page::{box_origin, box_row, member_rect_of, quadrant, MOST_ON_TEAM, team_members, BOX_HEAD, BOX_ROW, BOX_WIDTH, TEAMS, TEAM_ART, TEAM_COLOURS, TEAM_KEYS};
+use super::roster_page::{box_origin, member_rect_of, quadrant, MOST_ON_TEAM, team_members, TEAMS, TEAM_COLOURS, TEAM_KEYS};
 use super::tables::Rgb;
 use super::{contains, Cvar, Dir, Draw, Effect, Shell, Spot, GRID};
-use super::debrief::{after_first_word, objective_texts};
+use super::debrief::{objective_texts, shown_name};
 use crate::plan::{Plan, Step};
 
 /// The page's screen name
@@ -30,15 +30,18 @@ pub const PROMPT_CVAR: &str = "prompt_execute";
 
 /// The frame of the page lights' art when dark
 const DARK_LIGHT: u32 = 2;
+/// The light of a page whose forward is blocked
+const RED_LIGHT: u32 = 3;
 
 /// What the prompt's answer leads to
 pub const ACTION: &str = "action";
 /// What the delete question's YES leads to
 pub const DELETE: &str = "delete_plan";
+/// What the window does after its question about another plan's name (`plan_names`)
+pub const REPLACE: &str = "replace_plan";
 
-/// The EXECUTE page's own screen: the TEAM page's frame, bar, title and arrows, without the
-/// roster list, the labels and the ADD and PROMOTE buttons. The original's page is not in the
-/// extractor yet; its frame is the same art in the same places in the shots.
+/// An EXECUTE page for menus that list none: the TEAM page's frame, bar, title and arrows, without
+/// the roster list, the labels and the ADD and PROMOTE buttons.
 pub fn add_execute_page(menus: &mut Menus) {
     if menus.screen(EXECUTE).is_some() {
         return;
@@ -59,41 +62,21 @@ pub fn add_execute_page(menus: &mut Menus) {
 /// The window of the planning pages (the grid's rectangle)
 const WINDOW_AREA: [f32; 4] = [20.0, 37.0, 599.0, 382.0];
 
-/// The boxes down the left: header art, details, logo, objectives, watch mode
-const HEADER_AT: [f32; 2] = [25.0, 43.0];
-const DETAILS: [f32; 4] = [25.0, 66.0, 154.0, 60.0];
-const LOGO_BOX: [f32; 4] = [25.0, 128.0, 154.0, 138.0];
-const OBJECTIVES: [f32; 4] = [25.0, 268.0, 154.0, 93.0];
-const WATCH_BOX: [f32; 4] = [25.0, 363.0, 154.0, 23.0];
-const BASE_AT: [f32; 2] = [25.0, 378.0];
-/// The watch mode check box, and its words
-const CHECK_AT: [f32; 2] = [30.0, 368.0];
-const WATCH_TEXT_X: f32 = 55.0;
+/// The EXECUTE page's widgets: the WATCH MODE box, each team's two counters (go codes, then
+/// waypoints) and the objectives' list
+pub const WATCH_ID: i64 = 11;
+pub const CODES_ID: i64 = 12;
+pub const POINTS_ID: i64 = 16;
+pub const OBJECTIVES_ID: i64 = 20;
 
-const FONT: &str = "OCRB12";
 const SMALL: &str = "OCRB10";
 const BIG: &str = "IMPACT14_A";
-
-const BORDER: &str = "RSC_PME_RECT_BORDER";
-const INK: &str = "RSC_PME_OBJECTIVES_TEXT";
-const GOLD: &str = "RSC_PME_OBJECTIVES_TEXT_HIGHLIGHTED";
-const WATCH: &str = "RSC_PME_TEXT_BUTTON";
-const WATCH_LIT: &str = "RSC_PME_TEXT_BUTTON_HIGHLIGHTED";
 
 /// What the focus can be on among the page's own parts
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Team(usize),
     Watch,
-}
-
-impl Part {
-    fn rect(self) -> [f32; 4] {
-        match self {
-            Part::Team(t) => quadrant(t),
-            Part::Watch => WATCH_BOX,
-        }
-    }
 }
 
 /// How many go codes and waypoints a team's plan has: a waypoint is a `MoveTo` the planner shows
@@ -230,6 +213,7 @@ impl Shell {
         let nth = widgets[..i].iter().filter(|w| w.bitmap.as_deref() == Some("pmw_screenlight")).count();
         Some(match nth.cmp(&page) {
             std::cmp::Ordering::Less => 0,
+            std::cmp::Ordering::Equal if self.page_blocked() => RED_LIGHT,
             std::cmp::Ordering::Equal => 1,
             std::cmp::Ordering::Greater => DARK_LIGHT,
         })
@@ -279,9 +263,17 @@ impl Shell {
             return;
         };
         // A campaign mission (or its practice) plays its own mission file: the custom screen's count is not its
-        if self.go_to_action(&root) && self.cm_takes_terrorists() && self.camp_play.is_none() {
+        // The launcher's planning has the launcher's own count, or none
+        let takes = match &self.launcher_plan {
+            Some(handed) => handed.terrorists.is_some(),
+            None => self.cm_takes_terrorists() && self.camp_play.is_none() && !self.training_play,
+        };
+        if self.go_to_action(&root) && takes {
             // A hunt or lone wolf mission goes on with the terrorists chosen
-            let n = self.terrorists.min(self.most_terrorists()).to_string();
+            let n = match &self.launcher_plan {
+                Some(_) => self.terrorists.to_string(),
+                None => self.terrorists.min(self.most_terrorists()).to_string(),
+            };
             if let Some(Effect::Start(w)) = self.effects.last_mut() {
                 w.extend(["--terrorists".to_string(), n]);
             }
@@ -290,64 +282,65 @@ impl Shell {
 
     /// Mission name, place and date with time, from the briefing file the mission names, then its
     /// objectives (the primary goals of its victory conditions)
-    fn exec_details(&self) -> (Vec<String>, Vec<String>) {
+    pub(super) fn exec_details(&self) -> (Vec<String>, Vec<String>) {
         let Some(p) = self.planner.as_ref() else { return (vec![], vec![]) };
-        let text = self.assets.dp.find(&format!("text/briefing/{}.brf", p.mission)).and_then(|f| std::fs::read(f).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let text = self.brief_of(&p.mission).and_then(|f| std::fs::read(f).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let keys = briefing_keys(&text);
         let say = |k: usize| keys.get(k).map(|key| self.tables.text(key)).unwrap_or_default();
-        // The name without its first word, all three in capitals
-        let details = vec![after_first_word(&say(0)).to_uppercase(), say(1).to_uppercase(), format!("{} {}", say(2), say(3)).trim().to_uppercase()];
+        // The name without its first word (a course's whole), all three in capitals
+        let details = vec![shown_name(&say(0), self.training_play).to_uppercase(), say(1).to_uppercase(), format!("{} {}", say(2), say(3)).trim().to_uppercase()];
         let goals = objective_texts(&self.assets, &self.tables, &p.mission, p.difficulty);
         (details, goals)
     }
 
-    /// Words wrapped to a width, a line at a time
-    fn wrapped(&self, font: &str, text: &str, width: f32) -> Vec<String> {
-        let mut lines: Vec<String> = Vec::new();
-        for word in text.split_whitespace() {
-            match lines.last_mut() {
-                Some(l) if self.assets.text_width(font, None, &format!("{l} {word}")) <= width => {
-                    l.push(' ');
-                    l.push_str(word);
-                }
-                _ => lines.push(word.to_string()),
-            }
-        }
-        lines
-    }
-
     // ------------------------------------------------------------------ pointer, focus, keys
 
-    fn exec_parts(&self) -> Vec<Part> {
-        let mut v: Vec<Part> = (0..TEAMS).map(Part::Team).collect();
-        v.push(Part::Watch);
-        v
+    fn exec_widget(&self, id: i64) -> Option<usize> {
+        self.widgets().iter().position(|w| w.id == id && w.kind != Kind::Label)
     }
 
+    /// The WATCH MODE box: the menus' frame round its check box, or the check box alone
+    fn exec_watch_rect(&self) -> Option<[f32; 4]> {
+        let ws = self.widgets();
+        let check = &ws[self.exec_widget(WATCH_ID)?];
+        let at = [check.x as f32, check.y as f32];
+        let rect = |w: &super::layout::Widget| [w.x as f32, w.y as f32, w.w as f32, w.h as f32];
+        Some(ws.iter().filter(|w| w.kind == Kind::Frame).map(rect).find(|r| contains(*r, at)).unwrap_or_else(|| super::rect_of(check, &self.assets, &self.tables)))
+    }
+
+    /// The box under a point that is no widget: a team's quarter (not one with no members), or the
+    /// WATCH MODE box's words
     fn exec_part_at(&self, at: [f32; 2]) -> Option<Part> {
-        // The team boxes of a plan with no members are not buttons
         let plan = &self.planner.as_ref()?.plan;
-        self.exec_parts().into_iter().find(|p| contains(p.rect(), at) && !matches!(p, Part::Team(t) if team_members(plan, *t).is_empty()))
+        if self.exec_watch_rect().is_some_and(|r| contains(r, at)) {
+            return Some(Part::Watch);
+        }
+        (0..TEAMS).find(|t| contains(quadrant(*t), at) && !team_members(plan, *t).is_empty()).map(Part::Team)
     }
 
     pub(super) fn exec_hover(&mut self, at: [f32; 2]) {
-        if let Some(p) = self.exec_part_at(at) {
-            self.exec_focus = Some(p);
-            self.focus = None;
+        match self.exec_part_at(at) {
+            Some(Part::Watch) => {
+                self.focus = self.exec_widget(WATCH_ID);
+                self.exec_focus = None;
+            }
+            Some(p) => {
+                self.exec_focus = Some(p);
+                self.focus = None;
+            }
+            None => {}
         }
     }
 
     pub(super) fn exec_click(&mut self) -> bool {
         let Some(p) = self.exec_part_at(self.pointer) else { return false };
-        self.exec_focus = Some(p);
-        self.focus = None;
+        self.exec_hover(self.pointer);
         self.exec_choose(p);
         true
     }
 
     /// A team picked leads it; WATCH MODE ticked or cleared
-    pub(super) fn exec_choose(&mut self, p: Part) {
-        self.effects.push(Effect::Sound("I_Select.wav".to_string()));
+    pub(super) fn exec_set(&mut self, p: Part) {
         match p {
             Part::Watch => self.exec_watch = !self.exec_watch,
             // While WATCH MODE is ticked all teams are AI: the team buttons do nothing (they are not greyed)
@@ -360,6 +353,12 @@ impl Shell {
         }
     }
 
+    /// The same, with its sound (a widget's press plays its own)
+    pub(super) fn exec_choose(&mut self, p: Part) {
+        self.effects.push(Effect::Sound("I_Select.wav".to_string()));
+        self.exec_set(p);
+    }
+
     pub(super) fn exec_confirm(&mut self) -> bool {
         if self.focus.is_some() {
             return false;
@@ -369,11 +368,13 @@ impl Shell {
         true
     }
 
-    /// The arrows and the stick: to the nearest of the page's buttons, boxes and WATCH MODE
+    /// The arrows and the stick: to the nearest of the page's buttons, the counters and WATCH MODE
+    /// among them. A team whose menus list no counter is picked by its quarter
     pub(super) fn exec_nav(&mut self, dir: Dir) {
         let plan = self.planner.as_ref().map(|p| p.plan.clone()).unwrap_or_default();
         let mut spots: Vec<(Option<usize>, Option<Part>, [f32; 4])> = self.focusable().into_iter().map(|(i, r)| (Some(i), None, r)).collect();
-        spots.extend(self.exec_parts().into_iter().filter(|p| !matches!(p, Part::Team(t) if team_members(&plan, *t).is_empty())).map(|p| (None, Some(p), p.rect())));
+        let bare = |t: &usize| !team_members(&plan, *t).is_empty() && self.exec_widget(CODES_ID + *t as i64).is_none();
+        spots.extend((0..TEAMS).filter(bare).map(|t| (None, Some(Part::Team(t)), quadrant(t))));
         let here = spots.iter().position(|(w, p, _)| (w.is_some() && *w == self.focus) || (p.is_some() && *p == self.exec_focus));
         let list: Vec<Spot> = spots.iter().map(|(_, _, r)| Spot { x: r[0], y: r[1], w: r[2], h: r[3] }).collect();
         let to = match here {
@@ -386,71 +387,74 @@ impl Shell {
         }
     }
 
-    // ------------------------------------------------------------------ drawing
+    // ------------------------------------------------------------------ the objectives' box
 
-    fn exec_text(&self, out: &mut Vec<Draw>, font: &str, text: &str, x: f32, centre_y: f32, colour: Rgb) {
-        let h = self.assets.text_height(font);
-        self.text(out, font, None, text, x, (centre_y - h / 2.0).round(), colour);
+    fn exec_list(&self) -> Option<&super::layout::Widget> {
+        self.widgets().iter().find(|w| w.id == OBJECTIVES_ID && w.kind == Kind::List)
     }
 
-    /// The page over its frame: the details on the left, each team's counts, names and members
+    /// The box's rows: its title, a gap, then the objectives wrapped to the box
+    fn exec_rows(&self, w: &super::layout::Widget) -> Vec<(&'static str, String, Rgb)> {
+        let t = &self.tables;
+        let (title, words) = (t.colour(Some("RSC_PME_OBJECTIVES_TEXT_HIGHLIGHTED")), t.colour(Some("RSC_PME_OBJECTIVES_TEXT")));
+        let mut rows = vec![(BIG, t.text("PMEW_OBJECTIVES"), title), (super::brief_pages::GAP, String::new(), words)];
+        for goal in self.exec_details().1 {
+            rows.extend(self.wrap(SMALL, &goal, Self::wrap_width(w)).into_iter().map(|l| (SMALL, l, words)));
+        }
+        rows
+    }
+
+    pub(super) fn draw_exec_objectives(&self, out: &mut Vec<Draw>, w: &super::layout::Widget) {
+        self.draw_rows(out, w, &self.exec_rows(w), self.exec_top);
+    }
+
+    pub(super) fn exec_bar(&self) -> Option<super::scrollbar::Spec> {
+        if !self.execute_active() {
+            return None;
+        }
+        let w = self.exec_list()?;
+        let rows: Vec<(&str, String)> = self.exec_rows(w).into_iter().map(|(f, t, _)| (f, t)).collect();
+        self.box_bar(super::scrollbar::Key::ExecObj, w, &self.row_heights(&rows), self.exec_top)
+    }
+
+    /// Scroll the box a row: `by` above 0 up
+    pub(super) fn exec_scroll(&mut self, by: f32) {
+        let most = self.exec_bar().map_or(0, |b| b.max);
+        self.exec_top = if by > 0.0 { self.exec_top.saturating_sub(1) } else { (self.exec_top + 1).min(most) };
+    }
+
+    /// The wheel over the box scrolls it
+    pub(super) fn exec_wheel(&mut self, by: f32) -> bool {
+        let over = self.exec_list().is_some_and(|w| contains([w.x as f32, w.y as f32, w.w as f32, w.h as f32], self.pointer));
+        if over {
+            self.exec_scroll(by);
+        }
+        over
+    }
+
+    // ------------------------------------------------------------------ drawing
+
+    /// What the menus file cannot hold of the page: each team's name and members, the lead team's
+    /// quarter and the line about what is pointed at
     pub(super) fn draw_execute(&self, out: &mut Vec<Draw>) {
         let t = &self.tables;
         let Some(plan) = self.planner.as_ref().map(|p| &p.plan) else { return };
-        // The left column
-        self.bitmap(out, "pmw_exe_misheader", 0, 1, HEADER_AT[0], HEADER_AT[1]);
-        let title = t.text("PMEW_MISSION_DETAILS");
-        let tw = self.assets.text_width(BIG, Some(1), &title);
-        self.text(out, BIG, Some(1), &title, (HEADER_AT[0] + (154.0 - tw) / 2.0).round(), HEADER_AT[1] + 4.0, t.colour(Some(GOLD)));
-        for r in [DETAILS, LOGO_BOX, OBJECTIVES, WATCH_BOX] {
-            out.push(Draw::Fill { rect: r, colour: t.colour(Some("RSC_PME_RECT_FILL")) });
-            out.push(Draw::Outline { rect: r, colour: t.colour(Some(BORDER)) });
-        }
-        self.bitmap(out, "pmw_exe_misbase", 0, 1, BASE_AT[0], BASE_AT[1]);
-        let (details, goals) = self.exec_details();
-        for (k, line) in details.iter().enumerate() {
-            self.exec_text(out, FONT, line, 29.0, 77.0 + 18.0 * k as f32, t.colour(Some(INK)));
-        }
-        if let Some((w, h)) = self.assets.bitmap_size("pmw_exe_mislogo") {
-            self.bitmap(out, "pmw_exe_mislogo", 0, 1, LOGO_BOX[0] + ((LOGO_BOX[2] - w as f32) / 2.0).floor(), LOGO_BOX[1] + ((LOGO_BOX[3] - h as f32) / 2.0).floor());
-        }
-        self.exec_text(out, BIG, &t.text("PMEW_OBJECTIVES"), 31.0, 282.0, t.colour(Some(GOLD)));
-        let mut y = 300.0;
-        for goal in &goals {
-            for line in self.wrapped(SMALL, goal, OBJECTIVES[2] - 12.0) {
-                self.exec_text(out, SMALL, &line, 31.0, y, t.colour(Some(INK)));
-                y += 11.0;
-            }
-        }
-        // WATCH MODE: its box, ticked or not, and its words, lit when the focus is on it
-        let lit = self.exec_focus == Some(Part::Watch);
-        let frame = if self.exec_watching() { 1 } else { 0 };
-        self.bitmap(out, "dial1_checkbox", frame, 4, CHECK_AT[0], CHECK_AT[1]);
-        self.exec_text(out, BIG, &t.text("PMEW_WATCH_MODE"), WATCH_TEXT_X, 375.0, t.colour(Some(if lit { WATCH_LIT } else { WATCH })));
-        // The teams
         let lead = if self.exec_watching() { None } else { player_team(plan) };
         for team in 0..TEAMS {
             let [bx, by] = box_origin(team);
             let colour = t.colour(Some(TEAM_COLOURS[team]));
-            let art = TEAM_ART[team];
-            let (codes, points) = counts(plan, team);
-            self.bitmap(out, &format!("pmw_team_{art}_gocodes_btn"), 0, 4, bx, by + 3.0);
-            self.bitmap(out, &format!("pmw_team_{art}_waypoints_btn"), 0, 4, bx + 98.0, by + 3.0);
-            self.exec_text(out, BIG, &codes.to_string(), bx + 24.0, by + 12.0, colour);
-            self.exec_text(out, BIG, &points.to_string(), bx + 121.0, by + 12.0, colour);
             let name = t.text(TEAM_KEYS[team].replace("PMTW", "PMEW").as_str());
-            let w = self.assets.text_width(BIG, None, &name);
-            self.exec_text(out, BIG, &name, (bx + 57.0 + (42.0 - w) / 2.0).round(), by + 12.0, colour);
+            let (w, h) = (self.assets.text_width(BIG, None, &name), self.assets.text_height(BIG));
+            self.text(out, BIG, None, &name, (bx + 57.0 + (42.0 - w) / 2.0).round(), (by + 12.0 - h / 2.0).round(), colour);
             // Teams larger than the original's (the team_size setting) share the four rows' height
             let size = crate::plan::size_for(plan).max(MOST_ON_TEAM);
             for (k, i) in team_members(plan, team).into_iter().enumerate() {
                 let [x, y, _, h] = member_rect_of(team, k, size);
                 let Some(m) = plan.members.get(i) else { continue };
                 let on = lead == Some(team) && (if plan.avatar().is_some() { m.avatar } else { k == 0 });
-                self.draw_exec_member(out, m, [x, y], colour, on, h);
+                self.draw_member_row(out, m, team, [x, y], on, h, 0);
             }
             if lead == Some(team) {
-                out.push(Draw::Outline { rect: [bx - 1.0, by - 1.0, BOX_WIDTH + 2.0, BOX_HEAD + box_row(size) * team_members(plan, team).len() as f32 + 6.0], colour });
                 // The team the player leads has its quarter of the page framed three pixels deep in
                 // its colour, as the original's page shows it
                 let [qx, qy, qw, qh] = quadrant(team);
@@ -467,47 +471,29 @@ impl Shell {
         self.draw_exec_help(out);
     }
 
-    /// A member's row, `h` tall: the box's row, smaller for teams larger than the original's (the
-    /// team_size setting), with the portrait as much smaller and the lines that fit (12 apart)
-    fn draw_exec_member(&self, out: &mut Vec<Draw>, m: &crate::plan::Member, [x, y]: [f32; 2], colour: Rgb, on: bool, h: f32) {
-        let t = &self.tables;
-        let rows = super::kit_page::roster(&Plan { members: vec![m.clone()], ..Plan::default() }, self.kit_catalogue(), t);
-        let Some(row) = rows.first() else { return };
-        let s = h / BOX_ROW;
-        if let Some(p) = &row.portrait {
-            self.bitmap_scaled(out, p, 0, 3, x + 6.0, y + 2.0 * s, s);
-        }
-        if on {
-            out.push(Draw::Outline { rect: [x + 5.0, y + s, 33.0 * s, 33.0 * s], colour: [255, 255, 255] });
-        } else {
-            out.push(Draw::Shade { rect: [x + 41.0, y + 12.0, 108.0, (h - 14.0).max(0.0)], alpha: 0.2 });
-        }
-        out.push(Draw::Fill { rect: [x + 41.0, y, 108.0, 12.0], colour: if on { [230, 230, 230] } else { [170, 170, 170] } });
-        self.exec_text(out, "OCRB10", &row.name, x + 43.0, y + 6.0, if on { colour } else { [30, 30, 30] });
-        let line = colour;
-        for (text, k) in [(&row.primary, 1.0), (&row.uniform, 2.0)] {
-            if (k + 1.0) * 12.0 <= h + 0.01 {
-                self.exec_text(out, "OCRB10", text, x + 43.0, y + 6.0 + 12.0 * k, line);
-            }
-        }
-    }
-
     fn draw_exec_help(&self, out: &mut Vec<Draw>) {
         let focused = self.focus.and_then(|f| self.widgets().get(f)).filter(|w| w.kind.is_button()).map(|w| w.id);
-        let key = match (focused, self.exec_focus.filter(|_| self.focus.is_none())) {
-            (Some(0), _) => Some("PMEW_LEFT"),
-            (Some(1), _) => Some("PMEW_RIGHT"),
-            (Some(5), _) => Some("PMEW_LOAD_SAVE"),
-            (Some(6), _) => Some("PMEW_HELP"),
-            (Some(7), _) => Some("PMEW_SELECTION"),
-            (None, Some(Part::Watch)) => Some("PMEW_WATCH_MODE"),
-            _ => None,
-        };
-        let Some(key) = key else { return };
-        let h = self.assets.text_height("OCRB10");
-        let text = self.clipped("OCRB10", &self.tables.text(key), 585.0);
-        self.text(out, "OCRB10", None, &text, 28.0, (400.0 + (15.0 - h) / 2.0).round(), self.tables.colour(Some("RSC_HT_TEXT_NORMAL")));
+        let Some(key) = focused.and_then(exec_help_key) else { return };
+        self.draw_help_strip(out, &self.tables.text(key));
     }
+}
+
+/// The help line's key of the EXECUTE page's button `id`
+fn exec_help_key(id: i64) -> Option<&'static str> {
+    Some(match id {
+        0 => "PMEW_LEFT",
+        1 => "PMEW_RIGHT",
+        2 => "PMEW_PDA_1",
+        3 => "PMEW_PDA_2",
+        4 => "PMEW_PDA_3",
+        5 => "PMEW_LOAD_SAVE",
+        6 => "PMEW_HELP",
+        7 => "PMEW_SELECTION",
+        11 => "PMEW_WATCH_MODE",
+        12..=15 => "PMEW_GOCODES_HELP",
+        16..=19 => "PMEW_WAYPOINTS_HELP",
+        _ => return None,
+    })
 }
 
 // ------------------------------------------------------------------ the plan files
@@ -537,11 +523,8 @@ pub fn header_of(path: &Path) -> Option<[String; 3]> {
     Some([lines.next()?, lines.next()?, lines.next()?])
 }
 
-/// The plans to list: every `.pln` of our folder and of the game's `data/plan`, but the multiplayer
-/// one, whose third header line (the mission file) is `mission`'s, compared in capitals. The
-/// original lists in the order its file system gives; here that is by name, upper and lower case
-/// alike, every one of them (no cap on the files looked at), and a name found twice is listed twice.
-pub fn list_plans(game: &[PathBuf], ours: Option<&Path>, mission: &str) -> Listing {
+/// Every `.pln` of the game's `data/plan` and of our folder, as (name, path, whether it is in our folder), by name
+fn walk_plans(game: &[PathBuf], ours: Option<&Path>) -> Vec<(String, PathBuf, bool)> {
     let mut found: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut add = |path: PathBuf, own: bool| {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
@@ -555,15 +538,68 @@ pub fn list_plans(game: &[PathBuf], ours: Option<&Path>, mission: &str) -> Listi
         std::fs::read_dir(dir).into_iter().flatten().flatten().for_each(|e| add(e.path(), true));
     }
     found.sort_by_key(|(name, _, _)| name.to_lowercase());
+    found
+}
+
+/// The plans to list: every `.pln` of our folder and of the game's `data/plan`, but the multiplayer
+/// one, whose third header line (the mission file) is `mission`'s, compared in capitals. The
+/// original lists in the order its file system gives; here that is by name, upper and lower case
+/// alike, every one of them (no cap on the files looked at), and a name found twice is listed twice.
+pub fn list_plans(game: &[PathBuf], ours: Option<&Path>, mission: &str) -> Listing {
+    let found = walk_plans(game, ours);
     let looked = found.len();
     let want = mission.to_uppercase();
     let files = found
         .into_iter()
-        .filter(|(name, _, _)| !name.eq_ignore_ascii_case("multiplayer.pln"))
+        .filter(|(name, _, _)| !name.eq_ignore_ascii_case(MULTIPLAYER_PLAN))
         .filter(|(_, path, _)| header_of(path).is_some_and(|h| h[2].to_uppercase() == want))
         .map(|(name, path, ours)| PlanFile { name, path, ours })
         .collect();
     Listing { files, looked }
+}
+
+/// `list_plans`, then (`level`: the plan's map and folder, when the setting `map_plans` is on) the plans of the same
+/// map made for other kinds of mission
+pub fn list_plans_with(game: &[PathBuf], ours: Option<&Path>, mission: &str, level: Option<(&str, &str)>) -> Listing {
+    let mut listing = list_plans(game, ours, mission);
+    let Some((map, dir)) = level else { return listing };
+    let other = |path: &Path| header_of(path).is_some_and(|[a, b, c]| crate::plan::maps::other_type(&(unquoted(&a), unquoted(&b), unquoted(&c)), map, dir, mission));
+    let mut more: Vec<PlanFile> = walk_plans(game, ours)
+        .into_iter()
+        .filter(|(name, _, _)| ![MULTIPLAYER_PLAN, "mileston.pln"].iter().any(|n| name.eq_ignore_ascii_case(n)))
+        .filter(|(_, path, _)| other(path))
+        .map(|(name, path, ours)| PlanFile { name, path, ours })
+        .collect();
+    listing.files.append(&mut more);
+    listing
+}
+
+/// A header line without the quotes and the comment a plan file may give it
+fn unquoted(line: &str) -> String {
+    line.split("//").next().unwrap_or_default().trim().trim_matches('"').to_string()
+}
+
+const MULTIPLAYER_PLAN: &str = "multiplayer.pln";
+
+/// A plan of the same map made for another kind of mission, just loaded, made one of the mission `held` is for: its
+/// mission line, one man where the mission takes one, and its starts in the mission's insertion zones
+fn adopt_loaded(loaded: &mut crate::plan::planner::Planner, held: &crate::plan::planner::Planner) {
+    let head = (loaded.plan.map.clone(), loaded.plan.dir.clone(), loaded.plan.mission.clone());
+    if !crate::plan::maps::other_type(&head, &held.plan.map, &held.plan.dir, &held.plan.mission) {
+        return;
+    }
+    let file = crate::mission::named(&held.mission, held.difficulty);
+    let zones = file.as_deref().map(|f| crate::mission::layout(f).insertions).unwrap_or_default();
+    let alone = file.as_deref().is_some_and(|f| crate::mission::kind_of(f).alone());
+    // Teams are moved, never refused: there is nothing to refuse
+    let _ = crate::plan::maps::adopt(&mut loaded.plan, &held.plan.mission, &zones, alone, true);
+}
+
+/// The setting `plan_names` as this process has it
+static NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_names_on(on: bool) {
+    NAMES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The most characters the name box takes
@@ -601,6 +637,7 @@ pub enum Focus {
 /// The LOAD/SAVE MISSION PLAN window
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanWindow {
+    pub places: PlanPlaces,
     /// What the page lets it do: LOAD, SAVE
     pub load_ok: bool,
     pub save_ok: bool,
@@ -613,6 +650,89 @@ pub struct PlanWindow {
     /// The first row shown
     pub top: usize,
     pub at: Focus,
+}
+
+/// Where the window's parts go and how its words look, on the screen: from the menus'
+/// `plan_window`, whose places are from the window's corner; `PlanWindow`'s numbers where the menus
+/// list none
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanPlaces {
+    title: [f32; 4],
+    name: [f32; 4],
+    status: [f32; 4],
+    list: [f32; 2],
+    /// The first row's corner
+    rows: [f32; 2],
+    bar: [f32; 4],
+    /// The height of an arrow of the bar, and of its thumb
+    arrow: f32,
+    /// DELETE, LOAD, SAVE and CLOSE
+    buttons: [[f32; 4]; 4],
+    title_look: (String, String),
+    row_font: String,
+    edit_look: (String, String),
+    button_font: String,
+    /// The buttons' words: at rest, pointed at, held
+    button_colours: [String; 3],
+}
+
+impl PlanPlaces {
+    fn of(menus: &Menus, assets: &super::assets::Assets) -> PlanPlaces {
+        let abs = PlanWindow::abs;
+        let edit = [287.0, 17.0];
+        let mut p = PlanPlaces {
+            title: abs([0.0, 0.0], [PlanWindow::SIZE[0], 2.0 * PlanWindow::TITLE_Y]),
+            name: abs(PlanWindow::NAME_BOX, edit),
+            status: abs(PlanWindow::STATUS_BOX, edit),
+            list: [abs(PlanWindow::LIST_BG, edit)[0], abs(PlanWindow::LIST_BG, edit)[1]],
+            rows: [abs(PlanWindow::ROW_AT, edit)[0], abs(PlanWindow::ROW_AT, edit)[1]],
+            bar: abs(PlanWindow::BAR_AT, [15.0, 180.0]),
+            arrow: assets.bitmap_size("ls_plan_up_arrow").map_or(14.0, |(_, h)| h as f32 / 4.0),
+            buttons: PlanWindow::BUTTON_X.map(|x| abs([x, PlanWindow::BUTTON_Y], PlanWindow::BUTTON_SIZE)),
+            title_look: (BIG.into(), "RSC_LSPLAN_TITLE_TEXT".into()),
+            row_font: BIG.into(),
+            edit_look: (BIG.into(), "RSC_LSPLAN_EDIT_TEXT".into()),
+            button_font: BIG.into(),
+            button_colours: ["RSC_LSPLAN_NORMAL", "RSC_LSPLAN_HIGHLIGHTED", "RSC_LSPLAN_NORMAL"].map(String::from),
+        };
+        let Some(screen) = menus.screen("plan_window") else { return p };
+        // The upper edit box is the name's, the lower the status line's
+        let top_box = screen.widgets.iter().filter(|w| w.kind == Kind::EditBox).map(|w| w.y).min();
+        for w in &screen.widgets {
+            let r = abs([w.x as f32, w.y as f32], [w.w as f32, w.h as f32]);
+            match (w.kind, w.id) {
+                (Kind::Label, _) => {
+                    p.title = r;
+                    p.title_look = (w.font.clone().unwrap_or_else(|| BIG.into()), w.colour.clone().unwrap_or_default());
+                }
+                (Kind::TextButton, 0..=3) => {
+                    let (bw, bh) = w.bitmap.as_deref().and_then(|b| assets.bitmap_size(b)).map_or((PlanWindow::BUTTON_SIZE[0], PlanWindow::BUTTON_SIZE[1]), |(bw, bh)| (bw as f32, bh as f32 / w.frames.max(1) as f32));
+                    p.buttons[w.id as usize] = [r[0], r[1], bw, bh];
+                    p.button_font = w.font.clone().unwrap_or_else(|| BIG.into());
+                    p.button_colours = [&w.colour_normal, &w.colour_highlighted, &w.colour_pressed].map(|c| c.clone().unwrap_or_default());
+                }
+                (Kind::List, _) => {
+                    p.list = [r[0], r[1]];
+                    // The words stand the list's inset in, 4 from the row's edge
+                    p.rows = [r[0] + w.list_text_inset.first().copied().unwrap_or(0) as f32 - 4.0, r[1]];
+                    p.row_font = w.font.clone().unwrap_or_else(|| BIG.into());
+                    if let [x, y, width, height] = w.list_scrollbar_rect[..] {
+                        p.bar = [r[0] + x as f32, r[1] + y as f32, width as f32, height as f32];
+                    }
+                }
+                (Kind::EditBox, _) => {
+                    if Some(w.y) == top_box {
+                        p.name = r;
+                        p.edit_look = (w.font.clone().unwrap_or_else(|| BIG.into()), w.colours.first().cloned().unwrap_or_default());
+                    } else {
+                        p.status = r;
+                    }
+                }
+                _ => {}
+            }
+        }
+        p
+    }
 }
 
 impl PlanWindow {
@@ -639,26 +759,29 @@ impl PlanWindow {
         [ox + at[0], oy + at[1], size[0], size[1]]
     }
 
-    pub fn row_rect(n: usize) -> [f32; 4] {
-        Self::abs([Self::ROW_AT[0], Self::ROW_AT[1] + Self::ROW * n as f32], [286.0, 17.0])
+    pub fn row_rect(&self, n: usize) -> [f32; 4] {
+        let [x, y] = self.places.rows;
+        [x, y + Self::ROW * n as f32, 286.0, 17.0]
     }
 
-    pub fn button_rect(f: Focus) -> [f32; 4] {
+    pub fn button_rect(&self, f: Focus) -> [f32; 4] {
         let k = match f {
             Focus::Delete => 0,
             Focus::Load => 1,
             Focus::Save => 2,
             _ => 3,
         };
-        Self::abs([Self::BUTTON_X[k], Self::BUTTON_Y], Self::BUTTON_SIZE)
+        self.places.buttons[k]
     }
 
-    fn bar_up() -> [f32; 4] {
-        Self::abs(Self::BAR_AT, [15.0, 14.0])
+    fn bar_up(&self) -> [f32; 4] {
+        let [x, y, w, _] = self.places.bar;
+        [x, y, w, self.places.arrow]
     }
 
-    fn bar_down() -> [f32; 4] {
-        Self::abs([Self::BAR_AT[0], Self::BAR_AT[1] + 180.0 - 14.0], [15.0, 14.0])
+    fn bar_down(&self) -> [f32; 4] {
+        let [x, y, w, h] = self.places.bar;
+        [x, y + h - self.places.arrow, w, self.places.arrow]
     }
 
     /// Whether a button is lit (not greyed): LOAD and SAVE by the page, DELETE unless the walk
@@ -696,11 +819,11 @@ impl PlanWindow {
 
     /// The row under a point
     fn row_at(&self, p: [f32; 2]) -> Option<usize> {
-        (0..Self::ROWS).find(|n| contains(Self::row_rect(*n), p)).map(|n| self.top + n).filter(|k| *k < self.files.len())
+        (0..Self::ROWS).find(|n| contains(self.row_rect(*n), p)).map(|n| self.top + n).filter(|k| *k < self.files.len())
     }
 
     fn button_at(&self, p: [f32; 2]) -> Option<Focus> {
-        [Focus::Delete, Focus::Load, Focus::Save, Focus::Close].into_iter().find(|f| contains(Self::button_rect(*f), p) && self.can(*f))
+        [Focus::Delete, Focus::Load, Focus::Save, Focus::Close].into_iter().find(|f| contains(self.button_rect(*f), p) && self.can(*f))
     }
 }
 
@@ -723,7 +846,8 @@ impl Shell {
     fn plan_win_listing(&self) -> Listing {
         let Some(p) = self.planner.as_ref() else { return Listing::default() };
         let game = crate::gamedata::list_from(&self.assets.dp.roots, "data/plan");
-        list_plans(&game, self.plan_user_dir().as_deref(), &p.plan.mission)
+        let level = crate::plan::maps::on().then(|| (p.plan.map.as_str(), p.plan.dir.as_str()));
+        list_plans_with(&game, self.plan_user_dir().as_deref(), &p.plan.mission, level)
     }
 
     /// The floppy button of a planning page: the window opens
@@ -736,11 +860,102 @@ impl Shell {
         // The first row is picked and its name is in the box
         let name = files.first().map(|f| f.name.clone()).unwrap_or_default();
         let selected = (!files.is_empty()).then_some(0);
-        self.plan_win = Some(PlanWindow { load_ok, save_ok, name, files, looked, selected, top: 0, at: Focus::List });
+        self.plan_win = Some(PlanWindow { places: PlanPlaces::of(&self.menus, &self.assets), load_ok, save_ok, name, files, looked, selected, top: 0, at: Focus::List });
+        if self.plan_names_on() {
+            self.plan_win_start();
+        }
         self.focus = None;
         self.kit_focus = None;
         self.plan_focus = None;
         self.exec_focus = None;
+    }
+
+    /// Whether the window knows the plan being worked on (the setting `plan_names`)
+    fn plan_names_on(&self) -> bool {
+        self.plan_names.unwrap_or_else(|| NAMES.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The window starts on the plan being worked on, its row lit; a new plan has a ready name, on SAVE
+    fn plan_win_start(&mut self) {
+        let worked = self.plan_worked.as_ref().map(|n| format!("{n}.pln"));
+        let Some(save_ok) = self.plan_win.as_ref().map(|w| w.save_ok) else { return };
+        let row = self.plan_win.as_ref().and_then(|w| w.files.iter().position(|f| f.ours && Some(&f.name) == worked.as_ref()));
+        match (row, worked) {
+            (Some(k), _) => self.plan_win_pick(k),
+            // Its file is gone: saved again under its name
+            (None, Some(name)) if save_ok => self.plan_win_name(name),
+            (None, None) if save_ok => {
+                let name = self.plan_ready_name();
+                self.plan_win_name(name);
+            }
+            // A page that only loads starts as it always did
+            _ => return,
+        }
+        if let Some(w) = self.plan_win.as_mut().filter(|w| w.save_ok) {
+            w.at = Focus::Save;
+        }
+    }
+
+    /// A name no row has goes in the box
+    fn plan_win_name(&mut self, name: String) {
+        if let Some(w) = self.plan_win.as_mut() {
+            (w.name, w.selected, w.at) = (name, None, Focus::Save);
+        }
+    }
+
+    fn plan_data_dir(&self) -> Option<PathBuf> {
+        self.plan_user_dir().and_then(|d| d.parent().map(Path::to_path_buf))
+    }
+
+    /// The ready name of a new plan, as the launcher makes it: the map, the kind of mission and the first free number
+    fn plan_ready_name(&self) -> String {
+        use crate::launcher::{launch_plan, names};
+        let (Some(p), Some(data)) = (self.planner.as_ref(), self.plan_data_dir()) else { return String::new() };
+        // The mission as the custom mission's lists name it, whose place says its kind; a campaign's mission has its
+        // map's name from any of them
+        let listed = |fits: &dyn Fn(&str) -> bool| self.content.levels.iter().enumerate().find_map(|(t, l)| l.iter().find(|e| fits(&e.mission)).map(|e| (t, e)));
+        let own = listed(&|m| m.eq_ignore_ascii_case(&p.mission));
+        let map_of = own.or_else(|| listed(&|m| m.split('_').next().is_some_and(|code| code.eq_ignore_ascii_case(&p.mission))));
+        let title = map_of.map_or(p.mission.as_str(), |(_, e)| e.name.as_str());
+        let map = names::level_name(&p.mission, title, &self.tables.strings, None).map;
+        let kind = own.and_then(|(t, _)| super::content::mission_types().get(t).map(|t| names::title_case(&self.tables.text(&t.key)))).unwrap_or_default();
+        format!("{}.pln", launch_plan::ready_name(&data, &map, &kind))
+    }
+
+    /// With `plan_names`, the pad's X and Insert put a new name in the box: the next free number. False when there is
+    /// no such window to take it
+    pub fn plan_new_name(&mut self) -> bool {
+        if !self.plan_names_on() || !self.plan_win_open() || !self.plan_win.as_ref().is_some_and(|w| w.save_ok) {
+            return false;
+        }
+        let name = match (self.plan_worked.as_ref(), self.plan_data_dir()) {
+            (Some(worked), Some(data)) => format!("{}.pln", crate::launcher::launch_plan::next_name(&data, worked)),
+            _ => self.plan_ready_name(),
+        };
+        self.plan_win_name(name);
+        true
+    }
+
+    /// Whether the space bar only types: with `plan_names` SAVE is lit while a name is typed
+    pub fn space_types(&self) -> bool {
+        self.camp_typing() || self.plan_names_on() && self.plan_win_open() && self.plan_win.as_ref().is_some_and(|w| w.save_ok)
+    }
+
+    /// With `plan_names`, the question before SAVE writes over a plan that is not the one being worked on. True when asked
+    fn plan_win_asks(&mut self, w: &PlanWindow) -> bool {
+        let (Some(name), Some(dir)) = (file_name(&w.name), self.plan_user_dir()) else { return false };
+        let stem = name.strip_suffix(".pln").unwrap_or(&name);
+        if !self.plan_names_on() || self.plan_worked.as_deref() == Some(stem) || !dir.join(&name).exists() {
+            return false;
+        }
+        self.show_prompt("prompt", &crate::launcher::launch_plan::replace_question(stem), REPLACE, false)
+    }
+
+    /// That question's YES
+    pub(super) fn plan_win_replace(&mut self) {
+        if let Some(w) = self.plan_win.take() {
+            self.plan_win_save(&w);
+        }
     }
 
     pub(super) fn plan_win_open(&self) -> bool {
@@ -801,6 +1016,9 @@ impl Shell {
                 self.plan_win_load(&w);
             }
             Focus::Save => {
+                if self.plan_win_asks(&w) {
+                    return;
+                }
                 self.plan_win_close();
                 self.plan_win_save(&w);
             }
@@ -827,10 +1045,19 @@ impl Shell {
     pub(super) fn load_plan_file(&mut self, path: &Path) {
         let Some(p) = self.planner.as_ref() else { return };
         match crate::plan::planner::Planner::load(&p.mission, p.difficulty, path) {
-            Ok(loaded) => {
+            Ok(mut loaded) => {
+                if crate::plan::maps::on() {
+                    adopt_loaded(&mut loaded, p);
+                }
+                // A plan made for another kind of mission is never the one worked on: SAVE would change what it is for
+                let same = header_of(path).is_some_and(|h| unquoted(&h[2]).eq_ignore_ascii_case(&unquoted(&p.plan.mission)));
+                let worked = self.plan_data_dir().filter(|_| same).and_then(|data| crate::launcher::launch_plan::saved_name(&data, path));
+                self.plan_worked = worked;
+                self.plan_carried = crate::plan::orders_file::Carried::load(path);
                 self.planner = Some(loaded);
                 self.plan_replaced();
                 self.goto("planning_roster");
+                self.say_launcher_orders();
             }
             Err(e) => self.message = Some(format!("{e:#}")),
         }
@@ -858,8 +1085,17 @@ impl Shell {
     /// when there is one (no question). A name the file system cannot hold writes nothing.
     fn plan_win_save(&mut self, w: &PlanWindow) {
         let (Some(name), Some(dir), Some(p)) = (file_name(&w.name), self.plan_user_dir(), self.planner.as_ref()) else { return };
-        if let Err(e) = crate::plan::write::save(&p.plan, &dir.join(&name)) {
-            self.message = Some(format!("could not save {name}: {e:#}"));
+        let (file, stem) = (dir.join(&name), name.strip_suffix(".pln").unwrap_or(&name));
+        // With `plan_names` the version there is kept first; if that fails nothing is written over it
+        if self.plan_names_on() && file.exists() {
+            if let Err(e) = crate::launcher::launch_plan::keep_last(&file, dir.parent().unwrap_or(&dir), stem) {
+                self.message = Some(format!("could not save {name}: its last version could not be kept: {e}"));
+                return;
+            }
+        }
+        match self.plan_carried.save(&p.plan, &file, false) {
+            Ok(()) => self.plan_worked = Some(stem.to_string()),
+            Err(e) => self.message = Some(format!("could not save {name}: {e:#}")),
         }
     }
 
@@ -881,6 +1117,10 @@ impl Shell {
             w.selected = (!w.files.is_empty()).then(|| k.min(w.files.len() - 1));
             w.name = w.selected.map(|s| w.files[s].name.clone()).unwrap_or_default();
             w.scroll(0);
+            // The plan worked on is a new one again once its file is deleted
+            if self.plan_worked.as_deref().is_some_and(|n| path.file_stem().is_some_and(|s| s == n)) {
+                self.plan_worked = None;
+            }
         }
     }
 
@@ -953,10 +1193,10 @@ impl Shell {
             w.at = Focus::List;
             return self.plan_win_pick(k);
         }
-        if contains(PlanWindow::bar_up(), p) {
+        if contains(w.bar_up(), p) {
             return w.scroll(-1);
         }
-        if contains(PlanWindow::bar_down(), p) {
+        if contains(w.bar_down(), p) {
             return w.scroll(1);
         }
         if let Some(f) = w.button_at(p) {
@@ -975,9 +1215,14 @@ impl Shell {
 
     /// The page behind a window or a question is dimmed by the original's haze, tiled over the screen
     pub(super) fn draw_haze(&self, out: &mut Vec<Draw>) {
-        let (hw, hh) = self.assets.bitmap_size("haze").filter(|(a, b)| *a > 0 && *b > 0).unwrap_or((64, 64));
         // Over the page's window only (the frame, lamps and bar stay as they are)
-        let [ax, ay, aw, ah] = WINDOW_AREA;
+        self.haze_over(out, WINDOW_AREA);
+    }
+
+    /// The haze tiled over `area` (x, y, width, height)
+    pub(super) fn haze_over(&self, out: &mut Vec<Draw>, area: [f32; 4]) {
+        let (hw, hh) = self.assets.bitmap_size("haze").filter(|(a, b)| *a > 0 && *b > 0).unwrap_or((64, 64));
+        let [ax, ay, aw, ah] = area;
         let mut y = 0.0;
         while y < ah {
             let mut x = 0.0;
@@ -995,51 +1240,68 @@ impl Shell {
         self.draw_haze(out);
         let [ox, oy] = PlanWindow::origin();
         self.bitmap(out, "ls_plan_bg", 0, 1, ox, oy);
-        let title = t.text("LSD_TITLE_PLAN");
-        let tw = self.assets.text_width(BIG, None, &title);
-        self.text(out, BIG, None, &title, (ox + (PlanWindow::SIZE[0] - tw) / 2.0).round(), (oy + PlanWindow::TITLE_Y - self.assets.text_height(BIG) / 2.0).round(), t.colour(Some("RSC_LSPLAN_TITLE_TEXT")));
-        // The name box and the status line under the list
-        let [nx, ny, _, nh] = PlanWindow::abs(PlanWindow::NAME_BOX, [287.0, 17.0]);
-        self.bitmap(out, "ls_plan_edit_bg", 0, 1, nx, ny);
-        self.bitmap(out, "ls_plan_edit_bg", 0, 1, ox + PlanWindow::STATUS_BOX[0], oy + PlanWindow::STATUS_BOX[1]);
+        let p = &w.places;
         let text_y = |h: f32, top: f32, box_h: f32| (top + (box_h - h) / 2.0).round();
-        let name = self.clipped(BIG, &w.name, 275.0);
-        self.text(out, BIG, None, &name, nx + 4.0, text_y(self.assets.text_height(BIG), ny, nh), t.colour(Some("RSC_LSPLAN_EDIT_TEXT")));
+        let title = t.text("LSD_TITLE_PLAN");
+        let (font, colour) = (p.title_look.0.as_str(), t.colour(Some(&p.title_look.1)));
+        let tw = self.assets.text_width(font, None, &title);
+        let [x, y, bw, bh] = p.title;
+        self.text(out, font, None, &title, (x + (bw - tw) / 2.0).round(), text_y(self.assets.text_height(font), y, bh), colour);
+        // The name box and the status line under the list
+        let [nx, ny, nw, nh] = p.name;
+        self.bitmap(out, "ls_plan_edit_bg", 0, 1, nx, ny);
+        self.bitmap(out, "ls_plan_edit_bg", 0, 1, p.status[0], p.status[1]);
+        let (font, colour) = (p.edit_look.0.as_str(), t.colour(Some(&p.edit_look.1)));
+        let name = self.clipped(font, &w.name, nw - 12.0);
+        self.text(out, font, None, &name, nx + 4.0, text_y(self.assets.text_height(font), ny, nh), colour);
         // The list
-        self.bitmap(out, "ls_plan_list_bg", 0, 1, ox + PlanWindow::LIST_BG[0], oy + PlanWindow::LIST_BG[1]);
+        self.bitmap(out, "ls_plan_list_bg", 0, 1, p.list[0], p.list[1]);
         let picked = w.selected;
         for n in 0..PlanWindow::ROWS {
             let Some(f) = w.files.get(w.top + n) else { break };
-            let [rx, ry, _, rh] = PlanWindow::row_rect(n);
+            let [rx, ry, _, rh] = w.row_rect(n);
             let lit = picked == Some(w.top + n);
             if lit {
-                self.bitmap(out, "ls_plan_list_hilite", 0, 1, rx, ry);
+                // On the list's own edge, over the row's frame: only the words are moved in
+                self.bitmap(out, "ls_plan_list_hilite", 0, 1, p.list[0], ry);
             }
             let key = if lit { "RSC_LSPLAN_MESSAGE_TEXT_HIGHLIGHTED" } else { "RSC_LSPLAN_MESSAGE_TEXT" };
-            let line = self.clipped(BIG, &f.name, 276.0);
-            self.text(out, BIG, None, &line, rx + 4.0, text_y(self.assets.text_height(BIG), ry, rh), t.colour(Some(key)));
+            let font = p.row_font.as_str();
+            let line = self.clipped(font, &f.name, 276.0);
+            self.text(out, font, None, &line, rx + 4.0, text_y(self.assets.text_height(font), ry, rh), t.colour(Some(key)));
         }
         // The bar: its arrows, and its thumb when the list is longer than the window
-        let [bx, by, _, _] = PlanWindow::bar_up();
+        let [bx, by, _, _] = w.bar_up();
         self.bitmap(out, "ls_plan_up_arrow", 0, 4, bx, by);
-        let [dx, dy, _, _] = PlanWindow::bar_down();
+        let [dx, dy, _, _] = w.bar_down();
         self.bitmap(out, "ls_plan_dn_arrow", 0, 4, dx, dy);
         if w.files.len() > PlanWindow::ROWS {
-            let room = 180.0 - 28.0 - 14.0;
+            let room = p.bar[3] - 3.0 * p.arrow;
             let k = w.top as f32 / (w.files.len() - PlanWindow::ROWS) as f32;
-            self.bitmap(out, "ls_plan_scrollbar", 0, 4, bx, by + 14.0 + (room * k).round());
+            self.bitmap(out, "ls_plan_scrollbar", 0, 4, bx, by + p.arrow + (room * k).round());
+        }
+        if w.save_ok && self.plan_names_on() {
+            // In the status line, as the name is in its box
+            let [_, top, _, _] = p.status;
+            self.text(out, font, None, "X or Insert: a new name", nx + 4.0, text_y(self.assets.text_height(font), top, nh), colour);
         }
         // The buttons
         for (f, key) in [(Focus::Delete, "LSD_DELETE"), (Focus::Load, "LSD_LOAD"), (Focus::Save, "LSD_SAVE"), (Focus::Close, "LSD_CLOSE")] {
-            let r = PlanWindow::button_rect(f);
+            let r = w.button_rect(f);
             let usable = w.can(f);
-            let lit = usable && w.at == f;
-            self.bitmap(out, "dial1_btn", if !usable { 3 } else { u32::from(lit) }, 4, r[0], r[1]);
-            let colour = if !usable { "RSC_LSPLAN_NORMAL" } else if lit { "RSC_LSPLAN_HIGHLIGHTED" } else { "RSC_LSPLAN_NORMAL" };
+            let look = self.own_look(r, usable, usable && w.at == f);
+            self.bitmap(out, "dial1_btn", super::button_frame(look, false, false), 4, r[0], r[1]);
+            let [normal, pointed, held] = &p.button_colours;
+            let c = match look {
+                super::Look::Disabled => dim(t.colour(Some(normal)), 0.5),
+                super::Look::Pressed => t.colour(Some(held)),
+                super::Look::Highlighted => t.colour(Some(pointed)),
+                super::Look::Normal => t.colour(Some(normal)),
+            };
+            let font = p.button_font.as_str();
             let text = t.text(key);
-            let tw = self.assets.text_width(BIG, None, &text);
-            let c = if usable { t.colour(Some(colour)) } else { dim(t.colour(Some(colour)), 0.5) };
-            self.text(out, BIG, None, &text, (r[0] + (r[2] - tw) / 2.0).round(), text_y(self.assets.text_height(BIG), r[1], r[3]), c);
+            let tw = self.assets.text_width(font, None, &text);
+            self.text(out, font, None, &text, (r[0] + (r[2] - tw) / 2.0).round(), text_y(self.assets.text_height(font), r[1], r[3]), c);
         }
         // The list's own focus: the row is already lit by its name
         let _ = picked;
@@ -1059,18 +1321,21 @@ impl Shell {
             EXECUTE => "PMExecuteHelp1.txt",
             _ => return,
         };
-        let text = crate::langpath::find_with(&format!("text/interface/english/{file}"), |r| self.assets.dp.find(r))
-            .and_then(|p| std::fs::read(p).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| self.tables.text("HELP_NO_HELP_AVAILABLE"));
+        // The language's folder, else the english one, else the name as it is
+        let found = crate::langpath::find_with(&format!("text/interface/english/{file}"), |r| self.assets.dp.find(r)).or_else(|| self.assets.dp.find(file));
         self.message = None;
-        if self.show_prompt("prompt", &format!("@{text}"), "ok", false) {
-            if let Some(p) = self.prompt.as_mut() {
-                for w in p.widgets.iter_mut().filter(|w| w.kind.is_button() && w.optional.is_none()) {
-                    w.text_key = Some("HELP_EXIT".to_string());
-                }
-            }
-        }
+        self.open_help(found);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_button_of_the_execute_page_has_its_help_line() {
+        let got: Vec<_> = (0..=20).filter_map(|id| exec_help_key(id).map(|k| (id, k))).collect();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+        assert_eq!((exec_help_key(3), exec_help_key(11), exec_help_key(15), exec_help_key(16)), (Some("PMEW_PDA_2"), Some("PMEW_WATCH_MODE"), Some("PMEW_GOCODES_HELP"), Some("PMEW_WAYPOINTS_HELP")));
     }
 }

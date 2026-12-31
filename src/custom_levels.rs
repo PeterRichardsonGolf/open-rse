@@ -101,8 +101,15 @@ impl Caps {
     /// The most terrorists `level` takes: the count of the first entry of that name in any case,
     /// never above `global` (the game's own most, compared as unsigned numbers); a level not
     /// listed takes `global`
+    /// An added hunt (`x_lwf_tht`, see `mission::EXTRA_HUNT`) with no line of its own takes its
+    /// Lone Wolf mission's: the level holds as many
     pub fn terrorists(&self, level: &str, global: u32) -> u32 {
-        first(&self.terrorists, level).map_or(global, |n| (n as u32).min(global))
+        let count = first(&self.terrorists, level).or_else(|| {
+            let cut = level.len().checked_sub("_tht.tht".len())?;
+            let lone = level.get(..cut).filter(|l| l.to_ascii_lowercase().ends_with("_lwf"))?;
+            first(&self.terrorists, &format!("{lone}.lwf"))
+        });
+        count.map_or(global, |n| (n as u32).min(global))
     }
 }
 
@@ -152,6 +159,14 @@ mod tests {
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"").unwrap();
+    }
+
+    #[test]
+    fn a_hunt_of_our_own_takes_the_lone_wolf_missions_terrorist_cap() {
+        let caps = Caps { operatives: vec![("A_LWF.LWF".into(), 1)], terrorists: vec![("A_LWF.LWF".into(), 12), ("B_LWF_THT.THT".into(), 5), ("B_LWF.LWF".into(), 12)] };
+        assert_eq!(caps.terrorists("a_lwf_tht.THT", 50), 12);
+        assert_eq!(caps.terrorists("B_LWF_THT.THT", 50), 5, "its own line first");
+        assert_eq!(caps.listed_operatives("A_LWF_THT.THT"), None, "a team, not one man");
     }
 
     #[test]

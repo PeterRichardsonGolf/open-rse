@@ -294,8 +294,8 @@ pub fn draw_character(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]]
 
 /// The gunshot wounds on a character just drawn by `draw_character` with the same `arrays` and
 /// `verts`: the triangles each wound lies on, again, with the wound picture blended over the body.
-/// `lit` says the body was lit, and so the wound takes the light of the corners under it.
-pub fn draw_wounds(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]], wounds: &[wound::WoundTri], tex: u32, lit: bool) {
+/// Only the wounds on the model drawn, `step` of the character's (see `lod`). `lit` says the body was lit, and so the wound takes the light of the corners under it.
+pub fn draw_wounds(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]], wounds: &[wound::WoundTri], step: usize, tex: u32, lit: bool) {
     if wounds.is_empty() {
         return;
     }
@@ -310,7 +310,7 @@ pub fn draw_wounds(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]], w
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(-1.0, -1.0);
         glBegin(GL_TRIANGLES);
-        for w in wounds {
+        for w in wounds.iter().filter(|w| w.step == step) {
             let (Some(t), Some(&first)) = (c.parts.get(w.part).and_then(|p| p.triangles.get(w.tri)), arrays.first.get(w.part)) else { continue };
             for k in 0..3 {
                 let corner = (first as usize + w.tri * 3 + k) * 3;
@@ -371,44 +371,41 @@ pub fn draw_glass(
     }
 }
 
-// Draw a broken pane: its pieces with a glint along their edges, and the flying flecks
-pub fn draw_fracture(materials: &map::Materials, map_num: &str, textures: &mut HashMap<String, Option<u32>>, textured: bool, f: &glass::Fracture) {
+// Draw the pieces of a cut pane: each the pane's texture in its grey
+pub fn draw_pieces(
+    materials: &map::Materials,
+    material: usize,
+    map_num: &str,
+    textures: &mut HashMap<String, Option<u32>>,
+    textured: bool,
+    alpha: f32,
+    pieces: impl Iterator<Item = ([[f32; 3]; 3], [[f32; 2]; 3], f32)>,
+) {
     unsafe {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        let tex = if textured { ensure_texture(materials, f.material, map_num, textures) } else { None };
-        for s in &f.shards {
-            let (corners, alpha) = (s.corners(), s.alpha());
-            if let Some(id) = tex {
+        let tex = if textured { ensure_texture(materials, material, map_num, textures) } else { None };
+        match tex {
+            Some(id) => {
                 glEnable(GL_TEXTURE_2D);
                 glBindTexture(GL_TEXTURE_2D, id);
-                glColor4f(1.0, 1.0, 1.0, alpha * f.opacity);
-            } else {
-                glDisable(GL_TEXTURE_2D);
-                glColor4f(0.6, 0.8, 0.9, alpha * 0.4);
             }
-            glBegin(GL_TRIANGLE_FAN);
-            for (c, uv) in corners.iter().zip(s.uvs()) {
-                glTexCoord2f(uv[0], uv[1]);
-                glVertex3f(c[0], c[1], c[2]);
-            }
-            glEnd();
-            // Edges catch the light
-            glDisable(GL_TEXTURE_2D);
-            glColor4f(0.9, 0.97, 1.0, alpha * 0.75);
-            glBegin(GL_LINE_LOOP);
-            for c in &corners {
-                glVertex3f(c[0], c[1], c[2]);
-            }
-            glEnd();
+            None => glDisable(GL_TEXTURE_2D),
         }
-        glPointSize(2.5);
-        glBegin(GL_POINTS);
-        for fl in &f.flecks {
-            glColor4f(0.95, 0.98, 1.0, fl.alpha());
-            glVertex3f(fl.pos[0], fl.pos[1], fl.pos[2]);
+        let scrolled = textured && materials.materials.get(material).is_some_and(|m| crate::textures::begin_scroll(&m.filename));
+        glBegin(GL_TRIANGLES);
+        for (p, uv, grey) in pieces {
+            match tex {
+                Some(_) => glColor4f(grey, grey, grey, alpha),
+                None => glColor4f(0.6 * grey, 0.8 * grey, 0.9 * grey, alpha.max(0.3)),
+            }
+            for k in 0..3 {
+                glTexCoord2f(uv[k][0], uv[k][1]);
+                glVertex3f(p[k][0], p[k][1], p[k][2]);
+            }
         }
         glEnd();
+        crate::textures::end_scroll(scrolled);
         glDisable(GL_BLEND);
         glColor4f(1.0, 1.0, 1.0, 1.0);
     }
@@ -422,10 +419,10 @@ pub fn material_color(name: &str) -> (f32, f32, f32) {
 }
 
 // Bounding radius of the level's geometry, for the clip planes
-pub fn level_radius(level: &map::Map) -> f32 {
+pub fn level_radius(level: &dyn rogue_reborn::level::Level) -> f32 {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
-    for v in level.geometries.objects.iter().flat_map(|o| &o.vertices) {
+    for v in level.drawn().objects.iter().flat_map(|o| &o.vertices) {
         for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
             min[i] = min[i].min(c);
             max[i] = max[i].max(c);

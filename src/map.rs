@@ -31,10 +31,12 @@ pub struct Map {
     pub rooms: Rooms,
     pub transitions: Transitions,
     pub planning_levels: PlanningLevels,
+    /// Where the level was read from: not part of the file
+    pub source: crate::level::LevelSource,
 }
 
 impl Map {
-    fn read(buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
+    pub(crate) fn read(buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
         let header = MapHeader::read(buf).context("MAP Header")?;
         let materials = Materials::read(buf).context("Materials List")?;
         let geometries = Geometries::read(buf).context("Geometry List")?;
@@ -59,6 +61,7 @@ impl Map {
             rooms,
             transitions,
             planning_levels,
+            source: Default::default(),
         })
     }
 }
@@ -81,6 +84,15 @@ pub fn read_model(filename: &Path) -> anyhow::Result<Model> {
 
 /// `read_model`, with the number of bytes at the end of the file that the reader does not use
 pub fn read_model_counted(filename: &Path) -> anyhow::Result<(Model, usize)> {
+    read_model_parts(filename, false)
+}
+
+/// `read_model`, with the collision faces and groups of a `.rob` file's objects as well
+pub fn read_model_grouped(filename: &Path) -> anyhow::Result<Model> {
+    read_model_parts(filename, true).map(|(model, _)| model)
+}
+
+fn read_model_parts(filename: &Path, grouped: bool) -> anyhow::Result<(Model, usize)> {
     let bytes = crate::gamedata::read(filename).context("could not read model file")?;
     let mut buf = Cursor::new(bytes);
     let magic = buf.read_cstring().context("model magic")?;
@@ -97,7 +109,7 @@ pub fn read_model_counted(filename: &Path) -> anyhow::Result<(Model, usize)> {
     // A `.rob` object has a second header after its own (RSE-file-formats ROB.bt), then the same
     // vertices and meshes as a `.qob`'s
     let rob = filename.extension().is_some_and(|e| e.eq_ignore_ascii_case("rob"));
-    let geometries = Geometries::read_in_model(&mut buf, rob).context("Geometry List")?;
+    let geometries = Geometries::read_in_model(&mut buf, rob, rob && grouped).context("Geometry List")?;
     let unused = buf.get_ref().len().saturating_sub(buf.position() as usize);
     Ok((Model { materials, geometries }, unused))
 }
@@ -135,7 +147,12 @@ fn read_sob(buf: &mut Cursor<Vec<u8>>) -> Result<Model> {
     for _ in 0..n {
         let start = buf.position() as usize;
         let size = buf.get_ref().get(start..start + 4).context("object size")?.try_into().map(u32::from_le_bytes).unwrap_or(0) as usize;
-        let (oid, name) = section_header(buf).context("object header")?;
+        buf.set_position((start + 4) as u64);
+        let (oid, name, version) = section_header_short(buf).context("object header")?;
+        // An object with a version has a second header, without a name, before its vertices
+        if version > 0 {
+            buf.set_position(buf.position() + 8);
+        }
         let n = buf.read_u32::<LE>().context("vertex count")?;
         let mut vertices = Vec::new();
         for _ in 0..n {
@@ -221,10 +238,13 @@ pub fn read_counted(filename: &Path) -> anyhow::Result<(Map, usize)> {
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf).context("failed to read MAP file")?;
     let mut buf = Cursor::new(buf);
-    let map = Map::read(&mut buf)?;
+    let mut map = Map::read(&mut buf)?;
+    crate::collision::check_extent(map.geometries.objects.iter().flat_map(|o| &o.vertices).map(|v| [v.x, v.y, v.z]))?;
+    map.source = crate::level::LevelSource::of(filename);
     for problem in map.problems() {
         eprintln!("warning: {}: {problem}", filename.display());
     }
+    crate::smear::repair(&mut map);
     let unused = buf.get_ref().len().saturating_sub(buf.position() as usize);
     Ok((map, unused))
 }
@@ -449,14 +469,14 @@ impl Geometries {
 }
 
 impl Geometries {
-    fn read_in_model(buf: &mut Cursor<Vec<u8>>, rob: bool) -> Result<Self> {
+    fn read_in_model(buf: &mut Cursor<Vec<u8>>, rob: bool, grouped: bool) -> Result<Self> {
         let (id, _name) = section_header(buf)
             .context("geometry list section header")?;
 
         let n = buf.read_u32::<LE>().context("missing number of objects")?;
         let mut objects = buf.vec_for(n);
         for _ in 0..n {
-            objects.push(Object::read_in_model(buf, rob)?);
+            objects.push(Object::read_in_model(buf, rob, grouped)?);
         }
         Ok(Self { id, objects })
     }
@@ -496,7 +516,7 @@ impl Object {
     /// Objects in standalone model files have a single section header and
     /// no readable collision data after the faces, so only the geometry is
     /// read and the rest of the object is skipped by its size.
-    fn read_in_model(buf: &mut Cursor<Vec<u8>>, rob: bool) -> Result<Self> {
+    fn read_in_model(buf: &mut Cursor<Vec<u8>>, rob: bool, grouped: bool) -> Result<Self> {
         let start = buf.position() as usize;
         let size = buf.get_ref().get(start..start + 4)
             .context("model object size")?
@@ -518,6 +538,9 @@ impl Object {
             object_datas.push(ObjectData::read(buf)?);
         }
 
+        // Asked for only: what reads a model for its looks must not change by them
+        let (collisions, tags, collision_groups) = grouped.then(|| Self::read_collisions(buf).ok()).flatten()
+            .unwrap_or_else(|| (Collisions { vertices: Vec::new(), faces: Vec::new() }, Vec::new(), Vec::new()));
         buf.set_position((start + 4 + size) as u64);
         Ok(Self {
             id,
@@ -526,10 +549,30 @@ impl Object {
             name,
             vertices,
             object_datas,
-            collisions: Collisions { vertices: Vec::new(), faces: Vec::new() },
-            tags: Vec::new(),
-            collision_groups: Vec::new(),
+            collisions,
+            tags,
+            collision_groups,
         })
+    }
+
+    /// An object's collision faces and their groups, which follow its meshes
+    fn read_collisions(buf: &mut Cursor<Vec<u8>>) -> Result<(Collisions, Vec<Tag>, Vec<CollisionGroup>)> {
+        let collisions = Collisions::read(buf)?;
+
+        let n = buf.read_u32::<LE>().context("object tag count")?;
+        let mut tags = buf.vec_for(n);
+        for _ in 0..n {
+            tags.push(Tag::read(buf)?);
+        }
+
+        let n = buf.read_u32::<LE>().context("collision group count")?;
+        let mut collision_groups = buf.vec_for(n);
+        for i in 0..n {
+            collision_groups.push(CollisionGroup::read(buf)
+                .with_context(|| format!("collision group {i}"))?);
+        }
+
+        Ok((collisions, tags, collision_groups))
     }
 
     fn read_body(
@@ -551,20 +594,7 @@ impl Object {
             object_datas.push(ObjectData::read(buf)?);
         }
 
-        let collisions = Collisions::read(buf)?;
-
-        let n = buf.read_u32::<LE>().context("object tag count")?;
-        let mut tags = buf.vec_for(n);
-        for _ in 0..n {
-            tags.push(Tag::read(buf)?);
-        }
-
-        let n = buf.read_u32::<LE>().context("collision group count")?;
-        let mut collision_groups = buf.vec_for(n);
-        for i in 0..n {
-            collision_groups.push(CollisionGroup::read(buf)
-                .with_context(|| format!("collision group {i}"))?);
-        }
+        let (collisions, tags, collision_groups) = Self::read_collisions(buf)?;
 
         Ok(Self {
             id,
@@ -1127,103 +1157,66 @@ impl Vec8f {
 }
 
 
-/// When the dynamic object section header is value 14
+/// What the record of an object of the map (section 14) holds after its common block: what shows when it breaks,
+/// what it throws when destroyed, and the objects tied to it
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "get-size", derive(GetSize))]
 #[derive(Clone, Debug)]
-pub enum KindDynamicParams {
-    // TODO: bad names; do better
+pub struct KindDynamicParams {
+    pub effects: Vec<EffectEntry>,
+    /// The models of the pieces it throws
+    pub pieces: Vec<String>,
+    /// The least and most a piece is scaled
+    pub scale: (f32, f32),
+    /// The record's link names
+    pub links: Vec<String>,
+    /// The objects fixed to it
+    pub fixed: Vec<String>,
+}
 
-    /// Count field is greater than zero
-    Struct(Vec<KindDynamicParamStruct>),
-
-    /// Count field is zero
-    Flat {
-        names: Vec<String>,
-        // TODO: something about duration or color?
-        unknown: [f32; 4],
-    },
+/// Something that starts when an object breaks: its name says what, at a point and along a direction
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "get-size", derive(GetSize))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectEntry {
+    pub name: String,
+    pub at: [f32; 3],
+    pub dir: [f32; 3],
 }
 
 impl KindDynamicParams {
     fn read(buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
-        let count = buf.read_u32::<LE>().context("dynamic object kind count")?;
-        Ok(if count > 0 {
-            let mut structs = buf.vec_for(count);
-            for i in 0..count {
-                structs.push(KindDynamicParamStruct::read(buf).with_context(|| {
-                    format!("dynamic object kind struct {i} of {count}")
-                })?);
-            }
-            Self::Struct(structs)
-        } else {
-            // Yes, another count that shadows the previous one. MAP quirk.
-            let count = buf.read_u32::<LE>()
-                .context("dynamic object flat count")?;
-            let mut names = buf.vec_for(count);
-            for i in 0..count {
-                let cstring = buf.read_cstring().with_context(|| {
-                    format!("dynamic object kind flat name {i} of {count}")
-                })?;
-                let latin1 = latin1_to_utf8(&cstring);
-                names.push(latin1);
-            }
-
-            let mut unknowns = vec![0f32; 4];
-            for (i, unknown) in unknowns.iter_mut().enumerate() {
-                *unknown = buf.read_f32::<LE>().with_context(|| {
-                    format!("dynamic object kind flat unknown {i}")
-                })?;
-            }
-            let unknown = unknowns.try_into()
-                .expect("dynamic object kind flat unknown is 4 elements");
-
-            Self::Flat { names, unknown }
-        })
+        let n = buf.read_u32::<LE>().context("effect entry count")?;
+        let mut effects = buf.vec_for(n);
+        for i in 0..n {
+            let name = latin1_to_utf8(&buf.read_cstring().with_context(|| format!("effect entry {i} of {n}"))?);
+            let (a, b, c) = buf.read_f32_xyz().context("effect entry point")?;
+            let (x, y, z) = buf.read_f32_xyz().context("effect entry direction")?;
+            effects.push(EffectEntry { name, at: [a, b, c], dir: [x, y, z] });
+        }
+        let pieces = read_names(buf).context("piece names")?;
+        let scale = buf.read_f32_xy().context("piece scale")?;
+        let links = read_names(buf).context("link names")?;
+        let fixed = read_names(buf).context("fixed object names")?;
+        Ok(Self { effects, pieces, scale, links, fixed })
     }
 }
 
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "get-size", derive(GetSize))]
-#[derive(Clone, Debug)]
-pub struct KindDynamicParamStruct {
-    pub name: String,
-    // TODO: translation matrix?
-    pub unknown1: [f32; 9],
-    pub unknown2: [u32; 2],
-}
-
-impl KindDynamicParamStruct {
-    fn read(buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
-        let name = latin1_to_utf8(&buf.read_cstring()
-            .context("dynamic object kind struct name")?);
-
-        let mut unknown1 = vec![0f32; 9];
-        for (i, x) in unknown1.iter_mut().enumerate() {
-            *x = buf.read_f32::<LE>().with_context(|| {
-                format!("dynamic object kind struct unknown1 {i}")
-            })?;
-        }
-        let unknown1 = unknown1.try_into()
-            .expect("dynamic object kind struct unknown1 is 9 elements");
-
-        let mut unknown2 = vec![0u32; 2];
-        for (i, x) in unknown2.iter_mut().enumerate() {
-            *x = buf.read_u32::<LE>().with_context(|| {
-                format!("dynamic object kind struct unknown2 {i}")
-            })?;
-        }
-        let unknown2 = unknown2.try_into()
-            .expect("dynamic object kind struct unknown2 is 2 elements");
-
-        Ok(Self { name, unknown1, unknown2 })
+/// A count and that many names
+fn read_names(buf: &mut Cursor<Vec<u8>>) -> Result<Vec<String>> {
+    let n = buf.read_u32::<LE>().context("name count")?;
+    let mut names = buf.vec_for(n);
+    for i in 0..n {
+        names.push(latin1_to_utf8(&buf.read_cstring().with_context(|| format!("name {i} of {n}"))?));
     }
+    Ok(names)
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "get-size", derive(GetSize))]
 #[derive(Clone, Debug)]
 pub struct DynamicObjectKindCommon {
+    /// Where the broken model of an object of the map stands, and its name, "NONE" for none
     pub tm: TransformationMatrix,
     pub name: String,
     // TODO: Always zero? zero is documented
@@ -1232,10 +1225,14 @@ pub struct DynamicObjectKindCommon {
     // TODO: convert these strings to enums once all variants are known
     pub collision_type_2d: String,
     pub collision_type_3d: String,
+    /// What destroying it does ("small explosion", "spark shower", "water spray" and so on)
     pub destruction_action: String,
+    /// How tough it is ("light", "medium", "heavy", "extraheavy"; any other word never breaks)
     pub destruction_category: String,
     pub penetration_type: String,
+    /// The broken model's loop sound
     pub name2: String,
+    /// How tough the broken model is
     pub destruction_category2: String,
 }
 
@@ -1563,9 +1560,9 @@ impl DynamicObjectKind {
         Ok(Self::Halo { halos })
     }
 
-    /// Static world effects like manhole steam and smoke stacks
+    /// Static world effects like manhole steam and smoke stacks: all of the record is what every object's has
+    /// (its name, a text the game does not use, its turn and place), read before this
     fn static_effect(_buf: &mut Cursor<Vec<u8>>) -> Result<Self> {
-        // nothing?
         Ok(Self::StaticEffect)
     }
 }
@@ -1689,8 +1686,8 @@ pub struct Room {
 
     /// The planning levels the room is on, as (level number, floor height)
     pub floors: Vec<(f32, f32)>,
-    /// Empty in every RS map. Perhaps the "extra 4 bytes between the Room list and
-    /// Transition list" of BT and CL maps, such as BT03.
+    /// The planning levels (their numbers, as the bits of a float) whose 3D view leaves the room out.
+    /// Empty in every RS map; three rooms of BT03, BT05 and BT06 have some
     pub unknown_list: Vec<u32>,
 }
 
@@ -1910,13 +1907,7 @@ impl TransformationWithAABB {
     /// (not known).
     pub fn crossed_up_to(&self, a: [f32; 3], b: [f32; 3], heights: Option<[f32; 2]>) -> bool {
         let o = &self.tm.position;
-        let mut aabb = self.aabb;
-        if let Some([low, high]) = heights.filter(|_| self.tm.y_axis.y.abs() > 0.99) {
-            let flip = self.tm.y_axis.y.signum();
-            let (l, h) = ((low - o.y) * flip, (high - o.y) * flip);
-            aabb[1] = aabb[1].min(l.min(h));
-            aabb[4] = aabb[4].max(l.max(h));
-        }
+        let aabb = self.reaching(heights);
         let local = |p: [f32; 3]| {
             let d = [p[0] - o.x, p[1] - o.y, p[2] - o.z];
             let dot = |v: &Vec3f| d[0] * v.x + d[1] * v.y + d[2] * v.z;
@@ -1946,6 +1937,25 @@ impl TransformationWithAABB {
         true
     }
 
+    /// The box's sides with it stood up to `heights`, as `crossed_up_to` has it
+    fn reaching(&self, heights: Option<[f32; 2]>) -> [f32; 6] {
+        let mut aabb = self.aabb;
+        if let Some([low, high]) = heights.filter(|_| self.tm.y_axis.y.abs() > 0.99) {
+            let flip = self.tm.y_axis.y.signum();
+            let (l, h) = ((low - self.tm.position.y) * flip, (high - self.tm.position.y) * flip);
+            aabb[1] = aabb[1].min(l.min(h));
+            aabb[4] = aabb[4].max(l.max(h));
+        }
+        aabb
+    }
+
+    /// Whether the box's axes are at right angles and one unit long, so that the box lies within `bounds`
+    pub(crate) fn square(&self) -> bool {
+        let axes = [&self.tm.x_axis, &self.tm.y_axis, &self.tm.z_axis];
+        let dot = |a: &Vec3f, b: &Vec3f| a.x * b.x + a.y * b.y + a.z * b.z;
+        (0..3).all(|i| (0..3).all(|k| (dot(axes[i], axes[k]) - (i == k) as u8 as f32).abs() < 1e-4))
+    }
+
     /// The smaller of the box's two sideways sizes
     pub fn narrowest(&self) -> f32 {
         (self.aabb[3] - self.aabb[0]).min(self.aabb[5] - self.aabb[2])
@@ -1959,7 +1969,12 @@ impl TransformationWithAABB {
 
     /// The box in map space, as (min x, y, z, max x, y, z) around its corners
     pub fn bounds(&self) -> [f32; 6] {
-        let (o, a) = (&self.tm.position, &self.aabb);
+        self.bounds_up_to(None)
+    }
+
+    /// `bounds` of the box as `crossed_up_to` takes it with `heights`
+    pub(crate) fn bounds_up_to(&self, heights: Option<[f32; 2]>) -> [f32; 6] {
+        let (o, a) = (&self.tm.position, &self.reaching(heights));
         let (x, y, z) = (&self.tm.x_axis, &self.tm.y_axis, &self.tm.z_axis);
         let mut b = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
         for corner in 0..8 {
@@ -1981,7 +1996,7 @@ impl TransformationWithAABB {
         b
     }
 
-    fn measure(&self, p: [f32; 3]) -> (f32, f32) {
+    pub(crate) fn measure(&self, p: [f32; 3]) -> (f32, f32) {
         // Into the box's local space: the transform axes are orthonormal
         let o = &self.tm.position;
         let d = [p[0] - o.x, p[1] - o.y, p[2] - o.z];
@@ -2233,6 +2248,70 @@ mod damaged_tests {
         out.push(0);
     }
 
+    // A steam vent or a smoke stack: its name, a text the game does not use, its turn and its place
+    #[test]
+    fn a_static_effects_record_gives_its_name_turn_and_place_and_a_short_one_fails() {
+        let mut bytes = Vec::new();
+        bytes.extend(0u32.to_le_bytes()); // section size
+        bytes.extend((Id::StaticEffect as u32).to_le_bytes());
+        string(&mut bytes, "Version");
+        bytes.extend(1u32.to_le_bytes());
+        string(&mut bytes, "502_fxsmokestacka04");
+        string(&mut bytes, "unused");
+        (1..=12).for_each(|v| bytes.extend((v as f32).to_le_bytes()));
+        let mut buf = Cursor::new(bytes.clone());
+        let got = DynamicObject::read(&mut buf).expect("reads");
+        assert_eq!((got.section_name.as_str(), buf.position() as usize), ("502_fxsmokestacka04", bytes.len()));
+        assert!(matches!(got.kind, DynamicObjectKind::StaticEffect));
+        let v = |v: &Vec3f| [v.x, v.y, v.z];
+        assert_eq!((v(&got.tm.z_axis), v(&got.tm.position)), ([7.0, 8.0, 9.0], [10.0, 11.0, 12.0]));
+        bytes.truncate(bytes.len() - 1);
+        assert!(DynamicObject::read(&mut Cursor::new(bytes)).is_err());
+    }
+
+    // The maps' steam vents and smoke stacks: each is read with its way up, inside its level. A map is counted once,
+    // whatever the case of its file's name
+    #[test]
+    fn the_games_maps_hold_their_steam_vents_and_smoke_stacks() {
+        let mut todo = vec![std::path::PathBuf::from("data/map")];
+        let (mut stacks, mut vents, mut seen) = (0, 0, std::collections::HashSet::new());
+        while let Some(dir) = todo.pop() {
+            for p in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    todo.push(p);
+                    continue;
+                }
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                if !name.ends_with(".map") || !seen.insert(name) {
+                    continue;
+                }
+                let level = read(&p).unwrap_or_else(|e| panic!("{}: {e:#}", p.display()));
+                let mut lo = [f32::MAX; 3];
+                let mut hi = [f32::MIN; 3];
+                for v in level.geometries.objects.iter().flat_map(|o| &o.vertices) {
+                    for (k, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                        lo[k] = lo[k].min(c);
+                        hi[k] = hi[k].max(c);
+                    }
+                }
+                for e in crate::level::Level::static_effects(&level) {
+                    let kind = e.name.to_ascii_lowercase();
+                    stacks += usize::from(kind.contains("smokestacka"));
+                    vents += usize::from(kind.contains("steama"));
+                    assert!(kind.contains("smokestacka") || kind.contains("steama"), "{}: {}", p.display(), e.name);
+                    assert!((0..3).all(|k| (lo[k]..=hi[k]).contains(&e.at[k])), "{}: {} at {:?}, level {lo:?} to {hi:?}", p.display(), e.name, e.at);
+                    assert!((e.dir.iter().map(|d| d * d).sum::<f32>() - 1.0).abs() < 1e-3, "{}: {} {:?}", p.display(), e.name, e.dir);
+                    assert!(e.name.split_once('_').is_some_and(|(room, _)| room.trim().parse::<u32>().is_ok()), "{}: {}", p.display(), e.name);
+                }
+            }
+        }
+        if seen.is_empty() {
+            eprintln!("SKIPPED: no game data");
+            return;
+        }
+        assert_eq!((stacks, vents), (54, 61), "{} maps", seen.len());
+    }
+
     // Reserving room for four billion materials aborted the process
     #[test]
     fn a_count_of_billions_fails_to_read_instead_of_aborting() {
@@ -2409,6 +2488,25 @@ mod sob_tests {
     }
 
     #[test]
+    fn every_solid_model_reads_whole_whichever_header_its_objects_have() {
+        let dir = std::path::Path::new("data/model");
+        let mut seen = 0;
+        for path in crate::gamedata::files(dir).into_iter().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sob"))) {
+            let m = super::read_model(&path).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            for o in &m.geometries.objects {
+                assert!(!o.vertices.is_empty() && !o.object_datas.is_empty(), "{}: {} is empty", path.display(), o.name);
+                for d in &o.object_datas {
+                    let fits = |f: &(u16, u16, u16), n: usize| [f.0, f.1, f.2].iter().all(|&i| (i as usize) < n);
+                    assert!(d.faces.face_indices.iter().all(|f| fits(f, o.vertices.len())), "{}: {}", path.display(), o.name);
+                    assert!(d.faces.texture_indices.iter().all(|f| fits(f, d.texture_vertices.uv_coords.len())), "{}: {}", path.display(), o.name);
+                }
+            }
+            seen += 1;
+        }
+        println!("{seen} solid models");
+    }
+
+    #[test]
     fn the_solid_object_models_of_the_grenades_read_with_their_materials_and_faces() {
         for (file, tex) in [("grenade.sob", "grenade"), ("flashbang.sob", "flashbang")] {
             let path = Path::new("data/model").join(file);
@@ -2427,5 +2525,44 @@ mod sob_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod object_record_tests {
+    use super::*;
+
+    /// The tail of an object's record: its effect entries, the pieces it throws, their scale and the names tied to it,
+    /// with several entries and pieces at once
+    #[test]
+    fn an_objects_record_gives_its_effect_entries_pieces_scale_and_names() {
+        let mut bytes = Vec::new();
+        let name = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u32 + 1).to_le_bytes());
+            b.extend(s.as_bytes());
+            b.push(0);
+        };
+        bytes.extend(2u32.to_le_bytes());
+        for (n, v) in [("spark01", 1.0f32), ("smoke01", 7.0)] {
+            name(&mut bytes, n);
+            (0..6).for_each(|k| bytes.extend((v + k as f32).to_le_bytes()));
+        }
+        bytes.extend(1u32.to_le_bytes());
+        name(&mut bytes, "metaldarkpln1.qob");
+        bytes.extend(0.25f32.to_le_bytes());
+        bytes.extend(0.5f32.to_le_bytes());
+        for n in ["link", "lamp"] {
+            bytes.extend(1u32.to_le_bytes());
+            name(&mut bytes, n);
+        }
+        let mut buf = Cursor::new(bytes);
+        let got = KindDynamicParams::read(&mut buf).unwrap();
+        assert_eq!(got.effects, [
+            EffectEntry { name: "spark01".into(), at: [1.0, 2.0, 3.0], dir: [4.0, 5.0, 6.0] },
+            EffectEntry { name: "smoke01".into(), at: [7.0, 8.0, 9.0], dir: [10.0, 11.0, 12.0] },
+        ]);
+        assert_eq!((got.pieces, got.scale), (vec!["metaldarkpln1.qob".to_string()], (0.25, 0.5)));
+        assert_eq!((got.links, got.fixed), (vec!["link".to_string()], vec!["lamp".to_string()]));
+        assert_eq!(buf.position() as usize, buf.get_ref().len());
     }
 }

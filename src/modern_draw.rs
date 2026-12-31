@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use rogue_reborn::perf_panel::{self, Mode};
 use rogue_reborn::action_bar::{self, ActionBar, ModernRects};
 use rogue_reborn::hud_mask::Mask;
 use rogue_reborn::hud_modern::{
@@ -24,7 +25,7 @@ use rogue_reborn::hud_modern::{
     FIG_RING, FONTS, GAP, GROUP, Carried, Facts, Health, IconKey, ICON_BOX, MARGIN, ModernLayout, NAME_IN, OBJECTIVE_W, PAD, PANEL_ALPHA, PANEL_LINE, PITCH, Place, Reach,
     Role, STANCE, STANCE_ICON, STATUS_B1, STATUS_PITCH, STRIP, T1, T1P, T2, T2P, T3, TEAM_PAD, TEAM_PITCH, TEXT_IN, TeamBlock, TextAlign, COLUMN_HALF, WP_ARROW_SIZE, WP_DIST_ALPHA,
     WP_ACTION_GAP, WP_RING, WP_SIZE, WaypointFacts, KEEP_OUT_ALPHA, Stance, chip_glyph, fit_line, grenade_picture, inventory_picture, pick_for, team_fill,
-    track_gaps, track_px, MissionGrid, OBJECTIVE_LINES, wrap_words, cut_to_words, status_room, EMPTY_SLOT_ICON, kit_cell_layout, kit_alpha, KitArt, Line, PIECES_ROLE,
+    track_gaps, track_px, MissionGrid, OBJECTIVE_LINES, wrap_words, fit_messages, status_room, EMPTY_SLOT_ICON, kit_cell_layout, kit_alpha, KitArt, Line, PIECES_ROLE,
     WP_DIST_OUTLINE_ALPHA, WP_DIST_ROLE, counts_in_pieces, dist_top, fire_bullets, fit_tracked, frameless_rows, kit_look, line_role, mode_word, order_grid, pieces_text,
     tracked_width, STRIP_CLEAR, FontPick,
 };
@@ -173,7 +174,7 @@ impl ModernArt {
     /// An addon picture's alpha as a mask cropped to its ink; none, said once, when it is missing
     fn addon_mask(&self, id: &str, file: &str) -> Option<Rc<Mask>> {
         self.icons.borrow_mut().entry(id.to_string()).or_insert_with(|| {
-            match read_png_alpha(Path::new(file)) {
+            match read_png_alpha(&rogue_reborn::portable::addon(file)) {
                 Ok(m) => Some(Rc::new(m.cropped_to_ink(32))).filter(|m| !m.is_empty()),
                 Err(e) => {
                     eprintln!("no HUD picture {file} ({e}): a plain shape stands in");
@@ -183,20 +184,20 @@ impl ModernArt {
         }).clone()
     }
 
-    /// The fire mode's bullets (`SINGLE`, `BURST`, `AUTO`) from the addons, on the strip's whole canvas; none
-    /// (said once) when the file is missing, and the weapon box keeps its magazine stack and the word
+    /// The fire mode's bullets (`SINGLE`, `BURST`, `AUTO`) from the addons, on the strip's whole canvas; drawn
+    /// plain (said once) when the file is missing. The safety without one keeps the magazine stack and the word
     fn firemode(&self, mode: &str) -> Option<Rc<Mask>> {
         let name = mode.to_ascii_lowercase();
         self.firemodes.borrow_mut().entry(name.clone()).or_insert_with(|| {
             let dir = "addons/hud/firemode";
-            let file = [format!("{dir}/{name}@2x.png"), format!("{dir}/{name}.png")].into_iter().find(|f| Path::new(f).exists());
-            match file.as_deref().map(|f| read_png_alpha(Path::new(f))) {
+            let file = [format!("{dir}/{name}@2x.png"), format!("{dir}/{name}.png")].into_iter().find(|f| rogue_reborn::portable::addon(f).exists());
+            match file.as_deref().map(|f| read_png_alpha(&rogue_reborn::portable::addon(f))) {
                 Some(Ok(m)) => Some(Rc::new(m)),
                 other => {
                     if !self.warned.replace(true) {
-                        eprintln!("no fire mode picture for {name} ({}): the weapon box keeps its magazine stack", other.map_or("not found".to_string(), |r| r.err().unwrap_or_default()));
+                        eprintln!("no fire mode picture for {name} ({}): plain rounds stand in", other.map_or("not found".to_string(), |r| r.err().unwrap_or_default()));
                     }
-                    None
+                    Mask::rounds_of(mode).map(Rc::new)
                 }
             }
         }).clone()
@@ -207,7 +208,7 @@ impl ModernArt {
     fn stance_face(&self, stance: Stance, big: bool) -> Option<Rc<Mask>> {
         self.stances.borrow_mut().entry((stance, big)).or_insert_with(|| {
             let file = format!("{STANCE_DIR}/{}-face{}.png", stance.name(), if big { "@2x" } else { "" });
-            match read_png_alpha(Path::new(&file)) {
+            match read_png_alpha(&rogue_reborn::portable::addon(&file)) {
                 Ok(m) => Some(Rc::new(m)),
                 Err(e) => {
                     if !self.warned.replace(true) {
@@ -895,10 +896,10 @@ pub fn draw_modern(w: i32, h: i32, layout: &ModernLayout, facts: &Facts, mission
         b.mission = grid.boxed;
         (grid, objective)
     });
-    // The messages, each cut at a word to the room between the top boxes
-    let status = fitted_messages(&pen, &facts.status, status_room(layout, boxes.as_ref()));
+    // The messages, fitted to the room between the top boxes
+    let status = fitted_messages(&pen, &facts.status, &facts.status_whole, status_room(layout, boxes.as_ref()));
     let status_w = status.iter().map(|(t, _)| pen.width(Role::P, t)).fold(0.0, f32::max);
-    let status_block = layout.status_block(facts.status.len(), status_w);
+    let status_block = layout.status_block(status.len(), status_w);
     let mut blocks = layout.blocks(boxes.as_ref(), shown.len(), status_block);
     if let (None, Some((_, _, r))) = (&boxes, &action) {
         blocks.push(r.boxed);
@@ -927,9 +928,9 @@ pub fn draw_modern(w: i32, h: i32, layout: &ModernLayout, facts: &Facts, mission
     end();
 }
 
-/// The messages, each cut at a word to `room` units
-fn fitted_messages(pen: &Pen, lines: &[(String, f32)], room: f32) -> Vec<(String, f32)> {
-    lines.iter().map(|(t, a)| (cut_to_words(t, &|x| pen.width(Role::P, x), room), *a)).collect()
+/// The messages in `room` units: each cut at a word, but one of `whole` on as many lines as it takes
+fn fitted_messages(pen: &Pen, lines: &[(String, f32)], whole: &[String], room: f32) -> Vec<(String, f32)> {
+    fit_messages(lines, whole, &|x| pen.width(Role::P, x), room)
 }
 
 /// The messages at the top centre, centred on `c`, each with its alpha (the ink and its edge fade)
@@ -943,13 +944,13 @@ fn messages(pen: &Pen, c: f32, lines: &[(String, f32)]) {
 
 /// Draws only the modern HUD's messages at the top centre: while the player is dead and looking
 /// about, or watching another, when the rest of the HUD is not the player's
-pub fn draw_modern_messages(w: i32, h: i32, layout: &ModernLayout, lines: &[(String, f32)], art: &ModernArt) {
+pub fn draw_modern_messages(w: i32, h: i32, layout: &ModernLayout, lines: &[(String, f32)], whole: &[String], art: &ModernArt) {
     if lines.is_empty() {
         return;
     }
     begin(w, h);
     let pen = Pen::new(art, layout);
-    let lines = fitted_messages(&pen, lines, status_room(layout, None));
+    let lines = fitted_messages(&pen, lines, whole, status_room(layout, None));
     messages(&pen, layout.centre(), &lines);
     end();
 }
@@ -1172,46 +1173,33 @@ pub fn draw_modern_tags(w: i32, h: i32, layout: &ModernLayout, tags: &[([f32; 2]
     end();
 }
 
-/// Draws the performance panel at the top right under the order line, right-aligned on the margin,
-/// on a dark backing: labels at the left, numbers right-aligned in fixed-width digits at a larger
-/// size, the notes after them
-pub fn draw_modern_dev(w: i32, h: i32, layout: &ModernLayout, rows: &[rogue_reborn::perf_panel::Row], panels: bool, below: f32, art: &ModernArt) {
-    use rogue_reborn::perf_panel::{cut_to, geometry, slots};
+/// Draws the frame rate readout `mode` at the top right under `below` (the order box or what is under it): Compact and
+/// Full in the order box's own dress and between its edges, FPS the number alone. `others`: the other teams' boxes the
+/// full readout stays above; `team`: the colour of the box. Returns the readout's bottom in units, when it is drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_modern_dev(w: i32, h: i32, layout: &ModernLayout, mode: Mode, facts: &perf_panel::Facts, panels: bool, below: f32, others: usize, team: u32, art: &ModernArt) -> Option<f32> {
+    let mut rows = perf_panel::lines(mode, facts);
+    if rows.is_empty() {
+        return None;
+    }
     begin(w, h);
     let pen = Pen::new(art, layout);
-    // Under the team box, or the small map under it, when there is one
-    let first = rogue_reborn::hud_modern::readout_first(layout, panels, below);
-    let room = rogue_reborn::hud_modern::readout_room(layout);
-    // The numbers are larger than the words
-    let big = rogue_reborn::hud_modern::pick(rogue_reborn::hud_modern::CAP_V, pen.s);
-    let words = |t: &str| pen.width(Role::L, t);
-    let numbers = |t: &str| pen.width_picked(big, t);
-    let gap = GROUP;
-    let geo = geometry(rows, &words, &numbers, &words, gap, room);
-    let right = layout.right() - MARGIN;
-    let left = right - geo.width;
-    let pad = GAP;
-    let top = first - CAP_L - pad;
-    let bottom = first + (rows.len() as f32 - 1.0) * PITCH + pad + 2.0;
-    let px = |u: f32| (u * pen.s).round() as i32;
-    fill(px(left - pad), px(top), px(right + pad) - px(left - pad), px(bottom) - px(top), rogue_reborn::perf_panel::BACK);
-    for (i, row) in rows.iter().enumerate() {
-        let base = first + i as f32 * PITCH;
-        pen.text(Role::L, row.label, left, base, TextAlign::Left, [rogue_reborn::perf_panel::LABEL[0], rogue_reborn::perf_panel::LABEL[1], rogue_reborn::perf_panel::LABEL[2], 1.0], None);
-        let ink = crate::hud::cue_ink(row.cue);
-        let ink = [ink[0], ink[1], ink[2], 1.0];
-        if row.numeric {
-            let (at, total) = slots(&row.value, &numbers);
-            for (c, dx) in at {
-                pen.draw_picked(big, &c.to_string(), 0.0, left + geo.num_edge - total + dx, base, TextAlign::Left, ink);
-            }
-        } else {
-            let value = cut_to(&row.value, geo.width - geo.value_x, &words);
-            pen.text(Role::L, &value, left + geo.value_x, base, TextAlign::Left, ink, None);
-        }
-        if let (Some(nx), false) = (geo.note_x, row.note.is_empty()) {
-            pen.text(Role::L, &row.note, left + nx, base, TextAlign::Left, if row.cue == rogue_reborn::perf_panel::Cue::Neutral { [rogue_reborn::perf_panel::LABEL[0], rogue_reborn::perf_panel::LABEL[1], rogue_reborn::perf_panel::LABEL[2], 1.0] } else { ink }, None);
-        }
+    let place = layout.readout_box(mode, rows.len(), panels, below, others);
+    rows.truncate(place.bases.len());
+    if panels && mode != Mode::Fps {
+        pen.boxed(place.boxed, team);
+    }
+    let p = rogue_reborn::hud_modern::pick_for(Role::L, pen.s);
+    // Unrounded, so that fixed digits add up to the same width as the text drawn whole
+    let width = |t: &str| pen.art.font(p.font).map_or(0.0, |f| f.width(t) * p.scale / pen.s);
+    for piece in perf_panel::pieces(&rows, place.left, place.right, GROUP, GROUP, &width) {
+        let ink = match piece.cue {
+            perf_panel::Cue::Neutral | perf_panel::Cue::Good => TEXT,
+            perf_panel::Cue::Slow => perf_panel::SLOW,
+            perf_panel::Cue::Bad => perf_panel::BAD,
+        };
+        pen.draw_picked(p, &piece.text, 0.0, piece.x, place.bases[piece.row], TextAlign::Left, ink);
     }
     end();
+    Some(place.boxed[3])
 }

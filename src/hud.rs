@@ -8,7 +8,7 @@ use rogue_reborn::concussion;
 use rogue_reborn::ui::font::{Font, InGameText};
 use rogue_reborn::hud_layout::{HudLayout, TEXT};
 use rogue_reborn::net::meter::{FIX, Meter, WINDOW};
-use rogue_reborn::reticle::Parts;
+use rogue_reborn::reticle::Layout;
 use rogue_reborn::sim::TICK;
 
 use crate::opengl::*;
@@ -18,7 +18,6 @@ use crate::opengl::*;
 pub struct FlashLook {
     /// The whole view white (the original's, right after a flash)
     pub white: bool,
-    pub dark: f32,
     pub wash: f32,
     /// Its middle and half sizes as fractions of the view from the top left, its color and its picture
     pub image: Option<([f32; 2], [f32; 2], [f32; 4], u32)>,
@@ -27,7 +26,7 @@ pub struct FlashLook {
 /// `view` is the 3D view's rectangle in the window (x, y, width, height, y down): the look is over it and
 /// nowhere else.
 pub fn draw_flash_look(win_w: i32, win_h: i32, view: [i32; 4], look: &FlashLook) {
-    if !look.white && look.dark <= 0.003 && look.wash <= 0.003 && look.image.is_none() {
+    if !look.white && look.wash <= 0.003 && look.image.is_none() {
         return;
     }
     let (w, h) = (win_w.max(1) as f32, win_h.max(1) as f32);
@@ -53,9 +52,6 @@ pub fn draw_flash_look(win_w: i32, win_h: i32, view: [i32; 4], look: &FlashLook)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         if look.white {
             cover(1.0, 1.0, 1.0, 1.0);
-        }
-        if look.dark > 0.003 {
-            cover(0.0, 0.0, 0.0, look.dark * (1.0 - rogue_reborn::flash::DARK_LEFT));
         }
         if look.wash > 0.003 {
             cover(1.0, 1.0, 1.0, look.wash);
@@ -214,22 +210,36 @@ pub fn draw_hud(win_w: i32, win_h: i32, layout: &HudLayout, status: &[String], m
         if let Some(r) = reticle {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            // The centre's picture, then the four arms in the marker's
-            if let Some(t) = r.center_tex {
+            // The centre's picture (or the pieces it came apart in), then the four arms in the marker's
+            if let Some((t, rect)) = r.center_tex.zip(r.layout.center) {
                 let [red, green, blue] = r.center_color;
                 glColor4f(red, green, blue, 1.0);
-                reticle_quad(Some(t), r.parts.center, cx, cy);
+                reticle_quad(Some(t), rect, cx, cy);
             }
-            // A range finder's figure (the original's style only). Ours: its font, the dot font, and
-            // that it starts at its point; the original's are not known
-            if let Some((text, [dx, dy], [red, green, blue])) = &r.text {
-                glDisable(GL_TEXTURE_2D);
+            for (t, rect) in r.piece_tex.iter().zip(&r.layout.pieces) {
+                let [red, green, blue] = r.center_color;
+                glColor4f(red, green, blue, 1.0);
+                reticle_quad(Some(*t), *rect, cx, cy);
+            }
+            // A range finder's figure, in the game's font at its own size, its left edge and top
+            // placed from the middle of the view
+            if let Some((text, offset, [red, green, blue])) = &r.text {
+                let [right, down] = rogue_reborn::reticle::text_place([view[2] as f32, view[3] as f32], *offset);
+                let top = view_centre[1] - down;
                 glColor4f(*red, *green, *blue, 1.0);
-                draw_text(text, cx + dx, cy + dy, TEXT * layout.scale);
+                let height = with_font(InGameText::Range, true, |font, tex| if tex.is_some() { font.height() } else { TEXT });
+                write(InGameText::Range, true, text, (view_centre[0] + right).round(), (top - height).round(), TEXT);
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            }
+            // The black round the arms, as clear as they are: their own picture
+            for rim in r.layout.rims.iter().flatten().filter(|a| a[2] > a[0] && a[3] > a[1]) {
+                glColor4f(0.0, 0.0, 0.0, 1.0);
+                reticle_quad(r.marker_tex, *rim, cx, cy);
             }
             let [red, green, blue] = if hit_marker { [1.0, 0.25, 0.25] } else { r.marker_color };
             glColor4f(red, green, blue, 1.0);
-            for arm in r.parts.arms.iter().filter(|a| a[2] > a[0] && a[3] > a[1]) {
+            for arm in r.layout.arms.iter().filter(|a| a[2] > a[0] && a[3] > a[1]) {
                 reticle_quad(r.marker_tex, *arm, cx, cy);
             }
             glDisable(GL_TEXTURE_2D);
@@ -271,9 +281,11 @@ pub fn draw_hud(win_w: i32, win_h: i32, layout: &HudLayout, status: &[String], m
 /// What the reticle is drawn from: where its parts go, in pixels from the middle of the view,
 /// the pictures of its arms and its centre (a picture's black is clear), and their colours
 pub struct ReticleDraw {
-    pub parts: Parts,
+    pub layout: Layout,
     pub marker_tex: Option<u32>,
     pub center_tex: Option<u32>,
+    /// The pictures of the layout's pieces, in their order
+    pub piece_tex: Vec<u32>,
     pub marker_color: [f32; 3],
     pub center_color: [f32; 3],
     /// A range finder's text, where it starts (pixels right and up from the middle) and its colour
@@ -500,87 +512,36 @@ fn write(kind: InGameText, original: bool, text: &str, x: f32, y: f32, dots: f32
     })
 }
 
-/// The dot font's line, for when the game's fonts are not there
-fn draw_text(text: &str, x: f32, y: f32, scale: f32) {
-    for (i, ch) in text.chars().enumerate() {
-        draw_glyph(ch, x + i as f32 * scale * 0.8, y, scale);
-    }
-}
-
-/// The ink for a value under a cue
-pub fn cue_ink(cue: rogue_reborn::perf_panel::Cue) -> [f32; 3] {
-    use rogue_reborn::perf_panel::{self as pp, Cue};
-    match cue {
-        Cue::Neutral => pp::INK,
-        Cue::Good => pp::GOOD,
-        Cue::Slow => pp::SLOW,
-        Cue::Bad => pp::BAD,
-    }
-}
-
-/// The performance panel at the top right of the layout's area, on a dark backing: labels at the
-/// left, numbers right-aligned in fixed-width digits, the notes after them
-pub fn draw_perf_panel(win_w: i32, win_h: i32, layout: &HudLayout, rows: &[rogue_reborn::perf_panel::Row]) {
-    use rogue_reborn::perf_panel::{cut_to, geometry, slots};
-    let w = |t: &str| text_width(InGameText::Dev, true, t, TEXT);
+/// A hunt played together: the terrorists still up, at the top of the view, large in the middle once none are
+pub fn draw_count(win_w: i32, win_h: i32, left: usize) {
+    let (w, h) = (win_w.max(1) as f32, win_h.max(1) as f32);
+    let text = if left == 0 { "HUNT WON".to_string() } else { format!("TERRORISTS LEFT {left}") };
+    // Parts of the view's height, so it reads the same in any window
+    let size = h / if left == 0 { 12.0 } else { 36.0 };
+    let x = (w - text.len() as f32 * size * 0.8) / 2.0;
+    // Below the message lines at the top
+    let y = h * if left == 0 { 0.5 } else { 0.22 };
     unsafe {
-        // Ortho for pixel coordinates with origin at bottom-left
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
-        ortho_2d(0.0, win_w.max(1) as f32, 0.0, win_h.max(1) as f32);
+        ortho_2d(0.0, w, 0.0, h);
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_TEXTURE_2D);
-
-        // In the original's units, from the area's left edge
-        glTranslatef(layout.left, 0.0, 0.0);
-        glScalef(layout.scale, layout.scale, 1.0);
-        let line_h = TEXT * 1.5;
-        let pad = 6.0;
-        let gap = TEXT;
-        let [right, top] = layout.debug();
-        let room = layout.units_wide() * 0.5 - pad;
-        let geo = geometry(rows, &w, &w, &w, gap, room);
-        let left = right - geo.width;
-        let (x0, x1) = (left - pad, right + pad);
-        let (y0, y1) = (top - (rows.len() as f32 - 1.0) * line_h - pad, top + TEXT + pad);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glColor4f(rogue_reborn::perf_panel::BACK[0], rogue_reborn::perf_panel::BACK[1], rogue_reborn::perf_panel::BACK[2], rogue_reborn::perf_panel::BACK[3]);
-        glBegin(GL_QUADS);
-        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
-            glVertex3f(x, y, 0.0);
-        }
-        glEnd();
-        for (i, row) in rows.iter().enumerate() {
-            let y = top - i as f32 * line_h;
-            glColor3f(rogue_reborn::perf_panel::LABEL[0], rogue_reborn::perf_panel::LABEL[1], rogue_reborn::perf_panel::LABEL[2]);
-            write(InGameText::Dev, true, row.label, left, y, TEXT);
-            let ink = cue_ink(row.cue);
-            glColor3f(ink[0], ink[1], ink[2]);
-            if row.numeric {
-                let (at, total) = slots(&row.value, &w);
-                for (c, dx) in at {
-                    write(InGameText::Dev, true, &c.to_string(), left + geo.num_edge - total + dx, y, TEXT);
-                }
-            } else {
-                let value = cut_to(&row.value, geo.width - geo.value_x, &w);
-                write(InGameText::Dev, true, &value, left + geo.value_x, y, TEXT);
-            }
-            if let (Some(nx), false) = (geo.note_x, row.note.is_empty()) {
-                if row.cue == rogue_reborn::perf_panel::Cue::Neutral {
-                    glColor3f(rogue_reborn::perf_panel::LABEL[0], rogue_reborn::perf_panel::LABEL[1], rogue_reborn::perf_panel::LABEL[2]);
-                }
-                write(InGameText::Dev, true, &row.note, left + nx, y, TEXT);
-            }
-        }
-        glDisable(GL_BLEND);
+        glColor3f(1.0, 0.85, 0.3);
+    }
+    draw_text(&text, x, y, size);
+    unsafe {
         glColor3f(1.0, 1.0, 1.0);
-        glLoadIdentity();
-
-        // Leave depth state restored for next frame's 3D
         glEnable(GL_DEPTH_TEST);
+    }
+}
+
+/// The dot font's line, for when the game's fonts are not there
+fn draw_text(text: &str, x: f32, y: f32, scale: f32) {
+    for (i, ch) in text.chars().enumerate() {
+        draw_glyph(ch, x + i as f32 * scale * 0.8, y, scale);
     }
 }
 

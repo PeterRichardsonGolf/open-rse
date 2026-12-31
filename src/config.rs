@@ -1,5 +1,6 @@
 //! The player's config file: where it is, loading it, and saving it safely.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -132,10 +133,12 @@ pub fn default_path() -> Result<PathBuf, String> {
     path_for(cfg!(windows), |name| std::env::var_os(name))
 }
 
-fn path_for(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
+pub(crate) fn path_for(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
     // An empty or relative variable counts as unset
     let dir = |name: &str| var(name).map(PathBuf::from).filter(|d| d.is_absolute());
-    let base = if windows {
+    let base = if let Some(base) = crate::portable::base(&var, "XDG_CONFIG_HOME", "config") {
+        base
+    } else if windows {
         dir("APPDATA").ok_or("APPDATA is not set")?
     } else {
         match dir("XDG_CONFIG_HOME") {
@@ -152,13 +155,91 @@ pub fn saved_value(path: &Result<PathBuf, String>, name: &str) -> Option<String>
     value_in(&String::from_utf8_lossy(&std::fs::read(path.as_ref().ok()?).ok()?), name)
 }
 
-/// What the config text `text` sets `name` to (`saved_value` without the file read): the lines read as the console
-/// reads them (`tokenize`), the name in any case, as the console finds a setting; the last line for it wins
-pub fn value_in(text: &str, name: &str) -> Option<String> {
+/// How loud a mission's load plays its track, by the config file: the menu music volume, or none
+/// with ACTION MUSIC off, or with MENU MUSIC off, which turns the CD player off
+pub fn load_music_volume(config: &Result<PathBuf, String>) -> Option<f32> {
+    let saved = |name| saved_value(config, name);
+    if ["music", "menu_music"].iter().any(|name| saved(name).and_then(|v| crate::cvar::parse_bool(&v)) == Some(false)) {
+        return None;
+    }
+    let volume = saved("menu_music_volume").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+    Some(volume.unwrap_or(1.0).clamp(0.0, 1.0))
+}
+
+// The settings that two switches became, and the switches
+const SEARCH_HELP: &str = "team_search_help";
+const SEARCH_HINT: &str = "team_search_hint";
+const SEARCH_KNOWN: &str = "team_search_known";
+const MAN_DOWN: &str = "man_down";
+const MAN_DOWN_CALL: &str = "man_down_call";
+const SP_FEED: &str = "sp_feed";
+
+/// A setting that two switches became: its name, theirs, and the choice their values make. `on` says whether a switch's
+/// last line reads as on (None: it has no line, or one that is neither on nor off)
+struct TakenOver {
+    name: &'static str,
+    old: [&'static str; 2],
+    choice: fn(on: &dyn Fn(&str) -> Option<bool>) -> &'static str,
+}
+
+const TAKEN_OVER: [TakenOver; 2] = [
+    // Each on unless a line says off
+    TakenOver { name: SEARCH_HELP, old: [SEARCH_HINT, SEARCH_KNOWN], choice: |on| {
+        if on(SEARCH_KNOWN) != Some(false) { "exact" } else if on(SEARCH_HINT) != Some(false) { "rough" } else { "off" }
+    } },
+    // Each off unless a line says on
+    TakenOver { name: MAN_DOWN, old: [MAN_DOWN_CALL, SP_FEED], choice: |on| {
+        if on(SP_FEED) == Some(true) { "lines" } else if on(MAN_DOWN_CALL) == Some(true) { "voice" } else { "off" }
+    } },
+];
+
+/// The config text with the settings that became another read as that one: `team_search_hint` and `team_search_known`
+/// are `team_search_help`, and `man_down_call` and `sp_feed` are `man_down`, unless the text already sets it. The new
+/// line takes the first old one's place and the others are left empty, so that every other line keeps its number
+pub fn take_over(text: &str) -> Cow<'_, str> {
+    TAKEN_OVER.iter().fold(Cow::Borrowed(text), |text, t| match take_one(&text, t) {
+        Some(new) => Cow::Owned(new),
+        None => text,
+    })
+}
+
+/// `text` with one setting's two switches taken over, or None when it has neither
+fn take_one(text: &str, t: &TakenOver) -> Option<String> {
+    let is = |line: &str, names: &[&str]| tokenize(line).ok().and_then(|t| t.first().cloned()).is_some_and(|n| names.iter().any(|x| n.eq_ignore_ascii_case(x)));
+    if !text.lines().any(|l| is(l, &t.old)) {
+        return None;
+    }
+    let choice = (t.choice)(&|name| last_value(text, name).and_then(|v| crate::cvar::parse_bool(&v)));
+    let mut put = text.lines().any(|l| is(l, &[t.name]));
+    let mut out = String::new();
+    for l in text.lines() {
+        if !is(l, &t.old) {
+            out.push_str(l);
+        } else if !put {
+            out.push_str(&format!("{} {choice}", t.name));
+            put = true;
+        }
+        out.push('\n');
+    }
+    Some(out)
+}
+
+// What the last line for `name` sets it to, the text as it stands
+fn last_value(text: &str, name: &str) -> Option<String> {
     text.lines().filter_map(|line| match tokenize(line).ok()?.as_slice() {
         [n, v, ..] if n.eq_ignore_ascii_case(name) => Some(v.clone()),
         _ => None,
     }).last()
+}
+
+/// What the config text `text` sets `name` to (`saved_value` without the file read): the lines read as the console
+/// reads them (`tokenize`), the name in any case, as the console finds a setting; the last line for it wins
+pub fn value_in(text: &str, name: &str) -> Option<String> {
+    if TAKEN_OVER.iter().any(|t| name.eq_ignore_ascii_case(t.name)) {
+        last_value(&take_over(text), name)
+    } else {
+        last_value(text, name)
+    }
 }
 
 /// The config text `text` with `name` set to `value`: every line for the name (in any case) becomes one, the first
@@ -198,7 +279,12 @@ pub fn set_values(path: &Path, values: &[(&str, &str)]) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
     };
-    let new = values.iter().fold(text, |t, (name, value)| set_line(&t, name, value));
+    // The game folder is kept as a portable copy keeps paths
+    let kept = |name: &str, value: &str| match name {
+        "game_dir" => crate::portable::shorten(Path::new(value)),
+        _ => value.to_string(),
+    };
+    let new = values.iter().fold(take_over(&text).into_owned(), |t, (name, value)| set_line(&t, name, &kept(name, value)));
     write_safely(path, &new, |from, to| std::fs::rename(from, to)).map_err(|e| format!("Could not save the setting: {e}"))
 }
 
@@ -228,7 +314,7 @@ fn take_game_dir(text: &str) -> (Option<PathBuf>, String) {
     let mut rest = String::new();
     for line in text.lines() {
         match tokenize(line).ok().as_deref() {
-            Some([word, value]) if word == "game_dir" => dir = Some(PathBuf::from(value)),
+            Some([word, value]) if word == "game_dir" => dir = Some(crate::portable::expand(value)),
             _ => {
                 rest.push_str(line);
                 rest.push('\n');
@@ -268,7 +354,7 @@ impl ConfigFile {
     fn text<T>(&self, console: &Console<T>, t: &mut T) -> String {
         let mut text = console.config(t);
         if let Some(dir) = &self.game_dir {
-            text.push_str(&format!("game_dir {}\n", quote(&dir.display().to_string())));
+            text.push_str(&format!("game_dir {}\n", quote(&crate::portable::shorten(dir))));
         }
         text
     }
@@ -303,7 +389,7 @@ impl ConfigFile {
         // The file as it is now may hold what another program wrote since this one read it: those
         // lines stay, and only what this one changed is put in
         let theirs = match std::fs::read(path) {
-            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Ok(bytes) => Some(take_over(&String::from_utf8_lossy(&bytes)).into_owned()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.had_file.then(String::new),
             // What cannot be read cannot be merged into, and writing would lose it
             Err(e) => return out.push(format!("could not read the config {} to save it: {e}. The file was left as it is.", path.display())),
@@ -402,6 +488,64 @@ mod tests {
 
     fn path(windows: bool, vars: &[(&str, &str)]) -> Result<PathBuf, String> {
         path_for(windows, |name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| OsString::from(v)))
+    }
+
+    #[test]
+    fn the_two_search_switches_read_as_the_one_setting_and_are_not_written_back() {
+        let help = |text: &str| value_in(text, "team_search_help");
+        for (text, want) in [
+            ("team_search_hint 0\nteam_search_known 0\n", Some("off")),
+            ("team_search_known 0\n", Some("rough")),
+            ("team_search_hint 1\nTEAM_SEARCH_KNOWN false\n", Some("rough")),
+            ("team_search_hint 0\nteam_search_known 1\n", Some("exact")),
+            ("team_search_hint 0\n", Some("exact")),
+            ("hud_scale 1\n", None),
+            // The new name, once saved, is the one that counts
+            ("team_search_help off\nteam_search_known 1\n", Some("off")),
+            ("team_search_hint 0\nteam_search_help rough\n", Some("rough")),
+        ] {
+            assert_eq!(help(text).as_deref(), want, "{text:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.cfg");
+        std::fs::write(&cfg, "team_search_hint 0\nteam_search_known 0\n").unwrap();
+        set_values(&cfg, &[("hud_scale", "1.5")]).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(!text.contains("team_search_hint") && !text.contains("team_search_known"), "{text:?}");
+        assert_eq!((help(&text).as_deref(), value_in(&text, "hud_scale").as_deref()), (Some("off"), Some("1.5")));
+    }
+
+    #[test]
+    fn the_two_fall_switches_read_as_the_one_setting_and_are_not_written_back() {
+        let man = |text: &str| value_in(text, "man_down");
+        // Every pair of the old switches, each absent, off or on (both were off unless a line said on)
+        for (call, feed, want) in [
+            (None, None, None),
+            (None, Some("0"), Some("off")),
+            (None, Some("1"), Some("lines")),
+            (Some("0"), None, Some("off")),
+            (Some("0"), Some("0"), Some("off")),
+            (Some("0"), Some("1"), Some("lines")),
+            (Some("1"), None, Some("voice")),
+            (Some("1"), Some("0"), Some("voice")),
+            (Some("1"), Some("1"), Some("lines")),
+        ] {
+            let mut text = String::new();
+            text.extend(call.map(|v| format!("man_down_call {v}\n")));
+            text.extend(feed.map(|v| format!("sp_feed {v}\n")));
+            assert_eq!(man(&text).as_deref(), want, "{text:?}");
+        }
+        assert_eq!(man("SP_FEED true\n").as_deref(), Some("lines"));
+        // The new name, once saved, is the one that counts
+        assert_eq!(man("man_down off\nsp_feed 1\n").as_deref(), Some("off"));
+        assert_eq!(man("man_down_call 1\nman_down lines\n").as_deref(), Some("lines"));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.cfg");
+        std::fs::write(&cfg, "man_down_call 1\nsp_feed 1\nteam_search_known 0\n").unwrap();
+        set_values(&cfg, &[("hud_scale", "1.5")]).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(!text.contains("man_down_call") && !text.contains("sp_feed") && !text.contains("team_search_known"), "{text:?}");
+        assert_eq!((man(&text).as_deref(), value_in(&text, "team_search_help").as_deref()), (Some("lines"), Some("rough")));
     }
 
     #[test]
@@ -730,7 +874,8 @@ mod tests {
                 for round in 0..40 {
                     let v = if name == "fov" { 100 + round } else { 3 + round % 5 };
                     c.run(&mut g, &format!("{name} {v}"), &mut out);
-                    file.save(&c, &mut g, &mut out);
+                    // A busy disk can hold one save for longer than `NORMAL` waits: the race is tested here, not the disk
+                    file.save_timed(&c, &mut g, &mut out, LockTiming { stale: std::time::Duration::from_secs(600), timeout: std::time::Duration::from_secs(600) });
                 }
                 out
             })
@@ -785,5 +930,20 @@ mod tests {
         assert!(out.is_empty());
         file.save(&c, &mut g, &mut out);
         assert_eq!(out, ["cannot save the config: APPDATA is not set"]);
+    }
+
+    #[test]
+    fn a_missions_load_is_silent_with_either_music_setting_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rr.cfg");
+        let volume = |text: &str| {
+            std::fs::write(&config, text).unwrap();
+            load_music_volume(&Ok(config.clone()))
+        };
+        assert_eq!(volume(""), Some(1.0));
+        assert_eq!(volume("menu_music_volume 0.5\n"), Some(0.5));
+        assert_eq!(volume("music 0\n"), None, "ACTION MUSIC off");
+        assert_eq!(volume("menu_music 0\n"), None, "MENU MUSIC off");
+        assert_eq!(load_music_volume(&Err("no config".to_string())), Some(1.0), "the defaults");
     }
 }

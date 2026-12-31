@@ -174,6 +174,8 @@ pub struct WoundTri {
     pub part: usize,
     pub tri: usize,
     pub uv: [[f32; 2]; 3],
+    /// Which of the character's models it is a triangle of, the finest being 0 (see `lod`)
+    pub step: usize,
 }
 
 /// The triangles of `model` that a wound at `at` takes, shot from the way `toward` points (from
@@ -227,11 +229,16 @@ pub fn lay_wound(model: &Crp, at: V3, toward: V3) -> Vec<WoundTri> {
             });
             let some = |axis: usize| uv.iter().any(|q| q[axis] < 1.0) && uv.iter().any(|q| q[axis] >= 0.0);
             if some(0) && some(1) {
-                out.push(WoundTri { part: pi, tri: ti, uv });
+                out.push(WoundTri { part: pi, tri: ti, uv, step: 0 });
             }
         }
     }
     out
+}
+
+/// `lay_wound` on every model of a character, the finest first: a wound is laid on each, so it shows whichever is drawn
+pub fn lay_on_all<'a>(models: impl IntoIterator<Item = &'a Crp>, at: V3, toward: V3) -> Vec<WoundTri> {
+    models.into_iter().enumerate().flat_map(|(step, m)| lay_wound(m, at, toward).into_iter().map(move |t| WoundTri { step, ..t })).collect()
 }
 
 /// The wounds each body carries, by character number, kept for as long as the characters are the
@@ -407,7 +414,7 @@ mod tests {
     fn an_operatives_wounds_stay_while_they_are_down_and_go_when_they_are_whole_again() {
         let mut w = Wounds::default();
         w.track_players([(false, 100.0), (false, 100.0)].into_iter());
-        let tri = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3] };
+        let tri = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3], step: 0 };
         w.add_player(1, vec![tri]);
         assert!(w.of_player(0).is_empty());
         assert_eq!(w.of_player(1), &[tri]);
@@ -516,7 +523,7 @@ mod tests {
     #[test]
     fn a_body_keeps_every_wound_it_takes_until_healed() {
         let mut w = Wounds::default();
-        let t = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3] };
+        let t = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3], step: 0 };
         for _ in 0..40 {
             w.add(3, vec![t]);
         }
@@ -527,7 +534,7 @@ mod tests {
 
     #[test]
     fn a_new_set_of_characters_or_a_body_put_back_whole_loses_its_wounds() {
-        let t = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3] };
+        let t = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3], step: 0 };
         let mut w = Wounds::default();
         w.track([(false, 100.0), (false, 100.0)].into_iter());
         w.add(0, vec![t]);
@@ -552,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_dead_body_keeps_its_wounds_for_as_long_as_it_lies_there() {
-        let t = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3] };
+        let t = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3], step: 0 };
         let mut w = Wounds::default();
         w.track([(false, 100.0)].into_iter());
         w.add(0, vec![t, t]);
@@ -608,6 +615,15 @@ mod tests {
     }
 
     #[test]
+    fn a_wound_is_laid_on_every_model_of_the_character() {
+        let (fine, coarse) = (slab(), slab());
+        let one = lay_wound(&fine, [0.0; 3], [0.0, 0.0, 1.0]);
+        let all = lay_on_all([&fine, &coarse], [0.0; 3], [0.0, 0.0, 1.0]);
+        assert!(!one.is_empty());
+        assert_eq!([0, 1].map(|k| all.iter().filter(|t| t.step == k).count()), [one.len(); 2]);
+    }
+
+    #[test]
     fn a_shot_lands_on_the_face_it_struck_wherever_that_is_on_the_body() {
         let c = slab();
         // The body walked 300 along x: the posed vertices are the built ones moved there
@@ -630,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_dead_operatives_body_keeps_its_wounds_when_they_come_back_until_the_next_one_falls() {
-        let t = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3] };
+        let t = WoundTri { part: 0, tri: 1, uv: [[0.0; 2]; 3], step: 0 };
         let mut w = Wounds::default();
         w.track_players([(false, 100.0)].into_iter());
         w.add_player(0, vec![t, t]);

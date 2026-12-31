@@ -83,6 +83,139 @@ class EmuTest(unittest.TestCase):
         self.assertEqual(R[0], 0x1212)
 
 
+class WalkerTextTest(unittest.TestCase):
+    """Texts the code copies and measures with string instructions, and the file search's object"""
+
+    walk = EmuTest.walk
+
+    def test_a_string_length_scan_is_carried_out(self):
+        text = b"\xc6\x07\x61\xc6\x47\x01\x62\xc6\x47\x02\x00"   # "ab" at edi
+        scan = b"\x83\xc9\xff\x33\xc0\xf2\xae"                       # or ecx, -1; xor eax, eax; repne scasb
+        R = self.walk(text + scan, {7: 0x5000})
+        self.assertEqual((R[1], R[7]), (0xFFFFFFFC, 0x5003))
+        R = self.walk(scan, {7: 0x6000})
+        self.assertEqual((R[1], R[7]), (None, None), "a text the walk cannot tell")
+
+    def test_a_dword_copy_carries_a_text_stored_byte_by_byte(self):
+        text = b"\xc6\x06\x61\xc6\x46\x01\x62\xc6\x46\x02\x63\xc6\x46\x03\x00"
+        back = b"\x0f\xb6\x47\xfc\x0f\xb6\x5f\xfd\x0f\xb6\x57\xfe"
+        for copy in (b"\xa5", b"\xb9\x01\x00\x00\x00\xf3\xa5"):   # movsd; mov ecx, 1; rep movsd
+            R = self.walk(text + copy + back, {1: 1, 6: 0x5000, 7: 0x6000})
+            self.assertEqual((R[0], R[3], R[2]), (0x61, 0x62, 0x63), copy)
+        R = self.walk(b"\xc7\x06\x44\x33\x22\x11\xa5\x8b\x47\xfc", {6: 0x5000, 7: 0x6000})
+        self.assertEqual(R[0], 0x11223344, "a dword stored whole is copied whole")
+
+    def test_a_file_search_writes_only_its_small_object(self):
+        from emu import Emu
+
+        class Img:
+            def read(s, a, n):
+                return b""
+
+            def mapped(s, a):
+                return False
+
+        ex = mx.Extractor.__new__(mx.Extractor)
+        ex.img, ex.arena = Img(), mx.ARENA
+        ex.emu = Emu(ex.img)
+        ex._hooks()[mx.FILE_FIND][1](ex.emu, None, 0x5000, [None])
+        self.assertEqual([0x5000 + 4 * k in ex.emu.mem for k in range(6)], [True] * 3 + [False] * 3)
+
+
+class ThunkTest(unittest.TestCase):
+    """A function that ends in a jump to another one is not swept into the code after it"""
+
+    def body_callees(self, code):
+        buf = bytes(code) + b"\x90" * 64
+
+        class Img:
+            def read(s, a, n):
+                return buf[a - 0x1000:a - 0x1000 + n]
+
+        return mx.own_callees(Img(), 0x1000)
+
+    def test_a_thunk_ends_at_its_tail_jump(self):
+        # push esi; mov esi, ecx; call 0x1100; mov ecx, esi; pop esi; jmp 0x5000; then another
+        # function: call 0x1200; ret
+        thunk = b"\x56\x8b\xf1\xe8\xf8\x00\x00\x00\x8b\xce\x5e\xe9\xf0\x3f\x00\x00"
+        self.assertEqual(self.body_callees(thunk + b"\xe8\xeb\x01\x00\x00\xc3"), [0x1100, 0x5000])
+
+    def test_a_jump_to_a_loop_test_is_not_an_end(self):
+        # jmp +5 (no pop before it); call 0x1200; ret
+        self.assertEqual(self.body_callees(b"\xeb\x00\xe8\xf9\x01\x00\x00\xc3"), [0x1200])
+
+
+class GameTest(unittest.TestCase):
+    """A description per game; needs no program"""
+
+    def tearDown(self):
+        mx.use_game("black_ops")
+
+    def test_each_games_recipe_table_names_every_key_of_its_description(self):
+        import recipes
+        import recipes_rogue_spear
+        for game, table in (("black_ops", recipes.RECIPES), ("rogue_spear", recipes_rogue_spear.RECIPES)):
+            mx.use_game(game)
+            self.assertEqual([k for k, _ in mx.slots() if k not in dict(table)], [], game)
+
+    def test_rogue_spears_address_table_names_every_key_it_is_recorded_from(self):
+        from rogue_spear_addresses import ADDRESSES
+        mx.use_game("rogue_spear")
+        self.assertEqual([k for k, _ in mx.slots() if k not in ADDRESSES], [])
+
+    def test_rogue_spears_description_and_black_ops_untouched_after_it(self):
+        before = (mx.slots(), mx.SHELL_MODES, mx.LIST_CENTRED, mx.OPTIONS_PAGES, [s["name"] for s in mx.SCREENS])
+        mx.use_game("rogue_spear")
+        names = [s["name"] for s in mx.SCREENS]
+        self.assertEqual(len(names), 21)
+        self.assertNotIn("custom_mission", names)
+        self.assertNotIn("mission_rewards", names)
+        keys = dict(mx.slots())
+        self.assertNotIn("credits.slides.alt_names", keys)
+        for k in ("training.paint.0", "training.places.title.0", "training.places.skill_sets.1",
+                  "training.places.courses.0"):
+            self.assertIn(k, keys)
+        self.assertNotIn("options.build.7", keys)
+        self.assertNotIn("options.inline.8", keys)
+        self.assertIsNone(mx.LIST_CENTRED)
+        by = {s["name"]: s for s in mx.SCREENS}
+        self.assertEqual(by["main_menu"]["music"], {"cd_track": 2, "loop": True})
+        self.assertEqual(by["credits"]["music"], {"settings_offset": 0x534, "cd_track": 6, "loop": True})
+        self.assertIn("flow", by["results"])
+        self.assertTrue(by["quick_menu"]["buttons"]["results"])
+        self.assertEqual((mx.OPTIONS_PAGES["cases"], mx.OPTIONS_PAGES["ebp"]), (7, 0xD8))
+        mx.use_game("black_ops")
+        bo = {s["name"]: s for s in mx.SCREENS}
+        self.assertEqual(bo["credits"]["music"]["settings_offset"], 0x554)
+        self.assertNotIn("places", bo["training"])
+        self.assertEqual((by["results"]["flow"], by["quick_menu"]["buttons"]["results"]),
+                         (bo["results"]["flow"], bo["quick_menu"]["buttons"]["results"]))
+        mx.use_game("black_ops")
+        self.assertEqual((mx.slots(), mx.SHELL_MODES, mx.LIST_CENTRED, mx.OPTIONS_PAGES, [s["name"] for s in mx.SCREENS]), before)
+
+    def test_a_call_site_whose_loop_is_not_read_counts_once(self):
+        # mov esi, 0; top: call ctor; add esi, 4; cmp esi, 0x40; jl top; ret
+        code = b"\xbe\x00\x00\x00\x00\xe8\xf6\x0f\x00\x00\x83\xc6\x04\x83\xfe\x40\x7c\xf3\xc3" + b"\x90" * 16
+
+        class Img:
+            def read(s, a, n):
+                return code[a - 0x1000:a - 0x1000 + n]
+
+        ctor = 0x2000
+        kind = mx.CTORS.setdefault(ctor, "text_button")
+        try:
+            self.assertEqual(mx.count_ctor_calls(Img(), 0x1000), {kind: 16})
+            self.assertEqual(mx.count_ctor_calls(Img(), 0x1000, once=("text_button",)), {kind: 1})
+        finally:
+            del mx.CTORS[ctor]
+
+
+class OptionsPageTest(unittest.TestCase):
+    def test_a_label_no_page_shows_is_on_none_and_the_frames_on_every_one(self):
+        # the page switch hides every label and shows each page's own by name; the row frames it never hides
+        self.assertEqual([mx.unshown_page({"kind": k}) for k in ("label", "frame", "button")], ["none", "all", "all"])
+
+
 class BuildCheckTest(unittest.TestCase):
     def test_refuses_other_builds(self):
         with self.assertRaises(SystemExit) as cm:

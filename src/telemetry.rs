@@ -11,6 +11,9 @@ use crate::sim::{Event, Sim, dequantize};
 
 type V3 = [f32; 3];
 
+/// The most lines kept for `recent` and `tail`, however busy the time: a bound on memory, far more than a mark saves
+const TAIL_LINES: usize = 4096;
+
 /// How far behind the one ahead a member is when it counts as left behind
 pub const GAP_AT: f32 = 800.0;
 /// How many seconds of events a mark keeps
@@ -18,6 +21,11 @@ pub const TAIL_SECONDS: f32 = 30.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AiEvent {
+    /// A mission's vehicle: `what` is "boarded", "started", "step", "braking", "stopped",
+    /// "passenger_out" or "man_killed", `man` the character it concerns, `why` its reason
+    Vehicle { t: f32, vehicle: String, what: &'static str, man: Option<usize>, why: &'static str, step: usize },
+    /// An inactive team was woken: its name, and the character whose plan step did it
+    TeamWoken { t: f32, team: String, by: usize },
     /// A member died: who killed them (a terrorist's number), from how far, whether the member
     /// had seen that terrorist before, how long it had been fighting, the shots it fired in
     /// that time, and how far off the terrorist its view was turned (degrees)
@@ -48,10 +56,26 @@ pub enum AiEvent {
     /// or "cover_mate" (see `brain::utility::Behaviour`); or "shooter" when he begins to answer a
     /// shooter he does not see, and the behaviour his legs hold when that ends
     Behaviour { t: f32, slot: usize, what: &'static str },
+    /// An elite member's new contact beyond today's reach: how far the terrorist is, how far this man could have
+    /// made it, and what set that ("range", "130m", "far_clip" or "fog")
+    Sight { t: f32, slot: usize, npc: usize, distance: f32, reach: f32, cap: &'static str },
+    /// An elite team's stop on its plan for a terrorist far off: who had him first, and `what` happened ("start",
+    /// "leave", or why it ended: "down", "lost", "no_shot", "cap" or "order")
+    FarStop { t: f32, slot: usize, npc: usize, what: &'static str },
+    /// Rounds an elite member fired: `path` is what pulled the trigger ("fight", "push", "suppression" or "other"), `range`
+    /// and `spread` (the radius at that range) in units, `head_only` whether no round could reach the man's chest, `stopped`
+    /// whether he stood to fire
+    Rounds { t: f32, slot: usize, rounds: u32, path: &'static str, range: f32, spread: f32, head_only: bool, stopped: bool },
     /// A man passing people (`Sim::human_collision`): `what` is "yield" (`who` steps aside for `whom`) or
     /// "collision_off" (`who`, stuck against someone, walks through people for a while). Men are "p<slot>" or
     /// "n<character>".
     People { t: f32, tick: u32, what: &'static str, who: String, whom: Option<String> },
+    /// A hostage with a man to follow who has not moved for a while (`moved` false), and the same one going on (`moved`
+    /// true): where she is, the area she is followed in, whether the stuck rule is on and has her, whether the last way
+    /// looked for was found and its first point, and where the man is
+    Hostage { t: f32, npc: usize, moved: bool, at: V3, area: Option<(usize, usize)>, stuck_rule: bool, stuck: bool, way: Option<V3>, man: V3 },
+    /// A following hostage gets on (`gets_on`) or off a ladder, at its top or foot
+    HostageLadder { t: f32, npc: usize, gets_on: bool, top: bool, ladder: String, at: V3 },
     /// A team's file, every `FILE_EVERY` seconds: its point man (the player on his own team, else the first man up),
     /// the terrorist the team is fighting if any, and each man's distance ahead of the point man along the way the
     /// point man faces (behind is below 0), his distance from him, and his line of fire to that terrorist:
@@ -95,13 +119,17 @@ impl AiEvent {
     /// The game time it happened
     pub fn time(&self) -> f32 {
         match self {
-            AiEvent::MemberDeath { t, .. } | AiEvent::FirstContact { t, .. } | AiEvent::MemberStuck { t, .. } | AiEvent::Order { t, .. } | AiEvent::MemberGap { t, .. } | AiEvent::Takeover { t, .. } | AiEvent::LbTap { t, .. } | AiEvent::Team { t, .. } | AiEvent::Contact { t, .. } | AiEvent::Behaviour { t, .. } | AiEvent::People { t, .. } | AiEvent::File { t, .. } | AiEvent::PassedPoint { t, .. } | AiEvent::FireLine { t, .. } => *t,
+            AiEvent::MemberDeath { t, .. } | AiEvent::FirstContact { t, .. } | AiEvent::MemberStuck { t, .. } | AiEvent::Order { t, .. } | AiEvent::MemberGap { t, .. } | AiEvent::Takeover { t, .. } | AiEvent::LbTap { t, .. } | AiEvent::Team { t, .. } | AiEvent::Contact { t, .. } | AiEvent::Behaviour { t, .. } | AiEvent::Sight { t, .. } | AiEvent::FarStop { t, .. } | AiEvent::Rounds { t, .. } | AiEvent::People { t, .. } | AiEvent::File { t, .. } | AiEvent::PassedPoint { t, .. } | AiEvent::FireLine { t, .. } | AiEvent::Hostage { t, .. } | AiEvent::HostageLadder { t, .. } | AiEvent::Vehicle { t, .. } | AiEvent::TeamWoken { t, .. } => *t,
         }
     }
 
     /// One line of JSON
     pub fn to_json(&self) -> String {
         match self {
+            AiEvent::TeamWoken { t, team, by } => format!("{{\"t\":{t:.2},\"event\":\"team_woken\",\"team\":{},\"by\":{by}}}", text(team)),
+            AiEvent::Vehicle { t, vehicle, what, man, why, step } => format!(
+                "{{\"t\":{t:.2},\"event\":\"vehicle\",\"vehicle\":{},\"what\":{},\"man\":{},\"why\":{},\"step\":{step}}}",
+                text(vehicle), text(what), man.map_or("null".to_string(), |m| text(&format!("n{m}"))), text(why)),
             AiEvent::MemberDeath { t, slot, killer, distance, saw_first, engaged, shots, off_angle } => format!(
                 "{{\"t\":{t:.2},\"event\":\"member_death\",\"member\":{slot},\"killer\":{},\"distance\":{distance:.0},\"saw_first\":{saw_first},\"engaged\":{engaged:.1},\"shots\":{shots},\"off_angle\":{off_angle:.0}}}",
                 killer.map_or("null".to_string(), |k| k.to_string())),
@@ -124,11 +152,24 @@ impl AiEvent {
                 "{{\"t\":{t:.2},\"event\":\"contact\",\"team\":{team},\"what\":{},\"contact\":{},\"npc\":{},\"by\":{},\"how\":{},\"at\":{}}}",
                 text(what), contact.map_or("null".to_string(), |c| c.to_string()), npc.map_or("null".to_string(), |n| text(&format!("n{n}"))),
                 by.map_or("null".to_string(), |b| text(&format!("p{b}"))), how.map_or("null".to_string(), text), at(*p)),
+            AiEvent::Rounds { t, slot, rounds, path, range, spread, head_only, stopped } => format!(
+                "{{\"t\":{t:.2},\"event\":\"rounds\",\"slot\":{},\"rounds\":{rounds},\"path\":{},\"range\":{range:.0},\"spread\":{spread:.0},\"head_only\":{head_only},\"stopped\":{stopped}}}", text(&format!("p{slot}")), text(path)),
+            AiEvent::Sight { t, slot, npc, distance, reach, cap } => format!(
+                "{{\"t\":{t:.2},\"event\":\"team_sight\",\"who\":{},\"whom\":{},\"distance\":{distance:.0},\"reach\":{reach:.0},\"cap\":{}}}", text(&format!("p{slot}")), text(&format!("n{npc}")), text(cap)),
+            AiEvent::FarStop { t, slot, npc, what } => format!(
+                "{{\"t\":{t:.2},\"event\":\"far_stop\",\"who\":{},\"whom\":{},\"what\":{}}}", text(&format!("p{slot}")), text(&format!("n{npc}")), text(what)),
             AiEvent::Behaviour { t, slot, what } => format!(
                 "{{\"t\":{t:.2},\"event\":\"behaviour\",\"slot\":{},\"what\":{}}}", text(&format!("p{slot}")), text(what)),
             AiEvent::People { t, tick, what, who, whom } => format!(
                 "{{\"t\":{t:.2},\"event\":\"people\",\"tick\":{tick},\"what\":{},\"who\":{},\"whom\":{}}}",
                 text(what), text(who), whom.as_deref().map_or("null".to_string(), text)),
+            AiEvent::Hostage { t, npc, moved, at: p, area, stuck_rule, stuck, way, man } => format!(
+                "{{\"t\":{t:.2},\"event\":{},\"hostage\":{},\"at\":{},\"area\":{},\"stuck_rule\":{stuck_rule},\"stuck\":{stuck},\"way\":{},\"first\":{},\"man\":{}}}",
+                text(if *moved { "hostage_moves" } else { "hostage_stop" }), text(&format!("n{npc}")), at(*p),
+                area.map_or("null".to_string(), |(r, a)| format!("[{r},{a}]")), way.is_some(), way.map_or("null".to_string(), at), at(*man)),
+            AiEvent::HostageLadder { t, npc, gets_on, top, ladder, at: p } => format!(
+                "{{\"t\":{t:.2},\"event\":{},\"hostage\":{},\"ladder\":{},\"end\":{},\"at\":{}}}",
+                text(if *gets_on { "hostage_gets_on_ladder" } else { "hostage_gets_off_ladder" }), text(&format!("n{npc}")), text(ladder), text(if *top { "top" } else { "foot" }), at(*p)),
             AiEvent::File { t, point, threat, men } => {
                 let men: Vec<String> = men.iter().map(|m| format!(
                     "{{\"who\":{},\"ahead\":{:.0},\"apart\":{:.0},\"line\":{}}}",
@@ -149,12 +190,136 @@ impl AiEvent {
 /// The most lines of the round's kill feed that are kept
 pub const FEED_LINES: usize = 400;
 
+/// A line for each man a hunt started in a fire team (`sim::hunt_spawn`): his team and where he started
+pub fn fire_team_lines(t: f32, npcs: &[crate::sim::characters::Npc]) -> Vec<String> {
+    npcs.iter().filter_map(|n| n.fire_team.map(|team| format!("{{\"t\":{t:.2},\"event\":\"fire_team\",\"man\":{},\"team\":{team},\"start\":{}}}", text(&n.name), at(n.pos)))).collect()
+}
+
+/// How a hunt's fire teams were started
+pub fn hunt_start_line(t: f32, npcs: &[crate::sim::characters::Npc]) -> Option<String> {
+    let men: Vec<(bool, f32)> = npcs.iter().filter_map(|n| n.start_sight).collect();
+    let shown = men.iter().filter(|m| m.0).count();
+    let clear = men.iter().map(|m| m.1).reduce(f32::min)?;
+    Some(format!("{{\"t\":{t:.2},\"event\":\"hunt_start\",\"hidden\":{},\"in_sight\":{shown},\"zone_clear_m\":{:.0}}}", men.len() - shown, clear / crate::waypoint::UNITS_PER_METRE))
+}
+
+/// The mark's name in a line: a path under the data folder as its last two parts, so no line holds
+/// a home folder
+pub fn mark_label(stem: &str) -> String {
+    let path = Path::new(stem);
+    if !path.is_absolute() {
+        return stem.to_string();
+    }
+    let mut last: Vec<String> = path.components().rev().take(2).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    last.reverse();
+    last.join("/")
+}
+
+/// A mark or a dump was asked for, to be written as `<stem>.png` and `.txt`
+pub fn mark_line(t: f32, stem: &str) -> String {
+    format!("{{\"t\":{t:.2},\"event\":\"mark\",\"stem\":{}}}", text(&mark_label(stem)))
+}
+
+/// What of a mark's files were written
+pub fn mark_saved_line(t: f32, stem: &str, ok: &[&str], failed: &[String]) -> String {
+    let ok: Vec<String> = ok.iter().map(|s| text(s)).collect();
+    let failed: Vec<String> = failed.iter().map(|s| text(s)).collect();
+    format!("{{\"t\":{t:.2},\"event\":\"mark_saved\",\"stem\":{},\"ok\":[{}],\"failed\":[{}]}}", text(&mark_label(stem)), ok.join(","), failed.join(","))
+}
+
+/// par+: rainbow_ai
+/// One press of a key bound to a team order, and what became of it
+struct OrderPress {
+    key: &'static str,
+    order: &'static str,
+    outcome: &'static str,
+}
+
+/// How many presses an F2 dump shows
+const PRESSES_SHOWN: usize = 10;
+
+/// par+: rainbow_ai
+/// The presses of the keys that give the teams orders: each ends as one line of the events file, whether the order reached the
+/// squad or was dropped on the way, with the reason
+#[derive(Default)]
+pub struct OrderPresses {
+    /// Given, and not yet taken by the squad
+    waiting: Vec<OrderPress>,
+    /// Settled, and not yet written
+    settled: Vec<OrderPress>,
+    /// The last written, with their times
+    recent: VecDeque<(f32, OrderPress)>,
+}
+
+impl OrderPresses {
+    /// A press whose order waits for the squad
+    pub fn pressed(&mut self, key: &'static str, order: &'static str) {
+        self.waiting.push(OrderPress { key, order, outcome: "" });
+    }
+
+    /// A press that goes no further, for this reason
+    pub fn dropped(&mut self, key: &'static str, order: &'static str, outcome: &'static str) {
+        self.settled.push(OrderPress { key, order, outcome });
+    }
+
+    /// The oldest press waiting with `order` comes to this. None waits for an order no key gave.
+    pub fn taken(&mut self, order: &str, outcome: &'static str) {
+        if let Some(at) = self.waiting.iter().position(|p| p.order == order) {
+            let press = self.waiting.remove(at);
+            self.settled.push(OrderPress { outcome, ..press });
+        }
+    }
+
+    /// The keys went to another owner: every order waiting is dropped
+    pub fn let_go(&mut self, outcome: &'static str) {
+        self.settled.extend(self.waiting.drain(..).map(|p| OrderPress { outcome, ..p }));
+    }
+
+    /// The lines of JSON for the presses settled since the last call, at the time `now`
+    pub fn lines(&mut self, now: f32) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in self.settled.drain(..) {
+            out.push(format!("{{\"t\":{now:.2},\"event\":\"order_key\",\"key\":{},\"order\":{},\"outcome\":{}}}", text(p.key), text(p.order), text(p.outcome)));
+            if self.recent.len() == PRESSES_SHOWN {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((now, p));
+        }
+        out
+    }
+
+    /// The last presses, oldest first, as an F2 dump writes them
+    pub fn dump_lines(&self) -> Vec<String> {
+        self.recent.iter().map(|(t, p)| format!("{t:.2} {} {}: {}", p.key, p.order, p.outcome)).collect()
+    }
+}
+
+/// `stem`, or `stem-2`, `stem-3`, ...: the first that has no files and was not handed out before
+pub fn unique_stem(stem: &str) -> String {
+    static GIVEN: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+    let mut given = GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let given = given.get_or_insert_with(HashSet::new);
+    let taken = |s: &str| ["png", "txt"].iter().any(|ext| Path::new(&format!("{s}.{ext}")).exists());
+    let mut name = stem.to_string();
+    let mut n = 1;
+    while given.contains(&name) || taken(&name) {
+        n += 1;
+        name = format!("{stem}-{n}");
+    }
+    given.insert(name.clone());
+    name
+}
+
 /// Where the events go: the last `TAIL_SECONDS` in memory, for a mark, and all of them in a file,
 /// which a thread of its own writes (see `eventlog::Writer`), so that a frame never waits for the disk
 #[derive(Default)]
 pub struct Sink {
     tail: VecDeque<(f32, String)>,
     file: Option<crate::eventlog::Writer>,
+    /// The sound and door lines, folded, and watched for what repeats: sounds by real seconds,
+    /// doors by game time
+    sounds: crate::tally::Tally,
+    doors: crate::tally::Tally,
     /// The round's kills, a line each, for the F2 dump
     feed: Vec<String>,
     pub count: usize,
@@ -181,11 +346,50 @@ impl Sink {
     pub fn line(&mut self, t: f32, line: String, recent: bool) {
         if recent {
             self.tail.push_back((t, line.clone()));
+            if self.tail.len() > TAIL_LINES {
+                self.tail.pop_front();
+            }
         }
         if let Some(file) = self.file.as_ref() {
             file.send(line);
         }
         self.count += 1;
+    }
+
+    /// Sounds that started, stopped or were refused, at `clock` real seconds and game time `t`
+    pub fn heard(&mut self, clock: f64, t: f32, notes: &[crate::sound::SoundNote]) {
+        for note in notes {
+            let lines = self.sounds.add(clock, t, note.note());
+            self.tallied(t, lines);
+        }
+    }
+
+    /// What a door was told, at game time `t`
+    pub fn door(&mut self, t: f32, note: crate::tally::Note) {
+        let lines = self.doors.add(f64::from(t), t, note);
+        self.tallied(t, lines);
+    }
+
+    /// Writes the lines whose second is over
+    pub fn tick_tallies(&mut self, clock: f64, t: f32) {
+        let mut lines = self.sounds.tick(clock);
+        lines.extend(self.doors.tick(f64::from(t)));
+        self.tallied(t, lines);
+    }
+
+    /// Writes every line still held: before a mark and at the end
+    pub fn finish_tallies(&mut self, t: f32) {
+        let mut lines = self.sounds.finish();
+        lines.extend(self.doors.finish());
+        self.tallied(t, lines);
+    }
+
+    /// Writes a tally's lines; a `repeating` is also kept among the recent events
+    fn tallied(&mut self, t: f32, lines: Vec<String>) {
+        for line in lines {
+            let recent = line.contains("\"event\":\"repeating\"");
+            self.line(t, line, recent);
+        }
     }
 
     /// Adds a kill to the round's feed
@@ -510,7 +714,111 @@ fn friend_name(slot: usize) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_press_of_an_order_key_ends_as_one_line_with_what_became_of_it() {
+        let mut p = OrderPresses::default();
+        p.pressed("KP1", "teamflash");
+        p.dropped("KP2", "teamfrag", "the console is open");
+        p.pressed("KP3", "teambreach");
+        assert_eq!(p.lines(1.0), ["{\"t\":1.00,\"event\":\"order_key\",\"key\":\"KP2\",\"order\":\"teamfrag\",\"outcome\":\"the console is open\"}"], "one still waits");
+        p.taken("teamflash", "given to the squad");
+        p.let_go("keys handed over");
+        let told = p.lines(2.0);
+        assert_eq!(told.len(), 2);
+        assert!(told[0].contains("\"KP1\"") && told[0].contains("given to the squad"), "{told:?}");
+        assert!(told[1].contains("\"KP3\"") && told[1].contains("keys handed over"), "{told:?}");
+        assert!(p.lines(3.0).is_empty(), "each press is told once");
+        // An order no key gave (a typed line, a scene's) is nothing to tell
+        p.taken("teamflash", "given to the squad");
+        assert!(p.lines(3.0).is_empty());
+    }
+
+    #[test]
+    fn the_dump_shows_the_last_ten_order_keys() {
+        let mut p = OrderPresses::default();
+        assert!(p.dump_lines().is_empty());
+        for i in 0..13 {
+            p.dropped("KP1", "teamflash", "the quick menu is open");
+            p.lines(i as f32);
+        }
+        let shown = p.dump_lines();
+        assert_eq!(shown.len(), 10);
+        assert!(shown[0].starts_with("3.00 ") && shown[9].starts_with("12.00 KP1 teamflash: the quick menu is open"), "{shown:?}");
+    }
+
     use super::*;
+
+    // A hunt started in fire teams names each man's team and start; men of none have no line
+    #[test]
+    fn each_man_of_a_fire_team_has_a_line_with_his_team_and_start() {
+        use crate::sim::characters::Npc;
+        let npcs = [Npc { name: "a".into(), pos: [1.0, 2.0, 3.4], fire_team: Some(0), ..Npc::default() }, Npc { name: "set".into(), ..Npc::default() }];
+        assert_eq!(fire_team_lines(1.5, &npcs), ["{\"t\":1.50,\"event\":\"fire_team\",\"man\":\"a\",\"team\":0,\"start\":[1,2,3]}"]);
+    }
+
+    // One line says how many of the fire teams' men started out of sight, how many in it, and the distance kept
+    #[test]
+    fn a_hunt_says_how_many_started_in_sight_and_how_far_from_the_zones() {
+        use crate::sim::characters::Npc;
+        let man = |seen, clear| Npc { start_sight: Some((seen, clear)), ..Npc::default() };
+        let npcs = [man(false, 3000.0), man(false, 2000.0), man(true, 3000.0), Npc::default()];
+        assert_eq!(hunt_start_line(1.5, &npcs).as_deref(), Some("{\"t\":1.50,\"event\":\"hunt_start\",\"hidden\":2,\"in_sight\":1,\"zone_clear_m\":20}"));
+        assert_eq!(hunt_start_line(1.5, &[Npc::default()]), None);
+    }
+
+    #[test]
+    fn the_recent_lines_are_bounded_however_busy_the_time() {
+        let mut sink = Sink::default();
+        for k in 0..TAIL_LINES + 10 {
+            sink.line(1.0, k.to_string(), true);
+        }
+        assert_eq!(sink.tail.len(), TAIL_LINES);
+        assert_eq!(sink.recent(1), [(TAIL_LINES + 9).to_string()]);
+    }
+
+    #[test]
+    fn a_marks_lines_name_the_mark_and_what_was_written_with_no_home_folder() {
+        assert_eq!(mark_label("debug/dump-17"), "debug/dump-17");
+        assert_eq!(mark_label("/srv/data/test-runs/marks/0001-a-b/mark"), "0001-a-b/mark");
+        assert_eq!(mark_line(1.5, "debug/dump-17"), "{\"t\":1.50,\"event\":\"mark\",\"stem\":\"debug/dump-17\"}");
+        assert_eq!(mark_saved_line(1.5, "debug/dump-17", &["png"], &["txt: disk full".to_string()]),
+            "{\"t\":1.50,\"event\":\"mark_saved\",\"stem\":\"debug/dump-17\",\"ok\":[\"png\"],\"failed\":[\"txt: disk full\"]}");
+    }
+
+    #[test]
+    fn two_marks_in_one_second_get_different_stems() {
+        let dir = std::env::temp_dir().join(format!("rr-stems-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("dump-1").display().to_string();
+        let first = unique_stem(&base);
+        // The second is asked for before the first's files are there
+        let second = unique_stem(&base);
+        assert_eq!((first.as_str(), second.as_str()), (base.as_str(), format!("{base}-2").as_str()));
+        std::fs::write(format!("{base}-3.txt"), "").unwrap();
+        assert_eq!(unique_stem(&base), format!("{base}-4"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sounds_and_doors_reach_the_file_folded_and_a_loop_is_said_to_repeat() {
+        let dir = std::env::temp_dir().join(format!("rr-tallies-{}", std::process::id()));
+        let path = dir.join("events.jsonl");
+        let mut sink = Sink::to_file(&path).unwrap();
+        let n = crate::sound::SoundNote { name: "s.wav".into(), by: "n4".into(), state: "start", why: None, distance: 10.0, looped: false, periodic: false };
+        for k in 0..30 {
+            sink.heard(k as f64 * 0.05, 1.0, std::slice::from_ref(&n));
+        }
+        sink.door(1.0, crate::tally::Note { event: "door", name: "d".into(), by: "n4".into(), what: "open".into(), fields: String::new(), periodic: false, counts: true });
+        sink.tick_tallies(1.6, 1.0);
+        sink.finish_tallies(1.6);
+        sink.flush();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().filter(|l| l.contains("\"event\":\"sound\"")).count(), 2, "one a second: {text}");
+        assert_eq!(text.matches("\"event\":\"repeating\"").count(), 1, "{text}");
+        assert_eq!(text.matches("\"event\":\"door\"").count(), 1, "{text}");
+        assert_eq!(sink.recent(10).len(), 1, "only the repeating is among the recent events: {:?}", sink.recent(10));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn events_are_json_lines() {
@@ -531,6 +839,9 @@ mod tests {
         let e = AiEvent::Contact { t: 5.0, team: 2, what: "man_down", contact: None, npc: None, by: Some(1), how: None, at: [0.0; 3] };
         assert_eq!(e.to_json(), "{\"t\":5.00,\"event\":\"contact\",\"team\":2,\"what\":\"man_down\",\"contact\":null,\"npc\":null,\"by\":\"p1\",\"how\":null,\"at\":[0,0,0]}");
         assert_eq!(e.time(), 5.0);
+        let e = AiEvent::Rounds { t: 7.0, slot: 2, rounds: 3, path: "push", range: 812.4, spread: 40.6, head_only: true, stopped: false };
+        assert_eq!(e.to_json(), "{\"t\":7.00,\"event\":\"rounds\",\"slot\":\"p2\",\"rounds\":3,\"path\":\"push\",\"range\":812,\"spread\":41,\"head_only\":true,\"stopped\":false}");
+        assert_eq!(e.time(), 7.0);
         let e = AiEvent::Behaviour { t: 6.0, slot: 2, what: "take_cover" };
         assert_eq!(e.to_json(), "{\"t\":6.00,\"event\":\"behaviour\",\"slot\":\"p2\",\"what\":\"take_cover\"}");
         assert_eq!(e.time(), 6.0);

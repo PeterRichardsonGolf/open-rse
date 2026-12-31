@@ -46,6 +46,9 @@ pub struct Assets {
     pub casing_draw: Option<(FlashDraw, casings::ShellShape)>,
     /// The breaching charge's blast: the original's breachBlast2 model
     pub breach_draw: Option<FlashDraw>,
+    /// The terrorists' cigarette and flask (`idle_habits`)
+    pub cigarette_draw: Option<FlashDraw>,
+    pub flask_draw: Option<FlashDraw>,
     pub hole_tex: HashMap<(Surface, usize), u32>,
     /// blood_pool_1, under a corpse
     pub pool_tex: Option<u32>,
@@ -55,6 +58,8 @@ pub struct Assets {
     pub wound_tex: Option<u32>,
     /// The pictures of the effects' sprites, the game's own (see `PuffKind::texture`)
     pub puff_tex: HashMap<impact::PuffKind, u32>,
+    /// The pictures of an object's sparks and of its smoke, each with whether the game's texture properties blend it
+    pub spray_tex: [Option<(u32, bool)>; 2],
     pub light_tex: Option<u32>,
     /// The afterimage of a flashbang: blind_spot_03
     pub blind_spot_tex: Option<u32>,
@@ -83,6 +88,47 @@ pub struct ReticleArt {
     pub def: reticle::Reticle,
     pub marker: Option<u32>,
     pub center: Option<u32>,
+    /// What a set the launcher made adds to it, and its pieces' pictures in their order
+    pub extras: Option<reticle::Extras>,
+    pub pieces: Vec<u32>,
+}
+
+impl ReticleArt {
+    // What draws it, at a spread of `spread` pixels, `opening` of them more than at rest, at `scale` pixels to a unit;
+    // `split`: the pieces go out by the opening
+    fn draw(&self, [spread, opening]: [f32; 2], split: bool, scale: f32, range: Option<f32>) -> crate::hud::ReticleDraw {
+        let rgb = |c: [u8; 3]| c.map(|v| v as f32 / 255.0);
+        let text = (self.def.style == reticle::Style::RangeFinder).then(|| {
+            (reticle::range_text(range), self.def.text_offset, rgb(self.def.text_color))
+        });
+        crate::hud::ReticleDraw {
+            layout: self.def.layout(self.extras.as_ref(), split, spread, opening, scale),
+            marker_tex: self.marker,
+            center_tex: self.center,
+            piece_tex: self.pieces.clone(),
+            marker_color: rgb(self.def.marker_color),
+            center_color: rgb(self.def.center_color),
+            text,
+        }
+    }
+}
+
+// A sight's extras with their pieces' pictures: when one of them did not load, no pieces, so that the whole centre
+// picture is drawn as ever
+fn with_pictures(mut extras: reticle::Extras, pictures: &[Option<u32>]) -> (reticle::Extras, Vec<u32>) {
+    let ids: Option<Vec<u32>> = pictures.iter().copied().collect();
+    if ids.is_none() {
+        extras.pieces.clear();
+    }
+    (extras, ids.unwrap_or_default())
+}
+
+// The textures the reticles hold, each once: reticles share pictures
+fn reticle_textures(reticles: &[ReticleArt]) -> Vec<u32> {
+    let mut ids: Vec<u32> = reticles.iter().flat_map(|r| r.marker.into_iter().chain(r.center).chain(r.pieces.iter().copied())).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// A gun a player carries, as drawn
@@ -110,9 +156,17 @@ fn load_reticle_picture(name: &str) -> Option<u32> {
 
 fn load_reticles() -> Vec<ReticleArt> {
     let list = reticle::read(Path::new("data/kit/reticules.txt")).inspect_err(|e| eprintln!("{e:#}")).unwrap_or_default();
+    let extras = rogue_reborn::gamedata::reticle_extras_file().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| reticle::parse_extras(&t)).unwrap_or_default();
     let mut cache: HashMap<String, Option<u32>> = HashMap::new();
     let mut picture = |name: &str| if name.is_empty() { None } else { *cache.entry(name.to_ascii_lowercase()).or_insert_with(|| load_reticle_picture(name)) };
-    list.into_iter().map(|def| ReticleArt { marker: picture(&def.marker_texture), center: picture(&def.center_texture), def }).collect()
+    list.into_iter().map(|def| {
+        let own = extras.iter().find(|e| e.name == def.name).cloned().map(|e| {
+            let pictures: Vec<Option<u32>> = e.pieces.iter().map(|p| picture(&p.picture)).collect();
+            with_pictures(e, &pictures)
+        });
+        let (extras, pieces) = own.map_or((None, Vec::new()), |(e, p)| (Some(e), p));
+        ReticleArt { marker: picture(&def.marker_texture), center: picture(&def.center_texture), def, extras, pieces }
+    }).collect()
 }
 
 use rogue_reborn::texpath::model_texture;
@@ -290,7 +344,7 @@ impl Assets {
         let casing_draw = map::read_model(&Path::new("data/model").join(casings::SHELL_MODEL)).ok()
             .and_then(|m| effect_from_model(casings::SHELL_MODEL, &m).zip(casings::ShellShape::of(&m)));
         if casing_draw.is_none() {
-            println!("no model {} (or it could not be read): with casings on, no casings show", casings::SHELL_MODEL);
+            println!("no model {} (or it could not be read): no casings show", casings::SHELL_MODEL);
         }
 
         // Bullet holes: the game own sprites, or with --realistic-decals pictures drawn for each surface
@@ -343,7 +397,18 @@ impl Assets {
                 None => println!("no picture {} for {kind:?}: it is not drawn", kind.texture()),
             }
         }
+        let properties = rogue_reborn::cxp::TextureProperties::load_or_warn();
+        let spray_tex = ["flare_center_01", "grenade_smoke_1"].map(|stem| {
+            let blended = properties.of_material(&format!("{stem}.tga")).is_some_and(|p| p.alpha_blend);
+            // The game keeps a TGA picture as an RSB of the name with TGA before it
+            let id = sprite(&format!("TGA{stem}"));
+            if id.is_none() {
+                println!("no picture {stem}: it is not drawn");
+            }
+            id.map(|id| (id, blended))
+        });
         let breach_draw = load_effect_model(impact::BREACH_MODEL);
+        let (cigarette_draw, flask_draw) = (load_effect_model("cigarette.rob"), load_effect_model("flask.sob"));
         if breach_draw.is_none() {
             println!("no model {} (or a texture of it): a breaching charge's blast shows no model", impact::BREACH_MODEL);
         }
@@ -469,8 +534,8 @@ impl Assets {
         }).collect();
 
         Assets {
-            player_motions, weapon_def, weapon_draw, grenade_draw, grenade_models: HashMap::new(), flash_draw, casing_draw, breach_draw, hole_tex, pool_tex, droplet_tex, wound_tex,
-            puff_tex, light_tex, blind_spot_tex, weapon_attach, part_textures, character_arrays,
+            player_motions, weapon_def, weapon_draw, grenade_draw, grenade_models: HashMap::new(), flash_draw, casing_draw, breach_draw, cigarette_draw, flask_draw, hole_tex, pool_tex, droplet_tex, wound_tex,
+            puff_tex, spray_tex, light_tex, blind_spot_tex, weapon_attach, part_textures, character_arrays,
             side_dress, actors, face_textures, player_looks: HashMap::new(),
             body_draws: Vec::new(), held_draws: Vec::new(), held_ejectors: Vec::new(), carried: HashMap::new(), reticles: load_reticles(), reticles_read: rogue_reborn::gamedata::changes(),
         }
@@ -499,6 +564,14 @@ impl Assets {
                 draw: load_model_draw(&w.model, w.muzzle, w.flash_scale),
                 ejector: casings::Ejector::of(w),
             });
+            self.load_round(w);
+        }
+    }
+
+    /// Loads the model of the round a grenade launcher fires
+    fn load_round(&mut self, gun: &weapon::Weapon) {
+        if let Some(l) = &gun.launch {
+            self.grenade_models.entry(l.model.clone()).or_insert_with(|| load_grenade_draw(&l.model));
         }
     }
 
@@ -526,30 +599,19 @@ impl Assets {
         let now = rogue_reborn::gamedata::changes();
         if now != self.reticles_read {
             self.reticles_read = now;
+            let old = reticle_textures(&self.reticles);
             self.reticles = load_reticles();
+            crate::opengl::delete_textures(&old);
         }
     }
 
-    /// What draws the reticle called `name` at a spread of `spread` pixels, at `scale` pixels to a
-    /// unit: none for a weapon with no reticle. Its parts are the original's size and a range finder
-    /// writes `range` (centimetres to what the view's middle rests on, none when nothing is in reach)
-    /// under its picture, whichever HUD is drawn.
-    pub fn reticle_draw(&self, name: &str, spread: f32, scale: f32, range: Option<f32>) -> Option<crate::hud::ReticleDraw> {
+    /// What draws the reticle called `name` at a spread of `spread` pixels (and the part of it past the spread at rest),
+    /// at `scale` pixels to a unit: none for a weapon with no reticle. A range
+    /// finder writes `range` (centimetres to what the view's middle rests on, none when nothing is in reach) under its
+    /// picture, whichever HUD is drawn. `split`: a crosshair the launcher made comes apart into its pieces.
+    pub fn reticle_draw(&self, name: &str, spread: [f32; 2], split: bool, scale: f32, range: Option<f32>) -> Option<crate::hud::ReticleDraw> {
         let found = self.reticles.iter().find(|r| r.def.name == name).or_else(|| self.reticles.first().filter(|_| name != "none"))?;
-        let rgb = |c: [u8; 3]| c.map(|v| v as f32 / 255.0);
-        let text = (found.def.style == reticle::Style::RangeFinder).then(|| {
-            let [dx, dy] = found.def.text_offset;
-            // Right and down in the file, right and up on the screen
-            (reticle::range_text(range), [dx * scale, -dy * scale], rgb(found.def.text_color))
-        });
-        Some(crate::hud::ReticleDraw {
-            parts: found.def.original_parts(spread, scale),
-            marker_tex: found.marker,
-            center_tex: found.center,
-            marker_color: rgb(found.def.marker_color),
-            center_color: rgb(found.def.center_color),
-            text,
-        })
+        Some(found.draw(spread, split, scale, range))
     }
 
     /// The gun in a player's hand as drawn: what they carry, or else the default MP5K
@@ -579,12 +641,73 @@ impl Assets {
             c.weapons.iter().map(|(_, w)| load_model_draw(&w.model, w.muzzle, w.flash_scale)).collect()
         });
         self.held_ejectors = characters.as_ref().map_or_else(Vec::new, |c| c.weapons.iter().map(|(_, w)| casings::Ejector::of(w)).collect());
+        for (_, w) in characters.iter().flat_map(|c| &c.weapons) {
+            self.load_round(w);
+        }
+    }
+}
+
+impl Assets {
+    /// The model of what a man holds besides his gun
+    pub fn prop_draw(&self, prop: rogue_reborn::sim::idle_habits::Prop) -> Option<&FlashDraw> {
+        match prop {
+            rogue_reborn::sim::idle_habits::Prop::Cigarette => self.cigarette_draw.as_ref(),
+            rogue_reborn::sim::idle_habits::Prop::Flask => self.flask_draw.as_ref(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sight(name: &str) -> ReticleArt {
+        let text = format!("1\n\"{name}\" \"S\"\n\"OriginalR6\"\n\"{name}\"\n1.0\n10.0\n8.0\n8.0\n153 0 0\n73 0 0\n\"reticule.bmp\"\n\"center.bmp\"\n");
+        ReticleArt { def: reticle::parse(&text).unwrap().remove(0), marker: Some(7), center: Some(8), extras: None, pieces: Vec::new() }
+    }
+
+    fn piece(out: [f32; 2]) -> reticle::Piece {
+        reticle::Piece { picture: "p.tga".into(), rest: [1.0, -1.0, 3.0, 1.0], out }
+    }
+
+    #[test]
+    fn a_reticle_with_no_pieces_is_drawn_as_the_original_with_either_bloom() {
+        let art = sight("original cross");
+        let was = art.def.original_parts(50.0, 2.0);
+        for split in [false, true] {
+            let d = art.draw([50.0, 30.0], split, 2.0, None);
+            assert_eq!((d.layout.center, d.layout.arms), (Some(was.center), was.arms));
+            assert_eq!((d.marker_tex, d.center_tex, d.piece_tex.len(), d.layout.rims), (Some(7), Some(8), 0, None));
+        }
+    }
+
+    #[test]
+    fn a_launcher_crosshairs_pieces_are_drawn_out_by_the_opening() {
+        let extras = reticle::Extras { name: "original cross".into(), pieces: vec![piece([1.0, 0.0]), piece([0.0, 0.0])], ..Default::default() };
+        let art = ReticleArt { extras: Some(extras), pieces: vec![20, 21], ..sight("original cross") };
+        let d = art.draw([50.0, 30.0], true, 2.0, None);
+        assert_eq!((d.layout.center, d.piece_tex.as_slice()), (None, &[20, 21][..]));
+        assert_eq!(d.layout.pieces, [[32.0, -2.0, 36.0, 2.0], [2.0, -2.0, 6.0, 2.0]]);
+        assert!(art.draw([50.0, 30.0], false, 2.0, None).layout.pieces.is_empty(), "the markers setting");
+    }
+
+    #[test]
+    fn a_piece_whose_picture_is_missing_leaves_the_centre_whole() {
+        let extras = || reticle::Extras { name: "a".into(), gap: 2.0, pieces: vec![piece([1.0, 0.0]), piece([0.0, 1.0])], ..Default::default() };
+        let (e, ids) = with_pictures(extras(), &[Some(3), None]);
+        assert_eq!((e.pieces.len(), ids.len(), e.gap), (0, 0, 2.0));
+        let (e, ids) = with_pictures(extras(), &[Some(3), Some(4)]);
+        assert_eq!((e.pieces.len(), ids), (2, vec![3, 4]));
+    }
+
+    // Each change of the set left the old set's textures on the card
+    #[test]
+    fn the_textures_a_change_of_set_deletes_are_each_of_the_old_reticles_once() {
+        let all = [ReticleArt { pieces: vec![20, 21], ..sight("a") }, ReticleArt { center: Some(9), ..sight("b") }, ReticleArt { marker: None, center: None, ..sight("c") }];
+        let mut ids = reticle_textures(&all);
+        ids.sort();
+        assert_eq!(ids, [7, 8, 9, 20, 21]);
+    }
 
     /// Every gun a kit names is drawn with its own texture. A .tga material is kept as
     /// "TGA<name>.rsb" (the shotgun's spas12_000.tga is TGAspas12_000.rsb), and without it a

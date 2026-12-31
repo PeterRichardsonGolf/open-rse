@@ -52,6 +52,12 @@ pub fn may_fire_now(err_angle: f32, err_lateral: f32, self_control: f32, on_targ
     aimed && on_target_for > delay.min(REACTION_CAP) && (auto || !pressed_last_tick)
 }
 
+/// Seconds after letting the trigger go before it may be pulled again, by a skill out of 100 (`Sim::held_auto`), as in
+/// the original
+pub fn pull_wait(skill: f32) -> f32 {
+    0.35 - 0.0025 * skill
+}
+
 /// The skill's part of the spread, as in the original: 6 at skill 0, 1 at 100. It multiplies the gun's own
 /// movement, crouch and per-shot factors.
 pub fn spread_scale(skill: f32) -> f32 {

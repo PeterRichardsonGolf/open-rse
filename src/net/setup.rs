@@ -1,7 +1,7 @@
 //! Setting up the game a `Setup` describes. The server and every client build their copy of
 //! the game this way, so that the copies start the same.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
@@ -10,7 +10,7 @@ use crate::collision::{CollisionWorld, Params};
 use crate::combat::Health;
 use crate::map;
 use crate::net::proto::Setup;
-use crate::sim::characters::{Characters, Npc, place_terrorists};
+use crate::sim::characters::{Characters, Npc, place_terrorists_in};
 use crate::sim::{Config, Sim};
 
 /// A game with the characters in place and nobody playing yet
@@ -22,22 +22,73 @@ pub fn build_sim(setup: &Setup) -> Result<Sim> {
 /// terrorists started as a game played alone starts them (`mission::place_hunt`). With none, a
 /// hunt has only its set teams, as a hosted game has it today.
 pub fn build_sim_hunting(setup: &Setup, hunt: Option<usize>) -> Result<Sim> {
-    build_sim_placing(setup, |mission, portals, world, c| {
+    build_sim_by(setup, hunt, crate::recording::live_file_starts(&[]), crate::recording::live_double_doors(&[]), true)
+}
+
+/// `build_sim_hunting`, the mission's teams started in file or, as a tape made before that has them, side by side,
+/// and the mission's locked doors set by the double doors' rule or without it. `hunt_rules` as `apply_ruled` has it
+pub fn build_sim_by(setup: &Setup, hunt: Option<usize>, file_starts: bool, double_doors: bool, hunt_rules: bool) -> Result<Sim> {
+    let mut sim = build_sim_ruled(setup, double_doors, hunt_rules, |mission, level, world, c| {
         let mut teams = crate::mission::read(mission)?;
         if let Some(count) = hunt.filter(|_| crate::mission::kind_of(mission).random_terrorists()) {
-            crate::mission::place_hunt(&mut teams, count, Path::new(&setup.map), portals, setup.seed)?;
+            crate::mission::place_hunt(&mut teams, count, level, setup.seed)?;
         }
         // At the host's difficulty, the same for the server, every client and a replay
         // A hunt started here (a lab's run, played as a game alone is) runs its teams' drawn rules of engagement;
         // a server's game starts none
-        let setting = crate::mission::Setting { difficulty: setup.difficulty, hunt_roe: hunt.is_some() && crate::recording::live_hunt_roe(&[]), ..crate::mission::setting(mission) };
-        Ok(place_terrorists(&teams, setup.seed, &setting, world, c))
-    })
+        let setting = crate::mission::Setting { difficulty: setup.difficulty, hunt_roe: hunt.is_some() && crate::recording::live_hunt_roe(&[]), file_starts, ..crate::mission::setting(mission) };
+        let room_of = |p| crate::sim::room_with_floor(level, world, p);
+        Ok(place_terrorists_in(&teams, setup.seed, &setting, &room_of, world, c))
+    })?;
+    sim.file_starts = file_starts;
+    Ok(sim)
+}
+
+/// What starts `Setup::mission` for a hunt played together
+const HUNT_WORD: &str = "hunt:";
+
+/// `Setup::mission` of a hunt played together: `count` terrorists on the mission called `name`. A name,
+/// not a file, so that each machine reads its own
+pub fn hunt_word(count: usize, name: &str) -> String {
+    format!("{HUNT_WORD}{count}:{name}")
+}
+
+/// The count and the mission's name of a `hunt_word`
+pub fn hunt_of(mission: &str) -> Option<(usize, &str)> {
+    let (count, name) = mission.strip_prefix(HUNT_WORD)?.split_once(':')?;
+    Some((count.parse().ok()?, name)).filter(|(_, name)| !name.is_empty())
+}
+
+/// The mission file of a game set up as `setup` says, on this machine
+pub fn mission_file(setup: &Setup) -> Option<PathBuf> {
+    let mission = setup.mission.as_deref()?;
+    match hunt_of(mission) {
+        Some((_, name)) => crate::mission::named(name, setup.difficulty),
+        None => Some(PathBuf::from(mission)),
+    }
+}
+
+/// A level's path as every machine reads it, whichever system named it
+pub fn portable_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+/// A hunt played together: `count` terrorists as TERRORIST HUNT places them in a game played alone, by the
+/// live rules and none of our hunt settings. The server and every client call this with the same `seed` and
+/// difficulty, so their terrorists are the same
+pub fn hunt_terrorists(mission: &Path, level: &dyn crate::level::Level, world: &CollisionWorld, characters: &mut Characters, seed: u64, difficulty: crate::mission::Difficulty, count: usize) -> Result<Vec<Npc>> {
+    let mut starts = crate::sim::characters::TerroristStarts::live(difficulty, &[]);
+    starts.asked = Some(count);
+    crate::sim::characters::start_terrorists(mission, level, seed, &starts, Vec::new, world, characters).map(|(npcs, _)| npcs)
 }
 
 /// `build_sim_hunting` with the mission's terrorists and hostages started by `place`: given the
-/// mission's file, the level's portal count, its world and the characters to dress them from
-pub fn build_sim_placing(setup: &Setup, place: impl FnOnce(&Path, usize, &CollisionWorld, &mut Characters) -> Result<Vec<Npc>>) -> Result<Sim> {
+/// mission's file, the level, its world and the characters to dress them from
+pub fn build_sim_placing(setup: &Setup, place: impl FnOnce(&Path, &dyn crate::level::Level, &CollisionWorld, &mut Characters) -> Result<Vec<Npc>>) -> Result<Sim> {
+    build_sim_ruled(setup, crate::recording::live_double_doors(&[]), true, place)
+}
+
+fn build_sim_ruled(setup: &Setup, double_doors: bool, hunt_rules: bool, place: impl FnOnce(&Path, &dyn crate::level::Level, &CollisionWorld, &mut Characters) -> Result<Vec<Npc>>) -> Result<Sim> {
     let level = Rc::new(if setup.map == "demo" {
         crate::demo::map()
     } else {
@@ -47,13 +98,23 @@ pub fn build_sim_placing(setup: &Setup, place: impl FnOnce(&Path, usize, &Collis
     if setup.map != "demo" {
         crate::cxp::TextureProperties::load()?;
     }
-    let world = CollisionWorld::from_map(&level, Params::default());
+    let mut world = CollisionWorld::from_map(&level, Params::default());
+    // Before anyone is put on a floor
+    world.set_original_slopes(hunt_rules && slopes_as_alone(setup));
     // No model named is none wanted
     let mut characters = (!setup.model.is_empty()).then(|| Characters::load(Path::new(&setup.model), &setup.idle)).flatten();
     // How far anyone sees in the mission, or the default with no mission
-    let sight = setup.mission.as_ref().map_or_else(|| crate::mission::Setting::default().sight, |m| crate::mission::max_los(Path::new(m)));
-    let npcs = match (&setup.mission, &mut characters) {
-        (Some(mission), Some(c)) => place(Path::new(mission), level.portals.portals.len(), &world, c)?,
+    let mission = mission_file(setup);
+    let hunt = setup.mission.as_deref().and_then(hunt_of);
+    if let (Some((_, name)), None) = (hunt, &mission) {
+        anyhow::bail!("this game's hunt mission {name} is not among this install's missions");
+    }
+    let sight = mission.as_ref().map_or_else(|| crate::mission::Setting::default().sight, |m| crate::mission::max_los(m));
+    let npcs = match (&mission, &mut characters) {
+        (Some(mission), Some(c)) => match hunt {
+            Some((count, _)) => hunt_terrorists(mission, level.as_ref(), &world, c, setup.seed, setup.difficulty, count)?,
+            None => place(mission, level.as_ref(), &world, c)?,
+        },
         _ => setup.npcs.iter().map(|n| Npc {
             health: Health::new(),
             pos: n.pos,
@@ -78,23 +139,58 @@ pub fn build_sim_placing(setup: &Setup, place: impl FnOnce(&Path, usize, &Collis
     if setup.map != "demo" {
         sim.load_surfaces(Path::new(&setup.map));
     }
-    apply_setup(&mut sim, setup);
+    apply_ruled(&mut sim, setup, double_doors, hunt_rules);
     sim.sight = sight;
+    // What the elite team's far sight goes by (`squad::elite::far`)
+    sim.difficulty = setup.difficulty;
+    if let Some(m) = &mission {
+        (sim.far_clip, sim.fog_half) = crate::mission::sight_limits(m);
+    }
     sim.bases = setup.bases.clone();
     sim.base_pairs = setup.base_pairs.iter().map(|p| p.bases.clone()).collect();
     sim.mark_start();
     Ok(sim)
 }
 
+/// Reads the level's floor file into a game made by `build_sim`, as the game a player joins with has it: the host's rooms, floors
+/// and ladders are then the client's
+pub fn load_floors(sim: &mut Sim, setup: &Setup) {
+    if setup.map != "demo" {
+        sim.load_ladder_walls();
+    }
+}
+
 /// Applies the host's `Setup` rules and live build-shared rules to `sim`, including map and
 /// mission door locks when `locked_doors` is on. Both the server (`build_sim`) and joined clients
 /// call this so client and server run the same rules.
 pub fn apply_setup(sim: &mut Sim, setup: &Setup) {
+    apply_ruled(sim, setup, crate::recording::live_double_doors(&[]), true);
+}
+
+/// Whether the game `setup` describes is a hunt, which goes by the rules of one played alone
+fn hunts(setup: &Setup) -> bool {
+    setup.mission.as_deref().and_then(hunt_of).is_some()
+}
+
+/// Whether floors and walls are sorted in `setup`'s game as in one played alone: in a hunt
+pub fn slopes_as_alone(setup: &Setup) -> bool {
+    hunts(setup) && crate::recording::live_original_slopes()
+}
+
+/// `apply_setup`, the double doors' rule as `double_doors` has it. A hunt goes by every rule of a game played alone, the
+/// host's settings over them: how the terrorists think, which ladders and ledges there are. `hunt_rules` is off for a tape
+/// made before that
+fn apply_ruled(sim: &mut Sim, setup: &Setup, double_doors: bool, hunt_rules: bool) {
+    let alone = hunt_rules && hunts(setup);
+    if alone {
+        crate::recording::Rules::live(&crate::recording::LiveSettings::default(), false, &[]).apply(sim);
+    }
     sim.pvp = setup.pvp;
     sim.friendly_fire = setup.friendly_fire;
     sim.respawn = setup.respawn;
     sim.climb = setup.climb;
     sim.lean_move = setup.lean_move;
+    sim.free_doors = setup.fluid_doors;
     sim.smoke_cloud = setup.smoke_cloud;
     sim.corpse_settle = setup.corpse_settle;
     sim.death_fall_speed = setup.death_fall_speed;
@@ -117,11 +213,13 @@ pub fn apply_setup(sim: &mut Sim, setup: &Setup) {
     sim.pane_blasts = crate::recording::live_pane_blasts();
     sim.door_glass = crate::recording::live_door_glass();
     sim.eye_rooms = crate::recording::live_eye_rooms();
+    // Set before the mission's door states: a locked one takes its linked leaves
+    sim.double_doors = double_doors;
     sim.locked_doors = crate::recording::live_locked_doors();
     if sim.locked_doors {
         sim.apply_map_locks();
-        if let Some(mission) = setup.mission.as_deref() {
-            sim.apply_door_states(&crate::mission::layout(Path::new(mission)).door_states);
+        if let Some(mission) = mission_file(setup) {
+            sim.apply_door_states(&crate::mission::layout(&mission).door_states);
         }
     }
     sim.mission_objects = crate::recording::live_mission_objects();
@@ -138,7 +236,25 @@ pub fn apply_setup(sim: &mut Sim, setup: &Setup) {
     sim.plan_steps_more = crate::recording::live_plan_steps_more();
     sim.escort_sight = crate::recording::live_escort_sight();
     sim.team_zones = crate::recording::live_team_zones();
-    sim.no_surrender = crate::recording::live_no_surrender();
+    // Any other network game runs no original brain, which hostages engaged on sight, giving up and shared targets all need:
+    // they stay off, and its recordings do not claim them
+    sim.no_surrender |= !alone;
+    sim.held_auto = crate::recording::live_held_auto(&[]);
+    sim.fight_on_the_move = crate::recording::live_fight_on_the_move(&[]);
+    sim.spread_by_gait = crate::recording::live_spread_by_gait(&[]);
+    sim.terrorist_crossfire = crate::recording::live_terrorist_crossfire(&[]);
+    sim.squeeze_out = crate::recording::live_squeeze_out(&[]);
+    sim.viewer_ray = crate::recording::live_viewer_ray(&[]);
+    sim.quiet_rifles = crate::recording::live_quiet_rifles(&[]);
+    sim.real_frags = crate::recording::live_real_frags(&[]);
+    sim.frag_doors = crate::recording::live_frag_doors(&[]);
+    sim.frag_fragments = crate::recording::live_frag_fragments(&[]);
+    sim.terrorist_posts = crate::recording::live_terrorist_posts(&[]);
+    sim.team_follow = crate::recording::live_team_follow(&[]);
+    sim.team_pace = crate::recording::live_team_pace(&[]);
+    sim.ladder_motions = crate::recording::live_ladder_motions(&[]);
+    sim.motion_clock = crate::recording::live_motion_clock(&[]);
+    sim.hostage_returns = crate::recording::live_hostage_returns(&[]);
     sim.body_rooms = crate::recording::live_body_rooms();
     sim.closed_head_aim = crate::recording::live_closed_head_aim();
     sim.hostage_enemy = crate::recording::live_hostage_enemy(&[]);
@@ -153,29 +269,142 @@ pub fn apply_setup(sim: &mut Sim, setup: &Setup) {
     sim.terrorist_pace = crate::recording::live_terrorist_pace(&[]);
     sim.tap_growth = crate::recording::live_tap_growth(&[]);
     sim.bullet_sight = crate::recording::live_bullet_sight(&[]);
+    sim.set_eye_heights(crate::recording::live_eye_heights(&[]));
     sim.set_sound_layers(crate::recording::live_sound_layers(&[]));
+    sim.aim_reopens = crate::recording::live_aim_reopens(&[]);
+    sim.shot_through_glass = crate::recording::live_shot_through_glass(&[]);
+    sim.rainbow_deaths = crate::recording::live_rainbow_deaths(&[]);
+    sim.object_shapes = crate::recording::live_object_shapes(&[]);
+    sim.link_floor = crate::recording::live_link_floor(&[]);
+    sim.hostage_ladders = crate::recording::live_hostage_ladders(&[]);
+    sim.set_vehicle_rule(crate::recording::live_vehicles(&[]));
+    sim.set_vehicle_damage_rule(crate::recording::live_vehicle_damage(&[]));
+    sim.climb_first = crate::recording::live_climb_first(&[]);
+    sim.charge_rules = crate::recording::live_charge_rules(&[]);
+    sim.follow_floor = crate::recording::live_follow_floor(&[]);
+    sim.objects_break = crate::recording::live_objects_break(&[]);
+    sim.objects_fall = crate::recording::live_objects_fall(&[]);
+    sim.stock_ai_leftovers = crate::recording::live_stock_ai_leftovers(&[]);
+    sim.hostage_fright = crate::recording::live_hostage_fright(&[]);
+    sim.bullet_stun = crate::recording::live_bullet_stun(&[]);
+    sim.hostage_backs_out = crate::recording::live_hostage_backs_out(&[]);
+    sim.climb_front = crate::recording::live_climb_front(&[]);
+    sim.falls_hurt = crate::recording::live_falls_hurt(&[]);
+    sim.stock_ai_rest = crate::recording::live_stock_ai_rest(&[]);
+    sim.round_rooms = crate::recording::live_round_rooms(&[]);
+    sim.timed_goals = crate::recording::live_timed_goals(&[]);
+    sim.mission_verdicts = crate::recording::live_mission_verdicts(&[]);
+    sim.small_sounds = crate::recording::live_small_sounds(&[]);
+    sim.bloom_by_speed = crate::recording::live_bloom_by_speed(&[]);
+    sim.bloom_on_sprint = crate::recording::live_bloom_on_sprint(&[]);
+    sim.set_map_objects(crate::recording::live_map_objects(&[]));
+    sim.load_pace = crate::recording::live_load_pace(&[]);
+    sim.chosen_ammo = crate::recording::live_chosen_ammo(&[]);
+    sim.file_starts = crate::recording::live_file_starts(&[]);
     sim.auto_doors = crate::recording::live_auto_doors();
+    sim.door_destroyed = crate::recording::live_door_destroyed(&[]);
+    sim.blast_rules = crate::recording::live_blast_rules(&[]);
+    sim.set_launched_rounds(crate::recording::live_launched_rounds(&[]));
+    sim.doors_stop_blasts = setup.doors_stop_blasts && sim.blast_rules;
+    sim.footsteps_heard = setup.footsteps_heard;
+    sim.elite_balance = setup.elite_balance;
+    sim.set_leaf_concealment(setup.leaf_concealment);
+    sim.body_clearance = setup.body_clearance;
     // Bodies fall onto the floor of the room under them, likewise on for every game
     sim.fall_floor_room = crate::recording::live_fall_floor_room();
+    sim.falls_keep_storey = crate::recording::live_falls_keep_storey();
+    // Blasts and flashes look for a man by the floor he stands on, on for every game
+    sim.men_by_floor = crate::recording::live_men_by_floor();
+    sim.mission_plates = crate::recording::live_mission_plates();
+    sim.plate_sets_off = crate::recording::live_plate_sets_off();
+    sim.mission_sounds = crate::recording::live_mission_sounds();
     if let Some(open) = setup.doors_open {
         sim.set_doors_open(open);
     }
+    if let Some(mission) = mission_file(setup) {
+        sim.load_vehicles(&mission);
+        let layout = crate::mission::layout(&mission);
+        sim.set_map_marks(&layout);
+        sim.set_mission_plates(layout.plates);
+        sim.set_mission_sounds(layout.emitters);
+        sim.cold_rooms = crate::mission::cold_rooms(&mission);
+    }
+    // Last: the men are dealt their guns by the rules above
+    crate::net::seats::seat(sim, &setup.seats);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_network_game_goes_by_the_teams_pace_and_the_hostage_who_returns_and_its_tape_says_so() {
+        use crate::recording::RuleFlags;
+        let sim = build_sim(&crate::net::lab::demo_setup()).unwrap();
+        assert!(sim.team_pace && sim.hostage_returns);
+        let flags = RuleFlags::of_sim(&sim);
+        assert!(flags.has(RuleFlags::TEAM_PACE) && flags.has(RuleFlags::HOSTAGE_RETURNS));
+    }
+
+    // Needs no game data: a hunt whose mission is not here still goes by its rules
+    #[test]
+    fn a_hunt_goes_by_the_rules_of_a_game_played_alone() {
+        let mut alone = build_sim(&crate::net::lab::demo_setup()).unwrap();
+        crate::recording::Rules::live(&crate::recording::LiveSettings::default(), false, &[]).apply(&mut alone);
+        let mut served = build_sim(&crate::net::lab::demo_setup()).unwrap();
+        let rules = |s: &Sim| [
+            s.original_brain, s.original_terrorists, s.original_hearing, s.heard_reaction, s.fear_and_stealth, s.fear_reactions, s.lost_target, s.stun_reaction,
+            s.terrorist_barks, s.terrorist_doors, s.aim_at_seen_part, s.advance_retarget, s.shared_targets, s.hostage_surrender, s.no_surrender, s.armour_damage, s.original_flash,
+            // What can be climbed and walked on, and what bodies meet
+            s.ladder_walls, s.wall_strips, s.open_leaves, s.player_bodies, s.swing_axis(),
+        ];
+        assert_ne!(rules(&served), rules(&alone), "a team game has none of them");
+        apply_setup(&mut served, &Setup { mission: Some(hunt_word(5, "nowhere")), ..crate::net::lab::demo_setup() });
+        assert_eq!(rules(&served), rules(&alone));
+        // The host's own settings stay his
+        apply_setup(&mut served, &Setup { mission: Some(hunt_word(5, "nowhere")), lean_move: true, friendly_fire: false, modern_handling: true, fluid_doors: true, ..crate::net::lab::demo_setup() });
+        assert!(served.lean_move && !served.friendly_fire && served.modern_handling && served.free_doors);
+    }
+
+    // The embassy's outer ladder is one of the level's wall strips alone
+    #[test]
+    fn a_hunt_has_the_ladders_of_a_game_played_alone() {
+        let map = "data/map/cl01/cl01.map";
+        if crate::mission::named("cl01_tht", crate::mission::Difficulty::Medium).is_none() || !Path::new(map).exists() {
+            return;
+        }
+        let setup = Setup { map: map.to_string(), mission: Some(hunt_word(5, "cl01_tht")), ..crate::net::lab::demo_setup() };
+        let mut hunt = build_sim(&setup).unwrap();
+        load_floors(&mut hunt, &setup);
+        let mut alone = build_sim(&Setup { mission: None, ..setup.clone() }).unwrap();
+        load_floors(&mut alone, &setup);
+        assert_ne!(hunt.ladders.len(), alone.ladders.len(), "a team game keeps the ladders it has");
+        alone.use_live_ladders(&[]);
+        let feet = |s: &Sim| s.ladders.iter().map(|l| [l.bottom, l.top]).collect::<Vec<_>>();
+        assert_eq!(feet(&hunt), feet(&alone));
+    }
+
+    // The mission's locked doors are set as the sim is built: an older tape's rule has to be in by then
+    #[test]
+    fn a_sim_is_built_with_the_double_doors_rule_it_is_asked_for() {
+        let setup = crate::net::lab::demo_setup();
+        for rule in [false, true] {
+            assert_eq!(build_sim_by(&setup, None, true, rule, true).unwrap().double_doors, rule);
+        }
+    }
     use crate::net::link::MAX_PACKET;
     use crate::net::proto::ToClient;
+    use crate::recording::RuleFlags;
 
     #[test]
     fn everyone_places_the_missions_terrorists_alike_from_a_setup_that_fits_a_datagram() {
         let map = "data/map/rm19/rm19.map";
         let Some(mission) = crate::mission::find(Path::new(map), crate::mission::Difficulty::Medium) else { return };
         let setup = Setup {
+            seats: Vec::new(),
             map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(),
             magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0, seed: 99, culling: true, pvp: true,
-            friendly_fire: true, respawn: true, climb: false, lean_move: false, smoke_cloud: false, cam3p: false, corpse_settle: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, difficulty: crate::mission::Difficulty::Medium, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
+            friendly_fire: true, respawn: true, climb: false, lean_move: false, smoke_cloud: false, doors_stop_blasts: false, footsteps_heard: true, elite_balance: None, leaf_concealment: false, body_clearance: false, fluid_doors: false, cam3p: false, corpse_settle: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, difficulty: crate::mission::Difficulty::Medium, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
         };
         let (server, client) = (build_sim(&setup).unwrap(), build_sim(&setup).unwrap());
         // The most terrorists on any level at medium
@@ -183,8 +412,104 @@ mod tests {
         assert!(server.npcs.iter().all(|n| n.body.is_some() && n.stance.is_some()));
         let at = |s: &Sim| s.npcs.iter().map(|n| (n.pos, n.yaw, n.body, n.stance)).collect::<Vec<_>>();
         assert_eq!(at(&server), at(&client));
-        let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup }.encode();
+        let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup, mods: Vec::new() }.encode();
         assert!(bytes.len() <= MAX_PACKET, "{} bytes", bytes.len());
+    }
+
+    #[test]
+    fn a_host_has_the_levels_floors_and_so_has_its_recording_from_the_use_keys_rooms_on() {
+        use crate::recording::RuleFlags;
+        let map = "data/map/rm19/rm19.map";
+        if !Path::new(map).exists() {
+            return;
+        }
+        let setup = Setup { map: map.to_string(), ..crate::net::lab::demo_setup() };
+        let mut host = build_sim(&setup).unwrap();
+        load_floors(&mut host, &setup);
+        assert!(host.sht.is_some());
+        for (flags, floors) in [(RuleFlags::default(), false), (RuleFlags::from_bits(RuleFlags::CHARGE_RULES).unwrap(), true)] {
+            let rec = crate::net::record::ServerRecording { version: 30, build: "test".to_string(), flags, setup: setup.clone(), spawns: Vec::new(), ticks: Vec::new(), checks: Vec::new(), radio: None };
+            assert_eq!(rec.start().unwrap().sht.is_some(), floors, "a tape made without them plays without them");
+        }
+    }
+
+    /// The server's terrorists hear footsteps as the host set it, and its tape keeps that, one made before
+    /// the setting with them heard
+    #[test]
+    fn a_servers_game_has_the_hosts_terrorist_numbers_and_its_tape_keeps_them() {
+        use crate::sim::brain::balance::{Balance, row};
+        let numbers = Balance { notice: 0.7, reaction: 0.2, spread: 1.4, near: 900.0, settle: 0.8 };
+        for balance in [None, Some(row(crate::mission::Difficulty::Easy)), Some(numbers)] {
+            let setup = Setup { elite_balance: balance, ..crate::net::lab::demo_setup() };
+            let sim = build_sim(&setup).unwrap();
+            assert_eq!(sim.elite_balance, balance);
+            let flags = RuleFlags::of_sim(&sim);
+            assert_eq!(flags.has(RuleFlags::ELITE_BALANCE), balance.is_some());
+            let rec = crate::net::record::ServerRecorder::new("test", setup, Vec::new(), flags).recording(&sim);
+            let bytes = rec.to_bytes();
+            let back = crate::net::record::ServerRecording::from_bytes(&bytes).unwrap();
+            assert_eq!((back.setup.elite_balance, back.start().unwrap().elite_balance), (balance, balance));
+            assert_eq!(back.to_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_servers_game_takes_leaves_as_concealment_by_the_hosts_setting_and_its_tape_keeps_it() {
+        for on in [false, true] {
+            let setup = Setup { leaf_concealment: on, ..crate::net::lab::demo_setup() };
+            let sim = build_sim(&setup).unwrap();
+            assert_eq!(sim.leaf_concealment(), on);
+            let flags = RuleFlags::of_sim(&sim);
+            assert_eq!(flags.has(RuleFlags::LEAF_CONCEALMENT), on);
+            let rec = crate::net::record::ServerRecorder::new("test", setup, Vec::new(), flags).recording(&sim);
+            let back = crate::net::record::ServerRecording::from_bytes(&rec.to_bytes()).unwrap();
+            assert_eq!(back.start().unwrap().leaf_concealment(), on);
+        }
+    }
+
+    #[test]
+    fn a_servers_game_hears_footsteps_by_the_hosts_setting_and_its_tape_keeps_it() {
+        for heard in [false, true] {
+            let setup = Setup { footsteps_heard: heard, ..crate::net::lab::demo_setup() };
+            let sim = build_sim(&setup).unwrap();
+            assert_eq!(sim.footsteps_heard, heard);
+            let flags = RuleFlags::of_sim(&sim);
+            assert_eq!(flags.has(RuleFlags::FOOTSTEPS_UNHEARD), !heard);
+            let rec = crate::net::record::ServerRecorder::new("test", setup, Vec::new(), flags).recording(&sim);
+            let back = crate::net::record::ServerRecording::from_bytes(&rec.to_bytes()).unwrap();
+            assert_eq!((back.setup.footsteps_heard, back.start().unwrap().footsteps_heard), (heard, heard));
+        }
+        let old = crate::net::record::ServerRecording { version: 30, build: "test".to_string(), flags: RuleFlags::default(), setup: Setup { footsteps_heard: false, ..crate::net::lab::demo_setup() }, spawns: Vec::new(), ticks: Vec::new(), checks: Vec::new(), radio: None };
+        assert!(old.start().unwrap().footsteps_heard, "a tape without the bit");
+    }
+
+    /// The hall on rm02's second deck: the outside of the ship has a wall across its open end, which stops no one
+    /// who stands in the hall
+    #[test]
+    fn the_squads_way_goes_through_an_opening_only_the_ships_outside_walls_off() {
+        let map = "data/map/rm02/rm02.map";
+        if !Path::new(map).exists() {
+            return;
+        }
+        let setup = Setup { map: map.to_string(), ..crate::net::lab::demo_setup() };
+        let mut sim = build_sim(&setup).unwrap();
+        load_floors(&mut sim, &setup);
+        let (beside, hall) = ([28460.0f32, 33127.0, 31170.0], [28680.0f32, 33127.0, 31170.0]);
+        // A man walks in from the hall beside it
+        let slot = sim.add_player(beside).unwrap();
+        let mut walk = crate::sim::Input { forward: true, ..Default::default() };
+        walk.set_look(270.0, 0.0);
+        let inputs: Vec<_> = (0..=slot).map(|k| if k == slot { walk } else { Default::default() }).collect();
+        for _ in 0..120 {
+            sim.tick(&inputs, crate::sim::TICK);
+        }
+        assert!(sim.players[slot].player.pos[0] > hall[0], "{:?}", sim.players[slot].player.pos);
+        // And the squad's way leads there, and on into the washroom
+        let nav = crate::net::tactics::Navigation::for_squad_from(&sim, map, &[beside]);
+        let rooms = |p| sim.standing_rooms(p, None).0;
+        for to in [hall, [29086.0, 33127.0, 31295.0]] {
+            assert!(nav.grid.path(&sim.world, beside, &rooms(beside), to, &rooms(to), &[]).is_some(), "{to:?}");
+        }
     }
 
     #[test]
@@ -193,9 +518,10 @@ mod tests {
         let map = "data/map/rm19/rm19.map";
         let Some(mission) = crate::mission::find(Path::new(map), Difficulty::Medium) else { return };
         let setup = Setup {
+            seats: Vec::new(),
             map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(),
             magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0, seed: 99, culling: true, pvp: true,
-            friendly_fire: true, respawn: true, climb: false, lean_move: false, smoke_cloud: false, cam3p: false, corpse_settle: true, death_fall_speed: 1.0, modern_handling: false, corpse_clear: true, difficulty: Difficulty::Hard, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
+            friendly_fire: true, respawn: true, climb: false, lean_move: false, smoke_cloud: false, doors_stop_blasts: false, footsteps_heard: true, elite_balance: None, leaf_concealment: false, body_clearance: false, fluid_doors: false, cam3p: false, corpse_settle: true, death_fall_speed: 1.0, modern_handling: false, corpse_clear: true, difficulty: Difficulty::Hard, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
         };
         let limits = |s: &Sim| s.npcs.iter().map(|n| n.health.limit).collect::<Vec<_>>();
         let server = build_sim(&setup).unwrap();
@@ -218,7 +544,7 @@ mod tests {
         // setting: a host at 2 and a client whose own is 1, and the other way round
         for host in [2.0, 1.0] {
             let setup = Setup { death_fall_speed: host, ..crate::net::lab::demo_setup() };
-            let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone() }.encode();
+            let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone(), mods: Vec::new() }.encode();
             let ToClient::Accept { setup: sent, .. } = ToClient::decode(&bytes).unwrap() else { panic!("not an accept") };
             assert_eq!(sent, setup);
             let client = build_sim(&sent).unwrap();
@@ -231,9 +557,10 @@ mod tests {
         let map = "data/map/rm19/rm19.map";
         let Some(mission) = crate::mission::find(Path::new(map), crate::mission::Difficulty::Medium) else { return };
         let setup = Setup {
+            seats: Vec::new(),
             map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(),
             magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0, seed: 99, culling: true, pvp: true,
-            friendly_fire: true, respawn: true, climb: false, lean_move: false, smoke_cloud: false, cam3p: false, corpse_settle: false, death_fall_speed: 2.0, modern_handling: false, corpse_clear: false, difficulty: crate::mission::Difficulty::Medium, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
+            friendly_fire: true, respawn: true, climb: false, lean_move: false, smoke_cloud: false, doors_stop_blasts: false, footsteps_heard: true, elite_balance: None, leaf_concealment: false, body_clearance: false, fluid_doors: false, cam3p: false, corpse_settle: false, death_fall_speed: 2.0, modern_handling: false, corpse_clear: false, difficulty: crate::mission::Difficulty::Medium, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
         };
         let (server, client) = (build_sim(&setup).unwrap(), build_sim(&setup).unwrap());
         let flags = |s: &Sim| s.npcs.iter().map(|n| n.terrorist).collect::<Vec<_>>();
@@ -247,7 +574,7 @@ mod tests {
         // A server's game has no plan teams: the server, each client and a server recording's
         // replay all build it here, with the rule off, so they agree
         let setup = crate::net::lab::demo_setup();
-        let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone() }.encode();
+        let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone(), mods: Vec::new() }.encode();
         let ToClient::Accept { setup: sent, .. } = ToClient::decode(&bytes).unwrap() else { panic!("not an accept") };
         let (server, client) = (build_sim(&setup).unwrap(), build_sim(&sent).unwrap());
         assert!(!server.plan_execution && !client.plan_execution);
@@ -263,7 +590,7 @@ mod tests {
         // The server, each client and a server recording's replay all build the game here, with
         // the rule off, so they agree: everyone is hit as one in light armor
         let setup = crate::net::lab::demo_setup();
-        let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone() }.encode();
+        let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone(), mods: Vec::new() }.encode();
         let ToClient::Accept { setup: sent, .. } = ToClient::decode(&bytes).unwrap() else { panic!("not an accept") };
         let (server, client) = (build_sim(&setup).unwrap(), build_sim(&sent).unwrap());
         assert!(!server.armour_damage && !client.armour_damage);
@@ -277,7 +604,7 @@ mod tests {
         // The terrorists' four rules of hearing, reaction, the rest and fear: off on the server,
         // each client and a server recording's replay alike, so they agree
         let setup = crate::net::lab::demo_setup();
-        let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone() }.encode();
+        let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone(), mods: Vec::new() }.encode();
         let ToClient::Accept { setup: sent, .. } = ToClient::decode(&bytes).unwrap() else { panic!("not an accept") };
         // (and none of our own ways, kept as settings)
         let four = |s: &Sim| [s.original_hearing, s.heard_reaction, s.original_terrorists, s.fear_reactions]
@@ -303,7 +630,7 @@ mod tests {
         let mut spreads = Vec::new();
         for host in [true, false] {
             let setup = Setup { modern_handling: host, ..crate::net::lab::demo_setup() };
-            let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone() }.encode();
+            let (bytes, _) = ToClient::Accept { token: 1, slot: 0, tick: 0, setup: setup.clone(), mods: Vec::new() }.encode();
             let ToClient::Accept { setup: sent, .. } = ToClient::decode(&bytes).unwrap() else { panic!("not an accept") };
             assert_eq!(sent, setup);
             let mut client = build_sim(&sent).unwrap();
@@ -314,8 +641,8 @@ mod tests {
             let replay = crate::net::record::ServerRecording::from_bytes(&rec.to_bytes()).unwrap().start().unwrap();
             assert_eq!(replay.modern_handling, host, "a server recording replays with the host's handling");
         }
-        // The host's modern handling walks with the narrower spread
-        assert!(spreads[0] < spreads[1], "{spreads:?}");
+        // The host's modern handling runs with the wider spread
+        assert!(spreads[0] > spreads[1], "{spreads:?}");
     }
 
     #[test]
@@ -323,9 +650,10 @@ mod tests {
         let map = "data/map/rm19/rm19.map";
         let Some(mission) = crate::mission::find(Path::new(map), crate::mission::Difficulty::Medium) else { return };
         let setup = Setup {
+            seats: Vec::new(),
             map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(),
             magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0, seed: 99, culling: true, pvp: true,
-            friendly_fire: true, respawn: false, climb: false, lean_move: false, smoke_cloud: false, cam3p: false, corpse_settle: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, difficulty: crate::mission::Difficulty::Medium, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
+            friendly_fire: true, respawn: false, climb: false, lean_move: false, smoke_cloud: false, doors_stop_blasts: false, footsteps_heard: true, elite_balance: None, leaf_concealment: false, body_clearance: false, fluid_doors: false, cam3p: false, corpse_settle: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, difficulty: crate::mission::Difficulty::Medium, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
         };
         let mut sim = build_sim(&setup).unwrap();
         assert!(!sim.panes.is_empty() && !sim.doors.is_empty());
@@ -350,7 +678,7 @@ mod tests {
         sim.npcs[0].pos[0] += 500.0;
         sim.add_player([0.0; 3]);
         let by = sim.occupant(0);
-        sim.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade::thrown([0.0; 3], [0.0, 1.0, 0.0], 0.5, [0.0; 3]), owner: 0, by, side: None, def: None, room: None });
+        sim.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade::thrown([0.0; 3], [0.0, 1.0, 0.0], 0.5, [0.0; 3]), owner: 0, by, side: None, def: None, room: None, flying: Default::default() });
 
         sim.new_round(5);
         assert!(sim.broken_at.iter().all(Option::is_none));
@@ -373,15 +701,16 @@ mod tests {
         let map = "data/map/rm19/rm19.map";
         let Some(mission) = crate::mission::find(Path::new(map), crate::mission::Difficulty::Medium) else { return };
         let setup = Setup {
+            seats: Vec::new(),
             map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(),
             magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0, seed: 99, culling: true, pvp: true,
-            friendly_fire: true, respawn: false, climb: false, lean_move: false, smoke_cloud: false, cam3p: false, corpse_settle: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, difficulty: crate::mission::Difficulty::Medium, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
+            friendly_fire: true, respawn: false, climb: false, lean_move: false, smoke_cloud: false, doors_stop_blasts: false, footsteps_heard: true, elite_balance: None, leaf_concealment: false, body_clearance: false, fluid_doors: false, cam3p: false, corpse_settle: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, difficulty: crate::mission::Difficulty::Medium, bases: [Vec::new(), Vec::new()], uniforms: crate::net::proto::UNIFORMS.map(String::from), base_pairs: Vec::new(), doors_open: None, mission: Some(mission.display().to_string()), npcs: Vec::new(),
         };
         let mut server = build_sim(&setup).unwrap();
         server.add_player([0.0; 3]);
         let by = server.occupant(0);
         for def in [None, Some(crate::equipment::GrenadeDef::flashbang()), Some(crate::equipment::GrenadeDef::smoke())] {
-            server.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade::thrown([0.0; 3], [0.0, 1.0, 0.0], 0.5, [0.0; 3]), owner: 0, by, side: None, def: def.map(std::rc::Rc::new), room: None });
+            server.thrown.push(crate::sim::Thrown { grenade: crate::grenade::Grenade::thrown([0.0; 3], [0.0, 1.0, 0.0], 0.5, [0.0; 3]), owner: 0, by, side: None, def: def.map(std::rc::Rc::new), room: None, flying: Default::default() });
         }
         let mut client = build_sim(&setup).unwrap();
         client.add_player([0.0; 3]);
@@ -409,4 +738,30 @@ mod tests {
             assert_eq!(sim.gadgets.locked.len(), 8, "RM06 DoorStates locks should be applied by build_sim");
         }
     }
+
+    #[test]
+    fn a_hunt_is_named_not_pathed_so_each_machine_reads_its_own() {
+        assert_eq!(hunt_word(30, "rm05_tht"), "hunt:30:rm05_tht");
+        assert_eq!(hunt_of("hunt:30:rm05_tht"), Some((30, "rm05_tht")));
+        for other in ["data/mission/RM05.mis", "hunt:", "hunt:x:rm05_tht", "hunt:30:", ""] {
+            assert_eq!(hunt_of(other), None, "{other}");
+        }
+        assert_eq!(portable_path("data/map\\rm05\\rm05.map"), "data/map/rm05/rm05.map");
+    }
+
+    #[test]
+    fn a_hunt_places_the_terrorists_asked_for_the_same_on_every_machine() {
+        let map = "data/map/rm05/rm05.map";
+        if !Path::new(map).exists() {
+            return;
+        }
+        let setup = Setup { map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(), mission: Some(hunt_word(17, "rm05_tht")), npcs: Vec::new(), ..crate::net::lab::demo_setup() };
+        let file = mission_file(&setup).expect("the hunt's mission");
+        assert!(file.to_string_lossy().to_ascii_lowercase().contains("rm05_tht"), "{file:?}");
+        let (server, client) = (build_sim(&setup).unwrap(), build_sim(&setup).unwrap());
+        assert_eq!(server.npcs.iter().filter(|n| n.terrorist).count(), 17);
+        let at = |s: &Sim| s.npcs.iter().map(|n| (n.pos, n.yaw)).collect::<Vec<_>>();
+        assert_eq!(at(&server), at(&client));
+    }
 }
+

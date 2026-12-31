@@ -1,7 +1,7 @@
 use std::path::Path;
 use glfw::Window;
 use rogue_reborn::sim;
-use rogue_reborn::map;
+use rogue_reborn::telemetry::{mark_line, mark_saved_line, unique_stem};
 use crate::args::Args;
 use crate::debug::{DUMP_SAID, DebugReport, dump_saved_line, write_debug_dump};
 use crate::opengl::*;
@@ -20,7 +20,7 @@ const BENCH_WARMUP: u32 = 30;
 // What the capture reads besides the loop's structs
 pub struct CapturePass<'a> {
     pub args: &'a Args,
-    pub level: &'a map::Map,
+    pub level: &'a dyn rogue_reborn::level::Level,
     pub sim: &'a sim::Sim,
     pub me: usize,
     pub fps: f32,
@@ -46,13 +46,17 @@ pub struct CapturePass<'a> {
     pub settings: &'a [String],
     /// The last second's frame line and the last hitches (see `hitch`)
     pub frame_timing: &'a [String],
+    /// The sounds playing and lately started, for the dump
+    pub sounds: &'a [String],
+    /// The session's folder, as the dump names it
+    pub session_name: Option<&'a str>,
 }
 
 // Runs after the frame is drawn and before the buffers swap, so the readback sees the frame.
 // Returns true when the loop is to end.
 pub fn capture_frame(pass: CapturePass, toggles: &mut Toggles, timing: &mut Timing, overlay: &mut Overlay,
                      scene: &Scene, pview: &PlayerView, session: &Session, window: &mut Window) -> bool {
-    let CapturePass { args, level, sim, me, fps, render_ms, raw_dt, current_rooms, drawn_rooms, teams, roster, kills, staging, clip_over, clip_live, clip_time, settings, frame_timing } = pass;
+    let CapturePass { args, level, sim, me, fps, render_ms, raw_dt, current_rooms, drawn_rooms, teams, roster, kills, staging, clip_over, clip_live, clip_time, settings, frame_timing, sounds, session_name } = pass;
     // A check's scene is over: its last frame, drawn without the card, is the picture asked for
     if clip_over {
         if let Some(path) = &args.ref_frame {
@@ -137,7 +141,14 @@ pub fn capture_frame(pass: CapturePass, toggles: &mut Toggles, timing: &mut Timi
             format!("{dir}/{:04}", *n)
         });
         let clipping = clip_stem.is_some();
-        let stem = clip_stem.or_else(|| marking.as_ref().map(|(stem, _)| stem.clone()));
+        // Two asked for in one second get names of their own
+        let stem = clip_stem.unwrap_or_else(|| unique_stem(&marking.as_ref().map_or_else(|| format!("{}/dump-{}{}", rogue_reborn::portable::debug_dir(), crate::debug::stamp(), crate::split::mark_suffix()), |(stem, _)| stem.clone())));
+        // A clip's pictures are no marks of their own
+        let asked = one_dump || marking.is_some();
+        if asked {
+            toggles.mark_lines.push(mark_line(sim.time, &stem));
+        }
+        let mut failed = std::mem::take(&mut toggles.mark_failed);
         let (fw, fh) = window.get_framebuffer_size();
         let rgb = read_framebuffer(fw, fh);
         // The camera the picture was drawn from: a dev camera's (`--view-fixed`, `--view-actor`) when one is asked
@@ -148,7 +159,7 @@ pub fn capture_frame(pass: CapturePass, toggles: &mut Toggles, timing: &mut Timi
         let dir = [f[0], f[1], -f[2]];
         let hit = sim.world.raycast_hit(eye, dir, 20000.0).map(|hit| {
             let point = [eye[0] + dir[0] * hit.dist, eye[1] + dir[1] * hit.dist, eye[2] + dir[2] * hit.dist];
-            let material = hit.material.and_then(|m| level.materials.materials.get(m)).map_or("?", |m| m.filename.as_str());
+            let material = hit.material.and_then(|m| level.drawn().materials.materials.get(m)).map_or("?", |m| m.filename.as_str());
             (hit, point, material)
         });
         let feet = [eye[0], eye[1] - if toggles.first_person { pview.eye_now } else { 0.0 }, eye[2]];
@@ -157,7 +168,7 @@ pub fn capture_frame(pass: CapturePass, toggles: &mut Toggles, timing: &mut Timi
                 let c = d.center(s.open);
                 let dist = ((c[0] - eye[0]).powi(2) + (c[1] - eye[1]).powi(2) + (c[2] - eye[2]).powi(2)).sqrt();
                 (dist <= 500.0).then(|| format!("{} {:.0} units away, {:.0}% open{}", d.name, dist, s.open * 100.0,
-                    d.portal.map_or(String::new(), |p| format!(", portal {}", level.portals.portals[p].name))))
+                    d.portal.map_or(String::new(), |p| format!(", portal {}", level.portals()[p].name))))
             })
             .collect();
         let depth_bits = {
@@ -166,16 +177,18 @@ pub fn capture_frame(pass: CapturePass, toggles: &mut Toggles, timing: &mut Timi
             bits
         };
         let hud_lines = overlay.hud_lines.borrow().clone();
+        let order_keys = toggles.order_presses.dump_lines();
         let report = DebugReport {
             map_path: &session.map_path, map_num: &session.map_num, level, eye, feet, yaw: camera.yaw, pitch: camera.pitch, dir,
             hit, first_person: toggles.first_person, third_person: toggles.third_person, textured: toggles.textured, room_debug: toggles.room_debug, show_portals: toggles.show_portals, show_collisions: toggles.show_collisions, sprite_mode: toggles.sprite_mode, depth_bits,
             fps, render_ms, culling: sim.culling, portal_paths: args.portal_paths, room: current_rooms.first().copied(), drawn: drawn_rooms, collision: &sim.players[me].collision_rooms, player_rooms: &sim.players[me].player_rooms, render_rooms: &sim.players[me].render_rooms, doors: &nearby_doors,
-            terrorists: &sim.terrorist_report(me), teams, roster, kills, hud: &hud_lines, log: overlay.recent_log.make_contiguous(), settings, frame_timing,
+            terrorists: &sim.terrorist_report(me), vehicles: &sim.vehicle_report(), teams, roster, kills, hud: &hud_lines, log: &overlay.recent_log.lines(), order_keys: &order_keys, settings, frame_timing, sounds, session: session_name,
         };
-        if let Err(e) = std::fs::create_dir_all(stem.as_deref().and_then(|s| Path::new(s).parent()).unwrap_or(Path::new("debug"))) {
+        if let Err(e) = std::fs::create_dir_all(Path::new(&stem).parent().unwrap_or(Path::new(&rogue_reborn::portable::debug_dir()))) {
             eprintln!("debug dump failed: {e:#}");
         }
-        match write_debug_dump(&report, &rgb, fw as u32, fh as u32, stem) {
+        let mut events_written = false;
+        match write_debug_dump(&report, &rgb, fw as u32, fh as u32, Some(stem.clone())) {
             Ok(stem) if !clipping => {
                 println!("wrote {stem}.png and {stem}.txt");
                 // Said on screen too, in either HUD's message place, so the player knows F2 took
@@ -189,13 +202,27 @@ pub fn capture_frame(pass: CapturePass, toggles: &mut Toggles, timing: &mut Timi
                     }
                 }
                 if let Some((_, events)) = &marking {
-                    if let Err(e) = std::fs::write(Path::new(&stem).with_file_name("events.jsonl"), events) {
-                        eprintln!("could not write the mark's events: {e:#}");
+                    match std::fs::write(Path::new(&stem).with_file_name("events.jsonl"), events) {
+                        Ok(()) => events_written = true,
+                        Err(e) => {
+                            eprintln!("could not write the mark's events: {e:#}");
+                            failed.push(format!("events: {}", e.kind()));
+                        }
                     }
                 }
             }
             Ok(_) => {}
-            Err(e) => eprintln!("debug dump failed: {e:#}"),
+            Err(e) => {
+                eprintln!("debug dump failed: {e:#}");
+                failed.push(e.downcast_ref::<std::io::Error>().map_or_else(|| "dump".to_string(), |e| format!("dump: {}", e.kind())));
+            }
+        }
+        if asked {
+            let mut ok: Vec<&str> = ["png", "txt"].into_iter().filter(|ext| Path::new(&format!("{stem}.{ext}")).exists()).collect();
+            if events_written {
+                ok.push("events");
+            }
+            toggles.mark_lines.push(mark_saved_line(sim.time, &stem, &ok, &failed));
         }
         if toggles.clip.as_ref().is_some_and(|(start, ..)| start.elapsed().as_secs_f32() >= CLIP_SECONDS) {
             if let Some((_, dir, n)) = toggles.clip.take() {

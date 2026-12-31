@@ -97,10 +97,15 @@ pub struct TestRunClient {
     settled: Option<u32>,
     sink: Option<Sink>,
     watch: AiWatch,
+    /// The session log's roster, and the real time its sounds are folded by
+    roster_log: roster::RosterLog,
+    began: Option<std::time::Instant>,
     /// The game time the next roster line is due, and whether the mission's start and end are written
     roster_at: f32,
     /// The roster of the last snapshot, as JSON array, and the game time it was made at
     roster_cache: Option<(f32, String)>,
+    /// The game time of the last frame, for the lines written as the game ends
+    last_t: f32,
     mission_began: bool,
     /// The settings and rules the mission begins with (JSON objects), for its start line
     effective: Option<(String, String)>,
@@ -251,6 +256,10 @@ impl TestRunClient {
             args.seed = Some(log.header.seed);
             // The hunt's terrorists are made as the scene had them, before the game starts
             args.scene_hunt_roe = Some(log.header.hunt_rule());
+            args.scene_hunt_teams = Some(log.header.rule_flags.has(rogue_reborn::recording::RuleFlags::HUNT_TEAMS));
+            args.scene_no_pouches = log.header.rules < rogue_reborn::recording::CHARGE_RULES_FROM;
+            args.scene_side_by_side = log.header.rules < rogue_reborn::recording::FILE_STARTS_FROM;
+            args.scene_hunt_in_sight = !log.header.rule_flags.has(rogue_reborn::recording::RuleFlags::HUNT_HIDDEN);
             me.replay_log = Some(log);
         }
         me.check = args.testrun_check;
@@ -643,10 +652,40 @@ impl TestRunClient {
     }
 
     /// Puts what is on its way to the events file on disk (a second at most): before the program ends
-    pub fn flush_log(&self) {
-        if let Some(s) = self.sink.as_ref() {
+    pub fn flush_log(&mut self) {
+        if let Some(s) = self.sink.as_mut() {
+            s.finish_tallies(self.last_t);
             s.flush();
         }
+    }
+
+    /// What sounded this frame, at game time `now`
+    pub fn heard(&mut self, now: f32, notes: Vec<rogue_reborn::sound::SoundNote>) {
+        self.last_t = now;
+        // While a scene is being put in place, what happens is no one's to read
+        if self.run.is_some() && !self.recording {
+            return;
+        }
+        let clock = self.began.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
+        if let Some(s) = self.sink.as_mut() {
+            s.heard(clock, now, &notes);
+        }
+    }
+
+    /// Lines of the session log written as they are, after what is still held: a mark's
+    pub fn session_lines(&mut self, now: f32, lines: Vec<String>) {
+        if let Some(s) = self.sink.as_mut().filter(|_| !lines.is_empty()) {
+            s.finish_tallies(now);
+            for line in lines {
+                s.line(now, line, true);
+            }
+        }
+    }
+
+    /// The session's folder as a dump names it (`sessions/<time>-<pid>`), when the game keeps one
+    pub fn session_name(&self) -> Option<String> {
+        self.sink.as_ref().filter(|s| s.writes())?;
+        Some(format!("sessions/{}", self.session_dir.as_ref()?.file_name()?.to_string_lossy()))
     }
 
     /// What the sim noted this frame (shots, hits, kills, rounds) goes to the file and the round's
@@ -679,6 +718,13 @@ impl TestRunClient {
         }
     }
 
+    /// A line of the view of a man who is down (`death_view::view_json`)
+    pub fn log_death_view(&mut self, now: f32, line: String) {
+        if let Some(sink) = self.sink.as_mut() {
+            sink.line(now, line, true);
+        }
+    }
+
     /// A saved setting changed while the game ran, and who changed it (`console`, `menu`, `preset`, `bind`)
     pub fn setting_changed(&mut self, now: f32, change: &crate::settinglog::Change) {
         if let Some(sink) = self.sink.as_mut() {
@@ -691,6 +737,7 @@ impl TestRunClient {
             return;
         }
         let traces = std::mem::take(&mut sim.trace);
+        let doors = std::mem::take(&mut sim.door_notes.list);
         // While a scene is being put in place, what happens is no one's to read
         if self.run.is_some() && !self.recording {
             return;
@@ -707,7 +754,17 @@ impl TestRunClient {
             let (settings, rules) = self.effective.take().unwrap_or_else(|| ("{}".to_string(), "{}".to_string()));
             sink.line(now, format!("{{\"t\":{now:.2},\"event\":\"mission_start\",\"level\":{},\"mission\":{},\"difficulty\":{},\"terrorists\":{terrorists},\"hostages\":{hostages},\"team\":{team},\"settings\":{settings},\"rules\":{rules}}}",
                 json_text(&info.level), info.mission.as_deref().map_or("null".to_string(), json_text), json_text(&info.difficulty)), true);
+            if let Some(line) = rogue_reborn::telemetry::hunt_start_line(now, &sim.npcs) {
+                sink.line(now, line, false);
+            }
+            for line in rogue_reborn::telemetry::fire_team_lines(now, &sim.npcs) {
+                sink.line(now, line, false);
+            }
         }
+        for n in &doors {
+            sink.door(n.t, rogue_reborn::sim::doornote::tally_note(sim, me, n));
+        }
+        sink.tick_tallies(self.began.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64(), now);
         for t in &traces {
             let long = matches!(t, Trace::Kill { .. } | Trace::Round { .. });
             sink.line(t.time(), t.to_json(), long);
@@ -722,7 +779,7 @@ impl TestRunClient {
             self.roster_at = now + 1.0;
             let rows = roster::rows(sim, squad, me);
             self.roster_cache = Some((now, roster::array_json(&rows)));
-            sink.line(now, roster::snapshot_json(now, me, &rows), false);
+            sink.line(now, self.roster_log.snapshot(now, me, &rows), false);
         }
         if !self.mission_ended {
             let over = sim.rules.as_ref().is_some_and(|r| r.tracker.outcome != rogue_reborn::objectives::Outcome::Going);
@@ -1055,6 +1112,7 @@ fn apply(args: &mut Args, test: &Test) {
     // Our hunt settings as the card has them (off unless it says), not the player's
     args.hunt_safe_distance = Some(test.hunt_safe_distance);
     args.hunt_uncapped = Some(test.hunt_uncapped);
+    args.hunt_teams = Some(false);
     // A scene with the plan's teams starts where the plan inserts the player's team
     if args.pos.is_none() && !test.plan_teams {
         args.spawn.get_or_insert(1);
@@ -1371,7 +1429,7 @@ fn add_character(sim: &mut Sim, npc_actor: &mut Vec<Option<usize>>, map_path: &s
     let Some(npc) = place_scene_character(&teams, armed, seed, &setting, &sim.world, characters, at, yaw, alertness, roe) else {
         return Err(format!("the mission has no {} to set down", if armed { "armed terrorist" } else { "hostage" }));
     };
-    sim.npcs.push(npc);
+    sim.add_npc(npc);
     npc_actor.push(None);
     Ok(())
 }
@@ -1683,13 +1741,17 @@ fn carry_out(c: &mut Controls, sim: &Sim, effects: Vec<Effect>) {
                         Err(e) => {
                             eprintln!("could not write the recording: {e}");
                             failed.get_or_insert(format!("the recording: {e}"));
+                            c.toggles.mark_failed.push(format!("recording: {}", e.kind()));
                         }
                     }
                 }
                 if let Some(ring) = c.toggles.ring.as_ref().filter(|r| r.len() > 0) {
                     match ring.write(&dir.join("clip")) {
                         Ok(n) => println!("clip: {n} frames in {}", dir.join("clip").display()),
-                        Err(e) => eprintln!("could not write the clip: {e}"),
+                        Err(e) => {
+                            eprintln!("could not write the clip: {e}");
+                            c.toggles.mark_failed.push("clip".to_string());
+                        }
                     }
                 }
                 let now = std::time::Instant::now();

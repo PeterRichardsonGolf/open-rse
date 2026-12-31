@@ -626,7 +626,7 @@ fn pointer_target(pointer: &Path) -> Option<PathBuf> {
 
 /// Just enough JSON to read the files above back: objects, arrays, strings, numbers, true, false
 /// and null. Anything else, or anything after the value, reads as nothing.
-mod json {
+pub(crate) mod json {
     #[derive(Clone, Debug, PartialEq)]
     pub enum Value {
         Null,
@@ -670,6 +670,49 @@ mod json {
         let v = p.value()?;
         p.space();
         (p.at == p.s.len()).then_some(v)
+    }
+
+    /// The raw text of each value of an array, as written; none when the text is no array
+    pub fn items(text: &str) -> Option<Vec<&str>> {
+        let mut p = Parser { s: text.as_bytes(), at: 0, depth: 0 };
+        p.eat(b'[')?;
+        let mut out = Vec::new();
+        if p.eat(b']').is_some() {
+            return Some(out);
+        }
+        loop {
+            p.space();
+            let from = p.at;
+            p.value()?;
+            out.push(&text[from..p.at]);
+            if p.eat(b',').is_none() {
+                p.eat(b']')?;
+                return Some(out);
+            }
+        }
+    }
+
+    /// The raw text of each field of an object, as written; none when the text is no object
+    pub fn fields(text: &str) -> Option<Vec<(String, &str)>> {
+        let mut p = Parser { s: text.as_bytes(), at: 0, depth: 0 };
+        p.eat(b'{')?;
+        let mut out = Vec::new();
+        if p.eat(b'}').is_some() {
+            return Some(out);
+        }
+        loop {
+            p.space();
+            let key = p.string()?;
+            p.eat(b':')?;
+            p.space();
+            let from = p.at;
+            p.value()?;
+            out.push((key, &text[from..p.at]));
+            if p.eat(b',').is_none() {
+                p.eat(b'}')?;
+                return Some(out);
+            }
+        }
     }
 
     struct Parser<'a> {

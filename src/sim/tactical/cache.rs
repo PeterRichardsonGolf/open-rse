@@ -1,13 +1,14 @@
 //! The nav mesh of a level kept on disk, so a level whose probes take long builds only once: one
 //! file a level and walk grid (where a mission starts the squad decides the grid), in the user's
 //! cache folder (never the game's data or the repository), named by a key over everything the
-//! mesh is a function of. A missing, cut short, damaged or stale file
+//! mesh is a function of, the code among it by a number kept by hand (`MESH_RULES`), so the
+//! files outlast a build. A missing, cut short, damaged or stale file
 //! is built again and written over, without a word. The room records and the cover map are not
 //! kept: they are quick to make, and the cover map is scanned in play. The folder holds at most
 //! `FOLDER_BYTES`, and can be removed whole at any time (`rm -r ~/.cache/rogue-reborn/tactical`):
 //! its maps are only built again.
 //!
-//! The file, little-endian: `RRTM`, `CACHE_VERSION` (u32), the build code's hash (u64), the key
+//! The file, little-endian: `RRTM`, `CACHE_VERSION` (u32), `MESH_RULES` (u64), the key
 //! (u64), the mesh's length (u64) and its FNV-1a (u64), then the mesh (`NavMesh::to_bytes`).
 
 use std::io::{self, Read, Write};
@@ -19,6 +20,10 @@ use crate::sim::Sim;
 
 /// The file's layout: changed whenever the layout or what the mesh holds changes
 pub const CACHE_VERSION: u32 = 1;
+/// The rules the mesh is built by, counted by hand: raised when the same grid and level give
+/// another mesh. The test `the_meshes_are_as_the_table_has_them` says when; a build whose code
+/// changed and whose meshes did not reads the files it had.
+pub const MESH_RULES: u32 = 1;
 const MAGIC: [u8; 4] = *b"RRTM";
 const HEADER: usize = 4 + 4 + 8 + 8 + 8 + 8;
 /// Ours: the largest file read, well over the largest level's (about 7 MB), so a stray file of
@@ -31,13 +36,6 @@ const FOLDER_BYTES: u64 = 1 << 30;
 /// Ours: how old a half-written file (`.part`) is before it is taken for one a process left when
 /// it was stopped; a write takes well under a second
 const PART_SECONDS: u64 = 60;
-
-/// A hash of the source of the code that builds the mesh (written by build.rs over the files
-/// `buildid::mesh_sources` finds), so a build whose mesh code changed never reads another
-/// build's files
-fn code() -> u64 {
-    u64::from_str_radix(env!("RR_TACTICAL_CODE"), 16).unwrap_or(0)
-}
 
 /// FNV-1a, fed a piece at a time (`buildid::fnv` over the pieces run together)
 pub(crate) struct Fnv(u64);
@@ -67,7 +65,10 @@ pub fn dir() -> Option<PathBuf> {
     dir_for(|name| std::env::var_os(name))
 }
 
-fn dir_for(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub(crate) fn dir_for(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(base) = crate::portable::base(&var, "XDG_CACHE_HOME", "cache") {
+        return Some(base.join("rogue-reborn").join("tactical"));
+    }
     let dir = |name: &str| var(name).map(PathBuf::from).filter(|d| d.is_absolute());
     let base = dir("XDG_CACHE_HOME").or_else(|| dir("HOME").map(|h| h.join(".cache"))).or_else(|| dir("LOCALAPPDATA"))?;
     Some(base.join("rogue-reborn").join("tactical"))
@@ -79,17 +80,17 @@ pub fn path(dir: &Path, key: u64) -> PathBuf {
 }
 
 /// The key of the mesh over `grid` in the level `sim` holds: FNV-1a over the file's version and
-/// the build code's hash, the grid's fingerprint, the level's faces, materials and door leaves
+/// `MESH_RULES`, the grid's fingerprint, the level's faces, materials and door leaves
 /// with the body's params (`CollisionWorld::digest`), its portals' rooms and corners, and its
 /// doors. Never how the doors stand now: the mesh's door tags come from fixed poses.
 pub fn key(grid: &Grid, sim: &Sim) -> u64 {
     let mut h = Fnv::new();
     h.put(&MAGIC);
     h.put(&CACHE_VERSION.to_le_bytes());
-    h.put(&code().to_le_bytes());
+    h.put(&u64::from(MESH_RULES).to_le_bytes());
     h.put(&grid.fingerprint().to_le_bytes());
     sim.world.digest(&mut |b| h.put(b));
-    let portals = &sim.level.portals.portals;
+    let portals = sim.level.portals();
     h.put(&(portals.len() as u64).to_le_bytes());
     for p in portals {
         h.put(p.name.as_bytes());
@@ -115,7 +116,7 @@ fn header(key: u64, len: u64, check: u64) -> [u8; HEADER] {
     let mut out = [0u8; HEADER];
     out[..4].copy_from_slice(&MAGIC);
     out[4..8].copy_from_slice(&CACHE_VERSION.to_le_bytes());
-    out[8..16].copy_from_slice(&code().to_le_bytes());
+    out[8..16].copy_from_slice(&u64::from(MESH_RULES).to_le_bytes());
     out[16..24].copy_from_slice(&key.to_le_bytes());
     out[24..32].copy_from_slice(&len.to_le_bytes());
     out[32..40].copy_from_slice(&check.to_le_bytes());
@@ -131,42 +132,53 @@ pub fn mesh_in(sim: &Sim, grid: &Grid, dir: Option<&Path>) -> (NavMesh, bool) {
     if let Some(mesh) = load(dir, key, grid, sim) {
         return (mesh, true);
     }
-    let mesh = NavMesh::with_probes(grid, sim);
+    crate::preparing::percent(0);
+    let mut mesh = NavMesh::build(grid);
+    crate::preparing::percent(crate::preparing::BUILT);
+    mesh.add_probe_links(grid, sim);
     let _ = save(dir, key, &mesh);
+    crate::preparing::percent(100);
     (mesh, false)
 }
 
 /// Writes `mesh` as the file of `key` in `dir` (made if missing): to a file of its own first,
 /// then moved into place, so a reader never sees half of it. Then the folder is tidied
-/// (`prune`): the files of another version or build, half-written files left behind, and past
+/// (`prune`): the files of another version or rules, half-written files left behind, and past
 /// `FOLDER_BYTES` the files used longest ago are removed.
 pub fn save(dir: &Path, key: u64, mesh: &NavMesh) -> io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     let body = mesh.to_bytes();
     let check = crate::buildid::fnv(&[&body]);
+    put(dir, key, &[&header(key, body.len() as u64, check), &body], FOLDER_BYTES, &header(0, 0, 0)[..16])
+}
+
+/// Writes `parts` one after another as the file of `key` in `dir`, as `save` says; the folder is
+/// then tidied to `most` bytes of the files of this header (`prune`). For the walk grids'
+/// folder too (`sim::nav::store`).
+pub(crate) fn put(dir: &Path, key: u64, parts: &[&[u8]], most: u64, ours: &[u8]) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     let to = path(dir, key);
     let part = dir.join(format!("{key:016x}.{}.part", std::process::id()));
     let written = (|| {
         let mut f = std::fs::File::create(&part)?;
-        f.write_all(&header(key, body.len() as u64, check))?;
-        f.write_all(&body)?;
+        for bytes in parts {
+            f.write_all(bytes)?;
+        }
         f.sync_all()
     })();
     if let Err(e) = written.and_then(|_| std::fs::rename(&part, &to)) {
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
-    prune(dir, &to, FOLDER_BYTES);
+    prune(dir, &to, most, ours);
     Ok(())
 }
 
-/// Tidies `dir` after `kept` was written: removes the files another version or build wrote,
-/// which no key of this build can name, and the half-written files older than `PART_SECONDS`;
+/// Tidies `dir` after `kept` was written: removes the files another version or `MESH_RULES`
+/// wrote, which no key of this build can name, and the half-written files older than `PART_SECONDS`;
 /// then, while this build's files come to more than `most` bytes, the one used longest ago
 /// (never `kept`). Only `*.bin` and `*.part` files are looked at.
-fn prune(dir: &Path, kept: &Path, most: u64) {
+fn prune(dir: &Path, kept: &Path, most: u64, ours: &[u8]) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let ours = &header(0, 0, 0)[..16];
     let now = std::time::SystemTime::now();
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     for e in entries.flatten() {
@@ -206,7 +218,7 @@ fn prune(dir: &Path, kept: &Path, most: u64) {
 }
 
 /// The mesh in the file of `key` in `dir`, built over `grid` in the level `sim` holds: none when
-/// the file is missing, larger than `MOST_BYTES`, cut short, of another version, build or key,
+/// the file is missing, larger than `MOST_BYTES`, cut short, of another version, rules or key,
 /// damaged, or not a mesh within the grid's places and the level's portals, doors and ladders.
 /// A file read is marked used now, so the folder keeps it over those used longer ago.
 pub fn load(dir: &Path, key: u64, grid: &Grid, sim: &Sim) -> Option<NavMesh> {
@@ -293,12 +305,13 @@ mod tests {
 
     #[test]
     fn a_cached_level_loads_as_it_builds() {
-        // A level with probes tagged with doorways and swinging leaves, and pane links
+        // A level with probes tagged with doorways and swinging leaves, and one with pane links
         for name in ["cl04", "rm05"] {
             let Some((sim, grid)) = level(name) else { continue };
             let dir = tempfile::tempdir().unwrap();
             let fresh = Tactical::build_in(&sim, &grid, None);
-            assert!(fresh.mesh.links.iter().any(|l| matches!(l.kind, crate::sim::tactical::mesh::LinkKind::Probe { .. })));
+            // (rm05's walk grid goes through every doorway, so its mesh needs none)
+            assert!(name != "cl04" || fresh.mesh.links.iter().any(|l| matches!(l.kind, crate::sim::tactical::mesh::LinkKind::Probe { .. })));
             let first = Tactical::build_in(&sim, &grid, Some(dir.path()));
             let again = Tactical::build_in(&sim, &grid, Some(dir.path()));
             assert!(!first.cached && again.cached, "{name}");
@@ -323,7 +336,7 @@ mod tests {
         same(&fresh, &rebuilt);
         // and written over, so the next load reads it
         assert!(load(dir.path(), k, &grid, &sim).is_some());
-        // Another build's file is rebuilt as well
+        // A file of other mesh rules is rebuilt as well
         let mut bytes = std::fs::read(&file).unwrap();
         bytes[8] ^= 1;
         std::fs::write(&file, &bytes).unwrap();
@@ -398,7 +411,7 @@ mod tests {
         assert_ne!(key(&other, &sim), k);
         // Another body
         let mut bigger = demo().0;
-        bigger.world = crate::collision::CollisionWorld::from_map(&bigger.level, crate::collision::Params { radius: sim.world.params().radius + 1.0, ..*sim.world.params() });
+        bigger.world = crate::collision::CollisionWorld::from_level(bigger.level.as_ref(), crate::collision::Params { radius: sim.world.params().radius + 1.0, ..*sim.world.params() });
         assert_ne!(key(&grid, &bigger), k);
         // Another level's geometry
         let mut map = crate::demo::map();
@@ -524,13 +537,163 @@ mod tests {
             std::fs::File::options().write(true).open(path(dir.path(), n)).unwrap().set_modified(hours(h)).unwrap();
         }
         // Room for three: the oldest goes, the newest and the one just written stay
-        prune(dir.path(), &ours, 3 * size);
+        prune(dir.path(), &ours, 3 * size, &header(0, 0, 0)[..16]);
         assert!(!path(dir.path(), 1).exists());
         assert!(path(dir.path(), 2).exists() && path(dir.path(), 3).exists() && ours.exists());
         // A read marks a file used: read now, the one written is kept over the older two
         std::fs::File::options().write(true).open(&ours).unwrap().set_modified(hours(5)).unwrap();
         assert!(load(dir.path(), k, &grid, &sim).is_some());
-        prune(dir.path(), &path(dir.path(), 3), size * 2);
+        prune(dir.path(), &path(dir.path(), 3), size * 2, &header(0, 0, 0)[..16]);
         assert!(ours.exists() && path(dir.path(), 3).exists() && !path(dir.path(), 2).exists());
+    }
+
+    #[test]
+    fn a_file_is_named_and_headed_by_the_rules_number_not_by_the_codes_text() {
+        // The bytes after the magic and the layout's version are the hand-kept number, so a build
+        // whose mesh code's text alone changed reads the files of the one before
+        assert_eq!(header(1, 2, 3)[8..16], u64::from(MESH_RULES).to_le_bytes());
+        assert_ne!(header(0, 0, 0)[8..16], u64::from_str_radix(env!("RR_TACTICAL_CODE"), 16).unwrap().to_le_bytes());
+    }
+
+    #[test]
+    fn a_table_that_no_longer_holds_says_what_to_do() {
+        let row = |name: &str, grid: u64, mesh: u64| Row { level: name.to_string(), grid, mesh };
+        let kept = [row("a", 1, 10), row("b", 2, 20)];
+        let table = table_text(MESH_RULES, 7, &kept);
+        assert_eq!(verdict(&table, &kept), Ok(()));
+        // A level not installed is not asked for
+        assert_eq!(verdict(&table, &kept[..1]), Ok(()));
+        // The same grid, another mesh: the rules number has to go up
+        let e = verdict(&table, &[row("b", 2, 21)]).unwrap_err();
+        assert!(e.contains("raise MESH_RULES") && e.contains("b"), "{e}");
+        // Another grid names other files anyway: only the table is out of date
+        let e = verdict(&table, &[row("b", 3, 21)]).unwrap_err();
+        assert!(!e.contains("raise MESH_RULES") && e.contains("table"), "{e}");
+        // A level the table does not have, and a table of another number
+        assert!(verdict(&table, &[row("c", 1, 1)]).unwrap_err().contains("table"));
+        assert!(verdict(&table_text(MESH_RULES + 1, 7, &kept), &kept).unwrap_err().contains("table"));
+    }
+
+    /// The levels whose meshes the table holds: every pack's, with ladders, stairs, ledges,
+    /// windows and doors among them
+    const FINGERPRINTED: [&str; 11] = ["m01", "rm04", "rm05", "cl04", "cl06", "cl11", "cl16", "ew03", "bt02", "cr02", "m03"];
+    const FINGERPRINTS: &str = include_str!("mesh_fingerprints.txt");
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Row {
+        level: String,
+        grid: u64,
+        mesh: u64,
+    }
+
+    fn table_text(rules: u32, code: u64, rows: &[Row]) -> String {
+        let mut out = format!("rules {rules}\ncode {code:016x}\n");
+        for r in rows {
+            out.push_str(&format!("{} {:016x} {:016x}\n", r.level, r.grid, r.mesh));
+        }
+        out
+    }
+
+    /// What `table` says of the meshes built now: nothing, or what has to be done
+    fn verdict(table: &str, now: &[Row]) -> Result<(), String> {
+        let field = |name: &str| table.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
+        if field("rules ").and_then(|v| v.parse::<u32>().ok()) != Some(MESH_RULES) {
+            return Err("the table is of another MESH_RULES: replace it with the one below".into());
+        }
+        let hex = |v: &str| u64::from_str_radix(v, 16).ok();
+        let mut wrong = Vec::new();
+        for r in now {
+            let kept = table.lines().find_map(|l| {
+                let mut w = l.split_whitespace();
+                (w.next() == Some(&r.level)).then(|| (w.next().and_then(hex), w.next().and_then(hex)))
+            });
+            match kept {
+                Some((Some(grid), Some(mesh))) if grid == r.grid && mesh == r.mesh => {}
+                Some((Some(grid), _)) if grid == r.grid => wrong.push(format!("{}: the mesh changed over the same grid, so raise MESH_RULES and replace the table", r.level)),
+                _ => wrong.push(format!("{}: the grid is another or the level is new, so replace the table", r.level)),
+            }
+        }
+        if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\n")) }
+    }
+
+    #[test]
+    fn the_mesh_code_is_as_the_table_was_made() {
+        let code = FINGERPRINTS.lines().find_map(|l| l.strip_prefix("code ")).unwrap_or("").trim();
+        assert_eq!(code, env!("RR_TACTICAL_CODE"), "the mesh code changed: run the fingerprint test (the_meshes_are_as_the_table_has_them), \
+            then set the table's code line");
+    }
+
+    #[test]
+    fn the_meshes_are_as_the_table_has_them() {
+        let now: Vec<Row> = FINGERPRINTED.iter().filter_map(|name| {
+            let path = format!("data/map/{name}/{name}.map");
+            if !Path::new(&path).exists() {
+                eprintln!("SKIPPED: no {path}");
+                return None;
+            }
+            let setup = crate::net::proto::Setup { map: path.clone(), ..crate::net::lab::demo_setup() };
+            let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+            // The ladders, floors and walls a live game has
+            sim.use_live_ladders(&[]);
+            sim.set_original_slopes(crate::recording::live_original_slopes());
+            sim.set_stair_floor_fix(crate::recording::live_stair_floor_fix(&[]));
+            let grid = crate::net::tactics::Navigation::for_squad(&sim, &path, None).grid;
+            let mesh = NavMesh::with_probes(&grid, &sim);
+            let kinds = |f: fn(&LinkKind) -> bool| mesh.links.iter().filter(|l| f(&l.kind)).count();
+            println!("{name}: places={} doorway={} ladder={} probe={}", grid.len(), kinds(|k| matches!(k, LinkKind::Doorway(_))),
+                kinds(|k| matches!(k, LinkKind::Ladder { .. })), kinds(|k| matches!(k, LinkKind::Probe { .. })));
+            Some(Row { level: name.to_string(), grid: grid.fingerprint(), mesh: mesh.fingerprint() })
+        }).collect();
+        if now.is_empty() {
+            return;
+        }
+        if let Err(what) = verdict(FINGERPRINTS, &now) {
+            let code = u64::from_str_radix(env!("RR_TACTICAL_CODE"), 16).unwrap_or(0);
+            panic!("{what}\n--- src/sim/tactical/mesh_fingerprints.txt ---\n{}", table_text(MESH_RULES, code, &now));
+        }
+    }
+
+    /// A grid as a set of places and of edges, whatever order they were reached in
+    fn parts(grid: &Grid) -> (std::collections::BTreeSet<(u32, [u32; 3])>, std::collections::BTreeSet<((u32, [u32; 3]), (u32, [u32; 3]), Option<u32>)>) {
+        let at = |i: u32| (grid.room_of(i), grid.at(i).map(f32::to_bits));
+        let places = (0..grid.len() as u32).map(at).collect();
+        let edges = (0..grid.len() as u32).flat_map(|i| grid.links_of(i).map(move |(j, _, door)| (at(i), at(j), door))).collect();
+        (places, edges)
+    }
+
+    #[test]
+    fn a_level_has_one_map_wherever_its_teams_start() {
+        for name in ["m01", "rm04", "cl04", "cl06"] {
+            let path = format!("data/map/{name}/{name}.map");
+            if !Path::new(&path).exists() {
+                eprintln!("SKIPPED: no {path}");
+                continue;
+            }
+            let setup = crate::net::proto::Setup { map: path.clone(), ..crate::net::lab::demo_setup() };
+            let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+            sim.use_live_ladders(&[]);
+            sim.set_original_slopes(crate::recording::live_original_slopes());
+            sim.set_stair_floor_fix(crate::recording::live_stair_floor_fix(&[]));
+            let squad = |starts: &[[f32; 3]]| crate::net::tactics::Navigation::for_squad_from(&sim, &path, starts).grid;
+            let own = crate::net::tactics::Navigation::for_squad(&sim, &path, None).grid;
+            // Plans of the player's own: one team from a place far into the level, and three from others
+            let place = |share: usize| {
+                let p = own.at((own.len() * share / 8) as u32);
+                [p[0] + 7.0, p[1], p[2] - 5.0]
+            };
+            let one = squad(&[place(7)]);
+            let three = squad(&[place(3), place(5), place(1)]);
+            let (p, q) = (parts(&one), parts(&three));
+            println!("{name}: places {} and {} of which {} and {} are in the other alone; edges {} and {} alone", one.len(), three.len(),
+                p.0.difference(&q.0).count(), q.0.difference(&p.0).count(), p.1.difference(&q.1).count(), q.1.difference(&p.1).count());
+            assert_eq!(p, q, "{name}: the places or edges depend on the starts");
+            assert_eq!(one.fingerprint(), three.fingerprint(), "{name}");
+            assert_eq!(one.fingerprint(), own.fingerprint(), "{name}");
+            assert_eq!(key(&one, &sim), key(&three, &sim), "{name}");
+            let dir = tempfile::tempdir().unwrap();
+            let first = Tactical::build_in(&sim, &one, Some(dir.path()));
+            let second = Tactical::build_in(&sim, &three, Some(dir.path()));
+            assert!(!first.cached && second.cached, "{name}: the second plan reads the first's file");
+        }
     }
 }

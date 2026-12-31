@@ -189,14 +189,22 @@ pub const DEFAULT_BINDS: &[&str] = &[
     "bind LEFTBRACKET \"map zoomout\"",
     "bind BACKSLASH \"map watchnext\"",
     "bind F1 view",
+    // The original's Toggle Auto Aim
+    "bind F4 autoaim",
     // The over-the-shoulder camera (the setting cam3p_modern): P swaps the shoulder it sits over, and so does
     // a click of the pad's right stick
     "bind P \"toggle cam3p_left\"",
     // The wheel steps the zoom, as in the shooters that zoom with it: up one step in, down one step out
     "bind MWHEELUP \"zoom in\"",
     "bind MWHEELDOWN \"zoom out\"",
-    // The 3D view's size steps (`viewsize bigger`, `viewsize smaller`) are ours and have no key until
-    // the player binds one
+    // The 3D view's size steps (Expand and Shrink Cinema Window) on = and -
+    "bind EQUALS \"viewsize bigger\"",
+    "bind MINUS \"viewsize smaller\"",
+    // STATUS DISPLAY on the original's 6, the reticle on its F3, and the game stopped on the Pause
+    // key. The `speed` commands have no key until the player gives them one
+    "bind 6 status",
+    "bind F3 reticle",
+    "bind PAUSE pause",
     "bind F \"squad hold\"",
     // The team's commands, on the keys of the original's map: Page Up and Page Down change the team,
     // F holds it (above), Z and V change its mode and speed, 7 asks for its status, J K L M give the
@@ -413,6 +421,12 @@ impl Holds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f4_toggles_auto_aim_and_no_pad_button_does() {
+        let binds: Vec<&str> = DEFAULT_BINDS.iter().copied().filter(|l| l.ends_with(" autoaim")).collect();
+        assert_eq!(binds, ["bind F4 autoaim"]);
+    }
 
     #[test]
     fn names_round_trip_in_any_case() {

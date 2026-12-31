@@ -164,11 +164,16 @@ fn read_start(path: &Path, most: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The listed name of a recording's mission `named`: its file's name without folder and extension ("CL02_HRCMED"),
+/// a hunt or lone wolf beside a campaign mission with its type, as the results list has it
+fn listed_mission(dirs: &[PathBuf], named: &str) -> String {
+    crate::mission::name_in(dirs, named)
+}
+
 /// The mission a recording was made on (else its level), from the file's start alone; empty when it cannot be read
 fn mission_of(path: &Path) -> String {
     let Some(named) = read_start(path, PEEK_BYTES).and_then(|b| crate::recording::peek_mission(&b)) else { return String::new() };
-    // The file's name without its folder and extension ("CL02_HRCMED")
-    Path::new(&named).file_stem().map_or(named.clone(), |s| s.to_string_lossy().into_owned())
+    listed_mission(&crate::mission::mission_dirs(&crate::gamedata::search_path()), &named)
 }
 
 /// A recording's comment: no more than a comment holds is read (a link where the comment goes is not read)
@@ -455,7 +460,7 @@ impl super::Launcher {
                 out = o;
             }
         }
-        let addons = self.rr.parent().unwrap_or(Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let set = self.prompt_set();
         let face = self.face.take().unwrap_or_else(|| Typeface::new(self.dp.clone()));
         let mut glyphs = self.glyphs.take().unwrap_or_else(|| Glyphs::new(&addons));
@@ -554,6 +559,8 @@ impl super::Launcher {
         let fit_rows = ((list_col.bottom() - list_top) / pitch).floor().max(1.0) as usize;
         let first = (self.replays.pick + 1).saturating_sub(fit_rows);
         let editing = self.replays.editing.is_some();
+        // The wheel moves the pick: it has more while the pick has
+        crate::launcher::mouse::scrolls(ui.ctx(), list_col, self.replays.pick > 0, self.replays.pick + 1 < replays.len());
         for (k, r) in replays.iter().enumerate().skip(first).take(fit_rows) {
             let row = Rect::from_min_size(Pos2::new(list_col.left(), list_top + (k - first) as f32 * pitch), Vec2::new(list_col.width(), ROW_H * u));
             let resp = ui.interact(row, egui::Id::new(("replays-row", k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
@@ -827,5 +834,20 @@ mod tests {
         st.open_edit();
         st.replays = Some(vec![row("new.rrd"), row("a.rrd"), row("b.rrd")]);
         assert_eq!(st.edit_target(), Some(PathBuf::from("a.rrd")));
+    }
+}
+
+#[cfg(test)]
+mod one_shot_names {
+    use super::*;
+
+    #[test]
+    fn a_one_shots_recording_is_listed_with_its_type() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["rm01.mis", "rm01.tht"] {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        let dirs = [d.path().to_path_buf()];
+        assert_eq!(["mission\\rm01.tht", "data/mission/CL02_HRCMED.MDF", "rm01.mis"].map(|n| listed_mission(&dirs, n)), ["rm01.tht", "CL02_HRCMED", "rm01"]);
     }
 }

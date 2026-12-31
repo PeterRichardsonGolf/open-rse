@@ -218,6 +218,8 @@ pub struct Bot {
     throwing: Option<Throwing>,
     next_grenade: f32,
     reloading: bool,
+    /// The sim time of the last kick taken (`take_kick`)
+    kick_taken: f32,
 }
 
 impl Bot {
@@ -227,6 +229,7 @@ impl Bot {
             navigation: None,
             life: None,
             preference: seed as usize,
+            kick_taken: 0.0,
             perception: Perception::Current,
             perception_stats: None,
             recovery: None,
@@ -282,6 +285,16 @@ impl Bot {
         (self.yaw, self.pitch)
     }
 
+    /// Takes in the kick a bullet's stun gave the look of its man, `me`, at the last tick (`Sim::bullet_stun`):
+    /// once, however often it is asked
+    pub fn take_kick(&mut self, sim: &Sim, me: usize) {
+        let Some((at, [yaw, pitch])) = sim.players.get(me).and_then(|p| p.kicked) else { return };
+        if at == sim.time && self.kick_taken != at {
+            self.kick_taken = at;
+            self.face_now(self.yaw + yaw, (self.pitch + pitch).clamp(-89.0, 89.0));
+        }
+    }
+
     /// Look this way at once
     pub fn face_now(&mut self, yaw: f32, pitch: f32) {
         self.yaw = yaw.rem_euclid(360.0);
@@ -314,6 +327,15 @@ impl Bot {
     /// Change how well it plays: a teammate whose stats set its reaction, aim and turn rate
     pub fn set_skill(&mut self, skill: Skill) {
         self.skill = skill;
+    }
+
+    /// Turn its gun toward `aim` for one tick, at most `rate` degrees a second, with no drift or
+    /// kick of its own. Whether it points right at it now: within `AIMED_ON`.
+    pub fn aim_straight(&mut self, eye: V3, aim: V3, rate: f32) -> bool {
+        let d = sub(aim, eye);
+        let (yaw, pitch) = (yaw_of(d), pitch_of(d).clamp(-80.0, 80.0));
+        self.turn_toward(yaw, pitch, rate);
+        angle_between(self.yaw, yaw).abs().max((self.pitch - pitch).abs()).to_radians() <= AIMED_ON
     }
 
     /// Whether it looks at `aim` from `eye` as closely as it needs to before it starts firing
@@ -387,6 +409,7 @@ impl Bot {
             return input;
         }
         self.time += TICK;
+        self.take_kick(sim, me);
         if self.life != Some(life) {
             self.life = Some(life);
             self.target = None;
@@ -439,7 +462,7 @@ impl Bot {
                 stats.identity_rejects += usize::from(other.joined != joined && !live_gone);
                 stats.live_rejects += usize::from(live_gone && !frame_gone);
                 if !frame_gone && !live_gone {
-                    let old = sim.world.bullet_hit(eye, d.map(|v| v / dist), dist).is_some_and(|h| h.dist < dist - 30.0);
+                    let old = sim.world.bullet_look_hit(eye, d.map(|v| v / dist), dist).is_some_and(|h| h.dist < dist - 30.0);
                     let new = sim.bot_sight_reach(eye, aim) < dist - 30.0;
                     stats.room_rejects += usize::from(new && !old);
                     stats.world_rejects += usize::from(old && !new);
@@ -448,8 +471,8 @@ impl Bot {
             if if frame { frame_gone } else { live_gone } { continue; }
             // Seen through whatever bullets go through, such as a chain fence
             let blocked = if !room {
-                sim.world.bullet_hit(eye, d.map(|v| v / dist), dist).is_some_and(|h| h.dist < dist - 30.0)
-            } else { sim.bot_sight_reach(eye, aim) < dist - 30.0 };
+                sim.world.bullet_look_hit(eye, d.map(|v| v / dist), dist).is_some_and(|h| h.dist < dist - 30.0)
+            } else { !sim.man_in_sight(me, eye, aim, Some(crate::eventlog::Actor::Player(slot)), 30.0) };
             if blocked {
                 continue;
             }
@@ -786,6 +809,9 @@ impl Bot {
         self.pitch += dp.clamp(-step, step);
     }
 }
+
+/// A gun this near its target, in radians, is on it
+const AIMED_ON: f32 = 0.0001;
 
 /// Whether there is ground a step ahead along `yaw`, no more than `drop` below the feet
 fn ground_ahead(sim: &Sim, feet: V3, yaw: f32, drop: f32) -> bool {

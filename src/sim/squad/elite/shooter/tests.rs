@@ -60,7 +60,7 @@ fn volley(sim: &Sim, squad: &mut Squad, at: &[usize]) {
             Event::CharacterShot { npc: 0, start: ORIGIN, end: [eye[0] + on[0] * 300.0, eye[1] + on[1] * 300.0, eye[2] + on[2] * 300.0] }
         })
         .collect();
-    squad.elite_after_tick(sim, HUMAN, &events);
+    squad.elite_after_tick(sim, HUMAN, &events, &Default::default());
 }
 
 /// Runs `seconds` with the player standing; every `every` seconds (from the start) the unseen
@@ -313,7 +313,7 @@ fn bt02_searching_team_under_fire(answer: bool, seconds: f32) -> Option<(usize, 
                 Event::CharacterShot { npc: 0, start: BT02_MUZZLE, end: [eye[0] + on[0] * 300.0, eye[1] + on[1] * 300.0, eye[2] + on[2] * 300.0] }
             })
             .collect();
-        squad.elite_after_tick(sim, HUMAN, &events);
+        squad.elite_after_tick(sim, HUMAN, &events, &Default::default());
     };
     let (start, mut next, mut back) = (sim.time, sim.time, 0);
     while sim.time - start < seconds {
@@ -404,6 +404,8 @@ const SHOOTER: V3 = [32186.0, 33282.0, 33738.0];
 #[test]
 fn a_member_who_crouches_this_tick_holds_a_round_the_crouched_eye_would_put_into_a_face() {
     let Some(mut sim) = ep06_sim() else { return };
+    // Where a crouch puts the eye down at once; at the original's heights it sinks, and this tick's round leaves from above
+    sim.set_eye_heights(false);
     assert_eq!(sim.add_player([32827.0, 32897.0, 32199.0]), Some(HUMAN));
     let Some((feet, crouched_reach)) = crouched_blocked_spot(&sim, [32703.0, 32897.0, 32195.0]) else { panic!("no spot with the line open standing and shut crouched") };
     println!("SPOT {feet:?}: crouched line stops at {crouched_reach:.0} of {:.0}", dist3(sim.eye_at(feet, true, None, 0), SHOOTER));
@@ -430,4 +432,450 @@ fn a_member_who_crouches_this_tick_holds_a_round_the_crouched_eye_would_put_into
     // A crouch that leaves the line open holds nothing: a point the crouched eye sees at the same distance
     let near = [feet[0] + 100.0, feet[1] + 110.0, feet[2] + 100.0];
     assert!(wants(true, near), "the crouched line is open and the round is held");
+}
+
+// ---- A team on its plan under fire (ours, elite)
+
+/// Where an unseen shooter fires from, well beyond `AT_ONCE` down the plan's way
+const AFAR: V3 = [100.0, 150.0, 5000.0];
+
+/// Where the leg under test starts and ends
+const LEG_FROM: V3 = [-300.0, 0.0, -300.0];
+const LEG_TO: V3 = [-300.0, 0.0, 350.0];
+
+/// The demo room with one armed elite man on a plan of one move from `LEG_FROM` to `LEG_TO`, of another team
+/// than the player's, or (`watched`) of the team the player watches; a terrorist that never fires stands in
+/// his view. The man's team is `team_of`.
+fn on_the_plan(watched: bool) -> (Sim, Squad, usize) {
+    let leg = [crate::plan::Step::MoveTo { at: LEG_TO, flag: 0 }];
+    let (mut sim, mut squad) = room(0);
+    let slot;
+    if watched {
+        // Watching, the player's own man is the AI's: the first of the watched team
+        assert_eq!(squad.observe(&mut sim, HUMAN), Some(HUMAN));
+        slot = HUMAN;
+        squad.others[0].set_plan(0, &leg, false);
+    } else {
+        squad.set_plan(0, &[], true);
+        let mut t = squad.sibling();
+        assert_eq!(t.raise_team(&mut sim, &[LEG_FROM], 0.0).len(), 1);
+        t.set_plan(1, &leg, false);
+        slot = t.members[0].slot;
+        squad.add_team(t);
+        sim.players[HUMAN].player = Player { on_ground: true, ..Player::new([420.0, 0.0, -420.0]) };
+    }
+    sim.arm(slot, &[(gun(), 3)]);
+    sim.players[slot].player = Player { on_ground: true, ..Player::new(LEG_FROM) };
+    sim.npcs = vec![silent_at([-300.0, 0.0, 480.0])];
+    sim.npcs[0].health.hp = f32::MAX;
+    squad.set_ai(RainbowAi::Elite, 3);
+    (sim, squad, slot)
+}
+
+fn team_of(squad: &mut Squad) -> &mut Squad {
+    &mut squad.others[0]
+}
+
+/// What the man did over `seconds`, a volley from `AFAR` at him every second while `firing` says so: for
+/// each tick (time since the start, how far he went in it, whether he crouched)
+fn under_fire(sim: &mut Sim, squad: &mut Squad, slot: usize, seconds: f32, firing: impl Fn(f32) -> bool) -> Vec<(f32, f32, bool)> {
+    let (start, mut next, mut last) = (sim.time, sim.time, sim.players[slot].player.pos);
+    let mut out = Vec::new();
+    while sim.time - start < seconds {
+        sim.npcs[0].health.hp = f32::MAX;
+        let input = stand(sim);
+        squad.tick(sim, HUMAN, input);
+        if sim.time >= next {
+            next += 1.0;
+            if firing(sim.time - start) {
+                let eye = sim.eye(slot);
+                let on = unit3(sub(eye, AFAR));
+                let shot = Event::CharacterShot { npc: 0, start: AFAR, end: [eye[0] + on[0] * 300.0, eye[1] + on[1] * 300.0, eye[2] + on[2] * 300.0] };
+                team_of(squad).elite_after_tick(sim, usize::MAX, &[shot], &Default::default());
+            }
+        }
+        let p = &sim.players[slot].player;
+        out.push((sim.time - start, crate::sim::squad::flat(last, p.pos), p.crouched));
+        last = p.pos;
+    }
+    out
+}
+
+/// The longest stretch, seconds, in which he did not move, before he was near the leg's end
+fn longest_still(run: &[(f32, f32, bool)]) -> f32 {
+    let (mut since, mut most, mut way) = (None, 0.0f32, 0.0);
+    for &(t, step, _) in run {
+        way += step;
+        if way > LEG_TO[2] - LEG_FROM[2] - 120.0 {
+            break;
+        }
+        if step < 0.5 {
+            most = most.max(t - *since.get_or_insert(t));
+        } else {
+            since = None;
+        }
+    }
+    most
+}
+
+#[test]
+fn a_man_on_his_plan_shot_at_from_afar_stops_and_crouches() {
+    for watched in [false, true] {
+        let (mut sim, mut squad, slot) = on_the_plan(watched);
+        let run = under_fire(&mut sim, &mut squad, slot, 6.0, |t| t > 0.9);
+        let held: Vec<_> = run.iter().filter(|r| r.0 > 2.5).collect();
+        assert!(held.iter().all(|r| r.1 < 0.5 && r.2), "watched {watched}: he walks on: {:?}", held.iter().step_by(15).collect::<Vec<_>>());
+        assert!(run.iter().any(|r| r.0 < 0.9 && r.1 > 0.5), "he never set out");
+    }
+}
+
+// The player's own go wins: passes before the rule and after it
+#[test]
+fn a_man_on_the_players_own_go_keeps_going_under_fire() {
+    let (mut sim, mut squad, slot) = on_the_plan(false);
+    squad.others[0].push_front(crate::plan::Step::MoveTo { at: LEG_TO, flag: 0 });
+    let run = under_fire(&mut sim, &mut squad, slot, 3.0, |t| t > 0.9);
+    let z = sim.players[slot].player.pos[2];
+    assert!(z > 100.0 && !run.iter().any(|r| r.0 < 2.5 && r.2), "he stopped at {z}");
+}
+
+#[test]
+fn when_the_fire_stops_the_leg_is_done() {
+    for watched in [false, true] {
+        let (mut sim, mut squad, slot) = on_the_plan(watched);
+        let run = under_fire(&mut sim, &mut squad, slot, 14.0, |t| t > 0.9 && t < 4.0);
+        let still = longest_still(&run[..(9.0 / crate::sim::TICK) as usize]);
+        assert!(still > ORIGIN_HOLD, "watched {watched}: held {still} s");
+        assert!(sim.players[slot].player.pos[2] > 250.0, "watched {watched}: {:?}", sim.players[slot].player.pos);
+    }
+}
+
+// Standing him up again in the same line undoes the hold: the rest of the way he goes low for a while
+#[test]
+fn after_a_hold_he_goes_on_crouched() {
+    for watched in [false, true] {
+        let (mut sim, mut squad, slot) = on_the_plan(watched);
+        let run = under_fire(&mut sim, &mut squad, slot, 14.0, |t| t > 0.9 && t < 4.0);
+        let walked: Vec<_> = run.iter().filter(|r| r.0 > 2.0 && r.1 > 0.5).collect();
+        assert!(!walked.is_empty() && walked.iter().all(|r| r.2), "watched {watched}: he stands up: {}", walked.iter().filter(|r| !r.2).count());
+    }
+}
+
+#[test]
+fn when_the_fire_never_stops_the_leg_is_still_done_after_the_cap() {
+    use crate::sim::brain::pinned::HOLD_CAP;
+    for watched in [false, true] {
+        let (mut sim, mut squad, slot) = on_the_plan(watched);
+        let run = under_fire(&mut sim, &mut squad, slot, HOLD_CAP + 18.0, |t| t > 0.9);
+        let still = longest_still(&run);
+        assert!(still > HOLD_CAP - 3.0 && still <= HOLD_CAP + 1.0, "watched {watched}: held {still} s");
+        assert!(sim.players[slot].player.pos[2] > 250.0, "watched {watched}: {:?}", sim.players[slot].player.pos);
+        assert!(team_of(&mut squad).team.current().is_none(), "watched {watched}: the leg is not done");
+    }
+}
+
+// The man who shot is the one that counts: seeing another terrorist does not make him stand in the open line
+#[test]
+fn hit_by_one_he_cannot_see_while_seeing_another_a_member_reacts() {
+    let (mut sim, mut squad, slots) = scene(1, on());
+    sim.npcs = vec![silent_at([-300.0, 0.0, 200.0])];
+    play(&mut sim, &mut squad, 1.0, None, &[], |_, _| {});
+    assert!(!squad.members()[0].seen.is_empty(), "he does not see the one in front");
+    sim.players[slots[0]].hp -= 10.0;
+    volley(&sim, &mut squad, &slots);
+    play(&mut sim, &mut squad, 0.5, None, &[], |_, _| {});
+    let evaded = squad.events.iter().any(|e| matches!(e, AiEvent::Behaviour { slot, what: "evade", .. } if *slot == slots[0]));
+    assert!(evaded, "no reaction: {:?}", squad.events);
+}
+
+/// Where the second man of the team starts: aside, out of the way of the fire at the first
+const ASIDE: V3 = [-500.0, 0.0, -300.0];
+
+/// `on_the_plan` with a second man in the team, at `ASIDE`. With `in_view` the terrorist stands where the
+/// team sees him; without it he is where the shots come from, out of sight. The leader's and the mate's slots
+fn two_on_the_plan(watched: bool, in_view: bool) -> (Sim, Squad, usize, usize) {
+    let leg = [crate::plan::Step::MoveTo { at: LEG_TO, flag: 0 }];
+    let (mut sim, mut squad) = room(usize::from(watched));
+    let slots: Vec<usize>;
+    if watched {
+        assert_eq!(squad.observe(&mut sim, HUMAN), Some(HUMAN));
+        slots = squad.others[0].members().iter().map(|m| m.slot).collect();
+        squad.others[0].set_plan(0, &leg, false);
+    } else {
+        squad.set_plan(0, &[], true);
+        let mut t = squad.sibling();
+        assert_eq!(t.raise_team(&mut sim, &[LEG_FROM, ASIDE], 0.0).len(), 2);
+        t.set_plan(1, &leg, false);
+        slots = t.members.iter().map(|m| m.slot).collect();
+        squad.add_team(t);
+        sim.players[HUMAN].player = Player { on_ground: true, ..Player::new([420.0, 0.0, -420.0]) };
+    }
+    for (&slot, at) in slots.iter().zip([LEG_FROM, ASIDE]) {
+        sim.arm(slot, &[(gun(), 3)]);
+        sim.players[slot].player = Player { on_ground: true, ..Player::new(at) };
+    }
+    sim.npcs = vec![silent_at(if in_view { [-300.0, 0.0, 480.0] } else { [AFAR[0], 0.0, AFAR[2]] })];
+    sim.npcs[0].health.hp = f32::MAX;
+    squad.set_ai(RainbowAi::Elite, 3);
+    (sim, squad, slots[0], slots[1])
+}
+
+/// Whether the man stands still and crouched through `seconds`, no shot more being fired
+fn still_and_down(sim: &mut Sim, squad: &mut Squad, slot: usize, seconds: f32) -> bool {
+    under_fire(sim, squad, slot, seconds, |_| false).iter().skip(15).all(|r| r.1 < 0.5 && r.2)
+}
+
+#[test]
+fn a_mate_not_shot_at_stops_with_the_man_who_is() {
+    for watched in [false, true] {
+        let (mut sim, mut squad, first, mate) = two_on_the_plan(watched, false);
+        under_fire(&mut sim, &mut squad, first, 2.5, |t| t > 0.9);
+        assert!(still_and_down(&mut sim, &mut squad, mate, 1.5), "watched {watched}: the mate walks on");
+    }
+}
+
+#[test]
+fn a_man_fallen_to_fire_from_afar_stops_the_others() {
+    for watched in [false, true] {
+        let (mut sim, mut squad, first, mate) = two_on_the_plan(watched, false);
+        under_fire(&mut sim, &mut squad, first, 0.9, |_| false);
+        // The one shot that fells him: he is down when the team hears of it
+        let eye = sim.eye(first);
+        let shot = Event::CharacterShot { npc: 0, start: AFAR, end: eye };
+        sim.players[first].hp = 0.0;
+        team_of(&mut squad).elite_after_tick(&sim, usize::MAX, &[shot, felled(first)], &Default::default());
+        under_fire(&mut sim, &mut squad, mate, 0.5, |_| false);
+        assert!(still_and_down(&mut sim, &mut squad, mate, 2.0), "watched {watched}: the mate walks on");
+    }
+}
+
+#[test]
+fn a_mate_who_is_engaged_is_left_to_his_fight() {
+    let (mut sim, mut squad, first, mate) = two_on_the_plan(false, true);
+    under_fire(&mut sim, &mut squad, first, 3.0, |t| t > 0.9);
+    assert!(squad.others[0].members().iter().any(|m| m.slot == mate && m.target.is_some()), "the mate sees no one");
+    let pinned = |slot: usize| squad.events.iter().chain(&squad.others[0].events).any(|e| matches!(e, AiEvent::Behaviour { slot: s, what: "pinned", .. } if *s == slot));
+    assert!(pinned(first) && !pinned(mate));
+}
+
+/// A terrorist's kill of the man at `victim`, as the game tells it
+fn felled(victim: usize) -> Event {
+    Event::Kill { killer: None, victim, cause: crate::sim::Cause::Terrorist, killer_joined: 0, victim_joined: 0, killer_name: String::new(), victim_name: String::new() }
+}
+
+// A man a grenade or a friend's round felled is not one the distant round felled
+#[test]
+fn a_man_fallen_to_something_else_as_a_round_passes_does_not_stop_the_others() {
+    let (mut sim, mut squad, first, mate) = two_on_the_plan(false, false);
+    under_fire(&mut sim, &mut squad, first, 0.9, |_| false);
+    let eye = sim.eye(first);
+    let shot = Event::CharacterShot { npc: 0, start: AFAR, end: eye };
+    sim.players[first].hp = 0.0;
+    team_of(&mut squad).elite_after_tick(&sim, usize::MAX, &[shot], &Default::default());
+    assert!(team_of(&mut squad).elite.as_ref().unwrap().pin.fire.is_none());
+    let _ = mate;
+}
+
+// A round that passed near him only beyond a wall did not come near a man in the open
+#[test]
+fn a_round_stopped_by_a_wall_beside_him_does_not_hold_the_team() {
+    let (mut sim, mut squad, first, _) = two_on_the_plan(false, false);
+    under_fire(&mut sim, &mut squad, first, 0.9, |_| false);
+    // The man just inside the room's wall, the round ending on its far side
+    let out = -crate::demo::WIDTH / 2.0;
+    sim.players[first].player.pos[0] = out + 30.0;
+    let eye = sim.eye(first);
+    let shot = Event::CharacterShot { npc: 0, start: [out - 3000.0, eye[1], eye[2]], end: [out - 10.0, eye[1], eye[2]] };
+    team_of(&mut squad).elite_after_tick(&sim, usize::MAX, &[shot], &Default::default());
+    assert!(team_of(&mut squad).elite.as_ref().unwrap().pin.fire.is_none());
+}
+
+// A go code is never lost: given while the team is held on the way to its wait, the wait takes it
+#[test]
+fn a_go_code_given_while_the_team_is_held_is_not_lost() {
+    // Without the plan's own execution, by which a wait takes only a code given once it is come to
+    let (mut sim, mut squad, slot) = on_the_plan(false);
+    sim.plan_execution = false;
+    let on = [LEG_TO[0] + 600.0, 0.0, LEG_TO[2]];
+    let plan = [crate::plan::Step::MoveTo { at: LEG_TO, flag: 0 }, crate::plan::Step::WaitFor { code: 0 }, crate::plan::Step::MoveTo { at: on, flag: 0 }];
+    squad.others[0].set_plan(1, &plan, false);
+    under_fire(&mut sim, &mut squad, slot, 4.0, |t| t > 0.9);
+    assert!(squad.others[0].held_by_fire(), "not held");
+    squad.give_go_code(&sim, 0);
+    under_fire(&mut sim, &mut squad, slot, 25.0, |_| false);
+    assert!(sim.players[slot].player.pos[0] > LEG_TO[0] + 300.0, "{:?}", sim.players[slot].player.pos);
+}
+
+// The player's own Go wins, to the very point the team walks to as to any other
+#[test]
+fn the_players_go_to_the_point_under_way_lifts_the_hold() {
+    let (mut sim, mut squad) = room(1);
+    squad.set_plan(0, &[crate::plan::Step::MoveTo { at: LEG_TO, flag: 0 }], false);
+    let slot = squad.members[0].slot;
+    sim.arm(slot, &[(gun(), 3)]);
+    sim.players[slot].player = Player { on_ground: true, ..Player::new(LEG_FROM) };
+    sim.players[HUMAN].player = Player { on_ground: true, ..Player::new([420.0, 0.0, -420.0]) };
+    sim.npcs = vec![silent_at([AFAR[0], 0.0, AFAR[2]])];
+    squad.set_ai(RainbowAi::Elite, 3);
+    for tick in 0..90 {
+        if tick == 30 {
+            squad.send_to(&sim, HUMAN, LEG_TO);
+        }
+        sim.npcs[0].health.hp = f32::MAX;
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        if tick > 30 && tick % 15 == 0 {
+            let eye = sim.eye(slot);
+            let on = unit3(sub(eye, AFAR));
+            let shot = Event::CharacterShot { npc: 0, start: AFAR, end: [eye[0] + on[0] * 300.0, eye[1] + on[1] * 300.0, eye[2] + on[2] * 300.0] };
+            squad.elite_after_tick(&sim, HUMAN, &[shot], &Default::default());
+        }
+    }
+    assert!(!squad.held_by_fire(), "held against the player's order");
+}
+
+// No point of the plan is given up for the time a team was held
+#[test]
+fn a_leader_held_while_he_looks_for_a_way_skips_no_point() {
+    let (mut sim, mut squad, slot) = on_the_plan(false);
+    // The leg that walks its points, which gives one up when he sees no way
+    sim.plan_execution = true;
+    under_fire(&mut sim, &mut squad, slot, 4.0, |t| t > 0.9);
+    let t = team_of(&mut squad);
+    assert!(t.held_by_fire(), "not held");
+    let done = t.team.finished;
+    t.members[0].lost = true;
+    for _ in 0..120 {
+        t.run_team(&mut sim, None, [f32::NEG_INFINITY; 4]);
+        sim.time += crate::sim::TICK;
+    }
+    assert_eq!(t.team.finished, done, "the point was given up");
+    // Not held, the same man gives it up: so it was the hold that kept it
+    t.elite.as_mut().unwrap().minds[0].pinned.held = false;
+    t.members[0].lost = true;
+    t.run_team(&mut sim, None, [f32::NEG_INFINITY; 4]);
+    assert_eq!(t.team.finished, done + 1, "the test never came to the giving up");
+}
+
+/// `apply`'s answer for a man under the hold's crouch, given `d`
+fn after_pin(sim: &mut Sim, squad: &mut Squad, held: bool, d: Decision) -> Decision {
+    let t = team_of(squad);
+    let st = t.elite.as_mut().unwrap();
+    st.pin.fire = Some((sim.time, AFAR));
+    st.minds[0].pinned.held = held;
+    let mut all = vec![d];
+    super::super::pinned::apply(t, sim, &mut all);
+    all[0]
+}
+
+#[test]
+fn a_man_running_from_a_grenade_runs_upright_and_a_blitz_team_keeps_its_speed() {
+    let (mut sim, mut squad, slot) = on_the_plan(false);
+    under_fire(&mut sim, &mut squad, slot, 0.5, |_| false);
+    assert!(after_pin(&mut sim, &mut squad, false, Decision::default()).crouch);
+    team_of(&mut squad).elite.as_mut().unwrap().minds[0].react.set_fleeing();
+    assert!(!after_pin(&mut sim, &mut squad, false, Decision::default()).crouch, "from a grenade he crouches");
+    team_of(&mut squad).elite.as_mut().unwrap().minds[0].react = Default::default();
+    team_of(&mut squad).team.speed = crate::plan::RoeSpeed::Blitz;
+    assert!(!after_pin(&mut sim, &mut squad, false, Decision::default()).crouch, "the plan's speed was changed");
+}
+
+#[test]
+fn a_held_man_still_steps_aside_from_a_friend_in_his_line() {
+    let (mut sim, mut squad, slot) = on_the_plan(false);
+    under_fire(&mut sim, &mut squad, slot, 0.5, |_| false);
+    let aside = Decision { aside: true, stop: false, goal: Some([1.0, 0.0, 1.0]), ..Decision::default() };
+    let out = after_pin(&mut sim, &mut squad, true, aside);
+    assert!(!out.stop && out.goal == aside.goal, "{out:?}");
+}
+
+// A team with a hostage in tow goes on: the hostage must not be left standing in the open
+#[test]
+fn a_team_with_a_hostage_following_is_not_held() {
+    let (mut sim, mut squad, slot) = on_the_plan(false);
+    let n = sim.npcs.len();
+    sim.npcs.push(crate::sim::Npc { pos: LEG_FROM, floor: 0.0, name: "Hostage1".into(), ..crate::sim::Npc::default() });
+    let mut roles = vec![crate::sim::rules::Role::Terrorist; n];
+    roles.push(crate::sim::rules::Role::Hostage);
+    sim.start_rules(crate::sim::rules::MissionRules::new(crate::mission::Kind::Classic, crate::objectives::VicCond::parse(crate::objectives::KILL_ALL), roles, None));
+    sim.tell_hostage(n, crate::sim::rules::Care::Following(slot));
+    // Hostages keep to an escorting team
+    squad.others[0].team.mode = crate::plan::RoeMode::Escort;
+    under_fire(&mut sim, &mut squad, slot, 4.0, |t| t > 0.9);
+    assert!(!squad.others[0].held_by_fire());
+}
+
+/// Two members 16 m behind the player on an open floor, answering shots from `ORIGIN` for `seconds`:
+/// only heard (`at` empty) or passing the heads of `at`. How near each came to the player, and
+/// whether each was ever crouched
+fn far_behind(aimed: bool, seconds: f32) -> (Vec<f32>, Vec<bool>) {
+    let (mut sim, mut squad, slots) = scene(2, on());
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 6000.0, &[]);
+    // The one terrorist is out of everyone's sight
+    sim.npcs = vec![silent_at([0.0, 0.0, 60000.0])];
+    // (no walk grid: the floor is open)
+    squad.nav = None;
+    for (i, &slot) in slots.iter().enumerate() {
+        sim.players[slot].player = Player { on_ground: true, ..Player::new([200.0 * i as f32, 0.0, -1600.0]) };
+    }
+    sim.players[HUMAN].player = Player { on_ground: true, ..Player::new([0.0, 0.0, 0.0]) };
+    let mut low = vec![false; slots.len()];
+    let mut near = vec![f32::MAX; slots.len()];
+    let mut next = sim.time;
+    for _ in 0..(seconds / crate::sim::TICK) as usize {
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        if sim.time >= next {
+            next += 1.0;
+            if aimed {
+                volley(&sim, &mut squad, &slots);
+            } else {
+                for m in squad.elite.as_mut().expect("elite").minds.iter_mut() {
+                    m.shooter.take(ORIGIN, sim.time);
+                }
+            }
+        }
+        for (k, &slot) in slots.iter().enumerate() {
+            low[k] |= sim.players[slot].player.crouched;
+            near[k] = near[k].min(crate::sim::squad::flat(sim.players[slot].player.pos, sim.players[HUMAN].player.pos));
+        }
+    }
+    (near, low)
+}
+
+#[test]
+fn keepup_far_behind_a_shot_only_heard_does_not_hold_them() {
+    // 16 m at a run of some 3.5 m a second, and a little
+    let (near, _) = far_behind(false, 7.0);
+    assert!(near.iter().all(|&d| d < 500.0), "{near:?}");
+}
+
+#[test]
+fn keepup_far_behind_a_man_under_aimed_fire_still_gets_down() {
+    let (near, low) = far_behind(true, 4.0);
+    assert!(low.iter().all(|&l| l), "{low:?} {near:?}");
+}
+
+// A team the AI leads, no player at the head of the file: its leader is the one followed
+#[test]
+fn keepup_far_behind_an_ai_leader_a_shot_only_heard_does_not_hold_his_man() {
+    let (mut sim, mut squad, slots) = scene(2, on());
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 6000.0, &[]);
+    sim.npcs = vec![silent_at([0.0, 0.0, 60000.0])];
+    squad.nav = None;
+    for (i, &slot) in slots.iter().enumerate() {
+        sim.players[slot].player = Player { on_ground: true, ..Player::new([0.0, 0.0, -1600.0 * i as f32]) };
+    }
+    sim.players[HUMAN].active = false;
+    let mut next = sim.time;
+    for _ in 0..(7.0 / crate::sim::TICK) as usize {
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        if sim.time >= next {
+            next += 1.0;
+            squad.elite.as_mut().expect("elite").minds[1].shooter.take(ORIGIN, sim.time);
+        }
+    }
+    let gap = crate::sim::squad::flat(sim.players[slots[0]].player.pos, sim.players[slots[1]].player.pos);
+    assert!(gap < 500.0, "{gap}");
 }

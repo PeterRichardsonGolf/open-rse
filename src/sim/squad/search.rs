@@ -12,11 +12,18 @@ use crate::net::bot::{angle_between, sub, yaw_of};
 use crate::net::tactics::Patch;
 use crate::plan::{RoeMode, RoeSpeed, Step};
 use crate::sim::nav::{Blockers, Flood};
+use super::houses::{self, Doorway};
+use super::LISTEN_FOR;
+use crate::sim::tactical::rooms::DoorEdge;
 
 type V3 = [f32; 3];
 
 /// A sector is walked once an operative stands this near it, level with it (ours)
 pub const ARRIVE: f32 = 300.0;
+/// Standing this near a point is being on it, whatever hides it from the eye
+const ON_IT: f32 = 60.0;
+/// Seconds before a point stood at is looked at again
+const STOOD_AGAIN: f32 = 0.5;
 /// How far the leader must move for it to count as progress (ours)
 pub const PROGRESS_STEP: f32 = 120.0;
 /// How long without progress, with nothing to wait for, is a stall (ours)
@@ -37,7 +44,7 @@ pub const FLOOD_WORK: usize = 20_000;
 /// A sector is level with an operative within this height: a patch's floor band, as the grid cuts them
 const BAND: f32 = crate::net::tactics::FLOOR;
 /// How far above a sector's floor point it is looked at (ours)
-const LOOK_UP: f32 = 100.0;
+pub const LOOK_UP: f32 = 100.0;
 /// A team gives a sector up after it has stalled on it this many times (ours)
 pub const GIVE_UP_AFTER: u32 = 2;
 /// A team that is kept busy (a member fights, a step runs) this long without a break is no longer
@@ -63,6 +70,14 @@ pub const CLAIM_FOR: f32 = 90.0;
 pub const SPREAD: f32 = 1200.0;
 /// What a sector near another team's costs more, in walk cost (ours)
 pub const SPREAD_COST: f32 = 1200.0;
+
+/// With the ordered search, a sector whose walk is within this of the nearest's is as near as it,
+/// and the plan's order settles which goes: about a room's length (ours)
+/// par+: team_search_help
+pub const NEAR_TIE: f32 = ROOM_RADIUS;
+/// What a hot sector's walk counts for less, so that it pulls a team only where it is near for that
+/// team
+pub const HOT_NEARER: f32 = 400.0;
 
 /// A room grows from a seed over the points within this flat distance of it with a clear line (ours)
 pub const ROOM_RADIUS: f32 = 700.0;
@@ -145,6 +160,17 @@ pub enum SectorState {
     Hot { since: f32 },
 }
 
+/// An operative who fell: where, where he was shot from and by which terrorist when that is known, and when
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fell {
+    /// The operative's slot
+    pub who: usize,
+    pub at: V3,
+    pub from: Option<V3>,
+    pub shooter: Option<usize>,
+    pub t: f32,
+}
+
 /// A sector swept: which, how (`walk`: an operative stood near its last points; `look`: one saw
 /// them), from where (the feet or the eye) and by which team, for the search's log
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,9 +181,45 @@ pub struct Swept {
     pub by: u32,
 }
 
+/// A corner given up: of which sector, where, by which team, and why, for the search's log
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GivenUp {
+    pub sector: usize,
+    pub at: V3,
+    pub by: u32,
+    pub why: &'static str,
+}
+
+/// The corners a search has to look into: the near corners beside each doorway of `edges`, on each
+/// side, with the room each is in and the middle of its doorway. A room open to the sky (`open`) has none, and a side whose wall
+/// is nearer than a body's `radius` has no place for one: the corner would lie in that wall
+pub fn room_corners(edges: &[DoorEdge], radius: f32, open: &[u32]) -> Vec<(V3, u32, V3)> {
+    edges.iter().filter(|e| !open.contains(&e.room))
+        .flat_map(|e| e.corners.iter().zip([e.traces.minus, e.traces.plus]).filter(move |c| c.1 >= radius).map(move |c| (*c.0, e.room, e.frame.centre)))
+        .collect()
+}
+
+/// A corner beside a doorway, of the sector it belongs to: hidden from outside the room, it is to be
+/// looked into before the sector is swept
+#[derive(Clone, Copy, Debug)]
+struct Corner {
+    at: V3,
+    sector: usize,
+    /// The place of the walk grid it can be seen from
+    from: V3,
+    seen: bool,
+    /// Since when a team standing at `from` has been looking for it, and whether one did this tick
+    tried: Option<f32>,
+    asked: bool,
+}
+
 /// Every sector of the map and what is known of each: the mission's, shared by every team
 #[derive(Clone, Debug)]
 pub struct SweepMap {
+    /// Where the searching teams are and are going
+    pub(super) roads: super::roads::Roads,
+    /// The places of the walk grid that terrorists are known to see
+    pub(super) danger: super::danger::DangerMap,
     sectors: Vec<Sector>,
     /// The points of the grid the sectors are made of (a patch each), which sector holds each, and
     /// whether an operative has seen or walked it: a sector is swept when all of its points are
@@ -168,6 +230,9 @@ pub struct SweepMap {
     members: Vec<Vec<usize>>,
     seen_n: Vec<usize>,
     states: Vec<SectorState>,
+    /// The corners of the rooms (see `set_corners`), and those given up since the log last took them
+    corners: Vec<Corner>,
+    given: Vec<GivenUp>,
     /// Which team holds each sector as the one it is going to, and until when (see `CLAIM_FOR`):
     /// no other team picks it meanwhile
     claim: Vec<Option<(u32, f32)>>,
@@ -194,6 +259,12 @@ pub struct SweepMap {
     sightings: Vec<(usize, V3, f32)>,
     /// Where the last terrorist gunfire an operative heard came from (roughly), and when
     heard: Option<(V3, f32)>,
+    /// Every one heard lately, as (place, when)
+    shots: Vec<(V3, f32)>,
+    /// The operatives of any team who fell under a search, oldest first
+    falls: Vec<Fell>,
+    /// The number (`Flying::id`) of the last thrown grenade the log has told of
+    pub(super) thrown_told: u32,
     /// Whether a sector became hot this tick
     fresh: bool,
     /// Where the round of lines of sight goes on from
@@ -205,6 +276,43 @@ pub struct SweepMap {
     walk_again: bool,
     /// The sectors swept since the log last took them
     told: Vec<Swept>,
+    /// The house of each place of the walk grid, by place (see `houses::houses`): empty until told
+    house: Vec<Option<u32>>,
+    /// What the ordered search knows of each searching team, for the spread (see `post`)
+    posts: Vec<Post>,
+    door_ways: Ways,
+}
+
+/// A man within this of a doorway, on its floor, has used it
+const AT_DOOR: f32 = 100.0;
+/// A death within this of a doorway, on its floor, marks it
+const DOOR_DEATH: f32 = 400.0;
+/// How long (s) a death keeps the other men off a doorway
+pub(super) const DOOR_FEAR: f32 = 120.0;
+
+/// The houses' doorways, who has used them and who died by them
+#[derive(Clone, Debug, Default)]
+struct Ways {
+    doors: Vec<Doorway>,
+    /// (team, doorway) for each a man of the team has gone through
+    went: Vec<(u32, usize)>,
+    /// (team, doorway) for the one each team now means to go in by
+    to: Vec<(u32, usize)>,
+    /// The men on their feet at the last look
+    up: Vec<usize>,
+    /// Where and when a man of any team died
+    dead: Vec<(V3, f32)>,
+    /// The doorways a death marked this tick
+    fresh: Vec<usize>,
+}
+
+/// One searching team as the others see it: the house it is sweeping or heading for, and how many
+/// of its men are on their feet
+#[derive(Clone, Copy, Debug)]
+struct Post {
+    team: u32,
+    house: Option<u32>,
+    men: usize,
 }
 
 impl SweepMap {
@@ -231,7 +339,224 @@ impl SweepMap {
             sectors.push(Sector { at: p.at, room: p.room, node: p.node, open: open_room(p.room) });
         }
         let n = sectors.len();
-        SweepMap { points: patches.iter().map(|p| p.at).collect(), owner, seen_pt: vec![false; patches.len()], members: groups.to_vec(), seen_n: vec![0; n], states: vec![SectorState::Unswept; n], claim: vec![None; n], stalled: vec![None; n], doors: Vec::new(), ways: Vec::new(), in_sight: Vec::new(), known_at: Vec::new(), known_arrived: Vec::new(), walked_at: vec![f32::NEG_INFINITY; n], walked_pt: vec![f32::NEG_INFINITY; patches.len()], sightings: Vec::new(), heard: None, fresh: false, sectors, cursor: 0, rays: RAYS_PER_TICK, walk_again: false, told: Vec::new() }
+        SweepMap { points: patches.iter().map(|p| p.at).collect(), owner, seen_pt: vec![false; patches.len()], members: groups.to_vec(), seen_n: vec![0; n], states: vec![SectorState::Unswept; n], corners: Vec::new(), given: Vec::new(), claim: vec![None; n], stalled: vec![None; n], doors: Vec::new(), ways: Vec::new(), in_sight: Vec::new(), known_at: Vec::new(), known_arrived: Vec::new(), walked_at: vec![f32::NEG_INFINITY; n], walked_pt: vec![f32::NEG_INFINITY; patches.len()], sightings: Vec::new(), danger: Default::default(), roads: Default::default(), heard: None, shots: Vec::new(), falls: Vec::new(), thrown_told: 0, fresh: false, sectors, cursor: 0, rays: RAYS_PER_TICK, walk_again: false, told: Vec::new(), house: Vec::new(), posts: Vec::new(), door_ways: Ways::default() }
+    }
+
+    /// Give each corner (`room_corners`) to the sector of the nearest point of its room on its
+    /// floor band. `stand` says from which walkable place it can be seen within a reach; a corner
+    /// with none, or with no point of its room on its floor, is left out
+    pub fn set_corners(&mut self, patches: &[Patch], corners: &[(V3, u32, V3)], mut stand: impl FnMut(V3, V3, f32) -> Option<V3>) {
+        self.corners.clear();
+        for &(at, room, door) in corners {
+            let near = (0..patches.len())
+                .filter(|&p| patches[p].room == room && (patches[p].at[1] - at[1]).abs() < BAND)
+                .min_by(|&a, &b| flat(patches[a].at, at).total_cmp(&flat(patches[b].at, at)));
+            let Some(sector) = near.map(|p| self.owner[p]) else { continue };
+            if let Some(from) = stand(at, door, self.reach(sector)) {
+                self.corners.push(Corner { at, sector, from, seen: false, tried: None, asked: false });
+            }
+        }
+    }
+
+    /// Every corner, with the place it is to be seen from and how far off that may be
+    #[cfg(test)]
+    pub(super) fn corner_places(&self) -> Vec<(V3, V3, f32)> {
+        self.corners.iter().map(|c| (c.at, c.from, self.reach(c.sector))).collect()
+    }
+
+    /// How far a point or a corner of sector `s` is seen
+    fn reach(&self, s: usize) -> f32 {
+        if self.sectors[s].open { SEEN_REACH_OPEN } else { SEEN_REACH }
+    }
+
+    /// How many corners sector `s` has
+    pub fn corners_of(&self, s: usize) -> usize {
+        self.corners.iter().filter(|c| c.sector == s).count()
+    }
+
+    fn unseen_corners(&self, s: usize) -> impl Iterator<Item = &Corner> {
+        self.corners.iter().filter(move |c| c.sector == s && !c.seen)
+    }
+
+    /// How many corners of sector `s` no one has looked into
+    pub fn corners_left(&self, s: usize) -> usize {
+        self.unseen_corners(s).count()
+    }
+
+    /// Whether corners are all that is left to see of sector `s` (a hot one is walked, not seen
+    /// point by point)
+    pub fn only_corners_left(&self, s: usize) -> bool {
+        (self.is_hot(s) || self.seen_n[s] == self.members[s].len()) && self.corners_left(s) > 0
+    }
+
+    /// The first corner of sector `s` not looked into that is to be seen from `stand`
+    pub fn corner_at(&self, s: usize, stand: V3) -> Option<V3> {
+        self.unseen_corners(s).find(|c| flat(c.from, stand) <= 1.0).map(|c| c.at)
+    }
+
+    /// Team `by` stands at `stand`, looking for the corners of sector `s` to be seen from there:
+    /// one try each, `LISTEN_FOR` long, and then they count as looked into (not while a terrorist
+    /// still up is in sight in the sector). Whether they were given up
+    pub fn try_corner(&mut self, s: usize, stand: V3, now: f32, by: u32) -> bool {
+        if self.in_sight.contains(&s) {
+            return false;
+        }
+        let mut over = Vec::new();
+        for (k, c) in self.corners.iter_mut().enumerate() {
+            if c.sector == s && !c.seen && flat(c.from, stand) <= 1.0 {
+                c.asked = true;
+                if now - *c.tried.get_or_insert(now) >= LISTEN_FOR {
+                    over.push(k);
+                }
+            }
+        }
+        for &k in &over {
+            self.give_up(k, now, by, "unseen");
+        }
+        !over.is_empty()
+    }
+
+    /// Every corner of sector `s` not looked into counts as looked into from now on (a search never
+    /// fails to end over a corner): the team that was to see them could not (`why`)
+    pub fn give_up_corners(&mut self, s: usize, now: f32, by: u32, why: &'static str) {
+        for k in 0..self.corners.len() {
+            if self.corners[k].sector == s && !self.corners[k].seen {
+                self.give_up(k, now, by, why);
+            }
+        }
+    }
+
+    /// `give_up_corners` of sector `s`, when there is one
+    pub fn give_up_corners_of(&mut self, s: Option<usize>, now: f32, by: u32, why: &'static str) {
+        if let Some(s) = s {
+            self.give_up_corners(s, now, by, why);
+        }
+    }
+
+    fn give_up(&mut self, k: usize, now: f32, by: u32, why: &'static str) {
+        let c = self.corners[k];
+        self.given.push(GivenUp { sector: c.sector, at: c.at, by, why });
+        self.corners[k].seen = true;
+        self.complete(c.sector, now, by, "given", c.from);
+    }
+
+    /// The corners given up since the last call, in the order they were
+    pub fn take_given(&mut self) -> Vec<GivenUp> {
+        std::mem::take(&mut self.given)
+    }
+
+    /// The houses of the walk grid's places (see `houses::houses`)
+    pub fn set_houses(&mut self, house: Vec<Option<u32>>) {
+        self.house = house;
+    }
+
+    /// The house of the walk grid's place `node`
+    pub fn house_at(&self, node: u32) -> Option<u32> {
+        self.house.get(node as usize).copied().flatten()
+    }
+
+    /// The house sector `s` is in: none for one open to the sky
+    pub fn house_of(&self, s: usize) -> Option<u32> {
+        let sector = &self.sectors[s];
+        (!sector.open).then(|| self.house.get(sector.node as usize).copied().flatten()).flatten()
+    }
+
+    pub fn set_doorways(&mut self, doors: Vec<Doorway>) {
+        self.door_ways.doors = doors;
+    }
+
+    pub fn doorways(&self) -> &[Doorway] {
+        &self.door_ways.doors
+    }
+
+    /// A man of `team` stands at `at`
+    pub fn pass(&mut self, team: u32, at: V3) {
+        let ways = &mut self.door_ways;
+        for d in 0..ways.doors.len() {
+            if ways.doors[d].near(at, AT_DOOR) && !ways.went.contains(&(team, d)) {
+                ways.went.push((team, d));
+            }
+        }
+    }
+
+    /// The doorway `team` now means to go in by, or none
+    pub fn intend(&mut self, team: u32, door: Option<usize>) {
+        self.door_ways.to.retain(|w| w.0 != team);
+        self.door_ways.to.extend(door.map(|d| (team, d)));
+    }
+
+    /// The doorways other teams than `team` have gone through or mean to, in order
+    pub fn used_by_others(&self, team: u32) -> Vec<usize> {
+        let ways = &self.door_ways;
+        (0..ways.doors.len()).filter(|&d| ways.went.iter().chain(&ways.to).any(|&(t, door)| door == d && t != team)).collect()
+    }
+
+    /// Man `slot` of a searching team is at `at`, on his feet (`up`) or not. One who was and is no
+    /// longer has died there
+    pub fn man(&mut self, slot: usize, up: bool, at: V3, now: f32) {
+        let ways = &mut self.door_ways;
+        let was = ways.up.iter().position(|&s| s == slot);
+        match (was, up) {
+            (None, true) => ways.up.push(slot),
+            (Some(k), false) => {
+                ways.up.swap_remove(k);
+                ways.dead.push((at, now));
+                ways.fresh.extend((0..ways.doors.len()).filter(|&d| ways.doors[d].near(at, DOOR_DEATH)));
+            }
+            _ => {}
+        }
+    }
+
+    /// The doorways a man of any team died by in the last `DOOR_FEAR` seconds, in order
+    pub fn killed(&self, now: f32) -> Vec<usize> {
+        let ways = &self.door_ways;
+        (0..ways.doors.len()).filter(|&d| ways.dead.iter().any(|&(at, t)| now - t < DOOR_FEAR && ways.doors[d].near(at, DOOR_DEATH))).collect()
+    }
+
+    /// The doorways a death marked since the tick began
+    pub fn fresh_falls(&self) -> &[usize] {
+        &self.door_ways.fresh
+    }
+
+    /// Team `team`, of `men` on their feet, sweeps or heads for house `house` (or none)
+    pub fn post(&mut self, team: u32, house: Option<u32>, men: usize) {
+        self.posts.retain(|p| p.team != team);
+        self.posts.push(Post { team, house, men });
+    }
+
+    /// The teams that team `team`, of `men`, keeps away from: every other searching team, but not
+    /// one down to its last man when `team` has two or more (the sector he holds stays his: `claim`)
+    fn keeping_off(&self, team: u32, men: usize) -> impl Iterator<Item = &Post> {
+        self.posts.iter().filter(move |p| p.team != team && !(p.men == 1 && men >= 2))
+    }
+
+    /// Whether sector `s` is within `SPREAD`, on its floor band, of the sector team `other` goes to
+    fn beside(&self, other: u32, s: usize) -> bool {
+        let at = self.sectors[s].at;
+        self.claim.iter().enumerate().any(|(c, held)| held.is_some_and(|(t, _)| t == other) && flat(self.sectors[c].at, at) < SPREAD && (self.sectors[c].at[1] - at[1]).abs() < BAND)
+    }
+
+    /// How many teams that team `team` keeps away from are at sector `s`: in its house (unless that
+    /// is `own`, the house the team is in) or going to a sector beside it
+    pub fn crowd(&self, team: u32, men: usize, own: Option<u32>, s: usize) -> usize {
+        let house = self.house_of(s).filter(|&h| Some(h) != own);
+        self.keeping_off(team, men).filter(|p| (house.is_some() && p.house == house) || self.beside(p.team, s)).count()
+    }
+
+    /// Whether sector `s` is in a house that a team which team `team`, of `men`, keeps away from
+    /// is in or going to: one team a house
+    pub fn house_taken(&self, team: u32, men: usize, s: usize) -> bool {
+        self.house_of(s).is_some_and(|h| self.keeping_off(team, men).any(|p| p.house == Some(h)))
+    }
+
+    /// How many of those teams go to a sector beside `s`
+    pub fn beside_teams(&self, team: u32, men: usize, s: usize) -> usize {
+        self.keeping_off(team, men).filter(|p| self.beside(p.team, s)).count()
+    }
+
+    /// The sectors the known places put a terrorist in this tick
+    pub fn known_sectors(&self) -> Vec<usize> {
+        self.known_at.iter().map(|k| k.0).collect()
     }
 
     /// A dev line about sector `s` (nothing in the game reads it): its state, who claims or
@@ -276,7 +601,7 @@ impl SweepMap {
         self.members[s].len()
     }
 
-    /// Point `p` is seen at `now` by team `by`: and its sector swept when every point of it
+    /// Point `p` is seen at `now` by team `by`: and its sector swept when every point and corner of it
     /// is (not while a terrorist still up is in sight in it, nor when it is hot: that one is swept by
     /// walking in). Whether that swept it.
     /// Whether marking point `p` seen could change anything (so a line need be looked for)
@@ -294,7 +619,12 @@ impl SweepMap {
             self.seen_pt[p] = true;
             self.seen_n[s] += 1;
         }
-        if self.states[s] == SectorState::Unswept && self.seen_n[s] == self.members[s].len() {
+        self.complete(s, now, by, how, from)
+    }
+
+    /// Sweep sector `s` if nothing of it is left to see. Whether that swept it
+    fn complete(&mut self, s: usize, now: f32, by: u32, how: &'static str, from: V3) -> bool {
+        if self.states[s] == SectorState::Unswept && !self.in_sight.contains(&s) && self.seen_n[s] == self.members[s].len() && self.corners_left(s) == 0 {
             self.states[s] = SectorState::Swept { at: now, by };
             self.told.push(Swept { sector: s, how, from, by });
             return true;
@@ -357,6 +687,7 @@ impl SweepMap {
     /// Every point of sector `s` is seen at `now` by team `by`, as a look from its doorway sees a room
     #[cfg(test)]
     pub fn see_whole(&mut self, s: usize, now: f32, by: u32) {
+        self.look_into_corners(s);
         for p in self.members[s].clone() {
             self.mark(p, now, by, "look", self.sectors[s].at);
         }
@@ -382,7 +713,7 @@ impl SweepMap {
 
     /// Whether `point` is still a point of sector `s` that no one has seen
     pub fn is_unseen_point(&self, s: usize, point: V3) -> bool {
-        self.members[s].iter().any(|&p| !self.seen_pt[p] && flat(self.points[p], point) <= 1.0)
+        self.members[s].iter().any(|&p| !self.seen_pt[p] && flat(self.points[p], point) <= 1.0) || self.corner_at(s, point).is_some()
     }
 
     /// As `goal`, the first pass of a room going to the unseen point nearest `from`
@@ -391,26 +722,31 @@ impl SweepMap {
         if let Some(&(_, at)) = self.known_at.iter().find(|k| k.0 == s) {
             return at;
         }
+        let nearest = |a: &V3, b: &V3| flat(*a, from).total_cmp(&flat(*b, from));
         let pick = match since {
-            Some(t) => self.members[s].iter().copied().find(|&p| self.walked_pt[p] <= t && (self.walk_again || !self.seen_pt[p])),
-            // The first pass over a room goes on to the unseen point nearest `from`
-            None if self.states[s] == SectorState::Unswept => self.members[s].iter().copied().filter(|&p| !self.seen_pt[p]).min_by(|&a, &b| flat(self.points[a], from).total_cmp(&flat(self.points[b], from))),
-            None => None,
+            Some(t) => self.members[s].iter().copied().find(|&p| self.walked_pt[p] <= t && (self.walk_again || !self.seen_pt[p])).map(|p| self.points[p]),
+            // The first pass over a room goes on to the unseen point nearest `from`, then to where an
+            // unseen corner of it can be seen
+            None => {
+                let point = (self.states[s] == SectorState::Unswept).then(|| self.members[s].iter().filter(|&&p| !self.seen_pt[p]).map(|&p| self.points[p]).min_by(nearest)).flatten();
+                point.or_else(|| (!matches!(self.states[s], SectorState::Swept { .. })).then(|| self.unseen_corners(s).map(|c| c.from).min_by(nearest)).flatten())
+            }
         };
-        pick.map_or(self.sectors[s].at, |p| self.points[p])
+        pick.unwrap_or(self.sectors[s].at)
     }
 
-    /// The sectors a revisit goes to: every one swept, the one longest since swept or stood in first (the
-    /// lower sector on a tie)
+    /// The sectors a revisit goes to: every one swept, those with a place only ever looked at before
+    /// those walked all over, in each the one longest since swept or stood in first (the lower sector
+    /// on a tie)
     pub fn revisit_order(&self) -> Vec<usize> {
-        let mut out: Vec<(usize, f32)> = (0..self.len())
+        let mut out: Vec<(usize, bool, f32)> = (0..self.len())
             .filter_map(|s| match self.states[s] {
-                SectorState::Swept { at, .. } => Some((s, at.max(self.walked_at[s]))),
+                SectorState::Swept { at, .. } => Some((s, self.members[s].iter().all(|&p| self.walked_pt[p] > f32::NEG_INFINITY), at.max(self.walked_at[s]))),
                 _ => None,
             })
             .collect();
-        out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        out.into_iter().map(|(s, _)| s).collect()
+        out.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)).then(a.0.cmp(&b.0)));
+        out.into_iter().map(|(s, _, _)| s).collect()
     }
 
     /// An operative saw terrorist `npc`, still up, at `at` at `now`
@@ -419,9 +755,54 @@ impl SweepMap {
         self.sightings.push((npc, at, now));
     }
 
+    /// Where each terrorist seen by any team was last seen, as (character, place, when)
+    pub fn sightings(&self) -> &[(usize, V3, f32)] {
+        &self.sightings
+    }
+
+    /// An operative fell at `at`, shot from `from` by terrorist `shooter` where that is known
+    pub fn fell(&mut self, who: usize, at: V3, from: Option<V3>, shooter: Option<usize>, now: f32) {
+        self.falls.push(Fell { who, at, from, shooter, t: now });
+    }
+
+    pub fn falls(&self) -> &[Fell] {
+        &self.falls
+    }
+
+    /// Whether anyone has seen or walked a point that `inside` takes; so of a place with no point of the search at all
+    pub fn looked_into(&self, inside: impl Fn(V3) -> bool) -> bool {
+        let mut none = true;
+        for (k, (&p, &seen)) in self.points.iter().zip(&self.seen_pt).enumerate() {
+            if inside(p) {
+                if seen || matches!(self.states[self.owner[k]], SectorState::Swept { .. }) {
+                    return true;
+                }
+                none = false;
+            }
+        }
+        none
+    }
+
+    /// Where a terrorist's gunfire was last heard from
+    pub fn heard_at(&self) -> Option<V3> {
+        self.heard.map(|h| h.0)
+    }
+
     /// An operative heard a terrorist's gunfire from about `at` at `now`
     pub fn heard_shot(&mut self, at: V3, now: f32) {
         self.heard = Some((at, now));
+        self.shots.retain(|s| now - s.1 < super::danger::DANGER_FOR);
+        self.shots.push((at, now));
+    }
+
+    /// Whether gunfire was heard lately (`DANGER_FOR`) from a place `inside` takes
+    pub fn heard_lately(&self, now: f32, inside: impl Fn(V3) -> bool) -> bool {
+        self.shots.iter().any(|s| now - s.1 < super::danger::DANGER_FOR && inside(s.0))
+    }
+
+    /// Whether a terrorist the search knows of (`known`) is at a place `inside` takes
+    pub fn known_inside(&self, inside: impl Fn(V3) -> bool) -> bool {
+        self.known_at.iter().any(|k| inside(k.1))
     }
 
     /// The latest place a terrorist still up (`up` says which are) was seen at, or terrorist gunfire was
@@ -456,6 +837,9 @@ impl SweepMap {
                     self.seen_pt[p] = false;
                 }
                 self.seen_n[s] = 0;
+                for c in self.corners.iter_mut().filter(|c| c.sector == s) {
+                    (c.seen, c.tried) = (false, None);
+                }
                 true
             }
             _ => false,
@@ -466,6 +850,12 @@ impl SweepMap {
     #[cfg(test)]
     pub fn claim_of(&self, s: usize) -> Option<(u32, f32)> {
         self.claim[s]
+    }
+
+    /// Which team last stalled on sector `s`, and till when its mark keeps the others off
+    #[cfg(test)]
+    pub fn stall_mark(&self, s: usize) -> Option<(u32, f32)> {
+        self.stalled[s]
     }
 
     /// Team `team` stalled on sector `s`: the other teams do not pick it until `until` (what stopped
@@ -498,6 +888,10 @@ impl SweepMap {
             }
         }
         self.doors.retain(|(t, _)| searching.contains(t));
+        self.posts.retain(|p| searching.contains(&p.team));
+        self.roads.keep(searching);
+        self.door_ways.went.retain(|w| searching.contains(&w.0));
+        self.door_ways.to.retain(|w| searching.contains(&w.0));
         self.ways.retain(|(t, _)| searching.contains(t));
     }
 
@@ -563,12 +957,21 @@ impl SweepMap {
         for &p in &self.members[s] {
             self.walked_pt[p] = now;
         }
+        self.look_into_corners(s);
         self.sweep(s, now, by, "walk", self.sectors[s].at);
     }
 
     /// Sector `s` was seen at `now` by team `by`
     pub fn seen(&mut self, s: usize, now: f32, by: u32) {
+        self.look_into_corners(s);
         self.sweep(s, now, by, "look", self.sectors[s].at);
+    }
+
+    /// Every corner of sector `s` counts as looked into
+    fn look_into_corners(&mut self, s: usize) {
+        for c in self.corners.iter_mut().filter(|c| c.sector == s) {
+            c.seen = true;
+        }
     }
 
     fn sweep(&mut self, s: usize, now: f32, by: u32, how: &'static str, from: V3) {
@@ -594,11 +997,22 @@ impl SweepMap {
         // The points walked past are seen
         for p in 0..self.points.len() {
             let at = self.points[p];
-            if flat(at, feet) <= ARRIVE && (at[1] - feet[1]).abs() < BAND {
+            // (stood at only with an eye on it, or on the very spot: what a wall hides is not searched)
+            if flat(at, feet) <= ARRIVE && (at[1] - feet[1]).abs() < BAND && now - self.walked_pt[p] >= STOOD_AGAIN && (flat(at, feet) <= ON_IT || seen(at)) {
                 self.walked_pt[p] = now;
             }
             if flat(at, feet) <= WALKED_NEAR && (at[1] - feet[1]).abs() < BAND && self.can_mark(p) && seen(at) && self.mark(p, now, by, "walk", feet) {
                 swept += 1;
+            }
+        }
+        // The corners walked past are looked into, by the same rule as the points
+        for k in 0..self.corners.len() {
+            let c = self.corners[k];
+            if !c.seen && !self.in_sight.contains(&c.sector) && flat(c.at, feet) <= WALKED_NEAR && (c.at[1] - feet[1]).abs() < BAND && seen(c.at) {
+                self.corners[k].seen = true;
+                if self.complete(c.sector, now, by, "walk", feet) {
+                    swept += 1;
+                }
             }
         }
         for s in 0..self.sectors.len() {
@@ -608,7 +1022,7 @@ impl SweepMap {
                 // (a room is swept by all its points being seen, not by coming to its middle: only a hot one
                 // is, and one of a single point, which coming to it is all there is to see of)
                 let lone = self.members[s].len() == 1 && self.states[s] == SectorState::Unswept;
-                if (lone || matches!(self.states[s], SectorState::Hot { .. })) && !self.in_sight.contains(&s) && seen(at) {
+                if (lone || matches!(self.states[s], SectorState::Hot { .. })) && self.corners_left(s) == 0 && !self.in_sight.contains(&s) && seen(at) {
                     self.sweep(s, now, by, "walk", feet);
                     swept += 1;
                 }
@@ -628,30 +1042,40 @@ impl SweepMap {
         self.in_sight.clear();
         self.known_at.clear();
         self.fresh = false;
+        self.door_ways.fresh.clear();
+        // A try at a corner broken off starts over
+        for c in &mut self.corners {
+            if !std::mem::take(&mut c.asked) {
+                c.tried = None;
+            }
+        }
     }
 
     /// Operatives of team `by` look round: each of `viewers` (an eye and the way it faces, degrees)
-    /// sees the sectors in its cone within reach, and a sector it sees is swept when `clear` says a
-    /// line joins the eye and the sector's point a little above its floor. The tick's lines are
-    /// shared by every team, and the round of sectors goes on next tick from where it stopped. How
-    /// many sectors were swept.
+    /// sees the points and corners in its cone within reach, when `clear` says a line joins the eye
+    /// and the place a little above its floor. The tick's lines are shared by every team, and the
+    /// round of places goes on next tick from where it stopped. How many sectors were swept.
     pub fn look(&mut self, viewers: &[(V3, f32)], now: f32, by: u32, mut clear: impl FnMut(V3, V3) -> bool) -> usize {
-        let n = self.points.len();
+        let points = self.points.len();
+        let n = points + self.corners.len();
         let mut swept = 0;
         // No line left this tick: the round stays where it is for the team that looks next
         if self.rays == 0 || n == 0 {
             return 0;
         }
         for step in 0..n {
+            // (the round goes over the points and then the corners)
             let p = (self.cursor + step) % n;
-            let s = self.owner[p];
+            let (s, at, done) = match p.checked_sub(points) {
+                None => (self.owner[p], self.points[p], self.seen_pt[p]),
+                Some(k) => (self.corners[k].sector, self.corners[k].at, self.corners[k].seen),
+            };
             // (a hot sector is only swept by walking it)
-            if self.seen_pt[p] || self.states[s] != SectorState::Unswept || self.in_sight.contains(&s) {
+            if done || self.states[s] != SectorState::Unswept || self.in_sight.contains(&s) {
                 continue;
             }
-            let at = self.points[p];
             let point = [at[0], at[1] + LOOK_UP, at[2]];
-            let reach = if self.sectors[s].open { SEEN_REACH_OPEN } else { SEEN_REACH };
+            let reach = self.reach(s);
             let near: Vec<V3> = viewers.iter().filter(|(eye, yaw)| {
                 let to = sub(point, *eye);
                 let d = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
@@ -664,9 +1088,14 @@ impl SweepMap {
                 }
                 self.rays -= 1;
                 if clear(eye, point) {
-                    if self.mark(p, now, by, "look", eye) {
-                        swept += 1;
-                    }
+                    let done = match p.checked_sub(points) {
+                        None => self.mark(p, now, by, "look", eye),
+                        Some(k) => {
+                            self.corners[k].seen = true;
+                            self.complete(s, now, by, "look", eye)
+                        }
+                    };
+                    swept += usize::from(done);
                     break;
                 }
             }
@@ -874,6 +1303,150 @@ pub fn pick_from(map: &SweepMap, team: u32, from: Option<V3>, cost_at: impl Fn(u
         (None, None) if left => Pick::NoRoute,
         (None, None) => Pick::Swept,
     }
+}
+
+/// Whether team `team` may set out to sweep sector `s` at `now`: not swept, free for it, and a way
+/// leads to it
+pub fn may_go(map: &SweepMap, team: u32, s: usize, cost_at: impl Fn(u32) -> f32, now: f32, cooled: &[(u32, usize, f32)]) -> bool {
+    !matches!(map.states[s], SectorState::Swept { .. }) && free_for(map, team, s, now, cooled) && cost_at(map.sectors[s].node).is_finite()
+}
+
+/// The sector of `list` with the fewest teams at it (see `SweepMap::crowd`) and then the cheapest
+/// walk, the first of them in the list
+fn least_crowded(map: &SweepMap, team: u32, men: usize, own: Option<u32>, list: &[usize], cost_at: impl Fn(u32) -> f32) -> Option<usize> {
+    list.iter().copied().min_by(|&a, &b| {
+        map.crowd(team, men, own, a).cmp(&map.crowd(team, men, own, b)).then(cost_at(map.sectors[a].node).total_cmp(&cost_at(map.sectors[b].node)))
+    })
+}
+
+/// Of several sectors in the order they are wanted, the one the ordered search takes: the first no
+/// team is at, else the least crowded
+pub fn choose(map: &SweepMap, team: u32, men: usize, own: Option<u32>, list: &[usize], cost_at: impl Fn(u32) -> f32) -> Option<usize> {
+    list.iter().copied().find(|&s| map.crowd(team, men, own, s) == 0).or_else(|| least_crowded(map, team, men, own, list, cost_at))
+}
+
+/// Where the ordered search of a team may go next
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ground {
+    /// The house it keeps to, and the sectors left there that it may go to
+    House(u32, Vec<usize>),
+    /// The sectors in no house another team is in or going to
+    Clear(Vec<usize>),
+    /// Nothing is clear: the one sector it joins the others at
+    Join(usize),
+    /// Nothing it may go to
+    Nothing,
+}
+
+/// The ground of team `team`, which keeps to house `own` while anything there is left that it may go
+/// to; then all that is in no house of another team's, and only with nothing of that left to where the
+/// fewest are, the cheapest walk first
+pub fn ground(map: &SweepMap, team: u32, men: usize, own: Option<u32>, cost_at: impl Fn(u32) -> f32, now: f32, cooled: &[(u32, usize, f32)]) -> Ground {
+    let open: Vec<usize> = (0..map.len()).filter(|&s| may_go(map, team, s, &cost_at, now, cooled)).collect();
+    if let Some(house) = own {
+        let inside: Vec<usize> = open.iter().copied().filter(|&s| map.house_of(s) == own).collect();
+        if !inside.is_empty() {
+            return Ground::House(house, inside);
+        }
+    }
+    let clear: Vec<usize> = open.iter().copied().filter(|&s| !map.house_taken(team, men, s)).collect();
+    if !clear.is_empty() {
+        return Ground::Clear(clear);
+    }
+    least_crowded(map, team, men, None, &open, cost_at).map_or(Ground::Nothing, Ground::Join)
+}
+
+/// The sector of `within` team `team`, of `men`, takes with the ordered search, and why: the near one.
+/// Each counts for its walk (`cost_at`, by
+/// grid node), `SPREAD_COST` more for each other team that goes to a sector beside it, and
+/// `HOT_NEARER` less where it is one of `lure` (hot, a terrorist up known in it). Of those within
+/// `NEAR_TIE` of the least, a lure goes first (`hot`), then the first of the plan's order `plan`
+/// (`order`), then the least (`nearest`), the lower sector on a tie
+pub fn near_pick(map: &SweepMap, team: u32, men: usize, within: &[usize], plan: &[usize], lure: &[usize], cost_at: impl Fn(u32) -> f32) -> Option<(usize, &'static str)> {
+    // (the other teams' targets and the plan's places are read once for the pick)
+    let others: Vec<u32> = map.keeping_off(team, men).map(|p| p.team).collect();
+    let taken: Vec<(u32, V3)> = map.claim.iter().zip(&map.sectors).filter_map(|(held, sector)| held.filter(|h| h.0 != team).map(|h| (h.0, sector.at))).collect();
+    let mut turn = vec![usize::MAX; map.len()];
+    for (i, &s) in plan.iter().enumerate() {
+        turn[s] = turn[s].min(i);
+    }
+    let scored: Vec<(usize, f32, bool)> = within.iter().map(|&s| {
+        let at = map.sectors[s].at;
+        let beside = others.iter().filter(|&&t| taken.iter().any(|&(o, c)| o == t && flat(c, at) < SPREAD && (c[1] - at[1]).abs() < BAND)).count();
+        let pulls = lure.contains(&s);
+        let score = cost_at(map.sectors[s].node) + SPREAD_COST * beside as f32 - if pulls { HOT_NEARER } else { 0.0 };
+        (s, score, pulls)
+    }).collect();
+    let least = scored.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+    let (s, _, pulls) = scored.into_iter().filter(|c| c.1 <= least + NEAR_TIE).min_by(|a, b| {
+        (!a.2, turn[a.0]).cmp(&(!b.2, turn[b.0])).then(a.1.total_cmp(&b.1)).then(a.0.cmp(&b.0))
+    })?;
+    Some((s, if pulls { "hot" } else if turn[s] != usize::MAX { "order" } else { "nearest" }))
+}
+
+/// The hot sectors that pull a team: those where a terrorist still up (`up`) was last seen (`seen`,
+/// as (terrorist, sector)) or is put (`known`). One whose terrorists are all
+/// dealt with is a sector like any other
+pub fn lures(map: &SweepMap, seen: &[(usize, usize)], up: impl Fn(usize) -> bool, known: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = seen.iter().filter(|c| up(c.0)).map(|c| c.1).chain(known.iter().copied()).filter(|&s| map.is_hot(s)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The walk to the nearest sector team `team` may go to at `now` other than `taken`, if any: what
+/// the log says beside a pick
+pub fn near_free(map: &SweepMap, team: u32, taken: usize, cost_at: impl Fn(u32) -> f32, now: f32, cooled: &[(u32, usize, f32)]) -> Option<f32> {
+    (0..map.len()).filter(|&s| s != taken && may_go(map, team, s, &cost_at, now, cooled)).map(|s| cost_at(map.sectors[s].node)).min_by(f32::total_cmp)
+}
+
+/// A rethink: the flood that weighs a hot sector while the team walks on
+#[derive(Debug)]
+pub struct Rethink {
+    /// Where the leader stood last tick
+    at: V3,
+    /// How far he has walked since the flood began
+    pub walked: f32,
+    /// The doorway links it is priced with: the team's own when it turns
+    pub bar: std::collections::HashSet<(u32, u32)>,
+}
+
+impl Rethink {
+    pub fn new(at: V3, bar: std::collections::HashSet<(u32, u32)>) -> Rethink {
+        Rethink { at, walked: 0.0, bar }
+    }
+
+    /// The leader stands at `feet` this tick
+    pub fn walk(&mut self, feet: V3) {
+        self.walked += flat(self.at, feet);
+        self.at = feet;
+    }
+
+    /// The walk `cost`, priced where the flood began, as it is weighed now: the way the team goes
+    /// (`present`) is that much shorter, any other may lie behind it and is that much longer
+    pub fn weigh(&self, cost: f32, present: bool) -> f32 {
+        if present { (cost - self.walked).max(0.0) } else { cost + self.walked }
+    }
+}
+
+/// Whether a hot sector `straight` off in a straight line can turn a team with `left` to walk to
+/// where it goes, `beside` costs of another team there: a walk is no shorter than the straight line
+pub fn may_turn(straight: f32, left: f32, beside: usize) -> bool {
+    straight - HOT_NEARER <= left + SPREAD_COST * beside as f32 + NEAR_TIE
+}
+
+/// The sector where one of the last few terrorists is known that team `team`, of `men`, goes to
+/// however far: the cheapest that no other team is at, and with nothing left that is clear of them
+/// (`Ground::Join`) the least crowded, before any nearer empty one
+pub fn told_pick(map: &SweepMap, team: u32, men: usize, own: Option<u32>, cost_at: impl Fn(u32) -> f32, now: f32, cooled: &[(u32, usize, f32)]) -> Option<usize> {
+    let told: Vec<usize> = map.known_sectors().into_iter().filter(|&s| may_go(map, team, s, &cost_at, now, cooled)).collect();
+    if told.is_empty() {
+        return None;
+    }
+    let clear = told.iter().copied().filter(|&s| map.crowd(team, men, own, s) == 0).min_by(|&a, &b| cost_at(map.sectors[a].node).total_cmp(&cost_at(map.sectors[b].node)));
+    clear.or_else(|| {
+        matches!(ground(map, team, men, own, &cost_at, now, cooled), Ground::Join(_)).then(|| least_crowded(map, team, men, own, &told, &cost_at)).flatten()
+    })
 }
 
 /// Why team `team` passes over sector `s` of its order at `now`, if it does: `given_up`,
@@ -1183,8 +1756,67 @@ pub struct Pending {
     pub start: u32,
 }
 
+/// A stop short of a terrorist's view
+#[derive(Clone, Debug)]
+pub struct Halt {
+    pub since: f32,
+    pub eye: super::danger::Eye,
+    /// What stopped the team: a man of its own fell (`fell`), or its way runs into view (`seen`)
+    pub why: &'static str,
+    /// The points of the way that were in view when it stopped (none after a fall)
+    pub way: Vec<V3>,
+    /// The man at the edge and the place he takes, and since when he has stood on it
+    pub edge: Option<(usize, V3)>,
+    pub edge_since: Option<f32>,
+    /// The places the others take cover at
+    pub cover: Vec<(usize, V3)>,
+    /// Whether a grenade has been called for
+    pub thrown: bool,
+}
+
+/// A grenade being thrown: smoke to cover a crossing, or what goes at a terrorist the team stops for
+#[derive(Clone, Copy, Debug)]
+pub struct SmokeThrow {
+    pub slot: usize,
+    /// The flashbang or frag it is, none for smoke
+    pub kind: Option<crate::plan::Grenade>,
+    /// Where it is thrown toward
+    pub at: V3,
+    pub since: f32,
+    /// Since when it has been wound up, when the key was last pressed, and when it left the hand
+    pub wound: Option<f32>,
+    pub pressed: f32,
+    pub released: Option<f32>,
+}
+
+impl SmokeThrow {
+    pub fn new(slot: usize, at: V3, now: f32) -> SmokeThrow {
+        SmokeThrow { slot, kind: None, at, since: now, wound: None, pressed: f32::NEG_INFINITY, released: None }
+    }
+}
+
 /// One team's search
 pub struct SearchRun {
+    /// A plan's search from a point: the go code or the hold that ends it (-1: none); none for a search ordered
+    pub(super) until: Option<i32>,
+    /// Since when a go code that ends it counts: from when the team set out for its point
+    pub(super) set_out: f32,
+    /// The wait for a team in front
+    pub(super) gap: super::roads::Gap,
+    /// The teams before it, and where they were going, when it last looked for its way; and when
+    /// the crowded ground is next looked over
+    pub(super) roads_seen: Vec<(u32, Option<usize>)>,
+    pub(super) roads_next: f32,
+    /// The stop for danger under way
+    pub(super) halt: Option<Halt>,
+    /// Since when, and from where, the team has been stopping for danger without coming on
+    pub(super) stopping: Option<(f32, V3)>,
+    /// Till when it goes on past the terrorists it has stopped for long enough
+    pub(super) waved: f32,
+    /// When the last fall it has stopped for was
+    pub(super) fall_seen: f32,
+    /// The terrorists it has looked for another way past, and when
+    pub(super) looked: Vec<(usize, f32)>,
     /// Whether it was asked for as Search Carefully
     pub careful: bool,
     /// The team's mode and speed from before the search, given back when it ends
@@ -1209,6 +1841,17 @@ pub struct SearchRun {
     pub(super) contacts: Vec<(usize, V3)>,
     /// The door entry under way
     pub(super) entry: Option<Entering>,
+    /// The doorway portals a grenade of this team's has been sent through: none goes twice
+    pub(super) thrown_at: Vec<u32>,
+    /// The open doorways told of as needing no flashbang, the room behind seen already
+    pub(super) seen_into: Vec<u32>,
+    /// When a terrorist's shot last came at one of its men, and from where
+    pub(super) shot_at: Option<(f32, V3)>,
+    /// The smoke throw under way, and no other before this time
+    pub(super) smoke: Option<SmokeThrow>,
+    pub(super) next_smoke: f32,
+    /// The slots of the team's own men, the player's among them for his team, as of this tick
+    pub(super) own: Vec<usize>,
     /// How many entries each doorway portal has had, as (portal, count)
     pub(super) tries: Vec<(u32, u32)>,
     /// The sectors some flood of this search has reached, by sector
@@ -1219,6 +1862,8 @@ pub struct SearchRun {
     pub(super) stalls: Vec<(usize, u32)>,
     /// Since when a member has been busy without a break (see `BUSY_CAP`)
     pub(super) busy_since: Option<f32>,
+    /// Since when the leader has waited without a break for a man left behind (see `BUSY_CAP`)
+    pub(super) wait_since: Option<f32>,
     /// The member who led it last tick: when he falls, the next one leads on to the same sector
     pub(super) leader: Option<usize>,
     /// Until when its hold on the sector it is going to lasts (see `CLAIM_FOR`)
@@ -1227,12 +1872,17 @@ pub struct SearchRun {
     pub(super) door_wait: Option<usize>,
     /// Whether it has said it waits for other teams to sweep what it cannot
     pub(super) waits: bool,
+    /// A point it came to and could not see, and the place it looks at it from
+    pub(super) vantage: Option<(V3, V3)>,
+    /// The last place to look from that was not found (`search_run::unless_failed`)
+    pub(super) no_vantage: Option<(V3, V3, f32)>,
     /// The flood by every way that says what a way leads to at all, under way at the end, and what
     /// it found, by sector
     pub(super) wide: Option<Pending>,
     pub(super) anyway: Option<Vec<bool>>,
     /// Why it picked the sector it is going to: `nearest`, `order` (the next of its floor's order),
-    /// `hot`, `known` (where the last terrorist was last known to be) or `revisit`
+    /// `hot`, `known` (where the last terrorist was last known to be), `revisit`, `hint` or `join` (with
+    /// the ordered search, nothing clear of the other teams being left)
     pub(super) reason: &'static str,
     /// The revisit pass under way: since when, and the sectors still to stand in again, oldest swept first
     pub(super) revisit: Option<(f32, Vec<usize>)>,
@@ -1247,6 +1897,17 @@ pub struct SearchRun {
     /// With the ordered search (`Sim::ordered_search`), the sectors of the floor it is sweeping still
     /// to go to, in their order (see `floor_plan`), and the sectors it has said it passed over, with why
     pub(super) plan: Vec<usize>,
+    /// With the ordered search, the house the team keeps to
+    pub(super) house: Option<u32>,
+    /// With the ordered search, a sector turned hot while it walks: the flood that weighs it is run,
+    /// the team going on meanwhile
+    pub(super) rethink: bool,
+    /// What the rethink flood under way was asked with
+    pub(super) asked: Option<Rethink>,
+    /// The walk to the sector it goes to, as priced when it set out
+    pub(super) cost: f32,
+    /// With the ordered search, the grid links of the doorways the team keeps off
+    pub(super) way_bar: std::collections::HashSet<(u32, u32)>,
     pub(super) passed: Vec<(usize, &'static str)>,
     /// Whether the way over ladders is open to it: it is, once an area could not be reached by any
     /// other way while terrorists were still up (a search tries them before it says it was not reached)
@@ -1259,22 +1920,34 @@ pub struct SearchRun {
 /// A door entry under way: the door, since when, and the steps queued for it
 #[derive(Clone, Debug)]
 pub struct Entering {
-    pub door: usize,
+    /// The door at it, none for an open doorway with no door
+    pub door: Option<usize>,
     pub portal: u32,
     pub since: f32,
     pub steps: Vec<Step>,
+    /// What it goes in with and why, as the log says it
+    pub kind: &'static str,
+    pub why: &'static str,
 }
 
+/// Of a team's flashbangs, this many are kept for rooms with terrorists known in them: a room nobody
+/// has looked into gets one only while the team has more
+pub const FLASH_KEPT: u32 = 2;
+
 impl SearchRun {
+    pub(super) fn from_plan(&self) -> bool {
+        self.until.is_some()
+    }
+
     pub(super) fn new(careful: bool, mode: RoeMode, speed: RoeSpeed, leader: V3, now: f32) -> SearchRun {
-        SearchRun { careful, saved_mode: mode, saved_speed: speed, target: None, progress: Progress::new(leader, now), flood: None, next_look: now, began: now, cooled: Vec::new(), barred: Vec::new(), shut: Vec::new(), contacts: Vec::new(), entry: None, tries: Vec::new(), shotgun_only: false, reached: Vec::new(), stalls: Vec::new(), busy_since: None, leader: None, claim_until: now, door_wait: None, waits: false, wide: None, anyway: None, reason: "nearest", revisit: None, revisit_used: false, escorted: Vec::new(), had_up: false, plan: Vec::new(), passed: Vec::new(), ladders: false, hint_since: None }
+        SearchRun { until: None, set_out: now, careful, saved_mode: mode, saved_speed: speed, target: None, progress: Progress::new(leader, now), flood: None, next_look: now, began: now, cooled: Vec::new(), barred: Vec::new(), shut: Vec::new(), contacts: Vec::new(), entry: None, thrown_at: Vec::new(), seen_into: Vec::new(), shot_at: None, smoke: None, next_smoke: now, halt: None, stopping: None, waved: now, fall_seen: f32::NEG_INFINITY, looked: Vec::new(), gap: Default::default(), roads_seen: Vec::new(), roads_next: now, own: Vec::new(), tries: Vec::new(), shotgun_only: false, reached: Vec::new(), stalls: Vec::new(), busy_since: None, wait_since: None, leader: None, claim_until: now, door_wait: None, waits: false, vantage: None, no_vantage: None, wide: None, anyway: None, reason: "nearest", revisit: None, revisit_used: false, escorted: Vec::new(), had_up: false, plan: Vec::new(), house: None, rethink: false, asked: None, cost: 0.0, way_bar: Default::default(), passed: Vec::new(), ladders: false, hint_since: None }
     }
 }
 
 impl Clone for SearchRun {
     /// A copy goes without the flood under way, which starts again
     fn clone(&self) -> SearchRun {
-        SearchRun { careful: self.careful, saved_mode: self.saved_mode, saved_speed: self.saved_speed, target: self.target, progress: self.progress, flood: None, next_look: if self.wide.is_some() { self.began } else { self.next_look }, began: self.began, cooled: self.cooled.clone(), barred: self.barred.clone(), shut: self.shut.clone(), contacts: self.contacts.clone(), entry: self.entry.clone(), tries: self.tries.clone(), shotgun_only: self.shotgun_only, reached: self.reached.clone(), stalls: self.stalls.clone(), busy_since: self.busy_since, leader: self.leader, claim_until: self.claim_until, door_wait: self.door_wait, waits: self.waits, wide: None, anyway: self.anyway.clone(), reason: self.reason, revisit: self.revisit.clone(), revisit_used: self.revisit_used, escorted: self.escorted.clone(), had_up: self.had_up, plan: self.plan.clone(), passed: self.passed.clone(), ladders: self.ladders, hint_since: self.hint_since }
+        SearchRun { until: self.until, set_out: self.set_out, careful: self.careful, saved_mode: self.saved_mode, saved_speed: self.saved_speed, target: self.target, progress: self.progress, flood: None, next_look: if self.wide.is_some() { self.began } else { self.next_look }, began: self.began, cooled: self.cooled.clone(), barred: self.barred.clone(), shut: self.shut.clone(), contacts: self.contacts.clone(), entry: self.entry.clone(), thrown_at: self.thrown_at.clone(), seen_into: self.seen_into.clone(), shot_at: self.shot_at, smoke: self.smoke, next_smoke: self.next_smoke, halt: self.halt.clone(), stopping: self.stopping, waved: self.waved, fall_seen: self.fall_seen, looked: self.looked.clone(), gap: self.gap, roads_seen: self.roads_seen.clone(), roads_next: self.roads_next, own: self.own.clone(), tries: self.tries.clone(), shotgun_only: self.shotgun_only, reached: self.reached.clone(), stalls: self.stalls.clone(), busy_since: self.busy_since, wait_since: self.wait_since, leader: self.leader, claim_until: self.claim_until, door_wait: self.door_wait, waits: self.waits, vantage: self.vantage, no_vantage: self.no_vantage, wide: None, anyway: self.anyway.clone(), reason: self.reason, revisit: self.revisit.clone(), revisit_used: self.revisit_used, escorted: self.escorted.clone(), had_up: self.had_up, plan: self.plan.clone(), house: self.house, rethink: self.rethink, asked: None, cost: self.cost, way_bar: self.way_bar.clone(), passed: self.passed.clone(), ladders: self.ladders, hint_since: self.hint_since }
     }
 }
 
@@ -1287,6 +1960,8 @@ impl fmt::Debug for SearchRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::tactical::rooms::{Traces, corners, feed};
+    use crate::sim::tactical::doorway::Doorway;
 
     fn patch(x: f32, z: f32, room: u32, node: u32) -> Patch {
         Patch { at: [x, 0.0, z], room, node }
@@ -1295,6 +1970,131 @@ mod tests {
     /// Four sectors in a row, 1000 apart: nodes 0 to 3
     fn row() -> SweepMap {
         SweepMap::from_patches(&[patch(0.0, 0.0, 1, 0), patch(1000.0, 0.0, 1, 1), patch(2000.0, 0.0, 2, 2), patch(3000.0, 0.0, 2, 3)], |room| room == 2)
+    }
+
+    // ---- the ordered search's near pick
+
+    #[test]
+    fn a_pick_prices_each_sector_once() {
+        let map = row();
+        let asked = std::cell::Cell::new(0);
+        near_pick(&map, 1, 3, &[0, 1, 2, 3], &[3, 2], &[], |n| {
+            asked.set(asked.get() + 1);
+            n as f32 * 100.0
+        });
+        assert_eq!(asked.get(), 4);
+    }
+
+    #[test]
+    fn a_hot_sector_too_far_by_the_straight_line_is_not_worth_a_flood() {
+        // (left to walk to the present target 1000, nothing beside it)
+        assert!(may_turn(1000.0 + HOT_NEARER + NEAR_TIE, 1000.0, 0));
+        assert!(!may_turn(1000.0 + HOT_NEARER + NEAR_TIE + 1.0, 1000.0, 0));
+        assert!(may_turn(1000.0 + HOT_NEARER + NEAR_TIE + SPREAD_COST, 1000.0, 1));
+    }
+
+    #[test]
+    fn the_walk_made_while_the_flood_ran_counts_against_a_turn() {
+        let mut asked = Rethink::new([0.0; 3], Default::default());
+        asked.walk([300.0, 0.0, 0.0]);
+        asked.walk([300.0, 0.0, 400.0]);
+        assert_eq!(asked.walked, 700.0);
+        // Farther to the hot sector (it may lie behind), nearer to where the team goes (never less than nothing)
+        assert_eq!(asked.weigh(1000.0, false), 1700.0);
+        assert_eq!(asked.weigh(1000.0, true), 300.0);
+        assert_eq!(asked.weigh(500.0, true), 0.0);
+    }
+
+    #[test]
+    fn with_nothing_clear_a_room_where_one_of_the_last_two_is_known_goes_before_a_nearer_empty_one() {
+        // Both rooms left are in one house, and another team is in it
+        let mut map = SweepMap::from_patches(&[patch(0.0, 0.0, 1, 0), patch(2000.0, 0.0, 2, 1)], |_| false);
+        map.set_houses(vec![Some(1), Some(1)]);
+        map.post(2, Some(1), 3);
+        let costs = |n: u32| [100.0, 900.0][n as usize];
+        assert_eq!(told_pick(&map, 1, 3, None, costs, 0.0, &[]), None);
+        map.known(1, [2000.0, 0.0, 0.0]);
+        assert_eq!(told_pick(&map, 1, 3, None, costs, 0.0, &[]), Some(1));
+    }
+
+    #[test]
+    fn a_copy_of_a_walking_search_still_weighs_what_turned_hot() {
+        let mut run = SearchRun::new(false, RoeMode::Engage, RoeSpeed::Normal, [0.0; 3], 0.0);
+        run.rethink = true;
+        assert!(run.clone().rethink);
+    }
+
+    /// The plan's order, the hot sectors that pull and the walk costs, and what team 1 takes of `within`
+    fn near(map: &SweepMap, within: &[usize], plan: &[usize], lure: &[usize], costs: &[f32]) -> Option<(usize, &'static str)> {
+        near_pick(map, 1, 3, within, plan, lure, |n| costs[n as usize])
+    }
+
+    #[test]
+    fn the_near_sector_goes_before_a_far_one_that_the_order_has_first() {
+        assert_eq!(near(&row(), &[0, 1, 2, 3], &[0, 2, 1, 3], &[], &[3000.0, 10.0, 2000.0, 4000.0]), Some((1, "order")));
+        // (one in no order is taken as the near one all the same)
+        assert_eq!(near(&row(), &[0, 1], &[0], &[], &[3000.0, 10.0]), Some((1, "nearest")));
+        assert_eq!(near(&row(), &[], &[], &[], &[]), None);
+    }
+
+    #[test]
+    fn near_ties_go_by_the_plan_and_no_wider() {
+        let costs = [1000.0, 1000.0 + NEAR_TIE, 1001.0 + NEAR_TIE, 9000.0];
+        assert_eq!(near(&row(), &[0, 1, 2], &[1, 0, 2], &[], &costs), Some((1, "order")));
+        assert_eq!(near(&row(), &[0, 1, 2], &[2, 0, 1], &[], &costs), Some((0, "order")));
+    }
+
+    #[test]
+    fn a_sector_beside_another_teams_target_costs_the_spread_more() {
+        let mut map = row();
+        map.hold(2, Some(0), CLAIM_FOR);
+        map.post(2, None, 3);
+        // 1 is beside team 2's target, 3 is not
+        assert_eq!(near(&map, &[1, 3], &[], &[], &[0.0, 100.0, 0.0, 1000.0]), Some((3, "nearest")));
+        assert_eq!(near(&map, &[1, 3], &[], &[], &[0.0, 100.0, 0.0, 101.0 + SPREAD_COST + NEAR_TIE]), Some((1, "nearest")));
+    }
+
+    #[test]
+    fn a_hot_sector_pulls_only_when_it_is_near() {
+        let mut map = row();
+        map.hot(1, 1.0);
+        // A little farther than the nearest: the bonus takes it, whatever the order says
+        assert_eq!(near(&map, &[0, 1], &[0, 1], &[1], &[1000.0, 1000.0 + HOT_NEARER - 1.0]), Some((1, "hot")));
+        // Far off: it is left
+        assert_eq!(near(&map, &[0, 1], &[0, 1], &[1], &[100.0, 3000.0]), Some((0, "order")));
+    }
+
+    #[test]
+    fn only_a_hot_sector_with_a_terrorist_still_up_known_in_it_pulls() {
+        let mut map = row();
+        for s in [1, 2, 3] {
+            map.hot(s, 1.0);
+        }
+        // Terrorist 7, seen in sector 1, is up; terrorist 8, seen in 2, the team has killed; 3 holds one the known places tell of
+        assert_eq!(lures(&map, &[(7, 1), (8, 2), (9, 0)], |n| n != 8, &[3]), vec![1, 3]);
+    }
+
+    #[test]
+    fn a_house_another_team_is_in_is_not_clear_ground_and_the_ground_beside_its_target_is() {
+        // (rooms: the open ground of `row` is in no house)
+        let mut map = SweepMap::from_patches(&[patch(0.0, 0.0, 1, 0), patch(1000.0, 0.0, 1, 1), patch(2000.0, 0.0, 1, 2), patch(3000.0, 0.0, 1, 3)], |_| false);
+        map.set_houses(vec![None, None, Some(1), Some(1)]);
+        map.hold(2, Some(0), CLAIM_FOR);
+        map.post(2, None, 3);
+        let costs = |_| 1.0;
+        assert_eq!(ground(&map, 1, 3, None, costs, 0.0, &[]), Ground::Clear(vec![1, 2, 3]));
+        map.post(2, Some(1), 3);
+        assert_eq!(ground(&map, 1, 3, None, costs, 0.0, &[]), Ground::Clear(vec![1]));
+        // Its own house it finishes first
+        assert_eq!(ground(&map, 1, 3, Some(1), costs, 0.0, &[]), Ground::House(1, vec![2, 3]));
+    }
+
+    #[test]
+    fn the_way_to_the_nearest_free_sector_not_taken_is_told() {
+        let mut map = row();
+        map.hold(2, Some(1), CLAIM_FOR);
+        // 1 is held by team 2 and 2 is the one taken: of 0 and 3, 3 is the nearer
+        assert_eq!(near_free(&map, 1, 2, |n| [50.0, 10.0, 20.0, 40.0][n as usize], 0.0, &[]), Some(40.0));
     }
 
     #[test]
@@ -1801,8 +2601,8 @@ mod tests {
         map.walked(2, 5.0, 1);
         map.seen(0, 3.0, 1);
         map.seen(3, 5.0, 2);
-        // Oldest swept first, the lower sector on a tie; sector 1 is not swept
-        assert_eq!(map.revisit_order(), [0, 2, 3]);
+        // Those only looked at first, then the oldest swept, the lower sector on a tie; sector 1 is not swept
+        assert_eq!(map.revisit_order(), [0, 3, 2]);
         assert!(map.walked_since(2, 4.0) && !map.walked_since(2, 5.0));
         assert!(!map.walked_since(0, 0.0), "seen, never stood in");
         // Standing in a swept sector again marks it, and does not count as a new sweep
@@ -2037,6 +2837,23 @@ mod tests {
     }
 
     #[test]
+    fn a_point_walked_past_behind_a_wall_is_not_stood_at() {
+        let mut map = seen_by_one(7);
+        map.set_walk_again(true);
+        // 200 from the first point, inside the 300 that is standing at it, a wall between
+        let feet = [-200.0, 0.0, 0.0];
+        map.sweep_near_seen(feet, feet, 3.0, 1, |_, _| false);
+        assert_eq!(map.goal(0, Some(2.0)), [0.0, 0.0, 0.0], "not stood at: he cannot see it");
+        // With his eye on it, it is; and so it is when he stands on it, whatever hides it
+        map.sweep_near_seen(feet, feet, 3.0, 1, |_, _| true);
+        assert_ne!(map.goal(0, Some(2.0)), [0.0, 0.0, 0.0]);
+        let mut map = seen_by_one(7);
+        map.set_walk_again(true);
+        map.sweep_near_seen([30.0, 0.0, 0.0], feet, 3.0, 1, |_, _| false);
+        assert_ne!(map.goal(0, Some(2.0)), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn a_sector_is_swept_only_when_all_of_its_points_are_seen() {
         assert_eq!(seen_by_one(6).state(0), SectorState::Unswept, "6 of 7 is not all");
         assert_eq!(seen_by_one(7).state(0), SectorState::Swept { at: 1.0, by: 1 });
@@ -2052,6 +2869,125 @@ mod tests {
         map.sweep_near([2400.0, 0.0, 100.0], 3.0, 1);
         assert_eq!(map.state(0), SectorState::Swept { at: 3.0, by: 1 });
         assert_eq!(map.weight(0), 7);
+    }
+
+    /// A room of one row of `n` points, 200 apart, with a corner at `corner`, stood for at `stand`
+    fn cornered(n: usize, corner: V3, stand: V3) -> SweepMap {
+        let patches = aisle(n, 200.0, 1);
+        let mut map = SweepMap::from_groups(&patches, &[(0..n).collect()], |_| false);
+        map.set_corners(&patches, &[(corner, 1, stand)], |_, _, _| Some(stand));
+        map.begin_tick();
+        map
+    }
+
+    fn east() -> [(V3, f32); 1] {
+        [([-100.0, 160.0, 0.0], yaw_of([1.0, 0.0, 0.0]))]
+    }
+
+    fn edge_of(room: u32, minus: f32, plus: f32) -> DoorEdge {
+        let frame = Doorway { centre: [0.0; 3], along: [1.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], width: 100.0 };
+        let traces = Traces { minus, plus, deep: 500.0 };
+        DoorEdge { portal: Some(0), doors: Vec::new(), room, frame, hinge: None, swings_toward: false, traces, feed: feed(&traces), corners: corners(&frame, &traces, 30.0) }
+    }
+
+    #[test]
+    fn a_rooms_corners_are_those_under_a_roof_with_room_for_a_body_beside_the_door() {
+        let edges = [edge_of(1, 300.0, 400.0), edge_of(2, 300.0, 400.0), edge_of(1, 20.0, 400.0)];
+        let got = room_corners(&edges, 30.0, &[2]);
+        // (room 2 is open to the sky; the third edge's minus side has no room for a body: that corner is in the wall)
+        assert_eq!(got, [(edges[0].corners[0], 1, [0.0; 3]), (edges[0].corners[1], 1, [0.0; 3]), (edges[2].corners[1], 1, [0.0; 3])]);
+    }
+
+    #[test]
+    fn a_corner_belongs_to_the_sector_of_its_room_and_floor_and_one_nothing_sees_is_left_out() {
+        let patches = [patch(0.0, 0.0, 1, 0), patch(1000.0, 0.0, 1, 1), patch(300.0, 0.0, 2, 2), at_floor(300.0, 1000.0, 0.0, 1, 3)];
+        let mut map = SweepMap::from_patches(&patches, |_| false);
+        // Nearest point of all is in room 2 and then on the floor above: the corner is sector 0's
+        let near = [([300.0, 0.0, 0.0], 1), ([900.0, 0.0, 0.0], 1), ([0.0, 3000.0, 0.0], 1), ([0.0, 0.0, 0.0], 9), ([500.0, 0.0, 500.0], 1)].map(|(c, room)| (c, room, c));
+        map.set_corners(&patches, &near, |c, _, _| (c[2] == 0.0).then_some(c));
+        assert_eq!((0..4).map(|s| map.corners_of(s)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_sector_with_all_points_seen_is_not_swept_until_its_corner_is_looked_into() {
+        let mut map = cornered(3, [100.0, 0.0, 500.0], [200.0, 0.0, 400.0]);
+        // Every point seen from the doorway, the corner hidden
+        assert_eq!(map.look(&east(), 1.0, 1, |_, to| to[2] < 100.0), 0);
+        assert_eq!((map.state(0), map.corners_left(0), map.only_corners_left(0)), (SectorState::Unswept, 1, true));
+        // The man goes to where the corner can be seen, and that place counts as unseen
+        assert_eq!(map.goal_from(0, None, [0.0; 3]), [200.0, 0.0, 400.0]);
+        assert!(map.is_unseen_point(0, [200.0, 0.0, 400.0]));
+        // Walking near it with a wall between sees nothing; with his eye on it, the sector is swept
+        let feet = [100.0, 0.0, 400.0];
+        assert_eq!(map.sweep_near_seen(feet, feet, 2.0, 1, |_, _| false), 0);
+        assert_eq!(map.sweep_near_seen(feet, feet, 3.0, 2, |_, _| true), 1);
+        assert_eq!((map.state(0), map.corners_left(0), map.corners_of(0)), (SectorState::Swept { at: 3.0, by: 2 }, 0, 1));
+    }
+
+    #[test]
+    fn a_corner_is_seen_by_looking_round_and_shares_the_ticks_lines() {
+        let mut map = cornered(RAYS_PER_TICK as usize, [500.0, 0.0, 100.0], [500.0, 0.0, 0.0]);
+        let mut cast = 0;
+        let near = [([-10.0, 160.0, 0.0], yaw_of([1.0, 0.0, 0.0]))];
+        map.look(&near, 1.0, 1, |_, _| {
+            cast += 1;
+            true
+        });
+        // The points take all the tick's lines: the corner waits for the next tick
+        assert_eq!((cast, map.corners_left(0), map.state(0)), (RAYS_PER_TICK, 1, SectorState::Unswept));
+        map.begin_tick();
+        assert_eq!(map.look(&near, 2.0, 1, |_, _| true), 1);
+        assert_eq!(map.state(0), SectorState::Swept { at: 2.0, by: 1 });
+    }
+
+    #[test]
+    fn a_room_of_one_point_and_a_hot_one_need_their_corners_too() {
+        let mut map = cornered(1, [0.0, 0.0, 500.0], [0.0, 0.0, 400.0]);
+        map.sweep_near([0.0; 3], 1.0, 1);
+        assert_eq!(map.state(0), SectorState::Unswept);
+        map.hot(0, 2.0);
+        map.begin_tick();
+        map.sweep_near([0.0; 3], 3.0, 1);
+        assert!(map.is_hot(0));
+        assert_eq!(map.goal_from(0, None, [0.0; 3]), [0.0, 0.0, 400.0]);
+        map.sweep_near([0.0, 0.0, 400.0], 3.5, 1);
+        assert!(map.is_hot(0) && map.corners_left(0) == 0);
+        assert_eq!(map.goal_from(0, None, [0.0; 3]), [0.0; 3]);
+        map.sweep_near([0.0; 3], 4.0, 1);
+        assert_eq!(map.state(0), SectorState::Swept { at: 4.0, by: 1 });
+        // Searched again, the corner is to be looked into again
+        assert!(map.reopen(0, 5.0));
+        assert_eq!(map.corners_left(0), 1);
+    }
+
+    #[test]
+    fn a_corner_still_unseen_gets_one_try_of_a_bounded_time_and_then_counts_as_looked_into() {
+        let mut map = cornered(1, [0.0, 0.0, 500.0], [0.0, 0.0, 400.0]);
+        map.sweep_near([0.0; 3], 1.0, 1);
+        let stand = [0.0, 0.0, 400.0];
+        assert_eq!(map.corner_at(0, stand), Some([0.0, 0.0, 500.0]));
+        assert!(!map.try_corner(0, stand, 10.0, 1));
+        assert!(!map.try_corner(0, stand, 10.0 + LISTEN_FOR - 0.1, 1));
+        assert_eq!(map.corners_left(0), 1);
+        assert!(map.try_corner(0, stand, 10.0 + LISTEN_FOR, 1));
+        assert_eq!((map.corners_left(0), map.state(0)), (0, SectorState::Swept { at: 10.0 + LISTEN_FOR, by: 1 }));
+        assert_eq!(map.take_given(), [GivenUp { sector: 0, at: [0.0, 0.0, 500.0], by: 1, why: "unseen" }]);
+    }
+
+    #[test]
+    fn corners_a_team_cannot_get_to_are_given_up_and_the_sector_is_swept() {
+        let mut map = cornered(1, [0.0, 0.0, 500.0], [0.0, 0.0, 400.0]);
+        map.sweep_near([0.0; 3], 1.0, 1);
+        map.give_up_corners(0, 2.0, 3, "stall");
+        assert_eq!(map.state(0), SectorState::Swept { at: 2.0, by: 3 });
+        assert_eq!(map.take_given().iter().map(|g| g.why).collect::<Vec<_>>(), ["stall"]);
+    }
+
+    #[test]
+    fn a_sector_marked_walked_by_order_counts_its_corners_as_looked_into() {
+        let mut map = cornered(3, [0.0, 0.0, 500.0], [0.0, 0.0, 400.0]);
+        map.walked(0, 1.0, 9);
+        assert_eq!((map.corners_left(0), map.state(0)), (0, SectorState::Swept { at: 1.0, by: 9 }));
     }
 
     #[test]
@@ -2202,5 +3138,152 @@ mod tests {
         assert!(line.contains("stalled by team 2 until 50"), "{line}");
         assert!(line.contains("reached by teams [3], not by [1]"), "{line}");
         assert_eq!(map.describe_sector(9), "no sector 9");
+    }
+
+    // ---- houses and spread (the ordered search)
+
+    /// Two houses of two rooms each (sectors 0 1 and 2 3) and two places of open ground (4 and 5), all
+    /// far from one another but where `at` says otherwise
+    fn village(at: [f32; 6]) -> SweepMap {
+        let patches: Vec<Patch> = (0..6).map(|i| patch(at[i], 0.0, if i < 4 { 1 } else { 2 }, i as u32)).collect();
+        let mut map = SweepMap::from_patches(&patches, |room| room == 2);
+        map.set_houses(vec![Some(0), Some(0), Some(1), Some(1), None, None]);
+        map
+    }
+
+    const APART: [f32; 6] = [0.0, 3000.0, 6000.0, 9000.0, 12000.0, 15000.0];
+
+    fn walk(n: u32) -> f32 {
+        (n + 1) as f32 * 10.0
+    }
+
+    /// Team `team`, of `men`, is going to sector `s` of house `house`
+    fn going(map: &mut SweepMap, team: u32, men: usize, s: usize) {
+        map.hold(team, Some(s), 100.0);
+        let house = map.house_of(s);
+        map.post(team, house, men);
+    }
+
+    #[test]
+    fn an_open_sector_is_in_no_house() {
+        let map = village(APART);
+        assert_eq!((0..6).map(|s| map.house_of(s)).collect::<Vec<_>>(), [Some(0), Some(0), Some(1), Some(1), None, None]);
+    }
+
+    #[test]
+    fn another_teams_house_is_not_chosen_while_anything_else_is_left() {
+        let mut map = village(APART);
+        going(&mut map, 1, 6, 0);
+        assert_eq!(ground(&map, 2, 6, None, walk, 0.0, &[]), Ground::Clear(vec![2, 3, 4, 5]));
+        // Its own kept house is not one another team has
+        assert_eq!(map.crowd(2, 6, None, 1), 1);
+        assert_eq!(map.crowd(2, 6, Some(0), 1), 0);
+    }
+
+    #[test]
+    fn a_sector_near_another_teams_target_stays_on_the_ground_and_costs_more() {
+        // Open place 4 stands 500 from team 1's room
+        let mut map = village([0.0, 3000.0, 6000.0, 9000.0, 500.0, 15000.0]);
+        going(&mut map, 1, 6, 0);
+        assert_eq!(ground(&map, 2, 6, None, walk, 0.0, &[]), Ground::Clear(vec![2, 3, 4, 5]));
+        assert_eq!(map.beside_teams(2, 6, 4), 1);
+    }
+
+    #[test]
+    fn with_nothing_else_left_a_team_joins_where_the_fewest_are_and_then_the_cheapest() {
+        let mut map = village(APART);
+        for s in [4, 5] {
+            map.walked(s, 0.0, 9);
+        }
+        going(&mut map, 1, 6, 0);
+        going(&mut map, 3, 6, 2);
+        // One team in each house: the cheaper walk
+        assert_eq!(ground(&map, 2, 6, None, walk, 0.0, &[]), Ground::Join(1));
+        // A second team in the first house: the other house has the fewest, though it is farther
+        map.hold(4, Some(4), 100.0);
+        map.post(4, Some(0), 6);
+        assert_eq!(ground(&map, 2, 6, None, walk, 0.0, &[]), Ground::Join(3));
+    }
+
+    #[test]
+    fn a_team_keeps_to_its_house_while_something_there_is_left_that_it_may_go_to() {
+        let mut map = village(APART);
+        assert_eq!(ground(&map, 2, 6, Some(1), walk, 0.0, &[]), Ground::House(1, vec![2, 3]));
+        map.walked(2, 0.0, 2);
+        assert_eq!(ground(&map, 2, 6, Some(1), walk, 0.0, &[]), Ground::House(1, vec![3]));
+        // Given up: nothing is left there that it may go to
+        assert!(matches!(ground(&map, 2, 6, Some(1), walk, 0.0, &[(2, 3, GIVEN_UP)]), Ground::Clear(_)));
+    }
+
+    #[test]
+    fn in_a_shared_house_a_team_takes_a_room_away_from_the_others() {
+        // Rooms 0 and 1 of the first house side by side, 2 and 3 far off and in it too
+        let mut map = village([0.0, 500.0, 6000.0, 9000.0, 12000.0, 15000.0]);
+        map.set_houses(vec![Some(0), Some(0), Some(0), Some(0), None, None]);
+        going(&mut map, 1, 6, 0);
+        assert_eq!(near_pick(&map, 2, 6, &[1, 2, 3], &[1, 2, 3], &[], walk), Some((2, "order")));
+        assert_eq!(near_pick(&map, 2, 6, &[1], &[1], &[], walk), Some((1, "order")));
+    }
+
+    #[test]
+    fn a_team_of_one_man_does_not_keep_two_or_more_out_of_its_house_but_keeps_its_sector() {
+        let mut map = village(APART);
+        going(&mut map, 1, 1, 0);
+        assert_eq!(ground(&map, 2, 2, None, walk, 0.0, &[]), Ground::Clear(vec![1, 2, 3, 4, 5]));
+        // To another team of one man it does
+        assert_eq!(ground(&map, 2, 1, None, walk, 0.0, &[]), Ground::Clear(vec![2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn a_choice_among_several_takes_the_first_clear_one_and_else_the_least_crowded() {
+        let mut map = village(APART);
+        going(&mut map, 1, 6, 0);
+        assert_eq!(choose(&map, 2, 6, None, &[1, 3, 2], walk), Some(3));
+        assert_eq!(choose(&map, 2, 6, None, &[1], walk), Some(1));
+        assert_eq!(choose(&map, 2, 6, None, &[], walk), None);
+    }
+
+    fn a_house_with_two_doors() -> SweepMap {
+        let mut m = village([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let door = |house, x: f32, k: u32| houses::Doorway { house, portal: Some(k), links: vec![(k, k + 1)], mids: vec![[x, 0.0, 0.0]] };
+        m.set_doorways(vec![door(0, 0.0, 0), door(0, 2000.0, 2)]);
+        m
+    }
+
+    #[test]
+    fn a_doorway_another_team_went_through_or_goes_to_is_theirs() {
+        let mut m = a_house_with_two_doors();
+        m.pass(1, [50.0, 0.0, 0.0]);
+        m.pass(1, [1000.0, 0.0, 0.0]);
+        m.intend(2, Some(1));
+        assert_eq!((m.used_by_others(3), m.used_by_others(1), m.used_by_others(2)), (vec![0, 1], vec![1], vec![0]));
+        // Where a team goes changes with its pick; where it went stays while it searches
+        m.intend(2, None);
+        assert_eq!(m.used_by_others(3), vec![0]);
+        m.keep_only(&[2, 3]);
+        assert!(m.used_by_others(3).is_empty());
+    }
+
+    #[test]
+    fn a_death_by_a_doorway_marks_it_for_two_minutes() {
+        let mut m = a_house_with_two_doors();
+        // A man first heard of dead has not died here; one who was on his feet has
+        m.man(7, false, [2000.0, 0.0, 100.0], 10.0);
+        assert!(m.killed(10.0).is_empty() && m.fresh_falls().is_empty());
+        m.man(5, true, [2000.0, 0.0, 300.0], 10.0);
+        m.man(5, false, [2000.0, 0.0, 300.0], 11.0);
+        m.man(5, false, [2000.0, 0.0, 300.0], 12.0);
+        assert_eq!(m.fresh_falls(), [1]);
+        assert_eq!((m.killed(100.0), m.killed(132.0)), (vec![1], vec![]));
+        m.begin_tick();
+        assert!(m.fresh_falls().is_empty());
+    }
+
+    #[test]
+    fn a_team_that_stops_searching_holds_no_house() {
+        let mut map = village(APART);
+        going(&mut map, 1, 6, 0);
+        map.keep_only(&[2]);
+        assert_eq!(map.crowd(2, 6, None, 1), 0);
     }
 }

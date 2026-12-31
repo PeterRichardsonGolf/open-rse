@@ -187,6 +187,10 @@ pub struct More {
     /// Whether the call it made was answered (set by the answerer)
     pub answered: bool,
     pub escort: Option<Escort>,
+    /// Whether its radio is a cell phone
+    pub phone: bool,
+    /// Set while it holds the radio's key, and taken each tick (`Sim::radio_motions`)
+    pub keyed: bool,
 }
 
 impl Sim {
@@ -227,6 +231,7 @@ impl Sim {
             }
             mind.path.clear();
             mind.errand = None;
+            mind.more.keyed = true;
             let ear = *answer.ear_at.get_or_insert(now + RADIO_EAR);
             let ready = if self.radio_lines { at_ear(now, ear) } else { now >= ear };
             if ready && self.radio_lines {
@@ -302,6 +307,7 @@ impl Sim {
             // The radio at the ear, the line said, and the first of the round called
             1 | 3 => {
                 if mind.radio {
+                    mind.more.keyed = true;
                     let ear = *c.ear_at.get_or_insert(now + RADIO_EAR);
                     let ready = if self.radio_lines { at_ear(now, ear) } else { now >= ear };
                     if ready && self.radio_lines {
@@ -418,7 +424,7 @@ impl Sim {
         match act {
             // The leader of the team called answers the call at the head of its plan, unless sure of a deadly threat
             PlanAct::Call { caller, team } => {
-                if let Some(l) = self.leader_of(team).filter(|&l| up(&self.npcs[l])) {
+                if let Some(l) = self.leader_of(team).filter(|&l| self.npcs[l].in_play() && up(&self.npcs[l])) {
                     let m = self.npcs[l].mind.as_mut().unwrap();
                     if m.threat != Threat::Deadly {
                         // With the radio's lines each call is one more to answer, the newest first; before, a call took the
@@ -446,7 +452,7 @@ impl Sim {
                 let at = self.npcs[speaker].pos;
                 self.emit_voice(&near, at, self.side_of(super::super::SoundBy::Npc(speaker)), Some(speaker));
                 ev.push(super::super::Event::Sound { name: near, at: Some(at), gain: 1.0, by: Some(super::super::SoundBy::Npc(speaker)) });
-                let others = (0..self.npcs.len()).filter(|&k| k != speaker && !self.npcs[k].removed).map(super::super::SoundBy::Npc)
+                let others = (0..self.npcs.len()).filter(|&k| k != speaker && !self.npcs[k].removed && self.npcs[k].in_play()).map(super::super::SoundBy::Npc)
                     .chain((0..self.players.len()).filter(|&p| self.players[p].active).map(super::super::SoundBy::Player)).collect::<Vec<_>>();
                 for by in others {
                     let at = match by {
@@ -492,7 +498,7 @@ impl Sim {
         let now = self.time;
         let Some(theirs) = self.npcs[by].mind.as_ref().map(|m| m.known.iter().filter(|k| k.level != 0).cloned().collect::<Vec<_>>()) else { return };
         for k in (0..self.npcs.len()).filter(|&k| k != by) {
-            if self.npcs[k].health.is_dead() {
+            if !self.npcs[k].in_play() || self.npcs[k].health.is_dead() {
                 continue;
             }
             let Some(m) = self.npcs[k].mind.as_mut().filter(|m| m.radio) else { continue };
@@ -509,7 +515,7 @@ impl Sim {
         }
         let teams: Vec<usize> = (0..self.npcs.len()).filter(|&k| k != except).filter(|&k| {
             let n = &self.npcs[k];
-            !n.health.is_dead() && n.mind.as_ref().is_some_and(|m| m.radio && !m.surrendered())
+            n.in_play() && !n.health.is_dead() && n.mind.as_ref().is_some_and(|m| m.radio && !m.surrendered())
         }).filter_map(|k| self.npcs[k].mind.as_ref().map(|m| m.team)).collect();
         for team in teams {
             self.make_aware(team, level);

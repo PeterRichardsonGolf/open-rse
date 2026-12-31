@@ -4,20 +4,18 @@
 use std::collections::HashMap;
 use rogue_reborn::{blastlight, casings, glass, impact, map, sim};
 use rogue_reborn::util::unit3;
-use crate::audio::Audio;
 use crate::camera::{Camera, listener_of};
 use crate::opengl::*;
 use crate::render::assets::Assets;
-use crate::render::characters::{FLIGHT_LIGHT_MIN, FrameOutput, room_light};
-use crate::render::draw::{FlashDraw, draw_flash, draw_fracture, draw_glass, draw_model_solid};
+use crate::render::characters::{CasingSpot, FLIGHT_LIGHT_MIN, FrameOutput, room_light};
+use crate::render::draw::{FlashDraw, draw_flash, draw_glass, draw_pieces, draw_model_solid};
+use crate::textures::ensure_texture;
 use crate::render::world::WorldDrawn;
 use crate::scene::Scene;
 use crate::session::Session;
 use crate::state::Toggles;
 
 pub const MOST_CASINGS_A_FRAME: u32 = 4;
-const SHELL_SOUND_GAP: f32 = 0.2;
-const SHELL_SOUND_GAIN: f32 = 0.5;
 
 // A blast's embers: how wide they are, and the width of a pixel for each unit of distance
 // (a 60 degree view about a thousand pixels high)
@@ -138,6 +136,25 @@ fn draw_holes(scene: &Scene, assets: &Assets, blood: bool, drawn: impl Fn(Option
     }
 }
 
+/// The frame's step of the smoke grenades' clouds: each grenade's canister, in the air or lying, as the sim has it
+/// (drawing only: the cloud hides nothing from anyone but what is drawn behind it), flown on here once the sim lets it go
+pub fn step_smoke(scene: &mut Scene, sim: &sim::Sim, level: &dyn rogue_reborn::level::Level, dt: f32) {
+    let canister = |grenade: &rogue_reborn::grenade::Grenade, flying: &sim::Flying| impact::Canister { id: flying.id, pos: grenade.pos, vel: grenade.vel, rolling: flying.rolling, age: flying.age };
+    let thrown = sim.thrown.iter().filter(|t| t.flying.id != 0 && t.def.as_ref().is_some_and(|d| d.is_smoke())).map(|t| canister(&t.grenade, &t.flying));
+    // With `smoke_cloud` the sim flies it on itself, for what its cloud hides: the drawn one goes with that
+    let seen: Vec<impact::Canister> = thrown.chain(sim.canisters.iter().map(|c| canister(&c.grenade, &c.flying))).collect();
+    let mut fly = |g: &mut rogue_reborn::grenade::Grenade, rolling: &mut bool, dt: f32| {
+        let mut flight = rogue_reborn::grenade::Flight { rolling, gives: &|_, _| false, stops: false, touched: false, men: &|_, _, _| None, rng: None, turn: None };
+        g.fly_original(dt, &sim.world, false, &mut flight);
+    };
+    let drift_rooms = &scene.drift_rooms;
+    let drift = |at: [f32; 3]| {
+        let room = level.rooms().locate(at, None).and_then(|i| level.rooms().rooms[i].section_name.parse::<u32>().ok());
+        if room.is_some_and(|r| drift_rooms.contains(&r)) { impact::ROOM_DRIFT } else { [0.0; 3] }
+    };
+    scene.effects.smoke_step(dt, &seen, &mut fly, &drift);
+}
+
 /// The holes in the doors seen through (`late`, by door), drawn after their leaves
 pub fn draw_door_holes(scene: &Scene, assets: &Assets, textured: bool, late: &[bool], blood: bool) {
     if textured {
@@ -155,11 +172,57 @@ pub fn draw_marks(scene: &mut Scene, assets: &Assets, textured: bool, camera: &C
     }
     draw_pools(scene, assets, textured, game_time, blood);
     draw_effects(scene, assets, camera, blood, &|p| !front(p));
+    draw_sprays(scene, assets, camera, &|p| !front(p));
 }
 
 /// The debris, dust, smoke and sparks that stand in front of a leaf seen through (`front`), over it
 pub fn draw_front_effects(scene: &Scene, assets: &Assets, camera: &Camera, blood: bool, front: &dyn Fn([f32; 3]) -> bool) {
     draw_effects(scene, assets, camera, blood, front);
+    draw_sprays(scene, assets, camera, front);
+}
+
+/// Up the screen, in the world
+fn screen_up(camera: &Camera) -> [f32; 3] {
+    let listener = listener_of(camera);
+    let (r, f) = (listener.right, listener.forward);
+    let up = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    if up[1] < 0.0 { up.map(|v| -v) } else { up }
+}
+
+/// The sparks and smoke of broken objects: squares upright on the screen, their pictures blended where the game's
+/// texture properties say so
+fn draw_sprays(scene: &Scene, assets: &Assets, camera: &Camera, keep: &dyn Fn([f32; 3]) -> bool) {
+    let squares = scene.sprays.squares(listener_of(camera).pos);
+    if squares.is_empty() {
+        return;
+    }
+    let (r, up) = (listener_of(camera).right, screen_up(camera));
+    unsafe {
+        glEnable(GL_TEXTURE_2D);
+        glDepthMask(0);
+        for s in squares.iter().filter(|s| keep(s.at)) {
+            let Some((id, blended)) = assets.spray_tex[usize::from(s.smoke)] else { continue };
+            if blended {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            } else {
+                glDisable(GL_BLEND);
+            }
+            glBindTexture(GL_TEXTURE_2D, id);
+            let [red, green, blue, alpha] = s.colour;
+            glColor4f(red, green, blue, alpha);
+            glBegin(GL_QUADS);
+            for (dx, dy, u, v) in [(-1.0, -1.0, 0.0, 1.0), (1.0, -1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 0.0), (-1.0, 1.0, 0.0, 0.0)] {
+                glTexCoord2f(u, v);
+                let p: [f32; 3] = std::array::from_fn(|k| s.at[k] + (r[k] * dx + up[k] * dy) * s.half);
+                glVertex3f(p[0], p[1], p[2]);
+            }
+            glEnd();
+        }
+        glColor4f(1.0, 1.0, 1.0, 1.0);
+        glDisable(GL_BLEND);
+        glDepthMask(1);
+    }
 }
 
 /// How bright a pool of blood is drawn: its polygons' grey, as the original sets it
@@ -200,40 +263,39 @@ fn draw_pools(scene: &Scene, assets: &Assets, textured: bool, game_time: f32, bl
 /// The puffs and particles at the places `keep` says yes to
 fn draw_effects(scene: &Scene, assets: &Assets, camera: &Camera, blood: bool, keep: &dyn Fn([f32; 3]) -> bool) {
     unsafe {
-        if !scene.effects.particles.is_empty() || !scene.effects.puffs.is_empty() {
+        if !scene.effects.particles.is_empty() || !scene.effects.puffs.is_empty() || !scene.effects.hits.smoke.is_empty() {
             let right = listener_of(camera).right;
+            let screen_up = screen_up(camera);
             glEnable(GL_BLEND);
             glDepthMask(0);
             // Soft clouds and the flash of a spark, as sprites facing the camera
-            for puff in scene.effects.puffs.iter().filter(|p| p.shown() && keep(p.pos)) {
+            for puff in scene.effects.puffs.iter().chain(&scene.effects.hits.smoke).filter(|p| p.shown() && keep(p.pos)) {
                 if puff.kind == impact::PuffKind::BreachModel {
                     if let Some(model) = assets.breach_draw.as_ref() {
                         draw_breach_model(model, puff);
                     }
                     continue;
                 }
-                // The original's own sprites keep their opacity (in `alpha`); their blend mode is
-                // not known: plain alpha. Ours: the spark's flash adds, dust and clouds are faint.
-                let (additive, strength) = match puff.kind {
-                    impact::PuffKind::Dust | impact::PuffKind::Cloud => (false, 0.55),
-                    impact::PuffKind::Flash => (true, 1.0),
-                    _ => (false, 1.0),
-                };
+                // Plain alpha, all of them, as the original blends these pictures: none adds light.
+                // The original's own sprites keep their opacity (in `alpha`); our dust is faint.
+                let strength = if puff.kind == impact::PuffKind::Dust { 0.55 } else { 1.0 };
                 let Some(&id) = assets.puff_tex.get(&puff.kind) else { continue };
                 glEnable(GL_TEXTURE_2D);
                 glBindTexture(GL_TEXTURE_2D, id);
-                glBlendFunc(GL_SRC_ALPHA, if additive { GL_ONE } else { GL_ONE_MINUS_SRC_ALPHA });
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 // A blast fades quickly at first, then lingers; the rest fade steadily
                 let [r, g, b, fade] = puff.rgba();
                 glColor4f(r, g, b, fade * strength);
-                let h = puff.current_size() / 2.0;
+                let h = puff.half_side();
                 // Facing the camera, or lying in the surface for a shockwave ring
                 let (r, u) = match puff.axis {
                     Some(n) => {
                         let across = if n[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { unit3([n[2], 0.0, -n[0]]) };
                         (across, [n[1] * across[2] - n[2] * across[1], n[2] * across[0] - n[0] * across[2], n[0] * across[1] - n[1] * across[0]])
                     }
-                    None => (right, [0.0, 1.0, 0.0]),
+                    // The original's squares lie along the screen's own axes, facing the eye looking up
+                    // or down too
+                    None => (right, if puff.rule.is_some() { screen_up } else { [0.0, 1.0, 0.0] }),
                 };
                 // Dust hugs the ground as a low bank and smoke sits on it as a ball, so
                 // neither is cut off by the floor where the flat sprite meets it
@@ -308,7 +370,8 @@ fn draw_effects(scene: &Scene, assets: &Assets, camera: &Camera, blood: bool, ke
                     glColor4f(pt.color[0], pt.color[1], pt.color[2], pt.alpha());
                     for (dx, dy, tu, tv) in [(-1.0, -1.0, 0.0, 1.0), (1.0, -1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 0.0), (-1.0, 1.0, 0.0, 0.0)] {
                         glTexCoord2f(tu, tv);
-                        glVertex3f(pt.pos[0] + right[0] * dx * h, pt.pos[1] + dy * h, pt.pos[2] + right[2] * dx * h);
+                        let p: [f32; 3] = std::array::from_fn(|k| pt.pos[k] + (right[k] * dx + screen_up[k] * dy) * h);
+                        glVertex3f(p[0], p[1], p[2]);
                     }
                 }
                 glEnd();
@@ -322,43 +385,104 @@ fn draw_effects(scene: &Scene, assets: &Assets, camera: &Camera, blood: bool, ke
     }
 }
 
+/// The grains and chips of bullets' hits: squares of the struck face's texture, else of the flare's picture
+pub fn draw_hit_bits(scene: &Scene, assets: &Assets, level: &dyn rogue_reborn::level::Level, map_num: &str, textures: &mut HashMap<String, Option<u32>>, textured: bool, camera: &Camera) {
+    let bits = scene.effects.hits.bits();
+    if bits.is_empty() || !textured {
+        return;
+    }
+    let (right, up) = (listener_of(camera).right, screen_up(camera));
+    let materials = level.drawn().materials;
+    // Each face texture looked for once a frame: by its name, the level's material
+    let mut found: HashMap<&str, Option<u32>> = HashMap::new();
+    unsafe {
+        glEnable(GL_TEXTURE_2D);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(0);
+        for bit in &bits {
+            let id = match bit.face {
+                Some(name) => *found.entry(name).or_insert_with(|| {
+                    let material = materials.materials.iter().position(|m| m.filename == name)?;
+                    ensure_texture(&materials, material, map_num, textures)
+                }),
+                None => assets.spray_tex[0].map(|t| t.0),
+            };
+            // With no picture it is not drawn
+            let Some(id) = id else { continue };
+            let (r, u) = match bit.turn {
+                Some((axis, angle)) => chip_sides(axis, angle),
+                None => (right, up),
+            };
+            glBindTexture(GL_TEXTURE_2D, id);
+            let [red, green, blue, alpha] = bit.colour;
+            glColor4f(red, green, blue, alpha);
+            glBegin(GL_QUADS);
+            for (dx, dy, tu, tv) in [(-1.0, -1.0, 0.0, 1.0), (1.0, -1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 0.0), (-1.0, 1.0, 0.0, 0.0)] {
+                glTexCoord2f(tu, tv);
+                let p: [f32; 3] = std::array::from_fn(|k| bit.at[k] + (r[k] * dx + u[k] * dy) * bit.half);
+                glVertex3f(p[0], p[1], p[2]);
+            }
+            glEnd();
+        }
+        glColor4f(1.0, 1.0, 1.0, 1.0);
+        glDepthMask(1);
+        glDisable(GL_BLEND);
+    }
+}
+
+/// The two sides of a flat chip turned by `angle` about `axis`: two directions across the axis
+fn chip_sides(axis: [f32; 3], angle: f32) -> ([f32; 3], [f32; 3]) {
+    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let across = unit3(cross(axis, if axis[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
+    let other = cross(axis, across);
+    let (sin, cos) = angle.sin_cos();
+    // One side turns about the axis, the other stays along it
+    (std::array::from_fn(|k| across[k] * cos + other[k] * sin), unit3(axis))
+}
+
 // What drawing the glass reads
 pub struct GlassPass<'a> {
     pub sim: &'a sim::Sim,
-    pub level: &'a map::Map,
+    pub level: &'a dyn rogue_reborn::level::Level,
     pub session: &'a Session,
     pub drawn: &'a WorldDrawn,
     pub textured: bool,
     pub step_dt: f32,
 }
 
-/// Glass: intact panes, then the pieces of broken ones falling away
-pub fn draw_panes(pass: GlassPass, fractures: &mut Vec<glass::Fracture>, textures: &mut HashMap<String, Option<u32>>) {
+/// Glass: intact panes (a cracked one as its pieces), then the pieces of broken ones falling away
+pub fn draw_panes(pass: GlassPass, fractures: &mut Vec<glass::Fracture>, cracks: &glass::Cracks, textures: &mut HashMap<String, Option<u32>>) {
     let GlassPass { sim, level, session, drawn, textured, step_dt } = pass;
+    // Where a piece's way first meets something solid
+    let hit = |from: [f32; 3], to: [f32; 3]| {
+        let way = [0, 1, 2].map(|k| to[k] - from[k]);
+        let far = way.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if far <= 0.0 {
+            return None;
+        }
+        let dir = way.map(|x| x / far);
+        let h = sim.world.bullet_hit(from, dir, far)?;
+        Some(([0, 1, 2].map(|k| from[k] + dir[k] * h.dist), h.normal))
+    };
     for f in fractures.iter_mut() {
-        f.update(step_dt, &|x, z, y| sim.world.ground_at(x, z, y + 30.0));
+        f.update(step_dt, &hit);
     }
     fractures.retain(|f| !f.done());
     // A pane shows only with its room. Some maps glaze a window on the inside alone and
     // give the outside a solid one: from outside, the room and its glass are not drawn.
     let pane_shows = |pane: &glass::Pane| drawn.plan_empty
         || map::object_room(&pane.name).is_none_or(|n| drawn.visible_rooms.contains(&n));
-    for (pane, _) in sim.panes.iter().zip(&sim.broken_at).filter(|(p, b)| b.is_none() && pane_shows(p)) {
+    for (i, (pane, _)) in sim.panes.iter().zip(&sim.broken_at).enumerate().filter(|(_, (p, b))| b.is_none() && pane_shows(p)) {
         // A door's glass (an attachment of its record) moves with its leaf
-        let door = sim.doors.iter().position(|d| d.attachments.contains(&pane.object));
-        if let Some(d) = door {
-            unsafe {
-                glPushMatrix();
-                glMultMatrixf(sim.doors[d].matrix(sim.door_states[d].open).as_ptr());
-            }
-        }
-        draw_glass(&level.materials, pane.material, &session.map_num, textures, textured, pane.opacity, pane.tris.iter().map(|t| (t.p, t.uv)));
-        if door.is_some() {
-            unsafe { glPopMatrix() };
+        let faces = sim.pane_faces(i);
+        match cracks.get(i) {
+            Some(cut) => draw_pieces(&level.drawn().materials, pane.material, &session.map_num, textures, textured, pane.opacity, cut.pieces(&faces).iter().map(|p| (p.p, p.uv, p.grey))),
+            None => draw_glass(&level.drawn().materials, pane.material, &session.map_num, textures, textured, pane.opacity, faces.iter().map(|t| (t.p, t.uv))),
         }
     }
     for f in fractures.iter() {
-        draw_fracture(&level.materials, &session.map_num, textures, textured, f);
+        draw_pieces(&level.drawn().materials, f.material, &session.map_num, textures, textured, f.opacity, f.shards.iter().map(|s| (s.corners(), s.uv, s.grey)));
     }
 }
 
@@ -366,7 +490,7 @@ pub fn draw_panes(pass: GlassPass, fractures: &mut Vec<glass::Fracture>, texture
 pub struct CasingPass<'a> {
     pub sim: &'a sim::Sim,
     pub assets: &'a Assets,
-    pub level: &'a map::Map,
+    pub level: &'a dyn rogue_reborn::level::Level,
     pub session: &'a Session,
     pub toggles: &'a Toggles,
     pub drawn: &'a WorldDrawn,
@@ -379,44 +503,70 @@ pub struct CasingPass<'a> {
     pub gate_showing: bool,
 }
 
+/// The puffs at the muzzle of a shotgun drawn by `gun`, one for each of its `shots` of this frame
+#[allow(clippy::too_many_arguments)]
+pub fn smoke_muzzle(scene: &mut Scene, gun: &casings::Mat4, to_map: &casings::Mat4, muzzle: [f32; 3], widen: f32, owner: usize, game_time: f32, shots: u32) {
+    let (at, dir) = casings::muzzle(gun, to_map, muzzle, widen);
+    let seed = (owner as u64) << 32 | u64::from(game_time.to_bits());
+    for shot in 0..shots {
+        scene.effects.puffs.push(impact::muzzle_puff(at, dir, seed ^ u64::from(shot) << 48));
+    }
+}
+
 /// Ejects the casings of the guns drawn this frame, lets them fall, and draws them
-pub fn draw_casings(pass: CasingPass, scene: &mut Scene, audio: &mut Audio, out: &mut FrameOutput) {
+pub fn draw_casings(pass: CasingPass, scene: &mut Scene, out: &mut FrameOutput) {
     let CasingPass { sim, assets, level, session, toggles, drawn, camera, view_to_map, me, game_time, step_dt, gate_showing } = pass;
     if gate_showing {
         return;
     }
     let spots = std::mem::take(&mut out.casing_spots);
+    for (owner, gun, muzzle) in std::mem::take(&mut out.smoke_spots) {
+        if let Some(to_map) = view_to_map {
+            if let Some(shots) = scene.muzzle_smoke.remove(&owner) {
+                smoke_muzzle(scene, &gun, &to_map, muzzle, 1.0, owner, game_time, shots);
+            }
+        }
+    }
+    // With no first-person pass after this one, what was not drawn does not smoke
+    #[cfg(not(feature = "viewmodel"))]
+    scene.muzzle_smoke.clear();
     if let Some(to_map) = &view_to_map {
-        for (owner, ejector, gun) in spots {
+        for CasingSpot { owner, ejector, gun, hand, muzzle } in spots {
             let rounds = scene.casing_pending.get(&owner).copied().unwrap_or(0);
+            let (gun_point, aim) = casings::muzzle(&gun, to_map, muzzle, 1.0);
+            let hand = casings::mul_mat(to_map, &hand);
             for _ in 0..rounds.min(MOST_CASINGS_A_FRAME) {
                 scene.casings.eject(&gun, to_map, &ejector, owner, 1.0);
+                scene.casings.throw(owner, &hand, ejector.size(), aim, gun_point, &sim.world);
             }
         }
     }
-    for landing in scene.casings.update(step_dt, &sim.world) {
-        let weapon = if landing.owner >= crate::scene::NPC_OWNERS {
-            sim.npcs.get(landing.owner - crate::scene::NPC_OWNERS).and_then(|n| n.weapon).and_then(|w| sim.characters.as_ref()?.weapons.get(w)).map(|(_, w)| w)
-        } else {
-            sim.players.get(landing.owner).and_then(|p| p.arms.weapon()).or(assets.weapon_def.as_ref())
-        };
-        let last = audio.shell_sound_at.entry(landing.owner).or_insert(f32::NEG_INFINITY);
-        if let (Some(name), Some(snd)) = (weapon.and_then(|w| w.shell_sound.as_deref()), audio.sound.as_mut()) {
-            if game_time - *last >= SHELL_SOUND_GAP {
-                *last = game_time;
-                snd.play_3d(rogue_reborn::sound::Class::Casing, name, landing.at, None, listener_of(camera), SHELL_SOUND_GAIN);
-            }
+    scene.casings.update(step_dt, &sim.world);
+    // A cigarette or flask thrown away
+    for t in sim.thrown_props.iter().filter(|t| toggles.textured && drawn.shows(sim, level, t.pos)) {
+        if let Some(model) = assets.prop_draw(t.prop) {
+            let at = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, t.pos[0], t.pos[1], t.pos[2], 1.0];
+            let light = session.lighting.as_ref().filter(|_| !toggles.night).map_or([1.0; 3], |l| room_light(l, level, &sim.visibility, t.pos, t.pos).tint).map(|v| v.max(FLIGHT_LIGHT_MIN));
+            draw_model_solid(model, &at, light);
+            unsafe { glColor4f(1.0, 1.0, 1.0, 1.0) };
         }
     }
-    // They fly and land either way, for the shell sound the original has. Seeing them is the
-    // `casings` setting, with the game's own shell model: with no model or no textures, nothing.
-    let Some((model, shape)) = assets.casing_draw.as_ref().filter(|_| toggles.casings && toggles.textured) else { return };
+    // Which of the two is seen is the `casings` setting; either is the game's own shell model: with
+    // no model or no textures, nothing
+    let Some((model, shape)) = assets.casing_draw.as_ref().filter(|_| toggles.textured) else { return };
     // In first person our own casings are only heard, not seen
-    let own_hidden = toggles.first_person && !toggles.third_person;
-    for c in scene.casings.iter().filter(|c| drawn.shows(sim, level, c.pos) && !(own_hidden && c.owner == me)) {
-        // Lit by its room as a grenade in the air is (one color for the whole model, kept at least as bright so it can be followed)
-        let light = session.lighting.as_ref().filter(|_| !toggles.night).map_or([1.0; 3], |l| room_light(l, level, &sim.visibility, c.pos, c.pos).tint).map(|v| v.max(FLIGHT_LIGHT_MIN));
-        draw_model_solid(model, &c.model_matrix(shape), light);
+    let own_hidden = toggles.first_person && !toggles.behind();
+    let shown = |pos: [f32; 3], owner: usize| drawn.shows(sim, level, pos) && !(own_hidden && owner == me);
+    // Lit by its room as a grenade in the air is (one color for the whole model, kept at least as bright so it can be followed)
+    let light = |pos: [f32; 3]| session.lighting.as_ref().filter(|_| !toggles.night).map_or([1.0; 3], |l| room_light(l, level, &sim.visibility, pos, pos).tint).map(|v| v.max(FLIGHT_LIGHT_MIN));
+    if toggles.casings {
+        for c in scene.casings.iter().filter(|c| shown(c.pos, c.owner)) {
+            draw_model_solid(model, &c.model_matrix(shape), light(c.pos));
+        }
+    } else {
+        for s in scene.casings.shells().filter(|s| shown(s.pos, s.owner)) {
+            draw_model_solid(model, &s.model_matrix(), light(s.pos));
+        }
     }
     unsafe { glColor4f(1.0, 1.0, 1.0, 1.0) };
 }
@@ -440,7 +590,7 @@ pub fn draw_flashes(assets: &Assets, textured: bool, out: &mut FrameOutput, now:
 
 // What the debug outlines read
 pub struct OutlinePass<'a> {
-    pub level: &'a map::Map,
+    pub level: &'a dyn rogue_reborn::level::Level,
     pub sim: &'a sim::Sim,
     pub frame: Option<&'a rogue_reborn::net::client::Frame>,
     pub me: usize,
@@ -489,7 +639,7 @@ pub fn draw_outlines(pass: OutlinePass, toggles: &Toggles) {
         if toggles.show_portals {
             glDisable(GL_TEXTURE_2D);
             glColor3f(0.0, 1.0, 0.0);
-            for portal in &level.portals.portals {
+            for portal in level.portals() {
                 if portal.coordinates.len() >= 2 {
                     glBegin(GL_LINE_LOOP);
                     for v in &portal.coordinates {
@@ -509,7 +659,7 @@ pub fn draw_outlines(pass: OutlinePass, toggles: &Toggles) {
             glColor3f(1.0, 0.85, 0.0);
             let others = view.map_or(&[][..], |v| &v.players[..]);
             let mut standing: Vec<(usize, [f32; 3])> = others.iter().filter(|s| s.slot != me && s.dead.is_none()).map(|s| (s.slot, s.feet)).collect();
-            if sim.players[me].respawn_at.is_none() && (toggles.third_person || !toggles.first_person) {
+            if sim.players[me].respawn_at.is_none() && (toggles.behind() || !toggles.first_person) {
                 standing.push((me, draw_feet));
             }
             const SIDES: usize = 24;
@@ -544,7 +694,7 @@ pub fn draw_outlines(pass: OutlinePass, toggles: &Toggles) {
         if toggles.show_collisions {
             glDisable(GL_TEXTURE_2D);
             glColor3f(1.0, 0.0, 0.0);
-            for object in &level.geometries.objects {
+            for object in level.drawn().objects {
                 glPointSize(7.5);
                 glBegin(GL_POINTS);
                 for v in &object.collisions.vertices {

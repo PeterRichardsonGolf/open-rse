@@ -113,6 +113,13 @@ impl State {
         self.texts.clear();
     }
 
+    /// The game's files changed under the page: its pictures and texts are read again
+    pub fn forget_files(&mut self) {
+        self.wells.clear();
+        self.texts.clear();
+        self.help = None;
+    }
+
     /// A new planning session (the flow entered anew): BRIEFING first, its first show again, INTEL from PEOPLE
     pub fn new_session(&mut self) {
         self.sel = Selection::default();
@@ -388,7 +395,11 @@ impl super::Launcher {
             }
             None => {
                 let id = self.picked.clone()?;
-                let b = self.briefing_of(&id);
+                let mut b = self.briefing_of(&id);
+                // A course's name is shown whole
+                if let (Some(b), super::super::catalog::Mode::Training) = (b.as_mut(), self.mode) {
+                    b.op_name = b.keys_text[0].clone();
+                }
                 ((id, self.difficulty), b)
             }
         };
@@ -453,6 +464,9 @@ impl super::Launcher {
         let mut out = Out::Stay;
         let mut help_acts = Vec::new();
         let mut scroll_acts = Vec::new();
+        if self.bpage.help.is_none() {
+            (acts, out) = self.gear().watch_acts(ctx, acts);
+        }
         for a in acts {
             if self.bpage.help.is_some() {
                 help_acts.push(a);
@@ -462,7 +476,13 @@ impl super::Launcher {
                 Action::Scroll(_) => scroll_acts.push(a),
                 Action::Help | Action::L3 => self.open_briefing_help(),
                 a => {
+                    // Up with nothing above it on the page goes to the header's Watch toggle
+                    let at = |p: &State| (p.sel.brief, p.sel.category, p.sel.entry, p.zone);
+                    let was = at(&self.bpage);
                     let o = self.bpage.act(&b, a, window, now);
+                    if a == Action::Move(Dir::Up) && at(&self.bpage) == was {
+                        self.gear().watch_ring = true;
+                    }
                     if o != Out::Stay {
                         out = o;
                     }
@@ -472,13 +492,15 @@ impl super::Launcher {
         self.bpage.tick(&b, now);
 
         self.flow_prep();
+        self.plan_ask_wait();
+        self.plan_ask_proof();
         // The strip's note line is the help line of the brief or category picked (a notice of the launcher's first)
         let help_line = b.help_line(usize::from(self.bpage.sub() == SubPage::Intel), &self.bpage.sel);
         if let Some(og) = self.opsgear.as_mut().filter(|og| og.header.last.is_none() && !help_line.is_empty()) {
             og.header.last = Some(help_line);
         }
-        let addons = self.rr.parent().unwrap_or(std::path::Path::new(".")).join("addons");
-        let set = prompts::set_for_model(prompts::Choice::Auto, self.device, self.pad.gamepad_type(), self.pad.ps_model());
+        let addons = crate::portable::addons_of(&self.rr);
+        let set = self.prompt_set();
         let face = self.face.take().unwrap_or_else(|| Typeface::new(self.dp.clone()));
         let mut glyphs = self.glyphs.take().unwrap_or_else(|| Glyphs::new(&addons));
         let drawn = egui::CentralPanel::default()
@@ -504,6 +526,10 @@ impl super::Launcher {
             None => {}
         }
         self.bpage.voice.poll();
+        // A step on may stop for "Start from a plan?": the page stays, its voice plays on
+        if matches!(out, Out::Tab(p) if self.ask_plan(p)) {
+            out = Out::Stay;
+        }
         if out != Out::Stay || self.running.is_some() {
             self.bpage.voice.leave();
         }
@@ -620,7 +646,7 @@ impl super::Launcher {
                     self.bpage.rows.push(r);
                     let resp = ui.interact(r, egui::Id::new(("briefing-brief", k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                     let on = k == self.bpage.sel.brief;
-                    list_row(ink, r, on, resp.hovered(), on);
+                    list_row(ink, r, on, resp.hovered(), on && self.ring_on_page());
                     let side = (PORTRAIT[1] * u).min(r.height() - 2.0 * PAD * u).max(0.0);
                     let pr = Rect::from_min_size(Pos2::new(r.left() + PAD * u, r.center().y - side / 2.0), egui::vec2(side * PORTRAIT[0] / PORTRAIT[1], side));
                     match self.briefing_well(&v.portrait) {
@@ -655,7 +681,7 @@ impl super::Launcher {
                     let resp = (n > 0).then(|| ui.interact(r, egui::Id::new(("briefing-cat", k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand));
                     let hovered = resp.as_ref().is_some_and(|r| r.hovered());
                     let clicked = resp.is_some_and(|r| r.clicked()) && enabled;
-                    list_row(ink, r, on, hovered, on && self.bpage.zone == Zone::List);
+                    list_row(ink, r, on, hovered, on && self.bpage.zone == Zone::List && self.ring_on_page());
                     let word = b.categories.get(k).cloned().unwrap_or_default();
                     ink.say_in(NAME_TEXT, r, Align::Min, NAME_GAP * u, &word.to_uppercase(), if n > 0 { TEXT } else { DIM });
                     ink.say_in(SMALL_TEXT, r, Align::Max, NAME_GAP * u, &n.to_string(), DIM);
@@ -670,6 +696,7 @@ impl super::Launcher {
                 // The wheel over the entry rows moves them a row at a time
                 if let (Some(top), Some(foot)) = (l.entries.first(), l.entries.last()) {
                     let area = Rect::from_min_max(cx.rect(top).min, cx.rect(foot).max);
+                    crate::launcher::mouse::scrolls(ui.ctx(), area, self.bpage.first > 0, self.bpage.first + window < list.len());
                     if ui.rect_contains_pointer(area) {
                         self.bpage.entry_wheel -= ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
                     }
@@ -686,7 +713,7 @@ impl super::Launcher {
                     self.bpage.entries.push(r);
                     let resp = ui.interact(r, egui::Id::new(("briefing-entry", k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                     let on = k == self.bpage.sel.entry;
-                    list_row(ink, r, on, resp.hovered(), on && self.bpage.zone == Zone::Entries);
+                    list_row(ink, r, on, resp.hovered(), on && self.bpage.zone == Zone::Entries && self.ring_on_page());
                     let side = r.height() - 2.0 * FOOT * u;
                     let tr = Rect::from_min_size(Pos2::new(r.left() + PAD * u, r.top() + FOOT * u), egui::vec2(side, side));
                     match self.briefing_well(&stem(&e.bitmap)) {
@@ -970,6 +997,19 @@ mod tests {
         step_with(l, ctx, vec![egui::Event::PointerMoved(at)], vec![]);
         step_with(l, ctx, vec![b(true)], vec![]);
         step_with(l, ctx, vec![b(false)], vec![]);
+    }
+
+    #[test]
+    fn the_briefing_shows_the_prompts_the_option_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        l.options.prompts = "playstation";
+        l.go(Screen::Flow(Page::Briefing));
+        step(&mut l, &ctx, vec![]);
+        step(&mut l, &ctx, vec![]);
+        let read = l.glyphs.as_ref().unwrap().sets_read();
+        assert!(read.contains(&prompts::Set::PlayStation) && !read.contains(&prompts::Set::Keys), "{read:?}");
     }
 
     /// The launcher on the BRIEFING tab of the mission TST, drawn once

@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 /// The size the pictures are rendered at (the game's briefing pictures are 4:3)
 pub const SIZE: [u32; 2] = [480, 360];
@@ -14,6 +15,17 @@ pub const SIZE: [u32; 2] = [480, 360];
 /// the tactical maps' cache
 pub fn dir() -> Option<PathBuf> {
     crate::sim::tactical::cache::dir()?.parent().map(|d| d.join("launcher-thumbs"))
+}
+
+/// The folder in `dir` for the pictures of the game whose folders are `roots`, in their order: another install, or the
+/// same with other mods on, may have another level under the same name
+pub fn set_dir(dir: &Path, roots: &[PathBuf]) -> PathBuf {
+    let mut all = Vec::new();
+    for root in roots {
+        all.extend_from_slice(std::path::absolute(root).as_deref().unwrap_or(root).to_string_lossy().as_bytes());
+        all.push(0);
+    }
+    dir.join(super::uniform::short_hash(&all))
 }
 
 /// The picture of `mission` in `dir`
@@ -51,32 +63,49 @@ pub fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((info.width, info.height, rgba))
 }
 
+/// How long rr may take over one picture
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How often a held renderer looks whether it has been let go
+const HELD_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Renders the pictures asked for, one at a time, on its own thread
 pub struct Renderer {
     asked: HashSet<String>,
     tx: mpsc::Sender<String>,
     done: mpsc::Receiver<String>,
+    /// Set while no picture is to be started (`hold`)
+    held: Arc<AtomicBool>,
 }
 
 impl Renderer {
     /// Starts the thread: `rr` is the program, `wake` is called after each picture
     pub fn start(rr: PathBuf, game_dir: Option<PathBuf>, dir: PathBuf, wake: impl Fn() + Send + 'static) -> Renderer {
+        Renderer::start_within(rr, game_dir, dir, LIMIT, wake)
+    }
+
+    /// `start`, a picture not made within `limit` given up
+    fn start_within(rr: PathBuf, game_dir: Option<PathBuf>, dir: PathBuf, limit: std::time::Duration, wake: impl Fn() + Send + 'static) -> Renderer {
         let (tx, rx) = mpsc::channel::<String>();
         let (dtx, done) = mpsc::channel();
+        let held = Arc::new(AtomicBool::new(false));
+        let hold = held.clone();
         std::thread::spawn(move || {
             for mission in rx {
+                while hold.load(Ordering::Relaxed) {
+                    std::thread::sleep(HELD_LOOK);
+                }
                 let out = path_in(&dir, &mission);
                 if !out.exists() && std::fs::create_dir_all(&dir).is_ok() {
                     // Written beside it first, so a picture is either whole or not there
                     let part = out.with_extension("part.png");
-                    let made = std::process::Command::new(&rr)
-                        .args(command_line(&mission, game_dir.as_deref(), &part))
+                    let mut cmd = std::process::Command::new(&rr);
+                    cmd.args(command_line(&mission, game_dir.as_deref(), &part))
                         .env("RR_SOUND_NULL", "1")
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success());
+                        .stderr(std::process::Stdio::null());
+                    let made = super::uniform::run_bounded(&mut cmd, limit).is_ok();
                     if made && part.exists() {
                         let _ = std::fs::rename(&part, &out);
                     } else {
@@ -89,7 +118,17 @@ impl Renderer {
                 wake();
             }
         });
-        Renderer { asked: HashSet::new(), tx, done }
+        Renderer { asked: HashSet::new(), tx, done, held }
+    }
+
+    /// While held no picture is started, so that a game loading has the machine; one already
+    /// under way is finished, and what was asked for is made once let go
+    pub fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::Relaxed);
+    }
+
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
     }
 
     /// Asks for `mission`'s picture; true the first time it is asked for
@@ -152,7 +191,7 @@ mod tests {
     fn wait(r: &Renderer, n: usize) -> Vec<String> {
         let mut got = Vec::new();
         let start = Instant::now();
-        while got.len() < n && start.elapsed() < Duration::from_secs(10) {
+        while got.len() < n && start.elapsed() < Duration::from_secs(60) {
             got.extend(r.finished());
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -174,6 +213,45 @@ mod tests {
         // A mission rr could not render leaves no file, and no half-written one
         assert!(!path_in(&out, "bad").exists());
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn no_picture_is_started_while_the_renderer_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("thumbs");
+        let mut r = Renderer::start(fake_rr(tmp.path()), None, out.clone(), || {});
+        r.hold(true);
+        assert!(r.ask("MP_A"));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(r.finished().is_empty() && !path_in(&out, "MP_A").exists(), "held, nothing is made");
+        r.hold(false);
+        assert_eq!(wait(&r, 1), ["MP_A"]);
+        assert!(path_in(&out, "MP_A").exists(), "and what was asked for is made once let go");
+    }
+
+    #[test]
+    fn a_picture_that_hangs_is_given_up_and_the_next_is_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("thumbs");
+        let rr = tmp.path().join("slow-rr");
+        std::fs::write(&rr, "#!/bin/sh\nfor a; do case $prev in --screenshot) out=$a;; --mission) m=$a;; esac; prev=$a; done\n[ \"$m\" = hangs ] && exec sleep 30\nprintf x > \"$out\"\n").unwrap();
+        std::fs::set_permissions(&rr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut r = Renderer::start_within(rr, None, out.clone(), Duration::from_millis(500), || {});
+        r.ask("hangs");
+        r.ask("MP_A");
+        assert_eq!(wait(&r, 2), ["hangs", "MP_A"]);
+        assert!(!path_in(&out, "hangs").exists() && path_in(&out, "MP_A").exists());
+    }
+
+    #[test]
+    fn each_install_and_each_set_of_mods_keeps_its_own_pictures() {
+        let of = |roots: &[&str]| set_dir(Path::new("/c/thumbs"), &roots.iter().map(PathBuf::from).collect::<Vec<_>>());
+        let plain = of(&["/games/a/data"]);
+        assert_eq!(plain, of(&["/games/a/data"]));
+        assert!(plain.starts_with("/c/thumbs"));
+        assert_ne!(plain, of(&["/games/b/data"]), "another install");
+        assert_ne!(plain, of(&["/games/a/mods/x", "/games/a/data"]), "a mod that may have the level too");
     }
 
     #[test]

@@ -66,6 +66,8 @@ pub enum InGameText {
     Feed,
     /// The message in the middle of the view (a round's or the mission's end)
     Message,
+    /// A range finder's figure
+    Range,
     /// A name over a teammate
     Tag,
     /// Our readouts: the lag meter and the debug lines
@@ -73,7 +75,7 @@ pub enum InGameText {
 }
 
 impl InGameText {
-    pub const ALL: [InGameText; 5] = [InGameText::Status, InGameText::Feed, InGameText::Message, InGameText::Tag, InGameText::Dev];
+    pub const ALL: [InGameText; 6] = [InGameText::Status, InGameText::Feed, InGameText::Message, InGameText::Range, InGameText::Tag, InGameText::Dev];
 
     /// The original's font for it, by its fonts.fdf name. The original writes its messages over
     /// the view in OCR-B 12, its end-of-mission banner in Impact 18 (antialiased), and the names
@@ -82,7 +84,7 @@ impl InGameText {
     /// top left and the readouts at the top right are one size.
     pub fn font_name(self) -> &'static str {
         match self {
-            InGameText::Feed => "OCRB12",
+            InGameText::Feed | InGameText::Range => "OCRB12",
             InGameText::Message => "IMPACT18_A",
             InGameText::Status | InGameText::Tag | InGameText::Dev => "OCRB10",
         }

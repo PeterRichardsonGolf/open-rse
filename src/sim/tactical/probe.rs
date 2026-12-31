@@ -707,7 +707,7 @@ mod tests {
             let mesh = NavMesh::with_probes(&grid, &sim);
             let p = *sim.world.params();
             let heights = [p.step_up + 1.0, 0.5 * p.body_height(false), p.eye(false)];
-            let portals: Vec<(usize, Vec<V3>)> = sim.level.portals.portals.iter().enumerate()
+            let portals: Vec<(usize, Vec<V3>)> = sim.level.portals().iter().enumerate()
                 .map(|(i, q)| (i, q.coordinates.iter().map(|v| [v.x, v.y, v.z]).collect::<Vec<V3>>()))
                 .filter(|(_, c)| upright(c)).collect();
             let has_door = |d: usize| (0..sim.doors.len()).any(|k| sim.doors[k].portal == Some(d));

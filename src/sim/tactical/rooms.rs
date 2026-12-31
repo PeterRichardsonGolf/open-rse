@@ -101,30 +101,7 @@ impl Rooms {
     /// doorways the squad's room orders know (`team::portal_doorway`, and a door standing in no
     /// portal by its leaf), in the order of the level's portals, then its doors
     pub fn build(sim: &Sim, mesh: &NavMesh) -> Rooms {
-        let mut edges = Vec::new();
-        for portal in 0..sim.level.portals.portals.len() {
-            let Some(frame) = portal_doorway(sim, portal) else { continue };
-            let p = &sim.level.portals.portals[portal];
-            let (a, b) = (p.room, p.opposite_room);
-            // Which way room `a` lies from the doorway; a portal whose sides are not known is left out
-            let Some(side) = room_side(sim, portal, &frame, a, b) else { continue };
-            let doors: Vec<usize> = (0..sim.doors.len()).filter(|&i| sim.doors[i].portal == Some(portal)).collect();
-            for (room, sign) in [(a, -side), (b, side)] {
-                let frame = Doorway { normal: scale(frame.normal, sign), ..frame };
-                edges.push(edge(sim, Some(portal), doors.clone(), room, frame, &[a, b]));
-            }
-        }
-        for i in 0..sim.doors.len() {
-            if sim.doors[i].portal.is_some() {
-                continue;
-            }
-            // A door standing in no portal is within one room: an edge for each side of its leaf
-            let (Some(frame), Some(&room)) = (leaf_doorway(sim, i), sim.doors[i].rooms.first()) else { continue };
-            for sign in [1.0, -1.0] {
-                let frame = Doorway { normal: scale(frame.normal, sign), ..frame };
-                edges.push(edge(sim, None, vec![i], room, frame, &[room]));
-            }
-        }
+        let edges = door_edges(sim);
         let mut by_room: BTreeMap<u32, RoomRecord> = BTreeMap::new();
         let record = |room: u32| RoomRecord { room, polys: Vec::new(), area: 0.0, edges: Vec::new(), open: false };
         for (k, p) in mesh.polys.iter().enumerate() {
@@ -192,6 +169,36 @@ impl Rooms {
         }
         crate::buildid::fnv(&[&out])
     }
+}
+
+/// The door edges of the level `sim` holds, in the order of its portals, then its doors: they
+/// need no mesh
+pub fn door_edges(sim: &Sim) -> Vec<DoorEdge> {
+    let mut edges = Vec::new();
+    for portal in 0..sim.level.portals().len() {
+        let Some(frame) = portal_doorway(sim, portal) else { continue };
+        let p = &sim.level.portals()[portal];
+        let (a, b) = (p.room, p.opposite_room);
+        // Which way room `a` lies from the doorway; a portal whose sides are not known is left out
+        let Some(side) = room_side(sim, portal, &frame, a, b) else { continue };
+        let doors: Vec<usize> = (0..sim.doors.len()).filter(|&i| sim.doors[i].portal == Some(portal)).collect();
+        for (room, sign) in [(a, -side), (b, side)] {
+            let frame = Doorway { normal: scale(frame.normal, sign), ..frame };
+            edges.push(edge(sim, Some(portal), doors.clone(), room, frame, &[a, b]));
+        }
+    }
+    for i in 0..sim.doors.len() {
+        if sim.doors[i].portal.is_some() {
+            continue;
+        }
+        // A door standing in no portal is within one room: an edge for each side of its leaf
+        let (Some(frame), Some(&room)) = (leaf_doorway(sim, i), sim.doors[i].rooms.first()) else { continue };
+        for sign in [1.0, -1.0] {
+            let frame = Doorway { normal: scale(frame.normal, sign), ..frame };
+            edges.push(edge(sim, None, vec![i], room, frame, &[room]));
+        }
+    }
+    edges
 }
 
 fn scale(v: V3, k: f32) -> V3 {
@@ -565,7 +572,7 @@ mod tests {
             let ms = began.elapsed().as_secs_f64() * 1000.0;
             assert!(!rooms.edges.is_empty(), "{dir}: no door edges");
             let count = |f: &dyn Fn(&DoorEdge) -> bool| rooms.edges.iter().filter(|e| f(e)).count();
-            let doorways = (0..sim.level.portals.portals.len()).filter(|&p| portal_doorway(&sim, p).is_some()).count();
+            let doorways = (0..sim.level.portals().len()).filter(|&p| portal_doorway(&sim, p).is_some()).count();
             let sided = rooms.edges.iter().filter(|e| e.portal.is_some()).count() / 2;
             println!("{dir}: doorway portals={doorways} (sides unknown, left out: {}) edges={} centre={} corner={} corridor={} short={} hinged={} swing_toward={} leaves_without_portal={} rooms={} open={} build_ms={ms:.1}",
                 doorways - sided, rooms.edges.len(), count(&|e| e.feed == Feed::CentreFed), count(&|e| matches!(e.feed, Feed::CornerFed { .. })),
@@ -583,7 +590,7 @@ mod tests {
             // are inside that room's volumes at least as often as the other side's
             let inside = |e: &DoorEdge| e.frame.inside(INNER);
             let volumes = |p: V3| -> Vec<u32> {
-                sim.level.rooms.containing([p[0], p[1] + 50.0, p[2]]).into_iter().filter_map(|i| sim.visibility.number_of(i)).collect()
+                sim.level.rooms().containing([p[0], p[1] + 50.0, p[2]]).into_iter().filter_map(|i| sim.visibility.number_of(i)).collect()
             };
             let wrong_side: Vec<usize> = (0..rooms.edges.len()).filter(|&k| {
                 let e = &rooms.edges[k];

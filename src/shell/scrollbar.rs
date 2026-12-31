@@ -15,6 +15,8 @@ pub(super) enum Key {
     BriefText,
     /// The roster page's history box
     History,
+    /// The EXECUTE page's objectives box
+    ExecObj,
     /// The kit page's description pane
     KitDesc,
 }
@@ -46,6 +48,8 @@ pub(super) struct Spec {
     pub key: Key,
     /// The bar's rectangle on the grid
     pub bar: [f32; 4],
+    /// The list or box it scrolls, its bar taken in
+    pub area: [f32; 4],
     pub names: [String; 3],
     /// Heights of one frame of the up arrow, the down arrow and the thumb
     pub up: f32,
@@ -112,7 +116,8 @@ impl Shell {
         // The bar is as wide as its up arrow's frame; the box's own number when that art is missing
         let width = self.assets.bitmap_size(&up).map_or(sw as f32, |(bw, _)| bw as f32);
         let (uh, dh, th) = (self.scroll_arrow_h(&up), self.scroll_arrow_h(&down), self.scroll_arrow_h(&thumb));
-        Some(Spec { key, bar: [w.x as f32 + sx as f32, w.y as f32 + sy as f32, width, sh as f32], names: [up, down, thumb], up: uh, down: dh, thumb: th, top: top.min(max), max, page: page.max(1) })
+        let area = [w.x as f32, w.y as f32, (w.w as f32).max(sx as f32 + width), (w.h as f32).max(sy as f32 + sh as f32)];
+        Some(Spec { key, bar: [w.x as f32 + sx as f32, w.y as f32 + sy as f32, width, sh as f32], area, names: [up, down, thumb], up: uh, down: dh, thumb: th, top: top.min(max), max, page: page.max(1) })
     }
 
     /// The rows a list or text box has, the rows it shows and where it is scrolled to, with the
@@ -152,7 +157,7 @@ impl Shell {
         let inset_y = w.list_text_inset.get(1).copied().unwrap_or(0) as f32;
         let h = self.assets.text_height(font).max(1.0);
         let said = k.strip_prefix('@').map_or_else(|| self.tables.text(k), str::to_string);
-        let lines = self.wrap(font, &said, width).len();
+        let lines = self.list_lines(w, font, &said, width).len();
         let visible = if area_h > 0.0 { ((area_h - inset_y).max(h) / h).floor().max(1.0) as usize } else { lines.max(1) };
         Some((lines, visible))
     }
@@ -176,6 +181,7 @@ impl Shell {
         if self.options.is_none() && self.prompt.is_none() && self.choice.is_none() {
             specs.extend(self.brief_bars());
             specs.extend(self.history_bar());
+            specs.extend(self.exec_bar());
         }
         specs
     }
@@ -211,11 +217,12 @@ impl Shell {
             }
             Key::BriefObj => self.brief.obj_top = v,
             Key::BriefText => self.brief.text_top = v,
+            Key::ExecObj => self.exec_top = v,
             Key::History => self.roster_top = (self.roster_sel, self.roster_tab, v),
         }
     }
 
-    fn bar_step(&mut self, s: &Spec, by: i32) {
+    pub(super) fn bar_step(&mut self, s: &Spec, by: i32) {
         let v = (s.top as i32 + by).clamp(0, s.max as i32) as usize;
         self.bar_set(s.key, v);
     }

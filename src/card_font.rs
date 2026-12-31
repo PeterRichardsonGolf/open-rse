@@ -50,7 +50,7 @@ pub const CAPS_PUNCTUATION: &str = " .,:;'!?()[]%/+=_<>-";
 /// `addons/`; else the one in the folder the game runs in
 pub fn addon_dir() -> PathBuf {
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(ADDON)));
-    beside.filter(|d| d.is_dir()).unwrap_or_else(|| PathBuf::from(ADDON))
+    beside.filter(|d| d.is_dir()).unwrap_or_else(|| crate::portable::addon(ADDON))
 }
 
 /// Whether the dot capitals draw `c` (a small letter as its capital): what every face draws

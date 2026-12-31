@@ -13,6 +13,11 @@ use crate::sim::{Sim, Side};
 
 type V3 = [f32; 3];
 
+fn object(fields: &[(&'static str, String)]) -> String {
+    let body: Vec<String> = fields.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+    format!("{{{}}}", body.join(","))
+}
+
 /// One actor
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -77,23 +82,35 @@ fn word(debug: String) -> String {
 }
 
 impl Row {
-    /// One object of JSON. A dead actor's row is short: where it fell and what it was.
-    pub fn to_json(&self) -> String {
-        let at = format!("[{:.0},{:.0},{:.0}]", self.pos[0], self.pos[1], self.pos[2]);
-        let room = self.room.map_or("null".to_string(), |r| r.to_string());
-        let team = self.team.map_or("null".to_string(), |t| t.to_string());
-        let head = format!("{{\"id\":{},\"kind\":{},\"team\":{team},\"side\":{},\"ai\":{},\"state\":{},\"pos\":{at},\"room\":{room},\"hp\":{:.0}",
-            text(&self.id), text(self.kind), text(self.side), text(self.ai), text(self.state), self.hp);
+    /// The row's fields as JSON, in order. A dead actor's row is short: where it fell and what it was.
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        let mut f = vec![
+            ("id", text(&self.id)), ("kind", text(self.kind)), ("team", self.team.map_or("null".to_string(), |t| t.to_string())), ("side", text(self.side)),
+            ("ai", text(self.ai)), ("state", text(self.state)), ("pos", format!("[{:.0},{:.0},{:.0}]", self.pos[0], self.pos[1], self.pos[2])),
+            ("room", self.room.map_or("null".to_string(), |r| r.to_string())), ("hp", format!("{:.0}", self.hp)),
+        ];
         if self.state == "dead" {
-            return format!("{head},\"weapon\":{}}}", opt(&self.weapon));
+            f.push(("weapon", opt(&self.weapon)));
+            return f;
         }
-        let ammo = self.ammo.map_or("null".to_string(), |(m, r)| format!("[{m},{r}]"));
+        f.extend([
+            ("plan", opt(&self.plan)), ("step", opt(&self.step)), ("order", opt(&self.order)), ("stance", text(&self.stance)), ("weapon", opt(&self.weapon)),
+            ("ammo", self.ammo.map_or("null".to_string(), |(m, r)| format!("[{m},{r}]"))), ("target", opt(&self.target)), ("alertness", opt(&self.alertness)),
+            ("awareness", self.awareness.map_or("null".to_string(), |a| a.to_string())),
+        ]);
         // A terrorist's mode last, and only on its row: older readers see the fields they knew
-        let mode = self.mode.as_deref().map_or(String::new(), |m| format!(",\"mode\":{}", text(m)));
-        let fire = self.fire.map_or(String::new(), |f| format!(",\"fire\":{}", text(f)));
-        format!("{head},\"plan\":{},\"step\":{},\"order\":{},\"stance\":{},\"weapon\":{},\"ammo\":{ammo},\"target\":{},\"alertness\":{},\"awareness\":{}{mode}{fire}}}",
-            opt(&self.plan), opt(&self.step), opt(&self.order), text(&self.stance), opt(&self.weapon), opt(&self.target), opt(&self.alertness),
-            self.awareness.map_or("null".to_string(), |a| a.to_string()))
+        if let Some(m) = &self.mode {
+            f.push(("mode", text(m)));
+        }
+        if let Some(w) = self.fire {
+            f.push(("fire", text(w)));
+        }
+        f
+    }
+
+    /// One object of JSON
+    pub fn to_json(&self) -> String {
+        object(&self.fields())
     }
 
     /// One line for the F2 dump
@@ -177,7 +194,7 @@ pub fn rows(sim: &Sim, squad: Option<&Squad>, me: usize) -> Vec<Row> {
         let stance = if n.aiming && n.mind.as_ref().is_some_and(|m| crate::sim::terrorist::kneels(n.stance) || m.covering) { "kneel".to_string() } else { n.stance.map_or("stand".to_string(), |s| format!("{s:?}").to_lowercase()) };
         let base = Row {
             id: format!("n{i}"), kind: "hostage", team: None, side: "neutral", ai: "hostage", plan: None, step: None, order: None, pos: feet, room, stance,
-            state: if dead { "dead" } else { "alive" }, hp: n.health.hp, weapon, ammo: None, fire: None, target: None, alertness: None, awareness: None, mode: None,
+            state: if dead { "dead" } else if n.inactive { "inactive" } else { "alive" }, hp: n.health.hp, weapon, ammo: None, fire: None, target: None, alertness: None, awareness: None, mode: None,
         };
         let row = match (&n.mind, role) {
             (Some(m), _) => {
@@ -218,9 +235,51 @@ pub fn rows(sim: &Sim, squad: Option<&Squad>, me: usize) -> Vec<Row> {
     out
 }
 
-/// The `roster` event: every actor at game time `t`, one line of JSON
-pub fn snapshot_json(t: f32, me: usize, rows: &[Row]) -> String {
-    format!("{{\"t\":{t:.2},\"event\":\"roster\",\"me\":\"p{me}\",\"actors\":[{}]}}", rows.iter().map(Row::to_json).collect::<Vec<_>>().join(","))
+/// Seconds between the rosters of the session log that say everything again
+pub const FULL_EVERY: f32 = 30.0;
+
+/// The session log's roster: each man's place every time, everything else when it changes. A row
+/// holds what differs from the man's last one; an event with `"full":true` (the first, one every
+/// `FULL_EVERY` seconds, and after the clock goes back) holds every row whole.
+#[derive(Default)]
+pub struct RosterLog {
+    said: std::collections::HashMap<String, Vec<(&'static str, String)>>,
+    full_at: f32,
+    last: f32,
+}
+
+impl RosterLog {
+    /// The `roster` event at game time `t`
+    pub fn snapshot(&mut self, t: f32, me: usize, rows: &[Row]) -> String {
+        let full = self.said.is_empty() || t >= self.full_at || t < self.last;
+        self.last = t;
+        if full {
+            self.full_at = t + FULL_EVERY;
+            self.said.clear();
+        }
+        let mut before = std::mem::take(&mut self.said);
+        let actors: Vec<String> = rows.iter().map(|row| {
+            let now = row.fields();
+            let out = match before.remove(&row.id) {
+                None => object(&now),
+                Some(was) => {
+                    let mut changed: Vec<(&'static str, String)> = now.iter().filter(|(k, v)| matches!(*k, "id" | "pos") || !was.iter().any(|(wk, wv)| wk == k && wv == v)).cloned().collect();
+                    // A living man's field that is no longer said is null; a dead man's row is short anyway
+                    if row.state != "dead" {
+                        changed.extend(was.iter().filter(|(wk, _)| !now.iter().any(|(k, _)| k == wk)).map(|(k, _)| (*k, "null".to_string())));
+                    }
+                    object(&changed)
+                }
+            };
+            self.said.insert(row.id.clone(), now);
+            out
+        }).collect();
+        let mut gone: Vec<String> = before.keys().map(|id| text(id)).collect();
+        gone.sort();
+        let gone = if gone.is_empty() { String::new() } else { format!(",\"gone\":[{}]", gone.join(",")) };
+        let full = if full { "\"full\":true," } else { "" };
+        format!("{{\"t\":{t:.2},\"event\":\"roster\",{full}\"me\":\"p{me}\",\"actors\":[{}]{gone}}}", actors.join(","))
+    }
 }
 
 /// The actors as a JSON array, for `live.json`
@@ -309,6 +368,31 @@ mod tests {
         }
     }
 
+    fn row(id: &str) -> Row {
+        Row { id: id.into(), kind: "terrorist", team: Some(2), side: "enemy", ai: "plan", plan: Some("main".into()), step: Some("3:MoveTo".into()), order: Some("aim".into()),
+            pos: [10.0, 5.0, -20.0], room: Some(12), stance: "stand".into(), state: "alive", hp: 80.0, weapon: Some("mp5".into()), ammo: Some((12, 60)),
+            target: Some("p0".into()), alertness: Some("Alert".into()), awareness: Some(2), mode: Some("defend".into()), fire: None }
+    }
+
+    #[test]
+    fn the_log_says_a_mans_unchanging_fields_once_and_all_again_now_and_then() {
+        let mut log = RosterLog::default();
+        let men = [row("n4"), row("n5")];
+        let first = log.snapshot(1.0, 0, &men);
+        assert_eq!(first, format!("{{\"t\":1.00,\"event\":\"roster\",\"full\":true,\"me\":\"p0\",\"actors\":[{},{}]}}", men[0].to_json(), men[1].to_json()));
+        let mut moved = men.clone();
+        moved[0].pos = [50.0, 5.0, -20.0];
+        moved[1].hp = 40.0;
+        moved[1].target = None;
+        moved[1].mode = None;
+        assert_eq!(log.snapshot(2.0, 0, &moved), "{\"t\":2.00,\"event\":\"roster\",\"me\":\"p0\",\"actors\":[{\"id\":\"n4\",\"pos\":[50,5,-20]},{\"id\":\"n5\",\"pos\":[10,5,-20],\"hp\":40,\"target\":null,\"mode\":null}]}");
+        // A man who is gone is said to be; a dead man's state is a change like any other
+        let dead = Row { state: "dead", hp: 0.0, ..moved[0].clone() };
+        assert_eq!(log.snapshot(3.0, 0, &[dead]), "{\"t\":3.00,\"event\":\"roster\",\"me\":\"p0\",\"actors\":[{\"id\":\"n4\",\"state\":\"dead\",\"pos\":[50,5,-20],\"hp\":0}],\"gone\":[\"n5\"]}");
+        assert!(log.snapshot(1.0 + FULL_EVERY, 0, &moved).contains("\"full\":true"));
+        assert!(log.snapshot(2.0, 0, &moved).contains("\"full\":true"), "the clock went back: a new round");
+    }
+
     #[test]
     fn an_operatives_row_says_how_his_gun_is_set_to_fire() {
         let (mut sim, me) = sim();
@@ -332,7 +416,6 @@ mod tests {
         assert!(row.line().starts_with("n4 terrorist enemy team 2 ai=plan alive at (10, 5, -21) room 12 hp 80, stand, plan main, step 3:MoveTo, order aim, weapon mp5, target p0, alertness Alert, ammo 12/60, awareness 2"), "{}", row.line());
         let dead = Row { state: "dead", hp: 0.0, ..row };
         assert_eq!(dead.to_json(), "{\"id\":\"n4\",\"kind\":\"terrorist\",\"team\":2,\"side\":\"enemy\",\"ai\":\"plan\",\"state\":\"dead\",\"pos\":[10,5,-21],\"room\":12,\"hp\":0,\"weapon\":\"mp5\"}");
-        assert_eq!(snapshot_json(1.0, 0, &[dead.clone()]), format!("{{\"t\":1.00,\"event\":\"roster\",\"me\":\"p0\",\"actors\":[{}]}}", dead.to_json()));
         assert_eq!(array_json(&[]), "[]");
     }
 }

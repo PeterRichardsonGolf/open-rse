@@ -17,6 +17,7 @@ use rogue_reborn::config::ConfigFile;
 use rogue_reborn::cvar::{Kind as CvarKind, Value};
 use rogue_reborn::music;
 use rogue_reborn::pad::PadOut;
+use rogue_reborn::pad::pointer::{Click, Ev};
 use rogue_reborn::shell::nav::Dir;
 use rogue_reborn::shell::{Cvar, Effect, Shell};
 use rogue_reborn::testrun::{self, Step, Test};
@@ -30,8 +31,41 @@ use crate::state::Toggles;
 pub fn wanted(args: &Args) -> bool {
     args.shell
         || (args.level.is_none() && args.map.is_none() && args.mission.is_none() && !args.demo && args.connect.is_none() && !args.host
-            && args.play.is_none() && args.testrun.is_none() && args.testrun_setup.is_none() && args.testrun_replay.is_none()
+            && args.play.is_none() && !args.later_walk && args.testrun.is_none() && args.testrun_setup.is_none() && args.testrun_replay.is_none()
             && args.testrun_regress.is_none() && !args.list_levels && !args.info && args.walk.is_none())
+}
+
+/// Whether this start makes a menus file when there is none: one that opens the menu screens, not a
+/// demo, a hosted game, a picture or dump run, or a tool
+pub fn makes_menus(args: &Args) -> bool {
+    wanted(args) && !(args.demo || args.host || args.dump || args.screenshot.is_some() || args.loading_screenshot.is_some() || args.list_levels || args.info || args.testrun_check)
+}
+
+/// Before the menu screens open: the files the game reads from its program (its menus and its
+/// small tables), made when the game in `root` has none that can be used. What is to be said comes
+/// back. `cache` is where the tables go
+pub fn game_files(args: &Args, root: &std::path::Path, cache: Option<&std::path::Path>) -> Vec<String> {
+    use rogue_reborn::menus_make;
+    if !makes_menus(args) {
+        return Vec::new();
+    }
+    // both at once, each on a thread of its own
+    let (menus, tables) = std::thread::scope(|s| {
+        let tables = s.spawn(|| menus_make::ensure_tables(root, cache));
+        let menus = menus_make::start_job(root).map(|rx| rx.recv());
+        (menus, tables.join())
+    });
+    let mut said = Vec::new();
+    match menus {
+        Some(Ok(Ok(Some(made)))) => said.push(made.says()),
+        Some(Ok(Ok(None))) | None => {}
+        Some(Ok(Err(why))) => said.push(why.0),
+        Some(Err(_)) => said.push("The game's menus could not be made: the work on them stopped without saying why.".to_string()),
+    }
+    said.extend(tables.unwrap_or_else(|_| Some("The game's tables could not be made: the work on them stopped without saying why.".to_string())));
+    // what was read before the file was there is read again
+    rogue_reborn::exe_tables::reload();
+    said
 }
 
 /// The shell card a hidden test run asks for, if it asks for one
@@ -73,7 +107,12 @@ pub fn route(shell: &mut Shell, input: Input, down: bool) {
             shell.right_click();
         }
         Input::PadX => {
-            shell.plan_map_aim(None);
+            if !shell.plan_new_name() {
+                shell.plan_map_aim(None);
+            }
+        }
+        Input::Insert => {
+            shell.plan_new_name();
         }
         Input::UpArrow | Input::PadDUp | Input::PadLUp => shell.nav(Dir::Up),
         Input::DownArrow | Input::PadDDown | Input::PadLDown => shell.nav(Dir::Down),
@@ -81,12 +120,30 @@ pub fn route(shell: &mut Shell, input: Input, down: bool) {
         Input::RightArrow | Input::PadDRight | Input::PadLRight => shell.nav(Dir::Right),
         // Return is a prompt's YES whatever has the focus (its handler); elsewhere a confirm
         Input::Enter | Input::KpEnter => shell.enter(),
-        // In the campaign's name box a space is a letter of the name
-        Input::Space if shell.camp_typing() => {}
+        // In a name box a space is a letter of the name
+        Input::Space if shell.space_types() => {}
         Input::Space | Input::PadA => shell.confirm(),
         // In the plan files' window Backspace takes a letter off the name
         Input::Backspace if shell.typing() => shell.backspace(),
         Input::Escape | Input::Backspace | Input::PadB => shell.back(),
+        // The pad's Back (View) opens the help where F1 does
+        Input::F1 => {
+            shell.function_key(1);
+            shell.f1_help();
+        }
+        Input::PadView => shell.f1_help(),
+        // CUSTOM MISSION's cheat keys (keyboard only)
+        Input::F2 => shell.function_key(2),
+        Input::F3 => shell.function_key(3),
+        Input::F4 => shell.function_key(4),
+        Input::F5 => shell.function_key(5),
+        Input::F6 => shell.function_key(6),
+        Input::F7 => shell.function_key(7),
+        Input::F8 => shell.function_key(8),
+        Input::F9 => shell.function_key(9),
+        Input::F10 => shell.function_key(10),
+        Input::F11 => shell.function_key(11),
+        Input::F12 => shell.function_key(12),
         // The pad's Menu (Start) closes the quick menu as it opened it
         Input::PadMenu if shell.quick_menu_open() => shell.back(),
         Input::PadLb | Input::PadLbTap | Input::PageUp => shell.tab(-1),
@@ -94,6 +151,17 @@ pub fn route(shell: &mut Shell, input: Input, down: bool) {
         Input::WheelUp => shell.wheel(1.0),
         Input::WheelDown => shell.wheel(-1.0),
         _ => {}
+    }
+}
+
+/// The pad pointer's events, done as the mouse's are
+pub fn pointer_event(shell: &mut Shell, ev: Ev) {
+    match ev {
+        Ev::Move(at) => shell.pointer_moved(at),
+        Ev::Button(Click::Left, down) => route(shell, Input::Mouse1, down),
+        Ev::Button(Click::Right, down) => route(shell, Input::Mouse2, down),
+        Ev::Scroll(k, seconds) => shell.pointer_scroll(k, seconds),
+        Ev::Hide(_) => shell.pointer_hidden(),
     }
 }
 
@@ -116,6 +184,11 @@ pub fn cvars_of(console: &rogue_reborn::console::Console<Toggles>, toggles: &mut
                 let shown = if c.choices.len() == list.len() { c.choices } else { list };
                 Cvar::Name { value: list.iter().position(|x| *x == n).unwrap_or(0), choices: shown.iter().map(|s| s.to_string()).collect(), names: list.iter().map(|s| s.to_string()).collect() }
             }
+            // The display's sizes, once a window has asked for them
+            (CvarKind::Text { .. }, Value::Text(saved)) if c.name == "video_resolution" => match crate::render::window::resolution_row(saved) {
+                Some((sizes, value)) => Cvar::Name { value, choices: sizes.clone(), names: sizes },
+                None => continue,
+            },
             _ => continue,
         };
         out.insert(c.name.to_string(), v);
@@ -181,7 +254,15 @@ pub fn retry_plan_state(args: &Args) -> Option<String> {
     if let Some(plan) = args.from_shell.as_deref().and_then(campaign_plan_state) {
         return Some(plan);
     }
+    // The launcher's PLAN: its planning again, on the plan as the last one left it
+    if let Some(state) = args.from_shell.as_deref().filter(|s| s.starts_with(rogue_reborn::shell::LAUNCHER_PLAN)) {
+        return Some(state.to_string());
+    }
     let (mission, _) = (args.mission.as_ref()?, args.plan.as_ref()?);
+    // Open Training's course and the custom screen's picks, planned again as START planned them
+    if let Some(state) = args.from_shell.as_deref().filter(|s| s.starts_with("training:") || s.starts_with("custom_mission:")) {
+        return Some(format!("{state}:plan"));
+    }
     let difficulty = format!("{:?}", args.difficulty).to_lowercase();
     Some(format!("planning_briefing:{mission}:{difficulty}"))
 }
@@ -191,6 +272,8 @@ fn campaign_plan_state(from_shell: &str) -> Option<String> {
     let parts: Vec<&str> = from_shell.split(':').collect();
     match parts[..] {
         ["campaign", "at", pack, folder, mission] => Some(format!("campaign:plan:{pack}:{folder}:{mission}")),
+        // A LONE WOLF or TERRORIST HUNT
+        ["campaign", "one", pack, folder, file] => Some(format!("campaign:oneplan:{pack}:{folder}:{file}")),
         _ => None,
     }
 }
@@ -272,12 +355,22 @@ impl Sounds {
                 Some(path) => snd.play_path(&path, 1.0),
                 None => snd.play_as(rogue_reborn::sound::Class::Interface, name, 1.0),
             },
-            // The voice at the master volume (the original's voice volume is not known)
-            Effect::Voice(Some(name)) => {
-                if let Some(path) = rogue_reborn::langpath::find_with(&format!("sound/{name}"), |r| self.dp.find(r)) {
-                    self.voice = snd.play_music(&path, snd.master.clamp(0.0, 1.0), false);
+            Effect::TestSound(left) => {
+                if let Some((row, file)) = rogue_reborn::sound::test_sound(*left)
+                    && let Some(path) = rogue_reborn::langpath::find_with(&format!("sound/{file}"), |r| self.dp.find(r))
+                {
+                    snd.play_test(row, &path, rogue_reborn::sound::test_level(&toggles.sound_levels, row));
                 }
             }
+            // The voice at MASTER times SHELL SOUND, set as it starts
+            Effect::Voice(Some(name)) => {
+                if let Some(level) = rogue_reborn::sound::briefing_voice_level(&toggles.sound_levels)
+                    && let Some(path) = rogue_reborn::langpath::find_with(&format!("sound/{name}"), |r| self.dp.find(r))
+                {
+                    self.voice = snd.play_music(&path, snd.master.clamp(0.0, 1.0) * level, false);
+                }
+            }
+            Effect::MusicStop => self.playing = None,
             Effect::Music { track, looped } => {
                 self.playing = None;
                 // The CD tracks are on or off, with no volume of the original's: ACTION MUSIC's box and
@@ -293,6 +386,47 @@ impl Sounds {
             _ => {}
         }
     }
+}
+
+/// What a run does with the player's own files
+fn players_files(shell: &mut Shell, card: bool, hidden: bool) {
+    // A headless run and a card's run read, write and delete nothing of the player's
+    shell.hands_off = card || hidden;
+    // CUSTOM MISSION's choices of last time
+    if !shell.hands_off {
+        shell.cm_store = rogue_reborn::testrun::data_dir().map(|d| d.join("custom-mission.txt"));
+    }
+    if !card {
+        // Levels are locked as the campaign saves leave them; the launcher's option unlocks all
+        shell.locks.on = true;
+        shell.locks.options_file = rogue_reborn::launcher::options::path();
+    }
+}
+
+/// Draws the loading screen and shows it at once, with art of its own (read again after the
+/// game's files are)
+fn load_screen(mut context: glfw::PRenderContext, size: std::rc::Rc<std::cell::Cell<(i32, i32)>>) -> rogue_reborn::shell::LoadScreen {
+    let mut art: Option<(u32, ShellGl)> = None;
+    Box::new(move |shell, draws| {
+        // Nothing more to show: the art goes
+        let Some(draws) = draws else {
+            if let Some((_, mut old)) = art.take() {
+                old.release();
+            }
+            return;
+        };
+        if art.as_ref().is_none_or(|(read, _)| *read != shell.reloaded) {
+            if let Some((_, mut old)) = art.take() {
+                old.release();
+            }
+            art = Some((shell.reloaded, ShellGl::new(shell)));
+        }
+        if let Some((_, gl)) = art.as_mut() {
+            let (w, h) = size.get();
+            gl.draw(shell, draws, [w, h]);
+            context.swap_buffers();
+        }
+    })
 }
 
 /// Runs the shell until it quits or starts a game; a shell card's run, when `card` is given
@@ -317,6 +451,7 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
     if let Some(p) = rogue_reborn::shell::rewards::path() {
         shell.rewards = rogue_reborn::shell::rewards::Rewards::load(&p);
     }
+    players_files(&mut shell, card.is_some(), args.screenshot.is_some() || args.dump);
     if shell.assets.dp.roots.len() > 1 {
         let names: Vec<String> = shell.assets.dp.roots.iter().map(|r| r.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())).collect();
         println!("shell: searched, first first: {}", names.join(", "));
@@ -351,6 +486,9 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
     }
     // The startup language and settings are in: what the shell read is current
     shell.mark_files_read();
+    // The loading screen before planning goes on the display from inside the work it stands for
+    let size = std::rc::Rc::new(std::cell::Cell::new(window.get_framebuffer_size()));
+    shell.load_screen = Some(load_screen(window.render_context(), size.clone()));
     if let Some(state) = &args.shell_return {
         // The launcher's CREDITS with its return to the launcher: their end ends the program
         shell.credits_end_quits = args.exit_after && state == "credits";
@@ -389,6 +527,7 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
         last = Instant::now();
         glfw.poll_events();
         let (fw, fh) = window.get_framebuffer_size();
+        size.set((fw, fh));
         let fit = Fit::of([fw, fh]);
         for (_, ev) in glfw::flush_messages(&events) {
             match ev {
@@ -398,8 +537,8 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                         crate::render::window::toggle_fullscreen(&mut glfw, &mut window);
                     }
                 }
-                WindowEvent::Key(key, _, action, mods) => {
-                    if let Some(i) = crate::keys::key_input_mods(key, mods) {
+                WindowEvent::Key(key, _, action, _) => {
+                    if let Some(i) = crate::keys::key_input(key) {
                         // The dump key (F2) works in the menus as in a game
                         if dump_pressed(console.bindings(), i, action == Action::Press) {
                             dump_wanted = true;
@@ -409,6 +548,7 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                 }
                 WindowEvent::MouseButton(b, action, _) => route(&mut shell, crate::keys::button_input(b), action == Action::Press),
                 WindowEvent::CursorPos(x, y) => {
+                    pad.mouse_moved();
                     let (ww, wh) = window.get_size();
                     shell.pointer_moved(fit.grid_point([x, y], [ww, wh], [fw, fh]));
                 }
@@ -417,7 +557,16 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                 _ => {}
             }
         }
-        for o in pad.poll(false) {
+        pad.set_menu(shell.pointer_menu());
+        let outs = pad.poll(false);
+        for ev in pad.take_pointer() {
+            pointer_event(&mut shell, ev);
+        }
+        for o in outs {
+            // The right stick's look scrolls a page's text in the menus
+            if let PadOut::Look(_, dy) = o {
+                shell.stick_scroll(dy);
+            }
             if let PadOut::Key(i, down) = o {
                 // Whatever pad button marks in a game marks in the menus too
                 if dump_pressed(console.bindings(), i, down) {
@@ -473,11 +622,7 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                     let mut out = Vec::new();
                     console.run(&mut toggles, line, &mut out);
                     out.iter().for_each(|l| println!("{l}"));
-                    // The music follows its switch at once
-                    if (line.starts_with("menu_music ") || line.starts_with("music ")) && !(toggles.music && toggles.menu_music) {
-                        sounds.playing = None;
-                    }
-                    // And its volume
+                    // The music's volume
                     if line.starts_with("menu_music_volume ") {
                         sounds.set_music_volume(&toggles);
                     }
@@ -493,7 +638,15 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                     println!("shell: quit");
                     quit = true;
                 }
-                other => sounds.effect(other, &toggles),
+                other => {
+                    sounds.effect(other, &toggles);
+                    // A track that did not start is not one the player hears: the main menu asks again
+                    if let Effect::Music { track, .. } = other
+                        && sounds.playing.is_none()
+                    {
+                        shell.cd_refused(*track);
+                    }
+                }
             }
         }
         shell.follow_game_files();
@@ -544,6 +697,16 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
         }
         window.swap_buffers();
     }
+    // The window closed on the launcher's planning
+    if start.is_none() {
+        shell.keep_launcher_plan();
+    }
+    // The window closed on CUSTOM MISSION: its choices are kept
+    if !hidden && shell.screen == "custom_mission" {
+        shell.keep_custom_choices();
+    }
+    // The loading screen holds the window's context: it goes before the window does
+    shell.load_screen = None;
     // A hidden run leaves the player's settings alone, as a game's does
     if !hidden && config.unsaved(&console, &mut toggles) {
         let mut out = Vec::new();
@@ -577,7 +740,7 @@ fn hand_off(glfw: &mut glfw::Glfw, window: &mut glfw::PWindow, gl: &mut ShellGl,
     use rogue_reborn::loading;
     let (fw, fh) = window.get_framebuffer_size();
     let (mission, difficulty) = loading::mission_in(words);
-    crate::loading_gl::draw(gl, crate::shell_gl::ArtSource::of(shell), mission.as_deref(), difficulty, [fw, fh]);
+    crate::loading_gl::draw(gl, crate::shell_gl::ArtSource::of(shell), mission.as_deref(), difficulty, shell.return_state().starts_with("training:"), [fw, fh]);
     window.swap_buffers();
     glfw.poll_events();
     let marker = loading::handoff_file(std::process::id());
@@ -617,7 +780,7 @@ pub fn game_pack(from_shell: Option<&str>) -> Option<String> {
     // `campaign:at:PACK:FOLDER[:MISSION]`: a campaign mission, or a practice of one
     let mut parts = from_shell?.split(':');
     match (parts.next(), parts.next(), parts.next()) {
-        (Some(rogue_reborn::shell::campaign_ui::SCREEN), Some("at"), Some(pack)) if !pack.is_empty() => Some(pack.to_string()),
+        (Some(rogue_reborn::shell::campaign_ui::SCREEN), Some("at" | "one"), Some(pack)) if !pack.is_empty() => Some(pack.to_string()),
         _ => None,
     }
 }
@@ -669,6 +832,93 @@ mod tests {
                 matches!(*out, PadOut::Key(input, down) if dump_pressed(console.bindings(), input, down))
             });
             assert_eq!(dump, expected);
+        }
+    }
+
+    // A headless run and a card's run keep off the player's own files
+    #[test]
+    fn a_headless_run_and_a_cards_run_keep_off_the_players_files() {
+        use rogue_reborn::shell::layout::Menus;
+        let dp = rogue_reborn::datapath::DataPath::plain(&std::env::temp_dir().join("rr-shell-run-no-data"));
+        for (card, hidden) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut shell = Shell::new(Menus::parse("[screens.main_menu]\n").unwrap(), dp.clone());
+            players_files(&mut shell, card, hidden);
+            assert_eq!(shell.hands_off, card || hidden, "card {card}, hidden {hidden}");
+            assert_eq!(shell.cm_store.is_some(), !card && !hidden && rogue_reborn::testrun::data_dir().is_some(), "card {card}, hidden {hidden}");
+        }
+    }
+
+    // The pad's pointer does in the menus what the mouse does: RT presses, drags and lets go as the left button, LT is
+    // the right button
+    #[test]
+    fn the_pointers_buttons_are_the_mouses() {
+        use rogue_reborn::pad::pointer::{Click, Ev};
+        use rogue_reborn::shell::layout::Menus;
+        let toml = "[screens.main_menu]\nflow = { 0 = \"goto custom_mission\" }\n[[screens.main_menu.widgets]]\nkind = \"button\"\nid = 0\nx = 100\ny = 100\nw = 40\nh = 20\n[screens.custom_mission]\n";
+        let dp = rogue_reborn::datapath::DataPath::plain(&std::env::temp_dir().join("rr-shell-run-no-data"));
+        let shell = || {
+            let mut s = Shell::new(Menus::parse(toml).unwrap(), dp.clone());
+            s.message = None;
+            s.goto("main_menu");
+            s
+        };
+        let mut s = shell();
+        for ev in [Ev::Move([110.0, 110.0]), Ev::Button(Click::Left, true)] {
+            pointer_event(&mut s, ev);
+        }
+        assert_eq!(s.screen, "main_menu", "a press alone does nothing");
+        pointer_event(&mut s, Ev::Button(Click::Left, false));
+        assert_eq!(s.screen, "custom_mission");
+        // Dragged off the button before it is let go: no click, as with the mouse
+        let mut s = shell();
+        for ev in [Ev::Move([110.0, 110.0]), Ev::Button(Click::Left, true), Ev::Move([300.0, 300.0]), Ev::Button(Click::Left, false)] {
+            pointer_event(&mut s, ev);
+        }
+        assert_eq!(s.screen, "main_menu");
+        // LT goes to the page as the right button, never as a click of the left
+        let mut s = shell();
+        for ev in [Ev::Move([110.0, 110.0]), Ev::Button(Click::Right, true), Ev::Button(Click::Right, false)] {
+            pointer_event(&mut s, ev);
+        }
+        assert_eq!(s.screen, "main_menu");
+        pointer_event(&mut s, Ev::Hide([110.0, 110.0]));
+        assert!(s.steered);
+    }
+
+    // The pad's Back (View) does what F1 does: the planning page's help
+    #[test]
+    fn the_pads_back_button_opens_the_help_as_f1_does() {
+        use rogue_reborn::shell::layout::Menus;
+        let toml = "[screens.planning_briefing]\n[screens.help_window]\n[[screens.help_window.widgets]]\nkind = \"text_button\"\nid = 0\nx = 1\ny = 1\nw = 1\nh = 1\n";
+        let dp = rogue_reborn::datapath::DataPath::plain(&std::env::temp_dir().join("rr-shell-run-no-data"));
+        for input in [Input::F1, Input::PadView] {
+            let mut shell = Shell::new(Menus::parse(toml).unwrap(), dp.clone());
+            // (the note that these menus have no main menu)
+            shell.message = None;
+            shell.goto("planning_briefing");
+            route(&mut shell, input, true);
+            assert!(shell.prompt.is_some(), "{input:?}");
+            route(&mut shell, Input::PadB, true);
+            assert!(shell.prompt.is_none(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn the_function_keys_reach_the_custom_mission_pages_cheat_keys() {
+        use rogue_reborn::shell::layout::Menus;
+        let toml = "[screens.custom_mission]\n[screens.mission_rewards]\n";
+        let dir = std::env::temp_dir().join("rr-shell-run-no-data");
+        let mut shell = Shell::new(Menus::parse(toml).unwrap(), rogue_reborn::datapath::DataPath::plain(&dir));
+        shell.camp_dir = Some(dir.clone());
+        shell.message = None;
+        shell.goto("custom_mission");
+        for (mark, open) in [(Input::F1, Input::F11), (Input::F3, Input::F11), (Input::F5, Input::F11), (Input::F7, Input::F11)] {
+            route(&mut shell, mark, true);
+            route(&mut shell, open, true);
+            assert_eq!(shell.screen, "mission_rewards", "{mark:?}");
+            route(&mut shell, Input::PadB, true);
+            assert_eq!(shell.screen, "custom_mission");
+            route(&mut shell, Input::F9, true);
         }
     }
 
@@ -767,6 +1017,33 @@ mod tests {
         a.mission = Some("CL02".to_string());
         assert_eq!(retry_plan_state(&a).as_deref(), Some("campaign:plan:Rainbow Six:camp0001:CL02.mis"));
         assert_eq!(campaign_plan_state("campaign:at:Rainbow Six:camp0001"), None);
+    }
+
+    #[test]
+    fn retry_plan_after_a_one_shot_is_its_planning_again() {
+        let mut a = Args::default();
+        a.from_shell = Some("campaign:one:Rainbow Six:camp0001:rm01.lwf".to_string());
+        assert_eq!(retry_plan_state(&a).as_deref(), Some("campaign:oneplan:Rainbow Six:camp0001:rm01.lwf"));
+        assert_eq!(game_pack(a.from_shell.as_deref()).as_deref(), Some("Rainbow Six"));
+    }
+
+    #[test]
+    fn retry_plan_keeps_the_training_course_and_the_custom_picks() {
+        let mut a = Args::default();
+        a.mission = Some("m00_ot_office".to_string());
+        a.plan = Some("d/mileston.pln".into());
+        a.from_shell = Some("training:0:2".to_string());
+        assert_eq!(retry_plan_state(&a).as_deref(), Some("training:0:2:plan"));
+        a.from_shell = Some("custom_mission:4:7:2:25".to_string());
+        assert_eq!(retry_plan_state(&a).as_deref(), Some("custom_mission:4:7:2:25:plan"));
+    }
+
+    #[test]
+    fn retry_plan_from_the_launchers_planning_goes_back_to_it() {
+        let mut a = Args::default();
+        a.from_shell = Some("launcher_plan:CL01_HRC:hard:-:0:d/squad.pln".to_string());
+        a.mission = Some("CL01_HRC".to_string());
+        assert_eq!(retry_plan_state(&a), a.from_shell);
     }
 
     #[test]
@@ -928,10 +1205,34 @@ fn shell_dump_text(shell: &Shell, settings: &[String]) -> String {
 }
 
 fn write_shell_dump(shell: &Shell, settings: &[String], rgb: &[u8], width: u32, height: u32) -> anyhow::Result<String> {
-    std::fs::create_dir_all("debug")?;
-    let stem = format!("debug/dump-{}", crate::debug::stamp());
+    std::fs::create_dir_all(rogue_reborn::portable::debug_dir())?;
+    let stem = format!("{}/dump-{}", rogue_reborn::portable::debug_dir(), crate::debug::stamp());
     rogue_reborn::png::write_png(Path::new(&format!("{stem}.png")), width, height, rgb)?;
     let t = shell_dump_text(shell, settings);
     std::fs::write(format!("{stem}.txt"), t)?;
     Ok(stem)
+}
+
+#[cfg(test)]
+mod menus_tests {
+    #[test]
+    fn a_start_that_opens_the_menus_makes_the_tables_too() {
+        let parse = |words: &[&str]| crate::args::parse(words.iter().map(|w| w.to_string()));
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("R6BO.exe"), b"no program").unwrap();
+        let said = super::game_files(&parse(&[]), root.path(), Some(cache.path()));
+        assert!(said.iter().any(|s| s.starts_with("The tables of R6BO.exe")), "{said:?}");
+        assert!(super::game_files(&parse(&["--mission", "M"]), root.path(), Some(cache.path())).is_empty());
+    }
+
+    #[test]
+    fn only_a_start_that_opens_the_menus_makes_them() {
+        let parse = |words: &[&str]| crate::args::parse(words.iter().map(|w| w.to_string()));
+        assert!(super::makes_menus(&parse(&[])));
+        assert!(super::makes_menus(&parse(&["--shell"])));
+        for words in [&["--demo"][..], &["--host"], &["--screenshot", "a.png"], &["--dump"], &["--list-levels"], &["--mission", "M"], &["--demo", "--shell"], &["--shell", "--screenshot", "a.png"]] {
+            assert!(!super::makes_menus(&parse(words)), "{words:?}");
+        }
+    }
 }

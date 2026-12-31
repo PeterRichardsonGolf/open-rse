@@ -14,12 +14,24 @@ pub struct Before {
     pub pitch: u16,
     pub stick: u8,
     pub assist: u8,
+    pub auto: u8,
 }
 
 /// The buttons as bits
 pub fn buttons_of(i: &Input) -> u16 {
     [i.forward, i.back, i.left, i.right, i.run, i.fire, i.use_key, i.reload, i.gun, i.grenade, i.toggle_culling, i.crouch, i.peek_left, i.peek_right, i.firemode]
         .iter().enumerate().fold(0, |acc, (n, &b)| acc | (b as u16) << n)
+        // Bit 15: a byte of the hand on a door follows
+        | u16::from(i.door != 0) << 15
+}
+
+/// The item key and the one that sets off what was put down, in the byte of the scope's presses
+const ITEM_PRESS: u8 = 32;
+const DETONATE_PRESS: u8 = 64;
+
+/// The byte of the presses few ticks have: the scope's, and the items' two keys
+fn presses_of(i: &Input) -> u8 {
+    i.zoom | if i.item { ITEM_PRESS } else { 0 } | if i.detonate { DETONATE_PRESS } else { 0 }
 }
 
 /// How far to turn from one angle to another by the short way round: -32768 to 32767
@@ -98,7 +110,8 @@ impl Writer {
             | (i.observer.is_some() as u8) << 3
             | ((i.stick != before.stick) as u8) << 4
             | ((i.assist != before.assist) as u8) << 5
-            | ((i.zoom != 0) as u8) << 6;
+            | ((presses_of(i) != 0) as u8) << 6
+            | ((i.auto != before.auto) as u8) << 7;
         self.u8(control);
         if control & 1 != 0 {
             self.u16(buttons);
@@ -116,12 +129,19 @@ impl Writer {
             self.u8(i.assist);
         }
         if control & 64 != 0 {
-            self.u8(i.zoom);
+            self.u8(presses_of(i));
+        }
+        if control & 128 != 0 {
+            self.u8(i.auto);
+        }
+        // (bit 15 of the buttons is in no file made before the byte was)
+        if buttons & 1 << 15 != 0 {
+            self.u8(i.door as u8);
         }
         if let Some(o) = i.observer {
             o.iter().for_each(|&c| self.f32(c));
         }
-        *before = Before { buttons, yaw: i.yaw, pitch: i.pitch, stick: i.stick, assist: i.assist };
+        *before = Before { buttons, yaw: i.yaw, pitch: i.pitch, stick: i.stick, assist: i.assist, auto: i.auto };
     }
 }
 
@@ -202,19 +222,21 @@ impl<'a> Reader<'a> {
     }
     pub fn input(&mut self, before: &mut Before) -> Result<Input> {
         let control = self.u8()?;
-        ensure!(control & 0x80 == 0, "an input in the recording makes no sense");
         let buttons = if control & 1 != 0 { self.u16()? } else { before.buttons };
         let yaw = if control & 2 != 0 { before.yaw.wrapping_add(unzigzag(self.varint()?) as u16) } else { before.yaw };
         let pitch = if control & 4 != 0 { before.pitch.wrapping_add(unzigzag(self.varint()?) as u16) } else { before.pitch };
         let stick = if control & 16 != 0 { self.u8()? } else { before.stick };
         let assist = if control & 32 != 0 { self.u8()? } else { before.assist };
-        let zoom = if control & 64 != 0 { self.u8()? } else { 0 };
+        let presses = if control & 64 != 0 { self.u8()? } else { 0 };
+        let zoom = presses & !(ITEM_PRESS | DETONATE_PRESS);
         ensure!(zoom & !crate::sim::ZOOM_ALL == 0, "an input in the recording makes no sense");
+        let auto = if control & 128 != 0 { self.u8()? } else { before.auto };
+        let door = if buttons & 1 << 15 != 0 { self.u8()? as i8 } else { 0 };
         let observer = if control & 8 != 0 { Some([self.f32()?, self.f32()?, self.f32()?]) } else { None };
-        *before = Before { buttons, yaw, pitch, stick, assist };
+        *before = Before { buttons, yaw, pitch, stick, assist, auto };
         let on = |n: usize| buttons >> n & 1 != 0;
         Ok(Input {
-            yaw, pitch, stick, assist, zoom,
+            yaw, pitch, stick, assist, auto, zoom, door, item: presses & ITEM_PRESS != 0, detonate: presses & DETONATE_PRESS != 0,
             forward: on(0), back: on(1), left: on(2), right: on(3), run: on(4), fire: on(5),
             use_key: on(6), reload: on(7), gun: on(8), grenade: on(9), toggle_culling: on(10), crouch: on(11),
             peek_left: on(12), peek_right: on(13), firemode: on(14),
@@ -241,8 +263,41 @@ mod tests {
         let (mut w, mut before) = (Writer::new(), Before::default());
         w.input(&Input { forward: true, ..Input::default() }, &mut before);
         assert_eq!(w.0, [1, 1, 0]);
-        // Bits no version has used are refused
-        assert!(Reader::new(&[0x80]).input(&mut Before::default()).is_err());
+    }
+
+    #[test]
+    fn the_item_keys_are_kept_beside_the_scopes_presses() {
+        let of = |item, detonate, zoom| Input { fire: true, item, detonate, zoom, ..Input::default() };
+        let inputs = [of(false, false, 0), of(true, false, 0), of(false, true, 0), of(true, true, crate::sim::ZOOM_ALL), of(false, false, 1), of(false, false, 0)];
+        let (mut w, mut before) = (Writer::new(), Before::default());
+        inputs.iter().for_each(|i| w.input(i, &mut before));
+        let (mut r, mut before) = (Reader::new(&w.0), Before::default());
+        for i in &inputs {
+            assert_eq!(r.input(&mut before).unwrap(), *i);
+        }
+    }
+
+    #[test]
+    fn the_hand_on_a_door_is_kept_and_costs_nothing_when_there_is_none() {
+        let inputs: Vec<Input> = [0i8, 10, -10, -10, 0, 100, -100, 0].iter().map(|&door| Input { forward: true, door, ..Input::default() }).collect();
+        let (mut w, mut before) = (Writer::new(), Before::default());
+        inputs.iter().for_each(|i| w.input(i, &mut before));
+        let (mut r, mut before) = (Reader::new(&w.0), Before::default());
+        for i in &inputs {
+            assert_eq!(r.input(&mut before).unwrap(), *i);
+        }
+        assert_eq!(r.left(), 0);
+    }
+
+    #[test]
+    fn the_auto_targeting_cone_is_kept_when_it_changes_and_costs_nothing_otherwise() {
+        let inputs: Vec<Input> = [0u8, 180, 180, 60, 0, 0].iter().map(|&auto| Input { fire: true, auto, ..Input::default() }).collect();
+        let (mut w, mut before) = (Writer::new(), Before::default());
+        inputs.iter().for_each(|i| w.input(i, &mut before));
+        let (mut r, mut before) = (Reader::new(&w.0), Before::default());
+        for i in &inputs {
+            assert_eq!(r.input(&mut before).unwrap(), *i);
+        }
     }
 
     #[test]

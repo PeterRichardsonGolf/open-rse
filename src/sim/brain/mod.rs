@@ -5,11 +5,13 @@
 //! Every random choice a rule makes comes from `hash01`, never from the game's own dice, so a
 //! run plays the same from the same seed and the game's draws are left as they were.
 
+pub mod balance;
 pub mod cover;
 pub mod dominate;
 pub mod entry;
 pub mod fire;
 pub mod perceive;
+pub mod pinned;
 pub mod react;
 pub mod reload;
 pub mod skill;

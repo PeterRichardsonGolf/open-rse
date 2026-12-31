@@ -56,6 +56,11 @@ impl GrenadeDef {
         GrenadeDef { name: "Flashbang".to_string(), model: "flashbang.sob".to_string(), class: Class::Flashbang, explosion: "Flashbang".to_string(), encumbrance: 5 }
     }
 
+    /// The round a grenade launcher fires, as its file has it, which goes off as a frag does with its own explosion
+    pub fn round(launch: &crate::weapon::Launch) -> GrenadeDef {
+        GrenadeDef { name: launch.explosion.clone(), model: launch.model.clone(), class: Class::Frag, explosion: launch.explosion.clone(), encumbrance: 0 }
+    }
+
     /// What a snapshot carries of a grenade in the air: 0 frag, 1 flashbang, 2 smoke
     pub fn wire_kind(def: Option<&GrenadeDef>) -> u8 {
         match def {
@@ -186,6 +191,38 @@ pub fn read_armor(dir: &Path, equipment: &[(String, u32)]) -> Option<crate::gfcm
     })
 }
 
+/// What the body armor among a kit's equipment weighs: 0 without one
+pub fn armor_weight(dir: &Path, equipment: &[(String, u32)]) -> u32 {
+    equipment.iter().find_map(|(file, _)| {
+        let path = crate::gamedata::resolve(&dir.join(file))?;
+        let text = String::from_utf8_lossy(&crate::gamedata::read(path).ok()?).into_owned();
+        parse_armor(&text)?;
+        values(&text).get(3)?.parse().ok()
+    }).unwrap_or(0)
+}
+
+/// What a character's kit weighs on it besides its guns: the armor, the items (a charge or a dropped device by
+/// its count) and the grenades it never throws, then what one frag grenade and one flashbang weigh
+pub fn kit_weights(dir: &Path, equipment: &[(String, u32)]) -> [u32; 3] {
+    let weight = |d: &[(Rc<ItemDef>, u32)]| d.iter().map(|(def, n)| match def.kind {
+        ItemKind::Charge(_) | ItemKind::Drop => def.encumbrance * n,
+        _ => def.encumbrance,
+    }).sum::<u32>();
+    let mut out = [armor_weight(dir, equipment) + weight(&read_items(dir, equipment)), 0, 0];
+    for line in equipment {
+        for (def, n) in read_grenades(dir, std::slice::from_ref(line)) {
+            if line.0.eq_ignore_ascii_case("ex_frag.eq") {
+                out[1] = def.encumbrance;
+            } else if line.0.eq_ignore_ascii_case("ex_flash.eq") {
+                out[2] = def.encumbrance;
+            } else {
+                out[0] += def.encumbrance * n;
+            }
+        }
+    }
+    out
+}
+
 /// The grenade a file describes, or none if its type is not `Grenade`
 pub fn parse(text: &str) -> Option<GrenadeDef> {
     let v = values(text);
@@ -200,6 +237,32 @@ pub fn parse(text: &str) -> Option<GrenadeDef> {
         explosion: v.get(9)?.clone(),
         encumbrance: v.get(3)?.parse().ok()?,
     })
+}
+
+/// What a "DropItem" is, by its simulation name: a device put down on the floor for good
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropKind {
+    /// "RemoteHeartbeatSensor": senses on its own for the side of the man who put it down
+    Sensor,
+    /// "RemoteHeartbeatSensorJammer": hides that side's own men from the other side's sensors
+    Jammer,
+    /// "RemoteFakeHeartbeatPuck": a heartbeat with nobody there
+    Decoy,
+}
+
+impl ItemDef {
+    /// Which device a "DropItem" puts down; none for any other item and for a name the game does not know
+    pub fn drop_kind(&self) -> Option<DropKind> {
+        if self.kind != ItemKind::Drop {
+            return None;
+        }
+        match self.name.to_ascii_lowercase().as_str() {
+            "remoteheartbeatsensor" => Some(DropKind::Sensor),
+            "remoteheartbeatsensorjammer" => Some(DropKind::Jammer),
+            "remotefakeheartbeatpuck" => Some(DropKind::Decoy),
+            _ => None,
+        }
+    }
 }
 
 /// What a non-grenade item is, by the file's type and its simulation name
@@ -585,5 +648,19 @@ mod tests {
         }
         assert_eq!(GrenadeDef::wire_kind(None), 0);
         assert_eq!(GrenadeDef::from_wire_kind(200).name, "FragGrenade");
+    }
+
+    #[test]
+    fn an_armor_file_and_a_grenade_give_their_weight_to_what_a_character_carries() {
+        let dir = std::env::temp_dir().join(format!("rr-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.eq"), "RSS_NONE\n\"\"\nBodyArmor\n180\n\"standard armor\"\n\"standard armor\"\n\"light armor\"\n\"light armor\"\n").unwrap();
+        std::fs::write(dir.join("f.eq"), "K\n\"FragGrenade\"\nGrenade\n5\n\"a.rsb\"\n\"b.rsb\"\n\"c.rsb\"\n\"grenade\"\n\"g.sob\"\n\"Grenade\"\n").unwrap();
+        let worn = [("a.eq".to_string(), 1), ("f.eq".to_string(), 3), ("none.eq".to_string(), 1)];
+        assert_eq!(armor_weight(&dir, &worn), 180);
+        assert_eq!(kit_weights(&dir, &worn), [180 + 3 * 5, 0, 0]);
+        std::fs::rename(dir.join("f.eq"), dir.join("ex_frag.eq")).unwrap();
+        assert_eq!(kit_weights(&dir, &[("a.eq".to_string(), 1), ("ex_frag.eq".to_string(), 3)]), [180, 5, 0]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

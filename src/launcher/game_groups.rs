@@ -1,5 +1,6 @@
 //! OPTIONS' groups after the launcher's own: the game's options window pages (GAME, SOUND, GRAPHICS, ADVANCED,
-//! MP GAME, MP SERVER, JOYSTICK), their rows built by `settings::game_rows`.
+//! MP GAME, MP SERVER, JOYSTICK), their rows built by `settings::game_rows`; then the added settings' groups
+//! (`settings::extra_rows`).
 //!
 //! The rows come from the install's menus (data/menus.toml's options window) and rr's settings, which rr prints
 //! (`rr --cvar-table`). rr is asked on its own thread the first time a game group shows (the other groups never wait),
@@ -15,6 +16,8 @@ use super::super::settings::{self, Row};
 
 /// The foot's words when the install has no menus file to read the game's pages from
 pub const NO_MENUS: &str = "The game's options pages are read from data/menus.toml, which this install does not have yet.";
+/// And when it has one that cannot be read
+const UNREAD_MENUS: &str = "The game's options pages are read from data/menus.toml, which could not be read.";
 /// The group that stands for the pages then
 const NO_MENUS_GROUP: &str = "GAME";
 /// The foot's words while rr is asked
@@ -80,7 +83,9 @@ impl super::Launcher {
     pub(super) fn game_menus_load(&mut self) {
         if self.game_menus.is_none() && !self.game_menus_tried {
             self.game_menus_tried = true;
-            self.game_menus = crate::shell::layout::Menus::read(&crate::shell::layout::Menus::file_for(&self.root)).ok();
+            let file = crate::shell::layout::Menus::file_for(&self.root);
+            self.game_menus = crate::shell::layout::Menus::read(&file).ok();
+            self.game_menus_unread = self.game_menus.is_none() && file.exists();
         }
     }
 
@@ -128,17 +133,23 @@ impl super::Launcher {
         }
     }
 
-    /// The game's groups with their rows, at the values rr's config holds now (read once for all of them). Without
+    /// The game's groups and the added settings' with their rows, at the values rr's config holds now (read once for all of them). Without
     /// the menus file, one group stands for the pages (the foot says why)
     pub(super) fn game_groups(&self) -> Vec<(String, Vec<Row>)> {
-        let Some(menus) = self.game_menus.as_ref() else {
-            return if self.game_menus_tried { vec![(NO_MENUS_GROUP.to_string(), Vec::new())] } else { Vec::new() };
-        };
+        if self.game_menus.is_none() && !self.game_menus_tried {
+            return Vec::new();
+        }
         let empty = crate::cvar::Table::default();
         let table = self.cvar_table.as_ref().unwrap_or(&empty);
         let text = self.config.as_ref().ok().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let strings = &self.strings;
-        settings::game_rows(menus, table, &|k| super::table_word(strings, k), &|name| crate::config::value_in(&text, name))
+        let saved = |name: &str| crate::config::value_in(&text, name);
+        let mut groups = match self.game_menus.as_ref() {
+            Some(menus) => settings::game_rows(menus, table, &|k| super::table_word(strings, k), &saved),
+            None => vec![(NO_MENUS_GROUP.to_string(), Vec::new())],
+        };
+        groups.extend(settings::extra_rows(table, &self.options, &saved));
+        groups
     }
 
     /// Every group's word: the launcher's own, then the game's pages
@@ -149,8 +160,10 @@ impl super::Launcher {
     /// What the foot says on a game group: the menus file missing, rr being asked, or why rr's settings could not be
     /// read
     pub(super) fn game_note(&self) -> Option<String> {
-        if self.game_menus.is_none() && self.game_menus_tried {
-            return Some(NO_MENUS.to_string());
+        // The added settings' groups need no menus file
+        let extras = matches!(self.screen, super::super::flow::Screen::Options(g) if g > settings::GROUPS.len());
+        if self.game_menus.is_none() && self.game_menus_tried && !extras {
+            return Some(if self.game_menus_unread { UNREAD_MENUS } else { NO_MENUS }.to_string());
         }
         if self.cvar_job.is_some() {
             return Some(READING.to_string());
@@ -168,6 +181,68 @@ mod tests {
     use crate::launcher::settings::{self, Value};
     use eframe::egui;
     use std::path::Path;
+
+    /// VIEW, GAMEPLAY EXTRAS, EFFECTS EXTRAS and MORE EXTRAS
+    const EXTRAS: usize = 4;
+
+    #[test]
+    fn the_extras_follow_the_games_pages_and_a_setting_in_two_groups_keeps_one_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        l.open_options(settings::DISPLAY);
+        step(&mut l, &ctx, vec![]);
+        let names = l.group_names();
+        assert_eq!(names[names.len() - EXTRAS..], ["VIEW", "GAMEPLAY EXTRAS", "EFFECTS EXTRAS", "MORE EXTRAS"]);
+        let view = names.len() - EXTRAS;
+        let fov = |l: &Launcher, group: usize| l.setting_rows(group).into_iter().find(|r| r.key == "fov").expect("a fov row");
+        // DISPLAY steps the field of view; VIEW shows the same number
+        pad(&mut l, &ctx, Action::Move(Dir::Right));
+        let at = l.setting_rows(settings::DISPLAY).iter().position(|r| r.key == "fov").unwrap();
+        l.opage.row = at;
+        for a in [Action::Confirm, Action::Move(Dir::Right), Action::Back] {
+            pad(&mut l, &ctx, a);
+        }
+        assert_eq!(cfg(dir.path(), "fov").as_deref(), Some("91"));
+        assert_eq!(fov(&l, view).value(), Value::Num(91.0));
+        assert!(fov(&l, view).changed());
+        // Y in VIEW sets it back for both
+        l.open_options(view);
+        step(&mut l, &ctx, vec![]);
+        l.opage.zone = Zone::Rows;
+        l.opage.row = 0;
+        pad(&mut l, &ctx, Action::Y);
+        assert_eq!(cfg(dir.path(), "fov").as_deref(), Some("90"));
+        assert!(!fov(&l, settings::DISPLAY).changed());
+    }
+
+    #[test]
+    fn the_group_list_keeps_every_group_in_reach_on_small_screens() {
+        for size in [egui::vec2(1280.0, 720.0), egui::vec2(1280.0, 800.0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = egui::Context::default();
+            let mut l = launcher(dir.path());
+            // The game's seven pages
+            let pages: Vec<String> = ["game", "sound", "graphics", "advanced", "mp_game", "mp_server", "joystick"].iter().enumerate().map(|(k, n)| format!("{{ number = {k}, name = \"{n}\", title_key = \"{n}\", tab = {} }}", 83 + k)).collect();
+            l.game_menus = Some(crate::shell::layout::Menus::parse(&format!("[screens.options]\npages = [{}]\nwidgets = []\n", pages.join(", "))).unwrap());
+            let frame = |l: &mut Launcher, pad: Vec<Action>| {
+                let input = egui::RawInput { focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| l.frame(ui, Some(pad.clone())));
+            };
+            l.open_options(0);
+            frame(&mut l, vec![]);
+            let groups = l.group_names().len();
+            assert_eq!(groups, settings::GROUPS.len() + 7 + EXTRAS);
+            let foot = size.y * (1.0 - 56.0 / 1080.0);
+            for (g, to) in (1..groups).map(|g| (g, Action::RB)).chain((0..groups - 1).rev().map(|g| (g, Action::LB))) {
+                frame(&mut l, vec![to]);
+                frame(&mut l, vec![]);
+                assert_eq!(l.screen, Screen::Options(g));
+                let r = l.opage.group_rects[g];
+                assert!(r.is_positive() && r.bottom() <= foot, "{size:?} group {g} at {r:?}");
+            }
+        }
+    }
 
     fn launcher(dir: &Path) -> Launcher {
         let mut l = Launcher::new_in(dir.join("no-such-rr"), None, dir, Some(dir.join("scratch")));
@@ -196,7 +271,7 @@ mod tests {
         let mut l = launcher(dir.path());
         l.open_options(settings::LIBRARY);
         step(&mut l, &ctx, vec![]);
-        assert_eq!(l.group_names().len(), settings::GROUPS.len() + 5, "LIBRARY, then GAME, SOUND, GRAPHICS, ADVANCED, MP SERVER");
+        assert_eq!(l.group_names().len(), settings::GROUPS.len() + 5 + EXTRAS, "LIBRARY, then GAME, SOUND, GRAPHICS, ADVANCED, MP SERVER and the extras");
         // RB from LIBRARY goes on to GAME
         pad(&mut l, &ctx, Action::RB);
         assert_eq!(l.screen, Screen::Options(settings::GROUPS.len()));
@@ -217,6 +292,35 @@ mod tests {
         pad(&mut l, &ctx, Action::Move(Dir::Right));
         let v: f32 = cfg(dir.path(), "sensitivity").and_then(|w| w.parse().ok()).expect("a number");
         assert!((v - crate::shell::slider_value("sensitivity", 11, 0.0, 10.0, 0.1)).abs() < 1e-6, "{v}");
+    }
+
+    #[test]
+    fn a_choice_of_many_words_is_one_box_with_arrows_inside_its_row() {
+        use crate::cvar::{TableEntry, TableKind, TableOrigin};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        let sizes: Vec<String> = (0..24).map(|k| format!("{}x{}", 640 + 160 * k, 480 + 90 * k)).collect();
+        let kind = TableKind::Int { count: 24, default: 0, choices: sizes.clone() };
+        let t = l.cvar_table.as_mut().unwrap();
+        *t.entries.iter_mut().find(|e| e.name == "detail_level").unwrap() = TableEntry { name: "detail_level".into(), description: String::new(), archived: true, origin: TableOrigin::Original, kind };
+        let group = settings::GROUPS.len() + 2;
+        l.open_options(group);
+        step(&mut l, &ctx, vec![]);
+        let k = l.setting_rows(group).iter().position(|r| r.key == "detail_level").unwrap();
+        let (row, parts) = (l.opage.row_rects[k], l.opage.controls[k].clone());
+        assert_eq!(parts.len(), 2, "an arrow at each side of the word");
+        assert!(parts.iter().all(|(r, _)| row.contains_rect(*r)), "{parts:?} in {row:?}");
+        assert_eq!(parts[1].1, Value::Word(sizes[1].clone()));
+        // A takes it, Right and Left step it, B lets go
+        l.opage.zone = Zone::Rows;
+        l.opage.row = k;
+        for a in [Action::Confirm, Action::Move(Dir::Right), Action::Move(Dir::Right), Action::Move(Dir::Left)] {
+            pad(&mut l, &ctx, a);
+        }
+        assert_eq!((cfg(dir.path(), "detail_level").as_deref(), l.opage.zone, l.opage.adjusting), (Some(sizes[1].as_str()), Zone::Rows, true));
+        pad(&mut l, &ctx, Action::Back);
+        assert_eq!((l.screen, l.opage.adjusting), (Screen::Options(group), false));
     }
 
     #[test]
@@ -326,7 +430,7 @@ mod tests {
         l.game_menus = None;
         l.open_options(settings::GROUPS.len());
         step(&mut l, &ctx, vec![]);
-        assert_eq!(l.group_names().len(), settings::GROUPS.len() + 1, "one game group stands for the missing pages");
+        assert_eq!(l.group_names().len(), settings::GROUPS.len() + 1 + EXTRAS, "one game group stands for the missing pages");
         assert_eq!(l.game_note().as_deref(), Some(super::NO_MENUS));
     }
 
@@ -403,5 +507,15 @@ mod tests {
             pad(&mut l, &ctx, Action::Scroll(-1.0));
         }
         assert_eq!(l.opage.first, 0);
+    }
+
+    #[test]
+    fn a_menus_file_that_cannot_be_read_is_said_as_that() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/menus.toml"), "[screens.a\n").unwrap();
+        let mut l = Launcher::new_in(dir.path().join("no-such-rr"), None, dir.path(), Some(dir.path().join("scratch")));
+        l.game_menus_load();
+        assert!(l.game_note().is_some_and(|n| n.contains("could not be read")), "{:?}", l.game_note());
     }
 }

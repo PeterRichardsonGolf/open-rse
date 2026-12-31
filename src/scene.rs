@@ -15,6 +15,8 @@ pub struct Scene {
     // How many bullet holes the level keeps (the bullet_holes setting, read when the mission
     // starts); 0 until it is set, which means the original's number
     pub hole_cap: usize,
+    // The DETAIL LEVEL the level started with (`set_detail`)
+    detail: Option<usize>,
     // The pools of blood under the corpses
     pub pools: rogue_reborn::blood::Pools,
     // The same under the players' own fallen bodies, by player slot
@@ -22,11 +24,19 @@ pub struct Scene {
     // The gunshot wounds on the bodies, by character
     pub wounds: rogue_reborn::wound::Wounds,
     pub effects: impact::Effects,
+    // The spark sprays and smoke columns of broken objects, and the map's steam and smoke stacks
+    pub sprays: rogue_reborn::sprays::Sprays,
     pub blast_lights: Vec<blastlight::BlastLight>,
     // The original's light patches of blasts (FX_spotlight), drawn whatever the settings
     pub spotlights: Vec<blastlight::BlastLight>,
-    // The shards of broken glass fall for a moment afterwards
+    // The pieces of broken panes, falling
     pub fractures: Vec<glass::Fracture>,
+    // The panes a strike has cracked and not broken
+    pub cracks: glass::Cracks,
+    /// A hit on a man that waits for its shot (see `events::drawn_event`)
+    pub wounding: Option<crate::events::Wounding>,
+    /// The strikes on panes drawn so far: each throws up its own way
+    pub pane_strikes: u32,
     pub player_flashes: Flashes,
     pub npc_flashes: Flashes,
     pub casings: casings::Casings,
@@ -38,6 +48,8 @@ pub struct Scene {
     pub footprint_art: Option<crate::render::footprints::FootprintArt>,
     // The rounds fired since the guns were last drawn, by owner: the casings they owe
     pub casing_pending: HashMap<usize, u32>,
+    /// The guns that smoke at the muzzle once their place is drawn: as `casing_pending` owns them
+    pub muzzle_smoke: HashMap<usize, u32>,
     pub remote_anim: Animators,
     // What each body's drawing remembers, the player's own and the other players'
     pub bodies: HashMap<usize, BodyState>,
@@ -49,17 +61,51 @@ pub struct Scene {
     pub arms: crate::render::arms::ArmsRender,
     // The characters' foot shadows (see render/shadows.rs)
     pub shadows: crate::render::shadows::Shadows,
+    /// The rooms, by number, whose air moves (the mission's `RoomFlags` bit of value 2): smoke drifts in them
+    pub drift_rooms: std::collections::HashSet<u32>,
 }
 
 impl Scene {
+    /// The level starts at DETAIL LEVEL `detail` (0 low, 1 medium, 2 high): the sizes of its blasts, the
+    /// footprints it keeps, and no casings at low
+    pub fn set_detail(&mut self, detail: usize) {
+        let sizes = impact::BlastSizes::of(detail);
+        self.detail = Some(detail);
+        self.effects.sizes = sizes;
+        self.prints.keep(sizes.footprints);
+        self.casings.set_none(detail == 0);
+    }
+
+    /// A blast's light patch, laid with PROJECTED TEXTURES (`projected`) on
+    pub fn blast_patch(&mut self, patch: blastlight::BlastLight, projected: bool) {
+        if projected {
+            self.spotlights.push(patch);
+        }
+    }
+
+    /// A blast's scorch mark, left with PROJECTED TEXTURES on
+    pub fn blast_scorch(&mut self, mark: impact::Decal, projected: bool) {
+        if projected {
+            impact::push_scorch(&mut self.decals, mark);
+        }
+    }
+
+    /// The DETAIL LEVEL the level started with
+    pub fn detail(&self) -> usize {
+        self.detail.unwrap_or_default()
+    }
+
     /// The scene for the level started over (a test run's next card on the same level): as a
     /// fresh load has it, so nothing of the last scene stays on screen. Only what the drawing
     /// loaded once to use again is kept: the shadows' picture and the first-person arms' models
     /// and pictures. Anything else, a field added later too, starts as its default.
     pub fn restart(&mut self) {
-        let mut fresh = Scene { shadows: std::mem::take(&mut self.shadows).restart(), hole_cap: self.hole_cap, weather_art: self.weather_art.take(), footprint_art: self.footprint_art.take(), ..Scene::default() };
+        let mut fresh = Scene { shadows: std::mem::take(&mut self.shadows).restart(), hole_cap: self.hole_cap, weather_art: self.weather_art.take(), drift_rooms: std::mem::take(&mut self.drift_rooms), footprint_art: self.footprint_art.take(), sprays: self.sprays.restart(), ..Scene::default() };
         #[cfg(feature = "viewmodel")]
         std::mem::swap(&mut fresh.arms, &mut self.arms);
+        if let Some(detail) = self.detail {
+            fresh.set_detail(detail);
+        }
         *self = fresh;
     }
 
@@ -89,6 +135,36 @@ impl Scene {
 mod tests {
     use super::*;
     use rogue_reborn::blood::{Pool, Pools};
+
+    #[test]
+    fn with_projected_textures_off_a_blast_leaves_no_patch_and_no_scorch() {
+        let mut scene = Scene::default();
+        let patch = || blastlight::BlastLight::spotlight([0.0; 3], &[], 1.0, 1.0);
+        let mark = || impact::Decal::scorch([0.0; 3], [0.0, 1.0, 0.0], impact::SCORCH_SIZE, 0, 0.0);
+        scene.blast_patch(patch(), false);
+        scene.blast_scorch(mark(), false);
+        assert!(scene.spotlights.is_empty() && scene.decals.is_empty());
+        scene.blast_patch(patch(), true);
+        scene.blast_scorch(mark(), true);
+        assert_eq!((scene.spotlights.len(), scene.decals.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_level_keeps_the_detail_it_started_with() {
+        let mut scene = Scene::default();
+        scene.set_detail(0);
+        assert_eq!(scene.effects.sizes, impact::BlastSizes::of(0));
+        // Started over, it has it until it is set again
+        scene.restart();
+        assert_eq!(scene.effects.sizes, impact::BlastSizes::of(0));
+    }
+
+    #[test]
+    fn a_scene_never_given_a_level_starts_over_at_medium() {
+        let mut scene = Scene::default();
+        scene.restart();
+        assert_eq!(scene.effects.sizes, impact::BlastSizes::of(1));
+    }
 
     #[test]
     fn a_players_pool_stays_under_their_body_for_as_long_as_it_is_drawn() {
@@ -140,11 +216,12 @@ mod tests {
         scene.effects.impact(impact::Surface::Concrete, [0.0; 3], up, [0.0, -1.0, 0.0], 3);
         scene.blast_lights.push(blastlight::BlastLight::spotlight([0.0; 3], &[], 1.0, 1.0));
         scene.spotlights.push(blastlight::BlastLight::spotlight([0.0; 3], &[], 1.0, 1.0));
-        scene.fractures.push(glass::Fracture { material: 0, opacity: 1.0, shards: Vec::new(), flecks: Vec::new() });
+        scene.fractures.push(glass::Fracture::new(0, 1.0, &[], glass::Strike::Bullet, [0.0; 3], 0, false, 0));
+        scene.cracks.strike_with(0, || glass::Cut::new(&[], [0.0; 3], glass::Strike::Blast, 2, 0));
         scene.player_flashes.shows(0, 1.0, 1.0);
         scene.npc_flashes.shows(0, 1.0, 1.0);
         let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-        scene.casings.eject(&identity, &identity, &casings::Ejector { port: [0.0; 3], length: 1.0 }, 0, 1.0);
+        scene.casings.eject(&identity, &identity, &casings::Ejector { port: [0.0; 3], length: 1.0, shotgun: false }, 0, 1.0);
         scene.casing_pending.insert(0, 3);
         scene.remote_anim.update(1, [0.0; 3], 0.0, 0.1, rogue_reborn::net::animation::Doing::default(), |_| 30.0, 1.0, 1.0);
         scene.bodies.insert(0, BodyState::default());
@@ -164,6 +241,7 @@ mod tests {
         empty("blast lights", scene.blast_lights.is_empty());
         empty("spotlights", scene.spotlights.is_empty());
         empty("glass", scene.fractures.is_empty());
+        empty("cracked panes", scene.cracks.is_empty());
         empty("player flashes", scene.player_flashes.is_empty());
         empty("character flashes", scene.npc_flashes.is_empty());
         empty("casings", scene.casings.is_empty());

@@ -115,6 +115,12 @@ pub fn fire(s: &FireSituation, nerve: f32) -> FireChoice {
     FireChoice::Hold
 }
 
+/// Whether a man who fires on the move slows from his run to a walk for this shot: standing he would take it, and with the
+/// spread across at the target a run leaves him (`run_across`) he would not
+pub fn slows_for_shot(s: &FireSituation, run_across: f32, nerve: f32) -> bool {
+    fire(&FireSituation { across: run_across, moving: true, ..*s }, nerve) == FireChoice::StopAndFire
+}
+
 /// Where a shot of the drill goes
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AimAt {
@@ -226,6 +232,16 @@ mod tests {
             threat_dist: 1500.0, seen_before: true, threats_close_in_one_arc: false, suppressing: false, mate_crossing: false, firsthand: true,
             friend_or_hostage_near_line: false, hostages_possible: false, modes: all(),
         }
+    }
+
+    #[test]
+    fn a_man_at_a_run_slows_only_for_a_shot_that_a_still_man_would_take_and_his_run_cannot() {
+        let far = FireSituation { dist: 1000.0, across: 150.0, still_across: 12.0, ..shot() };
+        assert!(slows_for_shot(&far, 150.0, 0.75));
+        assert!(!slows_for_shot(&far, 20.0, 0.75), "the run's spread will do");
+        assert!(!slows_for_shot(&FireSituation { dist: 600.0, ..far }, 150.0, 0.75), "near men are fired at on the run");
+        assert!(!slows_for_shot(&FireSituation { still_across: 150.0, ..far }, 150.0, 0.75), "no shot either way");
+        assert!(!slows_for_shot(&FireSituation { friend_in_line: true, ..far }, 150.0, 0.75));
     }
 
     #[test]

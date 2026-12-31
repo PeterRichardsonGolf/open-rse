@@ -28,7 +28,7 @@ const RECT: [f32; 4] = [3.0, 4.0, 155.0, 113.0];
 const FULL: [f32; 4] = [0.0, 0.0, 1920.0, 1080.0];
 
 fn view() -> MapView {
-    MapView { centre: [0.0, 0.0], zoom: DEFAULT_ZOOM, turn: 0.0, levels: vec![1.0], team: 0, selected: true }
+    MapView { centre: [0.0, 0.0], zoom: DEFAULT_ZOOM, turn: 0.0, levels: vec![1.0], team: 0, selected: true, pixel: 1.0 }
 }
 
 fn colours_of(draws: &[Draw]) -> Vec<Rgb> {
@@ -69,12 +69,9 @@ fn terrorist(at: [f32; 3], terrorist: bool) -> crate::sim::characters::Npc {
 
 #[test]
 fn zoom_steps_and_limits_are_the_originals() {
-    let mut settings = HashMap::new();
-    assert_eq!(MapView::saved_zoom(&settings), 10.0, "never saved: 10 world units a pixel");
-    settings.insert(ZOOM_SETTING.to_string(), RegValue::Str("12.500000".into()));
-    assert_eq!(MapView::saved_zoom(&settings), 12.5);
-    settings.insert(ZOOM_SETTING.to_string(), RegValue::Str("-3".into()));
-    assert_eq!(MapView::saved_zoom(&settings), 10.0, "a scale that cannot be is the default");
+    assert_eq!([0, 1, 2, 3, 4].map(MapView::start_zoom), [2.5, 5.0, 10.0, 20.0, 40.0], "world units a pixel, closest first");
+    assert_eq!(MapView::start_zoom(NORMAL_ZOOM), DEFAULT_ZOOM);
+    assert_eq!(MapView::start_zoom(9), DEFAULT_ZOOM, "a choice that cannot be is the default");
     let mut v = MapView::new(10.0);
     v.zoom_in();
     assert_eq!(v.zoom, 7.5);
@@ -124,7 +121,7 @@ fn a_fallen_operator_takes_the_down_colour() {
     assert_eq!((count(&d, c, is_fill), count(&d, c, is_circle), count(&d, c, is_line)), (2, 1, 1));
     // Characters likewise
     for (kind, fallen, k) in [(Kind::Enemy, true, "RSC_MAP_ENEMYDOWN"), (Kind::Enemy, false, "RSC_MAP_ENEMY"), (Kind::Neutral, true, "RSC_MAP_NEUTRALDOWN"), (Kind::Neutral, false, "RSC_MAP_NEUTRAL")] {
-        let d = map_draws(&view(), RECT, &[], &[Mark::Character { at: [50.0, 0.0], facing: [1.0, 0.0], kind, down: fallen }], &t);
+        let d = map_draws(&view(), RECT, &[], &[Mark::Character { at: [50.0, 0.0], facing: [1.0, 0.0], kind, down: fallen, label: None }], &t);
         assert_eq!(count(&d, key(&t, k), is_fill), 2, "{k}");
     }
 }
@@ -155,18 +152,20 @@ fn a_plan_with_no_route_draws_none() {
 }
 
 #[test]
-fn characters_show_only_when_sensed() {
+fn characters_show_only_when_known() {
     let mut sim = sim();
     sim.npcs = vec![terrorist([100.0, 0.0, 100.0], true), terrorist([-100.0, 0.0, 100.0], false), terrorist([0.0, 0.0, 300.0], true)];
     let chars = |m: &[Mark]| m.iter().filter(|m| matches!(m, Mark::Character { .. })).cloned().collect::<Vec<_>>();
-    assert!(chars(&marks(&sim, 0, None, &[], &[], false)).is_empty(), "no one sensed, no one marked");
-    let m = chars(&marks(&sim, 0, None, &[], &[0, 1], false));
+    assert!(chars(&marks(&sim, 0, None, &[], &[], false)).is_empty(), "no one known, no one marked");
+    let m = chars(&marks(&sim, 0, None, &[], &[(0, false), (1, true)], false));
     assert_eq!(m.len(), 2);
     assert!(matches!(m[0], Mark::Character { at: [100.0, 100.0], kind: Kind::Enemy, down: false, .. }), "{m:?}");
     assert!(matches!(m[1], Mark::Character { kind: Kind::Neutral, .. }), "a hostage is neutral: {m:?}");
-    // On hard, a terrorist the sensor alone found is neutral
-    let m = chars(&marks(&sim, 0, None, &[], &[0], true));
+    // On hard, a terrorist only sensed or glimpsed is neutral, one in full sight is not
+    let m = chars(&marks(&sim, 0, None, &[], &[(0, false)], true));
     assert!(matches!(m[0], Mark::Character { kind: Kind::Neutral, .. }), "{m:?}");
+    let m = chars(&marks(&sim, 0, None, &[], &[(0, true)], true));
+    assert!(matches!(m[0], Mark::Character { kind: Kind::Enemy, .. }), "{m:?}");
 }
 
 #[test]
@@ -206,7 +205,7 @@ fn only_the_floors_the_watched_man_is_on_are_marked() {
     sim.add_player([0.0, 0.0, -350.0]).unwrap();
     sim.npcs = vec![terrorist([100.0, 0.0, 100.0], true), terrorist([100.0, 400.0, 100.0], true)];
     let route = [Waypoint { at: [0.0, 400.0, 0.0], action: None, step: 0 }];
-    let m = marks(&sim, 0, None, &route, &[0, 1], false);
+    let m = marks(&sim, 0, None, &route, &[(0, false), (1, false)], false);
     let chars: Vec<&Mark> = m.iter().filter(|m| matches!(m, Mark::Character { .. })).collect();
     assert_eq!(chars.len(), 1, "the one upstairs is not shown: {m:?}");
     assert!(!m.iter().any(|m| matches!(m, Mark::Route { .. })), "nor the route's point upstairs");
@@ -222,15 +221,36 @@ fn mines_show_only_with_the_sensor_in_hand() {
     let mut sim = sim();
     let hb = Rc::new(parse_item("ST_EQP_HBSENSOR\n\"HeartbeatSensor\"\nSpecial\n20\n\"a.rsb\"\n\"b.rsb\"\n\"original cross\"\n").unwrap());
     sim.give_items(0, &[(hb, 1)]);
-    sim.gadgets.placed.push(crate::gadget::Placed { kind: ChargeKind::Proximity, pos: [100.0, 0.0, 0.0], facing: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0], door: None, by: 1, record: String::new(), model: None });
+    sim.gadgets.placed.push(crate::gadget::Placed { kind: ChargeKind::Proximity, pos: [100.0, 0.0, 0.0], facing: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0], door: None, by: 1, record: String::new(), model: None, leaf: None, id: 0, set_at: 0.0 });
     let mines = |sim: &Sim| marks(sim, 0, None, &[], &[], false).into_iter().filter(|m| matches!(m, Mark::Mine { .. })).count();
     assert_eq!(mines(&sim), 0, "the sensor carried, not in hand");
     sim.gadgets.loadout(0).selected = Some(0);
     assert_eq!(mines(&sim), 1);
+    let remote = Rc::new(parse_item("ST_EQP_REMOTE_HBS\n\"RemoteHeartbeatSensor\"\n\"DropItem\"\n10\n\"a.rsb\"\n\"b.rsb\"\n\"c.rsb\"\n\"none\"\n\"remhbsensor.sob\"\n").unwrap());
+    sim.give_items(0, &[(remote, 1)]);
+    assert_eq!(mines(&sim), 0, "the remote sensor carried, not in hand");
+    sim.gadgets.loadout(0).selected = Some(0);
+    assert_eq!(mines(&sim), 1, "the remote sensor in hand shows them too");
     let t = tables();
     let d = map_draws(&view(), RECT, &[], &[Mark::Mine { at: [100.0, 0.0] }], &t);
     let c = key(&t, "RSC_MAP_PROXIMITY_MINE");
     assert_eq!((count(&d, c, is_fill), count(&d, c, is_line), count(&d, c, is_circle)), (2, 1, 0));
+}
+
+#[test]
+fn a_decoy_is_marked_as_a_man_of_its_side_while_a_sensor_finds_it() {
+    use crate::equipment::DropKind;
+    use crate::gadget::Puck;
+    let mut sim = sim();
+    let decoy = Puck { kind: DropKind::Decoy, ..Puck::sensor([100.0, 0.0, 0.0], 0) };
+    sim.gadgets.pucks.push(decoy);
+    let decoys = |sim: &Sim| marks(sim, 0, None, &[], &[], false).into_iter().filter(|m| matches!(m, Mark::Character { .. })).collect::<Vec<_>>();
+    assert!(decoys(&sim).is_empty(), "no sensor is out");
+    sim.gadgets.pucks.push(Puck::sensor([200.0, 0.0, 0.0], 0));
+    assert_eq!(decoys(&sim), [Mark::Character { at: [100.0, 0.0], facing: [0.0, 1.0], kind: Kind::Ally, down: false, label: None }]);
+    let t = tables();
+    let d = map_draws(&view(), RECT, &[], &decoys(&sim), &t);
+    assert!(count(&d, key(&t, "RSC_MAP_ALLY"), is_fill) > 0);
 }
 
 #[test]
@@ -240,7 +260,7 @@ fn everything_is_clipped_to_the_window_rect() {
     let marks = [
         Mark::Route { team: 0, points: vec![[0.0, 0.0], [0.0, 5000.0], [-9000.0, -9000.0]] },
         Mark::Operator { at: [2000.0, 0.0], facing: [1.0, 0.0], team: 0, down: false, label: None },
-        Mark::Character { at: [745.0, 0.0], facing: [1.0, 0.0], kind: Kind::Enemy, down: false },
+        Mark::Character { at: [745.0, 0.0], facing: [1.0, 0.0], kind: Kind::Enemy, down: false, label: None },
         Mark::Zone { kind: ZoneKind::Extraction, rect: [[-3000.0, -3000.0], [3000.0, 3000.0]] },
     ];
     let d = map_draws(&view(), RECT, &wires, &marks, &t);
@@ -300,14 +320,6 @@ fn an_objective_draws_in_its_key_colour() {
 }
 
 #[test]
-fn no_label_is_written() {
-    let t = tables();
-    let me = Mark::Operator { at: [0.0, 0.0], facing: [0.0, 1.0], team: 0, down: false, label: Some("Chavez".into()) };
-    let d = map_draws(&view(), FULL, &[], &[me], &t);
-    assert!(!d.iter().any(|d| matches!(d, Draw::Text { .. })));
-}
-
-#[test]
 fn the_border_is_the_teams_colour_then_the_shadow() {
     let t = tables();
     let mut v = view();
@@ -355,7 +367,7 @@ fn players_and_characters_face_the_way_the_game_turns_them() {
     let mut n = terrorist([0.0, 0.0, 0.0], true);
     n.yaw = dx.atan2(dz).to_degrees();
     sim.npcs = vec![n];
-    let m = marks(&sim, 0, None, &[], &[0], false);
+    let m = marks(&sim, 0, None, &[], &[(0, false)], false);
     let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-2 && (a[1] - b[1]).abs() < 1e-2;
     let Mark::Operator { facing, .. } = &m[0] else { panic!("{m:?}") };
     assert!(close(*facing, [f[0], -f[2]]), "{facing:?} {f:?}");
@@ -384,4 +396,152 @@ fn a_map_watching_another_member_marks_him_first_and_the_player_with_the_rest() 
     assert_eq!((*team, points[0]), (2, [feet[0], feet[2]]), "his team's route, from where he stands");
     // Watching the player is the map that follows him
     assert_eq!(marks_watching(&sim, 0, 0, Some(&squad), (0, &[]), &[], false), marks(&sim, 0, Some(&squad), &[], &[], false));
+}
+
+#[test]
+fn under_surveillance_every_person_is_marked_as_one_only_sensed() {
+    let mut sim = sim();
+    sim.npcs = vec![terrorist([100.0, 0.0, 100.0], true), terrorist([-100.0, 0.0, 100.0], false)];
+    assert!(known_to(&sim, 0, None).is_empty());
+    sim.surveillance = true;
+    assert_eq!(known_to(&sim, 0, None), [(0, false), (1, false)]);
+    // Sensed only: on hard the terrorist is neutral
+    let m = marks(&sim, 0, None, &[], &known_to(&sim, 0, None), true);
+    assert_eq!(m.iter().filter(|m| matches!(m, Mark::Character { kind: Kind::Neutral, .. })).count(), 2, "{m:?}");
+}
+
+#[test]
+fn the_mission_files_surveillance_line() {
+    assert!(crate::mission::surveillance_of("1\t// Is under surveillance?\n"));
+    assert!(!crate::mission::surveillance_of("0\t// Is under surveillance?\n"));
+    assert!(!crate::mission::surveillance_of("1\t// Is gore disabled?\n"));
+}
+
+#[test]
+fn a_mans_name_on_the_map_is_his_surname() {
+    assert_eq!(map_name("Santiago Arnavisca"), "Arnavisca");
+    assert_eq!(map_name("RESERVE RECON"), "RECON");
+    assert_eq!(map_name("Ding Van Der Berg, Jr"), "Van Der Berg");
+    assert_eq!(map_name("*Big Bird"), "Big Bird");
+}
+
+#[test]
+fn the_names_length_goes_by_the_maps_scale() {
+    let cut = |name, upp| name_at_scale(name, upp);
+    assert_eq!(cut("Abcdefghijklmnopqrstuvwxy", 4.9), "Abcdefghijklmnopqrst");
+    assert_eq!(cut("Arnavisca", 5.0), "Arnav");
+    assert_eq!(cut("Arnavisca", 10.0), "Arn");
+    assert_eq!(cut("Arnavisca", 25.0), "A");
+    assert_eq!(cut("ASSAD", 10.0), "ASL");
+    assert_eq!(cut("Assad", 5.0), "Assad");
+}
+
+#[test]
+fn every_man_of_the_side_is_named_beside_his_mark() {
+    let mut sim = sim();
+    let mut squad = Squad::new(None);
+    let mine = squad.enlist(&mut sim, 0, &[[50.0, 0.0, -350.0]], 1);
+    let mut card = crate::sim::squad::MemberCard { name: "RESERVE RECON".into(), ..Default::default() };
+    squad.set_card(0, card.clone());
+    card.name = "Santiago Arnavisca".into();
+    squad.set_card(mine[0], card);
+    let labels = |m: &[Mark]| m.iter().filter_map(|m| match m { Mark::Operator { label, .. } => label.clone(), _ => None }).collect::<Vec<_>>();
+    assert_eq!(labels(&marks(&sim, 0, Some(&squad), &[], &[], false)), ["RECON", "Arnavisca"]);
+    // Watching his man (an AI's) names them the same
+    assert_eq!(labels(&marks_watching(&sim, 0, mine[0], Some(&squad), (0, &[]), &[], false)), ["Arnavisca", "RECON"]);
+    // The name is drawn beside the mark in the mark's colour, three letters at the map's first scale
+    let t = tables();
+    let rect = [0.0, 0.0, 155.0, 113.0];
+    let m = marks(&sim, 0, Some(&squad), &[], &[], false);
+    let v = view();
+    let draws = map_draws(&v, rect, &[], &m, &t);
+    let said: Vec<(&str, &str, f32, f32)> = draws.iter().filter_map(|d| match d { Draw::Named { font, text, x, y, .. } => Some((font.as_str(), text.as_str(), *x, *y)), _ => None }).collect();
+    let ring = (BODY_RADIUS / v.units_per_pixel(rect[2])).trunc();
+    let at = sim.players[0].player.pos;
+    let [x, y] = v.local(rect, [at[0] + 1.0 + ring, at[2] + 1.0 + ring]);
+    assert_eq!(said[0], ("DEFAULT", "REC", x, y), "{said:?}");
+}
+
+// The strip drawn twice the original's size: the name is as long as on the original's map, and twice as big
+#[test]
+fn a_name_on_an_enlarged_map_is_as_long_and_as_big_as_the_originals() {
+    let t = tables();
+    let me = Mark::Operator { at: [0.0, 0.0], facing: [0.0, 1.0], team: 0, down: false, label: Some("RECON".into()) };
+    let v = MapView { pixel: 2.0, ..view() };
+    let rect = [0.0, 0.0, 310.0, 226.0];
+    let d = map_draws(&v, rect, &[], &[me], &t);
+    let said = d.iter().find_map(|d| match d { Draw::Named { font, text, x, y, unit, .. } => Some((font.as_str(), text.as_str(), *x, *y, *unit)), _ => None });
+    let ring = (BODY_RADIUS / 10.0).trunc();
+    let [x, y] = v.local(rect, [1.0 + ring, 1.0 + ring]);
+    assert_eq!(said, Some(("DEFAULT", "REC", x, y, 2.0)), "{d:?}");
+}
+
+#[test]
+fn a_friends_decoy_bears_the_name_of_the_man_who_set_it() {
+    use crate::equipment::DropKind;
+    use crate::gadget::Puck;
+    let mut sim = sim();
+    let mut squad = Squad::new(None);
+    let mate = squad.enlist(&mut sim, 0, &[[50.0, 0.0, -350.0]], 1)[0];
+    let foe = sim.add_player([0.0, 0.0, 200.0]).unwrap();
+    sim.players[foe].side = Some(crate::sim::Side::Gold);
+    for (slot, name) in [(0, "RESERVE RECON"), (mate, "Santiago Arnavisca"), (foe, "Big Bad")] {
+        squad.set_card(slot, crate::sim::squad::MemberCard { name: name.into(), ..Default::default() });
+    }
+    sim.gadgets.pucks.push(Puck::sensor([200.0, 0.0, 0.0], 0));
+    for (at, by) in [(100.0, 0), (120.0, mate), (140.0, foe)] {
+        sim.gadgets.pucks.push(Puck { kind: DropKind::Decoy, ..Puck::sensor([at, 0.0, 0.0], by) });
+    }
+    let labels = |sim: &Sim, watched: usize| {
+        marks_watching(sim, 0, watched, Some(&squad), (0, &[]), &[], false).into_iter()
+            .filter_map(|m| match m { Mark::Character { label, .. } => Some(label), _ => None }).collect::<Vec<_>>()
+    };
+    let want = [Some("RECON".to_string()), Some("Arnavisca".to_string()), None];
+    assert_eq!(labels(&sim, 0), want);
+    // Watching the teammate's man: the same
+    assert_eq!(labels(&sim, mate), want);
+    // The setter down: the name stays
+    sim.players[mate].hp = 0.0;
+    assert_eq!(labels(&sim, 0), want);
+    // Written beside the mark in the mark's own colour
+    let t = tables();
+    let m = marks(&sim, 0, Some(&squad), &[], &[], false);
+    let ally = key(&t, "RSC_MAP_ALLY");
+    let named: Vec<String> = map_draws(&view(), RECT, &[], &m, &t).iter()
+        .filter_map(|d| match d { Draw::Named { text, colour, .. } if *colour == ally => Some(text.clone()), _ => None }).collect();
+    assert_eq!(named, ["REC", "Arn"]);
+}
+
+#[test]
+fn the_missions_zones_and_objects_are_marked_on_their_floor() {
+    use crate::mission::Zone;
+    let mut sim = sim();
+    let mut map = crate::demo::map();
+    let mut upper = map.rooms.rooms[0].clone();
+    upper.section_name = "2".into();
+    upper.sherman_levels[0].tm_with_aabb[0].aabb = [-500.0, 400.0, -500.0, 500.0, 700.0, 500.0];
+    upper.sherman_levels[0].floors = vec![2.0];
+    map.rooms.rooms.push(upper);
+    map.planning_levels.levels.push(crate::map::PlanningLevel { level_number: 2.0, floor_height: 400.0, room_names: vec!["2".into()] });
+    sim.level = Rc::new(map);
+    let mut layout = crate::mission::Layout::default();
+    layout.insertions = vec![Zone::new([-100.0, 0.0, -400.0], [100.0, 0.0, -300.0]), Zone::new([0.0, 400.0, 0.0], [100.0, 400.0, 100.0]), Zone::new([5.0, 0.0, 5.0], [5.0, 0.0, 5.0])];
+    layout.extraction = Some(Zone::new([200.0, 0.0, 200.0], [300.0, 0.0, 250.0]));
+    let object = |action: &str, at: [f32; 3]| crate::mission::ObjectiveObject { action: action.into(), name: "x".into(), model: "x.mso".into(), at };
+    layout.objects = vec![object("Disarm Bomb", [10.0, 100.0, 20.0]), object("Switch", [30.0, 100.0, 40.0]), object("Plant Bug", [50.0, 500.0, 60.0])];
+    sim.set_map_marks(&layout);
+    let zones = |sim: &Sim| marks(sim, 0, None, &[], &[], false).into_iter().filter_map(|m| match m { Mark::Zone { kind, rect } => Some((kind, rect)), _ => None }).collect::<Vec<_>>();
+    let objects = |sim: &Sim| marks(sim, 0, None, &[], &[], false).into_iter().filter_map(|m| match m { Mark::Objective { at } => Some(at), _ => None }).collect::<Vec<_>>();
+    // On the ground floor: its insertion zone and the extraction zone, not the upper one, not a zone
+    // that is one point; every object of the floor but the switch
+    // The extraction zone first: where two lie on one another the insertion zone's box is the one seen
+    assert_eq!(zones(&sim), [(ZoneKind::Extraction, [[200.0, 200.0], [300.0, 250.0]]), (ZoneKind::Insertion, [[-100.0, -400.0], [100.0, -300.0]])]);
+    assert_eq!(objects(&sim), [[10.0, 20.0]]);
+    // Worked or not: nothing of the work is read
+    sim.gadgets.objects = Vec::new();
+    assert_eq!(objects(&sim), [[10.0, 20.0]]);
+    // Upstairs: the upper ones
+    sim.players[0].player.pos = [0.0, 400.0, 0.0];
+    assert_eq!(zones(&sim), [(ZoneKind::Insertion, [[0.0, 0.0], [100.0, 100.0]])]);
+    assert_eq!(objects(&sim), [[50.0, 60.0]]);
 }

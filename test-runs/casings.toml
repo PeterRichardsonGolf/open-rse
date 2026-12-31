@@ -1,7 +1,7 @@
 id = "casings"
 feature = "Spent casings from the game's shell model"
 
-# The original draws no casings; ours are the `casings` setting, off to begin with, and they are
+# The original's casings show to begin with; ours, which bounce, are the `casings` setting. Both are
 # drawn with the game's own model/shell.qob and texture/shellcasing. Your own are seen only in
 # third person (the `view` command), as in first person they are only heard. The texture is the
 # original's own, a dark brown, so the casings read dark on the sand; they are small (a pistol's 2 units, a
@@ -19,9 +19,9 @@ steps = ["console casings 1", "god on", "console view", "console fov 50", "pos 3
 
 [[test]]
 id = "casings-off-by-default"
-rev = 1
-title = "No casings are drawn with the setting off"
-check = ["Same shots, same place: no shells are seen"]
+rev = 2
+title = "With the setting off the casings are soon gone"
+check = ["Shells leave the gun to the right and do not lie long"]
 covers = ["src/casings.rs", "src/render/effects.rs", "src/state.rs"]
 level = "rm03"
 free_play = true

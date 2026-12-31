@@ -168,7 +168,7 @@ impl super::Launcher {
                 out = o;
             }
         }
-        let addons = self.rr.parent().unwrap_or(Path::new(".")).join("addons");
+        let addons = crate::portable::addons_of(&self.rr);
         let set = self.prompt_set();
         let face = self.face.take().unwrap_or_else(|| Typeface::new(self.dp.clone()));
         let mut glyphs = self.glyphs.take().unwrap_or_else(|| Glyphs::new(&addons));

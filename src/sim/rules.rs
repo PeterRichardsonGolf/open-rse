@@ -36,6 +36,9 @@ pub const ZONE_GAP: f32 = 50.0;
 const HURRY_BEYOND: f32 = 500.0;
 /// How far the nearest operative can be for a hostage to look for another when theirs falls
 const LOSE_HEART: f32 = 900.0;
+/// How far off a hostage that cannot get on from where it stands looks for a clear spot to go on from
+/// (`Sim::hostage_backs_out`): three places of the walking grid
+const BACK_OUT: f32 = 120.0;
 /// Seconds between a following hostage's looks for a way to their operative
 const REPATH: f32 = 0.5;
 /// How far the operative must have gone from where the way ends for a new way to be looked for
@@ -83,6 +86,10 @@ pub struct Hostage {
     blocked_since: Option<f32>,
     /// It stopped, its way blocked, until the operative moves on
     stopped: bool,
+    /// Since when it has been at an end of its ladder with no room to get off, and the way it climbs back once it has given
+    /// that end up (1 up, -1 down), until it is off
+    no_room_since: Option<f32>,
+    turned_back: Option<i32>,
     /// Its two stuck anchors (`STUCK_ANCHORS`): the point each was set at and how long it has been near it while walking
     /// (`Sim::area_floors`)
     anchors: [(V3, f32); 2],
@@ -93,8 +100,13 @@ pub struct Hostage {
     stuck_ask: f32,
     /// The way it was given the last time it was stuck: given the same way again it stands
     stuck_way: Option<Vec<(V3, Option<u32>)>>,
+    /// Where it was given the same way again, and how many spots near there it has been told to back out to
+    /// (`Sim::hostage_backs_out`)
+    backs: (V3, usize),
     /// It pressed on with a step this tick (`walk_hostage`), moved or not: what its stuck anchors count
     pressed: bool,
+    /// Its fright at shots (`Sim::hostage_fright`)
+    pub fright: super::hostage::Fright,
     /// A line of its own it will say (a cue of `original_ai::HOSTAGE_CUES`) at this time
     voice_due: Option<(f32, usize)>,
     /// The Escort team it went with (its plan number), the men in front of it in that team's file when it joined (it stays
@@ -106,9 +118,36 @@ pub struct Hostage {
     rescuer: Option<usize>,
     /// Where the one in front of it in the file stands this tick
     lead: Option<V3>,
+    /// Whether the one in front of it in the file is on a ladder
+    lead_climbs: bool,
+    /// Who is in front of it in the file: another's place is not his (`trail`)
+    front: Option<Place>,
+    /// Back in his own team with nobody left to follow: the one cover step he has (`Sim::hostage_returns`)
+    takes_cover: Option<super::hostage::Panic>,
+    /// Where the man it follows was when it last saw him off a ladder (`Sim::follow_floor`)
+    trail: Option<V3>,
+    /// Its way is none of the grid's: it walks straight at where it is going
+    blind: bool,
+    /// The climb onto a ledge it is in (`Sim::hostages_climb`)
+    climb: Option<crate::ledge::Ledge>,
+    /// For the event log only: where the man it follows is, and whether this tick it has him to go after (not beside him,
+    /// not told to wait)
+    log_man: Option<V3>,
+    log_wants: bool,
+    /// For the event log only: where it last moved from and when, and whether that stop has been told
+    log_still: Option<(V3, f32)>,
+    log_told: bool,
+    /// For the event log only: the first point of the last way looked for, none where none was found
+    log_way: Option<V3>,
 }
 
 impl Hostage {
+    /// Puts him in operative team `number`'s file (for the tests)
+    #[cfg(test)]
+    pub(crate) fn joins_team(&mut self, number: u32) {
+        self.team = Some(number);
+    }
+
     /// Put in another's care: the way to them, the place it was looked for, the latch of a way that is blocked and the stop it
     /// brought are all forgotten, so that none of the old owner's follow state carries over
     pub fn set_care(&mut self, care: Care) {
@@ -130,8 +169,13 @@ impl Hostage {
         self.stuck = false;
         self.stuck_ask = 0.0;
         self.stuck_way = None;
+        self.backs = ([0.0; 3], 0);
         self.pressed = false;
         self.lead = None;
+        self.lead_climbs = false;
+        self.trail = None;
+        self.front = None;
+        self.blind = false;
     }
 }
 
@@ -173,13 +217,13 @@ pub struct MissionRules {
     /// When the mission ended, in sim time
     pub ended: Option<f32>,
     /// Facts as of the last tick, for the status
-    facts: Facts,
+    pub(in crate::sim) facts: Facts,
 }
 
 impl MissionRules {
     pub fn new(kind: Kind, conditions: VicCond, roles: Vec<Role>, extraction: Option<Zone>) -> MissionRules {
         let hostages = roles.iter().enumerate().filter(|(_, r)| **r == Role::Hostage)
-            .map(|(npc, _)| Hostage { npc, care: Care::Waiting, path: Vec::new(), goal: [0.0; 3], repath_at: 0.0, blocked_since: None, stopped: false, anchors: [([0.0; 3], 0.0); 2], stuck: false, stuck_ask: 0.0, stuck_way: None, pressed: false, voice_due: None, team: None, ahead: Vec::new(), order: 0, rescuer: None, lead: None })
+            .map(|(npc, _)| Hostage { npc, care: Care::Waiting, path: Vec::new(), goal: [0.0; 3], repath_at: 0.0, blocked_since: None, stopped: false, no_room_since: None, turned_back: None, anchors: [([0.0; 3], 0.0); 2], stuck: false, stuck_ask: 0.0, stuck_way: None, backs: ([0.0; 3], 0), pressed: false, fright: Default::default(), voice_due: None, team: None, ahead: Vec::new(), order: 0, rescuer: None, lead: None, lead_climbs: false, front: None, takes_cover: None, trail: None, blind: false, climb: None, log_man: None, log_wants: false, log_still: None, log_told: false, log_way: None })
             .collect();
         MissionRules { kind, tracker: Tracker::new(conditions), roles, hostages, extraction, pickup: PICKUP, auto_follow: true, last_come: Vec::new(), joined: 0, ended: None, facts: Facts::default() }
     }
@@ -220,6 +264,7 @@ impl Sim {
     pub fn objective_event(&mut self, name: &str) {
         let now = self.time;
         if let Some(r) = self.rules.as_mut() {
+            r.tracker.verdicts = self.mission_verdicts;
             r.tracker.object_event(name, now);
         }
     }
@@ -241,6 +286,31 @@ impl Sim {
         }).map(|h| h.npc).filter(|&n| !self.npcs[n].health.is_dead()).collect()
     }
 
+    /// The living hostages that follow one of `members` (or `team`'s own), each with the operative he follows
+    pub fn hostages_following(&self, team: u32, members: &[usize]) -> Vec<(usize, Option<usize>)> {
+        let Some(r) = self.rules.as_ref() else { return Vec::new() };
+        r.hostages.iter().filter_map(|h| match h.care {
+            Care::Following(s) if members.contains(&s) || h.team == Some(team) => Some((h.npc, members.contains(&s).then_some(s))),
+            _ => None,
+        }).filter(|&(n, _)| !self.npcs[n].health.is_dead()).collect()
+    }
+
+    /// Where the one stands that hostage `npc`, in a team's file, walks behind (a man of the team or another hostage)
+    pub(crate) fn hostage_lead(&self, npc: usize) -> Option<V3> {
+        self.rules.as_ref()?.hostages.iter().find(|h| h.npc == npc)?.lead
+    }
+
+    /// Two hostages, the first two characters, following `man`, each behind the place given for it (for the tests)
+    #[cfg(test)]
+    pub(crate) fn escort_two(&mut self, man: usize, leads: [V3; 2]) {
+        let roles = vec![Role::Hostage; 2];
+        let mut rules = MissionRules::new(Kind::HostageRescue, VicCond::parse(""), roles, None);
+        for (h, lead) in rules.hostages.iter_mut().zip(leads) {
+            (h.care, h.lead) = (Care::Following(man), Some(lead));
+        }
+        self.rules = Some(Box::new(rules));
+    }
+
     /// Tells a hostage (by character) to follow an operative, or to stay. A hostage already out is left.
     pub fn tell_hostage(&mut self, npc: usize, care: Care) {
         if let Some(h) = self.rules.as_mut().and_then(|r| r.hostages.iter_mut().find(|h| h.npc == npc)) {
@@ -248,6 +318,11 @@ impl Sim {
                 h.set_care(care);
             }
         }
+    }
+
+    /// The mission's notices raised since the last call (`objectives::Notice`); none without a mission's rules
+    pub fn take_notices(&mut self) -> Vec<crate::objectives::Notice> {
+        self.rules.as_mut().map(|r| r.tracker.take_notices()).unwrap_or_default()
     }
 
     /// How the mission stands, when there are rules
@@ -300,7 +375,7 @@ impl Sim {
         let me = self.players[slot].player.pos;
         let ahead = [look[0], look[2]];
         let norm = (ahead[0] * ahead[0] + ahead[1] * ahead[1]).sqrt().max(1e-3);
-        let pick = r.hostages.iter().filter(|h| h.care != Care::Out && !self.npcs[h.npc].health.is_dead() && (!self.hostage_follow || self.npcs[h.npc].escortable)).filter_map(|h| {
+        let pick = r.hostages.iter().filter(|h| h.care != Care::Out && !self.npcs[h.npc].health.is_dead() && self.npcs[h.npc].in_play() && (!self.hostage_follow || self.npcs[h.npc].escortable)).filter_map(|h| {
             let n = &self.npcs[h.npc];
             let to = [n.pos[0] - me[0], n.pos[2] - me[2]];
             let d = (to[0] * to[0] + to[1] * to[1]).sqrt();
@@ -314,8 +389,11 @@ impl Sim {
     /// One tick of the rules: the hostages, then the conditions
     pub fn rules_tick(&mut self, dt: f32, ev: &mut Vec<Event>) {
         let Some(mut rules) = self.rules.take() else { return };
-        if rules.ended.is_none() {
+        if rules.ended.is_none() || self.play_on {
             self.hostages_tick(&mut rules, dt, ev);
+        }
+        // Won or lost, nothing after it changes the outcome
+        if rules.ended.is_none() {
             // The cheat word that turns the victory conditions off: none is watched
             if !self.cheats.is(crate::cheats::Code::Explore) {
                 self.conditions_tick(&mut rules);
@@ -327,6 +405,11 @@ impl Sim {
     /// The operatives still up: their slots
     fn operatives(&self) -> Vec<usize> {
         (0..self.players.len()).filter(|&s| self.players[s].active && self.players[s].respawn_at.is_none()).collect()
+    }
+
+    /// How many operatives are up now, also after the mission's end, when its rules count no more
+    pub fn men_standing(&self) -> usize {
+        self.operatives().len()
     }
 
     fn conditions_tick(&mut self, rules: &mut MissionRules) {
@@ -347,7 +430,10 @@ impl Sim {
                     // One that has given up counts as down from then on, once, as the original
                     // counts him: shot after, he is not counted again
                     f.terrorists_down += (dead || n.surrendered()) as u32;
-                    if !dead && n.mind.as_ref().is_some_and(|m| m.target.is_some() || m.known.iter().any(|k| k.sign == super::terrorist::Sign::Seen && k.who.is_some())) {
+                    // The team's: one an operative killed, or one who gave up. A terrorist's or nobody's kill is
+                    // the enemy's (`felled_by_enemy`)
+                    f.terrorists_by_team += (n.surrendered() || (dead && !n.felled_by_enemy)) as u32;
+                    if !dead && n.mind.as_ref().is_some_and(|m| m.target.is_some() || m.known.iter().any(|k| k.sign == super::terrorist::Sign::Seen && k.who.is_some_and(|w| w < super::terrorist::HOSTAGE_WHO))) {
                         f.team_seen = true;
                     }
                 }
@@ -365,8 +451,10 @@ impl Sim {
                 f.places.push((name, [n.pos[0], n.floor, n.pos[2]]));
             }
         }
+        f.places.extend(self.vehicle_places().filter(|(name, _)| watched.contains(name)));
         for h in &rules.hostages {
-            if h.care == Care::Out {
+            // In the zone: a dead one is in it no more (`mission_verdicts`)
+            if h.care == Care::Out && !(self.mission_verdicts && self.npcs[h.npc].health.is_dead()) {
                 f.hostages_rescued += 1;
                 f.extracted.insert(self.npcs[h.npc].name.to_ascii_lowercase());
             }
@@ -380,11 +468,19 @@ impl Sim {
                 }
             }
         }
+        f.team_seen |= self.seen_by_a_hostage(rules);
         // Seen is something that stays so: the tracker latches it as it comes about
         let now = self.time;
         let before: Vec<State> = rules.tracker.listed().into_iter().map(|(_, _, st)| st).collect();
+        rules.tracker.timed = self.timed_goals;
+        rules.tracker.verdicts = self.mission_verdicts;
+        // As the original, the whole team down is asked before anything else
+        let down = f.team_total > 0 && f.team_alive == 0;
+        if down && self.mission_verdicts {
+            rules.tracker.team_lost();
+        }
         rules.tracker.update(&f, now);
-        if f.team_total > 0 && f.team_alive == 0 {
+        if down {
             rules.tracker.team_lost();
         }
         // The results' timeline: each listed goal that came about or failed this tick
@@ -402,14 +498,54 @@ impl Sim {
         rules.facts = f;
     }
 
+    /// Whether a living hostage or civilian in play has an operative in full sight, where the mission asks whether
+    /// the team has been seen (`mission_verdicts`)
+    fn seen_by_a_hostage(&self, rules: &MissionRules) -> bool {
+        if !self.mission_verdicts || !rules.tracker.waits_to_be_seen() {
+            return false;
+        }
+        let ops = self.operatives();
+        (0..self.npcs.len())
+            .filter(|&i| rules.roles.get(i) == Some(&Role::Hostage) && !self.npcs[i].health.is_dead() && self.npcs[i].in_play())
+            .any(|i| ops.iter().any(|&s| self.hostage_sees(i, crate::eventlog::Actor::Player(s))))
+    }
+
     fn hostages_tick(&mut self, rules: &mut MissionRules, dt: f32, ev: &mut Vec<Event>) {
         let ops = self.operatives();
         let now = self.time;
         let feet_of = |s: &Sim, slot: usize| s.players[slot].player.pos;
         let mut seeds_done = false;
+        // Made before anyone needs it, not in the middle of a rescue
+        if self.hostages_climb() && !rules.hostages.is_empty() {
+            self.ensure_nav();
+            seeds_done = true;
+        }
+        // What its fright goes by: who has gone down since the last tick, and whom a bullet narrowly missed
+        let missed = std::mem::take(&mut self.hostage_missed);
+        let fallen = if self.hostage_fright {
+            let down = self.down_now();
+            self.hostage_downs.fresh(down)
+        } else {
+            Vec::new()
+        };
         for k in 0..rules.hostages.len() {
             let i = rules.hostages[k].npc;
-            if self.npcs[i].health.is_dead() || rules.hostages[k].care == Care::Out {
+            rules.hostages[k].log_wants = false;
+            if self.npcs[i].health.is_dead() || self.npcs[i].drop.is_some() {
+                self.drop_off_ladder(i, dt);
+                if !self.npcs[i].health.is_dead() {
+                    continue;
+                }
+            }
+            if self.npcs[i].health.is_dead() || !self.npcs[i].in_play() || self.npc_falling(i) || rules.hostages[k].care == Care::Out {
+                continue;
+            }
+            self.npcs[i].stock_pose = self.stock_ai_rest;
+            // One seated in a vehicle or a chair of the level takes fright too
+            if self.hostage_fright {
+                self.hostage_fright_tick(rules, k, dt, missed.contains(&i), &fallen, ev);
+            }
+            if self.npcs[i].seated {
                 continue;
             }
             // Its own line, said when it is due
@@ -421,9 +557,15 @@ impl Sim {
             if self.hostage_follow && self.npcs[i].stance == Some(Stance::Cower) {
                 self.npcs[i].stance = Some(Stance::Squat);
             }
+            // On a ledge's face it does nothing else till the climb is over
+            if let Some(ledge) = rules.hostages[k].climb.take() {
+                rules.hostages[k].climb = self.hostage_climbs_on(i, ledge, dt);
+                continue;
+            }
             let feet = [self.npcs[i].pos[0], self.npcs[i].floor, self.npcs[i].pos[2]];
             // Out at the extraction zone
-            if rules.extraction.is_some_and(|z| z.contains(feet)) && rules.hostages[k].care != Care::Staying {
+            let before_join = rules.hostages[k].care;
+            if rules.extraction.is_some_and(|z| z.contains(feet)) && rules.hostages[k].care != Care::Staying && self.npcs[i].ladder.is_none() {
                 rules.hostages[k].care = Care::Out;
                 rules.hostages[k].path.clear();
                 self.npcs[i].walking = false;
@@ -437,6 +579,10 @@ impl Sim {
             let by_team = self.escort_sight && self.escort_known;
             let by_radius = if by_team { None } else { nearest(feet, rules.pickup).filter(|&s| (feet_of(self, s)[1] - feet[1]).abs() < 150.0) };
             let heart = nearest(feet, LOSE_HEART);
+            // Before anything of its own: with nobody left to follow it goes back to its own team
+            if self.hostage_returns && self.hostage_left_alone(&rules.hostages[k], &ops, heart.is_some()) {
+                self.hostage_goes_back(rules, k, ev);
+            }
             match rules.hostages[k].care {
                 Care::Waiting if rules.auto_follow && (!self.hostage_follow || self.npcs[i].escortable) => {
                     if self.escort_sight {
@@ -457,18 +603,80 @@ impl Sim {
                 }
                 _ => {}
             }
+            // Taken along again, its plan is emptied: the panic and the startle are over
+            if before_join == Care::Waiting && rules.hostages[k].care != Care::Waiting {
+                let f = &mut rules.hostages[k].fright;
+                (f.panic, f.startled_until) = (None, 0.0);
+                rules.hostages[k].takes_cover = None;
+                self.npcs[i].cover_point = None;
+            }
             // With a terrorist's team (`EscortHostage`), the hostage goes after him as after an operative; his fall frees them,
             // and so does his team leaving the Escort rule (`escort_sight`)
             if let Care::Taken(t) = rules.hostages[k].care && (self.npcs.get(t).is_none_or(|n| n.health.is_dead()) || (self.escort_sight && !self.terrorist_escorts(t))) {
-                rules.hostages[k].set_care(Care::Waiting);
+                // A captor who falls or gives up leaves it to the rest of his team (`hostage_returns`)
+                let next = (self.hostage_returns && !self.captor_up(t)).then(|| self.captors(t).into_iter().find(|&c| self.terrorist_escorts(c))).flatten();
+                rules.hostages[k].set_care(next.map_or(Care::Waiting, Care::Taken));
             }
+            // On a ladder it does nothing but climb, whoever it is with by now
+            if self.npcs[i].ladder.is_some() {
+                self.hostage_climbs_ladder(&mut rules.hostages[k], dt, ev);
+                continue;
+            }
+            // Startled, it stands where it is
+            if now < rules.hostages[k].fright.startled_until {
+                self.npcs[i].walking = false;
+                continue;
+            }
+            let panics = rules.hostages[k].care == Care::Waiting && rules.hostages[k].fright.panic.is_some();
+            let covers = rules.hostages[k].care == Care::Waiting && rules.hostages[k].takes_cover.is_some();
+            // Taken along, whom it walks after
+            let ahead = match rules.hostages[k].care {
+                Care::Taken(t) => Some(self.captive_front(rules, t, i)),
+                _ => None,
+            };
             let to = match rules.hostages[k].care {
                 Care::Following(s) => rules.hostages[k].lead.unwrap_or_else(|| feet_of(self, s)),
-                Care::Taken(t) => [self.npcs[t].pos[0], self.npcs[t].floor, self.npcs[t].pos[2]],
-                _ => {
-                    self.npcs[i].walking = false;
-                    continue;
+                Care::Taken(t) => {
+                    let n = &self.npcs[ahead.unwrap_or(t)];
+                    [n.pos[0], n.floor, n.pos[2]]
                 }
+                _ => match if panics {
+                    let h = &mut rules.hostages[k];
+                    let (panic, to) = self.hostage_cover_run(h, h.fright.panic, dt);
+                    h.fright.panic = panic.map(|(p, _)| p);
+                    to
+                } else if covers {
+                    // The one cover step: over with its run, and after `COVER_LIFE` at the latest
+                    let h = &mut rules.hostages[k];
+                    let step = h.takes_cover.filter(|p| now < p.since + super::original_ai::COVER_LIFE);
+                    let (step, to) = self.hostage_cover_run(h, step, dt);
+                    h.takes_cover = step.filter(|&(_, over)| !over).map(|(p, _)| p);
+                    to
+                } else {
+                    None
+                } {
+                    Some(to) => to,
+                    None => {
+                        self.npcs[i].walking = false;
+                        continue;
+                    }
+                },
+            };
+            // A man on a ladder is nowhere to walk to: it goes for where he was last off one
+            let to = if self.follow_floor {
+                let h = &mut rules.hostages[k];
+                let climbs = match h.care {
+                    Care::Following(s) if h.lead.is_none() => self.players[s].ladder.is_some(),
+                    Care::Following(_) => h.lead_climbs,
+                    Care::Taken(t) => self.npcs[ahead.unwrap_or(t)].ladder.is_some(),
+                    _ => false,
+                };
+                if !climbs {
+                    h.trail = Some(to);
+                }
+                h.trail.unwrap_or(feet)
+            } else {
+                to
             };
             // From version 85 a hostage in a posture gets up from it with its motion first, and
             // does not walk till it stands
@@ -476,7 +684,8 @@ impl Sim {
                 self.npcs[i].walking = false;
                 continue;
             }
-            let d = flat(feet, to);
+            // A panic's run is a run all the way, and so is a run to cover
+            let d = if panics || covers { f32::INFINITY } else { flat(feet, to) };
             // With the operative in the zone they come all the way in, where they are out
             let in_zone = rules.extraction.is_some_and(|z| z.contains(to));
             let gap = if in_zone { ZONE_GAP } else { FOLLOW_GAP };
@@ -492,6 +701,11 @@ impl Sim {
                 rules.hostages[k].path.clear();
                 continue;
             }
+            rules.hostages[k].log_man = Some(match rules.hostages[k].care {
+                Care::Following(s) => feet_of(self, s),
+                _ => to,
+            });
+            rules.hostages[k].log_wants = true;
             // Under `Sim::area_floors` a hostage held up is stuck as the original's walkers are, by its own anchors whatever its
             // way (`stuck_by_anchors`, counted only while it pressed on with a step): it asks for a new way at once, and again
             // at most once in `REPATH`, whether or not the man it follows moves on. With none, or given the way it was stuck on
@@ -502,17 +716,41 @@ impl Sim {
                 if std::mem::take(&mut h.pressed) && stuck_by_anchors(&mut h.anchors, pos, dt) {
                     (h.stuck, h.stuck_ask) = (true, now);
                 }
+                // Held up by people, its collision went off for it to walk through them: it goes on its way, whatever way that is
+                if h.stuck && self.wall_strips && !self.npcs[i].people.collides {
+                    (h.stuck, h.stuck_way) = (false, None);
+                }
                 if h.stuck {
                     let asks = now >= h.stuck_ask;
                     let found = if asks { self.hostage_way(feet, to, &mut seeds_done) } else { None };
                     let h = &mut rules.hostages[k];
                     if asks {
                         h.stuck_ask = now + REPATH;
+                        h.log_way = found.as_ref().and_then(|w| w.first()).map(|p| p.0);
                     }
                     match found {
                         Some(way) if h.stuck_way.as_ref() != Some(&way) => {
+                            h.blind = false;
                             h.stuck_way = Some(way.clone());
                             (h.path, h.goal, h.repath_at, h.stuck) = (way, to, now + REPATH, false);
+                        }
+                        // Given the same way again it backs out to a clear spot near it, and looks for its way from there
+                        Some(_) if self.hostage_backs_out => {
+                            if flat(h.backs.0, feet) > BACK_OUT {
+                                h.backs = (feet, 0);
+                            }
+                            let (stuck, nth) = h.backs;
+                            let spot = self.clear_spot_near(stuck, feet, nth);
+                            let h = &mut rules.hostages[k];
+                            // Each time another one; with none, or every one tried, it stands
+                            let Some((tried, at)) = spot else {
+                                h.path.clear();
+                                self.npcs[i].walking = false;
+                                continue;
+                            };
+                            h.backs.1 = tried;
+                            h.path = vec![(at, None)];
+                            (h.goal, h.repath_at, h.stuck_way, h.stuck) = (to, now + REPATH, None, false);
                         }
                         _ => {
                             h.path.clear();
@@ -523,12 +761,17 @@ impl Sim {
                 }
             }
             // A way to the operative, looked for again as they move on
-            let moved_on = flat(rules.hostages[k].goal, to) > MOVED;
+            let goal = rules.hostages[k].goal;
+            // Off a ladder he is over or under where he got on
+            let moved_on = flat(goal, to) > MOVED || self.follow_floor && (goal[1] - to[1]).abs() > STEP;
             let h = &rules.hostages[k];
             if (h.path.is_empty() && !h.stopped) || (now >= h.repath_at && moved_on) {
                 // With no way found, straight at them
-                let path = self.hostage_way(feet, to, &mut seeds_done).unwrap_or_else(|| vec![(to, None)]);
+                let found = self.hostage_way(feet, to, &mut seeds_done);
                 let h = &mut rules.hostages[k];
+                h.log_way = found.as_ref().and_then(|w| w.first()).map(|p| p.0);
+                h.blind = found.is_none();
+                let path = found.unwrap_or_else(|| vec![(to, None)]);
                 h.repath_at = now + REPATH;
                 h.stopped = false;
                 h.blocked_since = None;
@@ -536,8 +779,19 @@ impl Sim {
                 h.path = path;
             }
             let h = &mut rules.hostages[k];
+            if let Some((index, up)) = h.path.first().and_then(|p| p.1).and_then(super::nav::ladder_of) {
+                h.pressed = self.hostage_at_ladder(&mut h.path, i, (index, up), d > HURRY_BEYOND, dt, ev);
+                h.blocked_since = None;
+                continue;
+            }
             let before = h.path.first().map(|p| (p.0, flat(p.0, feet)));
-            h.pressed = self.walk_hostage(&mut h.path, i, d > HURRY_BEYOND, dt, ev);
+            h.climb = h.path.first().and_then(|p| self.hostage_starts_climb(i, p.0, dt));
+            if h.climb.is_some() {
+                h.pressed = false;
+                continue;
+            }
+            let keep = self.follow_floor && h.blind;
+            h.pressed = self.walk_hostage(&mut h.path, i, d > HURRY_BEYOND, keep, dt, ev);
             // A hostage whose steps get it no nearer for a while stops where it is, and waits for the
             // operative to move on, rather than walking into a wall for ever
             let n = &self.npcs[i];
@@ -548,7 +802,7 @@ impl Sim {
             // Toward the same point as before the step
             let after = h.path.first().filter(|p| before.is_some_and(|b| b.0 == p.0)).map(|p| flat(p.0, [n.pos[0], n.floor, n.pos[2]]));
             match (before, after) {
-                (Some((_, b)), Some(a)) if n.walking && b - a < 0.25 * WALK_SPEED * dt => {
+                (Some((_, b)), Some(a)) if n.walking && b - a < 0.25 * WALK_SPEED * crate::motion::scale(self.motion_clock) * dt => {
                     let since = *h.blocked_since.get_or_insert(now);
                     if now - since > HOSTAGE_BLOCKED {
                         h.path.clear();
@@ -558,6 +812,35 @@ impl Sim {
                     }
                 }
                 _ => h.blocked_since = None,
+            }
+        }
+        self.log_hostage_stops(rules);
+    }
+
+    /// Tells the event log of a hostage that has had a man to go after for `HOSTAGE_LOG_AFTER` seconds and not moved, and
+    /// once more when it goes on. It changes nothing in the game
+    fn log_hostage_stops(&mut self, rules: &mut MissionRules) {
+        let now = self.time;
+        for h in &mut rules.hostages {
+            let Some(n) = self.npcs.get(h.npc) else { continue };
+            let at = [n.pos[0], n.floor, n.pos[2]];
+            let area = n.walk_rooms.area();
+            let moved = h.log_still.is_some_and(|(from, _)| flat(from, at) > HOSTAGE_LOG_MOVED);
+            if moved && h.log_told {
+                self.note_hostage(h.npc, true, at, area, h.stuck, h.log_way, h.log_man.unwrap_or(at));
+                h.log_told = false;
+            }
+            // Once told, the stop lasts until it moves, whether or not it still has him to go after
+            if moved || (!h.log_wants && !h.log_told) {
+                h.log_still = None;
+            }
+            if !h.log_wants {
+                continue;
+            }
+            let (_, since) = *h.log_still.get_or_insert((at, now));
+            if !h.log_told && now - since >= HOSTAGE_LOG_AFTER {
+                self.note_hostage(h.npc, false, at, area, h.stuck, h.log_way, h.log_man.unwrap_or(at));
+                h.log_told = true;
             }
         }
     }
@@ -573,7 +856,123 @@ impl Sim {
         let floor = super::nav::Grid::floor(&self.world, to, &there);
         let there = floor.map(|f| self.world.floor_rooms(f)).unwrap_or(there);
         let rooms = self.rooms_at(feet, None);
-        floor.and_then(|f| self.nav.as_ref()?.path(&self.world, feet, &rooms, f, &there, &self.blocked_portals))
+        floor.and_then(|f| if self.hostages_climb() { self.ledge_nav.as_ref() } else { self.nav.as_ref() }?.path(&self.world, feet, &rooms, f, &there, &self.blocked_portals))
+    }
+
+    /// The next spot for a hostage at `feet` to back out to, the first `nth` of those round `stuck` tried, and how many are
+    /// tried with it: the places of the walking grid within `BACK_OUT` of there, nearest first, that a body can stand at
+    /// without a wall strip of the level's file pushing it off, but for those it is at already
+    fn clear_spot_near(&self, stuck: V3, feet: V3, nth: usize) -> Option<(usize, V3)> {
+        let sht = self.sht.as_ref()?;
+        let grid = if self.hostages_climb() { self.ledge_nav.as_ref() } else { self.nav.as_ref() }?;
+        let height = self.world.params().height;
+        let mut spots: Vec<(f32, u32, V3)> = grid.within(stuck, BACK_OUT, STEP).map(|i| (i, grid.at(i))).map(|(i, at)| (flat(at, stuck), i, at))
+            .filter(|&(_, _, at)| sht.area_of(at).is_some() && super::sweep::push_out(sht, at, at, super::sweep::RADIUS, height).is_none())
+            .collect();
+        spots.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        spots.iter().enumerate().skip(nth).find(|(_, s)| flat(s.2, feet) > ARRIVE).map(|(k, s)| (k + 1, s.2))
+    }
+
+    /// Whether a following hostage climbs the ledges on its way as the men do. Part of `wall_strips`
+    fn hostages_climb(&self) -> bool {
+        self.wall_strips && self.ledge_climb
+    }
+
+    /// The climb of hostage `i` onto a ledge on its way to `next`, more than a step over its feet: turned that way, with
+    /// the ledge in front of it, it works it as a man's use key does (`Sim::ledge_in_front`)
+    fn hostage_starts_climb(&mut self, i: usize, next: V3, dt: f32) -> Option<crate::ledge::Ledge> {
+        let n = &self.npcs[i];
+        if !self.hostages_climb() || next[1] - n.floor <= STEP {
+            return None;
+        }
+        let (dx, dz) = (next[0] - n.pos[0], next[2] - n.pos[2]);
+        let far = dx.hypot(dz);
+        if far < 1.0 {
+            return None;
+        }
+        let facing = [dx / far, dz / far];
+        let feet = [n.pos[0], n.floor, n.pos[2]];
+        // Stairs rise as much over a climb's reach: only a strip of the level's file with a ledge there is climbed
+        if let Some(sht) = self.sht.as_ref() {
+            let reach = 2.0 * crate::ladder::WALL_RADIUS;
+            let ahead = [feet[0] + facing[0] * reach, next[1], feet[2] + facing[1] * reach];
+            let area = n.walk_rooms.area().or_else(|| sht.area_of(feet));
+            if super::sweep::sweep_from(sht, area, feet, ahead, super::sweep::RADIUS) != super::sweep::Sweep::Ledge {
+                return None;
+            }
+        }
+        let own = Self::rooms_of_body(&self.visibility, &self.level, &self.world, self.sht.as_ref(), self.culling, feet, &mut self.npcs[i].walk_rooms);
+        let before = Self::enter_rooms(&mut self.world, &mut self.applied_rooms, own);
+        let ledge = self.world.ledge_ahead(feet, facing, crate::ladder::WALL_RADIUS, if self.ledge_measure { crate::ledge::DROP } else { 0.0 });
+        Self::leave_rooms(&mut self.world, &mut self.applied_rooms, before);
+        let (_, h) = ledge?;
+        let band = crate::ledge::Band::of(h, self.ledge_measure)?;
+        let travel = crate::ledge::travel(band)?;
+        // Not yet turned to it, it walks on at the ledge's face, turning as it goes
+        let want = facing[0].atan2(facing[1]).to_degrees();
+        let off = (want - self.npcs[i].yaw).to_radians();
+        if off.cos() < (TURN_RATE * dt).to_radians().cos() {
+            return None;
+        }
+        self.npcs[i].yaw = want;
+        Some(crate::ledge::Ledge::new(band, travel, facing, h))
+    }
+
+    /// Moves hostage `i` on a climb or a ladder from `from` to `to`: its room as any move does, its area by the links it
+    /// crosses alone, as in the original: the floor under it on the way is not looked at
+    pub(crate) fn climb_moves(&mut self, i: usize, from: V3, to: V3) {
+        let npc = &mut self.npcs[i];
+        let was = npc.walk_rooms.area();
+        Sim::advance_body(&self.visibility, &self.level, self.sht.as_ref(), &mut npc.walk_rooms, from, to);
+        if let (true, Some(sht), Some(was)) = (self.falls_hurt && self.area_floors, self.sht.as_ref(), was) {
+            npc.walk_rooms.follow(sht.step_area(was, from, to), to);
+        }
+    }
+
+    /// Hostage `i` has stepped off a ladder: its room is found again where it stands
+    pub(crate) fn ladder_left(&mut self, i: usize) {
+        let npc = &mut self.npcs[i];
+        let at = [npc.pos[0], npc.floor, npc.pos[2]];
+        let area = npc.walk_rooms.area().filter(|_| self.falls_hurt && self.area_floors);
+        npc.walk_rooms = Default::default();
+        if let Some(area) = area {
+            npc.walk_rooms.follow(area, at);
+        }
+    }
+
+    /// A tick of hostage `i`'s climb, as a man's goes (`Sim::climb_on`): the motion carries it up and forward, and at its end it
+    /// stands on the floor there. What is left of the climb.
+    pub(crate) fn hostage_climbs_on(&mut self, i: usize, mut ledge: crate::ledge::Ledge, dt: f32) -> Option<crate::ledge::Ledge> {
+        let step = ledge.advance(dt);
+        let n = &self.npcs[i];
+        let from = [n.pos[0], n.floor, n.pos[2]];
+        let up = from[1] + step.rise;
+        // The walls are tried at the height it is still to rise to, so the ledge's own face does not stop it
+        let raised = [from[0], up + step.still_to_rise, from[2]];
+        let own = Self::rooms_of_body(&self.visibility, &self.level, &self.world, self.sht.as_ref(), self.culling, from, &mut self.npcs[i].walk_rooms);
+        let before = Self::enter_rooms(&mut self.world, &mut self.applied_rooms, own);
+        let mut body = crate::collision::Player::new(raised);
+        self.world.move_flat(&mut body, step.flat);
+        Self::leave_rooms(&mut self.world, &mut self.applied_rooms, before);
+        let to = [body.pos[0], up, body.pos[2]];
+        let npc = &mut self.npcs[i];
+        npc.pos = [to[0], npc.pos[1] + step.rise, to[2]];
+        npc.floor = to[1];
+        npc.walking = false;
+        // The floor at the climb's end is looked for from the area the links left it in
+        self.climb_moves(i, from, to);
+        let npc = &mut self.npcs[i];
+        if !ledge.over() {
+            // At the climb's own frame, whatever the clock a gesture is shown by
+            npc.gesture = Some((ledge.band.motion(), self.time - ledge.frame() / 30.0));
+            return Some(ledge);
+        }
+        npc.gesture = None;
+        let (_, floor) = Sim::walk_in_own_rooms(&mut self.world, &mut self.applied_rooms, &self.visibility, &self.level, self.sht.as_ref(), self.culling, self.area_floors, self.link_floor, npc, [0.0; 2], dt);
+        let floor = floor.unwrap_or(npc.floor);
+        npc.pos[1] += floor - npc.floor;
+        npc.floor = floor;
+        None
     }
 
     /// Hostage `k` joined operative `s`'s team: the rescuer says a come line (a third each of come1, come2, come3), once in ten
@@ -592,7 +991,7 @@ impl Sim {
             }
         }
         let coin = usize::from(self.voice_draw(rules.hostages[k].npc, SALT_JOIN_COIN) >= 0.5);
-        let base = if self.npcs[rules.hostages[k].npc].hostage_self_control < SELF_CONTROL_LOW { 2 } else { 0 };
+        let base = if self.hostage_courage(rules.hostages[k].npc) < SELF_CONTROL_LOW { 2 } else { 0 };
         rules.hostages[k].voice_due = Some((now + 1.0, base + coin));
     }
 
@@ -608,8 +1007,188 @@ impl Sim {
     fn hostage_left_lines_own(&mut self, rules: &mut MissionRules, k: usize) {
         let now = self.time;
         let coin = usize::from(self.voice_draw(rules.hostages[k].npc, SALT_LEAVE_COIN) >= 0.5);
-        let base = if self.npcs[rules.hostages[k].npc].hostage_self_control < SELF_CONTROL_LOW { 6 } else { 4 };
+        let base = if self.hostage_courage(rules.hostages[k].npc) < SELF_CONTROL_LOW { 6 } else { 4 };
         rules.hostages[k].voice_due = Some((now + 1.0, base + coin));
+    }
+
+    /// Hostage `i`'s Self-control: as the difficulty leaves it by `Sim::hostage_fright`, else its file's
+    fn hostage_courage(&self, i: usize) -> f32 {
+        let n = &self.npcs[i];
+        n.hostage_by_level.filter(|_| self.hostage_fright).map_or(n.hostage_self_control, |b| b.0)
+    }
+
+    /// A tick of hostage `k`'s fright (`Sim::hostage_fright`): its fear, a bullet that narrowly missed it (`missed`), and
+    /// the one fear check of its life. `fallen` is who has gone down since the last tick.
+    fn hostage_fright_tick(&mut self, rules: &mut MissionRules, k: usize, dt: f32, missed: bool, fallen: &[crate::eventlog::Actor], ev: &mut Vec<Event>) {
+        use super::hostage;
+        let i = rules.hostages[k].npc;
+        let now = self.time;
+        if let Some((_, limit)) = self.npcs[i].hostage_by_level {
+            self.npcs[i].health.limit = limit.clamp(1, 255) as u8;
+        }
+        let downs = fallen.iter().filter(|&&a| a != crate::eventlog::Actor::Npc(i) && self.hostage_sees(i, a)).count() as u32;
+        let n = &self.npcs[i];
+        let health = (n.health.hp, n.health.wounds);
+        let f = &mut rules.hostages[k].fright;
+        f.guard.tick(dt);
+        if let Some(t) = f.panicked.as_mut() {
+            *t += dt;
+        }
+        let long = f.panicked.is_some_and(|t| t > hostage::FAIR_GAME_AFTER);
+        let hit = f.seen.replace(health).filter(|&(hp, wounds)| health.0 < hp || health.1 > wounds).map(|_| health.1);
+        let threat = self.npcs[i].terrorist_threat;
+        let captive = hostage::captive(threat, self.npcs[i].held_by_plan, rules.hostages[k].care, long);
+        self.npcs[i].fair_game |= long;
+        self.npcs[i].hands_up = self.stock_ai_rest && captive && self.npcs[i].ladder.is_none() && self.npcs[i].drop.is_none();
+        let mut draws = 0;
+        let mut fear = rules.hostages[k].fright.fear;
+        let mut seen_a_fall = rules.hostages[k].fright.seen_a_fall;
+        hostage::frighten(&mut fear, hit, downs, &mut seen_a_fall, captive, dt, &mut || {
+            draws += 1;
+            self.voice_draw(i, SALT_FEAR + draws)
+        });
+        (rules.hostages[k].fright.fear, rules.hostages[k].fright.seen_a_fall) = (fear, seen_a_fall);
+        if missed {
+            match rules.hostages[k].fright.panic {
+                // Well into a panic, a near miss starts it over
+                Some(p) if now - p.since >= super::original_ai::PANIC_NEAR_MISS => {
+                    rules.hostages[k].fright.panic = None;
+                    self.hostage_panics(rules, k, ev);
+                }
+                _ if self.voice_draw(i, SALT_NEAR_MISS) < hostage::NEAR_MISS_PANICS => self.hostage_panics(rules, k, ev),
+                _ => {}
+            }
+        }
+        let level = fear.trunc() as i32 - self.hostage_courage(i) as i32;
+        let f = &mut rules.hostages[k].fright;
+        if f.checked || level <= 0 {
+            return;
+        }
+        f.checked = true;
+        if level >= hostage::PANIC_LEVEL {
+            if f.panic.is_none() {
+                self.hostage_panics(rules, k, ev);
+            }
+        } else if f.panic.is_none() && now >= f.startled_until {
+            self.hostage_screams(rules, k, ev);
+            if !self.hostage_sits(i) {
+                self.hostage_startles(rules, k, ev);
+            }
+        }
+    }
+
+    fn hostage_sits(&self, i: usize) -> bool {
+        matches!(self.npcs[i].stance, Some(Stance::SitInChair | Stance::Slouch))
+    }
+
+    /// Hostage `k` panics: it leaves whom it follows and runs for cover. One that sits only says a panic line or screams, by
+    /// a coin; one already panicking only says a panic line.
+    fn hostage_panics(&mut self, rules: &mut MissionRules, k: usize, ev: &mut Vec<Event>) {
+        let i = rules.hostages[k].npc;
+        let now = self.time;
+        if rules.hostages[k].fright.panic.is_none() {
+            if self.hostage_sits(i) {
+                if self.voice_draw(i, SALT_SITS) < 0.5 {
+                    self.hostage_screams(rules, k, ev);
+                    return;
+                }
+            } else {
+                rules.hostages[k].set_care(Care::Waiting);
+                self.npcs[i].cover_point = None;
+                let f = &mut rules.hostages[k].fright;
+                (f.panic, f.startled_until) = (Some(super::hostage::Panic { since: now, run: None }), 0.0);
+                f.panicked.get_or_insert(0.0);
+                rules.hostages[k].takes_cover = None;
+                ev.push(Event::Log(format!("t={now:.2} hostage {} panics", self.npcs[i].name)));
+            }
+        }
+        let cue = super::hostage::panic_cue(self.voice_draw(i, SALT_PANIC_LINE));
+        self.hostage_says_guarded(&mut rules.hostages[k], cue, ev);
+    }
+
+    fn hostage_screams(&mut self, rules: &mut MissionRules, k: usize, ev: &mut Vec<Event>) {
+        let i = rules.hostages[k].npc;
+        let cue = super::hostage::scream_cue(self.voice_draw(i, SALT_SCREAM) >= 0.5);
+        if rules.hostages[k].fright.guard.free() {
+            ev.push(Event::Log(format!("t={:.2} hostage {} screams", self.time, self.npcs[i].name)));
+        }
+        self.hostage_says_guarded(&mut rules.hostages[k], cue, ev);
+    }
+
+    /// The startle: a motion by its posture, where the game has it, and its line with it
+    fn hostage_startles(&mut self, rules: &mut MissionRules, k: usize, ev: &mut Vec<Event>) {
+        let i = rules.hostages[k].npc;
+        let now = self.time;
+        let motion = super::hostage::startle_motion(self.npcs[i].stance, self.voice_draw(i, SALT_STARTLE));
+        let seconds = self.characters.as_ref().and_then(|c| c.frames_of(motion)).map(|f| f / 30.0);
+        if seconds.is_some() {
+            self.npcs[i].gesture = Some((motion, now));
+        }
+        rules.hostages[k].fright.startled_until = now + seconds.unwrap_or(0.0);
+        ev.push(Event::Log(format!("t={now:.2} hostage {} startles", self.npcs[i].name)));
+        let cue = super::hostage::startle_cue(self.voice_draw(i, SALT_STARTLE_LINE) >= 0.5);
+        self.hostage_says(i, cue, ev);
+    }
+
+    /// A line that waits for the hostage's voice guard, which then counts down from the line's length (nothing for a line
+    /// the game lacks) and a gap
+    fn hostage_says_guarded(&mut self, h: &mut Hostage, cue: usize, ev: &mut Vec<Event>) {
+        if !h.fright.guard.free() {
+            return;
+        }
+        let length = self.hostage_line(h.npc, cue)
+            .and_then(|name| crate::gamedata::open(crate::gamedata::resolve(&std::path::Path::new("data/sound").join(name))?).ok())
+            .and_then(|mut file| {
+                let mut all = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut all).ok()?;
+                crate::sound::wav_seconds(&all)
+            });
+        h.fright.guard.said(length.unwrap_or(0.0));
+        self.hostage_says(h.npc, cue, ev);
+    }
+
+    /// Where hostage `h`, on the run to cover `step` (a panic, or the one cover step of `hostage_returns`), goes this
+    /// tick: to the cover its search gave from where it stood. The step as it goes on, with whether its run is over, and
+    /// no place while it waits there.
+    fn hostage_cover_run(&mut self, h: &mut Hostage, step: Option<super::hostage::Panic>, dt: f32) -> (Option<(super::hostage::Panic, bool)>, Option<V3>) {
+        let i = h.npc;
+        let now = self.time;
+        let feet = [self.npcs[i].pos[0], self.npcs[i].floor, self.npcs[i].pos[2]];
+        let Some(mut panic) = step else { return (None, None) };
+        let mut run = match panic.run {
+            Some(run) => run,
+            None => {
+                self.ensure_nav();
+                let rooms = self.line_rooms(feet, None);
+                self.npcs[i].cover_point = None;
+                let run = self.cover_search(i, &mut h.fright.cover_history, &mut h.path, feet, &rooms, feet, super::original_ai::COVER_REACH_EMPTY);
+                self.npcs[i].cover_point = run.point;
+                (h.goal, h.repath_at, h.stopped, h.blocked_since) = (run.to, now + REPATH, false, None);
+                run
+            }
+        };
+        // Held up too long on the way it gives the run up, and searches anew
+        let done = super::terrorist::run_tick(&mut run, &mut h.path, feet, self.npcs[i].yaw, now) || h.stopped;
+        panic.run = (!done).then_some(run);
+        let step = Some((panic, done));
+        if done {
+            h.stopped = false;
+            return (step, None);
+        }
+        if let Some((_, face)) = run.there {
+            self.npcs[i].stance = Some(if run.crouch { Stance::Kneel } else { Stance::Stand });
+            if let Some(face) = face {
+                self.npcs[i].yaw = turn_toward(self.npcs[i].yaw, face, TURN_RATE * dt);
+            }
+            return (step, None);
+        }
+        (step, Some(run.to))
+    }
+
+    /// The name of hostage `i`'s line of cue `cue`, the man's or the woman's by its file's Sex
+    fn hostage_line(&self, i: usize, cue: usize) -> Option<String> {
+        let template = super::original_ai::HOSTAGE_CUES.get(cue)?;
+        Some(format!("English/h{}{}.wav", super::hostage::voice_letter(self.npcs[i].female), &template[2..]))
     }
 
     /// Hostage `i` says the line of cue `cue` (`original_ai::HOSTAGE_CUES`) in its own voice, the man's or the woman's by its
@@ -620,8 +1199,7 @@ impl Sim {
 
     /// `hostage_says`, with `has` telling whether the game holds a file
     fn hostage_voice(&mut self, i: usize, cue: usize, has: &dyn Fn(&str) -> bool, ev: &mut Vec<Event>) {
-        let Some(template) = super::original_ai::HOSTAGE_CUES.get(cue) else { return };
-        let name = format!("English/h{}{}.wav", super::hostage::voice_letter(self.npcs[i].female), &template[2..]);
+        let Some(name) = self.hostage_line(i, cue) else { return };
         // What it stirs in those who hear it does not depend on the game holding the file
         let at = self.npcs[i].pos;
         self.emit_voice(&name, at, self.side_of(super::SoundBy::Npc(i)), Some(i));
@@ -637,6 +1215,55 @@ impl Sim {
         std::mem::take(&mut self.rescue_lines)
     }
 
+    /// Whether character `t` is a terrorist who is up: alive, in play and not given up
+    fn captor_up(&self, t: usize) -> bool {
+        self.npcs.get(t).is_some_and(|n| n.in_play() && !n.health.is_dead() && n.mind.as_ref().is_none_or(|m| !m.surrendered()))
+    }
+
+    /// The terrorists up in terrorist `t`'s team
+    fn captors(&self, t: usize) -> Vec<usize> {
+        let Some(team) = self.npcs.get(t).and_then(|n| n.mind.as_ref()).map(|m| m.team) else {
+            return if self.captor_up(t) { vec![t] } else { Vec::new() };
+        };
+        (0..self.npcs.len()).filter(|&c| self.npcs[c].mind.as_ref().is_some_and(|m| m.team == team) && self.captor_up(c)).collect()
+    }
+
+    /// Whether terrorist `t` has no mind for a hostage: gone to look at a point, in panic, or looking at a grenade
+    fn captor_busy(&self, t: usize) -> bool {
+        use super::terrorist::HeardStep;
+        self.npcs[t].mind.as_ref().is_some_and(|m| {
+            m.seek.is_some() || m.seek_until.is_some() || matches!(m.heard_steps.last(), Some(HeardStep::Investigate { .. })) || m.panic.is_some() || m.grenade_look.is_some_and(|(_, until)| self.time < until)
+        })
+    }
+
+    /// Whether hostage `h`'s team (not its own) has nobody left for it to follow (`hostage_returns`): an operative team with
+    /// no operative up, or a terrorist team with no terrorist up or every one of them busy. `near` is whether an operative
+    /// is near, for one that follows a man with no team held.
+    fn hostage_left_alone(&self, h: &Hostage, ops: &[usize], near: bool) -> bool {
+        match h.care {
+            Care::Following(s) => match h.team {
+                Some(number) => self.escort_teams.iter().find(|t| t.number == number).is_some_and(|t| !t.members.iter().any(|m| ops.contains(m))),
+                None => !ops.contains(&s) && !near,
+            },
+            Care::Taken(t) => self.captors(t).iter().all(|&c| self.captor_busy(c)),
+            _ => false,
+        }
+    }
+
+    /// Hostage `k` goes back to its own team (`hostage_returns`): it has one step to take cover from where it stands, and
+    /// from then on it counts as one who has panicked, whom terrorists may soon shoot at
+    fn hostage_goes_back(&mut self, rules: &mut MissionRules, k: usize, ev: &mut Vec<Event>) {
+        let i = rules.hostages[k].npc;
+        let now = self.time;
+        let h = &mut rules.hostages[k];
+        h.set_care(Care::Waiting);
+        (h.fright.panic, h.fright.startled_until) = (None, 0.0);
+        h.fright.panicked.get_or_insert(0.0);
+        h.takes_cover = Some(super::hostage::Panic { since: now, run: None });
+        self.npcs[i].cover_point = None;
+        ev.push(Event::Log(format!("t={now:.2} hostage {} has nobody left to follow and takes cover", self.npcs[i].name)));
+    }
+
     /// Whether character `t` is a terrorist whose team is on the Escort rule (mode 7) and who is up
     fn terrorist_escorts(&self, t: usize) -> bool {
         self.npcs.get(t).is_some_and(|n| !n.health.is_dead() && n.mind.as_ref().is_some_and(|m| !m.surrendered() && m.mode() == super::original_ai::Mode::TerroristEscort))
@@ -646,15 +1273,28 @@ impl Sim {
     /// alertness, the cone and the close range, how visible the man is) and a clear line from its eyes to his chest. A
     /// glimpse, out past the sight, is no contact and never joins it.
     fn hostage_sees(&self, i: usize, who: crate::eventlog::Actor) -> bool {
-        let Some((chest, _)) = self.chest_of(who) else { return false };
+        let Some((chest, his_feet)) = self.chest_of(who) else { return false };
         let (crouched, moving) = match who {
             crate::eventlog::Actor::Player(s) => (self.players[s].player.crouched, self.players[s].aim.pace != super::aim::Pace::Stopped),
             crate::eventlog::Actor::Npc(t) => (super::terrorist::kneels(self.npcs[t].stance), self.npcs[t].walking),
         };
         let n = &self.npcs[i];
-        let (half, range) = super::terrorist::view_of(crate::mission::Alertness::Bored, self.sight);
-        let eye = [n.pos[0], n.floor + self.world.params().eye_height, n.pos[2]];
-        super::terrorist::sees(half, range, eye, n.yaw, chest, super::terrorist::visibility(crouched, moving)) && self.sees_clear(eye, chest)
+        let (half, mut range) = super::terrorist::view_of(crate::mission::Alertness::Bored, self.sight);
+        if self.wall_strips {
+            // Low on the floor it sees further, as anyone does; none is waiting at a run
+            range *= super::terrorist::sight_factor_original(n.stance, false);
+        }
+        let eye = if self.eye_heights() { self.npc_eye(n) } else { [n.pos[0], n.floor + self.world.params().eye_height, n.pos[2]] };
+        if !super::terrorist::sees(half, range, eye, n.yaw, chest, super::terrorist::visibility(crouched, moving)) {
+            return false;
+        }
+        if self.wall_strips {
+            // Each one's rooms by his own feet: a standing man's height below kneeling eyes is under the floor
+            let rooms = |feet: V3| self.line_rooms(feet, None);
+            self.sees_by(super::Shooter::Character(i), eye, &rooms([n.pos[0], n.floor, n.pos[2]]), chest, &rooms(his_feet))
+        } else {
+            self.own_look_at(super::Shooter::Character(i), eye, chest, Some(who)).unwrap_or_else(|| self.sees_clear(eye, chest) && self.round_reaches_man(super::Shooter::Character(i), eye, chest, Some(who)))
+        }
     }
 
     /// Hostage `k`, waiting, joins a man it has in its contacts whose team is on the Escort rule: an operative's (with the
@@ -676,7 +1316,7 @@ impl Sim {
             }
             seen.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
-        let terrorist = (0..self.npcs.len()).filter(|&t| self.terrorist_escorts(t)).filter(|&t| self.hostage_sees(i, crate::eventlog::Actor::Npc(t))).map(|t| (flat([self.npcs[t].pos[0], self.npcs[t].floor, self.npcs[t].pos[2]], feet), t)).min_by(|a, b| a.0.total_cmp(&b.0));
+        let terrorist = (0..self.npcs.len()).filter(|&t| self.terrorist_escorts(t) && !(self.hostage_returns && self.captors(t).iter().all(|&c| self.captor_busy(c)))).filter(|&t| self.hostage_sees(i, crate::eventlog::Actor::Npc(t))).map(|t| (flat([self.npcs[t].pos[0], self.npcs[t].floor, self.npcs[t].pos[2]], feet), t)).min_by(|a, b| a.0.total_cmp(&b.0));
         match (seen.first().copied(), terrorist) {
             (Some((d, s, team)), t) if t.is_none_or(|t| d <= t.0) => {
                 let members: Vec<usize> = self.escort_teams.iter().find(|t| t.number == team).map_or(Vec::new(), |t| t.members.iter().copied().filter(|m| ops.contains(m)).collect());
@@ -719,6 +1359,15 @@ impl Sim {
         file
     }
 
+    /// The men of team `team`'s file (`escort_file`), a hostage as his character
+    pub(super) fn file_men(&self, rules: &MissionRules, members: &[usize], team: u32) -> Vec<crate::eventlog::Actor> {
+        use crate::eventlog::Actor;
+        self.escort_file(rules, members, team).into_iter().map(|p| match p {
+            Place::Man(m) => Actor::Player(m),
+            Place::Hostage(k) => Actor::Npc(rules.hostages[k].npc),
+        }).collect()
+    }
+
     /// Hostage `k`, in an Escort team's file, this tick: it follows the one in front of it. With its team off the Escort rule (or
     /// gone) it is left behind, with the rescuer's and its own line; with no one in front of it (every man ahead fallen) it is handed
     /// back without a word. Never to a team that is not on the rule, and a new owner starts it afresh. Part of `escort_sight`.
@@ -745,6 +1394,7 @@ impl Sim {
             ev.push(Event::Log(format!("t={now:.2} hostage {} is handed back: no one is in front of it", self.npcs[i].name)));
             return;
         };
+        let climbing: Vec<bool> = rules.hostages.iter().map(|h| self.npcs[h.npc].ladder.is_some()).collect();
         let lead = match front {
             Place::Man(m) => self.players[m].player.pos,
             Place::Hostage(j) => {
@@ -755,6 +1405,14 @@ impl Sim {
         let man = file[..at].iter().rev().find_map(|p| if let Place::Man(m) = p { Some(*m) } else { None });
         let h = &mut rules.hostages[k];
         h.lead = Some(lead);
+        if h.front.replace(front) != Some(front) && self.follow_floor {
+            h.trail = None;
+            h.path.clear();
+        }
+        h.lead_climbs = match front {
+            Place::Man(m) => self.players[m].ladder.is_some(),
+            Place::Hostage(j) => climbing[j],
+        };
         if let Some(m) = man {
             h.care = Care::Following(m);
             h.rescuer = Some(m);
@@ -794,33 +1452,211 @@ impl Sim {
 
     /// Where characters can walk, made when one has somewhere to go and none has needed it yet
     fn ensure_nav(&mut self) {
-        if self.nav.is_some() {
+        let climbs = self.hostages_climb();
+        if if climbs { self.ledge_nav.is_some() } else { self.nav.is_some() } {
             return;
         }
         let feet = self.npcs.iter().map(|n| [n.pos[0], n.floor, n.pos[2]])
             .chain(self.spawns.iter().copied())
             .chain(self.players.iter().filter(|p| p.active).map(|p| p.player.pos));
         let seeds: Vec<(V3, Vec<u32>)> = feet.map(|f| (f, self.rooms_at(f, None))).collect();
-        self.nav = Some(super::nav::Grid::new(&self.world, &self.level, &self.visibility, &seeds));
+        if climbs {
+            // With `hostage_ladders` its ways go over the ladders as a team man's do
+            let ladders: &[crate::ladder::Ladder] = if self.hostage_ladders { &self.ladders } else { &[] };
+            self.ledge_nav = Some(super::nav::Grid::with_ladders(&self.world, &self.level, &self.visibility, &seeds, ladders, true, self.sht.as_ref()));
+        } else {
+            self.nav = Some(super::nav::Grid::new(&self.world, &self.level, &self.visibility, &seeds));
+        }
     }
 
-    /// A step along a way, opening the doors on it
-    fn walk_hostage(&mut self, path: &mut Vec<(V3, Option<u32>)>, i: usize, hurry: bool, dt: f32, ev: &mut Vec<Event>) -> bool {
+    /// Hostage `i`, whose way goes on over ladder `index` (`up` or down) to the point at its head: walks to where the ladder
+    /// is mounted, faces it, waits while anyone is on it, and gets on as a use press does. Whether it pressed on with a step
+    fn hostage_at_ladder(&mut self, path: &mut Vec<(V3, Option<u32>)>, i: usize, (index, up): (usize, bool), hurry: bool, dt: f32, ev: &mut Vec<Event>) -> bool {
+        let n = &self.npcs[i];
+        let (feet, yaw) = ([n.pos[0], n.floor, n.pos[2]], n.yaw);
+        let Some(l) = self.ladders.get(index) else {
+            path.clear();
+            return false;
+        };
+        // Over it already
+        if (feet[1] - path[0].0[1]).abs() <= STEP {
+            path.remove(0);
+            return false;
+        }
+        let end = if up { crate::ladder::End::Bottom } else { crate::ladder::End::Top };
+        let spot = l.mount_spot(end);
+        if flat(feet, spot) >= ARRIVE {
+            return self.walk_hostage(&mut vec![(spot, None)], i, hurry, self.follow_floor, dt, ev);
+        }
+        let (dx, dz) = (l.mid[0] - feet[0], l.mid[2] - feet[2]);
+        let yaw = turn_toward(yaw, dx.atan2(dz).to_degrees(), TURN_RATE * dt);
+        let look = [yaw.to_radians().sin(), yaw.to_radians().cos()];
+        let ready = l.reachable(feet, look).is_some_and(|(e, _)| e == end);
+        let npc = &mut self.npcs[i];
+        npc.walking = false;
+        npc.yaw = yaw;
+        npc.stance = Some(Stance::Stand);
+        if !ready {
+            // Not in a press's reach from here: on toward the strip itself
+            return self.walk_hostage(&mut vec![(spot, None)], i, hurry, self.follow_floor, dt, ev);
+        }
+        // Before `ladder_motions` she waits while anyone is on it
+        if (self.ladder_travels().is_none() && self.ladder_taken(index, None, Some(i))) || self.held_by_stun(crate::eventlog::Actor::Npc(i)) {
+            return false;
+        }
+        // Nothing is in a hostage's hands to put away
+        let on = self.ladder_begins(self.ladder_entry(index, end, feet), 0.0);
+        // Refused, she walks on at the ladder as an operative does, so that she and the man in her way meet
+        if let Some(to) = self.ladder_refused(crate::eventlog::Actor::Npc(i), index, end, feet) {
+            return self.walk_hostage(&mut vec![(to, None)], i, hurry, self.follow_floor, dt, ev);
+        }
+        self.note_ladder(i, on.index, true, end, ev);
+        if let crate::ladder::Phase::Stow { at, .. } = on.phase {
+            let n = &mut self.npcs[i];
+            (n.pos, n.floor) = ([at[0], n.pos[1] + at[1] - n.floor, at[2]], at[1]);
+        }
+        self.npcs[i].ladder = Some(on);
+        false
+    }
+
+    /// A tick of hostage `h` on its ladder, by the men's own climb (`Sim::ladder_tick`). It goes the way the man it follows
+    /// goes, when he is on a ladder near it; else toward the point of its way at the ladder's other end
+    fn hostage_climbs_ladder(&mut self, h: &mut Hostage, dt: f32, ev: &mut Vec<Event>) {
+        let i = h.npc;
+        let Some(on) = self.npcs[i].ladder else { return };
+        if self.ladders.get(on.index).is_none() {
+            // (a phase the older rule never makes was made under the motions, though they have gone off since)
+            let glides = matches!(on.phase, crate::ladder::Phase::Mount { .. } | crate::ladder::Phase::On { .. } | crate::ladder::Phase::Off { .. });
+            if self.ladder_motions || !glides {
+                self.drop_off_ladder(i, dt);
+            } else {
+                self.npcs[i].ladder = None;
+            }
+            return;
+        }
+        if self.frozen && self.ladder_travels().is_some() {
+            return;
+        }
+        let n = &self.npcs[i];
+        let from = [n.pos[0], n.floor, n.pos[2]];
+        let man = match h.care {
+            Care::Following(s) => self.players.get(s).filter(|p| p.active && p.respawn_at.is_none()),
+            _ => None,
+        };
+        let head = h.path.first().map(|p| p.0);
+        let toward = man.filter(|p| p.ladder.is_some() && flat(p.player.pos, from) < LADDER_MATE)
+            .map(|p| p.player.pos).or(head).or_else(|| man.map(|p| p.player.pos));
+        // One who gives way climbs away from the man he gives way to
+        let away = self.npcs[i].people.yielding.filter(|_| self.npcs[i].people.steps_aside())
+            .and_then(|y| self.people_body(y.for_whom)).map(|(him, _)| if him.feet[1] > from[1] { -1 } else { 1 });
+        let mut dir = away.or(h.turned_back).unwrap_or(match toward {
+            Some(t) if t[1] > from[1] => 1,
+            Some(_) => -1,
+            None => if on.going_up { 1 } else { -1 },
+        });
+        // With no room to get off for as long as a navigator's stuck man is given, it climbs back (as `gives_the_ladder_up`)
+        if let Some(end) = self.ladder_no_room(crate::eventlog::Actor::Npc(i)).filter(|_| h.turned_back.is_none()) {
+            if self.time - *h.no_room_since.get_or_insert(self.time) >= 3.0 * crate::net::tactics::STALLED {
+                dir = if end == crate::ladder::End::Top { -1 } else { 1 };
+                h.turned_back = Some(dir);
+                h.path.clear();
+            }
+        } else {
+            h.no_room_since = None;
+        }
+        let mut met = Vec::new();
+        let (next, to, _) = self.ladder_tick(crate::eventlog::Actor::Npc(i), on, from, dir, crate::ladder::speed(self.ladder_run) * crate::motion::scale(self.motion_clock), dt, &mut met);
+        let l = &self.ladders[on.index];
+        let face = -crate::ladder::face_yaw(l.out);
+        let npc = &mut self.npcs[i];
+        npc.yaw = crate::ladder::blend_yaw(npc.yaw, face, next.map_or(0.0, |o| crate::ladder::engaged(o.phase, self.time)));
+        npc.pos = [to[0], npc.pos[1] + to[1] - npc.floor, to[2]];
+        npc.floor = to[1];
+        npc.walking = false;
+        npc.ladder = next;
+        // Off it without getting off (the rule that held him there went off): he falls
+        let landed = matches!(on.phase, crate::ladder::Phase::Off { .. }) || matches!(on.phase, crate::ladder::Phase::End { .. }) && self.ladder_motions;
+        if next.is_none() && !landed {
+            npc.drop = Some(0.0);
+        }
+        if !met.is_empty() {
+            npc.people.bumped = met;
+        }
+        h.pressed = false;
+        self.climb_moves(i, from, to);
+        if next.is_none() && let crate::ladder::Phase::Off { end, .. } | crate::ladder::Phase::End { end, .. } = on.phase {
+            // Its room is found again where it stands, and a way from there looked for
+            self.ladder_left(i);
+            h.path.clear();
+            // One that gave an end up stands where it came down until the man it follows moves on
+            h.stopped = h.turned_back.take().is_some();
+            h.blocked_since = None;
+            h.anchors = Default::default();
+            self.note_ladder(i, on.index, false, end, ev);
+        }
+    }
+
+    /// Tells the logs that hostage `i` gets on or off ladder `index` at `end`
+    fn note_ladder(&mut self, i: usize, index: usize, gets_on: bool, end: crate::ladder::End, ev: &mut Vec<Event>) {
+        let (what, way) = if gets_on { ("on", "from") } else { ("off", "at") };
+        let side = if end == crate::ladder::End::Top { "top" } else { "foot" };
+        let n = &self.npcs[i];
+        let (ladder, at) = (self.ladders[index].name.clone(), [n.pos[0], n.floor, n.pos[2]]);
+        ev.push(Event::Log(format!("t={:.2} hostage {} gets {what} ladder {ladder} {way} the {side}", self.time, n.name)));
+        self.note_hostage_ladder(i, gets_on, end == crate::ladder::End::Top, ladder, at);
+    }
+
+    /// One killed on a ladder lets go of it and drops to the floor under it, as a player does (`Sim::player_fell`)
+    fn drop_off_ladder(&mut self, i: usize, dt: f32) {
+        let n = &mut self.npcs[i];
+        if n.ladder.take().is_some() {
+            n.drop = Some(0.0);
+        }
+        let Some(vel_y) = n.drop else { return };
+        let mut body = crate::collision::Player { vel_y, on_ground: false, ..crate::collision::Player::new([n.pos[0], n.floor, n.pos[2]]) };
+        let own = Self::rooms_of_body(&self.visibility, &self.level, &self.world, self.sht.as_ref(), self.culling, body.pos, &mut n.walk_rooms);
+        let before = Self::enter_rooms(&mut self.world, &mut self.applied_rooms, own);
+        self.world.step_body(&mut body, [0.0; 2], dt, super::characters::FALL_RADIUS);
+        Self::leave_rooms(&mut self.world, &mut self.applied_rooms, before);
+        n.pos[1] += body.pos[1] - n.floor;
+        n.floor = body.pos[1];
+        n.drop = (!body.on_ground).then_some(body.vel_y);
+    }
+
+    /// The speed a hostage walks at, hurried or not
+    pub(super) fn hostage_speed(&self, i: usize, hurry: bool) -> f32 {
+        (if hurry { RUN_SPEED } else { WALK_SPEED }) * crate::motion::scale(self.motion_clock) * self.npc_slow(i)
+    }
+
+    /// A step along a way, opening the doors on it. With `keep_floor` a step that would leave it more than a step
+    /// further down is not taken
+    pub(super) fn walk_hostage(&mut self, path: &mut Vec<(V3, Option<u32>)>, i: usize, hurry: bool, keep_floor: bool, dt: f32, ev: &mut Vec<Event>) -> bool {
         // A hostage stepping aside (`Sim::human_collision`) runs only that: his way waits, its doors unopened
         if self.human_collision && self.npcs[i].people.stepped {
             return false;
         }
-        let Some(&(next, doorway)) = path.first() else {
+        // Round a vehicle in his way, as anyone walking
+        let feet = [self.npcs[i].pos[0], self.npcs[i].floor, self.npcs[i].pos[2]];
+        let _ = super::vehicle::walk_round(&self.world.blockers, self.sht.as_ref(), path, self.npcs[i].touched_vehicle.take(), feet);
+        // At a point of its way it goes on to the next in the same tick
+        let at_ladder = |p: &(V3, Option<u32>)| p.1.and_then(super::nav::ladder_of).is_some();
+        while self.wall_strips && path.len() > 1 && !at_ladder(&path[0]) && flat(path[0].0, self.npcs[i].pos) < ARRIVE && !(self.hostages_climb() && path[0].0[1] - self.npcs[i].floor > STEP) {
+            path.remove(0);
+        }
+        let Some(&(next, doorway)) = path.first().filter(|p| !at_ladder(p)) else {
             self.npcs[i].walking = false;
             return false;
         };
         let now = self.time;
         let rule = self.door_sounds;
+        let full = self.hostage_speed(i, hurry);
         let npc = &mut self.npcs[i];
         let (dx, dz) = (next[0] - npc.pos[0], next[2] - npc.pos[2]);
         let left = (dx * dx + dz * dz).sqrt();
         // Every leaf of the doorway (a pair of leaves shares one)
         let leaves: Vec<usize> = doorway.map_or(Vec::new(), |p| (0..self.doors.len()).filter(|&k| self.doors[k].portal == Some(p as usize)).collect());
+        // Those he waits at (`Sim::double_doors` lets him by an open leaf of a pair)
+        let leaves = super::door_use::wanted(self.double_doors, &self.door_states, &self.world, leaves, feet, next);
         if leaves.iter().any(|&k| {
             let auto = self.auto_doors && self.doors[k].auto;
             self.door_states[k].open < 1.0 && (!auto || self.door_states[k].opening)
@@ -829,9 +1665,9 @@ impl Sim {
                 if self.auto_doors && self.doors[k].auto {
                     continue;
                 }
-                if self.door_states[k].wants_opening() {
-                    self.door_states[k].head(true);
-                    let sound = super::door_sound_name(&self.doors, rule, self.auto_doors, k, true);
+                let turned = if self.door_states[k].wants_opening() { super::door_use::leaves!(self).ai_open(k, Some(super::doornote::DoorBy::Npc(i))) } else { Vec::new() };
+                for (k, opening) in turned {
+                    let sound = super::door_sound_name(&self.doors, rule, self.auto_doors, k, opening);
                     let d = &self.doors[k];
                     if let Some(sound) = sound {
                         let at = d.center(self.door_states[k].open);
@@ -842,11 +1678,17 @@ impl Sim {
                             self.heard.push(super::hearing::Heard { at, min, max, kinds: super::hearing::Kind::Door.bit(), side: super::hearing::Side::Hostage, by: Some(i) });
                         }
                     }
-                    ev.push(Event::Log(format!("t={now:.2} hostage {} opens door {}", npc.name, d.name)));
+                    let verb = if opening { "opens" } else { "shuts" };
+                    ev.push(Event::Log(format!("t={now:.2} hostage {} {verb} door {}", npc.name, d.name)));
                 }
             }
-            npc.yaw = turn_toward(npc.yaw, dx.atan2(dz).to_degrees(), TURN_RATE * dt);
-            npc.walking = false;
+            // A hostage walks back off a leaf it holds itself
+            let back = leaves.iter().any(|&k| self.back_off(i, k, hurry, dt));
+            let npc = &mut self.npcs[i];
+            if !back {
+                npc.yaw = turn_toward(npc.yaw, dx.atan2(dz).to_degrees(), TURN_RATE * dt);
+            }
+            npc.walking = back;
             return false;
         }
         if left < ARRIVE {
@@ -854,7 +1696,8 @@ impl Sim {
             return false;
         }
         npc.yaw = turn_toward(npc.yaw, dx.atan2(dz).to_degrees(), TURN_RATE * dt);
-        let speed = if hurry { RUN_SPEED } else { WALK_SPEED };
+        // No faster than the slowest of the team whose file it is in (`team_pace`)
+        let speed = npc.pace.walk(full, hurry);
         let step = (speed * dt).min(left);
         // A man who reaches the leaf of an automatic door waits where he stands, keeping the plate
         // pressed, until the leaf is open, as the original's walkers do; walking on into the
@@ -875,15 +1718,23 @@ impl Sim {
         // against the walls and floors of the rooms it stands in, whatever rooms the operatives are in (`Sim::body_rooms`)
         let d = [dx / left * step, dz / left * step];
         let from = [npc.pos[0], npc.floor, npc.pos[2]];
+        let rooms = npc.walk_rooms.clone();
         let (to, own_floor) = if self.body_rooms {
-            let (to, floor) = Sim::walk_in_own_rooms(&mut self.world, &mut self.applied_rooms, &self.visibility, &self.level, self.sht.as_ref(), self.culling, self.area_floors, npc, d, dt);
+            let (to, floor) = Sim::walk_in_own_rooms(&mut self.world, &mut self.applied_rooms, &self.visibility, &self.level, self.sht.as_ref(), self.culling, self.area_floors, self.link_floor, npc, d, dt);
             (to, Some(floor))
         } else {
-            (super::characters::walk_body(&self.world, npc, d, dt), None)
+            let (to, touched) = super::characters::walk_body(&self.world, npc, d, dt);
+            npc.touched_vehicle = touched;
+            (to, None)
         };
+        let floor = own_floor.unwrap_or_else(|| self.world.ground_at(to[0], to[2], npc.floor + STEP)).unwrap_or(npc.floor);
+        if keep_floor && npc.floor - floor > STEP {
+            npc.walk_rooms = rooms;
+            npc.walking = false;
+            return true;
+        }
         npc.pos[0] = to[0];
         npc.pos[2] = to[2];
-        let floor = own_floor.unwrap_or_else(|| self.world.ground_at(npc.pos[0], npc.pos[2], npc.floor + STEP)).unwrap_or(npc.floor);
         npc.pos[1] += floor - npc.floor;
         npc.floor = floor;
         if self.body_rooms {
@@ -897,9 +1748,16 @@ impl Sim {
     }
 }
 
+/// How near across the floor the man a hostage follows is, on a ladder as it is, for it to go the way he goes
+const LADDER_MATE: f32 = 120.0;
+
 /// Seconds a hostage tries to get nearer where it is going before it stops (ours: as long as a
 /// terrorist tries before it gives up a point of its way)
 const HOSTAGE_BLOCKED: f32 = 1.0;
+
+/// For the event log only: how long a hostage stands before the log is told, and how far it goes before it counts as moving
+const HOSTAGE_LOG_AFTER: f32 = 3.0;
+const HOSTAGE_LOG_MOVED: f32 = 10.0;
 
 /// The original's two stuck anchors of a walker, each (radius, seconds): one near its point that long is stuck
 const STUCK_ANCHORS: [(f32, f32); 2] = [(2.5, 1.5), (17.5, 3.0)];
@@ -934,6 +1792,14 @@ const SALT_COME: u64 = 1;
 const SALT_JOIN_COIN: u64 = 2;
 const SALT_STAY: u64 = 3;
 const SALT_LEAVE_COIN: u64 = 4;
+const SALT_NEAR_MISS: u64 = 5;
+const SALT_SITS: u64 = 6;
+const SALT_PANIC_LINE: u64 = 7;
+const SALT_SCREAM: u64 = 8;
+const SALT_STARTLE: u64 = 9;
+const SALT_STARTLE_LINE: u64 = 10;
+/// The first of the salts of the fear's own draws
+const SALT_FEAR: u64 = 16;
 const SELF_CONTROL_LOW: f32 = 70.0;
 
 /// A whole number from `lo` to `hi`, both in, from the run's own random numbers
@@ -1051,6 +1917,17 @@ pub fn hunt_points(sht: &crate::sht::Sht, rules: &StartRules) -> usize {
     sht.rooms.iter().enumerate().map(|(r, room)| room.areas.iter().enumerate().map(|(a, area)| {
         (0..area.nodes.len()).filter(|&n| hunt_point(sht, r, a, n) && rules.clear_of(area.nodes[n].pos) && !rules.refused_by_zone(r, area.nodes[n].pos)).count()
     }).sum::<usize>()).sum()
+}
+
+/// Every point of the level a hunt's terrorist can stand at (`hunt_point`), with its room
+pub fn hunt_points_of(sht: &crate::sht::Sht) -> Vec<(usize, V3)> {
+    let mut points = Vec::new();
+    for (r, room) in sht.rooms.iter().enumerate() {
+        for (a, area) in room.areas.iter().enumerate() {
+            points.extend((0..area.nodes.len()).filter(|&n| hunt_point(sht, r, a, n)).map(|n| (r, area.nodes[n].pos)));
+        }
+    }
+    points
 }
 
 /// Whether `to` can be walked to from `from` along the area's edges
@@ -1349,6 +2226,694 @@ mod tests {
         (sim.npcs[1].pos, sim.players[0].player.pos)
     }
 
+    /// Held up by men who stand in its way, a following hostage walks through them while its collision is off for that, and does
+    /// not stand (`Sim::wall_strips`). The rule before stood for good, the way it was given being the same
+    #[test]
+    fn a_hostage_held_up_by_standing_men_walks_on_through_them() {
+        for rule in [true, false] {
+            let mut sim = room(HRC, Kind::HostageRescue);
+            (sim.area_floors, sim.human_collision, sim.wall_strips, sim.hostage_follow) = (true, true, rule, true);
+            run(&mut sim, 0.1);
+            put(&mut sim, [300.0, 0.0, -250.0]);
+            run(&mut sim, 3.0);
+            // The man goes on along the line from the hostage to him, and three stand across it
+            let n = sim.npcs[1].pos;
+            let to = [n[0], 0.0, n[2] + 450.0];
+            for x in [-70.0, 0.0, 70.0] {
+                sim.add_player([n[0] + x, 0.0, n[2] + 150.0]);
+            }
+            put(&mut sim, to);
+            // It was stuck on the same way once already
+            for _ in 0..(12.0 / TICK) as usize {
+                let (feet, man) = (sim.npcs[1].pos, sim.players[0].player.pos);
+                let way = sim.hostage_way(feet, man, &mut false);
+                let h = &mut sim.rules.as_mut().unwrap().hostages[0];
+                if !h.stuck {
+                    h.stuck_way = way;
+                }
+                run(&mut sim, TICK);
+            }
+            let d = flat(sim.npcs[1].pos, sim.players[0].player.pos);
+            assert_eq!(d < FOLLOW_CLOSE, rule, "rule {rule}: it stands at {:?}, {d} from the man", sim.npcs[1].pos);
+        }
+    }
+
+    /// A hostage whose way leads up a ledge climbs it as anyone does and goes on after the man it follows (`Sim::wall_strips`).
+    /// The rule before left it standing at the foot
+    #[test]
+    fn a_following_hostage_climbs_a_ledge_on_its_way() {
+        crate::ledge::TEST_TRAVEL.with(|t| t.set(Some(crate::ledge::Travel { frames: 76.0, forward: 1.07, up: 1.157 })));
+        for rule in [true, false] {
+            let mut sim = room(HRC, Kind::HostageRescue);
+            (sim.area_floors, sim.human_collision, sim.wall_strips, sim.hostage_follow) = (true, true, rule, true);
+            (sim.ledge_climb, sim.ledge_measure) = (true, true);
+            sim.world.add_ledge(-100.0, 90.0, 490.0, 350.0);
+            sim.spawns.push([0.0, 90.0, 100.0]);
+            run(&mut sim, 0.1);
+            assert_eq!(care(&sim), Care::Following(0));
+            put(&mut sim, [0.0, 90.0, 150.0]);
+            let mut climbed = false;
+            for _ in 0..(12.0 / TICK) as usize {
+                run(&mut sim, TICK);
+                climbed |= sim.npcs[1].gesture.is_some_and(|g| g.0 == "tmcl_9");
+            }
+            let n = &sim.npcs[1];
+            assert_eq!(climbed, rule, "rule {rule}: the climb's motion");
+            assert_eq!((n.floor - 90.0).abs() < 1.0, rule, "rule {rule}: its feet are at {}", n.floor);
+            assert_eq!(flat(n.pos, sim.players[0].player.pos) < FOLLOW_CLOSE + 1.0, rule, "rule {rule}: it stands at {:?}", n.pos);
+            assert!(n.gesture.is_none(), "still in the motion");
+        }
+    }
+
+    // UNLIMITED PRACTICE: the mission won, the man still walks and the hostage still comes after him; without it play stops.
+    // The outcome stays what it was.
+    #[test]
+    fn with_unlimited_practice_play_goes_on_after_the_mission_is_won() {
+        for on in [true, false] {
+            let mut sim = room(HRC, Kind::HostageRescue);
+            sim.play_on = on;
+            run(&mut sim, 0.1);
+            sim.tell_hostage(1, Care::Following(0));
+            let ended = sim.time;
+            sim.rules.as_mut().unwrap().ended = Some(ended);
+            let (man, hostage) = (sim.players[0].player.pos, sim.npcs[1].pos);
+            let ahead = Input { forward: true, ..Input::default() };
+            (0..(3.0 / TICK) as usize).for_each(|_| drop(sim.tick(&[ahead], TICK)));
+            let walked = flat(sim.players[0].player.pos, man);
+            assert_eq!(walked > 50.0, on, "practice {on}: the man went {walked}");
+            put(&mut sim, [0.0, 0.0, 300.0]);
+            run(&mut sim, 5.0);
+            let came = flat(sim.npcs[1].pos, hostage);
+            assert_eq!(came > 50.0, on, "practice {on}: the hostage went {came}");
+            assert_eq!(sim.rules.as_ref().unwrap().ended, Some(ended));
+        }
+    }
+
+    /// The demo room with a ledge 300 up north of z = -100 and a ladder strip of the level's file up its face; the hostage
+    /// follows the man in slot 0
+    fn ladder_room(rule: bool) -> (Sim, usize) {
+        // The terrorists' condition alone: a hostage's death decides nothing, so play goes on past it
+        let mut sim = room(&HRC[HRC.find("HUMAN_CLASS_CONDITION TERRORISTS").unwrap()..HRC.rfind("HUMAN_CLASS_CONDITION HOSTAGES").unwrap()], Kind::HostageRescue);
+        (sim.area_floors, sim.human_collision, sim.wall_strips, sim.hostage_follow) = (true, true, true, true);
+        (sim.ledge_climb, sim.ledge_measure, sim.hostage_ladders, sim.rainbow_deaths) = (true, true, rule, true);
+        sim.world.add_wall(-100.0, 300.0, 490.0);
+        sim.world.add_room_floor(1, 300.0, -100.0, 250.0);
+        let wall = crate::sht::Wall { flags: 0, bottom: 0.0, top: 300.0, from: [-50.0, -100.0], to: [50.0, -100.0], normal: [0.0, -1.0] };
+        let world = &sim.world;
+        let ladder = crate::ladder::Ladder::from_wall("hold", &wall, world.params().height, crate::ladder::StripMotions::fallback(), true, |x, z, y| world.ground_at(x, z, y)).unwrap();
+        sim.set_strip_ladders(Some(vec![ladder]));
+        sim.set_ladder_walls(true);
+        sim.spawns.push([0.0, 300.0, 100.0]);
+        run(&mut sim, 0.1);
+        assert_eq!(care(&sim), Care::Following(0));
+        (sim, 0)
+    }
+
+    const UP: V3 = [0.0, 300.0, 150.0];
+    const DOWN: V3 = [0.0, 0.0, -350.0];
+
+    /// Ticks until `done`, or `seconds` pass; whether it was, with the log lines
+    fn run_until(sim: &mut Sim, seconds: f32, done: impl Fn(&Sim) -> bool) -> (bool, Vec<String>) {
+        let mut log = Vec::new();
+        for _ in 0..(seconds / TICK) as usize {
+            for e in sim.tick(&[Input::default(), Input::default()], TICK) {
+                if let crate::sim::Event::Log(line) = e {
+                    log.push(line);
+                }
+            }
+            if done(sim) {
+                return (true, log);
+            }
+        }
+        (false, log)
+    }
+
+    fn halfway(sim: &Sim) -> bool {
+        sim.npcs[1].ladder.is_some() && sim.npcs[1].floor > 100.0 && sim.npcs[1].floor < 200.0
+    }
+
+    /// Off the ladder, on a floor at `y`, standing and alive
+    fn assert_off_at(sim: &Sim, y: f32) {
+        let n = &sim.npcs[1];
+        assert!(n.ladder.is_none(), "still on the ladder at {:?}", n.pos);
+        assert!((n.floor - y).abs() < 1.0, "her feet are at {} of {:?}, not {y}", n.floor, n.pos);
+        assert!(n.stance.is_none_or(|s| s == Stance::Stand));
+    }
+
+    #[test]
+    fn a_following_hostage_climbs_a_ladder_after_her_man_and_the_log_says_so() {
+        for rule in [true, false] {
+            let (mut sim, _) = ladder_room(rule);
+            put(&mut sim, UP);
+            let (there, log) = run_until(&mut sim, 30.0, |s| s.npcs[1].ladder.is_none() && flat(s.npcs[1].pos, UP) < FOLLOW_CLOSE + 1.0 && s.npcs[1].floor > 299.0);
+            let h = &sim.rules.as_ref().unwrap().hostages[0];
+            assert_eq!(there, rule, "rule {rule}: she stands at {:?} floor {} path {:?} stuck {} stopped {}", sim.npcs[1].pos, sim.npcs[1].floor, h.path, h.stuck, h.stopped);
+            assert_eq!(log.iter().any(|l| l.contains("hostage Hostage1 gets on ladder hold from the foot")), rule, "{log:?}");
+            assert_eq!(log.iter().any(|l| l.contains("hostage Hostage1 gets off ladder hold at the top")), rule, "{log:?}");
+        }
+    }
+
+    /// Under `Sim::ladder_motions` a hostage gets on and off by the same motions as a man
+    #[test]
+    fn a_following_hostage_climbs_by_the_begin_and_end_motions() {
+        if crate::ladder::LadderMotions::get(false).is_none() {
+            return;
+        }
+        let (mut sim, _) = ladder_room(true);
+        sim.ladder_motions = true;
+        sim.players[0].player.pos = UP;
+        let (mut began, mut ended) = (false, false);
+        for _ in 0..(30.0 / TICK) as usize {
+            sim.tick(&[Input::default(), Input::default()], TICK);
+            let phase = sim.npcs[1].ladder.map(|l| l.phase);
+            began |= matches!(phase, Some(crate::ladder::Phase::Begin { .. }));
+            ended |= matches!(phase, Some(crate::ladder::Phase::End { .. }));
+            if ended && phase.is_none() {
+                break;
+            }
+        }
+        assert!(began && ended && sim.npcs[1].floor > 299.0, "{began} {ended} at {:?}", sim.npcs[1].pos);
+    }
+
+    #[test]
+    fn a_following_hostage_climbs_down_a_ladder_after_her_man() {
+        let (mut sim, _) = ladder_room(true);
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 30.0, |s| s.npcs[1].ladder.is_none() && s.npcs[1].floor > 299.0).0);
+        run(&mut sim, 3.0);
+        put(&mut sim, DOWN);
+        let (there, log) = run_until(&mut sim, 30.0, |s| s.npcs[1].ladder.is_none() && s.npcs[1].floor < 1.0);
+        assert!(there, "she stands at {:?}", sim.npcs[1].pos);
+        assert!(log.iter().any(|l| l.contains("gets on ladder hold from the top")) && log.iter().any(|l| l.contains("gets off ladder hold at the foot")), "{log:?}");
+    }
+
+    /// Where the grid has no way, a follower walks straight at its man: never off a floor on to one further down
+    #[test]
+    fn a_follower_walking_straight_at_its_man_never_steps_off_a_floor() {
+        for on in [true, false] {
+            // No way over the ladder, so none down from the ledge
+            let (mut sim, _) = ladder_room(false);
+            sim.follow_floor = on;
+            (sim.npcs[1].pos, sim.npcs[1].floor) = ([0.0, 300.0, 100.0], 300.0);
+            put(&mut sim, DOWN);
+            let (fell, _) = run_until(&mut sim, 10.0, |s| s.npcs[1].floor < 299.0);
+            assert_eq!(fell, !on, "rule {on}: at {:?} floor {}", sim.npcs[1].pos, sim.npcs[1].floor);
+        }
+    }
+
+    /// What a hostage wears slows its walk after its man
+    #[test]
+    fn a_hostage_walks_slower_for_what_it_wears() {
+        let travel = |rule: bool| {
+            let (mut sim, _) = ladder_room(false);
+            sim.load_pace = rule;
+            sim.npcs[1].gear_load = 320;
+            (sim.npcs[1].pos, sim.npcs[1].floor) = ([250.0, 0.0, -350.0], 0.0);
+            put(&mut sim, [-300.0, 0.0, -350.0]);
+            run_until(&mut sim, 0.2, |_| false);
+            let from = sim.npcs[1].pos;
+            run_until(&mut sim, 0.5, |_| false);
+            let went = flat(sim.npcs[1].pos, from);
+            assert!(went > 50.0, "she went {went} to {:?}, {:?}", sim.npcs[1].pos, care(&sim));
+            went
+        };
+        let (free, loaded) = (travel(false), travel(true));
+        assert!((loaded / free - 1.0 / 1.4).abs() < 0.05, "{loaded} of {free}");
+    }
+
+    /// While the man it follows is on a ladder, a follower goes for where he last stood, not for where he hangs
+    #[test]
+    fn a_follower_goes_for_where_its_man_last_stood_while_he_is_on_a_ladder() {
+        for on in [true, false] {
+            let (mut sim, ladder) = ladder_room(true);
+            sim.follow_floor = on;
+            sim.add_player([200.0, 0.0, -300.0]);
+            put(&mut sim, [0.0, 0.0, -350.0]);
+            run(&mut sim, 3.0);
+            let stood = sim.npcs[1].pos;
+            sim.players[0].ladder = Some(crate::ladder::OnLadder { index: ladder, phase: crate::ladder::Phase::On { y: 250.0 }, lateral: 0.0, going_up: true });
+            sim.players[0].player.pos = [0.0, 250.0, -110.0];
+            run_until(&mut sim, 3.0, |_| false);
+            let went = flat(sim.npcs[1].pos, stood);
+            assert_eq!(went < 1.0, on, "rule {on}: she went {went} to {:?}", sim.npcs[1].pos);
+        }
+    }
+
+    /// The man led may be any slot, one the player does not play
+    #[test]
+    fn a_hostage_follows_any_man_up_a_ladder() {
+        let (mut sim, _) = ladder_room(true);
+        sim.add_player(UP);
+        sim.tell_hostage(1, Care::Following(1));
+        assert!(run_until(&mut sim, 30.0, |s| s.npcs[1].ladder.is_none() && s.npcs[1].floor > 299.0).0, "at {:?}", sim.npcs[1].pos);
+    }
+
+    #[test]
+    fn a_hostage_waits_for_a_ladder_a_man_is_on_and_a_man_waits_for_the_one_she_is_on() {
+        let (mut sim, ladder) = ladder_room(true);
+        sim.add_player([0.0, 0.0, -150.0]);
+        let on = crate::ladder::OnLadder { index: ladder, phase: crate::ladder::Phase::On { y: 150.0 }, lateral: 0.0, going_up: true };
+        sim.players[1].ladder = Some(on);
+        put(&mut sim, UP);
+        assert!(!run_until(&mut sim, 10.0, |s| s.npcs[1].ladder.is_some()).0, "she got on beside him");
+        assert!(sim.npcs[1].pos[2] > -180.0, "she walked to its foot: {:?}", sim.npcs[1].pos);
+        sim.players[1].ladder = None;
+        sim.players[1].player.pos = [200.0, 0.0, -300.0];
+        assert!(!sim.ladder_busy(ladder, 1));
+        assert!(run_until(&mut sim, 10.0, halfway).0);
+        assert!(sim.ladder_busy(ladder, 1), "a man of a team waits for her");
+        assert!(sim.ladder_busy(ladder, 0), "and so does the one she follows");
+    }
+
+    #[test]
+    fn a_hostage_told_to_stay_handed_on_or_freed_on_a_ladder_climbs_off_it() {
+        for what in ["told to stay", "handed to another", "her man fallen", "freed"] {
+            let (mut sim, _) = ladder_room(true);
+            sim.add_player([200.0, 0.0, -300.0]);
+            put(&mut sim, UP);
+            assert!(run_until(&mut sim, 20.0, halfway).0, "{what}");
+            match what {
+                "told to stay" => sim.tell_hostage(1, Care::Staying),
+                "handed to another" => sim.tell_hostage(1, Care::Following(1)),
+                "her man fallen" => sim.players[0].respawn_at = Some(f32::INFINITY),
+                _ => sim.tell_hostage(1, Care::Taken(0)),
+            }
+            if what == "freed" {
+                kill(&mut sim, 0);
+            }
+            assert!(run_until(&mut sim, 20.0, |s| s.npcs[1].ladder.is_none()).0, "{what}: at {:?}", sim.npcs[1].pos);
+            // With another man to go to (told of one, or taken on by the one near), who stands below, she goes down to him
+            let below = matches!(what, "handed to another" | "her man fallen");
+            assert_off_at(&sim, if below { 0.0 } else { 300.0 });
+            assert!(sim.npcs[1].health.hp > 0.0, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_hostage_taken_off_a_ladder_in_the_air_falls() {
+        for what in ["the motions switched off", "the ladder gone"] {
+            let (mut sim, _) = ladder_room(true);
+            sim.ladder_motions = true;
+            put(&mut sim, UP);
+            assert!(run_until(&mut sim, 20.0, halfway).0, "{what}");
+            // Nobody above to climb after
+            sim.tell_hostage(1, Care::Staying);
+            match what {
+                "the ladder gone" => sim.set_strip_ladders(Some(Vec::new())),
+                _ => sim.ladder_motions = false,
+            }
+            assert!(run_until(&mut sim, 3.0, |s| s.npcs[1].ladder.is_none() && s.npcs[1].floor.abs() < 1.0).0, "{what}: she hangs at {:?}", sim.npcs[1].pos);
+        }
+    }
+
+    // A man standing on in her way to the ladder refuses her as he would a man: she walks on at it, and they are got
+    // apart as any two who meet are
+    #[test]
+    fn a_following_hostage_refused_her_ladder_mount_walks_on_and_gets_up() {
+        if crate::ladder::LadderMotions::get(false).is_none() {
+            return;
+        }
+        let (mut sim, ladder) = ladder_room(true);
+        sim.ladder_motions = true;
+        let l = sim.ladders[ladder].clone();
+        put(&mut sim, UP);
+        // Behind the place of getting on, away from the wall
+        let spot = l.mount_spot(crate::ladder::End::Bottom);
+        let at = l.stand(0.0, 0.0);
+        let d = [at[0] - spot[0], at[2] - spot[2]];
+        let len = d[0].hypot(d[1]);
+        (sim.god, sim.player_bodies) = (true, true);
+        // He steps in behind her as she comes to where she would press use
+        assert!(run_until(&mut sim, 20.0, |s| flat(s.npcs[1].pos, spot) < 40.0).0, "she did not come to the ladder");
+        sim.add_player([at[0] + d[0] / len * 68.0, 0.0, at[2] + d[1] / len * 68.0]);
+        let feet = [sim.npcs[1].pos[0], sim.npcs[1].floor, sim.npcs[1].pos[2]];
+        assert!(sim.ladder_way_blocked(crate::eventlog::Actor::Npc(1), feet, at), "the man does not refuse her");
+        assert!(sim.npcs[1].ladder.is_none());
+        assert!(run_until(&mut sim, 20.0, |s| s.npcs[1].ladder.is_some()).0, "she stands at {:?}", sim.npcs[1].pos);
+    }
+
+    // Switched off, or the list replaced, in any phase: she is on it by the older rules or comes down
+    #[test]
+    fn a_hostage_on_a_ladder_that_changes_under_her_climbs_on_or_falls() {
+        if crate::ladder::LadderMotions::get(false).is_none() {
+            return;
+        }
+        for stage in ["begin", "climb", "end"] {
+            let (mut sim, _) = ladder_room(true);
+            sim.ladder_motions = true;
+            put(&mut sim, UP);
+            let in_stage = |s: &Sim| match s.npcs[1].ladder.map(|l| l.phase) {
+                Some(crate::ladder::Phase::Begin { .. }) => stage == "begin",
+                Some(crate::ladder::Phase::End { .. }) => stage == "end",
+                Some(_) => stage == "climb" && halfway(s),
+                None => false,
+            };
+            assert!(run_until(&mut sim, 20.0, in_stage).0, "{stage}");
+            sim.tell_hostage(1, Care::Staying);
+            sim.ladder_motions = false;
+            run_until(&mut sim, 5.0, |_| false);
+            let floor = sim.npcs[1].floor;
+            assert!(sim.npcs[1].ladder.is_some() || floor.abs() < 2.0 || (floor - 300.0).abs() < 2.0, "{stage}: hangs at {:?}", sim.npcs[1].pos);
+        }
+    }
+
+    // The motions switched off and her ladder gone before her next tick, while she is in the end motion: she falls
+    #[test]
+    fn a_hostage_in_the_end_motion_falls_when_motions_and_ladder_go_together() {
+        if crate::ladder::LadderMotions::get(false).is_none() {
+            return;
+        }
+        let (mut sim, _) = ladder_room(true);
+        sim.ladder_motions = true;
+        put(&mut sim, UP);
+        let ending = |s: &Sim| s.npcs[1].ladder.is_some_and(|l| matches!(l.phase, crate::ladder::Phase::End { .. })) && s.npcs[1].floor > 100.0;
+        assert!(run_until(&mut sim, 30.0, ending).0);
+        sim.tell_hostage(1, Care::Staying);
+        sim.ladder_motions = false;
+        sim.set_strip_ladders(Some(Vec::new()));
+        assert!(run_until(&mut sim, 3.0, |s| s.npcs[1].ladder.is_none() && s.npcs[1].floor.abs() < 1.0).0, "she hangs at {:?}", sim.npcs[1].pos);
+    }
+
+    // A hostage whose every landing the level blocks gives the way up as a man of the AI's does, and comes down
+    #[test]
+    fn a_hostage_with_no_room_to_get_off_comes_down_again() {
+        if crate::ladder::LadderMotions::get(false).is_none() {
+            return;
+        }
+        let (mut sim, _) = ladder_room(true);
+        sim.ladder_motions = true;
+        sim.world.add_wall(-75.0, 500.0, 490.0);
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 30.0, |s| s.npcs[1].floor > 150.0 && s.npcs[1].ladder.is_some()).0, "never climbed");
+        assert!(run_until(&mut sim, 30.0, |s| s.npcs[1].ladder.is_none()).0, "she hangs at {:?}", sim.npcs[1].pos);
+        assert!(sim.npcs[1].floor < 10.0, "off at {:?}", sim.npcs[1].pos);
+    }
+
+    // Without the rule a replaced list leaves a hostage as before: off it, and no fall of hers
+    #[test]
+    fn without_the_ladder_motions_a_replaced_list_starts_no_fall() {
+        let (mut sim, _) = ladder_room(true);
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 20.0, halfway).0);
+        sim.set_strip_ladders(Some(Vec::new()));
+        run_until(&mut sim, 1.0, |_| false);
+        assert!(sim.npcs[1].ladder.is_none() && sim.npcs[1].drop.is_none(), "{:?}", sim.npcs[1].drop);
+    }
+
+    #[test]
+    fn a_hostages_ladder_climb_does_not_go_on_after_the_round_is_over() {
+        if crate::ladder::LadderMotions::get(false).is_none() {
+            return;
+        }
+        let (mut sim, _) = ladder_room(true);
+        sim.ladder_motions = true;
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 20.0, halfway).0);
+        let (at, floor) = (sim.npcs[1].pos, sim.npcs[1].floor);
+        sim.frozen = true;
+        run_until(&mut sim, 2.0, |_| false);
+        assert_eq!((sim.npcs[1].pos, sim.npcs[1].floor), (at, floor));
+    }
+
+    // Under `ladder_motions` nothing reserves a ladder: she gets on while a man is far up it
+    #[test]
+    fn under_the_ladder_motions_a_hostage_does_not_wait_for_a_ladder_a_man_is_on() {
+        let (mut sim, ladder) = ladder_room(true);
+        sim.ladder_motions = true;
+        sim.add_player([0.0, 0.0, -150.0]);
+        sim.players[1].ladder = Some(crate::ladder::OnLadder { index: ladder, phase: crate::ladder::Phase::On { y: 250.0 }, lateral: 0.0, going_up: true });
+        sim.players[1].player.pos = [0.0, 250.0, -122.5];
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 10.0, |s| s.npcs[1].ladder.is_some()).0, "she waited at {:?}", sim.npcs[1].pos);
+    }
+
+    // A hostage on a ladder gives way as any man does: she climbs down from under the man she follows coming down
+    #[test]
+    fn a_hostage_on_a_ladder_climbs_away_from_a_senior_man() {
+        let (mut sim, ladder) = ladder_room(true);
+        (sim.ladder_motions, sim.human_collision) = (true, true);
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 20.0, halfway).0);
+        let at = [sim.npcs[1].pos[0], sim.npcs[1].floor, sim.npcs[1].pos[2]];
+        sim.add_player([200.0, 0.0, -300.0]);
+        sim.players[1].player.pos = [at[0], at[1] + 160.0, at[2]];
+        sim.players[1].ladder = Some(crate::ladder::OnLadder { index: ladder, phase: crate::ladder::Phase::On { y: at[1] + 160.0 }, lateral: 0.0, going_up: false });
+        let back = Input { back: true, ..Input::default() };
+        let mut least = at[1];
+        for _ in 0..(3.0 / TICK) as usize {
+            sim.tick(&[Input::default(), back], TICK);
+            least = least.min(sim.npcs[1].floor);
+        }
+        assert!(least < at[1] - 20.0, "she stayed at {least}, from {}", at[1]);
+    }
+
+    #[test]
+    fn a_hostage_killed_on_a_ladder_drops_to_the_floor() {
+        let (mut sim, ladder) = ladder_room(true);
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 20.0, halfway).0);
+        kill(&mut sim, 1);
+        sim.fell(1, crate::combat::Facing::Back);
+        run(&mut sim, 3.0);
+        let n = &sim.npcs[1];
+        assert!(n.ladder.is_none() && !sim.ladder_busy(ladder, 0));
+        assert!(n.floor.abs() < 1.0, "her body hangs at {:?}", n.pos);
+        assert!(matches!(n.health.state, NpcState::Dead { motion, .. } if motion == crate::sim::characters::LADDER_FALL));
+    }
+
+    #[test]
+    fn a_hostage_wounded_on_a_ladder_climbs_on() {
+        let (mut sim, _) = ladder_room(true);
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 20.0, halfway).0);
+        sim.npcs[1].health.leg_wounds = 1;
+        sim.npcs[1].health.state = NpcState::Reacting { motion: "thdu_1", start: sim.time };
+        assert!(run_until(&mut sim, 20.0, |s| s.npcs[1].ladder.is_none()).0);
+        assert_off_at(&sim, 300.0);
+    }
+
+    /// On a ladder she goes the way the man she follows goes on it: over her up, else down
+    #[test]
+    fn a_hostage_on_a_ladder_turns_back_with_the_man_she_follows() {
+        let (mut sim, ladder) = ladder_room(true);
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 20.0, halfway).0);
+        let on = crate::ladder::OnLadder { index: ladder, phase: crate::ladder::Phase::On { y: 20.0 }, lateral: 0.0, going_up: false };
+        sim.players[0].ladder = Some(on);
+        put(&mut sim, [0.0, 20.0, -122.5]);
+        assert!(run_until(&mut sim, 20.0, |s| s.npcs[1].ladder.is_none()).0);
+        assert_off_at(&sim, 0.0);
+    }
+
+    #[test]
+    fn a_man_who_runs_into_a_hostage_on_a_ladder_does_not_push_her_off_it() {
+        let (mut sim, _) = ladder_room(true);
+        put(&mut sim, UP);
+        assert!(run_until(&mut sim, 20.0, halfway).0);
+        let at = sim.npcs[1].pos;
+        sim.add_player([at[0] + 10.0, sim.npcs[1].floor, at[2]]);
+        run(&mut sim, TICK * 3.0);
+        assert!((sim.npcs[1].pos[0] - at[0]).abs() < 0.1 && (sim.npcs[1].pos[2] - at[2]).abs() < 0.1, "pushed to {:?}", sim.npcs[1].pos);
+    }
+
+    /// M10 as a game plays it, with the hostage n17 alive in the ship's hold following the man in slot 0, the terrorists
+    /// inert, and the ladder wall that is the hold's way out; none without the game data
+    fn cl10_hold() -> Option<(Sim, usize, usize)> {
+        let path = "data/map/cl10/cl10.map";
+        if !std::path::Path::new(path).exists() {
+            return None;
+        }
+        // Where she stands in the hold, for good, without the rule (the Rainbow Six mission's n17, whose file is a mod's)
+        let at = [39763.0, 31857.0, 33161.0];
+        let hostage = crate::net::proto::NpcSetup { pos: at, floor: at[1], yaw: 0.0, scale: [1.0; 3], stagger: 0.0, actor: None };
+        let setup = crate::net::proto::Setup { map: path.to_string(), npcs: vec![hostage], ..crate::net::lab::demo_setup() };
+        let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+        sim.use_live_ladders(&[]);
+        crate::recording::Rules::live(&Default::default(), true, &[]).apply(&mut sim);
+        let her = 0;
+        for n in &mut sim.npcs {
+            n.mind = None;
+        }
+        // The ladder up out of her hold: the nearest one that starts at her deck and climbs more than a ledge
+        let ladder = (0..sim.ladders.len())
+            .filter(|&k| (sim.ladders[k].bottom - at[1]).abs() < 60.0 && sim.ladders[k].top_floor - sim.ladders[k].bottom > 200.0)
+            .min_by(|&a, &b| flat(sim.ladders[a].mid, at).total_cmp(&flat(sim.ladders[b].mid, at)))?;
+        sim.add_player(at);
+        sim.god = true;
+        sim.respawn = false;
+        let roles = vec![Role::Hostage];
+        sim.start_rules(MissionRules::new(Kind::HostageRescue, VicCond::parse(""), roles, None));
+        sim.tell_hostage(her, Care::Following(0));
+        Some((sim, her, ladder))
+    }
+
+    /// Where the doctor of cl02 stood for good in some runs: at the end of a wall with a strip on each side, the first point
+    /// of its way within reach already and the next one through the wall. Told to follow a man in the next room it backs out
+    /// and goes after him (`Sim::hostage_backs_out`); the rule before left it standing
+    #[test]
+    fn a_hostage_stuck_at_a_walls_end_backs_out_and_goes_on() {
+        let path = std::path::Path::new("data/map/cl02/cl02.map");
+        if !path.exists() {
+            return;
+        }
+        let strips = crate::sht::read_with_planes(path, &crate::map::read(path).unwrap()).unwrap();
+        for at in [[33282.0, 32997.0, 27382.0f32], [33280.0, 32997.0, 27390.0], [33282.0, 32997.0, 27388.0]] {
+            for rule in [false, true] {
+                let hostage = crate::net::proto::NpcSetup { pos: at, floor: at[1], yaw: 0.0, scale: [1.0; 3], stagger: 0.0, actor: None };
+                let setup = crate::net::proto::Setup { map: path.display().to_string(), npcs: vec![hostage], ..crate::net::lab::demo_setup() };
+                let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+                sim.sht = Some(strips.clone());
+                crate::recording::Rules::live(&Default::default(), true, &[]).apply(&mut sim);
+                sim.hostage_backs_out = rule;
+                sim.npcs[0].mind = None;
+                sim.add_player([34241.0, 32977.0, 27211.0]);
+                (sim.god, sim.respawn) = (true, false);
+                sim.start_rules(MissionRules::new(Kind::HostageRescue, VicCond::parse(""), vec![Role::Hostage], None));
+                sim.tell_hostage(0, Care::Following(0));
+                let (came, _) = run_until(&mut sim, 20.0, |s| flat(s.npcs[0].pos, s.players[0].player.pos) < FOLLOW_GAP + 1.0);
+                assert_eq!(came, rule, "rule {rule}, from {at:?}: it stands at {:?}", sim.npcs[0].pos);
+            }
+        }
+    }
+
+    /// With no clear spot near it (here the level has no strips to tell one by) a hostage given the same way again stands, as it
+    /// did before `Sim::hostage_backs_out`, and does not walk against the wall again and again
+    #[test]
+    fn a_hostage_with_no_spot_to_back_out_to_stands() {
+        let mut sim = room(HRC, Kind::HostageRescue);
+        (sim.area_floors, sim.hostage_backs_out) = (true, true);
+        run(&mut sim, 0.1);
+        put(&mut sim, [300.0, 0.0, -250.0]);
+        run(&mut sim, 3.0);
+        put(&mut sim, [300.0, 0.0, 250.0]);
+        let (feet, man) = (sim.npcs[1].pos, sim.players[0].player.pos);
+        let way = sim.hostage_way(feet, man, &mut false);
+        assert!(way.is_some());
+        let h = &mut sim.rules.as_mut().unwrap().hostages[0];
+        (h.stuck, h.stuck_ask, h.stuck_way) = (true, 0.0, way);
+        run(&mut sim, 4.0);
+        assert!(sim.rules.as_ref().unwrap().hostages[0].stuck && flat(sim.npcs[1].pos, feet) < 1.0, "it is at {:?}", sim.npcs[1].pos);
+    }
+
+    /// The spots it is sent back out to are those round where it was first stuck, each once, wherever it has got to since
+    #[test]
+    fn a_hostage_is_sent_to_each_clear_spot_once() {
+        let mut sim = room(HRC, Kind::HostageRescue);
+        sim.sht = Some(crate::sim::sweep::tests::area_over([-500.0, -500.0, 500.0, 500.0], &[[-500.0, -500.0, 500.0, 500.0, 0.0]], Vec::new()));
+        run(&mut sim, 0.1);
+        sim.ensure_nav();
+        let first = [10.0, 0.0, 10.0];
+        let (mut feet, mut nth, mut seen) = (first, 0, Vec::new());
+        while let Some((next, at)) = sim.clear_spot_near(first, feet, nth) {
+            assert!(!seen.contains(&at), "{at:?} twice");
+            assert!(flat(at, feet) > ARRIVE && flat(at, first) <= BACK_OUT);
+            seen.push(at);
+            (nth, feet) = (next, [at[0] + 5.0, 0.0, at[2]]);
+        }
+        assert!(seen.len() > 4, "{seen:?}");
+    }
+
+    /// The man in slot 0 climbs ladder `ladder` from `end` by his own keys: put at the place it is got on, he presses use and
+    /// holds forward or back till he is off it
+    fn climb_by_keys(sim: &mut Sim, ladder: usize, end: crate::ladder::End) {
+        let l = sim.ladders[ladder].clone();
+        sim.players[0].player.pos = l.mount_spot(end);
+        sim.players[0].player.on_ground = true;
+        let yaw = crate::ladder::face_yaw(l.out);
+        let mut keys = Input::default();
+        keys.set_look(yaw, 0.0);
+        sim.tick(&[keys], TICK);
+        sim.tick(&[Input { use_key: true, ..keys }], TICK);
+        assert!(sim.players[0].ladder.is_some(), "he did not get on {}", l.name);
+        for _ in 0..(20.0 / TICK) as usize {
+            let up = end == crate::ladder::End::Bottom;
+            sim.tick(&[Input { forward: up, back: !up, ..keys }], TICK);
+            if sim.players[0].ladder.is_none() {
+                return;
+            }
+        }
+        panic!("he stayed on {}", l.name);
+    }
+
+    /// The man in slot 0 walks on from the ladder's end he has just got off at, out of the way of who climbs after him
+    /// (`Sim::ladder_motions`). His view is held to the wall: on from the top, back from the foot.
+    fn walk_clear(sim: &mut Sim, ladder: usize, from: crate::ladder::End) {
+        let mut keys = Input { run: true, ..Input::default() };
+        keys.set_look(crate::ladder::face_yaw(sim.ladders[ladder].out), 0.0);
+        (keys.forward, keys.back) = (from == crate::ladder::End::Bottom, from == crate::ladder::End::Top);
+        for _ in 0..(0.5 / TICK) as usize {
+            sim.tick(&[keys], TICK);
+        }
+    }
+
+    #[test]
+    fn on_cl10_the_hostage_in_the_hold_climbs_out_and_back_down_after_her_man() {
+        // Without the rule she stays in the hold
+        if let Some((mut sim, her, ladder)) = cl10_hold() {
+            sim.hostage_ladders = false;
+            let high = sim.ladders[ladder].top_floor;
+            climb_by_keys(&mut sim, ladder, crate::ladder::End::Bottom);
+            assert!(!run_until(&mut sim, 20.0, |s| s.npcs[her].ladder.is_some() || (s.npcs[her].floor - high).abs() < 30.0).0);
+        }
+        let Some((mut sim, her, ladder)) = cl10_hold() else { return };
+        let (low, high) = (sim.ladders[ladder].bottom, sim.ladders[ladder].top_floor);
+        climb_by_keys(&mut sim, ladder, crate::ladder::End::Bottom);
+        walk_clear(&mut sim, ladder, crate::ladder::End::Bottom);
+        let (up, log) = run_until(&mut sim, 40.0, |s| s.npcs[her].ladder.is_none() && (s.npcs[her].floor - high).abs() < 30.0);
+        assert!(up, "{}: she stands at {:?}, floor {}, the deck at {high}; {log:?}", sim.ladders[ladder].name, sim.npcs[her].pos, sim.npcs[her].floor);
+        run(&mut sim, 3.0);
+        climb_by_keys(&mut sim, ladder, crate::ladder::End::Top);
+        walk_clear(&mut sim, ladder, crate::ladder::End::Top);
+        let (down, log) = run_until(&mut sim, 40.0, |s| s.npcs[her].ladder.is_none() && (s.npcs[her].floor - low).abs() < 30.0);
+        assert!(down, "she stands at {:?}, floor {}, the hold at {low}; {log:?}", sim.npcs[her].pos, sim.npcs[her].floor);
+    }
+
+    /// Stairs that rise as much as a ledge over a climb's reach are walked: a climb is only for a wall strip of the level's
+    /// file with a step or more between the floors beside it
+    #[test]
+    fn a_following_hostage_walks_up_stairs_and_climbs_only_a_ledge() {
+        use crate::sht::Wall;
+        crate::ledge::TEST_TRAVEL.with(|t| t.set(Some(crate::ledge::Travel { frames: 76.0, forward: 1.07, up: 1.157 })));
+        for strip in [true, false] {
+            let mut sim = room(HRC, Kind::HostageRescue);
+            (sim.body_rooms, sim.area_floors, sim.wall_strips, sim.ledge_climb, sim.ledge_measure) = (true, true, true, true, true);
+            sim.world.add_ledge(-100.0, 90.0, 490.0, 350.0);
+            let walls = if strip { vec![Wall { flags: 0, bottom: 0.0, top: 90.0, from: [-500.0, -100.0], to: [500.0, -100.0], normal: [0.0, -1.0] }] } else { Vec::new() };
+            sim.sht = Some(crate::sim::sweep::tests::area_over([-500.0, -500.0, 500.0, 500.0], &[[-500.0, -500.0, 500.0, -100.0, 0.0], [-500.0, -100.0, 500.0, 500.0, 90.0]], walls));
+            sim.npcs[1].pos = [0.0, 0.0, -140.0];
+            sim.npcs[1].yaw = 0.0;
+            assert_eq!(sim.hostage_starts_climb(1, [0.0, 90.0, 100.0], TICK).is_some(), strip, "a strip there: {strip}");
+        }
+    }
+
+    /// At a point of its way a hostage goes on to the next in the same tick (`Sim::wall_strips`): it never stands for a tick, in
+    /// which it would seem to touch no one. The rule before stood for one at each point
+    #[test]
+    fn a_hostage_goes_on_from_a_point_of_its_way_without_standing_a_tick() {
+        for rule in [true, false] {
+            let mut sim = room(HRC, Kind::HostageRescue);
+            (sim.area_floors, sim.human_collision, sim.wall_strips, sim.hostage_follow) = (true, true, rule, true);
+            run(&mut sim, 0.1);
+            put(&mut sim, [300.0, 0.0, -250.0]);
+            run(&mut sim, 3.0);
+            let n = sim.npcs[1].pos;
+            put(&mut sim, [n[0], 0.0, n[2] + 450.0]);
+            run(&mut sim, TICK);
+            let h = &mut sim.rules.as_mut().unwrap().hostages[0];
+            h.path = (1..=5).map(|k| ([n[0], 0.0, n[2] + 50.0 * k as f32], None)).collect();
+            h.repath_at = 1000.0;
+            run(&mut sim, 0.2);
+            let mut stood = 0;
+            for _ in 0..(0.6 / TICK) as usize {
+                let before = sim.npcs[1].pos;
+                run(&mut sim, TICK);
+                stood += usize::from(sim.npcs[1].pos == before);
+            }
+            assert!(sim.npcs[1].pos[2] > n[2] + 100.0, "it walked");
+            assert_eq!(stood == 0, rule, "rule {rule}: it stood for {stood} ticks");
+        }
+    }
+
     /// Under `Sim::area_floors` a hostage stands on its area's floors while the walking grid goes by the level's faces: here
     /// the level's floor runs on to the north half of the room where its `.sht` has none. Following the man there, the
     /// hostage stops at the edge of its area's floor: it is never walking while it does not move, then or later
@@ -1608,6 +3173,19 @@ mod tests {
     }
 
     #[test]
+    fn the_men_standing_are_counted_after_the_mission_has_ended_too() {
+        let mut sim = room(HRC, Kind::HostageRescue);
+        kill(&mut sim, 0);
+        run(&mut sim, 0.1);
+        assert_eq!(sim.mission_status().unwrap().outcome, Outcome::Complete);
+        let standing = sim.men_standing();
+        assert!(standing > 0);
+        sim.players[0].respawn_at = Some(1.0e9);
+        run(&mut sim, 0.1);
+        assert_eq!(sim.men_standing(), standing - 1);
+    }
+
+    #[test]
     fn a_surrendered_terrorist_counts_as_neutralized_at_once_and_never_twice() {
         use crate::collision::{CollisionWorld, Params};
         let level = Rc::new(crate::demo::map());
@@ -1807,6 +3385,20 @@ mod tests {
         assert_eq!(care(&sim), Care::Following(0));
     }
 
+    #[test]
+    fn a_hostage_whose_team_is_not_yet_woken_follows_no_one() {
+        let mut sim = room(HRC, Kind::HostageRescue);
+        sim.npcs[1].pos = [0.0, 0.0, -350.0 + 300.0];
+        sim.npcs[1].inactive = true;
+        sim.set_escorting(true);
+        run(&mut sim, 0.1);
+        assert_eq!(care(&sim), Care::Waiting);
+        assert!(sim.hostage_in_reach(0, [0.0, 0.0, 1.0]).is_none() && sim.hostage_in_reach(0, [0.0, 0.0, -1.0]).is_none());
+        sim.npcs[1].inactive = false;
+        run(&mut sim, 0.1);
+        assert_eq!(care(&sim), Care::Following(0));
+    }
+
     /// The operatives `members` are one team on the Escort rule or not
     fn team_of(sim: &mut Sim, escort: bool, members: Vec<usize>) {
         sim.escort_teams = vec![EscortTeam { number: 1, escort, members }];
@@ -1870,6 +3462,53 @@ mod tests {
             team_of(&mut sim, escort, vec![0]);
             run(&mut sim, 0.5);
             assert_eq!(care(&sim) == Care::Following(0), joins, "sight {escort_sight} escort {escort}");
+        }
+    }
+
+    /// CL03's two hostages kneel where the team that comes for them waits beside them, on its Escort rule: they see the man, a
+    /// kneeling man's rooms being those of his own feet and not of a point a standing man's height below his eyes. A
+    /// recording from before the rule keeps them blind to him.
+    #[test]
+    fn a_kneeling_hostage_sees_the_man_who_comes_for_it() {
+        let setup = crate::net::proto::Setup { map: "data/map/cl03/cl03.map".to_string(), ..crate::net::lab::demo_setup() };
+        for rule in [true, false] {
+            for at in [[36864.0, 35697.0, 29125.0], [36864.0, 35697.0, 29304.0]] {
+                let Ok(mut sim) = crate::net::setup::build_sim(&setup) else { return };
+                sim.npcs.clear();
+                sim.npcs.push(npc("Hostage1", at));
+                sim.npcs[0].stance = Some(Stance::Kneel);
+                let slot = sim.add_player([36859.0, 35697.0, 29176.0]).expect("a place for him");
+                sim.set_eye_heights(true);
+                sim.wall_strips = rule;
+                // Down on his knee, his eyes have sunk with him
+                let params = *sim.world.params();
+                sim.npcs[0].eye_drop = params.eye_height - params.crouch_eye_height;
+                assert!((sim.npc_eye(&sim.npcs[0])[1] - at[1] - params.crouch_eye_height).abs() < 1.0);
+                face(&mut sim, 0, [36859.0, 35697.0, 29176.0]);
+                assert_eq!(sim.hostage_sees(0, crate::eventlog::Actor::Player(slot)), rule, "rule {rule}, the hostage at {at:?}");
+            }
+        }
+    }
+
+    /// Down on its knees or on the floor a hostage sees as much further than standing as anyone else does. A recording from
+    /// before the rule has it see as far as standing.
+    #[test]
+    fn a_hostage_low_on_the_floor_sees_further_than_a_standing_one() {
+        for rule in [true, false] {
+            for (stance, low) in [(Stance::Stand, false), (Stance::Kneel, true)] {
+                let mut sim = room(HRC, Kind::HostageRescue);
+                sim.wall_strips = rule;
+                // A short sight, that the room holds
+                sim.sight = 600.0;
+                let (_, range) = super::super::terrorist::view_of(crate::mission::Alertness::Bored, sim.sight);
+                let at = sim.players[0].player.pos;
+                sim.npcs[1].stance = Some(stance);
+                sim.npcs[1].floor = at[1];
+                // Between how far a standing man and a low one sees
+                sim.npcs[1].pos = [at[0], at[1], at[2] + range * 1.1];
+                face(&mut sim, 1, at);
+                assert_eq!(sim.hostage_sees(1, crate::eventlog::Actor::Player(0)), rule && low, "rule {rule} {stance:?}");
+            }
         }
     }
 
@@ -1938,6 +3577,246 @@ mod tests {
         sim
     }
 
+    /// `file_of`, with a hostage nobody is left to lead going back to his own team (`Sim::hostage_returns`)
+    fn returning_file(n: usize) -> Sim {
+        let mut sim = file_of(n, 60.0, 0);
+        (sim.hostage_returns, sim.hostage_fright) = (true, true);
+        // Another team's man, far off: the mission goes on with the escort down
+        sim.add_player([4000.0, 0.0, 4000.0]);
+        sim.escort_teams.push(EscortTeam { number: 2, escort: false, members: vec![n] });
+        sim
+    }
+
+    fn covering(sim: &Sim) -> bool {
+        sim.rules.as_ref().unwrap().hostages[0].takes_cover.is_some()
+    }
+
+    #[test]
+    fn when_the_last_operative_of_his_team_falls_a_hostage_takes_cover_and_2_seconds_on_may_be_shot() {
+        let mut sim = returning_file(2);
+        run(&mut sim, 0.2);
+        assert!(matches!(care(&sim), Care::Following(_)));
+        sim.players[0].respawn_at = Some(1.0e9);
+        sim.players[1].respawn_at = Some(1.0e9);
+        run(&mut sim, TICK * 1.1);
+        assert_eq!((care(&sim), covering(&sim), sim.npcs[1].fair_game), (Care::Waiting, true, false));
+        run(&mut sim, 1.8);
+        assert!(!sim.npcs[1].fair_game);
+        run(&mut sim, 0.4);
+        assert!(sim.npcs[1].fair_game);
+        // The one cover step ends, and no other follows it
+        run(&mut sim, 8.0);
+        assert!(!covering(&sim) && !sim.npcs[1].walking);
+    }
+
+    #[test]
+    fn while_an_operative_of_his_team_is_up_the_hostage_takes_no_cover() {
+        let mut sim = returning_file(2);
+        run(&mut sim, 0.2);
+        sim.players[0].respawn_at = Some(1.0e9);
+        run(&mut sim, TICK * 1.1);
+        assert!(!covering(&sim));
+    }
+
+    #[test]
+    fn without_the_rule_a_hostage_whose_team_is_down_only_waits() {
+        let mut sim = returning_file(1);
+        sim.hostage_returns = false;
+        run(&mut sim, 0.2);
+        sim.players[0].respawn_at = Some(1.0e9);
+        run(&mut sim, 0.2);
+        assert_eq!((care(&sim), covering(&sim), sim.npcs[1].fair_game), (Care::Waiting, false, false));
+    }
+
+    /// Two terrorists of one team on its Escort rule (characters 0 and 2), who have the hostage; the operative is far off and
+    /// his team off the rule
+    fn captors() -> Sim {
+        let mut sim = room(HRC, Kind::HostageRescue);
+        (sim.escort_sight, sim.escort_known, sim.hostage_returns, sim.hostage_fright) = (true, true, true, true);
+        sim.stock_ai_rest = true;
+        // The mission goes on with its terrorists down
+        sim.play_on = true;
+        team_of(&mut sim, false, vec![0]);
+        sim.npcs[1].pos = [400.0, 0.0, 300.0];
+        sim.npcs.push(npc("Tango2", [300.0, 0.0, 200.0]));
+        for i in [0, 2] {
+            let mut mind = crate::sim::terrorist::Mind::new(crate::mission::Alertness::Bored, 0.4, 0.3, 4000.0, crate::sim::aim::MP5K, 30, 3);
+            mind.roe.0 = 7;
+            sim.npcs[i].mind = Some(mind);
+        }
+        let at = sim.npcs[0].pos;
+        face(&mut sim, 1, at);
+        run(&mut sim, 0.2);
+        assert!(matches!(care(&sim), Care::Taken(_)), "{:?}", care(&sim));
+        sim
+    }
+
+    // The man behind the captive is waited for at the spot his own walk goes to: beside the captive, on the side the
+    // man before the captive gives
+    #[test]
+    fn a_leader_counts_the_man_at_his_spot_beside_the_captive_as_gathered() {
+        let mut sim = captors();
+        (sim.team_follow, sim.team_pace) = (true, true);
+        let team = sim.npcs[0].mind.as_ref().unwrap().team;
+        for pos in [[0.0, 0.0, 300.0], [0.0, 0.0, 300.0]] {
+            let mut man = sim.npcs[2].clone();
+            man.pos = pos;
+            sim.npcs.push(man);
+        }
+        sim.npcs[0].pos = [400.0, 0.0, 300.0];
+        sim.npcs[2].pos = [300.0, 0.0, 300.0];
+        sim.npcs[1].pos = [200.0, 0.0, 300.0];
+        sim.npcs[1].yaw = 90.0;
+        for (k, i) in [0, 2, 3, 4].into_iter().enumerate() {
+            let mind = sim.npcs[i].mind.as_mut().unwrap();
+            mind.member = k;
+            mind.following = (k > 0).then_some(0);
+        }
+        sim.npcs[2].mind.as_mut().unwrap().fol.side = 3;
+        let at = [200.0, 0.0, 300.0];
+        let (spot, side) = crate::sim::squad::follow::formation_spot(&sim, at, 90.0, 2, 1, 2, false, true);
+        assert_eq!(side, 2, "a side to stand on");
+        // 60 past the spot: within reach of it, not of the captive
+        let past = [spot[0] + (spot[0] - at[0]) * 0.5, 0.0, spot[2] + (spot[2] - at[2]) * 0.5];
+        sim.npcs[3].pos = past;
+        sim.npcs[4].pos = past;
+        assert!(sim.terrorists_gathered(team, &[0, 2, 3, 4], true), "{spot:?} {past:?}");
+    }
+
+    /// Terrorist `i` is busy the way `how` says: 0 gone to look at a point, 1 in panic, 2 looking at a grenade
+    fn busy(sim: &mut Sim, i: usize, how: usize) {
+        use crate::sim::original_ai::SlotType;
+        use crate::sim::terrorist::{HeardStep, Panic};
+        let now = sim.time;
+        let mind = sim.npcs[i].mind.as_mut().unwrap();
+        match how {
+            0 => mind.heard_steps.push(HeardStep::Investigate { at: [0.0; 3], who: None, last_test: 0.0, asked: false, slot: (SlotType::Heard, 1, 0.0) }),
+            1 => mind.panic = Some(Panic { level: 1, since: now, sub: None, spot: None }),
+            _ => mind.grenade_look = Some(([0.0; 3], now + 60.0)),
+        }
+    }
+
+    #[test]
+    fn a_hostage_leaves_captors_who_are_all_gone_to_look_in_panic_or_facing_a_grenade() {
+        for how in 0..3 {
+            let mut sim = captors();
+            busy(&mut sim, 0, how);
+            run(&mut sim, TICK * 1.1);
+            assert!(matches!(care(&sim), Care::Taken(_)) && !covering(&sim), "one captor stays, way {how}");
+            busy(&mut sim, 2, how);
+            run(&mut sim, TICK * 1.1);
+            assert_eq!((care(&sim), covering(&sim)), (Care::Waiting, true), "way {how}");
+            // They do not take him back while they are all busy, and the one cover step runs on
+            run(&mut sim, 0.5);
+            assert_eq!((care(&sim), covering(&sim)), (Care::Waiting, true), "way {how}");
+        }
+    }
+
+    #[test]
+    fn a_captive_walks_after_the_man_in_front_of_it_in_its_captors_file() {
+        for paced in [false, true] {
+            let mut sim = captors();
+            (sim.team_follow, sim.team_pace) = (true, paced);
+            sim.npcs[2].mind.as_mut().unwrap().member = 1;
+            sim.tell_hostage(1, Care::Taken(2));
+            // Its captor stands to one side of it, the leader of the captors' file to the other
+            let at = sim.npcs[1].pos;
+            sim.npcs[2].pos = [at[0] - 300.0, 0.0, at[2]];
+            sim.npcs[0].pos = [at[0] + 300.0, 0.0, at[2]];
+            run(&mut sim, 0.5);
+            assert_eq!(sim.npcs[1].pos[0] > at[0], paced, "{:?} {:?}", at, sim.npcs[1].pos);
+        }
+    }
+
+    // With `Sim::stock_ai_rest` the terrorist behind a captive in the file walks after the captive, not after the
+    // terrorist before it
+    #[test]
+    fn the_man_behind_a_captive_walks_after_the_captive() {
+        for rule in [true, false] {
+            let mut sim = captors();
+            (sim.team_follow, sim.team_pace, sim.stock_ai_rest) = (true, true, rule);
+            sim.npcs[2].mind.as_mut().unwrap().member = 1;
+            sim.tell_hostage(1, Care::Taken(2));
+            // The captive to one side of the second man, the leader to the other
+            // Nobody to fight. The captive to one side of the second man, the leader to the other, on open floor
+            sim.players[0].active = false;
+            sim.sht = None;
+            sim.npcs[1].pos = [-200.0, 0.0, 300.0];
+            sim.npcs[2].pos = [100.0, 0.0, 300.0];
+            sim.npcs[0].pos = [400.0, 0.0, 300.0];
+            run(&mut sim, 0.5);
+            let x = sim.npcs[2].pos[0];
+            assert_eq!((x < 99.0, x > 101.0), (rule, !rule), "{rule}: {:?}", sim.npcs[2].pos);
+        }
+    }
+
+    #[test]
+    fn a_captive_that_is_a_threat_holds_its_hands_up() {
+        for threat in [true, false] {
+            let mut sim = captors();
+            sim.npcs[1].terrorist_threat = threat;
+            run(&mut sim, TICK * 2.0);
+            // Taken by a terrorist: up for one that is a threat; one that is none raises them for operatives only
+            assert_eq!(sim.npcs[1].hands_up, threat);
+        }
+        // Without the rule it is posed as before
+        let mut sim = captors();
+        sim.stock_ai_rest = false;
+        sim.npcs[1].terrorist_threat = true;
+        run(&mut sim, TICK * 2.0);
+        assert!(!sim.npcs[1].hands_up && !sim.npcs[1].stock_pose);
+    }
+
+    // With `Sim::stock_ai_rest` the man behind a captive stands near the captive, not near his leader: a cautious leader
+    // counts him gathered by the man in front of him in the file, and goes on
+    #[test]
+    fn a_cautious_leader_does_not_wait_for_ever_for_the_man_behind_the_captive() {
+        let mut sim = captors();
+        (sim.team_follow, sim.team_pace, sim.stock_ai_rest) = (true, true, true);
+        sim.npcs[2].mind.as_mut().unwrap().member = 1;
+        sim.tell_hostage(1, Care::Taken(0));
+        sim.players[0].active = false;
+        sim.sht = None;
+        sim.npcs[0].pos = [400.0, 0.0, 300.0];
+        sim.npcs[1].pos = [290.0, 0.0, 300.0];
+        sim.npcs[2].pos = [180.0, 0.0, 300.0];
+        // His spot beside the leader is then across the file, out of the rear man's reach
+        sim.npcs[0].yaw = 90.0;
+        let mind = sim.npcs[0].mind.as_mut().unwrap();
+        (mind.roe.1, mind.walked) = (crate::sim::original_ai::Pace::Cautious, -1.0);
+        run(&mut sim, 8.0);
+        let walked = sim.npcs[0].mind.as_ref().unwrap().walked;
+        assert!(walked >= 0.0, "still waiting, {:?} {:?}", sim.npcs[1].pos, sim.npcs[2].pos);
+    }
+
+    #[test]
+    fn a_captor_who_falls_leaves_the_hostage_to_the_rest_of_his_team_and_the_last_to_cover() {
+        let mut sim = captors();
+        let Care::Taken(first) = care(&sim) else { unreachable!() };
+        let other = 2 - first;
+        kill(&mut sim, first);
+        run(&mut sim, TICK * 1.1);
+        assert_eq!((care(&sim), covering(&sim)), (Care::Taken(other), false));
+        kill(&mut sim, other);
+        run(&mut sim, TICK * 1.1);
+        assert_eq!((care(&sim), covering(&sim)), (Care::Waiting, true));
+    }
+
+    #[test]
+    fn an_escort_operative_picks_a_hostage_up_out_of_his_cover() {
+        let mut sim = captors();
+        kill(&mut sim, 0);
+        kill(&mut sim, 2);
+        run(&mut sim, TICK * 1.1);
+        assert!(covering(&sim));
+        put(&mut sim, [400.0, 0.0, 200.0]);
+        let at = sim.players[0].player.pos;
+        face(&mut sim, 1, at);
+        team_of(&mut sim, true, vec![0]);
+        run(&mut sim, 0.2);
+        assert_eq!((care(&sim), covering(&sim)), (Care::Following(0), false));
+    }
+
     #[test]
     fn a_hostage_joins_the_middle_of_a_gathered_file_and_follows_the_man_ahead_of_it() {
         // Four men within the close distance of one another: it goes in at the middle (after two), behind the second
@@ -1957,6 +3836,26 @@ mod tests {
         assert!(sim.take_rescue_lines().is_empty());
         run(&mut sim, 0.2);
         assert_eq!(care(&sim), Care::Following(2));
+    }
+
+    /// The place kept while the man ahead climbs is that man's: with him fallen it is not the next one's
+    #[test]
+    fn a_hostage_behind_a_new_man_on_a_ladder_does_not_go_back_for_the_fallen_ones_place() {
+        let mut sim = file_of(4, 60.0, 0);
+        sim.follow_floor = true;
+        run(&mut sim, 0.2);
+        assert_eq!(care(&sim), Care::Following(1));
+        assert!(sim.rules.as_ref().unwrap().hostages[0].trail.is_some());
+        sim.players[1].respawn_at = Some(1.0e9);
+        sim.players[0].ladder = Some(crate::ladder::OnLadder { index: 0, phase: crate::ladder::Phase::On { y: 250.0 }, lateral: 0.0, going_up: true });
+        let mut rules = sim.rules.take().unwrap();
+        sim.hostage_in_file(&mut rules, 0, &[0, 2, 3], &mut Vec::new());
+        let h = &rules.hostages[0];
+        assert_eq!((h.care, h.lead_climbs, h.trail), (Care::Following(0), true, None));
+        // The man himself keeps it from tick to tick
+        rules.hostages[0].trail = Some([1.0; 3]);
+        sim.hostage_in_file(&mut rules, 0, &[0, 2, 3], &mut Vec::new());
+        assert_eq!(rules.hostages[0].trail, Some([1.0; 3]));
     }
 
     #[test]
@@ -2420,10 +4319,10 @@ mod tests {
     #[test]
     fn a_plan_with_kill_self_makes_its_member_a_corpse() {
         let team = |plan: &[&str]| crate::mission::Team {
-            name: "t".into(), terrorists: true, location_known: false, icon_shown: false, first_member_terrorist: true,
-            members: vec![crate::mission::Member { name: "m".into(), actor: String::new(), kit: String::new(), alertness: Default::default(), stance: Stance::Stand, radio: false, primary: false }],
+            name: "t".into(), terrorists: true, location_known: false, icon_shown: false, active: true, first_member_terrorist: true,
+            members: vec![crate::mission::Member { name: "m".into(), actor: String::new(), kit: String::new(), alertness: Default::default(), stance: Stance::Stand, radio: false, phone: false, primary: false }],
             starts: vec![([0.0; 3], 0.0)],
-            plan: crate::mission::Plan { steps: plan.iter().map(|l| l.to_string()).collect(), ..Default::default() }, reactions: Vec::new(), at_node: false,
+            plan: crate::mission::Plan { steps: plan.iter().map(|l| l.to_string()).collect(), ..Default::default() }, reactions: Vec::new(), at_node: false, fire_team: None, start_sight: None,
         };
         assert_eq!(roles_of(&[team(&["KillSelf BulletToChestFront"])]), [Role::Corpse]);
         assert_eq!(roles_of(&[team(&["GuardSpot plus 10 0"])]), [Role::Terrorist]);
@@ -2478,7 +4377,7 @@ mod tests {
         let level = crate::map::read(&map_path).unwrap();
         let world = CollisionWorld::from_map(&level, Params::default());
         let mut teams = crate::mission::read(&file).unwrap();
-        let placed = crate::mission::place_hunt(&mut teams, 30, &map_path, level.portals.portals.len(), 4).unwrap();
+        let placed = crate::mission::place_hunt(&mut teams, 30, &level, 4).unwrap();
         assert_eq!(placed, 30);
         teams.retain(|t| t.at_node);
         let drawn: Vec<Mode> = teams.iter().map(|t| if t.plan.roe == crate::mission::Roe::Investigate { Mode::Investigate } else { Mode::Defend }).collect();
@@ -2549,7 +4448,7 @@ mod tests {
         let slot = sim.add_player([16253.0, 33017.0, 33173.0])?;
         sim.predict(slot, &Input::default(), TICK);
         sim.set_original_slopes(true);
-        sim.load_ladder_walls(std::path::Path::new("data/map/cl16/cl16.map"));
+        sim.load_ladder_walls();
         sim.set_stair_floor_fix(true);
         sim.set_floor_bound(true);
         sim.hostage_leaf_wait = wait;
@@ -2583,8 +4482,8 @@ mod tests {
     #[test]
     fn before_version_78_the_hostage_walks_into_the_leaves_and_the_plate_chatters() {
         let Some((mut sim, _)) = biodome_doorway(false) else { return };
-        // A file of version 77 has no walls of its own rooms for the hostage either (`Sim::body_rooms`)
-        sim.body_rooms = false;
+        // A file of version 77 has no walls of its own rooms for the hostage either (`Sim::body_rooms`), nor the motion clock
+        (sim.body_rooms, sim.motion_clock) = (false, false);
         let (flips, _) = plate_flips(&mut sim, 12.0);
         assert!(flips > 20, "the plate flipped {flips} times in 12 s");
     }
@@ -2632,5 +4531,46 @@ mod tests {
         let ev = sim.tick(&[Input::default()], TICK);
         assert!(sim.touchplate_pressed[plate], "released with a man still on it");
         assert!(!ev.iter().any(|e| matches!(e, Event::Log(l) if l.contains("025_adtplate09"))));
+    }
+
+    /// `run`, keeping the hostages' lines of the event log
+    fn run_log(sim: &mut Sim, seconds: f32, lines: &mut Vec<String>) {
+        for _ in 0..(seconds / TICK) as usize {
+            sim.tick(&[Input::default()], TICK);
+            lines.extend(sim.people_events.iter().map(|e| e.to_json()).filter(|l| l.contains("\"hostage_")));
+        }
+    }
+
+    /// A hostage with a man to follow who has not moved for 3 s is told of once in the event log, and once more when she
+    /// goes on; one who is beside him, or waits by order, is not
+    #[test]
+    fn a_hostage_that_stands_still_with_a_man_to_follow_is_logged_once_and_again_when_she_goes_on() {
+        for rule in [false, true] {
+            let mut sim = room(HRC, Kind::HostageRescue);
+            sim.area_floors = rule;
+            let mut lines = Vec::new();
+            run_log(&mut sim, 6.0, &mut lines);
+            assert_eq!(care(&sim), Care::Following(0));
+            assert_eq!(lines, Vec::<String>::new(), "beside him");
+            put(&mut sim, [300.0, 0.0, -250.0]);
+            run_log(&mut sim, 4.0, &mut lines);
+            put(&mut sim, [700.0, 0.0, -250.0]);
+            run_log(&mut sim, 12.0, &mut lines);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let at = sim.npcs[1].pos;
+            for part in ["\"event\":\"hostage_stop\"".to_string(), "\"hostage\":\"n1\"".to_string(), format!("\"at\":[{:.0},{:.0},{:.0}]", at[0], at[1], at[2]),
+                "\"area\":null".to_string(), format!("\"stuck_rule\":{rule}"), "\"stuck\":".to_string(), "\"way\":".to_string(), "\"first\":".to_string(), "\"man\":[700,".to_string()] {
+                assert!(lines[0].contains(&part), "{part} in {}", lines[0]);
+            }
+            put(&mut sim, [-300.0, 0.0, -250.0]);
+            run_log(&mut sim, 8.0, &mut lines);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[1].contains("\"event\":\"hostage_moves\""), "{}", lines[1]);
+            // Told to stay, far from him: waiting by order
+            sim.rules.as_mut().unwrap().hostages[0].set_care(Care::Staying);
+            put(&mut sim, [300.0, 0.0, -350.0]);
+            run_log(&mut sim, 6.0, &mut lines);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+        }
     }
 }

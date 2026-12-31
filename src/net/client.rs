@@ -12,10 +12,11 @@ use crate::collision::Player;
 use crate::net::animation::TELEPORT;
 use crate::net::link::{Addr, Link};
 use crate::net::meter::Meter;
-use crate::net::proto::{INPUTS_PER_PACKET, LobbyCommand, Parts, RoundResults, Session, Setup, Snapshot, ToClient, ToServer};
+use crate::net::proto::{INPUTS_PER_PACKET, LobbyCommand, PartyPlace, Parts, RoundResults, Session, Setup, Snapshot, ToClient, ToServer};
 use crate::net::round::{Phase, RoundState};
 use crate::sim::peek::Peek;
 use crate::sim::{Event, Input, Side, Sim, TICK};
+use crate::team_view::TeamView;
 
 type V3 = [f32; 3];
 
@@ -34,8 +35,8 @@ pub struct Seen {
 }
 
 /// A grenade in the air: who threw it, where it is, how far it has turned and its kind
-/// (`GrenadeDef::wire_kind`)
-pub type Flying = (u8, V3, f32, u8);
+/// (`GrenadeDef::wire_kind`), how a launcher's round looks, and which one it is (`ThrownSnap::id`)
+pub type Flying = (u8, V3, f32, u8, Option<super::proto::RoundSnap>, u32);
 
 /// What moves in the game, as it was in a snapshot or as it is shown: the other players, the
 /// characters (position and facing in degrees) and the grenades
@@ -95,6 +96,10 @@ pub struct Client {
     old_protocol: bool,
     pub status: Status,
     setup: Option<Setup>,
+    /// The host's active mods, as its welcome named them
+    pub mods: Vec<String>,
+    /// What the server says of the teams, when its men of the AI are with the players
+    pub team: Option<TeamView>,
     slot: usize,
     /// The number of the next input
     seq: u32,
@@ -102,6 +107,12 @@ pub struct Client {
     recent: VecDeque<(u32, Input)>,
     /// Inputs the server has not confirmed using
     pending: VecDeque<(u32, Input)>,
+    /// The smoothed turning rate of the player's own spread after each input not yet acknowledged, and after the last
+    /// that was: the inputs played again start from that one, as they did when first played
+    turns: VecDeque<(u32, f32)>,
+    acked_turn: f32,
+    /// Whether the use key was held in the last input the server has used
+    used: bool,
     /// The tick of the latest snapshot seen
     last_snapshot: u32,
     /// Events up to this number have been handled
@@ -116,6 +127,8 @@ pub struct Client {
     history: VecDeque<(u32, Frame)>,
     /// Recent snapshots retained for decoding deltas. Events are excluded.
     received: VecDeque<Snapshot>,
+    /// Messages that could not be read
+    unread: Unread,
     /// Parts of snapshots too big for a datagram
     parts: Parts,
     /// The side the player would like, in a team game
@@ -156,6 +169,8 @@ pub struct Client {
     name: String,
     /// The results screen (by its generation) this client has sent Continue for
     continued_in: Option<u32>,
+    /// The party the player comes with, and his place in it
+    with: PartyPlace,
     /// Makes us the host, if it is the server's key
     key: u64,
     /// Lobby commands not yet taken by the server, oldest first, with their numbers and the
@@ -163,21 +178,28 @@ pub struct Client {
     lobby: VecDeque<(u32, u32, LobbyCommand)>,
     lobby_seq: u32,
     lobby_sent: f64,
+    /// One of a split screen's windows, whose server is on this PC (`set_couch`)
+    couch: bool,
+    /// The last input sent while the game went on, whose look a pause keeps
+    looked: Input,
+    /// The use key has been held since the game stood still
+    stale_use: bool,
 }
 
 impl Client {
     pub fn new(server: Addr, token: u32, build: &str) -> Client {
         Client {
-            server, token, build: build.to_string(), old_protocol: false, status: Status::Connecting, setup: None, slot: 0, seq: 1,
-            recent: VecDeque::new(), pending: VecDeque::new(), last_snapshot: 0, event_seen: 0, heard: 0.0,
+            server, token, build: build.to_string(), old_protocol: false, status: Status::Connecting, setup: None, mods: Vec::new(), team: None, slot: 0, seq: 1,
+            recent: VecDeque::new(), pending: VecDeque::new(), turns: VecDeque::new(), acked_turn: 0.0, used: false, last_snapshot: 0, event_seen: 0, heard: 0.0,
             asked: f64::NEG_INFINITY, correction: 0.0, snapshots: 0,
-            history: VecDeque::new(), received: VecDeque::new(), parts: Parts::default(), wish: None, view_delay: VIEW_DELAY, frames: 0, starved: 0, tape: None, arrived: 0.0, view_tick: None, view_at: 0.0,
+            history: VecDeque::new(), received: VecDeque::new(), parts: Parts::default(), unread: Unread::default(), wish: None, view_delay: VIEW_DELAY, frames: 0, starved: 0, tape: None, arrived: 0.0, view_tick: None, view_at: 0.0,
             meter: Meter::default(),
             round: RoundState::default(),
             loading: false,
             have: 0,
             session: Session::default(),
             ready: Vec::new(),
+            with: PartyPlace::alone(token),
             key: 0,
             names: Vec::new(),
             continued: Vec::new(),
@@ -187,6 +209,21 @@ impl Client {
             lobby: VecDeque::new(),
             lobby_seq: 0,
             lobby_sent: f64::NEG_INFINITY,
+            couch: false,
+            looked: Input::default(),
+            stale_use: false,
+        }
+    }
+
+    /// One of a split screen's windows: its server, on this PC, is only gone after a long silence
+    pub fn set_couch(&mut self) {
+        self.couch = true;
+    }
+
+    /// What the server is asked, unless it was asked already and has not answered
+    pub fn ask_once(&mut self, command: LobbyCommand) {
+        if !self.lobby_waiting().any(|c| *c == command) {
+            self.lobby(command);
         }
     }
 
@@ -195,7 +232,11 @@ impl Client {
         self.old_protocol = true;
     }
 
-    /// Join with this host key (see `ToServer::Connect`)
+    /// Join as one of the players of one PC
+    pub fn come_with(&mut self, with: PartyPlace) {
+        self.with = with;
+    }
+
     /// Ask for this name on joining
     pub fn set_name(&mut self, name: &str) {
         self.name = name.to_string();
@@ -206,20 +247,22 @@ impl Client {
         self.names.iter().find(|n| n.0 == slot).map_or_else(|| format!("PLAYER {}", slot + 1), |n| n.2.clone())
     }
 
+    /// Join with this host key (see `ToServer::Connect`)
     pub fn set_key(&mut self, key: u64) {
         self.key = key;
     }
 
     /// Ask the server for this in the lobby. It goes after any still waiting, made for the
     /// lobby the client is in now.
-    pub fn lobby(&mut self, command: LobbyCommand) {
+    /// False if too many wait to be sent already: it is not said then
+    pub fn lobby(&mut self, command: LobbyCommand) -> bool {
         if self.lobby.len() >= LOBBY_QUEUE {
-            return;
+            return false;
         }
         // Four billion clicks: there is no number left to give it
         let Some(seq) = self.lobby_seq.checked_add(1) else {
             self.status = Status::SentAway("too many lobby commands".to_string());
-            return;
+            return false;
         };
         self.lobby_seq = seq;
         if command == LobbyCommand::Continue {
@@ -227,6 +270,7 @@ impl Client {
         }
         self.lobby.push_back((seq, self.session.generation, command));
         self.lobby_sent = f64::NEG_INFINITY;
+        true
     }
 
     /// Whether the results screen is up and this client has not continued from it yet
@@ -283,7 +327,7 @@ impl Client {
     pub fn connect(&mut self, now: f64, link: &mut impl Link) -> Option<&Setup> {
         if self.status == Status::Connecting && now - self.asked >= RETRY {
             self.asked = now;
-            link.send(self.server, &ToServer::Connect { token: self.token, build: self.build.clone(), side: self.wish, key: self.key, name: self.name.clone() }.encode());
+            link.send(self.server, &ToServer::Connect { token: self.token, build: self.build.clone(), side: self.wish, key: self.key, name: self.name.clone(), with: self.with }.encode());
         }
         self.listen(now, link);
         if self.status == Status::Connected { self.setup.as_ref() } else { None }
@@ -303,23 +347,35 @@ impl Client {
                 tape.push(bytes.clone());
             }
             let received = &self.received;
-            let Ok(msg) = ToClient::decode_old_with(&bytes, &|tick| received.iter().find(|s| s.tick == tick), self.old_protocol) else { continue };
+            let msg = match ToClient::decode_old_with(&bytes, &|tick| received.iter().find(|s| s.tick == tick), self.old_protocol) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    self.unread.tell(&e);
+                    continue;
+                }
+            };
             // A message in parts is read once the last of them comes
             let msg = match msg {
                 ToClient::Part { tick, index, count, bytes } => {
                     let Some(whole) = self.parts.add(tick, index, count, bytes) else { continue };
                     let received = &self.received;
-                    let Ok(msg) = ToClient::decode_old_with(&whole, &|tick| received.iter().find(|s| s.tick == tick), self.old_protocol) else { continue };
-                    msg
+                    match ToClient::decode_old_with(&whole, &|tick| received.iter().find(|s| s.tick == tick), self.old_protocol) {
+                        Ok(msg) => msg,
+                        Err(e) => {
+                            self.unread.tell(&e);
+                            continue;
+                        }
+                    }
                 }
                 msg => msg,
             };
             match msg {
-                ToClient::Accept { token, slot, setup, .. } if token == self.token => {
+                ToClient::Accept { token, slot, setup, mods, .. } if token == self.token => {
                     self.heard = now;
                     if self.status == Status::Connecting {
                         self.slot = slot as usize;
                         self.setup = Some(setup);
+                        self.mods = mods;
                         self.status = Status::Connected;
                     }
                 }
@@ -366,7 +422,7 @@ impl Client {
             return Vec::new();
         }
 
-        let mut events = Vec::new();
+        let (mut events, mut goes_on) = (Vec::new(), false);
         if let Some(snap) = self.listen(now, link) {
             self.last_snapshot = snap.tick;
             self.snapshots += 1;
@@ -383,19 +439,36 @@ impl Client {
                 self.lobby.pop_front();
                 self.lobby_sent = f64::NEG_INFINITY;
             }
+            if let Some(to) = snap.me.map(usize::from).filter(|&to| to != self.slot) {
+                self.go_on(to, &snap);
+                goes_on = true;
+            }
             self.remember(now, &snap);
             self.reconcile(sim, &snap);
             self.meter.fixed(self.correction);
             events = snap.events.into_iter().map(|(_, e)| e).collect();
+            // The host says a door went; its pieces are thrown here to be seen
+            for e in &events {
+                if let Event::DoorDebris { door, open, from, damage, seed, count } = *e {
+                    sim.throw_debris(crate::sim::door_break::DoorThrow { door, open, from, damage, seed, count, at: sim.time });
+                }
+            }
         }
         if self.status != Status::Connected {
             return events;
         }
-        if now - self.heard > TIMEOUT {
+        if now - self.heard > if self.couch { crate::net::server::COUCH_TIMEOUT } else { TIMEOUT } {
             self.status = Status::Lost;
             return events;
         }
 
+        // In a paused game nothing is done, and he looks where he looked
+        let paused = self.round.paused.is_some();
+        // A use key held since before the game went on is no press: it counts once it was let go
+        self.stale_use = input.use_key && (paused || self.stale_use);
+        // (nor as he goes on as another man: this input was made through the eyes of the one who fell)
+        let input = if paused || goes_on { self.looked.let_go() } else { Input { use_key: input.use_key && !self.stale_use, ..input } };
+        self.looked = input;
         // The player's own input: move them now, and tell the server
         let seq = self.seq;
         self.seq += 1;
@@ -404,14 +477,25 @@ impl Client {
             self.recent.pop_front();
         }
         self.pending.push_back((seq, input));
-        sim.predict(self.slot, &input, TICK);
-        sim.time += TICK;
+        if !paused {
+            sim.predict(self.slot, &input, TICK);
+        }
+        if let Some(p) = sim.players.get(self.slot) {
+            self.turns.push_back((seq, p.aim.turn));
+        }
+        // Here and not where inputs are played again, which would sink his eyes more than once a tick
+        if !paused {
+            sim.step_eye_of(self.slot, TICK);
+            sim.step_debris(TICK, false, &mut Vec::new());
+            sim.time += TICK;
+        }
         let msg = ToServer::Input {
             token: self.token,
             ack_snapshot: self.last_snapshot,
             first_seq: self.recent.front().map_or(seq, |(s, _)| *s),
             view: (self.view_tick.unwrap_or(self.last_snapshot as f64 - 4.0).max(1.0) * 16.0) as u32,
             round: self.have,
+            slot: self.slot as u8,
             inputs: self.recent.iter().map(|(_, i)| *i).collect(),
         };
         let bytes = msg.encode();
@@ -433,7 +517,7 @@ impl Client {
             }).collect(),
             npcs: snap.npcs.iter().map(|n| (n.pos, n.yaw)).collect(),
             legs: snap.npcs.iter().map(|n| n.legs).collect(),
-            grenades: snap.thrown.iter().map(|t| (t.owner, t.pos, t.spin, t.kind)).collect(),
+            grenades: snap.thrown.iter().map(|t| (t.owner, t.pos, t.spin, t.kind, t.round.clone(), t.id)).collect(),
         }));
         while self.history.len() > HISTORY {
             self.history.pop_front();
@@ -469,6 +553,18 @@ impl Client {
         blend(&self.history, t)
     }
 
+    /// The server has him play the man in `slot` now: what he did as the last one is done with, and the new one looks as he did
+    fn go_on(&mut self, slot: usize, snap: &Snapshot) {
+        self.slot = slot;
+        self.recent.clear();
+        self.pending.clear();
+        self.turns.clear();
+        (self.acked_turn, self.used, self.stale_use) = (0.0, true, true);
+        if let Some(p) = snap.players.iter().find(|p| p.slot as usize == slot) {
+            self.looked = Input { yaw: p.look.0, pitch: p.look.1, ..Input::default() };
+        }
+    }
+
     /// Put what the server says into the client's copy of the game, and move the player on
     /// from where the server had them by the inputs it has not used yet
     fn reconcile(&mut self, sim: &mut Sim, snap: &Snapshot) {
@@ -476,27 +572,79 @@ impl Client {
         // Coming back after dying moves the player too, and is no misprediction
         let was_dead = sim.players.get(self.slot).is_some_and(|p| p.respawn_at.is_some());
         self.correction = 0.0;
+        self.team.clone_from(&snap.team);
         snap.apply(sim, self.slot);
         let Some(mine) = snap.players.iter().find(|p| p.slot as usize == self.slot) else { return };
         while self.pending.front().is_some_and(|&(s, _)| s <= snap.ack_seq) {
-            self.pending.pop_front();
+            if let Some((_, input)) = self.pending.pop_front() {
+                self.used = input.use_key;
+            }
+        }
+        while self.turns.front().is_some_and(|&(s, _)| s <= snap.ack_seq) {
+            if let Some((_, turn)) = self.turns.pop_front() {
+                self.acked_turn = turn;
+            }
         }
         let p = &mut sim.players[self.slot];
         p.player = Player { pos: mine.pos, vel_y: mine.vel_y, on_ground: mine.on_ground, crouched: mine.crouched };
         p.peek = mine.peek;
         if let Some(aim) = mine.aim {
-            p.aim = crate::sim::aim::Aim { look: mine.look.0, ..aim };
+            p.aim = crate::sim::aim::Aim { look: mine.look.0, pitch: mine.look.1, turn: self.acked_turn, hand: p.aim.hand, ..aim };
+            p.set_spread_marks(mine.spread);
         }
-        let inputs: Vec<Input> = self.pending.iter().map(|(_, i)| *i).collect();
-        for input in &inputs {
-            sim.predict(self.slot, input, TICK);
-        }
+        // A paused game uses none of them
+        let inputs: Vec<Input> = if snap.round.paused.is_some() { Vec::new() } else { self.pending.iter().map(|(_, i)| *i).collect() };
+        replay(sim, self.slot, &inputs, self.used);
         // Nor is falling dead where the server says, though the player's own copy ran on a tick
         let dead = mine.respawn_at.is_some();
         if let (Some(b), false) = (before, was_dead || dead) {
             let a = sim.players[self.slot].player.pos;
             self.correction = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
         }
+    }
+}
+
+/// Play again the `inputs` the server has not used yet on the player in `slot`, put where the server had him
+/// by the last one it has. Under `Sim::ladder_motions` `used` is whether the use key was held in that last input: a key
+/// still held is no new press.
+pub(crate) fn replay(sim: &mut Sim, slot: usize, inputs: &[Input], used: bool) {
+    let motions = sim.ladder_motions;
+    if motions {
+        sim.players[slot].was_use = used;
+    }
+    let mut timed = false;
+    for input in inputs {
+        // A ladder's motions are timed, so on one the keys played again take their time too, as they did when first
+        // played; the next snapshot sets the clock back. Under the motions so do the tick that takes him off and those
+        // after it
+        timed |= motions && sim.players[slot].ladder.is_some();
+        sim.predict(slot, input, TICK);
+        if timed || sim.players[slot].ladder.is_some() {
+            sim.time += TICK;
+        }
+    }
+}
+
+/// The messages from the server that could not be read: each reason is said the first time, and how many there were
+#[derive(Default)]
+struct Unread {
+    count: u32,
+    said: Vec<String>,
+}
+
+impl Unread {
+    /// Returns whether it was said
+    fn tell(&mut self, why: &anyhow::Error) -> bool {
+        self.count += 1;
+        let why = format!("{why:#}");
+        // Another number in it makes no new reason
+        let kind: String = why.chars().filter(|c| !c.is_ascii_digit() && !matches!(c, '.' | '-')).collect();
+        if self.said.contains(&kind) {
+            return false;
+        }
+        eprintln!("a message from the server cannot be read (number {}): {why}", self.count);
+        self.said.push(kind);
+        true
     }
 }
 
@@ -550,15 +698,17 @@ fn blend(history: &VecDeque<(u32, Frame)>, t: f64) -> Frame {
     // A leg clip is as it was until the later snapshot, as a crouch is
     let legs = if a.npcs.len() == b.npcs.len() && f < 1.0 { a.legs.clone() } else { b.legs.clone() };
 
-    // A grenade is the same one in both if it is the same thrower's first, second, and so on
-    let nth = |list: &[Flying], owner: u8, n: usize| list.iter().filter(|g| g.0 == owner).nth(n).copied();
+    // A grenade is the one with its number, or where none is given the same thrower's first, second, and so on
+    let nth = |list: &[Flying], owner: u8, n: usize| list.iter().filter(|g| g.0 == owner).nth(n).cloned();
     let mut counted = [0usize; 256];
-    let grenades = b.grenades.iter().map(|&(owner, pos, spin, kind)| {
+    let grenades = b.grenades.iter().map(|(owner, pos, spin, kind, round, id)| {
+        let (owner, pos, spin, kind, round, id) = (*owner, *pos, *spin, *kind, round.clone(), *id);
         let n = counted[owner as usize];
         counted[owner as usize] += 1;
-        match nth(&a.grenades, owner, n) {
-            Some((_, from, from_spin, _)) => (owner, lerp(from, pos), from_spin + (spin - from_spin) * f, kind),
-            None => (owner, pos, spin, kind),
+        let before = if id != 0 { a.grenades.iter().find(|g| g.5 == id).cloned() } else { nth(&a.grenades, owner, n) };
+        match before {
+            Some((_, from, from_spin, ..)) => (owner, lerp(from, pos), from_spin + (spin - from_spin) * f, kind, round, id),
+            None => (owner, pos, spin, kind, round, id),
         }
     }).collect();
     Frame { time: a.time + (b.time - a.time) * f, players, npcs, legs, grenades }
@@ -583,13 +733,21 @@ fn degrees_between(a: f32, b: f32, f: f32) -> f32 {
 mod tests {
     use super::*;
 
+#[test]
+    fn why_a_message_cannot_be_read_is_said_once_for_each_reason() {
+        let mut unread = Unread::default();
+        let said = ["a door 1.01 open", "a door 1.05 open", "no such pace as 9", "a door 2 open"].map(|why| unread.tell(&anyhow::anyhow!(why)));
+        assert_eq!(said, [true, false, true, false]);
+        assert_eq!(unread.count, 4);
+    }
+
     fn history(points: &[(u32, f32, u16)]) -> VecDeque<(u32, Frame)> {
         points.iter().map(|&(t, x, yaw)| (t, Frame {
             time: t as f32 * TICK,
             players: vec![seen(1, [x, 0.0, 0.0], yaw, None)],
             npcs: vec![([x, 0.0, 0.0], yaw as f32)],
             legs: vec![None],
-            grenades: vec![(2, [x, 1.0, 0.0], x * 10.0, 1)],
+            grenades: vec![(2, [x, 1.0, 0.0], x * 10.0, 1, None, 0)],
         })).collect()
     }
 
@@ -664,13 +822,29 @@ mod tests {
         let h = history(&[(10, 0.0, 0), (12, 2.0, 100)]);
         let f = blend(&h, 11.0);
         assert_eq!(f.npcs[0], ([1.0, 0.0, 0.0], 50.0));
-        assert_eq!(f.grenades[0], (2, [1.0, 1.0, 0.0], 10.0, 1));
+        assert_eq!(f.grenades[0], (2, [1.0, 1.0, 0.0], 10.0, 1, None, 0));
         // A grenade with nothing earlier to match is where it is; one that has gone is not drawn
         let mut h = h;
-        h[1].1.grenades.push((2, [9.0; 3], 0.0, 2));
-        assert_eq!(blend(&h, 11.0).grenades[1], (2, [9.0; 3], 0.0, 2));
+        h[1].1.grenades.push((2, [9.0; 3], 0.0, 2, None, 0));
+        assert_eq!(blend(&h, 11.0).grenades[1], (2, [9.0; 3], 0.0, 2, None, 0));
         h[1].1.grenades.clear();
         assert!(blend(&h, 11.0).grenades.is_empty());
+    }
+
+    /// Two of one man in the air: when the first goes off between two snapshots the second goes on along its own way
+    #[test]
+    fn a_grenade_goes_its_own_way_when_another_of_the_same_man_is_gone() {
+        let mut h = history(&[(10, 0.0, 0), (12, 2.0, 100)]);
+        let at = |x: f32, id: u32| (2, [x, 0.0, 0.0], 0.0, 3, None, id);
+        h[0].1.grenades = vec![at(0.0, 7), at(100.0, 8)];
+        h[1].1.grenades = vec![at(110.0, 8), at(50.0, 9)];
+        let xs = |h: &VecDeque<(u32, Frame)>| blend(h, 11.0).grenades.iter().map(|g| g.1[0]).collect::<Vec<_>>();
+        assert_eq!(xs(&h), [105.0, 50.0], "the second from where it was, the new one where it is");
+        // From a protocol that does not say which is which: each man's first, second, and so on
+        for g in h.iter_mut().flat_map(|f| f.1.grenades.iter_mut()) {
+            g.5 = 0;
+        }
+        assert_eq!(xs(&h), [55.0, 75.0]);
     }
 
     #[test]

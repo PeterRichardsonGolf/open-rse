@@ -8,15 +8,17 @@
 //! steps aside from a friend in the line at a walk toward a point beside him, and while fighting
 //! he crouches only as the one he follows does (a leader the team's speed has crouch stands).
 
-use super::super::{POINT_ARRIVE, WAIT_WITHIN, flat, BURST_REST, BURST_ROUNDS, FIRE_SPREAD, FRIEND_RADIUS, Held, LEASH, LOSE_AFTER, Sighting, Squad, alive, can_hit, dist3, friend_blocking};
+use super::super::{Aside, keep_aside, POINT_ARRIVE, WAIT_WITHIN, flat, BURST_REST, BURST_ROUNDS, FIRE_SPREAD, FRIEND_RADIUS, Held, LEASH, LOSE_AFTER, Sighting, Squad, alive, can_hit, dist3, friend_blocking, line_open};
 use super::{Decision, jitter};
 use crate::net::bot::{angle_between, horizontal, pitch_of, sub, yaw_of};
 use crate::sim::aim::{self, Pace};
 use crate::sim::brain::fire::{self, AimAt, DRILL_STALE, FireChoice, FireSituation, ModeSituation, PAIR_ARC, PAIR_RANGE, PatternSituation, SURPRISE_WINDOW};
 use crate::sim::brain::perceive::pass_distance;
+use crate::sim::brain::pinned;
+use crate::sim::movement::{Movement, ground_speed};
 use crate::sim::brain::target::{self, AIMING_CONE, FACING_CONE, Seeker, ThreatView};
 use crate::sim::characters::Gait;
-use crate::sim::{HIT_RADIUS, PLAYER_HP, Sim};
+use crate::sim::{HIT_RADIUS, Input, PLAYER_HP, Sim};
 use crate::weapon::Mode;
 
 type V3 = [f32; 3];
@@ -58,7 +60,37 @@ pub(in crate::sim::squad) struct EngageState {
     clear_since: Option<f32>,
     /// Each terrorist he has had in view: first seen in this spell, last seen
     seen: Vec<(usize, f32, f32)>,
+    /// The way he steps aside from friends in his line of fire
+    aside: Option<Aside>,
+    /// The man he last went at a walk for, and when (`slows_on`)
+    slow: Option<(usize, f32)>,
+    /// Where the gun is laid for the fire under way, and on whom (none: a place)
+    line: Option<(V3, Option<usize>)>,
 }
+
+impl EngageState {
+    /// Whether the line the gun was last laid along no longer reaches its man's place
+    pub(super) fn walled(&self, sim: &Sim, slot: usize) -> bool {
+        self.line.is_some_and(|(at, npc)| !can_hit(sim, slot, sim.eye(slot), at, npc.map(crate::sim::Actor::Npc)))
+    }
+
+    /// Lays the line of the fire under way at a place: a shooter he does not see
+    pub(super) fn lay_on(&mut self, at: V3) {
+        self.line = Some((at, None));
+    }
+}
+
+/// Whether he goes at a walk for the man `npc` at `now`: when he `wants` to, and on from the last time he did so for
+/// the same man for `SLOW_HOLD`, so that his pace does not flip as a shot comes and goes
+fn slows_on(slow: &mut Option<(usize, f32)>, npc: usize, wants: bool, now: f32) -> bool {
+    if wants {
+        *slow = Some((npc, now));
+    }
+    slow.is_some_and(|(at, since)| at == npc && now - since < SLOW_HOLD)
+}
+
+/// How long a man who has slowed for a shot stays slow, seconds
+const SLOW_HOLD: f32 = 0.5;
 
 /// Note that terrorist `npc` is in view at `now`: a new spell if he was out of it for longer than
 /// `SURPRISE_WINDOW`
@@ -80,6 +112,13 @@ fn seen_before(seen: &[(usize, f32, f32)], npc: usize, now: f32) -> bool {
 /// closest approach over the whole line, but for the last stretch before the target (as the
 /// original lets a friend stand just behind it)
 pub(super) fn line_blockers(sim: &Sim, me: usize, eye: V3, aim: V3) -> (bool, bool) {
+    let (friend, hostage) = in_line(sim, me, eye, aim);
+    // An elite member fires through friends: none holds him
+    (friend && !sim.players[me].spares_friends, hostage)
+}
+
+/// Whether a teammate, and whether a hostage, stands in the line from `eye` to `aim`
+pub(super) fn in_line(sim: &Sim, me: usize, eye: V3, aim: V3) -> (bool, bool) {
     let dist = dist3(eye, aim);
     if dist < 1.0 {
         return (false, false);
@@ -93,18 +132,39 @@ pub(super) fn line_blockers(sim: &Sim, me: usize, eye: V3, aim: V3) -> (bool, bo
     let friend = sim.players.iter().enumerate().any(|(i, p)| {
         i != me && p.active && p.respawn_at.is_none() && p.hp > 0.0 && pass_distance(eye, end, p.player.pos, params.body_height(p.player.crouched)) < FRIEND_RADIUS
     });
-    let hostage = sim.npcs.iter().any(|n| n.mind.is_none() && !n.health.is_dead() && pass_distance(eye, end, [n.pos[0], n.floor, n.pos[2]], params.body_height(false)) < FRIEND_RADIUS);
-    // An elite member fires through friends: none holds him
-    (friend && !sim.players[me].spares_friends, hostage)
+    let hostage = sim.npcs.iter().any(|n| n.mind.is_none() && n.in_play() && !n.health.is_dead() && pass_distance(eye, end, [n.pos[0], n.floor, n.pos[2]], params.body_height(false)) < FRIEND_RADIUS);
+    (friend, hostage)
 }
 
 /// How wide the shots of member `slot` spread at `dist` now, and how wide they would standing
 /// still and settled: the gun's own file through the spread's own rule
 fn spreads(sim: &Sim, slot: usize, dist: f32) -> (f32, f32) {
     let p = &sim.players[slot];
-    let handling = sim.handling();
-    let still = aim::settled(&p.arms.gun(), handling, aim::PLAYER_SKILL, Pace::Stopped, p.player.crouched, p.hp < PLAYER_HP);
-    (p.aim.angle * dist, still * dist)
+    (p.aim.angle * dist, still_spread(sim, slot, p.player.crouched, dist))
+}
+
+impl Squad {
+    /// Whether the fire rules would let the member at `slot` shoot at `aim` from where he stands, as far as its distance goes: his
+    /// bullet reaches it, and it is near enough to fire at once or the shot has the chance he asks once he stands settled. Friends
+    /// in the line and the rules of engagement are not asked
+    pub(in crate::sim::squad) fn fires_from_here(&self, sim: &Sim, slot: usize, npc: usize, aim: V3) -> bool {
+        let minds = self.elite.as_ref().map(|st| st.minds.as_slice()).unwrap_or(&[]);
+        let Some(mind) = self.members.iter().zip(minds).find(|(m, _)| m.slot == slot).map(|(_, mind)| mind) else { return false };
+        let eye = sim.eye(slot);
+        let dist = dist3(aim, eye);
+        let (across, still_across) = spreads(sim, slot, dist);
+        let shot = FireSituation {
+            dist, across, still_across, half_width: HIT_RADIUS, clear: can_hit(sim, slot, eye, aim, Some(crate::sim::Actor::Npc(npc))), friend_in_line: false,
+            hostage_in_line: false, firsthand: true, roe_holds: false, self_defence: false, moving: true,
+        };
+        fire::fire(&shot, mind.skill.nerve) != FireChoice::Hold
+    }
+}
+
+/// How wide at `dist` the spread of the operative at `slot` settles standing still, `crouched` or not
+pub(super) fn still_spread(sim: &Sim, slot: usize, crouched: bool, dist: f32) -> f32 {
+    let p = &sim.players[slot];
+    aim::settled(&p.arms.gun(), sim.handling(), aim::PLAYER_SKILL, Pace::Stopped, crouched, p.hp < PLAYER_HP) * dist
 }
 
 /// Whether the gun at `facing` (yaw and pitch, degrees) points within the width of a body of
@@ -115,24 +175,40 @@ fn on_target(eye: V3, aim: V3, facing: (f32, f32), dist: f32) -> bool {
     off.to_radians().tan() * dist <= HIT_RADIUS
 }
 
+/// The point `dist` from `eye` along a gun facing `facing` (yaw and pitch, degrees)
+fn along_gun(eye: V3, facing: (f32, f32), dist: f32) -> V3 {
+    let (level, pitch) = (horizontal(facing.0), facing.1.to_radians());
+    [eye[0] + level[0] * pitch.cos() * dist, eye[1] + pitch.sin() * dist, eye[2] + level[2] * pitch.cos() * dist]
+}
+
 /// Where a member standing at `feet`, his eye at `eye`, his gun facing `yaw`, steps aside to from
 /// a friend in his line of fire to `aim`, the friend on the `side` of it that `friend_blocking`
 /// gives: square to his gun, away from the friend, unless no bullet from there (or from halfway
 /// there) reaches `aim` while one from the other way does: then the other way, rather than behind
 /// a wall that hides the target from him. With neither way keeping the shot, away from the friend.
 /// Without `keep_shot` (the `fire` part off), always away from the friend, as before.
-fn step_aside(sim: &Sim, feet: V3, eye: V3, yaw: f32, aim: V3, side: f32, keep_shot: bool) -> V3 {
+fn step_aside(sim: &Sim, slot: usize, feet: V3, eye: V3, yaw: f32, aim: V3, side: f32, keep_shot: bool) -> V3 {
     let away = if side > 0.0 { -90.0 } else { 90.0 };
     let keeps = |turn: f32| {
         let way = horizontal(yaw + turn);
         [0.5, 1.0].into_iter().all(|k| {
             let from = [eye[0] + way[0] * STEP_ASIDE * k, eye[1], eye[2] + way[2] * STEP_ASIDE * k];
-            can_hit(sim, from, aim, dist3(aim, from))
+            let stands = [feet[0] + way[0] * STEP_ASIDE * k, feet[1], feet[2] + way[2] * STEP_ASIDE * k];
+            (sim.round_rooms_on() || line_open(sim, from, aim)) && sim.round_would_reach(slot, stands, from, aim)
         })
     };
     let turn = if keep_shot && !keeps(away) && keeps(-away) { -away } else { away };
     let way = horizontal(yaw + turn);
     [feet[0] + way[0] * STEP_ASIDE, feet[1], feet[2] + way[2] * STEP_ASIDE]
+}
+
+/// The spread across at `dist` that going at `speed` (a share of a whole run) leaves him, under the spread by speed
+fn across_at(sim: &Sim, slot: usize, dist: f32, speed: f32) -> f32 {
+    let p = &sim.players[slot];
+    let base = p.spread_base.unwrap_or_else(|| aim::Aim::skill_part(aim::PLAYER_SKILL));
+    let motion = sim.spread_motion(slot, &Input::default(), speed, Pace::Stopped, p.player.crouched);
+    // (a stun is not what he judges a shot by)
+    aim::floor_of(&p.arms.gun(), sim.handling(), base, &aim::Motion { stunned: false, ..motion }) * dist
 }
 
 /// Whether an engaged man under `push` has nowhere to go: he is stopped by his legs, has no goal,
@@ -176,8 +252,8 @@ fn crosses_a_lane(sim: &Sim, me: usize, feet: V3, to: V3, lanes: &[(usize, V3, V
 /// other, whichever his body can walk to without crossing a teammate's or the player's line of
 /// fire; and the side that gave it. None when neither can.
 fn strafe_goal(sim: &Sim, me: usize, feet: V3, eye: V3, yaw: f32, aim: V3, side: f32, keep_shot: bool, lanes: &[(usize, V3, V3)]) -> Option<(V3, f32)> {
-    let first = step_aside(sim, feet, eye, yaw, aim, side, keep_shot);
-    let other = step_aside(sim, feet, eye, yaw, aim, -side, false);
+    let first = step_aside(sim, me, feet, eye, yaw, aim, side, keep_shot);
+    let other = step_aside(sim, me, feet, eye, yaw, aim, -side, false);
     [(first, side), (other, -side)].into_iter().find(|&(to, _)| walkable(sim, feet, to) && !crosses_a_lane(sim, me, feet, to, lanes))
 }
 
@@ -236,7 +312,7 @@ fn rhythm(e: &mut EngageState, now: f32, ammo: u32, mode: Option<Mode>, fire: &m
 /// order). The members' picks come from the team's rule (`target::assign`), or with the `targets`
 /// part off his own while he sees it and no one before him has it, else the nearest not yet taken.
 /// Fighting within his leash of where his legs would take him, he stays to fight.
-pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decisions: &mut [Decision]) {
+pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], far: &[Vec<usize>], decisions: &mut [Decision]) {
     let now = sim.time;
     let tick = (now / crate::sim::TICK).round() as u64;
     let recon = sq.team.mode == crate::plan::RoeMode::Recon;
@@ -261,7 +337,7 @@ pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decision
         target::assign(&seekers, &views)
     });
     // A living hostage in the mission: no full auto
-    let hostages = sim.npcs.iter().any(|n| n.mind.is_none() && !n.health.is_dead());
+    let hostages = sim.npcs.iter().any(|n| n.mind.is_none() && n.in_play() && !n.health.is_dead());
     // Under the fire rule a Snipe shooter wants single before any tactical pick
     let snipers: Vec<bool> = (0..sq.members.len()).map(|k| sim.fire_select && sq.snipe_shooter(sq.members[k].slot)).collect();
     let Some(st) = sq.elite.as_mut() else { return };
@@ -305,6 +381,7 @@ pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decision
             Some(s) => {
                 taken.push(s.npc);
                 m.target = Some(Held { npc: s.npc, aim: s.aim, seen_at: now });
+                m.part = marks.of(sim, s.npc).part_of(&sim.npcs[s.npc], s.aim);
             }
             None if m.target.is_some_and(|t| now - t.seen_at > LOSE_AFTER) => {
                 m.target = None;
@@ -322,6 +399,10 @@ pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decision
         mind.engage.seen.retain(|e| now - e.2 <= MEMORY);
         // The mode he wants: single unless the moment calls for a burst or auto
         let held = m.target;
+        // The line is the fire's under way: gone with its burst or its man
+        if held.is_none() || sim.players[slot].arms.burst == 0 {
+            mind.engage.line = None;
+        }
         let chest_line = match held {
             Some(h) if fire_on => line_blockers(sim, slot, eye, h.aim),
             _ => (false, false),
@@ -351,7 +432,10 @@ pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decision
                 };
             }
         }
-        let Some(h) = held else { continue };
+        let Some(h) = held else {
+            mind.engage.slow = None;
+            continue;
+        };
         // Rounds he fired with no one to fight (at a shooter he did not see) are none of this
         // fight's: its bursts and its drill count from here
         if !had_target {
@@ -361,7 +445,17 @@ pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decision
         d.target = Some((h.npc, h.aim));
         // Fighting near where his legs would take him (or sent to a point), he stays
         // (with `push`, an elite man never stops to fight: he fires on the move, below)
-        let push = push_on && !mind.moving.post;
+        // Held on his plan by fire from afar (`pinned`), he does not push on
+        // One beyond today's reach (`far`) moves him nowhere
+        let afar = far.get(k).is_some_and(|f| f.contains(&h.npc));
+        let push = push_on && !mind.moving.post && !mind.pinned.held && !afar;
+        d.path = if push { "push" } else { "fight" };
+        d.head_only = sim.npcs.get(h.npc).is_some_and(|n| {
+            let chest = marks.of(sim, h.npc).chest_at(n);
+            !can_hit(sim, slot, eye, chest, Some(crate::sim::Actor::Npc(h.npc)))
+        });
+        // Whether his orders take him somewhere this tick, which `push` has him walk to
+        let mut on_his_way = false;
         if !push && (mind.moving.point || mind.moving.dist <= LEASH) {
             d.stop = true;
         }
@@ -378,6 +472,7 @@ pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decision
             let nowhere = nowhere_to_go(guarding, d.stop, d.goal.map(|g| flat(feet, g)), arrive);
             d.stop = false;
             let m = &mut mind.moving;
+            on_his_way = !nowhere;
             if !nowhere {
                 m.strafing = false;
             } else {
@@ -399,26 +494,31 @@ pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decision
         let pulls = cur_mode.is_some_and(|m| m != Mode::Auto);
         // Aside from a friend in his line to `aim`, to a place that keeps the shot (`step_aside`)
         let side_step = |d: &mut Decision, mind: &super::MemberMind, aim: V3, side: f32| {
-            d.goal = Some(step_aside(sim, feet, eye, mind.gunner.facing().0, aim, side, fire_on));
+            d.goal = Some(step_aside(sim, slot, feet, eye, mind.gunner.facing().0, aim, side, fire_on));
             d.short = true;
             d.stop = false;
+            d.aside = true;
             // At a walk, so that it stops as soon as the line is clear
             d.gait = Gait::Walk;
         };
         if !fire_on {
             let mut fire = mind.gunner.shoot_at(sim, slot, h.npc, h.aim).fire;
             // With a friend in the line he holds his fire, and steps aside for a clear shot
-            if let Some(side) = friend_blocking(sim, slot, eye, h.aim) {
+            // With somewhere to go he goes on there instead: a step aside is never what holds him from it
+            if let Some(side) = keep_aside(&mut mind.engage.aside, friend_blocking(sim, slot, eye, h.aim), feet, now) {
                 fire = false;
-                side_step(d, mind, h.aim, side);
+                if !on_his_way {
+                    side_step(d, mind, h.aim, side);
+                }
             }
             // He fires only at what his bullet reaches, and only with the spread at the target tight
             let dist = dist3(h.aim, eye);
-            fire = fire && can_hit(sim, eye, h.aim, dist) && sim.players[slot].aim.angle * dist <= FIRE_SPREAD;
+            fire = fire && can_hit(sim, slot, eye, h.aim, Some(crate::sim::Actor::Npc(h.npc))) && sim.players[slot].aim.angle * dist <= FIRE_SPREAD;
             fire = fire && (!pulls || tick % 2 == 0);
             // Bursts of two or three rounds, with a rest between, not a spray
             rhythm(&mut mind.engage, now, ammo, cur_mode, &mut fire);
             d.fire = fire && (!recon || fired_upon);
+            mind.engage.line = Some((h.aim, Some(h.npc)));
             continue;
         }
 
@@ -445,30 +545,39 @@ pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decision
         // Where this shot goes: the chest, or the head when the drill's turn has come (and he has
         // a head to aim at: one curled up has none)
         let n = &sim.npcs[h.npc];
-        let head = marks.of(sim, h.npc).head.map(|y| [n.pos[0], n.floor + y, n.pos[2]]);
+        let head = marks.of(sim, h.npc).head_at(n);
         let head_at = head.unwrap_or(h.aim);
-        let head_clear = head.is_some_and(|p| can_hit(sim, eye, p, dist3(p, eye)));
+        let head_clear = head.is_some_and(|p| can_hit(sim, slot, eye, p, Some(crate::sim::Actor::Npc(h.npc))));
         let aim_at = if single && head.is_some() && drill_at(e, head_at, head_clear).aim == AimAt::Head { head_at } else { h.aim };
+        if aim_at != h.aim {
+            sq.members[k].part = "head";
+        }
+        mind.engage.line = Some((aim_at, Some(h.npc)));
         let mut g = mind.gunner.shoot_at(sim, slot, h.npc, aim_at).fire;
         // With a friend in the line (an operative) he holds his fire, and steps aside for a clear shot
         let stepping = friend_blocking(sim, slot, eye, aim_at);
-        if let Some(side) = stepping {
+        let dist = dist3(aim_at, eye);
+        let clear = can_hit(sim, slot, eye, aim_at, Some(crate::sim::Actor::Npc(h.npc)));
+        let (friend, hostage) = if aim_at == h.aim { chest_line } else { line_blockers(sim, slot, eye, aim_at) };
+        // A man he cannot shoot from where he stands does not hold him from his orders: with somewhere to go he walks there,
+        // gun on the target, and takes no step of its own. Only one who fires all the while (no friend holds him) steps.
+        let walks_on = afar || on_his_way && !(sim.players[slot].spares_friends && clear && !hostage);
+        let aside = keep_aside(&mut mind.engage.aside, stepping, feet, now);
+        if let (Some(side), false) = (aside, walks_on) {
             side_step(d, mind, aim_at, side);
-        } else {
+        } else if !walks_on {
             // Away from a friend or a hostage pressed against him, whom a round could go into
             // whichever way the gun faces, and aside from a friend his round could go into on the
             // way to the aim: he steps first
             super::muzzle::step_off(sim, slot, mind.gunner.facing().0, aim_at, d);
         }
-        let dist = dist3(aim_at, eye);
         let (across, still_across) = spreads(sim, slot, dist);
-        let (friend, hostage) = if aim_at == h.aim { chest_line } else { line_blockers(sim, slot, eye, aim_at) };
         let situation = FireSituation {
             dist,
             across,
             still_across,
             half_width: HIT_RADIUS,
-            clear: can_hit(sim, eye, aim_at, dist),
+            clear,
             friend_in_line: friend || (stepping.is_some() && !sim.players[slot].passes_friends),
             hostage_in_line: hostage,
             firsthand: true,
@@ -477,23 +586,50 @@ pub(super) fn engage(sq: &mut Squad, sim: &Sim, seen: &[Vec<Sighting>], decision
             moving,
         };
         let mut choice = fire::fire(&situation, mind.skill.nerve);
+        // Under the spread by speed a man on the move fires wide, and holds his fire until the spread at the target will do.
+        // He goes on with his way at a walk for a shot the run cannot make and a walk can; past one a walk cannot make
+        // either he runs on. With no way to go he stands for one a walk cannot make. A run through a doorway, or across under fire from a man he does not see, nothing slows
+        let by_speed = sim.spread_by_speed();
+        if by_speed {
+            let walk_share = if sim.bloom_on_sprint { sim.own_paces(slot).walk } else { ground_speed(Movement::Walk) / ground_speed(Movement::Run) };
+            let short_of = |share: f32| fire::slows_for_shot(&situation, across_at(sim, slot, dist, share), mind.skill.nerve);
+            let must_run = d.must_run || pinned::under_fire(mind.pinned.unseen_at, now, super::shooter::ORIGIN_HOLD);
+            if !on_his_way {
+                if !d.aside && short_of(walk_share) {
+                    d.stop = true;
+                    mind.moving.strafing = false;
+                }
+            } else if !must_run && d.gait == Gait::Run && slows_on(&mut mind.engage.slow, h.npc, short_of(sim.sprint_share(slot)) && !short_of(walk_share), now) {
+                d.gait = Gait::Walk;
+            }
+        }
         // An elite member who steps aside from a friend fires on the move, not after: he does not
         // stop first, so the step plays while the round goes
-        if choice == FireChoice::StopAndFire && stepping.is_some() && sim.players[slot].passes_friends {
+        if choice == FireChoice::StopAndFire && stepping.is_some() && sim.players[slot].passes_friends && !by_speed {
             choice = FireChoice::Fire;
         }
         if choice == FireChoice::StopAndFire {
             // He does not stop first under `push`: he fires as he goes
-            if push {
+            // (under the spread by speed he goes on too, and fires once his spread will do)
+            if push && !by_speed {
                 choice = FireChoice::Fire;
-            } else {
+            } else if !push {
                 d.stop = true;
             }
         }
         // The gun is in the mode he wants (or has no other): else he waits for the press to take
         let ready = decisions[k].mode.map_or(true, |w| cur_mode == Some(w));
+        // The round leaves along the gun, which is only near the aim when he may fire: at a corner that can be into the
+        // wall. Near enough to fire, he lays it on the clear line; further off, he waits for it to come round
+        let along = along_gun(eye, mind.gunner.facing(), dist);
+        let mut gun_clear = can_hit(sim, slot, eye, along, Some(crate::sim::Actor::Npc(h.npc)));
+        if !gun_clear && ready && choice == FireChoice::Fire && clear && on_target(eye, aim_at, mind.gunner.facing(), dist) {
+            let d = sub(aim_at, eye);
+            mind.gunner.face_now(yaw_of(d), pitch_of(d));
+            gun_clear = true;
+        }
         let e = &mut mind.engage;
-        let mut fire = ready && choice == FireChoice::Fire;
+        let mut fire = ready && choice == FireChoice::Fire && gun_clear;
         // He has a clear shot while his rules let a round go; it counts from when it began until he fires
         let clear = ready && matches!(choice, FireChoice::Fire | FireChoice::StopAndFire) && stepping.is_none();
         e.clear_since = if clear { e.clear_since.or(Some(now)) } else { None };
@@ -533,8 +669,13 @@ mod tests {
 
     /// A gun with every fire mode, as the MP5's file has it
     fn gun() -> Rc<crate::weapon::Weapon> {
-        let text = "ST_EQP_TEST\n\"inv.rsb\"\n\"act.rsb\"\n30\n800\n1\t1\t1\t1\n\"s.wav\"\n\"3.wav\"\n\"b.wav\"\n\"r.wav\"\n\"m.wav\"\n\"sh.wav\"\n\"subgun\"\n\"subgun\"\n\"subgun\"\n\"rsw_test.qob\"\n0.00\t-55.00\t11.00\n\"9mmP(FMJ)\"\n1.90\n2.41\n6.04\n8.62\n14.83\n0.75\n2.5\n1.37\n0.18\n1\n1.25\n0\n23\n\"original cross\"\n";
-        Rc::new(crate::weapon::parse(text).unwrap())
+        gun_spreading("1.90\n2.41\n6.04\n8.62\n14.83")
+    }
+
+    /// `gun` with these five spread figures
+    fn gun_spreading(spread: &str) -> Rc<crate::weapon::Weapon> {
+        let text = format!("ST_EQP_TEST\n\"inv.rsb\"\n\"act.rsb\"\n30\n800\n1\t1\t1\t1\n\"s.wav\"\n\"3.wav\"\n\"b.wav\"\n\"r.wav\"\n\"m.wav\"\n\"sh.wav\"\n\"subgun\"\n\"subgun\"\n\"subgun\"\n\"rsw_test.qob\"\n0.00\t-55.00\t11.00\n\"9mmP(FMJ)\"\n{spread}\n0.75\n2.5\n1.37\n0.18\n1\n1.25\n0\n23\n\"original cross\"\n");
+        Rc::new(crate::weapon::parse(&text).unwrap())
     }
 
     /// The box room with `n` elite members, each carrying `gun()`, and the player too
@@ -546,6 +687,58 @@ mod tests {
         }
         squad.set_ai(RainbowAi::Elite, 3);
         (sim, squad)
+    }
+
+    /// par+: rainbow_ai
+    /// A man at a corner: the line to his chest clears the wall by 11 units. The gun may be let off while it is still near
+    /// the aim, and a round that leaves then goes into the wall beside him: none is let go unless the gun's own line clears it
+    #[test]
+    fn no_round_is_let_off_into_the_wall_beside_a_man_at_a_corner() {
+        let (mut walls, mut rounds) = (0, 0);
+        for seed in 0..30 {
+            for side in [1.0, -1.0] {
+                let (mut sim, mut squad) = armed_room(1);
+                squad.set_ai(RainbowAi::Elite, seed);
+                // A gun that hardly scatters, so that where a round ends is where the gun pointed
+                sim.arm(squad.members()[0].slot, &[(gun_spreading("0.01\n0.01\n0.01\n0.01\n0.01"), 3)]);
+                squad.command(&mut sim, HUMAN, crate::sim::squad::Command::Hold);
+                let slot = squad.members()[0].slot;
+                let eye = sim.eye(slot);
+                let at = [-200.0, 0.0, 480.0];
+                let mut npc = terrorist_at(at);
+                npc.mind.as_mut().unwrap().fire = Some(crate::weapon::Mode::Safety);
+                sim.npcs = vec![npc];
+                // The wall stands a little before him: the line from the gun to his middle passes its end by 11 units
+                let wall = at[2] - 40.0;
+                let edge = eye[0] + (at[0] - eye[0]) * (wall - eye[2]) / (at[2] - eye[2]) + side * 11.0;
+                sim.world.add_wall_span(wall, edge.min(edge + side * 400.0), edge.max(edge + side * 400.0), 400.0);
+                for _ in 0..240 {
+                    let input = stand(&sim);
+                    for e in squad.tick(&mut sim, HUMAN, input) {
+                        match e {
+                            Event::Shot { player, .. } if player == slot => rounds += 1,
+                            Event::BulletHit { point, .. } if (point[2] - wall).abs() < 1.0 => walls += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        println!("corner: {walls} of {rounds} rounds into the wall");
+        assert!(rounds >= 60, "he still fires: {rounds} rounds over the 60 scenes");
+        assert!(walls == 0, "{walls} of {rounds} rounds into the wall");
+    }
+
+    #[test]
+    fn the_rounds_an_elite_member_fires_are_logged_with_what_fired_them() {
+        let (mut sim, mut squad) = armed_room(1);
+        sim.npcs.push(terrorist_at([-200.0, 0.0, 480.0]));
+        for _ in 0..120 {
+            let input = stand(&sim);
+            squad.tick(&mut sim, HUMAN, input);
+        }
+        let paths: Vec<&str> = squad.events.iter().filter_map(|e| match e { crate::telemetry::AiEvent::Rounds { path, rounds, .. } if *rounds > 0 => Some(*path), _ => None }).collect();
+        assert!(!paths.is_empty() && paths.iter().all(|p| matches!(*p, "fight" | "push")), "{paths:?}");
     }
 
     fn mode_of(sim: &Sim, slot: usize) -> Mode {

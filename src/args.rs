@@ -23,6 +23,10 @@ pub struct Args {
     pub later_map: Option<PathBuf>,
     /// --later-mission FILE: a mission's .mis whose placed objects the later-map viewer draws
     pub later_mission: Option<PathBuf>,
+    /// Play the later game's level (`--later-walk`) rather than view it
+    pub later_walk: bool,
+    /// --later-hunt: walk the later game's level with a Terrorist Hunt on it
+    pub later_hunt: bool,
     pub darkmap_blend: DarkmapBlend,
     /// --later-env off: ignore the level's .env (fog, far plane, sky) in the later-map viewer
     pub later_env_off: bool,
@@ -38,20 +42,40 @@ pub struct Args {
     pub shell: bool,
     /// Started from the shell: the screen and choices to go back to when the game ends
     pub from_shell: Option<String>,
+    /// The mission is a training course the launcher started (`--course`); the menus' courses are told by `from_shell`
+    pub course: bool,
     /// The shell starts on this screen with these choices (what --from-shell carried back)
     pub shell_return: Option<String>,
     pub list_levels: bool,
     /// Print the settings as data (`cvar::Table`), for the launcher's OPTIONS, and quit
     pub cvar_table: bool,
+    /// Make the game's menus file from its program file and quit
+    pub make_menus: bool,
+    /// The program file for --make-menus (default: the game folder's)
+    pub exe: Option<PathBuf>,
     /// Join the server at this address (host:port) instead of playing alone
     pub connect: Option<String>,
     /// The side to ask for, in a team game
     pub side: Option<rogue_reborn::sim::Side>,
     /// The name to ask for, joining a game; the server makes one up without it
     pub name: Option<String>,
+    /// The party joined with (the players of one PC) and the place in it (par+: splitscreen)
+    pub party: Option<u32>,
+    pub place: u8,
     /// Start a server for a Team Survival game and join it as the host: on --level (or --map,
     /// or --demo), on this port, with these settings to begin with
     pub host: bool,
+    /// With --host: a terrorist hunt played together on this mission (--hunt NAME), of --terrorists of them,
+    /// in place of a Team Survival game
+    pub hunt: Option<String>,
+    /// Start a split-screen hunt (see `split`): `--hunt`, `--plan`, and a `--seat TEAM=PAD` for each player
+    pub couch: bool,
+    pub seats: Vec<crate::split::Seat>,
+    /// The men who come along with a couch's players
+    pub backup: rogue_reborn::net::seats::Backup,
+    /// One of a split screen's windows: played with this controller alone, at this place on the screen, without a border
+    pub couch_pad: Option<rogue_reborn::pad::detect::PadId>,
+    pub window_at: Option<[i32; 2]>,
     pub port: Option<u16>,
     pub round_time: Option<String>,
     pub base_pair: Option<String>,
@@ -84,6 +108,8 @@ pub struct Args {
     /// Ours: a hunt may take more terrorists than the original's limits (`--hunt-uncapped`, the
     /// `hunt_uncapped` setting without it)
     pub hunt_uncapped: Option<bool>,
+    /// A hunt's terrorists start in fire teams (`--hunt-teams`, the `hunt_teams` setting without it)
+    pub hunt_teams: Option<bool>,
     pub map: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     /// Draws the loading screen the mission would show, hidden, saves it as a picture and quits
@@ -91,6 +117,8 @@ pub struct Args {
     pub loading_screenshot: Option<PathBuf>,
     /// How far into its turning the logo is in that picture, in milliseconds (`--loading-at`)
     pub loading_at_ms: u64,
+    /// The map's first making shown this far on that picture (`--loading-percent`)
+    pub loading_percent: Option<u8>,
     pub pos: Option<[f32; 3]>,
     pub yaw: Option<f32>,
     pub pitch: Option<f32>,
@@ -253,6 +281,14 @@ pub struct Args {
     /// A test scene played again: whether its hunt's terrorists ran their teams' drawn rules of engagement, as the scene
     /// was played (`testrun_replay::Header::hunt_rule`), read before the game starts so that they are made so
     pub scene_hunt_roe: Option<bool>,
+    /// A test scene played again: whether its hunt's terrorists started in fire teams
+    pub scene_hunt_teams: Option<bool>,
+    /// The scene to play back was made before magazine pouches added to the guns: the plan's own magazines alone
+    pub scene_no_pouches: bool,
+    /// The scene to play back was made before teams started in file: its terrorists and hostages stand side by side
+    pub scene_side_by_side: bool,
+    /// The scene to play back was made before the hidden hunt starts: its terrorists are drawn as they were then
+    pub scene_hunt_in_sight: bool,
     // Positions of the --exec, --keys and --type words. A restart drops them so they run only
     // once.
     pub once: Vec<usize>,
@@ -316,6 +352,11 @@ pub fn parse_keys(text: &str) -> Vec<(Input, u32, Option<u32>)> {
 }
 
 impl Args {
+    /// Whether the mission was entered as a training course
+    pub fn course(&self) -> bool {
+        self.course || self.from_shell.as_deref().is_some_and(|s| s.starts_with("training:"))
+    }
+
     /// The player's config file: --config's, else the usual one. A hidden run (--screenshot or --dump)
     /// has none unless --config names one, so it cannot change the player's file.
     pub fn config_path(&self) -> Result<PathBuf, String> {
@@ -334,6 +375,21 @@ impl Args {
             .or_else(|| (rogue_reborn::config::saved_value(&self.config_path(), "use_action_gamma").as_deref() == Some("0")).then_some(1.0))
             .or_else(|| rogue_reborn::config::saved_value(&self.config_path(), "gamma")?.parse().ok().filter(|g: &f32| g.is_finite() && *g > 0.0))
             .unwrap_or(rogue_reborn::lighting::DEFAULT_GAMMA)
+    }
+
+    /// The size the window opens at: --resolution's, else the saved RESOLUTION, else None (the
+    /// monitor's own mode in fullscreen, the usual size in a window)
+    pub fn window_resolution(&self) -> Option<[u32; 2]> {
+        self.resolution.or_else(|| size_of(&rogue_reborn::config::saved_value(&self.config_path(), "video_resolution")?))
+    }
+
+    /// The saved TEXTURE FILTERING (0 to 5) and MIP SKIP settings the level's textures are made with
+    pub fn texture_options(&self) -> (usize, bool) {
+        let saved = |name: &str| rogue_reborn::config::saved_value(&self.config_path(), name);
+        let filtering = saved("texture_filtering")
+            .and_then(|v| v.parse().ok().or_else(|| crate::state::TEXTURE_FILTERING_NAMES.iter().position(|n| n.eq_ignore_ascii_case(&v))))
+            .filter(|&n: &usize| n < crate::state::TEXTURE_FILTERING_NAMES.len());
+        (filtering.unwrap_or(rogue_reborn::texture_options::DEFAULT_FILTERING), saved("mip_skip").and_then(|v| rogue_reborn::cvar::parse_bool(&v)) == Some(true))
     }
 }
 
@@ -369,6 +425,7 @@ const USAGE: &str = "usage: rr [options]
   --terrorists N        how many terrorists in a hunt or lone wolf (1 to 30; 30 without it)
   --hunt-safe-distance M  a hunt's terrorists start at least M metres from the team (0: off)
   --hunt-uncapped       a hunt may take more terrorists than the original allows (up to 120)
+  --hunt-teams          a hunt's terrorists start in fire teams
   --map PATH            load a map file directly
   --later-game DIR      the SoAF or Ghost Recon install for the free-fly viewer
   --later-map PATH      view a later RSE map with WASD, Space/Ctrl and mouse look; a pad: left stick moves,
@@ -379,6 +436,12 @@ const USAGE: &str = "usage: rr [options]
   --view-fixed X,Y,Z,YAW,PITCH  fix the view in the map's coordinates
   --view-actor n<I>|p<I>[,top]   fix the view behind character I (or player I), or above it with ,top
   --host / --connect A  network play
+  --party N --place N   with --connect: the players of one PC come as party N, each with his own place (0 to 3)
+  --couch               a hunt for up to four on this screen: --hunt NAME, --plan FILE and
+                        a --seat TEAM=PAD for each player (the launcher starts it);
+                        --backup none|partner|full brings the plan's men along
+  --hunt NAME           with --host: a terrorist hunt together on that mission (--terrorists N,
+                        --difficulty D)
   --screenshot FILE     render hidden, save a picture, quit
   --no-hud              with it, leave the HUD out of the picture
   --loading-screenshot FILE  the mission's loading screen as a picture, quit
@@ -387,6 +450,8 @@ const USAGE: &str = "usage: rr [options]
   --testrun [LIST]      the test-run cards (lint: check the lists; order: print the precheck's order)
   --list-levels         list the levels
   --cvar-table          print the settings as data (the launcher's OPTIONS read it), quit
+  --make-menus          make data/menus.toml from the game folder's program file, say so, quit
+  --exe FILE            the program file for --make-menus
   --config PATH         use this config file
   --game-dir DIR        the game's install folder
   --fullscreen          fill the primary monitor
@@ -394,13 +459,16 @@ const USAGE: &str = "usage: rr [options]
   --results-stats       keep the extra stats for the results file this run (not saved)
   --resolution WxH      the window or screen mode size (older name: --window-size)";
 
-// "1920x1080" or "1920,1080", given as the value of `flag`
+/// "1920x1080" or "1920,1080" as a size; None for anything else
+pub fn size_of(text: &str) -> Option<[u32; 2]> {
+    let (w, h) = text.split_once(['x', 'X', ','])?;
+    let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w > 0 && h > 0).then_some([w, h])
+}
+
+// A size, given as the value of `flag`
 fn parse_resolution(flag: &str, value: Option<&str>) -> Option<[u32; 2]> {
-    let size = value.and_then(|v| {
-        let (w, h) = v.split_once(['x', 'X', ','])?;
-        let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-        (w > 0 && h > 0).then_some([w, h])
-    });
+    let size = value.and_then(size_of);
     if size.is_none() {
         eprintln!("{flag} expects WxH or W,H, such as 1920x1080, not {}", value.unwrap_or("nothing"));
     }
@@ -409,6 +477,12 @@ fn parse_resolution(flag: &str, value: Option<&str>) -> Option<[u32; 2]> {
 
 pub fn parse_args() -> Args {
     parse(std::env::args().skip(1))
+}
+
+/// "1920,0" as a place on the screen; a monitor left of or above the first has negative ones
+fn place_of(text: &str) -> Option<[i32; 2]> {
+    let (x, y) = text.split_once(',')?;
+    Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
 }
 
 pub fn parse(words: impl Iterator<Item = String>) -> Args {
@@ -420,6 +494,9 @@ pub fn parse(words: impl Iterator<Item = String>) -> Args {
             "--map" => args.map = it.next().map(PathBuf::from),
             "--later-game" => args.later_game = Some(it.unless_option().unwrap_or_default().into()),
             "--later-map" => args.later_map = Some(it.unless_option().unwrap_or_default().into()),
+            // Walk the later game's level as a game, where the map viewer only looks at it
+            "--later-walk" => args.later_walk = true,
+            "--later-hunt" => (args.later_walk, args.later_hunt) = (true, true),
             "--later-mission" => args.later_mission = Some(it.unless_option().unwrap_or_default().into()),
             "--later-env" => {
                 args.later_env_off = match it.unless_option().as_deref() {
@@ -447,13 +524,24 @@ pub fn parse(words: impl Iterator<Item = String>) -> Args {
             "--plan" => args.plan = it.next().map(PathBuf::from),
             "--shell" => args.shell = true,
             "--from-shell" => args.from_shell = it.next(),
+            "--course" => args.course = true,
             "--shell-return" => args.shell_return = it.next(),
             "--list-levels" => args.list_levels = true,
             "--cvar-table" => args.cvar_table = true,
+            "--make-menus" => args.make_menus = true,
+            "--exe" => args.exe = it.unless_option().map(PathBuf::from),
             "--connect" => args.connect = it.next(),
             "--side" => args.side = it.next().and_then(|s| rogue_reborn::sim::Side::named(&s)),
             "--name" => args.name = it.next(),
+            "--party" => args.party = it.next().and_then(|v| v.parse().ok()),
+            "--place" => args.place = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--host" => args.host = true,
+            "--hunt" => args.hunt = it.next(),
+            "--couch" => args.couch = true,
+            "--backup" => args.backup = it.next().as_deref().and_then(rogue_reborn::net::seats::Backup::from_word).unwrap_or_default(),
+            "--seat" => args.seats.extend(it.next().as_deref().and_then(crate::split::Seat::parse)),
+            "--couch-pad" => args.couch_pad = it.next().map(rogue_reborn::pad::detect::PadId),
+            "--window-at" => args.window_at = it.next().as_deref().and_then(place_of),
             "--port" => args.port = it.next().and_then(|v| v.parse().ok()),
             "--round-time" => args.round_time = it.next(),
             "--base-pair" => args.base_pair = it.next(),
@@ -543,9 +631,11 @@ pub fn parse(words: impl Iterator<Item = String>) -> Args {
                 args.hunt_safe_distance = metres;
             }
             "--hunt-uncapped" => args.hunt_uncapped = Some(true),
+            "--hunt-teams" => args.hunt_teams = Some(true),
             "--screenshot" => args.screenshot = it.next().map(PathBuf::from),
             "--loading-screenshot" => args.loading_screenshot = it.next().map(PathBuf::from),
             "--loading-at" => args.loading_at_ms = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+            "--loading-percent" => args.loading_percent = it.next().and_then(|s| s.parse().ok()),
             "--pos" => {
                 let v: Vec<f32> = it.next().unwrap_or_default()
                     .split(',').filter_map(|n| n.parse().ok()).collect();
@@ -714,6 +804,33 @@ pub fn parse(words: impl Iterator<Item = String>) -> Args {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_game_is_a_training_courses_by_the_way_it_was_started() {
+        let parse_words = |words: &[&str]| parse(words.iter().map(|w| w.to_string()));
+        assert!(!parse_words(&["--mission", "m00_x"]).course(), "a file's name says nothing");
+        assert!(!parse_words(&["--mission", "m00_x", "--from-shell", "custom_mission:0:0:1:20"]).course());
+        assert!(parse_words(&["--mission", "m00_x", "--from-shell", "training:0:1"]).course(), "the menus' TRAINING");
+        assert!(parse_words(&["--mission", "m00_x", "--course"]).course(), "the launcher's");
+    }
+
+    #[test]
+    fn the_saved_texture_settings_read_as_the_console_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.cfg");
+        std::fs::write(&file, format!("mip_skip \"TRUE\"\ntexture_filtering \"{}\"\n", crate::state::TEXTURE_FILTERING_NAMES[1].to_uppercase())).unwrap();
+        let args = parse(["--config".to_string(), file.display().to_string()].into_iter());
+        assert_eq!(args.texture_options(), (1, true));
+    }
+
+    #[test]
+    fn make_menus_takes_the_program_file_it_is_given() {
+        let parse_words = |words: &[&str]| parse(words.iter().map(|w| w.to_string()));
+        let a = parse_words(&["--make-menus", "--exe", "a b.exe"]);
+        assert!(a.make_menus);
+        assert_eq!(a.exe.as_deref(), Some(std::path::Path::new("a b.exe")));
+        let a = parse_words(&["--make-menus"]);
+        assert!(a.make_menus && a.exe.is_none() && !parse_words(&[]).make_menus);
+    }
 
     #[test]
     fn the_extra_stats_are_on_for_the_run_only_when_asked() {
@@ -740,6 +857,12 @@ mod tests {
         assert!(parse_words(&["--mission", "x", "--exit-after"]).exit_after);
     }
 
+    #[test]
+    fn a_hunt_on_a_later_level_walks_it() {
+        let args = parse(["--later-hunt".to_string()].into_iter());
+        assert!(args.later_hunt && args.later_walk);
+    }
+
     // --window-size is the older name of --resolution: one size, and --resolution wins in any order
     // --view-actor puts the dev camera at character n<i> or player p<i>, ",top" from above it
     #[test]
@@ -749,6 +872,22 @@ mod tests {
         assert_eq!(parse_words(&["--view-actor", "p0,top"]).view_actor, Some((false, 0, true)));
         assert_eq!(parse_words(&["--view-actor", "x3"]).view_actor, None);
         assert_eq!(parse_words(&[]).view_actor, None);
+    }
+
+    #[test]
+    fn the_saved_video_resolution_is_the_window_size_unless_the_command_line_names_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.cfg");
+        let with = |text: &str, words: &[&str]| {
+            std::fs::write(&file, text).unwrap();
+            let config = ["--config".to_string(), file.display().to_string()];
+            parse(config.into_iter().chain(words.iter().map(|w| w.to_string()))).window_resolution()
+        };
+        assert_eq!(with("", &[]), None, "nothing saved: the size the window has always had");
+        assert_eq!(with("video_resolution \"1920x1080\"\n", &[]), Some([1920, 1080]));
+        assert_eq!(with("video_resolution \"1920x1080\"\n", &["--resolution", "800x600"]), Some([800, 600]));
+        assert_eq!(with("video_resolution \"\"\n", &[]), None);
+        assert_eq!(with("video_resolution \"wide\"\n", &[]), None);
     }
 
     #[test]
@@ -777,6 +916,23 @@ mod tests {
         }
         assert_eq!(parse_gamma(Some("1.6")), Some(1.6));
         assert_eq!(parse_gamma(Some("5")), Some(5.0));
+    }
+
+    #[test]
+    fn the_levels_textures_are_made_with_the_saved_filtering_and_mip_skip() {
+        let dir = std::env::temp_dir().join(format!("rr-texture-options-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.cfg");
+        let with = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            Args { config: Some(file.clone()), ..Args::default() }.texture_options()
+        };
+        assert_eq!(with(""), (1, false), "nothing saved: linear, whole");
+        assert_eq!(with("texture_filtering 5\nmip_skip 1\n"), (5, true));
+        assert_eq!(with("texture_filtering 0\nmip_skip 0\n"), (0, false));
+        assert_eq!(with("texture_filtering 77\n"), (1, false), "no such choice");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
@@ -845,6 +1001,13 @@ mod tests {
         // The word put back is counted where it is, for the words that act once
         let a = parse_words(&["--testrun", "--exec", "restart"]);
         assert_eq!((a.exec, a.once), (vec!["restart".to_string()], vec![1, 2]));
+    }
+
+    #[test]
+    fn a_window_of_a_pc_with_several_players_says_its_party_and_place() {
+        let args = parse(["--connect", "HOST", "--party", "7", "--place", "3"].iter().map(|w| w.to_string()));
+        assert_eq!((args.party, args.place), (Some(7), 3));
+        assert_eq!(parse(std::iter::empty()).party, None, "a player on his own says none");
     }
 
     #[test]

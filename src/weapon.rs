@@ -58,6 +58,10 @@ pub struct Weapon {
     pub hold: String,
     /// The ammunition it fires, as the gunfire combat model names it (see `gfcm`)
     pub ammo: Option<String>,
+    /// The round its kit names for it, if it names one (`choose`)
+    pub chosen: Option<String>,
+    /// A shotgun's list of its ammunitions, each with how many pellets it fires
+    pub shells: Option<Vec<(String, u32)>>,
     /// How many pellets a shot fires, and how far apart: each goes off the aim by up to
     /// `pellet_spread` in 100 across and up
     pub pellets: u32,
@@ -69,6 +73,26 @@ pub struct Weapon {
     /// Fired through a suppressor, which the gunfire chart has its own ammunition for: the
     /// line after the zoom factors, 1 for a suppressed weapon
     pub suppressed: bool,
+    /// What it weighs on the man who carries it: the number after the suppressor's
+    pub encumbrance: u32,
+    /// What a grenade launcher fires in place of a bullet
+    pub launch: Option<Launch>,
+}
+
+/// The fire motion of a grenade launcher, whose file has the four values of its round
+pub const LAUNCHER: &str = "grenade launcher";
+
+/// The round of a grenade launcher, as its file has it
+#[derive(Clone, Debug, PartialEq)]
+pub struct Launch {
+    /// How fast it leaves, in units (centimeters) a second
+    pub speed: f32,
+    /// Seconds until it is armed
+    pub arm: f32,
+    /// Its model's file in `data/model`
+    pub model: String,
+    /// The class of its explosion, a record of `ecm.txt`
+    pub explosion: String,
 }
 
 /// The ways a weapon fires
@@ -151,6 +175,13 @@ impl Mode {
 }
 
 impl Weapon {
+    /// Loads the round a kit names for the gun. "default", "[N/A]" and nothing leave its own. Whether the gunfire chart
+    /// has the round is asked when it is fired (`Sim::fires`).
+    pub fn choose(&mut self, round: &str) {
+        let own = round.is_empty() || ["default", "[N/A]"].iter().any(|w| round.eq_ignore_ascii_case(w));
+        self.chosen = (!own).then(|| round.to_string());
+    }
+
     /// The zoom steps a weapon's file lists, in order (empty when it has none). Every factor is
     /// a real zoom step, including an assault rifle's 1.25.
     pub fn scope_zooms(&self) -> Vec<f32> {
@@ -191,10 +222,18 @@ impl Weapon {
 /// The guns of a kit from `dir`: each file with its spare magazines. A file that cannot be read
 /// is left out, as are guns past a primary and a secondary.
 pub fn read_kit(dir: &Path, kit: &[(String, u32)]) -> Vec<(std::rc::Rc<Weapon>, u32)> {
-    kit.iter().take(2).filter_map(|(file, spare)| {
+    read_kit_loaded(dir, kit, &[])
+}
+
+/// `read_kit`, each gun loaded with the round the kit names for it, in the same order
+pub fn read_kit_loaded(dir: &Path, kit: &[(String, u32)], rounds: &[String]) -> Vec<(std::rc::Rc<Weapon>, u32)> {
+    kit.iter().take(2).enumerate().filter_map(|(k, (file, spare))| {
         let path = crate::gamedata::resolve(&dir.join(file))?;
         match read(&path) {
-            Ok(w) => Some((std::rc::Rc::new(w), *spare)),
+            Ok(mut w) => {
+                w.choose(rounds.get(k).map_or("", String::as_str));
+                Some((std::rc::Rc::new(w), *spare))
+            }
             Err(e) => {
                 eprintln!("{e:#}");
                 None
@@ -216,7 +255,8 @@ pub fn texts() -> std::sync::Arc<std::collections::HashMap<String, String>> {
 }
 
 pub fn parse(text: &str) -> Result<Weapon> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    // A comment may follow any value, and lines may be left empty
+    let lines: Vec<&str> = text.lines().map(|l| uncommented(l).trim()).filter(|l| !l.is_empty()).collect();
     let id = lines.first().copied().unwrap_or_default().to_string();
 
     let ints: Vec<u32> = lines.iter().filter_map(|l| l.parse::<u32>().ok()).take(2).collect();
@@ -249,6 +289,21 @@ pub fn parse(text: &str) -> Result<Weapon> {
         (v.len() == 3 && l.split_whitespace().count() == 3).then(|| (i, [v[0], v[1], v[2]]))
     }).context("muzzle not found")?;
 
+    let launch = (class == LAUNCHER).then(|| {
+        let values = lines.get(muzzle_at + 1..muzzle_at + 5)?;
+        let text = |l: &str| l.trim_matches('"').to_string();
+        Some(Launch { speed: values[0].parse().ok()?, arm: values[1].parse().ok()?, model: text(values[2]), explosion: text(values[3]) })
+    });
+    let launch = match launch {
+        Some(None) => anyhow::bail!("the launcher's speed, arming time, round and explosion not found"),
+        Some(Some(l)) => {
+            anyhow::ensure!(l.speed.is_finite() && l.speed > 0.0, "a round that leaves at {}", l.speed);
+            anyhow::ensure!(l.arm.is_finite() && l.arm >= 0.0, "a round armed after {} s", l.arm);
+            Some(l)
+        }
+        None => None,
+    };
+
     // After the muzzle, the ammunition's name, then the spread's numbers. A shotgun first has
     // its pellets' spread and a list of its ammunitions, each with how many pellets it fires,
     // then the name again.
@@ -272,26 +327,51 @@ pub fn parse(text: &str) -> Result<Weapon> {
         let n: usize = lines.get(a + 10)?.parse().ok().filter(|n| *n <= 3)?;
         lines.get(a + 11 + n)?.parse::<i32>().ok()
     }).is_some_and(|v| v != 0);
+    let encumbrance = ammo_at.and_then(|a| {
+        let n: usize = lines.get(a + 10)?.parse().ok().filter(|n| *n <= 3)?;
+        lines.get(a + 12 + n)?.parse().ok()
+    }).unwrap_or(0);
 
     let shot = (reload_class == "shotgun").then(|| {
         let spread: f32 = lines.get(muzzle_at + 1)?.parse().ok()?;
         let n: usize = lines.get(muzzle_at + 2)?.parse().ok()?;
-        // As many as the ammunition it is loaded with fires, else one
-        let pellets = lines.get(muzzle_at + 3..muzzle_at + 3 + n)?.iter().find_map(|l| {
+        let list: Vec<(String, u32)> = lines.get(muzzle_at + 3..muzzle_at + 3 + n)?.iter().filter_map(|l| {
             let mut parts = l.split('"');
-            let name = parts.nth(1)?;
-            (Some(name) == ammo.as_deref()).then(|| parts.next()?.trim().parse().ok()).flatten()
-        }).unwrap_or(1);
-        Some((pellets, spread))
+            Some((parts.nth(1)?.to_string(), parts.next()?.trim().parse().ok()?))
+        }).collect();
+        Some((list, spread))
     }).flatten();
-    let (pellets, pellet_spread) = shot.unwrap_or((1, 0.0));
+    let (shells, pellet_spread) = shot.map_or((None, 0.0), |(list, spread)| (Some(list), spread));
+    // As many as the ammunition it is loaded with fires, else one
+    let pellets = shells.as_ref().and_then(|list| list.iter().find(|(n, _)| Some(n) == ammo.as_ref())).map_or(1, |s| s.1);
 
-    Ok(Weapon { id, file: String::new(), magazine, rate, modes, burst_sound, auto_sound, end_sound, mag_sound, reticle, model, muzzle, sound, shell_sound, class, reload_class, hold, ammo, gun, pellets, pellet_spread, flash_scale, zooms, suppressed })
+    Ok(Weapon { id, file: String::new(), magazine, rate, modes, burst_sound, auto_sound, end_sound, mag_sound, reticle, model, muzzle, sound, shell_sound, class, reload_class, hold, ammo, chosen: None, shells, gun, pellets, pellet_spread, flash_scale, zooms, suppressed, encumbrance, launch })
+}
+
+/// A line without the comment that ends it: `//` outside a quoted text
+fn uncommented(line: &str) -> &str {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '/' if !quoted && line[i..].starts_with("//") => return &line[..i],
+            _ => {}
+        }
+    }
+    line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guns_weight_is_the_number_after_the_suppressor_flag() {
+        let text = |zooms: &str| format!("ST\n\"i.rsb\"\n\"a.rsb\"\n30\n600\n1 1 0 1\n\"s.wav\"\n\"3.wav\"\n\"b.wav\"\n\"r.wav\"\n\"m.wav\"\n\"sh.wav\"\n\"long arm\"\n\"subgun\"\n\"long arm\"\n\"m.qob\"\n0.00 -69.00 7.00\n\"7.62\"\n1\n2\n6\n9\n16\n0.7\n2.87\n1.53\n0.34\n{zooms}\n1\n54\n\"sniper sight\"\n");
+        assert_eq!((parse(&text("2\n3.00\n12.00")).unwrap().encumbrance, parse(&text("0")).unwrap().encumbrance), (54, 54));
+        let Some(path) = crate::util::find_file(Path::new("data/kit"), "pw_ak47", "wpn") else { return };
+        assert_eq!(read(&path).unwrap().encumbrance, 34);
+    }
 
     #[test]
     fn reads_the_mp5k() {
@@ -318,6 +398,54 @@ mod tests {
         let (gun, mp5k) = (w.gun.unwrap(), crate::sim::aim::MP5K);
         assert_eq!((gun.moving, gun.crouched, gun.recoil, gun.close), (mp5k.moving, mp5k.crouched, mp5k.recoil, mp5k.close));
         assert!(!w.suppressed);
+    }
+
+    /// A launcher's file, in the way of the one that has comments and a round's four values
+    const LAUNCHER_FILE: &str = "ST_EQP_TEST\t\t// its name\n\"inv.rsb\"\n\"act.rsb\"\n2\t\t// rounds\n1\n1\t1\t0\t0\n\"C_one.wav\"\t// one // shot\n\"NONE\"\n\"NONE\"\n\"NONE\"\n\"C_mag.wav\"\n\"NONE\"\n\"grenade launcher\"\t// fire\n\"pistol\"\n\"pistol\"\n\"tube.qob\"\t// model\n0 -64 10.50\t\t// tip\n\n// its round\n5000.0\t\t// speed\n0.5\nround.qob\t// no quotes\n\"Pop\"\n// done\n\n\"40mm\"\t// ammo\n2.0\n2.5\n5.5\n7.5\n12.5\n0.9\n2.25\n1.25\n0.1\n1\n1.25\n0\t// silenced\n20\n\"pistol sight\"";
+
+    #[test]
+    fn a_launcher_whose_round_has_no_real_speed_or_arming_time_is_refused() {
+        let file = |speed: &str, arm: &str| LAUNCHER_FILE.replace("5000.0\t\t// speed\n0.5\n", &format!("{speed}\n{arm}\n"));
+        assert!(parse(&file("5000.0", "0.0")).is_ok(), "armed at once");
+        for (speed, arm) in [("inf", "0.5"), ("NaN", "0.5"), ("0.0", "0.5"), ("-5.0", "0.5"), ("5000.0", "NaN"), ("5000.0", "inf"), ("5000.0", "-0.1")] {
+            assert!(parse(&file(speed, arm)).is_err(), "{speed} {arm}");
+        }
+    }
+
+    #[test]
+    fn a_launchers_file_with_comments_and_blank_lines_is_read_with_its_round() {
+        let w = parse(LAUNCHER_FILE).unwrap();
+        assert_eq!((w.id.as_str(), w.magazine, w.rate), ("ST_EQP_TEST", 2, 1));
+        assert_eq!(w.modes, Modes { safety: true, single: true, burst: false, auto: false });
+        assert_eq!((w.class.as_str(), w.reload_class.as_str(), w.hold.as_str(), w.model.as_str()), ("grenade launcher", "pistol", "pistol", "tube.qob"));
+        assert_eq!((w.sound.as_deref(), w.mag_sound.as_deref(), w.shell_sound.as_deref()), (Some("C_one.wav"), Some("C_mag.wav"), None));
+        assert_eq!(w.muzzle, [0.0, -64.0, 10.5]);
+        assert_eq!(w.launch, Some(Launch { speed: 5000.0, arm: 0.5, model: "round.qob".to_string(), explosion: "Pop".to_string() }));
+        assert_eq!(w.ammo.as_deref(), Some("40mm"));
+        assert_eq!(w.gun.unwrap().moving, [2.0, 2.5, 5.5, 7.5, 12.5]);
+        assert_eq!((w.gun.unwrap().close, w.flash_scale, w.zooms.as_slice(), w.suppressed, w.reticle.as_str()), (1.25, 0.1, &[1.25][..], false, "pistol sight"));
+        // One of another class has none of them, and a launcher without them is no gun
+        assert_eq!(parse(&LAUNCHER_FILE.replace("grenade launcher", "pistol")).unwrap().launch, None);
+        assert!(parse(&LAUNCHER_FILE.replace("5000.0\t\t// speed\n0.5\nround.qob\t// no quotes\n\"Pop\"\n", "")).is_err());
+    }
+
+    #[test]
+    fn the_shipped_guns_have_no_comment_or_empty_line_among_their_values_and_only_a_launcher_has_a_round() {
+        let Ok(dir) = std::fs::read_dir("data/kit") else { return };
+        let mut read = 0;
+        for path in dir.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wpn"))) {
+            let bytes = std::fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            let w = parse(&text).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            assert_eq!(w.launch.is_some(), w.class == LAUNCHER, "{}", path.display());
+            if w.launch.is_none() {
+                // Read as it was before comments were taken: line for line
+                let values = text.trim_end();
+                assert!(!values.contains("//") && values.lines().all(|l| !l.trim().is_empty()), "{}", path.display());
+            }
+            read += 1;
+        }
+        println!("{read} gun files");
     }
 
     #[test]
@@ -488,8 +616,8 @@ mod tests {
         let start = crate::plan::read(plan).unwrap().start(crate::plan::StartRule::Before).unwrap();
         let guns = read_kit(Path::new("data/kit"), &start.kits[start.place]);
         assert_eq!(guns.len(), 2);
-        // The plan's six spare magazines of the primary and three of the secondary
-        assert_eq!(guns.iter().map(|(w, spare)| (w.magazine, *spare)).collect::<Vec<_>>(), [(30, 6), (12, 3)]);
+        // The plan's six spare magazines of the primary and the six of the pouch he carries, and three of the secondary
+        assert_eq!(guns.iter().map(|(w, spare)| (w.magazine, *spare)).collect::<Vec<_>>(), [(30, 12), (12, 3)]);
         let level = std::rc::Rc::new(crate::demo::map());
         let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
         let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 900, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
@@ -497,8 +625,8 @@ mod tests {
         let slot = sim.add_player([0.0, 0.0, -350.0]).unwrap();
         sim.arm(slot, &guns);
         let p = &sim.players[slot];
-        assert_eq!((p.ammo, p.reserve, p.arms.held.len()), (30, 180, 2));
-        assert_eq!(p.carried(), [(30, 180), (12, 36)]);
+        assert_eq!((p.ammo, p.reserve, p.arms.held.len()), (30, 360, 2));
+        assert_eq!(p.carried(), [(30, 360), (12, 36)]);
     }
 
     #[test]
@@ -544,6 +672,24 @@ mod tests {
             let Ok(w) = read(&Path::new("data/kit").join(format!("{file}.wpn"))) else { return };
             assert_eq!(w.shell_sound.as_deref(), shell, "{file}");
         }
+    }
+
+    // A kit names the round of each of its guns; "default", "[N/A]" and nothing leave the gun's own
+    #[test]
+    fn a_kits_guns_are_loaded_with_the_kits_rounds() {
+        let dir = Path::new("data/kit");
+        if !dir.join("pw_mp5.wpn").exists() {
+            return;
+        }
+        let kit = [("no_such.wpn".to_string(), 1), ("pw_mp5.wpn".to_string(), 3)];
+        let guns = read_kit_loaded(dir, &kit, &["12ga. Slug".to_string(), "9mmP(JHP)".to_string()]);
+        assert_eq!(guns.len(), 1, "a gun that cannot be read is left out");
+        assert_eq!(guns[0].0.chosen.as_deref(), Some("9mmP(JHP)"), "and its round goes with it");
+        for own in ["default", "[N/A]", "[n/a]", ""] {
+            let guns = read_kit_loaded(dir, &kit, &[String::new(), own.to_string()]);
+            assert_eq!(guns[0].0.chosen, None, "{own:?}");
+        }
+        assert_eq!(read_kit(dir, &kit)[0].0.chosen, None);
     }
 
     #[test]

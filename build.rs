@@ -17,8 +17,9 @@ fn main() {
     let git = |args: &[&str]| Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
     let head = git(&["rev-parse", "--short", "HEAD"]).map(|o| String::from_utf8_lossy(&o).trim().to_string());
     let mut changes = git(&["diff", "HEAD"]).unwrap_or_default();
-    // New files count, whether or not they were added with intent
-    for file in git(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().split(|b| *b == b'\n').filter(|f| !f.is_empty()) {
+    // New source files count, whether or not they were added with intent. Only those: a clone may hold a folder of game
+    // copies, far more than fits in memory
+    for file in git(&["ls-files", "--others", "--exclude-standard", "--", "src", "examples", "tests", "build.rs", "Cargo.toml"]).unwrap_or_default().split(|b| *b == b'\n').filter(|f| !f.is_empty()) {
         changes.extend_from_slice(file);
         if let Ok(text) = std::fs::read(String::from_utf8_lossy(file).as_ref()) {
             changes.extend_from_slice(&text);
@@ -28,10 +29,12 @@ fn main() {
     if let Some(id) = buildid::choose(env.as_deref(), head.as_deref(), &changes) {
         println!("cargo:rustc-env=GIT_HASH={id}");
     }
-    // The code the squad's nav mesh is built by: its cache (src/sim/tactical/cache.rs) keeps no
-    // file another version of it wrote. The files are found from the mesh's own (see
-    // buildid::mesh_sources), so a file the mesh comes to call on is hashed without a list to keep.
+    // The code the squad's nav mesh is built by, for a test that says when it changed (its cache,
+    // src/sim/tactical/cache.rs, is keyed by a number kept by hand). The files are found from the
+    // mesh's own (see buildid::mesh_sources), so a file the mesh comes to call on is hashed without
+    // a list to keep.
     println!("cargo:rustc-env=RR_TACTICAL_CODE={:016x}", buildid::mesh_code(std::path::Path::new("src")));
+    println!("cargo:rustc-env=RR_GRID_CODE={:016x}", buildid::grid_code(std::path::Path::new("src")));
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 

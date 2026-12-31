@@ -1,5 +1,6 @@
 use super::*;
 use content::{Entry, Group};
+use crate::binds::Input;
 
 #[test]
 fn debug_dump_notice_survives_a_page_change_and_expires() {
@@ -51,7 +52,7 @@ fn shell_with(extra: &str) -> Shell {
     t += "[[screens.options.widgets]]\nkind = \"button\"\nid = 6\nx = 181\ny = 146\nw = 13\nh = 13\ntype = 1\nbitmap = \"opt_radio_btn\"\nframes = 4\ntext_key = \"OMW_ALWAYS_RUN\"\npage = \"game\"\n\n";
     // DETAIL LEVEL, and two of the ADVANCED page's rows: PROJECTED TEXTURES (wired), SHOW WEATHER FX (kept only)
     t += "[[screens.options.widgets]]\nkind = \"dropdown\"\nid = 100\nx = 461\ny = 106\nw = 142\nh = 15\nitem_keys = [\"LOW\", \"MEDIUM\", \"HIGH\"]\npage = \"graphics\"\n\n";
-    for (id, y) in [(36, 146), (30, 166)] {
+    for (id, y) in [(36, 146), (30, 166), (32, 186)] {
         t += &format!("[[screens.options.widgets]]\nkind = \"button\"\nid = {id}\nx = 181\ny = {y}\nw = 13\nh = 13\ntype = 1\nbitmap = \"opt_radio_btn\"\nframes = 4\npage = \"advanced\"\n\n");
     }
     t += "[[screens.options.widgets]]\nkind = \"label\"\nid = -1\nx = 206\ny = 226\ntext_key = \"OMW_MOUSE_SENSITIVITY\"\nfont = \"OCRB16_A\"\npage = \"game\"\n\n";
@@ -100,7 +101,7 @@ fn shell_with(extra: &str) -> Shell {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     s.plan_root = Some(dir.join(format!("rr-shell-test-plans-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
     s.content = Content {
-        training: vec![Group { name: "Fire & Movement".into(), courses: vec![Entry { mission: "m00_fm_shooting_range_1".into(), name: "Shooting Range I".into(), picture: None }, Entry { mission: "m00_fm_shooting_range_2".into(), name: "Shooting Range II".into(), picture: None }] }, Group { name: "Room Clearing".into(), courses: vec![Entry { mission: "m00_rc_double_room_1".into(), name: "Double Room I".into(), picture: None }] }],
+        training: vec![Group { name: "Fire & Movement".into(), courses: vec![Entry { mission: "m00_fm_shooting_range_1".into(), name: "Shooting Range I".into(), picture: None }, Entry { mission: "m00_fm_shooting_range_2".into(), name: "Shooting Range II".into(), picture: None }], planned: Vec::new() }, Group { name: "Room Clearing".into(), courses: vec![Entry { mission: "m00_rc_double_room_1".into(), name: "Double Room I".into(), picture: None }], planned: Vec::new() }],
         levels: (0..6).map(|t| vec![Entry { mission: format!("bt02_{t}"), name: "BT01 Japanese Embassy".into(), picture: None }, Entry { mission: format!("cl01_{t}"), name: "CL01 Embassy".into(), picture: None }]).collect(),
     };
     s
@@ -219,6 +220,25 @@ fn custom_mission_starts_the_chosen_level_with_its_difficulty_and_terrorists() {
     s.confirm();
     assert_eq!(starts(&mut s).unwrap(), ["--mission", "cl01_2", "--difficulty", "hard", "--terrorists", "21"]);
     assert_eq!(s.return_state(), "custom_mission:2:1:2:21");
+}
+
+/// MORE HUNT TERRORISTS brings the fire teams with it, on and off; the fire teams' own row changes nothing else
+#[test]
+fn more_hunt_terrorists_turns_the_fire_teams_with_it() {
+    let mut s = shell();
+    s.set_cvars(HashMap::from([("hunt_uncapped".to_string(), Cvar::Bool(false)), ("hunt_teams".to_string(), Cvar::Bool(false))]));
+    s.open_options();
+    let row = |s: &Shell, c: &str| s.options_widgets.iter().position(|w| s.cvar_of(w).as_deref() == Some(c)).unwrap();
+    let (more, teams) = (row(&s, "hunt_uncapped"), row(&s, "hunt_teams"));
+    let mut press = |i: usize| {
+        let w = s.options_widgets[i].clone();
+        s.activate_option(i, &w);
+        s.take_effects().into_iter().filter_map(|e| match e { Effect::Cvar(l) => Some(l), _ => None }).collect::<Vec<_>>()
+    };
+    assert_eq!(press(more), ["hunt_uncapped 1", "hunt_teams 1"]);
+    assert_eq!(press(teams), ["hunt_teams 0"], "still the player's to switch off");
+    assert_eq!(press(teams), ["hunt_teams 1"]);
+    assert_eq!(press(more), ["hunt_uncapped 0", "hunt_teams 0"], "the original's count has the original's places");
 }
 
 /// Ours (hunt_uncapped): the stepper goes past the original's 30 to 120 with the setting on, and
@@ -456,6 +476,42 @@ fn the_bullet_holes_slider_is_the_original_s_20_a_level_from_0_to_400() {
 }
 
 #[test]
+fn the_advanced_pages_texture_rows_set_our_settings() {
+    for row in [("advanced", 33, "mip_skip"), ("advanced", 99, "texture_filtering"), ("advanced", 32, "lod_skip"), ("advanced", 37, "retain_gun_models")] {
+        assert!(WIRED.contains(&row), "{row:?}");
+    }
+}
+
+#[test]
+fn the_resolution_row_lists_the_displays_sizes_and_saves_the_one_picked() {
+    assert!(WIRED.contains(&("graphics", 98, "video_resolution")));
+    let sizes: Vec<String> = ["640x480", "1280x720", "1920x1080"].map(str::to_string).to_vec();
+    let mut s = shell();
+    s.set_cvars(HashMap::from([("video_resolution".to_string(), Cvar::Name { value: 1, choices: sizes.clone(), names: sizes.clone() })]));
+    s.open_options();
+    let d = s.options_widgets.iter().position(|w| w.id == 98).unwrap();
+    let w = s.options_widgets[d].clone();
+    assert!(!s.disabled(&w));
+    assert_eq!(s.dropdown_texts(&w), sizes, "the display's sizes, not the menu file's");
+    assert_eq!(s.pick_of(&w), 1);
+    s.take_effects();
+    s.pick_dropdown(d, 2);
+    assert!(s.take_effects().contains(&Effect::Cvar("video_resolution 1920x1080".to_string())));
+}
+
+#[test]
+fn the_game_pages_mouse_map_and_practice_rows_set_our_settings() {
+    assert!(WIRED.contains(&("game", 3, "invert_mouse")));
+    assert!(WIRED.contains(&("game", 0, "auto_targeting")));
+    assert!(WIRED.contains(&("game", 93, "map_zoom")));
+    assert!(WIRED.contains(&("game", 2, "mouse_look")));
+    assert!(WIRED.contains(&("game", 5, "unlimited_practice")));
+    assert!(WIRED.contains(&("game", 95, "action_display")));
+    // No row is both: one that works is not one that is only kept
+    assert!(STORED.iter().all(|(p, id, _)| !WIRED.iter().any(|(q, k, _)| p == q && id == k)));
+}
+
+#[test]
 fn the_bullet_holes_slider_sets_the_setting_in_steps_of_20() {
     let mut s = shell();
     s.set_cvars(HashMap::from([("bullet_holes".to_string(), Cvar::Float { value: 240.0, min: 0.0, max: 400.0, default: 240.0 })]));
@@ -529,14 +585,20 @@ fn picking_a_detail_level_writes_its_preset_into_the_advanced_settings() {
 }
 
 #[test]
-fn a_row_the_engine_only_keeps_shows_the_kept_value_and_stays_dim() {
+fn the_character_and_weather_rows_show_what_is_kept_and_change_it() {
     let mut s = shell();
-    s.set_cvars(HashMap::from([("show_weatherfx".to_string(), Cvar::Bool(true)), ("projected_textures".to_string(), Cvar::Bool(false))]));
+    s.set_cvars(HashMap::from([("lod_skip".to_string(), Cvar::Bool(true)), ("show_weatherfx".to_string(), Cvar::Bool(true)), ("projected_textures".to_string(), Cvar::Bool(false))]));
     s.open_options();
     s.show_page("advanced");
+    let lod = s.options_widgets.iter().find(|w| w.id == 32).unwrap().clone();
+    assert!(!s.disabled(&lod));
+    assert!(s.toggled(&lod), "it shows what DETAIL LEVEL kept");
+    // SHOW WEATHER FX works: the rain and the snow need it
     let weather = s.options_widgets.iter().find(|w| w.id == 30).unwrap().clone();
-    assert!(s.disabled(&weather), "nothing here draws weather");
-    assert!(s.toggled(&weather), "it shows what DETAIL LEVEL kept");
+    assert!(!s.disabled(&weather));
+    assert!(s.toggled(&weather));
+    s.activate(s.options_widgets.iter().position(|w| w.id == 30).unwrap());
+    assert!(effects_of(&mut s).contains(&Effect::Cvar("show_weatherfx 0".to_string())));
     // PROJECTED TEXTURES works: the pool of blood needs it
     let projected = s.options_widgets.iter().find(|w| w.id == 36).unwrap().clone();
     assert!(!s.disabled(&projected));
@@ -640,7 +702,7 @@ fn every_notch_of_the_wired_sliders_reads_back_as_set() {
 }
 
 fn effects_of(s: &mut Shell) -> Vec<Effect> {
-    s.take_effects().into_iter().filter(|e| !matches!(e, Effect::Sound(_) | Effect::Music { .. })).collect()
+    s.take_effects().into_iter().filter(|e| !matches!(e, Effect::Sound(_) | Effect::Music { .. } | Effect::MusicStop | Effect::TestSound(_))).collect()
 }
 
 /// The quick menu's button `k` lit: the first move lights its first button
@@ -1145,9 +1207,9 @@ fn the_results_read_the_briefing_and_the_operatives_own_files() {
     // Terrorist Hunt" is "Terrorist Hunt", "M02 Fertile Fields" is "Fertile Fields"
     s.tables.strings.insert("MSN_TERRORIST_HUNT".into(), "Generic Terrorist Hunt".into());
     s.tables.strings.insert("MSN_NAME_CL02".into(), "M02 Fertile Fields".into());
-    assert_eq!(s.briefing("cl02_tht"), Some(("Terrorist Hunt".into(), "MSN_LOCATION_CL02".into(), "MSN_DATE_CL02 MSN_TIME_CL02".into())));
-    assert_eq!(s.briefing("cl02").map(|b| b.0), Some("Fertile Fields".into()));
-    assert_eq!(s.briefing("cl09"), None);
+    assert_eq!(s.briefing("cl02_tht", false), Some(("Terrorist Hunt".into(), "MSN_LOCATION_CL02".into(), "MSN_DATE_CL02 MSN_TIME_CL02".into())));
+    assert_eq!(s.briefing("cl02", false).map(|b| b.0), Some("Fertile Fields".into()));
+    assert_eq!(s.briefing("cl09", false), None);
     let mut d = debrief(debrief::Outcome::Aborted, false);
     d.team[0].name = "Santiago Arnavisca".into();
     s.open_debrief(d);
@@ -1269,6 +1331,15 @@ fn our_cvars() -> HashMap<String, Cvar> {
         cvars.insert(name.to_string(), Cvar::Int { value: 0, choices: choices.clone() });
     }
     cvars
+}
+
+#[test]
+fn the_fire_teams_setting_is_on_the_gameplay_page_in_plain_words() {
+    let rows = EXTRA_TABS.iter().flat_map(|(_, _, rows)| rows.iter()).collect::<Vec<_>>();
+    let at = rows.iter().position(|(c, _)| *c == "hunt_teams").expect("a hunt_teams row");
+    assert_eq!(rows[at].1, "TERRORISTS START IN FIRE TEAMS");
+    assert_eq!(rows[at - 1].0, "hunt_uncapped");
+    assert!(crate::shell::tooltip::OURS.iter().any(|(c, _)| *c == "hunt_teams"));
 }
 
 /// Two halves: the rows and what is built for them end inside the panel's frames, and each
@@ -1600,6 +1671,24 @@ fn a_pad_tip_on_our_tabs_hides_no_row() {
 }
 
 #[test]
+fn bullet_holes_shows_its_count_beside_its_slider() {
+    let mut extra = String::from("[[screens.options.widgets]]\nkind = \"bitmap\"\nid = -1\nx = 469\ny = 287\nw = 124\nh = 14\nbitmap = \"op_sndfx_vlm\"\nframes = 21\npage = \"advanced\"\n\n");
+    for (id, x, bitmap) in [(73, 457, "opt_larrow"), (74, 593, "opt_rarrow")] {
+        extra += &format!("[[screens.options.widgets]]\nkind = \"button\"\nid = {id}\nx = {x}\ny = 286\nw = 12\nh = 16\nbitmap = \"{bitmap}\"\npage = \"advanced\"\n\n");
+    }
+    let mut s = shell_with(&extra);
+    let mut cvars = our_cvars();
+    cvars.insert("bullet_holes".to_string(), Cvar::Float { value: 400.0, min: 0.0, max: 400.0, default: 240.0 });
+    s.set_cvars(cvars);
+    s.open_options();
+    s.show_page("advanced");
+    let found: Vec<(f32, f32)> = s.draw().iter().filter_map(|d| match d { Draw::Text { text, x, y, font, gap, .. } if text == "400" => Some((*x + s.assets.text_width(font, *gap, text), *y)), _ => None }).collect();
+    let [(right, y)] = found[..] else { panic!("one count: {found:?}") };
+    assert!(right <= 457.0 && right > 420.0, "just left of the slider: {right}");
+    assert!((286.0..302.0).contains(&y), "on its row: {y}");
+}
+
+#[test]
 fn the_sound_page_rows_each_set_their_own_setting() {
     // The page's checkboxes are ids 17 to 24 and its sliders' left arrows 57 to 69, in the same rows
     let on = [(17, "master_sound"), (18, "ambient_sound"), (19, "gunshot_sound"), (20, "footstep_sound"), (21, "radio_sound"), (22, "shell_sound"), (23, "music"), (24, "menu_music"), (25, "max_sounds")];
@@ -1612,6 +1701,35 @@ fn the_sound_page_rows_each_set_their_own_setting() {
     // Every sound slider is the original's scale, a level of 20 steps of 5
     for (_, cvar) in level {
         assert_eq!(wired_scale(cvar), Some(Scale::Volume), "{cvar}");
+    }
+}
+
+#[test]
+fn a_sound_sliders_arrow_plays_its_test_sound_after_the_new_volume() {
+    let mut extra = String::new();
+    for (left, y) in [(57, 70), (61, 110)] {
+        extra += &format!("[[screens.options.widgets]]\nkind = \"bitmap\"\nid = -1\nx = 469\ny = {}\nw = 124\nh = 14\nbitmap = \"op_sndfx_vlm\"\nframes = 21\npage = \"sound\"\n\n", y + 1);
+        for (id, x, bitmap) in [(left, 457, "opt_larrow"), (left + 1, 593, "opt_rarrow")] {
+            extra += &format!("[[screens.options.widgets]]\nkind = \"button\"\nid = {id}\nx = {x}\ny = {y}\nw = 12\nh = 16\nbitmap = \"{bitmap}\"\npage = \"sound\"\n\n");
+        }
+    }
+    let mut s = shell_with(&extra);
+    let mut cvars = our_cvars();
+    for name in ["master_sound_volume", "gunshot_sound_volume"] {
+        cvars.insert(name.to_string(), Cvar::Float { value: 0.5, min: 0.0, max: 1.0, default: 0.5 });
+    }
+    s.set_cvars(cvars);
+    s.open_options();
+    s.show_page("sound");
+    for (left, right) in [(61, 62), (57, 58)] {
+        for id in [left, right] {
+            let at = s.options_widgets.iter().position(|w| w.page.as_deref() == Some("sound") && w.id == id).unwrap_or_else(|| panic!("arrow {id}"));
+            s.focus = Some(at);
+            s.take_effects();
+            s.confirm();
+            let fx: Vec<Effect> = s.take_effects().into_iter().filter(|e| matches!(e, Effect::Cvar(_) | Effect::TestSound(_))).collect();
+            assert!(matches!(&fx[..], [.., Effect::TestSound(n)] if *n == left), "{id}: {fx:?}");
+        }
     }
 }
 
@@ -1837,9 +1955,6 @@ fn start_opens_the_planning_pages_and_the_arrows_walk_them() {
     plan.members.push(crate::plan::Member { team: 0, slot: 0, ..Default::default() });
     plan.teams.retain(|t| t.number != 0);
     plan.teams.push(crate::plan::Team { number: 0, orders: vec![crate::plan::Step::MoveTo { at: [0.0; 3], flag: 0 }], ..Default::default() });
-    // Back arrow on the first page: nowhere to go
-    press_id(&mut s, 0);
-    assert_eq!(s.screen, "planning_briefing");
     for want in &PLANNING_PAGES[1..] {
         let next = if s.screen == "planning_plan" { 2 } else { 1 };
         press_id(&mut s, next);
@@ -1857,9 +1972,6 @@ fn start_opens_the_planning_pages_and_the_arrows_walk_them() {
     s.tab(-1);
     assert_eq!(s.screen, "planning_briefing");
     assert_eq!(s.return_state(), "custom_mission:2:1:2:25");
-    // Back from the first page: the custom mission
-    s.back();
-    assert_eq!(s.screen, "custom_mission");
     // Forward from the last page: to action from the milestone plan
     s.goto("planning_execute");
     s.take_effects();
@@ -1953,7 +2065,7 @@ fn the_kit_focus_outline_shows_only_after_the_pad_moves_it() {
     assert_eq!(outlined(&s), at_rest + 1, "steered: the focused row is outlined");
 }
 
-// The roster page's text buttons (ADD, REMOVE and the three tabs) are written in OCRB12, the team page's ADD and
+// The roster page's ADD and REMOVE are written in OCRB12 and its three tabs in IMPACT14_A, the team page's ADD and
 // PROMOTE in IMPACT12
 #[test]
 fn the_roster_and_team_text_buttons_use_the_pages_fonts() {
@@ -1964,7 +2076,7 @@ fn the_roster_and_team_text_buttons_use_the_pages_fonts() {
     }
     s.goto("planning_roster");
     for id in 11..=15 {
-        assert_eq!(font_of(&s, id), "OCRB12", "roster {id}");
+        assert_eq!(font_of(&s, id), if id < 13 { "OCRB12" } else { "IMPACT14_A" }, "roster {id}");
     }
     s.goto("planning_team");
     for id in 11..=18 {
@@ -2159,7 +2271,7 @@ fn the_pad_walks_the_roster_the_slots_and_a_list() {
     assert_eq!(s.planner.as_ref().unwrap().plan.members[1].weapons[0], "pw_a.wpn");
     // Back with none open leaves the page
     s.back();
-    assert_eq!(s.screen, "custom_mission");
+    assert!(s.choice.is_some() && s.screen == "planning_kit", "the SELECTION window");
 }
 
 // `restore` opens a slot's list: planning_kit:<mission>:<difficulty>:<operative>:<slot>:<line>
@@ -2508,6 +2620,8 @@ fn add_is_dimmed_for_the_dead_the_added_and_the_barred() {
     let mut s = roster_shell();
     s.roster_sel = 4;
     assert!(!s.disabled(&widget_id(&s, 11)));
+    // As after a pick in the list (ADD is lit as the page opens)
+    s.roster_add_lit = false;
     for (health, barred, dim) in [(1, false, false), (2, false, true), (3, false, true), (0, true, true)] {
         let o = &mut s.roster_ops.get_mut().unwrap()[4];
         (o.health, o.barred) = (health, barred);
@@ -2516,10 +2630,10 @@ fn add_is_dimmed_for_the_dead_the_added_and_the_barred() {
     // The rows are drawn in the state's colour: dead in red, the barred in the added colour
     (s.roster_ops.get_mut().unwrap()[4].barred, s.roster_ops.get_mut().unwrap()[4].health) = (false, 3);
     s.tables.colours.insert("RSC_PMR_HEALTH_DEAD".into(), [248, 0, 0]);
-    s.tables.colours.insert("RSC_PMR_LIST_ADDED".into(), [100, 100, 100]);
+    s.tables.colours.insert("RSC_PMR_HEALTH_HEALTHY_DISABLED".into(), [130, 110, 30]);
     let list = s.widgets().iter().position(|w| w.id == 24).unwrap();
     assert_eq!(s.roster_row_colour(list, 5, false), Some([248, 0, 0]));
-    assert_eq!(s.roster_row_colour(list, 2, false), Some([100, 100, 100]), "Burke is on the roster");
+    assert_eq!(s.roster_row_colour(list, 2, false), Some([130, 110, 30]), "Burke is on the roster: the health colour's dim one");
     // Already on the roster (Burke): dimmed too
     s.roster_sel = 1;
     assert!(s.disabled(&widget_id(&s, 11)));
@@ -2788,9 +2902,9 @@ fn the_pad_reaches_every_control_of_the_team_page() {
     focus_id(&mut s, 15);
     s.confirm();
     assert_eq!(roster_page::team_members(plan_of(&s), 0), [1, 0]);
-    // Back from a page goes to the custom mission, as on the others
+    // Back on a page opens the SELECTION window, as on the others
     s.back();
-    assert_eq!(s.screen, "custom_mission");
+    assert!(s.choice.is_some() && s.screen == "planning_team");
 }
 
 // The pages draw the words and the portraits the plan has
@@ -2804,7 +2918,7 @@ fn the_pages_draw_the_plans_members() {
     }
     assert_eq!(d.iter().filter(|d| matches!(d, Draw::Text { text, .. } if text == "Chavez, Domingo")).count(), 2);
     assert!(has_text(&d, "PMTW_BLUE") && has_text(&d, "PMTW_TITLE") && has_text(&d, "PMTW_PROMOTE") && has_text(&d, "PMTW_ADD"));
-    assert!(d.iter().any(|d| matches!(d, Draw::Bitmap { name, .. } if name == "pmw_team_blue_header")));
+    assert!(d.iter().any(|d| matches!(d, Draw::Bitmap { name, .. } if name == "pmw_team_list_b")));
     // The roster page, with an operative who is not on it selected (Beckenbauer): ADD is the button
     s.goto("planning_roster");
     s.roster_sel = 3;
@@ -2830,6 +2944,36 @@ fn restore_can_add_and_promote_for_the_pages() {
 
 // ---------------------------------------------------------------------------- execute, save and load
 
+/// The EXECUTE page as the menus list it, its objectives box's area `area` high
+fn execute_menu(area: i64) -> String {
+    let mut t = String::from("[screens.planning_execute]\noverlay = true\n");
+    let mut add = |body: String| add_widget(&mut t, "planning_execute", &body);
+    for (bitmap, x, y) in [("pmw_exe_misheader", 25, 42), ("pmw_exe_misbase", 25, 386), ("pmw_exe_mislogo", 45, 153)] {
+        add(format!("kind = \"bitmap\"\nid = -1\nx = {x}\ny = {y}\nbitmap = \"{bitmap}\""));
+    }
+    for (y, h) in [(65, 61), (128, 138), (268, 93), (363, 22)] {
+        add(format!("kind = \"frame\"\nid = -1\nx = 25\ny = {y}\nw = 154\nh = {h}"));
+    }
+    add("kind = \"label\"\nid = -1\nx = 248\ny = 430\nw = 145\nh = 22\nfont = \"IMPACT14_A\"".into());
+    add("kind = \"label\"\nid = -1\nx = 37\ny = 43\nw = 130\nh = 20\nfont = \"IMPACT14_A\"\nstyle_d8 = 4".into());
+    for y in [68, 86, 104] {
+        add(format!("kind = \"label\"\nid = -1\nx = 30\ny = {y}\nw = 138\nh = 16\nfont = \"OCRA14_A\"\nstyle_d8 = 12"));
+    }
+    for id in [0, 1] {
+        add(format!("kind = \"button\"\nid = {id}\nx = {}\ny = 427\nw = 20\nh = 20", 206 + 191 * id));
+    }
+    add("kind = \"button\"\nid = 5\nx = 472\ny = 435\nw = 30\nh = 30".into());
+    add("kind = \"text_button\"\nid = 11\nx = 30\ny = 367\nw = 13\nh = 13\nbitmap = \"opt_radio_btn\"\nframes = 4\ntype = 1\ntext_offset = [0, 1]".into());
+    for (k, (x, y)) in [(216, 46), (433, 46), (216, 225), (433, 225)].into_iter().enumerate() {
+        let colour = ["blue", "red", "green", "gold"][k];
+        for (id, x, what) in [(12 + k, x, "gocodes"), (16 + k, x + 98, "waypoints")] {
+            add(format!("kind = \"text_button\"\nid = {id}\nx = {x}\ny = {y}\nw = 56\nh = 17\nbitmap = \"pmw_team_{colour}_{what}_btn\"\nframes = 4\ntype = 0"));
+        }
+    }
+    add(format!("kind = \"list\"\nid = 20\nx = 26\ny = 269\nw = 152\nh = 92\nlist_text_inset = [5, 5]\nlist_area = [121, {area}]\nlist_scrollbar_rect = [134, 1, 15, 90]\nlist_scroll_bitmaps = [\"up\", \"down\", \"thumb\"]"));
+    t
+}
+
 /// The page before EXECUTE with a plan that can be written: Chavez (the player) and Burke on blue,
 /// Novikov on red, each team with a few steps
 fn execute_shell() -> (Shell, PathBuf) {
@@ -2846,9 +2990,7 @@ fn execute_shell() -> (Shell, PathBuf) {
         let orders = steps.iter().map(|l| crate::plan::steps::parse_step(l)).collect();
         plan.teams.push(crate::plan::Team { number: n, starts: vec![([0.0; 3], 0)], steps, orders, has_plan: true });
     }
-    // The page made from the team page's frame, not planning_shell's bare one
-    s.menus.screens.remove("planning_execute");
-    plan_pages::add_execute_page(&mut s.menus);
+    s.menus.screens.insert("planning_execute".to_string(), Menus::parse(&execute_menu(82)).unwrap().screens.remove("planning_execute").unwrap());
     let mut t = String::from("[screens.planning_briefing]\noverlay = true\n");
     add_widget(&mut t, "planning_briefing", "kind = \"button\"\nid = 5\nx = 472\ny = 435\nw = 30\nh = 30");
     s.menus.screens.extend(Menus::parse(&t).unwrap().screens);
@@ -3051,6 +3193,35 @@ fn the_list_holds_every_one_of_the_missions_plans_by_name() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+// The setting `map_plans`: after the mission's own, the plans of the same map made for other kinds of mission
+#[test]
+fn the_window_lists_the_same_maps_other_plans_after_the_missions_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = |map: &str, mission: &str| format!("{map}\nfolder\n{mission}\n0\n");
+    for (name, map, mission) in [("z.pln", "a.map", "CL01.mis"), ("b.pln", "A.map", "CL01_THT.tht"), ("a.pln", "a.map", "CL01_HRC.hrc"), ("other.pln", "c.map", "CL01_HRC.hrc"), ("twin.pln", "a.map", "CL02.mis")] {
+        std::fs::write(dir.path().join(name), plan(map, mission)).unwrap();
+    }
+    let mut game: Vec<PathBuf> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path()).collect();
+    game.sort();
+    let names = |l: plan_pages::Listing| l.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(plan_pages::list_plans_with(&game, None, "CL01.MIS", Some(("a.map", "folder")))), ["z.pln", "a.pln", "b.pln"]);
+    assert_eq!(names(plan_pages::list_plans_with(&game, None, "CL01.MIS", None)), ["z.pln"]);
+}
+
+// A plan of another kind of mission loaded in the window becomes this mission's: saved, it is listed for it
+#[test]
+fn a_loaded_plan_of_another_kind_takes_this_missions_line() {
+    let (mut s, root) = execute_shell();
+    let own = s.planner.as_ref().unwrap().plan.clone();
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("other-kind.pln");
+    let text = format!("{}\n{}\nCL99_HRC.hrc\n0\nCL99_HRC.hrc\n0\n", own.map, own.dir);
+    std::fs::write(&file, text).unwrap();
+    s.load_plan_file(&file);
+    assert_eq!(s.planner.as_ref().unwrap().plan.mission, own.mission);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 // The buttons: LOAD and SAVE grey by the page (BRIEFING and INTEL only load), DELETE only when no
 // file was found, and typing never changes them; a page that cannot save has a read-only box; the
 // box takes every printable character up to 50
@@ -3138,6 +3309,73 @@ fn save_overwrites_silently_closes_and_stays_on_the_page() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+// With `plan_names` the window knows the plan being worked on: it opens on its name, SAVE writes it with no
+// question and keeps its last version, and another plan's name is asked about
+#[test]
+fn with_plan_names_the_window_opens_on_the_plan_worked_on_and_asks_before_another() {
+    use plan_pages::Focus::Save;
+    let (mut s, root) = execute_shell();
+    s.plan_names = Some(true);
+    let men = |name: &str| crate::plan::read(&root.join("plan").join(name)).unwrap().members.len();
+    s.open_plan_window();
+    let ready = s.plan_win.as_ref().unwrap().name.clone();
+    assert!(ready.starts_with("Embassy ") && ready.ends_with(" 1.pln") && ready.chars().count() <= plan_pages::NAME_MAX, "{ready}");
+    s.plan_win_activate(Save);
+    assert_eq!(men(&ready), 3);
+    open_empty(&mut s);
+    type_name(&mut s, "abc");
+    s.plan_win_activate(Save);
+    // The plan worked on is the one last saved, its row lit
+    s.planner.as_mut().unwrap().plan.members.truncate(1);
+    s.open_plan_window();
+    let w = s.plan_win.clone().unwrap();
+    assert_eq!((w.name.as_str(), w.selected.map(|k| w.files[k].name.as_str())), ("abc.pln", Some("abc.pln")));
+    s.plan_win_activate(Save);
+    assert!(s.prompt.is_none() && s.plan_win.is_none());
+    assert_eq!(men("abc.pln"), 1);
+    assert_eq!(crate::plan::read(&crate::launcher::launch_plan::backup_of(&root, "abc")).unwrap().members.len(), 3);
+    // Another plan's name: NO leaves the window as it was, YES writes over it
+    open_empty(&mut s);
+    type_name(&mut s, &ready);
+    s.plan_win_activate(Save);
+    assert!(s.prompt.is_some() && texts_of(&s).contains("Replace Embassy"), "{}", texts_of(&s));
+    s.activate_prompt(PROMPT_NO);
+    assert_eq!((men(&ready), s.plan_win.as_ref().unwrap().name.as_str()), (3, ready.as_str()));
+    s.plan_win_activate(Save);
+    s.activate_prompt(PROMPT_YES);
+    assert!(s.plan_win.is_none());
+    assert_eq!(men(&ready), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// With `plan_names` X and Insert put the next free number in the box, and a plan loaded is the one worked on
+#[test]
+fn with_plan_names_a_loaded_plan_is_worked_on_and_x_gives_a_new_name() {
+    use plan_pages::Focus::{Load, Save};
+    let (mut s, root) = execute_shell();
+    s.plan_names = Some(true);
+    for name in ["Night 1", "Night 2", "Other"] {
+        open_empty(&mut s);
+        type_name(&mut s, name);
+        s.plan_win_activate(Save);
+    }
+    open_empty(&mut s);
+    type_name(&mut s, "Night 1");
+    s.plan_win_activate(Load);
+    s.open_plan_window();
+    assert_eq!(s.plan_win.as_ref().unwrap().name, "Night 1.pln");
+    assert!(s.plan_new_name());
+    let w = s.plan_win.clone().unwrap();
+    assert_eq!((w.name.as_str(), w.selected), ("Night 3.pln", None));
+    // Another planning session starts with no plan of the player's
+    s.back();
+    s.planner = None;
+    let (mission, difficulty) = ("nothing", crate::mission::Difficulty::Medium);
+    s.enter_planning(mission, difficulty, None);
+    assert_eq!(s.plan_worked, None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 // LOAD replaces the plan every page shows, closes the window and goes to the ROSTER page; CLOSE
 // closes only; the first listed row is picked on opening
 #[test]
@@ -3159,7 +3397,7 @@ fn load_goes_to_the_roster_page_and_close_only_closes() {
     s.plan_win_activate(plan_pages::Focus::Close);
     assert!(s.plan_win.is_none() && s.screen == "planning_execute");
     s.open_plan_window();
-    let load = plan_pages::PlanWindow::button_rect(plan_pages::Focus::Load);
+    let load = s.plan_win.as_ref().unwrap().button_rect(plan_pages::Focus::Load);
     s.pointer_moved([load[0] + 5.0, load[1] + 5.0]);
     s.press();
     s.release();
@@ -3543,6 +3781,15 @@ fn a_long_text_scrolls_and_shows_its_bar_only_then() {
     assert_eq!(s.brief.text_top, 1);
     s.wheel(1.0);
     assert_eq!(s.brief.text_top, 0);
+    // The pad's right stick: a row for each step of its travel, the pointer anywhere
+    let row = crate::shell::brief_pages::STICK_ROW;
+    s.pointer_moved([-1.0, -1.0]);
+    s.stick_scroll(row * 0.6);
+    assert_eq!(s.brief.text_top, 0);
+    s.stick_scroll(row * 1.6);
+    assert_eq!(s.brief.text_top, 2);
+    s.stick_scroll(-row);
+    assert_eq!(s.brief.text_top, 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3999,6 +4246,32 @@ fn an_insertion_zone_holds_a_teams_first_waypoint_when_the_option_is_on() {
     s.plan_team = 2;
     click_at(&mut s, 500.0, 500.0);
     assert_eq!(plan_points(&s, 2), [(500, true)]);
+}
+
+#[test]
+fn a_team_holding_a_route_point_alone_has_its_first_point_already() {
+    use crate::shell::plan_map::Zone;
+    let mut s = plan_edit_shell();
+    s.plan_map.as_mut().unwrap().scene.insertions.push(Zone { level: Some(0), min: [0.0, 0.0], max: [100.0, 100.0] });
+    s.plan_router = Some(Box::new(Middle));
+    s.edit_chain(0, |pts, _| {
+        pts.push(crate::plan::edit::Waypoint::bare([50.0, 0.0, 50.0], true, crate::plan::edit::FIRST_MODE, crate::plan::edit::FIRST_SPEED));
+        Some(())
+    });
+    click_at(&mut s, 500.0, 500.0);
+    assert_eq!(plan_points(&s, 0).iter().filter(|(_, w)| *w).count(), 1, "no zone is asked of it");
+}
+
+#[test]
+fn a_click_with_a_route_point_selected_lays_the_way_from_it() {
+    let mut s = plan_edit_shell();
+    s.plan_router = Some(Box::new(Middle));
+    click_at(&mut s, 100.0, 100.0);
+    click_at(&mut s, 700.0, 100.0);
+    s.plan_map.as_mut().unwrap().selected[0] = Some(1);
+    click_at(&mut s, 500.0, 100.0);
+    assert_eq!(plan_points(&s, 0), [(100, true), (400, false), (450, false), (500, true), (600, false), (700, true)]);
+    assert_eq!(s.plan_map.as_ref().unwrap().selected[0], Some(3));
 }
 
 #[test]
@@ -4484,6 +4757,7 @@ h = 17
 "#;
     let dir = std::env::temp_dir();
     let mut s = Shell::new(Menus::parse(toml).unwrap(), DataPath::plain(&dir.join("rr-shell-test-no-data")));
+    add_help_window(&mut s);
     s.goto("planning_plan");
     // Button 8 opens the SELECT dialog
     assert!(s.planning_arrow("planning_plan", 8));
@@ -4575,8 +4849,8 @@ panel = "map_controls"
         let w = s.placed.iter().find(|w| w.panel.as_deref() == Some("map_controls")).unwrap();
         (w.x, w.y)
     };
-    assert_eq!(s.plan_map_frame(), [184.0, 42.0, 432.0, 279.0]);
-    // Press command 3: left panel +439 x, map controls -161 x and -280 y, map frame [23, 117, 432, 279]
+    assert_eq!(s.plan_map_frame(), [184.0, 42.0, 433.0, 279.0]);
+    // Press command 3: left panel +439 x, map controls -161 x and -280 y, map frame [23, 117, 433, 279]
     s.plan_map_action(3);
     assert_eq!(s.placed.iter().find(|w| w.id == 12).unwrap().x, left_x0 + 439);
     assert_eq!(s.placed.iter().find(|w| w.panel.as_deref() == Some("orders")).unwrap().x, ord_x0 + 439);
@@ -4585,12 +4859,12 @@ panel = "map_controls"
         (w.x, w.y)
     };
     assert_eq!(ctrl1, (ctrl0.0 - 161, ctrl0.1 - 280));
-    assert_eq!(s.plan_map_frame(), [23.0, 117.0, 432.0, 279.0]);
+    assert_eq!(s.plan_map_frame(), [23.0, 117.0, 433.0, 279.0]);
     // Hiding map controls while controls are at top restores map y = 42 and h = 354
     s.plan_map_action(5);
-    assert_eq!(s.plan_map_frame(), [23.0, 42.0, 432.0, 354.0]);
+    assert_eq!(s.plan_map_frame(), [23.0, 42.0, 433.0, 354.0]);
     s.plan_map_action(5);
-    assert_eq!(s.plan_map_frame(), [23.0, 117.0, 432.0, 279.0]);
+    assert_eq!(s.plan_map_frame(), [23.0, 117.0, 433.0, 279.0]);
     // Second press of command 3 moves everything back
     s.plan_map_action(3);
     assert_eq!(s.placed.iter().find(|w| w.id == 12).unwrap().x, left_x0);
@@ -4600,7 +4874,7 @@ panel = "map_controls"
         (w.x, w.y)
     };
     assert_eq!(ctrl2, ctrl0);
-    assert_eq!(s.plan_map_frame(), [184.0, 42.0, 432.0, 279.0]);
+    assert_eq!(s.plan_map_frame(), [184.0, 42.0, 433.0, 279.0]);
 }
 
 #[test]
@@ -5195,6 +5469,110 @@ fn camp_button(s: &mut Shell, id: i64) {
     s.camp_action(id);
 }
 
+/// `camp_shell` with the campaign page as Rogue Spear's file has it: no GAME list, the places its paint reads and
+/// the two pictures of its box. The missions have titles, the first two pictures
+fn rogue_camp_shell() -> (Shell, tempfile::TempDir, tempfile::TempDir) {
+    let (mut s, root, user) = camp_shell();
+    let write = |rel: &str, text: &str| {
+        let p = root.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    let mut t = campaign_menus().replace("mods = \"SPM_MODS\", ", "");
+    let lists = t.find("[[screens.campaign.widgets]]\nkind = \"list\"\nid = 16").unwrap();
+    let second = lists + t[lists + 1..].find("[[screens.campaign.widgets]]").unwrap() + 1;
+    t.replace_range(lists..second, "");
+    t = t.replace("shell_mode = 10\n", "shell_mode = 10\nplaces = { title = [27, 20], header = [268, 72], missions = [268, 194], name_label = [179, 90], dialogue = [171, 85], box = [379, 160], frame = [164, 60] }\n");
+    for name in ["empty_picture", "blank_picture"] {
+        let fade = if name == "blank_picture" { "fade = { enable = 1, ms = 1000, x = 100 }\n" } else { "" };
+        t += &format!("[[screens.campaign.widgets]]\nkind = \"bitmap\"\nid = -1\nx = 387\ny = 176\nw = -1\nh = -1\nbitmap = \"{name}\"\n{fade}\n");
+    }
+    s.menus.screens.extend(Menus::parse(&t).unwrap().screens);
+    write("mods/Alpha/text/briefing/a01.brf", "MSN_A01\nL\nD\nT\n2\n\"p1.bmp\"\n\"p2.bmp\"\n");
+    write("data/bitmap/p1.rsb", "");
+    write("data/bitmap/p2.rsb", "");
+    write("data/text/interface/english/r6_string_table.txt", "MSN_A01 \"M01 Zulu Dawn\"\nMSN_A02 \"M02 Op: Black Star\"\nMSN_A03 \"Coda\"\n");
+    s.tables = tables::Tables::load(&s.assets.dp);
+    (s, root, user)
+}
+
+#[test]
+fn rogue_spears_campaign_buttons_stay_and_are_off_while_naming() {
+    let (mut s, _root, _user) = one_shot_shell();
+    s.goto("campaign");
+    let shown = |s: &Shell, id: i64| s.widgets().iter().find(|w| w.id == id && w.kind.is_button()).map(|w| (s.visible(w), s.disabled(w))).unwrap();
+    // no campaign: name entry, the campaign buttons shown and dark
+    for id in 0..=7 {
+        assert_eq!(shown(&s, id), (true, true), "button {id}");
+    }
+    assert_eq!((shown(&s, 13), shown(&s, 14)), ((true, false), (true, false)));
+    // CANCEL with no campaign goes to the main menu
+    camp_button(&mut s, 12);
+    assert_eq!(s.screen, "main_menu");
+    // an older row: LONE WOLF and TERRORIST HUNT are offered
+    camp_made(&s, "one", 1, 2);
+    s.goto("campaign");
+    let older = s.camp_rows(18).iter().position(|r| r.contains("Zulu")).unwrap();
+    s.camp_pick_row(18, older);
+    assert_eq!(s.camp_pick(18), older);
+    for id in [6, 7] {
+        assert_eq!(shown(&s, id), (true, false), "button {id}");
+    }
+    // with a campaign, CANCEL goes back to the lists
+    camp_button(&mut s, 1);
+    camp_button(&mut s, 12);
+    assert_eq!(s.screen, "campaign");
+    assert_eq!(shown(&s, 8).0, false);
+}
+
+#[test]
+fn rogue_spears_missions_are_listed_by_number_and_name() {
+    let (mut s, _root, _user) = rogue_camp_shell();
+    camp_made(&s, "one", 1, 3);
+    s.goto("campaign");
+    // sorted by the whole title; a title with a colon loses what stands between its number and the colon
+    assert_eq!(s.camp_rows(18), ["Coda", "M01 Zulu Dawn", "M02 Black Star"]);
+}
+
+#[test]
+fn rogue_spears_mission_pictures_take_turns() {
+    let (mut s, _root, _user) = rogue_camp_shell();
+    camp_made(&s, "one", 1, 1);
+    s.goto("campaign");
+    let boxed = |s: &Shell| -> Vec<(String, f32)> { s.draw().into_iter().filter_map(|d| match d { Draw::Bitmap { name, x, y, alpha, .. } if (x, y) == (387.0, 176.0) => Some((name, alpha)), _ => None }).collect() };
+    let is = |s: &Shell, front: &str, back: &str, alpha: f32| {
+        let got = boxed(s);
+        assert_eq!((got.len(), got[0].0.as_str(), got[0].1, got[1].0.as_str()), (2, front, 1.0, back), "{got:?}");
+        assert!((got[1].1 - alpha).abs() < 0.02, "{got:?}");
+    };
+    is(&s, "empty_picture", "blank_picture", 0.0);
+    s.tick(0.01);
+    is(&s, "blank_picture", "p1", 0.0);
+    s.tick(0.5);
+    is(&s, "blank_picture", "p1", 0.5);
+    s.tick(4.6);
+    is(&s, "p1", "p2", 0.0);
+    s.tick(5.1);
+    is(&s, "p2", "p1", 0.0);
+    // not while naming
+    camp_button(&mut s, 1);
+    s.tick(20.0);
+    camp_button(&mut s, 12);
+    assert_eq!(boxed(&s)[1].0, "p1");
+}
+
+#[test]
+fn rogue_spears_campaign_page_is_painted_at_the_files_places() {
+    let (mut s, _root, _user) = rogue_camp_shell();
+    camp_made(&s, "one", 1, 1);
+    s.goto("campaign");
+    let at = |s: &Shell, want: &str| s.draw().iter().find_map(|d| match d { Draw::Bitmap { name, x, y, .. } if name == want => Some((*x, *y)), _ => None });
+    assert_eq!((at(&s, "sp_camp_list"), at(&s, "sp_image_box")), (Some((164.0, 60.0)), Some((379.0, 160.0))));
+    assert_eq!((at(&s, "shell_single_camp_list"), at(&s, "shell_single_game_list")), (None, None));
+    camp_button(&mut s, 1);
+    assert_eq!((at(&s, "sp_newcamp_dialogue"), at(&s, "sp_image_box")), (Some((171.0, 85.0)), None));
+}
+
 fn naming(s: &Shell) -> Option<campaign_ui::Naming> {
     s.camp.as_ref().and_then(|c| c.naming.clone())
 }
@@ -5428,11 +5806,6 @@ fn the_main_menus_campaign_opens_the_screen_and_the_pad_and_keys_walk_it() {
         seen.insert(s.widgets()[s.focus.unwrap()].id);
     }
     assert!(seen.len() >= 3 && seen.iter().any(|id| (0..=14).contains(id)), "{seen:?}");
-    // LONE WOLF and its kin say they are not built yet
-    s.message = None;
-    camp_button(&mut s, 6);
-    assert!(s.message.as_deref().is_some_and(|m| m.ends_with("NOT IN THIS BUILD YET")));
-    s.message = None;
     // Back from the lists goes to the main menu
     s.back();
     assert_eq!(s.screen, "main_menu");
@@ -6342,9 +6715,11 @@ fn a_continue_that_saves_nothing_says_why() {
 
 // ---- the planning map's waypoint controls (planning.md R12.1 - R12.6)
 
-/// Leave the PLAN page for another screen and come back to it
+/// Leave the PLAN page for another screen and come back to it, the planning session kept (as a page of it does)
 fn leave_and_return(s: &mut Shell) {
+    let session = s.planner.clone();
     s.goto("custom_mission");
+    s.planner = session;
     s.goto("planning_plan");
 }
 
@@ -6406,8 +6781,7 @@ fn opening_the_page_forgets_the_remembered_selections_and_glides_to_the_selectio
     s.plan_first_open = false;
     s.plan_map.as_mut().unwrap().selected = [Some(1), Some(1), None, None];
     s.plan_map.as_mut().unwrap().camera.set_target([900.0, 0.0, 900.0]);
-    s.goto("custom_mission");
-    s.goto("planning_plan");
+    leave_and_return(&mut s);
     assert_eq!(selected_of(&s, 1), None, "the other team's remembered selection is gone");
     assert_eq!(selected_of(&s, 0), Some(1), "the page's team keeps its selection");
     s.tick(0.25);
@@ -6453,12 +6827,14 @@ fn a_pan_press_stops_play_but_page_changes_and_team_buttons_do_not() {
     leave_and_return(&mut s);
     assert!(playing(&s), "a page change does not stop play");
     // Away, play does not step; it goes on from where it was when the page comes back
+    let session = s.planner.clone();
     s.goto("custom_mission");
     let at = selected_of(&s, 0);
     for _ in 0..30 {
         s.tick(0.1);
     }
     assert_eq!(selected_of(&s, 0), at);
+    s.planner = session;
     s.goto("planning_plan");
     assert!(playing(&s));
     // The mouse's press on a pan button (not its release) stops it
@@ -6587,8 +6963,10 @@ fn map_keys_held_when_the_page_changes_do_not_stay_held() {
     let mut s = blink_shell();
     s.plan_first_open = false;
     assert!(s.plan_map_key(crate::binds::Input::W, true));
+    let session = s.planner.clone();
     s.goto("custom_mission");
     assert!(!s.plan_map_key(crate::binds::Input::W, false));
+    s.planner = session;
     s.goto("planning_plan");
     // (the page's open glides to the selection first)
     s.tick(0.25);
@@ -6870,6 +7248,34 @@ fn right_click_does_nothing_in_3d_and_skips_a_hidden_teams_markers() {
 }
 
 #[test]
+fn a_right_click_and_the_pads_x_set_a_snipe_waypoints_aim() {
+    let mut s = blink_shell();
+    s.plan_first_open = false;
+    s.edit_chain(0, |chain, _| {
+        chain[0].action = crate::plan::write::Action::Snipe;
+        Some(())
+    });
+    let aim = |s: &Shell| crate::plan::edit::chain(&s.planner.as_ref().unwrap().plan.teams[0])[0].aim;
+    let look = |s: &mut Shell, x: f32| {
+        let m = s.plan_map.as_mut().unwrap();
+        m.shown = 0;
+        m.camera.set_target([x, 0.0, 200.0]);
+        m.camera.pivot = 0.0;
+        m.select(0, Some(0));
+    };
+    let f = crate::shell::plan_map::FRAME;
+    look(&mut s, 400.0);
+    s.pointer_moved([f[0] + f[2] / 2.0, f[1] + f[3] / 2.0]);
+    s.right_click();
+    assert!((aim(&s)[0] - 400.0).abs() < 1.0, "{:?}", aim(&s));
+    look(&mut s, 700.0);
+    s.plan_map_focus = true;
+    s.focus = None;
+    assert!(s.plan_map_aim(None));
+    assert!((aim(&s)[0] - 700.0).abs() < 1.0, "{:?}", aim(&s));
+}
+
+#[test]
 fn a_new_planning_session_starts_with_the_left_panel_open() {
     let mut s = blink_shell();
     s.plan_left = false;
@@ -7002,4 +7408,2358 @@ fn the_preferred_rate_of_fire_is_the_only_fire_mode_control_in_the_options() {
     s.open_options();
     assert!(!PAGE_EXTRAS.iter().any(|(_, _, cvar, _)| cvar.starts_with("start_mode")), "a second fire mode row");
     assert!(!s.options_widgets.iter().any(|w| w.cvar.as_deref().is_some_and(|c| c.starts_with("start_mode"))));
+}
+
+// ---- the launcher's PLAN: the game's planning on a plan handed over
+
+const HANDED: &str = "a.map\nA\nA.THT\n1\n\"TeamMember0\" \"Own, Man\" \"[ No Designation ]\" 0 x.bmp x.act avatar 0 0 0 0 0\n\"TEAM MEMBER\"\n\"Kit\"\n\"NONE\"\n\"NONE\"\n\"a.THT\"\n\n1\n\n0\n1\n1 2 3 0\nBeginPlan\nMoveTo 1 2 3 0\nEndPlan\n";
+
+/// A shell on the planning of a handed plan: its folder, the file and the plan as read from it
+fn handed_shell() -> (Shell, tempfile::TempDir, PathBuf, crate::plan::Plan) {
+    let (mut s, _) = planning_shell();
+    s.planner = None;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("handed:plan.pln");
+    crate::plan::write::save(&crate::plan::parse(HANDED).unwrap(), &file).unwrap();
+    let read = crate::plan::read(&file).unwrap();
+    s.restore(&format!("{LAUNCHER_PLAN}m_asl:hard:12:1:{}", file.display()));
+    s.take_effects();
+    (s, dir, file, read)
+}
+
+#[test]
+fn a_handed_plan_is_the_plan_in_planning_and_hq_is_not_asked_over_it() {
+    let (s, _dir, _file, read) = handed_shell();
+    assert_eq!(s.screen, "planning_briefing");
+    let planner = s.planner.as_ref().expect("a plan");
+    assert_eq!((planner.mission.as_str(), planner.difficulty), ("m_asl", crate::mission::Difficulty::Hard));
+    assert_eq!(planner.plan, read, "not blanked: the squad and the route are the handed ones");
+    assert!(s.brief.hq_asked, "HQ's plan would replace the handed one");
+    assert_eq!(s.terrorists, 12);
+}
+
+#[test]
+fn leaving_the_launchers_planning_ends_the_menus_and_a_cancelled_one_changes_nothing() {
+    let (mut s, _dir, file, _) = handed_shell();
+    let before = std::fs::read(&file).unwrap();
+    // ESC opens the SELECTION window here too; BRIEFING's back arrow asks first
+    s.back();
+    assert!(s.choice.is_some() && !s.take_effects().contains(&Effect::Quit));
+    s.back();
+    s.tab(-1);
+    assert!(s.prompt.is_some());
+    s.enter();
+    assert!(s.take_effects().contains(&Effect::Quit), "back to the launcher, not to the game's menus");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // Edited, then left by the main menu: written back
+    let (mut s, _dir, file, _) = handed_shell();
+    s.planner.as_mut().unwrap().plan.members[0].kit = "Edited".into();
+    s.goto("main_menu");
+    assert!(s.take_effects().contains(&Effect::Quit));
+    assert_eq!(crate::plan::read(&file).unwrap().members[0].kit, "Edited");
+    // The window closed
+    let (mut s, _dir, file, _) = handed_shell();
+    s.planner.as_mut().unwrap().plan.members[0].kit = "Closed".into();
+    s.keep_launcher_plan();
+    assert_eq!(crate::plan::read(&file).unwrap().members[0].kit, "Closed");
+}
+
+#[test]
+fn going_to_action_from_the_launchers_planning_keeps_the_plan_and_plays_it_as_asked() {
+    let (mut s, _dir, file, _) = handed_shell();
+    let state = s.return_state();
+    assert_eq!(state, format!("{LAUNCHER_PLAN}m_asl:hard:12:1:{}", file.display()), "RETRY PLAN comes back to it");
+    s.planner.as_mut().unwrap().plan.members[0].kit = "Edited".into();
+    s.goto("planning_execute");
+    assert!(s.exec_watch, "WATCH ticked in the launcher shows ticked");
+    s.proceed_to_action();
+    let words = starts(&mut s).expect("the game starts");
+    let tail: Vec<&str> = words.iter().map(String::as_str).collect();
+    assert!(tail.starts_with(&["--mission", "m_asl", "--difficulty", "hard", "--plan"]), "{words:?}");
+    assert!(tail.ends_with(&["--observe", "--terrorists", "12"]), "{words:?}");
+    assert_eq!(crate::plan::read(&file).unwrap().members[0].kit, "Edited");
+}
+
+#[test]
+fn a_handed_plan_that_cannot_be_read_goes_back_to_the_launcher() {
+    let (mut s, _) = planning_shell();
+    s.planner = None;
+    s.take_effects();
+    s.restore(&format!("{LAUNCHER_PLAN}m_asl:hard:-:0:/no/such/plan.pln"));
+    assert!(s.take_effects().contains(&Effect::Quit));
+}
+
+#[test]
+fn a_campaign_missions_intel_lists_the_earlier_missions_files_after_its_own() {
+    let (mut s, root, _user) = camp_shell();
+    camp_roster_files(root.path());
+    let c = camp_with_roster(&s, 2, &[camp_entry("a.act", 2, 7, true)]);
+    let dir = root.path().join("mods/Alpha/text/intel");
+    std::fs::create_dir_all(&dir).unwrap();
+    for m in ["a01", "a02", "a03"] {
+        std::fs::write(dir.join(format!("{m}.int")), format!("1\nINTEL_{m} \"t.txt\" \"b.bmp\"\n0\n0\n0\n")).unwrap();
+    }
+    s.restore(&format!("campaign:plan:Alpha:{}:a02.mis", c.record.folder));
+    // These menus have no planning screens: the planner is stood up as entering them does
+    s.planner = Some(crate::plan::planner::Planner { mission: "a02".into(), difficulty: crate::mission::Difficulty::Medium, plan: Default::default(), source: std::env::temp_dir().join("none.pln") });
+    s.brief_load();
+    let heads: Vec<&str> = s.brief.intel.cats[0].iter().map(|e| e.header.as_str()).collect();
+    assert_eq!(heads, ["INTEL_a02", "INTEL_a01"]);
+}
+
+#[test]
+fn a_slots_art_is_gold_while_one_of_its_lists_is_open() {
+    let mut s = kit_shell();
+    s.goto("planning_kit");
+    let frames = |s: &Shell| ["pmw_kit_primarytop", "pmw_kit_secondarybg", "pmw_kit_item1top", "pmw_kit_item2top"].map(|art| {
+        let mut out = Vec::new();
+        s.draw_kit_page(&mut out);
+        out.iter().find_map(|d| match d { Draw::Bitmap { name, frame, .. } if name == art => Some(*frame), _ => None })
+    });
+    assert_eq!(frames(&s), [Some(0); 4]);
+    for (slot, want) in [(kit_page::Slot::Primary, [1, 0, 0, 0]), (kit_page::Slot::Secondary, [0, 1, 0, 0]), (kit_page::Slot::Item2, [0, 0, 0, 1])] {
+        assert!(s.kit_open_slot(slot), "{slot:?}");
+        assert_eq!(frames(&s), want.map(Some), "{slot:?}");
+        s.kit_close();
+    }
+}
+
+use crate::shell::plan_edit_ui::launcher_orders_words;
+
+// ---- an orders file beside a plan the game's own planning holds
+
+/// The handed plan with a search at its point, on the launcher's planning
+fn handed_with_orders() -> (Shell, tempfile::TempDir, PathBuf) {
+    let (mut s, _) = planning_shell();
+    s.planner = None;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("handed.pln");
+    let mut doc = crate::plan::orders::PlanDoc::from_plan(crate::plan::parse(HANDED).unwrap());
+    doc.edit(0, |p| p[0].orders.push(search_order()));
+    crate::plan::orders_file::save(&doc, &file).unwrap();
+    s.restore(&format!("{LAUNCHER_PLAN}m_asl:hard:12:1:{}", file.display()));
+    s.take_effects();
+    (s, dir, file)
+}
+
+fn search_order() -> crate::plan::orders::Kept {
+    use crate::plan::orders::{Kept, Order, Target, Trigger, What, Who};
+    Kept::Known(Order { what: What::Search, target: Target::None, start: Trigger::Now, end: None, who: Who::Team })
+}
+
+fn orders_of(file: &std::path::Path) -> usize {
+    crate::plan::orders_file::load(file).unwrap().doc.route(0).map_or(0, |r| r.iter().map(|p| p.orders.len()).sum())
+}
+
+#[test]
+fn opening_a_plan_with_launcher_orders_says_so_and_one_without_says_nothing() {
+    let (s, _dir, _file) = handed_with_orders();
+    assert_eq!(s.message.as_deref(), Some("This plan has 1 order made in the launcher. It is not shown here, but it stays in the plan."));
+    let (s, _dir, _file, _) = handed_shell();
+    assert_eq!(s.message, None);
+    assert_eq!(launcher_orders_words(3), "This plan has 3 orders made in the launcher. They are not shown here, but they stay in the plan.");
+}
+
+#[test]
+fn the_games_planning_keeps_the_orders_file_with_the_plan_it_writes() {
+    let (mut s, _dir, file) = handed_with_orders();
+    s.planner.as_mut().unwrap().plan.members[0].kit = "Edited".into();
+    s.keep_launcher_plan();
+    assert_eq!(crate::plan::read(&file).unwrap().members[0].kit, "Edited");
+    assert_eq!(orders_of(&file), 1);
+    // To action: the milestone plan, its last-played copy and the file handed over
+    let root = s.plan_root.clone().unwrap();
+    assert!(s.go_to_action(&root));
+    assert_eq!(orders_of(&crate::plan::write::milestone_in(&root)), 1);
+    assert_eq!(orders_of(&crate::plan::last_played::path(&root)), 1);
+}
+
+#[test]
+fn deleting_a_point_with_a_launcher_order_asks_first() {
+    let mut s = blink_shell();
+    s.plan_first_open = false;
+    let plan = s.planner.as_ref().unwrap().plan.clone();
+    let mut doc = crate::plan::orders::PlanDoc::from_plan(plan.clone());
+    doc.edit(0, |p| {
+        let k = p.iter().rposition(|p| !p.route).unwrap();
+        p[k].orders.push(search_order());
+    });
+    s.plan_carried = crate::plan::orders_file::Carried::Doc { doc, pln: crate::plan::write::bytes(&plan) };
+    let count = |s: &Shell| crate::plan::edit::chain(&s.planner.as_ref().unwrap().plan.teams[0]).iter().filter(|p| !p.route).count();
+    s.plan_map_delete();
+    assert_eq!(count(&s), 3, "nothing goes before the answer");
+    assert_eq!(s.prompt.as_ref().map(|p| p.then.as_str()), Some(crate::shell::plan_edit_ui::DELETE_ONE));
+    assert!(s.plan_map_hidden());
+    s.prompt = None;
+    s.plan_map_delete_answered(false);
+    assert_eq!(count(&s), 3);
+    s.plan_map_delete_answered(true);
+    assert_eq!(count(&s), 2);
+    assert_eq!(s.plan_carried.hidden(&s.planner.as_ref().unwrap().plan), 0, "deleted with its point, not lost");
+    // A point with none goes at once, as before
+    s.plan_map_delete();
+    assert_eq!(count(&s), 1);
+}
+
+#[test]
+fn delete_all_counts_the_launchers_orders_in_its_question() {
+    let mut s = blink_shell();
+    s.plan_first_open = false;
+    let plan = s.planner.as_ref().unwrap().plan.clone();
+    let mut doc = crate::plan::orders::PlanDoc::from_plan(plan.clone());
+    doc.edit(0, |p| p.iter_mut().filter(|p| !p.route).take(2).for_each(|p| p.orders.push(search_order())));
+    s.plan_carried = crate::plan::orders_file::Carried::Doc { doc, pln: crate::plan::write::bytes(&plan) };
+    s.plan_map_delete_all();
+    let asked = s.prompt.as_ref().expect("the question").widgets.iter().filter_map(|w| w.text_key.clone()).find(|k| k.contains("launcher"));
+    assert!(asked.as_deref().is_some_and(|q| q.ends_with(" This route has 2 orders made in the launcher.")), "{asked:?}");
+    s.prompt = None;
+    s.plan_map_delete_all_answered(true);
+    let plan = &s.planner.as_ref().unwrap().plan;
+    assert_eq!(s.plan_carried.hidden(plan), 0);
+    let dir = tempfile::tempdir().unwrap();
+    s.plan_carried.save(plan, &dir.path().join("a.pln"), false).unwrap();
+    assert!(!dir.path().join("a.orders.json").exists(), "deleted, not lost");
+}
+
+// The kit page's picture and ammunition outlines, where the original has them, take the game's highlighted colour under
+// the pointer and its pressed colour while held down there
+#[test]
+fn the_kit_outlines_light_under_the_pointer_and_turn_white_while_held() {
+    let mut s = kit_shell();
+    let (normal, lit, held) = ([148, 122, 28], [248, 192, 0], [230, 230, 230]);
+    for (key, colour) in [("RSC_PMK_RECT_BUTTON", normal), ("RSC_PMK_RECT_BUTTON_HIGHLIGHTED", lit), ("RSC_PMK_RECT_BUTTON_PRESSED", held)] {
+        s.tables.colours.insert(key.into(), colour);
+    }
+    let boxes: [[f32; 4]; 7] = [
+        [376.0, 85.0, 241.0, 77.0], [561.0, 66.0, 43.0, 17.0], [376.0, 192.0, 119.0, 73.0], [561.0, 192.0, 43.0, 17.0],
+        [376.0, 314.0, 119.0, 73.0], [498.0, 314.0, 119.0, 73.0], [184.0, 66.0, 187.0, 321.0],
+    ];
+    let of = |s: &Shell, at: [f32; 4]| s.draw().into_iter().find_map(|d| match d {
+        Draw::Outline { rect, colour } if rect == at => Some(colour),
+        _ => None,
+    });
+    s.pointer_moved([-1.0, -1.0]);
+    for b in boxes {
+        assert_eq!(of(&s, b), Some(normal), "{b:?} at rest");
+    }
+    for b in boxes {
+        s.pointer_moved([b[0] + 2.0, b[1] + 2.0]);
+        assert_eq!(of(&s, b), Some(lit), "{b:?} under the pointer");
+        assert!(boxes.iter().filter(|o| **o != b).all(|o| of(&s, *o) == Some(normal)), "only {b:?} is lit");
+    }
+    let primary = boxes[0];
+    s.pointer_moved([primary[0] + 2.0, primary[1] + 2.0]);
+    s.press();
+    assert_eq!(of(&s, primary), Some(held), "held down");
+    s.pointer_moved([-1.0, -1.0]);
+    assert_eq!(of(&s, primary), Some(normal), "dragged off");
+    s.pointer_moved([primary[0] + 2.0, primary[1] + 2.0]);
+    assert_eq!(of(&s, primary), Some(held), "and back on");
+    s.release();
+    assert_eq!(of(&s, primary), Some(lit), "let go");
+    // The pad moves on: the pointer left behind lights nothing
+    s.steered = true;
+    assert_eq!(of(&s, primary), Some(normal));
+}
+
+// A strip's frame, first match: disabled 3; held with the pointer on it 1; under the pointer 2,
+// a check box its mark; at rest 0, a lit check box 1
+#[test]
+fn a_buttons_picture_frame_is_held_one_and_pointed_two_and_a_lit_box_keeps_its_mark() {
+    let mut t = String::new();
+    for (id, x, extra) in [(20, 40, ""), (1021, 80, "type = 1\n")] {
+        add_widget(&mut t, "main_menu", &format!("kind = \"button\"\nid = {id}\nx = {x}\ny = 40\nw = 20\nh = 20\n{extra}bitmap = \"art{id}\"\nframes = 4"));
+    }
+    let mut s = shell_with("");
+    let more = Menus::parse(&format!("[screens.main_menu]\n{t}")).unwrap().screens.remove("main_menu").unwrap().widgets;
+    s.menus.screens.get_mut("main_menu").unwrap().widgets.extend(more);
+    let frame = |s: &Shell, art: &str| s.draw().iter().find_map(|d| match d { Draw::Bitmap { name, frame, .. } if name == art => Some(*frame), _ => None }).unwrap();
+    assert_eq!((frame(&s, "art20"), frame(&s, "art1021")), (0, 0), "at rest");
+    s.pointer_moved([45.0, 45.0]);
+    assert_eq!(frame(&s, "art20"), 2, "under the pointer");
+    s.press();
+    assert_eq!(frame(&s, "art20"), 1, "held");
+    // Let go off the button: nothing is done
+    s.pointer_moved([300.0, 300.0]);
+    s.release();
+    s.pointer_moved([85.0, 45.0]);
+    assert_eq!(frame(&s, "art1021"), 0, "a box not ticked, pointed at");
+    s.press();
+    assert_eq!(frame(&s, "art1021"), 1, "held");
+    s.pointer_moved([300.0, 300.0]);
+    s.release();
+    let on = s.menus.screens.get_mut("main_menu").unwrap().widgets.iter_mut().find(|w| w.id == 1021).unwrap();
+    on.cvar = Some("lit_box".into());
+    s.cvars.insert("lit_box".into(), Cvar::Bool(true));
+    assert_eq!(frame(&s, "art1021"), 1, "ticked, pointed at");
+    s.pointer_moved([300.0, 300.0]);
+    assert_eq!(frame(&s, "art1021"), 1, "ticked, at rest");
+}
+
+// The two windows' buttons follow the same frames: under the pointer 2, held 1, the others 0
+#[test]
+fn the_window_buttons_show_pointed_two_and_held_one() {
+    let frames = |s: &Shell, art: &str| -> Vec<u32> { s.draw().iter().filter_map(|d| match d { Draw::Bitmap { name, frame, .. } if name == art => Some(*frame), _ => None }).collect() };
+    let mid = |r: [f32; 4]| [r[0] + 5.0, r[1] + 5.0];
+    // LOAD/SAVE: CLOSE under the pointer, then held
+    let (mut s, root) = execute_shell();
+    open_empty(&mut s);
+    let close = s.plan_win.as_ref().unwrap().button_rect(plan_pages::Focus::Close);
+    s.pointer_moved(mid(close));
+    assert_eq!(frames(&s, "dial1_btn").last(), Some(&2));
+    s.press();
+    assert_eq!(frames(&s, "dial1_btn").last(), Some(&1));
+    let _ = std::fs::remove_dir_all(root);
+    // The user kits: a slot, then CANCEL
+    let (mut s, root) = kit_shell_with_three();
+    press_id(&mut s, 4);
+    let (first, cancel) = s.kit_window.as_ref().map(|w| (w.rect(0), w.rect(kit_page::UserKitWindow::CANCEL))).unwrap();
+    s.pointer_moved(mid(first));
+    assert_eq!(frames(&s, "pmw_userkit_btn")[..2], [2, 0]);
+    s.press();
+    assert_eq!(frames(&s, "pmw_userkit_btn")[..2], [1, 0]);
+    s.pointer_moved(mid(cancel));
+    assert_eq!(frames(&s, "dial1_btn"), [1]);
+    s.pointer_moved([5.0, 5.0]);
+    s.release();
+    s.pointer_moved(mid(cancel));
+    assert_eq!(frames(&s, "dial1_btn"), [2]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// A kit page assign button under the pointer shows frame 2, held 1
+#[test]
+fn an_assign_button_shows_pointed_two_and_held_one() {
+    let mut s = kit_shell();
+    let r = s.kit_assign_rect(kit_page::Part::Primary).unwrap();
+    let first = |s: &Shell| s.draw().iter().find_map(|d| match d { Draw::Bitmap { name, frame, x, y, .. } if name == "pmw_kit_assign_btn" && *x == r[0] && *y == r[1] => Some(*frame), _ => None }).unwrap();
+    assert_eq!(first(&s), 0);
+    s.pointer_moved([r[0] + 2.0, r[1] + 2.0]);
+    assert_eq!(first(&s), 2);
+    s.press();
+    assert_eq!(first(&s), 1);
+    s.release();
+    assert_eq!(first(&s), 2);
+}
+
+// A check box's word goes beside its box only where the menus say the word is at the left; a tab of the
+// same kind without that has its word centred in its art
+#[test]
+fn a_tabs_word_is_centred_and_a_box_said_left_keeps_its_word_beside_it() {
+    let mut s = shell_with("");
+    let t = "[screens.main_menu]\n[[screens.main_menu.widgets]]\nkind = \"text_button\"\nid = 1020\nx = 40\ny = 40\nw = 120\nh = 20\ntype = 1\ntext_key = \"TAB\"\nbitmap = \"tab\"\nframes = 4\n[[screens.main_menu.widgets]]\nkind = \"text_button\"\nid = 1021\nx = 40\ny = 100\nw = 120\nh = 20\ntype = 1\ntext_key = \"BOX\"\ntext_offset = [0, 1]\nbitmap = \"box\"\nframes = 4\n";
+    let more = Menus::parse(t).unwrap().screens.remove("main_menu").unwrap().widgets;
+    s.menus.screens.get_mut("main_menu").unwrap().widgets.extend(more);
+    s.assets.sizes.borrow_mut().insert("tab".into(), Some((120, 80)));
+    s.assets.sizes.borrow_mut().insert("box".into(), Some((13, 52)));
+    let at = |s: &Shell, word: &str| s.draw().iter().find_map(|d| match d { Draw::Text { text, x, y, .. } if text == word => Some((*x, *y)), _ => None }).unwrap();
+    // Without fonts a letter is 8 wide and 12 high
+    assert_eq!(at(&s, "TAB"), (88.0, 44.0));
+    assert_eq!(at(&s, "BOX"), (65.0, 101.0));
+}
+
+fn bitmaps(s: &Shell, art: &str) -> Vec<(u32, f32, f32)> {
+    s.draw().iter().filter_map(|d| match d { Draw::Bitmap { name, frame, x, y, .. } if name == art => Some((*frame, *x, *y)), _ => None }).collect()
+}
+
+// EXECUTE is what the menus list: each of its pictures drawn once, where the menus put it, and the
+// counters and details are its widgets' own words
+#[test]
+fn execute_draws_the_menus_widgets_once() {
+    let (s, root) = execute_shell();
+    for (art, at) in [("pmw_exe_misheader", [25.0, 42.0]), ("pmw_exe_misbase", [25.0, 386.0]), ("opt_radio_btn", [30.0, 367.0]), ("pmw_team_blue_gocodes_btn", [216.0, 46.0]), ("pmw_team_blue_waypoints_btn", [314.0, 46.0])] {
+        assert_eq!(bitmaps(&s, art), [(0, at[0], at[1])], "{art}");
+    }
+    assert!(bitmaps(&s, "dial1_checkbox").is_empty());
+    let texts = drawn_texts(&s);
+    for once in ["PMEW_WATCH_MODE", "PMEW_MISSION_DETAILS", "PMEW_OBJECTIVES"] {
+        assert_eq!(texts.iter().filter(|t| *t == once).count(), 1, "{once}: {texts:?}");
+    }
+    // BLUE's one go code and two waypoints, in its two counters
+    let counts: Vec<String> = s.draw().into_iter().filter_map(|d| match d { Draw::Text { text, x, y, .. } if x >= 216.0 && x < 370.0 && y < 60.0 && text.len() == 1 => Some(text), _ => None }).collect();
+    assert_eq!(counts, ["1", "2"]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// A click on the WATCH box, its picture or its words, ticks it; a click on either counter of a team
+// leads that team; the arrows reach each of them and confirm does the same
+#[test]
+fn execute_watch_box_and_counters_work_by_pointer_and_pad() {
+    let (mut s, root) = execute_shell();
+    for at in [[36.0, 373.0], [100.0, 373.0]] {
+        let was = s.exec_watch;
+        click(&mut s, at);
+        assert_eq!(s.exec_watch, !was, "{at:?}");
+    }
+    assert_eq!(bitmaps(&s, "opt_radio_btn")[0].0, 0);
+    let lead = |s: &Shell| plan_pages::player_team(&s.planner.as_ref().unwrap().plan);
+    click(&mut s, [460.0, 52.0]);
+    assert_eq!(lead(&s), Some(1), "RED's go codes");
+    click(&mut s, [340.0, 52.0]);
+    assert_eq!(lead(&s), Some(0), "BLUE's waypoints");
+    // The pad: from BLUE's go codes right to its waypoints, then RED's go codes
+    let focus_id = |s: &Shell| s.focus.map(|i| s.widgets()[i].id);
+    s.focus = s.widgets().iter().position(|w| w.id == 12);
+    s.nav(Dir::Right);
+    assert_eq!(focus_id(&s), Some(16));
+    s.nav(Dir::Right);
+    assert_eq!(focus_id(&s), Some(13));
+    s.confirm();
+    assert_eq!(lead(&s), Some(1));
+    // Down the left column to WATCH
+    s.focus = s.widgets().iter().position(|w| w.id == 11);
+    s.confirm();
+    assert!(s.exec_watch);
+    assert_eq!(bitmaps(&s, "opt_radio_btn")[0].0, 1, "ticked");
+    let sounds = s.take_effects().iter().filter(|e| matches!(e, Effect::Sound(_))).count();
+    s.confirm();
+    assert_eq!(s.take_effects().iter().filter(|e| matches!(e, Effect::Sound(_))).count(), 1, "one sound a press, after {sounds}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// The player's man's row is the roster row art's lit frame, the others' its plain one, with no grey
+// fill of ours under the names
+#[test]
+fn execute_rows_are_the_roster_rows_with_the_lead_man_lit() {
+    let (s, root) = execute_shell();
+    let blue = bitmaps(&s, "pmw_roster_b");
+    assert_eq!(blue, [(1, 216.0, 68.0), (0, 216.0, 104.0)]);
+    assert_eq!(bitmaps(&s, "pmw_roster_r"), [(0, 433.0, 68.0)]);
+    let d = s.draw();
+    assert!(!d.iter().any(|d| matches!(d, Draw::Fill { colour, .. } if *colour == [230, 230, 230] || *colour == [170, 170, 170])));
+    assert!(d.iter().any(|d| matches!(d, Draw::Text { x, y, .. } if *x == 262.0 && *y == 68.0)), "a name 46 in");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// Objectives longer than their box are cut at it, with a scroll bar; the wheel and the pad's right
+// stick move them
+#[test]
+fn execute_objectives_scroll_in_their_box() {
+    let (mut s, root) = execute_shell();
+    s.menus.screens.insert("planning_execute".to_string(), Menus::parse(&execute_menu(12)).unwrap().screens.remove("planning_execute").unwrap());
+    s.goto("planning_execute");
+    let head = |s: &Shell| drawn_texts(s).iter().any(|t| t == "PMEW_OBJECTIVES");
+    assert!(head(&s));
+    assert!(!bitmaps(&s, "up").is_empty(), "a bar");
+    s.pointer_moved([60.0, 300.0]);
+    s.wheel(-1.0);
+    assert!(!head(&s), "the wheel");
+    s.wheel(1.0);
+    assert!(head(&s));
+    s.pointer_moved([300.0, 10.0]);
+    s.stick_scroll(crate::shell::brief_pages::STICK_ROW);
+    assert!(!head(&s), "the stick");
+    s.stick_scroll(-crate::shell::brief_pages::STICK_ROW);
+    assert!(head(&s));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// The help line's strip is behind the line on KIT and on EXECUTE, as on the other planning pages
+#[test]
+fn the_help_line_has_its_strip_on_kit_and_execute() {
+    let strip = |s: &Shell| {
+        let d = s.draw();
+        let fill = |r: [f32; 4]| d.iter().position(|d| matches!(d, Draw::Fill { rect, .. } if *rect == r));
+        let text = d.iter().position(|d| matches!(d, Draw::Text { x, y, .. } if *x == 29.0 && (400.0..415.0).contains(y)));
+        matches!((fill([25.0, 400.0, 590.0, 15.0]), fill([26.0, 401.0, 588.0, 13.0]), text), (Some(a), Some(b), Some(c)) if a < b && b < c)
+    };
+    let (mut s, root) = execute_shell();
+    s.focus = None;
+    assert!(!strip(&s), "nothing pointed at");
+    s.focus = s.widgets().iter().position(|w| w.id == 12);
+    assert!(strip(&s), "EXECUTE");
+    let _ = std::fs::remove_dir_all(root);
+    let mut s = kit_shell();
+    s.kit_focus = Some(kit_page::Target::Assign(kit_page::Part::Primary));
+    assert!(strip(&s), "KIT");
+}
+
+/// The two windows as the menus list them: places from the window's corner
+fn add_windows(s: &mut Shell) {
+    let mut t = String::from("[screens.plan_window]\nwindow = true\n");
+    add_widget(&mut t, "plan_window", "kind = \"label\"\nid = -1\nx = 17\ny = 4\nw = 287\nh = 19\nfont = \"IMPACT14_A\"\nstyle_d8 = 4\ncolour = \"TITLE\"");
+    for (id, x) in [(0, 16), (1, 92), (2, 168), (3, 244)] {
+        add_widget(&mut t, "plan_window", &format!("kind = \"text_button\"\nid = {id}\nx = {x}\ny = 273\nbitmap = \"dial1_btn\"\nframes = 4\nfont = \"BUTTON\"\ncolour_normal = \"NORMAL\"\ncolour_highlighted = \"HIGH\"\ncolour_pressed = \"DOWN\""));
+    }
+    add_widget(&mut t, "plan_window", "kind = \"list\"\nid = 4\nx = 8\ny = 63\nw = 306\nh = 180\nfont = \"ROWS\"\nlist_text_inset = [10, 0]\nlist_area = [288, 180]\nlist_scrollbar_rect = [291, 7, 15, 165]");
+    for (id, y) in [(5, 35), (6, 253)] {
+        add_widget(&mut t, "plan_window", &format!("kind = \"edit_box\"\nid = {id}\nx = 17\ny = {y}\nw = 287\nh = 17\nfont = \"EDIT\"\ncolours = [\"EDIT_TEXT\", \"EDIT_TEXT\"]"));
+    }
+    t += "[screens.kit_window]\nwindow = true\n";
+    add_widget(&mut t, "kit_window", "kind = \"label\"\nid = -1\nx = 14\ny = 3\nw = 213\nh = 19\nfont = \"IMPACT14\"\nstyle_d8 = 4\ncolour = \"KIT_TITLE\"");
+    for id in 0..11 {
+        let (x, y, art) = if id == 10 { (90, 139, "dial1_btn") } else { ([18, 61, 104, 147, 190][id % 5], [37, 73][id / 5], "pmw_userkit_btn") };
+        add_widget(&mut t, "kit_window", &format!("kind = \"text_button\"\nid = {id}\nx = {x}\ny = {y}\nbitmap = \"{art}\"\nframes = 4\nfont = \"IMPACT14\"\ncolour_normal = \"KIT_NORMAL\"\ncolour_highlighted = \"KIT_HIGH\"\ncolour_pressed = \"KIT_DOWN\""));
+    }
+    s.menus.screens.extend(Menus::parse(&t).unwrap().screens);
+    for (n, k) in ["TITLE", "NORMAL", "HIGH", "DOWN", "EDIT_TEXT", "KIT_TITLE", "KIT_NORMAL", "KIT_HIGH", "KIT_DOWN"].iter().enumerate() {
+        s.tables.colours.insert((*k).into(), [n as u8 + 1, 0, 0]);
+    }
+}
+
+fn text_drawn<'a>(d: &'a [Draw], word: &str) -> (&'a str, f32, f32, u8) {
+    d.iter().find_map(|d| match d { Draw::Text { font, text, x, y, colour, .. } if text == word => Some((font.as_str(), *x, *y, colour[0])), _ => None }).unwrap_or_else(|| panic!("{word}"))
+}
+
+// LOAD/SAVE takes every place, font and colour from the menus' plan_window
+#[test]
+fn the_plan_window_is_laid_out_by_the_menus() {
+    let (mut s, root) = execute_shell();
+    add_windows(&mut s);
+    open_empty(&mut s);
+    let [ox, oy] = plan_pages::PlanWindow::origin();
+    let xs: Vec<f32> = bitmaps(&s, "dial1_btn").iter().map(|b| b.1 - ox).collect();
+    assert_eq!(xs, [16.0, 92.0, 168.0, 244.0]);
+    let at = |art: &str| bitmaps(&s, art).iter().map(|b| (b.1 - ox, b.2 - oy)).collect::<Vec<_>>();
+    assert_eq!(at("ls_plan_list_bg"), [(8.0, 63.0)]);
+    assert_eq!(at("ls_plan_edit_bg"), [(17.0, 35.0), (17.0, 253.0)]);
+    assert_eq!(at("ls_plan_up_arrow"), [(299.0, 70.0)]);
+    assert_eq!(at("ls_plan_dn_arrow"), [(299.0, 221.0)]);
+    let d = s.draw();
+    // Without fonts a letter is 8 wide and 12 high: centred in (17,4) 287 x 19
+    let title = text_drawn(&d, "LSD_TITLE_PLAN");
+    assert_eq!((title.0, title.1 - ox, title.2 - oy, title.3), ("IMPACT14_A", 105.0, 8.0, 1));
+    let close = text_drawn(&d, "LSD_CLOSE");
+    assert_eq!((close.0, close.3), ("BUTTON", 2));
+    // The pointer finds a button where it is drawn
+    s.pointer_moved([ox + 244.0 + 1.0, oy + 274.0]);
+    assert_eq!(text_drawn(&s.draw(), "LSD_CLOSE").3, 3);
+    s.press();
+    assert_eq!(text_drawn(&s.draw(), "LSD_CLOSE").3, 4);
+    s.release();
+    assert!(s.plan_win.is_none(), "CLOSE");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// The lit row's strip lies on the list's own left edge, over the row's drawn frame; only the words are moved in
+#[test]
+fn the_plan_windows_lit_strip_lies_on_the_lists_edge() {
+    let (mut s, root) = execute_shell();
+    add_windows(&mut s);
+    s.open_plan_window();
+    let dir = root.join("lit.pln");
+    let w = s.plan_win.as_mut().unwrap();
+    w.files = vec![crate::shell::plan_pages::PlanFile { name: "lit".into(), path: dir, ours: true }];
+    w.selected = Some(0);
+    let [ox, oy] = plan_pages::PlanWindow::origin();
+    let strip: Vec<_> = bitmaps(&s, "ls_plan_list_hilite").iter().map(|b| (b.1 - ox, b.2 - oy)).collect();
+    assert_eq!(strip, [(8.0, 63.0)]);
+    assert_eq!(text_drawn(&s.draw(), "lit").1 - ox, 18.0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// The user kits' window the same, from kit_window
+#[test]
+fn the_kit_window_is_laid_out_by_the_menus() {
+    let (mut s, root) = kit_shell_with_three();
+    add_windows(&mut s);
+    press_id(&mut s, 4);
+    let [ox, oy] = kit_page::UserKitWindow::origin();
+    let slots: Vec<(f32, f32)> = bitmaps(&s, "pmw_userkit_btn").iter().map(|b| (b.1 - ox, b.2 - oy)).collect();
+    assert_eq!((slots[0], slots[4], slots[5]), ((18.0, 37.0), (190.0, 37.0), (18.0, 73.0)));
+    assert_eq!(bitmaps(&s, "dial1_btn").iter().map(|b| (b.1 - ox, b.2 - oy)).collect::<Vec<_>>(), [(90.0, 139.0)]);
+    let d = s.draw();
+    let title = text_drawn(&d, "UKW_TITLE");
+    assert_eq!((title.0, title.2 - oy, title.3), ("IMPACT14", 7.0, 6));
+    let cancel = text_drawn(&d, "UKW_CANCEL");
+    assert_eq!((cancel.0, cancel.3), ("IMPACT14", 7));
+    s.pointer_moved([ox + 91.0, oy + 140.0]);
+    assert_eq!(text_drawn(&s.draw(), "UKW_CANCEL").3, 8);
+    s.release();
+    assert!(s.kit_window.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// `@kits` on the kit page's state opens the user kits' window, for a headless picture of it
+#[test]
+fn a_kits_word_opens_the_user_kit_window() {
+    let mut s = kit_shell();
+    s.restore("planning_kit:cl01_hrc:hard:@kits");
+    assert!(s.kit_window.is_some(), "{}", s.screen);
+}
+
+// EXECUTE fills MISSION DETAILS and the objectives' text box, under its pictures; the logo's box and WATCH MODE's
+// are outlines alone
+#[test]
+fn execute_fills_the_details_and_the_objectives_alone() {
+    let (s, root) = execute_shell();
+    let d = s.draw();
+    let fill = |r: [f32; 4]| d.iter().position(|d| matches!(d, Draw::Fill { rect, .. } if *rect == r));
+    assert!(fill([25.0, 65.0, 154.0, 61.0]).is_some(), "the details box");
+    assert!(fill([25.0, 268.0, 154.0, 93.0]).is_some(), "the objectives' box");
+    assert_eq!(fill([25.0, 128.0, 154.0, 138.0]), None);
+    assert_eq!(fill([25.0, 363.0, 154.0, 22.0]), None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ESC and the pad's B on a planning page open the SELECTION window and leave nothing; F1 opens the help
+#[test]
+fn escape_on_a_planning_page_opens_the_selection_window_and_f1_the_help() {
+    let (mut s, _) = planning_shell();
+    add_help_window(&mut s);
+    for page in PLANNING_PAGES {
+        s.goto(page);
+        s.back();
+        assert_eq!(s.screen, page);
+        assert!(s.choice.is_some(), "{page}: the SELECTION window");
+        s.back();
+        assert!(s.choice.is_none() && s.screen == page, "{page}: ESC closes it again");
+        s.f1_help();
+        assert!(s.prompt.is_some(), "{page}: the help window");
+        s.back();
+        assert!(s.prompt.is_none() && s.screen == page);
+    }
+    assert!(s.planner.is_some(), "the plan is still there");
+}
+
+// BRIEFING's back arrow (and the pad's left bumper there) asks before the mission is cancelled: NO stays,
+// YES leaves to the screen the planning was entered from
+#[test]
+fn the_briefing_back_arrow_asks_before_leaving() {
+    let (mut s, _) = planning_shell();
+    s.goto("planning_briefing");
+    press_id(&mut s, 0);
+    assert!(s.prompt.is_some() && s.screen == "planning_briefing");
+    s.back();
+    assert!(s.prompt.is_none() && s.screen == "planning_briefing");
+    s.tab(-1);
+    assert!(s.prompt.is_some());
+    s.take_effects();
+    s.enter();
+    assert_eq!(s.screen, "custom_mission");
+    assert!(s.take_effects().contains(&Effect::Music { track: 2, looped: true }), "the menu's track starts again");
+    assert!(s.planner.is_none());
+}
+
+// Every START is a new planning session: what was planned is gone once the pages are left
+#[test]
+fn leaving_the_planning_pages_ends_the_session() {
+    let (mut s, _) = planning_shell();
+    s.goto("planning_roster");
+    s.goto("custom_mission");
+    assert!(s.planner.is_none(), "the next START loads anew and asks about HQ's plan again");
+}
+
+// The ROSTER page's limit is the picked mission file's count in MaxOperatives: a .def pick takes the .def's line, not
+// the .mis of the same name. A team size above the original's four overrides it
+#[test]
+fn the_roster_takes_the_picked_mission_files_count_of_operatives() {
+    let (mut s, _) = planning_shell();
+    let data = std::env::temp_dir().join(format!("rr-maxops-{}", std::process::id()));
+    std::fs::create_dir_all(data.join("data/mission")).unwrap();
+    std::fs::write(data.join("data/mission/MaxOperatives.txt"), "\"rrx.mis\" 5\n\"rrx.def\" 2\n").unwrap();
+    s.assets.dp = DataPath::plain(&data);
+    let defend = crate::exe_tables::for_root(&s.assets.dp.root).mission_types().iter().position(|t| t.ext == "def").unwrap();
+    s.content.levels = vec![Vec::new(); defend + 1];
+    s.content.levels[defend] = vec![content::Entry { mission: "rrx".into(), name: "rrx".into(), picture: None }];
+    (s.cm_type, s.cm_level) = (defend, 0);
+    s.planner.as_mut().unwrap().mission = "rrx".into();
+    s.start_custom();
+    assert_eq!((s.screen.as_str(), s.roster_limit), ("planning_briefing", 2));
+    assert_eq!((s.plan_room(), s.roster_add_room()), (2, 2));
+    // A plan loaded or handed over with more men keeps them all
+    s.planner.as_mut().unwrap().plan.members = vec![Default::default(); 3];
+    assert_eq!((s.plan_room(), s.roster_add_room()), (3, 2));
+    let _ = std::fs::remove_dir_all(data);
+}
+
+// An Open Training course, taken from the game's own list, opens planning on its own files with the eight operatives,
+// whatever MaxOperatives says of the file; BRIEFING's way back leads to TRAINING, and RETRY PLAN's state plans it again
+#[test]
+fn an_open_training_course_goes_to_planning() {
+    if !std::path::Path::new("data/mission/mission.lst").exists() {
+        eprintln!("skipping: the game's data is not here");
+        return;
+    }
+    let Ok(mut s) = Shell::open(std::path::Path::new(".")) else { return };
+    let (group, course) = s.content.training.iter().enumerate().find_map(|(g, t)| t.planned.iter().position(|p| *p).map(|c| (g, c))).expect("a course listed as a mission");
+    let mission = s.content.training[group].courses[course].mission.clone();
+    let data = std::env::temp_dir().join(format!("rr-maxops-training-{}", std::process::id()));
+    std::fs::create_dir_all(data.join("data/mission")).unwrap();
+    std::fs::write(data.join("data/mission/MaxOperatives.txt"), format!("\"{mission}.mis\" 1\n")).unwrap();
+    let own = std::mem::replace(&mut s.assets.dp, DataPath::plain(&data));
+    s.restore(&format!("training:{group}:{course}"));
+    s.assets.dp = own.clone();
+    s.restore(&format!("training:{group}:{course}"));
+    s.assets.dp = DataPath::plain(&data);
+    press_id(&mut s, 0);
+    assert_eq!(s.screen, "planning_briefing");
+    assert_eq!(s.planner.as_ref().map(|p| p.mission.as_str()), Some(mission.as_str()));
+    assert_eq!(s.roster_limit, 8);
+    assert_eq!(s.return_state(), format!("training:{group}:{course}"));
+    s.assets.dp = own;
+    // A course's name is shown whole on its pages: the list's own words
+    let name = s.content.training[group].courses[course].name.to_uppercase();
+    assert_eq!(s.exec_details().0.first(), Some(&name));
+    s.goto("training");
+    s.restore(&format!("training:{group}:{course}:plan"));
+    assert_eq!((s.screen.as_str(), s.training_play), ("planning_briefing", true));
+    let _ = std::fs::remove_dir_all(data);
+}
+
+// RETRY PLAN after a custom mission plans it again with the custom screen's picks, the terrorists' count with them
+#[test]
+fn a_custom_missions_retry_plan_keeps_its_picks() {
+    if !std::path::Path::new("data/mission/mission.lst").exists() {
+        eprintln!("skipping: the game's data is not here");
+        return;
+    }
+    let Ok(mut s) = Shell::open(std::path::Path::new(".")) else { return };
+    let hunt = crate::exe_tables::for_root(&s.assets.dp.root).mission_types().iter().position(|t| t.ext == "tht").unwrap();
+    s.restore(&format!("custom_mission:{hunt}:1:2:11:plan"));
+    assert_eq!(s.screen, "planning_briefing");
+    assert_eq!(s.return_state(), format!("custom_mission:{hunt}:1:2:11"));
+}
+
+/// The music asked for: a CD track and whether it loops, or None for a stop
+fn music_asked(s: &mut Shell) -> Vec<Option<(u32, bool)>> {
+    s.take_effects().iter().filter_map(|e| match e { Effect::Music { track, looped } => Some(Some((*track, *looped))), Effect::MusicStop => Some(None), _ => None }).collect()
+}
+
+// Entering planning loops one of tracks 9 to 14, which showing BRIEFING stops, each time; BRIEFING's forward plays
+// track 7 once, the next time 8, and so in turn; a new planning starts at 7 again
+#[test]
+fn planning_has_its_own_music() {
+    let (mut s, _) = planning_shell();
+    s.take_effects();
+    for planning in 0..2 {
+        s.goto("planning_briefing");
+        let first = music_asked(&mut s);
+        assert!(matches!(first[..], [Some((9..=14, true)), None]), "{planning}: {first:?}");
+        for want in [7, 8, 7] {
+            press_id(&mut s, 1);
+            assert_eq!(s.screen, "planning_intel");
+            assert_eq!(music_asked(&mut s), [Some((want, false))], "{planning}");
+            press_id(&mut s, 0);
+            assert_eq!(music_asked(&mut s), [None], "{planning}");
+        }
+        s.goto("custom_mission");
+        s.take_effects();
+    }
+}
+
+// ACTION MUSIC turned on plays 7 or 8 once: never the one stopped last, and after a track below them 8, after one
+// above 7. MENU MUSIC turned on starts nothing, turned off stops the track
+#[test]
+fn turning_the_music_options_on_and_off() {
+    // (the window has ACTION MUSIC's box already)
+    let mut s = shell_with("[[screens.options.widgets]]\nkind = \"button\"\nid = 24\nx = 181\ny = 246\nw = 13\nh = 13\ntype = 1\npage = \"sound\"\n\n");
+    for name in ["music", "menu_music"] {
+        s.cvars.insert(name.to_string(), Cvar::Bool(true));
+    }
+    s.open_options();
+    s.show_page("sound");
+    s.take_effects();
+    // off and on again, with `before` the track stopped last
+    let turned_on = |s: &mut Shell, before: Option<u32>| {
+        press_id(s, 23);
+        assert_eq!(music_asked(s), [], "ACTION MUSIC off stops nothing");
+        (s.cd_playing, s.cd_last) = (None, before);
+        press_id(s, 23);
+        let asked = music_asked(s);
+        let [Some((track, false))] = asked[..] else { panic!("{asked:?}") };
+        track
+    };
+    for (before, want) in [(2, 8), (7, 8), (8, 7), (11, 7)] {
+        assert_eq!(turned_on(&mut s, Some(before)), want, "after {before}");
+    }
+    let by_chance: std::collections::BTreeSet<u32> = (0..40).map(|_| turned_on(&mut s, None)).collect();
+    assert_eq!(by_chance.into_iter().collect::<Vec<_>>(), [7, 8]);
+    press_id(&mut s, 24);
+    assert_eq!(music_asked(&mut s), [None], "MENU MUSIC off");
+    press_id(&mut s, 24);
+    assert_eq!(music_asked(&mut s), [], "MENU MUSIC on starts nothing");
+}
+
+// A track the music options keep silent was never played: ACTION MUSIC's first track after it is by chance
+#[test]
+fn a_track_the_options_keep_silent_does_not_count_as_played() {
+    let mut s = shell_with("");
+    for off in ["music", "menu_music"] {
+        let by_chance: std::collections::BTreeSet<u32> = (0..40).map(|_| {
+            for name in ["music", "menu_music"] {
+                s.cvars.insert(name.to_string(), Cvar::Bool(name != off));
+            }
+            // the menu's track asked for while silent, and stopped as BRIEFING stops it
+            s.cd_last = None;
+            s.play_menu_music();
+            s.cd_stop();
+            s.cvars.insert(off.to_string(), Cvar::Bool(true));
+            s.cd_game_track();
+            s.cd_playing.unwrap()
+        }).collect();
+        assert_eq!(by_chance.into_iter().collect::<Vec<_>>(), [7, 8], "{off} off");
+    }
+}
+
+// While a page's forward is blocked, its title, its light and its arrow are red; all three turn green as the
+// test passes
+#[test]
+fn a_page_that_is_not_ready_is_red() {
+    let mut s = team_shell();
+    let title = Widget { bitmap: Some("pmw_titleTBB".into()), frames: 2, colour: Some("RSC_PMC_TEXT_PLAN_TITLE_1".into()), ..widget_id(&s, 1) };
+    let title = Widget { kind: Kind::Label, ..title };
+    let lamps: Vec<Widget> = (0..7).map(|_| Widget { bitmap: Some("pmw_screenlight".into()), ..widget_id(&s, 1) }).collect();
+    let red = |s: &Shell| {
+        let t = s.plan_label_fix(&title).map(|w| (w.frame, w.colour.unwrap()));
+        (t, s.page_lamp_frame(&lamps, 4))
+    };
+    assert_eq!(red(&s), (Some((1, "RSC_PMC_TEXT_PLAN_TITLE_2".to_string())), Some(3)));
+    s.team_left = Some(2);
+    press_id(&mut s, 11);
+    assert_eq!(red(&s), (None, Some(1)));
+    let arrow = Widget { bitmap: Some("pmw_plan_rightarrow_g".into()), ..widget_id(&s, 1) };
+    s.goto("planning_plan");
+    assert_eq!(s.screen, "planning_plan");
+    assert_eq!(s.plan_arrow_art(&arrow).as_deref(), Some("pmw_plan_rightarrow_r"), "no point for BLUE yet");
+    assert_eq!(s.page_lamp_frame(&lamps, 5), Some(3));
+}
+
+// Every question and message on a planning page dims it
+#[test]
+fn a_message_on_a_planning_page_dims_it() {
+    let mut s = roster_shell();
+    let hazed = |s: &Shell| s.draw().iter().any(|d| matches!(d, Draw::Bitmap { name, .. } if name == "haze"));
+    assert!(!hazed(&s));
+    s.planner.as_mut().unwrap().plan.members.clear();
+    press_id(&mut s, 1);
+    assert!(s.prompt.is_some() && hazed(&s));
+}
+
+// The TEAM page's rows draw their own picture by state: on a team frame 3 and the portrait's 1, picked 1 and 2,
+// else 0 and 0; a team box's rows the team's picture, the picked one lit, and nothing outlined round either
+#[test]
+fn the_team_pages_rows_draw_by_their_state() {
+    let mut s = team_shell();
+    s.team_left = Some(2);
+    s.team_box = Some(1);
+    s.focus = None;
+    s.plan_focus = None;
+    let rows = |s: &Shell, art: &str| -> Vec<u32> {
+        let mut out = Vec::new();
+        s.draw_team_over(&mut out);
+        out.iter().filter_map(|d| match d { Draw::Bitmap { name, frame, .. } if name == art => Some(*frame), _ => None }).collect()
+    };
+    assert_eq!(rows(&s, "kit_roster_select2"), [3, 3, 1]);
+    assert_eq!(rows(&s, "pmw_roster_b"), [0, 1]);
+    let mut out = Vec::new();
+    s.draw_team_over(&mut out);
+    assert!(!out.iter().any(|d| matches!(d, Draw::Outline { .. })));
+    // Nothing picked in the left list: the unassigned man's row is plain
+    s.team_left = None;
+    assert_eq!(rows(&s, "kit_roster_select2"), [3, 3, 0]);
+}
+
+// A team's box is its list picture: its head and rows cut to the men it holds, then its own foot strip
+#[test]
+fn a_team_box_is_its_list_picture_head_and_foot() {
+    let s = team_shell();
+    let mut out = Vec::new();
+    s.draw_team_under(&mut out);
+    let blue: Vec<([f32; 4], f32)> = out.iter().filter_map(|d| match d { Draw::Bitmap { name, src: Some(src), y, .. } if name == "pmw_team_list_b" => Some((*src, *y)), _ => None }).collect();
+    let top = roster_page::box_origin(0)[1];
+    assert_eq!(blue, [([0.0, 0.0, 154.0, 97.0], top), ([0.0, 169.0, 154.0, 4.0], top + 97.0)]);
+    assert!(!out.iter().any(|d| matches!(d, Draw::Bitmap { name, .. } if name.ends_with("_header") || name.ends_with("_base"))));
+}
+
+// The fonts: ROSTER's tabs in the bold face, its ADD and REMOVE not; EXECUTE's counts small, its WATCH MODE bold
+#[test]
+fn the_pages_fonts_are_the_originals() {
+    let mut s = roster_shell();
+    let font = |s: &Shell, id: i64| s.plan_font(&Widget { id, ..widget_id(s, 1) });
+    for id in [13, 14, 15] {
+        assert_eq!(font(&s, id), "IMPACT14_A");
+    }
+    assert_eq!((font(&s, 11), font(&s, 12)), ("OCRB12", "OCRB12"));
+    s.screen = "planning_execute".to_string();
+    assert_eq!(font(&s, plan_pages::WATCH_ID), "IMPACT14_A");
+    assert_eq!(font(&s, plan_pages::CODES_ID), "IMPACT12");
+    assert_eq!(font(&s, plan_pages::CODES_ID + 4), "IMPACT12");
+}
+
+// ADD is lit as the ROSTER page opens, whoever is picked; a click on a man already added dims it
+#[test]
+fn add_is_lit_until_a_click_on_a_man_already_added() {
+    let mut s = roster_shell();
+    s.roster_sel = 4;
+    s.roster_add();
+    s.roster_sel = 4;
+    s.goto("planning_roster");
+    s.roster_sel = 4;
+    let add = widget_id(&s, 11);
+    assert!(!s.plan_disabled(&add));
+    let row = s.roster_list_texts().iter().position(|t| t.ends_with('*')).expect("a man on the roster");
+    s.roster_list_pick_at(row);
+    assert!(s.plan_disabled(&add));
+}
+
+// The boxes that are black on the original have no grid in them
+#[test]
+fn the_black_boxes_cover_the_pages_grid() {
+    let mut s = planning_shell().0;
+    s.goto("planning_briefing");
+    let fills = |s: &Shell| -> Vec<[f32; 4]> {
+        let mut out = Vec::new();
+        s.draw_box_fills(&mut out);
+        out.iter().filter_map(|d| match d { Draw::Fill { rect, .. } => Some(*rect), _ => None }).collect()
+    };
+    let text = [[185.0, 42.0, 219.0, 70.0], [414.0, 42.0, 200.0, 70.0], [185.0, 297.0, 429.0, 92.0]];
+    assert_eq!(fills(&s), text);
+    s.goto("planning_intel");
+    assert_eq!(fills(&s), text);
+    s.goto("planning_roster");
+    let value = Widget { kind: Kind::Label, x: 436, y: 43, w: 180, h: 24, ..s.widgets()[0].clone() };
+    s.menus.screens.get_mut("planning_roster").unwrap().widgets.push(value);
+    s.goto("planning_roster");
+    assert_eq!(fills(&s), [[436.0, 43.0, 180.0, 24.0]], "the particulars' labels and values");
+    s.goto("planning_team");
+    assert_eq!(fills(&s), [] as [[f32; 4]; 0]);
+}
+
+// The frames round the portrait, the health line and the flag are the shown man's health colour; names in the
+// list stand in from their headings
+#[test]
+fn the_rosters_frames_take_the_health_colour_and_names_stand_in() {
+    let mut s = roster_shell();
+    s.roster_sel = 4;
+    let frame = |s: &Shell, y: i32| s.roster_frame_colour(&Widget { kind: Kind::Frame, x: 184, y, w: 147, ..widget_id(s, 1) });
+    for y in [42, 268, 304] {
+        assert_eq!(frame(&s, y), Some("RSC_PMR_HEALTH_HEALTHY"));
+    }
+    assert_eq!(frame(&s, 219), None);
+    let rows = s.roster_list_texts();
+    let at = |named: bool| rows.iter().enumerate().find(|(_, t)| t.contains(',') == named).map(|(n, _)| s.roster_row_indent(n));
+    assert_eq!((at(true), at(false)), (Some(7.0), Some(0.0)));
+}
+
+// No page key moves the pages under a window or a question; INTEL's question about HQ's plan goes by an answer alone
+#[test]
+fn no_page_key_works_through_a_window_or_a_question() {
+    let mut s = roster_shell();
+    s.planner.as_mut().unwrap().plan.members.clear();
+    press_id(&mut s, 1);
+    assert!(s.prompt.is_some());
+    s.tab(1);
+    s.tab(-1);
+    assert!(s.prompt.is_some() && s.screen == "planning_roster", "{}", s.screen);
+    s.back();
+    assert!(s.prompt.is_none());
+    s.open_options();
+    s.tab(1);
+    s.tab(-1);
+    assert!(s.options.is_some() && s.screen == "planning_roster", "{}", s.screen);
+    s.close_options();
+    s.message = Some("note".into());
+    s.tab(-1);
+    assert_eq!(s.screen, "planning_roster");
+}
+
+// The launcher's planning stays on its page, and says so in a window, when the plan cannot be given back
+#[test]
+fn a_hand_over_that_cannot_be_saved_is_said_and_stays() {
+    let mut s = team_shell();
+    s.launcher_plan = Some(LauncherPlan { mission: "cl01".into(), difficulty: Default::default(), terrorists: None, watch: false, file: "/nonexistent-rr/x/squad.pln".into() });
+    s.take_effects();
+    s.goto("custom_mission");
+    assert_eq!(s.screen, "planning_team");
+    assert!(s.prompt.is_some() || s.message.is_some());
+    assert!(!s.take_effects().contains(&Effect::Quit));
+    // Told once, he is not shut in: leaving again leaves, without the changes
+    s.prompt = None;
+    s.message = None;
+    s.goto("custom_mission");
+    assert!(s.take_effects().contains(&Effect::Quit));
+}
+
+// EXECUTE's three dead tools are the page's own: a window's button of the same number is not dimmed
+#[test]
+fn executes_dark_tools_leave_the_windows_buttons_alone() {
+    let (s, root) = execute_shell();
+    let button = |art: &str| Widget { kind: Kind::Button, id: 2, bitmap: Some(art.into()), ..widget_id(&s, 5) };
+    assert!(s.plan_disabled(&button("pmw_default_btn")));
+    assert!(!s.plan_disabled(&button("opt_radio_btn")));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// The frames round the portrait, the health line and the flag are drawn over the pictures, whole
+#[test]
+fn the_rosters_frames_are_over_the_pictures() {
+    let mut s = roster_shell();
+    let mut t = String::from("[screens.planning_roster]\noverlay = true\n");
+    for (y, h) in [(42, 217), (268, 27), (304, 90)] {
+        add_widget(&mut t, "planning_roster", &format!("kind = \"frame\"\nid = -1\nx = 184\ny = {y}\nw = 147\nh = {h}"));
+    }
+    let frames = Menus::parse(&t).unwrap().screens.remove("planning_roster").unwrap().widgets;
+    s.menus.screens.get_mut("planning_roster").unwrap().widgets.extend(frames);
+    s.goto("planning_roster");
+    s.roster_sel = 4;
+    let mut out = Vec::new();
+    s.draw_roster_over(&mut out);
+    let rects: Vec<[f32; 4]> = out.iter().filter_map(|d| match d { Draw::Outline { rect, .. } if rect[0] == 184.0 && rect[2] == 147.0 => Some(*rect), _ => None }).collect();
+    assert_eq!(rects, [[184.0, 42.0, 147.0, 217.0], [184.0, 268.0, 147.0, 27.0], [184.0, 304.0, 147.0, 90.0]]);
+}
+
+// par+: elite_balance. A player finds it beside the team AI it goes with, with a line of help; the row it took the place of
+// moved beside the other call for a fallen man
+#[test]
+fn the_terrorists_by_difficulty_have_a_row_beside_the_team_ai() {
+    let row = |tab: &str, cvar: &str| {
+        let (_, _, rows) = EXTRA_TABS.iter().find(|t| t.0 == tab).unwrap();
+        rows.iter().position(|r| r.0 == cvar)
+    };
+    assert_eq!(row("gameplay", "elite_balance"), row("gameplay", "rainbow_ai").map(|i| i + 1));
+    // par+: man_down. One row for a man going down
+    assert_eq!(row("gameplay", "man_down"), None);
+    assert!(row("effects", "man_down").is_some());
+    assert_eq!((row("effects", "sp_feed"), row("effects", "man_down_call")), (None, None));
+}
+
+// TRAINING's two headers are lettered differently: SKILL SETS in the titles' font, COURSES in the lists'
+#[test]
+fn the_courses_header_is_in_the_lists_font() {
+    let mut s = shell();
+    s.goto("training");
+    let fonts: Vec<(String, String)> = s.draw().into_iter().filter_map(|d| match d { Draw::Text { font, text, .. } if text.starts_with("TRAIN_") => Some((text, font)), _ => None }).collect();
+    let font = |key: &str| fonts.iter().find(|(t, _)| t == key).map(|(_, f)| f.as_str());
+    assert_eq!((font("TRAIN_SKILL_SETS"), font("TRAIN_COURSES")), (Some("IMPACT14_A"), Some("OCRB12")), "{fonts:?}");
+}
+
+// A course played from its plan file cannot be planned again, so its results' RETRY is dark; a course with a
+// mission file keeps it
+#[test]
+fn a_plan_courses_results_have_retry_dark() {
+    let mut s = shell();
+    s.content.training[0].planned = vec![false, true];
+    assert!(s.plan_course("m00_fm_shooting_range_1") && s.plan_course("M00_FM_Shooting_Range_1"));
+    assert!(!s.plan_course("m00_fm_shooting_range_2") && !s.plan_course("cl01"));
+    let retry_dark = |s: &Shell| {
+        let flows = &s.menus.screen("results").unwrap().flow;
+        let w = s.widgets().iter().find(|w| flows.get(&w.id).is_some_and(|f| f == "open retry")).expect("the RETRY button").clone();
+        s.results_disabled(&w)
+    };
+    s.open_debrief(debrief(debrief::Outcome::Failure, false));
+    assert!(!retry_dark(&s), "a mission");
+    s.results_plan_course = true;
+    assert!(retry_dark(&s), "after a plan course");
+    s.open_debrief(debrief(debrief::Outcome::Failure, true));
+    assert!(!retry_dark(&s), "STATUS DISPLAY in the game is not the course's end");
+}
+
+#[test]
+fn rogue_spears_training_shows_a_courses_pictures_in_turn() {
+    let root = tempfile::tempdir().unwrap();
+    for (rel, text) in [
+        ("data/text/briefing/c01.brf", "N\nL\nD\nT\n2\n\"p1.bmp\"\n\"p2.bmp\"\n"),
+        ("data/text/briefing/c02.brf", "N\nL\nD\nT\n0\n"),
+        ("data/bitmap/p1.rsb", ""),
+        ("data/bitmap/p2.rsb", ""),
+    ] {
+        let p = root.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let mut s = shell();
+    s.assets = assets::Assets::new(DataPath::plain(root.path()));
+    let course = |m: &str| Entry { mission: m.into(), name: m.into(), picture: None };
+    s.content.training = vec![Group { name: "g".into(), courses: vec![course("c01"), course("c02")], planned: vec![true, true] }];
+    let places = &mut s.menus.screens.get_mut("training").unwrap().places;
+    for (role, at) in [("title", [27, 20]), ("skill_sets", [268, 72]), ("courses", [268, 194]), ("preview", [386, 175])] {
+        places.insert(role.to_string(), at);
+    }
+    s.goto("training");
+    let boxed = |s: &Shell| -> Vec<(String, f32)> { s.draw().into_iter().filter_map(|d| match d { Draw::Bitmap { name, x, y, alpha, .. } if (x, y) == (386.0, 175.0) => Some((name, alpha)), _ => None }).collect() };
+    let shows = |s: &Shell, name: &str| assert_eq!(boxed(s), [(name.to_string(), 1.0)]);
+    s.tick(0.01);
+    shows(&s, "p1");
+    s.tick(4.0);
+    shows(&s, "p1");
+    s.tick(1.1);
+    shows(&s, "p2");
+    s.tick(5.1);
+    shows(&s, "p1");
+    // a course without pictures draws none
+    s.tr_course = 1;
+    s.tick(0.01);
+    assert_eq!(boxed(&s), []);
+    s.tr_course = 0;
+    s.tick(0.01);
+    shows(&s, "p1");
+    // the headers are centred on the file's places
+    let text_at = |s: &Shell, key: &str| s.draw().into_iter().find_map(|d| match d { Draw::Text { text, x, .. } if text == key => Some(x), _ => None }).unwrap();
+    let file = text_at(&s, "TRAIN_COURSES");
+    s.menus.screens.get_mut("training").unwrap().places.clear();
+    assert_eq!(text_at(&s, "TRAIN_COURSES") - file, 13.0);
+}
+
+
+// The mission roster's rows are the original's: the row's picture and the portrait take their frames by the pick, the
+// portrait stands at (7,2), and each line has its own colour name, the picked row's lit
+#[test]
+fn the_kit_roster_paints_the_picked_row_by_the_originals_names() {
+    let (mut s, _root) = kit_shell_with_three();
+    for (name, c) in [("TEXT_1", 1), ("TEXT_2", 2), ("TEXT_3", 3), ("TEXT_1_HIGHLIGHTED", 4), ("TEXT_2_HIGHLIGHTED", 5), ("TEXT_3_HIGHLIGHTED", 6)] {
+        s.tables.colours.insert(format!("RSC_ACTORSW_{name}"), [c; 3]);
+    }
+    for m in &mut s.planner.as_mut().unwrap().plan.members {
+        m.face = "chavezm.bmp".into();
+    }
+    let mut out = Vec::new();
+    s.draw_kit_page(&mut out);
+    let cap = roster_page::MOST_ON_ROSTER;
+    for (n, picked) in [(0, false), (1, true)] {
+        let [x, y, _, _] = kit_page::row_rect_of(n, cap);
+        let frames = |of: &str, at: (f32, f32)| out.iter().filter_map(|d| match d { Draw::Bitmap { name, frame, x, y, .. } if name == of && (*x, *y) == at => Some(*frame), _ => None }).collect::<Vec<_>>();
+        assert_eq!(frames("kit_roster_select2", (x, y)), [u32::from(picked)], "row {n} at {x},{y}: {:?}", out.iter().filter(|d| format!("{d:?}").contains("roster")).collect::<Vec<_>>());
+        assert_eq!(frames("chavezm", (x + 7.0, y + 2.0)), [if picked { 2 } else { 0 }], "row {n}");
+        let lines: Vec<Rgb> = out.iter().filter_map(|d| match d { Draw::Text { x: tx, y: ty, colour, .. } if *tx == x + 46.0 && *ty > y - 12.0 && *ty < y + 34.0 - 4.0 => Some(*colour), _ => None }).collect();
+        assert_eq!(lines, if picked { [[4; 3], [5; 3], [6; 3]] } else { [[1; 3], [2; 3], [3; 3]] }, "row {n}");
+    }
+}
+
+// A naming radio's word: lit only under the pointer, picked or not; a focus moved by the pad leaves it in its own colour
+#[test]
+fn a_naming_radios_word_is_lit_by_the_pointer_alone() {
+    let (mut s, _root, _user) = camp_shell();
+    s.goto("campaign");
+    for (name, c) in [("N", 1), ("P", 2), ("H", 3)] {
+        s.tables.colours.insert(name.into(), [c; 3]);
+    }
+    let radio = |s: &Shell, id: i64| s.draw().into_iter().find_map(|d| match d { Draw::Text { text, colour, .. } if text == format!("B{id}") => Some(colour), _ => None }).unwrap();
+    let at = |s: &Shell, id: i64| s.widgets().iter().position(|w| w.id == id && w.kind.is_button()).unwrap();
+    assert_eq!([radio(&s, 8), radio(&s, 9)], [[1; 3], [2; 3]], "VETERAN picked");
+    for id in [8, 9] {
+        s.focus = Some(at(&s, id));
+        s.steered = true;
+        assert_eq!(radio(&s, id), [if id == 9 { 2 } else { 1 }; 3], "focus {id}");
+        let r = rect_of(&s.widgets()[at(&s, id)], &s.assets, &s.tables);
+        s.pointer_moved([r[0] + 1.0, r[1] + 1.0]);
+        assert_eq!(radio(&s, id), [3; 3], "pointer on {id}");
+        s.pointer_moved([0.0, 0.0]);
+    }
+}
+
+// The pad's and keys' focus on a naming radio outlines its word, as the planning screens outline a focused row; the
+// mouse outlines nothing
+#[test]
+fn a_naming_radios_word_is_outlined_while_the_pad_has_the_focus() {
+    let (mut s, _root, _user) = camp_shell();
+    s.goto("campaign");
+    s.tables.colours.insert("RCS_PMK_LIST_TITLE_TEXT".into(), [9; 3]);
+    let outlines = |s: &Shell| s.draw().into_iter().filter_map(|d| match d { Draw::Outline { rect, colour } if colour == [9; 3] => Some(rect), _ => None }).collect::<Vec<_>>();
+    let at = |s: &Shell, id: i64| s.widgets().iter().position(|w| w.id == id && w.kind.is_button()).unwrap();
+    s.pointer_moved([0.0, 0.0]);
+    s.focus = Some(at(&s, 9));
+    assert_eq!(outlines(&s), Vec::<[f32; 4]>::new(), "the mouse's page");
+    s.steered = true;
+    for id in [8, 9, 10] {
+        s.focus = Some(at(&s, id));
+        let (x, y) = s.draw().into_iter().find_map(|d| match d { Draw::Text { text, x, y, .. } if text == format!("B{id}") => Some((x, y)), _ => None }).unwrap();
+        let w = &s.widgets()[at(&s, id)];
+        let font = w.font.as_deref().unwrap_or("IMPACT14_A");
+        let size = [s.assets.text_width(font, w.char_gap, &format!("B{id}")), s.assets.text_height(font)];
+        assert_eq!(outlines(&s), [[x, y, size[0], size[1]]], "focus {id}");
+    }
+}
+
+// A branch's naming darkens the radios; the next new campaign's has them on again (the original leaves them off)
+#[test]
+fn the_radios_are_on_again_after_a_branchs_naming() {
+    let (mut s, _root, _user) = camp_shell();
+    camp_made(&s, "one", 1, 3);
+    s.goto("campaign");
+    s.camp_pick_row(18, 0);
+    let dark = |s: &Shell, id: i64| s.disabled(s.widgets().iter().find(|w| w.id == id && w.kind.is_button()).unwrap());
+    camp_button(&mut s, 3);
+    assert!(dark(&s, 8) && dark(&s, 9) && dark(&s, 10));
+    camp_button(&mut s, 12);
+    camp_button(&mut s, 1);
+    assert!(!dark(&s, 8) && !dark(&s, 9) && !dark(&s, 10));
+}
+
+// The main menu's track goes on through TRAINING and the campaign page; after CREDITS it starts again
+#[test]
+fn the_main_menus_track_goes_on_and_starts_again_after_the_credits() {
+    let mut s = shell();
+    s.goto("main_menu");
+    assert_eq!(music_asked(&mut s), [Some((2, true))]);
+    for page in ["training", "custom_mission"] {
+        s.goto(page);
+        s.goto("main_menu");
+        assert_eq!(music_asked(&mut s), [], "{page}");
+    }
+    s.goto("credits");
+    s.goto("main_menu");
+    assert_eq!(music_asked(&mut s), [Some((6, true)), Some((2, true))]);
+}
+
+// VIEW RESULTS goes by the row's place in the sorted list, as the original does, not by the mission the row names
+#[test]
+fn view_results_goes_by_the_rows_place() {
+    let (mut s, _root, _user) = rogue_camp_shell();
+    let c = camp_made(&s, "one", 1, 3);
+    s.goto("campaign");
+    s.camp_pick_row(18, 0);
+    assert_eq!(s.camp_rows(18)[0], "Coda", "the third mission's title sorts first");
+    let roots = camp_roots(&s);
+    let results = crate::campaign_save::Results { won: true, aborted: false, elapsed: 1.0, word_8: 0, members: Vec::new(), objectives: Vec::new() };
+    let file = crate::campaign_save::SaveFile { mission: "A01.MIS".into(), campaign_file: format!("{}.cmp", c.stem), roster_second: 0, roster: Vec::new(), results: Some(results.to_bytes()) };
+    crate::campaign_save::write_sav(&roots, &c, "a01.mis", &file).unwrap();
+    camp_button(&mut s, 5);
+    assert_eq!(s.results_view, Some(true), "the first mission's record");
+}
+
+/// `rogue_camp_shell` with the one-shot missions of the first two campaign missions: files and records
+fn one_shot_shell() -> (Shell, tempfile::TempDir, tempfile::TempDir) {
+    let (mut s, root, user) = rogue_camp_shell();
+    let lst = root.path().join("mods/Alpha/mission/mission.lst");
+    let mut text = std::fs::read_to_string(&lst).unwrap() + "4\t// one-shot\n";
+    for (m, ext) in [("a01", "lwf"), ("a01", "tht"), ("a02", "tht")] {
+        text += &format!("\"{m}.{ext}\"\n\"{m}{ext}.brf\"\n\"{m}.int\"\n\"{m}.spl\"\n\"r{ext}.kit\" \"a{ext}.kit\" \"d{ext}.kit\" \"e{ext}.kit\" \"s{ext}.kit\"\n");
+    }
+    std::fs::write(&lst, text).unwrap();
+    for f in ["a01.mis", "a01.lwf", "a01.tht", "a02.mis", "a02.lwf"] {
+        std::fs::write(root.path().join("mods/Alpha/mission").join(f), "BeginTeams\nEndTeams\n").unwrap();
+    }
+    s.tables = tables::Tables::load(&s.assets.dp);
+    (s, root, user)
+}
+
+// LONE WOLF and TERRORIST HUNT start the row's mission file of that type, outside the campaign: one man and eight,
+// the campaign's difficulty, nothing saved
+#[test]
+fn lone_wolf_and_terrorist_hunt_start_the_rows_file_of_their_type() {
+    for (button, name, men) in [(6, "a01.lwf", 1), (7, "a01.tht", 8)] {
+        let (mut s, _root, _user) = one_shot_shell();
+        let c = camp_made(&s, "one", 2, 2);
+        s.goto("campaign");
+        let row = s.camp_rows(18).iter().position(|r| r.contains("Zulu")).unwrap();
+        s.camp_pick_row(18, row);
+        let before = std::fs::read_dir(camp_roots(&s).user.join(&c.record.folder)).unwrap().count();
+        s.take_effects();
+        camp_button(&mut s, button);
+        assert_eq!(starts(&mut s).unwrap(), ["--mission", name, "--difficulty", "hard"]);
+        assert_eq!(s.roster_limit, men);
+        assert_eq!(s.camp_return_state(), format!("campaign:one:Alpha:camp0000:{name}"));
+        assert_eq!(std::fs::read_dir(camp_roots(&s).user.join(&c.record.folder)).unwrap().count(), before);
+    }
+}
+
+// A mission with no file of the type, or no record of it, has that button off
+#[test]
+fn a_mission_without_the_file_or_the_record_has_the_button_off() {
+    let (mut s, _root, _user) = one_shot_shell();
+    camp_made(&s, "one", 1, 3);
+    s.goto("campaign");
+    let off = |s: &mut Shell, title: &str| {
+        let row = s.camp_rows(18).iter().position(|r| r.contains(title)).unwrap();
+        s.camp_pick_row(18, row);
+        [6, 7].map(|id| s.disabled(s.widgets().iter().find(|w| w.id == id && w.kind.is_button()).unwrap()))
+    };
+    assert_eq!(off(&mut s, "Zulu"), [false, false]);
+    // a02: the lone wolf's file has no record, the hunt's record no file
+    assert_eq!(off(&mut s, "Black"), [true, true]);
+    assert_eq!(off(&mut s, "Coda"), [true, true]);
+    s.take_effects();
+    camp_button(&mut s, 6);
+    assert_eq!(starts(&mut s), None);
+}
+
+// A one-shot mission's record names its five kits: the men added to its roster start from them; a practice after it
+// does not
+#[test]
+fn a_one_shot_missions_record_names_its_mens_kits() {
+    let (mut s, _root, _user) = one_shot_shell();
+    camp_made(&s, "one", 1, 2);
+    s.goto("campaign");
+    let row = s.camp_rows(18).iter().position(|r| r.contains("Zulu")).unwrap();
+    s.camp_pick_row(18, row);
+    camp_button(&mut s, 7);
+    assert_eq!(s.record_kits.as_ref().map(|k| k.join(" ")).as_deref(), Some("rtht.kit atht.kit dtht.kit etht.kit stht.kit"));
+    assert_eq!(s.roster_kit_name("Sniper").as_deref(), Some("stht.kit"));
+    s.goto("campaign");
+    s.camp_pick_row(18, row);
+    camp_button(&mut s, 4);
+    assert_eq!(s.record_kits, None);
+}
+
+// RETRY PLAN after a one-shot: its man or eight, its record's kits and its pack again; the screen it comes back to is
+// the campaign's
+#[test]
+fn a_one_shots_states_come_back_to_it() {
+    let (mut s, _root, _user) = one_shot_shell();
+    camp_made(&s, "one", 2, 2);
+    s.restore("campaign:oneplan:Alpha:camp0000:a01.lwf");
+    assert_eq!(starts(&mut s).unwrap(), ["--mission", "a01.lwf", "--difficulty", "hard"]);
+    assert_eq!((s.roster_limit, s.record_kits.is_some()), (1, true));
+    assert_eq!(s.camp_return_state(), "campaign:one:Alpha:camp0000:a01.lwf");
+    s.restore("campaign:one:Alpha:camp0000:a01.lwf");
+    assert_eq!(s.screen, "campaign");
+    assert_eq!(starts(&mut s), None, "the screen only");
+}
+
+// A track that did not start is not one that plays: the main menu asks for it again
+#[test]
+fn the_menu_track_is_asked_for_again_when_it_did_not_start() {
+    let mut s = shell();
+    s.goto("main_menu");
+    assert_eq!(music_asked(&mut s), [Some((2, true))]);
+    s.cd_refused(2);
+    s.goto("credits_none");
+    s.goto("main_menu");
+    assert_eq!(music_asked(&mut s), [Some((2, true))], "refused by the sound layer");
+    // Settings read with the music off: nothing plays, and turning it on has the menu ask
+    let off = HashMap::from([("menu_music".to_string(), Cvar::Bool(false))]);
+    s.set_cvars(off);
+    s.set_cvars(HashMap::from([("menu_music".to_string(), Cvar::Bool(true))]));
+    music_asked(&mut s);
+    s.goto("main_menu");
+    assert_eq!(music_asked(&mut s), [Some((2, true))], "read with the music off");
+}
+
+// A mission for one man stays one man at any team size; the eight follows the setting
+#[test]
+fn one_mans_mission_stays_one_mans_at_any_team_size() {
+    use super::roster_page::roster_cap;
+    assert_eq!([roster_cap(4, 1), roster_cap(6, 1), roster_cap(6, 8)], [1, 1, 24]);
+    let s = shell();
+    assert_eq!(s.operatives_of("rm01.lwf", crate::mission::Difficulty::Medium), 1);
+}
+
+// ---------------------------------------------------------------- the menus' small things
+
+#[test]
+fn the_arrow_steps_every_eighth_of_a_second() {
+    let mut s = shell();
+    s.cursor = true;
+    s.pointer_moved([100.0, 100.0]);
+    let frame = |s: &mut Shell, at: f32| {
+        s.time = at;
+        s.draw().iter().rev().find_map(|d| match d {
+            Draw::Bitmap { name, frame, .. } if name == CURSOR.0 => Some(*frame),
+            _ => None,
+        })
+    };
+    assert_eq!(frame(&mut s, 0.124), Some(0));
+    assert_eq!(frame(&mut s, 0.126), Some(1));
+    assert_eq!(frame(&mut s, 0.999), Some(7));
+    assert_eq!(frame(&mut s, 1.001), Some(0));
+}
+
+/// The extractor's shape of more widgets, added to `screen`
+fn add_widgets(s: &mut Shell, screen: &str, toml: &str) {
+    let more = Menus::parse(&format!("[screens.{screen}]\n{toml}")).unwrap().screens.remove(screen).unwrap();
+    s.menus.screens.get_mut(screen).unwrap().widgets.extend(more.widgets);
+}
+
+#[test]
+fn a_label_too_wide_for_its_place_has_its_whole_text_as_a_tip() {
+    let mut s = shell();
+    let label = |x: i32, w: i32, key: &str| format!("[[screens.custom_mission.widgets]]\nkind = \"label\"\nid = -1\nx = {x}\ny = 300\nw = {w}\nh = 20\ntext_key = \"{key}\"\nfont = \"IMPACT14_A\"\n\n");
+    add_widgets(&mut s, "custom_mission", &(label(100, 30, "A_LABEL_FAR_TOO_WIDE_FOR_IT") + &label(300, 300, "FITS")));
+    s.goto("custom_mission");
+    s.pointer_moved([105.0, 305.0]);
+    s.tick(0.0);
+    s.tick(0.6);
+    assert_eq!(s.tooltip().map(|t| t.0).as_deref(), Some("A_LABEL_FAR_TOO_WIDE_FOR_IT"));
+    s.pointer_moved([350.0, 305.0]);
+    s.tick(0.0);
+    s.tick(0.6);
+    assert_eq!(s.tooltip(), None, "a text that fits");
+    let mut cvars = our_cvars();
+    cvars.insert("show_tooltips".to_string(), Cvar::Bool(false));
+    s.set_cvars(cvars);
+    s.pointer_moved([105.0, 305.0]);
+    s.tick(0.0);
+    s.tick(0.6);
+    assert_eq!(s.tooltip(), None, "tips off");
+}
+
+#[test]
+fn a_click_in_the_credits_goes_to_the_next_picture_and_past_the_last_leaves() {
+    let mut s = shell();
+    s.goto("credits");
+    s.tick(0.6);
+    s.pointer_moved([100.0, 100.0]);
+    s.press();
+    s.release();
+    assert_eq!((s.screen.as_str(), s.slide), ("credits", 1));
+    // The picture's own time starts at the click
+    s.tick(0.6);
+    assert_eq!(s.slide, 1);
+    s.press();
+    s.release();
+    assert_eq!(s.screen, "main_menu");
+}
+
+#[test]
+fn the_pads_confirm_steps_the_credits_and_back_leaves_them() {
+    let mut s = shell();
+    s.goto("credits");
+    s.confirm();
+    assert_eq!((s.screen.as_str(), s.slide), ("credits", 1));
+    s.back();
+    assert_eq!(s.screen, "main_menu");
+}
+
+/// The voice lines asked for since the last look
+fn type_voices(s: &mut Shell) -> Vec<String> {
+    s.take_effects().into_iter().filter_map(|e| match e {
+        Effect::Voice(Some(v)) => Some(v),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn custom_mission_speaks_the_types_name_on_opening_and_on_another_type() {
+    let mut s = shell();
+    s.goto("custom_mission");
+    assert_eq!(type_voices(&mut s), ["english/na_thunt.wav"]);
+    // Every type has its own, in the list's order
+    let mut said = Vec::new();
+    s.focus = s.menus.screen("custom_mission").unwrap().widgets.iter().position(|w| w.id == 7);
+    s.nav(Dir::Up);
+    s.nav(Dir::Up);
+    s.take_effects();
+    for _ in 0..5 {
+        s.nav(Dir::Down);
+        said.extend(type_voices(&mut s));
+    }
+    assert_eq!(said, ["english/na_lnwlf.wav", "english/na_thunt.wav", "english/na_hstrc.wav", "english/na_dfnd.wav", "english/na_recon.wav"]);
+    s.nav(Dir::Up);
+    for _ in 0..4 {
+        s.nav(Dir::Up);
+    }
+    assert_eq!(type_voices(&mut s).last().map(String::as_str), Some("english/na_aslt.wav"));
+    // The type already picked, or another list, says nothing
+    s.nav(Dir::Up);
+    s.nav(Dir::Right);
+    s.nav(Dir::Down);
+    assert_eq!(type_voices(&mut s), Vec::<String>::new());
+    // Back from the game: the type it was left with
+    s.goto("main_menu");
+    s.take_effects();
+    s.restore("custom_mission:3:0:0:20");
+    assert_eq!(type_voices(&mut s), ["english/na_hstrc.wav"]);
+}
+
+/// A custom page with its two picture widgets, a hunt level whose briefing lists `pictures` and one
+/// without any
+fn picture_shell(pictures: &[&str]) -> (Shell, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["data/text/briefing", "data/bitmap"] {
+        std::fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    std::fs::write(root.path().join("data/text/briefing/cl01_2.brf"), format!("N\nL\nD\nT\n{}\n{}\n", pictures.len(), pictures.join("\n"))).unwrap();
+    std::fs::write(root.path().join("data/text/briefing/cl02_2.brf"), "N\nL\nD\nT\n0\n").unwrap();
+    for name in pictures {
+        std::fs::write(root.path().join(format!("data/bitmap/{name}.rsb")), b"").unwrap();
+    }
+    let mut s = shell();
+    s.assets = Assets::new(DataPath::plain(root.path()));
+    let entry = |m: &str| Entry { mission: m.to_string(), name: m.to_uppercase(), picture: None };
+    s.content.levels = vec![Vec::new(); 6];
+    s.content.levels[2] = vec![entry("cl01_2"), entry("cl02_2")];
+    let widget = |name: &str, fade: &str| format!("[[screens.custom_mission.widgets]]\nkind = \"bitmap\"\nid = -1\nx = 402\ny = 213\nbitmap = \"{name}\"\n{fade}\n");
+    add_widgets(&mut s, "custom_mission", &(widget("empty_picture", "") + &widget("blank_picture", "fade = { enable = 1, ms = 1000, x = 100 }\n")));
+    (s, root)
+}
+
+/// The picture widgets' pictures, the front one and the one fading in over it with its alpha
+fn pictures_shown(s: &Shell) -> (String, String, f32) {
+    let at: Vec<(String, f32)> = s.draw().iter().filter_map(|d| match d {
+        Draw::Bitmap { name, x, y, alpha, .. } if (*x, *y) == (402.0, 213.0) => Some((name.clone(), *alpha)),
+        _ => None,
+    }).collect();
+    (at[0].0.clone(), at[1].0.clone(), at[1].1)
+}
+
+#[test]
+fn a_custom_levels_pictures_take_turns_every_five_seconds_the_second_first() {
+    let (mut s, _root) = picture_shell(&["p1", "p2", "p3"]);
+    s.goto("custom_mission");
+    s.tick(0.5);
+    // Put up as the page opens: the file's second, half faded in
+    assert_eq!(pictures_shown(&s), ("blank_picture".to_string(), "p2".to_string(), 0.5));
+    s.tick(4.6);
+    assert_eq!(pictures_shown(&s).1, "p3");
+    assert_eq!(pictures_shown(&s).0, "p2");
+    // A pick puts one up at once and leaves the five seconds running
+    s.tick(2.0);
+    s.cm_level = 1;
+    s.focus = s.menus.screen("custom_mission").unwrap().widgets.iter().position(|w| w.id == 8);
+    s.nav(Dir::Up);
+    assert_eq!((s.cm_level, pictures_shown(&s).1.as_str()), (0, "p2"));
+    s.tick(2.9);
+    assert_eq!(pictures_shown(&s).1, "p2", "not yet: 4.9 s after the last turn");
+    s.tick(0.2);
+    assert_eq!(pictures_shown(&s).1, "p3", "the turn is due 5 s after the last one, whatever was picked");
+}
+
+#[test]
+fn a_briefing_without_pictures_shows_the_empty_one() {
+    let (mut s, _root) = picture_shell(&["p1"]);
+    s.goto("custom_mission");
+    assert_eq!(pictures_shown(&s).1, "p1", "one picture is shown as it is");
+    s.focus = s.menus.screen("custom_mission").unwrap().widgets.iter().position(|w| w.id == 8);
+    s.nav(Dir::Down);
+    assert_eq!(pictures_shown(&s).1, "empty_picture");
+}
+
+#[test]
+fn custom_mission_opens_with_the_choices_of_last_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("custom.txt");
+    let opened = |names: &[&str]| {
+        let mut s = shell();
+        s.content.levels = vec![Vec::new(); 6];
+        s.content.levels[1] = names.iter().map(|n| Entry { mission: n.to_lowercase(), name: n.to_string(), picture: None }).collect();
+        s.cm_store = Some(store.clone());
+        s.goto("custom_mission");
+        s
+    };
+    // Nothing saved yet: our own
+    let mut s = opened(&["ALPHA", "BRAVO ONE"]);
+    assert_eq!((s.cm_type, s.cm_level, s.cm_difficulty, s.terrorists), (2, 0, 0, 20));
+    (s.cm_type, s.cm_level, s.cm_difficulty, s.terrorists) = (1, 1, 2, 7);
+    s.goto("main_menu");
+    let s = opened(&["ALPHA", "BRAVO ONE"]);
+    assert_eq!((s.cm_type, s.cm_level, s.cm_difficulty, s.terrorists), (1, 1, 2, 7));
+    // The level is kept by its name, and one that is gone gives the first row
+    assert_eq!(opened(&["AAA", "ALPHA", "BRAVO ONE"]).cm_level, 2);
+    assert_eq!(opened(&["ALPHA"]).cm_level, 0);
+}
+
+#[test]
+fn starting_a_mission_keeps_the_choices_and_the_games_way_back_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = shell();
+    s.content.levels = vec![Vec::new(); 6];
+    s.content.levels[2] = vec![Entry { mission: "cl01_2".into(), name: "ONE".into(), picture: None }];
+    s.cm_store = Some(dir.path().join("custom.txt"));
+    s.goto("custom_mission");
+    s.cm_difficulty = 1;
+    s.start_custom();
+    s.goto("main_menu");
+    s.cm_difficulty = 0;
+    s.goto("custom_mission");
+    assert_eq!(s.cm_difficulty, 1);
+    s.goto("main_menu");
+    s.restore("custom_mission:2:0:2:9");
+    assert_eq!((s.cm_difficulty, s.terrorists), (2, 9));
+}
+
+#[test]
+fn a_missions_own_line_in_maxterrorists_lowers_the_most() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("data/mission")).unwrap();
+    std::fs::write(root.path().join("data/mission/MaxTerrorists.txt"), "\"cl02_2.tht\" 12\n\"cl03_2.tht\" 45\n").unwrap();
+    let mut s = shell();
+    s.assets = Assets::new(DataPath::plain(root.path()));
+    let entry = |m: &str| Entry { mission: m.to_string(), name: m.to_uppercase(), picture: None };
+    s.content.levels = vec![Vec::new(); 6];
+    s.content.levels[2] = vec![entry("cl01_2"), entry("cl02_2"), entry("cl03_2")];
+    s.goto("custom_mission");
+    s.terrorists = 25;
+    assert_eq!(s.most_terrorists(), 30);
+    s.focus = s.menus.screen("custom_mission").unwrap().widgets.iter().position(|w| w.id == 8);
+    s.nav(Dir::Down);
+    // The chosen number is brought down, and stays down on the next level
+    assert_eq!((s.most_terrorists(), s.terrorists), (12, 12));
+    s.nav(Dir::Down);
+    assert_eq!((s.most_terrorists(), s.terrorists), (30, 12));
+    // Ours: hunt_uncapped wins over the file
+    let mut cvars = our_cvars();
+    cvars.insert("hunt_uncapped".to_string(), Cvar::Bool(true));
+    s.set_cvars(cvars);
+    s.nav(Dir::Up);
+    assert_eq!(s.most_terrorists(), crate::mission::HUNT_MOST as u32);
+}
+
+#[test]
+fn the_press_at_a_sound_sliders_end_plays_its_sample_too() {
+    let mut extra = String::from("[[screens.options.widgets]]\nkind = \"bitmap\"\nid = -1\nx = 469\ny = 71\nw = 124\nh = 14\nbitmap = \"op_sndfx_vlm\"\nframes = 21\npage = \"sound\"\n\n");
+    for (id, x, bitmap) in [(57, 457, "opt_larrow"), (58, 593, "opt_rarrow")] {
+        extra += &format!("[[screens.options.widgets]]\nkind = \"button\"\nid = {id}\nx = {x}\ny = 70\nw = 12\nh = 16\nbitmap = \"{bitmap}\"\npage = \"sound\"\n\n");
+    }
+    let mut s = shell_with(&extra);
+    let mut cvars = our_cvars();
+    cvars.insert("master_sound_volume".to_string(), Cvar::Float { value: 1.0, min: 0.0, max: 1.0, default: 0.5 });
+    s.set_cvars(cvars);
+    s.open_options();
+    s.show_page("sound");
+    s.focus = s.options_widgets.iter().position(|w| w.page.as_deref() == Some("sound") && w.id == 58);
+    s.take_effects();
+    s.confirm();
+    assert!(s.take_effects().contains(&Effect::TestSound(57)));
+}
+
+// ---------------------------------------------------------------- the help window
+
+const HELP_WINDOW: &str = "[screens.help_window]\noverlay = true\nwindow = true\n\
+[[screens.help_window.widgets]]\nkind = \"rect\"\nid = -1\nx = 0\ny = 0\nlayer = 0\n\
+[[screens.help_window.widgets]]\nkind = \"frame\"\nid = -1\nx = 0\ny = 0\nw = 1\nh = 1\nlayer = 1\n\
+[[screens.help_window.widgets]]\nkind = \"frame\"\nid = -1\nx = 25\ny = 160\nw = 589\nh = 160\nlayer = 1\n\
+[[screens.help_window.widgets]]\nkind = \"text_button\"\nid = 0\nx = 549\ny = 301\nw = 60\nh = 20\nbitmap = \"dial1_btn\"\nframes = 4\nfont = \"IMPACT14_A\"\nsound = \"I_Select.wav\"\nlayer = 2\n\
+[[screens.help_window.widgets]]\nkind = \"text_button\"\nid = 1\nx = 549\ny = 241\nw = 60\nh = 20\nbitmap = \"dial1_btn\"\nframes = 4\nlayer = 2\n\
+[[screens.help_window.widgets]]\nkind = \"text_button\"\nid = 2\nx = 549\ny = 271\nw = 60\nh = 20\nbitmap = \"dial1_btn\"\nframes = 4\nlayer = 2\n\
+[[screens.help_window.widgets]]\nkind = \"list\"\nid = 3\nx = 26\ny = 161\nw = 520\nh = 159\nfont = \"IMPACT14_A\"\nlist_colours = [\"RSC_HELP_TEXTBOX_TEXT\"]\nlist_area = [479, 139]\nlist_text_inset = [5, 5]\nlist_scrollbar_rect = [502, 1, 15, 157]\nlist_scroll_bitmaps = [\"mps_up_arrow\", \"mps_dn_arrow\", \"mps_scrollbar\"]\nlayer = 2\n";
+
+fn add_help_window(s: &mut Shell) {
+    s.menus.screens.extend(Menus::parse(HELP_WINDOW).unwrap().screens);
+}
+
+/// The planning pages with the help window, their help files in a scratch data folder
+fn help_shell() -> (Shell, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("data/text/interface/english");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["Briefing", "Intel", "Roster", "Team", "Kit", "Plan", "Execute"] {
+        std::fs::write(dir.join(format!("PM{name}Help1.txt")), format!("ABOUT {name}\r\n\r\nSECOND LINE\r\n")).unwrap();
+    }
+    let (mut s, _) = planning_shell();
+    add_help_window(&mut s);
+    s.assets = Assets::new(DataPath::plain(root.path()));
+    (s, root)
+}
+
+#[test]
+fn each_planning_pages_help_shows_its_own_file_with_exit_alone() {
+    let (mut s, _root) = help_shell();
+    for (page, name) in PLANNING_PAGES.iter().zip(["Briefing", "Intel", "Roster", "Kit", "Team", "Plan", "Execute"]) {
+        s.goto(page);
+        s.f1_help();
+        let texts = drawn_texts(&s);
+        assert!(texts.contains(&format!("ABOUT {name}")), "{page}: {texts:?}");
+        assert!(texts.contains(&"SECOND LINE".to_string()), "{page}: its line breaks are kept");
+        assert!(texts.contains(&"HELP_EXIT".to_string()), "{page}");
+        assert!(!texts.iter().any(|t| t == "HELP_PREV" || t == "HELP_NEXT"), "{page}: one page");
+        // The page's frame and the text's, with the help colours
+        let frames: Vec<[f32; 4]> = s.draw().iter().filter_map(|d| match d {
+            Draw::Outline { rect, .. } => Some(*rect),
+            _ => None,
+        }).collect();
+        assert!(frames.contains(&[25.0, 160.0, 589.0, 160.0]), "{page}: {frames:?}");
+        // A line three deep round the page, which shows through inside it
+        for k in 0..3 {
+            let k = k as f32;
+            assert!(frames.contains(&[20.0 + k, 37.0 + k, 599.0 - 2.0 * k, 360.0 - 2.0 * k]), "{page}, line {k}: {frames:?}");
+        }
+        assert!(!s.draw().iter().any(|d| matches!(d, Draw::Fill { rect, .. } if *rect == [20.0, 37.0, 599.0, 360.0])), "{page}: the page is not filled");
+        s.back();
+        assert!(s.prompt.is_none() && s.screen == *page, "{page}: ESC is EXIT");
+    }
+}
+
+#[test]
+fn a_long_help_text_wraps_and_scrolls_to_its_end_and_no_further() {
+    let (mut s, root) = help_shell();
+    let long = format!("{}\nTHE END", "WORD ".repeat(900));
+    std::fs::write(root.path().join("data/text/interface/english/PMPlanHelp1.txt"), long).unwrap();
+    s.goto("planning_plan");
+    s.f1_help();
+    let shown = drawn_texts(&s);
+    let first = shown.iter().find(|t| t.starts_with("WORD")).unwrap().clone();
+    assert!(s.assets.text_width("IMPACT14_A", None, &first) <= 479.0 && first.contains(' '));
+    assert!(!shown.contains(&"THE END".to_string()));
+    for _ in 0..200 {
+        s.nav(Dir::Down);
+    }
+    assert!(drawn_texts(&s).contains(&"THE END".to_string()));
+    let end = drawn_texts(&s);
+    s.nav(Dir::Down);
+    s.wheel(-1.0);
+    assert_eq!(drawn_texts(&s), end, "no further");
+    s.nav(Dir::Up);
+    assert!(!drawn_texts(&s).contains(&"THE END".to_string()));
+    // The pad's confirm on EXIT closes it too
+    s.confirm();
+    assert!(s.prompt.is_none() && s.screen == "planning_plan");
+}
+
+#[test]
+fn the_helps_exit_button_closes_it_under_the_mouse() {
+    let (mut s, _root) = help_shell();
+    s.goto("planning_briefing");
+    s.f1_help();
+    s.pointer_moved([560.0, 305.0]);
+    s.press();
+    s.release();
+    assert!(s.prompt.is_none() && s.screen == "planning_briefing");
+}
+
+/// The options window with a MODS page's two lists, over an install of the mods `Alpha` (with a
+/// ModsContents.txt) and `Beta` (without)
+fn mod_help_shell() -> (Shell, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["Alpha", "Beta"] {
+        std::fs::create_dir_all(root.path().join("mods").join(name)).unwrap();
+    }
+    std::fs::write(root.path().join("mods/Alpha/ModsContents.txt"), "ALPHA HOLDS THIS\n").unwrap();
+    let mut s = shell();
+    add_help_window(&mut s);
+    let list = |id: i64, y: i32| format!("[[screens.options.widgets]]\nkind = \"list\"\nid = {id}\nx = 200\ny = {y}\nw = 200\nh = 100\nlist_highlight = \"hl\"\npage = \"mods\"\n\n");
+    add_widgets(&mut s, "options", &(list(96, 100) + &list(97, 250)));
+    s.assets = Assets::new(DataPath::plain(root.path()));
+    s.options_widgets = s.build_options_widgets();
+    s.open_options();
+    s.show_page("mods");
+    (s, root)
+}
+
+#[test]
+fn f1_on_the_mods_page_shows_the_last_picked_mods_contents() {
+    let (mut s, _root) = mod_help_shell();
+    s.f1_help();
+    assert!(drawn_texts(&s).contains(&"HELP_NO_HELP_AVAILABLE".to_string()), "no mod picked yet");
+    s.back();
+    assert!(s.prompt.is_none() && s.options.is_some(), "back closes the help alone");
+    let at = |s: &Shell, id: i64| s.options_widgets.iter().position(|w| w.page.as_deref() == Some("mods") && w.id == id).unwrap();
+    let available = at(&s, 96);
+    let rows = s.list_rows(available);
+    let row = |name: &str| rows.iter().position(|r| r == name).unwrap();
+    s.pick_in_list(available, row("Alpha"));
+    s.focus = Some(available);
+    s.f1_help();
+    assert!(drawn_texts(&s).contains(&"ALPHA HOLDS THIS".to_string()), "{:?}", drawn_texts(&s));
+    s.confirm();
+    assert_eq!((s.prompt.is_none(), s.focus), (true, Some(available)), "EXIT, and the focus is where it was");
+    s.pick_in_list(available, row("Beta"));
+    s.f1_help();
+    let texts = drawn_texts(&s);
+    assert!(texts.contains(&"HELP_NO_HELP_AVAILABLE".to_string()) && !texts.contains(&"ALPHA HOLDS THIS".to_string()));
+}
+
+// ---------------------------------------------------------------- locked levels, cheat keys, ratings
+
+const RATINGS_WINDOW: &str = "[screens.mission_rewards]\noverlay = true\nwindow = true\n\
+[[screens.mission_rewards.widgets]]\nkind = \"label\"\nid = -1\nx = 24\ny = 20\nlayer = 2\n\
+[[screens.mission_rewards.widgets]]\nkind = \"label\"\nid = -1\nx = 8\ny = 62\nw = 261\nh = 20\nlayer = 2\n\
+[[screens.mission_rewards.widgets]]\nkind = \"label\"\nid = -1\nx = 273\ny = 62\nw = 361\nh = 20\nlayer = 2\n\
+[[screens.mission_rewards.widgets]]\nkind = \"button\"\nid = 0\nx = 24\ny = 429\nw = 133\nh = 24\nlayer = 1\n\
+[[screens.mission_rewards.widgets]]\nkind = \"button\"\nid = 1\nx = 24\ny = 399\nw = 133\nh = 24\nlayer = 1\n\
+[[screens.mission_rewards.widgets]]\nkind = \"list\"\nid = 2\nx = 8\ny = 60\nw = 261\nh = 285\nlist_highlight = \"hl\"\nlist_area = [210, 255]\nlist_text_inset = [12, 28]\nlayer = 1\n\
+[[screens.mission_rewards.widgets]]\nkind = \"list\"\nid = 3\nx = 273\ny = 60\nw = 361\nh = 285\nlist_area = [310, 255]\nlist_text_inset = [12, 28]\nlayer = 1\n";
+
+/// CUSTOM MISSION with locks on: an install with one campaign pack whose game save folder holds a
+/// save of `cl01` and a rating file, a user data folder with a rating file of its own, and the
+/// hunt levels cl01, cl02, m00 and mp
+struct Locked {
+    s: Shell,
+    root: tempfile::TempDir,
+    user: tempfile::TempDir,
+    theirs: PathBuf,
+    ours: PathBuf,
+}
+
+fn locked_shell() -> Locked {
+    let root = tempfile::tempdir().unwrap();
+    let user = tempfile::tempdir().unwrap();
+    let pack = root.path().join("mods").join("Rainbow Six");
+    std::fs::create_dir_all(pack.join("mission")).unwrap();
+    std::fs::write(pack.join("mission").join("mission.lst"), "1 1 \"cl01.mis\" \"cl01.brf\"\n").unwrap();
+    std::fs::create_dir_all(pack.join("save").join("camp0000")).unwrap();
+    std::fs::write(pack.join("save").join("camp0000").join("CL01.sav"), "").unwrap();
+    let theirs = pack.join("save").join("cl02_tht.rat");
+    std::fs::write(&theirs, "x;d1;Ann;1;2;3;t1;r1\n").unwrap();
+    let own = crate::campaign_save::SaveRoots::for_pack(root.path(), "Rainbow Six", user.path()).user;
+    std::fs::create_dir_all(&own).unwrap();
+    let ours = own.join("cl01_tht.rat");
+    std::fs::write(&ours, "x;d2;Bea;4;5;6;t2;r2\n").unwrap();
+    let mut s = shell();
+    s.menus.screens.extend(Menus::parse(RATINGS_WINDOW).unwrap().screens);
+    add_widgets(&mut s, "custom_mission", "[[screens.custom_mission.widgets]]\nkind = \"list\"\nid = 10\nx = 210\ny = 393\nw = 245\nh = 70\nlist_area = [233, 58]\ntext_key = \"CMW_LOCKED_HELP\"\n");
+    add_widgets(&mut s, "prompt", "[[screens.prompt.widgets]]\nkind = \"list\"\nid = 2\nx = 4\ny = 38\nw = 236\nh = 67\nlist_area = [213, 67]\n");
+    s.assets = Assets::new(DataPath::plain(root.path()));
+    s.camp_dir = Some(user.path().to_path_buf());
+    s.locks.on = true;
+    let entry = |m: &str, n: &str| Entry { mission: m.to_string(), name: n.to_string(), picture: None };
+    s.content.levels = vec![Vec::new(); 6];
+    s.content.levels[2] = vec![entry("cl01_tht", "FIRST"), entry("cl02_tht", "SECOND"), entry("m00_tht", "COURSE"), entry("mp_tht", "MULTI")];
+    s.cm_type = 2;
+    s.goto("custom_mission");
+    Locked { s, root, user, theirs, ours }
+}
+
+fn pick_level(s: &mut Shell, level: usize) {
+    let list = s.menus.screen("custom_mission").unwrap().widgets.iter().position(|w| w.id == 8).unwrap();
+    s.pick_in_list(list, level);
+}
+
+/// Whether a start went through since the effects were last taken: the game started, or the
+/// planning was asked for (these menus have no planning pages, and say so)
+fn goes(s: &mut Shell) -> bool {
+    let asked = s.message.take().is_some_and(|m| m.starts_with("planning_briefing"));
+    s.take_effects().iter().any(|e| matches!(e, Effect::Start(_))) || asked
+}
+
+/// Whether START is dark, does nothing and the note is lit, as a locked level has it; an open one
+/// has the opposite of each
+fn locked_now(s: &mut Shell) -> bool {
+    let start = s.menus.screen("custom_mission").unwrap().widgets.iter().position(|w| w.id == 0).unwrap();
+    let note = s.menus.screen("custom_mission").unwrap().widgets.iter().find(|w| w.id == 10).cloned().unwrap();
+    let dark = s.disabled(&s.menus.screen("custom_mission").unwrap().widgets[start].clone());
+    let lit = s.note_colour(&note) == "RSC_CMW_TEXT_OTHER";
+    s.take_effects();
+    s.start_custom();
+    let started = goes(s);
+    assert_eq!((lit, started), (dark, !dark), "dark START, lit note and no start go together");
+    dark
+}
+
+#[test]
+fn a_custom_level_is_open_by_its_save_its_name_or_the_option() {
+    let mut l = locked_shell();
+    assert!(!locked_now(&mut l.s), "a campaign save of cl01");
+    pick_level(&mut l.s, 1);
+    assert!(locked_now(&mut l.s), "no save of cl02");
+    for level in [2, 3] {
+        pick_level(&mut l.s, level);
+        assert!(!locked_now(&mut l.s), "a training and a multiplayer level are never locked");
+    }
+    // The launcher's option, read as the page opens
+    let file = l.user.path().join("launcher-options.txt");
+    std::fs::write(&file, "unlock_all_levels=on\n").unwrap();
+    l.s.goto("main_menu");
+    l.s.locks.options_file = Some(file);
+    l.s.cm_level = 1;
+    l.s.goto("custom_mission");
+    assert!(!locked_now(&mut l.s));
+}
+
+#[test]
+fn a_test_run_and_the_games_way_back_are_not_held_by_a_lock() {
+    let mut l = locked_shell();
+    l.s.goto("main_menu");
+    l.s.take_effects();
+    l.s.restore("custom_mission:2:1:0:20:plan");
+    assert!(goes(&mut l.s), "RETRY PLAN's way back starts");
+    assert!(locked_now(&mut l.s), "and the page holds the level back");
+    l.s.locks.on = false;
+    l.s.goto("custom_mission");
+    pick_level(&mut l.s, 1);
+    assert!(!locked_now(&mut l.s));
+}
+
+#[test]
+fn f12_opens_the_listed_levels_after_an_even_key_and_f10_takes_the_keys_back() {
+    let mut l = locked_shell();
+    pick_level(&mut l.s, 1);
+    l.s.function_key(12);
+    assert!(locked_now(&mut l.s), "no key before it");
+    l.s.function_key(1);
+    l.s.function_key(12);
+    assert!(locked_now(&mut l.s), "an odd key is the other mask");
+    for even in [2, 4, 6, 8] {
+        l.s.function_key(even);
+        l.s.function_key(10);
+        l.s.function_key(12);
+        assert!(locked_now(&mut l.s), "F10 clears them (the original sets one: its bug)");
+        l.s.function_key(even);
+        l.s.function_key(12);
+        assert!(!locked_now(&mut l.s), "F{even} then F12");
+        // Another type fills its list again, locked as before
+        let types = l.s.menus.screen("custom_mission").unwrap().widgets.iter().position(|w| w.id == 7).unwrap();
+        l.s.pick_in_list(types, 1);
+        l.s.pick_in_list(types, 2);
+        pick_level(&mut l.s, 1);
+        assert!(locked_now(&mut l.s));
+        l.s.function_key(10);
+    }
+}
+
+#[test]
+fn f11_opens_the_ratings_after_an_odd_key_and_f9_takes_the_keys_back() {
+    let mut l = locked_shell();
+    l.s.function_key(11);
+    l.s.function_key(2);
+    l.s.function_key(11);
+    assert_eq!(l.s.screen, "custom_mission");
+    for odd in [1, 3, 5, 7] {
+        l.s.function_key(odd);
+        l.s.function_key(9);
+        l.s.function_key(11);
+        assert_eq!(l.s.screen, "custom_mission", "F9 clears them");
+        l.s.function_key(odd);
+        l.s.function_key(11);
+        assert_eq!(l.s.screen, "mission_rewards", "F{odd} then F11");
+        l.s.back();
+        assert_eq!((l.s.screen.as_str(), l.s.cm_level), ("custom_mission", 0), "EXIT leaves the page as it was");
+        l.s.function_key(9);
+    }
+}
+
+#[test]
+fn the_ratings_window_lists_the_files_and_a_picked_files_records() {
+    let mut l = locked_shell();
+    l.s.function_key(1);
+    l.s.function_key(11);
+    let texts = drawn_texts(&l.s);
+    for word in ["MRW_TITLE", "MRW_LIST_1", "MRW_LIST_2", "MRW_CLEAR", "MRW_EXIT", "FIRST - CMW_TERRORIST_HUNT", "SECOND - CMW_TERRORIST_HUNT"] {
+        assert!(texts.iter().any(|t| t == word), "{word}: {texts:?}");
+    }
+    let files = crate::ratings::list(l.theirs.parent().unwrap(), |s| s.to_string());
+    let header = crate::ratings::header_row(|k| k.to_string());
+    let list = |l: &Locked| l.s.widgets().iter().position(|w| w.id == 2 && w.kind == Kind::List).unwrap();
+    // The pad reaches the list, and picks another file
+    assert_eq!(l.s.focus, Some(list(&l)));
+    let first = l.s.list_rows(list(&l));
+    let theirs_at = first.iter().position(|r| r.starts_with("SECOND")).unwrap();
+    if l.s.list_pick(list(&l)) != theirs_at {
+        l.s.nav(if theirs_at == 1 { Dir::Down } else { Dir::Up });
+    }
+    let texts = drawn_texts(&l.s);
+    let record = crate::ratings::record_row(&files[0].records[0]);
+    // (without the fonts it is wider than its column, and is cut at the edge)
+    assert!(texts.iter().any(|t| t.len() > 30 && header.starts_with(t.as_str())), "the header's space runs are kept: {texts:?}");
+    assert!(texts.contains(&record), "{record:?} in {texts:?}");
+}
+
+#[test]
+fn clear_asks_and_deletes_only_a_file_of_the_players_own() {
+    let mut l = locked_shell();
+    l.s.function_key(1);
+    l.s.function_key(11);
+    let clear = |s: &Shell| s.widgets().iter().position(|w| w.id == 0 && w.kind == Kind::Button).unwrap();
+    let pick = |s: &mut Shell, name: &str| {
+        let list = s.widgets().iter().position(|w| w.id == 2 && w.kind == Kind::List).unwrap();
+        let at = s.list_rows(list).iter().position(|r| r.starts_with(name)).unwrap();
+        s.pick_in_list(list, at);
+    };
+    // A file shipped with the game: CLEAR is dark
+    pick(&mut l.s, "SECOND");
+    let at = clear(&l.s);
+    assert!(l.s.disabled(&l.s.widgets()[at].clone()));
+    l.s.activate(at);
+    assert!(l.s.prompt.is_none() && l.theirs.exists());
+    // Ours: asked first; NO keeps it
+    pick(&mut l.s, "FIRST");
+    let at = clear(&l.s);
+    l.s.activate(at);
+    assert!(l.s.prompt.is_some(), "asked");
+    assert!(drawn_texts(&l.s).iter().any(|t| t == "LSD_PROMPT"));
+    l.s.back();
+    assert!(l.ours.exists() && l.s.prompt.is_none() && l.s.screen == "mission_rewards");
+    let at = clear(&l.s);
+    l.s.activate(at);
+    answer_yes(&mut l.s);
+    assert!(!l.ours.exists(), "YES deletes it");
+    assert!(l.theirs.exists());
+    let list = l.s.widgets().iter().position(|w| w.id == 2 && w.kind == Kind::List).unwrap();
+    assert_eq!(l.s.list_rows(list), ["SECOND - CMW_TERRORIST_HUNT"], "both lists are filled again");
+    let exit = l.s.widgets().iter().position(|w| w.id == 1 && w.kind == Kind::Button).unwrap();
+    l.s.activate(exit);
+    assert_eq!(l.s.screen, "custom_mission");
+    drop(l.root);
+}
+
+// ---------------------------------------------------------------- the loading screen before planning
+
+/// A shell over a data folder with a campaign mission's and a course's briefing files and the
+/// loading screen's pictures (their headers alone), but for `left_out`
+fn loading_shell(left_out: &str) -> (Shell, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let put = |rel: &str, bytes: &[u8]| {
+        let p = dir.path().join("data").join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    };
+    put("text/briefing/cl01.brf", b"// Briefing\nMsn_Name_Cl01\nMsn_Place_Cl01\nMsn_Date_Cl01\nMsn_Time_Cl01\n3 // bitmaps\n");
+    put("text/briefing/m00_course.brf", b"Course_Name\nCourse_Place\nCourse_Date\nCourse_Time\n");
+    for name in ["pda_top", "pda_btm", "pda_left", "pda_right", "planning_load_rblogo", "planning_load_textbg", "planning_load_optional_end", "planning_load_lights", "pmw_screenlight", "pmw_titletbb"] {
+        if name != left_out {
+            let mut head = vec![0u8; 4];
+            head.extend(145u32.to_le_bytes());
+            head.extend(44u32.to_le_bytes());
+            put(&format!("bitmap/{name}.rsb"), &head);
+        }
+    }
+    let mut s = shell();
+    s.assets = Assets::new(DataPath::plain(dir.path()));
+    (s, dir)
+}
+
+fn pictures(d: &[Draw], picture: &str) -> Vec<(u32, f32, f32)> {
+    d.iter().filter_map(|d| match d {
+        Draw::Bitmap { name, frame, x, y, .. } if name == picture => Some((*frame, *x, *y)),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn the_loading_screen_names_the_mission_its_place_date_and_time() {
+    let (s, _dir) = loading_shell("");
+    assert_eq!(s.planning_load_texts("cl01"), ["MSN_NAME_CL01", "MSN_PLACE_CL01", "MSN_DATE_CL01", "MSN_TIME_CL01"]);
+    assert_eq!(s.planning_load_texts("m00_course"), ["COURSE_NAME", "COURSE_PLACE", "COURSE_DATE", "COURSE_TIME"]);
+    let d = s.planning_load_draws("LOAD_PP_INITIATE", 0, &s.planning_load_texts("cl01"));
+    let at = |word: &str| d.iter().find_map(|d| match d {
+        Draw::Text { text, x, y, font, .. } if text == word => Some((*x, *y, font.clone())),
+        _ => None,
+    }).unwrap_or_else(|| panic!("{word}: {d:?}"));
+    // Without the fonts a line is 12 high
+    for (i, head) in ["PMPW_LOADING_1", "PMPW_LOADING_2", "PMPW_LOADING_3", "PMPW_LOADING_4"].iter().enumerate() {
+        assert_eq!(at(head), (256.0, 162.0 + 30.0 * i as f32, "OCRB10".to_string()));
+    }
+    assert_eq!(at("MSN_NAME_CL01"), (351.0, 165.0, "OCRB16_A".to_string()));
+    assert_eq!(at("MSN_TIME_CL01"), (351.0, 255.0, "OCRB16_A".to_string()));
+    let (_, y, font) = at("LOAD_PP_INITIATE");
+    assert_eq!((y, font.as_str()), (435.0, "IMPACT14_A"));
+}
+
+#[test]
+fn the_lamps_frames_go_by_the_draw() {
+    let (s, _dir) = loading_shell("");
+    let texts = Default::default();
+    for (r, frames) in [(0, [4, 0, 2]), (50, [4, 0, 2]), (51, [5, 0, 2]), (75, [5, 0, 2]), (76, [5, 0, 3]), (90, [5, 0, 3]), (91, [5, 1, 3])] {
+        let d = s.planning_load_draws("LOAD_PP_VERIFY", r, &texts);
+        let lamps = pictures(&d, "planning_load_lights");
+        assert_eq!(lamps, [(frames[0], 240.0, 21.0), (frames[1], 310.0, 21.0), (frames[2], 378.0, 21.0)], "{r}");
+    }
+    let d = s.planning_load_draws("LOAD_PP_VERIFY", 0, &texts);
+    assert_eq!(pictures(&d, "pmw_screenlight"), (0..7).map(|i| (2, 253.0 + 20.0 * i as f32, 454.0)).collect::<Vec<_>>());
+    assert_eq!(pictures(&d, "pmw_titletbb"), [(1, 248.0, 430.0)]);
+    assert_eq!(pictures(&d, "planning_load_textbg").iter().map(|p| p.2).collect::<Vec<_>>(), [160.0, 190.0, 220.0, 250.0]);
+    assert_eq!(pictures(&d, "planning_load_optional_end").iter().map(|p| p.2).collect::<Vec<_>>(), [190.0, 220.0, 250.0]);
+    assert_eq!(pictures(&d, "planning_load_rblogo"), [(0, 54.0, 136.0)]);
+    for (name, x, y) in [("pda_top", 0.0, 0.0), ("pda_btm", 0.0, 420.0), ("pda_left", 0.0, 37.0), ("pda_right", 620.0, 37.0)] {
+        assert_eq!(pictures(&d, name), [(0, x, y)], "{name}");
+    }
+}
+
+#[test]
+fn a_missing_loading_picture_is_left_out_and_stops_nothing() {
+    let (s, _dir) = loading_shell("planning_load_rblogo");
+    let d = s.planning_load_draws("LOAD_PP_INITIATE", 0, &Default::default());
+    assert!(pictures(&d, "planning_load_rblogo").is_empty());
+    assert_eq!(pictures(&d, "pda_top").len(), 1);
+    assert_eq!(pictures(&d, "pmw_screenlight").len(), 7);
+}
+
+#[test]
+fn building_the_planning_pages_shows_the_loading_screen_at_each_step() {
+    let (mut s, _dir) = loading_shell("");
+    let words = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = words.clone();
+    s.load_screen = Some(Box::new(move |_, d| {
+        seen.borrow_mut().extend(d.unwrap_or_default().iter().filter_map(|d| match d {
+            Draw::Text { text, .. } if text.starts_with("LOAD_PP_") => Some(text.clone()),
+            _ => None,
+        }));
+    }));
+    s.enter_planning("cl01", Default::default(), None);
+    assert_eq!(*words.borrow(), ["LOAD_PP_INITIATE", "LOAD_PP_ESTABLISH", "LOAD_PP_VERIFY"]);
+}
+
+// ---------------------------------------------------------------- CLEAR's question, the choices' file
+
+/// Puts the focus on the prompt's button `id`
+fn light(s: &mut Shell, id: i64) {
+    s.focus = s.widgets().iter().position(|w| w.id == id && w.kind.is_button());
+    assert!(s.focus.is_some());
+}
+
+fn answer_yes(s: &mut Shell) {
+    light(s, 0);
+    s.enter();
+    s.key_up(Input::Enter);
+}
+
+/// The ratings window with our own file picked and CLEAR's button
+fn at_clear() -> (Locked, usize) {
+    let mut l = locked_shell();
+    l.s.function_key(1);
+    l.s.function_key(11);
+    let list = l.s.widgets().iter().position(|w| w.id == 2 && w.kind == Kind::List).unwrap();
+    let at = l.s.list_rows(list).iter().position(|r| r.starts_with("FIRST")).unwrap();
+    l.s.pick_in_list(list, at);
+    let clear = l.s.widgets().iter().position(|w| w.id == 0 && w.kind == Kind::Button).unwrap();
+    (l, clear)
+}
+
+#[test]
+fn clears_question_opens_on_no_and_return_answers_what_has_the_focus() {
+    let (mut l, clear) = at_clear();
+    l.s.activate(clear);
+    let focused = l.s.focus.map(|i| l.s.widgets()[i].id);
+    assert_eq!(focused, Some(1), "NO");
+    l.s.enter();
+    l.s.key_up(Input::Enter);
+    assert!(l.s.prompt.is_none() && l.ours.exists(), "Return on NO keeps the file");
+}
+
+#[test]
+fn a_held_return_does_not_answer_clears_question() {
+    let (mut l, clear) = at_clear();
+    l.s.focus = Some(clear);
+    // Return goes down on CLEAR and stays down, repeating
+    l.s.enter();
+    assert!(l.s.prompt.is_some(), "asked");
+    l.s.enter();
+    light(&mut l.s, 0);
+    l.s.enter();
+    assert!(l.s.prompt.is_some() && l.ours.exists(), "still asking");
+    l.s.key_up(Input::Enter);
+    l.s.enter();
+    assert!(!l.ours.exists(), "a fresh press on YES answers");
+}
+
+#[test]
+fn yes_deletes_only_the_file_that_was_asked_about() {
+    // Written again, so of another size
+    let (mut l, clear) = at_clear();
+    l.s.activate(clear);
+    std::fs::write(&l.ours, "x;d9;Cat;1;2;3;t9;r9\nx;d8;Dot;1;2;3;t8;r8\n").unwrap();
+    std::fs::write(l.ours.with_file_name("zz_new_tht.rat"), "").unwrap();
+    answer_yes(&mut l.s);
+    assert!(l.ours.exists() && l.s.prompt.is_none(), "not the file asked about");
+    let list = l.s.widgets().iter().position(|w| w.id == 2 && w.kind == Kind::List).unwrap();
+    assert!(l.s.list_rows(list).iter().any(|r| r.starts_with("zz_new")), "the lists are read again");
+    // The same size, written at another time
+    let clear = l.s.widgets().iter().position(|w| w.id == 0 && w.kind == Kind::Button).unwrap();
+    l.s.activate(clear);
+    let file = std::fs::File::options().write(true).open(&l.ours).unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000)).unwrap();
+    answer_yes(&mut l.s);
+    assert!(l.ours.exists());
+}
+
+#[test]
+fn a_run_that_keeps_off_the_players_files_has_clear_dark() {
+    let (mut l, clear) = at_clear();
+    l.s.hands_off = true;
+    assert!(l.s.disabled(&l.s.widgets()[clear].clone()));
+    l.s.ratings_action(0);
+    assert!(l.s.prompt.is_none() && l.ours.exists());
+}
+
+/// CUSTOM MISSION over the hunt levels `(mission, title)`, its choices kept in `store`
+fn choosing(store: &Path, levels: &[(String, String)]) -> Shell {
+    let mut s = shell();
+    s.content.levels = vec![Vec::new(); 6];
+    s.content.levels[1] = levels.iter().map(|(m, n)| Entry { mission: m.clone(), name: n.clone(), picture: None }).collect();
+    s.cm_store = Some(store.to_path_buf());
+    s.goto("custom_mission");
+    s
+}
+
+fn twenty(title: &str) -> Vec<(String, String)> {
+    (0..20).map(|i| (format!("mission/m{i:02}.mis"), format!("{title} {i}"))).collect()
+}
+
+#[test]
+fn the_choices_are_put_in_place_of_the_old_file_and_a_cut_one_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, other) = (dir.path().join("custom.txt"), dir.path().join("other"));
+    std::fs::write(&store, "old").unwrap();
+    std::fs::hard_link(&store, &other).unwrap();
+    let mut s = choosing(&store, &twenty("T"));
+    s.cm_difficulty = 1;
+    s.keep_custom_choices();
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "old", "the old file is not written over");
+    assert!(std::fs::read_to_string(&store).unwrap().starts_with("type="));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "nothing left beside them");
+    // A file without all four is as none: the page opens as on a first start
+    let kind = crate::shell::content::mission_types()[1].key.clone();
+    for cut in [format!("type={kind}\n"), format!("type={kind}\nlevel=m01.mis\ndifficulty=\nterrorists=7\n"), String::new()] {
+        std::fs::write(&store, &cut).unwrap();
+        let s = choosing(&store, &twenty("T"));
+        assert_eq!((s.cm_type, s.cm_level, s.cm_difficulty, s.terrorists), (2, 0, 0, 20), "{cut:?}");
+    }
+}
+
+#[test]
+fn the_level_is_kept_by_its_mission_file_and_scrolled_into_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("custom.txt");
+    let mut s = choosing(&store, &twenty("T"));
+    (s.cm_type, s.cm_level) = (1, 15);
+    s.keep_custom_choices();
+    assert!(std::fs::read_to_string(&store).unwrap().contains("level=m15.mis\n"));
+    // Other titles (another language), the same files
+    let s = choosing(&store, &twenty("U"));
+    assert_eq!((s.cm_type, s.cm_level), (1, 15));
+    let list = s.menus.screen("custom_mission").unwrap().widgets.iter().position(|w| w.id == 8).unwrap();
+    let w = s.menus.screen("custom_mission").unwrap().widgets[list].clone();
+    let top = s.scroll.get(&("custom_mission".to_string(), list)).copied().unwrap_or(0);
+    assert!(top <= 15 && 15 < top + s.list_visible(&w), "shown: top {top}");
+    // A file written before holds the title
+    let old = std::fs::read_to_string(&store).unwrap().replace("level=m15.mis", "level=U 7");
+    std::fs::write(&store, old).unwrap();
+    assert_eq!(choosing(&store, &twenty("U")).cm_level, 7);
+}
+
+// ---------------------------------------------------------------- the help window's text
+
+#[test]
+fn exit_of_the_mods_pages_help_works_under_the_mouse() {
+    let (mut s, _root) = mod_help_shell();
+    s.f1_help();
+    s.pointer_moved([560.0, 305.0]);
+    s.press();
+    s.release();
+    assert!(s.prompt.is_none() && s.options.is_some());
+}
+
+/// The PLAN page's help over the file's bytes
+fn plan_help(bytes: &[u8]) -> Vec<String> {
+    let (mut s, root) = help_shell();
+    std::fs::write(root.path().join("data/text/interface/english/PMPlanHelp1.txt"), bytes).unwrap();
+    s.goto("planning_plan");
+    s.f1_help();
+    drawn_texts(&s)
+}
+
+#[test]
+fn a_help_file_is_read_in_either_coding_and_an_empty_one_says_there_is_no_help() {
+    assert!(plan_help(b"caf\xe9\r\n").contains(&"caf\u{e9}".to_string()), "one byte a letter");
+    assert!(plan_help("caf\u{e9}\n".as_bytes()).contains(&"caf\u{e9}".to_string()), "UTF-8");
+    assert!(plan_help("\u{feff}FIRST\n".as_bytes()).contains(&"FIRST".to_string()), "with its mark");
+    assert!(plan_help(b"").contains(&"HELP_NO_HELP_AVAILABLE".to_string()));
+    assert!(plan_help(b" \r\n\r\n").contains(&"HELP_NO_HELP_AVAILABLE".to_string()));
+}
+
+#[test]
+fn a_help_file_with_no_language_folder_is_found_by_its_plain_path() {
+    let (mut s, root) = help_shell();
+    std::fs::remove_file(root.path().join("data/text/interface/english/PMPlanHelp1.txt")).unwrap();
+    std::fs::write(root.path().join("data/PMPlanHelp1.txt"), "PLAIN\n").unwrap();
+    s.goto("planning_plan");
+    s.f1_help();
+    assert!(drawn_texts(&s).contains(&"PLAIN".to_string()), "{:?}", drawn_texts(&s));
+}
+
+#[test]
+fn a_helps_lines_are_wrapped_once_for_each_opening_and_no_more_than_a_thousand() {
+    let (mut s, _root) = help_shell();
+    s.goto("planning_plan");
+    s.f1_help();
+    assert!(drawn_texts(&s).contains(&"ABOUT Plan".to_string()));
+    for w in &mut s.prompt.as_mut().unwrap().widgets {
+        if w.kind == Kind::List {
+            w.text_key = Some("@ANOTHER".to_string());
+        }
+    }
+    assert!(drawn_texts(&s).contains(&"ABOUT Plan".to_string()), "the lines are kept");
+    s.back();
+    s.f1_help();
+    assert!(drawn_texts(&s).contains(&"ABOUT Plan".to_string()));
+    let long = "LINE\n".repeat(1500);
+    assert_eq!(s.wrap_first("IMPACT14_A", &long, 479.0, 1000).len(), 1000);
+}
+
+// ---------------------------------------------------------------- the ratings lists' edges
+
+#[test]
+fn the_ratings_texts_end_at_their_own_column() {
+    let mut l = locked_shell();
+    std::fs::write(&l.ours, format!("x;d2;{};4;5;6;t2;r2\n", "B".repeat(200))).unwrap();
+    l.s.content.levels[2][0].name = "F".repeat(200);
+    l.s.function_key(1);
+    l.s.function_key(11);
+    let list = l.s.widgets().iter().position(|w| w.id == 2 && w.kind == Kind::List).unwrap();
+    let at = l.s.list_rows(list).iter().position(|r| r.starts_with('F')).unwrap();
+    l.s.pick_in_list(list, at);
+    let long: Vec<(f32, f32)> = l.s.draw().iter().filter_map(|d| match d {
+        Draw::Text { text, x, font, .. } if text.contains("FFFF") || text.contains("BBBB") => Some((*x, *x + l.s.assets.text_width(font, None, text))),
+        _ => None,
+    }).collect();
+    assert_eq!(long.len(), 2, "{long:?}");
+    for (x, end) in long {
+        let right = if x < 273.0 { 269.0 } else { 634.0 };
+        assert!(end <= right, "{x}..{end}");
+    }
+}
+
+#[test]
+fn a_click_under_the_last_shown_rating_picks_nothing() {
+    let mut l = locked_shell();
+    for i in 0..20 {
+        std::fs::write(l.ours.with_file_name(format!("z{i:02}_tht.rat")), "x;d;A;1;2;3;t;r\n").unwrap();
+    }
+    l.s.function_key(1);
+    l.s.function_key(11);
+    let list = l.s.widgets().iter().position(|w| w.id == 2 && w.kind == Kind::List).unwrap();
+    let w = l.s.widgets()[list].clone();
+    let shown = l.s.list_visible(&w) as f32;
+    let before = l.s.list_pick(list);
+    l.s.pointer_moved([w.x as f32 + 20.0, w.y as f32 + 28.0 + super::LIST_ROW * shown + 1.0]);
+    l.s.press();
+    l.s.release();
+    assert_eq!(l.s.list_pick(list), before);
+}
+
+// ---------------------------------------------------------------- the loading screen's work
+
+#[test]
+fn the_loading_screen_reads_the_missions_texts_once_and_is_let_go_of() {
+    let (mut s, dir) = loading_shell("");
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (out, brief) = (seen.clone(), dir.path().join("data/text/briefing/cl01.brf"));
+    s.load_screen = Some(Box::new(move |_, d| {
+        out.borrow_mut().push(d.map(|d| d.iter().any(|d| matches!(d, Draw::Text { text, .. } if text == "MSN_NAME_CL01"))));
+        let _ = std::fs::write(&brief, b"Other_Name\nB\nC\nD\n");
+    }));
+    s.enter_planning("cl01", Default::default(), None);
+    assert_eq!(*seen.borrow(), [Some(true), Some(true), Some(true), None], "three draws of one reading, then let go");
+}
+
+// ---------------------------------------------------------------------------- the right stick's pointer
+
+// It comes up where the ring is, over the whole of what the menus show
+#[test]
+fn the_pointer_starts_on_the_ring() {
+    let mut s = shell();
+    s.nav(Dir::Down);
+    let menu = s.pointer_menu().expect("a menu");
+    assert_eq!(menu.screen, s.view);
+    let [x, y, w, h] = rect_of(&s.widgets()[s.focus.unwrap()], &s.assets, &s.tables);
+    assert_eq!(menu.origin, Some([x + w / 2.0, y + h / 2.0]));
+}
+
+#[test]
+fn the_pointer_is_off_with_its_setting_and_in_play() {
+    let mut s = shell();
+    s.set_cvars(HashMap::from([("pad_pointer".to_string(), Cvar::Bool(false))]));
+    assert!(s.pointer_menu().is_none(), "the setting is off");
+    s.set_cvars(HashMap::from([("pad_pointer".to_string(), Cvar::Bool(true))]));
+    assert!(s.pointer_menu().is_some());
+    s.screen = IN_GAME.to_string();
+    assert!(s.pointer_menu().is_none(), "the game, no menu open");
+    assert!(s.open_quick_menu());
+    assert!(s.pointer_menu().is_some(), "the quick menu over it");
+}
+
+#[test]
+fn a_hidden_pointer_takes_its_arrow_and_leaves_the_ring_where_it_was() {
+    let mut s = shell();
+    s.cursor = true;
+    s.pointer_moved([440.0, 325.0]);
+    let at = s.focus;
+    let arrow = |s: &Shell| s.draw().iter().any(|d| matches!(d, Draw::Bitmap { name, .. } if name == CURSOR.0));
+    assert!(arrow(&s));
+    s.pointer_hidden();
+    assert!(!arrow(&s) && s.steered, "no arrow, the ring back");
+    assert_eq!(s.focus, at, "at the item last under it");
+}
+
+#[test]
+fn the_pointer_held_at_a_texts_edge_scrolls_it() {
+    let (mut s, dir) = brief_shell();
+    s.goto("planning_briefing");
+    assert!(s.pointer_menu().unwrap().areas.is_empty(), "the short text has no more");
+    s.brief.brf.as_mut().unwrap().briefs[1].text = "long.txt".into();
+    let long: String = (0..30).map(|k| format!("line {k}\n")).collect();
+    std::fs::write(dir.join("data/text/briefing/english/long.txt"), long).unwrap();
+    let areas = s.pointer_menu().unwrap().areas;
+    assert_eq!(areas.len(), 1);
+    assert_eq!((areas[0].up, areas[0].down), (false, true));
+    // A tenth of a second of full push is a row, as the right stick's scroll goes
+    for _ in 0..5 {
+        s.pointer_scroll(0, 0.05);
+    }
+    assert_eq!(s.brief.text_top, 2);
+    let areas = s.pointer_menu().unwrap().areas;
+    assert_eq!((areas[0].up, areas[0].down), (true, true));
+    s.pointer_scroll(0, -0.11);
+    assert_eq!(s.brief.text_top, 1);
+    let _ = std::fs::remove_dir_all(dir);
 }

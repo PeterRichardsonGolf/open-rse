@@ -191,7 +191,7 @@ pub fn name_killers(notes: &mut [Note], log: &crate::sim::fightlog::FightLog) {
 pub enum Holding {
     /// On its way, or on a step that ends by itself
     Moving,
-    /// Waiting on a `WaitFor` for this go code
+    /// Waiting for this go code: at a `WaitFor`, on a post, or stacked at a door
     Waiting(i32),
     /// Holding a Cover, Defend or Snipe post
     Post,
@@ -209,6 +209,32 @@ pub fn go_to_press(teams: &[Holding]) -> Option<usize> {
         Holding::Waiting(code @ 0..=3) => Some(*code as usize),
         _ => None,
     }).min()
+}
+
+/// The go codes that are too early to press: a team one of them lets go would work an object before it stops again that the
+/// mission wants worked after another (`PREDECESSOR`), and that other one is still ahead in another team's plan. `plans` are
+/// the teams' steps from the one they are on. The briefing tells a player that order
+fn too_early(plans: &[&[crate::plan::Step]], file: &crate::objectives::VicCond) -> BTreeSet<i32> {
+    use crate::objectives::{LinkKind, Test};
+    use crate::plan::Step;
+    // The code a step waits for, and the object it works
+    let code = |step: &Step| match step {
+        Step::WaitFor { code } | Step::Cover { code, .. } | Step::Defend { code, .. } | Step::Snipe { code, .. }
+        | Step::GrenadeRoom { n: code, .. } | Step::BreachDoor { n: code, .. } if *code >= 0 => Some(*code),
+        _ => None,
+    };
+    let works = |step: &Step, cond: usize| match (step, file.conds.get(cond).map(|c| &c.test)) {
+        (Step::ManipulateObject { name }, Some(Test::Object { name: object, .. })) => name.eq_ignore_ascii_case(object),
+        _ => false,
+    };
+    plans.iter().enumerate().filter_map(|(k, plan)| {
+        let (first, rest) = plan.split_first()?;
+        let released = code(first)?;
+        let early = rest.iter().take_while(|s| code(s).is_none()).any(|s| file.links.iter()
+            .filter(|l| l.kind == LinkKind::Predecessor && works(s, l.to))
+            .any(|l| plans.iter().enumerate().any(|(j, other)| j != k && other.iter().any(|o| works(o, l.from)))));
+        early.then_some(released)
+    }).collect()
 }
 
 /// Posts a team holds until it is told otherwise: not a team stuck
@@ -255,13 +281,24 @@ fn alive(sim: &Sim, slot: usize) -> bool {
     sim.players.get(slot).is_some_and(|p| p.active && p.respawn_at.is_none() && p.hp > 0.0)
 }
 
+/// A team on a post that go code `code` ends: it waits for the code, unless the post is the plan's `last` step.
+/// Nothing comes after that one, so a player leaves the team to hold it.
+fn post_holding(code: i32, last: bool) -> Holding {
+    if last { Holding::Post } else { Holding::Waiting(code) }
+}
+
 /// What a team's plan is doing now
 fn holding_of(t: &crate::sim::squad::team::TeamState) -> Holding {
     use crate::plan::Step;
     match t.current() {
         Some(Step::WaitFor { code }) => Holding::Waiting(*code),
-        Some(step) if is_post(crate::sim::squad::team::step_name(step)) => Holding::Post,
-        Some(_) => Holding::Moving,
+        // A post held for a go code waits on it like a `WaitFor`: the HUD shows its letter
+        Some(step) if is_post(crate::sim::squad::team::step_name(step)) => match t.post_code() {
+            Some(code) => post_holding(code, t.plan_index() + 1 >= t.plan.len()),
+            None if t.at_post() => Holding::Post,
+            None => Holding::Moving,
+        },
+        Some(_) => t.door_code().map_or(Holding::Moving, Holding::Waiting),
         None if t.plan_index() >= t.plan.len() => Holding::Done,
         None => Holding::Moving,
     }
@@ -298,17 +335,33 @@ pub struct Watcher {
     pub deadline: f32,
     /// Killing the terrorists left would complete an objective still to do (`kill_completes_pending`)
     pub kill_completes: bool,
+    /// The unmet conditions the win needs, goals or not, by their description
+    pub win_needs: Vec<String>,
 }
 
 /// Whether the condition of killing all the terrorists (`NUMBER ALL`), still pending in `states`, `COMPLETES` a condition of
 /// `file` still pending: then the terrorists left stand between the run and that objective
 pub fn kill_completes_pending(file: &crate::objectives::VicCond, states: &[State]) -> bool {
-    use crate::objectives::{Class, Count, Happening, LinkKind, Test};
-    let kill_all = |c: &crate::objectives::Cond| matches!(c.test, Test::Humans { class: Class::Terrorists, happening: Some(Happening::Killed), number: Count::All });
+    use crate::objectives::LinkKind;
     file.links.iter().any(|l| l.kind == LinkKind::Completes
-        && file.conds.get(l.from).is_some_and(kill_all)
+        && file.conds.get(l.from).is_some_and(kills_all)
         && states.get(l.from) == Some(&State::Pending)
         && states.get(l.to) == Some(&State::Pending))
+}
+
+/// Whether condition `c` is that of killing all the terrorists
+fn kills_all(c: &crate::objectives::Cond) -> bool {
+    use crate::objectives::{Class, Count, Happening, Test};
+    matches!(c.test, Test::Humans { class: Class::Terrorists, happening: Some(Happening::Killed), number: Count::All })
+}
+
+/// The report's words for a mission not won, `why`, with what its win still needs
+fn with_needs(why: String, needs: &[String]) -> String {
+    if needs.is_empty() {
+        why
+    } else {
+        format!("{why}; the win still needs {}", needs.join(", "))
+    }
 }
 
 /// A hostage's death as the watcher saw it
@@ -318,7 +371,7 @@ pub struct HostageDeath {
     pub npc: usize,
     pub at: V3,
     pub room: Option<u32>,
-    /// Felled by a terrorist's bullet (`Npc::felled_by_enemy`)
+    /// The enemy's kill (`Npc::felled_by_enemy`)
     pub by_enemy: bool,
 }
 
@@ -333,7 +386,15 @@ impl Watcher {
         self.hostage_deaths_seen(sim);
         if self.go.is_some() && now - self.pressed_at >= crate::sim::squad::team::GO_CODE_WINDOW {
             let holding: Vec<Holding> = squad.teams().filter(|t| t.team.number != u32::MAX && t.members().iter().any(|m| alive(sim, m.slot))).map(|t| holding_of(&t.team)).collect();
-            if let Some(code) = go_to_press(&holding) {
+            let plans: Vec<&[crate::plan::Step]> = squad.teams().filter(|t| t.team.number != u32::MAX && t.members().iter().any(|m| alive(sim, m.slot)))
+                .map(|t| t.team.plan.get(t.team.plan_index()..).unwrap_or_default()).collect();
+            let early = sim.rules.as_ref().map(|r| too_early(&plans, &r.tracker.file)).unwrap_or_default();
+            let ready: Vec<Holding> = holding.iter().map(|h| match h {
+                Holding::Waiting(code) if early.contains(code) => Holding::Post,
+                h => *h,
+            }).collect();
+            // With nothing else to press an early one goes out all the same
+            if let Some(code) = go_to_press(&ready).or_else(|| go_to_press(&holding)) {
                 squad.command(sim, self.me, crate::sim::squad::Command::GoCode(code as u8));
                 self.presses.push((now, code));
                 self.pressed_at = now;
@@ -408,7 +469,10 @@ impl Watcher {
             self.hostages_dead = status.hostages_dead;
         }
         if let Some(rules) = sim.rules.as_ref() {
-            self.kill_completes = kill_completes_pending(&rules.tracker.file, &rules.tracker.states);
+            let needs = rules.tracker.win_needs();
+            self.win_needs = needs.iter().map(|&i| rules.tracker.file.conds[i].description.clone()).collect();
+            self.kill_completes = kill_completes_pending(&rules.tracker.file, &rules.tracker.states)
+                || needs.iter().any(|&i| kills_all(&rules.tracker.file.conds[i]));
             self.hostages = rules.hostages.iter().map(|h| {
                 let n = &sim.npcs[h.npc];
                 let at = [n.pos[0], n.floor, n.pos[2]];
@@ -448,12 +512,14 @@ pub struct Row {
     pub left_lines: Vec<String>,
     /// What each operative carried at the start (`score::carried`)
     pub kits: Vec<score::Carried>,
+    /// What happened over and over in the run (see `tally`): `door <name> by <who>`
+    pub repeating: Vec<String>,
 }
 
 impl Row {
     pub fn failed(campaign: &str, mission: &str, seed: u64, why: String) -> Row {
         Row { campaign: campaign.into(), mission: mission.into(), seed, result: "error", why, seconds: 0.0, goals: Vec::new(), hostages_total: 0, hostages_out: 0,
-            hostages_left: Vec::new(), operatives: 0, operatives_dead: 0, terrorists_left: 0, stuck_events: 0, people: [0; 2], analysis: Analysis::default(), go_presses: Vec::new(), hostage_deaths: Vec::new(), left_lines: Vec::new(), kits: Vec::new() }
+            hostages_left: Vec::new(), operatives: 0, operatives_dead: 0, terrorists_left: 0, stuck_events: 0, people: [0; 2], analysis: Analysis::default(), go_presses: Vec::new(), hostage_deaths: Vec::new(), left_lines: Vec::new(), kits: Vec::new(), repeating: Vec::new() }
     }
 
     /// Whether the mission was won
@@ -475,6 +541,10 @@ pub struct Options {
     pub cheats: crate::cheats::Line,
     pub seconds: f32,
     pub go: GoMode,
+    /// Whether the teams finish the mission by themselves once their plans are over (`watch_late_finish`)
+    pub late_finish: bool,
+    /// Orders to try in place of the watch-mode plan of ours, in its form (`plan::watch`)
+    pub orders: Option<String>,
 }
 
 /// The campaign's missions as the game's list names them, each with its difficulty file, in the
@@ -505,7 +575,7 @@ pub fn missions(difficulty: crate::mission::Difficulty, only: &[String]) -> Resu
 /// the mission's end or `o.seconds`
 pub fn run_mission(campaign: &str, m: &Mission, seed: u64, o: &Options) -> Row {
     let switches = score::elite_switches("", false).unwrap_or_default();
-    let mut game = match score::live_mission_game(m, seed, o.ai, switches, o.difficulty) {
+    let mut game = match score::live_mission_game_on(m, seed, o.ai, switches, o.difficulty, &|file, rule| crate::plan::watch::start(file, None, o.orders.as_deref(), rule)) {
         Ok(g) => g,
         Err(e) => return Row::failed(campaign, &m.label, seed, e),
     };
@@ -517,15 +587,26 @@ pub fn run_mission(campaign: &str, m: &Mission, seed: u64, o: &Options) -> Row {
     if game.squad.observe(&mut game.sim, me).is_none() {
         return Row::failed(campaign, &m.label, seed, "could not start watch mode (the lead is not up)".into());
     }
+    game.squad.set_late_finish(o.late_finish);
     let mut watcher = Watcher::new(me, o.go);
     watcher.deadline = o.seconds;
     // With RR_LAB_EVENTS set to a folder, each run writes its squad's events, each hostage's state once a
     // second and the fight log there, as JSON lines (a dev's look at one run)
     let dump = std::env::var_os("RR_LAB_EVENTS").map(std::path::PathBuf::from);
     let (mut lines, mut seen, mut next) = (Vec::new(), 0, 0.0);
-    let played = score::play_watched(game, o.seconds, o.ai == Ai::Elite, &mut |sim, squad| {
+    // Doors and sound requests told over and over (there is no sound device to watch)
+    game.sim.door_notes.on = true;
+    let mut tally = crate::tally::Tally::default();
+    let played = score::play_watched(game, o.seconds, o.ai == Ai::Elite, &mut |sim, squad, events| {
         watcher.observe(sim, squad);
+        listen(&mut tally, sim, me, events);
         if dump.is_some() {
+            // Each landing from a fall, as the sim tells it
+            for e in events {
+                if let crate::sim::Event::Log(line) = e && line.contains("lands from a fall") {
+                    lines.push(format!("{{\"event\":\"fall\",\"line\":{}}}", quote(line)));
+                }
+            }
             let at = |name: &str| -> String {
                 let q = match name.split_at(1) {
                     ("p", k) => k.parse::<usize>().ok().and_then(|k| sim.players.get(k)).map(|p| p.player.pos),
@@ -580,6 +661,7 @@ pub fn run_mission(campaign: &str, m: &Mission, seed: u64, o: &Options) -> Row {
         ("lost", None, _) => "the whole team went down".to_string(),
         _ => timed_out_why_also(analysis.clone(), &watcher.terrorists_left),
     };
+    let why = if result == "won" { why } else { with_needs(why, &watcher.win_needs) };
     Row {
         campaign: campaign.into(),
         mission: m.label.clone(),
@@ -601,6 +683,7 @@ pub fn run_mission(campaign: &str, m: &Mission, seed: u64, o: &Options) -> Row {
         hostage_deaths,
         left_lines: watcher.terrorists_left.clone(),
         kits,
+        repeating: repeats_of(&tally),
     }
 }
 
@@ -677,17 +760,49 @@ pub fn report_json(rows: &[Row], o: &Options, cheats: &str, build: &str) -> Stri
         }).collect();
         s.push_str(&format!(
             "{{\"campaign\":{},\"mission\":{},\"seed\":{},\"result\":{},\"why\":{},\"seconds\":{:.1},\"objectives\":[{}],\"hostages\":{{\"total\":{},\"out\":{},\"left\":[{}]}},\
-\"operatives\":{{\"total\":{},\"dead\":{}}},\"terrorists_left\":{},\"member_stuck\":{},\"yields\":{},\"collision_offs\":{},\"teams\":[{}],\"sits\":[{}],\"first_problem\":{},\"also_problem\":{},\"go_presses\":[{}],\"hostage_deaths\":[{}],\"terrorists_left_lines\":[{}],\"kits\":[{}]}}",
+\"operatives\":{{\"total\":{},\"dead\":{}}},\"terrorists_left\":{},\"member_stuck\":{},\"yields\":{},\"collision_offs\":{},\"teams\":[{}],\"sits\":[{}],\"first_problem\":{},\"also_problem\":{},\"go_presses\":[{}],\"hostage_deaths\":[{}],\"terrorists_left_lines\":[{}],\"kits\":[{}],\"repeating\":[{}]}}",
             quote(&r.campaign), quote(&r.mission), r.seed, quote(r.result), quote(&r.why), r.seconds, goals.join(","), r.hostages_total, r.hostages_out, left.join(","),
-            r.operatives, r.operatives_dead, r.terrorists_left, r.stuck_events, r.people[0], r.people[1], teams.join(","), sits.join(","), first, also, go.join(","), deaths.join(","), r.left_lines.iter().map(|l| quote(l)).collect::<Vec<_>>().join(","), kits.join(",")));
+            r.operatives, r.operatives_dead, r.terrorists_left, r.stuck_events, r.people[0], r.people[1], teams.join(","), sits.join(","), first, also, go.join(","), deaths.join(","), r.left_lines.iter().map(|l| quote(l)).collect::<Vec<_>>().join(","), kits.join(","), r.repeating.iter().map(|l| quote(l)).collect::<Vec<_>>().join(",")));
     }
     s.push_str("]}");
     s
 }
 
+/// Takes a tick's door notes and sound requests into `tally` (there is no sound device here)
+fn listen(tally: &mut crate::tally::Tally, sim: &mut Sim, me: usize, events: &[crate::sim::Event]) {
+    use crate::sim::{Event, SoundBy};
+    let (clock, t) = (f64::from(sim.time), sim.time);
+    for n in std::mem::take(&mut sim.door_notes.list) {
+        let note = crate::sim::doornote::tally_note(sim, me, &n);
+        tally.add(clock, t, note);
+    }
+    let fired: Vec<SoundBy> = events.iter().filter_map(|e| match e {
+        Event::Shot { player, .. } => Some(SoundBy::Player(*player)),
+        Event::CharacterShot { npc, .. } => Some(SoundBy::Npc(*npc)),
+        _ => None,
+    }).collect();
+    for e in events {
+        let (name, by) = match e {
+            Event::Sound { name, by, .. } | Event::BlastSound { name, by, .. } => (name, *by),
+            _ => continue,
+        };
+        let (by, periodic) = crate::sound::maker(by, &fired);
+        tally.add(clock, t, crate::sound::SoundNote { name: name.clone(), by, state: "start", why: None, distance: 0.0, looped: false, periodic }.note());
+    }
+}
+
+/// What a run's `tally` found repeating, a line each
+fn repeats_of(tally: &crate::tally::Tally) -> Vec<String> {
+    tally.repeating().iter().map(|(event, name, by)| format!("{event} {name} by {by}")).collect()
+}
+
 /// The closing line: how many were won
 pub fn summary(rows: &[Row]) -> String {
-    format!("{} of {} won", rows.iter().filter(|r| r.won()).count(), rows.len())
+    let mut out = format!("{} of {} won", rows.iter().filter(|r| r.won()).count(), rows.len());
+    for r in rows.iter().filter(|r| !r.repeating.is_empty()) {
+        out.push_str(&format!("\nrepeating in {} seed {}: {}", r.mission, r.seed, r.repeating.join("; ")));
+    }
+    out
 }
 
 /// What `rrlab campaign` was asked
@@ -705,12 +820,16 @@ pub struct Args {
     pub out: Option<String>,
     pub check: bool,
     pub go: GoMode,
+    /// Whether the teams finish the mission by themselves once their plans are over (`watch_late_finish`)
+    pub late_finish: bool,
+    /// A file of orders to try (`Options::orders`)
+    pub orders: Option<PathBuf>,
 }
 
 /// `rrlab campaign`'s options from its words
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args { game_dir: None, campaigns: Vec::new(), only: Vec::new(), difficulty: crate::mission::Difficulty::Medium, ai: Ai::Original, cheats: String::new(),
-        seconds: DEFAULT_SECONDS, seeds: 1, jobs: 1, out: None, check: false, go: GoMode::Auto };
+        seconds: DEFAULT_SECONDS, seeds: 1, jobs: 1, out: None, check: false, go: GoMode::Auto, late_finish: true, orders: None };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("{arg} expects a value"));
@@ -737,6 +856,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
                 other => return Err(format!("--go is auto or none, not {other}")),
             },
             "--out" => a.out = Some(value()?),
+            "--no-late-finish" => a.late_finish = false,
+            "--orders" => a.orders = Some(PathBuf::from(value()?)),
             "--check" => a.check = true,
             other => return Err(format!("unknown option {other}")),
         }
@@ -787,6 +908,39 @@ mod tests {
         assert!(parse_args(&words("--go sometimes")).is_err());
     }
 
+    // A sniper whose plan ends with his post is not called off it: BT04's and RM02's shoot from theirs
+    #[test]
+    fn no_code_is_pressed_for_a_post_that_ends_a_plan() {
+        assert_eq!(go_to_press(&[post_holding(2, true), Holding::Done]), None);
+        assert_eq!(go_to_press(&[post_holding(2, false), Holding::Done]), Some(2), "more of the plan follows");
+        assert_eq!(go_to_press(&[post_holding(2, true), Holding::Waiting(2)]), Some(2), "another team waits for it");
+    }
+
+    // CL14: Gold stands stacked at a door with its flashbang until Alpha is given
+    #[test]
+    fn a_team_stacked_at_a_door_waits_for_its_go_code() {
+        use crate::sim::squad::team::tests::stacked_for_bravo;
+        let (early, late) = stacked_for_bravo();
+        assert_eq!(holding_of(&early), Holding::Moving, "on its way to the door");
+        assert_eq!(holding_of(&late), Holding::Waiting(1));
+    }
+
+    // CL15: the computer must be off before the bombs are worked, and the team at the bomb waits on a lower code
+    #[test]
+    fn a_code_is_too_early_while_the_object_its_team_works_must_come_after_another_teams() {
+        use crate::plan::Step;
+        let file = crate::objectives::VicCond::parse("OBJECT_CONDITION\nDESCRIPTION A\nOBJECT \"Computer\"\nGOAL_TYPE PRIMARY_GOAL\nRESULT PARTIAL_SUCCESS\nOBJECT_CONDITION\nDESCRIPTION B\nOBJECT \"BombC\"\nGOAL_TYPE PRIMARY_GOAL\nRESULT PARTIAL_SUCCESS\nPREDECESSOR 0 1\n");
+        let wait = |code| Step::WaitFor { code };
+        let work = |name: &str| Step::ManipulateObject { name: name.into() };
+        let post = Step::Cover { at: [0.0; 3], watch: [0.0; 3], code: 1 };
+        let computer = [wait(3), wait(-1), work("computer")];
+        assert_eq!(too_early(&[&[wait(1), wait(-1), work("BombC")], &computer], &file), BTreeSet::from([1]));
+        assert_eq!(too_early(&[&[wait(1), post.clone(), work("BombC")], &computer], &file), BTreeSet::new(), "he stops on the way");
+        assert_eq!(too_early(&[&[post, work("BombC")], &computer], &file), BTreeSet::from([1]), "off his post");
+        assert_eq!(too_early(&[&[wait(1), work("BombC")], &[wait(3)]], &file), BTreeSet::new(), "the computer is done");
+        assert_eq!(too_early(&[&[wait(1), work("Computer"), work("BombC")]], &file), BTreeSet::new(), "his own order");
+    }
+
     #[test]
     fn the_lowest_code_any_team_waits_for_is_pressed_when_none_is_moving() {
         use Holding::*;
@@ -812,6 +966,7 @@ mod tests {
 
     #[test]
     fn a_cheat_word_must_be_known() {
+        assert!(cheat_line("teamgod teamshadow hostagegod").is_ok_and(|l| !l.is_empty()));
         assert!(cheat_line("teamgod explore").is_ok_and(|l| !l.is_empty()));
         assert!(cheat_line("teamgod nonsense").is_err());
     }
@@ -910,7 +1065,7 @@ mod tests {
         let a = analyse(&notes, 900.0, &[], &[], false);
         let two = a.teams.iter().find(|t| t.number == 2).expect("team 2 in the teams");
         assert_eq!((two.wiped, two.done, two.sat), (Some(0.0), false, 0.0));
-        let o = Options { difficulty: crate::mission::Difficulty::Medium, ai: Ai::Original, cheats: Default::default(), seconds: 900.0, go: GoMode::None };
+        let o = Options { difficulty: crate::mission::Difficulty::Medium, ai: Ai::Original, cheats: Default::default(), seconds: 900.0, go: GoMode::None, late_finish: false, orders: None };
         let mut row = Row::failed("c", "m", 1, String::new());
         row.analysis = a;
         assert!(report_json(&[row], &o, "", "b").contains("\"team\":2,"));
@@ -1016,7 +1171,7 @@ mod tests {
 
     #[test]
     fn the_report_is_json_with_a_record_a_mission() {
-        let o = Options { difficulty: crate::mission::Difficulty::Medium, ai: Ai::Original, cheats: Default::default(), seconds: 900.0, go: GoMode::None };
+        let o = Options { difficulty: crate::mission::Difficulty::Medium, ai: Ai::Original, cheats: Default::default(), seconds: 900.0, go: GoMode::None, late_finish: false, orders: None };
         let mut row = Row::failed("Rainbow Six", "cl01", 1, "no \"file\"".into());
         row.result = "lost";
         let json = report_json(&[row], &o, "teamgod", "abc");
@@ -1027,7 +1182,7 @@ mod tests {
     // The report says what each operative carried at the start, so a run can be checked
     #[test]
     fn the_report_names_each_operatives_kit() {
-        let o = Options { difficulty: crate::mission::Difficulty::Medium, ai: Ai::Elite, cheats: Default::default(), seconds: 900.0, go: GoMode::None };
+        let o = Options { difficulty: crate::mission::Difficulty::Medium, ai: Ai::Elite, cheats: Default::default(), seconds: 900.0, go: GoMode::None, late_finish: false, orders: None };
         let mut row = Row::failed("Rainbow Six", "tm01", 1, String::new());
         let heavy = crate::gfcm::BodyArmor { chest: crate::gfcm::Armor::Heavy, ..Default::default() };
         row.kits = vec![score::Carried { slot: 0, guns: vec!["tw_mp5a2".into(), "tw_92fs".into()], grenades: vec![("Flashbang".into(), 2)], armour: heavy }];
@@ -1039,7 +1194,7 @@ mod tests {
     // The report counts the men's yields and collision-offs (`Sim::human_collision`), so a run shows the rule at work
     #[test]
     fn the_report_counts_yields_and_collision_offs() {
-        let o = Options { difficulty: crate::mission::Difficulty::Medium, ai: Ai::Original, cheats: Default::default(), seconds: 900.0, go: GoMode::None };
+        let o = Options { difficulty: crate::mission::Difficulty::Medium, ai: Ai::Original, cheats: Default::default(), seconds: 900.0, go: GoMode::None, late_finish: false, orders: None };
         let mut row = Row::failed("Rainbow Six", "cl02", 1, String::new());
         row.people = [7, 2];
         let json = report_json(&[row], &o, "", "abc");
@@ -1056,6 +1211,8 @@ mod tests {
         let p = Problem { t: 70.0, kind: "team_sat", detail: "team 1 sat".into() };
         assert!(timed_out_why(Some(&p), &left).starts_with("team_sat at 70 s: team 1 sat; 1 terrorist left: n16"));
         assert_eq!(timed_out_why(None, &[]), "ran out of time with nothing stuck");
+        assert_eq!(with_needs("lost".into(), &[]), "lost");
+        assert_eq!(with_needs("lost".into(), &["A".into(), "B".into()]), "lost; the win still needs A, B");
     }
 
     // A terrorist is left as the score counts it: armed (a mind) and not dead, so one who gave up
@@ -1105,4 +1262,29 @@ mod tests {
         assert_eq!(w.terrorists_left.len(), 1, "{:?}", w.terrorists_left);
         assert!(w.terrorists_left[0].starts_with("n0 left at"), "{:?}", w.terrorists_left);
     }
+
+    #[test]
+    fn the_summary_lists_what_repeated_in_each_mission() {
+        let mut row = Row::failed("data", "EW03", 2, String::new());
+        assert_eq!(summary(std::slice::from_ref(&row)), "0 of 1 won");
+        row.repeating = vec!["door 300_door5 by terrorist n55".into(), "sound x.wav by n4".into()];
+        assert_eq!(summary(&[row, Row::failed("data", "CL01", 1, String::new())]),
+            "0 of 2 won\nrepeating in EW03 seed 2: door 300_door5 by terrorist n55; sound x.wav by n4");
+    }
+
+    #[test]
+    fn a_run_notes_doors_and_sounds_told_over_and_over() {
+        let mut sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        sim.add_player([0.0, 0.0, 0.0]);
+        let mut tally = crate::tally::Tally::default();
+        let sound = crate::sim::Event::Sound { name: "x.wav".into(), at: None, gain: 1.0, by: Some(crate::sim::SoundBy::Npc(3)) };
+        for _ in 0..12 {
+            sim.time += 0.1;
+            sim.door_notes.on = true;
+            sim.door_notes.push(sim.time, 0, &crate::door::DoorState::default(), crate::sim::doornote::DoorBy::Blast(None), "open");
+            listen(&mut tally, &mut sim, 0, std::slice::from_ref(&sound));
+        }
+        assert_eq!(repeats_of(&tally), ["door door 0 by blast", "sound x.wav by n3"]);
+    }
 }
+

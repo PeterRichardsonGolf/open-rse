@@ -77,6 +77,12 @@ pub fn find(name: &str) -> Option<std::path::PathBuf> {
     is_object.then(|| crate::util::find_named(std::path::Path::new("data/actor"), name)).flatten()
 }
 
+/// The sound the object file `name` plays while its object waits to be done; none when it names none
+pub fn operating_sound(name: &str) -> Option<String> {
+    let sound = read(&std::fs::read(find(name)?).ok()?).ok()?.sound_operating;
+    (!sound.is_empty() && !sound.eq_ignore_ascii_case("none")).then_some(sound)
+}
+
 impl MsoObject {
     /// The model drawn now: the one after once the objective is done
     pub fn model(&self, done: bool) -> &str {

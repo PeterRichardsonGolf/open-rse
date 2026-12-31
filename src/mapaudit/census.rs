@@ -225,7 +225,7 @@ pub fn census_level(c: &mut Census, name: &str, level: &map::Map, sht: Option<&c
                 c.add(&user, "touchplate filter", &format!("{filter:?}"), Handling::Handled, "door::Touchplate::filter_for");
             }
             K::Glass { .. } => c.add(&user, "dynamic object kind", "Glass", Handling::Handled, "glass.rs builds a pane"),
-            K::Dynamic { .. } => c.add(&user, "dynamic object kind", "Dynamic", Handling::ReadNotUsed, "no code outside the reader and a survey tool reads it"),
+            K::Dynamic { .. } => c.add(&user, "dynamic object kind", "Dynamic", Handling::Handled, "mapobject::read places it"),
             K::Animation { animation_type, .. } => {
                 use crate::door::AnimType;
                 if matches!(AnimType::of(animation_type), AnimType::OscilateRotation | AnimType::OscilateTranslation | AnimType::LoopRotation) {
@@ -236,7 +236,11 @@ pub fn census_level(c: &mut Census, name: &str, level: &map::Map, sht: Option<&c
             }
             K::TouchplateValue33 { .. } => c.add(&user, "dynamic object kind", "TouchplateValue33", Handling::ReadNotUsed, "no code outside the reader reads it"),
             K::Halo { .. } => c.add(&user, "dynamic object kind", "Halo", Handling::ReadNotUsed, "no code outside the reader reads it"),
-            K::StaticEffect => c.add(&user, "dynamic object kind", "StaticEffect", Handling::ReadNotUsed, "no code outside the reader reads it"),
+            K::StaticEffect => if crate::sprays::is_static_effect(&d.section_name) {
+                c.add(&user, "dynamic object kind", "StaticEffect", Handling::Handled, "sprays.rs draws it")
+            } else {
+                c.add(&user, "dynamic object kind", "StaticEffect", Handling::ReadNotUsed, "sprays::StackKind knows no such name")
+            },
         }
     }
     for room in &level.rooms.rooms {
@@ -248,7 +252,7 @@ pub fn census_level(c: &mut Census, name: &str, level: &map::Map, sht: Option<&c
             c.add(&user, "room weather box", "given", Handling::Handled, "weather.rs uses it");
         }
     }
-    let known_groups = crate::collision::ANY_SLOPE_FLOOR | crate::collision::NO_WALLS | crate::collision::SHOT_THROUGH
+    let known_groups = crate::level::ANY_SLOPE_FLOOR | crate::level::NO_WALLS | crate::level::SHOT_THROUGH
         | crate::map_view::wire::NOT_WALLS | crate::map_view::wire::NOT_FLOORS | crate::map_view::wire::ALL_FLOOR | crate::map_view::wire::WALKED;
     for object in &level.geometries.objects {
         for group in &object.collision_groups {
@@ -334,8 +338,12 @@ pub fn census_mission_text(c: &mut Census, key: &str, text: &str) {
     if !layout.landmarks.is_empty() {
         c.add(&user, "landmarks", "given", Handling::Handled, "drawn on the planning map (shell/plan_map.rs)");
     }
-    if !layout.vehicles.is_empty() {
-        c.add(&user, "vehicles", "given", Handling::ReadNotUsed, "only the planning map reads Layout::vehicles; no sim code moves one");
+    for v in &layout.vehicles {
+        if v.drive.car {
+            c.add(&user, "vehicles", "car", Handling::Handled, "placed, boarded, driven and shot at (sim/vehicle.rs)");
+        } else {
+            c.add(&user, "vehicles", "not a car", Handling::ReadNotUsed, "only the planning map reads it");
+        }
     }
     if layout.extraction.is_some() {
         c.add(&user, "extraction zone", "given", Handling::Handled, "sim::rules::MissionRules");

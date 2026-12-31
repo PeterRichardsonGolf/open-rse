@@ -6,7 +6,7 @@ use crate::grenade::Grenade;
 use crate::net::bot::{angle_between, horizontal, yaw_of};
 use crate::sim::squad::Navigation;
 use crate::sim::squad::tests::{HUMAN, level, room, run, stand};
-use crate::sim::{Event, Occupant};
+use crate::sim::{Actor, Event, Occupant};
 use std::rc::Rc;
 
 /// rm05 with the part `react` and the watching `watch` on or off, and only its farthest terrorist (it shoots no one: the shots below are made up), three
@@ -25,7 +25,7 @@ fn rm05_elite(react: bool, watch: bool) -> Option<(Sim, Squad)> {
 
 fn put(sim: &mut Sim, at: V3, fuse: f32, def: Option<GrenadeDef>) {
     let grenade = Grenade { pos: at, vel: [0.0; 3], fuse, spin: 0.0, at_rest: true };
-    sim.thrown.push(Thrown { grenade, owner: HUMAN, by: Occupant { slot: HUMAN, joined: 0 }, side: None, def: def.map(Rc::new), room: None });
+    sim.thrown.push(Thrown { grenade, owner: HUMAN, by: Occupant { slot: HUMAN, joined: 0 }, side: None, def: def.map(Rc::new), room: None, flying: Default::default() });
 }
 
 /// A way (a unit vector) from which a shot would pass through member 0's head along a line that
@@ -112,7 +112,7 @@ fn frag_near(react: bool) -> Option<(f32, f32, bool)> {
             break;
         }
         last = dist3(sim.players[m].player.pos, at);
-        covered = !frag_reaches(&sim, &sim.thrown[0], sim.players[m].player.pos);
+        covered = !frag_reaches(&sim, &sim.thrown[0], m);
     }
     println!("frag, react {react}: {last:.0} from it at the blast, which reaches {radius:.0}; behind cover {covered}");
     Some((last, radius, covered))
@@ -219,4 +219,32 @@ fn a_frag_behind_a_wall_sends_no_one_running() {
         .expect("a wall near the member");
     put(&mut sim, [eye[0] + w[0] * (wall + 60.0), eye[1], eye[2] + w[2] * (wall + 60.0)], 3.0, None);
     assert!(grenade_reaction(&squad, &sim, 0, false).is_none(), "the wall {wall:.0} off stops the blast");
+}
+
+#[test]
+fn a_frag_behind_a_door_sends_a_man_running_only_where_its_blast_would_reach_him() {
+    use crate::door::{Breaking, Toughness};
+    for (toughness, reaches) in [(Toughness::Heavy, true), (Toughness::Indestructible, false)] {
+        let world = crate::collision::CollisionWorld::floor_with_door(0.0, 3000.0, &[], ([-50.0, 0.0, -2.0], [50.0, 200.0, 2.0]));
+        let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(Rc::new(crate::demo::map()), world, config, None, Vec::new());
+        sim.add_player([0.0, 0.0, 60.0]);
+        sim.blast_rules = true;
+        sim.door_breaking = vec![Breaking { toughness, half_thin: 2.0, scale: (1.0, 25.0), ..Breaking::default() }];
+        put(&mut sim, [0.0, 0.0, -60.0], 1.0, None);
+        assert_eq!(frag_reaches(&sim, &sim.thrown[0], 0), reaches, "{toughness:?}");
+    }
+}
+
+/// The leaf is just high enough to cover a man from the grenade's centre, not from where its blast starts
+#[test]
+fn a_man_runs_from_a_frag_whose_blast_clears_the_door_that_hides_its_centre() {
+    let Some((sim, _)) = crate::sim::frag_doors_tests::made_with(crate::door::Toughness::Indestructible, "met", 45.0) else { return };
+    let mut sim = sim;
+    let at = [0.0, 20.0, -20.0];
+    put(&mut sim, at, 3.0, None);
+    let head = sim.blast_samples(Actor::Player(0))[0];
+    assert!(!sim.frag_clear("Grenade", None, at, head), "from the centre the leaf hides him");
+    assert!(sim.frag_clear("Grenade", None, [at[0], at[1] + crate::grenade::BLAST_SOUND_ABOVE, at[2]], head));
+    assert!(frag_reaches(&sim, &sim.thrown[0], 0));
 }

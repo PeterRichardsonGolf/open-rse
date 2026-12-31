@@ -32,8 +32,7 @@ const DRAG_HINT: &str = "Double-click adds. Drag to a team.";
 const CHIP_FOOT: f32 = 4.0;
 /// A favourite card's star (units)
 const STAR_R: f32 = 7.0;
-/// The HISTORY tab's rows, the MEDICAL tab's row height and its values' column, and its dashed line's length
-const HISTORY_ROWS: usize = 11;
+/// The MEDICAL tab's row height and its values' column
 const MEDICAL_ROW: f32 = 20.0;
 const MEDICAL_VALUE_X: f32 = 160.0;
 
@@ -289,6 +288,8 @@ impl OpsGear {
             Action::Watch => return Out::Watch,
             Action::Start if self.can_play() => return Out::Play,
             Action::Start => self.note = Some(self.why_not_play()),
+            // While a longer HISTORY is up the stick and the page keys scroll it; the d-pad still reaches every card
+            Action::Scroll(v) if self.dossier_tab == 1 && self.history_more => self.history_at.1 += v * SCROLL_STEP,
             Action::Scroll(v) => self.scroll += v * SCROLL_STEP,
             // The new map's actions are taken up by the pages that use them
             Action::Menu if self.of.zone == OpsZone::Bar => self.open_item_menu(self.of.cell),
@@ -349,6 +350,11 @@ impl OpsGear {
         if opened || sort_opened || self.drag.is_some() {
             acts.clear();
         }
+        let (rest, o) = self.watch_acts(&cx.ctx, acts);
+        acts = rest;
+        if o != Out::Stay {
+            out = o;
+        }
         // AUTO and its proposal's answers (A, X, B) come first while no menu or swap holds the keys
         if !self.overlay_open() && self.swap.is_none() {
             let (rest, o) = self.auto_actions(std::mem::take(&mut acts));
@@ -389,7 +395,10 @@ impl OpsGear {
                 self.row_focus = Some(0);
                 continue;
             }
+            // Up with nothing above it on the page goes to the header's Watch toggle
+            let top = (a == Action::Move(focus::Dir::Up) && self.swap.is_none() && self.of.carry.is_none() && !self.overlay_open()).then_some(self.of);
             let o = self.ops_action(a, &shown, l.cols);
+            self.watch_ring |= top == Some(self.of);
             if o != Out::Stay {
                 out = o;
             }
@@ -422,7 +431,7 @@ impl OpsGear {
         let spent = self.drag_spent;
         let clicked = clicked.filter(|_| !spent);
         self.strip_auto(clicked);
-        self.drag_frame(cx, size);
+        self.drag_frame(cx, size, Page::Operators);
         if let Some(StripOut::Cell(t, p)) = clicked {
             self.of.zone = OpsZone::Bar;
             self.of.cell = focus::cell_at(t, p, self.team_size);
@@ -650,6 +659,12 @@ impl OpsGear {
         items
     }
 
+    /// Fits an operator card's surname into `name_r`: tries the card's normal size down to a readable floor, using an
+    /// ellipsis only below that floor
+    pub(super) fn card_name(&self, cx: &Cx, name_r: Rect, op_name: &str) -> (u32, String) {
+        lay::fit_card_name(&Self::surname(op_name), name_r.width() - 16.0 * cx.u, |s, t| self.text_w(cx, s, t))
+    }
+
     fn draw_grid(&mut self, ui: &egui::Ui, cx: &Cx, l: &lay::Ops, shown: &[usize]) {
         let u = l.shared.u;
         let area = cx.rect(&l.grid);
@@ -736,10 +751,14 @@ impl OpsGear {
                 let ink = Ink { cx: &gcx, face: &self.face };
                 widgets::star(&ink, Pos2::new(badge_left - STAR_R * u - 4.0 * u, head.top() + 8.0 * u), STAR_R, true);
             }
-            let surname = lay::fit(&Self::surname(&op.name), name_r.width() - 16.0 * u, |t| self.text_w(&gcx, 16, t));
-            self.say_in(&gcx, 16, name_r, Align::Min, 8.0 * u, &surname, if unfit { DIM } else { TEXT });
+            let (name_size, surname) = self.card_name(&gcx, name_r, &op.name);
+            self.say_in(&gcx, name_size, name_r, Align::Min, 8.0 * u, &surname, if unfit { DIM } else { TEXT });
             if let Some(resp) = &resp {
                 if !self.overlay_open() {
+                    if crate::launcher::mouse::adopts(ui.ctx(), resp.rect) {
+                        self.of.zone = OpsZone::Grid;
+                        self.of.card = n;
+                    }
                     if resp.double_clicked() {
                         self.card_double_click(k);
                     } else if resp.clicked() {
@@ -859,7 +878,12 @@ impl OpsGear {
             // HISTORY: the biography after its first line (the name)
             1 => {
                 let text: String = rp::bio_text(&op.bio).lines().skip(1).map(str::trim).collect::<Vec<_>>().join("\n");
-                self.body(cx, tab_box, 14.0, HISTORY_ROWS, &text, BODY);
+                if self.history_at.0 != k {
+                    self.history_at = (k, 0.0);
+                }
+                let mut top = self.history_at.1;
+                self.history_more = self.text_scroll(ui, cx, "dossier-history", tab_box, 14.0, &text, BODY, &mut top);
+                self.history_at.1 = top;
             }
             // MEDICAL: date of birth, height, weight, hair, eyes, gender, a dashed line and the health word
             2 => {
@@ -1089,6 +1113,18 @@ mod flow_tests {
         assert_eq!(og.members(), 3, "Y moves, it does not remove");
         assert_eq!(roster_model::bar(&og.plan)[0].len(), 1);
         assert_eq!(roster_model::bar(&og.plan)[1].len(), 2);
+    }
+
+    #[test]
+    fn a_scroll_moves_a_longer_history_and_otherwise_the_cards() {
+        let (_d, mut og) = bare(&[("A", "ASSAULT")]);
+        og.dossier_tab = 1;
+        press(&mut og, Action::Scroll(1.0));
+        assert_eq!(og.history_at.1, 0.0, "a history that fits: the cards scroll");
+        og.history_more = true;
+        let cards = og.scroll;
+        press(&mut og, Action::Scroll(1.0));
+        assert!(og.history_at.1 > 0.0 && og.scroll == cards);
     }
 
     #[test]

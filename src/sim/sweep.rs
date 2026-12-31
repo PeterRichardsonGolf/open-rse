@@ -102,6 +102,31 @@ pub fn sweep_from(sht: &Sht, area: Option<(usize, usize)>, from: V3, to: V3, rad
     Sweep::Blocked
 }
 
+/// Whether a strip of the area `at` that would stop a walking body (`push`: by its height over the feet, on the side it
+/// faces) stands across the short step from `from` to `to`, for feet somewhere from `low` to `high`
+pub fn strip_between(sht: &Sht, (r, a): (usize, usize), from: V3, to: V3, low: f32, high: f32) -> bool {
+    let (room, p, q) = (&sht.rooms[r], [from[0], from[2]], [to[0], to[2]]);
+    let grid = &room.areas[a].grid;
+    let (Some(lo), Some(hi)) = (grid.cell(p[0].min(q[0]), p[1].min(q[1])), grid.cell(p[0].max(q[0]), p[1].max(q[1]))) else { return false };
+    (lo.0..=hi.0).any(|i| (lo.1..=hi.1).any(|j| grid.walls_in(i, j).iter().filter_map(|&k| room.walls.get(k as usize)).any(|w| {
+        let faces = (p[0] - w.from[0]) * w.normal[0] + (p[1] - w.from[1]) * w.normal[1] >= 0.0;
+        w.flags & LADDER_FLAG == 0 && faces && w.bottom < high + HEIGHT && w.top > low + STEP && crossing(p, q, w.from, w.to).is_some()
+    })))
+}
+
+/// Whether a wall strip stands across the line a man walks at his enemy along, from his feet `from` to `to`, with no
+/// radius: one that starts no higher than `HEIGHT` over his feet and stands a step or more over them, and a ladder's strip
+/// whatever its height. Only his own area's strips are read, and the line no further than the edge of that area's grid
+pub fn strip_across(sht: &Sht, from: V3, to: V3) -> bool {
+    let Some((room, area)) = sht.area_of(from).and_then(|at| sht.rooms.get(at.0).and_then(|r| Some((r, r.areas.get(at.1)?)))) else { return false };
+    let (a, b) = ([from[0], from[2]], [to[0], to[2]]);
+    let grid = &area.grid;
+    // How far along the line it leaves the grid
+    let edge = (0..2).filter(|&k| b[k] != a[k]).map(|k| ((if b[k] > a[k] { grid.max[k] } else { grid.min[k] }) - a[k]) / (b[k] - a[k])).fold(1.0f32, f32::min);
+    let counts = |w: &Wall| w.flags & LADDER_FLAG != 0 || (w.bottom - from[1] <= HEIGHT && w.top - from[1] >= STEP);
+    grid.walls.iter().flatten().filter_map(|&k| room.walls.get(k as usize)).any(|w| counts(w) && crossing(a, b, w.from, w.to).is_some_and(|(t, _)| t <= edge))
+}
+
 /// The walk sweep with `exact` saying which rule a strip is read by: off, the rule before
 /// recording version 102 (`wall_before`), which recordings made then replay with
 pub fn sweep_by(sht: &Sht, from: V3, to: V3, radius: f32, exact: bool) -> Sweep {
@@ -250,7 +275,7 @@ fn wall_before(sht: &Sht, w: &Wall, p: V3, q: V3, radius: f32) -> Sweep {
 
 /// Where the lines from `a` to `b` and from `c` to `d` cross, as a share of each (both from 0 to
 /// 1); none when they do not, or run side by side
-fn crossing(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<(f32, f32)> {
+pub(super) fn crossing(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<(f32, f32)> {
     let (r, s) = ([b[0] - a[0], b[1] - a[1]], [d[0] - c[0], d[1] - c[1]]);
     let den = r[0] * s[1] - r[1] * s[0];
     if den.abs() < 1e-9 {
@@ -274,6 +299,51 @@ fn crossing(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<(f32, 
 /// A stair's steps are no strips (on cl08's stairs only the stairwell's walls are), where the
 /// level's faces would stop a walk up a stair at its second step.
 pub fn push(sht: &Sht, from: V3, to: V3, radius: f32, height: f32) -> Option<V3> {
+    let (end, stopped) = push_out(sht, from, to, radius, height)?;
+    Some(if stopped { from } else { end })
+}
+
+/// `push` for a body that, with `squeeze_out`, may walk out of a squeeze. Two strips facing each other closer together than
+/// a body stop every point between them, so by `push` a man who got in there (the strips of an opening are not listed for
+/// the room he came from) can not move again: a plain bug of the original's. With `squeeze_out`, a man who a strip already
+/// stops at `from` and whom the pushes leave stopped takes his step from `from` without the part that goes nearer to such a
+/// strip; it stands where no strip stops him there but those, none nearer than before. Every other move is `push`'s.
+pub fn walk_push(sht: &Sht, from: V3, to: V3, radius: f32, height: f32, squeeze_out: bool) -> Option<V3> {
+    let (end, stopped) = push_out(sht, from, to, radius, height)?;
+    Some(if !stopped {
+        end
+    } else if squeeze_out {
+        out_of_squeeze(sht, from, to, radius, height).unwrap_or(from)
+    } else {
+        from
+    })
+}
+
+/// How much nearer to a strip the rounding of a slanted one may put a step along it
+const ALONG: f32 = 0.01;
+
+/// The step of `walk_push` out of a squeeze; none when no strip stops `from`, or the step may not be taken
+fn out_of_squeeze(sht: &Sht, from: V3, to: V3, radius: f32, height: f32) -> Option<V3> {
+    let walls = listed(sht, from, to, radius)?;
+    let held: Vec<(&Wall, f32)> = walls.iter().filter_map(|&w| stops(w, from, from, radius, height).map(|d| (w, d))).collect();
+    if held.is_empty() {
+        return None;
+    }
+    let (mut dx, mut dz) = (to[0] - from[0], to[2] - from[2]);
+    for (w, _) in &held {
+        let n = w.normal;
+        let away = dx * n[0] + dz * n[1];
+        if away < 0.0 {
+            dx -= away * n[0];
+            dz -= away * n[1];
+        }
+    }
+    let end = [from[0] + dx, to[1], from[2] + dz];
+    walls.iter().all(|&w| stops(w, from, end, radius, height).is_none_or(|d| held.iter().any(|&(h, was)| std::ptr::eq(h, w) && d >= was - ALONG))).then_some(end)
+}
+
+/// The strips the grid of the area under `from` lists in the cells round `to`, each once
+fn listed<'a>(sht: &'a Sht, from: V3, to: V3, radius: f32) -> Option<Vec<&'a Wall>> {
     let (r, a) = sht.area_of(from)?;
     let room = sht.rooms.get(r)?;
     let grid = &room.areas.get(a)?.grid;
@@ -287,28 +357,37 @@ pub fn push(sht: &Sht, from: V3, to: V3, radius: f32, height: f32) -> Option<V3>
     }
     listed.sort_unstable();
     listed.dedup();
-    let walls: Vec<&Wall> = listed.iter().filter_map(|&k| room.walls.get(k as usize)).collect();
-    let stops = |w: &Wall, p: V3| -> Option<f32> {
-        if !(w.bottom < p[1] + height && w.top > p[1] + STEP) {
-            return None;
-        }
-        let n = w.normal;
-        let d = |q: V3| (q[0] - w.from[0]) * n[0] + (q[2] - w.from[1]) * n[1];
-        let (dp, df) = (d(p), d(from));
-        if !(dp > -radius && dp < radius) || df < 0.0 {
-            return None;
-        }
-        // Along the strip, or within half the radius past an end and the radius of that end
-        let len = w.length();
-        if len < 1e-4 {
-            return None;
-        }
-        let along = [(w.to[0] - w.from[0]) / len, (w.to[1] - w.from[1]) / len];
-        let s = (p[0] - w.from[0]) * along[0] + (p[2] - w.from[1]) * along[1];
-        let near = |e: [f32; 2]| (p[0] - e[0]).hypot(p[2] - e[1]) < radius;
-        let on = (0.0..=len).contains(&s) || (s < 0.0 && -s <= radius / 2.0 && near(w.from)) || (s > len && s - len <= radius / 2.0 && near(w.to));
-        on.then_some(dp)
-    };
+    Some(listed.iter().filter_map(|&k| room.walls.get(k as usize)).collect())
+}
+
+/// How far in front of strip `w` the point `p` is, when `w` stops it for a move from `from` (see `push`)
+pub(crate) fn stops(w: &Wall, from: V3, p: V3, radius: f32, height: f32) -> Option<f32> {
+    if !(w.bottom < p[1] + height && w.top > p[1] + STEP) {
+        return None;
+    }
+    let n = w.normal;
+    let d = |q: V3| (q[0] - w.from[0]) * n[0] + (q[2] - w.from[1]) * n[1];
+    let (dp, df) = (d(p), d(from));
+    if !(dp > -radius && dp < radius) || df < 0.0 {
+        return None;
+    }
+    // Along the strip, or within half the radius past an end and the radius of that end
+    let len = w.length();
+    if len < 1e-4 {
+        return None;
+    }
+    let along = [(w.to[0] - w.from[0]) / len, (w.to[1] - w.from[1]) / len];
+    let s = (p[0] - w.from[0]) * along[0] + (p[2] - w.from[1]) * along[1];
+    let near = |e: [f32; 2]| (p[0] - e[0]).hypot(p[2] - e[1]) < radius;
+    let on = (0.0..=len).contains(&s) || (s < 0.0 && -s <= radius / 2.0 && near(w.from)) || (s > len && s - len <= radius / 2.0 && near(w.to));
+    on.then_some(dp)
+}
+
+/// `push` as far as the pushes go: where they leave the end point, and whether a strip still stops it there. None when no
+/// strip stops it
+pub fn push_out(sht: &Sht, from: V3, to: V3, radius: f32, height: f32) -> Option<(V3, bool)> {
+    let walls = listed(sht, from, to, radius)?;
+    let stops = |w: &Wall, p: V3| stops(w, from, p, radius, height);
     let mut end = to;
     let mut hit = false;
     for w in &walls {
@@ -322,10 +401,8 @@ pub fn push(sht: &Sht, from: V3, to: V3, radius: f32, height: f32) -> Option<V3>
     if !hit {
         return None;
     }
-    if end != from && walls.iter().any(|w| stops(w, end).is_some()) {
-        end = from;
-    }
-    Some(end)
+    let stopped = end != from && walls.iter().any(|w| stops(w, end).is_some());
+    Some((end, stopped))
 }
 
 /// How far `e` is from the line from `a` to `b`, across the floor
@@ -349,7 +426,7 @@ pub(crate) mod tests {
     /// One room of two areas side by side, each 1000 square: the first's floor at 0 over x 0 to
     /// 1000, the second's at `y` over x 1000 to 2000, a link between them along x = 1000; the room's
     /// `walls`, each listed in the single cell of the areas whose numbers it names
-    fn level(y: f32, walls: Vec<(Wall, Vec<usize>)>) -> Sht {
+    pub(in crate::sim) fn level(y: f32, walls: Vec<(Wall, Vec<usize>)>) -> Sht {
         let mut floor_tris = Vec::new();
         floor_tris.extend(square(0.0, 0.0, 1000.0, 1000.0, 0.0));
         floor_tris.extend(square(1000.0, 0.0, 2000.0, 1000.0, y));
@@ -364,6 +441,7 @@ pub(crate) mod tests {
             }
         };
         let room = Room {
+            cells: [1; 3],
             name: "1".into(), floor_tris, walls: walls.iter().map(|(w, _)| w.clone()).collect(),
             areas: vec![area(0, 0.0), area(1, 1000.0)], floors: vec![], bounds: [0.0, -1000.0, 0.0, 2000.0, 1000.0, 1000.0],
         };
@@ -386,6 +464,78 @@ pub(crate) mod tests {
     }
 
     const NORTH: (V3, V3) = ([500.0, 0.0, 200.0], [500.0, 0.0, 800.0]);
+
+    /// Two strips facing each other 70 apart, along z, at x = 500 and x = 570, as the sides of a window frame
+    fn frame() -> Sht {
+        let side = |x: f32, n: f32| Wall { flags: 0, bottom: 0.0, top: 250.0, from: [x, 400.0], to: [x, 600.0], normal: [n, 0.0] };
+        one_area(&[[0.0, 0.0, 1000.0, 1000.0, 0.0]], vec![side(500.0, 1.0), side(570.0, -1.0)])
+    }
+
+    /// Where a man at `from` gets to by a step of (`dx`, `dz`)
+    fn walked(sht: &Sht, from: V3, [dx, dz]: [f32; 2], out: bool) -> V3 {
+        let to = [from[0] + dx, from[1], from[2] + dz];
+        walk_push(sht, from, to, RADIUS, 175.0, out).unwrap_or(to)
+    }
+
+    #[test]
+    fn a_man_in_a_squeeze_walks_out_along_it() {
+        let sht = frame();
+        for x in [535.0, 512.0, 560.0] {
+            let at = [x, 0.0, 500.0];
+            for step in [[0.0, 10.0], [0.0, -10.0]] {
+                assert_eq!(walked(&sht, at, step, false), at, "the rule before holds him");
+                assert_eq!(walked(&sht, at, step, true), [x, 0.0, 500.0 + step[1]]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_man_in_a_squeeze_never_goes_nearer_a_wall() {
+        let sht = frame();
+        // In reach of both walls: a step at either is taken out, a step along the gap stays
+        let at = [535.0, 0.0, 500.0];
+        for dx in [-10.0, 10.0] {
+            assert_eq!(walked(&sht, at, [dx, 0.0], true), at);
+            assert_eq!(walked(&sht, at, [dx, 10.0], true), [535.0, 0.0, 510.0]);
+        }
+        // In reach of the one wall only: he may go away from it, as far as the other lets him
+        let by = [510.0, 0.0, 500.0];
+        assert_eq!(walked(&sht, by, [-10.0, 10.0], true), [510.0, 0.0, 510.0]);
+        for step in [[-10.0, 0.0], [30.0, 0.0], [25.0, 10.0]] {
+            let at = walked(&sht, by, step, true);
+            assert!(at[0] >= by[0] && at[0] <= 560.0, "{step:?}: {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_man_can_not_walk_into_a_squeeze() {
+        let sht = frame();
+        let mut at = [535.0, 0.0, 300.0];
+        for _ in 0..40 {
+            let next = walked(&sht, at, [0.0, 10.0], true);
+            assert_eq!(next, walked(&sht, at, [0.0, 10.0], false));
+            at = next;
+        }
+    }
+
+    // The line a man walks at his enemy along: any strip across it counts that stands a step over his feet and starts no
+    // higher than the sweep's height, and a ladder's strip whatever its height, of his own area
+    #[test]
+    fn a_strip_across_the_line_to_the_enemy_counts_by_its_height_or_its_flag() {
+        let across_it = |w: Wall| strip_across(&level(0.0, vec![(w, vec![0])]), NORTH.0, NORTH.1);
+        assert!(!strip_across(&level(0.0, vec![]), NORTH.0, NORTH.1));
+        assert!(across_it(across(0.0, 1000.0, 300.0)));
+        assert!(across_it(across(0.0, 1000.0, 61.0)) && !across_it(across(0.0, 1000.0, 60.0)));
+        assert!(across_it(Wall { bottom: 180.0, ..across(0.0, 1000.0, 300.0) }));
+        assert!(!across_it(Wall { bottom: 181.0, ..across(0.0, 1000.0, 300.0) }));
+        assert!(across_it(Wall { flags: LADDER_FLAG, ..across(0.0, 1000.0, 10.0) }));
+        // No radius: a strip that ends beside the line is passed
+        assert!(!across_it(across(505.0, 1000.0, 300.0)));
+        let far = Wall { flags: 0, bottom: 0.0, top: 300.0, from: [1500.0, 0.0], to: [1500.0, 1000.0], normal: [1.0, 0.0] };
+        // Only the strips of his own area, and no further than its edge
+        assert!(!strip_across(&level(0.0, vec![(far.clone(), vec![1])]), [500.0, 0.0, 500.0], [1800.0, 0.0, 500.0]));
+        assert!(!strip_across(&level(0.0, vec![(far, vec![0])]), [500.0, 0.0, 500.0], [1800.0, 0.0, 500.0]));
+    }
 
     #[test]
     fn an_open_floor_is_clear_and_a_tall_wall_across_it_blocks() {
@@ -483,7 +633,7 @@ pub(crate) mod tests {
             grid: Grid { min: [x0, z0], max: [x1, z1], cells: [1, 1], cover: vec![vec![]], walls: vec![(0..walls.len() as u16).collect()] },
             ..Area::default()
         };
-        let room = Room { name: "1".into(), floor_tris, walls, areas: vec![area], floors: vec![], bounds: [x0, -1000.0, z0, x1, 1000.0, z1] };
+        let room = Room { cells: [1; 3], name: "1".into(), floor_tris, walls, areas: vec![area], floors: vec![], bounds: [x0, -1000.0, z0, x1, 1000.0, z1] };
         Sht { rooms: vec![room], links: vec![] }
     }
 
@@ -621,4 +771,5 @@ pub(crate) mod tests {
         let unlisted = level(0.0, vec![(across(0.0, 1000.0, 300.0), vec![1])]);
         assert_eq!(sweep(&unlisted, NORTH.0, NORTH.1), Sweep::Clear);
     }
+
 }

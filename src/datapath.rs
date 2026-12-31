@@ -65,8 +65,18 @@ pub fn our_mods_file(dir: &Path, root: &Path) -> PathBuf {
 /// real one, so the game and the launcher name it alike however each was given it ("." or the
 /// full path)
 pub fn install_key(root: &Path) -> String {
+    let root = folder_of(root);
     let real = std::fs::canonicalize(root).or_else(|_| std::path::absolute(root)).unwrap_or_else(|_| root.to_path_buf());
-    spelled_key(&real)
+    // A portable copy on a stick names a game folder that travels with it from its own folder, so that
+    // the files kept for it are found when the stick's name changes
+    let kept = crate::portable::shorten(&real);
+    spelled_key(Path::new(&kept))
+}
+
+/// The folder a root names: an empty one, as a game started straight into a mission has, is the folder it runs in,
+/// which the system knows by "." alone
+fn folder_of(root: &Path) -> &Path {
+    if root.as_os_str().is_empty() { Path::new(".") } else { root }
 }
 
 fn spelled_key(path: &Path) -> String {
@@ -77,7 +87,7 @@ fn spelled_key(path: &Path) -> String {
 /// kept files under it belong to the install `root` only when `root` is the folder `here` the
 /// process runs in
 pub(crate) fn old_dot_key(root: &Path, here: &Path) -> Option<String> {
-    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let real = |p: &Path| std::fs::canonicalize(folder_of(p)).ok();
     (real(root).is_some() && real(root) == real(here)).then(|| spelled_key(Path::new(".")))
 }
 
@@ -243,6 +253,15 @@ mod tests {
         // The process's own folder spelled "." is the same install as its full path
         let here = std::env::current_dir().unwrap();
         assert_eq!(install_key(std::path::Path::new(".")), install_key(&here));
+    }
+
+    // A game started straight into a mission names no install: its root is the empty path, the folder it runs in
+    #[test]
+    fn a_game_that_names_no_install_reads_the_mods_list_of_the_folder_it_runs_in() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(install_key(Path::new("")), install_key(&here));
+        assert_eq!(old_dot_key(Path::new(""), &here), old_dot_key(&here, &here));
+        assert!(old_dot_key(Path::new(""), &here).is_some());
     }
 
     #[test]

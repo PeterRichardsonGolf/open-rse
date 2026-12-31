@@ -28,6 +28,11 @@ src/gamespec.rs:RogueSpear.exe  # the name of the game's own program file, which
 src/launcher/library.rs:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
 src/launcher/library.rs:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
 src/shell/layout.rs:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/menus_make/tables_place.rs:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/menus_make/tables_place.rs:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/shell/tables.rs:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/shell/tables.rs:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names
+src/shell_run.rs:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
 tools/exe_tables.py:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
 tools/test_exe_tables.py:R6BO.exe  # the name of the game's own program file, which players see; the owner allowed the names
 tools/test_exe_tables.py:RogueSpear.exe  # the name of the game's own program file, which players see; the owner allowed the names

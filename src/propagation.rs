@@ -150,6 +150,13 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// Everything held, in an order that does not change from run to run, for comparing two builds of it
+    #[cfg(test)]
+    pub(crate) fn canon(&self) -> String {
+        let by_room: std::collections::BTreeMap<_, _> = self.by_room.iter().collect();
+        format!("{:?}", (&self.portals, by_room))
+    }
+
     pub fn new(portals: Vec<Portal>) -> Graph {
         let mut by_room: HashMap<u32, Vec<usize>> = HashMap::new();
         for (i, p) in portals.iter().enumerate() {
@@ -162,8 +169,8 @@ impl Graph {
     }
 
     /// The portals of a map
-    pub fn of_map(map: &crate::map::Map) -> Graph {
-        Graph::new(map.portals.portals.iter().map(|p| {
+    pub fn of_map(map: &dyn crate::level::Level) -> Graph {
+        Graph::new(map.portals().iter().map(|p| {
             Portal::new(&p.name, [p.room, p.opposite_room], p.coordinates.iter().map(|v| [v.x, v.y, v.z]).collect())
         }).collect())
     }

@@ -1,0 +1,20 @@
+// M50 Copper King, in watch mode. The second team goes to the church tower at once, leaves the guards it passes alone, and
+// covers the road the bus takes. The first team clears the town as the shipped plan has it, with loud guns: a guard who
+// hears them runs to warn the bus driver, and he drives past the tower.
+Team 1
+ROE Recon
+Shipped 21
+Shipped 106
+Shipped 111
+MoveTo 26807 34587 20467 1
+Shipped 124
+Shipped 128
+MoveTo 27222 34987 20083 1
+Shipped 129 130
+Team 0
+Primary "pw_m4.wpn" 5 "5.56x45mm(FMJ)"
+Shipped 1 59
+Shipped 61 83
+Shipped 85 112
+Shipped 114 121
+Shipped 123 154

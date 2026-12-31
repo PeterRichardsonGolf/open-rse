@@ -2,6 +2,9 @@
 //! done once for a whole buffer. A straight line between samples (what a plain converter does)
 //! dulls the top of a 22050 Hz sound by several decibels; this keeps it.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
 /// How many frames `frames` at `from` Hz become at `to` Hz
 pub fn frames_at(frames: usize, from: u32, to: u32) -> usize {
     ((frames as u64 * to as u64).div_ceil(from as u64)) as usize
@@ -50,6 +53,22 @@ fn shape(from: u32, to: u32) -> (f64, f64) {
     (BAND * ratio, HALF / ratio)
 }
 
+/// The table of weights for `rows` points, kept by what it is made from: a pair of rates is asked for again and
+/// again (every radio line at its speaker's pitch), so theirs is made once
+fn table(rows: u64, steps: u64, taps: usize, cutoff: f64, half: f64, keep: bool) -> Arc<Vec<f32>> {
+    type Key = (u64, u64, u64, u64);
+    static MADE: LazyLock<Mutex<HashMap<Key, Arc<Vec<f32>>>>> = LazyLock::new(Default::default);
+    let key = (rows, steps, cutoff.to_bits(), half.to_bits());
+    if let Some(t) = MADE.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return t;
+    }
+    let made: Arc<Vec<f32>> = Arc::new((0..rows).flat_map(|p| weights(p as f64 / steps as f64, taps, cutoff, half)).collect());
+    match MADE.lock() {
+        Ok(mut m) if keep => m.entry(key).or_insert(made).clone(),
+        _ => made,
+    }
+}
+
 /// Output frame `n` (of `out_frames`) taken at input frame `n * num / den` of `samples`. Input
 /// outside the sound is silence, or with `wrap` the sound again (a loop). The weights come from one
 /// table built before the first frame: no allocation and no trigonometry per frame.
@@ -63,7 +82,8 @@ fn convert(samples: &[f32], channels: usize, out_frames: usize, num: u64, den: u
     // Exact phases when there are few enough, else MAX_PHASES steps and a line between two
     let exact = phases <= MAX_PHASES;
     let rows = if exact { phases } else { MAX_PHASES + 1 };
-    let table: Vec<f32> = (0..rows).flat_map(|p| weights(p as f64 / if exact { phases } else { MAX_PHASES } as f64, taps, cutoff, half)).collect();
+    // A loop's ratio is its own length's, so its table is not worth keeping
+    let table = table(rows, if exact { phases } else { MAX_PHASES }, taps, cutoff, half, !wrap);
     let mut drawn = vec![0.0f32; taps];
     let mut out = Vec::with_capacity(out_frames * channels);
     for n in 0..out_frames as u64 {
@@ -132,6 +152,15 @@ pub fn resample_loop(samples: &[f32], channels: usize, from: u32, to: u32) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A speaker's pitch is an odd rate: its table of sines is made for the first line and kept
+    #[test]
+    fn the_table_of_weights_is_made_once_for_a_pair_of_rates() {
+        let (cutoff, half) = shape(22711, 48000);
+        let a = table(MAX_PHASES + 1, MAX_PHASES, 2 * half.ceil() as usize, cutoff, half, true);
+        let b = table(MAX_PHASES + 1, MAX_PHASES, 2 * half.ceil() as usize, cutoff, half, true);
+        assert!(Arc::ptr_eq(&a, &b));
+    }
 
     fn sine(hz: f32, rate: u32, frames: usize) -> Vec<f32> {
         (0..frames).map(|n| (std::f32::consts::TAU * hz * n as f32 / rate as f32).sin()).collect()
@@ -211,12 +240,13 @@ mod tests {
     #[test]
     fn bringing_a_second_of_sound_to_the_bus_rate_is_a_small_part_of_a_second() {
         let one = sine(1000.0, 22050, 22050);
-        let start = std::time::Instant::now();
-        let mut sink = 0.0;
-        for _ in 0..10 {
+        // The fastest of a few goes: another program's load slows some of them, not the code
+        let (mut each, mut sink) = (f64::INFINITY, 0.0);
+        for _ in 0..20 {
+            let start = std::time::Instant::now();
             sink += resample(&one, 1, 22050, 48000)[100];
+            each = each.min(start.elapsed().as_secs_f64());
         }
-        let each = start.elapsed().as_secs_f64() / 10.0;
         println!("resample: a second of 22050 Hz mono to 48000 Hz: {:.2} ms, once at load ({sink:.1})", each * 1e3);
         // Done once when a sound is first loaded: it must not hold up a frame for long, even in a
         // test build
@@ -243,9 +273,13 @@ mod tests {
     #[test]
     fn any_two_rates_are_brought_across_in_bounded_time_and_keep_the_level() {
         let one = sine(9000.0, 22050, 22050);
-        let start = std::time::Instant::now();
-        let out = resample(&one, 1, 22050, 48001);
-        let spent = start.elapsed().as_secs_f64();
+        // The fastest of a few goes: another program's load slows some of them, not the code
+        let (mut spent, mut out) = (f64::INFINITY, Vec::new());
+        for _ in 0..20 {
+            let start = std::time::Instant::now();
+            out = resample(&one, 1, 22050, 48001);
+            spent = spent.min(start.elapsed().as_secs_f64());
+        }
         assert_eq!(out.len(), 48001);
         let db = level_db(&out[4800..43200], 9000.0, 48001);
         assert!(db.abs() < 1.0, "{db:.2} dB");

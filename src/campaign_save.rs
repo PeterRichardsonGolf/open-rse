@@ -286,7 +286,7 @@ fn stem_for(number: usize) -> String {
 }
 
 // Write a file by a temporary name and rename it over the target
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -505,6 +505,17 @@ pub fn write_sav(roots: &SaveRoots, c: &Campaign, mission: &str, save: &SaveFile
 /// Takes one mission's save out of the campaign's folder in the user data folder (a save written and then undone)
 pub fn remove_sav(roots: &SaveRoots, c: &Campaign, mission: &str) -> Result<(), SaveError> {
     Ok(std::fs::remove_file(user_folder(roots, c)?.join(sav_name(mission)))?)
+}
+
+/// The operatives a campaign mission's roster has tired, for a game started as `start`: the roster of the mission's own
+/// save, for the start `campaign:at:PACK:FOLDER:MISSION`. None for a practice and every other start, or without the save
+pub fn tired_at_start(install_root: &Path, user_dir: &Path, start: &str) -> Vec<String> {
+    let parts: Vec<&str> = start.split(':').collect();
+    let ["campaign", "at", pack, folder, mission] = parts[..] else { return Vec::new() };
+    let roots = SaveRoots::for_pack(install_root, pack, user_dir);
+    let campaign = list_campaigns(&roots).into_iter().find(|c| c.record.folder.eq_ignore_ascii_case(folder));
+    let save = campaign.and_then(|c| read_sav(&roots, &c, mission).ok());
+    save.map_or_else(Vec::new, |s| s.roster.into_iter().filter(|e| e.fatigued).map(|e| e.name).collect())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -955,6 +966,19 @@ mod tests {
         }
         assert!(matches!(new_campaign(&r, "one more", 0), Err(SaveError::NoFreeNumber)));
         assert_eq!(list_campaigns(&r).len(), 64);
+    }
+
+    // The start of a campaign mission names its pack, folder and mission; a practice and every other start name no save
+    #[test]
+    fn the_tired_operatives_are_those_the_missions_save_marks() {
+        let (install, user, r) = roots();
+        let c = new_campaign(&r, "main", 1).unwrap();
+        write_sav(&r, &c, "CL01.MIS", &sample()).unwrap();
+        let tired = |start: String| tired_at_start(install.path(), user.path(), &start);
+        assert_eq!(tired(format!("campaign:at:pack:{}:cl01.mis", c.stem)), ["Haider.act"]);
+        for start in [format!("campaign:at:pack:{}", c.stem), format!("campaign:at:pack:{}:CL02.MIS", c.stem), "campaign:at:pack:camp0042:CL01.MIS".to_string(), "custom_mission:2:1:0:20".to_string()] {
+            assert!(tired(start.clone()).is_empty(), "{start}");
+        }
     }
 
     #[test]

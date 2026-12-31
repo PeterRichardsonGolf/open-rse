@@ -68,6 +68,9 @@ pub fn parse(text: &str) -> Result<Element, String> {
                 }
                 Some(element)
             } else {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(format!("Elements nested more than {MAX_DEPTH} deep"));
+                }
                 let element = open_element(&mut input)?;
                 let rest = input.trim_start();
                 if let Some(next) = rest
@@ -107,6 +110,9 @@ pub fn parse(text: &str) -> Result<Element, String> {
     }
     root.ok_or_else(|| "Missing root element".into())
 }
+
+/// The most elements that stand one inside another, the root counted
+const MAX_DEPTH: usize = 64;
 
 fn take_name<'a>(input: &mut &'a str) -> &'a str {
     let end = input
@@ -267,6 +273,16 @@ mod tests {
             },
             |bytes| parse(std::str::from_utf8(bytes).map_err(|error| error.to_string())?).map(drop),
         );
+    }
+
+    #[test]
+    fn elements_nested_too_deep_are_an_error() {
+        let nested = |n: usize| "<a>".repeat(n) + &"</a>".repeat(n);
+        assert!(parse(&nested(MAX_DEPTH)).is_ok());
+        assert!(parse(&nested(MAX_DEPTH + 1)).is_err());
+        // However deep a file goes, it is an error and no crash
+        assert!(parse(&nested(1_000_000)).is_err());
+        assert!(parse(&("<a>".repeat(MAX_DEPTH) + "<b/>" + &"</a>".repeat(MAX_DEPTH))).is_err());
     }
 }
 

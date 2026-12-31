@@ -1,10 +1,10 @@
 //! OPTIONS > MODS and OPTIONS > LIBRARY.
 //!
-//! MODS: the install's mods as rr's own MODS page lists them (AVAILABLE: the ones off, ACTIVE: the ones on, in the
+//! MODS: the install's mods as rr's own MODS page lists them (INACTIVE: the ones off, ACTIVE: the ones on, in the
 //! game's path order, never a campaign mod) with the same rules (`shell::mods_page::ModsPage`), kept in rr's own file
 //! in the user data folder (`datapath::save_our_mods`; the game's ModsSettings.txt is only read). A switches the picked
 //! mod on or off, X raises and Y lowers an active mod's priority, F1 / L3 shows its ModsContents.txt; the mouse picks
-//! a row, clicks its switch, drags an active mod to a new place. The four DISABLE DEFAULT boxes are the group's rows.
+//! a row, clicks its switch or the name twice, drags a mod to the other list or an active one to a new place. The four DISABLE DEFAULT boxes are the group's rows.
 //!
 //! LIBRARY: the game folder (A types a new one: eframe offers no folder dialog; a folder with no install is refused
 //! with the reason), the installs found beside it (`library::scan`, `library::report`), the rr program (read only).
@@ -13,14 +13,16 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-use super::super::draw::Ink;
+use super::super::draw::{Cx, Ink};
 use super::super::flow::Screen;
 use super::super::focus::{Action, Dir};
 use super::super::library;
 use super::super::settings::{self, Value};
 use super::super::tokens::{ACCENT, BG, BODY, DIM, LINE, PANEL, RADIUS, RAISED, SELECTED, TEXT};
-use super::super::widgets::HelpOverlay;
+use super::super::widgets::{self, HelpOverlay};
 use super::options_page::{self as op, Zone};
+use super::super::ops_gear::Lists;
+use crate::datapath::DataPath;
 use crate::shell::mods_page::ModsPage;
 
 /// MODS' own state; made again each time OPTIONS opens
@@ -28,7 +30,7 @@ use crate::shell::mods_page::ModsPage;
 pub struct ModsState {
     /// The install's mods, read when the group shows
     pub page: Option<ModsPage>,
-    /// The list with the ring: 0 AVAILABLE, 1 ACTIVE
+    /// The list with the ring: 0 INACTIVE, 1 ACTIVE
     pub list: usize,
     /// The picked mod's ModsContents.txt over the page
     pub help: Option<HelpOverlay>,
@@ -36,6 +38,9 @@ pub struct ModsState {
     pub note: Option<String>,
     /// Each list's first row shown
     pub top: [usize; 2],
+    /// How far each list is scrolled, in points, and the picked row it last came into view for
+    pub slide: [f32; 2],
+    pub followed: [Option<usize>; 2],
     /// Where the last frame drew each list's rows
     pub bodies: Vec<Rect>,
     /// When the install's mods folder last changed, as the list was read
@@ -61,6 +66,53 @@ pub struct LibraryState {
     pub scroll: usize,
 }
 
+/// What the launcher shows of the game's files, read again for the mods and DISABLE DEFAULT boxes as they are now
+pub(super) struct Reread {
+    dp: DataPath,
+    tables: crate::shell::tables::Tables,
+    exe: std::sync::Arc<crate::exe_tables::ExeTables>,
+    catalog: crate::launcher::catalog::Catalog,
+    caps: crate::custom_levels::Caps,
+    lists: Lists,
+    /// The roster on the pages that is not the custom missions' (`Launcher::gear_on`), and its own lists
+    lent: Option<(Option<String>, Lists)>,
+}
+
+impl Reread {
+    fn read(root: &Path, boxes: [bool; 4], lent: Option<Option<String>>) -> Reread {
+        // One at a time: the engine's own set is the last switch's, whichever thread is quicker
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::gamedata::in_use(root) {
+            crate::gamedata::refresh();
+        }
+        let boxed = |mut dp: DataPath| {
+            dp.disable_default = boxes;
+            dp
+        };
+        let dp = boxed(DataPath::made_for(root, crate::gamedata::Play::Menus));
+        let tables = crate::shell::tables::Tables::load_filled(&dp);
+        let exe = crate::exe_tables::for_root(root);
+        Reread {
+            catalog: crate::launcher::catalog::Catalog::load_with(&dp, &tables.strings, &exe),
+            caps: crate::custom_levels::Caps::load(&dp),
+            lists: Lists::read(dp.clone()),
+            lent: lent.map(|pack| {
+                let lists = Lists::read(pack.as_deref().map_or_else(|| dp.clone(), |p| boxed(DataPath::made_for(root, crate::gamedata::Play::Campaign(p)))));
+                (pack, lists)
+            }),
+            dp,
+            tables,
+            exe,
+        }
+    }
+}
+
+/// The DISABLE DEFAULT boxes as rr's settings file has them
+pub(super) fn saved_boxes(config: &Result<PathBuf, String>) -> [bool; 4] {
+    crate::shell::mods_page::BOX_CVARS.map(|cvar| crate::config::saved_value(config, cvar).is_some_and(|w| w.trim() == "1" || w.trim().eq_ignore_ascii_case("true")))
+}
+
 /// LIBRARY's rows
 pub const LIBRARY_ROWS: usize = 3;
 
@@ -70,6 +122,14 @@ const LIST_ROW: f32 = 36.0;
 const LIST_ROWS: usize = 8;
 const LIST_GAP: f32 = 24.0;
 const SWITCH_W: f32 = 64.0;
+/// A list's scroll bar, with the room at each side of it
+const BAR_W: f32 = 6.0;
+const BAR_PAD: f32 = 5.0;
+/// The name that goes with the pointer in a drag: its height, and how far from the pointer it stands
+const DRAG_H: f32 = 32.0;
+const DRAG_OFF: f32 = 12.0;
+/// The list of the mods that are off
+const INACTIVE_MODS: &str = "INACTIVE MODS";
 const SWITCH_PAD: f32 = 4.0;
 const LIST_TEXT: u32 = 14;
 // The note under the lists
@@ -80,7 +140,7 @@ const REPORT_LINE: f32 = 22.0;
 const REPORT_TEXT: f32 = 14.0;
 
 /// The words of the page (the string table's where it has them: the button words over A, X and Y)
-const SWITCHED_HELP: &str = "A mod lower in ACTIVE is searched first: where two mods change the same file, the lower one wins. A change applies at the next mission start.";
+const SWITCHED_HELP: &str = "A mod lower in ACTIVE is searched first: where two mods change the same file, the lower one wins. A change applies at the next mission start. Drag a mod across, or click its box.";
 const CONTENTS: &str = "Mod contents";
 const NO_FOLDER: &str = "No user data folder: the mods could not be kept.";
 const GAME_FOLDER: &str = "Game folder";
@@ -95,6 +155,88 @@ const NOT_A_FOLDER: &str = "no folder there";
 pub(super) const NO_LIST: &str = "No active mod has these items: the box stays off.";
 
 impl super::Launcher {
+    /// The roster on the pages when it is not the custom missions': a campaign's (its pack) or a training course's (None)
+    fn gear_on(&self) -> Option<Option<String>> {
+        self.custom_gear.as_ref().map(|_| self.campaign_session.as_ref().map(|s| s.pack.clone()))
+    }
+
+    /// The mods or a DISABLE DEFAULT box changed: everything the pages list is read again, away from the window
+    /// (`mods_reread_poll` takes it). A change while one is read starts another, and the first one's answer is dropped
+    pub(super) fn mods_reread(&mut self) {
+        if self.later() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (root, boxes) = (self.root.clone(), saved_boxes(&self.config));
+        let lent = self.gear_on();
+        #[cfg(test)]
+        let kept = crate::gamedata::mods_config_dir();
+        std::thread::spawn(move || {
+            // A test's own mods folder is set for each thread
+            #[cfg(test)]
+            if let Some(dir) = kept {
+                crate::gamedata::set_mods_config_for_test(dir);
+            }
+            let _ = tx.send(Reread::read(&root, boxes, lent));
+        });
+        self.mods_job = Some(rx);
+    }
+
+    /// Takes what `mods_reread` read, once it is there: the lists, the words, the pictures and the levels are the new set's,
+    /// the men stay, and what a man carried that the game now lacks is taken off him and named
+    pub(super) fn mods_reread_poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.mods_job else { return };
+        let new = match rx.try_recv() {
+            Ok(new) => new,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return ctx.request_repaint_after(std::time::Duration::from_millis(super::mission_page::REPAINT_MS)),
+            Err(_) => {
+                self.mods_job = None;
+                self.last = Some("The mods could not be read: start the launcher again.".to_string());
+                self.last_alert = true;
+                return;
+            }
+        };
+        self.mods_job = None;
+        self.dp = new.dp;
+        self.caps = new.caps;
+        self.take_tables(new.tables, new.exe, new.catalog);
+        // Pictures, words and pages read from the old set
+        self.textures.clear();
+        self.renderer = None;
+        self.face = None;
+        self.briefing = None;
+        // The crosshair page's lists, weapons and colours, and the launcher's own crosshair, made from the old list
+        self.xpage.forget_files();
+        self.bpage.forget_files();
+        self.mpage.wells.clear();
+        self.mpage.marks = None;
+        self.results.ops.clear();
+        self.campaign_forget_files();
+        self.plan_flow.mark_stale();
+        // The rosters: the custom missions', and a campaign's or a course's on the pages, each on its own set
+        let on = self.gear_on();
+        match (new.lent, &on) {
+            (Some((of, lists)), Some(now)) if of == *now => {
+                if let Some(og) = &mut self.opsgear {
+                    og.take_lists(lists);
+                }
+                if let Some(og) = self.custom_gear.as_mut().and_then(Option::as_mut) {
+                    og.take_lists(new.lists);
+                }
+            }
+            (None, None) => {
+                if let Some(og) = &mut self.opsgear {
+                    og.take_lists(new.lists);
+                }
+            }
+            // Another roster came to the pages while the lists were read: once more, for that one
+            _ => self.mods_reread(),
+        }
+        if self.campaign_session.is_some() {
+            self.campaign_base = self.campaign_base_plan();
+        }
+    }
+
     /// The install's mods, read the first time the group asks
     fn mods_list(&mut self) -> &mut ModsPage {
         if self.modsg.page.is_none() {
@@ -119,6 +261,7 @@ impl super::Launcher {
         self.modsg.blanks.clear();
         self.mods_list();
         self.mods_clear_boxes();
+        self.mods_reread();
     }
 
     /// Whether an active mod has the kit list the box `which` is for, read without changing the page
@@ -138,7 +281,7 @@ impl super::Launcher {
             return *n;
         }
         let n = crate::util::find_path(&self.dp.root, &format!("mods/{name}")).filter(|d| d.is_dir())
-            .map_or(0, |dir| crate::shell::tables::blanked_by(&dir, &self.strings));
+            .map_or(0, |dir| crate::shell::tables::blanked_by(&self.dp.root, &dir, &self.strings));
         self.modsg.blanks.insert(name.to_string(), n);
         n
     }
@@ -153,7 +296,7 @@ impl super::Launcher {
         }
     }
 
-    /// The rows of AVAILABLE (0) and ACTIVE (1)
+    /// The rows of INACTIVE (0) and ACTIVE (1)
     pub(super) fn mods_rows(&mut self, list: usize) -> Vec<String> {
         self.mods_list().rows(list)
     }
@@ -173,6 +316,7 @@ impl super::Launcher {
             Some(dir) => crate::datapath::save_our_mods(&dir, &root, &active).err().map(|e| format!("The mods could not be kept: {e}")),
         };
         self.mods_clear_boxes();
+        self.mods_reread();
     }
 
     /// An active mod has the kit list the DISABLE DEFAULT box `which` is for (rr's page greys the box otherwise)
@@ -199,6 +343,21 @@ impl super::Launcher {
     fn mods_switch(&mut self, name: &str) {
         let on = !self.mods_list().active().iter().any(|n| n == name);
         self.mods_list().set(name, on);
+        self.mods_keep();
+    }
+
+    /// Puts the mod `name` on ACTIVE's row `to` (past its end: last), switching it on if it was off, and keeps it
+    fn mods_place(&mut self, name: &str, to: usize) {
+        let page = self.mods_list();
+        page.set(name, true);
+        let rows = page.rows(1);
+        let Some(from) = rows.iter().position(|n| n == name) else { return };
+        let to = to.min(rows.len() - 1);
+        for _ in 0..from.abs_diff(to) {
+            page.move_mod(name, if to > from { 1 } else { -1 });
+        }
+        page.pick_row(1, to);
+        self.modsg.list = 1;
         self.mods_keep();
     }
 
@@ -274,37 +433,42 @@ impl super::Launcher {
         let u = ink.cx.u;
         let focused = self.opage.zone == Zone::Mods;
         let w = (right - x0 - LIST_GAP * u) / 2.0;
-        let mut drag: Option<(String, usize)> = None;
+        let pitch = LIST_ROW * u;
+        // The mod being dragged, and the one let go: its list, name and row
+        let mut held: Option<(usize, String)> = None;
+        let mut dropped: Option<(usize, String, usize)> = None;
         self.modsg.bodies.clear();
         for list in 0..2 {
             let left = x0 + list as f32 * (w + LIST_GAP * u);
             let head = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, LIST_HEAD * u));
-            let word = self.word(if list == 0 { "OMW_AVAILABLE_MODS" } else { "OMW_ACTIVE_MODS" }).to_uppercase();
+            let word = if list == 0 { INACTIVE_MODS.to_string() } else { self.word("OMW_ACTIVE_MODS").to_uppercase() };
             ink.say_in(op::ROW_TEXT, head, Align::Min, 0.0, &word, TEXT);
             let body = Rect::from_min_size(Pos2::new(left, head.bottom()), Vec2::new(w, LIST_ROWS as f32 * LIST_ROW * u));
             ink.round(body, RADIUS, PANEL);
             self.modsg.bodies.push(body);
             let rows = self.mods_rows(list);
             let pick = self.mods_list().pick(list);
-            // The picked row kept in view
-            let mut first = self.modsg.top[list].min(rows.len().saturating_sub(LIST_ROWS));
-            if pick < first {
-                first = pick;
-            } else if pick >= first + LIST_ROWS {
-                first = pick + 1 - LIST_ROWS;
+            // A row picked anew comes into view; the wheel and the bar go where they like
+            let most = rows.len().saturating_sub(LIST_ROWS);
+            let mut first = self.modsg.top[list].min(most);
+            if self.modsg.followed[list] != Some(pick) {
+                self.modsg.followed[list] = Some(pick);
+                first = first.clamp((pick + 1).saturating_sub(LIST_ROWS), pick);
             }
-            if ui.rect_contains_pointer(body) {
-                let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-                if wheel.abs() >= LIST_ROW * u {
-                    first = if wheel > 0.0 { first.saturating_sub(1) } else { (first + 1).min(rows.len().saturating_sub(LIST_ROWS)) };
-                }
+            let mut slide = self.modsg.slide[list];
+            if (slide / pitch).round() as usize != first {
+                slide = first as f32 * pitch;
             }
-            self.modsg.top[list] = first;
+            let track = Rect::from_min_max(Pos2::new(body.right() - (BAR_W + BAR_PAD) * u, body.top() + BAR_PAD * u), Pos2::new(body.right() - BAR_PAD * u, body.bottom() - BAR_PAD * u));
+            let bar = widgets::scrollbar(ink, ui, egui::Id::new(("mods-bar", list)), body, track, body.height(), rows.len() as f32 * pitch, &mut slide, &[]);
+            let first = ((slide / pitch).round() as usize).min(most);
+            (self.modsg.slide[list], self.modsg.top[list]) = (slide, first);
+            let row_w = w - if bar { (BAR_W + 2.0 * BAR_PAD) * u } else { 0.0 };
             for (k, name) in rows.iter().enumerate().skip(first).take(LIST_ROWS) {
-                let r = Rect::from_min_size(Pos2::new(left, body.top() + (k - first) as f32 * LIST_ROW * u), Vec2::new(w, LIST_ROW * u));
+                let r = Rect::from_min_size(Pos2::new(left, body.top() + (k - first) as f32 * pitch), Vec2::new(row_w, pitch));
                 let switch = Rect::from_min_max(Pos2::new(r.right() - SWITCH_W * u, r.top() + SWITCH_PAD * u), Pos2::new(r.right() - SWITCH_PAD * u, r.bottom() - SWITCH_PAD * u));
                 let id = egui::Id::new(("mods-row", list, name.as_str()));
-                let resp = ui.interact(r, id, if list == 1 { Sense::click_and_drag() } else { Sense::click() });
+                let resp = ui.interact(r, id, Sense::click_and_drag());
                 let sw = ui.interact(switch, id.with("switch"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 let on = k == pick;
                 if on {
@@ -320,11 +484,12 @@ impl super::Launcher {
                     ink.say_in(LIST_TEXT, Rect::from_min_max(r.min, Pos2::new(switch.left(), r.bottom())), Align::Max, op::INSET * u / 2.0, &line, DIM);
                 }
                 ink.round(switch, RADIUS, if list == 1 { SELECTED } else { RAISED });
-                ink.say_in(LIST_TEXT, switch, Align::Center, 0.0, if list == 1 { "ON" } else { "OFF" }, if list == 1 || sw.hovered() { TEXT } else { DIM });
+                ink.say_in(LIST_TEXT, switch, Align::Center, 0.0, if list == 1 { "ON" } else { "OFF" }, if list == 1 || sw.hovered() { TEXT } else { BODY });
                 if on && focused && self.modsg.list == list {
                     ink.ring(r);
                 }
-                if sw.clicked() {
+                // The box, or the name twice
+                if sw.clicked() || resp.double_clicked() {
                     self.opage.zone = Zone::Mods;
                     self.modsg.list = list;
                     self.mods_list().pick_row(list, k);
@@ -334,28 +499,41 @@ impl super::Launcher {
                     self.modsg.list = list;
                     self.mods_list().pick_row(list, k);
                 }
-                if resp.drag_stopped() {
-                    drag = Some((name.clone(), k));
+                if resp.dragged() {
+                    held = Some((list, name.clone()));
                 }
-            }
-            // A drag in ACTIVE: the mod goes to the row let go over
-            if list == 1 {
-                if let Some((name, from)) = drag.take() {
-                    let at = ui.ctx().pointer_interact_pos().or_else(|| ui.ctx().pointer_latest_pos());
-                    // Let go inside the list only: over its header or below it, nothing moves
-                    if let Some(p) = at.filter(|p| body.contains(*p)) {
-                        let to = (first as f32 + ((p.y - body.top()) / (LIST_ROW * u)).floor()).clamp(0.0, rows.len().saturating_sub(1) as f32) as usize;
-                        let mut moved = false;
-                        for _ in 0..from.abs_diff(to) {
-                            moved |= self.mods_list().move_mod(&name, if to > from { 1 } else { -1 });
-                        }
-                        if moved {
-                            self.mods_keep();
-                        }
-                    }
+                if resp.drag_stopped() {
+                    dropped = Some((list, name.clone(), k));
                 }
             }
             ink.cx.p.rect_stroke(body, RADIUS * u, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        }
+        let pointer = ui.ctx().pointer_interact_pos().or_else(|| ui.ctx().pointer_latest_pos());
+        let over = |p: Pos2| self.modsg.bodies.iter().position(|b| b.contains(p));
+        if let (Some((from, name)), Some(p)) = (held, pointer) {
+            // The list that would take it is outlined, and the name goes with the pointer
+            if let Some(to) = over(p).filter(|to| *to != from) {
+                ink.cx.p.rect_stroke(self.modsg.bodies[to], RADIUS * u, Stroke::new(2.0 * u, ACCENT), StrokeKind::Inside);
+            }
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mods-drag"));
+            let cx = Cx { ctx: ink.cx.ctx.clone(), p: ink.cx.ctx.layer_painter(layer), u, origin: ink.cx.origin };
+            let ink = Ink { cx: &cx, face: ink.face };
+            let chip = Rect::from_min_size(p + Vec2::splat(DRAG_OFF * u), Vec2::new(ink.text_w(LIST_TEXT, &name) + 2.0 * op::INSET * u, DRAG_H * u));
+            ink.round(chip, RADIUS, SELECTED);
+            ink.say_in(LIST_TEXT, chip, Align::Center, 0.0, &name, TEXT);
+        }
+        // Let go inside a list only: anywhere else nothing moves
+        if let (Some((from, name, row)), Some(p)) = (dropped, pointer) {
+            match over(p) {
+                Some(0) if from == 1 => self.mods_switch(&name),
+                Some(1) => {
+                    let to = self.modsg.top[1] + ((p.y - self.modsg.bodies[1].top()) / pitch) as usize;
+                    if from == 0 || to != row {
+                        self.mods_place(&name, to);
+                    }
+                }
+                _ => {}
+            }
         }
         let under = top + (LIST_HEAD + LIST_ROWS as f32 * LIST_ROW) * u;
         ink.body(Rect::from_min_size(Pos2::new(x0, under + op::ROW_GAP * u), Vec2::new(right - x0, UNDER_LISTS * u)), op::HELP_TEXT, 1, SWITCHED_HELP, DIM);
@@ -433,12 +611,25 @@ impl super::Launcher {
         };
         match why {
             Some(why) => self.libg.note = Some(format!("{}: {why}", dir.display())),
+            // A squad built from this game's lists goes with them: asked first
+            None if self.squad_built() => {
+                // The field closes: the question has the keys
+                self.libg.typed = None;
+                self.apply(super::super::flow::Back::Ask(super::super::flow::Ask::ChangeFolder(dir)));
+            }
             None => self.library_use(&dir),
         }
     }
 
-    /// Makes `dir` the game folder: kept as rr's game_dir line, and the launcher read again over it, still on LIBRARY
-    fn library_use(&mut self, dir: &Path) {
+    /// Whether a roster holds men: the one on the pages, or the custom missions' set aside
+    fn squad_built(&self) -> bool {
+        let aside = self.custom_gear.as_ref().and_then(Option::as_ref);
+        self.opsgear.iter().chain(aside).any(|og| !og.plan.members.is_empty())
+    }
+
+    /// Makes `dir` the game folder: kept as rr's game_dir line, and the launcher read again over it, still on LIBRARY. A
+    /// game whose program's tables were never read has them read now, as at the launcher's start
+    pub(super) fn library_use(&mut self, dir: &Path) {
         // Kept whole: a folder typed relative to where the launcher started means nothing at the next start
         let whole = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         let dir = whole.as_path();
@@ -446,7 +637,7 @@ impl super::Launcher {
             self.libg.note = Some(e);
             return;
         }
-        let mut next = super::Launcher::new_in(self.rr.clone(), Some(dir.to_path_buf()), dir, self.scratch.clone());
+        let mut next = super::Launcher::new_in(self.rr.clone(), Some(dir.to_path_buf()), dir, self.scratch.clone()).with_tables_job_if(crate::menus_make::start_tables_job(dir)).with_menus_job_if(crate::menus_make::start_job(dir));
         next.pad = std::mem::take(&mut self.pad);
         next.options_from = self.options_from;
         next.screen = Screen::Options(settings::LIBRARY);
@@ -533,6 +724,7 @@ impl super::Launcher {
                         }
                     }
                     self.libg.scroll = self.libg.scroll.min(lines.len().saturating_sub(shown));
+                    crate::launcher::mouse::scrolls(ui.ctx(), line, self.libg.scroll > 0, self.libg.scroll + shown < lines.len());
                     let here = self.library_folder().display().to_string();
                     for (i, l) in lines.iter().skip(self.libg.scroll).take(shown).enumerate() {
                         let colour = if l.ends_with(&here) { TEXT } else if l.starts_with(' ') { DIM } else { BODY };
@@ -621,15 +813,26 @@ mod tests {
     }
 
     #[test]
+    fn choosing_a_folder_with_no_menus_starts_making_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        install(&other);
+        write(&other, "game.exe", "not a program");
+        let mut l = Launcher::new_in(dir.path().join("no-such-rr"), None, dir.path(), Some(dir.path().join("scratch")));
+        l.library_use(&other);
+        assert!(l.menus_job.is_some());
+    }
+
+    #[test]
     fn mods_on_off_and_order_are_kept_in_our_file_not_modssettings() {
         let dir = tempfile::tempdir().unwrap();
         install(dir.path());
         let ctx = egui::Context::default();
         let mut l = launcher(dir.path());
         on_mods(&mut l, &ctx);
-        assert_eq!(l.mods_rows(0), ["Bravo"], "AVAILABLE: the mods that are off, never a campaign mod");
+        assert_eq!(l.mods_rows(0), ["Bravo"], "INACTIVE: the mods that are off, never a campaign mod");
         assert_eq!(l.mods_rows(1), ["Alpha", "Charlie"], "ACTIVE: as rr's page lists them");
-        assert_eq!(l.modsg.list, 0, "the ring starts on AVAILABLE");
+        assert_eq!(l.modsg.list, 0, "the ring starts on INACTIVE");
         // A switches Bravo on
         pad(&mut l, &ctx, Action::Confirm);
         assert_eq!(l.mods_rows(1), ["Alpha", "Charlie", "Bravo"]);
@@ -758,6 +961,129 @@ mod tests {
         assert_eq!(secondary().as_deref(), Some("0"));
     }
 
+    // A primary list with one weapon, and a man who carries `weapon`
+    fn primary(token: &str, file: &str) -> String {
+        format!("1\n\"{token}\" \"d.txt\" \"p.rsb\" 1 \"{file}\" 5 0 0\n")
+    }
+
+    fn armed(name: &str, weapon: &str) -> crate::plan::Member {
+        crate::plan::Member { name: name.into(), actor: format!("{name}.act"), weapons: vec![weapon.into(), "none.wpn".into()], magazines: vec![5, 0], ammo: vec![String::new(); 2], equipment: vec![(String::new(), 1), ("none.eq".into(), 1), ("none.eq".into(), 1)], ..Default::default() }
+    }
+
+    /// The primary weapons GEAR lists
+    fn listed(l: &mut Launcher) -> Vec<String> {
+        l.gear().cat.primary.iter().map(|i| i.file.clone()).collect()
+    }
+
+    /// Frames until GEAR's primary weapons are `want` (the lists are read away from the window), for at most five seconds
+    fn until_listed(l: &mut Launcher, ctx: &egui::Context, want: &[&str]) {
+        for _ in 0..500 {
+            if listed(l) == want {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            step(l, ctx, vec![], vec![]);
+        }
+        assert_eq!(listed(l), want);
+    }
+
+    #[test]
+    fn a_mod_switched_changes_what_the_pages_list_and_keeps_the_men() {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path());
+        write(dir.path(), "data/kit/primary.itm", &primary("STOCK_GUN", "pw_stock.wpn"));
+        write(dir.path(), "mods/Alpha/kit/primary.itm", &primary("ALPHA_GUN", "pw_alpha.wpn"));
+        write(dir.path(), "mods/Bravo/kit/primary.itm", &primary("BRAVO_GUN", "pw_bravo.wpn"));
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        assert_eq!(listed(&mut l), ["pw_stock.wpn", "pw_alpha.wpn"]);
+        l.gear().load_roster(vec![armed("Chavez", "pw_alpha.wpn"), armed("Price", "pw_stock.wpn")]);
+        on_mods(&mut l, &ctx);
+        // Bravo on: its weapon is there without a restart
+        pad(&mut l, &ctx, Action::Confirm);
+        until_listed(&mut l, &ctx, &["pw_stock.wpn", "pw_alpha.wpn", "pw_bravo.wpn"]);
+        assert!(l.dp.roots.iter().any(|r| r.ends_with("Bravo")), "the pages read the mod's files");
+        // Alpha off: its weapon leaves the lists and the man who had it, and the bar says so; the men stay
+        l.mods_switch("Alpha");
+        until_listed(&mut l, &ctx, &["pw_stock.wpn", "pw_bravo.wpn"]);
+        let men: Vec<(String, String)> = l.gear().plan.members.iter().map(|m| (m.name.clone(), m.weapons[0].clone())).collect();
+        assert_eq!(men, [("Chavez".into(), "none.wpn".into()), ("Price".into(), "pw_stock.wpn".into())]);
+        let note = l.gear().note.clone().expect("what was taken off is said");
+        assert!(note.contains("CHAVEZ") && note.contains("ALPHA_GUN") && !note.contains("PRICE"), "{note}");
+    }
+
+    #[test]
+    fn a_disable_default_box_takes_the_stock_items_off_the_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path());
+        write(dir.path(), "data/kit/primary.itm", &primary("STOCK_GUN", "pw_stock.wpn"));
+        write(dir.path(), "mods/Alpha/kit/primary.itm", &primary("ALPHA_GUN", "pw_alpha.wpn"));
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        assert_eq!(listed(&mut l), ["pw_stock.wpn", "pw_alpha.wpn"]);
+        on_mods(&mut l, &ctx);
+        pad(&mut l, &ctx, Action::Move(Dir::Down));
+        pad(&mut l, &ctx, Action::Confirm);
+        until_listed(&mut l, &ctx, &["pw_alpha.wpn"]);
+        // A launcher opened with the box on lists the same
+        let mut again = launcher(dir.path());
+        assert_eq!(listed(&mut again), ["pw_alpha.wpn"]);
+    }
+
+    #[test]
+    fn a_custom_squad_set_aside_takes_a_mod_switch_too() {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path());
+        write(dir.path(), "data/kit/primary.itm", &primary("STOCK_GUN", "pw_stock.wpn"));
+        write(dir.path(), "mods/Alpha/kit/primary.itm", &primary("ALPHA_GUN", "pw_alpha.wpn"));
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        l.gear().load_roster(vec![armed("Chavez", "pw_alpha.wpn")]);
+        l.mode = crate::launcher::catalog::Mode::Training;
+        l.roster_for_mode();
+        assert!(l.gear().plan.members.is_empty(), "the course's own roster");
+        on_mods(&mut l, &ctx);
+        l.mods_switch("Alpha");
+        until_listed(&mut l, &ctx, &["pw_stock.wpn"]);
+        l.mode = crate::launcher::catalog::Mode::Assault;
+        l.roster_for_mode();
+        assert_eq!(listed(&mut l), ["pw_stock.wpn"]);
+        assert_eq!(l.gear().plan.members[0].weapons[0], "none.wpn");
+    }
+
+    #[test]
+    fn another_game_folder_asks_before_a_squad_is_dropped_and_reads_its_programs_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path());
+        let other = dir.path().join("other");
+        install(&other);
+        // The other game's program, whose tables nobody has read yet
+        write(&other, "game.exe", "not a program");
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        l.gear().load_roster(vec![armed("Chavez", "none.wpn")]);
+        l.open_options(settings::LIBRARY);
+        step(&mut l, &ctx, vec![], vec![]);
+        l.libg.typed = Some(other.to_string_lossy().into_owned());
+        l.library_take_typed();
+        assert!(l.prompt.is_some(), "the squad is not dropped unasked");
+        assert_eq!((l.game_dir.clone(), l.gear().plan.members.len()), (None, 1));
+        // B: nothing changes
+        step(&mut l, &ctx, vec![], vec![]);
+        pad(&mut l, &ctx, Action::Back);
+        assert!(l.prompt.is_none());
+        assert_eq!((l.game_dir.clone(), l.gear().plan.members.len()), (None, 1));
+        l.libg.typed = Some(other.to_string_lossy().into_owned());
+        l.library_take_typed();
+        let ask = l.prompt.clone().expect("asked again");
+        assert!(l.ask_text(&ask).contains("squad"), "{}", l.ask_text(&ask));
+        // A: the folder is taken
+        step(&mut l, &ctx, vec![], vec![]);
+        pad(&mut l, &ctx, Action::Confirm);
+        assert_eq!(l.game_dir, Some(other.clone()));
+        assert!(l.tables_job.is_some(), "the new game's tables are read as at the start");
+    }
+
     #[test]
     fn a_folder_without_an_install_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -845,6 +1171,85 @@ mod tests {
         assert_eq!(l.libg.scroll, 1, "Page Down / the stick down shows the lines below");
         pad(&mut l, &ctx, Action::Scroll(-1.0));
         assert_eq!(l.libg.scroll, 0);
+    }
+
+    #[test]
+    fn the_box_or_a_double_click_on_the_name_switches_a_mod_and_one_click_only_picks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path());
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        on_mods(&mut l, &ctx);
+        fn click(l: &mut Launcher, ctx: &egui::Context, at: egui::Pos2) {
+            let b = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            step(l, ctx, vec![egui::Event::PointerMoved(at)], vec![]);
+            step(l, ctx, vec![b(true)], vec![]);
+            step(l, ctx, vec![b(false)], vec![]);
+        }
+        let (off, on) = (l.modsg.bodies[0], l.modsg.bodies[1]);
+        // Bravo's name in INACTIVE
+        let name = egui::pos2(off.left() + 60.0, off.top() + 18.0);
+        click(&mut l, &ctx, name);
+        assert_eq!(l.mods_rows(1), ["Alpha", "Charlie"], "one click picks");
+        click(&mut l, &ctx, name);
+        assert_eq!(l.mods_rows(1), ["Alpha", "Charlie", "Bravo"], "the second switches it on");
+        // Alpha's box in ACTIVE
+        click(&mut l, &ctx, egui::pos2(on.right() - 30.0, on.top() + 18.0));
+        assert_eq!((l.mods_rows(0), kept(dir.path())), (vec!["Alpha".to_string()], vec!["Charlie".to_string(), "Bravo".to_string()]));
+    }
+
+    fn drag(l: &mut Launcher, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2) {
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        step(l, ctx, vec![egui::Event::PointerMoved(from)], vec![]);
+        step(l, ctx, vec![b(from, true)], vec![]);
+        for k in 1..=6 {
+            step(l, ctx, vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 6.0))], vec![]);
+        }
+        step(l, ctx, vec![b(to, false)], vec![]);
+        step(l, ctx, vec![], vec![]);
+    }
+
+    #[test]
+    fn a_mod_dragged_to_the_other_list_is_switched_and_lands_where_it_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path());
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        on_mods(&mut l, &ctx);
+        let (off, on) = (l.modsg.bodies[0], l.modsg.bodies[1]);
+        let at = |body: egui::Rect, row: f32| egui::pos2(body.center().x, body.top() + 36.0 * (row + 0.5));
+        // Bravo onto ACTIVE's second row: between Alpha and Charlie
+        drag(&mut l, &ctx, at(off, 0.0), at(on, 1.0));
+        assert_eq!(kept(dir.path()), ["Alpha", "Bravo", "Charlie"]);
+        // Alpha back to the other list, then again to the end of ACTIVE, let go under its rows
+        drag(&mut l, &ctx, at(on, 0.0), at(off, 3.0));
+        assert_eq!((l.mods_rows(0), kept(dir.path())), (vec!["Alpha".to_string()], vec!["Bravo".to_string(), "Charlie".to_string()]));
+        drag(&mut l, &ctx, at(off, 0.0), at(on, 6.0));
+        assert_eq!(kept(dir.path()), ["Bravo", "Charlie", "Alpha"]);
+        // Let go outside both: nothing changes
+        drag(&mut l, &ctx, at(on, 0.0), egui::pos2(on.center().x, on.bottom() + 200.0));
+        assert_eq!(kept(dir.path()), ["Bravo", "Charlie", "Alpha"]);
+    }
+
+    #[test]
+    fn a_long_list_scrolls_away_from_the_picked_mod_and_back_when_the_ring_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path());
+        for k in 0..14 {
+            write(dir.path(), &format!("mods/Mod {k:02}/kit/special.itm"), "x");
+        }
+        let ctx = egui::Context::default();
+        let mut l = launcher(dir.path());
+        on_mods(&mut l, &ctx);
+        let body = l.modsg.bodies[0];
+        step(&mut l, &ctx, vec![egui::Event::PointerMoved(body.center())], vec![]);
+        for _ in 0..40 {
+            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -20.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Wheel };
+            step(&mut l, &ctx, vec![wheel], vec![]);
+        }
+        assert_eq!((l.modsg.top[0], l.mods_picked()), (l.mods_rows(0).len() - super::LIST_ROWS, Some("Bravo".to_string())), "the wheel goes to the end, the ring stays on its mod");
+        pad(&mut l, &ctx, Action::Move(Dir::Down));
+        assert_eq!(l.modsg.top[0], 1, "the ring's next row comes into view");
     }
 
     #[test]

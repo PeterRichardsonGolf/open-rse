@@ -144,6 +144,17 @@ pub enum Facing {
 pub struct Posture {
     pub stance: Option<Stance>,
     pub resting: bool,
+    /// What the whole pick of a dead man's fall reads besides (`Sim::rainbow_deaths`): none for older recordings' pick
+    pub dying: Option<Dying>,
+}
+
+/// Who dies, for the pick of his fall
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Dying {
+    /// An operative, not a terrorist or a hostage
+    pub operative: bool,
+    /// Whether he was running
+    pub running: bool,
 }
 
 /// Whether a stance is low: kneeling, cowering or squatting
@@ -180,6 +191,19 @@ pub fn hit_reaction(part: BodyPart, from: Facing, how: Posture) -> Option<&'stat
     })
 }
 
+/// The flinch of a man a bullet's stun leaves dazed, or wounds without stunning him (`Sim::bullet_stun`): as
+/// `hit_reaction`, but low the terrorists' motions are their own (`terrorist`) and everyone else has the team's
+pub fn stun_flinch(part: BodyPart, from: Facing, how: Posture, terrorist: bool) -> Option<&'static str> {
+    let motion = hit_reaction(part, from, how)?;
+    Some(match motion {
+        "rhwc_bf" if !terrorist => "thwc_bf",
+        "rhwc_bl" if !terrorist => "thwc_bl",
+        "rhwc_bb" if !terrorist => "thwc_bb",
+        "rhwc_br" if !terrorist => "thwc_br",
+        m => m,
+    })
+}
+
 /// Name of the motion a character shot dead falls with, as the original picks one.
 /// Resting in a stance, it falls from it by the side the shot came from. Sitting or low, it
 /// falls by the side too, `roll` varying some. On its feet, a hit on a limb falls with that
@@ -195,8 +219,43 @@ pub fn plan_death_motion(from: Facing, roll: u32, how: Posture) -> &'static str 
     death_motion_of(BodyPart::Torso, from, roll, how, false)
 }
 
+/// How a dead man falls, by his posture first: cowering, sitting or low out of that, by the side; on his feet by the side the
+/// shot came from, each with motions to vary between by `roll`. A terrorist or a hostage who is low or rests in his stance has
+/// falls of his own. The part hit plays no part, and no fall of the wounded (thiu_) is ever one of a dead man. A blast throws
+/// those on their feet or low and still, and no one else.
+fn dead_motion(from: Facing, roll: u32, how: Posture, who: Dying, blast: bool) -> &'static str {
+    let near = matches!(from, Facing::Front | Facing::Left);
+    let by_side = |near_one, far_one| if near { near_one } else { far_one };
+    match how.stance {
+        Some(Stance::Cower) => return by_side("hhd_cw1", "hhd_cw2"),
+        Some(Stance::Kneel | Stance::Sit | Stance::Squat) if !who.operative => return by_side("rhd_cr1", "rhd_cr2"),
+        Some(Stance::Lean) if how.resting && !who.operative => return by_side("rhd_ll1", "rhd_ll2"),
+        Some(Stance::SitInChair) if how.resting && !who.operative => return "rhd_vh3",
+        Some(Stance::Slouch) if how.resting && !who.operative => return "rhd_sl1",
+        Some(Stance::Sit) => return by_side("thds_2", "thds_1"),
+        _ => {}
+    }
+    if low(how.stance) {
+        let coin = |a, b| if roll % 2 == 0 { a } else { b };
+        return match (who.running, blast, from) {
+            (true, _, Facing::Front | Facing::Back) => coin("thdh_1", "thdh_2"),
+            (true, _, Facing::Left) => "thdh_1",
+            (true, _, Facing::Right) => "thdh_2",
+            (false, true, _) => by_side("thdc_e2", "thdc_e1"),
+            (false, false, Facing::Front) => coin("thdc_2", "hw_fr_cr2"),
+            (false, false, Facing::Left) => "hw_lf_cr2",
+            (false, false, Facing::Back) => coin("thdc_1", "hw_bk_cr2"),
+            (false, false, Facing::Right) => "hw_rt_cr2",
+        };
+    }
+    if blast { by_side("thdu_e1", "thdu_e2") } else { standing_fall(from, roll) }
+}
+
 fn death_motion_of(part: BodyPart, from: Facing, roll: u32, how: Posture, incapacitated_falls: bool) -> &'static str {
     use BodyPart::*;
+    if let Some(who) = how.dying {
+        return dead_motion(from, roll, how, who, false);
+    }
     let near = matches!(from, Facing::Front | Facing::Left);
     if how.resting {
         match how.stance {
@@ -222,6 +281,11 @@ fn death_motion_of(part: BodyPart, from: Facing, roll: u32, how: Posture, incapa
     if incapacitated_falls && (matches!(part, LeftArm | RightArm | LeftLeg | RightLeg) || roll % 10 == 0) {
         return fall_motion(part, from);
     }
+    standing_fall(from, roll)
+}
+
+/// The fall of one on his feet shot from `from`
+fn standing_fall(from: Facing, roll: u32) -> &'static str {
     // The hw_ motions are the likelier: 3 in 5 from in front or behind, 4 in 5 from a side
     let roll = roll / 10;
     match from {
@@ -254,6 +318,9 @@ fn fall_motion(part: BodyPart, from: Facing) -> &'static str {
 /// the left, and thdu_e2, thrown forward, for one behind or on the right. Low, it is the other
 /// way round with thdc_e1 and thdc_e2.
 pub fn blast_death_motion(from: Facing, how: Posture) -> &'static str {
+    if let Some(who) = how.dying {
+        return dead_motion(from, 0, how, who, true);
+    }
     let near = matches!(from, Facing::Front | Facing::Left);
     match (low(how.stance), near) {
         (true, true) => "thdc_e2",
@@ -369,6 +436,45 @@ pub fn raycast_character(
     let (distance, tri) = best?;
     let t = *crp.parts.iter().flat_map(|p| &p.triangles).nth(tri)?;
     hit_on(crp, skeleton, skin, verts, place, origin, dir, o, d, distance, t)
+}
+
+/// As `raycast_character`, the first hit whose point `counts`: a part of him that does not is passed
+/// by, and the same shot goes on to the rest of him
+pub fn raycast_character_where(
+    crp: &Crp,
+    skeleton: &Skeleton,
+    skin: &Skin,
+    verts: &[V3],
+    place: &Placement,
+    origin: V3,
+    dir: V3,
+    mut counts: impl FnMut(V3) -> bool,
+) -> Option<Hit> {
+    let o = place.to_local(origin);
+    let d = place.dir_to_local(dir);
+    let mut struck: Vec<(f32, [u32; 3])> = crp.parts.iter().flat_map(|p| &p.triangles)
+        .filter_map(|t| ray_triangle(o, d, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]).map(|at| (at, *t)))
+        .collect();
+    struck.sort_by(|a, b| a.0.total_cmp(&b.0));
+    struck.into_iter().filter_map(|(distance, t)| hit_on(crp, skeleton, skin, verts, place, origin, dir, o, d, distance, t)).find(|h| counts(h.point))
+}
+
+/// How far along the unit vector `dir` from `origin` a posed character's surface is struck, and the struck face's
+/// unit normal, facing back along the ray: what a thrown grenade bounces off
+pub fn raycast_face(crp: &Crp, verts: &[V3], place: &Placement, origin: V3, dir: V3) -> Option<(f32, V3)> {
+    let (o, d) = (place.to_local(origin), place.dir_to_local(dir));
+    let (distance, t) = crp.parts.iter().flat_map(|p| &p.triangles)
+        .filter_map(|t| ray_triangle(o, d, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]).map(|at| (at, *t)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let [a, b, c] = t.map(|i| place.to_world(verts[i as usize]));
+    let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let size = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if size < 1e-6 {
+        return None;
+    }
+    let back = if n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2] > 0.0 { -1.0 / size } else { 1.0 / size };
+    Some((distance, n.map(|k| k * back)))
 }
 
 /// How far a triangle's height range is widened when the triangles a level shot can reach are
@@ -548,6 +654,8 @@ pub struct Health {
     /// The wounds taken, and of them the ones to a leg
     pub wounds: u8,
     pub leg_wounds: u8,
+    /// The stun chart's `wounded` counted: every second one is a wound (`Sim::bullet_stun`)
+    pub stun_wounds: u8,
 }
 
 /// How much health a bullet takes for what it does (see `gfcm`): a wound's share, all of it for
@@ -581,7 +689,7 @@ impl Health {
 
     /// Whole, put down by `limit` wounds
     pub fn with_limit(limit: u32) -> Self {
-        Self { hp: 100.0, state: NpcState::Idle, zone: 0, limit: limit.clamp(1, 255) as u8, wounds: 0, leg_wounds: 0 }
+        Self { hp: 100.0, state: NpcState::Idle, zone: 0, limit: limit.clamp(1, 255) as u8, wounds: 0, leg_wounds: 0, stun_wounds: 0 }
     }
 
     /// The share of their health a wound takes: all of it in as many wounds as put them down
@@ -901,7 +1009,7 @@ mod tests {
     #[test]
     fn a_character_flinches_and_falls_from_its_stance() {
         let sides = [Facing::Front, Facing::Back, Facing::Left, Facing::Right];
-        let how = |stance, resting| Posture { stance: Some(stance), resting };
+        let how = |stance, resting| Posture { stance: Some(stance), resting, dying: None };
         // Kneeling, by the side; sitting, its own; in a chair, not at all
         assert_eq!(sides.map(|f| hit_reaction(BodyPart::LeftArm, f, how(Stance::Kneel, false))), [Some("rhwc_bf"), Some("rhwc_bb"), Some("rhwc_bl"), Some("rhwc_br")]);
         assert_eq!(hit_reaction(BodyPart::Head, Facing::Back, how(Stance::Sit, true)), Some("thws_1"));
@@ -924,7 +1032,7 @@ mod tests {
         let mut names: Vec<&str> = Vec::new();
         for stance in stances {
             for resting in [false, true] {
-                let how = Posture { stance, resting };
+                let how = Posture { stance, resting, dying: None };
                 for (k, from) in sides.into_iter().enumerate() {
                     names.extend(hit_reaction(BodyPart::Torso, from, how));
                     names.push(death_motion(BodyPart::Torso, from, k as u32 * 7, how));
@@ -1038,10 +1146,66 @@ mod tests {
         assert!(aim(400.0).is_none());
     }
 
+    // The whole pick: by posture, side, running and blast, never a fall of the wounded, whoever dies
+    #[test]
+    fn the_dead_fall_by_posture_side_running_and_blast() {
+        let sides = [Facing::Front, Facing::Left, Facing::Back, Facing::Right];
+        let parts = [BodyPart::Head, BodyPart::Torso, BodyPart::Abdomen, BodyPart::LeftArm, BodyPart::RightArm, BodyPart::LeftLeg, BodyPart::RightLeg];
+        let how = |stance: Option<Stance>, operative: bool, running: bool| Posture { stance, resting: !operative, dying: Some(Dying { operative, running }) };
+        // Every fall the pick has for each side, over all its draws and every part hit
+        let picks = |stance, operative, running| sides.map(|f| {
+            let mut all: Vec<&str> = parts.iter().flat_map(|&p| (0..200).map(move |roll| death_motion(p, f, roll, how(stance, operative, running)))).collect();
+            all.sort_unstable();
+            all.dedup();
+            all
+        });
+        let blasts = |stance, operative, running| sides.map(|f| blast_death_motion(f, how(stance, operative, running)));
+        let up = [vec!["hw_fr_up2_g", "thdu_1"], vec!["hw_lf_up2_g", "thdu_2"], vec!["hw_bk_up2", "hw_bk_up2_g", "thdu_3"], vec!["hw_rt_up2", "thdu_4"]];
+        let near_far = |near: &'static str, far: &'static str| [vec![near], vec![near], vec![far], vec![far]];
+        for operative in [true, false] {
+            for running in [false, true] {
+                for stance in [None, Some(Stance::Stand)] {
+                    assert_eq!(picks(stance, operative, running), up);
+                    assert_eq!(blasts(stance, operative, running), ["thdu_e1", "thdu_e1", "thdu_e2", "thdu_e2"]);
+                }
+                assert_eq!(picks(Some(Stance::Cower), operative, running), near_far("hhd_cw1", "hhd_cw2"));
+                assert_eq!(blasts(Some(Stance::Cower), operative, running), ["hhd_cw1", "hhd_cw1", "hhd_cw2", "hhd_cw2"]);
+            }
+        }
+        // An operative
+        assert_eq!(picks(Some(Stance::Sit), true, false), near_far("thds_2", "thds_1"));
+        for low in [Stance::Squat, Stance::Kneel] {
+            assert_eq!(picks(Some(low), true, false), [vec!["hw_fr_cr2", "thdc_2"], vec!["hw_lf_cr2"], vec!["hw_bk_cr2", "thdc_1"], vec!["hw_rt_cr2"]]);
+            assert_eq!(blasts(Some(low), true, false), ["thdc_e2", "thdc_e2", "thdc_e1", "thdc_e1"]);
+            let ran = [vec!["thdh_1", "thdh_2"], vec!["thdh_1"], vec!["thdh_1", "thdh_2"], vec!["thdh_2"]];
+            assert_eq!(picks(Some(low), true, true), ran);
+            for (k, f) in sides.into_iter().enumerate() {
+                assert!(ran[k].contains(&blast_death_motion(f, how(Some(low), true, true))), "a blast is no other fall for one running low");
+            }
+        }
+        // A terrorist or a hostage, low or resting: one pair for all he may be doing
+        for low in [Stance::Kneel, Stance::Sit, Stance::Squat] {
+            assert_eq!(picks(Some(low), false, false), near_far("rhd_cr1", "rhd_cr2"));
+            assert_eq!(blasts(Some(low), false, true), ["rhd_cr1", "rhd_cr1", "rhd_cr2", "rhd_cr2"]);
+        }
+        assert_eq!(picks(Some(Stance::Lean), false, false), near_far("rhd_ll1", "rhd_ll2"));
+        assert_eq!(picks(Some(Stance::SitInChair), false, false), near_far("rhd_vh3", "rhd_vh3"));
+        assert_eq!(picks(Some(Stance::Slouch), false, false), near_far("rhd_sl1", "rhd_sl1"));
+        // Roused out of a lean he is on his feet
+        let roused = Posture { resting: false, ..how(Some(Stance::Lean), false, false) };
+        assert_eq!(death_motion(BodyPart::Torso, Facing::Left, 0, roused), "hw_lf_up2_g");
+        for m in ["hhd_cw1", "hhd_cw2", "thdh_1", "thdh_2"] {
+            assert!(crate::sim::characters::REACTION_MOTIONS.contains(&m), "{m} is not loaded");
+        }
+        // How often: 3 in 5 from in front, 4 in 5 from a side
+        let share = |f, name: &str| (0..1000).filter(|&r| death_motion(BodyPart::LeftArm, f, r, how(None, true, false)) == name).count();
+        assert_eq!((share(Facing::Front, "hw_fr_up2_g"), share(Facing::Left, "hw_lf_up2_g"), share(Facing::Right, "hw_rt_up2"), share(Facing::Back, "thdu_3")), (600, 800, 800, 400));
+    }
+
     // A man put down whole by a plan's wound falls by his posture and side with no fall of the incapacitated, whatever the draw
     #[test]
     fn a_plan_wound_never_falls_as_the_incapacitated_do() {
-        let up = Posture { stance: None, resting: false };
+        let up = Posture { stance: None, resting: false, dying: None };
         for from in [Facing::Front, Facing::Left, Facing::Back, Facing::Right] {
             for roll in 0..300 {
                 assert!(!plan_death_motion(from, roll, up).starts_with("thiu_"), "{from:?} {roll}");

@@ -31,7 +31,7 @@ team = 3
 hurt = true
 seed = 4
 card = "bottom-right"
-steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 3", "console friendly_fire 1", "console sp_feed 1", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 0.6"]
+steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 3", "console friendly_fire 1", "console man_down lines", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 0.6"]
 expect = ["members_alive 2 after 1"]
 
 [[test]]
@@ -47,7 +47,7 @@ team = 3
 hurt = true
 seed = 4
 card = "bottom-right"
-steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 3", "console friendly_fire 1", "console sp_feed 1", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 6.6"]
+steps = ["pos 24140,32668,31925 0", "team 3", "wait 1", "order hold", "member 1 24140,32668,32055", "wait 3", "console friendly_fire 1", "console man_down lines", "key MOUSE1 down", "wait 0.5", "key MOUSE1 up", "wait 6.6"]
 expect = ["members_alive 2 after 1"]
 
 [[test]]
@@ -62,4 +62,4 @@ terrorists = 20
 team = 3
 seed = 4
 card = "bottom-right"
-steps = ["console sp_feed 1", "wait 1", "down 1", "wait 0.6"]
+steps = ["console man_down lines", "wait 1", "down 1", "wait 0.6"]

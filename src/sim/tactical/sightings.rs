@@ -333,6 +333,11 @@ impl SightingStore {
                     }
                 }
                 None => {
+                    // Into a full store only what is newer than the one that would go for it: else the two take each
+                    // other's place tick after tick
+                    if self.contacts.len() >= MAX_CONTACTS && self.contacts.iter().all(|c| c.last >= t) {
+                        continue;
+                    }
                     self.make_room(now);
                     let id = self.next_id;
                     self.next_id += 1;
@@ -616,5 +621,27 @@ mod tests {
         b.hear_radio(&a, 10.5);
         assert!(b.contacts().is_empty());
         assert!(b.take_events().is_empty());
+    }
+    // A store holds `MAX_CONTACTS`. With more than that on the radio, hearing it again must not throw out one
+    // contact for another and take it back the next tick
+    #[test]
+    fn hearing_more_than_a_store_holds_does_not_make_and_drop_contacts_tick_after_tick() {
+        let (mut ours, mut theirs) = (SightingStore::new(), SightingStore::new());
+        for i in 0..MAX_CONTACTS {
+            ours.sense(seen(0, i, [i as f32 * 1000.0, 0.0, 0.0], 2.0 + i as f32 * 0.01));
+        }
+        // One older than all of ours, and one newer
+        theirs.sense(seen(4, 40, [90000.0, 0.0, 0.0], 1.0));
+        theirs.sense(seen(4, 41, [95000.0, 0.0, 0.0], 3.0));
+        ours.hear_radio(&theirs, 4.5);
+        let held: Vec<Option<usize>> = ours.contacts().iter().map(|c| c.npc).collect();
+        assert!(held.contains(&Some(41)) && !held.contains(&Some(40)) && !held.contains(&Some(0)), "the newest are kept: {held:?}");
+        ours.take_events();
+        let before = ours.fingerprint();
+        for _ in 0..10 {
+            ours.hear_radio(&theirs, 4.5);
+        }
+        assert_eq!(ours.take_events(), Vec::new());
+        assert_eq!(ours.fingerprint(), before);
     }
 }

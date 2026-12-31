@@ -233,6 +233,12 @@ impl Glyphs {
         Glyphs { root: addons.join("prompts").join("kenney"), read: HashMap::new() }
     }
 
+    /// The sets a picture was asked of
+    #[cfg(test)]
+    pub fn sets_read(&self) -> Vec<Set> {
+        self.read.keys().map(|k| k.0).collect()
+    }
+
     /// The folder the pictures are read from
     pub fn root(&self) -> &Path {
         &self.root
@@ -311,6 +317,30 @@ pub fn draw(ink: &Ink, g: &mut Glyphs, set: Set, at: Pos2, act: Action, label: &
     prompt(ink, g, set, at, act, label, on_accent, true)
 }
 
+/// The picture of left and right on a set's directional pad or arrow keys
+fn sides_file(set: Set) -> &'static str {
+    match set {
+        Set::Xbox => "xbox_dpad_horizontal",
+        Set::PlayStation | Set::PlayStation4 | Set::PlayStation3 => "playstation_dpad_horizontal",
+        Set::Steam => "steam_dpad_horizontal",
+        Set::SteamDeck => "steamdeck_dpad_horizontal",
+        Set::Switch => "switch_dpad_horizontal",
+        Set::Keys => "keyboard_arrows_horizontal",
+    }
+}
+
+/// A prompt to be read from a couch: a face button `high` units tall, its left end and middle at `at`. Left and right for
+/// `Action::Move`. Returns the width used; only measured without `paint`
+#[allow(clippy::too_many_arguments)]
+pub fn tall(ink: &Ink, g: &mut Glyphs, set: Set, at: Pos2, act: Action, high: f32, on_accent: bool, paint: bool) -> f32 {
+    let name = if matches!(act, Action::Move(_)) { Some(sides_file(set)) } else { file(set, act) };
+    let Some(name) = name else { return 0.0 };
+    match g.picture(&ink.cx.ctx, set, name, ink.cx.u * high / PROMPT_H >= DOUBLE_FROM, on_accent) {
+        Some(pic) => place_high(ink, &pic, at, high, on_accent, paint),
+        None => keycap(ink, Pos2::new(at.x, at.y - KEYCAP_H * ink.cx.u / 2.0), &word(set, act), paint),
+    }
+}
+
 /// The width `draw` uses for the same prompt, without drawing it
 pub fn width(ink: &Ink, g: &mut Glyphs, set: Set, act: Action, label: &str) -> f32 {
     prompt(ink, g, set, Pos2::ZERO, act, label, false, false)
@@ -337,6 +367,10 @@ fn held(set: Set, act: Action) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn prompt(ink: &Ink, g: &mut Glyphs, set: Set, at: Pos2, act: Action, label: &str, on_accent: bool, paint: bool) -> f32 {
+    // While the pad's pointer shows, LT and RT are the mouse's buttons: no prompt claims them for a page's job
+    if set != Set::Keys && matches!(act, Action::LT | Action::RT) && super::mouse::shows(&ink.cx.ctx) {
+        return 0.0;
+    }
     // A held button shows the button's own picture: the words after it say hold (`held_words`, gear-weapons-kit.png
     // "All teams (hold)")
     if set == Set::Keys {
@@ -368,10 +402,15 @@ fn pictures(ink: &Ink, g: &mut Glyphs, set: Set, at: Pos2, names: &[&'static str
 /// A picture read, drawn at PROMPT_H for FACE of its CANVAS pixels at `at` (the top of the keycap's band); its width
 fn place(ink: &Ink, pic: &Picture, at: Pos2, on_accent: bool, paint: bool) -> f32 {
     let u = ink.cx.u;
-    let scale = PROMPT_H * u / FACE * (CANVAS / pic.canvas);
+    place_high(ink, pic, Pos2::new(at.x, at.y + KEYCAP_H * u / 2.0), PROMPT_H, on_accent, paint)
+}
+
+/// The same with a face button `high` units tall, its left end and middle at `at`
+fn place_high(ink: &Ink, pic: &Picture, at: Pos2, high: f32, on_accent: bool, paint: bool) -> f32 {
+    let scale = high * ink.cx.u / FACE * (CANVAS / pic.canvas);
     let size = pic.tex.resolution_vec2() * scale;
     if paint {
-        let r = Rect::from_min_size(Pos2::new(at.x, at.y + KEYCAP_H * u / 2.0 - size.y / 2.0), size);
+        let r = Rect::from_min_size(Pos2::new(at.x, at.y - size.y / 2.0), size);
         let tint = if on_accent { ON_ACCENT } else { Color32::WHITE };
         ink.cx.p.image(pic.tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
     }
@@ -481,6 +520,21 @@ mod tests {
     /// The actions a pad reaches: its buttons, A and X held, and the right stick's scroll
     fn on_the_pad(act: Action) -> bool {
         binding(act).pad.is_some() || matches!(act, Action::Menu | Action::GiveAll | Action::Scroll(_) | Action::Turn(_))
+    }
+
+    // While the pad's pointer shows, LT and RT are its buttons: no prompt claims them for a page's job
+    #[test]
+    fn a_trigger_is_not_prompted_while_the_pointer_shows() {
+        with_ink(|ink| {
+            let mut g = Glyphs::new(Path::new("addons"));
+            let wide = |g: &mut Glyphs, act| width(ink, g, Set::Xbox, act, binding(act).label);
+            assert!(wide(&mut g, Action::LT) > 0.0);
+            crate::launcher::mouse::showing(&ink.cx.ctx, true);
+            assert_eq!((wide(&mut g, Action::LT), wide(&mut g, Action::RT)), (0.0, 0.0));
+            assert!(wide(&mut g, Action::Confirm) > 0.0);
+            crate::launcher::mouse::showing(&ink.cx.ctx, false);
+            assert!(wide(&mut g, Action::RT) > 0.0);
+        });
     }
 
     /// Runs `f` with an Ink in a frame (no game font: egui's own)
