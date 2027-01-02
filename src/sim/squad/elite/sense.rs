@@ -365,9 +365,12 @@ pub(super) fn hear(sq: &mut Squad, sim: &Sim, human: usize, events: &[Event]) {
     if noises.is_empty() {
         return;
     }
-    let nearest = |ear: V3| -> Option<V3> {
+    // (`turning`: the man to be turned, who is turned by no shot that is not his to answer)
+    let answers = sq.elite.as_ref().map_or(&[][..], |st| &st.answers);
+    let nearest = |ear: V3, turning: Option<usize>| -> Option<V3> {
         noises
             .iter()
+            .filter(|n| turning.is_none_or(|s| super::shooter::turns(answers, s, n.0)))
             .filter_map(|&(at, reach, noise)| sim.hears(noise, at, reach, ear).map(|c| (c.far, at)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, at)| at)
@@ -377,7 +380,10 @@ pub(super) fn hear(sq: &mut Squad, sim: &Sim, human: usize, events: &[Event]) {
     let half = view(sim).half.to_degrees();
     for (k, m) in sq.members.iter_mut().enumerate().filter(|(_, m)| alive(sim, m.slot)) {
         let eye = sim.eye(m.slot);
-        let Some(at) = nearest(eye) else { continue };
+        // The record keeps all he hears; only what is his to answer turns him
+        let Some(recorded) = nearest(eye, None) else { continue };
+        heard.push((m.slot, recorded));
+        let Some(at) = nearest(eye, Some(m.slot)) else { continue };
         if sim.heard_look {
             // By the original's rules every member that hears it looks, after a pause, not turning at once
             let facing = sq.elite.as_ref().map_or_else(|| m.gunner.facing().0, |st| st.minds[k].gunner.facing().0);
@@ -386,10 +392,9 @@ pub(super) fn hear(sq: &mut Squad, sim: &Sim, human: usize, events: &[Event]) {
         } else if m.target.is_none() {
             m.listen = Some((yaw_of(sub(at, sim.players[m.slot].player.pos)), now + LISTEN_FOR));
         }
-        heard.push((m.slot, at));
     }
     if sq.switches.player_senses && human < sim.players.len() && alive(sim, human) && !sq.members.iter().any(|m| m.slot == human) {
-        if let Some(at) = nearest(sim.eye(human)) {
+        if let Some(at) = nearest(sim.eye(human), None) {
             heard.push((human, at));
         }
     }

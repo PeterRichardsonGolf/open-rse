@@ -1028,6 +1028,11 @@ fn pick_aimer(sim: &Sim, e: &mut Entry) {
 /// nearest of the stack
 fn hand_on_door(sim: &Sim, e: &mut Entry) {
     let (Some(d), Some(a)) = (e.door, e.aimer) else { return };
+    // His time counts from the end of his arm's motion at the door (`Sim::operating_door`)
+    if sim.door_busy(a) {
+        e.aim_since = sim.time;
+        return;
+    }
     let s = &sim.door_states[d];
     let done = (s.open - e.opening).abs() <= AT_AIM || (e.opening >= 1.0 && s.open >= OPEN_ENOUGH);
     if done || sim.time - e.aim_since < DOOR_WAIT {
@@ -1197,6 +1202,11 @@ fn advance(sq: &mut Squad, sim: &Sim, rooms: &Rooms, e: &mut Entry, log: &mut Ve
         }
         EntryStep::Crack => {
             hand_on_door(sim, e);
+            // The crack's time likewise counts from the end of his motion
+            if e.aimer.is_some_and(|a| sim.door_busy(a)) {
+                e.step_began = now;
+            }
+            let age = now - e.step_began;
             let set = e.door.is_none_or(|d| (sim.door_states[d].open - e.opening).abs() <= AT_AIM);
             // His time counts from when he is at his place, or once the walk there is past its own
             let there = e.stack.iter().find(|x| Some(x.0) == e.aimer).is_none_or(|x| flat(sim.players[x.0].player.pos, x.1) <= super::super::team::SPOT_ARRIVE + 8.0);
@@ -1471,6 +1481,27 @@ pub(super) fn apply(sq: &mut Squad, sim: &Sim, decisions: &mut [Decision]) {
     }
 }
 
+/// Whether `slot` has a part in the entry `e`, from its stack until its points are held
+pub(super) fn has_part(e: &Entry, slot: usize) -> bool {
+    e.step != EntryStep::Done && (e.stack.iter().any(|x| x.0 == slot) || e.inside.iter().any(|x| x.0 == slot) || [e.cover, e.aimer, e.thrower].contains(&Some(slot)))
+}
+
+/// par+: rainbow_ai
+/// Who of a team stacked at the doorway of `e` watches behind it (`rearwatch`): the man farthest
+/// from the doorway, of the stack, else of `up`. None once the team is going in, and none when he
+/// has a job at the door: on its opening, at its leaf, with the throw or the charge, looking
+/// through, or first in
+pub(super) fn rear_of_stack(sim: &Sim, e: &Entry, up: &[usize]) -> Option<usize> {
+    if matches!(e.step, EntryStep::Peek | EntryStep::Flow | EntryStep::Dominate | EntryStep::Done) {
+        return None;
+    }
+    let stack: Vec<usize> = e.stack.iter().map(|x| x.0).filter(|&s| alive(sim, s)).collect();
+    let far = |s: &usize| flat(sim.players[*s].player.pos, e.frame.centre);
+    let rear = if stack.is_empty() { up } else { &stack }.iter().copied().max_by(|a, b| far(a).total_cmp(&far(b)))?;
+    let jobs = [e.cover, e.aimer, e.thrower, e.inside.first().map(|i| i.0), nearest(&e.stack, e.frame.centre)];
+    (!jobs.contains(&Some(rear))).then_some(rear)
+}
+
 /// The door, set moving to its opening by the one who works it, who looks at it on the same tick.
 /// After the gun and the reactions, so that only a fight of his own keeps him from it.
 pub(super) fn door_work(sq: &Squad, sim: &Sim, decisions: &mut [Decision]) {
@@ -1532,6 +1563,10 @@ pub(super) fn open(sq: &mut Squad, sim: &Sim, d: &Doorway, doors: &[usize], open
     }
     // Wide open counts as open all the way, as it does for the man at the door
     let there = (state.open - e.opening).abs() <= AT_AIM || (e.opening >= 1.0 && state.open >= OPEN_ENOUGH);
+    // The wait for the leaf counts from the end of his arm's motion (`Sim::operating_door`)
+    if e.aimer.is_some_and(|a| sim.door_busy(a)) {
+        e.step_began = now;
+    }
     let mut short = false;
     if !there {
         if now - e.step_began <= CRACK_WAIT {
@@ -1994,6 +2029,199 @@ mod tests {
 
     fn carry(sim: &mut Sim, slot: usize, def: GrenadeDef, n: u32) {
         sim.equip(slot, &[(Rc::new(def), n)]);
+    }
+
+    // Par+ rainbow_ai: the rear man of a stacked team watches the way it came (`rearwatch`)
+
+    /// Four men told to stack at a door and held there for the go code, and who of them is rearmost
+    fn held_at_the_door(rearwatch: bool) -> Option<(Scene, usize, usize)> {
+        let mut s = at_door("rm05", "13_doormetal02", 4, RoeSpeed::Normal, Switches { rearwatch, ..on(true) }, walled, |_| {})?;
+        s.stack();
+        for _ in 0..(20.0 / TICK) as usize {
+            s.tick();
+        }
+        let e = entries(&s.squad).running.clone().expect("an entry");
+        assert_eq!(e.step, EntryStep::Hold, "they wait for the go: {:?}", steps(&s.squad, s.edge));
+        let far = |x: &&(usize, V3)| flat(s.sim.players[x.0].player.pos, e.frame.centre);
+        let rear = e.stack.iter().max_by(|a, b| far(a).total_cmp(&far(b))).expect("a stack").0;
+        let k = s.slots().iter().position(|&x| x == rear).unwrap();
+        assert!(e.cover != Some(rear) && e.aimer != Some(rear), "the scene's rear man has a job");
+        Some((s, k, rear))
+    }
+
+    /// How far, in degrees, man `k` faces from where he came from, and from the doorway
+    fn faces(s: &Scene, k: usize, slot: usize) -> (f32, f32) {
+        let feet = s.sim.players[slot].player.pos;
+        let facing = s.squad.elite_view().unwrap().minds()[k].facing().0;
+        let off = |at: V3| angle_between(facing, yaw_of(sub(at, feet))).abs();
+        (off(s.starts[k]), off(s.edge().frame.centre))
+    }
+
+    #[test]
+    fn the_rear_man_of_a_stack_watches_the_way_the_team_came() {
+        let (Some((on, k, slot)), Some((off, ok, oslot))) = (held_at_the_door(true), held_at_the_door(false)) else { return };
+        let (with, without) = (faces(&on, k, slot), faces(&off, ok, oslot));
+        println!("rear watch at a stack, degrees from (the way he came, the door): {with:?} with, {without:?} without");
+        assert!(with.0 < 25.0, "he does not look back the way he came: {with:?}");
+        assert!(without.1 < 25.0 && without.0 > 25.0, "the scene does not test the part: {without:?}");
+    }
+
+    #[test]
+    fn a_stacks_rear_watch_is_no_one_with_a_job_at_the_door_and_no_one_once_they_go_in() {
+        let Some((s, _, rear)) = held_at_the_door(true) else { return };
+        let e = entries(&s.squad).running.clone().expect("an entry");
+        let up = s.slots();
+        assert_eq!(rear_of_stack(&s.sim, &e, &up), Some(rear));
+        for job in ["opening", "leaf", "throw", "first in"] {
+            let mut e = e.clone();
+            match job {
+                "opening" => e.cover = Some(rear),
+                "leaf" => e.aimer = Some(rear),
+                "throw" => e.thrower = Some(rear),
+                _ => e.inside.insert(0, (rear, [0.0; 3], [0.0; 3])),
+            }
+            assert_eq!(rear_of_stack(&s.sim, &e, &up), None, "he has the {job}");
+        }
+        for step in [EntryStep::Peek, EntryStep::Flow, EntryStep::Dominate, EntryStep::Done] {
+            let e = Entry { step, ..e.clone() };
+            assert_eq!(rear_of_stack(&s.sim, &e, &up), None, "{step:?}");
+        }
+    }
+
+    // The go: he turns about and goes in with the others, no later than with the part off
+    #[test]
+    fn the_rear_watch_does_not_make_the_entry_a_tick_later() {
+        // For each man the tick after the go on which he was first through the doorway, and the entry's on which all stood
+        let entry = |rearwatch: bool| {
+            let (mut s, k_rear, _) = held_at_the_door(rearwatch)?;
+            s.squad.go_codes[0] = s.sim.time;
+            let f = s.edge().frame;
+            let slots = s.slots();
+            let (mut through, mut held) = (vec![None; slots.len()], None);
+            // Which way the rear man of the stack faced on each tick the men held their points
+            let mut dominating = Vec::new();
+            for tick in 0..(30.0 / TICK) as usize {
+                s.tick();
+                for (k, &x) in slots.iter().enumerate() {
+                    if through[k].is_none() && f.depth(s.sim.players[x].player.pos) > 0.0 {
+                        through[k] = Some(tick);
+                    }
+                }
+                if held.is_none() && steps(&s.squad, s.edge).iter().any(|t| matches!(t, EntryStep::Dominate | EntryStep::Done)) {
+                    held = Some(tick);
+                }
+                if entries(&s.squad).running.as_ref().is_some_and(|e| e.step == EntryStep::Dominate) {
+                    dominating.push(s.squad.elite_view().unwrap().minds()[k_rear].facing().0);
+                }
+            }
+            Some((through, held, dominating))
+        };
+        let (Some(on), Some(off)) = (entry(true), entry(false)) else { return };
+        println!("rear watch entry: through {:?} held {:?} with, through {:?} held {:?} without", on.0, on.1, off.0, off.1);
+        assert!(off.1.is_some() && off.0.iter().any(Option::is_some), "the scene has no entry: {off:?}");
+        for (k, (a, b)) in on.0.iter().zip(&off.0).enumerate() {
+            assert!(b.is_none_or(|b| a.is_some_and(|a| a <= b)), "man {k} went in later: {a:?} against {b:?}");
+        }
+        assert!(on.1.is_some_and(|a| a <= off.1.unwrap()), "the entry was done later: {:?} against {:?}", on.1, off.1);
+        // In the room he looks where an entry man looks
+        assert!(!off.2.is_empty() && on.2 == off.2, "the rear man held another way at his point: {:?} against {:?}", on.2.last(), off.2.last());
+    }
+
+    // A hit far off, its shot from a terrorist behind the door: no man with a part in the entry
+    // turns from it
+    #[test]
+    fn a_stacked_team_is_not_turned_from_its_door_by_a_shot_it_only_hears() {
+        let Some((mut s, ..)) = held_at_the_door(true) else { return };
+        let f = s.edge().frame;
+        let from = f.inside(300.0);
+        let from = [from[0], from[1] + 150.0, from[2]];
+        let mut npc = super::super::super::tests::terrorist_at([from[0], -50000.0, from[2]]);
+        npc.mind.as_mut().unwrap().fire = Some(crate::weapon::Mode::Safety);
+        s.sim.npcs.push(npc);
+        let n = s.sim.npcs.len() - 1;
+        s.sim.reaches.insert("gun.wav".to_string(), 1.0e6);
+        // The player, far off, is the man struck
+        let away = [f.centre[0] + 5000.0, f.centre[1], f.centre[2]];
+        s.sim.players[HUMAN].player = Player::new(away);
+        s.sim.npcs[n].floor = from[1] - 150.0;
+        s.sim.npcs[n].pos = [from[0], from[1] - 150.0, from[2]];
+        let events = [
+            Event::OperativeHit { player: HUMAN, zone: 1, from },
+            Event::CharacterShot { npc: n, start: from, end: [away[0], away[1] + 120.0, away[2]] },
+            Event::Sound { name: "gun.wav".to_string(), at: Some(from), gain: 1.0, by: Some(crate::sim::SoundBy::Npc(n)) },
+        ];
+        s.squad.elite_after_tick(&s.sim, HUMAN, &events, &Default::default());
+        let turned: Vec<usize> = s.squad.elite.as_ref().unwrap().minds.iter().enumerate().filter(|(_, m)| m.sense.alert.is_some()).map(|(k, _)| k).collect();
+        assert!(turned.is_empty(), "turned from the door: {turned:?}");
+    }
+
+    // An entry that goes from its stack straight in: the rear man turns all the way back while the
+    // team looks, and no man goes in later for it
+    #[test]
+    fn the_rear_watch_does_not_make_an_entry_with_no_hold_a_tick_later() {
+        for (n, speed) in [(3, RoeSpeed::Normal), (4, RoeSpeed::Normal)] {
+        let entry = |rearwatch: bool| {
+            let door = "13_doormetal02";
+            let mut s = at_door("rm05", door, n, speed, Switches { rearwatch, ..on(true) }, walled, |sim| {
+                let d = sim.doors.iter().position(|d| d.name == door).unwrap();
+                sim.door_states[d].open = 1.0;
+            })?;
+            s.go_into(150.0);
+            let f = s.edge().frame;
+            let slots = s.slots();
+            let (mut through, mut placed) = (vec![None; slots.len()], None);
+            let mut back: Vec<f32> = vec![0.0; slots.len()];
+            for tick in 0..(30.0 / TICK) as usize {
+                // All are at their places at once but the man nearest the door, who is kept off his for two seconds,
+                // the man farthest from it standing all that time
+                if placed.is_none() {
+                    let stack = entries(&s.squad).running.as_ref().filter(|e| e.step == EntryStep::Stack).map(|e| e.stack.clone());
+                    if let Some(stack) = stack.filter(|x| x.len() > 1) {
+                        let &(late, at) = stack.iter().min_by(|a, b| flat(a.1, f.centre).total_cmp(&flat(b.1, f.centre))).unwrap();
+                        for &(slot, at) in stack.iter().filter(|x| x.0 != late) {
+                            s.sim.players[slot].player = Player::new(at);
+                        }
+                        placed = Some((late, at, tick + (2.0 / TICK) as usize));
+                    }
+                }
+                if let Some((late, at, until)) = placed {
+                    if tick < until {
+                        s.sim.players[late].player = Player::new(floor_near(&s.sim, f.inside(-40.0), f.centre[1]).expect("floor at the door"));
+                    } else if tick == until {
+                        s.sim.players[late].player = Player::new(at);
+                    }
+                }
+                // The way every man came by is straight away from the door, the most he can have to turn
+                for (k, &x) in slots.iter().enumerate() {
+                    let at = s.sim.players[x].player.pos;
+                    let away = crate::net::bot::sub(at, f.centre);
+                    let far = 400.0 / (away[0].hypot(away[2])).max(1.0);
+                    s.squad.elite.as_mut().unwrap().minds[k].moving.came_from([at[0] + away[0] * far, at[1], at[2] + away[2] * far]);
+                }
+                s.tick();
+                if entries(&s.squad).running.as_ref().is_some_and(|e| matches!(e.step, EntryStep::Stack | EntryStep::Crack | EntryStep::Look)) {
+                    for (k, &x) in slots.iter().enumerate() {
+                        let to = crate::net::bot::sub(f.centre, s.sim.players[x].player.pos);
+                        let off = crate::net::bot::angle_between(s.squad.elite.as_ref().unwrap().minds[k].facing().0, crate::net::bot::yaw_of([to[0], 0.0, to[2]])).abs();
+                        back[k] = back[k].max(off);
+                    }
+                }
+                for (k, &x) in slots.iter().enumerate() {
+                    if through[k].is_none() && f.depth(s.sim.players[x].player.pos) > 0.0 {
+                        through[k] = Some(tick);
+                    }
+                }
+            }
+            let went = steps(&s.squad, s.edge);
+            assert!(placed.is_some() && went.contains(&EntryStep::Flow) && !went.contains(&EntryStep::Hold), "no entry with no hold: {went:?}");
+            Some((through, back.into_iter().fold(0.0, f32::max)))
+        };
+        let (Some((on, back)), Some((off, _))) = (entry(true), entry(false)) else { return };
+        assert!(back > 150.0, "no man of {n} looked back, so the scene does not test the part: {back}");
+        for (k, (a, b)) in on.iter().zip(&off).enumerate() {
+            assert!(b.is_none_or(|b| a.is_some_and(|a| a <= b)), "man {k} of {n} went in later: {a:?} against {b:?}");
+        }
+        }
     }
 
     // Par+ rainbow_ai: one man owns the opening until he goes in, and goes in first
@@ -3021,6 +3249,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What an entry at a shut door showed, for `Sim::operating_door`: seconds are from the scene's start
+    #[derive(Debug, Default)]
+    struct Hand {
+        thrown: Option<(f32, f32)>,
+        blast: Option<f32>,
+        flow: Option<f32>,
+        inside: Vec<(usize, f32)>,
+        crack_men: Vec<usize>,
+        steps: Vec<EntryStep>,
+    }
+
+    /// rm05's door from the side where its leaf swings away from the team (`away`) or at it, with each of three men
+    /// carrying `grenade` when given one and the room ordered cleared with it, else the team sent in
+    fn hand_entry(map: &str, away: bool, grenade: Option<Grenade>, rule: bool) -> Option<Hand> {
+        let (sim, _) = level(map)?;
+        let found = (0..sim.doors.len()).find_map(|d| {
+            let (name, open) = (sim.doors[d].name.clone(), sim.doors[d].center(1.0));
+            let pick = move |e: &DoorEdge, r: &Rooms| walled(e, r) && (e.frame.depth(open) > 0.0) == away;
+            let locked = sim.gadgets.locked.contains(&d) || sim.auto_doors && sim.doors[d].auto;
+            (!locked)
+                .then(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| at_door(map, &name, 3, RoeSpeed::Normal, on(true), pick, |sim| (sim.operating_door, sim.motion_clock) = (rule, true)))).ok().flatten())
+                .flatten()
+        });
+        let mut s = found.unwrap_or_else(|| panic!("{map}: no door swinging {}", if away { "away" } else { "at the team" }));
+        let f = s.edge().frame;
+        match grenade {
+            Some(kind) => {
+                let def = if kind == Grenade::Flashbang { GrenadeDef::flashbang() } else { GrenadeDef::frag() };
+                for slot in s.slots() {
+                    carry(&mut s.sim, slot, def.clone(), 2);
+                }
+                let at = s.sim.doors[s.door].center(0.0);
+                s.squad.push_front(Step::GrenadeRoom { grenade: kind, n: -1, at });
+            }
+            None => s.go_into(150.0),
+        }
+        let mut got = Hand::default();
+        for _ in 0..(30.0 / TICK) as usize {
+            let events = s.tick();
+            let now = s.sim.time;
+            if got.thrown.is_none() && !s.sim.thrown.is_empty() {
+                got.thrown = Some((now, s.sim.door_states[s.door].open));
+            }
+            if got.blast.is_none() && events.iter().any(|e| matches!(e, Event::Blast { .. })) {
+                got.blast = Some(now);
+            }
+            if let Some(e) = entries(&s.squad).running.as_ref() {
+                if e.step == EntryStep::Crack && s.sim.door_states[s.door].open == 0.0 {
+                    if let Some(a) = e.aimer.filter(|a| got.crack_men.last() != Some(a)) {
+                        got.crack_men.push(a);
+                    }
+                }
+                if got.flow.is_none() {
+                    got.flow = e.flow_at;
+                }
+            }
+            for slot in s.slots() {
+                if f.depth(s.sim.players[slot].player.pos) > 0.0 && !got.inside.iter().any(|i| i.0 == slot) {
+                    got.inside.push((slot, now));
+                }
+            }
+        }
+        got.steps = steps(&s.squad, s.edge);
+        Some(got)
+    }
+
+    fn entry_with_the_hand(grenade: Option<Grenade>) {
+        let Some(long) = crate::sim::characters::load_motion("tau_dr").map(|_| 17.0 / crate::motion::MOTION_FPS) else { return };
+        for away in [true, false] {
+            let Some(off) = hand_entry("rm05", away, grenade, false) else { return };
+            let Some(on) = hand_entry("rm05", away, grenade, true) else { return };
+            assert!(on.crack_men.len() <= 1, "the door passed from man to man: {:?}", on.crack_men);
+            assert_eq!(on.inside.len(), off.inside.len(), "as many go in");
+            if let Some((_, open)) = on.thrown {
+                assert!(open > 0.0, "thrown at a shut leaf");
+            }
+            assert_eq!(on.thrown.is_some(), off.thrown.is_some());
+            assert_eq!(on.blast.is_some(), off.blast.is_some());
+            // Later by his motion and no more, but for the walk's own tick or two: the flow, and the two who are in
+            // with it (a third comes when he is ready, seconds after)
+            assert!(on.flow.zip(off.flow).is_none_or(|(a, b)| a - b <= long + 0.25), "flow {:?}, {:?} without the hand", on.flow, off.flow);
+            for (a, b) in on.inside.iter().zip(&off.inside).take(2) {
+                assert!(a.1 - b.1 <= long + 0.25, "in at {:.2}, {:.2} without the hand", a.1, b.1);
+            }
+        }
+    }
+
+    #[test]
+    fn an_entry_with_a_flashbang_waits_for_the_hand_and_goes_in_as_before() {
+        entry_with_the_hand(Some(Grenade::Flashbang));
+    }
+
+    #[test]
+    fn a_frag_entry_waits_for_the_hand_and_goes_in_as_before() {
+        entry_with_the_hand(Some(Grenade::FragGrenade));
+    }
+
+    #[test]
+    fn an_entry_with_no_grenade_waits_for_the_hand_and_goes_in_as_before() {
+        entry_with_the_hand(None);
+    }
+
+    #[test]
+    fn a_search_goes_through_a_shut_door_with_the_hand_on_it() {
+        let Some(mut s) = search_scene(true, 0) else { return };
+        (s.sim.operating_door, s.sim.motion_clock) = (true, true);
+        s.squad.meet_door_now(&s.sim, s.door);
+        let (got, ..) = search_run(&mut s, 30.0);
+        assert!(in_order(&got, &[EntryStep::Crack, EntryStep::Flow]), "{got:?}");
+        assert!(s.sim.door_states[s.door].open > 0.0);
     }
 
     #[test]

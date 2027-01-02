@@ -16,7 +16,7 @@ use crate::opengl::*;
 use crate::player::{BodyKey, BodyState};
 use crate::render::assets::{Assets, Uniform};
 use crate::render::shadows::{Lamp, Shadows};
-use crate::render::draw::{CharacterArrays, FlashSpot, WeaponDraw, draw_character, draw_weapon, draw_wounds, draw_model_solid};
+use crate::render::draw::{CharacterArrays, FlashSpot, WeaponDraw, draw_character, draw_weapon, draw_weapon_own, draw_wounds, draw_model_solid, file_shade};
 use crate::render::world::WorldDrawn;
 use crate::scene::{NPC_OWNERS, Scene};
 use crate::session::Session;
@@ -187,6 +187,12 @@ pub fn standing_light(lighting: &rogue_reborn::lighting::Lighting, level: &dyn r
     room_light(lighting, level, visibility, [feet[0], feet[1] + 10.0, feet[2]], [feet[0], feet[1] + 100.0, feet[2]])
 }
 
+/// The light on a man standing at `feet`, where no fade is kept for him: the first-person view's own gun
+#[cfg_attr(not(feature = "viewmodel"), allow(dead_code))]
+pub fn man_light(lighting: &rogue_reborn::lighting::Lighting, level: &dyn rogue_reborn::level::Level, sim: &sim::Sim, feet: [f32; 3]) -> CharacterLight {
+    lighting.man(room_at(level, &sim.visibility, feet), feet, sim.world.params().radius)
+}
+
 /// What a player on `side` is drawn with: their side's uniform, or else the players' model
 pub(crate) fn dress<'a>(side: Option<sim::Side>, sides: &'a [Option<Uniform>], model: &'a crp::Crp, arrays: &'a CharacterArrays,
              textures: &'a [Option<u32>], skin: Option<&'a crp::Skin>) -> (&'a crp::Crp, &'a CharacterArrays, &'a [Option<u32>], Option<&'a crp::Skin>) {
@@ -249,7 +255,7 @@ fn motion_at<'a>(chars: &'a Characters, name: &str, began: f32, now: f32) -> Opt
     (0.0..m.frames as f32).contains(&frame).then_some((m, frame, began))
 }
 
-/// The least light a casing, a vehicle or a door's piece is drawn in
+/// The least light a vehicle or a thing thrown away is drawn in
 pub const FLIGHT_LIGHT_MIN: f32 = 0.85;
 
 /// The whole-body motion of a living player's fall from high, or of his landing from it (`sim::airfall`): the air's
@@ -291,6 +297,13 @@ fn ladder_yaw(sim: &sim::Sim, p: &sim::PlayerState, yaw_deg: f32, now: f32) -> f
 // light sits ahead of the chest, at gun height, in the character's own space.
 fn flashing(lit: Option<CharacterLight>, on: bool) -> Option<CharacterLight> {
     lit.map(|l| if on { l.with_muzzle([0.0, 100.0, 60.0]) } else { l })
+}
+
+// Draws what takes the colour of a man's light: lit, the dark is in the light and is not laid on a second time
+fn lit_draw(lit: &Option<CharacterLight>, draw: impl FnOnce()) {
+    crate::render::dark::lit(lit.is_some());
+    draw();
+    crate::render::dark::lit(false);
 }
 
 fn tint(lit: &Option<CharacterLight>) -> [f32; 3] {
@@ -347,7 +360,7 @@ impl Stage<'_> {
         }
         let lighting = self.pass.session.lighting.as_ref()?;
         let room = self.pass.level.rooms().locate([room_at[0], room_at[1] + 10.0, room_at[2]], None).and_then(|i| self.pass.sim.visibility.number_of(i));
-        Some(lighting.character_keyed(key, room, [feet[0], feet[1] + 100.0, feet[2]]).local(feet, yaw, scale))
+        Some(lighting.man_keyed(key, room, feet, self.pass.sim.world.params().radius).local(feet, yaw, scale).darkened(crate::render::dark::level()))
     }
 
     // The foot shadow under the character `key`, whose skeleton is posed as `pose` (in its own
@@ -360,19 +373,20 @@ impl Stage<'_> {
             return;
         }
         let bone = |name: &str| skeleton.bones.iter().position(|b| b.name == name).and_then(|i| pose.get(i)).map(|t| t.pos);
-        let (Some(left), Some(right), Some(upper)) = (bone("LeftFoot"), bone("RightFoot"), bone("Chest")) else { return };
+        let (Some(left), Some(right)) = (bone("LeftFoot"), bone("RightFoot")) else { return };
+        let (Some(left_leg), Some(right_leg)) = (bone("LeftLowLeg"), bone("RightLowLeg")) else { return };
         let (s, c) = yaw.to_radians().sin_cos();
         // glRotatef(yaw, 0, 1, 0) after glScalef: x' = x c + z s, z' = -x s + z c
         let world = |p: [f32; 3]| {
             let p = [p[0] * scale[0], p[1] * scale[1], p[2] * scale[2]];
             [feet[0] + p[0] * c + p[2] * s, feet[1] + p[1], feet[2] - p[0] * s + p[2] * c]
         };
-        let on_floor = |p: [f32; 3]| {
-            let w = world(p);
-            [w[0], sim.world.ground_at(w[0], w[2], feet[1] + 60.0).unwrap_or(feet[1]), w[2]]
-        };
+        // The floor's plane under him; a flat one where no floor is found
+        let on = [feet[0], sim.world.ground_at(feet[0], feet[2], feet[1] + 60.0).unwrap_or(feet[1]), feet[2]];
+        let normal = sim.world.ground_below([feet[0], feet[1] + 60.0, feet[2]], 200.0).map(|(_, n, _)| n).filter(|n| n[1] > 0.5).unwrap_or([0.0, 1.0, 0.0]);
+        let on_floor = |p: [f32; 3]| crate::render::shadows::on_plane(world(p), on, normal);
         let lamp = lit.and_then(|l| l.first_light).map(|(position, range)| Lamp { position, range });
-        self.shadows.draw(key, [on_floor(left), on_floor(right)], world(upper), lamp, step_dt);
+        self.shadows.draw(key, [on_floor(left), on_floor(right)], [world(left_leg), world(right_leg)], normal, lamp, step_dt);
     }
 
     // Where the feet of the character `key`, posed as `pose` in its skeleton's space and standing at
@@ -463,12 +477,9 @@ impl Stage<'_> {
             let clock = if timing.fixed_step { game_time as f32 } else { timing.start_time.elapsed().as_secs_f32() };
             for (i, spot) in sim.npcs.iter().enumerate() {
                 let mut moved;
-                let spot = match frame.and_then(|v| v.npcs.get(i)) {
-                    Some(&(pos, yaw)) => {
-                        moved = spot.clone();
-                        (moved.pos[0], moved.pos[2], moved.yaw) = (pos[0], pos[2], yaw);
-                        // The clip of the same displayed moment as the place (the hit test stays at the server's newest time)
-                        moved.legs = frame.and_then(|v| v.legs.get(i).copied()).flatten();
+                let spot = match frame.and_then(|v| v.character(i, spot, game_time)) {
+                    Some(at) => {
+                        moved = at;
                         &moved
                     }
                     None => spot,
@@ -539,7 +550,7 @@ impl Stage<'_> {
                 // A cigarette or flask in the right hand, the model at the bone's own place
                 if let (Some(bones), Some(rig), Some(model)) = (&bones, chars.body(spot).1, spot.habits.prop().and_then(|p| assets.prop_draw(p)).filter(|_| toggles.textured)) {
                     if let Some(hand) = rig.skeleton.bones.iter().position(|b| b.name == "RightHand").and_then(|k| bones.get(k)) {
-                        draw_model_solid(model, &hand.matrix(), tint(&lit));
+                        lit_draw(&lit, || draw_model_solid(model, &hand.matrix(), tint(&lit)));
                     }
                 }
                 // Their weapon in the right hand, as the players hold theirs, and in a dead man's as well (by the older rules on
@@ -549,7 +560,8 @@ impl Stage<'_> {
                         let ended = sim::characters::fall_frame(spot, game_time, start, sim.fall_clock()) >= chars.frames(motion);
                         rogue_reborn::death_view::hand_shows(ended, toggles.retain_gun_models, sim::Held::Gun)
                     }
-                    _ => true,
+                    // (on a ladder or a ledge the gun is away)
+                    _ => spot.ladder.is_none() && !spot.gesture.is_some_and(|(m, _)| sim::characters::LEDGE_MOTIONS.contains(&m)),
                 };
                 if let (Some(bones), Some(wd), Some((hand, off)), true) = (&bones, held, &assets.weapon_attach, shows) {
                     glPushMatrix();
@@ -563,7 +575,7 @@ impl Stage<'_> {
                             glMultMatrixf(off.matrix().as_ptr());
                         }
                     }
-                    draw_weapon(wd, toggles.textured, tint(&lit));
+                    lit_draw(&lit, || draw_weapon(wd, toggles.textured, tint(&lit)));
                     if lying.is_none() && npc_flash.get(i).copied().unwrap_or(false) {
                         self.note_flash(wd, out);
                     }
@@ -647,6 +659,7 @@ impl Stage<'_> {
         let doing = body::Doing {
             movement, frame, crouched, limp, reloading, firing, flinch: flinch.map(|(m, f, _)| (m, f)), peek, hip_turn: turn,
             changing, shuffle: shuffle.map(|(m, f, _)| (m, f)), clock: game_time, launcher: sim.players.get(owner).is_some_and(|p| p.arms.weapon().is_some_and(|w| w.launch.is_some())),
+            throw: sim.players.get(owner).and_then(|_| sim.throw_shown(owner, game_time)).and_then(|s| s.motion),
         };
         let Some(mut posed) = body::pose(&assets.player_motions, skel, &doing) else { return false };
         if let Some(shown) = self.idle_of(chars, owner, &doing, hidden, body) {
@@ -752,7 +765,7 @@ impl Stage<'_> {
                 } else {
                     glMultMatrixf(off.matrix().as_ptr());
                 }
-                draw_weapon(wd, toggles.textured, tint(&lit));
+                lit_draw(&lit, || draw_weapon(wd, toggles.textured, tint(&lit)));
                 if flash {
                     self.note_flash(wd, out);
                 }
@@ -801,8 +814,9 @@ impl Stage<'_> {
                 let (faces, scale) = look_of(assets, slot);
                 let face = faces.0;
                 if dead.is_none() {
+                    let thrown = sim.throw_shown(slot, game_time);
                     let doing = Doing {
-                        throwing: p.throw.map(|t| (game_time - t.start) / sim::THROW_SECONDS),
+                        throwing: thrown.map(|s| s.share),
                         reloading: p.reloading(game_time),
                         // The server sends others' trigger only while their gun has rounds
                         firing: p.gun_trigger || sim.zoom_shouldered(slot),
@@ -811,11 +825,13 @@ impl Stage<'_> {
                         leg_wounds: p.leg_wounds,
                         load: sim.paced_load(rogue_reborn::eventlog::Actor::Player(slot)),
                         fatigued: sim.tired(slot),
+                        slope: p.climb.took(),
                     };
                     let limp = p.leg_wounds > 0;
                     let frames = |m: Movement| assets.player_motions.get(m, doing.crouched, limp).map_or(1, |m| m.frames.max(1)) as f32;
                     remote_anim.motion_clock = sim.motion_clock;
                     let (movement, frame) = remote_anim.update(slot, pos, yaw, step_dt, doing, frames, args.speed_scale.unwrap_or(1.0), args.anim_scale.unwrap_or(1.0));
+                    let frame = thrown.and_then(|s| s.frame).filter(|_| movement == Movement::Throw).unwrap_or(frame);
                     let climb = climb_at(chars, p, game_time, sim.motion_clock);
                     let fall = fall_at(chars, p, game_time, sim.motion_clock);
                     // The climbing motion is the whole body's: never the legs of a run under it
@@ -980,7 +996,7 @@ impl Stage<'_> {
                         } else {
                             glMultMatrixf(off.matrix().as_ptr());
                         }
-                        draw_weapon(wd, toggles.textured, tint(&lit));
+                        lit_draw(&lit, || draw_weapon(wd, toggles.textured, tint(&lit)));
                         glPopMatrix();
                     }
                 }
@@ -1018,12 +1034,12 @@ impl Stage<'_> {
                     None => glRotatef(spin, 1.0, 0.3, 0.0),
                 }
                 // Model space (forward -Y, up +Z) turned so its length runs the way it spins
-                // No light of a room or of people reaches a grenade in flight: it looks the same
-                // in a dark room and a bright one
+                // No light of a room or of people reaches a grenade in flight: it shows its file's
+                // colours in a dark room and a bright one, and its textures alone in night vision
                 // Grenades in the world are always the game's own models: addon models are for the first
                 // person view only
                 glTranslatef(-gd.center[0], -gd.center[1], -gd.center[2]);
-                draw_weapon(gd, toggles.textured, [1.0; 3]);
+                draw_weapon_own(gd, toggles.textured, &file_shade(self.pass.session.lighting.as_ref(), toggles.night));
                 glPopMatrix();
             }
             glColor4f(1.0, 1.0, 1.0, 1.0);

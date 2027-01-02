@@ -73,8 +73,7 @@ impl Afterimage {
 
     /// Its color and opacity: from blue through yellow, to none (the original blends two
     /// rectangles of four numbers, (0, 0, 1, 1) and (1, 1, 0, 0), by the fraction of its time
-    /// gone, and lays the result over the picture: the order of the four is read as red, green,
-    /// blue and opacity: a reading of the code, not confirmed)
+    /// gone, and lays the result over the picture: the four are red, green, blue and opacity)
     pub fn color(&self) -> [f32; 4] {
         let t = (self.age / self.seconds).clamp(0.0, 1.0);
         [t, t, 1.0 - t, 1.0 - t]
@@ -110,10 +109,23 @@ impl Ramp {
     }
 }
 
-/// What the 3D view is multiplied by: a wound's red or a fallen man's darkening first, else the
-/// picture coming back from black, `light` of the way
-pub fn scene_filter(hurt: Option<[f32; 3]>, light: Option<f32>) -> Option<[f32; 3]> {
-    hurt.or(light.map(|k| [k; 3]))
+/// How the 3D view is shaded by what the man it is on is going through
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shade {
+    /// How bright the level and the models are drawn, 0 to 1
+    pub dark: f32,
+    /// The colour a wound multiplies everything by
+    pub red: Option<[f32; 3]>,
+}
+
+/// The first that holds: a fallen man's dark (`fallen`, his brightness), a wound's red (`hurt`), night vision (`night`),
+/// the picture coming back from black (`light` of the way)
+pub fn shade(fallen: Option<f32>, hurt: Option<[f32; 3]>, night: bool, light: Option<f32>) -> Shade {
+    match (fallen, hurt) {
+        (Some(dark), _) => Shade { dark, red: None },
+        (None, Some(red)) => Shade { dark: 1.0, red: Some(red) },
+        (None, None) => Shade { dark: light.filter(|_| !night).unwrap_or(1.0), red: None },
+    }
 }
 
 /// What one man's eyes and ears are going through
@@ -161,6 +173,11 @@ impl Sight {
         self.white_left > 0.0
     }
 
+    /// Whether night vision is on
+    pub fn night(&self) -> bool {
+        self.night_on
+    }
+
     /// How far night vision's green has come, 0 to 1
     pub fn green(&self) -> f32 {
         self.green
@@ -169,6 +186,11 @@ impl Sight {
     /// How much of the normal picture's light shows, while it comes back from black
     pub fn light(&self) -> Option<f32> {
         self.back.map(|r| r.done())
+    }
+
+    /// Whether his ringing has started since the last step
+    pub fn just_rung(&self) -> bool {
+        self.ringing.is_some_and(|r| r.age == 0.0)
     }
 
     /// How loud the ringing is, 0 to 1
@@ -350,10 +372,22 @@ mod tests {
     }
 
     #[test]
-    fn a_wounds_colour_comes_before_the_pictures_return() {
-        assert_eq!(scene_filter(Some([1.0, 0.5, 0.5]), Some(0.2)), Some([1.0, 0.5, 0.5]));
-        assert_eq!(scene_filter(None, Some(0.2)), Some([0.2; 3]));
-        assert_eq!(scene_filter(None, None), None);
+    fn the_first_state_that_holds_sets_how_dark_and_how_red_the_view_is() {
+        let shaded = |dark, red| Shade { dark, red };
+        let red = Some([0.5, 0.0, 0.0]);
+        // Half way through a flash's way back
+        let mut s = Sight::default();
+        s.hit(20.0);
+        run(&mut s, 2.6);
+        assert!((shade(None, None, false, s.light()).dark - 0.5).abs() < 0.01);
+        // A fallen man's dark, also with a flash running
+        assert_eq!(shade(Some(0.25), None, false, Some(0.5)), shaded(0.25, None));
+        assert_eq!(shade(Some(0.25), red, true, None), shaded(0.25, None));
+        // Hit: the red, and no dark
+        assert_eq!(shade(None, red, false, Some(0.2)), shaded(1.0, red));
+        // Night vision on: no dark
+        assert_eq!(shade(None, None, true, Some(0.2)), shaded(1.0, None));
+        assert_eq!(shade(None, None, false, None), shaded(1.0, None));
     }
 
     #[test]

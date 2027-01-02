@@ -113,9 +113,12 @@ fn seen_before(seen: &[(usize, f32, f32)], npc: usize, now: f32) -> bool {
 /// original lets a friend stand just behind it)
 pub(super) fn line_blockers(sim: &Sim, me: usize, eye: V3, aim: V3) -> (bool, bool) {
     let (friend, hostage) = in_line(sim, me, eye, aim);
-    // An elite member fires through friends: none holds him
-    (friend && !sim.players[me].spares_friends, hostage)
+    // An elite member fires through friends: none holds him. A round may go through the man at the target to a hostage
+    (friend && !sim.players[me].spares_friends, hostage || sim.hostage_past_target(me, eye, aim, TARGET_SHORT, FRIEND_RADIUS))
 }
+
+/// How far short of the target the look along a line of fire stops
+const TARGET_SHORT: f32 = 30.0;
 
 /// Whether a teammate, and whether a hostage, stands in the line from `eye` to `aim`
 pub(super) fn in_line(sim: &Sim, me: usize, eye: V3, aim: V3) -> (bool, bool) {
@@ -123,9 +126,8 @@ pub(super) fn in_line(sim: &Sim, me: usize, eye: V3, aim: V3) -> (bool, bool) {
     if dist < 1.0 {
         return (false, false);
     }
-    // The line stops 30 short of the target
     let end = {
-        let k = ((dist - 30.0) / dist).max(0.0);
+        let k = ((dist - TARGET_SHORT) / dist).max(0.0);
         [0, 1, 2].map(|i| eye[i] + (aim[i] - eye[i]) * k)
     };
     let params = sim.world.params();

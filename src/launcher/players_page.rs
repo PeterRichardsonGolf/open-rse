@@ -13,6 +13,7 @@ use super::super::pad::PadNav;
 use super::super::prompts::{self, Set};
 use super::super::roster_model;
 use crate::net::party::{Kind, Lobby, PadId};
+use crate::pad::pointer::Ev;
 
 /// How long a player's bar is lit after a press of A, in seconds: long enough to see from a couch
 const LIT: f64 = 0.6;
@@ -28,8 +29,13 @@ pub(super) struct State {
     /// PLAY was asked for while PLAYER 1 had no controller
     no_pad: bool,
     prints: Vec<(PadId, Set)>,
+    /// The controller whose right stick last moved the pointer
+    pointer: Option<PadId>,
     #[cfg(feature = "pad")]
     open: Option<crate::pad::sdl::SdlPads>,
+    /// A test's controllers, read in place of the devices
+    #[cfg(test)]
+    scripted: Option<Vec<(PadId, crate::pad::PadState)>>,
 }
 
 impl State {
@@ -110,10 +116,16 @@ impl super::Launcher {
     /// the game runs its windows have the controllers, and here they are let go
     pub(super) fn players_pads(&mut self, focused: bool) -> Vec<Action> {
         self.players.did.clear();
+        #[cfg(test)]
+        if let Some(states) = self.players.scripted.take() {
+            self.players_step(states, focused);
+            return Vec::new();
+        }
         #[cfg(feature = "pad")]
         {
             if self.running.is_some() {
                 (self.players.open, self.players.pads) = (None, Vec::new());
+                self.pad.mouse_moved();
                 return Vec::new();
             }
             if self.players.open.is_none() {
@@ -125,7 +137,7 @@ impl super::Launcher {
             }
             if let Some(mut open) = self.players.open.take() {
                 let states = open.poll();
-                self.players.step(states);
+                self.players_step(states, focused);
                 let lost = open.lost();
                 self.players.gone(&lost);
                 self.players.prints = self.players.pads.iter().filter_map(|(id, _)| {
@@ -143,6 +155,30 @@ impl super::Launcher {
             return self.players.commanders();
         }
         Vec::new()
+    }
+
+    /// What the controllers did, `states` as they are now. The pointer is PLAYER 1's: with no controller of his yet, the
+    /// one that brings it up has it until it goes, and a click with it makes that one his
+    fn players_step(&mut self, mut states: Vec<(PadId, crate::pad::PadState)>, focused: bool) {
+        let first = self.players.page.as_ref().and_then(|p| p.lobby.places[0].as_ref()).and_then(|p| p.pad.clone());
+        let holder = first.or_else(|| self.players.pointer.clone().filter(|_| self.pad.pointer_at().is_some()));
+        let at = match &holder {
+            Some(id) => states.iter().position(|(i, _)| i == id),
+            None => states.iter().position(|(_, s)| crate::pad::pointer::Pointer::wakes(s)),
+        };
+        match at.filter(|_| focused) {
+            Some(i) => {
+                let (id, state) = &mut states[i];
+                let did = self.pad.step_pointer(state);
+                if let Some(page) = self.players.page.as_mut().filter(|_| did.iter().any(|e| matches!(e, Ev::Button(_, true)))) {
+                    takes_command(page, id);
+                    self.players.no_pad = false;
+                }
+                self.players.pointer = Some(id.clone());
+            }
+            None => self.pad.rest_pointer(states.first().map(|(_, s)| s.now)),
+        }
+        self.players.step(states);
     }
 
     /// The other pages have the pad again
@@ -252,10 +288,12 @@ impl super::Launcher {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::lobby::Foot;
     use super::super::super::multiplayer::Tab;
     use super::super::tests::{hunt_launcher, step_with};
     use super::super::{Launcher, Mode};
     use super::*;
+    use crate::pad::PadState;
 
     fn pad(n: u8) -> PadId {
         PadId(format!("pad{n}"))
@@ -308,6 +346,75 @@ mod tests {
         l.go(Screen::Flow(Page::Mission));
         assert!(!l.flow_prep().players_tab);
         assert!(l.couch_seats().is_empty());
+    }
+
+    /// One frame of the window as it runs, the pointer's events put into its input, with the controllers as they are now
+    fn read(l: &mut Launcher, ctx: &egui::Context, now: &mut f64, states: Vec<(PadId, PadState)>) {
+        use eframe::App;
+        *now += 0.1;
+        let mut input = egui::RawInput { focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))), ..Default::default() };
+        l.raw_input_hook(ctx, &mut input);
+        l.players.scripted = Some(states.into_iter().map(|(id, s)| (id, PadState { now: *now, ..s })).collect());
+        let _ = ctx.run_ui(input, |ui| l.frame(ui, None));
+    }
+
+    /// The PLAYERS page as it opens, with two controllers and no one playing with either yet
+    fn players(dir: &std::path::Path, ctx: &egui::Context, now: &mut f64) -> Launcher {
+        let mut l = couch(dir, ctx);
+        l.go(Screen::Flow(Page::Players));
+        for _ in 0..2 {
+            read(&mut l, ctx, now, vec![(pad(1), PadState::default()), (pad(2), PadState::default())]);
+        }
+        l
+    }
+
+    fn stick(rx: f32, ry: f32) -> PadState {
+        PadState { rx, ry, ..PadState::default() }
+    }
+
+    #[test]
+    fn the_commanders_right_stick_moves_the_pointer_here_too_and_no_one_elses() {
+        let (dir, ctx, mut now) = (tempfile::tempdir().unwrap(), egui::Context::default(), 0.0);
+        let mut l = players(dir.path(), &ctx, &mut now);
+        // No one has the command yet: whoever moves it
+        read(&mut l, &ctx, &mut now, vec![(pad(1), stick(0.0, 0.0)), (pad(2), stick(1.0, 0.0))]);
+        let first = l.pad.pointer_at().expect("the stick brings the pointer up");
+        read(&mut l, &ctx, &mut now, vec![(pad(1), stick(0.0, 0.0)), (pad(2), stick(1.0, 0.0))]);
+        assert!(l.pad.pointer_at().unwrap()[0] > first[0]);
+        // PLAYER 1 plays with the first controller: only its stick moves it now
+        l.players.page.as_mut().unwrap().lobby.places[0].as_mut().unwrap().pad = Some(pad(1));
+        let at = l.pad.pointer_at().unwrap();
+        read(&mut l, &ctx, &mut now, vec![(pad(1), stick(0.0, 0.0)), (pad(2), stick(1.0, 0.0))]);
+        assert_eq!(l.pad.pointer_at(), Some(at));
+        read(&mut l, &ctx, &mut now, vec![(pad(1), stick(-1.0, 0.0)), (pad(2), stick(0.0, 0.0))]);
+        assert!(l.pad.pointer_at().unwrap()[0] < at[0]);
+        assert!(l.device == super::super::super::pad::Device::Pad);
+    }
+
+    #[test]
+    fn a_click_with_rt_presses_the_last_row_and_gives_its_controller_the_command() {
+        let (dir, ctx, mut now) = (tempfile::tempdir().unwrap(), egui::Context::default(), 0.0);
+        let mut l = players(dir.path(), &ctx, &mut now);
+        let back = ctx.viewport(|v| v.prev_pass.widgets.get(egui::Id::new(("players-foot", Foot::Back as u8))).map(|w| w.rect)).expect("the last row's BACK");
+        l.pointer_from = Some(back.center());
+        let rt = PadState { rt: 1.0, ..PadState::default() };
+        for (k, s) in [stick(0.16, 0.0), PadState::default(), rt, PadState::default(), PadState::default()].into_iter().enumerate() {
+            read(&mut l, &ctx, &mut now, vec![(pad(1), PadState::default()), (pad(2), s)]);
+            if k == 2 {
+                assert_eq!(l.players.page.as_ref().unwrap().lobby.places[0].as_ref().unwrap().pad, Some(pad(2)));
+            }
+        }
+        assert_ne!(l.screen, Screen::Flow(Page::Players), "BACK leaves the page");
+    }
+
+    #[test]
+    fn the_pointer_goes_when_its_controller_does() {
+        let (dir, ctx, mut now) = (tempfile::tempdir().unwrap(), egui::Context::default(), 0.0);
+        let mut l = players(dir.path(), &ctx, &mut now);
+        read(&mut l, &ctx, &mut now, vec![(pad(1), stick(1.0, 0.0))]);
+        assert!(l.pad.pointer_at().is_some());
+        read(&mut l, &ctx, &mut now, vec![(pad(2), PadState::default())]);
+        assert_eq!(l.pad.pointer_at(), None);
     }
 
     #[test]

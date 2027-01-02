@@ -200,7 +200,7 @@ impl FightLog {
                 self.events.push(FightEvent::Hit { tick, shooter: *shooter, victim: *victim, part: part.clone(), result: result.clone(), line: line.clone() })
             }
             Trace::Stun { victim, stun, level, wound, .. } => self.events.push(FightEvent::Stun { tick, victim: *victim, stun, level: *level, wound: *wound }),
-            Trace::Kill { .. } | Trace::Round { .. } | Trace::Grenade { .. } | Trace::Blast { .. } => {}
+            Trace::Kill { .. } | Trace::Round { .. } | Trace::Grenade { .. } | Trace::Blast { .. } | Trace::Noise { .. } => {}
         }
     }
 

@@ -57,7 +57,8 @@ fn thrower(side: Side) -> Sees {
         live += (held && !sim.frozen) as u32;
         let mut i = match live {
             1 => Input { grenade: true, fire: true, ..Input::default() },
-            2 => Input { fire: true, ..Input::default() },
+            // (the grenade is out only once the change to it is over, and then wound up for a few ticks)
+            2..=76 => Input { fire: true, ..Input::default() },
             _ => Input::default(),
         };
         i.set_look(facing(side), -85.0);

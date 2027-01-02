@@ -940,7 +940,7 @@ impl OpsGear {
             // Its own process group, so stopping it stops the rr it runs too
             #[cfg(unix)]
             std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-            match cmd.spawn() {
+            match crate::own_console::quiet(&mut cmd).spawn() {
                 Ok(child) => self.shot_job = Some((name, child, std::time::Instant::now())),
                 // No rrlab to run: no shots, the cropped pictures stay
                 Err(_) => self.shot_tool = None,

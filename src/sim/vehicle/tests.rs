@@ -535,7 +535,7 @@ fn on_m50_a_shot_that_reaches_the_seated_driver_kills_him_stops_the_bus_and_meet
     // The player takes up a rifle of the game's, whose round goes through the bus
     let rifle = std::rc::Rc::new(crate::weapon::read(std::path::Path::new("data/kit/pw_m14.wpn")).unwrap());
     assert_eq!(rifle.ammo.as_deref(), Some("7.62x51mm(FMJ)"));
-    sim.players[0].arms.held = vec![crate::sim::arms::Held { ammo: rifle.magazine, reserve: 0, mode: crate::weapon::Mode::Single, spare: 0, left: None, weapon: rifle }];
+    sim.players[0].arms.held = vec![crate::sim::arms::Held { ammo: rifle.magazine, reserve: 0, mode: crate::weapon::Mode::Single, spare: 0, left: None, mags: Default::default(), weapon: rifle }];
     // Rounds from ahead of the bus at the driver, on lines that reach him past its faces
     let mut fired = 0;
     for turn in [0.0f32, 0.3, -0.3, 0.6, -0.6, 0.9, -0.9] {

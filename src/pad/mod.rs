@@ -230,6 +230,10 @@ pub struct Mapper {
     lean: i8,
     /// Stick clicks down now that were taken as a lean, not as their own buttons
     as_lean: u32,
+    /// Shoulder buttons down now that were taken as the two together, not as their own
+    as_pair: u32,
+    /// RB is down for this long and not pressed yet: LB may come with it (`PAIR_SECONDS`)
+    rb_waits: Option<f32>,
     /// Buttons (triggers and stick clicks too) held through a hand-off: their release was given
     /// then, and they are let go before they count again
     stale: u32,
@@ -239,6 +243,8 @@ pub struct Mapper {
 
 /// How long X and Y are held for a hold, in seconds
 pub const HOLD_SECONDS: f32 = 0.5;
+/// How long RB waits for LB before it is pressed as itself: two fingers never land in the same frame
+pub const PAIR_SECONDS: f32 = 0.06;
 /// How long a d-pad button is held for a hold, in seconds
 pub const DPAD_HOLD_SECONDS: f32 = 0.4;
 
@@ -307,6 +313,14 @@ impl Mapper {
         }
         for b in Btn::ALL {
             self.set(b, now & b.bit() != 0, &mut out);
+        }
+        // RB alone
+        if let Some(t) = self.rb_waits.take() {
+            if t + dt >= PAIR_SECONDS {
+                out.push(PadOut::Key(Input::PadRb, true));
+            } else {
+                self.rb_waits = Some(t + dt);
+            }
         }
         // A button held long enough is a hold
         for (state, &(_, hold, seconds)) in self.timed.iter_mut().zip(&TIMED) {
@@ -393,6 +407,9 @@ impl Mapper {
             }
             return;
         }
+        if matches!(b, Btn::LShoulder | Btn::RShoulder) && self.pair(b, down, out) {
+            return;
+        }
         // While aiming (LT held) a stick click is a lean, not its button
         let side = match b {
             Btn::LStick => -1,
@@ -411,6 +428,37 @@ impl Mapper {
             }
         }
         out.push(PadOut::Key(b.input(), down));
+    }
+
+    /// The shoulder button `b` went down or up. Whether that was taken: by both of them pressed together, which is an input of
+    /// its own, or by RB's wait for LB. In the menus each is plain
+    fn pair(&mut self, b: Btn, down: bool, out: &mut Vec<PadOut>) -> bool {
+        if !down {
+            if self.as_pair & b.bit() != 0 {
+                self.as_pair &= !b.bit();
+                return true;
+            }
+            // RB let go before its wait was over: a short press
+            if b == Btn::RShoulder && self.rb_waits.take().is_some() {
+                out.push(PadOut::Key(Input::PadRb, true));
+            }
+            return false;
+        }
+        if !self.cfg.timed {
+            return false;
+        }
+        let lb_down = self.held & !self.stale & !self.as_pair & Btn::LShoulder.bit() != 0;
+        let both = if b == Btn::RShoulder { lb_down } else { self.rb_waits.take().is_some() };
+        if both {
+            // LB pressed first has gone down as itself, and goes up as itself
+            self.as_pair |= Btn::RShoulder.bit() | b.bit();
+            out.push(PadOut::Key(Input::PadLbRb, true));
+            out.push(PadOut::Key(Input::PadLbRb, false));
+        } else if b == Btn::RShoulder {
+            self.rb_waits = Some(0.0);
+            return true;
+        }
+        both
     }
 
     /// Leans to `side`, or stands up straight when already leaning that way
@@ -447,6 +495,9 @@ impl Mapper {
         let held = self.held & !self.stale;
         // A button still waiting to be a tap is dropped, not pressed
         self.timed = [XHold::Held; TIMED.len()];
+        if self.rb_waits.take().is_some() {
+            self.as_pair |= Btn::RShoulder.bit();
+        }
         // One already let go by an earlier hand-off and still held stays as it is
         let stale = self.stale;
         for b in Btn::ALL.into_iter().filter(|b| stale & b.bit() == 0) {
@@ -865,6 +916,44 @@ mod tests {
         m.door = Some(3);
         m.update(&PadState { buttons: Btn::DLeft.bit(), ..PadState::default() }, DT, false);
         assert_eq!(keys(&m.update(&PadState::default(), DT, false)), [(Input::PadDLeft, true), (Input::PadDLeft, false)]);
+    }
+
+    #[test]
+    fn lb_and_rb_pressed_together_are_one_press_of_their_own() {
+        let (lb, rb) = (Btn::LShoulder.bit(), Btn::RShoulder.bit());
+        let pad = |buttons: u32| PadState { buttons, ..PadState::default() };
+        let both = [(Input::PadLbRb, true), (Input::PadLbRb, false)];
+        // LB first, however long before: RB is not pressed, and LB goes up as it went down
+        let mut m = Mapper::new(MapperCfg::default());
+        assert_eq!(keys(&m.update(&pad(lb), DT, false)), [(Input::PadLb, true)]);
+        for _ in 0..60 {
+            assert_eq!(keys(&m.update(&pad(lb), DT, false)), []);
+        }
+        assert_eq!(keys(&m.update(&pad(lb | rb), DT, false)), both);
+        assert_eq!(keys(&m.update(&pad(lb | rb), 1.0, false)), [], "once, however long they are held");
+        assert_eq!(keys(&m.update(&pad(lb), DT, false)), []);
+        assert_eq!(keys(&m.update(&pad(0), DT, false)), [(Input::PadLb, false)]);
+        // RB a moment first: neither is pressed as itself
+        assert_eq!(keys(&m.update(&pad(rb), 0.01, false)), []);
+        assert_eq!(keys(&m.update(&pad(lb | rb), 0.01, false)), both);
+        assert_eq!(keys(&m.update(&pad(rb), 1.0, false)), []);
+        assert_eq!(keys(&m.update(&pad(0), DT, false)), []);
+        // RB alone is itself after its short wait, or as it is let go before that
+        assert_eq!(keys(&m.update(&pad(rb), 0.01, false)), []);
+        assert_eq!(keys(&m.update(&pad(rb), PAIR_SECONDS, false)), [(Input::PadRb, true)]);
+        assert_eq!(keys(&m.update(&pad(0), DT, false)), [(Input::PadRb, false)]);
+        assert_eq!(keys(&m.update(&pad(rb), 0.01, false)), []);
+        assert_eq!(keys(&m.update(&pad(0), 0.01, false)), [(Input::PadRb, true), (Input::PadRb, false)]);
+        // Let go for a menu, a waiting RB is dropped, and counts again once it was up
+        assert_eq!(keys(&m.update(&pad(rb), 0.01, false)), []);
+        assert_eq!(keys(&m.release_all()), []);
+        assert_eq!(keys(&m.update(&pad(rb), 1.0, false)), []);
+        assert_eq!(keys(&m.update(&pad(0), DT, false)), []);
+        m.update(&pad(rb), 0.01, false);
+        assert_eq!(keys(&m.update(&pad(rb), PAIR_SECONDS, false)), [(Input::PadRb, true)]);
+        // In the menus both are plain
+        let mut m = Mapper::new(MapperCfg { timed: false, ..MapperCfg::default() });
+        assert_eq!(keys(&m.update(&pad(lb | rb), DT, false)), [(Input::PadLb, true), (Input::PadRb, true)]);
     }
 
     #[test]

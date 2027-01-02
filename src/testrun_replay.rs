@@ -127,9 +127,9 @@ const BITS: [fn(&Input) -> bool; 15] = [
 ];
 
 /// A scene's flags word holds the aim assist's capture in its bits 16 to 23 and the scope presses in bits 24 to 28 (a scene of
-/// a game without `Sim::gun_handling` has neither), AUTO-TARGETING's cone in bits 32 to 39, and the hand on a door in bits 40 to 47
+/// a game without `Sim::gun_handling` has neither), AUTO-TARGETING's cone in bits 32 to 39, the hand on a door in bits 40 to 47, and the five keys' press in bits 48 to 55
 fn flags(i: &Input) -> u64 {
-    BITS.iter().enumerate().map(|(n, f)| u64::from(f(i)) << n).sum::<u64>() | u64::from(i.assist) << 16 | u64::from(i.zoom) << 24 | u64::from(i.auto) << 32 | u64::from(i.door as u8) << 40
+    BITS.iter().enumerate().map(|(n, f)| u64::from(f(i)) << n).sum::<u64>() | u64::from(i.assist) << 16 | u64::from(i.zoom) << 24 | u64::from(i.auto) << 32 | u64::from(i.door as u8) << 40 | u64::from(i.select) << 48
 }
 
 fn from_flags(yaw: u16, pitch: u16, f: u64, observer: Option<[f32; 3]>) -> Input {
@@ -139,7 +139,7 @@ fn from_flags(yaw: u16, pitch: u16, f: u64, observer: Option<[f32; 3]>) -> Input
         detonate: false,
         yaw, pitch, forward: b(0), back: b(1), left: b(2), right: b(3), run: b(4), crouch: b(5), peek_left: b(6), peek_right: b(7),
         fire: b(8), use_key: b(9), reload: b(10), gun: b(11), grenade: b(12), toggle_culling: b(13), firemode: b(14), observer, stick: 0,
-        assist: (f >> 16 & 0xFF) as u8, zoom: (f >> 24 & u64::from(crate::sim::ZOOM_ALL)) as u8, auto: (f >> 32 & 0xFF) as u8, door: (f >> 40 & 0xFF) as u8 as i8,
+        assist: (f >> 16 & 0xFF) as u8, zoom: (f >> 24 & u64::from(crate::sim::ZOOM_ALL)) as u8, auto: (f >> 32 & 0xFF) as u8, door: (f >> 40 & 0xFF) as u8 as i8, select: (f >> 48 & 0xFF) as u8,
     }
 }
 

@@ -200,7 +200,7 @@ impl MapWindow {
         let shown = shown_teams(page, teams);
         let controlled = teams.first().map_or(0, |t| t.team);
         rects.into_iter().enumerate().map(|(k, rect)| match page {
-            PageMode::Member => Window { index: k, rect, team: controlled, selected: true, shows: shown[k], pixel },
+            PageMode::Member | PageMode::Orders => Window { index: k, rect, team: controlled, selected: true, shows: shown[k], pixel },
             PageMode::Maps => Window { index: k, rect, team: k as u32, selected: k as u32 == controlled, shows: shown[k], pixel },
         }).collect()
     }
@@ -215,11 +215,11 @@ impl MapWindow {
         } else {
             Vec::new()
         };
-        let pixel = small.filter(|_| !self.open).map_or(1.0, |r| r[2].round() / map_view::SMALL_MAP_WIDTH);
+        let pixel = small.filter(|_| !self.open).map_or(1.0, |r| r[3].round() / strip::part_rect(strip::Part::Map)[3]);
         let shown = shown_teams(page, teams);
         let controlled = teams.first().map_or(0, |t| t.team);
         rects.into_iter().enumerate().map(|(k, rect)| match page {
-            PageMode::Member => Window { index: k, rect, team: controlled, selected: true, shows: shown[k], pixel },
+            PageMode::Member | PageMode::Orders => Window { index: k, rect, team: controlled, selected: true, shows: shown[k], pixel },
             PageMode::Maps => Window { index: k, rect, team: k as u32, selected: k as u32 == controlled, shows: shown[k], pixel },
         }).collect()
     }
@@ -230,13 +230,20 @@ impl MapWindow {
         self.draws_over(windows, teams, world, t, None)
     }
 
+    /// The view window `w` starts from. The modern HUD's small map (`blended`) is wider than the strip's shape: it shows
+    /// more ground to the sides, at the scale the strip's has
+    fn view_in(&self, w: &Window, blended: bool) -> MapView {
+        let wider = if blended && !self.open { w.rect[2] / (w.pixel * map_view::SMALL_MAP_WIDTH) } else { 1.0 };
+        MapView { team: w.team, selected: w.selected, pixel: w.pixel, zoom: self.view.zoom * wider, ..self.view.clone() }
+    }
+
     /// `draws`, the windows blended into the modern HUD when `blend` is given
     pub fn draws_over(&self, windows: &[Window], teams: &[Bound], world: &MapWorld, t: &Tables, blend: Option<map_view::Blend>) -> Vec<Draw> {
         let mut out = Vec::new();
         // Whom the side knows of: every window shows them
         let known = map_view::known_to(world.sim, world.me, world.squad);
         for w in windows {
-            let mut view = MapView { team: w.team, selected: w.selected, pixel: w.pixel, ..self.view.clone() };
+            let mut view = self.view_in(w, blend.is_some());
             let mut marks: Vec<Mark> = Vec::new();
             if let Some(team) = w.shows.and_then(|i| teams.get(i)) {
                 let watched = self.watched(w.index, team);
@@ -269,7 +276,7 @@ pub struct MapWorld<'a> {
 fn shown_teams(page: PageMode, teams: &[Bound]) -> [Option<usize>; WINDOWS] {
     let mut out = [None; WINDOWS];
     match page {
-        PageMode::Member => out[0] = (!teams.is_empty()).then_some(0),
+        PageMode::Member | PageMode::Orders => out[0] = (!teams.is_empty()).then_some(0),
         PageMode::Maps => {
             for (k, slot) in out.iter_mut().enumerate() {
                 *slot = teams.iter().position(|t| t.team == k as u32);
@@ -284,7 +291,7 @@ fn shown_teams(page: PageMode, teams: &[Bound]) -> [Option<usize>; WINDOWS] {
 pub fn full_rects(page: PageMode, screen: [f32; 2]) -> Vec<[f32; 4]> {
     let [w, h] = screen;
     match page {
-        PageMode::Member => vec![[0.0, 0.0, w, h]],
+        PageMode::Member | PageMode::Orders => vec![[0.0, 0.0, w, h]],
         PageMode::Maps => {
             let (half_w, half_h) = ((w / 2.0).floor(), (h / 2.0).floor());
             let size = [half_w - QUARTER_GAP, half_h - QUARTER_GAP];
@@ -633,6 +640,9 @@ mod tests {
         assert!(w.iter().all(|w| w.rect[2..] == [127.0, 113.0]));
         assert_eq!(full_rects(PageMode::Maps, [1920.0, 1080.0]), vec![[0.0, 0.0, 956.0, 536.0], [964.0, 0.0, 956.0, 536.0], [0.0, 544.0, 956.0, 536.0], [964.0, 544.0, 956.0, 536.0]]);
         assert_eq!(full_rects(PageMode::Member, [1280.0, 720.0]), vec![[0.0, 0.0, 1280.0, 720.0]]);
+        // The orders page has no map in the panel, and one map on the whole screen
+        assert!(map.windows(PageMode::Orders, &teams, Some(fit), [1920.0, 1080.0]).is_empty());
+        assert_eq!(full_rects(PageMode::Orders, [1280.0, 720.0]), vec![[0.0, 0.0, 1280.0, 720.0]]);
     }
 
     #[test]
@@ -785,6 +795,18 @@ mod tests {
         assert!(d.iter().any(|x| matches!(x, Draw::Fill { colour: [230, 230, 230], .. })), "the boxes' light line");
         assert!(!d.contains(&Draw::Fill { rect: [0.0, 0.0, 155.0, 113.0], colour: [1, 1, 1] }), "not the opaque background");
         assert!(!d.iter().any(|x| matches!(x, Draw::Fill { colour: [0, 0, 0], .. } | Draw::Shade { .. })));
+    }
+
+    #[test]
+    fn a_wider_blended_map_shows_more_to_the_sides_at_the_same_scale() {
+        let (map, world_sim) = (MapWindow::default(), sim());
+        let teams = teams_of(&world_sim, 0, None);
+        let scale = |width: f32| {
+            let w = map.windows_in(PageMode::Member, &teams, Some([0.0, 0.0, width, 226.0]), [1920.0, 1080.0]);
+            map.view_in(&w[0], true).units_per_pixel(w[0].rect[2])
+        };
+        assert!((scale(310.0) - map.view.units_per_pixel(310.0)).abs() < 1e-3, "the strip's shape is as it was");
+        assert!((scale(465.0) - scale(310.0)).abs() < 1e-3);
     }
 
     #[test]

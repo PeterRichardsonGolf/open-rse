@@ -6,7 +6,7 @@
 
 use std::fmt::Write;
 
-use crate::binds::{Action, DEFAULT_BINDS, Holds, Input, PRESETS};
+use crate::binds::{Action, DEFAULT_BINDS, Holds, Input, PLAN_KEYS, PRESETS};
 use crate::command::{quote, tokenize};
 use crate::cvar::{Cvar, CvarId, Cvars, Value};
 use crate::sim::squad::Command as SquadCommand;
@@ -30,6 +30,11 @@ pub enum ClientCommand {
     Kit(crate::gadget::KitPreset, bool),
     /// Take out the next gadget (the inventory's second item), or put it away
     Item,
+    Primary,
+    Secondary,
+    Item1,
+    Item2,
+    NextItem,
     /// Night vision on or off
     Night,
     AutoAim,
@@ -114,15 +119,22 @@ pub enum Target {
 #[derive(Clone, PartialEq)]
 pub struct Bindings {
     keys: [Option<Target>; Input::COUNT],
+    // The planning map's keys, a table of their own: each key's place in PLAN_KEYS
+    plan: [Option<u8>; Input::COUNT],
 }
 
 impl Default for Bindings {
     fn default() -> Self {
-        Bindings { keys: [None; Input::COUNT] }
+        Bindings { keys: [None; Input::COUNT], plan: [None; Input::COUNT] }
     }
 }
 
 impl Bindings {
+    /// The planning map's keys
+    pub fn plan_keys(&self) -> Vec<(Input, u8)> {
+        Input::ALL.iter().filter_map(|&i| self.plan[i as usize].map(|n| (i, n))).collect()
+    }
+
     pub fn get(&self, input: Input) -> Option<Target> {
         self.keys[input as usize]
     }
@@ -161,6 +173,7 @@ enum Does {
     BindList,
     CvarList,
     Help,
+    PlanBind,
     Toggle,
     Squad,
     Team,
@@ -194,6 +207,7 @@ const fn client(name: &'static str, about: &'static str, which: ClientCommand) -
 const COMMANDS: &[Command] = &[
     local("bind", "bind KEY [TARGET]", "bind a key to a held action or a command, or show its binding", Does::Bind),
     local("unbind", "unbind KEY", "remove a key's binding", Does::Unbind),
+    local("planbind", "planbind KEY ACTION|none", "give a key of the planning map an action of its own: turnleft, turnright, forward, back, left, right, zoomin, zoomout, up, down, tiltup, tiltdown, view3d or delete", Does::PlanBind),
     local("bindlist", "bindlist", "list the bindings", Does::BindList),
     local("binddefaults", "binddefaults", "restore the built-in bindings and leave the settings alone", Does::BindDefaults),
     local("bindpreset", "bindpreset [NAME]", "list the binding presets, or restore the built-in bindings and then set a preset's keys over them (the settings are left alone; the bindings are saved as the changes from the built-in ones)", Does::BindPreset),
@@ -214,6 +228,11 @@ const COMMANDS: &[Command] = &[
     client("use", "use the door or item in front", ClientCommand::Use),
     client("reload", "reload the weapon", ClientCommand::Reload),
     client("gun", "take out the gun, or with it out, the other gun", ClientCommand::Gun),
+    client("primary", "select the primary weapon", ClientCommand::Primary),
+    client("secondary", "select the secondary weapon", ClientCommand::Secondary),
+    client("item1", "select inventory item 1", ClientCommand::Item1),
+    client("item2", "select inventory item 2", ClientCommand::Item2),
+    client("nextitem", "select the next weapon or item carried", ClientCommand::NextItem),
     client("firemode", "set the gun to its next way of firing: single, burst or auto", ClientCommand::FireMode),
     client("grenade", "take out the grenade, or with one out, the next kind", ClientCommand::Grenade),
     client("item", "take out the next gadget (sensor, kit, charge, binoculars), or put it away", ClientCommand::Item),
@@ -314,6 +333,7 @@ fn client_name(which: ClientCommand) -> &'static str {
 
 // A parsed console line
 enum Line<'a> {
+    PlanBind(Input, Option<u8>),
     Run(Target),
     Bind(Input, Target),
     ShowBind(Input),
@@ -372,6 +392,9 @@ impl<T> Console<T> {
     pub fn install_defaults(&mut self, t: &mut T, out: &mut Vec<String>) {
         self.binds = Bindings::default();
         self.holds.release_inputs();
+        for (n, (_, input)) in PLAN_KEYS.iter().enumerate() {
+            self.binds.plan[*input as usize] = Some(n as u8);
+        }
         for line in DEFAULT_BINDS {
             let tokens = tokenize(line).expect("default binding lines are well formed");
             if let Err(e) = self.parse(t, &tokens).and_then(|l| self.perform(t, l, out)) {
@@ -396,6 +419,14 @@ impl<T> Console<T> {
                 Some(target) => writeln!(text, "{}", self.bind_line(input, target)),
                 None => writeln!(text, "unbind {}", input.name()),
             };
+        }
+        for &input in Input::ALL {
+            let now = self.binds.plan[input as usize];
+            if now != self.defaults.plan[input as usize] {
+                let act = now.and_then(|n| PLAN_KEYS.get(n as usize)).map_or("none", |(name, _)| name);
+                // Writing to a String cannot fail
+                let _ = writeln!(text, "planbind {} {act}", input.name());
+            }
         }
         for c in self.cvars.iter().filter(|c| c.archived) {
             let now = c.current(t);
@@ -481,7 +512,7 @@ impl<T> Console<T> {
                     return Ok(());
                 }
                 match self.parse(t, &tokens)? {
-                    l @ (Line::Bind(..) | Line::Unbind(_) | Line::BindDefaults | Line::Run(Target::Set(..))) => self.perform(t, l, out).map(|_| ()),
+                    l @ (Line::Bind(..) | Line::Unbind(_) | Line::PlanBind(..) | Line::BindDefaults | Line::Run(Target::Set(..))) => self.perform(t, l, out).map(|_| ()),
                     Line::ShowBind(_) => Err("bind needs a target in a config file".to_string()),
                     Line::Run(Target::Query(id)) => Err(format!("\"{}\" needs a value in a config file", self.cvars.get(id).name)),
                     Line::Run(Target::Hold(a)) => Err(format!("{} is a held action: use bind KEY {}", a.name(), a.name())),
@@ -577,6 +608,13 @@ impl<T> Console<T> {
                 (Does::Bind, [_, _, _, ..]) => return Err("too many arguments: put the command in quotes, as in bind K \"toggle r_sky\"".to_string()),
                 (Does::Unbind, [k]) => Line::Unbind(key(k)?),
                 (Does::BindDefaults, []) => Line::BindDefaults,
+                (Does::PlanBind, [k, act]) => {
+                    let n = PLAN_KEYS.iter().position(|(name, _)| name.eq_ignore_ascii_case(act));
+                    if n.is_none() && !act.eq_ignore_ascii_case("none") {
+                        return Err(format!("no planning key \"{act}\""));
+                    }
+                    Line::PlanBind(key(k)?, n.map(|n| n as u8))
+                }
                 (Does::BindPreset, []) => Line::BindPreset(None),
                 (Does::BindPreset, [name]) => Line::BindPreset(Some(name)),
                 (Does::BindList, []) => Line::Run(Target::BindList),
@@ -708,6 +746,12 @@ impl<T> Console<T> {
                 self.holds.release(input);
             }
             Line::BindDefaults => self.install_defaults(t, out),
+            Line::PlanBind(input, act) => {
+                if let Some(why) = input.reserved() {
+                    return Err(why.to_string());
+                }
+                self.binds.plan[input as usize] = act;
+            }
             Line::BindPreset(None) => {
                 out.extend(PRESETS.iter().map(|p| format!("{} - {}", p.name, p.about)));
             }
@@ -820,6 +864,23 @@ mod tests {
     }
 
     #[test]
+    fn the_planning_maps_keys_are_bound_saved_and_restored_apart_from_the_games() {
+        let (mut c, mut g) = console();
+        let mut out = Vec::new();
+        c.run(&mut g, "planbind I forward", &mut out);
+        c.run(&mut g, "planbind W none", &mut out);
+        assert_eq!(out, Vec::<String>::new());
+        let saved = c.config(&mut g);
+        assert!(saved.contains("planbind I forward\n") && saved.contains("planbind W none\n"), "{saved}");
+        let (mut again, mut g2) = console();
+        again.load(&mut g2, &saved, "config.cfg", &mut out);
+        assert_eq!(out, Vec::<String>::new());
+        assert_eq!(again.bindings().plan_keys(), c.bindings().plan_keys());
+        again.run(&mut g2, "binddefaults", &mut out);
+        assert!(!again.config(&mut g2).contains("planbind"));
+    }
+
+    #[test]
     fn a_line_of_the_originals_cheat_words_comes_back_as_one_command() {
         use crate::cheats::{Code, Line as Words};
         let (mut c, mut g) = console();
@@ -857,11 +918,11 @@ mod tests {
         let mut out = Vec::new();
         let saved = c.bindings_snapshot();
         let before = c.config(&mut g);
-        c.run(&mut g, "bind KP5 \"map zoomin\"", &mut out);
+        c.run(&mut g, "bind KPSTAR \"map zoomin\"", &mut out);
         c.run(&mut g, "unbind W", &mut out);
-        assert!(c.bindings().get(Input::Kp5).is_some() && c.bindings().get(Input::W).is_none(), "{out:?}");
+        assert!(c.bindings().get(Input::KpStar).is_some() && c.bindings().get(Input::W).is_none(), "{out:?}");
         assert!(c.restore_bindings(&saved), "they had changed");
-        assert!(c.bindings().get(Input::Kp5).is_none() && c.bindings().get(Input::W).is_some(), "both back as they were");
+        assert!(c.bindings().get(Input::KpStar).is_none() && c.bindings().get(Input::W).is_some(), "both back as they were");
         assert!(!c.restore_bindings(&saved), "nothing left to put back");
         // What the config would save is what it was: nothing from the card
         assert_eq!(c.config(&mut g), before);
@@ -1409,6 +1470,9 @@ mod tests {
         // The pad's stopgap until the command list has a row: the upper left grip searches
         assert_eq!(press(&mut c, &mut g, Input::PadLGrip1), Some(ClientCommand::Squad(SquadCommand::TeamSearch)));
         c.release(Input::PadLGrip1);
+        // and on every pad both shoulder buttons together send every team
+        assert_eq!(press(&mut c, &mut g, Input::PadLbRb), Some(ClientCommand::Squad(SquadCommand::TeamsSearch(crate::sim::squad::SearchScope::All, false))));
+        c.release(Input::PadLbRb);
         // The keys the original's map uses keep what they were
         assert_eq!(bound(&c, Input::Kp1).as_deref(), Some("team flash"));
         assert_eq!(bound(&c, Input::Kp9).as_deref(), Some("team defend"));
@@ -1442,7 +1506,7 @@ mod tests {
             (Input::PadDDown, SquadCommand::Hold),
             (Input::PadDRight, SquadCommand::TeamSkip), (Input::PadDRightHold, SquadCommand::TeamNext),
             (Input::PadDLeft, SquadCommand::TeamSniperControl), (Input::PadDLeftHold, SquadCommand::TeamPrev),
-            (Input::PadDUp, SquadCommand::TeamRoe), (Input::N, SquadCommand::TeamSkip),
+            (Input::PadDUp, SquadCommand::TeamRoe),
             // Taking over the next living member: Tab, and the pad's lower grips
             (Input::Tab, SquadCommand::Next), (Input::PadLGrip2, SquadCommand::Next), (Input::PadRGrip2, SquadCommand::Next)];
         for (key, order) in orders {
@@ -1452,9 +1516,29 @@ mod tests {
         // Holding the d-pad down opens the map
         assert_eq!(press(&mut c, &mut g, Input::PadDDownHold), Some(ClientCommand::Map(crate::map_view::MapOrder::Toggle)));
         c.release(Input::PadDDownHold);
+        // The pad's `...` marks as F2 does
+        assert_eq!(press(&mut c, &mut g, Input::PadMisc), Some(ClientCommand::Dump));
+        c.release(Input::PadMisc);
         // The debug toggles are on F-keys the original's map leaves free
         assert_eq!(press(&mut c, &mut g, Input::F11), None);
         assert!(g.collisions);
+    }
+
+    #[test]
+    fn the_five_keys_for_weapons_and_items_have_the_original_keymaps_defaults() {
+        let (mut c, mut g) = console();
+        let keys = [
+            (Input::Num1, ClientCommand::Primary), (Input::Num2, ClientCommand::Secondary), (Input::Num3, ClientCommand::Item1),
+            (Input::Num4, ClientCommand::Item2), (Input::N, ClientCommand::NextItem),
+        ];
+        for (key, command) in keys {
+            assert_eq!(press(&mut c, &mut g, key), Some(command), "{key:?}");
+            c.release(key);
+        }
+        // A config saved before holds no old default, so the keys move; a line the player wrote stays
+        assert!(!c.config(&mut g).contains("bind "));
+        run(&mut c, &mut g, "bind 1 gun");
+        assert!(c.config(&mut g).contains("bind 1 gun\n"));
     }
 
     #[test]
@@ -1523,9 +1607,10 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_bindings_have_the_waypoint_skip_on_n_and_the_mouses_forward_button_has_the_smart_command() {
+    fn the_built_in_bindings_have_the_waypoint_skip_on_the_pad_and_the_mouses_forward_button_has_the_smart_command() {
         let (mut c, mut g) = console();
-        assert_eq!(press(&mut c, &mut g, Input::N), Some(ClientCommand::Squad(SquadCommand::TeamSkip)));
+        // N is the original's key for the next weapon or item
+        assert_eq!(bound(&c, Input::PadDRight).as_deref(), Some("team skip"));
         assert_eq!(bound(&c, Input::Mouse5Tap).as_deref(), Some("squad smart"));
     }
 

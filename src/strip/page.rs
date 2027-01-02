@@ -20,14 +20,20 @@ pub enum PageMode {
     Member = 0,
     /// The maps of the teams, side by side, in place of those three
     Maps = 1,
+    /// The orders page's buttons, in place of those three
+    Orders = 2,
 }
 
 /// The names of the pages, as the `action_page` setting takes them
-pub const PAGE_NAMES: [&str; 2] = ["member", "maps"];
+pub const PAGE_NAMES: [&str; 3] = ["member", "maps", "orders"];
 
 impl PageMode {
     pub fn from_setting(value: usize) -> PageMode {
-        if value == PageMode::Maps as usize { PageMode::Maps } else { PageMode::Member }
+        match value {
+            1 => PageMode::Maps,
+            2 => PageMode::Orders,
+            _ => PageMode::Member,
+        }
     }
 }
 
@@ -54,15 +60,22 @@ impl BarPage {
         }
     }
 
-    /// The page the strip is on (the `action_page` setting: 0 the member page, 1 the maps) after
-    /// this key is pressed on `shown`; none when the key changes nothing. The maps key flips
-    /// between the maps and the member page. What the orders page shows is not known, so its key
-    /// changes nothing.
+    /// Whether this key does anything: the orders page is the original strip's and takes orders,
+    /// so there is none under the modern HUD or in a replay
+    pub fn allowed(self, original_hud: bool, replay: bool) -> bool {
+        self == BarPage::Maps || original_hud && !replay
+    }
+
+    /// The page the strip is on (the `action_page` setting: 0 the member page, 1 the maps, 2 the
+    /// orders) after this key is pressed on `shown`. The maps key turns the member page or the
+    /// orders to the maps, and the maps back to the member page; the orders key turns the member
+    /// page or the maps to the orders, and the orders back to the member page.
     pub fn press(self, shown: usize) -> Option<usize> {
-        match self {
-            BarPage::Maps => Some(if shown == PageMode::Maps as usize { PageMode::Member as usize } else { PageMode::Maps as usize }),
-            BarPage::Orders => None,
-        }
+        let page = match self {
+            BarPage::Maps => PageMode::Maps,
+            BarPage::Orders => PageMode::Orders,
+        };
+        Some(if shown == page as usize { PageMode::Member as usize } else { page as usize })
     }
 }
 
@@ -231,8 +244,8 @@ pub fn page_in_page(f: &PageFacts, t: &Tables, m: &dyn Measure, now_ms: u32) -> 
                 }
                 let at = [trace::AT[0], y + trace::AT[1]];
                 out.extend(match &row.trace {
-                    Some(trace) => trace.draws(now_ms, at),
-                    None => HeartTrace::bind(row.state, now_ms).draws(now_ms, at),
+                    Some(trace) => trace.draws_as_high(now_ms, at, below),
+                    None => HeartTrace::bind(row.state, now_ms).draws_as_high(now_ms, at, below),
                 });
                 continue;
             }
@@ -448,7 +461,24 @@ mod tests {
         assert_eq!(four.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), names[..4]);
         assert_eq!(PageFacts::default().size, ROWS);
         let d = page_in_page(&PageFacts { size: 6, ..facts(rows.clone()) }, &tables(), &sizes(), 0);
+        // The heart traces' boxes: one under the other, the last above the rules row
+        let boxes: Vec<[f32; 4]> = d.iter().filter_map(|x| match x { Draw::Fill { rect, .. } if rect[0] == trace::AT[0] && rect[2] == trace::SIZE[0] => Some(*rect), _ => None }).collect();
+        assert_eq!(boxes.len(), 6);
+        assert!(boxes.windows(2).all(|b| b[0][1] + b[0][3] <= b[1][1]) && boxes[5][1] + boxes[5][3] <= RULES_AT[1], "{boxes:?}");
         assert_eq!(d.iter().filter(|x| matches!(x, Draw::Bitmap { name, .. } if name == "blue_teammem")).count(), 5);
     }
 
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn the_orders_key_opens_nothing_in_a_replay_or_under_the_modern_hud() {
+        assert!(BarPage::Orders.allowed(true, false));
+        assert!(!BarPage::Orders.allowed(true, true), "a replay");
+        assert!(!BarPage::Orders.allowed(false, false), "the modern HUD");
+        assert!(BarPage::Maps.allowed(false, true));
+    }
 }

@@ -238,3 +238,22 @@ we know for what drives an actor, so the roster says `ai`.
 
 "Controller" (what drives an actor) is used in this document only. In the data the field is `ai` with
 the values `player`, `squad`, `plan`, `hostage`.
+
+## The split screen's server
+
+The hidden server of a split screen keeps its own record of each hunt beside its log, in the player's data folder:
+`split-logs/split-<seconds since 1970>.log` (what the server says) and `.jsonl` (this record). `rrsrv --events FILE`
+writes one for any server. The same writer as above: a thread of its own, 8 MiB a part, 4 parts. The record goes when
+its log does (the last 20 hunts are kept).
+
+Lines of its own, besides `shot`'s cousins and the teams' events above:
+
+- `{"t":..,"man":"p3","at":[x,y,z],"face":deg,"hp":..,"gun":"..","rounds":..}`: every living man of ours and every living terrorist, once a second.
+- `burst`: `by`, `gun`, `rounds`, `at` (whom the AI meant, else null), `from`, `to` (time of the last round). In place of `shot`.
+- `hit` (without the line it was fired along), `kill` (with it), `grenade`, `blast`, `stun`, `round`, and the door lines.
+- `noise`: a sound that woke terrorists who had heard nothing: `by` (null when not known: a blast, a door), `kind`, `at`, `woke`.
+  The first `noise` of a file is the first that woke anyone.
+- `team_orders`: a team's step, mode, speed, follow, search, order and where to, waypoint `n` of `m`, its men: when any changes.
+- `behaviour` (what an elite man's legs do now), `team_step`, `order`, `contact` and the rest of the teams' events.
+- `log_cost`: once a minute, how long writing the record took of each tick, in microseconds.
+

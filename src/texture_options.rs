@@ -16,8 +16,8 @@ pub struct Sampling {
     pub levels: Option<bool>,
 }
 
-/// TEXTURE FILTERING's choice when nothing is saved: Linear
-pub const DEFAULT_FILTERING: usize = 1;
+/// TEXTURE FILTERING's choice when nothing is saved: the smoothest (owner, 2027-01-01; as shipped it is Linear)
+pub const DEFAULT_FILTERING: usize = 5;
 
 static FILTERING: AtomicUsize = AtomicUsize::new(DEFAULT_FILTERING);
 static MIP_SKIP: AtomicBool = AtomicBool::new(false);

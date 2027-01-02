@@ -26,7 +26,7 @@ use rogue_reborn::hud_modern::{
     Role, STANCE, STANCE_ICON, STATUS_B1, STATUS_PITCH, STRIP, T1, T1P, T2, T2P, T3, TEAM_PAD, TEAM_PITCH, TEXT_IN, TeamBlock, TextAlign, COLUMN_HALF, WP_ARROW_SIZE, WP_DIST_ALPHA,
     WP_ACTION_GAP, WP_RING, WP_SIZE, WaypointFacts, KEEP_OUT_ALPHA, Stance, chip_glyph, fit_line, grenade_picture, inventory_picture, pick_for, team_fill,
     track_gaps, track_px, MissionGrid, OBJECTIVE_LINES, wrap_words, fit_messages, status_room, EMPTY_SLOT_ICON, kit_cell_layout, kit_alpha, KitArt, Line, PIECES_ROLE,
-    WP_DIST_OUTLINE_ALPHA, WP_DIST_ROLE, counts_in_pieces, dist_top, fire_bullets, fit_tracked, frameless_rows, kit_look, line_role, mode_word, order_grid, pieces_text,
+    WP_DIST_OUTLINE_ALPHA, WP_DIST_ROLE, boxed_name, counts_in_pieces, dist_top, fire_bullets, fit_tracked, frameless_rows, kit_look, line_role, mode_word, order_grid, pieces_text,
     tracked_width, STRIP_CLEAR, FontPick,
 };
 use rogue_reborn::rsb;
@@ -185,7 +185,7 @@ impl ModernArt {
     }
 
     /// The fire mode's bullets (`SINGLE`, `BURST`, `AUTO`) from the addons, on the strip's whole canvas; drawn
-    /// plain (said once) when the file is missing. The safety without one keeps the magazine stack and the word
+    /// plain (said once) when the file is missing. The safety's is always drawn, unless the addons have one
     fn firemode(&self, mode: &str) -> Option<Rc<Mask>> {
         let name = mode.to_ascii_lowercase();
         self.firemodes.borrow_mut().entry(name.clone()).or_insert_with(|| {
@@ -194,7 +194,7 @@ impl ModernArt {
             match file.as_deref().map(|f| read_png_alpha(&rogue_reborn::portable::addon(f))) {
                 Some(Ok(m)) => Some(Rc::new(m)),
                 other => {
-                    if !self.warned.replace(true) {
+                    if mode != "SAFETY" && !self.warned.replace(true) {
                         eprintln!("no fire mode picture for {name} ({}): plain rounds stand in", other.map_or("not found".to_string(), |r| r.err().unwrap_or_default()));
                     }
                     Mask::rounds_of(mode).map(Rc::new)
@@ -384,15 +384,13 @@ struct Pen<'a> {
     d: usize,
     /// The area the boxes are set in, in pixels: x0, y0, x1, y1
     area: [f32; 4],
-    /// The dots being drawn are on a red box: a dead one's strike is then in the text colour
-    on_red: std::cell::Cell<bool>,
     /// How much of the dark edge is drawn: less while a message fades out
     shade: Cell<f32>,
 }
 
 impl Pen<'_> {
     fn new<'a>(art: &'a ModernArt, layout: &ModernLayout) -> Pen<'a> {
-        Pen { art, s: layout.scale, d: rogue_reborn::hud_modern::line_weight(layout.scale) as usize, area: [layout.left() * layout.scale, 0.0, layout.right() * layout.scale, layout.height], on_red: Default::default(), shade: Cell::new(1.0) }
+        Pen { art, s: layout.scale, d: rogue_reborn::hud_modern::line_weight(layout.scale) as usize, area: [layout.left() * layout.scale, 0.0, layout.right() * layout.scale, layout.height], shade: Cell::new(1.0) }
     }
 
     fn px(&self, u: f32) -> i32 {
@@ -463,6 +461,15 @@ impl Pen<'_> {
         fit_tracked(text, self.s, room, &|i, t| self.art.font(i).map_or(0.0, |f| f.width(t)))
     }
 
+    /// The operator's name as his box shows it. The views of a split screen stand by one another: with panels on, their
+    /// boxes keep one width, and a name too long for it gives the first name's initial or goes a size down (par+: splitscreen)
+    fn operators_name(&self, facts: &Facts, layout: &ModernLayout) -> (FontPick, String) {
+        if facts.panels && crate::split::window().is_some() {
+            return boxed_name(&facts.operator, self.s, layout.name_room_in_panel(), &|i, t| self.art.font(i).map_or(0.0, |f| f.width(t)));
+        }
+        self.fitted_name(&facts.operator, layout.name_room())
+    }
+
     /// How wide a tracked line is in a pick already made, in units
     fn tracked_width_of(&self, p: FontPick, text: &str) -> f32 {
         tracked_width(p, text, self.s, &|i, t| self.art.font(i).map_or(0.0, |f| f.width(t)))
@@ -531,8 +538,8 @@ impl Pen<'_> {
         let [r, g, b] = health.color();
         let (x, y) = ((cx * self.s - e.w as f32 / 2.0).round() as i32, (cy * self.s - e.h as f32 / 2.0).round() as i32);
         self.stamp(e, x, y, [r, g, b, 1.0]);
-        // Red on a red box: the strike alone again over it in the text colour
-        if health == Health::Dead && self.on_red.get() {
+        // The strike alone again over it in the text colour, on every team's box alike: red alone is lost on the red one
+        if health == Health::Dead {
             let key = format!("ds:{d:.2}:{}", self.d);
             if let Some(s) = self.art.entry(key, self.d, || Mask::dot(rogue_reborn::hud_mask::DotShape::StrikeOnly, d, DOT_RING * self.s, DOT_STRIKE * self.s)) {
                 self.stamp(s, x, y, TEXT);
@@ -864,6 +871,29 @@ fn waypoint(pen: &Pen, layout: &ModernLayout, art: &ModernArt, wp: &WaypointFact
     place
 }
 
+/// Draws the waypoint alone, over the classic HUD's view `view` (x, y from the top, w, h in the window's pixels): the marker and
+/// words of the modern HUD's, placed in the view and clear of `blocks` (window pixels: left, top, right, bottom). Returns
+/// where it was put, in the view's units.
+pub fn draw_waypoint(w: i32, h: i32, layout: &ModernLayout, view: [i32; 4], wp: &WaypointFacts, blocks: &[[f32; 4]], art: &ModernArt) -> Place {
+    let [vx, vy, vw, vh] = view.map(|v| v as f32);
+    let layout = layout.within(vw, vh);
+    let blocks: Vec<[f32; 4]> = blocks.iter().map(|b| [(b[0] - vx) / layout.scale, (b[1] - vy) / layout.scale, (b[2] - vx) / layout.scale, (b[3] - vy) / layout.scale]).chain([layout.under()]).collect();
+    begin(w, h);
+    unsafe { glTranslatef(vx, vy, 0.0) };
+    let place = waypoint(&Pen::new(art, &layout), &layout, art, wp, &blocks);
+    end();
+    place
+}
+
+/// The layout as this window's HUD has it: a split screen's views have panels of one width, wide enough for any team's
+/// rules of engagement. par+: splitscreen
+pub fn window_layout(layout: ModernLayout, art: &ModernArt) -> ModernLayout {
+    if crate::split::window().is_none() {
+        return layout;
+    }
+    layout.with_room_for_any_roe(&|i, t| art.font(i).map_or(0.0, |f| f.width(t)))
+}
+
 /// Draws the modern HUD over the frame. `mission` is the lines of status (the mission's and the
 /// round's, the kills) as label and value, under the top left block.
 pub fn draw_modern(w: i32, h: i32, layout: &ModernLayout, facts: &Facts, mission: &[(String, String)], art: &ModernArt) {
@@ -871,8 +901,8 @@ pub fn draw_modern(w: i32, h: i32, layout: &ModernLayout, facts: &Facts, mission
     let pen = Pen::new(art, layout);
     let shown = &facts.others[..facts.others.len().min(3)];
     // Where everything goes: the boxes and what a waypoint keeps clear of
-    let (name_pick, name_shown) = pen.fitted_name(&facts.operator, layout.name_room());
-    let name_w = pen.tracked_width_of(name_pick, &name_shown);
+    let (name_pick, name_shown) = pen.operators_name(facts, layout);
+    let name_w = ModernLayout::name_or_roe(pen.tracked_width_of(name_pick, &name_shown), pen.width(line_role(Line::Class), &facts.roe_line()));
     let gun_w = pen.width(Role::P, &facts.in_hand.name);
     let item = facts.kit_shown();
     let mut boxes = facts.panels.then(|| layout.panel_boxes(name_w, gun_w, item, shown.len()));
@@ -985,9 +1015,8 @@ fn panels_body(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts,
         pen.picture(if facts.posture.crouched { "crouch" } else { "stand" }, &mask, rogue_reborn::hud_modern::TOP_H - PAD, Some(l + PAD), 0.0, [rogue_reborn::hud_modern::FIG_SLOT, 24.5], degrees, TEXT);
     }
     let cap_p = CAP_P;
-    pen.on_red.set(team_fill(own) == team_fill(1));
     pen.dot_sized(l + DOT_IN + DOT_P / 2.0, T1P - cap_p / 2.0, facts.health, DOT_P);
-    let (name_pick, name_shown) = pen.fitted_name(&facts.operator, layout.name_room());
+    let (name_pick, name_shown) = pen.operators_name(facts, layout);
     pen.draw_picked(name_pick, &name_shown, Role::P.track(), layout.name_x(), T1P, TextAlign::Left, TEXT);
     pen.text(line_role(Line::Class), &facts.roe_line(), l + DOT_IN, T2P, TextAlign::Left, TEXT, None);
     // The mission's lines in their box: the labels and the objective on its left pad, the values
@@ -1002,7 +1031,6 @@ fn panels_body(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts,
     }
     // The team: the teammates' dots and the order, centred in the box
     let tc = r - layout.panel_w() / 2.0;
-    pen.on_red.set(team_fill(own) == team_fill(1));
     let order = order_grid(!facts.team.is_empty());
     if let Some(dots_y) = order.dots {
         pen.dots_of(tc, dots_y, &facts.team, DOT_STEP_P, DOT_P);
@@ -1016,7 +1044,6 @@ fn panels_body(pen: &Pen, layout: &ModernLayout, art: &ModernArt, facts: &Facts,
         let o = b.others[shown.len() - 1 - i];
         let (nb, sb) = (o[1] + TEAM_PAD + CAP_P, o[3] - TEAM_PAD);
         pen.text(line_role(Line::TeamName), &t.name, tc, nb, TextAlign::Centre, TEXT, None);
-        pen.on_red.set(team_fill(t.number) == team_fill(1));
         pen.dots_of(tc, (nb + sb - CAP_P) / 2.0, &t.members, DOT_STEP_P, DOT_P);
         pen.text(line_role(Line::TeamState), &t.state, tc, sb, TextAlign::Centre, TEXT, None);
     }

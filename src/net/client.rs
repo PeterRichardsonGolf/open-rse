@@ -14,6 +14,7 @@ use crate::net::link::{Addr, Link};
 use crate::net::meter::Meter;
 use crate::net::proto::{INPUTS_PER_PACKET, LobbyCommand, PartyPlace, Parts, RoundResults, Session, Setup, Snapshot, ToClient, ToServer};
 use crate::net::round::{Phase, RoundState};
+use crate::sim::characters::{Gait, Npc};
 use crate::sim::peek::Peek;
 use crate::sim::{Event, Input, Side, Sim, TICK};
 use crate::team_view::TeamView;
@@ -30,6 +31,7 @@ pub struct Seen {
     pub dead: Option<f32>,
     pub crouched: bool,
     pub peek: Option<Peek>,
+    pub peek_state: crate::sim::peek::State,
     /// Occupant's join number, copied from `PlayerState::joined`.
     pub joined: u32,
 }
@@ -37,6 +39,9 @@ pub struct Seen {
 /// A grenade in the air: who threw it, where it is, how far it has turned and its kind
 /// (`GrenadeDef::wire_kind`), how a launcher's round looks, and which one it is (`ThrownSnap::id`)
 pub type Flying = (u8, V3, f32, u8, Option<super::proto::RoundSnap>, u32);
+
+/// A character's gesture and when it began, and how far its reload has got with whether it feeds a shell
+pub type Act = (Option<(&'static str, f32)>, Option<(f32, bool)>);
 
 /// What moves in the game, as it was in a snapshot or as it is shown: the other players, the
 /// characters (position and facing in degrees) and the grenades
@@ -48,7 +53,33 @@ pub struct Frame {
     pub npcs: Vec<(V3, f32)>,
     /// The leg clip each character plays (`Npc::legs`), as the snapshot had it
     pub legs: Vec<Option<&'static str>>,
+    /// Whether each character walks, at what gait, and whether it takes aim, as the snapshot had it
+    pub moves: Vec<(bool, Gait, bool)>,
+    /// The gesture each character plays and how far its reload has got, with whether that is a shell
+    pub acts: Vec<Act>,
     pub grenades: Vec<Flying>,
+}
+
+impl Frame {
+    /// Character `i`, `now` being it as the newest snapshot has it, as it is to be drawn at this frame's moment;
+    /// none when the frame has no place for it
+    pub fn character(&self, i: usize, now: &Npc, clock: f32) -> Option<Npc> {
+        let &(pos, yaw) = self.npcs.get(i)?;
+        let mut moved = now.clone();
+        (moved.pos[0], moved.pos[2], moved.yaw) = (pos[0], pos[2], yaw);
+        // The clip of the same displayed moment as the place (the hit test stays at the server's newest time)
+        moved.legs = self.legs.get(i).copied().flatten();
+        if let Some(&(walking, gait, aiming)) = self.moves.get(i) {
+            (moved.walking, moved.gait, moved.aiming) = (walking, gait, aiming);
+        }
+        // Nor do its gesture and reload run ahead. The gesture's start moves on by what the frame is behind `clock`, by which
+        // it is drawn
+        if let Some(&(gesture, reload)) = self.acts.get(i) {
+            moved.gesture = gesture.map(|(motion, start)| (motion, start + (clock - self.time)));
+            (moved.reload, moved.reload_shell) = (reload.map(|r| r.0), reload.is_some_and(|r| r.1));
+        }
+        Some(moved)
+    }
 }
 
 /// How many snapshot intervals behind the newest snapshot other players are shown, so that
@@ -62,6 +93,9 @@ const REMEMBERED: usize = 192;
 
 /// The most snapshots kept to look back through
 const HISTORY: usize = 48;
+
+/// The furthest past the last event seen that a new one may be numbered: far more than a server makes before a client is lost
+const MOST_EVENT_LEAP: u32 = 1 << 20;
 
 /// How often (seconds) a client that is not in yet asks again
 const RETRY: f64 = 0.25;
@@ -386,6 +420,12 @@ impl Client {
                     self.status = Status::SentAway(reason);
                 }
                 ToClient::Snapshot(mut s) if self.status == Status::Connected => {
+                    // One that would hide every event to come is not taken, nor anything sent with it
+                    let limit = self.event_seen.saturating_add(MOST_EVENT_LEAP);
+                    if let Some(&(id, _)) = s.events.iter().find(|&&(id, _)| self.event_seen > 0 && id > limit) {
+                        self.unread.tell(&anyhow::anyhow!("an event numbered {id}, far past the last seen"));
+                        continue;
+                    }
                     self.heard = now;
                     self.meter.snapshot(now, s.tick, s.ack_seq);
                     let announced = std::mem::take(&mut s.events);
@@ -513,10 +553,12 @@ impl Client {
         self.history.push_back((snap.tick, Frame {
             time: snap.time,
             players: snap.players.iter().map(|p| Seen {
-                slot: p.slot as usize, feet: p.pos, look: p.look, dead: p.respawn_at, crouched: p.crouched, peek: p.peek, joined: p.joined,
+                slot: p.slot as usize, feet: p.pos, look: p.look, dead: p.respawn_at, crouched: p.crouched, peek: p.peek, peek_state: p.peek_state, joined: p.joined,
             }).collect(),
             npcs: snap.npcs.iter().map(|n| (n.pos, n.yaw)).collect(),
             legs: snap.npcs.iter().map(|n| n.legs).collect(),
+            moves: snap.npcs.iter().map(|n| (n.walking, n.gait, n.aiming)).collect(),
+            acts: snap.npcs.iter().map(|n| (n.gesture, n.reload.map(|(t, shell)| (t as f32 / 255.0, shell)))).collect(),
             grenades: snap.thrown.iter().map(|t| (t.owner, t.pos, t.spin, t.kind, t.round.clone(), t.id)).collect(),
         }));
         while self.history.len() > HISTORY {
@@ -587,7 +629,8 @@ impl Client {
         }
         let p = &mut sim.players[self.slot];
         p.player = Player { pos: mine.pos, vel_y: mine.vel_y, on_ground: mine.on_ground, crouched: mine.crouched };
-        p.peek = mine.peek;
+        // The peek as the server has it, the pending keys are played from there
+        (p.peek, p.peek_state) = (mine.peek, mine.peek_state);
         if let Some(aim) = mine.aim {
             p.aim = crate::sim::aim::Aim { look: mine.look.0, pitch: mine.look.1, turn: self.acked_turn, hand: p.aim.hand, ..aim };
             p.set_spread_marks(mine.spread);
@@ -684,6 +727,7 @@ fn blend(history: &VecDeque<(u32, Frame)>, t: f64) -> Frame {
                 look: (turn_between(earlier.look.0, later.look.0, f), turn_between(earlier.look.1, later.look.1, f)),
                 crouched: stance.crouched,
                 peek,
+                peek_state: stance.peek_state,
                 ..later
             }
         }
@@ -697,6 +741,17 @@ fn blend(history: &VecDeque<(u32, Frame)>, t: f64) -> Frame {
 
     // A leg clip is as it was until the later snapshot, as a crouch is
     let legs = if a.npcs.len() == b.npcs.len() && f < 1.0 { a.legs.clone() } else { b.legs.clone() };
+    let moves = if a.npcs.len() == b.npcs.len() && f < 1.0 { a.moves.clone() } else { b.moves.clone() };
+
+    // So is a gesture; a reload under way in both goes on smoothly
+    let acts = if a.npcs.len() == b.npcs.len() && f < 1.0 {
+        a.acts.iter().zip(&b.acts).map(|(&(gesture, reload), &(_, later))| (gesture, match (reload, later) {
+            (Some((x, shell)), Some((y, same))) if shell == same && y >= x => Some((x + (y - x) * f, shell)),
+            _ => reload,
+        })).collect()
+    } else {
+        b.acts.clone()
+    };
 
     // A grenade is the one with its number, or where none is given the same thrower's first, second, and so on
     let nth = |list: &[Flying], owner: u8, n: usize| list.iter().filter(|g| g.0 == owner).nth(n).cloned();
@@ -711,7 +766,7 @@ fn blend(history: &VecDeque<(u32, Frame)>, t: f64) -> Frame {
             None => (owner, pos, spin, kind, round, id),
         }
     }).collect();
-    Frame { time: a.time + (b.time - a.time) * f, players, npcs, legs, grenades }
+    Frame { time: a.time + (b.time - a.time) * f, players, npcs, legs, moves, acts, grenades }
 }
 
 fn distance(a: V3, b: V3) -> f32 {
@@ -747,12 +802,14 @@ mod tests {
             players: vec![seen(1, [x, 0.0, 0.0], yaw, None)],
             npcs: vec![([x, 0.0, 0.0], yaw as f32)],
             legs: vec![None],
+            moves: vec![(false, Gait::Walk, false)],
+            acts: Vec::new(),
             grenades: vec![(2, [x, 1.0, 0.0], x * 10.0, 1, None, 0)],
         })).collect()
     }
 
     fn seen(slot: usize, feet: V3, yaw: u16, dead: Option<f32>) -> Seen {
-        Seen { slot, feet, look: (yaw, 0), dead, crouched: false, peek: None, joined: 1 }
+        Seen { slot, feet, look: (yaw, 0), dead, crouched: false, peek: None, peek_state: Default::default(), joined: 1 }
     }
 
     #[test]
@@ -804,6 +861,65 @@ mod tests {
         // One leaning back, or the other way, is not blended into
         h[2].1.players[0].peek = Some(Peek { returning: true, ..lean(8.0).unwrap() });
         assert_eq!(blend(&h, 13.0).players[0].peek, lean(4.0));
+    }
+
+    struct Feed(Addr, VecDeque<Vec<u8>>);
+    impl Link for Feed {
+        fn send(&mut self, _: Addr, _: &[u8]) {}
+        fn recv(&mut self) -> Option<(Addr, Vec<u8>)> {
+            self.1.pop_front().map(|b| (self.0, b))
+        }
+    }
+
+    #[test]
+    fn an_event_number_far_past_the_ones_seen_is_refused_with_its_packet() {
+        let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        let mut client = Client::new(1, 9, crate::net::lab::BUILD);
+        client.status = Status::Connected;
+        let packet = |tick: u32, id: u32| {
+            let mut snap = Snapshot::capture(&sim, tick, 0, 0);
+            snap.events = vec![(id, Event::PlayerFlash { player: 0, seconds: 1.0, whiteout: 1.0, point: [0.0; 3] })];
+            ToClient::Snapshot(snap).encode().0
+        };
+        let mut link = Feed(1, [packet(10, 101)].into());
+        assert_eq!(client.listen(0.0, &mut link).unwrap().events.len(), 1);
+        link.1 = [packet(11, 1 << 30)].into();
+        assert!(client.listen(0.0, &mut link).is_none(), "the whole packet");
+        link.1 = [packet(12, 102)].into();
+        assert_eq!(client.listen(0.0, &mut link).unwrap().events.len(), 1, "the mark is where it was");
+    }
+
+    // A gesture and a reload are shown as at the moment the man is shown at
+    #[test]
+    fn a_character_shown_late_gestures_and_reloads_as_it_did_then() {
+        let at = |time: f32, gesture, reload| Frame { time, npcs: vec![([0.0; 3], 0.0)], legs: vec![None], moves: vec![(false, Gait::Walk, true)], acts: vec![(gesture, reload)], ..Frame::default() };
+        let wave = Some(("tic_3", 4.0));
+        let history: VecDeque<(u32, Frame)> = [(10, at(5.0, wave, Some((0.5, true)))), (12, at(5.1, None, None))].into();
+        let frame = blend(&history, 11.0);
+        let newest = Npc { gesture: None, reload: None, reload_shell: false, ..Npc::default() };
+        let now = 6.0;
+        let shown = frame.character(0, &newest, now).unwrap();
+        assert_eq!((shown.reload, shown.reload_shell), (Some(0.5), true));
+        let (motion, start) = shown.gesture.unwrap();
+        // Drawn by the clock of now, it is as far along as it was then
+        assert!(motion == "tic_3" && ((now - start) - (frame.time - 4.0)).abs() < 1e-5, "{start}");
+        let frame = blend(&history, 12.0);
+        let shown = frame.character(0, &Npc { reload: Some(0.9), ..newest }, now).unwrap();
+        assert_eq!((shown.gesture, shown.reload), (None, None));
+        // Between two of the same reload it goes on smoothly
+        let history: VecDeque<(u32, Frame)> = [(10, at(5.0, None, Some((0.2, false)))), (12, at(5.1, None, Some((0.4, false))))].into();
+        assert!((blend(&history, 11.0).character(0, &Npc::default(), now).unwrap().reload.unwrap() - 0.3).abs() < 1e-5);
+    }
+
+    // A character is drawn walking, running and aiming as it did at the moment it is shown at, with that moment's legs
+    #[test]
+    fn a_character_shown_late_walks_and_aims_as_it_did_then() {
+        let frame = Frame { npcs: vec![([10.0, 0.0, 20.0], 90.0)], legs: vec![Some("rmu_wwk2")], moves: vec![(true, Gait::Walk, true)], ..Frame::default() };
+        let newest = Npc { walking: false, gait: Gait::Run, aiming: false, legs: Some("rmu_wrn"), ..Npc::default() };
+        let shown = frame.character(0, &newest, 0.0).unwrap();
+        assert_eq!((shown.pos[0], shown.pos[2], shown.yaw), (10.0, 20.0, 90.0));
+        assert_eq!((shown.walking, shown.gait, shown.aiming, shown.legs), (true, Gait::Walk, true, Some("rmu_wwk2")));
+        assert!(frame.character(1, &newest, 0.0).is_none());
     }
 
     #[test]

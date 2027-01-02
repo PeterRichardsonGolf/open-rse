@@ -63,6 +63,11 @@ pub fn unit(size: [f32; 2]) -> f32 {
     (size[1] / DESIGN_H).min(size[0] / DESIGN_MIN_W).max(0.1)
 }
 
+/// The pixels to a point of a window `pixels` big: its unit, and never under one (small windows keep their letters whole)
+pub fn screen_scale(pixels: [f32; 2]) -> f32 {
+    unit(pixels).max(1.0)
+}
+
 pub const MARGIN: f32 = 32.0;
 pub const TEAMS: usize = 4;
 /// The game's men a team: the roster strip's places a team until the team size is a setting
@@ -1050,6 +1055,18 @@ mod tests {
                 }
                 assert!(s.title.bottom() <= s.cols[0].y && s.auto.bottom() <= s.cols[0].y, "{size:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_large_screen_shows_the_1080_page_larger() {
+        assert_eq!(screen_scale([3840.0, 2160.0]), 2.0);
+        assert_eq!(screen_scale([1920.0, 1080.0]), 1.0);
+        assert_eq!(screen_scale([1280.0, 720.0]), 1.0);
+        // The page is then laid out in points as a 1080 screen's is
+        for px in [[3840.0, 2160.0], [2560.0, 1440.0], [3840.0, 2074.0]] {
+            let k = screen_scale(px);
+            assert!((unit([px[0] / k, px[1] / k]) - 1.0).abs() < 0.001, "{px:?}");
         }
     }
 

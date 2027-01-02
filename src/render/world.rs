@@ -38,6 +38,8 @@ pub struct WorldPass<'a> {
 pub struct WorldDrawn {
     pub view_to_map: Option<casings::Mat4>,
     pub visible_rooms: Vec<u32>,
+    /// The room or rooms the view is drawn from
+    pub eye_rooms: Vec<u32>,
     pub drawn_rooms: Vec<String>,
     // Culling is off, or the player is in no room
     pub plan_empty: bool,
@@ -336,24 +338,30 @@ impl ObjectDraw<'_> {
 }
 
 /// Turns the mission's linear fog on or off for what is drawn next. It is on only with the `r_fog`
-/// setting and a mission that has fog, and never in night vision.
+/// setting and a mission that has fog; black while the view is drawn unlit (night vision, a wound's red).
 pub fn set_fog(level_draw: &LevelDraw, toggles: &Toggles, on: bool) {
     fog_state(fog_of(level_draw, toggles).filter(|_| on));
 }
 
 /// The mission's fog as it is drawn, when it is drawn at all: the `r_fog` setting, the mission's
-/// fog on, textured and out of night vision; start and end as `fog_distance` scales them
+/// fog on and textured; start and end as `fog_distance` scales them
 pub fn fog_of(level_draw: &LevelDraw, toggles: &Toggles) -> Option<([f32; 3], f32, f32)> {
-    let scale = toggles.fog_scale();
-    level_draw.renderer.as_ref().and_then(|r| r.fog).filter(|_| toggles.fog && toggles.textured && !toggles.night)
-        .map(|(color, start, end)| (color, start * scale, end * scale))
+    fog_for(level_draw.renderer.as_ref().and_then(|r| r.fog), toggles.fog && toggles.textured, toggles.night, toggles.fog_scale())
+}
+
+/// The fog drawn for a mission's `fog` (colour, start, end): none unless the settings have it `on`,
+/// the distances times `scale`, black in an unlit view
+fn fog_for(fog: Option<([f32; 3], f32, f32)>, on: bool, night: bool, scale: f32) -> Option<([f32; 3], f32, f32)> {
+    fog.filter(|_| on).map(|(color, start, end)| (if night { [0.0; 3] } else { color }, start * scale, end * scale))
 }
 
 /// Linear fog on with `fog` (colour, start, end), or off
 pub fn fog_state(fog: Option<([f32; 3], f32, f32)>) {
     unsafe {
         match fog {
-            Some((color, start, end)) => {
+            Some(fog) => {
+                // (toward black with the picture, where it is drawn dark)
+                let (color, start, end) = crate::render::dark::dim_fog(fog, crate::render::dark::level());
                 glFogi(GL_FOG_MODE, GL_LINEAR_FOG as i32);
                 glFogf(GL_FOG_START, start);
                 glFogf(GL_FOG_END, end);
@@ -395,6 +403,7 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
     let view_to_map: Option<casings::Mat4>;
     let drawn_rooms: Vec<String>;
     let visible_rooms: Vec<u32>;
+    let eye_rooms: Vec<u32>;
     let plan_empty: bool;
     let fog: Option<([f32; 3], f32, f32)>;
     let fog_rooms: Vec<u32>;
@@ -403,7 +412,8 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
         begin_world_depth();
         glClearStencil(1);
         let [r, g, b] = level_draw.renderer.as_ref().map_or([0.0; 3], |r| r.background);
-        glClearColor(r, g, b, 1.0);
+        let dim = crate::render::dark::level();
+        glClearColor(r * dim, g * dim, b * dim, 1.0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
         // The HUD leaves the depth test off
         glEnable(GL_DEPTH_TEST);
@@ -463,6 +473,7 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
         eye_fogged = fog.is_some() && starts.iter().any(|r| fog_rooms.contains(r));
         let room_fog = |room: u32| fog_state(if eye_fogged || fog_rooms.contains(&room) { fog } else { None });
         fog_state(if eye_fogged { fog } else { None });
+        eye_rooms = starts.clone();
         let cull_rooms = starts;
         if sim.culling && !cull_rooms.is_empty() {
             let (mut modelview, mut projection) = ([0f32; 16], [0f32; 16]);
@@ -549,7 +560,7 @@ pub fn draw_world(pass: WorldPass, toggles: &Toggles, pview: &mut PlayerView, te
         // The rooms drawn, the fog goes off: what is drawn after them sets its own
         fog_state(None);
     }
-    WorldDrawn { view_to_map, visible_rooms, drawn_rooms, plan_empty, fog, eye_fogged, fog_rooms }
+    WorldDrawn { view_to_map, visible_rooms, eye_rooms, drawn_rooms, plan_empty, fog, eye_fogged, fog_rooms }
 }
 
 /// Where the view is drawn from: the room (or rooms, on a ladder) the walk starts in, and the points
@@ -583,8 +594,9 @@ fn view_start(sim: &sim::Sim, level: &dyn rogue_reborn::level::Level, me: usize,
             starts = sim.view_room(at, head, &rooms).into_iter().collect();
             body = [[at[0], at[1] + 10.0, at[2]], cam_eye];
         }
-    } else if dead_online {
-        // Dead on a server: drawn from where the camera's man stands
+    } else if dead_online && pview.fallen_head.is_none() {
+        // Dead on a server by the older rules: drawn from where the camera's man stands (a head that falls takes the view along,
+        // as it does alone: below)
         let (rooms, room) = sim.standing_rooms(camera_feet, pview.camera_room);
         pview.camera_room = room;
         head = sim.eye_at(camera_feet, false, None, 0);
@@ -626,7 +638,7 @@ fn view_start(sim: &sim::Sim, level: &dyn rogue_reborn::level::Level, me: usize,
         *r = sim.visibility.room_reached(*r, head, cam_eye);
     }
     starts.dedup();
-    (starts, body)
+    (sim.view_starts_past(starts, cam_eye), body)
 }
 
 /// The leaves of the doors seen through (`LevelDraw::see_through`, BT02's paper doors), after
@@ -804,12 +816,21 @@ mod tests {
         let world = rogue_reborn::collision::CollisionWorld::from_map(&level, rogue_reborn::collision::Params::default());
         let config = sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
         let sim = sim::Sim::new(level.clone(), world, config, None, Vec::new());
-        let drawn = WorldDrawn { view_to_map: None, visible_rooms: vec![52, 102], drawn_rooms: Vec::new(), plan_empty: false, fog: None, eye_fogged: false, fog_rooms: Vec::new() };
+        let drawn = WorldDrawn { view_to_map: None, visible_rooms: vec![52, 102], eye_rooms: Vec::new(), drawn_rooms: Vec::new(), plan_empty: false, fog: None, eye_fogged: false, fog_rooms: Vec::new() };
         let alley = [30684.0, 32767.0, 33421.0];
         assert!(drawn.shows(&sim, &level, alley));
         // A room none of whose floor or volumes is drawn still stays out
         let elsewhere = WorldDrawn { visible_rooms: vec![102], ..drawn };
         assert!(!elsewhere.shows(&sim, &level, alley));
+    }
+
+    #[test]
+    fn in_night_vision_the_fog_stays_at_the_days_distances_and_is_black() {
+        let day = Some(([0.4, 0.5, 0.6], 500.0, 4000.0));
+        assert_eq!(fog_for(day, true, false, 0.5), Some(([0.4, 0.5, 0.6], 250.0, 2000.0)));
+        assert_eq!(fog_for(day, true, true, 0.5), Some(([0.0; 3], 250.0, 2000.0)));
+        assert_eq!(fog_for(None, true, true, 1.0), None, "a mission without fog gets none");
+        assert_eq!(fog_for(day, false, true, 1.0), None, "the setting off: no black fog either");
     }
 
     #[test]

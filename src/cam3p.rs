@@ -35,6 +35,10 @@ pub const PULL_RECOVER: f32 = 6.0;
 pub const AIM_REACH: f32 = 20000.0;
 /// A point the head's line stops this far short of is blocked
 pub const BLOCK_STEP: f32 = 10.0;
+/// par+: cam3p_modern
+/// How near, over the ground, a point the camera rests on no longer turns the man toward it, and from where on it does in
+/// full: a wall he stands against would turn him far aside, and his forward with him
+pub const TURN_NEAR: [f32; 2] = [100.0, 200.0];
 /// A man whose middle is this near the camera to the side, and who is as high, fills the view: the next man of a file
 /// walks about where the camera is
 pub const MAN_NEAR: f32 = 60.0;
@@ -147,7 +151,12 @@ pub fn man_aim(sim: &Sim, head: V3, eye: V3, yaw: f32, pitch: f32) -> Aim {
     }
     let dir = line.map(|v| v / length);
     let blocked = sim.world.raycast(head, dir, length).is_some_and(|hit| hit < length - BLOCK_STEP);
-    Aim { yaw: (-dir[0]).atan2(dir[2]).to_degrees(), pitch: dir[1].clamp(-1.0, 1.0).asin().to_degrees(), point, blocked }
+    let turn = {
+        let to_point = (-dir[0]).atan2(dir[2]).to_degrees() - yaw;
+        to_point - (to_point / 360.0).round() * 360.0
+    };
+    let share = ((line[0].hypot(line[2]) - TURN_NEAR[0]) / (TURN_NEAR[1] - TURN_NEAR[0])).clamp(0.0, 1.0);
+    Aim { yaw: yaw + turn * share, pitch: dir[1].clamp(-1.0, 1.0).asin().to_degrees(), point, blocked }
 }
 
 #[cfg(test)]
@@ -184,6 +193,29 @@ mod tests {
         // The camera is to his right, so he turns right of straight on (a smaller heading), and the
         // camera is above, so he looks up to the same point
         assert!(aim.yaw < -0.1 && aim.pitch > 0.1 && !aim.blocked, "{aim:?}");
+    }
+
+    #[test]
+    fn against_a_wall_he_faces_as_the_view_does_on_either_shoulder() {
+        let sim = sim();
+        let wall = crate::demo::DEPTH / 2.0;
+        for (shoulder, side) in [(-1.0, P.side), (1.0, P.side), (-1.0, 45.0), (1.0, 45.0)] {
+            let p = Params { side, ..P };
+            let st = State { shoulder, ..State::new() };
+            let turned = |off: f32| {
+                let head = [0.0, 165.0, wall - off];
+                let (pose, _) = place(&sim, head, 720.0, 0.0, (0.0, 0.0), &p, &st, 0.0);
+                man_aim(&sim, head, pose.eye, pose.yaw, pose.pitch).yaw - 720.0
+            };
+            // Pressed against it: forward goes straight on, not along the wall
+            assert!(turned(39.0).abs() < 0.01, "{shoulder}: {}", turned(39.0));
+            // Away from it he aims at the crosshair's point in full, to the camera's side
+            let full = (side / 300.0).atan().to_degrees();
+            assert!((turned(300.0) + shoulder * full).abs() < 0.2, "{shoulder}: {} for {full}", turned(300.0));
+            // Between the two nothing jumps
+            let steps: Vec<f32> = (39..300).map(|d| turned(d as f32)).collect();
+            assert!(steps.windows(2).all(|w| (w[1] - w[0]).abs() < 0.5), "{steps:?}");
+        }
     }
 
     #[test]

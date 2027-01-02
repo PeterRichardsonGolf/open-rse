@@ -67,6 +67,8 @@ pub struct Npc {
     pub name: String,
     /// How far through a reload it is, 0 to 1
     pub reload: Option<f32>,
+    /// That reload is one shell into a shotgun
+    pub reload_shell: bool,
     /// A terrorist's bullet or blast is what felled it, or in games made now nobody did (a fall, a car, its own
     /// hand): not the team's kill, for the casualty conditions
     pub felled_by_enemy: bool,
@@ -111,6 +113,8 @@ pub struct Npc {
     pub seated: bool,
     /// A hostage held captive, standing on its floor, holds its hands up (`idle::hands_up_arms`)
     pub hands_up: bool,
+    /// On a client, which has no minds: the server says it has given up
+    pub gave_up: bool,
     /// A hostage posed by `Sim::stock_ai_rest`: its chair's rest and arms, and its chest's yawn
     pub stock_pose: bool,
     /// The name of its team, for a team that starts inactive
@@ -130,11 +134,20 @@ pub struct Npc {
     pub russian: bool,
     /// Electronics skill from its actor file (out of 100, unscaled by difficulty, default 50)
     pub electronics: f32,
+    /// Demolitions skill the same way, and the kits of those two skills its kit file names: what its work on a mission
+    /// object takes goes by them
+    pub demolitions: f32,
+    pub demolitions_kit: bool,
+    pub electronics_kit: bool,
     /// The motions its uniform has it play (`equipment::MotionClass`): a hostage's own set for a
     /// hostage, the terrorists' for a terrorist. Set where it is placed.
     /// What a standing terrorist fidgets with (`Sim::idle_voices`)
     pub air: super::idle::Air,
     pub class: crate::equipment::MotionClass,
+    /// The alertness its mission file gives it; a hostage who looks round goes by it
+    pub alertness: crate::mission::Alertness,
+    /// A hostage in a panic, as of its last walk
+    pub panicking: bool,
     /// Whether it may be taken along (a hostage file's `Is escortable`); true without the line
     pub escortable: bool,
     /// A hostage's file's `Is terrorist threat`: whether terrorists may count it an enemy (`Sim::hostage_enemy`); not set
@@ -163,6 +176,9 @@ pub struct Npc {
     pub people: super::people::Man,
     /// What it keeps for its team's pace (`Sim::team_pace`)
     pub pace: super::pace::TeamPace,
+    /// The places noted of him for the way up (`movement::Climb`), and whether he stands on water
+    pub climb: super::movement::Climb,
+    pub wading: bool,
     /// Its actor file's Stealth: how seldom grass and brush are heard as it wades through (`gear_noise`)
     pub stealth: f32,
     /// A terrorist's cigarette and flask (`Sim::idle_life`)
@@ -200,7 +216,12 @@ impl Npc {
     /// A terrorist that has given up (`terrorist::Spent::Surrendered`): no one but a player aims
     /// at it, and it counts as down
     pub fn surrendered(&self) -> bool {
-        self.mind.as_ref().is_some_and(|m| m.surrendered())
+        self.gave_up || self.mind.as_ref().is_some_and(|m| m.surrendered())
+    }
+
+    /// A terrorist still to be dealt with: neither down nor given up
+    pub fn still_up(&self) -> bool {
+        self.terrorist && self.health.hp > 0.0 && !self.surrendered()
     }
 }
 
@@ -208,7 +229,12 @@ impl Npc {
     /// Whether the terrorists' pace rule (`Sim::terrorist_pace`) is for this man: a terrorist whose kit uses the terrorist motions and
     /// whose legs are whole
     pub fn is_paced(&self) -> bool {
-        self.terrorist && matches!(self.class, crate::equipment::MotionClass::Terrorist | crate::equipment::MotionClass::Terrorist2) && self.health.leg_wounds == 0
+        self.has_terrorist_motions() && self.health.leg_wounds == 0
+    }
+
+    /// Whether it is a terrorist whose kit uses the terrorist motions
+    pub fn has_terrorist_motions(&self) -> bool {
+        self.terrorist && matches!(self.class, crate::equipment::MotionClass::Terrorist | crate::equipment::MotionClass::Terrorist2)
     }
 }
 
@@ -218,13 +244,67 @@ impl Default for Npc {
             fire_team: None, start_sight: None, habits: Default::default(),
             health: Health::new(), pos: [0.0; 3], floor: 0.0, yaw: 0.0, scale: [1.0; 3], eye_drop: 0.0, stagger: 0.0,
             body: None, stance: None, weapon: None, aiming: false, last_shot: f32::NEG_INFINITY, aim_since: 0.0, walking: false, gait: Gait::Walk, legs: None, mind: None,
-            name: String::new(), reload: None, felled_by_enemy: false, rested: false, terrorist: false, fall: FallHold::Head, walk_rooms: super::WalkRooms::default(), ladder: None, drop: None, plunge: Default::default(), stamina: None,
-            armor: crate::gfcm::BodyArmor::LIGHT, gear_load: 0, frag_weight: 0, flash_weight: 0, carried: None, removed: false, gesture: None, stunned_until: 0.0, dazed_until: 0.0, seated: false, hands_up: false, stock_pose: false, team_off: None, inactive: false, woken: false, woken_at: 0.0, touched_vehicle: None, voice: crate::voice::TerroristVoice::Usual, russian: false,
-            electronics: crate::actor::DEFAULT_SKILL, class: crate::equipment::MotionClass::Team, air: Default::default(), radio_arm: None, escortable: true, terrorist_threat: false, fair_game: false, held_by_plan: false, hostage_by_level: None, cover_point: None, female: false, hostage_self_control: crate::actor::DEFAULT_SKILL, primary: false,
-            mission_start: None, placed_at: None, people: super::people::Man::default(), pace: Default::default(), stealth: crate::actor::DEFAULT_SKILL,
+            name: String::new(), reload: None, reload_shell: false, felled_by_enemy: false, rested: false, terrorist: false, fall: FallHold::Head, walk_rooms: super::WalkRooms::default(), ladder: None, drop: None, plunge: Default::default(), stamina: None,
+            armor: crate::gfcm::BodyArmor::LIGHT, gear_load: 0, frag_weight: 0, flash_weight: 0, carried: None, removed: false, gesture: None, stunned_until: 0.0, dazed_until: 0.0, seated: false, hands_up: false, gave_up: false, stock_pose: false, team_off: None, inactive: false, panicking: false, woken: false, woken_at: 0.0, touched_vehicle: None, voice: crate::voice::TerroristVoice::Usual, russian: false,
+            electronics: crate::actor::DEFAULT_SKILL, demolitions: crate::actor::DEFAULT_SKILL, demolitions_kit: false, electronics_kit: false, class: crate::equipment::MotionClass::Team, alertness: Default::default(), air: Default::default(), radio_arm: None, escortable: true, terrorist_threat: false, fair_game: false, held_by_plan: false, hostage_by_level: None, cover_point: None, female: false, hostage_self_control: crate::actor::DEFAULT_SKILL, primary: false,
+            mission_start: None, placed_at: None, people: super::people::Man::default(), pace: Default::default(), stealth: crate::actor::DEFAULT_SKILL, climb: Default::default(), wading: false,
         }
     }
 }
+
+/// The arms a wounded man walks firing with
+pub fn wounded_aim_arms(legs: &str, gait: Gait, hold: &str) -> Option<&'static str> {
+    let set = match (legs, gait) {
+        ("rmu_wrn", _) => 0,
+        ("rmu_wwk1", _) => 1,
+        ("rmu_wwk2", _) => 2,
+        ("rmu_wbk2", Gait::Walk) => 3,
+        ("rmu_wbk2", Gait::Run) => 4,
+        _ => return None,
+    };
+    Some(WALKING_AIM_ARMS[set][aim_column(hold)?])
+}
+
+/// The column of `WALKING_AIM_ARMS` for a gun held so: a pistol, a long arm and a submachine gun have arms of their
+/// own there; any other hold word is a submachine gun's
+fn aim_column(hold: &str) -> Option<usize> {
+    match hold.to_ascii_lowercase().as_str() {
+        "compact" | "sniper" | "none" => None,
+        "pistol" => Some(0),
+        "long arm" => Some(2),
+        _ => Some(1),
+    }
+}
+
+/// The arms a terrorist walks firing with, by the way his legs take him and his gait. A hit leg shows in the name of the
+/// legs he walks on, which is what a client is sent
+pub fn walker_aim_arms(legs: &str, gait: Gait, hold: &str) -> Option<&'static str> {
+    // A side step has no walking arms; backing shows in the legs' name, whatever else they are
+    if legs.starts_with("tm") {
+        return None;
+    }
+    let set = match (legs.contains("bk"), gait) {
+        (false, Gait::Run) => 0,
+        (false, Gait::Creep) => 1,
+        (false, Gait::Walk) if legs.starts_with("rmu_wwk") => 2,
+        (false, Gait::Walk) => 5,
+        (true, Gait::Walk) => 3,
+        (true, Gait::Run) => 4,
+        (true, Gait::Creep) => return None,
+    };
+    Some(WALKING_AIM_ARMS[set][aim_column(hold)?])
+}
+
+/// The motions of the arms of one who walks firing: running, creeping, walking wounded, backing at a walk and at a run,
+/// and walking, each for a pistol, a submachine gun and a long arm
+const WALKING_AIM_ARMS: [[&str; 3]; 6] = [
+    ["rmu_wk3_p9", "rmu_wk3_s9", "rmu_wk3_l9"],
+    ["rmu_wk1_p9", "rmu_wk1_s9", "rmu_wk1_l9"],
+    ["rmu_wwk1_p9", "rmu_wwk1_s9", "rmu_wwk1_l9"],
+    ["rmu_wbk1_p9", "rmu_wbk1_s9", "rmu_wbk1_l9"],
+    ["rmu_wbk2_p9", "rmu_wbk2_s9", "rmu_wbk2_l9"],
+    ["rmu_wk2_p9", "rmu_wk2_s9", "rmu_wk2_l9"],
+];
 
 /// How many times as fast as its motion's own pace a dead character's fall plays: the setting
 /// `speed` (`Sim::death_fall_speed`) for a terrorist, the motion's own pace for anyone else (a
@@ -251,11 +331,17 @@ pub struct FallClock {
     pub fps: f32,
     /// `Sim::motion_clock`, for the motions a body plays besides a fall
     pub motion_clock: bool,
+    /// `Sim::escort_follow`: a crouched hostage walks crouched
+    pub crouched_hostages: bool,
+    /// `Sim::yield_legs`: a terrorist who walks firing holds his gun by the arms of his gait and way
+    pub walker_arms: bool,
+    /// `Sim::gesture_arms`: a man who aims keeps his gun up through a gesture
+    pub gesture_arms: bool,
 }
 
 impl From<f32> for FallClock {
     fn from(speed: f32) -> Self {
-        FallClock { speed, fps: OLD_FALL_FPS, motion_clock: false }
+        FallClock { speed, fps: OLD_FALL_FPS, motion_clock: false, crouched_hostages: false, walker_arms: false, gesture_arms: false }
     }
 }
 
@@ -325,7 +411,7 @@ pub struct Characters {
 }
 
 /// The motions characters play besides idling: flinches from wounds and the falls they die with
-pub const REACTION_MOTIONS: [&str; 64] = [
+pub const REACTION_MOTIONS: [&str; 66] = [
     "thwu_bf", "thwu_bl", "thwu_bb", "thwu_br", "thwu_la", "thwu_ra", "thwu_ll", "thwu_rl",
     "thdu_1", "thdu_2", "thdu_3", "thdu_4", "thdu_e1", "thdu_e2",
     "hw_fr_up2_g", "hw_lf_up2_g", "hw_bk_up2_g", "hw_bk_up2", "hw_rt_up2",
@@ -342,6 +428,8 @@ pub const REACTION_MOTIONS: [&str; 64] = [
     "cl_up", "cl_dn",
     // Dead out of cowering
     "hhd_cw1", "hhd_cw2",
+    // An operative stunned by a flash or a blast (`original_ai::OPERATIVE_STUN_MOTIONS`)
+    "tmar_u", "tmar_c",
 ];
 
 /// Getting on and off a ladder, and letting go of it. Apart from the list above, whose places a snapshot sends.
@@ -443,7 +531,7 @@ impl Characters {
         let raises = super::terrorist::RAISE_MOTIONS;
         let gestures = super::original_ai::GESTURE_MOTIONS;
         let animations: Vec<&str> = super::original_ai::animation_motion_names().collect();
-        for name in std::iter::once(idle).chain(REACTION_MOTIONS).chain(LADDER_ENDS_MOTIONS).chain(LEDGE_MOTIONS).chain(super::idle::motions()).chain(super::idle_life::motions()).chain(super::idle_habits::motions()).chain(super::hostage::MOTIONS).chain(super::terrorist::PACE_MOTIONS).chain(raises).chain(gestures).chain(CLEAR_LOOK_MOTIONS).chain(super::airfall::FALL_MOTIONS).chain(WORK_MOTIONS).chain(RADIO_MOTIONS).chain(animations.iter().copied()) {
+        for name in std::iter::once(idle).chain(REACTION_MOTIONS).chain(LADDER_ENDS_MOTIONS).chain(LEDGE_MOTIONS).chain(super::idle::motions()).chain(super::idle_life::motions()).chain(super::idle_habits::motions()).chain(super::hostage::MOTIONS).chain(super::terrorist::LEG_MOTIONS).chain(WALKING_AIM_ARMS.into_iter().flatten()).chain(raises).chain(gestures).chain(CLEAR_LOOK_MOTIONS).chain(super::airfall::FALL_MOTIONS).chain(WORK_MOTIONS).chain(RADIO_MOTIONS).chain(animations.iter().copied()) {
             if motions.contains_key(name) {
                 continue;
             }
@@ -591,7 +679,7 @@ impl Characters {
     /// Seconds a character's reload takes with a weapon, standing or kneeling: its motion's
     /// length
     pub fn reload_seconds(&self, weapon: Option<usize>, kneeling: bool) -> Option<f32> {
-        let m = weapon.and_then(|w| self.weapon_arms.get(w)).and_then(|&k| self.arm_sets.get(k))?.1.reload(crate::sim::movement::Reloading { progress: 0.0, empty: false }, kneeling)?;
+        let m = weapon.and_then(|w| self.weapon_arms.get(w)).and_then(|&k| self.arm_sets.get(k))?.1.reload(crate::sim::movement::Reloading { progress: 0.0, empty: false, own_pace: false, shell: false }, kneeling)?;
         Some(m.frames.max(1) as f32 / 30.0)
     }
 
@@ -707,18 +795,35 @@ impl Characters {
             let (root, rots) = motion.sample(frame);
             ([0.0, root[1], 0.0], rots)
         } else if let Some((motion, frame)) = gesture {
-            let (root, rots) = motion.sample(frame);
+            let (root, mut rots) = motion.sample(frame);
+            let climbing = npc.gesture.is_some_and(|(m, _)| LEDGE_MOTIONS.contains(&m));
+            if falls.gesture_arms && npc.aiming && npc.reload.is_none() && !climbing && let Some((_, up)) = self.gun_up(npc, skeleton, now) {
+                crate::body::take_arms(skeleton, &mut rots, &up);
+            }
             ([0.0, root[1], 0.0], rots)
         } else if npc.walking && standing && npc.class == crate::equipment::MotionClass::Hostage {
-            self.hostage_walking_pose(npc, now, crate::motion::pose_rate(falls.motion_clock))?
+            self.hostage_walking_pose(npc, now, crate::motion::pose_rate(falls.motion_clock), falls.crouched_hostages)?
         } else if npc.walking && standing {
-            self.walking_pose(npc, skeleton, now, crate::motion::pose_rate(falls.motion_clock))?
+            let (root, mut rots) = self.walking_pose(npc, skeleton, now, crate::motion::pose_rate(falls.motion_clock))?;
+            if falls.walker_arms && npc.aiming && npc.has_terrorist_motions() {
+                let gun = npc.weapon.and_then(|w| self.weapons.get(w)).map(|(_, w)| w.hold.as_str());
+                let name = npc.legs.zip(gun).and_then(|(legs, hold)| walker_aim_arms(legs, npc.gait, hold));
+                if let Some(m) = name.and_then(|n| self.motions.get(n)) {
+                    let slow = npc.carried.map_or(1.0, |load| crate::sim::movement::slowdown(Some(load), npc.health.wounds));
+                    crate::body::play_arms(skeleton, &mut rots, m, (now / super::terrorist::MOTION_FRAME_TIME * super::ANIM_PACE * slow * npc.pace.share()) % m.frames.max(1) as f32);
+                }
+            }
+            (root, rots)
         } else if npc.aiming && standing {
             self.aiming_pose(npc, skeleton, now, idle_frame)?
         } else {
             self.waiting_pose(npc, now, falls, idle_frame)?
         };
         let mut rots = rots;
+        // A shell into a shotgun goes on the arms, whatever the rest does
+        if let Some((t, motion)) = npc.reload.filter(|_| npc.reload_shell && !npc.health.is_dead()).zip(self.arms_of(npc).reload_shell.as_ref()) {
+            crate::body::play_shell(skeleton, &mut rots, motion, t);
+        }
         if let Some((motion, frame)) = arms.and_then(|(name, frame)| Some((self.motions.get(name)?, frame))) {
             crate::body::play_arms(skeleton, &mut rots, motion, frame);
         }
@@ -744,25 +849,30 @@ impl Characters {
             .collect()
     }
 
+    /// The gun up as a player's is when they fire, still between shots
+    fn gun_up(&self, npc: &Npc, skeleton: &Skeleton, now: f32) -> Option<(V3, Vec<[f32; 4]>)> {
+        let firing = now - npc.last_shot < 0.15;
+        let doing = crate::body::Doing {
+            movement: crate::sim::movement::Movement::Fire,
+            frame: 0.0, crouched: super::terrorist::kneels(npc.stance), limp: false, reloading: None, firing: true, flinch: None, peek: None,
+            hip_turn: 0.0, changing: None, shuffle: None, clock: if firing { now } else { 0.0 }, launcher: false, throw: None,
+        };
+        let pose = crate::body::pose(self.arms_of(npc), skeleton, &doing)?;
+        Some(([0.0, pose.root[1], 0.0], pose.rotations))
+    }
+
     /// Aiming, the gun up as a player's is when they fire, still between shots; first raising
     /// it (see `terrorist::raise`), standing up with it or easing into aiming from waiting
     fn aiming_pose(&self, npc: &Npc, skeleton: &Skeleton, now: f32, idle_frame: f32) -> Option<(V3, Vec<[f32; 4]>)> {
-        let firing = now - npc.last_shot < 0.15;
         let kneeling = super::terrorist::kneels(npc.stance);
         let arms = self.arms_of(npc);
         // Reloading, its weapon's reload plays through, whole
-        let reload = npc.reload.and_then(|t| Some((t, arms.reload(crate::sim::movement::Reloading { progress: t, empty: false }, kneeling)?)));
+        let reload = npc.reload.filter(|_| !npc.reload_shell).and_then(|t| Some((t, arms.reload(crate::sim::movement::Reloading { progress: t, empty: false, own_pace: false, shell: false }, kneeling)?)));
         if let Some((t, m)) = reload {
             let (root, rots) = m.sample(t.clamp(0.0, 1.0) * (m.frames.max(1) - 1) as f32);
             return Some(([0.0, root[1], 0.0], rots));
         }
-        let doing = crate::body::Doing {
-            movement: crate::sim::movement::Movement::Fire,
-            frame: 0.0, crouched: kneeling, limp: false, reloading: None, firing: true, flinch: None, peek: None,
-            hip_turn: 0.0, changing: None, shuffle: None, clock: if firing { now } else { 0.0 }, launcher: false,
-        };
-        let pose = crate::body::pose(arms, skeleton, &doing)?;
-        let up = ([0.0, pose.root[1], 0.0], pose.rotations);
+        let up = self.gun_up(npc, skeleton, now)?;
         let (motion, seconds) = super::terrorist::raise(npc.stance, |m| self.frames(m));
         let t = now - npc.aim_since;
         if t >= seconds {
@@ -803,7 +913,7 @@ impl Characters {
         let doing = crate::body::Doing {
             movement,
             frame: (now * fps * super::ANIM_PACE * pace) % frames, crouched: false, limp: false, reloading: None, firing: npc.aiming, flinch: None, peek: None,
-            hip_turn: 0.0, changing: None, shuffle: None, clock: 0.0, launcher: false,
+            hip_turn: 0.0, changing: None, shuffle: None, clock: 0.0, launcher: false, throw: None,
         };
         let pose = crate::body::pose(arms, skeleton, &doing)?;
         let (mut root, mut rotations) = (pose.root[1], pose.rotations);
@@ -818,6 +928,12 @@ impl Characters {
             }
             root = legs_root[1];
         }
+        // A wounded man firing on the move holds the gun by his gait's own firing motion, which loops at its own length
+        let gun = npc.weapon.and_then(|w| self.weapons.get(w)).map(|(_, w)| w.hold.as_str());
+        if let Some(m) = npc.legs.filter(|_| npc.aiming).zip(gun).and_then(|(legs, hold)| wounded_aim_arms(legs, npc.gait, hold)).and_then(|n| self.motions.get(n)) {
+            let slow = npc.carried.map_or(1.0, |load| crate::sim::movement::slowdown(Some(load), npc.health.wounds));
+            crate::body::play_arms(skeleton, &mut rotations, m, (now / super::terrorist::MOTION_FRAME_TIME * super::ANIM_PACE * slow * npc.pace.share()) % m.frames.max(1) as f32);
+        }
         Some(([0.0, root, 0.0], rotations))
     }
 
@@ -825,11 +941,20 @@ impl Characters {
     /// is hit) over the whole body, and no gun's carry over it, for it holds none.
     /// The motion loops at the pace players' play at, creeping at half of it, and slows with
     /// the wounds as every body's playback does.
-    fn hostage_walking_pose(&self, npc: &Npc, now: f32, fps: f32) -> Option<(V3, Vec<[f32; 4]>)> {
-        let motion = self.motions.get(super::hostage::legs(npc.gait, npc.health.leg_wounds))?;
+    fn hostage_walking_pose(&self, npc: &Npc, now: f32, fps: f32, crouches: bool) -> Option<(V3, Vec<[f32; 4]>)> {
+        let motion = self.motions.get(super::hostage::legs(npc.gait, npc.health.leg_wounds, crouches && npc.stance == Some(crate::mission::Stance::Squat)))?;
         let pace = if npc.gait == Gait::Creep { 0.5 } else { 1.0 };
         let slow = crate::sim::movement::slowdown(npc.carried, npc.health.wounds);
-        let (root, mut rots) = motion.sample((now * fps * super::ANIM_PACE * pace * slow * npc.pace.share()) % motion.frames.max(1) as f32);
+        let mut frame = now * fps * super::ANIM_PACE * pace * slow * npc.pace.share();
+        // A motion named for his legs (`Npc::legs`) plays at its own pace, as a terrorist's does
+        let motion = match npc.legs.and_then(|n| self.motions.get(n)) {
+            Some(own) => {
+                frame = now / super::terrorist::MOTION_FRAME_TIME * super::ANIM_PACE * slow * npc.pace.share();
+                own
+            }
+            None => motion,
+        };
+        let (root, mut rots) = motion.sample(frame % motion.frames.max(1) as f32);
         let raised = npc.stance.filter(|_| npc.hands_up).and_then(super::idle::hands_up_arms).and_then(|m| self.motions.get(m));
         if let (Some(arms), Some(rig)) = (raised, self.body(npc).1) {
             self.hold_arms(&rig.skeleton, &mut rots, arms, now);
@@ -1281,7 +1406,11 @@ pub fn place_terrorists_in(teams: &[crate::mission::Team], seed: u64, setting: &
                 voice: crate::voice::TerroristVoice::of(actor.as_ref().is_some_and(|a| a.alternate_voice), setting.russian),
                 russian: setting.russian,
                 electronics: actor.as_ref().map_or(crate::actor::DEFAULT_SKILL, |a| a.electronics),
+                demolitions: actor.as_ref().map_or(crate::actor::DEFAULT_SKILL, |a| a.demolitions),
+                demolitions_kit: kit.demolitions_kit,
+                electronics_kit: kit.electronics_kit,
                 class: kit.motion,
+                alertness: member.alertness,
                 escortable: actor.as_ref().is_none_or(|a| a.escortable),
                 terrorist_threat: actor.as_ref().is_some_and(|a| a.terrorist_threat),
                 female: actor.as_ref().is_some_and(|a| a.sex == crate::actor::Sex::Female),
@@ -3235,6 +3364,24 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_goes_on_a_characters_arms_alone_standing_and_walking() {
+        let Some(chars) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+        let Some(skel) = chars.rig.as_ref().map(|r| &r.skeleton) else { return };
+        for (walking, crouched) in [(false, false), (false, true), (true, false)] {
+            let stance = Some(if crouched { crate::mission::Stance::Squat } else { crate::mission::Stance::Stand });
+            let npc = |reload: Option<f32>| Npc { reload, reload_shell: true, aiming: true, walking, stance, ..Npc::default() };
+            let (plain, loading) = (chars.bones(&npc(None), 10.0, 1.0, 0.0).unwrap(), chars.bones(&npc(Some(0.5)), 10.0, 1.0, 0.0).unwrap());
+            let at = |name: &str| skel.bones.iter().position(|b| b.name == name).unwrap();
+            for name in ["Hips", "Chest", "Head", "LeftFoot", "RightFoot"] {
+                assert_eq!(format!("{:?}", plain[at(name)]), format!("{:?}", loading[at(name)]), "walking {walking} crouched {crouched}: {name}");
+            }
+            for name in ["LeftHand", "RightHand"] {
+                assert_ne!(format!("{:?}", plain[at(name)]), format!("{:?}", loading[at(name)]), "walking {walking} crouched {crouched}: {name}");
+            }
+        }
+    }
+
+    #[test]
     fn a_dead_terrorist_drops_its_weapon_flat_on_the_floor_by_its_hand() {
         let Some(chars) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
         let Some(hand) = chars.rig.as_ref().and_then(|r| r.skeleton.bones.iter().position(|b| b.name == "RightHand")) else { return };
@@ -3256,7 +3403,7 @@ mod tests {
     #[test]
     fn a_fall_lasts_its_frames_at_a_frame_to_each_003_seconds_and_half_that_at_double_speed() {
         let terrorist = Npc { terrorist: true, ..Npc::default() };
-        let rule = FallClock { speed: 1.0, fps: FALL_FPS, motion_clock: false };
+        let rule = FallClock { speed: 1.0, fps: FALL_FPS, motion_clock: false, crouched_hostages: false, walker_arms: false, gesture_arms: false };
         let frames = 60.0;
         // Frames x 0.03 s at 1x, half of it at 2x
         assert!((fall_after(&terrorist, frames, rule) - frames * 0.03).abs() < 1e-4);
@@ -3339,9 +3486,9 @@ mod tests {
             let chars = sim.characters.as_ref().unwrap();
             let mut pools = crate::blood::Pools::default();
             let pool_at = start + (n - crate::blood::FRAMES_BEFORE_END) / 60.0;
-            pools.update(&sim.npcs, pool_at - 0.001, true, sim.death_fall_speed, &|m| chars.frames_of(m), &|_, _, _| None);
+            pools.update(&sim.npcs, pool_at - 0.001, true, sim.death_fall_speed, &|m| chars.frames_of(m), &|_, _, _| None, &|at, _| vec![vec![at]]);
             assert!(pools.pools.is_empty(), "a pool before the fall is nearly over");
-            pools.update(&sim.npcs, pool_at, true, sim.death_fall_speed, &|m| chars.frames_of(m), &|_, _, _| None);
+            pools.update(&sim.npcs, pool_at, true, sim.death_fall_speed, &|m| chars.frames_of(m), &|_, _, _| None, &|at, _| vec![vec![at]]);
             assert_eq!(pools.pools.len(), 1);
             assert!((pools.pools[0].born - pool_at).abs() < 1e-4, "born at {}, not {pool_at}", pools.pools[0].born);
         }
@@ -3728,7 +3875,7 @@ pub(crate) mod limb_tests {
             name: name.to_string(),
             floor_tris: square(0.0, 0.0, 100.0, 100.0, y).to_vec(),
             walls: Vec::new(),
-            areas: vec![Area { name: "a".to_string(), bounds: [0.0; 6], levels: Vec::new(), nodes: Vec::new(), links: Vec::new(), chains: Vec::new(), floor_tris: vec![0, 1], cover: Vec::new(), grid: Grid { min: [0.0; 2], max: [100.0; 2], cells: [0, 0], cover: Vec::new(), walls: Vec::new() } }],
+            areas: vec![Area { name: "a".to_string(), bounds: [0.0; 6], levels: Vec::new(), nodes: Vec::new(), links: Vec::new(), chains: Vec::new(), floor_tris: vec![0, 1], cover: Vec::new(), grid: Grid { min: [0.0; 2], max: [100.0; 2], cells: [0, 0], cover: Vec::new(), walls: Vec::new(), floors: Vec::new() } }],
             floors: Vec::new(),
             bounds: [0.0, -10.0, 0.0, 100.0, top, 100.0],
         };
@@ -3787,7 +3934,7 @@ pub(crate) mod limb_tests {
         let now = 1.7;
         for (gait, motion) in [(Gait::Walk, "rmu_wk2"), (Gait::Run, "rmu_wk3"), (Gait::Creep, "rmu_wk1")] {
             let npc = Npc { walking: true, gait, ..hostage(Stance::Stand) };
-            let (_, rots) = chars.hostage_walking_pose(&npc, now, 30.0).unwrap();
+            let (_, rots) = chars.hostage_walking_pose(&npc, now, 30.0, false).unwrap();
             let pace = if gait == Gait::Creep { 0.5 } else { 1.0 };
             let m = chars.motions.get(motion).unwrap();
             let (_, own) = m.sample((now * 30.0 * pace) % m.frames as f32);
@@ -3798,6 +3945,138 @@ pub(crate) mod limb_tests {
             let (_, theirs) = chars.walking_pose(&team, skel, now, 30.0).unwrap();
             assert_ne!(theirs[arm], own[arm], "{motion}");
             assert!(chars.bones(&npc, now, 1.0, 0.0).is_some());
+        }
+    }
+
+    #[test]
+    fn a_wounded_walker_fires_with_the_arms_of_his_gait_and_hold() {
+        use super::wounded_aim_arms;
+        for (legs, gait, hold, want) in [
+            ("rmu_wwk2", Gait::Walk, "pistol", Some("rmu_wwk1_p9")),
+            ("rmu_wwk2", Gait::Walk, "subgun", Some("rmu_wwk1_s9")),
+            ("rmu_wwk2", Gait::Walk, "long arm", Some("rmu_wwk1_l9")),
+            ("rmu_wwk2", Gait::Walk, "compact", None),
+            ("rmu_wwk2", Gait::Walk, "sniper", None),
+            ("rmu_wwk1", Gait::Creep, "long arm", Some("rmu_wk1_l9")),
+            ("rmu_wrn", Gait::Run, "subgun", Some("rmu_wk3_s9")),
+            ("rmu_wbk2", Gait::Walk, "pistol", Some("rmu_wbk1_p9")),
+            ("rmu_wbk2", Gait::Run, "pistol", Some("rmu_wbk2_p9")),
+            ("rmu_wbk1", Gait::Creep, "pistol", None),
+            ("rmu_wk2", Gait::Walk, "subgun", None),
+        ] {
+            assert_eq!(wounded_aim_arms(legs, gait, hold), want, "{legs} {gait:?} {hold}");
+        }
+    }
+
+    #[test]
+    fn a_walker_fires_with_the_arms_of_his_gait_and_way_whatever_his_legs_are_called() {
+        use super::walker_aim_arms;
+        for (legs, gait, hold, want) in [
+            ("rmu_wk2", Gait::Walk, "long arm", Some("rmu_wk2_l9")),
+            ("rmu_wk0", Gait::Walk, "pistol", Some("rmu_wk2_p9")),
+            ("hmu_wk2", Gait::Walk, "subgun", Some("rmu_wk2_s9")),
+            ("rmu_wk3", Gait::Run, "subgun", Some("rmu_wk3_s9")),
+            ("hmu_rn", Gait::Run, "long arm", Some("rmu_wk3_l9")),
+            ("rmu_wk1", Gait::Creep, "pistol", Some("rmu_wk1_p9")),
+            ("rmu_bk1", Gait::Walk, "pistol", Some("rmu_wbk1_p9")),
+            ("hmu_bk2", Gait::Run, "pistol", Some("rmu_wbk2_p9")),
+            ("rmu_wbk1", Gait::Creep, "pistol", None),
+            ("rmu_bk1", Gait::Creep, "pistol", None),
+            ("tms_l1", Gait::Walk, "pistol", None),
+            ("tmu_wlf1", Gait::Walk, "pistol", None),
+            ("rmu_wwk2", Gait::Walk, "long arm", Some("rmu_wwk1_l9")),
+            ("rmu_wrn", Gait::Run, "long arm", Some("rmu_wk3_l9")),
+            ("rmu_wk2", Gait::Walk, "compact", None),
+        ] {
+            assert_eq!(walker_aim_arms(legs, gait, hold), want, "{legs} {gait:?} {hold}");
+        }
+    }
+
+    // A bullet is tested against this pose too
+    #[test]
+    fn a_healthy_terrorist_walking_and_firing_is_posed_with_those_arms_and_a_hostage_never() {
+        let Some(mut chars) = loaded() else { return };
+        let gun = chars.add_weapon("tw_ak47.wpn").expect("tw_ak47.wpn");
+        let Some(rig) = chars.rig.as_ref() else { return };
+        let now = 1.3;
+        let arm = rig.skeleton.bones.iter().position(|b| b.name == "LeftUpArm").unwrap();
+        let man = Npc { walking: true, aiming: true, legs: Some("rmu_wk2"), weapon: Some(gun), terrorist: true, class: crate::equipment::MotionClass::Terrorist, ..Npc::default() };
+        let tied = Npc { terrorist: false, class: crate::equipment::MotionClass::Hostage, ..man.clone() };
+        let clock = |walker_arms| FallClock { speed: 1.0, fps: FALL_FPS, motion_clock: false, crouched_hostages: false, walker_arms, gesture_arms: false };
+        let at = |npc: &Npc, rule| chars.bones(npc, now, clock(rule), 0.0).unwrap()[arm].pos;
+        assert_ne!(at(&man, true), at(&man, false));
+        assert_eq!(at(&tied, true), at(&tied, false));
+    }
+
+    // A man who shot while he talked or looked round stood with his gun down: the gesture had his whole body
+    #[test]
+    fn a_man_who_aims_keeps_his_gun_up_through_a_gesture_but_not_climbing_or_reloading() {
+        let Some(mut chars) = loaded() else { return };
+        let gun = chars.add_weapon("tw_ak47.wpn").expect("tw_ak47.wpn");
+        let Some(rig) = chars.rig.as_ref() else { return };
+        let place = |bone: &str| rig.skeleton.bones.iter().position(|b| b.name == bone).unwrap();
+        let (arm, leg) = (place("LeftUpArm"), place("LeftUpLeg"));
+        let now = 1.3;
+        let look = crate::sim::original_ai::look_around_motion(Default::default(), false, 0.5);
+        assert!(chars.motions.contains_key(look), "{look}");
+        let man = Npc { aiming: true, aim_since: -9.0, last_shot: now - 0.5, gesture: Some((look, 1.0)), weapon: Some(gun), terrorist: true, class: crate::equipment::MotionClass::Terrorist, ..Npc::default() };
+        let rots = |npc: &Npc, gesture_arms| {
+            let clock = FallClock { speed: 1.0, fps: FALL_FPS, motion_clock: false, crouched_hostages: false, walker_arms: false, gesture_arms };
+            let b = chars.bones(npc, now, clock, 0.0).unwrap();
+            [b[arm].rot, b[leg].rot]
+        };
+        let aims = Npc { gesture: None, ..man.clone() };
+        let skel = &rig.skeleton;
+        let held = chars.gun_up(&man, skel, now).unwrap().1;
+        let mut want = chars.motions[look].sample((now - 1.0) * 30.0).1;
+        crate::body::take_arms(skel, &mut want, &held);
+        assert_eq!(want[skel.bones[arm].anim_index], held[skel.bones[arm].anim_index]);
+        assert_ne!(rots(&man, true)[0], rots(&man, false)[0], "the arms hold the gun up");
+        assert_eq!(rots(&man, true)[1], rots(&man, false)[1], "the legs go on with the gesture");
+        assert_ne!(rots(&man, true)[1], rots(&aims, true)[1]);
+        for other in [Npc { aiming: false, ..man.clone() }, Npc { reload: Some(0.5), ..man.clone() }, Npc { gesture: Some((LEDGE_MOTIONS[0], 1.0)), ..man.clone() }] {
+            assert_eq!(rots(&other, true), rots(&other, false));
+        }
+    }
+
+    // A client is told no man's wounds: the legs he is sent limping on give the arms the server's bullets meet
+    #[test]
+    fn a_limping_walkers_arms_come_from_his_legs_as_a_client_has_them() {
+        let Some(mut chars) = loaded() else { return };
+        let gun = chars.add_weapon("tw_ak47.wpn").expect("tw_ak47.wpn");
+        let Some(rig) = chars.rig.as_ref() else { return };
+        let arm = rig.skeleton.bones.iter().position(|b| b.name == "LeftUpArm").unwrap();
+        let server = Npc { walking: true, aiming: true, legs: Some("rmu_wwk2"), weapon: Some(gun), terrorist: true, class: crate::equipment::MotionClass::Terrorist, ..Npc::default() };
+        let mut server = server;
+        server.health.leg_wounds = 1;
+        let mut client = server.clone();
+        client.health.leg_wounds = 0;
+        let clock = FallClock { speed: 1.0, fps: FALL_FPS, motion_clock: false, crouched_hostages: false, walker_arms: true, gesture_arms: false };
+        let at = |npc: &Npc| chars.bones(npc, 1.3, clock, 0.0).unwrap()[arm].pos;
+        assert_eq!(at(&client), at(&server));
+    }
+
+    #[test]
+    fn a_wounded_walker_who_aims_is_drawn_with_those_arms_over_his_limp() {
+        let Some(mut chars) = loaded() else { return };
+        let gun = chars.add_weapon("tw_ak47.wpn").expect("tw_ak47.wpn");
+        let Some(rig) = chars.rig.as_ref() else { return };
+        let skel = &rig.skeleton;
+        let now = 1.3;
+        let arm = skel.bones.iter().find(|b| b.name == "LeftUpArm").unwrap().anim_index;
+        let calm = Npc { walking: true, legs: Some("rmu_wwk2"), weapon: Some(gun), class: crate::equipment::MotionClass::Terrorist, ..Npc::default() };
+        let aiming = Npc { aiming: true, ..calm.clone() };
+        let m = chars.motions.get("rmu_wwk1_l9").expect("the arms are not loaded");
+        let (_, held) = m.sample((now / crate::sim::terrorist::MOTION_FRAME_TIME) % m.frames as f32);
+        assert_eq!(chars.walking_pose(&aiming, skel, now, 30.0).unwrap().1[arm], held[arm]);
+        assert_ne!(chars.walking_pose(&calm, skel, now, 30.0).unwrap().1[arm], held[arm]);
+    }
+
+    #[test]
+    fn every_leg_motion_is_loaded_to_draw() {
+        let Some(chars) = loaded() else { return };
+        for name in crate::sim::terrorist::LEG_MOTIONS {
+            assert!(chars.motions.contains_key(name), "{name}");
         }
     }
 
@@ -3824,7 +4103,7 @@ pub(crate) mod limb_tests {
     #[test]
     fn walking_and_reacting_bodies_are_posed_at_the_originals_clock() {
         let Some(chars) = loaded() else { return };
-        let clock = |motion_clock| FallClock { speed: 1.0, fps: FALL_FPS, motion_clock };
+        let clock = |motion_clock| FallClock { speed: 1.0, fps: FALL_FPS, motion_clock, crouched_hostages: false, walker_arms: false, gesture_arms: false };
         let walking = Npc { walking: true, class: crate::equipment::MotionClass::Terrorist, ..Npc::default() };
         let hostage = Npc { walking: true, ..hostage(Stance::Stand) };
         let mut reacting = walking.clone();
@@ -3839,13 +4118,24 @@ pub(crate) mod limb_tests {
     }
 
     #[test]
+    fn a_crouched_hostage_walks_crouched_only_under_its_rule() {
+        let Some(chars) = loaded() else { return };
+        let npc = Npc { walking: true, gait: Gait::Walk, ..hostage(Stance::Squat) };
+        let now = 1.7;
+        for (rule, motion) in [(false, "rmu_wk2"), (true, "rmc_fd")] {
+            let m = chars.motions.get(motion).unwrap();
+            assert_eq!(chars.hostage_walking_pose(&npc, now, 30.0, rule).unwrap().1, m.sample((now * 30.0) % m.frames as f32).1, "rule {rule}");
+        }
+    }
+
+    #[test]
     fn a_wounded_hostage_walks_the_wounded_set_and_slower() {
         let Some(chars) = loaded() else { return };
         let now = 2.3;
         for (gait, motion) in [(Gait::Walk, "rmu_wwk2"), (Gait::Run, "rmu_wrn"), (Gait::Creep, "rmu_wwk1")] {
             let mut npc = Npc { walking: true, gait, ..hostage(Stance::Stand) };
             npc.health.leg_wounds = 1;
-            let (_, rots) = chars.hostage_walking_pose(&npc, now, 30.0).unwrap();
+            let (_, rots) = chars.hostage_walking_pose(&npc, now, 30.0, false).unwrap();
             let m = chars.motions.get(motion).unwrap();
             let pace = if gait == Gait::Creep { 0.5 } else { 1.0 };
             assert_eq!(rots, m.sample((now * 30.0 * pace) % m.frames as f32).1, "{motion}");
@@ -3853,7 +4143,7 @@ pub(crate) mod limb_tests {
             npc.health.wounds = 2;
             let slow = crate::sim::movement::slowdown(None, 2);
             assert!(slow < 1.0);
-            assert_eq!(chars.hostage_walking_pose(&npc, now, 30.0).unwrap().1, m.sample((now * 30.0 * pace * slow) % m.frames as f32).1, "{motion} slowed");
+            assert_eq!(chars.hostage_walking_pose(&npc, now, 30.0, false).unwrap().1, m.sample((now * 30.0 * pace * slow) % m.frames as f32).1, "{motion} slowed");
         }
     }
 

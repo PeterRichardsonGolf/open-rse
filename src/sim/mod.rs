@@ -9,6 +9,7 @@
 
 pub mod doornote;
 pub mod aim;
+mod places;
 pub mod airfall;
 pub mod area_path;
 pub mod arms;
@@ -35,6 +36,8 @@ pub mod movement;
 pub mod original_ai;
 pub mod pace;
 pub mod peek;
+pub mod reload;
+pub mod throwing;
 pub mod people;
 mod frag;
 
@@ -44,19 +47,30 @@ pub fn frag_reach_meters() -> f32 {
 }
 
 mod passing;
+mod through;
 mod plates;
 pub use plates::Plate;
 mod emitters;
 pub use emitters::Emitter;
+mod blast_senses;
+mod door_lights;
 mod bullet_stun;
 pub mod clearance;
 pub mod door_break;
 mod door_use;
+mod door_wait;
 pub mod door_hand;
 pub(crate) mod device_break;
 pub(crate) mod shows;
 pub mod small_sounds;
 mod map_objects;
+mod objective_objects;
+#[cfg(test)]
+#[path = "tests/objective_objects.rs"]
+mod objective_objects_tests;
+#[cfg(test)]
+#[path = "tests/object_links.rs"]
+mod object_links_tests;
 #[cfg(test)]
 mod round_rooms_tests;
 #[cfg(test)]
@@ -77,6 +91,9 @@ mod device_break_tests;
 #[cfg(test)]
 #[path = "tests/double_doors.rs"]
 mod double_doors_tests;
+#[cfg(test)]
+#[path = "tests/operating_door.rs"]
+mod operating_door_tests;
 #[cfg(test)]
 #[path = "tests/fluid_doors.rs"]
 mod fluid_doors_tests;
@@ -101,6 +118,12 @@ mod mission_verdicts_tests;
 #[path = "tests/blast_rules.rs"]
 mod blast_rules_tests;
 #[cfg(test)]
+#[path = "tests/blast_senses.rs"]
+mod blast_senses_tests;
+#[cfg(test)]
+#[path = "tests/door_lights.rs"]
+mod door_lights_tests;
+#[cfg(test)]
 #[path = "tests/real_frags.rs"]
 mod real_frags_tests;
 #[cfg(test)]
@@ -119,6 +142,24 @@ mod old_tape_tests;
 #[cfg(test)]
 #[path = "tests/fire_select.rs"]
 mod fire_select_tests;
+#[cfg(test)]
+#[path = "tests/reload_rules.rs"]
+mod reload_rules_tests;
+#[cfg(test)]
+#[path = "tests/throw_motion.rs"]
+mod throw_motion_tests;
+#[cfg(test)]
+#[path = "tests/pace_rules.rs"]
+mod pace_rules_tests;
+#[cfg(test)]
+#[path = "tests/through_people.rs"]
+mod through_people_tests;
+#[cfg(test)]
+#[path = "tests/five_keys.rs"]
+mod five_keys_tests;
+#[cfg(test)]
+#[path = "tests/hands_busy.rs"]
+mod hands_busy_tests;
 #[cfg(test)]
 #[path = "tests/tap_growth.rs"]
 mod tap_growth_tests;
@@ -236,19 +277,20 @@ const BULLET_RANGE: f32 = 20000.0;
 /// How long a reload takes
 pub const RELOAD_SECONDS: f32 = 2.2;
 
+/// How far up or down a man looks with the original handling, in degrees
+pub const LOOK_LIMIT: f32 = 60.12;
+/// And with the modern handling, as does a view that is no man's
+pub const FREE_LOOK_LIMIT: f32 = 89.0;
+
 /// A player's health at the start
 pub const PLAYER_HP: f32 = 100.0;
 
-/// A player's Stamina, out of 100, which says how many wounds put them down (as an operative,
-/// see `gfcm::wound_limit`). Ours, kept from before: the original takes the operative's own
-/// from their actor file, mostly 75 to 95, which is not read for players yet.
+/// The Stamina, out of 100, of a player whose man has no actor file, and of every player in a recording made
+/// before `Rules::own_stats`: how many wounds put them down (see `gfcm::wound_limit`).
 pub const PLAYER_STAMINA: i32 = 85;
 
-/// The share of a player's health a wound takes: all of it in as many wounds as put an
-/// operative of `PLAYER_STAMINA` down
-fn player_wound() -> f32 {
-    PLAYER_HP / crate::gfcm::wound_limit(PLAYER_STAMINA, true) as f32
-}
+/// What is left of a man's health after as many shares of it as put him down, by the rounding of their sum
+const NOTHING_LEFT: f32 = 8.0 * PLAYER_HP * f32::EPSILON;
 
 /// The rounds a player starts with in reserve when no kit says otherwise
 pub const PLAYER_RESERVE: u32 = 900;
@@ -304,7 +346,11 @@ fn leaned_clearance(world: &CollisionWorld, body: &Player, side: V3, by: f32) ->
 
 /// How far a peek moves the eye of a player facing `yaw` (an `Input`'s), in map space
 fn lean(peek: Option<peek::Peek>, yaw: u16) -> V3 {
-    let Some([side, up]) = peek.map(|k| k.eye()) else { return [0.0; 3] };
+    sideways(peek.map_or([0.0; 2], |k| k.eye()), yaw)
+}
+
+/// `side` to the right and `up`, of a man facing `yaw`, in map space
+fn sideways([side, up]: [f32; 2], yaw: u16) -> V3 {
     let r = right(Input { yaw, ..Input::default() }.look().0);
     [r[0] * side, up, -r[2] * side]
 }
@@ -346,6 +392,8 @@ struct Seen {
     time: f32,
     /// The gun in their hands is a grenade launcher
     launcher: bool,
+    /// The throw's motion, where it has its own (`Sim::throw_shown`)
+    throw: Option<&'static str>,
     /// The fidget or rest an operative's idle poses them with
     fidget: Option<idle_life::Shown>,
 }
@@ -447,6 +495,10 @@ pub fn door_target_within_ex(eye: V3, look: V3, doors: &[Door], states: &[DoorSt
 /// The most players in a game
 pub const MAX_PLAYERS: usize = 16;
 
+/// The most men in a game whose players bring men of the AI along: every team of a plan at the largest `team_size`
+/// par+: splitscreen
+pub const MOST_MEN: usize = crate::shell::roster_page::TEAMS * crate::plan::MOST_TEAM_SIZE;
+
 /// How long our old climb takes, from the press to standing on the ledge (`Sim::climb`, which
 /// only recordings before version 52 play)
 pub const CLIMB_SECONDS: f32 = 0.6;
@@ -476,12 +528,24 @@ impl Climb {
 /// A grenade throw under way
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Throw {
+    /// When it was let go, as its length of now has it (`Throw::retime`)
     pub start: f32,
     /// How long the throw was held for before letting go (0..1)
     pub charge: f32,
     /// Whether the grenade has left the hand
     pub thrown: bool,
+    /// Its motion (`throwing::motion_of`), 0 for a throw without one
+    pub motion: u8,
+    /// How long it lasts, at the stretch of now
+    pub length: f32,
 }
+
+/// `Input::select`: the primary gun, the secondary, the first and the second item, and the next filled place
+pub const SELECT_PRIMARY: u8 = 1;
+pub const SELECT_SECONDARY: u8 = 2;
+pub const SELECT_ITEM_1: u8 = 3;
+pub const SELECT_ITEM_2: u8 = 4;
+pub const SELECT_NEXT: u8 = 5;
 
 /// What a player is doing during one tick
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -529,6 +593,8 @@ pub struct Input {
     /// seats reads them (`Sim::tick_seats`); alone, the frame works the items itself
     pub item: bool,
     pub detonate: bool,
+    /// The last of the five keys for weapons and items pressed since the last tick, as a `SELECT_*`; 0 for none
+    pub select: u8,
     /// Pressed since the last tick: switch between only the player's room and its neighbors
     /// being solid, and all of the level (the viewer's V key)
     pub toggle_culling: bool,
@@ -622,23 +688,25 @@ fn shot_start(eye: V3, dir: V3) -> V3 {
 }
 
 impl Sim {
-    /// The sound a shot makes where it left, from the gun its shooter fires. Played alone, the
-    /// same for every shooter: a single shot plays the gun's own, a burst of three its burst sound
-    /// with its first, and full auto none, for the firing loop plays those (`foley::Foley`), as it
-    /// does for a gun with no file. Online only the player in slot `me` goes by that: this game
-    /// does not know the others' guns, so each of their shots plays its gun's own sound (`shot_sound`
-    /// with no gun).
+    /// The sound a shot makes where it left, from the gun its shooter fires: a single shot plays the gun's own, a burst
+    /// its burst sound with its first round and nothing more, and full auto none, for the firing loop plays those
+    /// (`foley::Foley`), as it does for a gun with no file. Online a game may not know another player's gun: his shots
+    /// then play the one sound (`shot_sound` with no gun), and it plays a gun it does know as a single shot or a burst.
     pub fn heard_shot(&self, event: &Event, me: usize, alone: bool) -> Option<(String, V3)> {
-        let Event::Shot { player, start, .. } = *event else { return None };
+        let Event::Shot { player, start, burst, .. } = *event else { return None };
+        // A burst sounds once
+        if burst == 2 {
+            return None;
+        }
         let p = self.players.get(player)?;
         if !alone && player != me {
-            let name = p.arms.weapon().map_or_else(|| Some(PLAYER_SHOT.to_string()), |w| w.sound.clone());
+            let name = p.arms.weapon().map_or_else(|| Some(PLAYER_SHOT.to_string()), |w| if burst == 1 { w.burst_sound.clone() } else { w.sound.clone() });
             return name.map(|n| (n, start));
         }
         let w = p.arms.weapon()?;
         let name = match p.arms.mode() {
-            Some(Mode::Auto) => None,
-            Some(Mode::Burst) => (p.arms.burst + 1 == arms::BURST).then(|| w.burst_sound.clone()).flatten(),
+            _ if burst == 1 => w.burst_sound.clone(),
+            Some(Mode::Auto | Mode::Burst) => None,
             _ => w.sound.clone(),
         };
         name.map(|n| (n, start))
@@ -648,6 +716,12 @@ impl Sim {
 /// An angle in degrees, in 65536ths of a turn (about 0.0055 degrees), wrapping around a full turn
 pub fn quantize(degrees: f32) -> u16 {
     ((degrees / 360.0).rem_euclid(1.0) * 65536.0).round() as u32 as u16
+}
+
+/// A look's pitch held to `limit` degrees up and down. The free limit is the camera's own, and leaves it.
+fn held_pitch(pitch: u16, limit: f32) -> u16 {
+    let degrees = bullet_stun::signed_degrees(pitch);
+    if limit < FREE_LOOK_LIMIT && degrees.abs() > limit { quantize(limit.copysign(degrees)) } else { pitch }
 }
 
 /// The angle in degrees, from 0 up to a full turn. Exact, since 360/65536 is a short binary fraction.
@@ -665,6 +739,9 @@ pub const ZOOM_OUT: u8 = 4;
 pub const ZOOM_FIRST: u8 = 16;
 /// `Input::zoom`: the hold to zoom let go: the scope drops (`Sim::release_zoom`)
 pub const ZOOM_RELEASE: u8 = 8;
+/// How long before the end of a landing's motion the gun starts to come out again: twice the blend's five frames
+const LANDING_DRAW_EARLY: f32 = 2.0 * 5.0 / crate::motion::MOTION_FPS;
+
 /// Every bit of `Input::zoom` a build knows
 pub const ZOOM_ALL: u8 = ZOOM_STEP | ZOOM_IN | ZOOM_OUT | ZOOM_FIRST | ZOOM_RELEASE;
 
@@ -681,15 +758,15 @@ impl Input {
         (dequantize(self.yaw), dequantize(self.pitch) - if self.pitch >= 0x8000 { 360.0 } else { 0.0 })
     }
 
-    /// What a client's input is to a host: the host grants the aim assist itself and works no scope for a client, so what a client
-    /// sends of either is dropped, before the input is applied or kept
-    pub fn from_client(self) -> Input {
-        Input { assist: 0, auto: 0, zoom: 0, ..self }
+    /// What a client's input is to a host: the host works no scope for a client, so what a client sends of it is dropped, before the
+    /// input is applied or kept. His aim assist counts where no player fights another (`pvp` off), up to the setting's highest
+    pub fn from_client(self, pvp: bool) -> Input {
+        Input { assist: if pvp { 0 } else { self.assist.min(assist::most()) }, auto: 0, zoom: 0, ..self }
     }
 
     /// The same input a tick later: what is held stays held, and the presses are over
     pub fn held(&self) -> Input {
-        Input { use_key: false, reload: false, gun: false, grenade: false, firemode: false, item: false, detonate: false, toggle_culling: false, zoom: 0, door: 0, ..*self }
+        Input { use_key: false, reload: false, gun: false, grenade: false, firemode: false, item: false, detonate: false, select: 0, toggle_culling: false, zoom: 0, door: 0, ..*self }
     }
 
     /// Hands off: nothing pressed or held, looking the same way, crouched or not as before
@@ -826,7 +903,7 @@ fn gone_through(t: Target, door: &Door, left: f32) -> Target {
     }
 }
 
-/// What a bullet that went through a door brings to where it flies on from
+/// What a bullet that went through a door, or anything else, brings to where it flies on from
 struct Pierced {
     /// Where it was fired from
     muzzle: V3,
@@ -834,7 +911,7 @@ struct Pierced {
     start: V3,
     /// How far it had flown when it went on
     flown: f32,
-    /// The energy the last door left it (`door::pierces`)
+    /// The energy the last thing it went through left it (`door::pierces`, `Gunfire::past_person`)
     energy: f32,
     /// The rooms it goes on from: the doorway's two, and those it flew through
     rooms: Vec<u32>,
@@ -847,6 +924,10 @@ struct Pierced {
     cars: Vec<(usize, Option<usize>)>,
     /// The devices it has struck, which do not stop it a second time
     devices: Vec<device_break::Found>,
+    /// The men it has gone through, who do not meet it again
+    men: Vec<Actor>,
+    /// The way it was fired
+    aim: V3,
 }
 
 /// A smoke grenade going on under its cloud
@@ -1040,7 +1121,8 @@ pub enum Event {
     /// An operative's gear or rustle as the sim rolled it (`Sim::rolls_gear`), to be heard
     Gear(crate::gear_noise::Cue),
     /// A player fired: where the shot left and where it ended, and whether it struck a character
-    Shot { player: usize, start: V3, end: V3, hit_character: bool },
+    /// `burst`: 0 not a burst's round, 1 the round a burst's sound comes with, 2 a further round of it
+    Shot { player: usize, start: V3, end: V3, hit_character: bool, burst: u8 },
     /// A character fired: where the shot left and where it ended
     CharacterShot { npc: usize, start: V3, end: V3 },
     /// A bullet struck character `npc` in hit zone `zone` (`combat::zone_of`), fired from `from`:
@@ -1062,7 +1144,8 @@ pub enum Event {
     Crack { pane: usize, at: V3, dir: V3, by: crate::glass::Strike },
     /// A grenade or charge went off. `on_surface` is false in mid-air, where there is nothing to
     /// scorch. `kind` is the effect its explosion class asks for, `scale` that effect's size (1
-    /// but for the fueled classes).
+    /// but for the fueled classes). `point` and `normal` are the nearest surface's, but a breaching
+    /// charge's own place and the way it blows.
     Blast { point: V3, normal: V3, surface: Surface, on_surface: bool, seed: u64, kind: BlastKind, scale: f32 },
     /// A smoke grenade went off and left a cloud (`Sim::smoke_cloud`)
     Smoke { point: V3, seed: u64 },
@@ -1460,6 +1543,8 @@ pub struct PlayerState {
     /// His fall from high, and the landing from it (`airfall`)
     pub plunge: airfall::Plunge,
     pub peek: Option<peek::Peek>,
+    /// What the peek keeps besides its motion (`Sim::peek_rules`)
+    pub peek_state: peek::State,
     /// A climb up onto a ledge under way (see `Sim::ledge_climb`)
     pub climbing: Option<Climb>,
     /// The ladder the player is on, if any (see `ladder.rs`)
@@ -1507,6 +1592,8 @@ pub struct PlayerState {
     pub people: people::Man,
     /// What he keeps for his team's pace (`Sim::team_pace`)
     pub pace: pace::TeamPace,
+    /// The places noted of him for the way up (`movement::Climb`)
+    pub climb: movement::Climb,
     /// Set by an elite squad that keeps its operatives unstunned (the `stun` elite part): no flash
     /// stuns this one
     pub flash_proof: bool,
@@ -1523,8 +1610,22 @@ pub struct PlayerState {
     pub female: bool,
     /// His actor's Stamina, which a fall's landing goes by (`airfall`); his wound limit does not
     pub stamina: i32,
+    /// His actor file's Assault and Sniper (`Sim::own_stats`); none for a man with no file
+    pub own_skill: Option<[f32; 2]>,
+    /// The rounds of a whole burst left together this tick (`Sim::trigger_rules`): they sound once
+    pub shot_burst: u8,
+    /// Under `Sim::trigger_rules`: a pull was taken and the trigger has not been let go, its round or burst has left,
+    /// the earliest time a release counts from (a burst's own time at the gun's rate), and when it was let go
+    pub firing: bool,
+    pub hold_fired: bool,
+    pub hold_end: f32,
+    pub released_at: f32,
     /// Whether `use_key` was held on the previous tick (for rising-edge vs held use)
     pub was_use: bool,
+    /// With `Sim::hands_busy`: the press of use he holds has had its turn (one refused while he was busy has not)
+    pub use_spent: bool,
+    /// The place asked for by one of the five keys (see `places`), kept until his hands are free
+    pub wanted: Option<u8>,
     /// Down in a game with seats: whether his use key was down at the last tick (`Sim::asks_back`)
     pub back_key: bool,
     /// Whether this tick's `use_key` drove a hold (locked door or mission object), so `gadget_tick` does not cancel it
@@ -1538,6 +1639,14 @@ pub struct PlayerState {
     pub ammo: u32,
     pub reserve: u32,
     pub reload_until: Option<f32>,
+    /// How long the reload under way lasts, whole, at the pace it goes now: what every picture of it goes by
+    pub reload_for: f32,
+    /// The magazines of the gun in the hand (`Sim::reload_rules`), and how many spare ones there are, none before
+    /// its first reload under the rule
+    pub mags: reload::Mags,
+    pub spare_mags: Option<u32>,
+    /// The reload or change of guns under way that lasts as its motions
+    pub hands: Option<reload::Running>,
     /// Whether the fire mode key was down on the last tick (`Sim::fire_select`): a press steps the mode once, then the key
     /// is let go before it steps again. Not part of the checksum.
     pub fire_key: bool,
@@ -1559,6 +1668,12 @@ pub struct PlayerState {
     pub leg_wounds: u8,
     /// His campaign's roster has him tired at the mission's start
     pub fatigued: bool,
+    /// Down, alive: the hit that put him there did not kill
+    pub incapacitated: bool,
+    /// He has been exposed in an infected room: the mission's results count him as dead
+    pub contaminated: bool,
+    /// His uniform is a sealed suit
+    pub biosuit: bool,
     /// The body armor their kit puts on them (light all over without one); it counts only under
     /// `Sim::armour_damage`
     pub armor: crate::gfcm::BodyArmor,
@@ -1628,6 +1743,11 @@ pub struct PlayerState {
 }
 
 impl PlayerState {
+    /// Out of any peek at once, with all it kept: he is put somewhere else, or takes to a ladder or a climb
+    pub fn drop_peek(&mut self) {
+        (self.peek, self.peek_state) = (None, Default::default());
+    }
+
     /// What the spread of `Sim::spread_by_gait` goes on from between ticks, for the server to tell its own player: the
     /// way he moved, and whether it last started afresh stunned or wounded
     pub(crate) fn spread_marks(&self) -> u8 {
@@ -1641,7 +1761,10 @@ impl PlayerState {
     /// The reload under way at `now`, if any. The magazine keeps its rounds until the reload
     /// is done, so it says throughout whether it was empty.
     pub fn reloading(&self, now: f32) -> Option<Reloading> {
-        self.reload_until.map(|t| Reloading { progress: 1.0 - (t - now) / RELOAD_SECONDS, empty: self.ammo == 0 })
+        // By its motion's own length a shotgun takes one shell at a time
+        let own_pace = self.reload_for != RELOAD_SECONDS;
+        let shell = own_pace && self.arms.weapon().is_some_and(|w| w.reload_class == "shotgun");
+        self.reload_until.map(|t| Reloading { progress: 1.0 - (t - now) / self.reload_for, empty: self.ammo == 0, own_pace, shell })
     }
 }
 
@@ -1990,6 +2113,62 @@ pub struct Sim {
     /// Terrorists walk at the pace of the motion they play (`terrorist::WalkPace`): Bored rmu_wk0, alerted rmu_wk2 or
     /// rmu_wk1 (`recording::Rules::terrorist_pace`, bit 2 of the rule flags). Off: every walk at `terrorist::WALK_SPEED`.
     pub terrorist_pace: bool,
+    /// With `terrorist_pace`, a terrorist's legs play the motion of his gait, his leg wounds, whether he is Bored and
+    /// whether he panics, and he walks at its pace (`recording::Rules::terrorist_legs`, bit 77 of the rule flags)
+    pub terrorist_legs: bool,
+    /// What a terrorist does when his enemy is gone, his team's zone triggers and an area patrol's stops
+    /// (`recording::Rules::lost_enemy_zones`, bit 80 of the rule flags)
+    pub lost_enemy_zones: bool,
+    /// Terrorists' ways go over ladders and up ledges, and they climb them as anyone does
+    /// (`recording::Rules::terrorist_climb`, bit 81 of the rule flags)
+    pub terrorist_climb: bool,
+    /// A man behind a man who runs runs too
+    /// (`recording::Rules::followers_run`, bit 82 of the rule flags)
+    pub followers_run: bool,
+    /// A man goes by the Stamina, Assault and Sniper of his own actor file: the wounds that put him down, and with the
+    /// original handling the spread of the man played (`recording::Rules::own_stats`, bit 86 of the rule flags)
+    pub own_stats: bool,
+    /// With the original handling a pull is taken only a while after the trigger was let go, a single shot has no
+    /// other wait, a burst's rounds leave together and an empty gun's trigger does nothing (`recording::Rules::
+    /// trigger_rules`, bit 87 of the rule flags)
+    pub trigger_rules: bool,
+    /// With the original handling a reload and a change of what is held last as their motions, a shotgun takes a shell a
+    /// press and each magazine keeps its rounds (`recording::Rules::reload_rules`, bit 88 of the rule flags)
+    pub reload_rules: bool,
+    /// A throw lasts by its motion and the grenade leaves at the motion's release frame (`recording::Rules::
+    /// throw_motion`, bit 89 of the rule flags)
+    pub throw_motion: bool,
+    /// A zoom over 3 and water take the run away, and the way up a slope or a stair slows a man (`recording::Rules::
+    /// pace_rules`, bit 90 of the rule flags)
+    pub pace_rules: bool,
+    /// A round goes on through a man it has struck when it has energy left, turns a little after a man, a door or an
+    /// object, and a man falling still stops it (`recording::Rules::through_people`, bit 91 of the rule flags)
+    pub through_people: bool,
+    /// A busy man takes no ladder, climb or door: from a wind-up till the throw and the draw after it are over, and while a
+    /// reload or a change runs. On a ladder or a climb, at work, landing or in the air he begins no reload, change or
+    /// throw, and a landing breaks the reload under way
+    pub hands_busy: bool,
+    /// A man stepping aside, a walker who fires and a walking hostage play the legs and arms of what they are doing, and a
+    /// walker's ledge strip counts anywhere on his line
+    pub yield_legs: bool,
+    /// An objective's object is destroyed by bullets and blasts, and then is out of the world; a vehicle's fuel
+    /// explodes by the size of its model
+    pub objective_objects: bool,
+    /// A mission object does the same whoever works it, a terrorist too, and starts or stops the sounds it is linked to
+    pub object_links: bool,
+    /// A man peeks by the original's keys, rate and way back (`peek::State`); without it at 30 frames a second,
+    /// back three times as fast when he walks off (`Peek::step`)
+    pub peek_rules: bool,
+    /// A man with a target, or who has just fired, keeps his gun up through a gesture he plays where he stands, as the
+    /// original's do (`recording::Rules::gesture_arms`)
+    pub gesture_arms: bool,
+    /// A hostage follows the man in front by the follow step's own rules
+    /// (`recording::Rules::escort_follow`, bit 83 of the rule flags)
+    pub escort_follow: bool,
+    /// A hostage who has closed up stays until the man is 225 off, moving or not
+    /// (`recording::Rules::hostages_hold_back`, bit 85 of the rule flags)
+    pub hostages_hold_back: bool,
+    pub leg_pace: Option<terrorist::LegPace>,
     /// Under modern handling the growth a round opens the spread by comes back to the gun's full value only once the spread has
     /// closed, so that taps on Single bloom no more than a burst (`aim::Handling::keep_growth`, `recording::Rules::tap_growth`,
     /// bit 4 of the rule flags). Off: it comes back at once, as with the original handling.
@@ -2062,6 +2241,8 @@ pub struct Sim {
     /// hostage is taken only by a team on the Escort rule and let go when its team leaves it. Without
     /// the teams (a server) the operatives' radius takes hostages as before.
     pub escort_known: bool,
+    /// The side each squad member keeps behind the man in front, by his slot, for a hostage behind him
+    pub(crate) escort_marks: Vec<(usize, u8)>,
     /// What a rescuer says to a hostage that joined or was left, for the caller's radio: the speaker's slot and the
     /// message (`voice::K_COME` to +2 or `voice::K_STAY` to +1). Taken by `take_rescue_lines`.
     pub rescue_lines: Vec<(usize, u8)>,
@@ -2167,6 +2348,8 @@ pub struct Sim {
     pub shared_targets: bool,
     /// A hostage whose team has nobody left to follow goes back to his own team and takes cover (`recording::Rules::hostage_returns`)
     pub hostage_returns: bool,
+    /// A hostage goes and climbs by the level's ledge strips, as a teammate does (`recording::Rules::hostage_strip_ways`)
+    pub hostage_strip_ways: bool,
     /// A team keeps the pace of its slowest man (`recording::Rules::team_pace`, see `pace`)
     pub team_pace: bool,
     /// The setting `body_clearance` (`recording::Rules::body_clearance`, see `clearance`)
@@ -2225,6 +2408,9 @@ pub struct Sim {
     pub bloom_by_speed: bool,
     /// Under the spread by speed, only a sprint blooms (`recording::Rules::bloom_on_sprint`)
     pub bloom_on_sprint: bool,
+    /// What a blast does to a man's senses: its stun's times, what an operative sees and hears of it, the kick and
+    /// the motion (`recording::Rules::blast_senses`, see blast_senses.rs)
+    pub blast_senses: bool,
     /// The harm being done is a fall's, which no bullet's sound goes with
     fall_harm: bool,
     /// A ledge's height is measured from 10 below the feet, with the bands' low ends inclusive
@@ -2371,6 +2557,11 @@ pub struct Sim {
 
     pub doors: Vec<Door>,
     pub door_states: Vec<DoorState>,
+    /// Whether a man's use of a door waits for the motion of his arm before the leaf turns
+    /// (`recording::Rules::operating_door`, bit 84 of the rule flags)
+    pub operating_door: bool,
+    /// The uses of a door under way, one for a man at most
+    pub(crate) door_uses: Vec<door_wait::DoorUse>,
     /// Each door's latch, the box a shotgun blast breaches it at (see `door::knob`)
     pub knobs: Vec<Option<(V3, V3)>>,
     /// The level's ladders, from its transition lines or its wall strips (see `ladder_walls`)
@@ -2391,7 +2582,7 @@ pub struct Sim {
     /// Where characters can walk, made the first time one has somewhere to go
     nav: Option<nav::Grid>,
     /// `nav` as `ready_nav` made it with the mission, and what from, until the first tick takes it
-    ready_nav: Option<((Vec<nav::Seeded>, u64), nav::Grid)>,
+    ready_nav: Option<((Vec<nav::Seeded>, u64, bool), nav::Grid)>,
     /// The same with the ways over ledges, for the hostages that follow (`Sim::hostages_climb`), made at the first tick with one
     ledge_nav: Option<nav::Grid>,
     /// What was made to be heard this tick besides the sounds it sends: where, and how far it
@@ -2496,6 +2687,8 @@ pub struct Sim {
     /// The rooms of the mission whose breath shows, by number: a terrorist waiting there fidgets
     /// against the cold
     pub cold_rooms: Vec<u32>,
+    /// The rooms of the mission that are infected, by number
+    pub infected_rooms: Vec<u32>,
     /// The men down at the hostages' last look (`hostage_fright`), and the hostages a bullet has narrowly missed since
     hostage_downs: Downs,
     hostage_missed: Vec<usize>,
@@ -2514,6 +2707,8 @@ pub struct Sim {
     pub(crate) device_models: std::collections::HashMap<String, Option<Rc<device_break::DeviceModel>>>,
     /// Devices the bullet in the air has struck, to take their harm once it has flown
     device_hits: Vec<device_break::DeviceHit>,
+    /// The objective objects the bullet in flight has struck: which, the damage, and where
+    objective_hits: Vec<(usize, u32, V3)>,
     /// The mission's vehicles, as they are now
     pub cars: Vec<vehicle::Car>,
     /// By the original's hearing (`original_hearing`): the sounds made since the terrorists last
@@ -2584,7 +2779,7 @@ impl Sim {
     /// What turns a fall's time into its motion's frames: the host's fall speed at the rate the
     /// rules give a motion (`fall_pace`)
     pub fn fall_clock(&self) -> characters::FallClock {
-        characters::FallClock { speed: self.death_fall_speed, fps: if self.fall_pace { characters::FALL_FPS } else { characters::OLD_FALL_FPS }, motion_clock: self.motion_clock }
+        characters::FallClock { speed: self.death_fall_speed, fps: if self.fall_pace { characters::FALL_FPS } else { characters::OLD_FALL_FPS }, motion_clock: self.motion_clock, crouched_hostages: self.escort_follow, walker_arms: self.yield_legs, gesture_arms: self.gesture_arms }
     }
 
     /// A game with nobody in it yet: see `add_player`
@@ -2635,6 +2830,7 @@ impl Sim {
             hostage_surrender: false,
             shared_targets: false,
             hostage_returns: false,
+            hostage_strip_ways: false,
             team_pace: false,
             body_clearance: false,
             pace_played: Vec::new(),
@@ -2657,6 +2853,7 @@ impl Sim {
             npc_floors: Vec::new(),
             bloom_by_speed: false,
             bloom_on_sprint: false,
+            blast_senses: false,
             fall_harm: false,
             ledge_measure: false,
             lean_move: false,
@@ -2709,7 +2906,9 @@ impl Sim {
             pane_bullets: false,
             shot_through_glass: false,
             pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, mates_walk_through: false, gun_handling: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false,
-            wall_strips: false, squeeze_out: false, pace: terrorist::WalkPace::load(), fire_select: false, fire_mode_announce: false, people_events: Vec::new(), people_rooms: Vec::new(), people_links: Vec::new(), radio_files: terrorist::more::RadioFiles::load(), escort_teams: Vec::new(), escort_known: false, rescue_lines: Vec::new(),
+            throw_motion: false, pace_rules: false, through_people: false, hands_busy: false, yield_legs: false, objective_objects: false, object_links: false, peek_rules: false, gesture_arms: false, wall_strips: false, squeeze_out: false, pace: terrorist::WalkPace::load(), terrorist_legs: false, lost_enemy_zones: false, terrorist_climb: false, followers_run: false, own_stats: false, trigger_rules: false, reload_rules: false, escort_follow: false, hostages_hold_back: false, leg_pace: terrorist::LegPace::load(), fire_select: false, fire_mode_announce: false, people_events: Vec::new(), people_rooms: Vec::new(), people_links: Vec::new(), radio_files: terrorist::more::RadioFiles::load(), escort_teams: Vec::new(), escort_known: false, escort_marks: Vec::new(), rescue_lines: Vec::new(),
+            operating_door: false,
+            door_uses: Vec::new(),
             touchplate_pressed: vec![false; touchplates.len()],
             touchplates,
             pending_bombs: Vec::new(),
@@ -2831,6 +3030,7 @@ impl Sim {
             leaf_moved: Vec::new(),
             ruled_flinch: None,
             cold_rooms: Vec::new(),
+            infected_rooms: Vec::new(),
             hostage_downs: Downs::default(),
             hostage_missed: Vec::new(),
             tired_men: Vec::new(),
@@ -2838,6 +3038,7 @@ impl Sim {
             falls_from: Default::default(),
             device_models: Default::default(),
             device_hits: Vec::new(),
+            objective_hits: Vec::new(),
             map_objects: false,
             objects: Vec::new(),
             object_states: Vec::new(),
@@ -2897,6 +3098,7 @@ impl Sim {
             drop_fall: None,
             plunge: Default::default(),
             peek: None,
+            peek_state: Default::default(),
             climbing: None,
             ladder: None,
             ladder_let_go: false,
@@ -2919,6 +3121,7 @@ impl Sim {
             spread_wounded: false,
             people: people::Man::default(),
             pace: Default::default(),
+            climb: Default::default(),
             flash_proof: false,
             passes_friends: false,
             spares_friends: false,
@@ -2926,7 +3129,15 @@ impl Sim {
             female: false,
             demolitions: crate::actor::DEFAULT_SKILL,
             stamina: PLAYER_STAMINA,
+            own_skill: None,
+            shot_burst: 0,
+            firing: false,
+            hold_fired: false,
+            hold_end: 0.0,
+            released_at: f32::MIN,
             was_use: false,
+            use_spent: false,
+            wanted: None,
             back_key: true,
             use_holding: false,
             auto_aim: Default::default(),
@@ -2935,6 +3146,10 @@ impl Sim {
             ammo,
             reserve,
             reload_until: None,
+            reload_for: RELOAD_SECONDS,
+            mags: reload::Mags::default(),
+            spare_mags: None,
+            hands: None,
             fire_key: false,
             brain_pressed: false,
             next_shot: 0.0,
@@ -2945,6 +3160,9 @@ impl Sim {
             wounds: 0,
             leg_wounds: 0,
             fatigued: false,
+            incapacitated: false,
+            contaminated: false,
+            biosuit: false,
             armor: crate::gfcm::BodyArmor::LIGHT,
             armor_load: 0,
             respawn_at: None,
@@ -3026,11 +3244,55 @@ impl Sim {
         self.load_pace.then(|| self.load_of(who))
     }
 
+    /// Whether Run held by `slot` gives a run, by the way he goes (`movement::runs`)
+    pub fn runs(&self, slot: usize, run: bool) -> movement::Runs {
+        let Some(p) = self.players.get(slot).filter(|_| self.pace_rules && run) else { return movement::Runs { ahead: run, back: run, side: run } };
+        let zoom = if self.weapon_zooms { self.magnification(slot) } else { 1.0 };
+        let water = self.man_floor_surface(Actor::Player(slot), p.player.pos) == Some(airfall::WATER);
+        movement::runs(run, zoom, water, p.player.crouched)
+    }
+
+    /// Whether Run held gives `slot` a run by the way the keys take him
+    pub fn plays_run(&self, slot: usize, forward: bool, back: bool, run: bool) -> bool {
+        let runs = self.runs(slot, run);
+        match (forward, back) {
+            (true, false) => runs.ahead,
+            (false, true) => runs.back,
+            _ => runs.side,
+        }
+    }
+
+    /// Whether a joined player's keys go to the server with Run: not where his own scope takes the run away, which the
+    /// server knows nothing of
+    pub fn run_to_send(&self, slot: usize, input: &Input) -> bool {
+        input.run && self.plays_run(slot, input.forward, input.back, input.run)
+    }
+
+    /// Notes the places of the characters who moved, and which of them stand on water
+    fn pace_characters(&mut self) {
+        if !self.pace_rules {
+            return;
+        }
+        for i in 0..self.npcs.len() {
+            let n = &mut self.npcs[i];
+            if n.health.is_dead() || !n.in_play() || n.ladder.is_some() || n.drop.is_some() {
+                (n.climb, n.wading) = Default::default();
+                continue;
+            }
+            let feet = [n.pos[0], n.floor, n.pos[2]];
+            let moved = n.climb.stood.replace(feet).is_some_and(|at| at[0] != feet[0] || at[2] != feet[2]);
+            if moved {
+                n.climb.walked(feet);
+                self.npcs[i].wading = self.man_floor_surface(Actor::Npc(i), feet) == Some(airfall::WATER);
+            }
+        }
+    }
+
     /// The share of its speed a character of the level keeps for what it carries and its wounds: all of it
     /// without the rule, under which neither slowed its walk
     pub(crate) fn npc_slow(&self, i: usize) -> f32 {
         match (self.paced_load(Actor::Npc(i)), self.npcs.get(i)) {
-            (Some(load), Some(n)) => movement::slowdown(Some(load), n.health.wounds),
+            (load, Some(n)) => movement::slowdown_sloped(load, if load.is_some() { n.health.wounds } else { 0 }, false, n.climb.factor()),
             _ => 1.0,
         }
     }
@@ -3102,6 +3364,87 @@ impl Sim {
         [p.aim.angle, aim::settled_by(&p.arms.gun(), self.handling(), base, aim::Pace::Stopped, false, false)]
     }
 
+    /// How much of the closing of the spread in a man's hands is left, from 1 just begun to 0 closed: the gun's, or the
+    /// grenade's while one is out. Read for the crosshair's blink, for every man alike
+    pub fn spread_left(&self, slot: usize) -> f32 {
+        let p = &self.players[slot];
+        if self.blast_rules && p.equipped_grenade { p.aim.settle(&aim::GRENADE, &aim::Handling::HAND) } else { p.aim.settle(&p.arms.gun(), self.handling()) }
+    }
+
+    /// The spread (radians) in a man's hands and where it is closing to. By speed it goes on narrowing after its time is
+    /// up; else it is there with the clock of `spread_left`
+    pub fn spread_closing(&self, slot: usize) -> [f32; 2] {
+        let aim = &self.players[slot].aim;
+        [aim.angle, if self.spread_by_speed() && !aim.hand { aim.to } else { aim.angle }]
+    }
+
+    /// The skill's part of the spread of the man played by his own file's Assault, or Sniper when zoomed
+    /// (`Sim::own_stats`); none with the modern handling or for a man with no file, who has the one skill
+    pub(crate) fn own_spread_base(&self, slot: usize) -> Option<f32> {
+        if !self.own_stats || self.modern_handling {
+            return None;
+        }
+        let [assault, sniper] = self.players.get(slot)?.own_skill?;
+        let zoom = if self.weapon_zooms { self.magnification(slot) } else { 1.0 };
+        Some(original_ai::spread_scale(original_ai::aim_skill(assault, sniper, zoom)))
+    }
+
+    /// Whether `slot`'s trigger goes by `Sim::trigger_rules`: not with the modern handling, nor for an Elite
+    /// teammate, who keeps his own timing
+    pub(crate) fn ruled_trigger(&self, slot: usize) -> bool {
+        self.trigger_rules && !self.modern_handling && !self.players[slot].elite_played
+    }
+
+    /// The degrees up and down `slot` may look: held with the original handling (`Sim::reload_rules`), not for an Elite
+    /// teammate, whose aim keeps what it reached
+    /// par+: rainbow_ai
+    pub fn look_limit(&self, slot: usize) -> f32 {
+        if self.players[slot].elite_played { FREE_LOOK_LIMIT } else { self.handling_look_limit() }
+    }
+
+    /// The same by the handling alone: a terrorist's aim and the kick of a hit
+    fn handling_look_limit(&self) -> f32 {
+        if self.reload_rules && !self.modern_handling { LOOK_LIMIT } else { FREE_LOOK_LIMIT }
+    }
+
+    /// The wait after letting go before `slot` may pull again: by his own file's Assault (Sniper when zoomed), or
+    /// by the one skill of a man with none
+    fn pull_wait_of(&self, slot: usize) -> f32 {
+        let own = self.players[slot].own_skill.filter(|_| self.own_stats);
+        let skill = own.map_or(aim::PLAYER_SKILL * 100.0, |[assault, sniper]| {
+            let zoom = if self.weapon_zooms { self.magnification(slot) } else { 1.0 };
+            original_ai::aim_skill(assault, sniper, zoom)
+        });
+        original_ai::pull_wait(skill)
+    }
+
+    /// Whether a pull pressed for the next tick is taken: by `ruled_trigger`'s men only after their wait
+    pub(crate) fn pull_ready(&self, slot: usize) -> bool {
+        let p = &self.players[slot];
+        if p.firing { !p.hold_fired } else { self.time + TICK - p.released_at >= self.pull_wait_of(slot) }
+    }
+
+    /// Lets `slot`'s taken pull go, at `now` or at the end of its burst's time
+    fn let_go(&mut self, slot: usize, now: f32) {
+        let p = &mut self.players[slot];
+        if p.firing {
+            (p.firing, p.released_at) = (false, now.max(p.hold_end));
+        }
+    }
+
+    /// Gives `slot` the skill's part of the spread `base` (none for the one skill). When it changes (another
+    /// controller, another AI, a zoom) the spread is rebased on the new part, so that a shot fired at once has
+    /// it, as though the body had always had it.
+    pub(crate) fn set_spread_base(&mut self, slot: usize, base: Option<f32>) {
+        let Some(p) = self.players.get_mut(slot) else { return };
+        let one = aim::Aim::skill_part(aim::PLAYER_SKILL);
+        let (was, now) = (p.spread_base.unwrap_or(one), base.unwrap_or(one));
+        if p.aim.started && was != now && was > 0.0 {
+            p.aim.rebase(now / was);
+        }
+        p.spread_base = base;
+    }
+
     /// The mode of the gun a player has in hand, the implicit gun's too (`Sim::fire_select`): none under no rule, for the gun a
     /// recording before it never set
     pub fn gun_mode(&self, slot: usize) -> Option<Mode> {
@@ -3153,6 +3496,11 @@ impl Sim {
     /// guns goes to the mode the player last left it in, else to the start modes. `from`, the one they take over from, is an
     /// operative again: his brain steps his gun as it wants, and the player's own modes are kept for when he comes back.
     pub fn make_own(&mut self, from: usize, to: usize) {
+        // Hands left empty by a last grenade are the player's to fill: the AI takes a body with its gun out
+        if self.players.get(from).is_some_and(|p| p.equipped_grenade && p.grenades_left == 0 && p.throw.is_none()) && self.keeps_empty_hands(from) {
+            self.players[from].equipped_grenade = false;
+            self.begin_change(from, arms::Hand::Grenade, arms::Hand::Gun);
+        }
         let starts = self.start_modes;
         let (select, global) = (self.fire_select, self.start_global);
         if let Some(p) = self.players.get_mut(from) {
@@ -3224,6 +3572,7 @@ impl Sim {
         if let Some(i) = self.players.iter().position(|p| !p.active) {
             self.players[i] = fresh;
             self.forget_slot(i);
+            self.forget_the_last_man(i);
             return Some(i);
         }
         if self.players.len() >= self.room {
@@ -3233,16 +3582,31 @@ impl Sim {
         Some(self.players.len() - 1)
     }
 
+    /// Under `Sim::lost_enemy_zones`, what any terrorist remembers of the player who had `slot` before goes: the one
+    /// there now is a new man
+    fn forget_the_last_man(&mut self, slot: usize) {
+        if !self.lost_enemy_zones {
+            return;
+        }
+        for mind in self.npcs.iter_mut().filter_map(|n| n.mind.as_mut()) {
+            mind.known.retain(|k| k.who != Some(slot));
+            for held in [&mut mind.target, &mut mind.in_list, &mut mind.held_over] {
+                *held = held.filter(|&s| s != slot);
+            }
+        }
+    }
+
     /// Make sure `slot` is a player, standing at `feet` if it was not one. For a copy of a
     /// game that someone else runs: the slots are theirs to choose.
     pub fn activate_slot(&mut self, slot: usize, feet: V3) {
-        assert!(slot < MAX_PLAYERS, "there is no slot {slot}");
+        assert!(slot < MOST_MEN, "there is no slot {slot}");
         while self.players.len() <= slot {
             let vacant = PlayerState { active: false, ..self.new_player(feet) };
             self.players.push(vacant);
         }
         if !self.players[slot].active {
             self.players[slot] = self.new_player(feet);
+            self.forget_the_last_man(slot);
             self.deal_seat(slot);
         }
     }
@@ -3262,7 +3626,7 @@ impl Sim {
             return;
         }
         let yaw = input.look().0;
-        self.players[slot].look = (input.yaw, input.pitch);
+        self.players[slot].look = (input.yaw, held_pitch(input.pitch, self.look_limit(slot)));
         self.players[slot].controlled = input.observer.is_none();
         // No scope edge here: a joined client's optic is its own timeline (the frame works it once), and a reconcile that replays inputs
         // through here would work an edge twice
@@ -3371,6 +3735,7 @@ impl Sim {
         if matches!(effect, Some(Effect::Wounded | Effect::Incapacitated)) {
             self.tally_moment(tally::Happening::Wound, Some(victim), format!("{part:?}"));
         }
+        let limit = self.player_wound_limit(victim);
         let t = &mut self.wound_tally[victim];
         match effect {
             Some(Effect::Wounded) => {
@@ -3379,7 +3744,7 @@ impl Sim {
                     t.1 += 1;
                 }
             }
-            Some(Effect::Incapacitated) => t.0 = crate::gfcm::wound_limit(PLAYER_STAMINA, true),
+            Some(Effect::Incapacitated) => t.0 = limit,
             _ => {}
         }
     }
@@ -3456,11 +3821,11 @@ impl Sim {
     fn put_fresh(&mut self, slot: usize, feet: V3) {
         let p = &self.players[slot];
         let (side, look, kills, deaths, joined, electronics, demolitions, fatigued) = (p.side, p.look, p.kills, p.deaths, p.joined, p.electronics, p.demolitions, p.fatigued);
-        let stamina = p.stamina;
+        let (stamina, own_skill) = (p.stamina, p.own_skill);
         self.players[slot] = self.new_player(feet);
         let p = &mut self.players[slot];
         (p.side, p.look, p.kills, p.deaths, p.joined, p.electronics, p.demolitions, p.fatigued) = (side, look, kills, deaths, joined, electronics, demolitions, fatigued);
-        p.stamina = stamina;
+        (p.stamina, p.own_skill) = (stamina, own_skill);
         self.deal_seat(slot);
     }
 
@@ -3516,6 +3881,8 @@ impl Sim {
             }
         }
         self.reset_objects();
+        self.gadgets.objects.iter_mut().for_each(|o| o.wear = Default::default());
+        self.objective_hits.clear();
         self.thrown.clear();
         self.pending_bombs.clear();
         self.touchplate_pressed.fill(false);
@@ -3609,12 +3976,12 @@ impl Sim {
     /// room of their eye): the map's own pick of the smallest volume that holds it (`Rooms::locate`).
     /// Ours, for the original's own rule is not known.
     fn flash_room(&self, p: V3, hint: Option<usize>) -> Option<u32> {
-        self.level.rooms().locate(p, hint).and_then(|i| self.visibility.number_of(i))
+        self.visibility.locate(&*self.level, p, hint).and_then(|i| self.visibility.number_of(i))
     }
 
     /// The room a blast or a flash looks for a man in, his feet at `feet` and the point of him it is judged by at `at`
     /// (`men_by_floor`: the room of the floor under him, else the volume round the point)
-    fn man_room(&self, feet: V3, at: V3, current: Option<usize>) -> Option<u32> {
+    pub(super) fn man_room(&self, feet: V3, at: V3, current: Option<usize>) -> Option<u32> {
         let floor = if self.men_by_floor { self.sht_floor_room(feet) } else { None };
         floor.or_else(|| self.flash_room(at, current))
     }
@@ -3696,7 +4063,7 @@ impl Sim {
 
     pub fn eye(&self, slot: usize) -> V3 {
         let p = &self.players[slot];
-        let lean = lean(p.peek, p.look.0);
+        let lean = self.peek_offset(slot);
         let feet = p.player.pos;
         [feet[0] + lean[0], feet[1] + self.world.params().eye_of(p.player.crouched, p.eye_drop) + lean[1], feet[2] + lean[2]]
     }
@@ -3733,6 +4100,22 @@ impl Sim {
     pub fn eye_at(&self, feet: V3, crouched: bool, peek: Option<peek::Peek>, yaw: u16) -> V3 {
         let lean = lean(peek, yaw);
         [feet[0] + lean[0], feet[1] + self.world.params().eye(crouched) + lean[1], feet[2] + lean[2]]
+    }
+
+    /// The eye of a man as another computer was told of him (`eye_at`), peeking as `peek` and `state` say
+    pub fn eye_seen(&self, feet: V3, crouched: bool, peek: Option<peek::Peek>, state: &peek::State, yaw: u16) -> V3 {
+        if !self.peek_rules {
+            return self.eye_at(feet, crouched, peek, yaw);
+        }
+        let lean = sideways(state.head(peek), yaw).map(|v| v * state.share());
+        let eye = self.eye_at(feet, crouched, None, yaw);
+        [eye[0] + lean[0], eye[1] + lean[1], eye[2] + lean[2]]
+    }
+
+    /// The eye of player `slot` as it would be `crouched` or standing, leaning as he does now
+    pub(crate) fn eye_posed(&self, slot: usize, crouched: bool) -> V3 {
+        let p = &self.players[slot];
+        self.eye_seen(p.player.pos, crouched, p.peek, &p.peek_state, p.look.0)
     }
 
     /// Whether player `slot`, facing `yaw`, can lean all the way out to the `right` or the left where he stands
@@ -3882,10 +4265,17 @@ impl Sim {
         self.hand_throw(slot, look, charge).with_fuse(fuse)
     }
 
-    /// How far a peek moves the player's eye, in map space
+    /// How far a peek moves the player's eye, in map space: under `Sim::peek_rules` only its share of the way the
+    /// head goes
     pub fn peek_offset(&self, slot: usize) -> V3 {
+        let share = if self.peek_rules { self.players[slot].peek_state.share() } else { 1.0 };
+        self.peek_lean(slot).map(|v| v * share)
+    }
+
+    /// How far a peek moves the player's head and body, in map space
+    pub fn peek_lean(&self, slot: usize) -> V3 {
         let p = &self.players[slot];
-        lean(p.peek, p.look.0)
+        if self.peek_rules { sideways(p.peek_state.head(p.peek), p.look.0) } else { lean(p.peek, p.look.0) }
     }
 
     /// How far from `a` toward `b` nothing stops a bullet: the faces of the rooms around `a`
@@ -3973,7 +4363,7 @@ impl Sim {
     /// `track_rooms`), and the room it is in, from `hint` (the one it was in last). Nothing
     /// is changed: for a camera that is no player's, such as a dead player watching another.
     pub fn view_rooms(&self, at: V3, hint: Option<usize>) -> (Vec<u32>, Option<usize>) {
-        let room = self.level.rooms().locate(at, hint).or(hint);
+        let room = self.visibility.locate(&*self.level, at, hint).or(hint);
         let rooms = match room.and_then(|i| self.visibility.number_of(i)) {
             Some(n) => vec![n],
             None => self.visibility.player_rooms(&self.level, at, room),
@@ -4007,6 +4397,21 @@ impl Sim {
         (now, room.map(|r| self.visibility.room_reached(r, base_eye, eye)))
     }
 
+    /// The rooms a view with its eye at `eye` is drawn from, of those (`starts`) the man is followed in: these, and the
+    /// room beyond a doorway of theirs that the eye is already past. The link that moves a man on to the next area does
+    /// not lie exactly in the plane of the doorway between the rooms, and between the two the doorway is behind the eye
+    /// of one still in the room he came from: the room in front of him would not be drawn, and the sky shows there.
+    pub fn view_starts_past(&self, mut starts: Vec<u32>, eye: V3) -> Vec<u32> {
+        for i in 0..starts.len() {
+            for room in self.visibility.rooms_seen_past(&self.level, starts[i], eye) {
+                if !starts.contains(&room) {
+                    starts.push(room);
+                }
+            }
+        }
+        starts
+    }
+
     /// The room the view of a man who is down starts in, in first and third person: `feet` is where his body stands, `base`
     /// his standing eye over it, `head` the head of his body as it falls, `ended` whether the fall is over. While he falls
     /// it is the room beyond the portal of his room that the line from `base` to `head` goes through, so that a head that
@@ -4036,7 +4441,7 @@ impl Sim {
     /// the room around their feet (`hint` the last one)
     pub fn standing_rooms(&self, feet: V3, hint: Option<usize>) -> (Vec<u32>, Option<usize>) {
         let probe = [feet[0], feet[1] + 10.0, feet[2]];
-        let room = self.level.rooms().locate(probe, hint).or(hint);
+        let room = self.visibility.locate(&*self.level, probe, hint).or(hint);
         let floor: Vec<u32> = self.world.floor_rooms(feet).into_iter().filter(|&n| self.visibility.is_room(n)).collect();
         if self.room_starts {
             // The floor's rooms and the rooms around the feet, together: a room beside or over the
@@ -4117,6 +4522,11 @@ impl Sim {
                     h.f32(k.frame);
                 }
             }
+            if self.peek_rules {
+                let (which, words) = p.peek_state.words();
+                h.u32(u32::from(which));
+                words.into_iter().for_each(|w| h.u32(w));
+            }
             if let Some(c) = p.climbing {
                 h.v3(c.from);
                 h.v3(c.to);
@@ -4153,6 +4563,17 @@ impl Sim {
             h.u32(p.ammo);
             h.u32(p.reserve);
             h.opt_f32(p.reload_until);
+            // Only a man whose hands have gone by the motions has these (others sum as they did)
+            if let Some(r) = p.hands {
+                h.f32(r.left);
+                h.f32(r.stretch);
+            }
+            if !p.mags.rounds.is_empty() {
+                h.u32(p.mags.at as u32);
+                for &n in p.mags.rounds.iter().chain(p.arms.held.iter().flat_map(|g| &g.mags.rounds)) {
+                    h.u32(n);
+                }
+            }
             if !p.arms.held.is_empty() {
                 h.u32(p.arms.current as u32 + 4 * p.arms.burst as u32 + 64 * p.arms.down as u32);
                 for (h_, (a, r)) in p.arms.held.iter().zip(p.carried()) {
@@ -4180,6 +4601,12 @@ impl Sim {
                 }
             }
             h.f32(p.next_shot);
+            // (a trigger never pulled under the rule sums as it did)
+            if self.trigger_rules && (p.firing || p.released_at != f32::MIN) {
+                h.u32(p.firing as u32 + 2 * p.hold_fired as u32);
+                h.f32(p.hold_end);
+                h.f32(p.released_at);
+            }
             h.f32(p.flash_until);
             h.u32(p.kills);
             h.u32(p.side.map_or(0, |s| 1 + s.index() as u32));
@@ -4200,7 +4627,7 @@ impl Sim {
             h.opt_f32(p.charge_from);
             match p.throw {
                 None => h.u32(0),
-                Some(t) => { h.u32(1); h.f32(t.start); h.f32(t.charge); h.u32(t.thrown as u32); }
+                Some(t) => { h.u32(1); h.f32(t.start); h.f32(t.charge); h.u32(t.thrown as u32); if t.motion != 0 { h.u32(u32::from(t.motion)); h.f32(t.length); } }
             }
             h.u32(p.current_room.map_or(u32::MAX, |r| r as u32));
         }
@@ -4259,6 +4686,16 @@ impl Sim {
                 h.u32(u32::from(p.stun_wounds));
             }
         }
+        // Only a man on his way up, or on water, has this (older recordings sum as they did)
+        if self.pace_rules {
+            let climbs = self.players.iter().map(|p| (p.climb, false)).chain(self.npcs.iter().map(|n| (n.climb, n.wading)));
+            for (i, (c, wading)) in climbs.enumerate().filter(|(_, (c, wading))| c.factor() > 1.0 || *wading) {
+                h.u32(i as u32);
+                h.f32(c.factor());
+                h.u32(u32::from(c.due));
+                h.u32(u32::from(wading));
+            }
+        }
         for n in &self.npcs {
             if n.inactive {
                 h.u32(1);
@@ -4298,6 +4735,14 @@ impl Sim {
                 h.f32(m.aim.angle);
                 h.u32(m.ammo + (m.magazines << 16));
                 h.opt_f32(m.reload_until);
+                // Only a man whose reload goes by its motion, or whose shells are out of their magazine, has these
+                if let Some(r) = m.hands {
+                    h.f32(r.left);
+                    h.f32(r.stretch);
+                }
+                if m.loose > 0 {
+                    h.u32(m.loose);
+                }
                 h.f32(m.next_shot);
                 // Under the rule its gun's mode and the key's latch decide its next shot
                 if self.fire_select {
@@ -4363,6 +4808,10 @@ impl Sim {
             }
         }
         // None before the objects are in play (older recordings sum as they did)
+        for o in self.gadgets.objects.iter().filter(|o| o.wear != Default::default()) {
+            h.f32(o.wear.taken as f32);
+            h.f32(f32::from(u8::from(o.wear.gone)));
+        }
         for o in self.object_states.iter().filter(|_| self.map_objects) {
             h.u32(o.stage as u32);
             h.u32(o.destroy as u32);
@@ -4588,6 +5037,14 @@ impl Sim {
         let player_feet: Vec<V3> = if self.falls_hurt { self.players.iter().map(|p| p.player.pos).collect() } else { Vec::new() };
         let npc_feet: Vec<V3> = if self.falls_hurt { self.npcs.iter().map(|n| [n.pos[0], n.floor, n.pos[2]]).collect() } else { Vec::new() };
         let slots: Vec<usize> = (0..self.players.len()).filter(|&i| self.players[i].active).collect();
+        // A man played by hand spreads by his own file; a team sets the spread of its own men
+        if self.own_stats {
+            for &i in &slots {
+                if !self.players[i].ai_played {
+                    self.set_spread_base(i, self.own_spread_base(i));
+                }
+            }
+        }
         // A dead or frozen player does nothing but look where they were looking
         let mut given: Vec<Input> = (0..self.players.len()).map(|i| inputs.get(i).copied().unwrap_or(none)).collect();
         for &i in &slots {
@@ -4597,11 +5054,13 @@ impl Sim {
             } else if p.plunge.holds(self.time) {
                 // In a fall or landing from one he turns his view and does nothing else
                 let g = given[i];
-                given[i] = Input { yaw: g.yaw, pitch: g.pitch, observer: g.observer, toggle_culling: g.toggle_culling, crouch: p.player.crouched, ..none };
+                // A place asked for is kept for when he is up
+                given[i] = Input { yaw: g.yaw, pitch: g.pitch, observer: g.observer, toggle_culling: g.toggle_culling, crouch: p.player.crouched, select: g.select, ..none };
             }
         }
-        let input_of = |i: usize| given[i];
-
+        for &i in &slots {
+            given[i].pitch = held_pitch(given[i].pitch, self.look_limit(i));
+        }
         for i in 0..self.npcs.len() {
             self.npcs[i].carried = self.paced_load(Actor::Npc(i));
         }
@@ -4609,7 +5068,7 @@ impl Sim {
 
         // Keys pressed since the last tick
         for &i in &slots {
-            let input = input_of(i);
+            let mut input = given[i];
             let controlled = input.observer.is_none();
             // On a ladder the view is held square to the wall
             let held = self.held_yaw(i);
@@ -4639,19 +5098,40 @@ impl Sim {
             let mut reset_item_zoom = false;
             let p = &mut self.players[i];
             let had_grenade = p.equipped_grenade;
-            let held = self.held_by_stun(Actor::Player(i));
+            // With his hand at a door he changes nothing he holds, throws, reloads or fires
+            let held = self.held_by_stun(Actor::Player(i)) || self.door_busy(i);
+            let no_new = self.begins_nothing(i);
+            // The five keys. The older keys for the same things take the place of what they asked
+            if input.gun || input.grenade || input.item {
+                self.players[i].wanted = None;
+            }
+            if controlled {
+                if input.select != 0 {
+                    self.ask_for(i, input.select);
+                }
+                // A reload key goes first
+                if !input.reload && self.change_to_wanted(i) {
+                    // The trigger of this tick belongs neither to what he held nor to what he takes out
+                    (input.fire, given[i].fire) = (false, false);
+                }
+            }
             let p = &mut self.players[i];
-            if input.gun && p.throw.is_none() && !held {
+            if input.gun && p.throw.is_none() && !held && !no_new {
                 // Back to the gun, or with it out already, to the other one
                 p.equipped_grenade = false;
                 p.charge_from = None;
                 let switched = !had_grenade && controlled;
-                if switched {
-                    p.switch_gun(self.time, self.gun_handling);
+                let mut taken = switched && p.switch_gun(self.time, self.gun_handling);
+                taken |= had_grenade && controlled;
+                if taken {
+                    self.begin_change(i, if had_grenade { arms::Hand::Grenade } else { arms::Hand::Gun }, arms::Hand::Gun);
                 }
                 reset_item_zoom |= had_grenade || switched;
             }
+            let p = &mut self.players[i];
             let announce = self.fire_mode_announce;
+            let changing = self.changing(i);
+            let p = &mut self.players[i];
             if self.fire_select {
                 // A brain does not ask on two ticks in a row, whether the body took it or not
                 p.brain_pressed = input.firemode;
@@ -4675,32 +5155,37 @@ impl Sim {
                         }
                     }
                 }
-            } else if input.firemode && controlled && !p.equipped_grenade {
+            } else if input.firemode && controlled && !p.equipped_grenade && !changing {
                 if let Some(mode) = p.cycle_mode(false).filter(|_| announce) {
                     self.announce(i, &format!("FIRE MODE: {}", mode.name()), 1.0);
                 }
             }
             let hands_full = self.ladder_hands_full(i);
             let p = &mut self.players[i];
-            if input.grenade && controlled && !held && !hands_full && p.throw.is_none() && p.reload_until.is_none() {
+            if input.grenade && controlled && !held && !no_new && !hands_full && p.throw.is_none() && p.reload_until.is_none() {
                 // With one out, the key takes out the next type; else the first they have
-                p.pick_grenade(had_grenade);
+                let other = p.pick_grenade(had_grenade);
                 p.charge_from = None;
                 p.equipped_grenade = true;
                 reset_item_zoom = true;
-                if p.grenades_left == 0 {
+                let name = p.grenade_label().filter(|_| p.grenades_left > 0 && p.gear.items.len() > 1);
+                if p.grenades_left == 0 && !self.keeps_empty_hands(i) {
                     self.announce(i, "NO GRENADES", 1.0);
-                } else if let Some(name) = p.grenade_label().filter(|_| p.gear.items.len() > 1) {
+                } else if let Some(name) = name {
                     self.announce(i, &name, 1.0);
+                }
+                if !had_grenade || other {
+                    self.begin_change(i, if had_grenade { arms::Hand::Grenade } else { arms::Hand::Gun }, arms::Hand::Grenade);
                 }
             }
             if self.weapon_zooms && reset_item_zoom {
                 self.reset_zoom(i);
             }
-            let p = &mut self.players[i];
+            let changing = self.changing(i);
+            let p = &self.players[i];
             // Reload: takes time, then fills the magazine from the reserve
-            if input.reload && controlled && !held && !hands_full && !p.equipped_grenade && p.reload_until.is_none() && p.ammo < p.arms.magazine(self.magazine) && p.reserve > 0 {
-                p.reload_until = Some(self.time + RELOAD_SECONDS);
+            if input.reload && controlled && !held && !no_new && !hands_full && !changing && !p.equipped_grenade && p.reload_until.is_none() && p.ammo < p.arms.magazine(self.magazine) && p.reserve > 0 {
+                self.begin_reload(i);
                 self.players_reload_noise(i);
             }
             let hands_full = self.ladder_hands_full(i);
@@ -4718,6 +5203,7 @@ impl Sim {
                 }
             }
         }
+        let input_of = |i: usize| given[i];
         self.time += dt;
 
         for &i in &slots {
@@ -4737,11 +5223,17 @@ impl Sim {
             let input = input_of(i);
             let alive = self.players[i].respawn_at.is_none();
             let can_use = alive && input.observer.is_none() && self.players[i].climbing.is_none();
+            // With a grenade out and the trigger down the throw comes first
+            let winding = self.hands_busy && input.fire && self.players[i].equipped_grenade && self.players[i].grenades_left > 0;
+            let busy = winding || self.hands_at_work(i);
+            // A press refused while he is busy has not had its turn: kept down, it is taken once he is free
+            let used = self.players[i].use_spent;
+            self.players[i].use_spent = input.use_key && (used || !busy);
             if self.locked_doors || self.mission_objects {
-                let rising = input.use_key && !self.players[i].was_use;
+                let rising = input.use_key && !busy && if self.hands_busy { !used } else { !self.players[i].was_use };
                 // A stunned man works no door or device and starts no climb
                 let held = self.held_by_stun(Actor::Player(i));
-                if rising && can_use {
+                if rising && can_use && !self.door_busy(i) {
                     if self.players[i].ladder.is_some() {
                         self.use_on_ladder(i, &input);
                     } else if !self.use_hostage(i, forward(input.look().0, input.look().1)) {
@@ -4751,9 +5243,9 @@ impl Sim {
                     }
                 }
                 let moving = input.forward || input.back || input.left || input.right || self.players[i].moved_speed > 0.0;
-                let held_use = input.use_key && can_use && !held && self.players[i].ladder.is_none();
+                let held_use = input.use_key && can_use && !held && !busy && self.players[i].ladder.is_none();
                 self.players[i].use_holding = self.step_use_hold(i, held_use, moving, dt, &mut ev);
-            } else if input.use_key && input.observer.is_none() && self.players[i].climbing.is_none() {
+            } else if input.use_key && !busy && input.observer.is_none() && self.players[i].climbing.is_none() && !self.door_busy(i) {
                 if self.players[i].ladder.is_some() {
                     self.use_on_ladder(i, &input);
                 } else if !self.use_hostage(i, forward(input.look().0, input.look().1)) && !self.held_by_stun(Actor::Player(i)) {
@@ -4762,6 +5254,7 @@ impl Sim {
             }
             self.players[i].was_use = input.use_key;
             if input.door != 0 && can_use {
+                self.drop_door_use(i);
                 self.hand_door(i, input.door, &mut ev);
             }
         }
@@ -4770,6 +5263,8 @@ impl Sim {
         self.step_touchplates(&mut ev);
         self.step_mission_plates(&mut ev);
         self.step_mission_sounds(dt, &mut ev);
+        let mut npc_doors = Vec::new();
+        self.step_door_uses(&mut ev, &mut npc_doors);
 
         // Doors move, and the collision and the portals follow. Without free doors, a door
         // aimed part of the way goes all the way, as it was heading.
@@ -4844,12 +5339,18 @@ impl Sim {
         }
         // Finish a reload
         for &i in &slots {
-            let p = &mut self.players[i];
-            if p.reload_until.is_some_and(|t| self.time >= t) {
-                let take = (p.arms.magazine(self.magazine) - p.ammo).min(p.reserve);
-                p.ammo += take;
-                p.reserve -= take;
-                p.reload_until = None;
+            self.step_hands(i);
+            if self.players[i].reload_until.is_some_and(|t| self.time >= t) {
+                if self.ruled_hands(i) {
+                    self.fill_by_magazines(i);
+                } else {
+                    let p = &mut self.players[i];
+                    let take = (p.arms.magazine(self.magazine) - p.ammo).min(p.reserve);
+                    p.ammo += take;
+                    p.reserve -= take;
+                }
+                let p = &mut self.players[i];
+                (p.reload_until, p.hands) = (None, None);
                 self.gadgets.bar_done = Some((i, crate::action_bar::ActionId::Reload, self.time));
             }
         }
@@ -4998,6 +5499,7 @@ impl Sim {
             let noise = hearing::classify(name, &door_sounds, self.small_sounds);
             Some((at, hearing::reach(noise, self.reach_of(name)), noise))
         }));
+        ev.append(&mut npc_doors);
         // The frame timing's parts (see `hitch`): the players' moves, bullets and collision up to here
         let mut timed = {
             crate::hitch::note(crate::hitch::Phase::SimPlayers, timed.elapsed());
@@ -5026,6 +5528,7 @@ impl Sim {
             self.people_tick(&moved_keys, dt);
         }
         self.plunges_start(&player_feet, &npc_feet, dt);
+        self.pace_characters();
         for i in std::mem::take(&mut self.short_landings) {
             self.character_landing_sound(i, &mut ev);
         }
@@ -5056,6 +5559,7 @@ impl Sim {
         }
         self.gear_handling_events(&ev);
         crate::hitch::note(crate::hitch::Phase::SimRules, timed.elapsed());
+        self.mark_contaminated();
         ev
     }
 
@@ -5069,8 +5573,9 @@ impl Sim {
             return None;
         }
         let (pos, crouched, yaw) = (p.player.pos, p.player.crouched, dequantize(p.look.0));
+        let thrown = self.throw_shown(slot, now);
         let doing = crate::net::animation::Doing {
-            throwing: p.throw.map(|t| (now - t.start) / THROW_SECONDS),
+            throwing: thrown.map(|s| s.share),
             reloading: p.reloading(now),
             firing: (p.gun_trigger && p.ammo > 0) || self.zoom_shouldered(slot),
             crouched,
@@ -5078,19 +5583,22 @@ impl Sim {
             leg_wounds: p.leg_wounds,
             load: self.paced_load(Actor::Player(slot)),
             fatigued: self.tired(slot),
+            slope: p.climb.took(),
         };
         let limp = p.leg_wounds > 0;
         let flinch = p.hit.map(|h| (h.motion, (now - h.start) * crate::motion::pose_rate(self.motion_clock)));
         let peek = p.peek;
         let launcher = p.arms.weapon().is_some_and(|w| w.launch.is_some());
-        let lean = self.peek_offset(slot);
+        let lean = self.peek_lean(slot);
         let player = self.characters.as_ref().map(|c| &c.player);
         let frames = |m: movement::Movement| player.and_then(|pm| pm.get(m, crouched, limp)).map_or(1, |m| m.frames.max(1)) as f32;
         self.animators.motion_clock = self.motion_clock;
         let (movement, frame) = self.animators.update(slot, pos, yaw, dt, doing, frames, self.speed_scale, ANIM_PACE);
         let hip_turn = self.animators.hip_turn(slot, yaw);
+        let frame = thrown.and_then(|s| s.frame).filter(|_| movement == movement::Movement::Throw).unwrap_or(frame);
+        let throw = thrown.and_then(|s| s.motion);
         let flinch = flinch.filter(|&(m, f)| f < self.characters.as_ref().map_or(0.0, |c| c.frames(m)));
-        Some(Seen { feet: pos, crouched, limp, lean, yaw, movement, frame, hip_turn, reloading: doing.reloading, firing: doing.firing, flinch, peek, time: now, launcher, fidget: p.fidget.shown() })
+        Some(Seen { feet: pos, crouched, limp, lean, yaw, movement, frame, hip_turn, reloading: doing.reloading, firing: doing.firing, flinch, peek, time: now, launcher, throw, fidget: p.fidget.shown() })
     }
 
     /// What a player's body was doing `back` ticks ago (between ticks, if it is not a whole
@@ -5174,7 +5682,7 @@ impl Sim {
             its.then_some((far, UseTarget::Door(i)))
         });
         let objects = self.gadgets.objects.iter().enumerate().filter_map(|(i, o)| {
-            let far = reached(o.pos).filter(|_| self.mission_objects && o.active && !o.done)?;
+            let far = reached(o.pos).filter(|_| self.mission_objects && o.workable())?;
             within(self.sht_floor_room(o.pos).as_slice()).then_some((far, UseTarget::Object(i)))
         });
         let (far, target) = doors.chain(objects).min_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -5619,50 +6127,63 @@ impl Sim {
                 }
                 self.announce(slot, why, 1.2);
             }
-            // An AI man who works a leaf at rest part open sends it on: he is on his way through
-            Some(i) if self.players[slot].ai_played && self.door_states[i].resting_ajar() => self.team_open(i, slot),
-            // A door aimed part open counts as opening, so this closes it, all the way
+            // A door aimed part open counts as opening, so this closes it, all the way. With `operating_door` his arm
+            // works first
             Some(i) => {
-                // Under `double_doors` its linked leaves first, each turning its own way, then the leaf used
-                if self.double_doors {
-                    // A later door's partners take its way, and none while it takes no press
-                    let way = self.later_door(i).then(|| !self.door_states[i].opening);
-                    let mut linked = self.linked_leaves(i);
-                    if way.is_some() {
-                        linked.retain(|&k| self.door_states[i].busy <= 0.0 && Some(self.door_states[k].opening) != way);
-                    }
-                    for k in linked {
-                        // One still busy going the other way takes the pressed leaf's way with it all the same
-                        if way.is_some() {
-                            self.door_states[k].busy = 0.0;
-                        }
-                        let was = self.door_states[k];
-                        let Some(opening) = door_use::leaves!(self).toggle(k) else { continue };
-                        let action = self.door_action(k, opening);
-                        self.door_notes.push(self.time, k, &was, doornote::DoorBy::Slot(slot), action);
-                        if let Some(name) = self.door_start_sound(k, opening) {
-                            self.play_door_sound(k, name, SoundBy::Player(slot), ev);
-                        }
-                        ev.push(Event::Log(format!("t={:.2} door {} {}", self.time, self.doors[k].name, if opening { "opening" } else { "closing" })));
-                    }
-                    // Just pressed, it does nothing
-                    if self.door_states[i].busy > 0.0 {
-                        return;
-                    }
+                if !self.wait_for_hand(doornote::DoorBy::Slot(slot), i, door_wait::Work::Press) {
+                    self.press_door_now(slot, i, ev);
                 }
-                let was = self.door_states[i];
-                let opening = self.press_door(i);
-                let action = self.door_action(i, opening);
-                self.door_notes.push(self.time, i, &was, doornote::DoorBy::Slot(slot), action);
-                if let Some(name) = self.door_start_sound(i, opening) {
-                    self.play_door_sound(i, name, SoundBy::Player(slot), ev);
-                }
-                self.announce(slot, &format!("DOOR {}", if opening { "OPENING" } else { "CLOSING" }), 1.2);
-                ev.push(Event::Log(format!("t={:.2} door {} {}", self.time, self.doors[i].name, if opening { "opening" } else { "closing" })));
             }
             None if self.start_climb(slot) => {}
             None => self.announce(slot, "NO DOOR IN REACH", 1.0),
         }
+    }
+
+    /// The use key's press of door `i` by the man in `slot`, past the tests of what it may work
+    fn press_door_now(&mut self, slot: usize, i: usize, ev: &mut Vec<Event>) {
+        if self.door_refused(i).is_some() {
+            return;
+        }
+        // An AI man who works a leaf at rest part open sends it on: he is on his way through
+        if self.players[slot].ai_played && self.door_states[i].resting_ajar() {
+            return self.team_open_now(i, slot);
+        }
+        // Under `double_doors` its linked leaves first, each turning its own way, then the leaf used
+        if self.double_doors {
+            // A later door's partners take its way, and none while it takes no press
+            let way = self.later_door(i).then(|| !self.door_states[i].opening);
+            let mut linked = self.linked_leaves(i);
+            if way.is_some() {
+                linked.retain(|&k| self.door_states[i].busy <= 0.0 && Some(self.door_states[k].opening) != way);
+            }
+            for k in linked {
+                // One still busy going the other way takes the pressed leaf's way with it all the same
+                if way.is_some() {
+                    self.door_states[k].busy = 0.0;
+                }
+                let was = self.door_states[k];
+                let Some(opening) = door_use::leaves!(self).toggle(k) else { continue };
+                let action = self.door_action(k, opening);
+                self.door_notes.push(self.time, k, &was, doornote::DoorBy::Slot(slot), action);
+                if let Some(name) = self.door_start_sound(k, opening) {
+                    self.play_door_sound(k, name, SoundBy::Player(slot), ev);
+                }
+                ev.push(Event::Log(format!("t={:.2} door {} {}", self.time, self.doors[k].name, if opening { "opening" } else { "closing" })));
+            }
+            // Just pressed, it does nothing
+            if self.door_states[i].busy > 0.0 {
+                return;
+            }
+        }
+        let was = self.door_states[i];
+        let opening = self.press_door(i);
+        let action = self.door_action(i, opening);
+        self.door_notes.push(self.time, i, &was, doornote::DoorBy::Slot(slot), action);
+        if let Some(name) = self.door_start_sound(i, opening) {
+            self.play_door_sound(i, name, SoundBy::Player(slot), ev);
+        }
+        self.announce(slot, &format!("DOOR {}", if opening { "OPENING" } else { "CLOSING" }), 1.2);
+        ev.push(Event::Log(format!("t={:.2} door {} {}", self.time, self.doors[i].name, if opening { "opening" } else { "closing" })));
     }
 
     /// Aim door `door` at `amount` open (0..1) for the player in `slot`: it moves there and
@@ -5681,8 +6202,18 @@ impl Sim {
         if !self.players.get(slot).is_some_and(|p| p.active && p.respawn_at.is_none() && p.hp > 0.0) {
             return false;
         }
+        // Asked again while his arm is at that door: the latest opening is the one it moves to
+        if self.door_use(doornote::DoorBy::Slot(slot)).is_some_and(|u| u.door == door) {
+            self.wait_for_hand(doornote::DoorBy::Slot(slot), door, door_wait::Work::Aim(amount));
+            return true;
+        }
         if self.door_ahead(slot) != Some(door) || self.door_refused(door).is_some() {
             return false;
+        }
+        // Opening a shut door, or shutting one, takes the motion; a leaf he has begun to open moves at once
+        let shut = self.door_states[door].closed();
+        if (amount > 0.0) == shut && self.wait_for_hand(doornote::DoorBy::Slot(slot), door, door_wait::Work::Aim(amount)) {
+            return true;
         }
         self.hand_leaves.remove(&door);
         self.aim_leaf(slot, door, amount);
@@ -5815,7 +6346,7 @@ impl Sim {
             p.player.pos = at;
             p.look.0 = quantize(ladder::face_yaw(l.out));
         }
-        p.peek = None;
+        p.drop_peek();
         p.player.crouched = false;
         p.throw = None;
         p.charge_from = None;
@@ -5848,6 +6379,58 @@ impl Sim {
             feet
         };
         OnLadder { index, phase: Phase::Mount { from, to, start: self.time }, lateral, going_up: end == End::Bottom }
+    }
+
+    /// With `hands_busy`: whether the man in `slot` is too busy for a ladder, a climb or a door: winding up or throwing,
+    /// reloading, changing what he holds or drawing it
+    pub fn hands_at_work(&self, slot: usize) -> bool {
+        self.hands_busy && (self.ladder_drawing(slot).is_some() || self.players.get(slot).is_some_and(|p| {
+            p.charge_from.is_some() || p.throw.is_some() || p.reload_until.is_some() || p.arms.draw_until > self.time
+        }))
+    }
+
+    /// With `hands_busy`: whether the man in `slot` is where no reload, change or throw begins: on a ladder, up a ledge,
+    /// at work on a door or a thing, landing or in the air
+    pub(crate) fn begins_nothing(&self, slot: usize) -> bool {
+        self.hands_busy && (self.door_busy(slot) || self.players.get(slot).is_some_and(|p| {
+            p.ladder.is_some() || p.climbing.is_some() || p.use_holding || p.plunge.air.is_some() || p.plunge.holds(self.time)
+        }))
+    }
+
+    /// With `hands_busy`: whether character `i` is too busy for a ladder, a climb or a door, by what his `mind` has him at
+    pub(crate) fn character_at_work(&self, mind: Option<&terrorist::Mind>) -> bool {
+        self.hands_busy && mind.is_some_and(|m| m.reload_until.is_some() || m.throwing())
+    }
+
+    /// With `hands_busy`, a landing whose motion is over at `end`: a reload under way is broken, with no rounds, and
+    /// what he holds is drawn again as the motion ends. A character has no draw of his own: only his reload starts
+    /// again then. A throw under way is left to go on
+    pub(super) fn draw_on_landing(&mut self, who: Actor, end: f32) {
+        if !self.hands_busy {
+            return;
+        }
+        match who {
+            Actor::Player(i) => {
+                let p = &mut self.players[i];
+                if p.throw.is_some() || p.charge_from.is_some() {
+                    return;
+                }
+                (p.reload_until, p.hands) = (None, None);
+                let from = (end - LANDING_DRAW_EARLY).max(self.time);
+                let held = arms::hand_of(self, i);
+                if self.ruled_hands(i) {
+                    self.begin_change_at(i, held, held, from);
+                } else {
+                    let p = &mut self.players[i];
+                    (p.arms.draw_until, p.next_shot) = (from + arms::DRAW_SECONDS, from + arms::DRAW_SECONDS);
+                }
+            }
+            Actor::Npc(i) => {
+                if let Some(m) = self.npcs[i].mind.as_mut().filter(|m| m.reload_until.is_some()) {
+                    (m.hands, m.reload_until) = (None, Some(end + m.reload_for));
+                }
+            }
+        }
     }
 
     /// Whether his hands are not his own yet after a ladder: he let go of it and has not landed, or what he holds is
@@ -6246,6 +6829,32 @@ impl Sim {
             .is_some_and(|(_, h)| crate::ledge::Band::of(h, self.ledge_measure).and_then(crate::ledge::travel).is_some())
     }
 
+    /// Whether a strip of the level's file with a ledge lies a climb's reach ahead of feet at `feet` going `facing`, on
+    /// the way to a point as high as `up_to`, swept at `radius` from area `area` (else the one under the feet). A man the game plays
+    /// presses at a ledge only there: stairs and banks rise as much over that reach and are walked. A level without that
+    /// file has no strips to ask
+    pub(crate) fn ledge_strip_ahead(&self, area: Option<(usize, usize)>, feet: V3, facing: [f32; 2], up_to: f32, radius: f32) -> bool {
+        let reach = 2.0 * ladder::WALL_RADIUS;
+        self.ledge_strip_on(area, feet, [feet[0] + facing[0] * reach, up_to, feet[2] + facing[1] * reach], radius)
+    }
+
+    /// Whether the line from `feet` to `to` meets a ledge's strip and nothing that blocks it
+    pub(crate) fn ledge_strip_on(&self, area: Option<(usize, usize)>, feet: V3, to: V3, radius: f32) -> bool {
+        self.sht.as_ref().is_none_or(|sht| sweep::sweep_from(sht, area.or_else(|| sht.area_of(feet)), feet, to, radius) == sweep::Sweep::Ledge)
+    }
+
+    /// Whether the man the game plays in `slot` presses use for a climb: the player's own test (`ledge_in_front`), and a
+    /// ledge's strip on the way ahead
+    pub(crate) fn ai_presses_climb(&self, slot: usize) -> bool {
+        if !self.ledge_in_front(slot) {
+            return false;
+        }
+        let p = &self.players[slot];
+        let yaw = dequantize(p.look.0).to_radians();
+        // The radius of the original's sweep for this: nine tenths of a body's
+        self.ledge_strip_ahead(None, p.player.pos, [-yaw.sin(), yaw.cos()], p.player.pos[1], 0.9 * sweep::RADIUS)
+    }
+
     fn start_ledge_climb(&mut self, slot: usize) -> bool {
         if self.held_by_stun(Actor::Player(slot)) {
             return false;
@@ -6264,7 +6873,7 @@ impl Sim {
         let p = &mut self.players[slot];
         let ledge = crate::ledge::Ledge::new(band, travel, facing, h);
         p.climbing = Some(Climb { from: p.player.pos, to: p.player.pos, start: self.time, ledge: Some(ledge) });
-        p.peek = None;
+        p.drop_peek();
         true
     }
 
@@ -6277,14 +6886,14 @@ impl Sim {
             return self.start_ledge_climb(slot);
         }
         let p = &self.players[slot];
-        if !self.climb || p.climbing.is_some() || p.respawn_at.is_some() || self.held_by_stun(Actor::Player(slot)) {
+        if !self.climb || self.door_busy(slot) || p.climbing.is_some() || p.respawn_at.is_some() || self.held_by_stun(Actor::Player(slot)) {
             return false;
         }
         let yaw = dequantize(p.look.0).to_radians();
         let Some(to) = self.world.climb_target(&p.player, [-yaw.sin(), yaw.cos()]) else { return false };
         let p = &mut self.players[slot];
         p.climbing = Some(Climb { from: p.player.pos, to, start: self.time, ledge: None });
-        p.peek = None;
+        p.drop_peek();
         true
     }
 
@@ -6360,6 +6969,8 @@ impl Sim {
         }
         let climbed = self.climb_on(slot, dt);
         if climbed || self.ladder_on(slot, input, dt) {
+            // Off his feet nothing slows him and nothing is noted
+            self.players[slot].climb = Default::default();
             if self.spread_by_speed() {
                 // Up a ledge as at a whole run; on a ladder by his real speed, up and down too
                 let to = self.players[slot].player.pos;
@@ -6377,6 +6988,7 @@ impl Sim {
         }
         // In the air nothing steers him: `plunges_tick` has moved him
         if self.players[slot].plunge.air.is_some() {
+            self.players[slot].climb = Default::default();
             if self.spread_by_speed() {
                 self.step_spread_off_his_feet(slot, input, 1.0, dt);
             }
@@ -6393,7 +7005,10 @@ impl Sim {
         let (wounds, leg_wounds) = (self.players[slot].wounds, self.players[slot].leg_wounds);
         let load = self.paced_load(Actor::Player(slot));
         let scale = crate::motion::scale(self.motion_clock);
-        let full = |m| movement::loaded_pace(m, crouched, load, wounds, leg_wounds, fatigued) * scale;
+        // The way up, under the same top as his load and wounds
+        let slope = self.players[slot].climb.factor();
+        let slowing = movement::slowdown_sloped(load, wounds, fatigued, slope) / movement::slowdown_tired(load, wounds, fatigued);
+        let full = |m| movement::loaded_pace(m, crouched, load, wounds, leg_wounds, fatigued) * slowing * scale;
         // Forward and back go no faster than his team's slowest (`team_pace`)
         let cap = self.players[slot].pace.cap;
         let speed = |m| match cap {
@@ -6406,26 +7021,37 @@ impl Sim {
         let world = &self.world;
         let clearance = |by: f32| leaned_clearance(world, &body, side, by);
         let lean_move = self.lean_move;
-        let peek = &mut self.players[slot].peek;
-        // Holding a peek key stands the player still (with lean_move, they walk on, leaning). Let go, a direction moves them at once,
-        // and the lean plays back the faster.
-        let leaning = input.peek_left || input.peek_right;
-        let off = !leaning && (input.forward || input.left || input.back || input.right);
-        let dt_peek = if off { dt * peek::HURRY } else { dt };
+        let rules = self.peek_rules;
+        let pace = movement::slowdown_tired(load, wounds, fatigued);
+        let p = &mut self.players[slot];
+        let (peek, state) = (&mut p.peek, &mut p.peek_state);
+        // Holding a peek key stands the player still (with lean_move, they walk on, leaning). Let go, a direction moves them at once
         let was_leaning = peek.is_some();
-        *peek = peek::Peek::step(*peek, input.peek_left && alive, input.peek_right && alive, crouched, dt_peek, clearance);
-        let still = peek.is_some() && !off && !lean_move;
+        let still = if rules {
+            let keys = peek::Keys { peek_left: input.peek_left && alive, peek_right: input.peek_right && alive, left: input.left && alive, right: input.right && alive, forward: input.forward && alive, back: input.back && alive };
+            *peek = state.step(*peek, keys, crouched, dt, pace, lean_move, clearance);
+            peek.is_some() && !lean_move
+        } else {
+            // and the lean plays back the faster
+            let leaning = input.peek_left || input.peek_right;
+            let off = !leaning && (input.forward || input.left || input.back || input.right);
+            let dt_peek = if off { dt * peek::HURRY } else { dt };
+            *peek = peek::Peek::step(*peek, input.peek_left && alive, input.peek_right && alive, crouched, dt_peek, clearance);
+            peek.is_some() && !off && !lean_move
+        };
         let leaned = was_leaning != peek.is_some();
         // Leaning, a player walks: no running
         let run = input.run && !(lean_move && peek.is_some());
 
+        // A zoom or water may take the run away, each way by itself
+        let runs = self.runs(slot, run);
         let yaw_rad = input.look().0.to_radians();
         let fwd_flat = [-yaw_rad.sin(), 0.0, -yaw_rad.cos()];
         let (w, a, s_, d) = (input.forward && !still, input.left && !still, input.back && !still, input.right && !still);
         self.players[slot].move_held = w || a || s_ || d;
         // The spread follows the motion the keys play: running forward, or else at a shuffle
         // (the walk is the original's slow walk), as it does for a diagonal
-        let pace = if w && run && !s_ { aim::Pace::Run } else if w || a || s_ || d { aim::Pace::Shuffle } else { aim::Pace::Stopped };
+        let pace = if w && runs.ahead && !s_ { aim::Pace::Run } else if w || a || s_ || d { aim::Pace::Shuffle } else { aim::Pace::Stopped };
         let running = matches!(pace, aim::Pace::Run);
         // By `Sim::spread_by_gait` the player's man and the original AI's operatives go by the original's rules for a
         // gun's spread; an elite team's man and the modern handling keep theirs
@@ -6433,14 +7059,14 @@ impl Sim {
         // The way he moves, as the original numbers it: ahead or back goes before a side key
         let zoom = if by_gait && self.weapon_zooms { self.magnification(slot) } else { 1.0 };
         let way: u8 = if w != s_ {
-            match (w, run) {
+            match (w, if w { runs.ahead } else { runs.back }) {
                 (true, true) if zoom <= 3.0 => 0,
                 (true, _) => 2,
                 (false, true) if !crouched && zoom <= 1.0 => 7,
                 (false, _) => 6,
             }
         } else if a != d {
-            match (d, run && zoom <= 3.0) {
+            match (d, runs.side && zoom <= 3.0) {
                 (true, true) => 9,
                 (false, true) => 11,
                 (true, false) => 8,
@@ -6507,11 +7133,12 @@ impl Sim {
             p.aim.jolt(closed);
         }
         // A walk (not a run) is as fast as the stick is pushed, where the rule is on
-        let share = if self.analog_walk && !run { movement::stick_share(input.stick) } else { 1.0 };
+        let running_now = if w != s_ { if w { runs.ahead } else { runs.back } } else { runs.side };
+        let share = if self.analog_walk && !running_now { movement::stick_share(input.stick) } else { 1.0 };
         // A loaded man's run is still heard as a run: the steps are told by the pace he would go at unloaded
         // Nor does his team's pace make a walker of a runner: its share is divided out with the rest
         if w != s_ {
-            let way = match (w, run) {
+            let way = match (w, running_now) {
                 (true, true) => movement::Movement::Run,
                 (true, false) => movement::Movement::Walk,
                 (false, true) => movement::Movement::RunBack,
@@ -6519,13 +7146,15 @@ impl Sim {
             };
             self.players[slot].pace.hold(speed(way), full(way));
         }
-        self.players[slot].walk_share = share * self.players[slot].pace.share() * load.map_or(1.0, |load| movement::slowdown_tired(Some(load), wounds, fatigued));
+        // With no load rule the way up alone slows the pace he is told by
+        let slowed = load.map_or_else(|| movement::slowdown_sloped(None, 0, false, slope), |load| movement::slowdown_sloped(Some(load), wounds, fatigued, slope));
+        self.players[slot].walk_share = share * self.players[slot].pace.share() * slowed;
         self.players[slot].running = alive && running;
         let scale = self.speed_scale * share;
         let fwd_speed = scale * if w == s_ { 0.0 }
-            else if w { speed(if run { movement::Movement::Run } else { movement::Movement::Walk }) }
-            else { -speed(if run { movement::Movement::RunBack } else { movement::Movement::Back }) };
-        let side = |right: bool| speed(movement::movement_from_keys(false, false, !right, right, run));
+            else if w { speed(if runs.ahead { movement::Movement::Run } else { movement::Movement::Walk }) }
+            else { -speed(if runs.back { movement::Movement::RunBack } else { movement::Movement::Back }) };
+        let side = |right: bool| speed(movement::movement_from_keys(false, false, !right, right, runs.side));
         let side_speed = scale * if a == d { 0.0 } else if d { side(true) } else { -side(false) };
         // Forward or back with a side key, the original keeps the forward or back pace and turns
         // it toward the side by the hips' 27 degrees
@@ -6566,6 +7195,13 @@ impl Sim {
         }
         let after = self.players[slot].player.pos;
         self.players[slot].moved_speed = ((after[0] - before[0]).powi(2) + (after[2] - before[2]).powi(2)).sqrt() / dt.max(1e-4);
+        if self.pace_rules {
+            let p = &mut self.players[slot];
+            p.climb.went = if slope > 1.0 { slope } else { 0.0 };
+            if p.player.on_ground && (after[0] != before[0] || after[2] != before[2]) {
+                p.climb.walked(after);
+            }
+        }
         if by_speed {
             let p = &self.players[slot];
             // In the air he is as at a whole run, however little he goes across the ground; where only a sprint
@@ -6641,6 +7277,7 @@ impl Sim {
         let fatigued = self.tired(slot);
         let share = |m| {
             let pace = movement::loaded_pace(m, false, load, p.wounds, p.leg_wounds, fatigued);
+            let pace = pace * movement::slowdown_sloped(load, p.wounds, fatigued, p.climb.factor()) / movement::slowdown_tired(load, p.wounds, fatigued);
             let capped = p.pace.cap.map_or(pace, |cap| pace.min(cap / crate::motion::scale(self.motion_clock)));
             capped / movement::ground_speed(movement::Movement::Run)
         };
@@ -6767,30 +7404,38 @@ impl Sim {
         }
         let now = self.time;
         let mut finished = false;
+        let changing = self.changing(slot);
+        let no_new = self.begins_nothing(slot);
         match self.players[slot].throw {
             None => {
                 let p = &mut self.players[slot];
-                // A fall takes his hands off the trigger: what was drawn back is not let go
-                if p.plunge.holds(now) {
+                // A fall takes his hands off the trigger, as does a door: what was drawn back is not let go
+                if p.plunge.holds(now) || self.door_uses.iter().any(|u| u.by == doornote::DoorBy::Slot(slot)) {
                     p.charge_from = None;
                     return;
                 }
-                if input.fire && p.grenades_left > 0 {
-                    p.charge_from.get_or_insert(now);
+                if input.fire && !changing && p.grenades_left > 0 {
+                    // A wind-up under way goes on; none begins where nothing does
+                    if !no_new {
+                        p.charge_from.get_or_insert(now);
+                    }
                 } else if let Some(from) = p.charge_from.take() {
                     let charge = ((now - from) / grenade::CHARGE_SECONDS).clamp(0.0, 1.0);
                     if charge >= 1.0 {
                         self.gadgets.bar_done = Some((slot, crate::action_bar::ActionId::of_grenade(&self.players[slot].gear.def().name), now));
                     }
-                    let p = &mut self.players[slot];
-                    p.throw = Some(Throw { start: now, charge, thrown: false });
-                } else if input.fire && p.grenades_left == 0 && now >= p.message.1 {
+                    let throw = self.new_throw(slot, charge);
+                    self.players[slot].throw = Some(throw);
+                } else if input.fire && p.grenades_left == 0 && now >= p.message.1 && !self.keeps_empty_hands(slot) {
                     self.announce(slot, "NO GRENADES", 0.8);
                 }
             }
             Some(mut th) => {
-                let progress = (now - th.start) / THROW_SECONDS;
-                if !th.thrown && progress >= THROW_RELEASE {
+                if th.motion != 0 {
+                    th.retime(now, self.player_stretch(slot));
+                }
+                let progress = th.share(now);
+                if !th.thrown && progress >= th.release() {
                     // par+: rainbow_ai
                     // An elite team's frag that is not safe now stays in the hand, and none is spent
                     if let Some(d) = self.players[slot].throw_guard {
@@ -6841,7 +7486,7 @@ impl Sim {
         }
         if finished {
             self.players[slot].throw = None;
-            if self.players[slot].grenades_left == 0 {
+            if self.players[slot].grenades_left == 0 && !self.keeps_empty_hands(slot) {
                 // Another type, if they carry one with any left
                 if !self.players[slot].pick_grenade(true) || self.players[slot].grenades_left == 0 {
                     self.players[slot].equipped_grenade = false;
@@ -6909,36 +7554,60 @@ impl Sim {
     /// Shooting: a ray from the eye along the view, stopped by walls
     fn shoot(&mut self, slot: usize, forward_cam: V3, ev: &mut Vec<Event>) {
         let now = self.time;
-        // Nothing fires, and no empty gun starts its reload, while he is stunned
-        if self.held_by_stun(Actor::Player(slot)) {
+        // Nothing fires, and no empty gun starts its reload, while he is stunned or has his hand at a door
+        if self.held_by_stun(Actor::Player(slot)) || self.door_busy(slot) {
+            self.let_go(slot, now);
             let arms = &mut self.players[slot].arms;
             (arms.down, arms.burst) = (false, 0);
             return;
         }
+        let ruled = self.ruled_trigger(slot);
+        let changing = self.changing(slot);
+        let no_new = self.begins_nothing(slot);
         let p = &mut self.players[slot];
         let trigger = p.gun_trigger;
         // On the safety the trigger does nothing at all: no shot, no sound and no reload of an empty magazine
         if self.fire_select && p.arms.mode().unwrap_or(p.arms.bare) == Mode::Safety {
             p.arms.down = false;
             p.arms.burst = 0;
+            self.let_go(slot, now);
             return;
         }
         // Single shots and bursts want the trigger let go and pulled again
         let fresh = trigger && !p.arms.down;
         p.arms.down = trigger;
-        if trigger && p.reload_until.is_none() && p.ammo == 0 && p.reserve > 0 {
-            p.reload_until = Some(now + RELOAD_SECONDS);
+        // (under the trigger's rules an empty gun's trigger does nothing for the man played; an AI man asks as before)
+        if trigger && !changing && !no_new && p.reload_until.is_none() && p.ammo == 0 && p.reserve > 0 && (!ruled || p.ai_played) {
+            self.begin_reload(slot);
             // A reload an empty gun starts is heard as one by the key is
             if self.stock_ai_leftovers {
                 self.players_reload_noise(slot);
             }
         }
         let p = &mut self.players[slot];
+        // Under the trigger's rules a pull is taken only when its wait is over, a trigger held through it then too
+        let (fresh, taken) = if ruled {
+            let p = &self.players[slot];
+            let want = trigger && !changing && p.ammo > 0 && p.reload_until.is_none();
+            let take = want && !p.firing && now - p.released_at >= self.pull_wait_of(slot);
+            if !want {
+                self.let_go(slot, now);
+            } else if take {
+                let p = &mut self.players[slot];
+                (p.firing, p.hold_fired, p.hold_end) = (true, false, now);
+            }
+            (take, self.players[slot].firing)
+        } else {
+            (fresh, false)
+        };
+        let p = &mut self.players[slot];
         let mode = p.arms.mode().unwrap_or(p.arms.bare);
-        if mode == Mode::Burst && fresh && p.arms.burst == 0 && now >= p.next_shot {
+        if !ruled && mode == Mode::Burst && fresh && p.arms.burst == 0 && now >= p.next_shot {
             p.arms.burst = arms::BURST;
         }
         let wants = match mode {
+            Mode::Auto if ruled => taken,
+            Mode::Single | Mode::Burst if ruled => taken && !p.hold_fired,
             Mode::Auto => trigger,
             Mode::Single => fresh,
             Mode::Burst => p.arms.burst > 0,
@@ -6950,18 +7619,52 @@ impl Sim {
             }
             return;
         }
-        p.ammo -= 1;
+        // A burst under the trigger's rules leaves whole, as far as the magazine goes; else one round
+        let whole = ruled && mode == Mode::Burst;
+        let rounds = if whole { p.ammo.min(u32::from(arms::BURST)) } else { 1 };
         let cycle = p.arms.cycle();
         // A full auto held down (`Sim::held_auto`) counts its rounds from when the trigger went down, not from the
         // tick each left on
         let from = if self.held_auto && mode == Mode::Auto && !fresh && now - p.next_shot < TICK { p.next_shot } else { now };
-        p.next_shot = from + cycle; // the MP5K fires about 800 rounds a minute
+        if ruled && mode != Mode::Auto {
+            // Single shots and bursts wait by the pull alone
+            p.hold_fired = true;
+            p.next_shot = now;
+            if whole {
+                p.hold_end = now + f32::from(arms::BURST) * cycle;
+            }
+        } else {
+            p.next_shot = from + cycle; // the MP5K fires about 800 rounds a minute
+        }
         if p.arms.burst > 0 {
             p.arms.burst -= 1;
             if p.arms.burst == 0 {
                 p.next_shot += arms::BURST_PAUSE;
             }
         }
+        let burst = mode == Mode::Burst;
+        // (a burst's sound comes with its first round alone)
+        let first = if whole { burst } else { p.arms.burst + 1 == arms::BURST };
+        for k in 0..rounds {
+            self.players[slot].shot_burst = match burst {
+                false => 0,
+                true if first && k == 0 => 1,
+                true => 2,
+            };
+            self.round_leaves(slot, forward_cam, whole, ev);
+        }
+        if whole {
+            for _ in 0..rounds {
+                self.players[slot].aim.fired();
+            }
+        }
+    }
+
+    /// One round of `shoot` leaves the gun in `slot`'s hand. `whole`: it is one of a burst whose rounds leave together.
+    fn round_leaves(&mut self, slot: usize, forward_cam: V3, whole: bool, ev: &mut Vec<Event>) {
+        let now = self.time;
+        let p = &mut self.players[slot];
+        p.ammo -= 1;
         p.flash_until = now + 0.05;
         let (pellets, spread) = p.arms.weapon().map_or((1, 0.0), |w| (loaded_round(self.gunfire.as_ref().filter(|_| self.chosen_ammo), w).1.max(1), w.pellet_spread));
         let heard = p.arms.weapon().and_then(|w| w.sound.clone()).unwrap_or_else(|| PLAYER_SHOT.to_string());
@@ -7010,7 +7713,10 @@ impl Sim {
             };
             (aimed, p.aim.angle.to_degrees(), off.to_degrees(), stood)
         });
-        self.players[slot].aim.fired();
+        // (a whole burst leaves within one spread, which then opens for each of its rounds)
+        if !whole {
+            self.players[slot].aim.fired();
+        }
         self.players[slot].fired_at = self.time;
         let dir = deflect(aimed, off, round);
         if self.fired.is_some() {
@@ -7307,6 +8013,11 @@ impl Sim {
             self.bullet_on(eye, dir, by, ev, None);
         }
         self.harm_struck_devices(ev);
+        let shooter = match by {
+            Shooter::Player(s) => self.occupant(s),
+            Shooter::Character(_) => Occupant { slot: usize::MAX, joined: 0 },
+        };
+        self.harm_struck_objectives(shooter, ev);
     }
 
     /// The shot of a grenade launcher, in place of the bullet: a round of its gun, from `eye` along `dir` at its file's
@@ -7325,7 +8036,7 @@ impl Sim {
         let start = shot_start(eye, dir);
         let end = [start[0] + dir[0], start[1] + dir[1], start[2] + dir[2]];
         ev.push(match by {
-            Shooter::Player(player) => Event::Shot { player, start, end, hit_character: false },
+            Shooter::Player(player) => Event::Shot { player, start, end, hit_character: false, burst: self.players[player].shot_burst },
             Shooter::Character(npc) => Event::CharacterShot { npc, start, end },
         });
         // From a place in no room nothing leaves the gun
@@ -7368,6 +8079,9 @@ impl Sim {
         // around the players are solid, so this alone says what stops a character's bullet,
         // and whether a player's reaches someone far off.
         let portal = self.portal_shots();
+        // The men it has gone through on its way here, and the way it was fired
+        let men = carry.as_ref().map_or_else(Vec::new, |c| c.men.clone());
+        let aim = carry.as_ref().map_or(dir, |c| c.aim);
         let start_rooms = carry.as_ref().map_or_else(|| self.start_rooms(by, eye), |c| c.rooms.clone());
         let crossed = self.flight(eye, dir, &start_rooms);
         let far_wall = |sim: &Sim| sim.world.bullet_hit_in(eye, dir, 20000.0, &crossed).map(|h| h.dist);
@@ -7389,7 +8103,7 @@ impl Sim {
             for (i, npc) in self.npcs.iter().enumerate() {
                 // A character's bullet never hits the man who fired it. By `terrorist_crossfire` it
                 // hits anyone else; off, a terrorist's bullets pass through other terrorists
-                if npc.health.is_dead() || matches!(by, Shooter::Character(s) if s == i || (!self.terrorist_crossfire && npc.mind.is_some())) {
+                if (npc.health.is_dead() && !self.still_falling(npc)) || men.contains(&Actor::Npc(i)) || matches!(by, Shooter::Character(s) if s == i || (!self.terrorist_crossfire && npc.mind.is_some())) {
                     continue;
                 }
                 // Before he is posed: the line has to pass near him, short of the wall it ends at and of a man it has struck
@@ -7418,7 +8132,7 @@ impl Sim {
 
         // By `body_clearance` a player past the wall the shot ends at is not posed at all
         let player_limit = if self.body_clearance { flown.map_or(f32::INFINITY, |w| w + POSED_REACH) } else { f32::INFINITY };
-        let hit_player = self.player_hit_short_of(by, eye, dir, player_limit)
+        let hit_player = self.player_hit_short_of(by, eye, dir, player_limit, &men)
             .filter(|&(v, d, _, _)| reaches(&self.line_rooms(self.players[v].player.pos, self.players[v].current_room), d));
 
         if let Some(line) = self.shot_line.as_mut() {
@@ -7452,6 +8166,7 @@ impl Sim {
             // A device that takes of its energy: it goes on from there with what is left, or ends there
             if let Some((t, left, found)) = self.devices_struck(eye, dir, reach, ammo.as_ref(), energy, gone, &past) {
                 past.push(found);
+                self.strike_objectives(eye, dir, t, ammo.as_ref(), energy, gone);
                 let at: V3 = std::array::from_fn(|k| eye[k] + dir[k] * t);
                 if self.reacts_as_original() || self.hostage_fright {
                     self.note_near_misses(eye, dir, by, Some(t), None, None);
@@ -7459,14 +8174,14 @@ impl Sim {
                 let (doors, cars) = carry.take().map_or_else(|| (Vec::new(), Vec::new()), |c| (c.doors, c.cars));
                 if let Some(left) = left {
                     let on: V3 = std::array::from_fn(|k| at[k] + dir[k] * 0.5);
-                    self.bullet_on(on, dir, by, ev, Some(Pierced { muzzle, start, flown: gone + t + 0.5, energy: left, rooms: crossed.clone(), seen, doors, cars, devices: past }));
+                    self.bullet_on(on, dir, by, ev, Some(Pierced { muzzle, start, flown: gone + t + 0.5, energy: left, rooms: crossed.clone(), seen, doors, cars, devices: past, men: men.clone(), aim }));
                     return;
                 }
                 if self.keeping() {
-                    self.note_shot(by, muzzle, dir, std::mem::take(&mut seen));
+                    self.note_shot(by, muzzle, aim, std::mem::take(&mut seen));
                 }
                 ev.push(match by {
-                    Shooter::Player(player) => Event::Shot { player, start, end: at, hit_character: false },
+                    Shooter::Player(player) => Event::Shot { player, start, end: at, hit_character: !men.is_empty(), burst: self.players[player].shot_burst },
                     Shooter::Character(npc) => Event::CharacterShot { npc, start, end: at },
                 });
                 return;
@@ -7486,6 +8201,7 @@ impl Sim {
                     && best.as_ref().is_none_or(|(_, h)| d < h.distance) && hit_player.is_none_or(|h| d < h.1)
             });
             if let Some((car, d, pane)) = car_hit {
+                self.strike_objectives(eye, dir, d, ammo.as_ref(), energy, gone);
                 let at = [0, 1, 2].map(|k| eye[k] + dir[k] * d);
                 // Whether it flies on past what it struck, and with what energy
                 let through = match pane {
@@ -7508,14 +8224,14 @@ impl Sim {
                     passed.push((car, pane));
                     let on = [0, 1, 2].map(|k| at[k] + dir[k] * 0.5);
                     let doors = carry.take().map_or_else(Vec::new, |c| c.doors);
-                    self.bullet_on(on, dir, by, ev, Some(Pierced { muzzle, start, flown: gone + d + 0.5, energy: left, rooms: crossed.clone(), seen, doors, cars: passed, devices: past }));
+                    self.bullet_on(on, dir, by, ev, Some(Pierced { muzzle, start, flown: gone + d + 0.5, energy: left, rooms: crossed.clone(), seen, doors, cars: passed, devices: past, men: men.clone(), aim }));
                     return;
                 }
                 if self.keeping() {
-                    self.note_shot(by, muzzle, dir, std::mem::take(&mut seen));
+                    self.note_shot(by, muzzle, aim, std::mem::take(&mut seen));
                 }
                 ev.push(match by {
-                    Shooter::Player(player) => Event::Shot { player, start, end: at, hit_character: false },
+                    Shooter::Player(player) => Event::Shot { player, start, end: at, hit_character: !men.is_empty(), burst: self.players[player].shot_burst },
                     Shooter::Character(npc) => Event::CharacterShot { npc, start, end: at },
                 });
                 return;
@@ -7537,12 +8253,13 @@ impl Sim {
                     // It flies on through the whole pane with what the glass left it, or the pane
                     // stops it as a wall does
                     let Some(left) = left else { break };
+                    self.strike_objectives(eye, dir, gd, ammo.as_ref(), energy, gone);
                     ev.push(Event::Log(format!("t={now:.2} shot went through glass {} whole with {left:.0} energy left", self.panes[gi].name)));
                     let on = [at[0] + dir[0] * 0.5, at[1] + dir[1] * 0.5, at[2] + dir[2] * 0.5];
                     let name = self.panes[gi].name.clone();
                     self.world.switch_off(&name);
                     let doors = carry.take().map_or_else(Vec::new, |c| c.doors);
-                    self.bullet_on(on, dir, by, ev, Some(Pierced { muzzle, start, flown: gone + gd + 0.5, energy: left, rooms: crossed.clone(), seen, doors, cars: passed.clone(), devices: past.clone() }));
+                    self.bullet_on(on, dir, by, ev, Some(Pierced { muzzle, start, flown: gone + gd + 0.5, energy: left, rooms: crossed.clone(), seen, doors, cars: passed.clone(), devices: past.clone(), men: men.clone(), aim }));
                     self.world.switch_on(&name);
                     return;
                 }
@@ -7560,12 +8277,13 @@ impl Sim {
             ev.push(Event::Sound { name: "C_GBRKMD.WAV".to_string(), at: Some(self.panes[gi].center()), gain: 1.0, by: Some(by.into()) });
             // Who and what is behind the glass is sought anew from it: while it was whole, nobody there could be struck
             if let (true, Some((_, Some(left), _))) = (self.shot_through_glass, on_pane) {
+                self.strike_objectives(eye, dir, gd, ammo.as_ref(), energy, gone);
                 if self.reacts_as_original() || self.hostage_fright {
                     self.note_near_misses(eye, dir, by, Some(gd), None, None);
                 }
                 let on = [at[0] + dir[0] * 0.5, at[1] + dir[1] * 0.5, at[2] + dir[2] * 0.5];
                 let doors = carry.take().map_or_else(Vec::new, |c| c.doors);
-                self.bullet_on(on, dir, by, ev, Some(Pierced { muzzle, start, flown: gone + gd + 0.5, energy: left, rooms: crossed.clone(), seen, doors, cars: passed.clone(), devices: past.clone() }));
+                self.bullet_on(on, dir, by, ev, Some(Pierced { muzzle, start, flown: gone + gd + 0.5, energy: left, rooms: crossed.clone(), seen, doors, cars: passed.clone(), devices: past.clone(), men: men.clone(), aim }));
                 return;
             }
             wall = near_wall(self);
@@ -7573,13 +8291,21 @@ impl Sim {
 
         // Another player in the way, nearer than whatever else was hit
         let hit_player = hit_player.filter(|h| wall.is_none_or(|w| h.1 <= w) && best.as_ref().is_none_or(|(_, b)| h.1 < b.distance));
+        // The objective objects up to the first thing it may stop at
+        let stops = best.as_ref().map(|b| b.1.distance).into_iter().chain(hit_player.map(|h| h.1)).chain(wall).fold(20000.0, f32::min);
+        self.strike_objectives(eye, dir, stops, ammo.as_ref(), energy, gone);
         // A bullet of another side passing close by a terrorist is a near miss to it, which its
         // reaction to what it hears goes by (`terrorist::react_to_threats`)
         if self.reacts_as_original() || self.hostage_fright {
             self.note_near_misses(eye, dir, by, wall, best.as_ref().map(|(k, h)| (*k, h.distance)), hit_player.map(|h| h.1));
         }
+        let burst = match by {
+            Shooter::Player(player) => self.players[player].shot_burst,
+            Shooter::Character(_) => 0,
+        };
+        let set_out = self.set_out(ammo.as_ref(), energy);
         let shot = |end: V3, hit_character: bool| match by {
-            Shooter::Player(player) => Event::Shot { player, start, end, hit_character },
+            Shooter::Player(player) => Event::Shot { player, start, end, hit_character, burst },
             Shooter::Character(npc) => Event::CharacterShot { npc, start, end },
         };
         if let Some((victim, dist, part, zone)) = hit_player {
@@ -7589,6 +8315,8 @@ impl Sim {
                 Shooter::Player(a) => (Some(self.occupant(a)), if part == combat::BodyPart::Head { Cause::HeadShot } else { Cause::Shot }),
                 Shooter::Character(_) => (None, Cause::Terrorist),
             };
+            // One already down is still met while he falls
+            let down = self.players[victim].respawn_at.is_some();
             if let Some(a) = attacker {
                 self.count(a, |p| p.stats.hits += 1);
                 self.tally_part(a.slot, part);
@@ -7597,10 +8325,16 @@ impl Sim {
             self.count(struck, |p| p.stats.taken += 1);
             let armor = self.armor_of(Actor::Player(victim));
             let (effect, stun) = self.bullet_effect(ammo.as_ref(), part, from, dist, energy, gone, armor);
-            let effect = self.player_bullet_stun(victim, part, from, stun, effect, ev);
+            let on = self.pierce_man(ammo.as_ref(), part, from, armor, energy, gone + dist).map(|left| (Actor::Player(victim), dist, left));
+            let effect = if down { effect } else { self.player_bullet_stun(victim, part, from, stun, effect, ev) };
             let effect_name = effect.as_ref().map(|e| format!("{e:?}"));
-            let amount = self.player_bullet_damage(victim, effect, part);
-            self.tally_wound(victim, effect, part);
+            let amount = if down { 0.0 } else { self.player_bullet_damage(victim, effect, part) };
+            if !down {
+                self.tally_wound(victim, effect, part);
+            } else if effect == Some(crate::gfcm::Effect::Dead) {
+                // Down and hit again before he lies, he dies of it
+                self.players[victim].incapacitated = false;
+            }
             let shooter = Sim::actor_of(by);
             let weapon = if self.keeping() { self.weapon_name(by) } else { String::new() };
             // The record's distances are from the gun, through any doors
@@ -7614,7 +8348,8 @@ impl Sim {
                 self.shot_pierced = carry.as_ref().map_or_else(Vec::new, |c| c.doors.clone());
             }
             self.probe_hit(Actor::Player(victim), point);
-            let was_up = self.players[victim].respawn_at.is_none();
+            let was_up = !down;
+            let before = ev.len();
             self.hurt_player_by(victim, attacker, amount, point, Wound::Shot(part, from), zone, cause, effect, ev);
             // A terrorist whose bullet put an operative down may taunt him
             if let (Shooter::Character(k), true) = (by, was_up && self.players[victim].respawn_at.is_some()) {
@@ -7623,16 +8358,26 @@ impl Sim {
             self.shot_pierced.clear();
             let line = self.shot_ctx.take().and_then(|c| c.5);
             if self.keeping() {
-                let result = if self.players[victim].respawn_at.is_some() { "Killed" } else { "Injured" };
+                let result = if down { "Ignored" } else if self.players[victim].respawn_at.is_some() { "Killed" } else { "Injured" };
                 let hp = self.players[victim].hp;
                 self.note(Trace::Hit { t: now, shooter, victim: Actor::Player(victim), weapon, dist: far, part: format!("{part:?}"), effect: effect_name, result: result.to_string(), hp, line });
                 seen.push(Target::Actor { who: Actor::Player(victim), part: format!("{part:?}"), dist: far });
-                self.note_shot(by, muzzle, dir, std::mem::take(&mut seen));
             }
-            ev.push(match zone {
+            let struck_him = match zone {
                 Some(zone) => Event::OperativeHit { player: victim, zone, from: eye },
                 None => Event::ManHit { player: victim, from: eye },
-            });
+            };
+            if let Some(on) = on {
+                // Before what his hurt sends: no shot's end tells where this hit was
+                ev.insert(before, struck_him);
+                let (doors, cars) = carry.take().map_or_else(|| (Vec::new(), Vec::new()), |c| (c.doors, c.cars));
+                self.through_man(by, eye, dir, on, &crossed, Pierced { muzzle, start, flown: gone, energy: set_out, rooms: Vec::new(), seen, doors, cars, devices: past, men, aim }, ev);
+                return;
+            }
+            ev.push(struck_him);
+            if self.keeping() {
+                self.note_shot(by, muzzle, aim, std::mem::take(&mut seen));
+            }
             ev.push(shot(point, true));
             return;
         }
@@ -7641,6 +8386,8 @@ impl Sim {
                 self.probe_hit(Actor::Npc(i), hit.point);
                 let armor = self.armor_of(Actor::Npc(i));
                 let (effect, stun) = self.bullet_effect(ammo.as_ref(), hit.part, hit.facing, hit.distance, energy, gone, armor);
+                let on = self.pierce_man(ammo.as_ref(), hit.part, hit.facing, armor, energy, gone + hit.distance).map(|left| (Actor::Npc(i), hit.distance, left));
+                let was_down = self.npcs[i].health.is_dead();
                 let (result, effect) = self.bullet_into_npc(i, &hit, effect, stun, ev);
                 self.npcs[i].felled_by_enemy |= matches!(result, HitResult::Killed);
                 if matches!(result, HitResult::Killed) {
@@ -7649,12 +8396,25 @@ impl Sim {
                 if self.keeping() {
                     self.note_bullet_on_npc(by, i, &combat::Hit { distance: hit.distance + gone, ..hit }, dir, effect.as_ref().map(|e| format!("{e:?}")), result);
                     seen.push(Target::Actor { who: Actor::Npc(i), part: format!("{:?}", hit.part), dist: hit.distance + gone });
-                    self.note_shot(by, muzzle, dir, std::mem::take(&mut seen));
+                }
+                // Before what his hurt sends where the round goes on: no shot's end tells where this hit was
+                let struck_him = Event::BodyHit { npc: i, zone: hit.zone, from: eye };
+                if on.is_some() {
+                    ev.push(struck_him.clone());
+                } else if self.keeping() {
+                    self.note_shot(by, muzzle, aim, std::mem::take(&mut seen));
                 }
                 ev.push(Event::Log(format!("t={now:.2} character {shooter}'s shot hit character {i}: {:?} from the {:?}, {:?}, hp now {}", hit.part, hit.facing, result, self.npcs[i].health.hp)));
                 ev.push(Event::Sound { name: "C_BHTHT.WAV".to_string(), at: Some(hit.point), gain: 1.0, by: Some(by.into()) });
-                self.hurt_cry(i, effect, result, matches!(result, HitResult::Killed), Some(by.into()), ev);
-                ev.push(Event::BodyHit { npc: i, zone: hit.zone, from: eye });
+                if !was_down {
+                    self.hurt_cry(i, effect, result, matches!(result, HitResult::Killed), Some(by.into()), ev);
+                }
+                if let Some(on) = on {
+                    let (doors, cars) = carry.take().map_or_else(|| (Vec::new(), Vec::new()), |c| (c.doors, c.cars));
+                    self.through_man(by, eye, dir, on, &crossed, Pierced { muzzle, start, flown: gone, energy: set_out, rooms: Vec::new(), seen, doors, cars, devices: past, men, aim }, ev);
+                    return;
+                }
+                ev.push(struck_him);
                 ev.push(shot(hit.point, true));
                 return;
             }
@@ -7667,18 +8427,18 @@ impl Sim {
                 seen.extend(struck.map(|t| match through { Some((d, _, left)) => gone_through(from_muzzle(t, gone), &self.doors[d], left), None => from_muzzle(t, gone) }));
             }
             if let Some(through) = through {
-                self.through_door(by, eye, dir, through, &crossed, Pierced { muzzle, start, flown: gone, energy: 0.0, rooms: Vec::new(), seen, doors: carry.take().map_or_else(Vec::new, |c| c.doors), cars: passed.clone(), devices: past.clone() }, ev);
+                self.through_door(by, eye, dir, through, &crossed, Pierced { muzzle, start, flown: gone, energy: set_out, rooms: Vec::new(), seen, doors: carry.take().map_or_else(Vec::new, |c| c.doors), cars: passed.clone(), devices: past.clone(), men: men.clone(), aim }, ev);
                 return;
             }
             if let Some(object) = object {
-                self.through_object(by, eye, dir, object, &crossed, Pierced { muzzle, start, flown: gone, energy: 0.0, rooms: Vec::new(), seen, doors: carry.take().map_or_else(Vec::new, |c| c.doors), cars: passed.clone(), devices: past.clone() }, ev);
+                self.through_object(by, eye, dir, object, &crossed, Pierced { muzzle, start, flown: gone, energy: set_out, rooms: Vec::new(), seen, doors: carry.take().map_or_else(Vec::new, |c| c.doors), cars: passed.clone(), devices: past.clone(), men: men.clone(), aim }, ev);
                 return;
             }
             if self.keeping() {
-                self.note_shot(by, muzzle, dir, std::mem::take(&mut seen));
+                self.note_shot(by, muzzle, aim, std::mem::take(&mut seen));
             }
             let d = wall.unwrap_or(5000.0);
-            ev.push(shot([eye[0] + dir[0] * d, eye[1] + dir[1] * d, eye[2] + dir[2] * d], false));
+            ev.push(shot([eye[0] + dir[0] * d, eye[1] + dir[1] * d, eye[2] + dir[2] * d], !men.is_empty()));
             return;
         };
         match best {
@@ -7686,7 +8446,8 @@ impl Sim {
                 // Shot, they turn on whoever shot them, and their team is aware
                 let from = self.players[slot].player.pos;
                 // One that has given up does neither: it is of no team
-                let awake = self.npcs[i].in_play();
+                let was_down = self.npcs[i].health.is_dead();
+                let awake = self.npcs[i].in_play() && !was_down;
                 if let Some(mind) = self.npcs[i].mind.as_mut().filter(|m| awake && !m.surrendered()) {
                     mind.shot_by(slot, from, now, self.original_hearing);
                     let team = mind.team;
@@ -7695,6 +8456,7 @@ impl Sim {
                 self.probe_hit(Actor::Npc(i), hit.point);
                 let armor = self.armor_of(Actor::Npc(i));
                 let (effect, stun) = self.bullet_effect(ammo.as_ref(), hit.part, hit.facing, hit.distance, energy, gone, armor);
+                let on = self.pierce_man(ammo.as_ref(), hit.part, hit.facing, armor, energy, gone + hit.distance).map(|left| (Actor::Npc(i), hit.distance, left));
                 let (result, effect) = self.bullet_into_npc(i, &hit, effect, stun, ev);
                 if matches!(result, HitResult::Killed) {
                     self.fell(i, hit.facing);
@@ -7703,7 +8465,12 @@ impl Sim {
                 if self.keeping() {
                     self.note_bullet_on_npc(by, i, &combat::Hit { distance: hit.distance + gone, ..hit }, dir, effect.as_ref().map(|e| format!("{e:?}")), result);
                     seen.push(Target::Actor { who: Actor::Npc(i), part: format!("{:?}", hit.part), dist: hit.distance + gone });
-                    self.note_shot(by, muzzle, dir, std::mem::take(&mut seen));
+                }
+                let struck_him = Event::BodyHit { npc: i, zone: hit.zone, from: eye };
+                if on.is_some() {
+                    ev.push(struck_him.clone());
+                } else if self.keeping() {
+                    self.note_shot(by, muzzle, aim, std::mem::take(&mut seen));
                 }
                 self.players[slot].target_hp = Some(self.npcs[i].health.hp);
                 ev.push(Event::Log(format!("t={now:.2} shot hit character {i}: {:?} (zone {}) from the {:?}, {:?}, hp now {}", hit.part, hit.zone, hit.facing, result, self.npcs[i].health.hp)));
@@ -7719,12 +8486,22 @@ impl Sim {
                     }
                     _ => format!("HIT {:?}", hit.part).to_uppercase(),
                 };
-                self.announce(slot, &text, 1.2);
+                // A man already down keeps the line his fall was told with
+                if !was_down {
+                    self.announce(slot, &text, 1.2);
+                }
                 ev.push(Event::Sound { name: "C_BHTHT.WAV".to_string(), at: Some(hit.point), gain: 1.0, by: Some(by.into()) });
                 // Voices: a grunt when hurt, a cry when killed
-                self.hurt_cry(i, effect, result, matches!(result, HitResult::Killed), Some(by.into()), ev);
-                ev.push(Event::BodyHit { npc: i, zone: hit.zone, from: eye });
-                ev.push(Event::Shot { player: slot, start, end: hit.point, hit_character: true });
+                if !was_down {
+                    self.hurt_cry(i, effect, result, matches!(result, HitResult::Killed), Some(by.into()), ev);
+                }
+                if let Some(on) = on {
+                    let (doors, cars) = carry.take().map_or_else(|| (Vec::new(), Vec::new()), |c| (c.doors, c.cars));
+                    self.through_man(by, eye, dir, on, &crossed, Pierced { muzzle, start, flown: gone, energy: set_out, rooms: Vec::new(), seen, doors, cars, devices: past, men, aim }, ev);
+                    return;
+                }
+                ev.push(struck_him);
+                ev.push(Event::Shot { player: slot, start, end: hit.point, hit_character: true, burst: self.players[slot].shot_burst });
             }
             _ => {
                 // A round going on from a door it went through breaches nothing: it left the gun
@@ -7739,18 +8516,18 @@ impl Sim {
                     seen.extend(struck.map(|t| match through { Some((d, _, left)) => gone_through(from_muzzle(t, gone), &self.doors[d], left), None => from_muzzle(t, gone) }));
                 }
                 if let Some(through) = through {
-                    self.through_door(by, eye, dir, through, &crossed, Pierced { muzzle, start, flown: gone, energy: 0.0, rooms: Vec::new(), seen, doors: carry.take().map_or_else(Vec::new, |c| c.doors), cars: passed.clone(), devices: past.clone() }, ev);
+                    self.through_door(by, eye, dir, through, &crossed, Pierced { muzzle, start, flown: gone, energy: set_out, rooms: Vec::new(), seen, doors: carry.take().map_or_else(Vec::new, |c| c.doors), cars: passed.clone(), devices: past.clone(), men: men.clone(), aim }, ev);
                     return;
                 }
                 if let Some(object) = object {
-                    self.through_object(by, eye, dir, object, &crossed, Pierced { muzzle, start, flown: gone, energy: 0.0, rooms: Vec::new(), seen, doors: carry.take().map_or_else(Vec::new, |c| c.doors), cars: passed.clone(), devices: past.clone() }, ev);
+                    self.through_object(by, eye, dir, object, &crossed, Pierced { muzzle, start, flown: gone, energy: set_out, rooms: Vec::new(), seen, doors: carry.take().map_or_else(Vec::new, |c| c.doors), cars: passed.clone(), devices: past.clone(), men: men.clone(), aim }, ev);
                     return;
                 }
                 if self.keeping() {
-                    self.note_shot(by, muzzle, dir, std::mem::take(&mut seen));
+                    self.note_shot(by, muzzle, aim, std::mem::take(&mut seen));
                 }
                 let d = wall.unwrap_or(5000.0);
-                ev.push(shot([eye[0] + dir[0] * d, eye[1] + dir[1] * d, eye[2] + dir[2] * d], false));
+                ev.push(shot([eye[0] + dir[0] * d, eye[1] + dir[1] * d, eye[2] + dir[2] * d], !men.is_empty()));
             }
         }
     }
@@ -7836,6 +8613,7 @@ impl Sim {
     /// (`pierce_object`): it flies on from there, among the rooms it flew through, the object not met again
     fn through_object(&mut self, by: Shooter, eye: V3, dir: V3, (k, dist, left): (usize, f32, f32), crossed: &[u32], so_far: Pierced, ev: &mut Vec<Event>) {
         let at = [eye[0] + dir[0] * dist, eye[1] + dir[1] * dist, eye[2] + dir[2] * dist];
+        let dir = self.turned(dir, so_far.energy, left);
         self.world.set_object_ray(k, false);
         self.bullet_on(at, dir, by, ev, Some(Pierced { flown: so_far.flown + dist, energy: left, rooms: crossed.to_vec(), ..so_far }));
         self.world.set_object_ray(k, true);
@@ -7845,10 +8623,10 @@ impl Sim {
     /// energy (`pierce`): it flies on from there, as far as the next thing it strikes, through the
     /// shut doorway. The leaf does not stop it a second time, and the doorway is open to it while
     /// it flies. `so_far` is what it brings: where it was fired from, its tracer's start, the
-    /// distance flown to `eye` and what it met. It goes on straight: the original turns it a
-    /// little, the more the more of its energy the door took, by a rule not known yet.
+    /// distance flown to `eye` and what it met. With `through_people` it goes on turned a little (`turned`).
     fn through_door(&mut self, by: Shooter, eye: V3, dir: V3, (door, dist, left): (usize, f32, f32), crossed: &[u32], so_far: Pierced, ev: &mut Vec<Event>) {
         let at = [eye[0] + dir[0] * dist, eye[1] + dir[1] * dist, eye[2] + dir[2] * dist];
+        let dir = self.turned(dir, so_far.energy, left);
         let mut rooms = self.doors[door].rooms.clone();
         for &r in crossed {
             if !rooms.contains(&r) {
@@ -7895,6 +8673,26 @@ impl Sim {
         (Some(gunfire.effect_worn(ammo, start, part, meters, roll, worn)), gunfire.stun_worn(ammo, start, part, meters, roll, worn))
     }
 
+    /// One wounding bullet in `victim`'s chest, for the tests of the team
+    #[cfg(test)]
+    pub(crate) fn hurt_wounded(&mut self, victim: usize) {
+        let part = combat::BodyPart::Torso;
+        let amount = self.player_bullet_damage(victim, Some(crate::gfcm::Effect::Wounded), part);
+        let at = self.players[victim].player.pos;
+        self.hurt_player(victim, None, amount, at, Wound::Shot(part, combat::Facing::Front), Cause::Terrorist, &mut Vec::new());
+    }
+
+    /// The wounds that put player `slot` down: by his own Stamina (`Sim::own_stats`), else by `PLAYER_STAMINA`
+    pub fn player_wound_limit(&self, slot: usize) -> u32 {
+        let stamina = if self.own_stats { self.players[slot].stamina } else { PLAYER_STAMINA };
+        crate::gfcm::wound_limit(stamina, true)
+    }
+
+    /// The share of his health a wound takes: all of it in as many wounds as put him down
+    fn player_wound(&self, slot: usize) -> f32 {
+        PLAYER_HP / self.player_wound_limit(slot) as f32
+    }
+
     /// How much health a bullet that does `effect` to the `part` of player `victim` takes: a
     /// wound's share (`player_wound`), but all of it for the wound that is the third to the legs
     /// or the tenth in all, and all of it for incapacitating or killing them
@@ -7906,7 +8704,7 @@ impl Sim {
         if effect == Some(crate::gfcm::Effect::Wounded) && falls {
             return p.hp;
         }
-        combat::bullet_damage(effect, part, p.hp, player_wound())
+        combat::bullet_damage(effect, part, p.hp, self.player_wound(victim))
     }
 
     /// What kind of noise the sound `name` is to the terrorists' ears (a door's by the names the
@@ -8368,6 +9166,32 @@ impl Sim {
         rooms.locate(at, None).and_then(|i| rooms.rooms[i].section_name.parse().ok())
     }
 
+    /// The infected rooms: those the mission's `RoomFlags` mark, and those the map marks itself
+    pub fn set_infected_rooms(&mut self, flags: &std::collections::HashMap<u32, u32>) {
+        let flagged = flags.iter().filter(|&(_, f)| f & crate::mission::INFECTED_ROOM_FLAG != 0).map(|(&room, _)| room);
+        let own = self.level.rooms().rooms.iter().filter(|r| r.unknown_flag != 0).filter_map(|r| r.section_name.parse().ok());
+        let mut rooms: Vec<u32> = flagged.chain(own).collect();
+        rooms.sort_unstable();
+        rooms.dedup();
+        self.infected_rooms = rooms;
+    }
+
+    /// Whether player `slot` stands in an infected room
+    fn in_infected_room(&self, slot: usize) -> bool {
+        let p = self.players[slot].player.pos;
+        !self.infected_rooms.is_empty() && self.room_number([p[0], p[1] + 50.0, p[2]]).is_some_and(|r| self.infected_rooms.contains(&r))
+    }
+
+    /// Marks every operative on his feet in an infected room without a sealed suit
+    fn mark_contaminated(&mut self) {
+        for i in 0..self.players.len() {
+            let p = &self.players[i];
+            if p.active && p.respawn_at.is_none() && !p.biosuit && self.in_infected_room(i) {
+                self.players[i].contaminated = true;
+            }
+        }
+    }
+
     /// What each standing terrorist fidgets with, and the yawn or cough that comes as one starts
     fn idle_voices(&mut self, dt: f32, ev: &mut Vec<Event>) {
         for i in 0..self.npcs.len() {
@@ -8507,7 +9331,7 @@ impl Sim {
 
     /// The room a talk at `pos` goes by
     fn talk_room_at(&self, pos: V3) -> Option<usize> {
-        self.level.rooms().locate([pos[0], pos[1] + 50.0, pos[2]], None)
+        self.visibility.locate(&*self.level, [pos[0], pos[1] + 50.0, pos[2]], None)
     }
 
     /// The talk of `room` is over, and everyone in it is out of it
@@ -8659,7 +9483,7 @@ impl Sim {
     /// The room (by its number) a sound at `at`, or an ear standing at `at`, is in as sound goes
     /// through the portals, as the sounds played to the player are placed; none outside the rooms
     pub(crate) fn sound_room(&self, at: V3) -> Option<u32> {
-        self.level.rooms().locate([at[0], at[1] + 50.0, at[2]], None).and_then(|i| self.visibility.number_of(i))
+        self.visibility.locate(&*self.level, [at[0], at[1] + 50.0, at[2]], None).and_then(|i| self.visibility.number_of(i))
     }
 
     /// The rooms whose volumes hold a person standing at `feet` round the waist (`hint` is the
@@ -9926,6 +10750,7 @@ impl Sim {
             let (mut worst, mut made) = (crate::gfcm::Effect::Nothing, HitResult::Ignored);
             let mut felled = false;
             let (mut worst_fragment, before) = (None, self.npcs[i].health.state);
+            let mut senses = blast_senses::Senses::default();
             let burst = if split { self.frag_burst(&class, record, c, from_room, Actor::Npc(i)) } else { None };
             let hit = if real && !split { self.frag_hit(&class, record, c, from_room, Actor::Npc(i)) } else { None };
             if let Some(h) = &hit {
@@ -9948,6 +10773,8 @@ impl Sim {
             for (at, up, fragment) in points {
                 let d = dist3(c, at);
                 let from = place.facing_of_shot(unit3([at[0] - c[0], at[1] - c[1], at[2] - c[2]]));
+                // The chart's level for his senses and how near the point is, where the point is judged
+                let mut sense = None;
                 // What it did, and for a fragment what it has already made of him
                 let (roll, health, done) = match (fragment, &burst) {
                     (Some(fragment), Some(b)) => {
@@ -9959,7 +10786,20 @@ impl Sim {
                     }
                     _ => {
                 let (roll, health) = match (&hit, &burst) {
-                    (Some(h), _) => (h.roll, h.health),
+                    (Some(h), _) => {
+                        if self.blast_senses {
+                            let level;
+                            let (zone, meters) = (self.blast_judged(&class, c, faces, at).0, d / grenade::UNITS_PER_METER);
+                            let health;
+                            (level, health) = self.blast_chart(Actor::Npc(i), h.stun, h.health);
+                            // The modern frags' table reaches past the chart's zone: its stun has a time all the way
+                            let near = if meters <= zone.full_blast { blast_senses::Reach::Full } else { blast_senses::Reach::Within };
+                            sense = Some((level, near));
+                            (h.roll, health)
+                        } else {
+                            (h.roll, h.health)
+                        }
+                    }
                     (_, Some(_)) => (0, crate::gfcm::Effect::Dead),
                     _ => {
                         let (zone, reach) = self.blast_judged(&class, c, faces, at);
@@ -9974,18 +10814,28 @@ impl Sim {
                         }
                         let chest = self.armor_of(Actor::Npc(i)).chest;
                         let o = self.ecm.evaluate(zone, d / grenade::UNITS_PER_METER, Some(chest.name()), roll);
-                        stun = stun.max(o.stun);
+                        let mut point = o.stun;
                         if self.load_pace {
                             let front = place.facing_of_shot(unit3([at[0] - c[0], at[1] - c[1], at[2] - c[2]])) == combat::Facing::Front;
-                            stun = stun.max(blast_stun_floor(zone, d / grenade::UNITS_PER_METER, front));
+                            point = point.max(blast_stun_floor(zone, d / grenade::UNITS_PER_METER, front));
                         }
-                        (roll, o.health)
+                        stun = stun.max(point);
+                        let mut health = o.health;
+                        if self.blast_senses {
+                            let level;
+                            (level, health) = self.blast_chart(Actor::Npc(i), point, health);
+                            sense = Some((level, blast_senses::Reach::of(zone, d / grenade::UNITS_PER_METER)));
+                        }
+                        (roll, health)
                     }
                 };
                         (roll, health, None)
                     }
                 };
                 if health == crate::gfcm::Effect::Nothing {
+                    if let Some((level, reach)) = sense {
+                        self.blast_sense(Actor::Npc(i), &mut senses, level, health, reach, from, ev);
+                    }
                     continue;
                 }
                 let result = match done {
@@ -9995,6 +10845,10 @@ impl Sim {
                         if self.spared_by_hostage_god(i) { HitResult::Ignored } else { self.npcs[i].health.apply_explosion(health, from, now, how) }
                     }
                 };
+                // A man it has left standing: his senses (a spared one's are as whole as his health)
+                if let Some((level, reach)) = sense.filter(|_| result != HitResult::Ignored) {
+                    self.blast_sense(Actor::Npc(i), &mut senses, level, health, reach, from, ev);
+                }
                 if matches!(result, HitResult::Killed) {
                     // A terrorist's blast (no operative's slot) is the enemy's kill, as its bullet is
                     self.npcs[i].felled_by_enemy |= by.slot == usize::MAX;
@@ -10044,7 +10898,18 @@ impl Sim {
             if told {
                 self.hurt_cry(i, Some(worst), made, self.npcs[i].health.is_dead(), self.sound_by(by), ev);
             }
-            if stun != Stun::Nothing && self.npcs[i].in_play() && !self.npcs[i].health.is_dead() {
+            if self.blast_senses {
+                let from = Self::blast_from(&place, c);
+                // The fragments stun by the blast's own say, and keep their bullet's kick and flinch
+                if burst.is_some() {
+                    self.blast_sense_bare(Actor::Npc(i), stun, ev);
+                } else if let Some(motion) = self.blast_sense_end(Actor::Npc(i), &senses, from, c, ev) {
+                    self.play_blast_motion(Actor::Npc(i), motion, Some(before));
+                }
+                if stun != Stun::Nothing && self.stun_level(Actor::Npc(i)) > 0 && self.npcs[i].in_play() && !self.npcs[i].health.is_dead() {
+                    self.blast_note.stun(Actor::Npc(i), if self.stun_level(Actor::Npc(i)) == 1 { "stunned" } else { "dazed" });
+                }
+            } else if stun != Stun::Nothing && self.npcs[i].in_play() && !self.npcs[i].health.is_dead() {
                 let seconds = grenade::stun_seconds(grenade::flash_of(stun));
                 if self.npcs[i].mind.is_some() {
                     ev.push(Event::Log(format!("t={now:.2} {record} left character {i} {stun:?} for {seconds:.1}s")));
@@ -10081,6 +10946,7 @@ impl Sim {
             let mut amount = 0.0f32;
             let mut struck: Option<V3> = None;
             let (mut wounds, mut felled) = (0u8, None);
+            let mut outright = false;
             let god = self.god || self.cheats.is_god(i);
             let burst = if split { self.frag_burst(&class, record, c, from_room, Actor::Player(i)) } else { None };
             let hit = if real && !split { self.frag_hit(&class, record, c, from_room, Actor::Player(i)) } else { None };
@@ -10101,11 +10967,14 @@ impl Sim {
                 _ => Vec::new(),
             };
             let mut legs = 0u8;
-            // A burst is judged by the way he faced when it went off, which its kick turns
+            // A burst is judged by the way he faced when it went off, which its kick turns; so is what he plays
+            let stood = self.placement(i);
+            let mut senses = blast_senses::Senses::default();
             let faced = burst.as_ref().map(|b| self.placement(i).facing_of_shot(unit3([b.at[0] - c[0], b.at[1] - c[1], b.at[2] - c[2]])));
             let mut worst_fragment = None;
             for (at, fragment) in points {
                 let (mut part, mut unread) = (None, None);
+                let mut sense = None;
                 let health = match (fragment, &burst, &hit) {
                     (Some(fragment), Some(b), _) => {
                         if felled.is_some() {
@@ -10115,12 +10984,22 @@ impl Sim {
                         part = Some(fragment.0);
                         // With no chart to read, a bullet takes its health by the part struck
                         if effect.is_none() {
-                            unread = Some(combat::bullet_damage(None, fragment.0, PLAYER_HP, player_wound()) * b.share);
+                            unread = Some(combat::bullet_damage(None, fragment.0, PLAYER_HP, self.player_wound(i)) * b.share);
                         }
                         self.tally_wound(i, effect, fragment.0);
                         effect.unwrap_or(crate::gfcm::Effect::Wounded)
                     }
-                    (_, _, Some(h)) => h.health,
+                    (_, _, Some(h)) => {
+                        if self.blast_senses {
+                            let (zone, meters) = (self.blast_judged(&class, c, faces, at).0, dist3(c, at) / grenade::UNITS_PER_METER);
+                            let near = if meters <= zone.full_blast { blast_senses::Reach::Full } else { blast_senses::Reach::Within };
+                            let (level, health) = self.blast_chart(Actor::Player(i), h.stun, h.health);
+                            sense = Some((level, near));
+                            health
+                        } else {
+                            h.health
+                        }
+                    }
                     (_, Some(_), _) => crate::gfcm::Effect::Dead,
                     _ => {
                         let d = dist3(c, at);
@@ -10136,12 +11015,19 @@ impl Sim {
                         }
                         let chest = self.armor_of(Actor::Player(i)).chest;
                         let o = self.ecm.evaluate(zone, d / grenade::UNITS_PER_METER, Some(chest.name()), roll);
-                        stun = stun.max(o.stun);
+                        let mut point = o.stun;
                         if self.load_pace {
                             let front = self.placement(i).facing_of_shot(unit3([at[0] - c[0], at[1] - c[1], at[2] - c[2]])) == combat::Facing::Front;
-                            stun = stun.max(blast_stun_floor(zone, d / grenade::UNITS_PER_METER, front));
+                            point = point.max(blast_stun_floor(zone, d / grenade::UNITS_PER_METER, front));
                         }
-                        o.health
+                        stun = stun.max(point);
+                        let mut health = o.health;
+                        if self.blast_senses {
+                            let level;
+                            (level, health) = self.blast_chart(Actor::Player(i), point, health);
+                            sense = Some((level, blast_senses::Reach::of(zone, d / grenade::UNITS_PER_METER)));
+                        }
+                        health
                     }
                 };
                 // The fragment that makes enough wounds to the legs puts him down, as a bullet does
@@ -10151,7 +11037,7 @@ impl Sim {
                     _ if unread.is_some() => unread.unwrap_or(0.0),
                     crate::gfcm::Effect::Nothing => 0.0,
                     crate::gfcm::Effect::Wounded if leg && u32::from(self.players[i].leg_wounds) + u32::from(legs) >= crate::gfcm::LEG_WOUNDS_TO_FALL => PLAYER_HP,
-                    crate::gfcm::Effect::Wounded => player_wound(),
+                    crate::gfcm::Effect::Wounded => self.player_wound(i),
                     crate::gfcm::Effect::Incapacitated | crate::gfcm::Effect::Dead => PLAYER_HP,
                 };
                 if health != crate::gfcm::Effect::Nothing {
@@ -10159,14 +11045,25 @@ impl Sim {
                 }
                 if self.blast_rules && !god {
                     wounds += u8::from(health == crate::gfcm::Effect::Wounded);
+                    outright |= health == crate::gfcm::Effect::Dead;
                     let most = u32::from(self.players[i].wounds) + u32::from(wounds) >= crate::gfcm::MOST_WOUNDS;
                     if most {
                         amount = PLAYER_HP;
                     }
-                    if self.players[i].hp - amount <= 0.0 {
+                    if self.players[i].hp - amount <= NOTHING_LEFT {
                         felled = Some(health);
                     }
                 }
+                if let Some((level, reach)) = sense.filter(|_| felled.is_none()) {
+                    let from = self.placement(i).facing_of_shot(unit3([at[0] - c[0], at[1] - c[1], at[2] - c[2]]));
+                    self.blast_sense(Actor::Player(i), &mut senses, level, health, reach, faced.unwrap_or(from), ev);
+                }
+            }
+            // What he sees and hears of it, and the motion it leaves him, before his hurt plays its own
+            let mut motion = None;
+            if self.blast_senses && felled.is_none() && burst.is_none() {
+                let from = Self::blast_from(&stood, c);
+                motion = self.blast_sense_end(Actor::Player(i), &senses, from, c, ev);
             }
             if struck.is_some() {
                 self.blast_note.hurt.push(Actor::Player(i));
@@ -10178,7 +11075,18 @@ impl Sim {
                 if let (Some((stun, effect, part)), Some(from)) = (worst_fragment, faced) {
                     self.player_bullet_stun(i, part, from, stun, Some(effect), ev);
                 }
+                if let Some(blast_senses::BlastMotion::Flinch(flinch)) = motion.filter(|_| !god) {
+                    self.ruled_flinch = Some(flinch);
+                    motion = None;
+                }
                 self.hurt_player_by(i, Some(by), amount.min(PLAYER_HP), at, Wound::Blast(from), None, Cause::Grenade, felled, ev);
+                // One of the blast's hits that kills outright, or the tenth wound, leaves him dead
+                if u32::from(self.players[i].wounds) + u32::from(wounds) >= crate::gfcm::MOST_WOUNDS || outright {
+                    self.players[i].incapacitated = false;
+                }
+                if wounds > 0 && self.in_infected_room(i) {
+                    self.players[i].contaminated = true;
+                }
                 if felled.is_none() {
                     self.players[i].wounds = self.players[i].wounds.saturating_add(wounds);
                     if !god {
@@ -10191,10 +11099,21 @@ impl Sim {
             }
             if stun != Stun::Nothing {
                 stunned.push((i, stun));
-                if self.blast_rules {
+                if self.blast_rules && !self.blast_senses {
                     self.stun_player(i, if stun == Stun::Stunned { 1 } else { 2 }, original_ai::StunSource::Blast);
                     self.blast_note.stun(Actor::Player(i), if stun == Stun::Stunned { "stunned" } else { "dazed" });
                 }
+            }
+            if self.blast_senses {
+                if burst.is_some() && felled.is_none() && self.blast_sense_bare(Actor::Player(i), stun, ev) {
+                    self.blast_felt(i, c, ev);
+                }
+                if self.stun_level(Actor::Player(i)) > 0 && stun != Stun::Nothing && felled.is_none() {
+                    self.blast_note.stun(Actor::Player(i), "stunned");
+                }
+            }
+            if let Some(motion) = motion {
+                self.play_blast_motion(Actor::Player(i), motion, None);
             }
         }
         stunned
@@ -10275,6 +11194,7 @@ impl Sim {
                 continue;
             }
             self.stun_terrorist(i, if level == crate::ecm::Flash::Strong { 2 } else { 1 }, original_ai::StunSource::Flash, seconds, ev);
+            self.flash_motion(Actor::Npc(i), if level == crate::ecm::Flash::Strong { 2 } else { 1 }, c);
             ev.push(Event::Log(format!("t={now:.2} flashbang stunned character {i} for {seconds:.1}s at {:.0} units ({level:?})", dist3(c, head))));
         }
         for i in 0..self.players.len() {
@@ -10304,6 +11224,7 @@ impl Sim {
                         } else {
                             self.players[i].stunned_until = self.players[i].stunned_until.max(until);
                         }
+                        self.flash_motion(Actor::Player(i), 1, c);
                         self.blast_note.stun(Actor::Player(i), "stunned");
                         self.tally_count(by.slot, |m| &mut m.stunned);
                         ev.push(Event::Log(format!("t={now:.2} flashbang stunned operative {i} for {:.1}s at {:.0} units ({given:?})", original_ai::OPERATIVE_STUN_SECONDS, dist3(c, eye))));
@@ -10332,6 +11253,7 @@ impl Sim {
                 if self.blast_rules && level != crate::ecm::Flash::None && !self.players[i].flash_proof {
                     self.stun_player(i, 1, original_ai::StunSource::Flash);
                     self.blast_note.stun(Actor::Player(i), "stunned");
+                    self.flash_motion(Actor::Player(i), 1, c);
                 }
                 let seen = reached && toward && clear;
                 if level == crate::ecm::Flash::None && !seen {
@@ -10361,6 +11283,7 @@ impl Sim {
         self.blast_doors(c, room, None, record, by, ev);
         self.blast_devices(c, room, None, record, ev);
         self.blast_objects(c, room, None, record, by, ev);
+        self.blast_objectives(c, room, None, record, by, ev);
         self.note_blast(by, record, c);
     }
 
@@ -10436,6 +11359,8 @@ impl Sim {
         // In mid-air (nothing within a meter) there is no ground to scorch or throw dust along
         let on_surface = near.is_some_and(|n| n.0 < 100.0);
         let (kind, scale) = self.ecm.explosion(record).map_or((BlastKind::Frag, 1.0), |e| BlastKind::of_visual(&e.visual));
+        // A breaching charge's effect starts at the charge and goes the way the charge blows
+        let (point, normal) = axis.filter(|_| kind == BlastKind::Breach).map_or((point, normal), |way| (c, way));
         ev.push(Event::Blast { point, normal, surface, on_surface, seed: self.rng, kind, scale });
         ev.push(Event::Log(format!("t={now:.2} grenade went off at ({:.0}, {:.0}, {:.0}) on {surface:?}", c[0], c[1], c[2])));
         // A breach effect has its own sound, heard after what the blast did
@@ -10481,19 +11406,30 @@ impl Sim {
         self.blast_doors(c, room, axis, record, by, ev);
         self.blast_devices(c, room, axis, record, ev);
         self.blast_objects(c, room, axis, record, by, ev);
+        self.blast_objectives(c, room, axis, record, by, ev);
         self.blast_vehicles(c, room, record, axis, ev);
         self.note_blast(by, record, c);
         ev.extend(after);
     }
 
+    /// Whether a man's body is in the way of a bullet from `eye` along the unit vector `way` before
+    /// `distance`, the player `but` not counted
+    pub fn man_before(&self, eye: V3, way: V3, distance: f32, but: Option<usize>) -> bool {
+        let players = (0..self.players.len())
+            .filter(|&i| Some(i) != but && self.players[i].active && self.players[i].respawn_at.is_none())
+            .any(|i| self.body_hit(i, 0.0, eye, way).is_some_and(|h| h.0 < distance));
+        // Only a man the line passes by is posed
+        players || self.characters.iter().any(|c| self.npcs.iter().filter(|n| passes_near(eye, way, [n.pos[0], n.floor, n.pos[2]], distance)).any(|n| c.raycast(n, self.time, self.fall_clock(), eye, way).is_some_and(|h| h.distance < distance)))
+    }
+
     /// The nearest other player that a bullet from `eye` along `dir` hits, if players can be
     /// hit: who, how far along, and where on the body
     fn player_hit(&self, by: Shooter, eye: V3, dir: V3) -> Option<(usize, f32, combat::BodyPart, Option<u8>)> {
-        self.player_hit_short_of(by, eye, dir, f32::INFINITY)
+        self.player_hit_short_of(by, eye, dir, f32::INFINITY, &[])
     }
 
-    /// As `player_hit`, among the players no farther along than `limit`
-    fn player_hit_short_of(&self, by: Shooter, eye: V3, dir: V3, limit: f32) -> Option<(usize, f32, combat::BodyPart, Option<u8>)> {
+    /// As `player_hit`, among the players no farther along than `limit` and not in `past`, whom the round went through
+    fn player_hit_short_of(&self, by: Shooter, eye: V3, dir: V3, limit: f32, past: &[Actor]) -> Option<(usize, f32, combat::BodyPart, Option<u8>)> {
         // Players hurt each other only when the game says they can; characters always can, and
         // see players where they are, with no looking back
         let (shooter, back) = match by {
@@ -10506,14 +11442,21 @@ impl Sim {
             return None;
         }
         (0..self.players.len())
-            .filter(|&i| Some(i) != shooter && self.players[i].active && self.players[i].respawn_at.is_none())
+            .filter(|&i| Some(i) != shooter && self.players[i].active && (self.players[i].respawn_at.is_none() || self.through_people))
+            .filter(|&i| !past.contains(&Actor::Player(i)))
             .filter(|&i| shooter.is_none_or(|s| self.may_hurt(s, i) && !self.players[s].spares_friends))
             .filter(|&i| {
                 // Where he was when the shooter saw him
                 let at = if limit == f32::INFINITY { [0.0; 3] } else { self.seen_then(i, back).map_or(self.players[i].player.pos, |seen| seen.feet) };
                 limit == f32::INFINITY || (at[0] - eye[0]) * dir[0] + (at[2] - eye[2]) * dir[2] <= limit
             })
-            .filter_map(|i| self.body_hit_by(i, back, eye, dir, self.body_clearance).map(|(t, part, zone)| (i, t, part, zone)))
+            .filter_map(|i| {
+                let hit = match self.players[i].respawn_at {
+                    None => self.body_hit_by(i, back, eye, dir, self.body_clearance),
+                    Some(_) => self.falling_hit(i, eye, dir),
+                };
+                hit.map(|(t, part, zone)| (i, t, part, zone))
+            })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
@@ -10557,7 +11500,7 @@ impl Sim {
         let rig = chars.rig.as_ref()?;
         let doing = crate::body::Doing {
             movement: movement::Movement::Idle, frame: 0.0, crouched: p.player.crouched, limp: p.leg_wounds > 0, reloading: None, firing: false,
-            flinch: None, peek: None, hip_turn: 0.0, changing: self.setting_motion(slot), shuffle: None, clock: self.time, launcher: false,
+            flinch: None, peek: None, hip_turn: 0.0, changing: self.setting_motion(slot), shuffle: None, clock: self.time, launcher: false, throw: None,
         };
         let mut pose = crate::body::pose(&chars.player, &rig.skeleton, &doing)?;
         if let Some(shown) = p.fidget.shown() {
@@ -10571,9 +11514,9 @@ impl Sim {
     fn seen_now(&self, slot: usize) -> Option<Seen> {
         let p = &self.players[slot];
         (p.active && p.respawn_at.is_none()).then(|| Seen {
-            feet: p.player.pos, crouched: p.player.crouched, limp: p.leg_wounds > 0, lean: self.peek_offset(slot), yaw: dequantize(p.look.0),
+            feet: p.player.pos, crouched: p.player.crouched, limp: p.leg_wounds > 0, lean: self.peek_lean(slot), yaw: dequantize(p.look.0),
             movement: movement::Movement::Idle, frame: 0.0, hip_turn: 0.0, reloading: p.reloading(self.time),
-            firing: (p.gun_trigger && p.ammo > 0) || self.zoom_shouldered(slot), flinch: None, peek: p.peek, time: self.time, launcher: p.arms.weapon().is_some_and(|w| w.launch.is_some()), fidget: p.fidget.shown(),
+            firing: (p.gun_trigger && p.ammo > 0) || self.zoom_shouldered(slot), flinch: None, peek: p.peek, time: self.time, launcher: p.arms.weapon().is_some_and(|w| w.launch.is_some()), throw: None, fidget: p.fidget.shown(),
         })
     }
 
@@ -10583,8 +11526,10 @@ impl Sim {
         let rig = chars.rig.as_ref()?;
         let flinch = seen.flinch.and_then(|(m, f)| chars.motions.get(m).map(|m| (m, f)));
         let doing = crate::body::Doing {
-            movement: seen.movement, frame: seen.frame, crouched: seen.crouched, limp: seen.limp, reloading: seen.reloading, firing: seen.firing,
-            flinch, peek: seen.peek, hip_turn: seen.hip_turn, changing: None, shuffle: None, clock: seen.time, launcher: seen.launcher,
+            movement: seen.movement, frame: seen.frame, crouched: seen.crouched, limp: seen.limp, firing: seen.firing,
+            // Before the rule a shell is the whole body's reload to a bullet, as recordings of then have it
+            reloading: seen.reloading.map(|r| movement::Reloading { shell: r.shell && self.hands_busy, ..r }),
+            flinch, peek: seen.peek, hip_turn: seen.hip_turn, changing: None, shuffle: None, clock: seen.time, launcher: seen.launcher, throw: seen.throw,
         };
         let mut pose = crate::body::pose(&chars.player, &rig.skeleton, &doing)?;
         let free = seen.movement == movement::Movement::Idle && !seen.firing && flinch.is_none() && seen.reloading.is_none() && seen.peek.is_none();
@@ -10663,12 +11608,21 @@ impl Sim {
         let god = self.god || self.cheats.is_god(victim);
         if !god {
             p.hp = (p.hp - amount).max(0.0);
+            // Six shares of a sixth may leave a hair by their rounding
+            if p.hp <= NOTHING_LEFT {
+                p.hp = 0.0;
+            }
         }
         if let (Some(a), true) = (theirs, amount > 0.0) {
             self.player_hits.push((a, victim));
         }
+        let exposed = !god && amount > 0.0 && matches!(wound, Wound::Shot(..)) && self.in_infected_room(victim);
         let p = &mut self.players[victim];
         let killed = p.hp <= 0.0;
+        // A wound there exposes him whatever he wears; a hit that puts him down at once does not
+        if exposed && (effect == Some(crate::gfcm::Effect::Wounded) || effect.is_none() && !killed) {
+            p.contaminated = true;
+        }
         if amount > 0.0 {
             // How he stands after the hit, for his hit line: a hit he lives through when he was
             // whole before it is a close call, as rr has always had it; a later one a wound; one
@@ -10759,6 +11713,12 @@ impl Sim {
         let reloading = p.reload_until.is_some();
         let crouched = p.player.crouched;
         p.respawn_at = Some(now + RESPAWN_SECONDS);
+        // Down but alive: by a hit that incapacitates, by his wound limit or by his legs. Ten wounds kill.
+        p.incapacitated = match effect {
+            Some(crate::gfcm::Effect::Wounded | crate::gfcm::Effect::Incapacitated) => true,
+            Some(_) => false,
+            None => matches!(wound, Wound::Shot(..)) && amount < PLAYER_HP,
+        } && u32::from(p.wounds) + 1 < crate::gfcm::MOST_WOUNDS;
         if let (Some(a), Wound::Shot(..)) = (theirs, wound) {
             self.friend_downs.push((a, victim));
         }
@@ -10901,7 +11861,7 @@ impl Sim {
             Some(o) => (o, o),
             None => ([pos[0], pos[1] + 10.0, pos[2]], self.eye(slot)),
         };
-        if let Some(i) = self.level.rooms().locate(probe, self.players[slot].current_room) {
+        if let Some(i) = self.visibility.locate(&*self.level, probe, self.players[slot].current_room) {
             self.players[slot].current_room = Some(i);
         }
         // Where the player's feet and eyes are, for portals they are standing in
@@ -11056,6 +12016,38 @@ pub(crate) mod tests {
         opened.tick(&[Input::default()], TICK);
         assert_eq!(made() - before, 1, "made again");
         assert!(opened.nav.as_ref().unwrap().canon() == late.nav.as_ref().unwrap().canon());
+    }
+
+    /// A game with seats: its players are not seated yet when the map loads, and the grid made then is the first tick's
+    #[test]
+    fn the_terrorists_walk_grid_made_before_the_seats_are_taken_is_not_made_again() {
+        let mut sim = demo();
+        sim.players.clear();
+        sim.spawns = vec![[0.0, 0.0, -350.0]];
+        let seat = |at: V3| std::rc::Rc::new(dealt::Seated { at, yaw: 0.0, team: 1, load: dealt::Load::default(), actor: None });
+        sim.seats = vec![seat([0.0, 0.0, -350.0]), seat([300.0, 0.0, 300.0])];
+        let mind = terrorist::Mind::new(crate::mission::Alertness::Alert, 0.4, 0.3, 5000.0, aim::MP5K, 30, 3);
+        sim.npcs.push(characters::Npc { pos: [200.0, 90.0, -100.0], floor: 0.0, stance: Some(crate::mission::Stance::Stand), mind: Some(mind), ..Default::default() });
+        let made = || nav::GRIDS_MADE.with(|n| n.get());
+        sim.ready_nav();
+        assert!(sim.seat_player(0) && sim.seat_player(1));
+        let before = made();
+        sim.tick(&[Input::default(), Input::default()], TICK);
+        assert_eq!(made() - before, 0, "made again in the first tick");
+    }
+
+    /// The rooms of a place are looked for once however often they are asked: every man's sight asks them
+    #[test]
+    fn the_rooms_of_a_place_are_looked_for_once() {
+        let sim = demo();
+        let searches = || crate::visibility::ROOM_SEARCHES.with(|n| n.get());
+        let at = [10.0, 0.0, -20.0];
+        let first = (sim.line_rooms(at, None), sim.standing_rooms(at, None));
+        let before = searches();
+        for _ in 0..10 {
+            assert_eq!((sim.line_rooms(at, None), sim.standing_rooms(at, None)), first);
+        }
+        assert_eq!(searches() - before, 0);
     }
 
     /// A body that falls from over 20 units up makes its landing sound once, as it lands: the
@@ -11542,6 +12534,218 @@ pub(crate) mod tests {
         assert!(checked, "the hostage stepped aside");
     }
 
+    /// A leg table with a speed of its own for each motion: 50 units a second and 10 more for each in the list
+    fn test_legs() -> terrorist::LegPace {
+        use terrorist::{LEG_MOTIONS, LegPace, MOTION_FRAME_TIME};
+        LegPace::from_travel(|name| LEG_MOTIONS.iter().position(|&m| m == name).map(|i| (50.0 + 10.0 * i as f32) * MOTION_FRAME_TIME)).unwrap()
+    }
+
+    fn test_speed(name: &str) -> f32 {
+        50.0 + 10.0 * terrorist::LEG_MOTIONS.iter().position(|&m| m == name).unwrap() as f32
+    }
+
+    /// Man `i` of the hostage room told to step aside for the player, `tweak`ed, after one tick: his legs and his speed
+    fn stepping_aside(rule: bool, i: usize, tweak: impl FnOnce(&mut Npc)) -> (Option<&'static str>, f32) {
+        let (sim, from) = stepped_aside(rule, i, tweak);
+        let n = &sim.npcs[i];
+        (n.legs, (n.pos[0] - from[0]).hypot(n.pos[2] - from[2]) / TICK)
+    }
+
+    /// The room after that tick, and where the man stood before it
+    fn stepped_aside(rule: bool, i: usize, tweak: impl FnOnce(&mut Npc)) -> (Sim, [f32; 3]) {
+        let mut sim = demo_with_a_hostage();
+        // A man who is not standing steps aside too
+        (sim.stock_ai_rest, sim.load_pace) = (true, true);
+        sim.yield_legs = rule;
+        (sim.terrorist_pace, sim.terrorist_legs) = (true, true);
+        sim.pace = Some(terrorist::WalkPace { bored: 60.0, walk: 120.0, creep: 90.0 });
+        sim.leg_pace = Some(test_legs());
+        sim.motion_clock = false;
+        sim.npcs[0].terrorist = true;
+        sim.npcs[0].class = crate::equipment::MotionClass::Terrorist;
+        sim.npcs[0].mind = Some(terrorist::tests::mind(crate::mission::Alertness::Alert));
+        sim.npcs[1].class = crate::equipment::MotionClass::Hostage;
+        sim.npcs[1 - i].pos = [600.0, 0.0, 600.0];
+        sim.npcs[i].pos = [0.0, 0.0, -250.0];
+        sim.npcs[i].floor = 0.0;
+        tweak(&mut sim.npcs[i]);
+        sim.npcs[i].people.yielding = Some(people::Yield { for_whom: people::Who::Player(0), since: sim.time });
+        let from = sim.npcs[i].pos;
+        sim.tick(&[Input::default()], TICK);
+        (sim, from)
+    }
+
+    // A waiting hostage has nowhere to go, and is still on the move while he steps aside
+    #[test]
+    fn a_man_stepping_aside_is_walking_after_the_whole_tick() {
+        for (i, who) in [(0, "terrorist"), (1, "hostage")] {
+            assert!(stepped_aside(true, i, |_| {}).0.npcs[i].walking, "{who}");
+        }
+        assert!(!stepped_aside(false, 1, |_| {}).0.npcs[1].walking, "older games pose him as they did");
+    }
+
+    // A speed his plan sets and what he carries change neither the motion nor its pace: his load slows him once
+    #[test]
+    fn stepping_aside_goes_at_the_pace_of_its_motion_slowed_once() {
+        let (sim, from) = stepped_aside(true, 0, |n| {
+            (n.gear_load, n.carried) = (1000, Some(1000));
+            let m = n.mind.as_mut().unwrap();
+            (m.errand, m.speed) = (Some(0), Some(400.0));
+        });
+        let n = &sim.npcs[0];
+        let slow = sim.npc_slow(0);
+        assert!(slow < 0.95, "the load slows him: {slow}");
+        let speed = (n.pos[0] - from[0]).hypot(n.pos[2] - from[2]) / TICK;
+        assert_eq!(n.legs, Some("rmu_bk1"));
+        assert!((speed - test_speed("rmu_bk1") * slow).abs() < 3.0, "{speed}, slowed by {slow}");
+    }
+
+    #[test]
+    fn a_crouched_man_stepping_aside_backs_on_the_crouched_backward_motion() {
+        use crate::mission::Stance;
+        for (i, who) in [(0, "terrorist"), (1, "hostage")] {
+            let (legs, speed) = stepping_aside(true, i, |n| n.stance = Some(Stance::Squat));
+            assert_eq!(legs, Some("rmc_bk"), "{who}");
+            assert!((speed - test_speed("rmc_bk")).abs() < 3.0, "{who}: {speed}");
+            let (legs, _) = stepping_aside(true, i, |n| (n.stance, n.health.leg_wounds) = (Some(Stance::Squat), 1));
+            assert_eq!(legs, Some("rmu_wbk2"), "{who}: a hit leg comes first");
+        }
+    }
+
+    // Taken along again he is calm, though he is beside his man and walks nowhere that tick
+    #[test]
+    fn a_hostage_who_joins_again_is_in_a_panic_no_longer() {
+        let mut sim = demo_with_a_hostage();
+        (sim.npcs[1].pos, sim.npcs[1].floor) = ([0.0, 0.0, -250.0], 0.0);
+        sim.npcs[1].class = crate::equipment::MotionClass::Hostage;
+        sim.players[0].player.pos = [40.0, 0.0, -250.0];
+        sim.npcs[1].panicking = true;
+        sim.rules.as_mut().unwrap().hostages[0].fright.panic = Some(hostage::Panic { since: sim.time, run: None });
+        sim.tick(&[Input::default()], TICK);
+        assert!(sim.rules.as_ref().unwrap().hostages[0].fright.panic.is_none(), "he joined");
+        assert!(!sim.npcs[1].panicking);
+    }
+
+    #[test]
+    fn a_man_who_has_given_up_keeps_no_legs_of_his_step_aside() {
+        let (mut sim, _) = stepped_aside(true, 0, |n| {
+            n.mind.as_mut().unwrap().test_give_up();
+            n.stance = Some(crate::mission::Stance::Kneel);
+        });
+        assert_eq!(sim.npcs[0].legs, Some("rmc_bk"), "he steps aside");
+        sim.players[0].player.pos = [600.0, 0.0, -600.0];
+        for _ in 0..(6.0 / TICK) as usize {
+            sim.tick(&[Input::default()], TICK);
+        }
+        assert!(sim.npcs[0].people.yielding.is_none());
+        assert_eq!(sim.npcs[0].legs, None);
+    }
+
+    // A hit leg comes before the crouch, whatever file he walks in
+    #[test]
+    fn a_wounded_squatting_hostage_in_a_file_backs_on_the_limping_motion() {
+        let mut sim = demo_with_a_hostage();
+        (sim.yield_legs, sim.escort_follow) = (true, true);
+        sim.npcs[1].stance = Some(crate::mission::Stance::Squat);
+        sim.npcs[1].health.leg_wounds = 1;
+        assert_eq!(sim.hostage_row(1, false, terrorist::Way::Back), Some("rmu_wbk2"));
+        sim.npcs[1].health.leg_wounds = 0;
+        assert_eq!(sim.hostage_row(1, false, terrorist::Way::Back), None);
+    }
+
+    // The panic as the game runs it: its run is the panic's own motion
+    #[test]
+    fn a_hostage_in_a_panic_runs_on_the_panic_run() {
+        for (rule, want) in [(true, Some("hmu_rna")), (false, None)] {
+            let mut sim = demo_with_a_hostage();
+            sim.yield_legs = rule;
+            sim.leg_pace = Some(test_legs());
+            sim.motion_clock = false;
+            sim.npcs[1].class = crate::equipment::MotionClass::Hostage;
+            (sim.npcs[1].pos, sim.npcs[1].floor) = ([0.0, 0.0, -250.0], 0.0);
+            sim.players[0].player.pos = [600.0, 0.0, 600.0];
+            // Its cover found already: the run to it
+            let to = [0.0, 0.0, 250.0];
+            let run = terrorist::CoverRun { to, point: None, crouch: false, cover: false, until: sim.time + 60.0, there: None };
+            let hostage = &mut sim.rules.as_mut().unwrap().hostages[0];
+            hostage.fright.panic = Some(hostage::Panic { since: sim.time, run: Some(run) });
+            let mut ran = None;
+            for _ in 0..(2.0 / TICK) as usize {
+                let from = sim.npcs[1].pos;
+                sim.tick(&[Input::default()], TICK);
+                let n = &sim.npcs[1];
+                if n.walking && n.gait == characters::Gait::Run {
+                    ran = Some((n.legs, (n.pos[0] - from[0]).hypot(n.pos[2] - from[2]) / TICK));
+                }
+            }
+            let (legs, speed) = ran.expect("he ran");
+            assert_eq!(legs, want, "rule {rule}");
+            if let Some(name) = want {
+                assert!((speed - test_speed(name)).abs() < 3.0, "{speed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_terrorist_or_a_hostage_stepping_aside_backs_on_his_backward_legs_and_at_a_run_when_his_plan_runs() {
+        use characters::Gait;
+        for (i, who) in [(0, "terrorist"), (1, "hostage")] {
+            let run = |n: &mut Npc| {
+                n.gait = Gait::Run;
+                if let Some(m) = n.mind.as_mut() {
+                    m.gait = Gait::Run;
+                }
+            };
+            for (gait, want) in [(Gait::Walk, "rmu_bk1"), (Gait::Run, "rmu_bk2")] {
+                let (legs, speed) = stepping_aside(true, i, |n| if gait == Gait::Run { run(n) });
+                assert_eq!(legs, Some(want), "{who}");
+                assert!((speed - test_speed(want)).abs() < 3.0, "{who} {want}: {speed}");
+            }
+            let (legs, _) = stepping_aside(true, i, |n| n.health.leg_wounds = 1);
+            assert_eq!(legs, Some("rmu_wbk2"), "{who} wounded");
+            assert_eq!(stepping_aside(false, i, |_| {}).0, None, "{who}: older games have none");
+        }
+    }
+
+    /// The hostage of the hostage room walked a tick toward a far point, `tweak`ed: its legs and its speed
+    fn hostage_walked(rule: bool, hurry: bool, tweak: impl FnOnce(&mut Npc)) -> (Option<&'static str>, f32) {
+        let mut sim = demo_with_a_hostage();
+        sim.yield_legs = rule;
+        sim.leg_pace = Some(test_legs());
+        sim.motion_clock = false;
+        sim.npcs[1].class = crate::equipment::MotionClass::Hostage;
+        sim.npcs[1].alertness = crate::mission::Alertness::Alert;
+        (sim.npcs[1].pos, sim.npcs[1].floor) = ([0.0, 0.0, -250.0], 0.0);
+        tweak(&mut sim.npcs[1]);
+        let from = sim.npcs[1].pos;
+        sim.walk_hostage(&mut vec![([0.0, 0.0, 250.0], None)], 1, hurry, false, TICK, &mut Vec::new());
+        let n = &sim.npcs[1];
+        (n.legs, (n.pos[0] - from[0]).hypot(n.pos[2] - from[2]) / TICK)
+    }
+
+    #[test]
+    fn a_bored_or_panicking_hostage_walks_the_motion_of_it_at_its_speed() {
+        use crate::mission::Alertness;
+        let plain = hostage_walked(false, false, |_| {}).1;
+        let run = hostage_walked(false, true, |_| {}).1;
+        let (bored, panics) = (|n: &mut Npc| n.alertness = Alertness::Bored, |n: &mut Npc| n.panicking = true);
+        for (got, want, what) in [
+            (hostage_walked(true, false, bored), "rmu_wk0", "bored"),
+            (hostage_walked(true, false, panics), "hmu_wk2", "panic"),
+        ] {
+            assert_eq!(got.0, Some(want), "{what}");
+            assert!((got.1 - test_speed(want)).abs() < 3.0, "{what}: {}", got.1);
+        }
+        let ran = hostage_walked(true, true, panics);
+        assert_eq!(ran.0, Some("hmu_rna"));
+        assert!((ran.1 - test_speed("hmu_rna")).abs() < 3.0, "{}", ran.1);
+        assert_eq!(hostage_walked(false, true, panics), (None, run), "older games");
+        assert_eq!(hostage_walked(true, false, |_| {}), (None, plain), "neither");
+        assert_eq!(hostage_walked(true, false, |n| { bored(n); n.health.leg_wounds = 1; }).0, None, "a hit leg comes first");
+        assert_eq!(hostage_walked(false, false, bored), (None, plain), "older games");
+        assert_eq!(stepping_aside(true, 1, |n| n.panicking = true).0, Some("hmu_bk2"), "stepping aside in a panic");
+    }
+
     // With `Sim::stock_ai_rest` a man who has given up steps aside, as the last of his team, and so does a hostage in any
     // posture but sitting in a chair or slouching
     #[test]
@@ -11916,7 +13120,7 @@ pub(crate) mod tests {
     #[test]
     fn a_restarted_scene_forgets_the_last_scenes_alarm_and_gadget_work() {
         let mut sim = demo_with_npcs();
-        let object = |done| crate::gadget::MissionObject { action: "Disarm Bomb".into(), name: "bomb".into(), model: String::new(), pos: [0.0; 3], turn: [0.0, 0.0, 0.0, 1.0], linked: Vec::new(), done, minimum: None, skill: Some(crate::mission::MsoSkill::Demolitions), active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None };
+        let object = |done| crate::gadget::MissionObject { action: "Disarm Bomb".into(), name: "bomb".into(), model: String::new(), pos: [0.0; 3], turn: [0.0, 0.0, 0.0, 1.0], linked: Vec::new(), done, minimum: None, skill: Some(crate::mission::MsoSkill::Demolitions), active: true, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None };
         sim.gadgets.objects = vec![object(false)];
         sim.mark_start();
         // The last scene: the bomb disarmed, the alarm raised, a door locked and blown, a charge down
@@ -12121,15 +13325,223 @@ pub(crate) mod tests {
         sim.hurt_player(0, None, 30.0, [0.0, 50.0, -350.0], wound, Cause::Terrorist, &mut Vec::new());
     }
 
+    /// A demo sim counting wounds, its one room infected or not
+    fn infected(on: bool) -> Sim {
+        let mut sim = demo();
+        sim.respawn = false;
+        counting(&mut sim);
+        if on {
+            sim.infected_rooms = vec![1];
+        }
+        sim
+    }
+
+    fn hit(sim: &mut Sim, effect: crate::gfcm::Effect, part: combat::BodyPart) {
+        let amount = sim.player_bullet_damage(0, Some(effect), part);
+        let wound = Wound::Shot(part, combat::Facing::Front);
+        sim.hurt_player_by(0, None, amount, [0.0, 50.0, -350.0], wound, None, Cause::Terrorist, Some(effect), &mut Vec::new());
+        sim.tally_wound(0, Some(effect), part);
+    }
+
+    #[test]
+    fn a_man_without_a_sealed_suit_is_marked_by_stepping_into_an_infected_room_and_stays_so() {
+        for (suit, ai) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut sim = infected(true);
+            (sim.players[0].biosuit, sim.players[0].ai_played) = (suit, ai);
+            sim.tick(&[Input::default()], TICK);
+            assert_eq!(sim.players[0].contaminated, !suit, "suit {suit} ai {ai}");
+            sim.infected_rooms.clear();
+            sim.tick(&[Input::default()], TICK);
+            assert_eq!(sim.players[0].contaminated, !suit, "the mark stays");
+            assert_eq!(sim.players[0].hp, PLAYER_HP, "nothing happens to him in the mission");
+        }
+        let mut sim = infected(false);
+        sim.tick(&[Input::default()], TICK);
+        assert!(!sim.players[0].contaminated, "no infected room, nobody");
+    }
+
+    #[test]
+    fn a_wound_in_an_infected_room_marks_him_whatever_he_wears_but_not_a_hit_that_puts_him_down_at_once() {
+        use crate::gfcm::Effect;
+        let torso = combat::BodyPart::Torso;
+        for (effect, marked) in [(Effect::Wounded, true), (Effect::Incapacitated, false), (Effect::Dead, false)] {
+            let mut sim = infected(true);
+            sim.players[0].biosuit = true;
+            hit(&mut sim, effect, torso);
+            assert_eq!(sim.players[0].contaminated, marked, "{effect:?}");
+        }
+        let mut sim = infected(false);
+        sim.players[0].biosuit = true;
+        hit(&mut sim, Effect::Wounded, torso);
+        sim.infected_rooms = vec![1];
+        sim.tick(&[Input::default()], TICK);
+        assert!(!sim.players[0].contaminated, "wounded outside, then in with the suit");
+    }
+
+    #[test]
+    fn a_man_down_by_an_incapacitating_hit_his_limit_or_three_leg_wounds_is_not_dead() {
+        use crate::gfcm::Effect;
+        let (torso, leg) = (combat::BodyPart::Torso, combat::BodyPart::LeftLeg);
+        let after = |hits: &[(Effect, combat::BodyPart)]| {
+            let mut sim = infected(false);
+            sim.players[0].stamina = 85;
+            for &(effect, part) in hits {
+                hit(&mut sim, effect, part);
+            }
+            (sim.players[0].respawn_at.is_some(), sim.players[0].incapacitated)
+        };
+        assert_eq!(after(&[(Effect::Incapacitated, torso)]), (true, true));
+        assert_eq!(after(&[(Effect::Dead, torso)]), (true, false));
+        assert_eq!(after(&[(Effect::Wounded, torso); 5]), (true, true), "the wound limit");
+        assert_eq!(after(&[(Effect::Wounded, leg); 3]), (true, true), "the third leg wound");
+        assert_eq!(after(&[(Effect::Wounded, torso)]), (false, false));
+        let mut sim = infected(false);
+        sim.hurt_player(0, None, PLAYER_HP * 2.0, [0.0, 50.0, -350.0], Wound::Shot(torso, combat::Facing::Front), Cause::Terrorist, &mut Vec::new());
+        assert!(!sim.players[0].incapacitated, "a killing hit no chart was read for");
+    }
+
+    #[test]
+    fn the_rooms_flagged_by_the_mission_and_by_the_map_are_infected() {
+        let mut level = crate::demo::map();
+        let mut second = level.rooms.rooms[0].clone();
+        second.section_name = "27".to_string();
+        second.unknown_flag = 1;
+        level.rooms.rooms.push(second);
+        let level = Rc::new(level);
+        let world = CollisionWorld::from_map(&level, Params::default());
+        let config = Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(level, world, config, None, Vec::new());
+        sim.set_infected_rooms(&[(3, 16), (4, 24), (5, 8), (6, 1)].into_iter().collect());
+        assert_eq!(sim.infected_rooms, [3, 4, 27]);
+    }
+
+    #[test]
+    fn a_man_is_down_at_the_wound_his_own_stamina_gives() {
+        use crate::gfcm::Effect;
+        let torso = combat::BodyPart::Torso;
+        for (stamina, limit) in [(65, 4), (85, 5), (96, 6)] {
+            for own in [true, false] {
+                let mut sim = demo();
+                (sim.own_stats, sim.respawn) = (own, false);
+                sim.players[0].stamina = stamina;
+                counting(&mut sim);
+                let want = if own { limit } else { 5 };
+                for n in 1..=want {
+                    let amount = sim.player_bullet_damage(0, Some(Effect::Wounded), torso);
+                    let wound = Wound::Shot(torso, combat::Facing::Front);
+                    sim.hurt_player(0, None, amount, [0.0, 50.0, -350.0], wound, Cause::Terrorist, &mut Vec::new());
+                    sim.tally_wound(0, Some(Effect::Wounded), torso);
+                    let down = sim.players[0].hp <= 0.0;
+                    assert_eq!(down, n == want, "stamina {stamina}, own {own}, wound {n}: hp {}", sim.players[0].hp);
+                }
+                let mut sim = demo();
+                (sim.own_stats, sim.respawn) = (own, false);
+                sim.players[0].stamina = stamina;
+                counting(&mut sim);
+                sim.tally_wound(0, Some(Effect::Incapacitated), torso);
+                assert_eq!(sim.wound_tally_of(0).0, want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_third_wound_to_the_legs_puts_a_man_of_stamina_96_down_at_once() {
+        use crate::gfcm::Effect;
+        let mut sim = demo();
+        (sim.own_stats, sim.respawn) = (true, false);
+        sim.players[0].stamina = 96;
+        let leg = combat::BodyPart::LeftLeg;
+        (sim.players[0].wounds, sim.players[0].leg_wounds) = (2, 2);
+        sim.players[0].hp = PLAYER_HP * 2.0 / 3.0;
+        assert_eq!(sim.player_bullet_damage(0, Some(Effect::Wounded), leg), sim.players[0].hp);
+    }
+
+    #[test]
+    fn a_frags_wounds_take_the_share_the_mans_own_stamina_gives() {
+        let Ok(ecm) = crate::ecm::read(std::path::Path::new("data/kit/ecm.txt")) else { eprintln!("SKIPPED: no game data"); return };
+        for (stamina, limit) in [(65, 4u32), (96, 6)] {
+            let (mut wounded, mut felled) = (0, 0);
+            for seed in 0..120u64 {
+                for last in [false, true] {
+                    let mut sim = demo();
+                    sim.ecm = ecm.clone();
+                    (sim.own_stats, sim.blast_rules, sim.respawn) = (true, true, false);
+                    sim.rng = seed * 7919 + 1;
+                    let share = PLAYER_HP / limit as f32;
+                    sim.players[0].stamina = stamina;
+                    if last {
+                        sim.players[0].wounds = (limit - 1) as u8;
+                        sim.players[0].hp = PLAYER_HP - share * (limit - 1) as f32;
+                    }
+                    let before = sim.players[0].hp;
+                    let feet = sim.players[0].player.pos;
+                    let by = sim.occupant(0);
+                    sim.thrown.push(Thrown { grenade: Grenade { pos: [feet[0], feet[1] + 100.0, feet[2] + 800.0], vel: [0.0; 3], fuse: 0.0, spin: 0.0, at_rest: true }, owner: 0, by, side: None, def: Some(Rc::new(crate::equipment::GrenadeDef::frag())), room: None, flying: Default::default() });
+                    sim.tick(&[holding()], TICK);
+                    let taken = before - sim.players[0].hp;
+                    if taken == 0.0 {
+                        continue;
+                    }
+                    if last {
+                        assert_eq!(sim.players[0].hp, 0.0, "stamina {stamina}, seed {seed}: the last wound leaves nothing");
+                        felled += 1;
+                    } else {
+                        let n = taken / share;
+                        assert!((n - n.round()).abs() < 1e-3, "stamina {stamina}, seed {seed}: took {taken}");
+                        wounded += 1;
+                    }
+                }
+            }
+            assert!(wounded > 0 && felled > 0, "stamina {stamina}: {wounded} {felled}");
+        }
+    }
+
+    #[test]
+    fn a_man_alone_spreads_by_his_own_assault_with_the_original_handling_only() {
+        let settled = |own: bool, modern: bool, skill: Option<[f32; 2]>| {
+            let mut sim = demo();
+            (sim.own_stats, sim.modern_handling) = (own, modern);
+            sim.players[0].own_skill = skill;
+            sim.tick(&[holding()], TICK);
+            let [angle, rest] = sim.spread_and_rest(0);
+            (sim.players[0].spread_base, angle.to_bits(), rest)
+        };
+        let one = settled(true, false, None);
+        assert_eq!(one.0, None, "a man with no file");
+        let (best, worse) = (settled(true, false, Some([100.0; 2])), settled(true, false, Some([60.0; 2])));
+        assert_eq!((best.0, worse.0), (Some(1.0), Some(3.0)));
+        assert!((worse.2 / best.2 - 3.0).abs() < 1e-3, "{} {}", worse.2, best.2);
+        assert_eq!(settled(false, false, Some([60.0; 2])), settled(false, false, None), "an old recording");
+        assert_eq!(settled(true, true, Some([60.0; 2])), settled(false, true, Some([60.0; 2])), "modern handling");
+    }
+
+    #[test]
+    fn a_man_of_a_seat_has_his_own_files_skill() {
+        let mut sim = demo();
+        let actor = crate::actor::Actor { assault: 60.0, sniper: 70.0, ..crate::actor::parse("a", "") };
+        sim.seats = vec![std::rc::Rc::new(dealt::Seated { at: [0.0; 3], yaw: 0.0, team: 1, load: dealt::Load::default(), actor: Some(actor) })];
+        sim.deal_seat(0);
+        assert_eq!(sim.players[0].own_skill, Some([60.0, 70.0]));
+    }
+
+    #[test]
+    fn a_mans_own_skill_stays_with_him_when_the_scene_starts_over() {
+        let mut sim = demo();
+        sim.players[0].own_skill = Some([60.0, 70.0]);
+        sim.mark_start();
+        sim.restart_scene(3);
+        assert_eq!(sim.players[0].own_skill, Some([60.0, 70.0]));
+    }
+
     #[test]
     fn a_players_third_wound_to_the_legs_puts_them_down() {
         use crate::gfcm::Effect;
         let mut sim = demo();
         let (leg, arm) = (combat::BodyPart::LeftLeg, combat::BodyPart::RightArm);
-        assert_eq!(sim.player_bullet_damage(0, Some(Effect::Wounded), leg), player_wound());
+        assert_eq!(sim.player_bullet_damage(0, Some(Effect::Wounded), leg), sim.player_wound(0));
         (sim.players[0].wounds, sim.players[0].leg_wounds) = (2, 2);
-        sim.players[0].hp = PLAYER_HP - 2.0 * player_wound();
-        assert_eq!(sim.player_bullet_damage(0, Some(Effect::Wounded), arm), player_wound());
+        sim.players[0].hp = PLAYER_HP - 2.0 * sim.player_wound(0);
+        assert_eq!(sim.player_bullet_damage(0, Some(Effect::Wounded), arm), sim.player_wound(0));
         assert_eq!(sim.player_bullet_damage(0, Some(Effect::Wounded), leg), sim.players[0].hp);
         assert_eq!(sim.player_bullet_damage(0, Some(Effect::Nothing), leg), 0.0);
         assert_eq!(sim.player_bullet_damage(0, Some(Effect::Incapacitated), arm), sim.players[0].hp);
@@ -12254,7 +13666,7 @@ pub(crate) mod tests {
 
     /// A weapon's file as the MP5's is, with the magazine, the rate of fire, the ways it fires, the
     /// class it is read with and its recoil (the seventh of the spread's numbers)
-    fn wpn(magazine: u32, rate: u32, modes: &str, class: &str, recoil: f32) -> Rc<crate::weapon::Weapon> {
+    pub(crate) fn wpn(magazine: u32, rate: u32, modes: &str, class: &str, recoil: f32) -> Rc<crate::weapon::Weapon> {
         let text = format!("ST_EQP_TEST\n\"inv.rsb\"\n\"act.rsb\"\n{magazine}\n{rate}\n{modes}\n\"s.wav\"\n\"3.wav\"\n\"b.wav\"\n\"r.wav\"\n\"m.wav\"\n\"sh.wav\"\n\"{class}\"\n\"subgun\"\n\"{class}\"\n\"rsw_test.qob\"\n0.00\t-55.00\t11.00\n\"9mmP(FMJ)\"\n1.90\n2.41\n6.04\n8.62\n14.83\n0.75\n{recoil}\n1.37\n0.18\n1\n1.25\n0\n23\n\"original cross\"\n");
         Rc::new(crate::weapon::parse(&text).unwrap())
     }
@@ -12279,6 +13691,205 @@ pub(crate) mod tests {
         // About 600 and 300 rounds a minute
         let (fast, slow) = (fired(600), fired(300));
         assert!((8..=10).contains(&fast) && (4..=5).contains(&slow), "{fast} {slow}");
+    }
+
+    /// A man of skill `skill` with `kit`, the trigger by the original's rules
+    fn ruled(kit: &[(Rc<crate::weapon::Weapon>, u32)], skill: f32) -> Sim {
+        let mut sim = armed(kit);
+        (sim.trigger_rules, sim.own_stats) = (true, true);
+        sim.players[0].own_skill = Some([skill; 2]);
+        sim
+    }
+
+    fn pull() -> Input {
+        Input { fire: true, ..holding() }
+    }
+
+    /// The rounds that leave over `ticks` of `input`
+    fn over(sim: &mut Sim, input: &Input, ticks: usize) -> usize {
+        (0..ticks).map(|_| shots(&sim.tick(&[*input], TICK))).sum()
+    }
+
+    fn single_pistol() -> [(Rc<crate::weapon::Weapon>, u32); 1] {
+        [(wpn(30, 600, "1\t1\t0\t0", "pistol", 2.5), 2)]
+    }
+
+    pub(crate) fn burst_gun() -> [(Rc<crate::weapon::Weapon>, u32); 1] {
+        [(wpn(30, 600, "1\t0\t1\t0", "subgun", 2.5), 2)]
+    }
+
+    // 0.35 - 0.0025 x skill seconds: 6 ticks for a skill of 100, 21 for none
+    #[test]
+    fn a_pull_before_the_wait_by_the_mans_skill_is_dropped() {
+        for (skill, early, late) in [(100.0, 5, 7), (0.0, 20, 22)] {
+            let mut sim = ruled(&single_pistol(), skill);
+            assert_eq!(over(&mut sim, &pull(), 1), 1, "skill {skill}");
+            assert_eq!(over(&mut sim, &holding(), early), 0);
+            assert_eq!(over(&mut sim, &pull(), 1), 0, "skill {skill}: before its time");
+            assert_eq!(over(&mut sim, &holding(), late - early - 1), 0);
+            assert_eq!(over(&mut sim, &pull(), 1), 1, "skill {skill}: after it, and the dropped pull cost no time");
+        }
+    }
+
+    #[test]
+    fn a_trigger_held_through_the_wait_fires_when_it_ends() {
+        let mut sim = ruled(&single_pistol(), 100.0);
+        over(&mut sim, &pull(), 1);
+        over(&mut sim, &holding(), 2);
+        assert_eq!(over(&mut sim, &pull(), 3), 0);
+        assert_eq!(over(&mut sim, &pull(), 60), 1, "one round, however long it stays down");
+    }
+
+    #[test]
+    fn single_shots_have_no_other_wait_whatever_the_gun() {
+        for (class, reload) in [("long arm", "shotgun"), ("long arm", "bolt action"), ("sniper", "subgun"), ("pistol", "pistol")] {
+            let mut gun = (*classed(class, reload, "1\t1\t0\t0")).clone();
+            gun.rate = 1;
+            let mut sim = ruled(&[(Rc::new(gun), 2)], 100.0);
+            assert_eq!(over(&mut sim, &pull(), 1), 1, "{class} {reload}");
+            over(&mut sim, &holding(), 7);
+            assert_eq!(over(&mut sim, &pull(), 1), 1, "{class} {reload}: the second after the pull's wait alone");
+        }
+    }
+
+    #[test]
+    fn a_burst_leaves_in_one_tick_in_one_spread_which_then_opens_for_each_round() {
+        let mut single = ruled(&single_pistol(), 100.0);
+        let mut burst = ruled(&burst_gun(), 100.0);
+        assert_eq!((over(&mut single, &pull(), 1), over(&mut burst, &pull(), 1)), (1, 3));
+        assert_eq!(burst.players[0].ammo, 27);
+        let mut want = single.players[0].aim;
+        want.fired();
+        want.fired();
+        assert_eq!(burst.players[0].aim.angle.to_bits(), want.angle.to_bits());
+        let mut two = ruled(&burst_gun(), 100.0);
+        two.players[0].ammo = 2;
+        assert_eq!(over(&mut two, &pull(), 1), 2, "with two rounds left it takes two");
+    }
+
+    // 3 x 60 / 600 = 0.3 s from the pull, then the wait of 0.1 s: 24 ticks
+    #[test]
+    fn the_pull_after_a_burst_waits_from_the_end_of_its_time_at_the_guns_rate() {
+        let mut sim = ruled(&burst_gun(), 100.0);
+        assert_eq!(over(&mut sim, &pull(), 1), 3);
+        over(&mut sim, &holding(), 21);
+        assert_eq!(over(&mut sim, &pull(), 1), 0);
+        over(&mut sim, &holding(), 3);
+        assert_eq!(over(&mut sim, &pull(), 1), 3);
+    }
+
+    #[test]
+    fn a_whole_burst_sounds_once() {
+        let mut sim = ruled(&burst_gun(), 100.0);
+        let events = sim.tick(&[pull()], TICK);
+        let sounds: Vec<String> = events.iter().filter_map(|e| sim.heard_shot(e, 0, true)).map(|(name, _)| name).collect();
+        assert_eq!(sounds, ["3.wav"]);
+    }
+
+    // The reload stops the fire and the held trigger is a new pull once it is over: one more single shot
+    #[test]
+    fn a_trigger_held_across_a_reload_fires_once_more_when_it_is_over() {
+        let mut sim = ruled(&single_pistol(), 100.0);
+        sim.reload_rules = true;
+        assert_eq!(over(&mut sim, &pull(), 30), 1);
+        assert_eq!(over(&mut sim, &Input { reload: true, ..pull() }, 1), 0);
+        assert_eq!(over(&mut sim, &pull(), 300), 1);
+        assert_eq!(sim.players[0].ammo, 29);
+    }
+
+    // The same across a change of guns: the new gun fires once when the change is over, not during it
+    #[test]
+    fn a_trigger_held_across_a_change_of_guns_fires_the_new_gun_when_it_is_over() {
+        if crate::test_data_missing() {
+            return;
+        }
+        let mut sim = ruled(&[single_pistol()[0].clone(), single_pistol()[0].clone()], 100.0);
+        sim.reload_rules = true;
+        assert_eq!(over(&mut sim, &pull(), 30), 1);
+        assert_eq!(over(&mut sim, &Input { gun: true, ..pull() }, 1), 0);
+        assert!(sim.changing(0), "the change takes a while");
+        assert_eq!(over(&mut sim, &pull(), 30), 0);
+        assert_eq!(over(&mut sim, &pull(), 270), 1);
+        assert_eq!(sim.players[0].ammo, 29);
+    }
+
+    // Every man's look up and down is held with the original handling, by the input the sim is given
+    #[test]
+    fn a_look_past_the_limit_is_held_with_the_original_handling() {
+        for (modern, elite, want) in [(false, false, LOOK_LIMIT), (true, false, 80.0), (false, true, 80.0)] {
+            let mut sim = demo();
+            (sim.reload_rules, sim.modern_handling) = (true, modern);
+            sim.players[0].elite_played = elite;
+            for pitch in [80.0, -80.0] {
+                let mut input = holding();
+                input.set_look(0.0, pitch);
+                sim.tick(&[input], TICK);
+                let (_, got) = Input { yaw: sim.players[0].look.0, pitch: sim.players[0].look.1, ..Input::default() }.look();
+                assert!((got - want.copysign(pitch)).abs() < 0.01, "modern {modern}, elite {elite}: {got}");
+            }
+            assert_eq!(sim.look_limit(0), if modern || elite { FREE_LOOK_LIMIT } else { LOOK_LIMIT });
+        }
+    }
+
+    // The kick of a hit goes no further than the look does: by the handling, whoever plays the man
+    #[test]
+    fn a_hits_kick_is_held_to_the_look_limit_by_the_handling() {
+        for (modern, elite, most) in [(false, false, LOOK_LIMIT), (false, true, LOOK_LIMIT), (true, false, FREE_LOOK_LIMIT)] {
+            let mut sim = demo();
+            (sim.reload_rules, sim.modern_handling, sim.bullet_stun) = (true, modern, true);
+            sim.players[0].elite_played = elite;
+            sim.players[0].look = (0, quantize(58.0));
+            let kick = sim.stun_kick(Actor::Player(0), 2, combat::BodyPart::Torso, combat::Facing::Front);
+            // (a dazed man is kicked 15 to 20 degrees: past the limit from here, and short of the free one)
+            let reached = 58.0 + kick[1];
+            assert!(if most == LOOK_LIMIT { (reached - most).abs() < 0.01 } else { (72.9..=78.1).contains(&reached) }, "modern {modern}, elite {elite}: {reached}");
+        }
+    }
+
+    #[test]
+    fn full_auto_keeps_its_rate_under_the_trigger_rules() {
+        let fired = |rule: bool| {
+            let mut sim = ruled(&[(wpn(100, 600, "1\t1\t1\t1", "subgun", 2.5), 2)], 100.0);
+            (sim.trigger_rules, sim.held_auto) = (rule, true);
+            over(&mut sim, &pull(), 60)
+        };
+        assert_eq!(fired(true), fired(false));
+    }
+
+    #[test]
+    fn an_empty_guns_trigger_does_nothing_with_the_original_handling_for_the_man_played() {
+        for (modern, ai, reloads) in [(false, false, false), (true, false, true), (false, true, true)] {
+            let mut sim = ruled(&single_pistol(), 100.0);
+            sim.modern_handling = modern;
+            sim.players[0].ai_played = ai;
+            sim.players[0].ammo = 0;
+            over(&mut sim, &pull(), 180);
+            assert_eq!(sim.players[0].ammo > 0 || sim.players[0].reload_until.is_some(), reloads, "modern {modern}, ai {ai}");
+            sim.tick(&[Input { reload: true, ..holding() }], TICK);
+            run(&mut sim, &holding(), RELOAD_SECONDS + 0.2);
+            assert!(sim.players[0].ammo > 0, "the reload key reloads");
+        }
+    }
+
+    /// Twenty seconds of pulls of many lengths: each round that leaves, and the spread after each tick
+    fn scripted(rule: bool, modern: bool, elite: bool, kit: &[(Rc<crate::weapon::Weapon>, u32)]) -> Vec<(usize, u32)> {
+        let mut sim = ruled(kit, 60.0);
+        (sim.trigger_rules, sim.modern_handling, sim.held_auto) = (rule, modern, true);
+        sim.players[0].elite_played = elite;
+        (0..1200).map(|i| {
+            let input = if i % 13 < 1 + i / 100 % 9 { pull() } else { holding() };
+            let fired = shots(&sim.tick(&[input], TICK));
+            (fired, sim.players[0].aim.angle.to_bits())
+        }).collect()
+    }
+
+    #[test]
+    fn modern_handling_and_an_elite_man_keep_their_timing_bit_for_bit() {
+        for kit in [single_pistol(), burst_gun()] {
+            assert_eq!(scripted(true, true, false, &kit), scripted(false, true, false, &kit), "modern handling");
+            assert_eq!(scripted(true, false, true, &kit), scripted(false, false, true, &kit), "an elite man");
+            assert_ne!(scripted(true, false, false, &kit), scripted(false, false, false, &kit), "the original handling");
+        }
     }
 
     #[test]
@@ -12784,7 +14395,7 @@ pub(crate) mod tests {
     }
 
     /// A demo sim with a 90-high ledge across the player's way, who has walked up to it
-    fn at_a_ledge() -> Sim {
+    pub(super) fn at_a_ledge() -> Sim {
         let mut sim = demo();
         // The climb is an addition, off unless turned on
         sim.climb = true;
@@ -13009,7 +14620,7 @@ pub(crate) mod tests {
     /// A demo sim with a 300-high roof 200 deep behind a wall across the way at z -250, and a
     /// ladder up the wall (its line along the top at z -250, the roof on the +z side), the
     /// player in front of its foot facing it
-    fn at_a_ladder() -> Sim {
+    pub(super) fn at_a_ladder() -> Sim {
         let mut sim = demo();
         sim.world.add_ledge(-250.0, 300.0, 200.0, 200.0);
         let l = Ladder::resolve("shermantransition01_2.5ladder", [31.0, 300.0, -250.0], [-31.0, 300.0, -250.0], |x, z, y| sim.world.ground_at(x, z, y)).expect("the ladder is found");
@@ -13019,7 +14630,7 @@ pub(crate) mod tests {
         sim
     }
 
-    fn press_use(sim: &mut Sim, slot: usize) {
+    pub(super) fn press_use(sim: &mut Sim, slot: usize) {
         let mut inputs = vec![holding(); sim.players.len()];
         inputs[slot].use_key = true;
         sim.tick(&inputs, TICK);
@@ -13918,19 +15529,75 @@ pub(crate) mod tests {
     // walk: the lean stays, and running is held back to a walk
     #[test]
     fn with_lean_move_a_player_walks_while_leaning() {
+        // By the old lean and by `peek_rules` alike
+        for rules in [false, true] {
+            let mut sim = demo();
+            sim.lean_move = true;
+            sim.peek_rules = rules;
+            let feet = sim.players[0].player.pos;
+            run(&mut sim, &Input { peek_left: true, ..holding() }, 1.0);
+            let leaned = sim.eye(0)[0] - sim.eye_at(sim.players[0].player.pos, false, None, sim.players[0].look.0)[0];
+            assert!(leaned < -50.0, "leaned {leaned}");
+            run(&mut sim, &Input { peek_left: true, forward: true, run: true, ..holding() }, 0.5);
+            let now = sim.players[0].player.pos;
+            let gone = (now[0] - feet[0]).hypot(now[2] - feet[2]);
+            assert!(gone > 20.0, "walked {gone} while leaning");
+            assert!(sim.players[0].peek.is_some(), "the lean stays while walking");
+            let walk = movement::pace(movement::Movement::Walk, false, 0, 0) * 0.5;
+            assert!(gone <= walk + 1.0, "{gone} is more than a walk ({walk}) in half a second");
+        }
+    }
+
+    // By `peek_rules` the lean goes a frame each 0.03 s and slower for his wounds, for every man alike: the player's
+    // man, an operative the AI drives (the same keys), and so whoever is watched
+    #[test]
+    fn by_the_peek_rules_every_man_leans_alike_and_a_wounded_one_slower() {
+        let lean = Input { peek_left: true, ..holding() };
+        let run_for = |wounds: u8| {
+            let mut sim = demo();
+            sim.peek_rules = true;
+            sim.add_player([0.0, 0.0, -350.0]);
+            for p in &mut sim.players {
+                p.wounds = wounds;
+            }
+            run_both(&mut sim, &lean, &lean, 0.3);
+            let frames: Vec<f32> = sim.players.iter().map(|p| p.peek.expect("peeking").frame).collect();
+            assert!((frames[0] - frames[1]).abs() < 1e-3, "{frames:?}");
+            for slot in 0..2 {
+                assert!(sim.peek_offset(slot)[0].abs() < sim.peek_lean(slot)[0].abs(), "the eye is behind the head on the way out");
+            }
+            run_both(&mut sim, &lean, &lean, 1.5);
+            assert_eq!(sim.peek_offset(0), sim.peek_lean(0), "and with it at the hold");
+            frames[0]
+        };
+        let (unhurt, hurt) = (run_for(0), run_for(2));
+        assert!((9.0..10.5).contains(&unhurt), "{unhurt} frames in 0.3 s");
+        assert!(hurt < unhurt, "{hurt} against {unhurt}");
+    }
+
+    // Put somewhere else he keeps nothing of a peek, and the checksum sees all that a peek keeps
+    #[test]
+    fn a_dropped_peek_keeps_nothing_and_the_checksum_takes_all_a_peek_keeps() {
         let mut sim = demo();
-        sim.lean_move = true;
-        let feet = sim.players[0].player.pos;
-        run(&mut sim, &Input { peek_left: true, ..holding() }, 1.0);
-        let leaned = sim.eye(0)[0] - sim.eye_at(sim.players[0].player.pos, false, None, sim.players[0].look.0)[0];
-        assert!(leaned < -50.0, "leaned {leaned}");
-        run(&mut sim, &Input { peek_left: true, forward: true, run: true, ..holding() }, 0.5);
-        let now = sim.players[0].player.pos;
-        let gone = (now[0] - feet[0]).hypot(now[2] - feet[2]);
-        assert!(gone > 20.0, "walked {gone} while leaning");
-        assert!(sim.players[0].peek.is_some(), "the lean stays while walking");
-        let walk = movement::pace(movement::Movement::Walk, false, 0, 0) * 0.5;
-        assert!(gone <= walk + 1.0, "{gone} is more than a walk ({walk}) in half a second");
+        sim.peek_rules = true;
+        run(&mut sim, &Input { peek_left: true, ..holding() }, 0.3);
+        let sum = sim.checksum();
+        let (which, words) = sim.players[0].peek_state.words();
+        // (bit 2 is the stop at the hold or a wall)
+        sim.players[0].peek_state = peek::State::from_words(which ^ 0b100, words);
+        assert_ne!(sim.checksum(), sum);
+        sim.players[0].drop_peek();
+        assert_eq!((sim.players[0].peek, sim.players[0].peek_state), (None, peek::State::default()));
+    }
+
+    // The muzzle's reckoning of a stance takes the eye the sim has, by its share of the head's way
+    #[test]
+    fn the_eye_of_a_stance_is_the_one_the_sim_has() {
+        let mut sim = demo();
+        sim.peek_rules = true;
+        run(&mut sim, &Input { peek_left: true, ..holding() }, 0.3);
+        assert_eq!(sim.eye_posed(0, false), sim.eye(0));
+        assert!(sim.eye_posed(0, true)[1] < sim.eye(0)[1]);
     }
 
     #[test]
@@ -14125,6 +15792,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_shells_arms_alone_are_in_the_bullet_test_only_under_the_rule() {
+        let Some(mut sim) = posed_duel() else { return };
+        run_both(&mut sim, &holding(), &holding(), 0.5);
+        let bones = |sim: &Sim, shell: bool| {
+            let seen = sim.seen_now(1).unwrap();
+            let reloading = Some(movement::Reloading { progress: 0.5, empty: false, own_pace: true, shell });
+            format!("{:?}", sim.posed_bones(&Seen { reloading, movement: movement::Movement::Reload, ..seen }).unwrap())
+        };
+        sim.hands_busy = false;
+        assert_eq!(bones(&sim, true), bones(&sim, false), "as a recording from before the rule had it");
+        sim.hands_busy = true;
+        assert_ne!(bones(&sim, true), bones(&sim, false));
+    }
+
+    #[test]
     fn a_player_with_a_model_is_hit_where_their_posed_body_is() {
         let Some(mut sim) = posed_duel() else { return };
         run_both(&mut sim, &holding(), &holding(), 0.5);
@@ -14231,8 +15913,8 @@ pub(crate) mod tests {
                 hp if hp == PLAYER_HP => {}
                 hp => {
                     // A wound is a fifth, as an operative of the players' Stamina takes five
-                    assert!((hp - (PLAYER_HP - player_wound())).abs() < 1e-3, "{hp}");
-                    assert_eq!(player_wound(), PLAYER_HP / 5.0);
+                    assert!((hp - (PLAYER_HP - sim.player_wound(0))).abs() < 1e-3, "{hp}");
+                    assert_eq!(sim.player_wound(1), PLAYER_HP / 5.0);
                     wounded += 1;
                 }
             }
@@ -14250,7 +15932,7 @@ pub(crate) mod tests {
         assert_eq!(body.health.zone, 2);
         // The pool of the body under the player: one for the chest, at the floor where they fell
         let mut pools = crate::blood::Pools::default();
-        pools.update(&[body], sim.time + 10.0, true, 1.0, &|_| Some(60.0), &|_, _, _| None);
+        pools.update(&[body], sim.time + 10.0, true, 1.0, &|_| Some(60.0), &|_, _, _| None, &|at, _| vec![vec![at]]);
         assert_eq!(pools.pools.len(), 2);
         assert_eq!(pools.pools[0].pos[1], sim.players[1].player.pos[1]);
     }
@@ -14672,6 +16354,17 @@ pub(crate) mod tests {
         let eye = sim.eye(1);
         sim.bullet(eye, [0.0, 0.0, -1.0], Shooter::Player(1), &mut ev);
         assert!(sim.players[0].hp < PLAYER_HP, "hp {}", sim.players[0].hp);
+    }
+
+    // What hides a lamp's glow from an eye
+    #[test]
+    fn a_man_nearer_than_a_distance_is_in_the_way_except_the_one_left_out() {
+        let sim = teammates();
+        let eye = sim.eye(1);
+        let way = [0.0, 0.0, -1.0];
+        assert!(sim.man_before(eye, way, 10000.0, Some(1)));
+        assert!(!sim.man_before(eye, way, 1.0, Some(1)), "he is farther than that");
+        assert!(!sim.man_before(eye, way, 10000.0, Some(0)), "the one ahead is left out, and no other is ahead");
     }
 
     #[test]
@@ -15481,6 +17174,9 @@ pub(crate) mod tests {
 
     #[test]
     fn without_hostage_god_a_hostage_dies_as_before() {
+        if crate::test_data_missing() {
+            return;
+        }
         let Some(mut sim) = hostage_in_the_line(false) else { panic!("the character data is missing") };
         shoot_the_hostage(&mut sim, 20);
         assert!(sim.npcs[0].health.is_dead(), "shot");
@@ -15491,6 +17187,9 @@ pub(crate) mod tests {
 
     #[test]
     fn hostage_god_keeps_a_shot_hostage_alive() {
+        if crate::test_data_missing() {
+            return;
+        }
         let Some(mut sim) = hostage_in_the_line(true) else { panic!("the character data is missing") };
         shoot_the_hostage(&mut sim, 20);
         assert!(!sim.npcs[0].health.is_dead() && sim.npcs[0].health.hp > 0.0);
@@ -15499,6 +17198,9 @@ pub(crate) mod tests {
 
     #[test]
     fn hostage_god_keeps_a_hostage_alive_in_a_blast() {
+        if crate::test_data_missing() {
+            return;
+        }
         let Some(mut sim) = hostage_in_the_line(true) else { panic!("the character data is missing") };
         blast_the_hostage(&mut sim, 10);
         assert!(!sim.npcs[0].health.is_dead() && sim.npcs[0].health.hp > 0.0);
@@ -16061,6 +17763,19 @@ pub(crate) mod tests {
             assert_eq!(sim.sht_floor_room(feet), Some(room), "{feet:?}");
             assert_eq!(sim.view_room(feet, [feet[0], feet[1] + 160.0, feet[2]], &[507]), Some(room), "{feet:?}");
         }
+    }
+
+    #[test]
+    fn a_view_just_past_a_doorway_is_drawn_from_the_room_beyond_too() {
+        // BT09's marks at the open door between 154 and 157: still followed in 157 at the first place, he looks into 154,
+        // whose doorway is behind his eye; one frame of sky as he goes to and fro there
+        let feet = [33656.5, 32767.0, 34731.2];
+        let Some(sim) = standing_in("data/map/BT09/BT09.map", feet, 0.0) else { return };
+        let eye = [feet[0], feet[1] + 150.0, feet[2]];
+        assert_eq!(sim.view_starts_past(vec![157], eye), [157, 154]);
+        // In the room he is followed in, and further back in the other, there is no second one
+        assert_eq!(sim.view_starts_past(vec![154], eye), [154]);
+        assert_eq!(sim.view_starts_past(vec![157], [33687.6, 32917.0, 34747.0]), [157]);
     }
 
     /// How far from `eye` a bullet fired by player 0 along `dir` strikes the level, and the room it

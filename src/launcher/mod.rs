@@ -10,6 +10,7 @@ pub mod campaign;
 pub mod catalog;
 pub mod crosshair;
 pub mod crosshair_frames;
+pub mod hud_frames;
 pub mod crosshair_layout;
 pub mod dnd;
 pub mod favourites;

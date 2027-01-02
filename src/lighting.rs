@@ -8,11 +8,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::crp::Crp;
 use crate::dmp::{Dmp, Kind, Light};
 use crate::motion::quat_rotate;
 use crate::map::object_room;
+use crate::rlv::{self, Rlv};
+use crate::sht::Sht;
+use anyhow::Context;
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -54,6 +58,13 @@ fn level_light(light: &Light, p: [f32; 3], n: [f32; 3]) -> f32 {
     }
 }
 
+/// The height of a man's chest over his feet, where `nearest_two` weighs a light
+const CHEST: f32 = 100.0;
+
+fn chest_of(feet: [f32; 3]) -> [f32; 3] {
+    [feet[0], feet[1] + CHEST, feet[2]]
+}
+
 /// The original's ActionGammaValue when none is set
 pub const DEFAULT_GAMMA: f32 = 0.9;
 
@@ -70,6 +81,36 @@ pub fn of_level(map: &std::path::Path, gamma: f32) -> Lighting {
         Dmp::none()
     };
     Lighting::new(dmp, gamma_table(gamma))
+}
+
+/// The gamma the 3D world is lit with: the command line's, else none (1) with USE ACTION GAMMA off, else the setting,
+/// else the usual one
+pub fn gamma_in_force(command: Option<f32>, use_action_gamma: bool, gamma: f32) -> f32 {
+    command.unwrap_or(match gamma {
+        _ if !use_action_gamma => 1.0,
+        g if g.is_finite() && g > 0.0 => g,
+        _ => DEFAULT_GAMMA,
+    })
+}
+
+/// The seconds a changed gamma must stay as it is before the level is lit with it, so that a held slider does not
+/// light it at every step
+const GAMMA_REST: f32 = 0.25;
+
+/// When to light the level with the gamma asked for: at once before the first picture, else once it has rested
+#[derive(Default)]
+pub struct Rested {
+    asked: f32,
+    for_seconds: f32,
+}
+
+impl Rested {
+    /// `gamma` is what is asked this frame, `dt` the seconds the last one took, `shown` whether a picture is up
+    pub fn take(&mut self, gamma: f32, dt: f32, shown: bool) -> Option<f32> {
+        self.for_seconds = if gamma == self.asked { self.for_seconds + dt } else { 0.0 };
+        self.asked = gamma;
+        (!shown || self.for_seconds >= GAMMA_REST).then_some(gamma)
+    }
 }
 
 /// The gamma table of the original, for every 8-bit value: `trunc(255 * (i / 255)^(1 / gamma))`.
@@ -172,12 +213,42 @@ impl Fade {
     }
 }
 
+/// The colour of a footprint's corners: twice the level's ambient light as it is held, stopped at white, and half grey
+/// in a level without one
+pub fn print_color(lighting: Option<&Lighting>) -> [f32; 3] {
+    lighting.map_or([0.5; 3], |l| l.ambient.map(|c| (2.0 * c).min(1.0)))
+}
+
+/// A thing lit once where it is placed: a remote device, or one of the mission's objects
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Thing {
+    /// By its place in the mission's list
+    Object(usize),
+    /// By who put it down and when
+    Device { by: usize, made: u32 },
+}
+
+/// A placed thing with the model it shows: a new model is lit anew
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PlacedKey {
+    pub thing: Thing,
+    pub file: String,
+}
+
+impl PlacedKey {
+    pub fn object(i: usize, file: &str) -> PlacedKey {
+        PlacedKey { thing: Thing::Object(i), file: file.to_string() }
+    }
+}
+
 pub struct Lighting {
     /// The level's ambient light, fixed up and through the gamma table: what characters get
     pub ambient: [f32; 3],
     /// The same before the table: what every baked corner starts from
     level_ambient: [f32; 3],
     rooms: HashMap<u32, Vec<Light>>,
+    /// Each room's lights' colours before the table, in the same order
+    file_diffuse: HashMap<u32, Vec<[f32; 3]>>,
     table: [u8; 256],
     /// Whether characters are lit by the level's lights (the original's DynamicLighting); off, they
     /// have a flat 0.5 and no lights
@@ -186,6 +257,10 @@ pub struct Lighting {
     dt: Cell<f32>,
     frame: Cell<u64>,
     fades: RefCell<HashMap<u32, Fade>>,
+    /// The level's table of the lights that fall on a man in each part of each room, where it has one that fits
+    cells: Option<Rlv>,
+    /// The corners' colours of the things lit where they were placed
+    placed: RefCell<HashMap<PlacedKey, Rc<Vec<[f32; 3]>>>>,
 }
 
 impl Lighting {
@@ -193,7 +268,11 @@ impl Lighting {
     /// left out. The ambient and every light's colour go through `table` (see `gamma_table`).
     pub fn new(dmp: Dmp, table: [u8; 256]) -> Lighting {
         let mut rooms: HashMap<u32, Vec<Light>> = HashMap::new();
+        let mut file_diffuse: HashMap<u32, Vec<[f32; 3]>> = HashMap::new();
         for mut light in dmp.lights {
+            if let Some(room) = object_room(&light.room) {
+                file_diffuse.entry(room).or_default().push(light.diffuse);
+            }
             light.diffuse = light.diffuse.map(|c| quantize(c, &table));
             if let Some(room) = object_room(&light.room) {
                 rooms.entry(room).or_default().push(light);
@@ -203,12 +282,34 @@ impl Lighting {
             ambient: dmp.ambient.map(|c| quantize(c, &table)),
             level_ambient: dmp.ambient,
             rooms,
+            file_diffuse,
             table,
             dynamic: Cell::new(true),
             dt: Cell::new(0.0),
             frame: Cell::new(0),
             fades: RefCell::new(HashMap::new()),
+            cells: None,
+            placed: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Puts the ambient and every light's colour through the gamma table of `gamma`, as `new` does, and forgets the
+    /// colours of the things lit where they stand. The table of cells, the fades and the frame stay. Whether the
+    /// table changed; `bake` again if it did
+    pub fn set_gamma(&mut self, gamma: f32) -> bool {
+        let table = gamma_table(gamma);
+        if table == self.table {
+            return false;
+        }
+        for (room, lights) in &mut self.rooms {
+            for (light, file) in lights.iter_mut().zip(&self.file_diffuse[room]) {
+                light.diffuse = file.map(|c| quantize(c, &table));
+            }
+        }
+        self.ambient = self.level_ambient.map(|c| quantize(c, &table));
+        self.table = table;
+        self.placed.borrow_mut().clear();
+        true
     }
 
     /// Starts a frame: how long it is, and whether characters are lit by lights at all
@@ -218,18 +319,47 @@ impl Lighting {
         self.frame.set(self.frame.get() + 1);
     }
 
+    /// Reads the table beside the level's map `map`, whose `.sht` is `sht`. A level without the table, or with one
+    /// that does not fit its `.sht` or its lights, goes by `nearest_two`, which one line of the log says.
+    pub fn load_cells(&mut self, map: &std::path::Path, sht: Option<&Sht>) {
+        let read = || -> anyhow::Result<Rlv> {
+            let path = rlv::beside(map).context("there is no .rlv")?;
+            let sht = sht.context("there is no .sht")?;
+            rlv::parse(&crate::gamedata::read(&path)?, &sht.rooms, &|room| self.lights_of(room).len())
+        };
+        match read() {
+            Ok(table) => self.cells = Some(table),
+            Err(e) => println!("a man's two lights are picked by their strength on him: {e:#}"),
+        }
+    }
+
+    /// The lights of a man of `radius` standing in `room` with his feet at `feet`: those the table names for the
+    /// cell under the low corner of his box, else those that reach his chest the most
+    fn mans(&self, room: Option<u32>, feet: [f32; 3], radius: f32) -> Vec<LightId> {
+        let low = [feet[0] - radius, feet[1], feet[2] - radius];
+        match room.and_then(|r| Some((r, self.cells.as_ref()?.picks(r, low)?))) {
+            Some((room, picks)) => picks.into_iter().flatten().map(|i| (room, i)).collect(),
+            None => self.nearest_two(room, chest_of(feet)),
+        }
+    }
+
+    /// The light on a man of `radius` with his feet at `feet` in `room`, its lights at full strength
+    pub fn man(&self, room: Option<u32>, feet: [f32; 3], radius: f32) -> CharacterLight {
+        self.full(&self.mans(room, feet, radius), chest_of(feet))
+    }
+
+    /// The same for the man `key` names, fading from the lights he had to these over a quarter second. Call
+    /// `begin_frame` once a frame first.
+    pub fn man_keyed(&self, key: u32, room: Option<u32>, feet: [f32; 3], radius: f32) -> CharacterLight {
+        self.faded(key, self.mans(room, feet, radius), chest_of(feet))
+    }
+
     fn lights_of(&self, room: u32) -> &[Light] {
         self.rooms.get(&room).map(Vec::as_slice).unwrap_or_default()
     }
 
-    /// The colour of each corner (its place and unit normal) of a model standing in `room`
-    pub fn object_colors(&self, room: Option<u32>, corners: &[([f32; 3], [f32; 3])]) -> Vec<[f32; 3]> {
-        let lights: Vec<&Light> = room.map(|r| self.lights_of(r)).unwrap_or_default().iter().collect();
-        corners.iter().map(|&(p, n)| self.corner(&lights, p, n)).collect()
-    }
-
-    /// The two lights of `room` that reach `chest` the most. The original gives each part of a room
-    /// its two lights from a table we do not have; this choice is ours.
+    /// The two lights of `room` that reach `chest` the most: for things that are no men, for the Elite AI's
+    /// reading of the dark, and for men in a level without a table that fits (`load_cells`)
     fn nearest_two(&self, room: Option<u32>, chest: [f32; 3]) -> Vec<LightId> {
         let mut best: Vec<(f32, LightId)> = Vec::with_capacity(3);
         let Some(room) = room else { return Vec::new() };
@@ -254,7 +384,10 @@ impl Lighting {
 
     /// The light for a character in `room` with its chest at `chest`, its lights at full strength
     pub fn character(&self, room: Option<u32>, chest: [f32; 3]) -> CharacterLight {
-        let picks = self.nearest_two(room, chest);
+        self.full(&self.nearest_two(room, chest), chest)
+    }
+
+    fn full(&self, picks: &[LightId], chest: [f32; 3]) -> CharacterLight {
         let first = picks.first().map(|&id| (self.light(id).position, self.light(id).range));
         if !self.dynamic.get() {
             return self.unlit(first);
@@ -266,7 +399,10 @@ impl Lighting {
     /// The same for the character `key` names, fading from the lights it had to these over a
     /// quarter second. Call `begin_frame` once a frame first.
     pub fn character_keyed(&self, key: u32, room: Option<u32>, chest: [f32; 3]) -> CharacterLight {
-        let target = self.nearest_two(room, chest);
+        self.faded(key, self.nearest_two(room, chest), chest)
+    }
+
+    fn faded(&self, key: u32, target: Vec<LightId>, chest: [f32; 3]) -> CharacterLight {
         let first = target.first().map(|&id| (self.light(id).position, self.light(id).range));
         if !self.dynamic.get() {
             return self.unlit(first);
@@ -287,7 +423,7 @@ impl Lighting {
     /// With dynamic lighting off: a flat 0.5 and no lights, a flashing gun's neither. The foot shadow still
     /// falls from the room's lamp (`first_light`)
     fn unlit(&self, first_light: Option<([f32; 3], f32)>) -> CharacterLight {
-        CharacterLight { ambient: [0.5; 3], lights: Vec::new(), tint: [0.5; 3], muzzle: None, first_light, flat: true }
+        CharacterLight { ambient: [0.5; 3], lights: Vec::new(), tint: [0.5; 3], sum: [0.5; 3], dark: 1.0, muzzle: None, first_light, flat: true }
     }
 
     /// The character's light from lights and how strong each is (1 for a full light). Each light
@@ -318,17 +454,21 @@ impl Lighting {
                 tint[k] += 0.5 * reach * l.diffuse[k];
             }
         }
-        CharacterLight { ambient, lights, tint: tint.map(|c| c.min(1.0)), muzzle: None, first_light, flat: false }
+        CharacterLight { ambient, lights, tint: tint.map(|c| c.min(1.0)), sum: tint, dark: 1.0, muzzle: None, first_light, flat: false }
     }
 }
 
 /// The light on one character, in the space of the level or (after `local`) of the character's own
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CharacterLight {
     ambient: [f32; 3],
     lights: Vec<Light>,
     /// One color for the whole character, for what is drawn without normals
     pub tint: [f32; 3],
+    // The same before it is cut at full
+    sum: [f32; 3],
+    /// How bright the view it is drawn in is (`darkened`)
+    pub dark: f32,
     /// A white light with no falloff, where a gun is flashing
     muzzle: Option<[f32; 3]>,
     /// Where the character's first light is, and its range, in the level's space whatever `local` does
@@ -354,7 +494,23 @@ impl CharacterLight {
             ..l.clone()
         }).collect();
         let muzzle = self.muzzle.map(|m| turn(sub(m, feet)).map(|v| v / size));
-        CharacterLight { ambient: self.ambient, lights, tint: self.tint, muzzle, first_light: self.first_light, flat: self.flat }
+        CharacterLight { ambient: self.ambient, lights, tint: self.tint, sum: self.sum, dark: self.dark, muzzle, first_light: self.first_light, flat: self.flat }
+    }
+
+    /// The same light in a view drawn at `b` of its colours
+    pub fn darkened(self, b: f32) -> CharacterLight {
+        if b >= 1.0 {
+            return self;
+        }
+        let sum = self.sum.map(|c| c * b);
+        CharacterLight {
+            ambient: self.ambient.map(|c| c * b),
+            lights: self.lights.into_iter().map(|l| Light { diffuse: l.diffuse.map(|c| c * b), ..l }).collect(),
+            tint: sum.map(|c| c.min(1.0)),
+            sum,
+            dark: b,
+            ..self
+        }
     }
 
     /// The same light with a muzzle flash at `point`
@@ -370,7 +526,7 @@ impl CharacterLight {
     /// The gun's color while it flashes. It has no normals to light by angle, so it gets a flat
     /// boost. The 0.5 is our guess, not the original's.
     pub fn flash_tint(&self) -> [f32; 3] {
-        self.tint.map(|c| (c + 0.5).min(1.0))
+        self.sum.map(|c| (c + 0.5 * self.dark).min(1.0))
     }
 
     fn at(&self, p: [f32; 3], n: [f32; 3]) -> [f32; 3] {
@@ -391,7 +547,7 @@ impl CharacterLight {
             }
         }
         if let Some(m) = self.muzzle {
-            let k = dot(unit(sub(m, p)), n).max(0.0);
+            let k = dot(unit(sub(m, p)), n).max(0.0) * self.dark;
             color = color.map(|c| c + k);
         }
         color.map(|c| c.clamp(0.0, 1.0))
@@ -426,6 +582,32 @@ pub struct Baked {
     pub colors: Vec<Vec<Vec<[[f32; 3]; 3]>>>,
     pub doors: Vec<Vec<Vec<[[f32; 3]; 3]>>>,
     pub objects: Vec<[Vec<Vec<[[f32; 3]; 3]>>; 2]>,
+}
+
+impl Baked {
+    /// How bright each room's own surfaces are drawn, by its number: the mean of their corners' light, each face by
+    /// its size
+    pub fn room_levels(&self, level: &dyn crate::level::Level, visibility: &crate::visibility::Visibility) -> HashMap<u32, f32> {
+        let objects = level.drawn().objects;
+        let numbers = (0..level.rooms().rooms.len()).filter_map(|i| visibility.number_of(i));
+        numbers.filter_map(|room| {
+            let (mut area, mut sum) = (0.0, 0.0);
+            for &o in visibility.objects_of(room) {
+                let at = |v: u16| { let p = &objects[o].vertices[v as usize]; [p.x, p.y, p.z] };
+                for (data, colors) in objects[o].object_datas.iter().zip(&self.colors[o]) {
+                    for (&(a, b, c), corners) in data.faces.face_indices.iter().zip(colors) {
+                        let (u, v) = (sub(at(b), at(a)), sub(at(c), at(a)));
+                        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                        let size = dot(n, n).sqrt();
+                        let light = corners.iter().flatten().sum::<f32>() / corners.as_flattened().len() as f32;
+                        area += size;
+                        sum += size * light;
+                    }
+                }
+            }
+            (area > 0.0).then(|| (room, sum / area))
+        }).collect()
+    }
 }
 
 /// Where a corner of a model and its normal stand in the world
@@ -467,7 +649,38 @@ pub fn self_lit(materials: &[crate::map::Material]) -> Vec<Option<f32>> {
 impl Lighting {
     /// A level corner at `p` with the unit normal `n`, lit by `lights`
     fn corner(&self, lights: &[&Light], p: [f32; 3], n: [f32; 3]) -> [f32; 3] {
-        let mut color = self.level_ambient;
+        self.sum(self.level_ambient, lights, p, n)
+    }
+
+    /// The colour of each corner (its place and unit normal) of a thing placed in `room`: the ambient as it is held
+    /// and every light of the room
+    pub fn placed_colors(&self, room: Option<u32>, corners: &[([f32; 3], [f32; 3])]) -> Vec<[f32; 3]> {
+        let lights: Vec<&Light> = room.map(|r| self.lights_of(r)).unwrap_or_default().iter().collect();
+        corners.iter().map(|&(p, n)| self.sum(self.ambient, &lights, p, n)).collect()
+    }
+
+    /// The colours of the thing `key` names, worked out by `light` only while none are kept
+    pub fn placed_once(&self, key: &PlacedKey, light: impl FnOnce() -> Vec<[f32; 3]>) -> Rc<Vec<[f32; 3]>> {
+        if let Some(colors) = self.placed.borrow().get(key) {
+            return colors.clone();
+        }
+        let colors = Rc::new(light());
+        self.placed.borrow_mut().insert(key.clone(), colors.clone());
+        colors
+    }
+
+    /// Forgets the colours of the things `there` says are gone
+    pub fn keep_placed(&self, there: impl Fn(&PlacedKey) -> bool) {
+        self.placed.borrow_mut().retain(|k, _| there(k));
+    }
+
+    /// A colour of a model's file as it is shown
+    pub fn through_table(&self, color: [f32; 3]) -> [f32; 3] {
+        color.map(|c| quantize(c, &self.table))
+    }
+
+    fn sum(&self, from: [f32; 3], lights: &[&Light], p: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+        let mut color = from;
         for l in lights {
             let k = level_light(l, p, n);
             for c in 0..3 {
@@ -591,16 +804,150 @@ mod tests {
         Lighting::new(dmp(ambient, lights), gamma_table(1.0))
     }
 
+    /// Room 1 with two lamps, one at the man's feet and one far off, and a table of two cells along x naming
+    /// for the first only the far lamp and for the second none
+    fn tabled() -> Lighting {
+        tabled_at(1.0)
+    }
+
+    fn tabled_at(gamma: f32) -> Lighting {
+        let near = light(Kind::Point);
+        let mut far = light(Kind::Point);
+        far.position = [900.0, 100.0, 0.0];
+        far.diffuse = [0.1; 3];
+        let mut lit = Lighting::new(dmp([0.3; 3], vec![near, far]), gamma_table(gamma));
+        let room = crate::sht::Room { name: "1".into(), bounds: [-100.0, 0.0, -100.0, 990.0, 290.0, 90.0], cells: [2, 1, 1], ..Default::default() };
+        let mut bytes: Vec<u8> = [1u32, 1, 2].iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.extend(b"1\0");
+        bytes.extend([1i16, -1, -1, -1].iter().flat_map(|v| v.to_le_bytes()));
+        lit.cells = Some(rlv::parse(&bytes, &[room], &|_| 2).unwrap());
+        lit
+    }
+
     #[test]
-    fn a_models_corners_take_the_ambient_and_every_light_of_its_room_with_no_floor() {
+    fn a_man_takes_the_lights_of_the_cell_under_the_low_corner_of_his_box() {
+        let lit = tabled();
+        let man = lit.man(Some(1), [0.0; 3], 30.0);
+        assert_eq!(man.lights.len(), 1);
+        assert_eq!(man.first_light.map(|l| l.0), Some([900.0, 100.0, 0.0]), "the far lamp, as the table says");
+        // The second cell begins 550 units up from the box's low side, at 450: his low corner, not his middle,
+        // decides
+        assert_eq!(lit.man(Some(1), [479.0, 0.0, 0.0], 30.0).lights.len(), 1);
+        assert!(lit.man(Some(1), [481.0, 0.0, 0.0], 30.0).lights.is_empty(), "a cell with none");
+        lit.begin_frame(1.0 / 60.0, true);
+        assert_eq!(lit.man_keyed(4, Some(1), [0.0; 3], 30.0), man);
+    }
+
+    #[test]
+    fn what_is_no_man_and_the_elite_reading_keep_the_strongest_lights() {
+        let (with, mut without) = (tabled(), tabled());
+        without.cells = None;
+        for i in 0..50 {
+            let chest = [i as f32 * 20.0 - 100.0, 100.0, 0.0];
+            assert_eq!(with.character(Some(1), chest), without.character(Some(1), chest), "at {chest:?}");
+        }
+        assert_eq!(without.man(Some(1), [0.0; 3], 30.0), without.character(Some(1), [0.0, 100.0, 0.0]), "no table, the old pick");
+    }
+
+    #[test]
+    fn every_level_s_table_fits_its_grid_and_its_lights() {
+        let Ok(levels) = std::fs::read_dir("data/map") else { return };
+        let mut read = 0;
+        for dir in levels.flatten() {
+            let Some(map) = std::fs::read_dir(dir.path()).into_iter().flatten().flatten().map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("map"))) else { continue };
+            let (Some(_), Some(sht)) = (rlv::beside(&map), crate::sht::beside(&map)) else { continue };
+            let level = crate::map::read(&map).unwrap();
+            let graph = crate::sht::parse(&std::fs::read(sht).unwrap(), level.portals.portals.len()).unwrap();
+            let mut lit = of_level(&map, DEFAULT_GAMMA);
+            lit.load_cells(&map, Some(&graph));
+            let table = lit.cells.as_ref().unwrap_or_else(|| panic!("{}", map.display()));
+            if map.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("cl08")) {
+                assert_eq!(table.without_light(1), Some((832, 864)));
+            }
+            read += 1;
+        }
+        assert!(read > 100, "{read} tables");
+    }
+
+    #[test]
+    fn a_new_gamma_lights_as_a_fresh_start_with_it_and_keeps_the_table_of_cells() {
+        let mut lit = tabled();
+        lit.placed_once(&PlacedKey::object(0, "a"), || vec![[0.5; 3]]);
+        assert!(lit.set_gamma(1.8));
+        let fresh = tabled_at(1.8);
+        assert_eq!(lit.man(Some(1), [0.0; 3], 30.0), fresh.man(Some(1), [0.0; 3], 30.0), "the same cell's lamp");
+        assert_eq!(lit.ambient, fresh.ambient);
+        assert_eq!(lit.rooms[&1].iter().map(|l| l.diffuse).collect::<Vec<_>>(), fresh.rooms[&1].iter().map(|l| l.diffuse).collect::<Vec<_>>());
+        assert_eq!(lit.through_table([0.5; 3]), fresh.through_table([0.5; 3]));
+        assert_eq!(lit.placed_once(&PlacedKey::object(0, "a"), || vec![[0.25; 3]])[0], [0.25; 3], "lit anew");
+        assert!(!lit.set_gamma(1.8), "the same again changes nothing");
+    }
+
+    #[test]
+    fn the_gamma_in_force_is_the_command_lines_else_none_with_the_switch_off_else_the_setting() {
+        assert_eq!(gamma_in_force(Some(1.6), false, 2.0), 1.6);
+        assert_eq!(gamma_in_force(None, false, 2.0), 1.0);
+        assert_eq!(gamma_in_force(None, true, 2.0), 2.0);
+        assert_eq!(gamma_in_force(None, true, 0.0), DEFAULT_GAMMA);
+    }
+
+    #[test]
+    fn a_held_slider_lights_the_level_once_it_has_rested() {
+        let mut rest = Rested::default();
+        assert_eq!(rest.take(0.9, 0.0, false), Some(0.9), "before the first picture, at once");
+        assert_eq!(rest.take(1.0, 0.1, true), None);
+        assert_eq!(rest.take(1.1, 0.1, true), None, "still moving");
+        assert_eq!(rest.take(1.1, 0.2, true), None);
+        assert_eq!(rest.take(1.1, 0.1, true), Some(1.1));
+    }
+
+    #[test]
+    fn a_print_is_twice_the_ambient_as_it_is_held_and_no_brighter_than_white() {
+        let held = |ambient| print_color(Some(&Lighting::new(dmp(ambient, vec![]), gamma_table(0.9))));
+        let got = held([0.119, 0.114, 0.150]);
+        assert!([0.180, 0.173, 0.235].iter().zip(got).all(|(w, g)| (w - g).abs() < 0.001), "{got:?}");
+        assert_eq!(held([0.6, 0.7, 0.9]), [1.0; 3], "over a half it stops at white");
+        assert_eq!(print_color(None), [0.5; 3], "no ambient light");
+    }
+
+    // The nearest print of the owner's picture and the snow beside it, at the one alpha fitted to it
+    #[test]
+    fn a_print_over_snow_is_as_dark_as_the_originals_picture_has_it() {
+        let lit = Lighting::new(dmp([0.119, 0.114, 0.150], vec![]), gamma_table(0.9));
+        let color = print_color(Some(&lit));
+        let (snow, texture, alpha) = ([93.9, 97.6, 154.0], [218.0, 232.0, 232.0], 0.30);
+        let got: [f32; 3] = std::array::from_fn(|k| snow[k] * (1.0 - alpha) + alpha * texture[k] * color[k]);
+        assert!([77.5, 80.3, 124.0].iter().zip(got).all(|(w, g): (&f32, f32)| (w - g).abs() < 1.0), "{got:?}");
+    }
+
+    #[test]
+    fn a_thing_lit_where_it_is_placed_starts_from_the_held_ambient_and_takes_its_rooms_lights() {
+        let t = gamma_table(0.9);
         let mut l = light(Kind::Point);
-        l.diffuse = [0.4; 3];
-        let lit = lighting([0.1; 3], vec![l.clone(), l]);
-        let (up, down) = (([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), ([0.0, 0.0, 0.0], [0.0, -1.0, 0.0]));
-        let got = lit.object_colors(Some(1), &[up, down]);
-        assert!(got[0][0] > 0.4, "both of the room's lights: {got:?}");
-        assert!((got[1][0] - 0.1).abs() < 0.01, "turned away, the ambient alone: {got:?}");
-        assert!((lit.object_colors(None, &[up])[0][0] - 0.1).abs() < 0.01, "no room, the ambient alone");
+        l.diffuse = [0.5; 3];
+        let lit = Lighting::new(dmp([0.2; 3], vec![l]), t);
+        let up = ([0.0; 3], [0.0, 1.0, 0.0]);
+        let ambient = quantize(0.2, &t);
+        assert_eq!(lit.placed_colors(None, &[up]), vec![[quantize(ambient, &t); 3]], "no room: the ambient alone, through the table again");
+        assert_eq!(lit.placed_colors(Some(1), &[up]), vec![[quantize(ambient + quantize(0.5, &t) * 0.75, &t); 3]]);
+    }
+
+    #[test]
+    fn a_placed_things_colours_are_worked_out_once_while_it_is_there() {
+        let lit = lighting([0.1; 3], vec![]);
+        let key = PlacedKey::object(3, "switch_up.rob");
+        assert_eq!(*lit.placed_once(&key, || vec![[0.2; 3]]), vec![[0.2; 3]]);
+        assert_eq!(*lit.placed_once(&key, || vec![[0.9; 3]]), vec![[0.2; 3]], "once");
+        assert_eq!(*lit.placed_once(&PlacedKey::object(3, "switch_down.rob"), || vec![[0.9; 3]]), vec![[0.9; 3]], "again when its model changes");
+        lit.keep_placed(|_| false);
+        assert_eq!(*lit.placed_once(&key, || vec![[0.7; 3]]), vec![[0.7; 3]], "gone and back: worked out anew");
+    }
+
+    #[test]
+    fn a_files_colour_goes_through_the_table() {
+        let lit = Lighting::new(dmp([0.1; 3], vec![]), gamma_table(0.9));
+        assert_eq!(lit.through_table([0.5; 3]), [118.0 / 255.0; 3]);
     }
 
     #[test]
@@ -818,7 +1165,7 @@ mod tests {
     #[test]
     fn a_point_light_on_a_character_does_not_fade_with_distance() {
         let l = light(Kind::Point);
-        let c = CharacterLight { ambient: [0.0; 3], lights: vec![l], tint: [0.0; 3], muzzle: None, first_light: None, flat: false };
+        let c = CharacterLight { ambient: [0.0; 3], lights: vec![l], tint: [0.0; 3], sum: [0.0; 3], dark: 1.0, muzzle: None, first_light: None, flat: false };
         // Near the edge of its range and straight under it, and slanted: the cosine alone
         let under = c.at([0.0, -95.0, 0.0], [0.0, 1.0, 0.0]);
         assert!((under[0] - 1.0).abs() < 1e-5 && (under[1] - 0.5).abs() < 1e-5, "{under:?}");
@@ -928,7 +1275,7 @@ mod tests {
 
     #[test]
     fn a_muzzle_light_adds_the_cosine_of_its_angle_and_clamps() {
-        let still = CharacterLight { ambient: [0.2; 3], lights: vec![], tint: [0.2; 3], muzzle: None, first_light: None, flat: false };
+        let still = CharacterLight { ambient: [0.2; 3], lights: vec![], tint: [0.2; 3], sum: [0.2; 3], dark: 1.0, muzzle: None, first_light: None, flat: false };
         let lit = still.clone().with_muzzle([0.0, 0.0, 10.0]);
         let o = [0.0; 3];
         assert_eq!(still.at(o, [0.0, 0.0, 1.0]), [0.2; 3]);
@@ -950,7 +1297,7 @@ mod tests {
             blend: false,
         };
         let model = Crp { name: String::new(), vertices: vec![[0.0; 3]; 3], parts: vec![part], groups: vec![] };
-        let lit = CharacterLight { ambient: [0.0; 3], lights: vec![light(Kind::Directional)], tint: [0.0; 3], muzzle: None, first_light: None, flat: false };
+        let lit = CharacterLight { ambient: [0.0; 3], lights: vec![light(Kind::Directional)], tint: [0.0; 3], sum: [0.0; 3], dark: 1.0, muzzle: None, first_light: None, flat: false };
         let verts = [[0.0; 3]; 3];
         let mut out = Vec::new();
         // The light shines down, so only the corner facing up is lit
@@ -963,5 +1310,24 @@ mod tests {
         lit.corner_colors(&model, &verts, &turned, &mut out);
         assert!(out[0..3].iter().all(|c| c.abs() < 1e-5));
         assert!((out[3] - 1.0).abs() < 1e-5 && (out[4] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn in_a_dark_view_a_mans_lights_are_cut_at_full_after_the_dark_not_before() {
+        let lit = lighting([0.0; 3], vec![]);
+        let two: Vec<(Light, f32)> = vec![(light(Kind::Directional), 2.0); 2];
+        let full = lit.assemble(two.clone(), [0.0; 3], [0.0; 3], None);
+        let up = [0.0, 1.0, 0.0];
+        // Red sums to 4 and green to 2: at half, both still past or at full
+        assert_eq!(full.at([0.0; 3], up), [1.0, 1.0, 0.0]);
+        let dim = full.clone().darkened(0.25);
+        assert_eq!(dim.at([0.0; 3], up), [1.0, 0.5, 0.0]);
+        assert_eq!(full.clone().darkened(1.0), full);
+        let flat = lit.unlit(None).darkened(0.5);
+        assert_eq!((flat.at([0.0; 3], up), flat.tint), ([0.25; 3], [0.25; 3]));
+        // The flashing gun's light is a light too
+        let flashed = lit.unlit(None).darkened(0.5);
+        assert_eq!(flashed.flash_tint(), [0.5; 3]);
+        assert_eq!(flashed.with_muzzle([0.0, 100.0, 0.0]).tint, [0.25; 3]);
     }
 }

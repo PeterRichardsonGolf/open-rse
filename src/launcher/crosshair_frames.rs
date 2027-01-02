@@ -54,11 +54,69 @@ pub fn command_line(v: &View, game_dir: Option<&Path>, size: [u32; 2], out: &Pat
     w
 }
 
+/// A picture rr is to take: where it goes, the settings it is taken with and the file they are written to, and rr's
+/// words, which write it as `<out>.part.png`
+pub struct Shot {
+    pub out: PathBuf,
+    pub config: PathBuf,
+    pub settings: String,
+    pub args: Vec<OsString>,
+}
+
+type Held = std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>;
+
+/// How long one picture may take before its run is taken to hang
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn held(run: &Held) -> std::sync::MutexGuard<'_, Option<std::process::Child>> {
+    run.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ends a run this program started, and takes it off the system's list
+fn end(run: &mut Option<std::process::Child>) {
+    if let Some(mut child) = run.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Starts `command` unless the maker has stopped, and waits for it no longer than `limit`: true when it ran well
+fn run_one(command: &mut std::process::Command, under_way: &Held, stopped: &std::sync::atomic::AtomicBool, limit: std::time::Duration) -> bool {
+    let stop = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+    {
+        // Held while starting, so that a stop either finds the run or is seen here
+        let mut run = held(under_way);
+        if stop() {
+            return false;
+        }
+        let Ok(child) = command.spawn() else { return false };
+        *run = Some(child);
+    }
+    let began = std::time::Instant::now();
+    loop {
+        {
+            let mut run = held(under_way);
+            let Some(child) = run.as_mut() else { return false };
+            if let Ok(Some(status)) = child.try_wait() {
+                run.take();
+                return status.success();
+            }
+            if stop() || began.elapsed() >= limit {
+                end(&mut run);
+                return false;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Takes the frames that are missing, one after the other on its own thread
 pub struct Maker {
     done: mpsc::Receiver<usize>,
     /// Set to stop: no view is begun after it
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The picture run under way, to end it when the maker stops
+    under_way: Held,
     /// Each view: its frame was tried (made or not)
     pub tried: Vec<bool>,
     /// The folder they are for
@@ -68,30 +126,51 @@ pub struct Maker {
 impl Maker {
     /// Starts taking every missing frame of `dir` at the field of view `fov`; `wake` is called after each
     pub fn start(rr: PathBuf, game_dir: Option<PathBuf>, dir: PathBuf, size: [u32; 2], fov: f32, wake: impl Fn() + Send + 'static) -> Maker {
+        let shots = VIEWS
+            .iter()
+            .enumerate()
+            .map(|(k, v)| {
+                let out = path(&dir, k);
+                let args = command_line(v, game_dir.as_deref(), size, &out.with_extension("part.png"));
+                Shot { out, config: dir.join(SETTINGS), settings: format!("fov {fov}\n"), args }
+            })
+            .collect();
+        Maker::run(rr, dir, shots, wake)
+    }
+
+    /// Takes the `shots` of `dir` that are missing, one after the other
+    pub fn run(rr: PathBuf, dir: PathBuf, shots: Vec<Shot>, wake: impl Fn() + Send + 'static) -> Maker {
+        Maker::run_within(rr, dir, shots, LIMIT, wake)
+    }
+
+    /// `run`, each picture given `limit`
+    pub fn run_within(rr: PathBuf, dir: PathBuf, shots: Vec<Shot>, limit: std::time::Duration, wake: impl Fn() + Send + 'static) -> Maker {
         let (tx, done) = mpsc::channel();
-        let tried = (0..VIEWS.len()).map(|k| path(&dir, k).exists()).collect();
+        let tried = shots.iter().map(|s| s.out.exists()).collect();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
         let of = dir.clone();
+        let under_way = Held::default();
+        let running = under_way.clone();
         std::thread::spawn(move || {
-            for (k, v) in VIEWS.iter().enumerate() {
+            for (k, shot) in shots.iter().enumerate() {
                 if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let out = path(&dir, k);
-                if !out.exists() && std::fs::create_dir_all(&dir).is_ok() && std::fs::write(dir.join(SETTINGS), format!("fov {fov}\n")).is_ok() {
+                let out = &shot.out;
+                if !out.exists() && std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&shot.config, &shot.settings).is_ok() {
                     // Written beside it first, so a frame is either whole or not there
                     let part = out.with_extension("part.png");
-                    let made = std::process::Command::new(&rr)
-                        .args(command_line(v, game_dir.as_deref(), size, &part))
+                    let mut command = std::process::Command::new(&rr);
+                    crate::own_console::quiet(&mut command)
+                        .args(&shot.args)
                         .env("RR_SOUND_NULL", "1")
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success());
+                        .stderr(std::process::Stdio::null());
+                    let made = run_one(&mut command, &running, &stopped, limit);
                     if made && part.exists() {
-                        let _ = std::fs::rename(&part, &out);
+                        let _ = std::fs::rename(&part, out);
                     } else {
                         let _ = std::fs::remove_file(&part);
                     }
@@ -102,12 +181,13 @@ impl Maker {
                 wake();
             }
         });
-        Maker { done, stop, tried, dir: of }
+        Maker { done, stop, under_way, tried, dir: of }
     }
 
-    /// Stops taking frames: the view being taken ends, no other is begun
+    /// Stops taking frames: the run under way is ended, no other is begun
     pub fn stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        end(&mut held(&self.under_way));
     }
 
     /// Takes in the views tried since the last call; true when one was
@@ -179,5 +259,51 @@ mod tests {
         // And each window size and field of view its own
         assert_ne!(of("/games/a", [64, 48], 90.0), of("/games/a", [96, 48], 90.0));
         assert_ne!(of("/games/a", [64, 48], 90.0), of("/games/a", [64, 48], 75.0));
+    }
+
+    /// An rr that notes its process and then takes a long time
+    #[cfg(unix)]
+    fn slow_rr(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (rr, pid) = (dir.join("slow-rr"), dir.join("pid"));
+        std::fs::write(&rr, format!("#!/bin/sh\necho $$ > {}\nexec sleep 30\n", pid.display())).unwrap();
+        std::fs::set_permissions(&rr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (rr, pid)
+    }
+
+    #[cfg(unix)]
+    fn started(pid: &Path) -> PathBuf {
+        for _ in 0..500 {
+            if let Some(n) = std::fs::read_to_string(pid).ok().filter(|t| t.ends_with('\n')) {
+                return Path::new("/proc").join(n.trim());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the picture run never started");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_maker_ends_the_picture_under_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rr, pid) = slow_rr(dir.path());
+        let m = Maker::start(rr, None, dir.path().join("frames"), [64, 48], 90.0, || {});
+        let process = started(&pid);
+        drop(m);
+        assert!(!process.exists(), "the run lives on");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_picture_run_that_hangs_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rr, pid) = slow_rr(dir.path());
+        let frames = dir.path().join("frames");
+        let out = path(&frames, 0);
+        let shot = Shot { out, config: frames.join(SETTINGS), settings: String::new(), args: Vec::new() };
+        let mut m = Maker::run_within(rr, frames, vec![shot], std::time::Duration::from_millis(300), || {});
+        let process = started(&pid);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(m.poll() && !process.exists(), "still waiting on the run");
     }
 }

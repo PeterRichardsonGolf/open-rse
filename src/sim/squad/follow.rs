@@ -293,6 +293,8 @@ pub struct Man {
     pub on_foot: bool,
     /// Whether he holds a move key this tick
     pub held: bool,
+    /// Whether the move he makes is a run, ahead or back
+    pub runs: bool,
 }
 
 impl Man {
@@ -300,7 +302,7 @@ impl Man {
     /// the team plays); else those of the last tick are read
     pub fn player(sim: &Sim, slot: usize, held: Option<bool>) -> Man {
         let p = &sim.players[slot];
-        Man { at: p.player.pos, view: dequantize(p.look.0), on_foot: p.player.on_ground && p.climbing.is_none() && p.ladder.is_none(), held: held.unwrap_or(p.move_held) }
+        Man { at: p.player.pos, view: dequantize(p.look.0), on_foot: p.player.on_ground && p.climbing.is_none() && p.ladder.is_none(), held: held.unwrap_or(p.move_held), runs: matches!(p.spread_way, 0 | 7) }
     }
 }
 
@@ -324,6 +326,12 @@ pub struct Ctx<'a> {
     pub count: usize,
     /// He has stood stuck on the straight way of late: for a while he goes by the team's own route wherever that is asked
     pub no_straight: bool,
+    /// Whether he runs when the man in front runs, however near (`Sim::followers_run`)
+    pub followers_run: bool,
+    /// The follower is a hostage: behind the leader he takes no side, and at every level of a team he stands near
+    pub me_hostage: bool,
+    /// Once close he stays till the man is `CLOSE_HELD` off, moving or not
+    pub hold: bool,
 }
 
 /// What a follower does this tick
@@ -339,6 +347,13 @@ pub enum Step {
 
 fn line_clear(sim: &Sim, a: V3, b: V3, radius: f32) -> bool {
     sim.sht.as_ref().is_none_or(|sht| sweep::sweep_with_radius(sht, a, b, radius).clear())
+}
+
+/// Whether no wall and no shut door stands between two men at `a` and `b`, at the middle of their bodies
+fn nothing_between(sim: &Sim, a: V3, b: V3) -> bool {
+    let up = sweep::HEIGHT / 2.0;
+    let d = dist3(a, b);
+    d < 1.0 || sim.world.raycast([a[0], a[1] + up, a[2]], std::array::from_fn(|i| (b[i] - a[i]) / d), d).is_none()
 }
 
 /// Whether nothing blocks the way from `a` to `b`; a ledge may cross it
@@ -394,8 +409,13 @@ pub fn step(st: &mut State, c: &Ctx) -> Step {
     }
     let driven = man.held;
     let walking = st.forward || st.back;
-    let (near, kept) = close(me, at, driven, st.close, walking);
-    st.close = kept;
+    if c.hold && st.close && flat(me, at) <= CLOSE_HELD && (at[1] - me[1]).abs() < CLOSE_UP && nothing_between(sim, me, at) {
+        return Step::Stand;
+    }
+    // Under the hold the man's own test is what is kept from here on
+    let was = st.close && !c.hold;
+    let (near, kept) = close(me, at, driven, was, walking);
+    st.close = kept || c.hold && near;
     if near {
         return Step::Stand;
     }
@@ -403,11 +423,12 @@ pub fn step(st: &mut State, c: &Ctx) -> Step {
         // The spot beside him: on his walk's side, or his view's. The list holds the man's position
         st.trail.reseed(at);
         st.routed = None;
-        let (goal, kept_side) = formation_spot(sim, at, c.front_way.unwrap_or(man.view), c.front_side, c.level, c.place, false, c.followed_hostage);
+        let (goal, kept_side) = formation_spot(sim, at, c.front_way.unwrap_or(man.view), c.front_side, c.level, c.place, c.me_hostage, c.followed_hostage);
         st.side = kept_side;
         let (near_goal, kept) = close(me, goal, driven, st.close, walking);
         st.close = kept;
         if near_goal {
+            st.close |= c.hold && near_goal;
             return Step::Stand;
         }
         return walk(st, c, goal, false, true);
@@ -445,7 +466,8 @@ pub fn step(st: &mut State, c: &Ctx) -> Step {
 }
 
 /// A walk to `target`: running when the man followed is far (and then the plain walk), by the formation walk's mode
-/// otherwise; a use press (this tick or the last) makes it the plain walk too
+/// otherwise; a use press (this tick or the last) makes it the plain walk too. By `Ctx::followers_run` he also runs
+/// behind a man who runs, however near, by the walk he would take anyway
 fn walk(st: &mut State, c: &Ctx, target: V3, press: bool, via_man: bool) -> Step {
     let me = c.feet;
     // Where the straight way is not clear to the team's own test (a door shut in it, a stair, a wall), however far off, the team's
@@ -477,7 +499,7 @@ fn walk_at(st: &mut State, c: &Ctx, target: V3, press: bool) -> Step {
         }
         formation_walk(st.mode, d)
     };
-    Step::Walk { target, keys, run: far || keys.run, press }
+    Step::Walk { target, keys, run: far || keys.run || c.followers_run && c.man.runs, press }
 }
 
 #[cfg(test)]

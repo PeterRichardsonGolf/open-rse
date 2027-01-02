@@ -112,3 +112,38 @@ fn the_opening_is_none_at_rest_and_the_same_for_every_man_and_grows_as_he_moves_
         }
     }
 }
+
+// The crosshair's blink goes by `Sim::spread_left` of the man the view is on, whoever moves him
+#[test]
+fn turning_starts_no_blink_and_a_shot_starts_one_for_the_played_man_and_a_watched_one_alike() {
+    use crate::reticle::{Blink, Flicker};
+    let mut sim = armed(false, false);
+    let mut blinks = [Blink::default(), Blink::default()];
+    let mut run = |sim: &mut Sim, ticks: usize, input: &dyn Fn(usize) -> Input| {
+        let mut seen = [Vec::new(), Vec::new()];
+        for tick in 0..ticks {
+            sim.tick(&[input(tick); 2], TICK);
+            for slot in 0..2 {
+                seen[slot].push(blinks[slot].step(sim.spread_left(slot), TICK));
+            }
+        }
+        assert_eq!(seen[0], seen[1], "the man played and another the view could be on");
+        seen[0].iter().filter(|&&f| f == Flicker::Hidden).count()
+    };
+    assert_eq!(run(&mut sim, 240, &|_| Input::default()), 5, "the first closing");
+    assert_eq!((sim.spread_left(0), sim.spread_left(1)), (0.0, 0.0));
+    assert_eq!(run(&mut sim, 240, &|t| Input { yaw: (t as u16).wrapping_mul(300), ..Input::default() }), 0, "turning on the spot");
+    assert_eq!(run(&mut sim, 240, &|t| Input { yaw: 239u16.wrapping_mul(300), fire: t == 0, ..Input::default() }), 5, "one shot");
+}
+
+#[test]
+fn a_grenade_in_hand_closes_by_the_grenades_numbers() {
+    let mut sim = armed(false, false);
+    sim.blast_rules = true;
+    sim.players[0].equipped_grenade = true;
+    sim.players[0].aim.since = 0.25;
+    sim.players[1].aim.since = 0.25;
+    assert_eq!(sim.spread_left(0), sim.players[0].aim.settle(&aim::GRENADE, &aim::Handling::HAND));
+    assert_eq!(sim.spread_left(1), sim.players[1].aim.settle(&sim.players[1].arms.gun(), sim.handling()));
+    assert_ne!(sim.spread_left(0), sim.spread_left(1));
+}

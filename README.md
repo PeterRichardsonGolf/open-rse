@@ -17,7 +17,7 @@ Huge credit to them.
 
 ## Status
 
-This is early. There are no downloads yet, so you [build it yourself](#build).
+This is early: expect bugs. [Download](#download) a test release, or [build it yourself](#build).
 
 **Works today**
 
@@ -56,7 +56,7 @@ plays are settings, so the original stays the original.
 | Platform | State |
 | --- | --- |
 | Linux, x86-64 | played and tested most |
-| Windows, x86-64 | built automatically; needs testers |
+| Windows, x86-64 | played on one PC (Windows 11, NVIDIA); needs testers |
 | Steam Deck | not tested; the Linux build should run |
 | macOS | never built or tested; needs someone with a Mac |
 
@@ -64,6 +64,25 @@ plays are settings, so the original stays the original.
 
 No game files are included: no maps, textures, models, sounds, menus or programs. You need an installed copy of Rogue
 Spear or Black Ops. Your install is only read.
+
+## Download
+
+Get the newest version from [Releases](../../releases):
+
+| System | File |
+| --- | --- |
+| Windows | `windows-x64.zip` |
+| Linux | `linux-x64.tar.gz` (Ubuntu 22.04 or a system as new) |
+| Arch Linux | `x86_64.pkg.tar.zst`, installed with `sudo pacman -U` |
+
+1. Unpack the archive into a folder of its own, not into the game's folder.
+2. Start `open-rse` (`open-rse.exe` on Windows).
+3. It looks for your game where it is usually installed. If it finds none, go to OPTIONS, LIBRARY and type the path of the
+   game's folder, the one with `data` in it.
+
+The first start reads the game's menus from your own copy, so it takes a little longer. Settings and saves stay in the
+`userdata` folder beside the program; to update, unpack the new version over the old one. The Arch package keeps them in
+your user folders. The programs are not signed, so Windows may warn you: compare your download with `SHA256SUMS`.
 
 ## Build
 
@@ -151,7 +170,7 @@ rr --connect HOST:27960 --side blue --name NAME     # join
 rrsrv --level citystreet_large --teams --rounds     # a dedicated server
 ```
 
-Everyone must build from the same commit. `scripts/mp.sh` starts a game against bots on your own machine. See
+Everyone needs the same version. `scripts/mp.sh` starts a game against bots on your own machine. See
 [docs/multiplayer.md](docs/multiplayer.md) for how it works.
 
 <p><img src="screenshots/lobby.webp" width="49%" alt="the multiplayer lobby"> <img src="screenshots/multiplayer.webp" width="49%" alt="a Team Survival round on citystreet_large"></p>

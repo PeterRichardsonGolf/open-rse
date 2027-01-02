@@ -49,14 +49,48 @@ const HUNT_WORD: &str = "hunt:";
 
 /// `Setup::mission` of a hunt played together: `count` terrorists on the mission called `name`. A name,
 /// not a file, so that each machine reads its own
+///
+/// More than the menu's most are marked as such: a recording made before a game played together took them names the number
+/// asked for, and holds the menu's most.
 pub fn hunt_word(count: usize, name: &str) -> String {
-    format!("{HUNT_WORD}{count}:{name}")
+    word_of("", count, name)
+}
+
+/// What marks a `hunt_word` whose terrorists start in fire teams, before its count
+const IN_TEAMS: &str = "~";
+
+fn word_of(mark: &str, count: usize, name: &str) -> String {
+    let more = if count > crate::mission::HUNT_MENU_MOST { "+" } else { "" };
+    format!("{HUNT_WORD}{mark}{more}{count}:{name}")
+}
+
+/// What marks, after `IN_TEAMS`, that the fire teams take the places nobody sees first, as in a game played alone. A hunt
+/// recorded before it was asked for has no mark and keeps its starts
+const HIDDEN_FIRST: &str = "^";
+
+/// `hunt_word` for a hunt whose terrorists start in fire teams spread over the level (the host's setting `hunt_teams`), out of
+/// sight first
+pub fn hunt_word_in_teams(count: usize, name: &str) -> String {
+    word_of(&format!("{IN_TEAMS}{HIDDEN_FIRST}"), count, name)
 }
 
 /// The count and the mission's name of a `hunt_word`
 pub fn hunt_of(mission: &str) -> Option<(usize, &str)> {
     let (count, name) = mission.strip_prefix(HUNT_WORD)?.split_once(':')?;
-    Some((count.parse().ok()?, name)).filter(|(_, name)| !name.is_empty())
+    let count = count.strip_prefix(IN_TEAMS).map_or(count, |c| c.strip_prefix(HIDDEN_FIRST).unwrap_or(c));
+    let n: usize = count.parse().ok()?;
+    let n = if count.starts_with('+') { n } else { n.min(crate::mission::HUNT_MENU_MOST) };
+    Some((n, name)).filter(|(_, name)| !name.is_empty())
+}
+
+/// Whether a `hunt_word` has its terrorists start in fire teams
+pub fn hunt_in_teams(mission: &str) -> bool {
+    hunt_of(mission).is_some() && mission.strip_prefix(HUNT_WORD).is_some_and(|w| w.starts_with(IN_TEAMS))
+}
+
+/// Whether the fire teams of a `hunt_word` take the places nobody sees first
+pub fn hunt_hidden_first(mission: &str) -> bool {
+    hunt_in_teams(mission) && mission.strip_prefix(HUNT_WORD).and_then(|w| w.strip_prefix(IN_TEAMS)).is_some_and(|w| w.starts_with(HIDDEN_FIRST))
 }
 
 /// The mission file of a game set up as `setup` says, on this machine
@@ -74,11 +108,16 @@ pub fn portable_path(path: &str) -> String {
 }
 
 /// A hunt played together: `count` terrorists as TERRORIST HUNT places them in a game played alone, by the
-/// live rules and none of our hunt settings. The server and every client call this with the same `seed` and
-/// difficulty, so their terrorists are the same
-pub fn hunt_terrorists(mission: &Path, level: &dyn crate::level::Level, world: &CollisionWorld, characters: &mut Characters, seed: u64, difficulty: crate::mission::Difficulty, count: usize) -> Result<Vec<Npc>> {
+/// live rules and two of our hunt settings: the one that takes more than the menu's most, when more are asked for, and the fire
+/// teams spread over the level, with `in_teams`, out of sight first with `hidden`. The server and every client call this with
+/// the same `seed`, difficulty and words, so their terrorists are the same
+#[allow(clippy::too_many_arguments)]
+pub fn hunt_terrorists(mission: &Path, level: &dyn crate::level::Level, world: &CollisionWorld, characters: &mut Characters, seed: u64, difficulty: crate::mission::Difficulty, count: usize, in_teams: bool, hidden: bool) -> Result<Vec<Npc>> {
     let mut starts = crate::sim::characters::TerroristStarts::live(difficulty, &[]);
     starts.asked = Some(count);
+    starts.hunt.uncapped = count > crate::mission::HUNT_MENU_MOST;
+    starts.hunt_teams = in_teams;
+    starts.hunt_hidden = in_teams && hidden;
     crate::sim::characters::start_terrorists(mission, level, seed, &starts, Vec::new, world, characters).map(|(npcs, _)| npcs)
 }
 
@@ -112,7 +151,7 @@ fn build_sim_ruled(setup: &Setup, double_doors: bool, hunt_rules: bool, place: i
     let sight = mission.as_ref().map_or_else(|| crate::mission::Setting::default().sight, |m| crate::mission::max_los(m));
     let npcs = match (&mission, &mut characters) {
         (Some(mission), Some(c)) => match hunt {
-            Some((count, _)) => hunt_terrorists(mission, level.as_ref(), &world, c, setup.seed, setup.difficulty, count)?,
+            Some((count, _)) => hunt_terrorists(mission, level.as_ref(), &world, c, setup.seed, setup.difficulty, count, setup.mission.as_deref().is_some_and(hunt_in_teams), setup.mission.as_deref().is_some_and(hunt_hidden_first))?,
             None => place(mission, level.as_ref(), &world, c)?,
         },
         _ => setup.npcs.iter().map(|n| Npc {
@@ -255,6 +294,7 @@ fn apply_ruled(sim: &mut Sim, setup: &Setup, double_doors: bool, hunt_rules: boo
     sim.ladder_motions = crate::recording::live_ladder_motions(&[]);
     sim.motion_clock = crate::recording::live_motion_clock(&[]);
     sim.hostage_returns = crate::recording::live_hostage_returns(&[]);
+    sim.hostage_strip_ways = crate::recording::live_hostage_strip_ways(&[]);
     sim.body_rooms = crate::recording::live_body_rooms();
     sim.closed_head_aim = crate::recording::live_closed_head_aim();
     sim.hostage_enemy = crate::recording::live_hostage_enemy(&[]);
@@ -297,6 +337,27 @@ fn apply_ruled(sim: &mut Sim, setup: &Setup, double_doors: bool, hunt_rules: boo
     sim.small_sounds = crate::recording::live_small_sounds(&[]);
     sim.bloom_by_speed = crate::recording::live_bloom_by_speed(&[]);
     sim.bloom_on_sprint = crate::recording::live_bloom_on_sprint(&[]);
+    sim.terrorist_legs = crate::recording::live_terrorist_legs(&[]);
+    sim.blast_senses = crate::recording::live_blast_senses(&[]);
+    sim.lost_enemy_zones = crate::recording::live_lost_enemy_zones(&[]);
+    sim.terrorist_climb = crate::recording::live_terrorist_climb(&[]);
+    sim.followers_run = crate::recording::live_followers_run(&[]);
+    sim.own_stats = crate::recording::live_own_stats(&[]);
+    sim.trigger_rules = crate::recording::live_trigger_rules(&[]);
+    sim.reload_rules = crate::recording::live_reload_rules(&[]);
+    sim.hands_busy = crate::recording::live_hands_busy(&[]);
+    sim.yield_legs = crate::recording::live_yield_legs(&[]);
+    sim.objective_objects = crate::recording::live_objective_objects(&[]);
+    sim.object_links = crate::recording::live_object_links(&[]);
+    sim.peek_rules = crate::recording::live_peek_rules(&[]);
+    sim.gesture_arms = crate::recording::live_gesture_arms(&[]);
+    sim.world.rail_gaps = crate::recording::live_rail_gaps(&[]);
+    sim.pace_rules = crate::recording::live_pace_rules(&[]);
+    sim.through_people = crate::recording::live_through_people(&[]);
+    sim.throw_motion = crate::recording::live_throw_motion(&[]);
+    sim.escort_follow = crate::recording::live_escort_follow(&[]);
+    sim.hostages_hold_back = crate::recording::live_hostages_hold_back(&[]);
+    sim.operating_door = crate::recording::live_operating_door(&[]);
     sim.set_map_objects(crate::recording::live_map_objects(&[]));
     sim.load_pace = crate::recording::live_load_pace(&[]);
     sim.chosen_ammo = crate::recording::live_chosen_ammo(&[]);
@@ -743,10 +804,20 @@ mod tests {
     fn a_hunt_is_named_not_pathed_so_each_machine_reads_its_own() {
         assert_eq!(hunt_word(30, "rm05_tht"), "hunt:30:rm05_tht");
         assert_eq!(hunt_of("hunt:30:rm05_tht"), Some((30, "rm05_tht")));
+        assert_eq!(hunt_of(&hunt_word(40, "rm05_tht")), Some((40, "rm05_tht")));
+        assert_eq!(hunt_of("hunt:40:rm05_tht"), Some((30, "rm05_tht")), "a recording of before holds the menu's most");
         for other in ["data/mission/RM05.mis", "hunt:", "hunt:x:rm05_tht", "hunt:30:", ""] {
             assert_eq!(hunt_of(other), None, "{other}");
+            assert!(!hunt_in_teams(other) && !hunt_hidden_first(other), "{other}");
         }
         assert_eq!(portable_path("data/map\\rm05\\rm05.map"), "data/map/rm05/rm05.map");
+    }
+
+    #[test]
+    fn a_hunts_word_of_before_the_hidden_places_says_nothing_of_them() {
+        assert_eq!((hunt_of("hunt:~+100:rm05_tht"), hunt_in_teams("hunt:~+100:rm05_tht"), hunt_hidden_first("hunt:~+100:rm05_tht")), (Some((100, "rm05_tht")), true, false));
+        assert_eq!(hunt_word_in_teams(100, "rm05_tht"), "hunt:~^+100:rm05_tht");
+        assert!(!hunt_hidden_first("hunt:^30:rm05_tht"));
     }
 
     #[test]
@@ -755,13 +826,77 @@ mod tests {
         if !Path::new(map).exists() {
             return;
         }
-        let setup = Setup { map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(), mission: Some(hunt_word(17, "rm05_tht")), npcs: Vec::new(), ..crate::net::lab::demo_setup() };
-        let file = mission_file(&setup).expect("the hunt's mission");
-        assert!(file.to_string_lossy().to_ascii_lowercase().contains("rm05_tht"), "{file:?}");
-        let (server, client) = (build_sim(&setup).unwrap(), build_sim(&setup).unwrap());
-        assert_eq!(server.npcs.iter().filter(|n| n.terrorist).count(), 17);
-        let at = |s: &Sim| s.npcs.iter().map(|n| (n.pos, n.yaw)).collect::<Vec<_>>();
-        assert_eq!(at(&server), at(&client));
+        for (count, in_teams) in [(17, false), (40, false), (17, true), (100, true)] {
+            let word = if in_teams { hunt_word_in_teams(count, "rm05_tht") } else { hunt_word(count, "rm05_tht") };
+            assert_eq!((hunt_of(&word), hunt_in_teams(&word), hunt_hidden_first(&word)), (Some((count, "rm05_tht")), in_teams, in_teams), "{word}");
+            let setup = Setup { map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(), mission: Some(word), npcs: Vec::new(), ..crate::net::lab::demo_setup() };
+            let file = mission_file(&setup).expect("the hunt's mission");
+            assert!(file.to_string_lossy().to_ascii_lowercase().contains("rm05_tht"), "{file:?}");
+            let (server, client) = (build_sim(&setup).unwrap(), build_sim(&setup).unwrap());
+            assert_eq!(server.npcs.iter().filter(|n| n.terrorist).count(), count);
+            let at = |s: &Sim| s.npcs.iter().map(|n| (n.pos, n.yaw)).collect::<Vec<_>>();
+            assert_eq!(at(&server), at(&client));
+            if in_teams {
+                // Spread and off the insertion zones: nobody starts in one, and no two on one spot
+                let zones = crate::mission::layout(&file).insertions;
+                let feet: Vec<[f32; 3]> = server.npcs.iter().filter(|n| n.terrorist).map(|n| [n.pos[0], n.floor, n.pos[2]]).collect();
+                let inside = |p: &[f32; 3]| zones.iter().any(|z| (0..3).all(|k| (z.min[k]..=z.max[k]).contains(&p[k])));
+                assert!(!zones.is_empty() && !feet.iter().any(inside));
+                let near = |a: &[f32; 3], b: &[f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+                let least = feet.iter().enumerate().flat_map(|(k, a)| feet[..k].iter().map(move |b| near(a, b))).fold(f32::MAX, f32::min);
+                assert!(least >= crate::sim::hunt_spawn::GAPS[2] - 1.0, "{count}: two start {least} apart");
+            }
+        }
+    }
+
+    /// The cruise ship's hunt with 100 terrorists: in fire teams they bunch less and leave less of it empty than the original's draw
+    #[test]
+    fn a_hundred_in_fire_teams_spread_over_the_cruise_ship() {
+        let map = "data/map/BT03/BT03.map";
+        if !Path::new(map).exists() {
+            return;
+        }
+        let points = crate::sim::rules::hunt_points_of(&crate::level::Level::graph(&map::read(Path::new(map)).unwrap()).unwrap().unwrap());
+        let of = |word: String| {
+            let setup = Setup { map: map.to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(), mission: Some(word), npcs: Vec::new(), ..crate::net::lab::demo_setup() };
+            let men: Vec<[f32; 3]> = build_sim(&setup).unwrap().npcs.iter().filter(|n| n.terrorist).map(|n| [n.pos[0], n.floor, n.pos[2]]).collect();
+            let apart = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+            let bunch = men.iter().map(|&a| men.iter().filter(|&&b| apart(a, b) < 600.0).count()).max().unwrap();
+            // How far most of the ship is from a terrorist
+            let mut far: Vec<f32> = points.iter().map(|&(_, p)| men.iter().map(|&m| apart(p, m)).fold(f32::MAX, f32::min)).collect();
+            far.sort_by(f32::total_cmp);
+            (men.len(), bunch, far[far.len() * 9 / 10])
+        };
+        let (drawn, teams) = (of(hunt_word(100, "BT03_THT")), of(hunt_word_in_teams(100, "BT03_THT")));
+        assert_eq!((drawn.0, teams.0), (100, 100));
+        assert!(teams.1 < drawn.1 && teams.2 < drawn.2, "fire teams {teams:?} against {drawn:?}");
+    }
+
+    /// The jungle with 120 terrorists: a split-screen hunt started ten of them in plain sight, one 10 m from the players, while places
+    /// out of sight were left. A word of before keeps its starts
+    #[test]
+    fn a_hunt_played_together_starts_out_of_sight_first_as_one_played_alone() {
+        if crate::test_data_missing() {
+            return;
+        }
+        let mut told = 0;
+        for name in ["CR01_THT", "CR02_THT", "BT02_THT", "BT03_THT", "BT09_THT"] {
+            let Some(file) = crate::mission::named(name, crate::mission::Difficulty::Medium) else { continue };
+            let Some(map) = crate::mission::map_of(&file) else { continue };
+            let of = |word: String, seed: u64| {
+                let setup = Setup { map: map.display().to_string(), model: "data/character/team_hrt/blue_M_a.CRP".to_string(), idle: "up_none_cyc".to_string(), mission: Some(word), seed, npcs: Vec::new(), ..crate::net::lab::demo_setup() };
+                let sights: Vec<(bool, f32)> = build_sim(&setup).unwrap().npcs.iter().filter_map(|n| n.start_sight).collect();
+                let near = |least: f32| sights.iter().filter(|s| s.1 < least).count();
+                (sights.len(), sights.iter().filter(|s| s.0).count(), near(3000.0), near(2000.0))
+            };
+            for seed in [7, 11] {
+                let before = of(format!("hunt:~+120:{name}"), seed);
+                let now = of(hunt_word_in_teams(120, name), seed);
+                println!("{name} seed {seed}: men, in sight, under 30 m, under 20 m: before {before:?}, now {now:?}");
+                assert!(now.0 >= before.0 && now.1 <= before.1, "{name} {seed}: {before:?} {now:?}");
+                told += usize::from(now.1 < before.1);
+            }
+        }
+        assert!(told > 0, "the jungle's men in sight are fewer");
     }
 }
-

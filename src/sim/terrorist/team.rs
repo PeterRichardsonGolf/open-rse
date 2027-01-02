@@ -205,7 +205,7 @@ impl crate::sim::Sim {
             sim: self,
             feet,
             front,
-            man: Man { at: self.feet_of(front), view: man.yaw, on_foot: man.drop.is_none() && man.ladder.is_none(), held: man.walking },
+            man: Man { at: self.feet_of(front), view: man.yaw, on_foot: man.drop.is_none() && man.ladder.is_none(), held: man.walking, runs: man.walking && man.gait == Gait::Run },
             front_side: side,
             followed_hostage: captive.is_some(),
             front_way: None,
@@ -215,7 +215,11 @@ impl crate::sim::Sim {
             place,
             count: file.len(),
             no_straight: false,
+            followers_run: self.followers_run,
+            me_hostage: false,
+            hold: false,
         };
+        let behind_a_runner = ctx.followers_run && ctx.man.runs;
         let step = follow::step(&mut mind.fol, &ctx);
         let (run, goal) = match step {
             follow::Step::Stand => {
@@ -233,7 +237,7 @@ impl crate::sim::Sim {
                 (run, None)
             }
             follow::Step::Walk { target, run, .. } => (run, Some(target)),
-            follow::Step::Path { goal } => (follow::run_test(crate::sim::dist3(feet, self.feet_of(front)), mind.fol.ran), Some(goal)),
+            follow::Step::Path { goal } => (behind_a_runner || follow::run_test(crate::sim::dist3(feet, self.feet_of(front)), mind.fol.ran), Some(goal)),
         };
         if let Some(goal) = goal {
             // A way already being walked there is kept

@@ -871,12 +871,14 @@ pub const GESTURE_MOTIONS: [&str; 12] = ["rr_1", "rr_2", "rr_6", "tar_c1", "tar_
 
 // ---- Stun ----
 
-/// What stuns a terrorist: a blast (a frag, or a bullet) or a flash
+/// What stuns a man: a bullet (and, in older recordings, a blast), a flash, or a blast near him
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StunSource {
     #[default]
     Blast,
     Flash,
+    /// A blast's own stun, with a flash's times (`Sim::blast_senses`)
+    NearBlast,
 }
 
 /// How long a stun of `level` (1 stunned, 2 dazed) from `source` lasts before it drops a level, in
@@ -888,10 +890,13 @@ pub fn stun_length(source: StunSource, level: u8) -> f32 {
         (_, 0) => 0.0,
         (StunSource::Blast, 1) => 0.2,
         (StunSource::Blast, _) => 0.4,
-        (StunSource::Flash, 1) => 3.0,
-        (StunSource::Flash, _) => 2.0,
+        (StunSource::Flash | StunSource::NearBlast, 1) => 3.0,
+        (StunSource::Flash | StunSource::NearBlast, _) => 2.0,
     }
 }
+
+/// The motions an operative a flash or a blast stuns plays, standing and low
+pub const OPERATIVE_STUN_MOTIONS: [&str; 2] = ["tmar_u", "tmar_c"];
 
 /// How long an operative a strong flash reached stays stunned: the strong level is cut to the
 /// stunned one for them, and it lasts this long (the weak level is cut to nothing)
@@ -1197,6 +1202,11 @@ pub fn look_around_motion(alert: Alertness, crouched: bool, u: f32) -> &'static 
         _ if u < 0.92 => "tia_3",
         _ => "tia_4",
     }
+}
+
+/// Whether `motion` is one of the looks `look_around_motion` gives
+pub fn is_look_around(motion: &str) -> bool {
+    matches!(motion, "tic_3" | "tia_2" | "tib_1" | "tia_3" | "tia_4")
 }
 
 /// Going to see a threat: it tests its line to it every this many seconds, and is there within the
@@ -1857,7 +1867,7 @@ mod tests {
     /// An area of `points`, each listed in the cell of its grid that holds it (100-unit cells
     /// over -5000 to 5000), with `links`
     fn area_of_points(points: Vec<CoverPoint>, links: Vec<usize>) -> crate::sht::Area {
-        let mut grid = crate::sht::Grid { min: [-5000.0, -5000.0], max: [5000.0, 5000.0], cells: [100, 100], cover: vec![Vec::new(); 10000], walls: Vec::new() };
+        let mut grid = crate::sht::Grid { min: [-5000.0, -5000.0], max: [5000.0, 5000.0], cells: [100, 100], cover: vec![Vec::new(); 10000], walls: Vec::new(), floors: Vec::new() };
         for (k, p) in points.iter().enumerate() {
             let (i, j) = grid.cell(p.at[0], p.at[2]).unwrap();
             grid.cover[i * 100 + j].push(k as u16);

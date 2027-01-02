@@ -13,6 +13,7 @@ pub mod mapobject;
 pub mod sprays;
 pub mod vehicle;
 pub mod debris;
+pub mod doorlight;
 pub mod map_view;
 pub mod dmp;
 pub mod lighting;
@@ -49,6 +50,7 @@ pub mod hrtf;
 pub mod occlusion;
 pub mod propagation;
 pub mod soundway;
+pub mod after_throw;
 pub mod ambience;
 pub mod stp;
 pub mod notice;
@@ -57,7 +59,9 @@ pub mod footsteps;
 pub mod gear_noise;
 pub mod music;
 pub mod voice;
+pub mod video;
 pub mod glass;
+pub mod halo;
 pub mod hitfx;
 pub mod impact;
 pub mod blood;
@@ -119,6 +123,7 @@ pub mod splash;
 pub mod lobby;
 pub mod results;
 pub mod results_file;
+pub mod bo_results;
 pub mod launcher;
 pub mod command;
 pub mod pad;
@@ -126,6 +131,7 @@ pub mod binds;
 pub mod gesture;
 pub mod cvar;
 pub mod console;
+pub mod own_console;
 pub mod prompt;
 pub mod config;
 pub mod cam3p;
@@ -142,6 +148,7 @@ pub mod card_font;
 pub mod testrun;
 pub mod telemetry;
 pub mod eventlog;
+pub mod rlv;
 pub mod roster;
 pub mod tally;
 pub mod testrun_expect;
@@ -158,3 +165,15 @@ pub mod ledge;
 pub mod viewarms;
 #[cfg(feature = "viewmodel")]
 pub mod viewhand;
+
+/// For a test that needs the game's motion files: says so and gives true where they are not there. A run that must not skip
+/// (`RR_REQUIRE_SCENES`) fails here instead
+#[doc(hidden)]
+pub fn test_data_missing() -> bool {
+    let missing = !std::path::Path::new("data/motion").is_dir();
+    if missing {
+        assert!(std::env::var_os("RR_REQUIRE_SCENES").is_none_or(|v| v != "1"), "RR_REQUIRE_SCENES=1 and data/motion is not there");
+        eprintln!("SKIPPED: no game data");
+    }
+    missing
+}

@@ -206,7 +206,7 @@ pub fn launch(spec: &LaunchSpec, rr: &Path) -> Outcome {
 /// The same, calling `started` once the program is running (not when it could not be started)
 pub fn launch_with(spec: &LaunchSpec, rr: &Path, attempt: &str, started: impl FnOnce()) -> Outcome {
     // rr writes this start's results under its attempt (`results_file::ATTEMPT_VAR`), and so does any game it starts
-    match std::process::Command::new(rr).args(command_line(spec)).env(crate::results_file::ATTEMPT_VAR, attempt).spawn() {
+    match crate::own_console::quiet(std::process::Command::new(rr).args(command_line(spec))).env(crate::results_file::ATTEMPT_VAR, attempt).spawn() {
         Ok(mut child) => {
             started();
             match child.wait() {

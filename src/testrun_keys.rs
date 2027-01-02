@@ -185,6 +185,7 @@ pub fn pad_label(input: Input, labels: PadLabels) -> String {
         Input::PadLbTap => ("TAP LB", "TAP L1"),
         Input::PadLbDouble => ("DOUBLE LB", "DOUBLE L1"),
         Input::PadLbHold => ("HOLD LB", "HOLD L1"),
+        Input::PadLbRb => ("LB and RB", "L1 and R1"),
         Input::PadLeanL => ("L3", "L3"),
         Input::PadLeanR => ("R3", "R3"),
         Input::PadLPad => ("LEFT PAD", "LEFT PAD"),

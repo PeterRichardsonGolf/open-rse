@@ -21,6 +21,8 @@ const DEADLY: f32 = 1600.0;
 const STUN_UNDER: [f32; 3] = [200.0, 500.0, 1000.0];
 /// Over this speed that counts he has a wound
 const WOUND_OVER: f32 = 1000.0;
+/// The drop a fall of which lands at `WOUND_OVER`: from any more a man is wounded
+pub(super) const WOUNDING_DROP: f32 = WOUND_OVER * WOUND_OVER / (2.0 * AIR_GRAVITY);
 /// And one more for each whole `WOUND_EACH` over this
 const MORE_FROM: f32 = 1100.0;
 const WOUND_EACH: f32 = 100.0;
@@ -38,7 +40,7 @@ const LOAD_SHARE: f32 = 0.25;
 /// The least and most of the roll the speed is multiplied by
 const ROLL: (f32, f32) = (0.9, 1.1);
 /// The floor's materials that soften a landing: water takes speed off, the others take a share
-const WATER: u32 = 9;
+pub(super) const WATER: u32 = 9;
 const SOFT: [u32; 3] = [5, 6, 7];
 const WATER_OFF: f32 = 500.0;
 const SOFT_SHARE: f32 = 0.9;
@@ -447,7 +449,7 @@ impl Sim {
 
     /// `who` lands going down at `down`: what it does to him, and the motion that holds him after. `before` is where his
     /// feet were a tick before, whose floor softens it.
-    fn land(&mut self, who: Actor, down: f32, from: V3, before: V3, ev: &mut Vec<Event>) {
+    pub(super) fn land(&mut self, who: Actor, down: f32, from: V3, before: V3, ev: &mut Vec<Event>) {
         let now = self.time;
         let lock = self.characters.as_ref().and_then(|c| c.frames_of(FALL_MOTIONS[1])).map_or(0.0, |f| landing_seconds(f, self.motion_clock));
         let held = Some((now, now + lock));
@@ -455,6 +457,7 @@ impl Sim {
             Actor::Player(i) => self.players[i].plunge.landed = held,
             Actor::Npc(i) => self.npcs[i].plunge.landed = held,
         }
+        self.draw_on_landing(who, now + lock);
         let spared = match who {
             Actor::Player(i) => self.god || self.cheats.is_god(i) || self.players[i].respawn_at.is_some(),
             Actor::Npc(i) => self.spared_by_hostage_god(i) || self.npcs[i].health.is_dead(),

@@ -170,7 +170,9 @@ pub fn file(set: Set, act: Action) -> Option<&'static str> {
             Action::Options => "keyboard_o",
             Action::Remove => "keyboard_delete",
             // Shift+R and A / D: two keys, shown on a keycap
-            Action::GiveAll | Action::Turn(_) => return None,
+            Action::GiveAll => return None,
+            Action::Turn(by) if by < 0 => "keyboard_a",
+            Action::Turn(_) => "keyboard_d",
         });
     }
     let c = ctl(act)?;
@@ -351,11 +353,10 @@ pub fn held_words(set: Set, act: Action, words: &str) -> String {
     if held(set, act) { format!("{words} {HOLD_NOTE}") } else { words.to_string() }
 }
 
-/// The two key pictures of a keys' prompt that is two keys at once or either of two (Shift+R, A / D)
+/// The two key pictures of a keys' prompt that is two keys at once (Shift+R)
 fn key_pair(act: Action) -> Option<[&'static str; 2]> {
     match act {
         Action::GiveAll => Some(["keyboard_shift", "keyboard_r"]),
-        Action::Turn(_) => Some(["keyboard_a", "keyboard_d"]),
         _ => None,
     }
 }
@@ -383,7 +384,7 @@ fn prompt(ink: &Ink, g: &mut Glyphs, set: Set, at: Pos2, act: Action, label: &st
     button(ink, g, set, at, act, label, on_accent, paint)
 }
 
-/// Two key pictures side by side (Shift then R, A then D); the width used. None when either is missing (the keycap
+/// Two key pictures side by side (Shift then R); the width used. None when either is missing (the keycap
 /// names both keys)
 #[allow(clippy::too_many_arguments)]
 fn pictures(ink: &Ink, g: &mut Glyphs, set: Set, at: Pos2, names: &[&'static str; 2], on_accent: bool, paint: bool) -> Option<f32> {
@@ -769,7 +770,8 @@ mod tests {
     #[test]
     fn the_keys_set_draws_shift_r_and_a_d_as_two_key_pictures() {
         assert_eq!(key_pair(Action::GiveAll), Some(["keyboard_shift", "keyboard_r"]));
-        assert_eq!(key_pair(Action::Turn(1)), Some(["keyboard_a", "keyboard_d"]));
+        // The prompt asks for both turns (`prompt_actions`), and each is its own key: A D, not A D A D
+        assert_eq!((key_pair(Action::Turn(1)), file(Set::Keys, Action::Turn(-1)), file(Set::Keys, Action::Turn(1))), (None, Some("keyboard_a"), Some("keyboard_d")));
         assert_eq!(key_pair(Action::X), None);
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("prompts/kenney").join(super::folder(Set::Keys)).join("Default");
@@ -783,7 +785,7 @@ mod tests {
             let two = width(ink, &mut g, Set::Keys, Action::GiveAll, "Hold X");
             assert!(two > 1.5 * r, "Shift and R, each its picture: {two} against one key's {r}");
             assert!((two - draw(ink, &mut g, Set::Keys, Pos2::ZERO, Action::GiveAll, "Hold X", false)).abs() < 0.01);
-            assert!(width(ink, &mut g, Set::Keys, Action::Turn(1), "A D") > 1.5 * r, "A and D");
+            assert!(width(ink, &mut g, Set::Keys, Action::Turn(1), "D") < 1.5 * r, "D alone");
         });
     }
 }

@@ -495,19 +495,20 @@ impl Grenade {
 /// The squared distance from `p` to the nearest point of a doorway's opening, the polygon `poly`
 /// (corners in drawing order, flat): the rooms a flash reaches through a doorway go by it
 pub fn doorway_distance_sq(poly: &[V3], p: V3) -> f32 {
-    let mut best = f32::MAX;
-    for i in 1..poly.len().saturating_sub(1) {
-        let q = nearest_on_triangle(poly[0], poly[i], poly[i + 1], p);
+    doorway_nearest(poly, p).map_or(f32::MAX, |(_, d)| d)
+}
+
+/// The point of a doorway's opening, the polygon `poly`, nearest `p`, and its squared distance. None for no corners.
+pub fn doorway_nearest(poly: &[V3], p: V3) -> Option<(V3, f32)> {
+    let far = |q: V3| {
         let d = sub(p, q);
-        best = best.min(dot(d, d));
-    }
+        (q, dot(d, d))
+    };
+    let nearer = |a: &(V3, f32), b: &(V3, f32)| a.1.total_cmp(&b.1);
     if poly.len() < 3 {
-        for &c in poly {
-            let d = sub(p, c);
-            best = best.min(dot(d, d));
-        }
+        return poly.iter().map(|&c| far(c)).min_by(nearer);
     }
-    best
+    (1..poly.len() - 1).map(|i| far(nearest_on_triangle(poly[0], poly[i], poly[i + 1], p))).min_by(nearer)
 }
 
 /// The point of the triangle `a`, `b`, `c` nearest `p`
@@ -556,6 +557,8 @@ mod tests {
         assert!((doorway_distance_sq(&door, [300.0, 100.0, 50.0]) - 90000.0).abs() < 1e-2);
         // Off to the side of it: to its edge
         assert!((doorway_distance_sq(&door, [0.0, 100.0, 400.0]) - 90000.0).abs() < 1e-2);
+        assert_eq!(doorway_nearest(&door, [300.0, 100.0, 50.0]).map(|(p, _)| p), Some([0.0, 100.0, 50.0]));
+        assert_eq!(doorway_nearest(&[], [0.0; 3]), None);
         // Beside and past the corner
         assert!((doorway_distance_sq(&door, [300.0, 100.0, 500.0]) - (90000.0 + 160000.0)).abs() < 1e-1);
     }

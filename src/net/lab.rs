@@ -658,6 +658,8 @@ pub fn peek_with(tuning: Tuning, holder: Conditions, peeker: Conditions, seconds
         if me >= sim.players.len() {
             return input;
         }
+        // (an empty gun's trigger does nothing: the reload key)
+        input.reload = sim.players[me].ammo == 0;
         let eye = sim.eye(me);
         if let Some(feet) = view.players.iter().find(|s| s.slot != me && s.dead.is_none() && s.feet[0] >= CORNER).map(|s| s.feet) {
             let d = [feet[0] - eye[0], feet[1] + 120.0 - eye[1], feet[2] - eye[2]];

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result};
 
-use super::{Cause, Event, Occupant, Shooter, Sim, SoundBy, Wound};
+use super::{next_rng, Cause, Event, Occupant, Shooter, Side, Sim, SoundBy, Wound};
 use crate::collision::Blocker;
 use crate::combat;
 use crate::door::ACTOR_RADIUS;
@@ -24,6 +24,16 @@ pub(super) const ENGINE_POINTS: i32 = 9;
 const FUEL_FACES: &str = "staticexplosion";
 /// The explosion of a vehicle's fuel
 const FUEL_BLAST: &str = "Large Spherical";
+/// Under `Sim::objective_objects`: fuel whose first group's box holds more than this explodes with `FUEL_BLAST`, drawn at
+/// that size; any other with the small blast
+const FUEL_BIG: f32 = 1_000_000.0;
+const FUEL_BIG_SIZE: f32 = 2.0;
+const FUEL_SMALL: (&str, f32) = ("Small Spherical", 1.0);
+/// The pieces a fuel's explosion throws, and how far from the box's middle they start, along the world's axes
+const FUEL_PIECES: [&str; 4] = ["wdoorchunk0.sob", "wdoorchunk1.sob", "wdoorchunk2.sob", "wdoorchunk3.sob"];
+const FUEL_PIECE_SIZE: f32 = 1.0;
+const FUEL_PIECE_AWAY: f32 = 100.0;
+const FUEL_PIECE_UP: f32 = 200.0;
 /// A dead driver's horn: the one meant for a vehicle whose running sound is this, and everyone else's
 const TRUCK_RUNS: &str = "l_v2ton.wav";
 const TRUCK_HORN: &str = "l_vhrn3.wav";
@@ -91,6 +101,8 @@ pub struct Hull {
     pub min: V3,
     pub max: V3,
     pub faces: Vec<Face>,
+    /// The box round its first group of fuel faces
+    pub fuel_box: Option<(V3, V3)>,
 }
 
 impl Hull {
@@ -112,14 +124,29 @@ impl Hull {
                 faces.push(Face { v: [c[0], c[2], c[3]], normal, passes: false, explodes: false });
             }
         }
-        Hull { min, max, faces }
+        Hull { min, max, faces, fuel_box: None }
     }
 
     /// A model's faces and extents, placed at `at` turned `turn` degrees about the upright
     pub fn of_model(model: &Model, at: V3, turn: f32, passes: impl Fn(&str) -> bool) -> Hull {
         let pose = Pose { at, yaw: turn.to_radians(), up: [0.0, 1.0, 0.0] };
-        let mut hull = Hull { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3], faces: Vec::new() };
+        let mut hull = Hull { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3], faces: Vec::new(), fuel_box: None };
         for o in &model.geometries.objects {
+            if hull.fuel_box.is_none() {
+                // The first group of the model's named for the fuel
+                let corners = o.collision_groups.iter()
+                    .filter(|g| g.name.to_ascii_lowercase().starts_with(FUEL_FACES))
+                    .map(|g| g.indices.iter().filter_map(|&i| o.tags.get(i as usize))
+                        .filter_map(|t| o.object_datas.get(t.coord2.2 as usize)?.faces.face_indices.get(t.face_index_1 as usize))
+                        .flat_map(|f| [f.0, f.1, f.2])
+                        .filter_map(|v| o.vertices.get(v as usize))
+                        .map(|v| pose.world([v.x, v.y, v.z]))
+                        .collect::<Vec<V3>>())
+                    .find(|c| !c.is_empty());
+                hull.fuel_box = corners.map(|c| c.iter().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(lo, hi), p| {
+                    (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k])))
+                }));
+            }
             // The collision faces of a group named for the fuel, by their mesh and place in it
             let fuel: std::collections::HashSet<(u16, usize)> = o.collision_groups.iter()
                 .filter(|g| g.name.to_ascii_lowercase().starts_with(FUEL_FACES))
@@ -908,7 +935,11 @@ impl Sim {
                     Shooter::Player(s) => (self.occupant(s), self.players[s].side),
                     Shooter::Character(_) => (Occupant { slot: usize::MAX, joined: 0 }, None),
                 };
-                self.blast(at, who, side, FUEL_BLAST, None, None, ev);
+                if self.objective_objects {
+                    self.explode_fuel(i, at, who, side, ev);
+                } else {
+                    self.blast(at, who, side, FUEL_BLAST, None, None, ev);
+                }
             }
             return;
         }
@@ -934,11 +965,51 @@ impl Sim {
             if there >= car.def.spec.armor && car.engines[k] > 0 {
                 let car = &mut self.cars[i];
                 car.engines[k] -= damage;
-                if car.engines[k] < 1 {
-                    ev.push(Self::car_sound("l_mstm.wav", car.pose.at, None));
-                }
             }
         }
+    }
+
+    /// Each vehicle whose engine is dead, for its smoke: its number, the middle of the engine's box as the vehicle
+    /// stands, and the way the vehicle faces
+    pub fn dead_engines(&self) -> Vec<(usize, V3, V3)> {
+        self.cars.iter().enumerate().flat_map(|(i, car)| {
+            car.def.spec.engines.iter().zip(&car.engines).find(|(_, hp)| **hp < 1).map(|((a, b), _)| {
+                (i, car.pose.world(std::array::from_fn(|k| (a[k] + b[k]) * 0.5)), car.pose.turn([0.0, 0.0, 1.0]))
+            })
+        }).collect()
+    }
+
+    /// The explosion of the fuel of vehicle `i` struck at `at`, by the size of the fuel's box, and its pieces, which
+    /// start about that box's middle and fly away from it
+    fn explode_fuel(&mut self, i: usize, at: V3, who: Occupant, side: Option<Side>, ev: &mut Vec<Event>) {
+        // The struck model's: a wreck may have no fuel faces
+        let car = &self.cars[i];
+        let Some((lo, hi)) = car.def.hull.fuel_box else {
+            self.blast(at, who, side, FUEL_BLAST, None, None, ev);
+            return;
+        };
+        let big = (0..3).map(|k| hi[k] - lo[k]).product::<f32>() > FUEL_BIG;
+        let (record, size) = if big { (FUEL_BLAST, FUEL_BIG_SIZE) } else { FUEL_SMALL };
+        let middle = car.pose.world(std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5));
+        let first = ev.len();
+        self.blast(at, who, side, record, None, None, ev);
+        if let Some(Event::Blast { scale, .. }) = ev[first..].iter_mut().find(|e| matches!(e, Event::Blast { .. })) {
+            *scale = size;
+        }
+        let damage = self.ecm.explosion(record).map_or(0, |class| self.ecm.non_human_damage(class.zone_at(middle, None, middle).0, 0.0));
+        next_rng(&mut self.rng);
+        let start = |rng: &mut u64| {
+            let off = [
+                crate::debris::between(rng, -FUEL_PIECE_AWAY, FUEL_PIECE_AWAY),
+                crate::debris::between(rng, 0.0, FUEL_PIECE_UP),
+                crate::debris::between(rng, -FUEL_PIECE_AWAY, FUEL_PIECE_AWAY),
+            ];
+            std::array::from_fn(|k| middle[k] + off[k])
+        };
+        let has_model = |name: &str| crate::util::find_named(std::path::Path::new("data/model"), name).is_some();
+        let models = FUEL_PIECES.map(String::from);
+        let pieces = crate::debris::scattered(&models, (FUEL_PIECE_SIZE, FUEL_PIECE_SIZE), start, middle, damage, self.debris_count, self.rng, |_| true, has_model);
+        self.debris.extend(pieces);
     }
 
     fn burst(&mut self, i: usize, wheel: usize, ev: &mut Vec<Event>) {

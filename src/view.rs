@@ -17,6 +17,10 @@ use crate::state::{Timing, Toggles};
 // mouse hold, and what the player's senses go through (a blast, a death, watching others)
 pub struct PlayerView {
     pub camera: Camera,
+    // The degrees up and down the camera may look while it is the player's own man (`Sim::look_limit`)
+    pub look_limit: Option<f32>,
+    // The Center View key is holding the view level (`center_view`)
+    pub centered: bool,
     // The view's height over the feet, which eases down and up as the player crouches and stands
     pub eye_now: f32,
     // Whose eyes `eye_now` is for: a man taken over starts at his own height, with no glide from the last one's
@@ -29,6 +33,8 @@ pub struct PlayerView {
     // Where the player stood a tick ago, to draw between ticks
     pub prev_feet: [f32; 3],
     pub was_free: bool,
+    // The first gun on its way back after a grenade is thrown (`throw_to_gun`)
+    pub after_throw: rogue_reborn::after_throw::AfterThrow,
     // A blast leaves the player shaken (the view), dazzled (a white veil) and deafened (muffled sound)
     pub shake: f32,
     pub veil: f32,
@@ -40,11 +46,15 @@ pub struct PlayerView {
     pub viewed: usize,
     pub lens: (f32, f32),
     pub deaf: f32,
+    // The added ring of this frame's blasts, its seconds and loudness, to be heard once (`due_ring`)
+    ring_due: Option<(f32, f32)>,
     // ...and what they hear is dull: how much, and seconds since it began (see `sound::stunned_after`)
     pub stun: (f32, f32),
     // ...and flinches, and sees a grey tunnel for a moment
     pub concussion: Concussion,
     pub hit_marker_until: f32,
+    // The crosshair's blink: one for each view, not cleared when the view goes to another man
+    pub blink: std::cell::Cell<rogue_reborn::reticle::Blink>,
     // How this player died: by whom, and where they were looking before
     pub killed_by: Option<Option<usize>>,
     pub alive_look: Option<(f32, f32)>,
@@ -117,9 +127,29 @@ impl PlayerView {
         self.behind = behind;
     }
 
+    /// The original's Center View, once a frame after whatever turns the view: while its key is held the view of the
+    /// man the player plays (`own`) is level, at once, and stays so; left and right are not touched. It does nothing
+    /// with MOUSE LOOK on (`mouse_look`) or with a stick that looks up and down (`stick_pitch`)
+    pub fn center_view(&mut self, held: bool, mouse_look: bool, stick_pitch: bool, own: bool) {
+        self.centered = held && own && !mouse_look && !stick_pitch;
+        if self.centered {
+            self.camera.pitch = 0.0;
+        }
+    }
+
+    /// The degrees up and down a knock of the head may leave the view
+    pub fn pitch_limit(&self) -> f32 {
+        if self.centered {
+            return 0.0;
+        }
+        self.look_limit.unwrap_or(rogue_reborn::sim::FREE_LOOK_LIMIT)
+    }
+
     pub fn new(camera: Camera, eye_height: f32, feet: [f32; 3]) -> PlayerView {
         PlayerView {
             camera,
+            look_limit: None,
+            centered: false,
             eye_now: eye_height,
             eye_for: None,
             crouch_wanted: false,
@@ -128,6 +158,7 @@ impl PlayerView {
             player_hip_turn: 0.0,
             prev_feet: feet,
             was_free: false,
+            after_throw: Default::default(),
             shake: 0.0,
             veil: 0.0,
             night_fade: 0.0,
@@ -135,9 +166,11 @@ impl PlayerView {
             viewed: 0,
             lens: (1.0, 1.0),
             deaf: 0.0,
+            ring_due: None,
             stun: (0.0, f32::MAX),
             concussion: Concussion::default(),
             hit_marker_until: 0.0,
+            blink: Default::default(),
             killed_by: None,
             alive_look: None,
             down_look: None,
@@ -335,6 +368,40 @@ impl PlayerView {
     /// How white the view is: a blast's veil
     pub fn whiteout(&self) -> f32 {
         self.veil
+    }
+
+    /// Puts the eyes and ears of the view on `me`, or on the man watched through his eyes
+    pub fn view_on(&mut self, me: usize, watched: Option<usize>) {
+        let now = watched.unwrap_or(me);
+        if std::mem::replace(&mut self.viewed, now) != now {
+            // Another man stands elsewhere: his room is looked up anew, not followed from where the last one stood
+            self.view_area = None;
+        }
+    }
+
+    /// Drops what stays on a man who is down. A man watched keeps his own.
+    pub fn keep_sights(&mut self, alive: &dyn Fn(usize) -> bool) {
+        self.sights.retain(|&slot, _| alive(slot));
+    }
+
+    /// Nothing of a blast or a flash goes on into a new round or a scene that starts over
+    pub fn leave_scene(&mut self) {
+        self.sights.clear();
+        (self.shake, self.veil, self.deaf, self.stun, self.ring_due) = (0.0, 0.0, 0.0, (0.0, f32::MAX), None);
+        self.concussion = Concussion::default();
+    }
+
+    /// A blast's added ring, its seconds and loudness, held until the frame's events are all in: of two, the louder
+    pub fn ring_later(&mut self, ring: (f32, f32)) {
+        if self.ring_due.is_none_or(|due| ring.1 > due.1) {
+            self.ring_due = Some(ring);
+        }
+    }
+
+    /// The one added ring to start now, if any. Where the original's ring has just started, the added one is left out.
+    pub fn due_ring(&mut self) -> Option<(f32, f32)> {
+        let due = self.ring_due.take();
+        due.filter(|_| !self.sight().is_some_and(Sight::just_rung))
     }
 
     /// What the man the view is on sees and hears after a flashbang
@@ -572,8 +639,9 @@ pub fn walks(m: Movement) -> bool {
 pub fn watched_motion(anim: &mut Animators, sim: &sim::Sim, slot: usize, dt: f32, game_time: f32, frames: impl Fn(Movement, bool, bool) -> f32, speed_scale: f32, anim_pace: f32) -> (Movement, f32, f32) {
     let p = &sim.players[slot];
     let yaw = sim::dequantize(p.look.0);
+    let thrown = sim.throw_shown(slot, game_time);
     let doing = Doing {
-        throwing: p.throw.map(|t| (game_time - t.start) / sim::THROW_SECONDS),
+        throwing: thrown.map(|s| s.share),
         reloading: p.reloading(game_time),
         firing: (p.gun_trigger && p.ammo > 0) || sim.zoom_shouldered(slot),
         crouched: p.player.crouched,
@@ -581,10 +649,12 @@ pub fn watched_motion(anim: &mut Animators, sim: &sim::Sim, slot: usize, dt: f32
         leg_wounds: p.leg_wounds,
         load: sim.paced_load(rogue_reborn::eventlog::Actor::Player(slot)),
         fatigued: sim.tired(slot),
+        slope: p.climb.took(),
     };
     let limp = p.leg_wounds > 0;
     anim.motion_clock = sim.motion_clock;
     let (movement, frame) = anim.update(slot, p.player.pos, yaw, dt, doing, |m| frames(m, doing.crouched, limp), speed_scale, anim_pace);
+    let frame = thrown.and_then(|s| s.frame).filter(|_| movement == Movement::Throw).unwrap_or(frame);
     (movement, frame, anim.hip_turn(slot, yaw))
 }
 
@@ -605,6 +675,25 @@ mod tests {
         v.camera.yaw = 180.0;
         v.camera.pitch = 0.0;
         v
+    }
+
+    #[test]
+    fn center_view_levels_the_view_only_without_mouse_look_and_a_stick_that_looks() {
+        let mut v = view();
+        let at = |v: &mut PlayerView, held, mouse, stick, own| {
+            v.camera.pitch = 30.0;
+            v.camera.yaw = 45.0;
+            v.center_view(held, mouse, stick, own);
+            assert_eq!(v.camera.yaw, 45.0, "left and right are not touched");
+            v.camera.pitch
+        };
+        assert_eq!(at(&mut v, true, false, false, true), 0.0, "level at once");
+        assert_eq!(v.pitch_limit(), 0.0, "and nothing turns it up or down while it is held");
+        assert_eq!(at(&mut v, false, false, false, true), 30.0, "only the release ends it");
+        assert!(v.pitch_limit() > 0.0);
+        assert_eq!(at(&mut v, true, true, false, true), 30.0, "nothing with MOUSE LOOK on");
+        assert_eq!(at(&mut v, true, false, true, true), 30.0, "nothing with a stick that looks up and down");
+        assert_eq!(at(&mut v, true, false, false, false), 30.0, "a watched man's view is not the player's to level");
     }
 
     // Taking over another man lets go of the aim in flight too: the new man starts from none, not from the old one's blend
@@ -763,6 +852,24 @@ mod tests {
         assert!(v.sight().unwrap().pending.is_none());
     }
 
+    #[test]
+    fn a_watched_mans_view_is_as_dark_as_the_played_mans_in_the_same_state() {
+        use rogue_reborn::flash::shade;
+        let mut v = view();
+        v.flashed(0, 3.0, 3.0, AHEAD, true, 20.0);
+        v.flashed(1, 3.0, 3.0, AHEAD, true, 20.0);
+        // The white, then half the way back
+        v.fade_flash(0.11);
+        v.fade_flash(2.5);
+        let of = |v: &mut PlayerView, watched| {
+            v.view_on(0, watched);
+            shade(None, None, v.sight().is_some_and(|s| s.night()), v.sight().and_then(|s| s.light()))
+        };
+        let (played, watched) = (of(&mut v, None), of(&mut v, Some(1)));
+        assert_eq!(played, watched);
+        assert!((played.dark - 0.5).abs() < 0.01, "{played:?}");
+    }
+
     // An operative takes one level less than the flash gave: a weak one gives him no white, and its
     // afterimage waits for a later flash that does
     #[test]
@@ -777,6 +884,30 @@ mod tests {
         v.flashed(0, 3.0, 0.0, AHEAD, true, 20.0);
         v.fade_flash(0.11);
         assert!(v.sight().unwrap().afterimage.is_some());
+    }
+
+    // Dead in a round, watching a teammate through his eyes: what a blast or a flash does to the man watched shows
+    #[test]
+    fn a_man_watched_through_his_eyes_keeps_his_flash() {
+        let mut v = view();
+        v.view_on(0, Some(1));
+        v.flashed(1, 3.0, 3.0, AHEAD, true, 20.0);
+        v.keep_sights(&|slot| slot == 1);
+        assert!(v.sight().is_some_and(|s| s.white() && s.ringing() == 1.0));
+        // Watched from outside, the view is on no one's eyes
+        v.view_on(0, None);
+        assert!(v.sight().is_none());
+    }
+
+    #[test]
+    fn a_new_scene_keeps_nothing_of_a_blast() {
+        let mut v = view();
+        v.flashed(0, 3.0, 3.0, AHEAD, true, 20.0);
+        (v.veil, v.deaf, v.shake, v.stun) = (1.0, 1.0, 1.0, (1.0, 0.0));
+        v.ring_later((1.0, 0.2));
+        v.leave_scene();
+        assert!(v.sight().is_none());
+        assert_eq!((v.veil, v.deaf, v.shake, v.stun.0, v.due_ring()), (0.0, 0.0, 0.0, 0.0, None));
     }
 
     // Each man has his own: the view shows the one it is on, a man watched as the player
@@ -871,4 +1002,19 @@ mod tests {
         assert!(!view_is_his_own(&toggles, false), "free flight");
     }
 
+    // The room the view starts in is followed step by step for one man; the next one stands somewhere else
+    #[test]
+    fn the_room_of_the_view_is_looked_up_anew_when_the_view_goes_to_another_man() {
+        let mut v = view();
+        let area = Some(((3, 1), [1.0, 2.0, 3.0]));
+        v.view_on(4, None);
+        v.view_area = area;
+        v.view_on(4, None);
+        assert_eq!(v.view_area, area, "the same man is followed on");
+        v.view_on(8, None);
+        assert_eq!(v.view_area, None, "taken over");
+        v.view_area = area;
+        v.view_on(8, Some(2));
+        assert_eq!(v.view_area, None, "watched");
+    }
 }

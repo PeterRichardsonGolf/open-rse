@@ -81,7 +81,12 @@ impl HostedServer {
     }
 
     /// `run`, with all the server says kept in the file `log` too
-    pub fn run_logged(mut command: Command, wait: Duration, log: Option<&Path>) -> Result<HostedServer> {
+    pub fn run_logged(command: Command, wait: Duration, log: Option<&Path>) -> Result<HostedServer> {
+        Ok(Self::run_watched(command, wait, log, &mut || true)?.expect("never left"))
+    }
+
+    /// `run_logged`, asking `go_on` while it waits: once that is false the server is ended, and there is none
+    pub fn run_watched(mut command: Command, wait: Duration, log: Option<&Path>, go_on: &mut dyn FnMut() -> bool) -> Result<Option<HostedServer>> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -120,7 +125,10 @@ impl HostedServer {
         let start = Instant::now();
         loop {
             if heard.recv_timeout(Duration::from_millis(50)).is_ok() {
-                return Ok(server);
+                return Ok(Some(server));
+            }
+            if !go_on() {
+                return Ok(None);
             }
             if let Some(status) = server.child.try_wait()? {
                 // What it said before it stopped

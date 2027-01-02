@@ -79,6 +79,12 @@ impl Pointer {
         self.shown.then_some(self.at)
     }
 
+    /// Whether this pad does what brings the pointer up: its right stick pushed, or a finger on its right trackpad
+    pub fn wakes(s: &PadState) -> bool {
+        let cfg = MapperCfg::default();
+        s.right_pad.down || shape_stick(s.rx, s.ry, cfg.move_dead_zone, cfg.look_exponent) != (0.0, 0.0)
+    }
+
     /// The mouse moved: it wins
     pub fn mouse_moved(&mut self) -> Vec<Ev> {
         let mut out = Vec::new();

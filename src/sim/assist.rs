@@ -32,11 +32,17 @@ pub fn dequantize(steps: u8) -> f32 {
     f32::from(steps) * STEP
 }
 
+/// The most assist a player can have: the highest level, not aiming
+pub fn most() -> u8 {
+    quantize(capture(f32::INFINITY, 1.0))
+}
+
 /// Where a frame's assist comes from
 #[derive(Clone, Copy, Debug)]
 pub struct Source {
-    /// The game is played alone, live: not on a server and not a recording or a scene played again (they keep the input)
-    pub live_alone: bool,
+    /// The game is live and no player fights another in it: alone or a hunt together, not a recording or a scene played again
+    /// (they keep the input)
+    pub granted: bool,
     /// A pad is what the player is using
     pub pad_active: bool,
     /// The view watches a teammate: the man in view is the AI's, not the player's
@@ -48,10 +54,10 @@ pub struct Source {
     pub fov_set: f32,
 }
 
-/// The `Input::assist` of a frame's input: the man the player plays has the assist when the player uses a pad, alone and live;
-/// a man watched has none, and a game played again or on a server takes the input as it was kept
+/// The `Input::assist` of a frame's input: the man the player plays has the assist when the player uses a pad, live and
+/// with no player against him; a man watched has none, and a game played again takes the input as it was kept
 pub fn for_frame(source: Source) -> u8 {
-    if !source.live_alone || !source.pad_active || source.observing || source.fov_set <= 0.0 {
+    if !source.granted || !source.pad_active || source.observing || source.fov_set <= 0.0 {
         return 0;
     }
     quantize(capture(source.level, source.fov / source.fov_set))
@@ -93,7 +99,7 @@ mod tests {
     }
 
     fn source() -> Source {
-        Source { live_alone: true, pad_active: true, observing: false, level: 3.0, fov: 90.0, fov_set: 90.0 }
+        Source { granted: true, pad_active: true, observing: false, level: 3.0, fov: 90.0, fov_set: 90.0 }
     }
 
     #[test]
@@ -103,7 +109,8 @@ mod tests {
         assert_eq!(for_frame(source()), full);
         assert_eq!(for_frame(Source { observing: true, ..source() }), 0, "the watched bot has no assist");
         assert_eq!(for_frame(Source { pad_active: false, ..source() }), 0, "keys and mouse have none");
-        assert_eq!(for_frame(Source { live_alone: false, ..source() }), 0, "a recording or a server brings its own");
+        assert_eq!(for_frame(Source { granted: false, ..source() }), 0, "a recording brings its own, and players against each other have none");
+        assert_eq!(most(), full, "the highest level's is the most a host takes");
         assert_eq!(for_frame(Source { fov_set: 0.0, ..source() }), 0, "no field of view, no assist");
         assert!(for_frame(Source { fov: 45.0, ..source() }) < full, "aiming narrows it");
         let c = capture(2.0, 1.0);

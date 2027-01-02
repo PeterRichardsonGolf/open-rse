@@ -28,10 +28,12 @@ pub fn buttons_of(i: &Input) -> u16 {
 /// The item key and the one that sets off what was put down, in the byte of the scope's presses
 const ITEM_PRESS: u8 = 32;
 const DETONATE_PRESS: u8 = 64;
+/// One of the five keys for weapons and items was pressed: which follows in a byte of its own
+const SELECT_PRESS: u8 = 128;
 
-/// The byte of the presses few ticks have: the scope's, and the items' two keys
+/// The byte of the presses few ticks have: the scope's, the items' two keys, and the mark of the five keys
 fn presses_of(i: &Input) -> u8 {
-    i.zoom | if i.item { ITEM_PRESS } else { 0 } | if i.detonate { DETONATE_PRESS } else { 0 }
+    i.zoom | if i.item { ITEM_PRESS } else { 0 } | if i.detonate { DETONATE_PRESS } else { 0 } | if i.select != 0 { SELECT_PRESS } else { 0 }
 }
 
 /// How far to turn from one angle to another by the short way round: -32768 to 32767
@@ -131,6 +133,9 @@ impl Writer {
         if control & 64 != 0 {
             self.u8(presses_of(i));
         }
+        if i.select != 0 {
+            self.u8(i.select);
+        }
         if control & 128 != 0 {
             self.u8(i.auto);
         }
@@ -228,15 +233,16 @@ impl<'a> Reader<'a> {
         let stick = if control & 16 != 0 { self.u8()? } else { before.stick };
         let assist = if control & 32 != 0 { self.u8()? } else { before.assist };
         let presses = if control & 64 != 0 { self.u8()? } else { 0 };
-        let zoom = presses & !(ITEM_PRESS | DETONATE_PRESS);
-        ensure!(zoom & !crate::sim::ZOOM_ALL == 0, "an input in the recording makes no sense");
+        let select = if presses & SELECT_PRESS != 0 { self.u8()? } else { 0 };
+        let zoom = presses & !(ITEM_PRESS | DETONATE_PRESS | SELECT_PRESS);
+        ensure!(zoom & !crate::sim::ZOOM_ALL == 0 && select <= crate::sim::SELECT_NEXT, "an input in the recording makes no sense");
         let auto = if control & 128 != 0 { self.u8()? } else { before.auto };
         let door = if buttons & 1 << 15 != 0 { self.u8()? as i8 } else { 0 };
         let observer = if control & 8 != 0 { Some([self.f32()?, self.f32()?, self.f32()?]) } else { None };
         *before = Before { buttons, yaw, pitch, stick, assist, auto };
         let on = |n: usize| buttons >> n & 1 != 0;
         Ok(Input {
-            yaw, pitch, stick, assist, auto, zoom, door, item: presses & ITEM_PRESS != 0, detonate: presses & DETONATE_PRESS != 0,
+            yaw, pitch, stick, assist, auto, zoom, door, item: presses & ITEM_PRESS != 0, detonate: presses & DETONATE_PRESS != 0, select,
             forward: on(0), back: on(1), left: on(2), right: on(3), run: on(4), fire: on(5),
             use_key: on(6), reload: on(7), gun: on(8), grenade: on(9), toggle_culling: on(10), crouch: on(11),
             peek_left: on(12), peek_right: on(13), firemode: on(14),
@@ -331,5 +337,23 @@ mod tests {
         }
         assert_eq!(zigzag(-1), 1);
         assert_eq!(zigzag(1), 2);
+    }
+
+    #[test]
+    fn the_five_keys_cost_a_byte_or_two_on_the_tick_of_a_press_alone() {
+        let of = |select, zoom| Input { fire: true, select, zoom, ..Input::default() };
+        let inputs = [of(0, 0), of(1, 0), of(0, 0), of(5, crate::sim::ZOOM_ALL), of(0, 0)];
+        let (mut w, mut before) = (Writer::new(), Before::default());
+        let sizes: Vec<usize> = inputs.iter().map(|i| {
+            let at = w.0.len();
+            w.input(i, &mut before);
+            w.0.len() - at
+        }).collect();
+        assert_eq!(sizes, [3, 3, 1, 3, 1]);
+        let (mut r, mut before) = (Reader::new(&w.0), Before::default());
+        for i in &inputs {
+            assert_eq!(r.input(&mut before).unwrap(), *i);
+        }
+        assert_eq!(r.left(), 0);
     }
 }

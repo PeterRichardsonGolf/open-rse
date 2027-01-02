@@ -27,6 +27,18 @@ pub(super) struct ShotLog {
     stopped: bool,
 }
 
+/// The keys of a man who leans left (under 0) or right (over 0) round a frame, or not at all. He stands while he leans,
+/// so he presses no sidestep: one pressed with a peek key down would count as a peek key itself and hold him in
+/// the lean after it is over (`Sim::peek_rules`). A man who may walk as he leans (`Sim::lean_move`), and any man
+/// without those rules, keeps his sidestep
+fn lean_keys(input: &mut Input, peek: i8, sim: &Sim) {
+    input.peek_left = peek < 0;
+    input.peek_right = peek > 0;
+    if peek != 0 && sim.peek_rules && !sim.lean_move {
+        (input.left, input.right) = (false, false);
+    }
+}
+
 pub(super) fn act(sq: &mut Squad, sim: &Sim, k: usize, d: &Decision) -> Input {
     let now = sim.time;
     let ups = sq.members.iter().filter(|m| alive(sim, m.slot)).count().max(1) as u64;
@@ -147,8 +159,8 @@ pub(super) fn act(sq: &mut Squad, sim: &Sim, k: usize, d: &Decision) -> Input {
         }
     }
     // A climbable ledge in the way of its route it climbs with the same use press as a player's,
-    // measured the same way (`Sim::ledge_in_front`), as every other member does
-    if route.up && route.heading.is_some_and(|heading| angle_between(mind.gunner.facing().0, heading).abs() < LADDER_FACE) && sim.ledge_in_front(slot) {
+    // where the level's file has its strip (`Sim::ai_presses_climb`), as every other member does
+    if route.up && route.heading.is_some_and(|heading| angle_between(mind.gunner.facing().0, heading).abs() < LADDER_FACE) && sim.ai_presses_climb(slot) {
         input.use_key = true;
     }
     match d.door {
@@ -174,8 +186,7 @@ pub(super) fn act(sq: &mut Squad, sim: &Sim, k: usize, d: &Decision) -> Input {
     input.fire = d.fire;
     input.reload = d.reload;
     input.gun = d.gun;
-    input.peek_left = d.peek < 0;
-    input.peek_right = d.peek > 0;
+    lean_keys(&mut input, d.peek, sim);
     // The fire mode it wants: one press a tick until the gun is in it. Under `Sim::fire_select` the mode is the pick for the
     // shot it fires, else the brain's own (auto, else burst, else single), and the key is pressed every second tick, as
     // the key's latch lets go of it between two presses
@@ -297,6 +308,11 @@ pub(super) fn act(sq: &mut Squad, sim: &Sim, k: usize, d: &Decision) -> Input {
         if !super::muzzle::round_endangers(sim, slot, &shot) {
             input = shot;
         }
+    }
+    // par+: rainbow_ai
+    // No shot before a player is ready (`holdstart`)
+    if sq.holds_fire && sq.switches.holdstart && !scripted {
+        input.fire = false;
     }
     // For the log: the rounds gone since the last tick, under what the trigger was last pulled for, and what it is pulled for
     // now (a burst goes on after the trigger is let go)
@@ -459,5 +475,47 @@ mod tests {
         }
         let said: Vec<String> = squad.events.iter().filter_map(|e| match e { AiEvent::Team { what, detail, .. } if *what == "entry" || *what == "barred" => Some(format!("{what} {detail}")), _ => None }).collect();
         assert!(said.iter().any(|d| d.contains("503_doorexttallswhingeknob02")), "no entry by that door: {said:?}");
+    }
+}
+
+#[cfg(test)]
+mod lean_tests {
+    use super::*;
+
+    // Steering sideways through a lean and after it: once the lean is over he comes out of it and walks. With the
+    // sidestep pressed as well he would be held in it
+    #[test]
+    fn a_man_who_steers_sideways_as_he_leans_comes_out_of_the_lean() {
+        let left_leaning = |guarded: bool| {
+            let mut sim = crate::sim::tests::demo();
+            sim.peek_rules = true;
+            // A man who may walk as he leans keeps his sidestep
+            let mut walking = crate::sim::tests::demo();
+            (walking.peek_rules, walking.lean_move) = (true, true);
+            for tick in 0..120 {
+                let peek = if tick < 60 { -1 } else { 0 };
+                let mut input = Input { left: tick > 0, ..Input::default() };
+                lean_keys(&mut input, peek, if guarded { &sim } else { &walking });
+                sim.tick(&[input], crate::sim::TICK);
+                if tick == 59 {
+                    assert!(sim.players[0].peek.is_some(), "he leans");
+                }
+            }
+            sim.players[0].peek.is_some()
+        };
+        assert!(left_leaning(false), "both keys hold him");
+        assert!(!left_leaning(true), "he is out of it again");
+    }
+
+    // Without the peek rules a sidestep is no peek key, and a man who leans presses it as he did
+    #[test]
+    fn without_the_peek_rules_a_leaning_man_keeps_his_sidestep() {
+        let mut sim = crate::sim::tests::demo();
+        let mut input = Input { left: true, ..Input::default() };
+        lean_keys(&mut input, -1, &sim);
+        assert!(input.left && input.peek_left);
+        sim.peek_rules = true;
+        lean_keys(&mut input, -1, &sim);
+        assert!(!input.left && input.peek_left);
     }
 }

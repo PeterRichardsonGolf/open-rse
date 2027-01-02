@@ -188,7 +188,7 @@ mod tests {
             let x = i as f32 * 1000.0;
             let bounds = [x, -10.0, 0.0, x + 1000.0, 300.0, 1000.0];
             let walls: Vec<Wall> = walls.iter().map(|&(at, a, b)| Wall { flags: 0, bottom: 0.0, top: 200.0, from: [at, a], to: [at, b], normal: [1.0, 0.0] }).collect();
-            let grid = Grid { min: [x, 0.0], max: [x + 1000.0, 1000.0], cells: [1, 1], cover: vec![vec![]], walls: vec![(0..walls.len() as u16).collect()] };
+            let grid = Grid { min: [x, 0.0], max: [x + 1000.0, 1000.0], cells: [1, 1], cover: vec![vec![]], walls: vec![(0..walls.len() as u16).collect()], floors: vec![] };
             let links = (0..count - 1).filter(|&l| l == i || l + 1 == i).collect();
             let area = Area { name: "a".into(), bounds, levels: vec![1.0], nodes, links, floor_tris: vec![0, 1], grid, chains, ..Area::default() };
             Room { name: i.to_string(), floor_tris: crate::sht::tests::square(x, 0.0, x + 1000.0, 1000.0, 0.0).to_vec(), walls, areas: vec![area], bounds, ..Room::default() }

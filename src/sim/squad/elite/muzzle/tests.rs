@@ -247,7 +247,7 @@ fn a_posed_body_stays_within_body_reach() {
                         let peek = peek.map(|right| crate::sim::peek::Peek { right, crouched, frame, returning: false });
                         let doing = crate::body::Doing {
                             movement, frame, crouched, limp: false, reloading: None, firing, flinch: None, peek, hip_turn: 0.0, changing: None, shuffle: None,
-                            clock: frame / 30.0, launcher: false,
+                            clock: frame / 30.0, launcher: false, throw: None,
                         };
                         let Some(pose) = crate::body::pose(&chars.player, &rig.skeleton, &doing) else { continue };
                         let verts = rig.skin.apply(&rig.skeleton.pose([0.0, pose.root[1], 0.0], &pose.rotations));
@@ -644,4 +644,118 @@ fn the_cone_of_a_loaded_man_setting_off_is_that_of_his_own_sprint() {
     let run = Input { forward: true, run: true, ..Input::default() };
     let at = spread_next(&sim, slot, &run);
     assert!(at <= still.max(0.01) * 1.5, "{at} from {still}");
+}
+
+// Rounds that go through people (`Sim::through_people`): a hostage behind a terrorist can die of one
+
+/// 9mm ball spends 0.1 a unit of a person's thickness, the hollow point 10
+const THROUGH_CHART: &str = "BeginList
+    9mmP(FMJ) 0 0  0.1  1000 0  100 100  0 0 0  0 0  BeginList EndList
+    9mmP(JHP) 0 0  10   1000 0  100 100  0 0 0  0 0  BeginList EndList
+    EndList
+    BeginChart 0 2000 BeginList EndList EndChart
+    BeginChart 1 2000 0 BeginList
+        head BeginList wounded 1 100 EndList
+        chest BeginList wounded 1 100 EndList
+        abdomen BeginList wounded 1 100 EndList
+        legs BeginList wounded 1 100 EndList
+        arms BeginList wounded 1 100 EndList
+    EndList EndChart";
+
+/// The member 300 short of a terrorist in view, a hostage 100 behind him, the gun firing `round`; `wall` stands
+/// between the two
+fn behind(rule: bool, round: &str, wall: bool, ai: RainbowAi) -> (Sim, Squad, usize) {
+    let (mut sim, mut squad, slot) = scene_with([0.0, 0.0, -300.0], Switches::default());
+    squad.set_ai(ai, 3);
+    let text = gun_text().replace("9mmP(FMJ)", round);
+    sim.arm(slot, &[(Rc::new(crate::weapon::parse(&text).unwrap()), 3)]);
+    sim.gunfire = Some(crate::gfcm::parse(THROUGH_CHART).unwrap());
+    sim.through_people = rule;
+    let mut hostage = terrorist_at([0.0, 0.0, 100.0]);
+    hostage.mind = None;
+    sim.npcs = vec![silent_at([0.0, 0.0, 0.0]), hostage];
+    if wall {
+        sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 2000.0, &[([-150.0, 0.0, 45.0], [150.0, 300.0, 55.0])]);
+    }
+    (sim, squad, slot)
+}
+
+/// What the member's look along the line to the terrorist's chest finds: a friend, a hostage
+fn line_at_him(rule: bool, round: &str, wall: bool) -> (bool, bool) {
+    let (sim, _, slot) = behind(rule, round, wall, RainbowAi::Elite);
+    let chest = [0.0, 0.65 * sim.world.params().body_height(false), 0.0];
+    line_blockers(&sim, slot, sim.eye(slot), chest)
+}
+
+#[test]
+fn a_member_holds_his_fire_for_a_hostage_his_round_would_go_through_to() {
+    assert_eq!(line_at_him(true, "9mmP(FMJ)", false), (false, true), "ball goes through: she is in his line");
+    assert_eq!(line_at_him(true, "9mmP(JHP)", false), (false, false), "a hollow point stops in him");
+    assert_eq!(line_at_him(false, "9mmP(FMJ)", false), (false, false), "without the rule the look ends short of him");
+    assert_eq!(line_at_him(false, "9mmP(JHP)", false), (false, false));
+    assert_eq!(line_at_him(true, "9mmP(FMJ)", true), (false, false), "a wall between that stops the round");
+}
+
+/// The teammate's shots in 4 s at the terrorist with the hostage behind, both kept whole
+fn shots_in_4s(rule: bool, ai: RainbowAi) -> usize {
+    let (mut sim, mut squad, slot) = behind(rule, "9mmP(FMJ)", false, ai);
+    play(&mut sim, &mut squad, slot, 4.0, |sim, _| {
+        for n in &mut sim.npcs {
+            n.health = crate::combat::Health::new();
+        }
+    })
+    .len()
+}
+
+#[test]
+fn a_stock_teammate_fires_with_a_hostage_behind_his_target() {
+    for rule in [false, true] {
+        assert!(shots_in_4s(rule, RainbowAi::Original) > 0, "rule {rule}");
+    }
+}
+
+#[test]
+fn a_members_round_goes_through_a_terrorist_and_leaves_the_friend_behind_unhurt() {
+    for spares in [true, false] {
+        let (mut sim, _squad, slot) = scene([0.0, 0.0, -300.0]);
+        sim.gunfire = Some(crate::gfcm::parse(THROUGH_CHART).unwrap());
+        sim.characters = Some(crate::sim::characters::limb_tests::solid_puppet());
+        sim.npcs = vec![silent_at([0.0, 0.0, 0.0])];
+        (sim.through_people, sim.coop, sim.friendly_fire) = (true, true, true);
+        sim.players[slot].spares_friends = spares;
+        // The friend is the player's man, 150 past the terrorist
+        sim.players[HUMAN].player = Player::new([0.0, 0.0, 150.0]);
+        let mut ev = Vec::new();
+        sim.bullet([0.0, 130.0, -300.0], [0.0, 0.0, 1.0], crate::sim::Shooter::Player(slot), &mut ev);
+        assert!(ev.iter().any(|e| matches!(e, Event::BodyHit { npc: 0, .. })), "spares {spares}: {ev:?}");
+        let friend = ev.iter().any(|e| matches!(e, Event::OperativeHit { player: HUMAN, .. } | Event::ManHit { player: HUMAN, .. }));
+        assert_eq!(friend, !spares, "spares {spares}: {ev:?}");
+    }
+}
+
+// Where no round meets a man and no hostage stands behind a target, every member does the same bit for bit with
+// the rule and without
+#[test]
+fn a_member_with_nothing_behind_his_target_does_the_same_with_the_rule() {
+    let run = |rule: bool| {
+        let feet = [0.0, 0.0, -300.0];
+        let (mut sim, mut squad, slot) = scene(feet);
+        sim.gunfire = Some(crate::gfcm::parse(THROUGH_CHART).unwrap());
+        sim.through_people = rule;
+        let origin = [100.0, 150.0, 420.0];
+        assert_eq!(squad.command(&mut sim, HUMAN, Command::Hold), "Team holds");
+        play(&mut sim, &mut squad, slot, 0.2, |_, _| {});
+        let (mut next, mut seen) = (sim.time, Vec::new());
+        let shots = play(&mut sim, &mut squad, slot, 4.0, |sim, squad| {
+            seen.push(sim.checksum());
+            if sim.time >= next {
+                volley(sim, squad, slot, origin);
+                next += 1.0;
+            }
+        });
+        (shots, seen)
+    };
+    let (with, without) = (run(true), run(false));
+    assert!(!with.0.is_empty(), "he fired");
+    assert_eq!(with, without);
 }

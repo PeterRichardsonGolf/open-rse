@@ -29,12 +29,18 @@ pub struct Scene {
     pub blast_lights: Vec<blastlight::BlastLight>,
     // The original's light patches of blasts (FX_spotlight), drawn whatever the settings
     pub spotlights: Vec<blastlight::BlastLight>,
+    // The doorways a flashbang in a small room has lit
+    pub door_lights: Vec<rogue_reborn::doorlight::DoorLight>,
+    // The glows at the level's lamps, read at the first frame
+    pub halos: Option<Vec<rogue_reborn::halo::Halo>>,
     // The pieces of broken panes, falling
     pub fractures: Vec<glass::Fracture>,
     // The panes a strike has cracked and not broken
     pub cracks: glass::Cracks,
     /// A hit on a man that waits for its shot (see `events::drawn_event`)
     pub wounding: Option<crate::events::Wounding>,
+    /// A round went through a man before its shot's end came
+    pub round_passed: bool,
     /// The strikes on panes drawn so far: each throws up its own way
     pub pane_strikes: u32,
     pub player_flashes: Flashes,
@@ -177,7 +183,7 @@ mod tests {
         let mut scene = Scene::default();
         let lay = |scene: &mut Scene, down: Option<Npc>, now: f32| {
             let falls = scene.player_falls(1, |_| down.clone(), |_| Some(4));
-            scene.player_pools.update(&falls, now, true, 1.0, &|_| Some(30.0), &|_, _, _| None);
+            scene.player_pools.update(&falls, now, true, 1.0, &|_| Some(30.0), &|_, _, _| None, &|at, _| vec![vec![at]]);
         };
         // Down, and the fall over: the pool is laid
         let first = fell(0.0, 1.0);
@@ -208,14 +214,15 @@ mod tests {
         let mut scene = Scene::default();
         let up = [0.0, 1.0, 0.0];
         scene.decals.push(impact::Decal::wound([0.0; 3], up));
-        let pool = Pool { pos: [0.0; 3], radius: 10.0, born: 1.0, npc: 0 };
-        scene.pools.pools.push(pool);
+        let pool = Pool { pos: [0.0; 3], radius: 10.0, born: 1.0, npc: 0, pieces: Vec::new() };
+        scene.pools.pools.push(pool.clone());
         scene.player_pools.pools.push(pool);
         scene.wounds.add(0, Vec::new());
         scene.wounds.track([(true, 0.0)].into_iter());
         scene.effects.impact(impact::Surface::Concrete, [0.0; 3], up, [0.0, -1.0, 0.0], 3);
         scene.blast_lights.push(blastlight::BlastLight::spotlight([0.0; 3], &[], 1.0, 1.0));
         scene.spotlights.push(blastlight::BlastLight::spotlight([0.0; 3], &[], 1.0, 1.0));
+        scene.door_lights.extend(rogue_reborn::doorlight::lay([50.0, 100.0, 200.0], 1, [(&[[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 200.0, 0.0], [0.0, 200.0, 0.0]][..], 1, 2)].into_iter()));
         scene.fractures.push(glass::Fracture::new(0, 1.0, &[], glass::Strike::Bullet, [0.0; 3], 0, false, 0));
         scene.cracks.strike_with(0, || glass::Cut::new(&[], [0.0; 3], glass::Strike::Blast, 2, 0));
         scene.player_flashes.shows(0, 1.0, 1.0);
@@ -240,6 +247,7 @@ mod tests {
         empty("particles", scene.effects.particles.is_empty() && scene.effects.puffs.is_empty());
         empty("blast lights", scene.blast_lights.is_empty());
         empty("spotlights", scene.spotlights.is_empty());
+        empty("door lights", scene.door_lights.is_empty());
         empty("glass", scene.fractures.is_empty());
         empty("cracked panes", scene.cracks.is_empty());
         empty("player flashes", scene.player_flashes.is_empty());

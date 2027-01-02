@@ -161,6 +161,7 @@ impl Sim {
         p.grenades_skill = actor.grenades / 100.0;
         p.demolitions = actor.demolitions;
         p.stamina = actor.stamina.round() as i32;
+        p.own_skill = Some([actor.assault, actor.sniper]);
         p.operative = Some(super::original_ai::Operative { stealth: st.stealth, self_control: st.self_control, team: seat.team, alert: None, leadership: st.leadership });
     }
 

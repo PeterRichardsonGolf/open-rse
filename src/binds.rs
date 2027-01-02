@@ -57,6 +57,8 @@ inputs! {
     PadLUp => "PAD_LUP", PadLDown => "PAD_LDOWN", PadLLeft => "PAD_LLEFT", PadLRight => "PAD_LRIGHT",
     // Held by the pad as toggles: a stick click while aiming leans that way until the next one
     PadLeanL => "PAD_LEANL", PadLeanR => "PAD_LEANR",
+    // Both shoulder buttons pressed together: the mapper presses it in place of the two (see pad.rs)
+    PadLbRb => "PAD_LBRB",
     // X held for half a second: the mapper presses it in place of PAD_X, which then waits to
     // see a tap (see pad.rs)
     PadXHold => "PAD_XHOLD",
@@ -124,11 +126,16 @@ pub enum Action {
     Attack,
     Walk,
     Speed,
+    TurnLeft,
+    TurnRight,
+    LookUp,
+    LookDown,
+    CenterView,
 }
 
 impl Action {
     pub const COUNT: usize = Action::ALL.len();
-    pub const ALL: [Action; 9] = [Action::Forward, Action::Back, Action::MoveLeft, Action::MoveRight, Action::PeekLeft, Action::PeekRight, Action::Attack, Action::Walk, Action::Speed];
+    pub const ALL: [Action; 14] = [Action::Forward, Action::Back, Action::MoveLeft, Action::MoveRight, Action::PeekLeft, Action::PeekRight, Action::Attack, Action::Walk, Action::Speed, Action::TurnLeft, Action::TurnRight, Action::LookUp, Action::LookDown, Action::CenterView];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -141,6 +148,11 @@ impl Action {
             Action::Attack => "+attack",
             Action::Walk => "+walk",
             Action::Speed => "+speed",
+            Action::TurnLeft => "+turnleft",
+            Action::TurnRight => "+turnright",
+            Action::LookUp => "+lookup",
+            Action::LookDown => "+lookdown",
+            Action::CenterView => "+centerview",
         }
     }
 
@@ -148,6 +160,14 @@ impl Action {
         Action::ALL.iter().copied().find(|a| a.name().eq_ignore_ascii_case(name))
     }
 }
+
+/// The planning map's keys: what each is for, by the word a `planbind` line uses, and its key in the
+/// original's key map
+pub const PLAN_KEYS: [(&str, Input); 14] = [
+    ("turnleft", Input::Q), ("turnright", Input::E), ("forward", Input::W), ("back", Input::S), ("left", Input::A), ("right", Input::D),
+    ("zoomin", Input::RightBracket), ("zoomout", Input::LeftBracket), ("up", Input::UpArrow), ("down", Input::DownArrow),
+    ("tiltup", Input::Equals), ("tiltdown", Input::Minus), ("view3d", Input::V), ("delete", Input::Delete),
+];
 
 /// The default bindings, as console lines
 pub const DEFAULT_BINDS: &[&str] = &[
@@ -168,12 +188,15 @@ pub const DEFAULT_BINDS: &[&str] = &[
     "bind BACKSPACE use",
     "bind R reload",
     "bind B firemode",
-    "bind 1 gun",
-    "bind 2 gun",
-    "bind 3 grenade",
-    // The inventory's second item (a gadget: sensor, kit, charge, binoculars), and night vision (the
-    // original's Toggle Night Vision); a tap of the aim button is the original's Toggle Sniper Mode
-    "bind 4 item",
+    // The original's five keys for weapons and items: primary, secondary, the two items, and (on N, below) the next.
+    // The commands `gun`, `grenade` and `item` have the pad's buttons
+    "bind 1 primary",
+    "bind 2 secondary",
+    "bind 3 item1",
+    "bind 4 item2",
+    // The original's Center View: the view level while held
+    "bind KP5 +centerview",
+    // Night vision (the original's Toggle Night Vision); a tap of the aim button is the original's Toggle Sniper Mode
     "bind 5 nightvision",
     // The strip's pages: G the teams' maps, U the orders page. Setting off the charges has no key in
     // the original's map, so it stays a command of ours, on O
@@ -242,8 +265,8 @@ pub const DEFAULT_BINDS: &[&str] = &[
     // Not in the original: every team searches, sharing the level between them, on the NumPad's plus,
     // which no binding uses (`team searchstop all` stops them; `team search red` sends one team)
     "bind KPPLUS \"team search all\"",
-    // Skip to the next waypoint (the original's Skip Destination, on N, which our map leaves free)
-    "bind N \"team skip\"",
+    // The original's Select Next Weapon/Item. Skipping a waypoint (`team skip`) has the pad's d-pad right
+    "bind N nextitem",
     // Not in the original: send the team to where the player looks
     "bind X \"squad go\"",
     // Not in the original, whose map has the team keys (Page Up, Page Down) for stage 2: take over the next
@@ -251,6 +274,8 @@ pub const DEFAULT_BINDS: &[&str] = &[
     "bind TAB \"squad next\"",
     // Development, on keys the game's own map leaves free
     "bind F2 dump",
+    // The same mark from the pad: the `...` button (an Xbox pad's share button, a DualSense's mute)
+    "bind PAD_MISC dump",
     "bind F5 freefly",
     "bind F6 restart",
     "bind F7 clip",
@@ -298,6 +323,8 @@ pub const DEFAULT_BINDS: &[&str] = &[
     // Search, until the command list has a row for it: the upper left grip (it is stopped by a fall
     // in, LB's double tap, or a hold, the d-pad's down)
     "bind PAD_LGRIP1 \"team search\"",
+    // Every team searches, on every pad: LB and RB together, as on a couch
+    "bind PAD_LBRB \"team search all\"",
     "bind PAD_RGRIP2 \"squad next\"",
     // The mouse's forward side button has the same gestures as LB
     "bind MOUSE5TAP \"squad smart\"",
@@ -345,7 +372,7 @@ const TACTICAL: &[&str] = &[
     "bind END \"squad next\"",
     // The layout steps the posture down on X; this game has crouch and stand
     "bind X togglecrouch",
-    // N skips the waypoint (also on N in the built-in bindings)
+    // N skips the waypoint (the built-in bindings have the next weapon or item here)
     "bind N \"team skip\"",
     // Keys the layout gives to what this game has not (the game stats, the map, voice chat and
     // messages, all teams hold) go quiet, and what was on them moves to keys the layout leaves empty.
@@ -497,6 +524,23 @@ mod tests {
         assert!(h.down(Action::Forward));
         h.release(Input::UpArrow);
         assert!(!h.down(Action::Forward));
+    }
+
+    // The original's turn and look keys, which come with no key
+    #[test]
+    fn the_turn_and_look_keys_are_actions_with_no_key_bound() {
+        for name in ["+turnleft", "+turnright", "+lookup", "+lookdown"] {
+            assert!(Action::from_name(name).is_some(), "{name}");
+            let bound = |line: &&str| line.split_whitespace().any(|w| w.trim_matches('"') == name);
+            assert!(!DEFAULT_BINDS.iter().any(bound) && !PRESETS.iter().flat_map(|p| p.lines).any(bound), "{name}");
+        }
+    }
+
+    // The original's Center View: held, and on its keypad 5
+    #[test]
+    fn center_view_is_held_on_the_keypads_5() {
+        assert!(Action::from_name("+centerview").is_some());
+        assert!(DEFAULT_BINDS.contains(&"bind KP5 +centerview"));
     }
 
     #[test]

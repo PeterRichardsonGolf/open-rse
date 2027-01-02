@@ -112,6 +112,74 @@ pub fn slowdown_tired(load: Option<u32>, wounds: u8, fatigued: bool) -> f32 {
     1.0 / factor.min(1.4)
 }
 
+/// Whether Run held gives a run, by the way a man goes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Runs {
+    pub ahead: bool,
+    pub back: bool,
+    pub side: bool,
+}
+
+/// What Run gives at a magnification of `zoom`, on water or not, crouched or not
+pub fn runs(run: bool, zoom: f32, water: bool, crouched: bool) -> Runs {
+    let near = run && zoom <= ZOOM_RUNS;
+    Runs { ahead: near && !water, back: run && zoom <= 1.0 && !water && !crouched, side: near }
+}
+
+/// The magnification over which Run gives no run ahead and no fast side step
+const ZOOM_RUNS: f32 = 3.0;
+
+/// How often a man's place is noted while he moves, in seconds
+const NOTE_EVERY: f32 = 0.25;
+/// How far up and how far along he has gone between two notes, at least, to be going up
+const NOTE_LEAST: f32 = 0.1;
+/// The most times as long the way up makes his motions
+const SLOPE_MOST: f32 = 2.0;
+
+/// What is kept of a man to tell whether he goes up
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Climb {
+    /// The place noted last, and the ticks of moving till the next
+    pub noted: Option<crate::sim::V3>,
+    pub due: u8,
+    /// How many times as long his motions take for the way up, as read at the last note; 0 as 1
+    pub slope: f32,
+    /// What that was for the move he last made, where it was more than 1
+    pub went: f32,
+    /// Where a character stood a tick ago, which tells that he moves
+    pub stood: Option<crate::sim::V3>,
+}
+
+impl Climb {
+    /// How many times as long his motions take for the way up
+    pub fn factor(&self) -> f32 {
+        self.slope.max(1.0)
+    }
+
+    /// How many times as long his last move's motions took
+    pub fn took(&self) -> f32 {
+        self.went.max(1.0)
+    }
+
+    /// He moved for a tick and stands at `feet`
+    pub fn walked(&mut self, feet: crate::sim::V3) {
+        if self.due > 1 {
+            self.due -= 1;
+            return;
+        }
+        if let Some(last) = self.noted {
+            let (rise, level) = (feet[1] - last[1], (feet[0] - last[0]).hypot(feet[2] - last[2]));
+            self.slope = if rise > NOTE_LEAST && level > NOTE_LEAST { (1.0 + rise / level).min(SLOPE_MOST) } else { 1.0 };
+        }
+        (self.noted, self.due) = (Some(feet), (NOTE_EVERY / crate::sim::TICK).round() as u8);
+    }
+}
+
+/// `slowdown_tired` of a man whose motions take `slope` times as long for the way up, under the same top
+pub fn slowdown_sloped(load: Option<u32>, wounds: u8, fatigued: bool, slope: f32) -> f32 {
+    (slowdown_tired(load, wounds, fatigued) / slope.max(1.0)).max(1.0 / 1.4)
+}
+
 /// `loaded_pace` without a load
 pub fn pace(m: Movement, crouched: bool, wounds: u8, leg_wounds: u8) -> f32 {
     loaded_pace(m, crouched, None, wounds, leg_wounds, false)
@@ -177,6 +245,10 @@ pub fn hip_turn(forward: bool, back: bool, left: bool, right: bool) -> f32 {
 pub struct Reloading {
     pub progress: f32,
     pub empty: bool,
+    /// The motion plays at its own pace from end to end (`Sim::reload_rules`), not by our beats
+    pub own_pace: bool,
+    /// One shell into a shotgun, which both arms alone play
+    pub shell: bool,
 }
 
 /// The MP5 magazine changes, as the original picks them for a weapon whose reload class is
@@ -267,6 +339,9 @@ pub fn reload_frame(r: Reloading, crouched: bool, frames: f32) -> f32 {
         (false, true) => CROUCHED_RELOAD_BEATS,
         (true, true) => CROUCHED_EMPTY_RELOAD_BEATS,
     };
+    if r.own_pace {
+        return r.progress.clamp(0.0, 1.0) * (frames - 1.0).max(0.0);
+    }
     let t = r.progress.clamp(0.0, 1.0) * super::RELOAD_SECONDS;
     let frame = beats.windows(2).find(|w| t <= w[1].0).map_or(beats[beats.len() - 1].1, |w| {
         let ((t0, f0), (t1, f1)) = (w[0], w[1]);
@@ -347,7 +422,7 @@ mod tests {
 
     #[test]
     fn a_reload_runs_through_its_motion_on_the_beats() {
-        let at = |progress, empty| Reloading { progress, empty };
+        let at = |progress, empty| Reloading { progress, empty, own_pace: false, shell: false };
         assert_eq!(reload_frame(at(0.0, false), false, 100.0), 0.0);
         assert_eq!(reload_frame(at(1.0, false), false, 100.0), 99.0);
         // The slaps land as their sound does: the cocking handle, or the bolt release once empty
@@ -367,6 +442,14 @@ mod tests {
                 let frames: Vec<f32> = (0..=100).map(|i| reload_frame(at(i as f32 / 100.0, empty), crouched, 100.0)).collect();
                 assert!(frames.windows(2).all(|w| w[1] >= w[0]), "{frames:?}");
             }
+        }
+    }
+
+    #[test]
+    fn under_the_rule_a_reloads_motion_plays_at_its_own_pace() {
+        for progress in [0.0, 0.25, 0.5, 1.0] {
+            let got = reload_frame(Reloading { progress, empty: false, own_pace: true, shell: false }, false, 100.0);
+            assert!((got - progress * 99.0).abs() < 1e-3, "{progress}: {got}");
         }
     }
 

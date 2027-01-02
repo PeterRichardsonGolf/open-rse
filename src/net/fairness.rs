@@ -66,6 +66,9 @@ fn behind(t: &Tally) -> f32 {
 
 #[test]
 fn a_fight_on_the_lan_is_fair_and_smooth() {
+    if crate::test_data_missing() {
+        return;
+    }
     let f = fight(8, 0, Conditions::lan(), 45.0);
     assert!(f.lan.shots > 100, "{f:?}");
     assert!(f.lan.agreement() >= AGREE_LAN, "agreement {}", f.lan.agreement());

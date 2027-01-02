@@ -728,7 +728,12 @@ impl Shell {
         let d = super::debrief::Debrief {
             outcome,
             picture: None,
-            objectives: record.objectives.iter().map(|o| (o.text.clone(), Some(o.state == OBJECTIVE_MET))).collect(),
+            objectives: record.objectives.iter().map(|o| super::debrief::Objective {
+                failed: o.state == OBJECTIVE_FAILED,
+                reason: (!o.reason.is_empty()).then(|| o.reason.clone()),
+                additional: o.kind == OBJECTIVE_ADDITIONAL,
+                ..super::debrief::Objective::new(o.text.clone(), Some(o.state == OBJECTIVE_MET))
+            }).collect(),
             mission,
             location,
             date,
@@ -753,10 +758,12 @@ impl Shell {
         self.camp_back = Some((pack, k.record.folder.clone()));
         self.results_view = Some(record.won);
         self.results_row = Some(c.row);
+        self.results_difficulty = k.record.difficulty as usize;
         if self.open_debrief(d) {
             if let Some(d) = self.debrief.as_mut() {
                 d.shown = true;
             }
+            self.log_results();
         } else {
             self.results_view = None;
         }
@@ -940,8 +947,32 @@ impl Shell {
         }
         let user = self.camp_user_dir().ok_or("no user data folder to save in")?;
         // The last campaign mission won: the credits, nothing saved
-        let Some(next) = continue_save(&self.assets.dp.root, &user, pack, folder, mission, d)? else { return Ok("credits".to_string()) };
+        let Some(next) = continue_save(&self.assets.dp.root, &user, pack, folder, mission, d)? else { return Ok("credits:final".to_string()) };
         Ok(format!("{SCREEN}:plan:{pack}:{folder}:{next}"))
+    }
+
+    /// The men of the roster who came into the mission `from_shell` names fatigued, by name, as its save
+    /// holds them from the action's start. None for a practice, a custom mission or without a save
+    pub fn came_tired(&self, from_shell: &str) -> Vec<String> {
+        self.came_with(from_shell, |e| e.fatigued)
+    }
+
+    /// The same for those who came in with a wound
+    pub fn came_wounded(&self, from_shell: &str) -> Vec<String> {
+        self.came_with(from_shell, |e| e.wound > 0)
+    }
+
+    fn came_with(&self, from_shell: &str, which: impl Fn(&RosterEntry) -> bool) -> Vec<String> {
+        let parts: Vec<&str> = from_shell.split(':').collect();
+        let [SCREEN, "at", pack, folder, mission] = parts[..] else { return Vec::new() };
+        let Some(user) = self.camp_user_dir() else { return Vec::new() };
+        let dp = &crate::datapath::DataPath::made_for(&self.assets.dp.root, crate::gamedata::Play::Campaign(pack));
+        let roots = SaveRoots::for_pack(&dp.root, pack, &user);
+        let Some(campaign) = save::list_campaigns(&roots).into_iter().find(|k| k.record.folder.eq_ignore_ascii_case(folder)) else { return Vec::new() };
+        let Ok(file) = save::read_sav(&roots, &campaign, mission) else { return Vec::new() };
+        let (slots, _) = super::roster_page::slots(dp);
+        let ops = super::roster_page::load(dp);
+        slots.iter().zip(&file.roster).filter(|(_, e)| which(e)).filter_map(|(s, _)| super::roster_page::place_name(&ops, s)).collect()
     }
 
     /// The mission that follows `mission` in `pack`'s campaign list, the one a won mission's CONTINUE goes on
@@ -1190,12 +1221,19 @@ fn save_continued(root: &Path, user: &Path, pack: &str, folder: &str, mission: &
 }
 
 
-/// Each member of the results against the roster: his name compared byte for byte with the roster's, the first
-/// equal entry taking him. His wounds are the mission's, one more when the entry already carried a wound; ten
+/// Whether a roster place's actor file is the one of a man in the results, with or without its ending
+fn same_file(place: &str, actor: &str) -> bool {
+    Path::new(place).with_extension("").as_os_str().eq_ignore_ascii_case(Path::new(actor).with_extension(""))
+}
+
+/// Each member of the results against the roster: the first entry of his actor file and name, else the first of
+/// his name, however each is written, takes him. His wounds are the mission's, one more when the entry already carried a wound; ten
 /// make him dead and as many as his actor file's stamina allows make him incapacitated.
 fn member_outcomes(roster: &[RosterEntry], slots: &[super::roster_page::Slot], ops: &[super::roster_page::Operative], names: &[Option<String>], d: &super::debrief::Debrief) -> Vec<Outcome> {
     d.team.iter().enumerate().map(|(member, m)| {
-        let place = (0..roster.len()).find(|&k| names.get(k).is_some_and(|n| n.as_deref() == Some(m.name.as_str())));
+        let named = |&k: &usize| names.get(k).and_then(Option::as_deref).is_some_and(|n| crate::sim::squad::same_man(n, &m.name));
+        let filed = |&k: &usize| m.actor.as_deref().is_some_and(|a| slots.get(k).is_some_and(|s| !s.reserve && same_file(&s.file, a)));
+        let place = (0..roster.len()).find(|k| named(k) && filed(k)).or_else(|| (0..roster.len()).find(named));
         let carried = place.is_some_and(|k| roster[k].wound > 0);
         let wounds = m.wounds + u32::from(carried);
         let mut health = health_state(m.health);
@@ -1223,7 +1261,8 @@ fn end_of_mission(roster: &mut [RosterEntry], outcomes: &[Outcome], fatigued: &[
     }
 }
 
-/// The mission's results as a save keeps them: each member with his wounds, and the met objectives alone
+/// The mission's results as a save keeps them: each member with his wounds, and every objective, primary and
+/// additional, with its state and a failed one's reason
 fn results_record(d: &super::debrief::Debrief, outcomes: &[Outcome]) -> save::Results {
     let members = d.team.iter().zip(outcomes).map(|(m, o)| {
         save::ResultMember {
@@ -1245,16 +1284,26 @@ fn results_record(d: &super::debrief::Debrief, outcomes: &[Outcome]) -> save::Re
             word_5c: u32::MAX,
         }
     }).collect();
-    let objectives = d.objectives.iter().filter(|(_, met)| *met == Some(true)).map(|(text, _)| save::ResultObjective { reason: String::new(), text: text.clone(), state: OBJECTIVE_MET, kind: OBJECTIVE_KIND }).collect();
+    let objectives = d.objectives.iter().map(|o| {
+        let (state, reason) = match (o.met, o.failed) {
+            (Some(true), _) => (OBJECTIVE_MET, String::new()),
+            (_, true) => (OBJECTIVE_FAILED, o.reason.clone().unwrap_or_default()),
+            _ => (OBJECTIVE_OPEN, String::new()),
+        };
+        save::ResultObjective { reason, text: o.text.clone(), state, kind: if o.additional { OBJECTIVE_ADDITIONAL } else { OBJECTIVE_PRIMARY } }
+    }).collect();
     save::Results { won: d.outcome == super::debrief::Outcome::Success, aborted: d.outcome == super::debrief::Outcome::Aborted, elapsed: elapsed_seconds(&d.elapsed), word_8: 0, members, objectives }
 }
 
 /// The results' member fields the files show the same in every shipped save: the designation, the byte that is
-/// 250 when no network game gives a value, and a met objective's state and kind
+/// 250 when no network game gives a value; and an objective's states and kinds
 const DESIGNATION: &str = "[ No Designation ]";
 const NO_PLAYER_VALUE: u8 = 250;
 const OBJECTIVE_MET: u32 = 1;
-const OBJECTIVE_KIND: u32 = 1;
+const OBJECTIVE_OPEN: u32 = 0;
+const OBJECTIVE_FAILED: u32 = 2;
+const OBJECTIVE_PRIMARY: u32 = 1;
+const OBJECTIVE_ADDITIONAL: u32 = 2;
 
 /// A plan's name `Last, First` as the actor file writes it, `First Last`
 fn actor_name(plan: &str) -> String {
@@ -1294,5 +1343,15 @@ pub fn apply_saved(ops: &mut [super::roster_page::Operative], saved: &[RosterEnt
         o.went_before = first.went_last;
         // A reserve is always offered; another man is while he is available
         o.hidden = !o.reserve && !first.available;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_roster_place_has_the_actor_file_of_the_results() {
+        for (place, actor, same) in [("arnavisf.act", "arnavisf.act", true), ("ARNAVISF.ACT", "arnavisf", true), ("arnavisf", "Arnavisf.act", true), ("chavez.act", "chavez2.act", false)] {
+            assert_eq!(super::same_file(place, actor), same, "{place} {actor}");
+        }
     }
 }

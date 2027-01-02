@@ -45,6 +45,8 @@ pub struct View {
     pub ground: f32,
     /// Looking from a point, in the tilted view's place
     pub look: Option<LookCam>,
+    /// The level's least and greatest (x, z), where the map stops following the pad's cursor; none: it follows on and on
+    pub level: Option<(P, P)>,
 }
 
 /// A camera at a man's eyes
@@ -116,7 +118,7 @@ impl Lens {
 
 impl View {
     pub fn new(rect: R, u: f32, centre: P, yaw: f32) -> View {
-        View { rect, u, centre, yaw, ppu: ZOOM_FIRST * u, pitch: 0.0, ground: 0.0, look: None }
+        View { rect, u, centre, yaw, ppu: ZOOM_FIRST * u, pitch: 0.0, ground: 0.0, look: None, level: None }
     }
     fn middle(&self) -> P {
         [self.rect.x + self.rect.w / 2.0, self.rect.y + self.rect.h / 2.0]
@@ -301,28 +303,44 @@ impl View {
         self.drag([at[0].clamp(keep.x, keep.right()) - at[0], at[1].clamp(keep.y, keep.bottom()) - at[1]]);
     }
     /// The pad's cursor after a frame of the stick (x right, y down, dead zone and curve applied
-    /// here); the map follows in the outer part
+    /// here); the map follows in the outer part until the level's edge is there, then the cursor goes on. Off
+    /// the map's box only the cursor moves
     pub fn cursor_step(&mut self, cursor: P, stick: P, dt: f32) -> P {
 
         // The engine's own stick settings: the walk's dead zone and the cursor's response curve
         let pad = crate::pad::MapperCfg::default();
         let (x, y) = shape_stick(stick[0], stick[1], pad.move_dead_zone, pad.look_exponent);
         let speed = self.rect.w / CROSS;
+        if !self.rect.contains_point(cursor) {
+            return [cursor[0] + x * speed * dt, cursor[1] + y * speed * dt];
+        }
         let band = [self.rect.w * FOLLOW_BAND, self.rect.h * FOLLOW_BAND];
         let lo = [self.rect.x + band[0], self.rect.y + band[1]];
         let hi = [self.rect.right() - band[0], self.rect.bottom() - band[1]];
+        let edge = self.level_on_screen();
         let mut out = cursor;
         let mut over = [0.0; 2];
         for (k, push) in [x, y].into_iter().enumerate() {
             let to = cursor[k] + push * speed * dt;
-            // Outward past the band's edge the cursor stops and the map goes under it
-            out[k] = if push > 0.0 { to.min(hi[k].max(cursor[k])) } else if push < 0.0 { to.max(lo[k].min(cursor[k])) } else { to };
-            over[k] = to - out[k];
+            // Outward past the band's edge the cursor stops and the map goes under it, as far as there is more level
+            let past = if push > 0.0 { to - to.min(hi[k].max(cursor[k])) } else if push < 0.0 { to - to.max(lo[k].min(cursor[k])) } else { 0.0 };
+            over[k] = match edge {
+                Some((_, far)) if push > 0.0 => past.min((far[k] - hi[k]).max(0.0)),
+                Some((near, _)) if push < 0.0 => past.max((near[k] - lo[k]).min(0.0)),
+                _ => past,
+            };
+            out[k] = to - over[k];
         }
         if over != [0.0; 2] {
             self.drag([-over[0], -over[1]]);
         }
         out
+    }
+
+    /// The box round the level as the flat map has it on the screen
+    fn level_on_screen(&self) -> Option<(P, P)> {
+        let (a, b) = self.level?;
+        Some(bounds([a, [a[0], b[1]], b, [b[0], a[1]]].into_iter().map(|p| self.to_screen(p))))
     }
 }
 
@@ -331,7 +349,7 @@ fn dot(a: P, b: P) -> f32 {
 }
 
 /// The box round some points
-fn bounds(points: impl Iterator<Item = P>) -> (P, P) {
+pub(super) fn bounds(points: impl Iterator<Item = P>) -> (P, P) {
     points.fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]))
 }
 
@@ -592,6 +610,29 @@ mod tests {
         near(v.to_screen(before), [420.0, 350.0]);
         // Back toward the middle it moves freely
         assert!(v.cursor_step(at, [-1.0, 0.0], 0.1)[0] < at[0]);
+    }
+
+    #[test]
+    fn the_map_stops_at_the_levels_edge_and_the_cursor_goes_on_over_it() {
+        let mut v = view();
+        // The level's edge at 820 on the screen, the cursor where the map begins to follow (780)
+        let (a, b) = (v.to_map([150.0, 100.0]), v.to_map([820.0, 600.0]));
+        v.level = Some(([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]));
+        let before = v.centre;
+        let c = v.cursor_step([780.0, 350.0], [1.0, 0.0], 0.16);
+        // 80 of stick: the map goes 40, which brings the edge to 780, and the cursor the rest
+        near(v.to_screen(before), [460.0, 350.0]);
+        near(c, [820.0, 350.0]);
+        let still = v.centre;
+        let c = v.cursor_step(c, [1.0, 0.0], 0.2);
+        near(c, [920.0, 350.0]);
+        assert_eq!(v.centre, still);
+        // Off the map it goes every way, the map still
+        let c = v.cursor_step(c, [0.0, 1.0], 0.1);
+        near(c, [920.0, 400.0]);
+        let c = v.cursor_step(c, [-1.0, 0.0], 0.2);
+        near(c, [820.0, 400.0]);
+        assert_eq!(v.centre, still);
     }
 
     #[test]

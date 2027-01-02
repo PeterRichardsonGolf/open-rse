@@ -175,6 +175,13 @@ impl Sim {
         if self.door_states[k].open < 1.0 || self.door_states[k].busy > 0.0 || !may_shut(&self.leaf_hands, self.time, k, by) {
             return;
         }
+        if !self.wait_for_hand(by, k, door_wait::Work::Shut(from)) {
+            self.shut_leaf_now(k, by, from);
+        }
+    }
+
+    /// `shut_leaf`, the man's hand past its work
+    pub(super) fn shut_leaf_now(&mut self, k: usize, by: DoorBy, from: SoundBy) {
         if self.double_doors {
             for j in self.linked_leaves(k) {
                 if self.door_states[j].opening {
@@ -210,6 +217,43 @@ impl Sim {
         turned
     }
 
+    /// A character on his way wants leaf `k` open (`Sim::operating_door`): his arm first, where the use would turn it
+    pub(super) fn npc_open(&mut self, i: usize, k: usize, ev: &mut Vec<Event>) {
+        // A busy man works no door: he asks again once he is free
+        if self.character_at_work(self.npcs[i].mind.as_ref()) {
+            return;
+        }
+        let s = self.door_states[k];
+        let turns = s.wants_opening() && (!self.double_doors || s.open == s.target() && s.busy <= 0.0 && self.door_refused(k).is_none());
+        if !(turns && self.wait_for_hand(DoorBy::Npc(i), k, door_wait::Work::Npc)) {
+            self.npc_open_now(i, k, ev);
+        }
+    }
+
+    /// The character's opening of leaf `k` and its linked leaves, with their sounds as the hearing has them: a
+    /// terrorist's, or a hostage's
+    pub(super) fn npc_open_now(&mut self, i: usize, k: usize, ev: &mut Vec<Event>) {
+        if !self.door_states[k].wants_opening() {
+            return;
+        }
+        let hostage = self.npcs[i].mind.is_none();
+        let side = if hostage { hearing::Side::Hostage } else { hearing::Side::Terrorist };
+        for (k, opening) in self.ai_open(k, Some(DoorBy::Npc(i))) {
+            let sound = door_sound_name(&self.doors, self.door_sounds, self.auto_doors, k, opening);
+            if let Some(sound) = sound {
+                let at = self.doors[k].center(self.door_states[k].open);
+                ev.push(Event::Sound { name: sound.clone(), at: Some(at), gain: 1.0, by: Some(SoundBy::Npc(i)) });
+                if self.original_hearing {
+                    let (min, max) = self.ranges.get(&sound.to_ascii_lowercase()).copied().unwrap_or(hearing::DOOR_RANGE);
+                    self.heard.push(hearing::Heard { at, min, max, kinds: hearing::Kind::Door.bit(), side, by: Some(i) });
+                }
+            }
+            let verb = if opening { "opens" } else { "shuts" };
+            let who = if hostage { format!("hostage {}", self.npcs[i].name) } else { format!("character {i}") };
+            ev.push(Event::Log(format!("t={:.2} {who} {verb} door {}", self.time, self.doors[k].name)));
+        }
+    }
+
     /// `wanted`
     pub(super) fn leaves_wanted(&self, of: &[usize], feet: V3, next: V3) -> Vec<usize> {
         wanted(self.double_doors, &self.door_states, &self.world, of.to_vec(), feet, next)
@@ -218,6 +262,20 @@ impl Sim {
     /// A team's own opening of leaf `k` for the man in `slot`, past his use key. Under `double_doors` it is a press,
     /// with its sounds
     pub(super) fn team_open(&mut self, k: usize, slot: usize) {
+        // A busy man works no door: he is asked again
+        if self.hands_at_work(slot) {
+            return;
+        }
+        // Only a use that would turn the leaf takes a motion
+        let s = self.door_states[k];
+        let turns = s.wants_opening() && (!self.double_doors || s.open == s.target() && s.busy <= 0.0 && !(self.auto_doors && self.doors[k].auto) && self.door_refused(k).is_none());
+        if !(turns && self.wait_for_hand(DoorBy::Slot(slot), k, door_wait::Work::Team)) {
+            self.team_open_now(k, slot);
+        }
+    }
+
+    /// `team_open`, the man's hand past its work
+    pub(super) fn team_open_now(&mut self, k: usize, slot: usize) {
         if !self.double_doors {
             self.door_states[k].head(true);
             return;
@@ -245,12 +303,21 @@ impl Sim {
         if far <= 0.0 {
             return false;
         }
+        // With the legs' table (`Sim::terrorist_legs`) he has the legs and the speed of a man who walks back
+        let legs = self.terrorist_legs && self.terrorist_pace && self.pace.is_some() && self.leg_pace.is_some() && n.has_terrorist_motions();
+        if let Some(mind) = self.npcs[i].mind.as_mut().filter(|_| legs) {
+            mind.stride = super::fight::Stride::Back;
+        }
+        let n = &self.npcs[i];
+        let hurry = hurry && !n.wading;
+        // A hostage has its own backward walk (`Sim::yield_legs`)
+        let own = n.mind.is_none().then(|| self.hostage_row(i, hurry, super::terrorist::Way::Back).zip(self.hostage_row_speed(i, hurry, super::terrorist::Way::Back))).flatten();
         let full = match &n.mind {
-            Some(mind) => mind.walk_speed(n, if self.terrorist_pace { self.pace } else { None }, self.motion_clock),
-            None => self.hostage_speed(i, hurry),
+            Some(mind) => mind.walk_speed(n, if self.terrorist_pace { self.pace } else { None }, self.leg_pace.filter(|_| self.terrorist_pace && self.terrorist_legs), self.motion_clock),
+            None => own.map_or_else(|| self.hostage_speed(i, hurry), |o| o.1),
         };
         // Backing off a leaf he keeps his team's pace too (`team_pace`)
-        let run = n.mind.as_ref().map_or(hurry, |mind| mind.gait == characters::Gait::Run);
+        let run = n.mind.as_ref().map_or(hurry, |mind| mind.gait == characters::Gait::Run && !n.wading);
         let step = self.npcs[i].pace.walk(full, run) * dt;
         let d = [x / far * step, z / far * step];
         let npc = &mut self.npcs[i];
@@ -271,7 +338,14 @@ impl Sim {
         npc.floor = floor;
         self.leaf_stepped.push(i);
         let npc = &mut self.npcs[i];
+        if let Some(mind) = npc.mind.as_ref().filter(|_| legs) {
+            let clip = mind.table_legs(mind.gait, npc.health.leg_wounds > 0);
+            npc.legs = self.leg_pace.and_then(|t| t.speed(clip)).map(|_| clip);
+        }
         if npc.mind.is_none() {
+            if self.yield_legs {
+                npc.legs = own.map(|o| o.0);
+            }
             npc.gait = if hurry { characters::Gait::Run } else { characters::Gait::Walk };
         }
         true

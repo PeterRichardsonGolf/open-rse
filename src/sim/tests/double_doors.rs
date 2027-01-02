@@ -282,6 +282,28 @@ fn a_man_goes_back_off_a_leaf_at_the_pace_he_has() {
     near(step_back(man(), false), crate::sim::terrorist::WALK_SPEED);
 }
 
+// With the legs' table he backs off it with the legs and at the speed of a man who walks back, limping if a leg is hurt
+#[test]
+fn a_terrorist_backs_off_a_leaf_with_the_legs_of_a_man_who_walks_back() {
+    use crate::sim::characters::{Gait, Npc};
+    use crate::sim::terrorist::{LEG_MOTIONS, LegPace, MOTION_FRAME_TIME};
+    let table = LegPace::from_travel(|name| LEG_MOTIONS.iter().position(|&m| m == name).map(|i| (50.0 + 10.0 * i as f32) * MOTION_FRAME_TIME)).unwrap();
+    for (leg_wounds, motion) in [(0, "rmu_bk1"), (1, "rmu_wbk2")] {
+        let mut sim = pair(true);
+        (sim.terrorist_pace, sim.terrorist_legs, sim.leg_pace) = (true, true, Some(table));
+        sim.pace = crate::sim::terrorist::WalkPace::from_travel(1.0, 2.0, 1.5);
+        let health = crate::combat::Health { leg_wounds, ..Default::default() };
+        sim.npcs.push(Npc { pos: [38.2, 0.0, 50.0], floor: 0.0, terrorist: true, class: crate::equipment::MotionClass::Terrorist, health, mind: Some(crate::sim::terrorist::tests::going(Gait::Walk)), ..Default::default() });
+        press(&mut sim, 0, 0);
+        wait(&mut sim, 0.2);
+        sim.npcs[0].pos = [38.2, 0.0, 50.0];
+        assert!(sim.back_off(0, 0, false, TICK));
+        let went = (sim.npcs[0].pos[0] - 38.2).hypot(sim.npcs[0].pos[2] - 50.0);
+        assert!((went - table.speed(motion).unwrap() * TICK).abs() < 0.1, "{motion}: {went}");
+        assert_eq!(sim.npcs[0].legs, Some(motion));
+    }
+}
+
 /// Leaf 1 standing open beside the shut leaf 0
 fn half_open() -> Sim {
     let mut sim = pair(true);

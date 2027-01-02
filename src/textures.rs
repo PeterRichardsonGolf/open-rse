@@ -44,8 +44,8 @@ pub fn ensure_texture(
         return None;
     }
     let material = &materials.materials[mat_index].filename;
-    let filename = animation_frame(material);
-    let filename = &filename;
+    let props = properties();
+    let filename = animation_frame(&props, material);
     if let Some(id) = cache.get(filename) {
         return *id;
     }
@@ -60,7 +60,7 @@ pub fn ensure_texture(
     };
     let tex_id = texels(filename).and_then(|(w, h, px)| upload_textured(filename, w, h, &px, texels));
     rogue_reborn::hitch::note(rogue_reborn::hitch::Phase::Loads, began.elapsed());
-    cache.insert(filename.clone(), tex_id);
+    cache.insert(filename.to_string(), tex_id);
     tex_id
 }
 
@@ -98,10 +98,29 @@ pub fn scroll_offset(rates: [f32; 2], seconds: f64) -> [f32; 2] {
     rates.map(|r| (f64::from(r) * seconds).rem_euclid(1.0) as f32)
 }
 
+/// How fast a material's texture scrolls, if it does. Asked for everything drawn, so each answer is kept until the game's
+/// files change
+fn scroll_rates_of(material: &str) -> Option<[f32; 2]> {
+    type Kept = (u64, HashMap<String, Option<[f32; 2]>>);
+    thread_local!(static KEPT: std::cell::RefCell<Kept> = Default::default());
+    KEPT.with_borrow_mut(|(at, kept)| {
+        let now = rogue_reborn::gamedata::changes();
+        if *at != now {
+            (*at, *kept) = (now, HashMap::new());
+        }
+        if let Some(rates) = kept.get(material) {
+            return *rates;
+        }
+        let rates = properties().of_material(material).and_then(|p| p.scroll_rates());
+        kept.insert(material.to_string(), rates);
+        rates
+    })
+}
+
 /// Moves the texture of the material drawn next, if it scrolls. Returns whether it did: when it
 /// did, `end_scroll` puts the texture back after the draw.
 pub fn begin_scroll(material: &str) -> bool {
-    let Some(rates) = properties().of_material(material).and_then(|p| p.scroll_rates()) else { return false };
+    let Some(rates) = scroll_rates_of(material) else { return false };
     let time = f64::from_bits(SCROLL_CLOCK.load(std::sync::atomic::Ordering::Relaxed));
     let [u, v] = scroll_offset(rates, time);
     unsafe {
@@ -126,9 +145,9 @@ pub fn end_scroll(moved: bool) {
 
 // The texture a material shows now: its own name, or the name of the frame its `animated`
 // entry has up at the clock's time
-fn animation_frame(material: &str) -> String {
+fn animation_frame<'a>(props: &'a cxp::TextureProperties, material: &'a str) -> &'a str {
     let time = f32::from_bits(ANIMATION_CLOCK.load(std::sync::atomic::Ordering::Relaxed));
-    frame_name(&properties(), material, time)
+    frame_name(props, material, time)
 }
 
 /// Whether a material's texture is blended by its alpha (`alphablend` in the texture properties)
@@ -152,7 +171,7 @@ mod tests {
     #[test]
     fn an_animated_material_shows_the_frame_of_the_time() {
         let props = cxp::TextureProperties::parse("Material fire_1.tga\n\tanimated\n\t0\n\t0.1\n\t2\n\tfire_2.tga\n\tfire_3.tga\nend\nMaterial wall.bmp end\n");
-        let at = |m: &str, t: f32| frame_name(&props, m, t);
+        let at = |m: &'static str, t: f32| frame_name(&props, m, t);
         assert_eq!([at("FIRE_1.tga", 0.0), at("FIRE_1.tga", 0.15), at("FIRE_1.tga", 0.25), at("FIRE_1.tga", 0.35)], ["FIRE_1.tga", "fire_2.tga", "fire_3.tga", "FIRE_1.tga"]);
         assert_eq!(at("wall.bmp", 9.0), "wall.bmp");
         assert_eq!(at("unlisted.bmp", 9.0), "unlisted.bmp");

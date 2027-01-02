@@ -80,7 +80,8 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
     glfw.window_hint(glfw::WindowHint::DepthBits(Some(24)));
     // A screenshot run draws into a window that never shows, so it doesn't cover the desktop
     let hidden = args.screenshot.is_some() || args.dump || args.loading_screenshot.is_some();
-    glfw.window_hint(glfw::WindowHint::Visible(!hidden));
+    // A split screen's window may be unseen until its starter says (see split::cover)
+    glfw.window_hint(glfw::WindowHint::Visible(!hidden && !crate::split::held()));
     let title = "Open-RSE";
     // RR_FULLSCREEN=1 (the launcher script's switch) works like --fullscreen
     let fullscreen = args.fullscreen || std::env::var_os("RR_FULLSCREEN").is_some();
@@ -150,9 +151,8 @@ pub fn open(args: &Args) -> (glfw::Glfw, glfw::PWindow, glfw::GlfwReceiver<(f64,
 /// Makes `view` (x, y, width, height in the window's units, y down) the picture the 3D passes
 /// draw into. A view smaller than the window is cleared to black all round it first, and the
 /// clear that follows stays inside it.
-pub fn set_view(window: &glfw::Window, view: [i32; 4]) {
-    let (w, h) = window.get_size();
-    let (fw, fh) = window.get_framebuffer_size();
+/// (`window` and `framebuffer`: its size in its units and in pixels.)
+pub fn set_view([w, h]: [i32; 2], [fw, fh]: [i32; 2], view: [i32; 4]) {
     let (sx, sy) = (fw as f32 / w.max(1) as f32, fh as f32 / h.max(1) as f32);
     let x = (view[0] as f32 * sx).round() as i32;
     let width = (view[2] as f32 * sx).round() as i32;
@@ -172,8 +172,7 @@ pub fn set_view(window: &glfw::Window, view: [i32; 4]) {
 }
 
 /// The whole window again, for the 2D passes
-pub fn set_window(window: &glfw::Window) {
-    let (fw, fh) = window.get_framebuffer_size();
+pub fn set_window([fw, fh]: [i32; 2]) {
     unsafe {
         glDisable(GL_SCISSOR_TEST);
         glViewport(0, 0, fw, fh);

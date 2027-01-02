@@ -73,13 +73,18 @@ its own copy of the settings, so nothing changed in it is kept.
   game waits until everyone has loaded.
 - **Dying:** once the fall is over, the use button brings the man back at his start place, as often as he
   likes.
+- **His men** (AI BACKUP on Partner or Fill out) search the level from the start. Regroup (LB twice) or any other order calls
+  them back; LB and RB pressed together, or the upper left grip, send them searching again. When he falls and goes on as the
+  next man, the others keep doing what they did.
 - **Pause:** Start opens the quick menu and stops the game for all; only the player who stopped it goes on
   with it. A controller that is lost stops it too, until it is back. Should that player's window close, the
   game goes on. In an ordinary network game nobody can stop the game.
-- **The end:** when the last terrorist is down, each window shows every player's results; A plays again
-  (the terrorists are placed anew), B goes back to the launcher. ABORT MISSION, MAIN MENU and EXIT in the
-  quick menu end the hunt for all.
-- **F2** on the keyboard marks the moment in every window; the pictures' names end in the player's number.
+- **The end:** when the last terrorist or the last man is down, each window says how it went, and the game closes by
+  itself. The launcher shows its RESULTS page with every man of the teams; CONTINUE goes back to the players. ABORT
+  MISSION, MAIN MENU and EXIT in the quick menu end the hunt for all, RETRY starts it anew.
+- **How many:** up to four teams of six, the players among them, and as many terrorists as MISSION lets the first player
+  pick.
+- **F2** on the keyboard, or the `...` button of any player's controller, marks the moment in every window; the pictures' names end in the player's number.
 
 For tests: `RR_SPLIT_SCREEN=WxH` sets the screen's size and `RR_SPLIT_ARGS` adds words to each window's
 command line (`{n}` is the player's number).

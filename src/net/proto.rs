@@ -5,6 +5,7 @@
 //! state of everything a client draws, with the events since the client last confirmed one.
 //! Datagrams may be lost, repeated or reordered, and every message is meant to survive that.
 
+use crate::sim::movement::Climb;
 use std::collections::VecDeque;
 
 use anyhow::{Result, bail, ensure};
@@ -22,17 +23,27 @@ use crate::sim::squad::Said;
 use crate::team_view::TeamView;
 use crate::actor::Sex;
 use crate::voice::Line;
-use crate::sim::peek::Peek;
+use crate::sim::peek::{self, Peek};
 use crate::mission::Difficulty;
 use crate::net::round::{Outcome, Pause, Phase, RoundState};
 use crate::sim::door_break::DoorThrow;
 use crate::vehicle::CarSnap;
-use crate::sim::{BlastKind, Cause, Ending, Event, Held, Input, MAX_PLAYERS, RoundStats, Side, Sim, Struck, Throw};
+use crate::sim::{BlastKind, Cause, Ending, Event, Held, Input, MAX_PLAYERS, MOST_MEN, RoundStats, Side, Sim, Struck, Throw};
 
 type V3 = [f32; 3];
 
 /// Bumped whenever the messages change, so that a client and server that disagree notice
-pub const PROTOCOL: u8 = 50;
+pub const PROTOCOL: u8 = 58;
+/// The protocol before a terrorist who has given up was told apart from one who kneels (`NpcSnap::gave_up`): read in a replay only
+const PROTOCOL_BEFORE_GIVING_UP: u8 = 57;
+/// The protocol before a snapshot sent a peek whole, its frame in full and what it keeps besides (`PlayerSnap::peek_state`):
+/// read in a replay only
+const PROTOCOL_BEFORE_PEEK: u8 = 56;
+/// The protocol before a character's gesture and reload were sent, and before a bullet's hit on the level, a character's
+/// facing and a snapshot's numbers were packed smaller: read in a replay only
+const PROTOCOL_BEFORE_GESTURES: u8 = 54;
+/// The protocol before a player said how long his reload lasts and how many spare magazines he has
+const PROTOCOL_BEFORE_RELOADS: u8 = 53;
 /// The protocol before a player said which party he came with and his place in it (par+: splitscreen)
 const PROTOCOL_BEFORE_PARTIES: u8 = 48;
 
@@ -431,6 +442,9 @@ pub struct PlayerSnap {
     pub ammo: u32,
     pub reserve: u32,
     pub reload_until: Option<f32>,
+    /// How long that reload lasts, and the count of spare magazines where the list of them says it
+    pub reload_for: f32,
+    pub spare_mags: Option<u32>,
     pub flash_until: f32,
     pub gun_trigger: bool,
     pub kills: u32,
@@ -450,6 +464,8 @@ pub struct PlayerSnap {
     pub message: Option<(String, f32)>,
     pub target_hp: Option<f32>,
     pub peek: Option<Peek>,
+    /// What his peek keeps besides its motion, on which the next tick of it goes
+    pub peek_state: peek::State,
     /// The spread of the receiver's gun, only for their own player
     pub aim: Option<Aim>,
     /// What that spread goes on from between ticks (`PlayerState::spread_marks`), only for their own player
@@ -474,6 +490,8 @@ pub struct PlayerSnap {
     pub ladder_draw: Option<f32>,
     /// What he has in his hands, in a game with seats
     pub hands: Option<Hands>,
+    /// What is kept of the way up (`movement::Climb`): all of it for their own player, else how long the last move took
+    pub climb: Climb,
 }
 
 /// A player's line in a round's results
@@ -545,8 +563,50 @@ pub struct NpcSnap {
     pub ladder: Option<OnLadder>,
     /// Its team is not yet woken (`Npc::inactive`): not drawn, not solid
     pub inactive: bool,
+    /// It has given up (`Npc::surrendered`), and kneels
+    pub gave_up: bool,
     /// Where the hit that killed it landed (see `combat::zone_of`); sent only for the dead
     pub zone: u8,
+    /// The gesture it plays and when it began, while it plays (`Npc::gesture`)
+    pub gesture: Option<(&'static str, f32)>,
+    /// How far its reload has got, in 255ths, and whether it is feeding shells, while that poses it (`Npc::reload`)
+    pub reload: Option<(u8, bool)>,
+}
+
+/// The furthest one number sent as a step may be past the one before it: anything more is a broken message
+const MOST_STEP: u32 = 1 << 16;
+
+/// `from` and the `step` read after it
+fn stepped(from: u32, step: u32) -> Result<u32> {
+    from.checked_add(step).filter(|_| step <= MOST_STEP).ok_or_else(|| anyhow::anyhow!("a step of {step} from {from}"))
+}
+
+/// A facing as it is sent, in 65536ths of a turn
+fn facing_code(yaw: f32) -> u16 {
+    (yaw.rem_euclid(360.0) / 360.0 * 65536.0).round() as u32 as u16
+}
+
+/// A facing as the other side has it
+fn sent_yaw(yaw: f32) -> f32 {
+    facing_code(yaw) as f32 * (360.0 / 65536.0)
+}
+
+/// A character as a snapshot has it
+fn npc_snap(sim: &Sim, n: &crate::sim::characters::Npc) -> NpcSnap {
+    let dead = n.health.is_dead();
+    // A gesture is sent only while it shows: once through, over a man standing still (`Characters::posed_over`)
+    let gesture = n.gesture.filter(|&(motion, start)| {
+        let frames = sim.characters.as_ref().and_then(|c| c.frames_of(motion)).unwrap_or(0.0);
+        let frame = (sim.time - start) * 30.0;
+        matches!(n.health.state, NpcState::Idle) && !n.walking && frame >= 0.0 && frame < frames
+    });
+    // A shell goes in whatever the man does; a magazine poses him only as he aims standing still
+    let reload = n.reload.filter(|_| !dead && (n.reload_shell || (n.aiming && !n.walking))).map(|t| ((t.clamp(0.0, 1.0) * 255.0).round() as u8, n.reload_shell));
+    NpcSnap {
+        pos: n.pos, yaw: sent_yaw(n.yaw), hp: n.health.hp, state: n.health.state, aiming: n.aiming, walking: n.walking, gait: n.gait, legs: n.legs, stance: n.stance.filter(|_| n.in_play()), inactive: n.inactive, gave_up: n.surrendered() && !dead,
+        climb: n.ladder.filter(|on| !dead && crate::ladder::climbing_pose(on.phase, sim.time)).map(|on| (on.index.min(u8::MAX as usize) as u8, on.going_up)),
+        zone: n.health.zone, ladder: n.ladder.filter(|_| !dead), gesture, reload,
+    }
 }
 
 /// A grenade, as clients draw it. Only the server moves grenades and sets them off.
@@ -654,6 +714,8 @@ impl Snapshot {
             ammo: if mine { p.ammo } else { 0 },
             reserve: if mine { p.reserve } else { 0 },
             reload_until: p.reload_until,
+            reload_for: p.reload_for,
+            spare_mags: if mine { p.spare_mags } else { None },
             flash_until: p.flash_until,
             gun_trigger: p.gun_trigger && (mine || p.ammo > 0),
             kills: p.kills,
@@ -665,11 +727,13 @@ impl Snapshot {
             hit: p.hit.map(|h| (h.motion, h.start)),
             equipped_grenade: p.equipped_grenade,
             grenades_left: if mine { p.grenades_left } else { 0 },
-            charge_from: if mine { p.charge_from } else { None },
+            // (others' wind-up is seen on their bodies, by the motions)
+            charge_from: if mine || (sim.throw_motion && p.equipped_grenade) { p.charge_from } else { None },
             throw: p.throw,
             message: (mine && p.message.1 > sim.time).then(|| p.message.clone()),
             target_hp: if mine { p.target_hp } else { None },
             peek: p.peek,
+            peek_state: p.peek_state,
             aim: mine.then_some(p.aim),
             spread: if mine { p.spread_marks() } else { 0 },
             ready: false,
@@ -682,6 +746,7 @@ impl Snapshot {
             ladder_let_go: p.ladder_let_go,
             ladder_draw: sim.ladder_drawing(i),
             hands: Hands::of(sim, i, mine),
+            climb: if mine { p.climb } else { Climb { went: p.climb.went, ..Climb::default() } },
         }).collect();
         Snapshot {
             tick,
@@ -691,13 +756,14 @@ impl Snapshot {
             me: Some(receiver as u8),
             culling: sim.culling,
             players,
-            npcs: sim.npcs.iter().map(|n| NpcSnap { pos: n.pos, yaw: n.yaw, hp: n.health.hp, state: n.health.state, aiming: n.aiming, walking: n.walking, gait: n.gait, legs: n.legs, stance: n.stance.filter(|_| n.in_play()), inactive: n.inactive, climb: n.ladder.filter(|on| !n.health.is_dead() && crate::ladder::climbing_pose(on.phase, sim.time)).map(|on| (on.index.min(u8::MAX as usize) as u8, on.going_up)), zone: n.health.zone, ladder: n.ladder.filter(|_| !n.health.is_dead()) }).collect(),
+            npcs: sim.npcs.iter().map(|n| npc_snap(sim, n)).collect(),
             thrown: thrown_of(sim),
             canisters: sim.canisters.iter().map(|c| CanisterSnap { seed: c.seed, pos: c.grenade.pos, born: c.born }).collect(),
             doors: sim.door_states.iter().map(|s| (s.open, s.opening, s.aim, s.gone)).collect(),
             debris: sim.door_throws.clone(),
             broken: sim.broken_at.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i as u16, t))).collect(),
-            objects: snapshot_objects((0..sim.objects.len()).map(|k| sim.object_stage(k) as u8)),
+            // After the map's objects, the objectives' objects that are destroyed, each as one more that is gone
+            objects: snapshot_objects((0..sim.objects.len()).map(|k| sim.object_stage(k) as u8).chain(sim.gadgets.objects.iter().map(|o| if o.wear.gone { crate::collision::GONE as u8 } else { 0 }))),
             falls: (0..=u16::MAX).zip((0..sim.objects.len()).map(|k| sim.object_fallen(k))).filter(|f| f.1 != 0.0).take(MAX_FALLS).collect(),
             cars: sim.vehicle_snaps(),
             devices: Devices::of(sim),
@@ -746,7 +812,6 @@ impl Snapshot {
                 p.ammo = s.ammo;
                 p.reserve = s.reserve;
                 p.grenades_left = s.grenades_left;
-                p.charge_from = s.charge_from;
             }
             if let Some(h) = &s.hands {
                 h.put(sim, slot);
@@ -756,6 +821,7 @@ impl Snapshot {
             p.joined = s.joined;
             p.side = s.side;
             p.reload_until = s.reload_until;
+            (p.reload_for, p.spare_mags) = (s.reload_for, s.spare_mags);
             p.flash_until = s.flash_until;
             p.gun_trigger = s.gun_trigger;
             p.kills = s.kills;
@@ -768,11 +834,12 @@ impl Snapshot {
             // (a number the level's list has not is no ladder here)
             (p.ladder, p.ladder_let_go, p.ladder_draw) = (s.ladder.filter(|on| on.index < sim.ladders.len()), s.ladder_let_go, s.ladder_draw);
             p.equipped_grenade = s.equipped_grenade;
-            p.throw = s.throw;
+            (p.throw, p.charge_from) = (s.throw, s.charge_from);
+            p.climb = s.climb;
             sim.set_fire_code(slot, s.fire);
             let p = &mut sim.players[slot];
             if slot != me {
-                p.peek = s.peek;
+                (p.peek, p.peek_state) = (s.peek, s.peek_state);
             }
             if slot == me {
                 if let Some(m) = &s.message {
@@ -796,6 +863,7 @@ impl Snapshot {
             // Woken on the server: slimmer here too, so that what a client predicts is what the server does
             npc.woken |= npc.inactive && !s.inactive;
             npc.inactive = s.inactive;
+            npc.gave_up = s.gave_up;
             // (a snapshot of before the phases were sent says the ladder and the way alone)
             npc.ladder = s.ladder.or_else(|| s.climb.map(|(index, up)| OnLadder { index: index as usize, phase: LadderPhase::On { y: npc.floor }, lateral: 0.0, going_up: up })).filter(|on| on.index < sim.ladders.len());
             npc.yaw = s.yaw;
@@ -807,6 +875,9 @@ impl Snapshot {
                 npc.aim_since = sim.time;
             }
             npc.aiming = s.aiming;
+            npc.gesture = s.gesture;
+            npc.reload = s.reload.map(|(t, _)| t as f32 / 255.0);
+            npc.reload_shell = s.reload.is_some_and(|(_, shell)| shell);
         }
 
         // Only the server sets grenades off, so who threw them is only drawn here
@@ -875,6 +946,7 @@ impl Snapshot {
             }
         }
         sim.apply_object_stages(&self.objects);
+        sim.apply_objectives_gone(&self.objects);
         sim.apply_object_falls(&self.falls);
         sim.apply_vehicle_snaps(&self.cars);
         if let Some(d) = &self.devices {
@@ -920,6 +992,45 @@ fn motion_byte(name: &str) -> u8 {
 
 fn motion_from(b: u8) -> Result<&'static str> {
     REACTION_MOTIONS.get(b as usize).copied().ok_or_else(|| anyhow::anyhow!("no such motion as {b}"))
+}
+
+/// Every motion a character's gesture may name, sent as its place in this order: the startles and glances, the ledge
+/// climbs, a hostage's motions and those a plan's animation step plays
+fn gesture_motions() -> impl Iterator<Item = &'static str> {
+    use crate::sim::{characters, hostage, original_ai};
+    original_ai::GESTURE_MOTIONS.into_iter().chain(characters::LEDGE_MOTIONS).chain(hostage::MOTIONS).chain(original_ai::animation_motion_names())
+}
+
+fn gesture_byte(name: &str) -> Option<u8> {
+    gesture_motions().position(|m| m == name).and_then(|at| u8::try_from(at).ok())
+}
+
+fn gesture_from(b: u8) -> Result<&'static str> {
+    gesture_motions().nth(b as usize).ok_or_else(|| anyhow::anyhow!("no such gesture as {b}"))
+}
+
+/// A unit vector in four bytes: folded onto an octahedron about the upright axis, so that floors, ceilings and walls
+/// square to the level come out exact
+fn write_unit(w: &mut Writer, v: V3) {
+    let length = (v[0].abs() + v[1].abs() + v[2].abs()).max(f32::MIN_POSITIVE);
+    let (mut x, mut z) = (v[0] / length, v[2] / length);
+    if v[1] < 0.0 {
+        (x, z) = ((1.0 - z.abs()) * x.signum(), (1.0 - x.abs()) * z.signum());
+    }
+    for c in [x, z] {
+        w.u16((c * 32767.0).round() as i16 as u16);
+    }
+}
+
+fn read_unit(r: &mut Reader) -> Result<V3> {
+    let mut read = || Ok::<_, anyhow::Error>((r.u16()? as i16 as f32 / 32767.0).clamp(-1.0, 1.0));
+    let (mut x, mut z) = (read()?, read()?);
+    let y = 1.0 - x.abs() - z.abs();
+    if y < 0.0 {
+        (x, z) = ((1.0 - z.abs()) * x.signum(), (1.0 - x.abs()) * z.signum());
+    }
+    let length = (x * x + y * y + z * z).sqrt().max(f32::MIN_POSITIVE);
+    Ok([x / length, y / length, z / length])
 }
 
 fn write_event(w: &mut Writer, e: &Event) -> bool {
@@ -991,12 +1102,13 @@ fn write_event_of(w: &mut Writer, e: &Event, protocol: u8) -> bool {
             w.opt_v3(Some(*heard_at));
             w.f32(*gain);
         }
-        Event::Shot { player, start, end, hit_character } => {
+        Event::Shot { player, start, end, hit_character, burst } => {
             w.u8(1);
             w.u8(*player as u8);
             w.v3(*start);
             w.v3(*end);
-            w.bool(*hit_character);
+            // The lowest bit whether it struck a character, above it the burst's mark: an older tape's byte has none
+            w.u8(u8::from(*hit_character) | burst << 1);
         }
         Event::BodyHit { npc, zone, from } => {
             w.u8(12);
@@ -1031,11 +1143,22 @@ fn write_event_of(w: &mut Writer, e: &Event, protocol: u8) -> bool {
         Event::BulletHit { point, normal, dir, surface, material, dist, seed, pane } => {
             w.u8(2);
             w.v3(*point);
-            w.v3(*normal);
-            w.v3(*dir);
+            let packed = protocol > PROTOCOL_BEFORE_GESTURES;
+            if packed {
+                write_unit(w, *normal);
+                write_unit(w, *dir);
+            } else {
+                w.v3(*normal);
+                w.v3(*dir);
+            }
             w.u8(surface_byte(*surface));
             w.string(material);
-            w.f32(*dist);
+            // A client only prints the distance, in whole units
+            if packed {
+                w.u16(dist.round().clamp(0.0, u16::MAX as f32) as u16);
+            } else {
+                w.f32(*dist);
+            }
             w.u64(*seed);
             if glass {
                 w.bool(*pane);
@@ -1179,11 +1302,21 @@ fn read_event_of(r: &mut Reader, protocol: u8) -> Result<Event> {
         // Who made it is not sent: only the squad, which plays alone, reads it
         0 => Event::Sound { name: read_sound_name(r)?, at: r.opt_v3()?, gain: r.f32()?, by: None },
         19 if protocol > PROTOCOL_BEFORE_HIT_SOUND => Event::HitSound { name: read_sound_name(r)?, at: read_place(r)?, by: None, time: r.f32()? },
-        1 => Event::Shot { player: r.u8()? as usize, start: r.v3()?, end: r.v3()?, hit_character: r.bool()? },
-        2 => Event::BulletHit {
-            point: r.v3()?, normal: r.v3()?, dir: r.v3()?, surface: surface_from(r.u8()?)?,
-            material: r.string()?, dist: r.f32()?, seed: r.u64()?, pane: glass && r.bool()?,
-        },
+        1 => {
+            let (player, start, end, marks) = (r.u8()? as usize, r.v3()?, r.v3()?, r.u8()?);
+            if marks > 5 {
+                bail!("no such marks of a shot as {marks}");
+            }
+            Event::Shot { player, start, end, hit_character: marks & 1 != 0, burst: marks >> 1 }
+        }
+        2 => {
+            let packed = protocol > PROTOCOL_BEFORE_GESTURES;
+            let point = r.v3()?;
+            let (normal, dir) = if packed { (read_unit(r)?, read_unit(r)?) } else { (r.v3()?, r.v3()?) };
+            let (surface, material) = (surface_from(r.u8()?)?, r.string()?);
+            let dist = if packed { r.u16()? as f32 } else { r.f32()? };
+            Event::BulletHit { point, normal, dir, surface, material, dist, seed: r.u64()?, pane: glass && r.bool()? }
+        }
         18 => Event::ManHit { player: r.u8()? as usize, from: r.v3()? },
         14 => {
             let DoorThrow { door, open, from, damage, seed, count, .. } = read_door_throw(r)?;
@@ -1228,7 +1361,7 @@ fn read_event_of(r: &mut Reader, protocol: u8) -> Result<Event> {
             let then = [r.u8()?, r.u8()?];
             let then = if more { Some(Line::from_code(then).ok_or_else(|| anyhow::anyhow!("no such radio line"))?) } else { None };
             let (roll, bits) = (r.u32()?, r.u8()?);
-            ensure!(to < MAX_PLAYERS && speaker < MAX_PLAYERS && bits < 4, "no such radio call");
+            ensure!(to < MOST_MEN && speaker < MOST_MEN && bits < 4, "no such radio call");
             let said = Said { line: first, speaker, roll, then, due: 0.0, idle: bits & 1 != 0 };
             Event::Radio { to, said, sex: if bits & 2 != 0 { Sex::Female } else { Sex::Male }, pitch: r.opt_f32()? }
         }
@@ -1287,6 +1420,10 @@ fn read_held(r: &mut Reader) -> Result<Held> {
 const HELD_WITH_LADDER: u8 = 0x80;
 /// In the byte of a player's way of firing: what he has in his hands follows
 const FIRE_WITH_HANDS: u8 = 0x80;
+/// The bit of the fire mode's byte that says the player's reload and spare magazines follow
+const FIRE_WITH_RELOAD: u8 = 0x40;
+/// The bit of the fire mode's byte that says what is kept of the player's way up follows
+const FIRE_WITH_CLIMB: u8 = 0x20;
 
 fn held_from(b: u8) -> Result<Held> {
     held_kinds().nth(b as usize).ok_or_else(|| anyhow::anyhow!("nothing in hand is {b}"))
@@ -1296,20 +1433,50 @@ fn write_opt_f32(w: &mut Writer, v: Option<f32>) {
     w.opt_f32(v);
 }
 
-fn write_throw(w: &mut Writer, t: Option<Throw>) {
-    match t {
-        None => w.bool(false),
-        Some(t) => {
-            w.bool(true);
+/// The byte before a throw: none, a throw, a throw by its motion, or no throw yet but a wind-up under way
+const NO_THROW: u8 = 0;
+const THROW: u8 = 1;
+const THROW_BY_MOTION: u8 = 2;
+const WINDING: u8 = 3;
+
+fn write_throw(w: &mut Writer, t: Option<Throw>, winding: Option<f32>, protocol: u8) {
+    let parts = protocol > PROTOCOL_BEFORE_RELOADS;
+    match (t, winding) {
+        (None, Some(from)) if parts => {
+            w.u8(WINDING);
+            w.f32(from);
+        }
+        (None, _) => w.u8(NO_THROW),
+        (Some(t), _) => {
+            let motion = parts && t.motion != 0;
+            w.u8(if motion { THROW_BY_MOTION } else { THROW });
             w.f32(t.start);
             w.f32(t.charge);
             w.bool(t.thrown);
+            if motion {
+                w.u8(t.motion);
+                w.f32(t.length);
+            }
         }
     }
 }
 
-fn read_throw(r: &mut Reader) -> Result<Option<Throw>> {
-    Ok(if r.bool()? { Some(Throw { start: r.f32()?, charge: r.f32()?, thrown: r.bool()? }) } else { None })
+/// The throw, and when the wind-up began of a man who is winding up
+fn read_throw(r: &mut Reader, protocol: u8) -> Result<(Option<Throw>, Option<f32>)> {
+    let kind = r.u8()?;
+    if kind == NO_THROW {
+        return Ok((None, None));
+    }
+    if kind == WINDING && protocol > PROTOCOL_BEFORE_RELOADS {
+        return Ok((None, Some(r.f32()?)));
+    }
+    let (start, charge, thrown) = (r.f32()?, r.f32()?, r.bool()?);
+    let mut throw = Throw { thrown, ..Throw::new(start, charge) };
+    if kind == THROW_BY_MOTION && protocol > PROTOCOL_BEFORE_RELOADS {
+        (throw.motion, throw.length) = (r.u8()?, r.f32()?);
+        ensure!(throw.length.is_finite() && throw.length > 0.0, "a throw that lasts {}", throw.length);
+    }
+    Ok((Some(throw), None))
 }
 
 /// The widest a spread is sent as, in radians: 15 degrees, as wide as one can be
@@ -1356,21 +1523,58 @@ fn read_opt_aim(r: &mut Reader) -> Result<Option<Aim>> {
     Ok(if r.bool()? { Some(read_aim(r)?) } else { None })
 }
 
-fn write_peek(w: &mut Writer, peek: Option<Peek>) {
+/// In a peek's first byte: what the peek keeps follows
+const PEEK_KEEPS: u8 = 16;
+/// In `peek::State::words`: the sidestep keys of the tick before, which a man with nothing else kept sends in the
+/// first byte itself
+const PEEK_SIDE_KEYS: u8 = 0x60;
+
+fn write_peek(w: &mut Writer, peek: Option<Peek>, state: &peek::State, protocol: u8) {
+    let whole = protocol > PROTOCOL_BEFORE_PEEK;
+    let (which, words) = state.words();
+    // Most men keep nothing: no blend, no stop, no sidestep counted, and no share of a head that is anywhere
+    let keeps = whole && (which & !(PEEK_SIDE_KEYS | 1) != 0 || words[0] != 0 || peek.is_some() && which & 1 != 0);
+    let first = if keeps { PEEK_KEEPS } else if whole { which & PEEK_SIDE_KEYS } else { 0 };
     match peek {
-        None => w.u8(0),
+        None => w.u8(first),
         Some(p) => {
-            w.u8(1 | (p.right as u8) << 1 | (p.crouched as u8) << 2 | (p.returning as u8) << 3);
-            // A peek moves on by half frames (30 a second, ticks of 1/60), so this is exact
-            w.u8((p.frame * 2.0).round() as u8);
+            w.u8(first | 1 | (p.right as u8) << 1 | (p.crouched as u8) << 2 | (p.returning as u8) << 3);
+            if whole {
+                w.f32(p.frame);
+            } else {
+                // A peek moved on by half frames (30 a second, ticks of 1/60), so this was exact
+                w.u8((p.frame * 2.0).round() as u8);
+            }
         }
+    }
+    if keeps {
+        // The share and the blend follow only where there are any
+        let [share, right, up, run] = words;
+        w.u8(which);
+        if which & 1 != 0 { w.u32(share); }
+        if which & 2 != 0 { [right, up, run].into_iter().for_each(|v| w.u32(v)); }
     }
 }
 
-fn read_peek(r: &mut Reader) -> Result<Option<Peek>> {
+fn read_peek(r: &mut Reader, protocol: u8) -> Result<(Option<Peek>, peek::State)> {
+    let whole = protocol > PROTOCOL_BEFORE_PEEK;
     let b = r.u8()?;
-    ensure!(b < 16, "no such peek as {b:#x}");
-    Ok(if b & 1 == 0 { None } else { Some(Peek { right: b & 2 != 0, crouched: b & 4 != 0, returning: b & 8 != 0, frame: r.u8()? as f32 / 2.0 }) })
+    let allowed = if !whole { 15 } else if b & PEEK_KEEPS != 0 { PEEK_KEEPS | 15 } else { PEEK_SIDE_KEYS | 15 };
+    ensure!(b & !allowed == 0, "no such peek as {b:#x}");
+    let peek = if b & 1 == 0 {
+        None
+    } else {
+        let frame = if whole { r.f32()? } else { r.u8()? as f32 / 2.0 };
+        Some(Peek { right: b & 2 != 0, crouched: b & 4 != 0, returning: b & 8 != 0, frame })
+    };
+    if b & PEEK_KEEPS == 0 {
+        return Ok((peek, peek::State::from_words(b & PEEK_SIDE_KEYS, [0; 4])));
+    }
+    let which = r.u8()?;
+    ensure!(which < 128, "no such state of a peek as {which:#x}");
+    let share = if which & 1 != 0 { r.u32()? } else { 0 };
+    let [right, up, run] = if which & 2 != 0 { [r.u32()?, r.u32()?, r.u32()?] } else { [0; 3] };
+    Ok((peek, peek::State::from_words(which, [share, right, up, run])))
 }
 
 /// The yes-or-no parts of a player, and their side in the top two bits
@@ -1418,19 +1622,23 @@ fn write_player(w: &mut Writer, p: &PlayerSnap, protocol: u8) {
     write_opt_f32(w, p.reload_until);
     w.f32(p.flash_until);
     w.u16(p.kills as u16);
-    write_throw(w, p.throw);
+    write_throw(w, p.throw, p.charge_from, protocol);
     w.u16(p.deaths as u16);
     w.f32(p.hp);
     w.u8(p.wounds);
     w.u8(p.leg_wounds);
     write_opt_f32(w, p.respawn_at);
-    write_peek(w, p.peek);
+    write_peek(w, p.peek, &p.peek_state, protocol);
     w.varint(p.joined);
     w.bool(p.ready);
     w.string(&p.name);
     w.bool(p.continued);
     let hands = p.hands.as_ref().filter(|_| protocol > PROTOCOL_BEFORE_PARTIES);
-    w.u8(p.fire | if hands.is_some() { FIRE_WITH_HANDS } else { 0 });
+    // Most players have the reload of the file's default and no list of magazines: a bit says whether they follow
+    let reload = protocol > PROTOCOL_BEFORE_RELOADS && (p.reload_for != crate::sim::RELOAD_SECONDS || p.spare_mags.is_some());
+    // Most players have nothing noted of a way up
+    let climb = protocol > PROTOCOL_BEFORE_RELOADS && p.climb != Climb::default();
+    w.u8(p.fire | if hands.is_some() { FIRE_WITH_HANDS } else { 0 } | if reload { FIRE_WITH_RELOAD } else { 0 } | if climb { FIRE_WITH_CLIMB } else { 0 });
     // Most players have nothing to say of a ladder: the high bit of the byte of what is in hand says whether that part follows
     let ladder = protocol > PROTOCOL_BEFORE_LADDER_PHASE && (p.ladder.is_some() || p.ladder_let_go || p.ladder_draw.is_some());
     if protocol > PROTOCOL_BEFORE_ROUNDS {
@@ -1460,6 +1668,62 @@ fn write_player(w: &mut Writer, p: &PlayerSnap, protocol: u8) {
     if let Some(h) = hands {
         h.write(w);
     }
+    if reload {
+        write_reload(w, p);
+    }
+    if climb {
+        write_climb(w, p.climb, None);
+    }
+}
+
+/// A player's reload as its pictures need it, and his spare magazines (255: the sum of his spare rounds says it)
+fn write_reload(w: &mut Writer, p: &PlayerSnap) {
+    w.f32(p.reload_for);
+    w.u8(p.spare_mags.map_or(u8::MAX, |n| n.min(u32::from(u8::MAX - 1)) as u8));
+}
+
+fn read_reload(r: &mut Reader, p: &mut PlayerSnap) -> Result<()> {
+    p.reload_for = r.f32()?;
+    p.spare_mags = Some(r.u8()?).filter(|&n| n != u8::MAX).map(u32::from);
+    Ok(())
+}
+
+/// `base`: what the receiver has of it already, whose noted place is not sent again
+fn write_climb(w: &mut Writer, c: Climb, base: Option<Climb>) {
+    let (steep, slowed) = (c.slope > 1.0, c.went > 1.0);
+    let kept = c.noted.is_some() && base.is_some_and(|b| b.noted == c.noted);
+    w.u8(u8::from(c.noted.is_some()) | u8::from(steep) << 1 | u8::from(slowed) << 2 | u8::from(kept) << 3);
+    if let Some(at) = c.noted {
+        if !kept {
+            w.v3(at);
+        }
+        w.u8(c.due);
+    }
+    if steep {
+        w.f32(c.slope);
+    }
+    if slowed {
+        w.f32(c.went);
+    }
+}
+
+fn read_climb(r: &mut Reader, base: Option<Climb>) -> Result<Climb> {
+    let flags = r.u8()?;
+    let mut c = Climb::default();
+    if flags & 1 != 0 {
+        let at = match flags & 8 {
+            0 => r.v3()?,
+            _ => base.and_then(|b| b.noted).ok_or_else(|| anyhow::anyhow!("no place noted to keep"))?,
+        };
+        (c.noted, c.due) = (Some(at), r.u8()?);
+    }
+    if flags & 2 != 0 {
+        c.slope = r.f32()?;
+    }
+    if flags & 4 != 0 {
+        c.went = r.f32()?;
+    }
+    Ok(c)
 }
 
 fn read_player(r: &mut Reader, slot: u8, protocol: u8) -> Result<PlayerSnap> {
@@ -1471,9 +1735,9 @@ fn read_player(r: &mut Reader, slot: u8, protocol: u8) -> Result<PlayerSnap> {
     let reload_until = r.opt_f32()?;
     let flash_until = r.f32()?;
     let kills = r.u16()? as u32;
-    let throw = read_throw(r)?;
+    let (throw, winding) = read_throw(r, protocol)?;
     let (deaths, hp, wounds, leg_wounds, respawn_at) = (r.u16()? as u32, r.f32()?, r.u8()?, r.u8()?, r.opt_f32()?);
-    let peek = read_peek(r)?;
+    let (peek, peek_state) = read_peek(r, protocol)?;
     let joined = r.varint()?;
     let ready = r.bool()?;
     let (name, continued) = (r.string()?, r.bool()?);
@@ -1481,6 +1745,10 @@ fn read_player(r: &mut Reader, slot: u8, protocol: u8) -> Result<PlayerSnap> {
     let fire = if protocol < PROTOCOL_FIRE_MODE { 0 } else { r.u8()? };
     let hands = protocol > PROTOCOL_BEFORE_PARTIES && fire & FIRE_WITH_HANDS != 0;
     let fire = if hands { fire & !FIRE_WITH_HANDS } else { fire };
+    let reload = protocol > PROTOCOL_BEFORE_RELOADS && fire & FIRE_WITH_RELOAD != 0;
+    let fire = if reload { fire & !FIRE_WITH_RELOAD } else { fire };
+    let climb = protocol > PROTOCOL_BEFORE_RELOADS && fire & FIRE_WITH_CLIMB != 0;
+    let fire = if climb { fire & !FIRE_WITH_CLIMB } else { fire };
     let mut ladder = false;
     let (zone, held) = if protocol > PROTOCOL_BEFORE_ROUNDS {
         let (zone, byte) = (r.u8()?, r.u8()?);
@@ -1489,7 +1757,7 @@ fn read_player(r: &mut Reader, slot: u8, protocol: u8) -> Result<PlayerSnap> {
     } else {
         (0, Held::Gun)
     };
-    let (mut vel_y, mut ammo, mut reserve, mut grenades_left, mut charge_from, mut message, mut target_hp) = (0.0, 0, 0, 0, None, None, None);
+    let (mut vel_y, mut ammo, mut reserve, mut grenades_left, mut charge_from, mut message, mut target_hp) = (0.0, 0, 0, 0, winding, None, None);
     if on(5) {
         (vel_y, ammo, reserve, grenades_left) = (r.f32()?, r.u16()? as u32, r.u16()? as u32, r.u8()? as u32);
         (charge_from, message, target_hp) = (r.opt_f32()?, read_message(r)?, r.opt_f32()?);
@@ -1497,15 +1765,21 @@ fn read_player(r: &mut Reader, slot: u8, protocol: u8) -> Result<PlayerSnap> {
     let aim = if on(5) { Some(read_aim(r)?) } else { None };
     let spread = if aim.is_some() && protocol > PROTOCOL_BEFORE_SPREAD { r.u8()? } else { 0 };
     let mut p = PlayerSnap {
-        slot, joined, side: side_from(flags >> 6)?, pos, vel_y, on_ground: on(0), crouched: on(4), look, controlled: on(1), ammo, reserve, reload_until,
+        slot, joined, side: side_from(flags >> 6)?, pos, vel_y, on_ground: on(0), crouched: on(4), look, controlled: on(1), ammo, reserve, reload_until, reload_for: crate::sim::RELOAD_SECONDS, spare_mags: None,
         flash_until, gun_trigger: on(2), kills, deaths, hp, wounds, leg_wounds, respawn_at, hit, equipped_grenade: on(3), grenades_left, charge_from,
-        throw, message, target_hp, peek, aim, spread, ready, name, continued, fire, zone, held, ladder: None, ladder_let_go: false, ladder_draw: None, hands: None,
+        throw, message, target_hp, peek, peek_state, aim, spread, ready, name, continued, fire, zone, held, ladder: None, ladder_let_go: false, ladder_draw: None, hands: None, climb: Climb::default(),
     };
     if ladder {
         read_player_ladder(r, &mut p)?;
     }
     if hands {
         p.hands = Some(Hands::read(r)?);
+    }
+    if reload {
+        read_reload(r, &mut p)?;
+    }
+    if climb {
+        p.climb = read_climb(r, None)?;
     }
     Ok(p)
 }
@@ -1543,7 +1817,7 @@ fn write_player_delta(w: &mut Writer, p: &PlayerSnap, base: &PlayerSnap, protoco
         p.deaths as u16 != base.deaths as u16,
         bits(p.hp) != bits(base.hp),
         opt_bits(p.respawn_at) != opt_bits(base.respawn_at),
-        p.peek.map(|k| (k.right, k.crouched, k.returning, bits(k.frame))) != base.peek.map(|k| (k.right, k.crouched, k.returning, bits(k.frame))),
+        p.peek.map(|k| (k.right, k.crouched, k.returning, bits(k.frame))) != base.peek.map(|k| (k.right, k.crouched, k.returning, bits(k.frame))) || protocol > PROTOCOL_BEFORE_PEEK && p.peek_state.words() != base.peek_state.words(),
         p.aim.map(|a| (a.pace, a.crouched, a.started, [a.angle, a.from, a.to, a.since, a.growth].map(bits))) != base.aim.map(|a| (a.pace, a.crouched, a.started, [a.angle, a.from, a.to, a.since, a.growth].map(bits))) || p.spread != base.spread,
         p.joined != base.joined,
         p.ready != base.ready,
@@ -1554,6 +1828,8 @@ fn write_player_delta(w: &mut Writer, p: &PlayerSnap, base: &PlayerSnap, protoco
         protocol > PROTOCOL_BEFORE_ROUNDS && (p.zone, p.held) != (base.zone, base.held),
         protocol > PROTOCOL_BEFORE_LADDER_PHASE && (p.ladder, p.ladder_let_go, opt_bits(p.ladder_draw)) != (base.ladder, base.ladder_let_go, opt_bits(base.ladder_draw)),
         protocol > PROTOCOL_BEFORE_PARTIES && p.hands != base.hands,
+        protocol > PROTOCOL_BEFORE_RELOADS && (bits(p.reload_for), p.spare_mags) != (bits(base.reload_for), base.spare_mags),
+        protocol > PROTOCOL_BEFORE_RELOADS && p.climb != base.climb,
     ];
     w.varint(changed.iter().enumerate().fold(0, |acc, (n, &c)| acc | (c as u32) << n));
     if changed[0] { w.v3(p.pos); }
@@ -1567,14 +1843,14 @@ fn write_player_delta(w: &mut Writer, p: &PlayerSnap, base: &PlayerSnap, protoco
     if changed[8] { w.u16(p.kills as u16); }
     if changed[9] { w.u8(p.grenades_left as u8); }
     if changed[10] { write_opt_f32(w, p.charge_from); }
-    if changed[11] { write_throw(w, p.throw); }
+    if changed[11] { write_throw(w, p.throw, None, protocol); }
     if changed[12] { w.u8(flag_byte(p)); }
     if changed[13] { write_message(w, &p.message); }
     if changed[14] { write_opt_f32(w, p.target_hp); }
     if changed[15] { w.u16(p.deaths as u16); }
     if changed[16] { w.f32(p.hp); }
     if changed[17] { write_opt_f32(w, p.respawn_at); }
-    if changed[18] { write_peek(w, p.peek); }
+    if changed[18] { write_peek(w, p.peek, &p.peek_state, protocol); }
     if changed[19] {
         write_opt_aim(w, p.aim);
         if p.aim.is_some() && protocol > PROTOCOL_BEFORE_SPREAD {
@@ -1595,11 +1871,13 @@ fn write_player_delta(w: &mut Writer, p: &PlayerSnap, base: &PlayerSnap, protoco
             h.write(w);
         }
     }
+    if changed[29] { write_reload(w, p); }
+    if changed[30] { write_climb(w, p.climb, Some(base.climb)); }
 }
 
 /// The player `base` was, changed as the mask in the message says
 fn read_player_delta(r: &mut Reader, mask: u32, base: &PlayerSnap, protocol: u8) -> Result<PlayerSnap> {
-    let parts = if protocol < PROTOCOL_FIRE_MODE { 25 } else if protocol > PROTOCOL_BEFORE_PARTIES { 29 } else if protocol > PROTOCOL_BEFORE_LADDER_PHASE { 28 } else if protocol > PROTOCOL_BEFORE_ROUNDS { 27 } else { 26 };
+    let parts = if protocol < PROTOCOL_FIRE_MODE { 25 } else if protocol > PROTOCOL_BEFORE_RELOADS { 31 } else if protocol > PROTOCOL_BEFORE_PARTIES { 29 } else if protocol > PROTOCOL_BEFORE_LADDER_PHASE { 28 } else if protocol > PROTOCOL_BEFORE_ROUNDS { 27 } else { 26 };
     ensure!(mask < 1 << parts, "no such parts of a player as {mask:#x}");
     let on = |n: u32| mask >> n & 1 != 0;
     let mut p = base.clone();
@@ -1614,7 +1892,7 @@ fn read_player_delta(r: &mut Reader, mask: u32, base: &PlayerSnap, protocol: u8)
     if on(8) { p.kills = r.u16()? as u32; }
     if on(9) { p.grenades_left = r.u8()? as u32; }
     if on(10) { p.charge_from = r.opt_f32()?; }
-    if on(11) { p.throw = read_throw(r)?; }
+    if on(11) { p.throw = read_throw(r, protocol)?.0; }
     if on(12) {
         let flags = r.u8()?;
         let f = |n: u8| flags >> n & 1 != 0;
@@ -1626,7 +1904,7 @@ fn read_player_delta(r: &mut Reader, mask: u32, base: &PlayerSnap, protocol: u8)
     if on(15) { p.deaths = r.u16()? as u32; }
     if on(16) { p.hp = r.f32()?; }
     if on(17) { p.respawn_at = r.opt_f32()?; }
-    if on(18) { p.peek = read_peek(r)?; }
+    if on(18) { (p.peek, p.peek_state) = read_peek(r, protocol)?; }
     if on(19) {
         p.aim = read_opt_aim(r)?;
         p.spread = if p.aim.is_some() && protocol > PROTOCOL_BEFORE_SPREAD { r.u8()? } else { 0 };
@@ -1640,6 +1918,8 @@ fn read_player_delta(r: &mut Reader, mask: u32, base: &PlayerSnap, protocol: u8)
     if on(26) { (p.zone, p.held) = (r.u8()?, read_held(r)?); }
     if on(27) { read_player_ladder(r, &mut p)?; }
     if on(28) { p.hands = if r.bool()? { Some(Hands::read(r)?) } else { None }; }
+    if on(29) { read_reload(r, &mut p)?; }
+    if on(30) { p.climb = read_climb(r, Some(base.climb))?; }
     Ok(p)
 }
 
@@ -1684,6 +1964,9 @@ fn read_changed<T: Clone>(r: &mut Reader, n: usize, base: Option<&[T]>, mut one:
 
 /// The stance number of a man whose team is not yet woken
 const INACTIVE_STANCE: u8 = 0xf;
+
+/// The stance number of one who kneels having given up
+const GAVE_UP_STANCE: u8 = 0xe;
 
 /// A body's ladder: none, or which phase it is in (1 to 8), the ladder, its place along it, the way and the phase's own
 fn write_ladder(w: &mut Writer, on: Option<OnLadder>) {
@@ -1754,12 +2037,21 @@ const NOT_CLIMBING: u8 = u8::MAX;
 
 fn write_npc(w: &mut Writer, n: &NpcSnap, protocol: u8) {
     w.v3(n.pos);
-    w.f32(n.yaw);
-    // Health is shown in whole points, rounded up so the living are never shown as dead
-    w.u8(n.hp.ceil().clamp(0.0, 255.0) as u8);
+    let packed = protocol > PROTOCOL_BEFORE_GESTURES;
+    if packed {
+        w.u16(facing_code(n.yaw));
+    } else {
+        w.f32(n.yaw);
+    }
+    // Health is shown in whole points, rounded up so the living are never shown as dead. It never passes 100: its top
+    // bit says that a gesture or a reload follows the rest
+    let gesture = n.gesture.and_then(|(m, start)| Some((gesture_byte(m)?, start)));
+    let more = packed && (gesture.is_some() || n.reload.is_some());
+    let most = if packed { 127.0 } else { 255.0 };
+    w.u8(n.hp.ceil().clamp(0.0, most) as u8 | (more as u8) << 7);
     // The state's top bit is aiming, the next walking, and the four below them the stance
     // The last stance number, which no stance has, says the man is not yet in play
-    let stance = if n.inactive { INACTIVE_STANCE } else { n.stance.map_or(0, |s| 1 + crate::mission::Stance::ALL.iter().position(|&t| t == s).unwrap_or(0) as u8) };
+    let stance = if n.inactive { INACTIVE_STANCE } else if n.gave_up && protocol > PROTOCOL_BEFORE_GIVING_UP { GAVE_UP_STANCE } else { n.stance.map_or(0, |s| 1 + crate::mission::Stance::ALL.iter().position(|&t| t == s).unwrap_or(0) as u8) };
     let aiming = if n.aiming { 0x80 } else { 0 } | if n.walking { 0x40 } else { 0 } | stance << 2;
     match n.state {
         // State 3: on a ladder, whatever else it is doing (the ladder's pose is all that is drawn of a living one)
@@ -1781,15 +2073,31 @@ fn write_npc(w: &mut Writer, n: &NpcSnap, protocol: u8) {
         w.u8(n.gait as u8);
         w.u8(n.legs.map_or(0, |m| 1 + crate::sim::terrorist::LEG_MOTIONS.iter().position(|&l| l == m).unwrap_or(0) as u8));
     }
+    if more {
+        w.u8(gesture.is_some() as u8 | (n.reload.is_some() as u8) << 1 | (n.reload.is_some_and(|r| r.1) as u8) << 2);
+        if let Some((motion, start)) = gesture {
+            w.u8(motion);
+            w.f32(start);
+        }
+        if let Some((t, _)) = n.reload {
+            w.u8(t);
+        }
+    }
 }
 
-fn read_npc(r: &mut Reader, legs_sent: bool, climb_sent: bool, ladder_sent: bool) -> Result<NpcSnap> {
-    let (pos, yaw, hp) = (r.v3()?, r.f32()?, r.u8()? as f32);
+fn read_npc(r: &mut Reader, legs_sent: bool, climb_sent: bool, ladder_sent: bool, packed: bool) -> Result<NpcSnap> {
+    let pos = r.v3()?;
+    let yaw = if packed { r.u16()? as f32 * (360.0 / 65536.0) } else { r.f32()? };
+    let health = r.u8()?;
+    let more = packed && health & 0x80 != 0;
+    let hp = if packed { health & 0x7f } else { health } as f32;
     let byte = r.u8()?;
     let (aiming, walking) = (byte & 0x80 != 0, byte & 0x40 != 0);
     let inactive = (byte >> 2) & 0xf == INACTIVE_STANCE;
+    let gave_up = (byte >> 2) & 0xf == GAVE_UP_STANCE;
     let stance = match (byte >> 2) & 0xf {
         0 => None,
+        GAVE_UP_STANCE => Some(crate::mission::Stance::Kneel),
         s => crate::mission::Stance::ALL.get(s as usize - 1).copied(),
     };
     let mut zone = 0;
@@ -1824,7 +2132,18 @@ fn read_npc(r: &mut Reader, legs_sent: bool, climb_sent: bool, ladder_sent: bool
         (_, 0) => None,
         (_, l) => Some(*crate::sim::terrorist::LEG_MOTIONS.get(l as usize - 1).ok_or_else(|| anyhow::anyhow!("no such leg motion as {l}"))?),
     };
-    Ok(NpcSnap { pos, yaw, hp, state, aiming, walking, gait, legs, stance, climb, ladder, inactive, zone })
+    let (mut gesture, mut reload) = (None, None);
+    if more {
+        let has = r.u8()?;
+        ensure!(has < 8, "no such additions to a character as {has}");
+        if has & 1 != 0 {
+            gesture = Some((gesture_from(r.u8()?)?, r.f32()?));
+        }
+        if has & 2 != 0 {
+            reload = Some((r.u8()?, has & 4 != 0));
+        }
+    }
+    Ok(NpcSnap { pos, yaw, hp, state, aiming, walking, gait, legs, stance, climb, ladder, inactive, gave_up, zone, gesture, reload })
 }
 
 fn write_thrown(w: &mut Writer, t: &ThrownSnap, protocol: u8) {
@@ -1873,9 +2192,17 @@ fn read_canister(r: &mut Reader) -> Result<CanisterSnap> {
 /// Everything in a snapshot but its events, as it differs from `base` if there is one, in `protocol` (the one now or the last before
 /// it, for a tape)
 fn write_state(w: &mut Writer, s: &Snapshot, base: Option<&Snapshot>, protocol: u8) {
-    w.u32(s.tick);
+    // Against a baseline, the tick and the input's number are the steps from its own
+    let since = base.filter(|_| protocol > PROTOCOL_BEFORE_GESTURES);
+    match since {
+        Some(b) => w.varint(s.tick.wrapping_sub(b.tick)),
+        None => w.u32(s.tick),
+    }
     w.f32(s.time);
-    w.u32(s.ack_seq);
+    match since {
+        Some(b) => w.varint(s.ack_seq.wrapping_sub(b.ack_seq)),
+        None => w.u32(s.ack_seq),
+    }
     w.varint(s.lobby_ack);
     if protocol > PROTOCOL_BEFORE_NEXT_MAN {
         w.u8(s.me.unwrap_or(u8::MAX));
@@ -2040,7 +2367,7 @@ pub fn write_results(w: &mut Writer, r: &RoundResults) {
 
 pub fn read_results(r: &mut Reader) -> Result<RoundResults> {
     let (number, code, winner, played, n) = (r.u16()?, r.u8()?, r.u8()?, r.u16()?, r.u8()? as usize);
-    ensure!(n <= MAX_PLAYERS, "too many players in the results");
+    ensure!(n <= MOST_MEN, "too many players in the results");
     let mut rows = Vec::with_capacity(n);
     for _ in 0..n {
         let (slot, joined, name, flags) = (r.u8()?, r.varint()?, r.string()?, r.u8()?);
@@ -2124,7 +2451,7 @@ fn read_round(r: &mut Reader, protocol: u8) -> Result<RoundState> {
     let Some(phase) = Phase::from_code(r.u8()?) else { bail!("no such phase") };
     let paused = match if protocol > PROTOCOL_BEFORE_PARTIES { r.u8()? } else { 0 } {
         0 => None,
-        c if (c as usize) <= 2 * MAX_PLAYERS => Some(if c % 2 == 1 { Pause::Menu((c - 1) / 2) } else { Pause::PadLost((c - 2) / 2) }),
+        c if (c as usize) <= 2 * MOST_MEN => Some(if c % 2 == 1 { Pause::Menu((c - 1) / 2) } else { Pause::PadLost((c - 2) / 2) }),
         c => bail!("no such pause as {c}"),
     };
     if phase == Phase::Open {
@@ -2137,18 +2464,28 @@ fn read_round(r: &mut Reader, protocol: u8) -> Result<RoundState> {
 
 fn read_state(r: &mut Reader, base: Option<&Snapshot>, protocol: u8) -> Result<Snapshot> {
     let legs_sent = protocol > PROTOCOL_BEFORE_LEGS;
-    let (tick, time, ack_seq, lobby_ack) = (r.u32()?, r.f32()?, r.u32()?, r.varint()?);
-    let me = if protocol > PROTOCOL_BEFORE_NEXT_MAN { Some(r.u8()?).filter(|&m| (m as usize) < MAX_PLAYERS) } else { None };
+    let since = base.filter(|_| protocol > PROTOCOL_BEFORE_GESTURES);
+    let tick = match since {
+        Some(b) => stepped(b.tick, r.varint()?)?,
+        None => r.u32()?,
+    };
+    let time = r.f32()?;
+    let ack_seq = match since {
+        Some(b) => stepped(b.ack_seq, r.varint()?)?,
+        None => r.u32()?,
+    };
+    let lobby_ack = r.varint()?;
+    let me = if protocol > PROTOCOL_BEFORE_NEXT_MAN { Some(r.u8()?).filter(|&m| (m as usize) < MOST_MEN) } else { None };
     let bits = r.u8()?;
     let known = if protocol > PROTOCOL_BEFORE_NEXT_MAN { 31 } else if protocol > PROTOCOL_BEFORE_PARTIES { 15 } else if protocol > PROTOCOL_BEFORE_FALLS { 7 } else if protocol > PROTOCOL_BEFORE_OBJECTS { 3 } else { 1 };
     ensure!(bits <= known, "no such culling byte as {bits}");
     let (culling, broken_objects, fallen_objects) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
     let n = r.u8()? as usize;
-    ensure!(n <= MAX_PLAYERS, "too many players");
+    ensure!(n <= MOST_MEN, "too many players");
     let mut players = Vec::with_capacity(n);
     for _ in 0..n {
         let slot = r.u8()?;
-        ensure!((slot as usize) < MAX_PLAYERS && players.iter().all(|p: &PlayerSnap| p.slot != slot), "no free slot {slot}");
+        ensure!((slot as usize) < MOST_MEN && players.iter().all(|p: &PlayerSnap| p.slot != slot), "no free slot {slot}");
         let mask = r.varint()?;
         players.push(if mask == FULL {
             read_player(r, slot, protocol)?
@@ -2158,7 +2495,7 @@ fn read_state(r: &mut Reader, base: Option<&Snapshot>, protocol: u8) -> Result<S
         });
     }
     let n = r.u16()? as usize;
-    let npcs = read_changed(r, n, base.map(|b| &b.npcs[..]), |r| read_npc(r, legs_sent, protocol > PROTOCOL_BEFORE_CLIMB, protocol > PROTOCOL_BEFORE_LADDER_PHASE))?;
+    let npcs = read_changed(r, n, base.map(|b| &b.npcs[..]), |r| read_npc(r, legs_sent, protocol > PROTOCOL_BEFORE_CLIMB, protocol > PROTOCOL_BEFORE_LADDER_PHASE, protocol > PROTOCOL_BEFORE_GESTURES))?;
     let n = r.u8()? as usize;
     let thrown = read_changed(r, n, base.map(|b| &b.thrown[..]), |r| read_thrown(r, protocol))?;
     let canisters = if protocol > PROTOCOL_BEFORE_ROUNDS {
@@ -2356,12 +2693,12 @@ fn header(w: &mut Writer, kind: u8) {
     w.u8(kind);
 }
 
-/// The kind of the message, and its protocol: the current one, or (read only when `old` allows it) the one before the legs were
-/// sent or the one before the fire mode was sent
+/// The kind of the message, and its protocol: the current one, or (read only when `old` allows it) any earlier one from the one
+/// before the fire mode was sent on
 fn check_header(r: &mut Reader, old: bool) -> Result<(u8, u8)> {
     ensure!(r.u16()? == MAGIC, "not one of ours");
     let protocol = r.u8()?;
-    let earlier = old && (PROTOCOL_BEFORE_FIRE_MODE..=PROTOCOL_BEFORE_NEXT_MAN).contains(&protocol);
+    let earlier = old && (PROTOCOL_BEFORE_FIRE_MODE..PROTOCOL).contains(&protocol);
     ensure!(protocol == PROTOCOL || earlier, "protocol {protocol}, not {PROTOCOL}");
     Ok((r.u8()?, protocol))
 }
@@ -2579,6 +2916,9 @@ impl ToClient {
                 let mut body = Writer::new();
                 // How many are written: one not sent is not among them
                 let mut kept = 0usize;
+                // Each event's number is sent as the step from the one before it
+                let mut last = 0u32;
+                let steps = protocol > PROTOCOL_BEFORE_GESTURES;
                 for (id, e) in &s.events {
                     let mut one = Writer::new();
                     if !write_event_of(&mut one, e, protocol) {
@@ -2586,10 +2926,17 @@ impl ToClient {
                         sent += 1;
                         continue;
                     }
-                    if w.0.len() + 1 + body.0.len() + 4 + one.0.len() > room {
+                    let mut number = Writer::new();
+                    if steps {
+                        number.varint(id.wrapping_sub(last));
+                    } else {
+                        number.u32(*id);
+                    }
+                    if w.0.len() + 1 + body.0.len() + number.0.len() + one.0.len() > room {
                         break;
                     }
-                    body.u32(*id);
+                    last = *id;
+                    body.0.extend_from_slice(&number.0);
                     body.0.extend_from_slice(&one.0);
                     sent += 1;
                     kept += 1;
@@ -2645,7 +2992,20 @@ impl ToClient {
                 };
                 let mut snap = read_state(&mut r, base, protocol)?;
                 let n = r.u8()? as usize;
-                let events = (0..n).map(|_| Ok((r.u32()?, read_event_of(&mut r, protocol)?))).collect::<Result<Vec<_>>>()?;
+                let mut last = 0u32;
+                let events = (0..n).map(|_| {
+                    last = if protocol <= PROTOCOL_BEFORE_GESTURES {
+                        r.u32()?
+                    } else if last == 0 {
+                        // The first is the number itself; none gets near half of them all
+                        let first = r.varint()?;
+                        ensure!(first <= i32::MAX as u32, "an event numbered {first}");
+                        first
+                    } else {
+                        stepped(last, r.varint()?)?
+                    };
+                    Ok((last, read_event_of(&mut r, protocol)?))
+                }).collect::<Result<Vec<_>>>()?;
                 snap.events = events;
                 ToClient::Snapshot(snap)
             }
@@ -2685,15 +3045,16 @@ mod tests {
 
     fn player(slot: u8) -> PlayerSnap {
         PlayerSnap {
-            hands: None,
+            hands: None, climb: Climb::default(),
             slot, joined: 300 + slot as u32, side: Some(Side::Gold), pos: [1.0, 2.0, 3.0], vel_y: -4.0, on_ground: true, crouched: true, look: (123, 65000), controlled: true,
-            ammo: 12, reserve: 400, reload_until: Some(3.5), flash_until: 1.25, gun_trigger: true, kills: 3, deaths: 1, hp: 62.5, wounds: 4, leg_wounds: 2,
+            ammo: 12, reserve: 400, reload_until: Some(3.5), reload_for: crate::sim::RELOAD_SECONDS, spare_mags: None, flash_until: 1.25, gun_trigger: true, kills: 3, deaths: 1, hp: 62.5, wounds: 4, leg_wounds: 2,
             respawn_at: Some(20.0),
             hit: Some(("thiu_la", 14.25)),
             equipped_grenade: true, grenades_left: 2, charge_from: None,
-            throw: Some(Throw { start: 1.0, charge: 0.5, thrown: false }),
+            throw: Some(Throw { start: 1.0, charge: 0.5, thrown: false, motion: 0, length: crate::sim::THROW_SECONDS }),
             message: Some(("KILLED".to_string(), 9.0)), target_hp: Some(33.0),
             peek: Some(Peek { right: true, crouched: false, frame: 12.5, returning: true }),
+            peek_state: Default::default(),
             spread: 8 | 32, aim: Some(Aim { angle: 0.0, from: AIM_WIDEST, to: 0.0, since: 0.25, growth: 1.25, pace: Pace::Run, crouched: true, started: true, look: 0, pitch: 0, turn: 0.0, hand: false, moved: 0.0 }),
             ready: true,
             name: format!("[RAINBOW] Jöhn {slot}"),
@@ -2726,9 +3087,9 @@ mod tests {
             tick: 900, time: 15.0, ack_seq: 777, lobby_ack: 12, me: Some(3), culling: true,
             players: vec![player(0), PlayerSnap { message: None, target_hp: None, ..player(3) }],
             npcs: vec![
-                NpcSnap { pos: [1.0, 0.0, 2.0], yaw: 30.0, hp: 100.0, state: NpcState::Idle, aiming: true, walking: true, gait: crate::sim::characters::Gait::Run, legs: None, stance: Some(crate::mission::Stance::Stand), climb: None, ladder: None, inactive: false, zone: 0 },
-                NpcSnap { pos: [2.0, 0.0, 2.0], yaw: 60.0, hp: 40.0, state: NpcState::Reacting { motion: "thwu_bf", start: 14.5 }, aiming: true, walking: false, gait: crate::sim::characters::Gait::Walk, legs: None, stance: Some(crate::mission::Stance::SitInChair), climb: None, ladder: None, inactive: false, zone: 0 },
-                NpcSnap { pos: [3.0, 0.0, 2.0], yaw: 90.0, hp: 0.0, state: NpcState::Dead { motion: "hw_bk_up2", start: 12.0 }, aiming: false, walking: false, gait: crate::sim::characters::Gait::Walk, legs: None, stance: None, climb: None, ladder: None, inactive: false, zone: 5 },
+                NpcSnap { pos: [1.0, 0.0, 2.0], yaw: 33.75, hp: 100.0, state: NpcState::Idle, aiming: true, walking: true, gait: crate::sim::characters::Gait::Run, legs: None, stance: Some(crate::mission::Stance::Stand), climb: None, ladder: None, inactive: false, gave_up: false, zone: 0, gesture: None, reload: None },
+                NpcSnap { pos: [2.0, 0.0, 2.0], yaw: 61.875, hp: 40.0, state: NpcState::Reacting { motion: "thwu_bf", start: 14.5 }, aiming: true, walking: false, gait: crate::sim::characters::Gait::Walk, legs: None, stance: Some(crate::mission::Stance::SitInChair), climb: None, ladder: None, inactive: false, gave_up: false, zone: 0, gesture: None, reload: None },
+                NpcSnap { pos: [3.0, 0.0, 2.0], yaw: 90.0, hp: 0.0, state: NpcState::Dead { motion: "hw_bk_up2", start: 12.0 }, aiming: false, walking: false, gait: crate::sim::characters::Gait::Walk, legs: None, stance: None, climb: None, ladder: None, inactive: false, gave_up: false, zone: 5, gesture: None, reload: None },
             ],
             thrown: vec![ThrownSnap { owner: 1, pos: [5.0; 3], spin: 40.0, kind: 2, round: None, id: 11 }, ThrownSnap { owner: 2, pos: [6.0; 3], spin: 4.0, kind: ROUND, round: Some(RoundSnap { model: "round.qob".to_string(), yaw: 90.0 }), id: 12 }],
             canisters: vec![CanisterSnap { seed: 77, pos: [4.0; 3], born: 9.5 }],
@@ -2743,19 +3104,19 @@ mod tests {
             results: Some(results(4)),
             events: vec![
                 (10, Event::Sound { name: "C_GRFRAG.WAV".to_string(), at: Some([1.0, 2.0, 3.0]), gain: 1.0, by: None }),
-                (11, Event::Shot { player: 2, start: [0.0; 3], end: [9.0, 8.0, 7.0], hit_character: true }),
+                (11, Event::Shot { player: 2, start: [0.0; 3], end: [9.0, 8.0, 7.0], hit_character: true, burst: 2 }),
                 (12, Event::BulletHit { point: [1.0; 3], normal: [0.0, 1.0, 0.0], dir: [0.0, -1.0, 0.0], surface: Surface::Metal, material: "x.bmp".to_string(), dist: 55.0, seed: 99, pane: true }),
                 (13, Event::Glass { pane: 4, at: [1.0; 3], dir: [0.0, 0.0, 1.0], seed: 5, by: crate::glass::Strike::Blast, damage: 700 }),
-                (22, Event::ManHit { player: 2, from: [1.0, 2.0, 3.0] }),
-                (21, Event::Crack { pane: 2, at: [3.0; 3], dir: [1.0, 0.0, 0.0], by: crate::glass::Strike::Thrown }),
-                (14, Event::Blast { point: [1.0; 3], normal: [0.0, 1.0, 0.0], surface: Surface::Glass, on_surface: false, seed: 6, kind: BlastKind::Breach, scale: 1.0 }),
-                (15, Event::PlayerBlast { player: 1, shake: 0.5, veil: 0.25 }),
-                (16, Event::Kill { killer: Some(0), victim: 1, cause: Cause::HeadShot, killer_joined: 5, victim_joined: 9, killer_name: "7ony".to_string(), victim_name: "Raithat".to_string() }),
-                (17, Event::Kill { killer: None, victim: 1, cause: Cause::Grenade, killer_joined: 0, victim_joined: 9, killer_name: String::new(), victim_name: "Raithat".to_string() }),
-                (18, Event::Kill { killer: None, victim: 0, cause: Cause::Terrorist, killer_joined: 0, victim_joined: 4, killer_name: String::new(), victim_name: "Villico".to_string() }),
-                (19, Event::CharacterShot { npc: 300, start: [1.0; 3], end: [2.0; 3] }),
-                (20, Event::Chat { player: 5, name: "BobbyBoyGaming".to_string(), text: "on my way".to_string(), dead: true }),
-                (21, Event::Radio { to: 3, said: Said { line: Line::GoCode(2), speaker: 5, roll: 77, then: Some(Line::Kind(9)), due: 0.0, idle: true }, sex: Sex::Female, pitch: Some(980.0) }),
+                (14, Event::ManHit { player: 2, from: [1.0, 2.0, 3.0] }),
+                (15, Event::Crack { pane: 2, at: [3.0; 3], dir: [1.0, 0.0, 0.0], by: crate::glass::Strike::Thrown }),
+                (16, Event::Blast { point: [1.0; 3], normal: [0.0, 1.0, 0.0], surface: Surface::Glass, on_surface: false, seed: 6, kind: BlastKind::Breach, scale: 1.0 }),
+                (17, Event::PlayerBlast { player: 1, shake: 0.5, veil: 0.25 }),
+                (18, Event::Kill { killer: Some(0), victim: 1, cause: Cause::HeadShot, killer_joined: 5, victim_joined: 9, killer_name: "7ony".to_string(), victim_name: "Raithat".to_string() }),
+                (19, Event::Kill { killer: None, victim: 1, cause: Cause::Grenade, killer_joined: 0, victim_joined: 9, killer_name: String::new(), victim_name: "Raithat".to_string() }),
+                (20, Event::Kill { killer: None, victim: 0, cause: Cause::Terrorist, killer_joined: 0, victim_joined: 4, killer_name: String::new(), victim_name: "Villico".to_string() }),
+                (21, Event::CharacterShot { npc: 300, start: [1.0; 3], end: [2.0; 3] }),
+                (22, Event::Chat { player: 5, name: "BobbyBoyGaming".to_string(), text: "on my way".to_string(), dead: true }),
+                (23, Event::Radio { to: 3, said: Said { line: Line::GoCode(2), speaker: 5, roll: 77, then: Some(Line::Kind(9)), due: 0.0, idle: true }, sex: Sex::Female, pitch: Some(980.0) }),
             ],
         }
     }
@@ -2840,7 +3201,7 @@ mod tests {
     #[test]
     fn a_slot_out_of_range_or_given_twice_is_refused() {
         let base = snapshot();
-        for players in [vec![player(MAX_PLAYERS as u8)], vec![player(200)], vec![player(3), player(3)]] {
+        for players in [vec![player(MOST_MEN as u8)], vec![player(200)], vec![player(3), player(3)]] {
             let mut next = base.clone();
             next.players = players;
             let what: Vec<u8> = next.players.iter().map(|p| p.slot).collect();
@@ -2851,6 +3212,19 @@ mod tests {
         for slot in [MAX_PLAYERS as u8, 255] {
             let (bytes, _) = ToClient::Accept { token: 42, slot, tick: 1, setup: setup(), mods: Vec::new() }.encode();
             assert!(ToClient::decode(&bytes).is_err(), "accepted into slot {slot}");
+        }
+    }
+
+    // A player who went on as another man may pause the game as any man there is room for
+    #[test]
+    fn a_pause_is_told_by_every_man_a_player_can_be() {
+        for man in 0..=MOST_MEN as u8 {
+            for paused in [Pause::Menu(man), Pause::PadLost(man)] {
+                let mut w = Writer::new();
+                write_round(&mut w, &RoundState { paused: Some(paused), ..RoundState::default() }, PROTOCOL);
+                let read = read_round(&mut Reader::new(&w.0), PROTOCOL).ok().map(|r| r.paused);
+                assert_eq!(read, (man < MOST_MEN as u8).then_some(Some(paused)), "{paused:?}");
+            }
         }
     }
 
@@ -2921,7 +3295,7 @@ mod tests {
         let mut snap = snapshot();
         snap.results = None;
         snap.players = (0..MAX_PLAYERS as u8).map(|i| if i == 0 { player(0) } else { other(i) }).collect();
-        snap.npcs = (0..npcs).map(|i| NpcSnap { pos: [i as f32; 3], yaw: 1.0, hp: 1.0, state: NpcState::Reacting { motion: "thwu_bb", start: 1.0 }, aiming: true, walking: true, gait: crate::sim::characters::Gait::Creep, legs: None, stance: Some(crate::mission::Stance::Slouch), climb: None, ladder: None, inactive: false, zone: 0 }).collect();
+        snap.npcs = (0..npcs).map(|i| NpcSnap { pos: [i as f32; 3], yaw: 45.0, hp: 1.0, state: NpcState::Reacting { motion: "thwu_bb", start: 1.0 }, aiming: true, walking: true, gait: crate::sim::characters::Gait::Creep, legs: None, stance: Some(crate::mission::Stance::Slouch), climb: None, ladder: None, inactive: false, gave_up: false, zone: 0, gesture: None, reload: None }).collect();
         snap
     }
 
@@ -2945,6 +3319,144 @@ mod tests {
         let (bytes, _) = ToClient::Snapshot(next).encode_against(Some(&base));
         // With room left for a busy tick's events
         assert!(bytes.len() < MAX_PACKET - 300, "{} bytes before any events", bytes.len());
+    }
+
+    fn packed_hit(normal: V3, dir: V3) -> Event {
+        Event::BulletHit { point: [30604.25, -12.5, 33994.0], normal, dir, surface: Surface::Wood, material: "a_wall.bmp".to_string(), dist: 812.4, seed: u64::MAX - 7, pane: true }
+    }
+
+    #[test]
+    fn a_bullets_hit_on_the_level_is_sent_smaller_and_a_54_tape_reads_as_before() {
+        let (normal, dir) = ([0.0, -1.0, 0.0], [-0.852, -0.063, 0.520]);
+        let hit = packed_hit(normal, dir);
+        let (mut now, mut before) = (Writer::new(), Writer::new());
+        assert!(write_event(&mut now, &hit));
+        assert!(write_event_of(&mut before, &hit, PROTOCOL_BEFORE_GESTURES));
+        assert_eq!(before.0.len() - now.0.len(), 18);
+        assert_eq!(read_event_of(&mut Reader::new(&before.0), PROTOCOL_BEFORE_GESTURES).unwrap(), hit);
+        let Event::BulletHit { point, normal: n, dir: d, surface, material, dist, seed, pane } = read_event(&mut Reader::new(&now.0)).unwrap() else { panic!("a hit") };
+        assert_eq!((point, surface, material.as_str(), dist, seed, pane), ([30604.25, -12.5, 33994.0], Surface::Wood, "a_wall.bmp", 812.0, u64::MAX - 7, true));
+        // A floor's, a ceiling's and a wall's normal come out exact, any other direction within a hundredth of a degree
+        assert_eq!(n, normal);
+        assert!(d.iter().zip(dir).all(|(a, b)| (a - b).abs() < 2e-4), "{d:?}");
+        for axis in [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+            let mut w = Writer::new();
+            write_event(&mut w, &packed_hit(axis, axis));
+            let Event::BulletHit { normal, dir, .. } = read_event(&mut Reader::new(&w.0)).unwrap() else { panic!("a hit") };
+            assert_eq!((normal, dir), (axis, axis));
+        }
+    }
+
+    #[test]
+    fn a_snapshots_ticks_and_event_numbers_are_sent_as_steps() {
+        let mut base = snapshot();
+        base.events.clear();
+        let mut next = base.clone();
+        (next.tick, next.ack_seq) = (base.tick + 2, base.ack_seq + 2);
+        next.events = (70_000..70_020).map(|id| (id, Event::PlayerFlash { player: 1, seconds: 1.0, whiteout: 1.0, point: [0.0; 3] })).collect();
+        let message = ToClient::Snapshot(next);
+        let now = message.encode_in(Some(&base), PROTOCOL).0;
+        let before = message.encode_in(Some(&base), PROTOCOL_BEFORE_GESTURES).0;
+        // Three bytes for the tick, three for the input's number, three for each event after the first
+        assert!(before.len() - now.len() >= 3 + 3 + 19 * 3, "{} then {}", before.len(), now.len());
+        assert_eq!(ToClient::decode_with(&now, &|t| (t == base.tick).then_some(&base)).unwrap(), message);
+        assert_eq!(ToClient::decode(&message.encode_in(None, PROTOCOL).0).unwrap(), message);
+        let mut old = before;
+        old[2] = PROTOCOL_BEFORE_GESTURES;
+        assert_eq!(ToClient::decode_old_with(&old, &|t| (t == base.tick).then_some(&base), true).unwrap(), message);
+    }
+
+    #[test]
+    fn a_step_that_leaps_or_wraps_is_refused_with_the_packet() {
+        let flash = || Event::PlayerFlash { player: 1, seconds: 1.0, whiteout: 1.0, point: [0.0; 3] };
+        let base = snapshot();
+        let read = |s: Snapshot| ToClient::decode_with(&ToClient::Snapshot(s).encode_in(Some(&base), PROTOCOL).0, &|t| (t == base.tick).then_some(&base));
+        let mut next = base.clone();
+        (next.tick, next.ack_seq) = (base.tick + 2, base.ack_seq + 2);
+        for ids in [vec![101, u32::MAX], vec![101, 1 << 30], vec![101, 5], vec![u32::MAX]] {
+            let mut s = next.clone();
+            s.events = ids.iter().map(|&id| (id, flash())).collect();
+            assert!(read(s).is_err(), "events {ids:?}");
+        }
+        for (tick, ack_seq) in [(base.tick - 1, next.ack_seq), (next.tick, base.ack_seq - 1), (base.tick + (1 << 30), next.ack_seq), (next.tick, base.ack_seq + (1 << 30))] {
+            let mut s = next.clone();
+            (s.tick, s.ack_seq, s.events) = (tick, ack_seq, Vec::new());
+            assert!(read(s).is_err(), "tick {tick} input {ack_seq}");
+        }
+        next.events = vec![(101, flash()), (160, flash())];
+        assert!(read(next).is_ok());
+    }
+
+    #[test]
+    fn a_characters_gesture_and_reload_are_sent_and_a_54_tape_has_neither() {
+        let mut s = snapshot();
+        (s.npcs[0].gesture, s.npcs[0].reload) = (Some(("tic_3", 13.75)), Some((128, false)));
+        s.npcs[1].reload = Some((255, true));
+        s.npcs[2].gesture = Some(("tar_u2", 0.5));
+        let message = ToClient::Snapshot(s.clone());
+        assert_eq!(ToClient::decode(&message.encode().0).unwrap(), message);
+        let mut old = message.encode_in(None, PROTOCOL_BEFORE_GESTURES).0;
+        old[2] = PROTOCOL_BEFORE_GESTURES;
+        let ToClient::Snapshot(read) = ToClient::decode_old_with(&old, &|_| None, true).unwrap() else { panic!() };
+        assert!(read.npcs.iter().all(|n| n.gesture.is_none() && n.reload.is_none()));
+        assert_eq!(read.npcs.iter().map(|n| (n.yaw, n.hp)).collect::<Vec<_>>(), s.npcs.iter().map(|n| (n.yaw, n.hp)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_characters_facing_takes_two_bytes_and_health_stays_below_the_top_bit() {
+        let n = NpcSnap { yaw: sent_yaw(-175.3), hp: 300.0, ..snapshot().npcs[0].clone() };
+        let (mut now, mut before) = (Writer::new(), Writer::new());
+        write_npc(&mut now, &n, PROTOCOL);
+        write_npc(&mut before, &n, PROTOCOL_BEFORE_GESTURES);
+        assert_eq!(before.0.len() - now.0.len(), 2);
+        let read = read_npc(&mut Reader::new(&now.0), true, true, true, true).unwrap();
+        assert_eq!((read.yaw, read.hp, read.gesture), (n.yaw, 127.0, None));
+        assert!((read.yaw - 184.7).abs() < 0.003, "{}", read.yaw);
+    }
+
+    #[test]
+    fn an_unknown_gesture_is_refused() {
+        let mut n = snapshot().npcs[0].clone();
+        n.gesture = Some(("tic_3", 1.0));
+        let mut w = Writer::new();
+        write_npc(&mut w, &n, PROTOCOL);
+        // The motion's number is before its start, at the end
+        let at = w.0.len() - 5;
+        w.0[at] = u8::MAX;
+        assert!(read_npc(&mut Reader::new(&w.0), true, true, true, true).is_err());
+    }
+
+    #[test]
+    fn every_motion_a_gesture_can_name_can_be_sent() {
+        use crate::mission::{Alertness, Stance};
+        use crate::sim::{hostage, original_ai};
+        let mut named: Vec<&str> = crate::ledge::Band::ALL.iter().map(|b| b.motion()).collect();
+        let draws = (0..100).map(|k| k as f32 / 100.0);
+        for stance in Stance::ALL.into_iter().map(Some).chain([None]) {
+            named.extend(draws.clone().map(|u| hostage::startle_motion(stance, u)));
+            named.extend(stance.and_then(hostage::stand_up));
+        }
+        let weapons = [original_ai::WeaponClass::None, original_ai::WeaponClass::LongArm, original_ai::WeaponClass::Other];
+        for weapon in weapons {
+            for a in [false, true] {
+                for b in [false, true] {
+                    for c in [false, true] {
+                        named.push(original_ai::startle_motion(a, b, weapon, c));
+                    }
+                }
+            }
+            named.extend((0..=u8::MAX).filter_map(|id| original_ai::animation_motion(id, weapon)));
+        }
+        for crouched in [false, true] {
+            named.extend([1, 2].map(|level| original_ai::stun_motion(level, crouched)));
+            for alert in [Alertness::Bored, Alertness::Ready, Alertness::Alert] {
+                named.extend(draws.clone().map(|u| original_ai::look_around_motion(alert, crouched, u)));
+            }
+        }
+        for m in named {
+            let b = gesture_byte(m).unwrap_or_else(|| panic!("{m} cannot be sent"));
+            assert_eq!(gesture_from(b).unwrap(), m);
+        }
     }
 
     #[test]
@@ -3105,10 +3617,89 @@ mod tests {
         assert_eq!(read_event(&mut Reader::new(&w.0)).unwrap(), Event::Sound { name: "C_GRFRAG.WAV".to_string(), at: Some([1.0, 7.0, 3.0]), gain: 1.0, by: None });
     }
 
+    // From protocol 54 a player says how long his reload lasts and his spare magazines; the layout before does not
+    #[test]
+    fn a_throw_by_its_motion_and_anothers_wind_up_are_carried() {
+        let throw = Throw { motion: 3, length: 1.47, ..Throw::new(2.0, 0.5) };
+        for (throw, winding, before) in [(Some(throw), None, Some(Throw::new(2.0, 0.5))), (None, Some(4.5), None)] {
+            for protocol in [PROTOCOL, PROTOCOL_BEFORE_RELOADS] {
+                let mut w = Writer(Vec::new());
+                write_throw(&mut w, throw, winding, protocol);
+                let mut r = Reader::new(&w.0);
+                let got = read_throw(&mut r, protocol).unwrap();
+                let want = if protocol == PROTOCOL { (throw, winding) } else { (before, None) };
+                assert_eq!(got, want, "{protocol}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_throw_that_lasts_no_time_is_refused() {
+        for length in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut w = Writer::new();
+            write_throw(&mut w, Some(Throw { motion: 1, length, ..Throw::new(1.0, 0.5) }), None, PROTOCOL);
+            assert!(read_throw(&mut Reader::new(&w.0), PROTOCOL).is_err(), "{length}");
+        }
+        let mut w = Writer::new();
+        write_throw(&mut w, Some(Throw { motion: 1, length: 1.1, ..Throw::new(1.0, 0.5) }), None, PROTOCOL);
+        assert!(read_throw(&mut Reader::new(&w.0), PROTOCOL).is_ok());
+    }
+
+    #[test]
+    fn another_players_wind_up_reaches_his_body_and_ends_there() {
+        let mut sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        for z in [0.0, 200.0] {
+            sim.add_player([0.0, 0.0, z]);
+        }
+        for from in [Some(2.0), None] {
+            let mut snap = Snapshot::capture(&sim, 1, 0, 0);
+            snap.players[1].charge_from = from;
+            snap.apply(&mut sim, 0);
+            assert_eq!(sim.players[1].charge_from, from);
+        }
+    }
+
+    #[test]
+    fn what_is_kept_of_a_way_up_is_sent_from_protocol_54() {
+        let climb = Climb { noted: Some([1.0, 2.0, 3.0]), due: 6, slope: 1.3, went: 1.2, stood: None };
+        let mine = PlayerSnap { climb, ..player(0) };
+        for (protocol, want) in [(PROTOCOL, climb), (PROTOCOL_BEFORE_RELOADS, Climb::default())] {
+            let mut w = Writer::new();
+            write_player(&mut w, &mine, protocol);
+            assert_eq!(read_player(&mut Reader::new(&w.0[..]), 0, protocol).unwrap().climb, want, "{protocol}");
+        }
+        let same_place = Climb { noted: climb.noted, due: 12, ..Climb::default() };
+        for base in [player(0), PlayerSnap { climb: Climb { went: 1.4, ..Climb::default() }, ..player(0) }, PlayerSnap { climb: same_place, ..player(0) }] {
+            let mut w = Writer::new();
+            write_player_delta(&mut w, &mine, &base, PROTOCOL);
+            let mut r = Reader::new(&w.0);
+            let mask = r.varint().unwrap();
+            assert_eq!(read_player_delta(&mut r, mask, &base, PROTOCOL).unwrap().climb, climb);
+        }
+    }
+
+    #[test]
+    fn a_reloads_length_and_the_spare_magazines_are_sent_from_protocol_54() {
+        let mine = PlayerSnap { reload_for: 0.84, spare_mags: Some(3), ..player(0) };
+        for (protocol, length, mags) in [(PROTOCOL, 0.84, Some(3)), (PROTOCOL_BEFORE_RELOADS, crate::sim::RELOAD_SECONDS, None)] {
+            let mut w = Writer::new();
+            write_player(&mut w, &mine, protocol);
+            let got = read_player(&mut Reader::new(&w.0[..]), 0, protocol).unwrap();
+            assert_eq!((got.reload_for, got.spare_mags), (length, mags), "{protocol}");
+        }
+        let base = PlayerSnap { reload_for: 3.0, spare_mags: None, ..player(0) };
+        let mut w = Writer::new();
+        write_player_delta(&mut w, &mine, &base, PROTOCOL);
+        let mut r = Reader::new(&w.0);
+        let mask = r.varint().unwrap();
+        let got = read_player_delta(&mut r, mask, &base, PROTOCOL).unwrap();
+        assert_eq!((got.reload_for, got.spare_mags), (0.84, Some(3)));
+    }
+
     // A hit sound is told apart from protocol 47; the layout before wrote it as any sound
     #[test]
     fn a_hit_sound_is_its_own_event_from_protocol_47() {
-        assert_eq!(PROTOCOL, 50);
+        assert_eq!(PROTOCOL, 58);
         let e = Event::HitSound { name: "C_HIT.WAV".to_string(), at: [1.0, 2.0, 3.0], by: None, time: 4.5 };
         let mut w = Writer::new();
         assert!(write_event(&mut w, &e));
@@ -3153,7 +3744,7 @@ mod tests {
     /// A hostage on a ladder is told to a client, which puts it on that ladder to draw it; a body not on one adds nothing
     #[test]
     fn a_climbing_character_goes_in_the_snapshot_from_protocol_37() {
-        assert_eq!(PROTOCOL, 50);
+        assert_eq!(PROTOCOL, 58);
         let mut snap = snapshot();
         snap.npcs[0] = NpcSnap { walking: false, aiming: false, gait: crate::sim::characters::Gait::Walk, climb: Some((3, true)), ..snap.npcs[0].clone() };
         let message = ToClient::Snapshot(snap.clone());
@@ -3233,7 +3824,7 @@ mod tests {
     // and a live peer of 32 is refused
     #[test]
     fn protocol_33_carries_the_scope_inputs_and_tapes_of_31_and_32_still_read_review() {
-        assert_eq!(PROTOCOL, 50);
+        assert_eq!(PROTOCOL, 58);
         let msg = ToServer::Input { token: 7, ack_snapshot: 1, first_seq: 3, view: 0, round: 0, slot: 0, inputs: vec![Input { zoom: crate::sim::ZOOM_IN, assist: 40, ..Input::default() }] };
         for earlier in [PROTOCOL_BEFORE_FIRE_MODE, PROTOCOL_BEFORE_SCOPE, PROTOCOL_BEFORE_LEGS, PROTOCOL_BEFORE_ROUNDS, PROTOCOL_BEFORE_VEHICLES, PROTOCOL_BEFORE_DAMAGE, PROTOCOL_BEFORE_OBJECTS, PROTOCOL_BEFORE_FALLS, PROTOCOL_BEFORE_STUNS, PROTOCOL_BEFORE_SPREAD, PROTOCOL_BEFORE_LADDER_PHASE, PROTOCOL_BEFORE_GLASS, PROTOCOL_BEFORE_HIT_SOUND] {
             let mut old = before_next_man(&msg);
@@ -3250,7 +3841,7 @@ mod tests {
 
     #[test]
     fn protocol_44_carries_the_hand_on_a_door_and_the_hosts_fluid_doors() {
-        assert_eq!(PROTOCOL, 50);
+        assert_eq!(PROTOCOL, 58);
         let msg = ToServer::Input { token: 7, ack_snapshot: 1, first_seq: 3, view: 0, round: 0, slot: 0, inputs: vec![Input { door: -10, ..Input::default() }] };
         assert_eq!(ToServer::decode(&msg.encode()).unwrap(), msg);
         let mut old = before_next_man(&msg);
@@ -3299,11 +3890,23 @@ mod tests {
         assert_eq!((token, inputs), (7, vec![input]));
     }
 
+    // Every protocol from the oldest a tape may hold to the last one is still read from a tape, and none from a live peer
+    #[test]
+    fn a_tape_of_every_earlier_protocol_is_still_opened() {
+        for protocol in PROTOCOL_BEFORE_FIRE_MODE..PROTOCOL {
+            let mut w = Writer::new();
+            header(&mut w, 1);
+            w.0[2] = protocol;
+            assert_eq!(check_header(&mut Reader::new(&w.0), true).unwrap(), (1, protocol));
+            assert!(check_header(&mut Reader::new(&w.0), false).is_err(), "a live peer of {protocol}");
+        }
+    }
+
     // A tape of protocol 45 holds a broken pane as the pane, the place, the way and the draw alone: it reads as a bullet's
     // break with the damage that breaks plain glass, and what follows it in the packet reads as it was written
     #[test]
     fn a_replay_reads_a_broken_pane_of_protocol_45() {
-        assert_eq!(PROTOCOL, 50);
+        assert_eq!(PROTOCOL, 58);
         let mut s = snapshot();
         s.events = Vec::new();
         let (mut base, _) = ToClient::Snapshot(s.clone()).encode_in(None, 45);
@@ -3893,5 +4496,22 @@ mod tests {
         let accept = ToClient::Accept { token: 1, slot: 0, tick: 2, setup: setup(), mods: mods.clone() };
         let ToClient::Accept { mods: got, .. } = ToClient::decode(&accept.encode().0).unwrap() else { panic!("not an accept") };
         assert_eq!(got, mods);
+    }
+
+    #[test]
+    fn a_peek_goes_whole_with_all_it_keeps() {
+        let state = peek::State::from_words(0b111_1011, [0.37f32, -12.5, -0.75, 3.3].map(f32::to_bits));
+        assert_ne!(state, peek::State::default());
+        let peek = Some(Peek { right: false, crouched: true, frame: 12.3456, returning: true });
+        for (state, peek) in [(state, peek), (state, None), (peek::State::default(), peek)] {
+            let mut w = Writer::new();
+            write_peek(&mut w, peek, &state, PROTOCOL);
+            let mut r = Reader::new(&w.0);
+            assert_eq!(read_peek(&mut r, PROTOCOL).unwrap(), (peek, state));
+        }
+        let mut w = Writer::new();
+        write_peek(&mut w, peek, &state, PROTOCOL_BEFORE_PEEK);
+        assert_eq!(w.0.len(), 2);
+        assert_eq!(read_peek(&mut Reader::new(&w.0), PROTOCOL_BEFORE_PEEK).unwrap(), (Some(Peek { frame: 12.5, ..peek.unwrap() }), peek::State::default()));
     }
 }

@@ -472,7 +472,7 @@ impl OpsGear {
             #[cfg(unix)]
             let _ = std::process::Command::new("kill").args(["-s", "KILL", "--", &format!("-{}", child.id())]).stderr(std::process::Stdio::null()).status();
             #[cfg(windows)]
-            let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+            let _ = crate::own_console::quiet(std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())).status();
             let _ = child.kill();
         }
         let _ = child.wait();

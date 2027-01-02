@@ -24,6 +24,7 @@ use rogue_reborn::testrun::{self, Step, Test};
 use rogue_reborn::testrun_expect::{has_args, Kind};
 
 use crate::args::Args;
+use crate::movie_player::MoviePlayer;
 use crate::shell_gl::{Fit, ShellGl};
 use crate::state::Toggles;
 
@@ -90,7 +91,30 @@ pub fn key_down(action: Action) -> bool {
     action != Action::Release
 }
 
+/// What a key's event is to the menus: down or up, or nothing. Under a movie a key that repeats is
+/// no new press, or one held from before would skip it when let go
+fn key_event(action: Action, under_movie: bool) -> Option<bool> {
+    (!under_movie || action != Action::Repeat).then(|| key_down(action))
+}
+
+/// Whether this run plays movies: not a picture or dump run, but for a picture at a time in one
+pub fn movies_play(args: &Args) -> bool {
+    !args.dump && (args.screenshot.is_none() || args.movie_at.is_some())
+}
+
 pub fn route(shell: &mut Shell, input: Input, down: bool) {
+    // A movie has every key and button
+    if shell.movie_input(input, down) {
+        return;
+    }
+    // The REMAP KEYS window takes the key a row waits for
+    if shell.remap_key(input, down) {
+        return;
+    }
+    // Our options pages: Y sets a row back, X held shows the HUD full size
+    if shell.options_key(input, down) {
+        return;
+    }
     // The PLAN page's map keys come first, as the original's key map has them
     if shell.plan_map_key(input, down) {
         return;
@@ -163,6 +187,21 @@ pub fn pointer_event(shell: &mut Shell, ev: Ev) {
         Ev::Scroll(k, seconds) => shell.pointer_scroll(k, seconds),
         Ev::Hide(_) => shell.pointer_hidden(),
     }
+}
+
+/// Each setting's Stock as the console takes it: the value its declaration names for Stock, or else its default
+pub fn stock_of(console: &rogue_reborn::console::Console<Toggles>) -> HashMap<String, String> {
+    console
+        .cvars()
+        .iter()
+        .map(|c| {
+            let stock = match c.origin() {
+                rogue_reborn::cvar::Origin::Enhancement { original, .. } => original.to_string(),
+                _ => c.default().to_string(),
+            };
+            (c.name.to_string(), stock)
+        })
+        .collect()
 }
 
 /// The console's settings as the options window shows them
@@ -451,6 +490,8 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
     if let Some(p) = rogue_reborn::shell::rewards::path() {
         shell.rewards = rogue_reborn::shell::rewards::Rewards::load(&p);
     }
+    // VIEW RESULTS writes the original's results file too (none for a test run's card)
+    shell.results_log = rogue_reborn::testrun::data_dir().filter(|_| card.is_none());
     players_files(&mut shell, card.is_some(), args.screenshot.is_some() || args.dump);
     if shell.assets.dp.roots.len() > 1 {
         let names: Vec<String> = shell.assets.dp.roots.iter().map(|r| r.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())).collect();
@@ -474,6 +515,8 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
     config.load(&mut console, &mut toggles, &mut out);
     out.iter().for_each(|l| eprintln!("{l}"));
     shell.set_cvars(cvars_of(&console, &mut toggles));
+    shell.stock = stock_of(&console);
+    shell.set_bindings(rogue_reborn::shell::remap::Keys::of_console(&console));
     // The original's own settings, for its options that set nothing of ours (read-only). A
     // hidden run reads them only when RR_WINE_PREFIX names a prefix, so that it shows the same
     // wherever it runs and never the player's own
@@ -489,9 +532,10 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
     // The loading screen before planning goes on the display from inside the work it stands for
     let size = std::rc::Rc::new(std::cell::Cell::new(window.get_framebuffer_size()));
     shell.load_screen = Some(load_screen(window.render_context(), size.clone()));
+    shell.movies_off = !movies_play(args);
     if let Some(state) = &args.shell_return {
         // The launcher's CREDITS with its return to the launcher: their end ends the program
-        shell.credits_end_quits = args.exit_after && state == "credits";
+        shell.credits_end_quits = args.exit_after && (state == "credits" || state == "credits:final");
         shell.restore(state);
     }
     if let Some((_, t)) = &card {
@@ -502,6 +546,12 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
         }
     }
     let mut sounds = Sounds::new(args, &shell.assets.dp);
+    let mut movies = MoviePlayer::default();
+    // The movies of a start that goes to the main menu. A return to the shell, the launcher's
+    // starts and a card show none
+    if args.shell_return.is_none() && card.is_none() {
+        shell.play_start_movies();
+    }
     let mut pad = if hidden { crate::pad_input::PadInput::default() } else { crate::pad_input::PadInput::on_menus() };
     let mut gl = ShellGl::new(&shell);
     // The shell's files read again (a mod switched): the art and the sounds' places go with them
@@ -538,12 +588,15 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                     }
                 }
                 WindowEvent::Key(key, _, action, _) => {
+                    toggles.pad_active = false;
                     if let Some(i) = crate::keys::key_input(key) {
                         // The dump key (F2) works in the menus as in a game
                         if dump_pressed(console.bindings(), i, action == Action::Press) {
                             dump_wanted = true;
                         }
-                        route(&mut shell, i, key_down(action));
+                        if let Some(down) = key_event(action, shell.movie().is_some()) {
+                            route(&mut shell, i, down);
+                        }
                     }
                 }
                 WindowEvent::MouseButton(b, action, _) => route(&mut shell, crate::keys::button_input(b), action == Action::Press),
@@ -572,9 +625,13 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                 if dump_pressed(console.bindings(), i, down) {
                     dump_wanted = true;
                 }
+                toggles.pad_active = true;
                 route(&mut shell, i, down);
             }
         }
+        shell.framebuffer = [fw, fh];
+        shell.strip_mode = crate::quick_menu::video_mode(crate::args::size_of(toggles.video_resolution), &shell.registry);
+        shell.pad_labels = args.pad_labels.or_else(|| toggles.pad_active.then(|| pad.labels()));
         // The card's next step
         let mut stepped = false;
         if wait_frames > 0 {
@@ -596,6 +653,7 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                     let mut out = Vec::new();
                     console.run(&mut toggles, line, &mut out);
                     shell.set_cvars(cvars_of(&console, &mut toggles));
+                    shell.set_bindings(rogue_reborn::shell::remap::Keys::of_console(&console));
                 }
                 _ => {}
             }
@@ -618,6 +676,7 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
                     sounds.effect(&e, &toggles);
                 }
                 Effect::Voice(_) => sounds.effect(&e, &toggles),
+                Effect::Chosen(names) => config.keep(names),
                 Effect::Cvar(line) => {
                     let mut out = Vec::new();
                     console.run(&mut toggles, line, &mut out);
@@ -656,7 +715,11 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
             gl = ShellGl::new(&shell);
             sounds.dp = shell.assets.dp.clone();
         }
-        gl.draw(&shell, &shell.draw(), [fw, fh]);
+        movies.update(&mut shell, sounds.sound.as_mut(), hidden.then_some(1.0 / 60.0));
+        match shell.movie() {
+            Some(_) => gl.draw_movie(&shell, movies.shown(), [fw, fh]),
+            None => gl.draw(&shell, &shell.draw(), [fw, fh]),
+        }
         if std::mem::take(&mut dump_wanted) {
             let rgb = crate::opengl::read_framebuffer(fw, fh);
             let settings = crate::settinglog::setting_lines(&crate::settinglog::settings(&console, &mut toggles));
@@ -681,7 +744,9 @@ pub fn run(args: &mut Args, card: Option<(String, Test)>) -> Ended {
         }
         // A hidden run takes its picture once the steps are done and the screen has settled: half
         // a second on, and no sooner than the main menu's art has faded in (a second)
-        if hidden && done_at.is_some_and(|d| frame_no >= (d + 30).max(75)) {
+        // A picture of a movie waits for its time, or for the movies to be over
+        let movie_due = args.movie_at.is_none_or(|at| shell.movie().is_none() || movies.time().is_some_and(|t| t >= at));
+        if hidden && movie_due && done_at.is_some_and(|d| frame_no >= (d + 30).max(75)) {
             if let Some(path) = &args.screenshot {
                 let rgb = crate::opengl::read_framebuffer(fw, fh);
                 match rogue_reborn::png::write_png(path, fw as u32, fh as u32, &rgb) {
@@ -822,6 +887,7 @@ mod tests {
         let mut console = crate::state::console(&mut toggles);
         assert!(dump_pressed(console.bindings(), Input::F2, true));
         assert!(!dump_pressed(console.bindings(), Input::F2, false));
+        console.run(&mut toggles, "unbind PAD_MISC", &mut Vec::new());
         assert!(!dump_pressed(console.bindings(), Input::PadMisc, true));
         console.run(&mut toggles, "bind PAD_MISC dump", &mut Vec::new());
 
@@ -1044,6 +1110,25 @@ mod tests {
         a.from_shell = Some("launcher_plan:CL01_HRC:hard:-:0:d/squad.pln".to_string());
         a.mission = Some("CL01_HRC".to_string());
         assert_eq!(retry_plan_state(&a), a.from_shell);
+    }
+
+    #[test]
+    fn a_key_held_into_a_movie_is_no_new_press() {
+        assert_eq!(key_event(Action::Repeat, true), None);
+        assert_eq!(key_event(Action::Press, true), Some(true));
+        assert_eq!(key_event(Action::Release, true), Some(false));
+        assert_eq!(key_event(Action::Repeat, false), Some(true));
+    }
+
+    #[test]
+    fn only_a_picture_run_asked_for_a_time_in_a_movie_plays_them_unseen() {
+        let args = |words: &[&str]| crate::args::parse(words.iter().map(|w| w.to_string()));
+        assert!(movies_play(&args(&[])));
+        assert!(!movies_play(&args(&["--screenshot", "s.png"])));
+        assert!(!movies_play(&args(&["--dump"])));
+        assert!(!movies_play(&args(&["--dump", "--movie-at", "20"])));
+        assert!(!movies_play(&args(&["--dump", "--screenshot", "s.png", "--movie-at", "20"])));
+        assert!(movies_play(&args(&["--screenshot", "s.png", "--movie-at", "20"])));
     }
 
     #[test]

@@ -261,6 +261,8 @@ pub struct WorldModel {
     pub old: Option<String>,
     /// How a charge sits; none for a mission object
     pub seat: Option<Seat>,
+    /// What it is lit as where it is placed: a remote device or a mission object; none for a charge
+    pub lit: Option<Thing>,
     /// How a mission object is turned: its record's quaternion (x, y, z, w). CL08's second jet and
     /// its Cessnas face the other way unturned.
     pub turn: [f32; 4],
@@ -275,17 +277,22 @@ pub fn world_models(g: &Gadgets, mso: &dyn Fn(&str) -> Option<MsoObject>) -> Vec
         pos: c.pos,
         old: None,
         seat: Some(Seat { facing: c.facing, normal: c.normal, on_door: c.door.is_some() }),
+        lit: None,
         turn: [0.0, 0.0, 0.0, 1.0],
     });
-    let pucks = g.pucks.iter().filter(|p| p.model.is_some()).map(|p| WorldModel { file: p.model.clone(), pos: p.pos, old: None, seat: None, turn: p.turn() });
-    let objects = g.objects.iter().filter_map(|o| {
-        let Some(m) = mso(&o.model) else { return Some(WorldModel { file: None, pos: o.pos, old: None, seat: None, turn: o.turn }) };
+    let pucks = g.pucks.iter().filter(|p| p.model.is_some()).map(|p| WorldModel { file: p.model.clone(), pos: p.pos, old: None, seat: None, lit: Some(Thing::Device { by: p.by, made: p.made.to_bits() }), turn: p.turn() });
+    let objects = g.objects.iter().enumerate().filter_map(|(i, o)| {
+        if o.wear.gone {
+            return None;
+        }
+        let lit = Some(Thing::Object(i));
+        let Some(m) = mso(&o.model) else { return Some(WorldModel { file: None, pos: o.pos, old: None, seat: None, lit, turn: o.turn }) };
         // "none": nothing is drawn (a bugged phone's model after)
         let shown = |file: &str| !file.is_empty() && !file.eq_ignore_ascii_case("none");
         // A model after of "none" leaves the old one standing
         let before = m.model(false);
         let file = Some(m.model(o.done)).filter(|f| shown(f)).unwrap_or(before);
-        shown(file).then(|| WorldModel { file: Some(file.to_string()), pos: o.pos, old: o.done.then(|| before.to_string()), seat: None, turn: o.turn })
+        shown(file).then(|| WorldModel { file: Some(file.to_string()), pos: o.pos, old: o.done.then(|| before.to_string()), seat: None, lit, turn: o.turn })
     });
     charges.chain(pucks).chain(objects).collect()
 }
@@ -296,6 +303,8 @@ struct Part {
     verts: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    /// The colour the model's file gives each corner
+    colors: Vec<[f32; 3]>,
 }
 
 /// A model ready to draw, with the box its corners fill
@@ -304,6 +313,10 @@ struct Drawn {
     lo: [f32; 3],
     hi: [f32; 3],
 }
+
+use crate::render::assets::push_corners;
+use crate::render::draw::file_shade;
+use rogue_reborn::lighting::{Lighting, PlacedKey, Thing};
 
 thread_local! {
     /// By level and file: a model's textures may be the level's own
@@ -336,24 +349,24 @@ fn load_model(file: &str, map_num: &str) -> Option<Drawn> {
         eprintln!("{file}: not drawn, a box in its place: its model does not read whole");
         return None;
     }
-    let mut by_material: std::collections::BTreeMap<u32, (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>)> = std::collections::BTreeMap::new();
+    let mut by_material: std::collections::BTreeMap<u32, (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 3]>, Vec<[f32; 3]>)> = std::collections::BTreeMap::new();
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for object in &model.geometries.objects {
         for od in &object.object_datas {
-            let (verts, normals, uvs) = by_material.entry(od.material).or_default();
-            for (face, (f, t)) in od.faces.face_indices.iter().zip(&od.faces.texture_indices).enumerate() {
-                for (i, k) in [(f.0, t.0), (f.1, t.1), (f.2, t.2)] {
-                    let v = &object.vertices[i as usize];
-                    for (a, x) in [v.x, v.y, v.z].into_iter().enumerate() {
-                        lo[a] = lo[a].min(x);
-                        hi[a] = hi[a].max(x);
-                    }
-                    verts.push([v.x, v.y, v.z]);
+            let (verts, uvs, colors, normals) = by_material.entry(od.material).or_default();
+            let first = verts.len();
+            push_corners(&object.vertices, od, verts, uvs, colors);
+            for (face, t) in od.faces.texture_indices.iter().enumerate().take(od.faces.face_indices.len()) {
+                for k in [t.0, t.1, t.2] {
                     // The corner's own normal, or the face's where it has none
                     let n = od.texture_vertices.normals.get(k as usize).map(|n| [n.x, n.y, n.z]).filter(|n| n.iter().any(|&c| c != 0.0));
                     normals.push(n.or_else(|| od.faces.normals.get(face).map(|n| [n.x, n.y, n.z])).unwrap_or_default());
-                    let uv = &od.texture_vertices.uv_coords[k as usize];
-                    uvs.push([uv.u, uv.v]);
+                }
+            }
+            for v in &verts[first..] {
+                for a in 0..3 {
+                    lo[a] = lo[a].min(v[a]);
+                    hi[a] = hi[a].max(v[a]);
                 }
             }
         }
@@ -364,15 +377,15 @@ fn load_model(file: &str, map_num: &str) -> Option<Drawn> {
     }
     // With the texture properties' colour keys (the breaching charge's black is clear)
     let mut cache = HashMap::new();
-    let parts: Vec<Part> = by_material.into_iter().map(|(m, (verts, normals, uvs))| {
+    let parts: Vec<Part> = by_material.into_iter().map(|(m, (verts, uvs, colors, normals))| {
         let texture = crate::textures::ensure_texture(&model.materials, m as usize, map_num, &mut cache);
-        Part { texture, verts, normals, uvs }
+        Part { texture, verts, normals, uvs, colors }
     }).collect();
     eprintln!("loaded {file} ({} parts, textures {})", parts.len(), if parts.iter().all(|p| p.texture.is_some()) { "ok" } else { "missing" });
     Some(Drawn { parts, lo, hi })
 }
 
-/// The least light a vehicle or a door's piece is drawn in, the same floor a casing has: a small
+/// The least light a vehicle is drawn in: a small
 /// model in a dim place came out black (its textures are dark and the characters' light there is a
 /// sixth of full)
 pub fn placed_light(tint: [f32; 3]) -> [f32; 3] {
@@ -388,13 +401,22 @@ fn placed_corners(d: &Drawn, m: &[f32; 16]) -> Vec<([f32; 3], [f32; 3])> {
     }).collect()
 }
 
-/// Draws `d` placed by the column-major matrix `m`, in the colour `light`
-fn draw_lit(d: &Drawn, m: &[f32; 16], textured: bool, light: [f32; 3]) {
-    draw_corners(d, m, textured, &mut std::iter::repeat(light));
+/// The colour of each corner of `d` placed by `m`. `room` is given for a thing lit where it is placed (a remote
+/// device or a mission object): the ambient and its own room's lights, its file's colour not used. Any other model
+/// takes no light and shows its file's colours. In night vision both show their textures alone
+fn model_colors(d: &Drawn, m: &[f32; 16], lighting: Option<&Lighting>, room: Option<Option<u32>>, night: bool) -> Vec<[f32; 3]> {
+    match (lighting, room) {
+        (Some(l), Some(room)) if !night => l.placed_colors(room, &placed_corners(d, m)),
+        (_, Some(_)) => vec![[1.0; 3]; d.parts.iter().map(|p| p.verts.len()).sum()],
+        (_, None) => {
+            let shade = file_shade(lighting, night);
+            d.parts.iter().flat_map(|p| &p.colors).map(|&c| shade(c)).collect()
+        }
+    }
 }
 
 /// Draws `d` placed by the column-major matrix `m`, each corner in the next colour of `colors`
-fn draw_corners(d: &Drawn, m: &[f32; 16], textured: bool, colors: &mut dyn Iterator<Item = [f32; 3]>) {
+fn draw_model(d: &Drawn, m: &[f32; 16], textured: bool, colors: &mut dyn Iterator<Item = [f32; 3]>) {
     unsafe {
         glPushMatrix();
         glMultMatrixf(m.as_ptr());
@@ -480,7 +502,7 @@ pub fn draw_plan_object(file: &str, map_num: &str, at: [f32; 3], turn: [f32; 4])
         unsafe {
             glEnable(GL_ALPHA_TEST);
             glAlphaFunc(GL_GREATER, 0.5);
-            draw_lit(d, &turned_matrix(at, turn), true, [1.0; 3]);
+            draw_model(d, &turned_matrix(at, turn), true, &mut std::iter::repeat([1.0; 3]));
             glDisable(GL_ALPHA_TEST);
         }
     });
@@ -517,7 +539,7 @@ pub fn draw_vehicles(sim: &Sim, map_num: &str, textured: bool, light: &dyn Fn([f
                 unsafe {
                     glEnable(GL_ALPHA_TEST);
                     glAlphaFunc(GL_GREATER, 0.5);
-                    draw_lit(d, &matrix, textured, tint);
+                    draw_model(d, &matrix, textured, &mut std::iter::repeat(tint));
                     glDisable(GL_ALPHA_TEST);
                 }
             });
@@ -528,7 +550,7 @@ pub fn draw_vehicles(sim: &Sim, map_num: &str, textured: bool, light: &dyn Fn([f
     }
 }
 
-pub fn draw_debris(sim: &Sim, map_num: &str, textured: bool, detail: usize, light: &dyn Fn([f32; 3]) -> [f32; 3]) {
+pub fn draw_debris(sim: &Sim, map_num: &str, textured: bool, detail: usize, lighting: Option<&Lighting>, night: bool) {
     if sim.debris.is_empty() {
         return;
     }
@@ -541,7 +563,8 @@ pub fn draw_debris(sim: &Sim, map_num: &str, textured: bool, detail: usize, ligh
             unsafe {
                 glEnable(GL_ALPHA_TEST);
                 glAlphaFunc(GL_GREATER, 0.5);
-                draw_lit(d, &p.matrix(), textured, placed_light(light(p.pos)));
+                let matrix = p.matrix();
+                draw_model(d, &matrix, textured, &mut model_colors(d, &matrix, lighting, None, night).into_iter());
                 glDisable(GL_ALPHA_TEST);
             }
         });
@@ -552,17 +575,25 @@ pub fn draw_debris(sim: &Sim, map_num: &str, textured: bool, detail: usize, ligh
 }
 
 /// In the world (map space, with the world's matrices set): the charges and mines put down and the
-/// mission's objects, each with its own model, or a red box where there is none to draw. `light`
-/// gives each corner of a model standing at a place its colour, from the corner's place and normal.
+/// mission's objects, each with its own model, or a red box where there is none to draw. The remote
+/// devices and mission objects are lit once by the lights of the room `room_of` finds at their place
+/// (and a mission object again when its model changes); the charges and mines take no light.
 /// No marker is drawn over an object.
-pub fn draw_world(sim: &Sim, map_num: &str, textured: bool, light: &dyn Fn([f32; 3], &[([f32; 3], [f32; 3])]) -> Vec<[f32; 3]>) {
+pub fn draw_world(sim: &Sim, map_num: &str, textured: bool, lighting: Option<&Lighting>, night: bool, room_of: &dyn Fn([f32; 3]) -> Option<u32>) {
     let g = &sim.gadgets;
     if g.placed.is_empty() && g.pucks.is_empty() && g.objects.is_empty() {
+        if let Some(l) = lighting {
+            l.keep_placed(|_| false);
+        }
         return;
     }
     let mut boxes = Vec::new();
     forget_stale();
-    for m in world_models(g, &object_file) {
+    let models = world_models(g, &object_file);
+    if let Some(l) = lighting {
+        l.keep_placed(|key| models.iter().any(|m| m.lit == Some(key.thing)));
+    }
+    for m in models {
         let draw = |file: &str| MODELS.with(|c| {
             let mut cache = c.borrow_mut();
             let key = (map_num.to_string(), file.to_ascii_lowercase());
@@ -571,12 +602,18 @@ pub fn draw_world(sim: &Sim, map_num: &str, textured: bool, light: &dyn Fn([f32;
                 Some(seat) => seat_matrix(m.pos, seat, d.lo, d.hi),
                 None => turned_matrix(m.pos, m.turn),
             };
-            let colors = light(m.pos, &placed_corners(d, &at));
             unsafe {
                 // Cut out where a texture's colour key makes it clear, as the level's opaque faces are
                 glEnable(GL_ALPHA_TEST);
                 glAlphaFunc(GL_GREATER, 0.5);
-                draw_corners(d, &at, textured, &mut colors.into_iter());
+                let colors = match (m.lit, lighting) {
+                    (Some(thing), Some(l)) if !night => {
+                        let key = PlacedKey { thing, file: file.to_string() };
+                        l.placed_once(&key, || model_colors(d, &at, lighting, Some(room_of(m.pos)), night))
+                    }
+                    _ => model_colors(d, &at, lighting, m.lit.map(|_| None), night).into(),
+                };
+                draw_model(d, &at, textured, &mut colors.iter().copied());
                 glDisable(GL_ALPHA_TEST);
             }
             true
@@ -601,6 +638,8 @@ mod tests {
     use super::*;
     use rogue_reborn::equipment::ChargeKind;
     use rogue_reborn::gadget::{MissionObject, Placed};
+    use rogue_reborn::dmp::{Dmp, Kind, Light};
+    use rogue_reborn::lighting::gamma_table;
 
     #[test]
     fn the_models_and_objects_kept_are_read_again_only_when_the_epoch_moves() {
@@ -613,7 +652,7 @@ mod tests {
     }
 
     fn object(file: &str, done: bool) -> MissionObject {
-        MissionObject { action: "Disarm Bomb".into(), name: "Mine1".into(), model: file.into(), pos: [1.0, 2.0, 3.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done, minimum: None, skill: Some(rogue_reborn::mission::MsoSkill::Demolitions), active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None }
+        MissionObject { action: "Disarm Bomb".into(), name: "Mine1".into(), model: file.into(), pos: [1.0, 2.0, 3.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done, minimum: None, skill: Some(rogue_reborn::mission::MsoSkill::Demolitions), active: true, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None }
     }
 
     fn mso_file(before: &str, after: &str) -> MsoObject {
@@ -688,13 +727,38 @@ mod tests {
         assert_eq!(placed_light([1.0, 0.9, 1.0]), [1.0, 0.9, 1.0], "a bright place keeps its light");
     }
 
+    /// A one-corner model in the files' half grey, facing up
+    fn grey_model() -> Drawn {
+        let part = Part { texture: None, verts: vec![[0.0; 3]], normals: vec![[0.0, 1.0, 0.0]], uvs: vec![[0.0; 2]], colors: vec![[0.5; 3]] };
+        Drawn { parts: vec![part], lo: [0.0; 3], hi: [0.0; 3] }
+    }
+
+    /// Room 1 has a lamp over the things, room 2 none
+    fn two_rooms() -> Lighting {
+        let lamp = Light { room: "1".into(), name: "l".into(), kind: Kind::Point, direction: [0.0, -1.0, 0.0], position: [0.0, 100.0, 0.0], cone_degrees: 0.0, range: 400.0, diffuse: [0.8; 3], ambient: [0.0; 3] };
+        Lighting::new(Dmp { ambient: [0.15; 3], lights: vec![lamp] }, gamma_table(0.9))
+    }
+
     #[test]
-    fn a_models_corners_are_placed_with_it_and_their_normals_turned() {
-        let part = Part { texture: None, verts: vec![[0.0, 0.0, 100.0]], normals: vec![[0.0, 0.0, 1.0]], uvs: vec![[0.0; 2]] };
-        let d = Drawn { parts: vec![part], lo: [0.0; 3], hi: [0.0; 3] };
-        let got = placed_corners(&d, &turned_matrix([10.0, 20.0, 30.0], [0.0, 1.0, 0.0, 0.0]));
-        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001);
-        assert!(near(got[0].0, [10.0, 20.0, -70.0]) && near(got[0].1, [0.0, 0.0, -1.0]), "{got:?}");
+    fn a_mine_is_its_files_grey_in_any_room_and_a_remote_device_takes_its_rooms_light() {
+        let (d, lit) = (grey_model(), two_rooms());
+        let at = turned_matrix([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        let color = |room: Option<u32>, is_lit: bool| model_colors(&d, &at, Some(&lit), is_lit.then_some(room), false)[0][0];
+        let grey = 118.0 / 255.0;
+        assert_eq!((color(Some(1), false), color(Some(2), false)), (grey, grey), "a mine or C4, lit room or dark");
+        assert!(color(Some(2), true) < color(Some(1), true) - 0.3, "a sensor: {} {}", color(Some(2), true), color(Some(1), true));
+        assert_eq!(model_colors(&d, &at, Some(&lit), Some(Some(1)), true)[0], [1.0; 3], "night vision: the texture alone");
+        assert_eq!(model_colors(&d, &at, None, Some(Some(1)), false)[0], [1.0; 3], "no lights in the level");
+    }
+
+    #[test]
+    fn pucks_and_mission_objects_are_lit_and_charges_are_not() {
+        let mut g = Gadgets::default();
+        g.placed.push(placed(ChargeKind::Claymore, Some("claymore.qob"), None));
+        g.pucks.push(rogue_reborn::gadget::Puck { model: Some("hbpuck.sob".into()), ..rogue_reborn::gadget::Puck::sensor([0.0; 3], 0) });
+        g.objects.push(object("switch.mso", false));
+        let lit: Vec<bool> = world_models(&g, &|_| Some(mso_file("switch_up.rob", "switch_down.rob"))).iter().map(|m| m.lit.is_some()).collect();
+        assert_eq!(lit, vec![false, true, true]);
     }
 
     #[test]

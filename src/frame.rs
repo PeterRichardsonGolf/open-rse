@@ -185,6 +185,17 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
     // The over-the-shoulder camera, when the player has it on and the host (if any) allows it: one
     // camera for the man the player plays, one taken over and one watched
     pview.watching = squad.as_ref().is_some_and(|s| s.observing());
+    // His own man's view goes no further up or down than the sim lets him look; a free or a watcher's camera keeps
+    // its own limits. The turn and look keys turn it as the mouse does.
+    pview.look_limit = (toggles.first_person && !pview.watching).then(|| sim.look_limit(me));
+    if let Some(limit) = pview.look_limit.filter(|_| session.playback.is_none() && session.scene_replay.is_none()) {
+        let held = [Action::TurnLeft, Action::TurnRight, Action::LookUp, Action::LookDown].map(|a| console.down(a));
+        let by = crate::input::KEY_TURN * raw_dt * toggles.view_ratio(pview.aim);
+        crate::input::turn_keys(&mut pview.camera, held, by, limit);
+    }
+    // Center View: the level angle goes to the sim, and so into a recording, with the view's other angles
+    let own_view = toggles.first_person && !pview.watching && session.playback.is_none() && session.scene_replay.is_none();
+    pview.center_view(console.down(Action::CenterView), toggles.mouse_look, toggles.stick_pitch, own_view);
     // The fixed camera is a replay's only
     toggles.fixed_camera &= session.playback.is_some();
     crate::view::fixed_step(sim, &pview.camera, toggles, me);
@@ -242,8 +253,13 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
     // The hand on a door (`fluid_doors`): only for the man the player plays, in his own view, in a game not a replay
     let hand = rogue_reborn::sim::door_hand::hand_allowed(session.net.is_some(), toggles.fluid_doors) && session.playback.is_none() && session.scene_replay.is_none() && toggles.first_person && !toggles.map.is_open()
         && !squad.as_ref().is_some_and(|s| s.observing());
-    let at = if hand { sim.door_hand(me) } else { Default::default() };
+    let mut at = if hand { sim.door_hand(me) } else { Default::default() };
+    // A busy man's use key is not held back for the door: kept down, it works it once he is free
+    at.key &= !sim.hands_at_work(me);
     pressed.door.frame(at, (hand && sim.hand_stands(me)).then_some(me), toggles.zoom_factor > 1.0 || console.down(Action::Walk));
+    // After a throw the gun comes back by itself (`throw_to_gun`): only to the man the player plays, in his own view
+    let own_man = toggles.first_person && session.playback.is_none() && session.scene_replay.is_none() && !squad.as_ref().is_some_and(|s| s.observing());
+    let gun_back = pview.after_throw.step(sim, me, toggles.throw_to_gun && own_man, pressed.gun || pressed.grenade || pressed.select != 0, pressed.select != 0);
     // The game runs in fixed ticks, however fast the frames come
     let moving = [Action::Forward, Action::Back, Action::MoveLeft, Action::MoveRight].into_iter().any(|a| console.down(a));
     let mut input = sim::Input {
@@ -260,9 +276,10 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
         fire: console.down(Action::Attack),
         use_key: pressed.use_key || !pressed.use_held.is_empty(),
         reload: pressed.reload,
-        gun: pressed.gun,
+        gun: pressed.gun || gun_back,
         grenade: pressed.grenade,
         firemode: pressed.firemode,
+        select: pressed.select,
         toggle_culling: pressed.culling,
         observer: (!toggles.first_person).then(|| [pview.camera.position[0], pview.camera.position[1], -pview.camera.position[2]]),
         ..sim::Input::default()
@@ -287,6 +304,16 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
             }
             Some(squad) => {
                 let said = squad.command_aimed(sim, me, order, aim, tap);
+                // An action button of the orders page says in its own words that it cannot be done
+                // (an order queued ahead of the button's is left to its own words)
+                if toggles.orders.given == Some(order) {
+                    toggles.orders.given = None;
+                    if rogue_reborn::sim::squad::refused_answer(said)
+                        && let Some(words) = rogue_reborn::levels::game_text("AW_UNABLE")
+                    {
+                        squad.unable(sim, me, words);
+                    }
+                }
                 // "none" while watching: the man watched has no team to take it
                 order_outcome(said, squad.observing() && !matches!(order, Command::TeamObject(_)))
             }
@@ -359,7 +386,7 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
                         fov: toggles.world_fov(pview.aim),
                     });
                     input.assist = sim::assist::for_frame(sim::assist::Source {
-                        live_alone: session.net.is_none(),
+                        granted: session.net.is_none() || session.joined.as_ref().is_some_and(|s| !s.pvp),
                         pad_active: toggles.pad_fires(),
                         observing: squad.as_ref().is_some_and(|s| s.observing()),
                         level: toggles.aim_assist,
@@ -395,11 +422,12 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
             Some((client, link)) => {
                 let now = session.net_clock.elapsed().as_secs_f64();
                 link.set_time(now);
-                let news = rogue_reborn::hitch::exclusive(rogue_reborn::hitch::Phase::Net, || client.tick(now, link, sim, tick_input));
+                let sent = sim::Input { run: sim.run_to_send(me, &tick_input), ..tick_input };
+                let news = rogue_reborn::hitch::exclusive(rogue_reborn::hitch::Phase::Net, || client.tick(now, link, sim, sent));
                 // The client's optic is its own timeline: the host's tick does not move it, so it moves here
                 sim.step_optics(sim::TICK);
                 if let Some(rec) = session.net_recorder.as_mut() {
-                    rec.ticked(now, tick_input, client, sim);
+                    rec.ticked(now, sent, client, sim);
                 }
                 news
             }
@@ -457,7 +485,7 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
         (input.reload, input.gun, input.grenade, input.firemode, input.toggle_culling) = (false, false, false, false, false);
         input.zoom = 0;
         input.door = 0;
-        (input.item, input.detonate) = (false, false);
+        (input.item, input.detonate, input.select) = (false, false, 0);
         timing.tick_budget -= sim::TICK;
         ticks += 1;
     }
@@ -466,6 +494,7 @@ pub fn run_ticks(pass: TickPass, sim: &mut sim::Sim, session: &mut Session, squa
     }
     if ticks > 0 {
         (pressed.use_key, pressed.reload, pressed.gun, pressed.grenade, pressed.firemode, pressed.culling) = (false, false, false, false, false, false);
+        pressed.select = 0;
     }
     // The ticks turned the one watched: the view turns with him, not with the mouse
     follow_watched_look(squad.as_ref(), sim, me, pview);
@@ -487,7 +516,8 @@ pub(crate) fn after_observer_key(toggles: &mut Toggles, pview: &mut PlayerView, 
 
 // The night vision key: the player's own man's goggles, never those of a man watched
 pub(crate) fn night_press(sim: &mut sim::Sim, me: usize, pressed: &mut Pressed, own_kit: bool) {
-    if std::mem::take(&mut pressed.night) && own_kit {
+    // His hand at a door, the key is spent
+    if std::mem::take(&mut pressed.night) && own_kit && !sim.door_busy(me) {
         sim.gadgets.night_key(me);
     }
 }
@@ -603,6 +633,29 @@ fn scene_effective(mut rules: rogue_reborn::recording::Rules, hunt_roe: bool) ->
     rules.small_sounds &= rules.area_floors;
     rules.bloom_by_speed &= rules.area_floors;
     rules.bloom_on_sprint &= rules.bloom_by_speed;
+    rules.terrorist_legs &= rules.terrorist_pace;
+    rules.hostage_strip_ways &= rules.wall_strips;
+    rules.blast_senses &= rules.blast_rules && rules.bullet_stun;
+    rules.lost_enemy_zones &= rules.area_floors;
+    rules.terrorist_climb &= rules.area_floors && rules.wall_strips;
+    // A game that writes a recording without rule flags has none of the rules that need one
+    rules.operating_door &= rules.area_floors;
+    rules.own_stats &= rules.area_floors;
+    rules.trigger_rules &= rules.area_floors;
+    rules.reload_rules &= rules.area_floors;
+    rules.hands_busy &= rules.area_floors;
+    rules.yield_legs &= rules.area_floors;
+    rules.objective_objects &= rules.objects_break;
+    rules.object_links &= rules.area_floors;
+    rules.peek_rules &= rules.area_floors;
+    rules.gesture_arms &= rules.area_floors;
+    rules.rail_gaps &= rules.area_floors;
+    rules.pace_rules &= rules.area_floors;
+    rules.through_people &= rules.area_floors;
+    rules.throw_motion &= rules.area_floors;
+    rules.followers_run &= rules.area_floors;
+    rules.escort_follow &= rules.area_floors;
+    rules.hostages_hold_back &= rules.area_floors;
     rules.load_pace &= rules.area_floors;
     rules.chosen_ammo &= rules.area_floors;
     rules.file_starts &= rules.area_floors;
@@ -813,6 +866,28 @@ fn scene_escort(mut rules: rogue_reborn::recording::Rules, scene: Option<SceneRu
         rules.mission_verdicts = s.version >= rogue_reborn::recording::MISSION_VERDICTS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::MISSION_VERDICTS) && rules.area_floors;
         rules.bloom_by_speed = s.version >= rogue_reborn::recording::BLOOM_BY_SPEED_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::BLOOM_BY_SPEED) && rules.area_floors;
         rules.bloom_on_sprint = s.version >= rogue_reborn::recording::BLOOM_ON_SPRINT_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::BLOOM_ON_SPRINT) && rules.bloom_by_speed;
+        rules.operating_door = s.version >= rogue_reborn::recording::OPERATING_DOOR_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::OPERATING_DOOR);
+        rules.lost_enemy_zones = s.version >= rogue_reborn::recording::LOST_ENEMY_ZONES_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::LOST_ENEMY_ZONES) && rules.area_floors;
+        rules.terrorist_climb = s.version >= rogue_reborn::recording::TERRORIST_CLIMB_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::TERRORIST_CLIMB) && rules.area_floors && rules.wall_strips;
+        rules.followers_run = s.version >= rogue_reborn::recording::FOLLOWERS_RUN_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::FOLLOWERS_RUN);
+        rules.own_stats = s.version >= rogue_reborn::recording::OWN_STATS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::OWN_STATS);
+        rules.trigger_rules = s.version >= rogue_reborn::recording::TRIGGER_RULES_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::TRIGGER_RULES);
+        rules.reload_rules = s.version >= rogue_reborn::recording::RELOAD_RULES_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::RELOAD_RULES);
+        rules.hands_busy = s.version >= rogue_reborn::recording::HANDS_BUSY_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::HANDS_BUSY);
+        rules.yield_legs = s.version >= rogue_reborn::recording::YIELD_LEGS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::YIELD_LEGS);
+        rules.objective_objects = s.version >= rogue_reborn::recording::OBJECTIVE_OBJECTS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::OBJECTIVE_OBJECTS);
+        rules.object_links = s.version >= rogue_reborn::recording::OBJECT_LINKS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::OBJECT_LINKS);
+        rules.peek_rules = s.version >= rogue_reborn::recording::PEEK_RULES_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::PEEK_RULES);
+        rules.gesture_arms = s.version >= rogue_reborn::recording::GESTURE_ARMS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::GESTURE_ARMS);
+        rules.rail_gaps = s.version >= rogue_reborn::recording::RAIL_GAPS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::RAIL_GAPS);
+        rules.pace_rules = s.version >= rogue_reborn::recording::PACE_RULES_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::PACE_RULES);
+        rules.through_people = s.version >= rogue_reborn::recording::THROUGH_PEOPLE_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::THROUGH_PEOPLE);
+        rules.throw_motion = s.version >= rogue_reborn::recording::THROW_MOTION_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::THROW_MOTION);
+        rules.escort_follow = s.version >= rogue_reborn::recording::ESCORT_FOLLOW_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::ESCORT_FOLLOW);
+        rules.hostages_hold_back = s.version >= rogue_reborn::recording::HOSTAGES_HOLD_BACK_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::HOSTAGES_HOLD_BACK);
+        rules.terrorist_legs = s.version >= rogue_reborn::recording::TERRORIST_LEGS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::TERRORIST_LEGS) && rules.terrorist_pace;
+        rules.hostage_strip_ways = s.version >= rogue_reborn::recording::HOSTAGE_STRIP_WAYS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::HOSTAGE_STRIP_WAYS) && rules.wall_strips;
+        rules.blast_senses = s.version >= rogue_reborn::recording::BLAST_SENSES_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::BLAST_SENSES) && rules.blast_rules && rules.bullet_stun;
         rules.small_sounds = s.version >= rogue_reborn::recording::SMALL_SOUNDS_FROM && s.flags.has(rogue_reborn::recording::RuleFlags::SMALL_SOUNDS) && rules.area_floors;
         rules.footsteps_heard = !s.flags.has(rogue_reborn::recording::RuleFlags::FOOTSTEPS_UNHEARD) || !rules.area_floors;
         rules.hunt_teams = s.flags.has(rogue_reborn::recording::RuleFlags::HUNT_TEAMS);
@@ -1292,11 +1367,12 @@ mod tests {
         use rogue_reborn::recording::RuleFlags;
         let live = rogue_reborn::recording::Rules::live(&Default::default(), true, &[]);
         assert!(live.fire_select && live.human_collision);
-        assert_eq!(RuleFlags::of(&scene_effective(live, true)).bits(), RuleFlags::MISSION_VERDICTS | RuleFlags::BLOOM_ON_SPRINT | RuleFlags::SMALL_SOUNDS | RuleFlags::TIMED_GOALS | RuleFlags::FRAG_FRAGMENTS | RuleFlags::FRAG_DOORS | RuleFlags::FALLS_HURT | RuleFlags::STOCK_AI_REST | RuleFlags::ROUND_ROOMS | RuleFlags::BLOOM_BY_SPEED | RuleFlags::MOTION_CLOCK | RuleFlags::LADDER_MOTIONS | RuleFlags::VIEWER_RAY | RuleFlags::SQUEEZE_OUT | RuleFlags::TEAM_FOLLOW | RuleFlags::TERRORIST_POSTS | RuleFlags::TEAM_PACE | RuleFlags::HOSTAGE_RETURNS | RuleFlags::TERRORIST_CROSSFIRE | RuleFlags::REAL_FRAGS | RuleFlags::QUIET_RIFLES | RuleFlags::SPREAD_BY_GAIT | RuleFlags::HELD_AUTO | RuleFlags::FIGHT_ON_THE_MOVE | RuleFlags::FOOTSTEPS_UNHEARD | RuleFlags::IDLE_LIFE | RuleFlags::HUMAN_COLLISION | RuleFlags::FIRE_SELECTION | RuleFlags::TERRORIST_PACE | RuleFlags::GUN_HANDLING | RuleFlags::TAP_GROWTH | RuleFlags::BULLET_SIGHT | RuleFlags::OPEN_LEAVES | RuleFlags::SWING_AXIS | RuleFlags::WALL_STRIPS | RuleFlags::EYE_HEIGHTS | RuleFlags::SOUND_LAYERS | RuleFlags::AIM_REOPENS | RuleFlags::SHOT_THROUGH_GLASS | RuleFlags::DOOR_DESTROYED | RuleFlags::BLAST_RULES | RuleFlags::LAUNCHED_ROUNDS | RuleFlags::RAINBOW_DEATHS | RuleFlags::OBJECT_SHAPES | RuleFlags::LINK_FLOOR | RuleFlags::HOSTAGE_LADDERS | RuleFlags::VEHICLES | RuleFlags::VEHICLE_DAMAGE | RuleFlags::CLIMB_FIRST | RuleFlags::CHARGE_RULES | RuleFlags::FOLLOW_FLOOR | RuleFlags::OBJECTS_BREAK | RuleFlags::MAP_OBJECTS | RuleFlags::LOAD_PACE | RuleFlags::CHOSEN_AMMO | RuleFlags::FILE_STARTS | RuleFlags::OBJECTS_FALL | RuleFlags::STOCK_AI_LEFTOVERS | RuleFlags::HOSTAGE_FRIGHT | RuleFlags::BULLET_STUN | RuleFlags::HOSTAGE_BACKS_OUT | RuleFlags::CLIMB_FRONT | RuleFlags::CLIMB_FRONT | RuleFlags::HOSTAGE_SURRENDER | RuleFlags::SHARED_TARGETS | RuleFlags::SHOWN_PARTS | RuleFlags::DOUBLE_DOORS);
+        assert_eq!(RuleFlags::of(&scene_effective(live, true)).bits(), RuleFlags::GESTURE_ARMS | RuleFlags::DEBRIS_HIGH | RuleFlags::RAIL_GAPS | RuleFlags::BODY_CLEARANCE | RuleFlags::HOSTAGES_HOLD_BACK | RuleFlags::ESCORT_FOLLOW | RuleFlags::FOLLOWERS_RUN | RuleFlags::MISSION_VERDICTS | RuleFlags::THROW_MOTION | RuleFlags::PACE_RULES | RuleFlags::THROUGH_PEOPLE | RuleFlags::HANDS_BUSY | RuleFlags::YIELD_LEGS | RuleFlags::PEEK_RULES | RuleFlags::OBJECT_LINKS | RuleFlags::OBJECTIVE_OBJECTS | RuleFlags::RELOAD_RULES | RuleFlags::TRIGGER_RULES | RuleFlags::OWN_STATS | RuleFlags::OPERATING_DOOR | RuleFlags::LOST_ENEMY_ZONES | RuleFlags::TERRORIST_CLIMB | RuleFlags::BLAST_SENSES | RuleFlags::HOSTAGE_STRIP_WAYS | RuleFlags::TERRORIST_LEGS | RuleFlags::BLOOM_ON_SPRINT | RuleFlags::SMALL_SOUNDS | RuleFlags::TIMED_GOALS | RuleFlags::FRAG_FRAGMENTS | RuleFlags::FRAG_DOORS | RuleFlags::FALLS_HURT | RuleFlags::STOCK_AI_REST | RuleFlags::ROUND_ROOMS | RuleFlags::BLOOM_BY_SPEED | RuleFlags::MOTION_CLOCK | RuleFlags::LADDER_MOTIONS | RuleFlags::VIEWER_RAY | RuleFlags::SQUEEZE_OUT | RuleFlags::TEAM_FOLLOW | RuleFlags::TERRORIST_POSTS | RuleFlags::TEAM_PACE | RuleFlags::HOSTAGE_RETURNS | RuleFlags::TERRORIST_CROSSFIRE | RuleFlags::REAL_FRAGS | RuleFlags::QUIET_RIFLES | RuleFlags::SPREAD_BY_GAIT | RuleFlags::HELD_AUTO | RuleFlags::FIGHT_ON_THE_MOVE | RuleFlags::FOOTSTEPS_UNHEARD | RuleFlags::IDLE_LIFE | RuleFlags::HUMAN_COLLISION | RuleFlags::FIRE_SELECTION | RuleFlags::TERRORIST_PACE | RuleFlags::GUN_HANDLING | RuleFlags::TAP_GROWTH | RuleFlags::BULLET_SIGHT | RuleFlags::OPEN_LEAVES | RuleFlags::SWING_AXIS | RuleFlags::WALL_STRIPS | RuleFlags::EYE_HEIGHTS | RuleFlags::SOUND_LAYERS | RuleFlags::AIM_REOPENS | RuleFlags::SHOT_THROUGH_GLASS | RuleFlags::DOOR_DESTROYED | RuleFlags::BLAST_RULES | RuleFlags::LAUNCHED_ROUNDS | RuleFlags::RAINBOW_DEATHS | RuleFlags::OBJECT_SHAPES | RuleFlags::LINK_FLOOR | RuleFlags::HOSTAGE_LADDERS | RuleFlags::VEHICLES | RuleFlags::VEHICLE_DAMAGE | RuleFlags::CLIMB_FIRST | RuleFlags::CHARGE_RULES | RuleFlags::FOLLOW_FLOOR | RuleFlags::OBJECTS_BREAK | RuleFlags::MAP_OBJECTS | RuleFlags::LOAD_PACE | RuleFlags::CHOSEN_AMMO | RuleFlags::FILE_STARTS | RuleFlags::OBJECTS_FALL | RuleFlags::STOCK_AI_LEFTOVERS | RuleFlags::HOSTAGE_FRIGHT | RuleFlags::BULLET_STUN | RuleFlags::HOSTAGE_BACKS_OUT | RuleFlags::CLIMB_FRONT | RuleFlags::CLIMB_FRONT | RuleFlags::HOSTAGE_SURRENDER | RuleFlags::SHARED_TARGETS | RuleFlags::SHOWN_PARTS | RuleFlags::DOUBLE_DOORS);
         // A card that turns the hunt's rules of engagement off has neither
         let off = scene_effective(live, false);
         assert!(!off.hunt_roe && !off.fire_select && !off.human_collision && !off.terrorist_pace && !off.gun_handling);
-        assert_eq!(RuleFlags::of(&off).bits(), 0);
+        // The clearance from the walls is a setting of its own, not the hunt's
+        assert_eq!(RuleFlags::of(&off).bits(), RuleFlags::BODY_CLEARANCE);
     }
 
     /// A scene of version 98 played again has no radio lines, its hunt step's rule kept

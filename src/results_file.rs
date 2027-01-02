@@ -59,12 +59,17 @@ pub struct Goal {
     pub state: GoalState,
     /// A goal that failed: the string table's id of its failure's words, when it has them
     pub reason: Option<String>,
+    /// Failed only because the mission ended with it still open
+    pub by_end: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Terrorists {
     pub total: u32,
+    /// Dead or given up
     pub down: u32,
+    /// Those among the down who gave up and live
+    pub surrendered: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -418,16 +423,16 @@ fn opt_text(s: &Option<String>) -> String {
 impl Results {
     /// The file's text: one JSON object
     pub fn to_json(&self) -> String {
-        let goals: Vec<String> = self.goals.iter().map(|g| format!("{{\"key\":{},\"kind\":\"{}\",\"state\":\"{}\",\"reason\":{}}}", text(&g.key), goal_kind_word(g.kind), goal_state_word(g.state), opt_text(&g.reason))).collect();
+        let goals: Vec<String> = self.goals.iter().map(|g| format!("{{\"key\":{},\"kind\":\"{}\",\"state\":\"{}\",\"reason\":{},\"by_end\":{}}}", text(&g.key), goal_kind_word(g.kind), goal_state_word(g.state), opt_text(&g.reason), g.by_end)).collect();
         let men: Vec<String> = self.men.iter().map(|m| format!(
             "{{\"id\":\"p{}\",\"actor\":{},\"name\":{},\"team\":{},\"place\":{},\"ai_end\":\"{}\",\"was_player\":{},\"kills\":{},\"shots\":{},\"hits\":{},\"taken\":{},\"wounds\":{},\"leg_wounds\":{},\"health\":\"{}\",\"hp\":{},\"fatigued\":{},\"face\":{}}}",
             m.slot, opt_text(&m.actor), text(&m.name), m.team, m.place, ai_end_word(m.ai_end), m.was_player, m.kills, m.shots, m.hits, m.taken, m.wounds, m.leg_wounds, health_word(m.health), m.hp, m.fatigued, opt_text(&m.face))).collect();
         let medal = self.medal.as_ref().map_or_else(|| "null".to_string(), |m| format!("{{\"difficulty\":{},\"wins_before\":{},\"wins_after\":{}}}", text(&m.difficulty), m.wins_before, m.wins_after));
         let campaign = self.campaign.as_ref().map_or_else(|| "null".to_string(), |c| format!("{{\"pack\":{},\"folder\":{},\"mission\":{},\"next_mission\":{},\"last_mission\":{},\"continued\":{}}}", text(&c.pack), text(&c.folder), opt_text(&c.mission), opt_text(&c.next_mission), c.last, c.continued));
         format!(
-            "{{\"schema\":{SCHEMA},\"mission\":{},\"level\":{},\"type\":{},\"difficulty\":{},\"plan\":{},\"squad_plan\":{},\"outcome\":\"{}\",\"failure\":{},\"seconds\":{},\"terrorists\":{{\"total\":{},\"down\":{}}},\"hostages\":{{\"total\":{},\"out\":{},\"dead\":{}}},\"goals\":[{}],\"medal\":{},\"men\":[{}],\"recording\":{},\"watch\":{},\"campaign\":{}{}}}\n",
+            "{{\"schema\":{SCHEMA},\"mission\":{},\"level\":{},\"type\":{},\"difficulty\":{},\"plan\":{},\"squad_plan\":{},\"outcome\":\"{}\",\"failure\":{},\"seconds\":{},\"terrorists\":{{\"total\":{},\"down\":{},\"surrendered\":{}}},\"hostages\":{{\"total\":{},\"out\":{},\"dead\":{}}},\"goals\":[{}],\"medal\":{},\"men\":[{}],\"recording\":{},\"watch\":{},\"campaign\":{}{}}}\n",
             text(&self.mission), text(&self.level), opt_text(&self.kind), text(&self.difficulty), opt_text(&self.plan), opt_text(&self.squad_plan), self.outcome.word(), opt_text(&self.failure),
-            self.seconds, self.terrorists.total, self.terrorists.down, self.hostages.total, self.hostages.out, self.hostages.dead, goals.join(","), medal, men.join(","),
+            self.seconds, self.terrorists.total, self.terrorists.down, self.terrorists.surrendered, self.hostages.total, self.hostages.out, self.hostages.dead, goals.join(","), medal, men.join(","),
             opt_text(&self.recording), self.watch, campaign, self.extra.as_ref().map_or_else(String::new, |e| format!(",\"extra\":{}", e.to_json())))
     }
 
@@ -445,6 +450,7 @@ impl Results {
             kind: word_of(&[GoalKind::Primary, GoalKind::Additional], g.get("kind")?.str()?, goal_kind_word)?,
             state: word_of(&[GoalState::Met, GoalState::Failed, GoalState::Open], g.get("state")?.str()?, goal_state_word)?,
             reason: s(g, "reason"),
+            by_end: g.get("by_end").and_then(json::Value::bool).unwrap_or(false),
         })).collect::<Option<Vec<_>>>()?;
         let men = v.get("men")?.arr()?.iter().map(|m| Some(Man {
             slot: m.get("id")?.str()?.strip_prefix('p')?.parse().ok()?,
@@ -485,7 +491,7 @@ impl Results {
             outcome: word_of(&[Outcome::Complete, Outcome::Failed, Outcome::Aborted], v.get("outcome")?.str()?, Outcome::word)?,
             failure: s(&v, "failure"),
             seconds: n(&v, "seconds")?,
-            terrorists: Terrorists { total: n(t, "total")?, down: n(t, "down")? },
+            terrorists: Terrorists { total: n(t, "total")?, down: n(t, "down")?, surrendered: n(t, "surrendered").unwrap_or(0) },
             hostages: Hostages { total: n(h, "total")?, out: n(h, "out")?, dead: n(h, "dead")? },
             goals,
             medal,
@@ -873,12 +879,12 @@ mod tests {
             outcome: Outcome::Aborted,
             failure: Some("VC_GEN_HOSTAGE_KILLED".into()),
             seconds: 139,
-            terrorists: Terrorists { total: 12, down: 7 },
+            terrorists: Terrorists { total: 12, down: 7, surrendered: 2 },
             hostages: Hostages { total: 3, out: 1, dead: 1 },
             goals: vec![
-                Goal { key: "VC_GEN_RESCUE_ALL_HOSTAGES".into(), kind: GoalKind::Primary, state: GoalState::Failed, reason: None },
-                Goal { key: "VC_GEN_KILL_ALL_TERRORISTS".into(), kind: GoalKind::Additional, state: GoalState::Met, reason: None },
-                Goal { key: "VC_X".into(), kind: GoalKind::Primary, state: GoalState::Open, reason: None },
+                Goal { key: "VC_GEN_RESCUE_ALL_HOSTAGES".into(), kind: GoalKind::Primary, state: GoalState::Failed, reason: None, by_end: false },
+                Goal { key: "VC_GEN_KILL_ALL_TERRORISTS".into(), kind: GoalKind::Additional, state: GoalState::Met, reason: None, by_end: false },
+                Goal { key: "VC_X".into(), kind: GoalKind::Primary, state: GoalState::Open, reason: None, by_end: false },
             ],
             medal: Some(Medal { difficulty: "hard".into(), wins_before: 2, wins_after: 3 }),
             men: vec![
@@ -935,9 +941,9 @@ mod tests {
         // One goal already failed on the clock, one met, one failed only by the mission's end
         sim.stats_tally.timeline = vec![Moment { t: start + 5.0, kind: Happening::Objective, who: None, what: "VC_A failed".into() }];
         let goals = [
-            Goal { key: "VC_A".into(), kind: GoalKind::Primary, state: GoalState::Failed, reason: None },
-            Goal { key: "VC_B".into(), kind: GoalKind::Primary, state: GoalState::Met, reason: None },
-            Goal { key: "VC_C".into(), kind: GoalKind::Additional, state: GoalState::Failed, reason: None },
+            Goal { key: "VC_A".into(), kind: GoalKind::Primary, state: GoalState::Failed, reason: None, by_end: false },
+            Goal { key: "VC_B".into(), kind: GoalKind::Primary, state: GoalState::Met, reason: None, by_end: false },
+            Goal { key: "VC_C".into(), kind: GoalKind::Additional, state: GoalState::Failed, reason: None, by_end: false },
         ];
         let e = Extra::of_sim(&sim, &[0], &goals);
         let line: Vec<(f32, &str)> = e.timeline.iter().filter(|t| t.kind == EventKind::Objective).map(|t| (t.t, t.what.as_str())).collect();

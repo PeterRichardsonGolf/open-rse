@@ -298,7 +298,8 @@ mod tests {
         fit(&mut fitted);
         assert!(fitted == Menus::parse(&text).unwrap(), "Black Ops's file is taken as it is");
         let mut s = shell(&text);
-        for (page, id, key, _, cvar) in OPTION_ROWS {
+        // PREFERRED ACTION DISPLAY is on the HUD page (`pages::trim_game_page`)
+        for (page, id, key, _, cvar) in OPTION_ROWS.into_iter().filter(|r| r.4 != "action_display") {
             assert_eq!(bound(&mut s, key, page), Some((id, Some(cvar.to_string()))), "{key}");
         }
     }

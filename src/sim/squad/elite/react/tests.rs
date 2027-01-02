@@ -13,6 +13,8 @@ use std::rc::Rc;
 /// elite members following the player at its first spawn
 fn rm05_elite(react: bool, watch: bool) -> Option<(Sim, Squad)> {
     let (mut sim, spawns) = level("rm05")?;
+    // These lines are measured with the team's doors opening at the press, not after the hand's work
+    sim.operating_door = false;
     let start = sim.players[HUMAN].player.pos;
     let far = (0..sim.npcs.len()).filter(|&i| sim.npcs[i].mind.is_some()).max_by(|&i, &j| flat(sim.npcs[i].pos, start).total_cmp(&flat(sim.npcs[j].pos, start)))?;
     sim.npcs = vec![sim.npcs[far].clone()];

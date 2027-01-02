@@ -65,7 +65,17 @@ pub struct Visibility {
     volumes: Vec<Volume>,
     /// Every room, where the level is one whose rooms cannot be told apart (`Level::every_room`); else none
     every: Vec<u32>,
+    /// What has been answered of places: every man's sight asks for the rooms of the same ones over and over
+    kept: std::sync::Mutex<HashMap<Asked, Vec<u32>>>,
 }
+
+/// A question of the rooms of a place: which, the place to the bit, and the room the asker was in
+type Asked = (u8, [u32; 3], Option<usize>);
+const OF_PLAYER: u8 = 0;
+const HOLDING: u8 = 1;
+const LOCATED: u8 = 2;
+/// The most answers kept at once
+const MOST_KEPT: usize = 1 << 16;
 
 /// One volume of a room: where it is in the level, its box in map space, and that box with the volume stood up to the
 /// room's heights (`TransformationWithAABB::crossed_up_to`)
@@ -98,13 +108,19 @@ fn meet(a: &[f32; 6], b: &[f32; 6]) -> bool {
     (0..3).all(|i| a[i] <= b[i + 3] && b[i] <= a[i + 3])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has searched the volumes for the rooms of a place
+    pub static ROOM_SEARCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl Visibility {
     /// Everything held, in an order that does not change from run to run, for comparing two builds of it
     pub(crate) fn canon(&self) -> String {
         // (Every field named, so that a new one has to be placed: a walk grid kept on disk is keyed by this)
         let Visibility { by_room, outdoors, centers, numbers, index, corners, polygons, sides, footprints, objects, unowned, object_rooms, heights, every,
             // (made of the level's volumes and the fields above, and only spares work)
-            volumes: _ } = self;
+            volumes: _, kept: _ } = self;
         fn sorted<K: Ord + Copy, V: std::fmt::Debug>(m: &HashMap<K, V>) -> std::collections::BTreeMap<K, &V> {
             m.iter().map(|(k, v)| (*k, v)).collect()
         }
@@ -206,7 +222,7 @@ impl Visibility {
         }
         let mut every: Vec<u32> = if map.every_room() { index.keys().copied().collect() } else { Vec::new() };
         every.sort_unstable();
-        Self { by_room, outdoors, centers, numbers, index, corners, polygons, sides, footprints, objects, unowned, object_rooms, heights, volumes, every }
+        Self { by_room, outdoors, centers, numbers, index, corners, polygons, sides, footprints, objects, unowned, object_rooms, heights, volumes, kept: Default::default(), every }
     }
 
     /// The rooms, as places in `map.rooms.rooms` and in that order, with a volume that `near` lets through and `is` holds of
@@ -339,6 +355,15 @@ impl Visibility {
         }
         // With no `to`, every room it gets into
         to.is_empty().then_some(seen)
+    }
+
+    /// Whether the way from `eye` along the unit vector `dir` goes through a portal of one of `rooms`
+    pub fn portal_ahead(&self, rooms: &[u32], eye: [f32; 3], dir: [f32; 3]) -> bool {
+        // Farther than any level is across
+        const FAR: f32 = 200_000.0;
+        let end = [0, 1, 2].map(|k| eye[k] + dir[k] * FAR);
+        !self.every.is_empty()
+            || rooms.iter().any(|room| self.by_room.get(room).is_some_and(|list| list.iter().any(|&i| self.portal_crossing(i, eye, end).is_some())))
     }
 
     /// How far along the unit vector `dir` from `origin`, in `room`, the first face is for a ray that
@@ -572,6 +597,34 @@ impl Visibility {
     /// each has to count or its floor or walls would vanish. Standing outside, or in no
     /// volume at all, gives the outdoors or the nearest room.
     pub fn player_rooms(&self, map: &dyn Level, p: [f32; 3], prev: Option<usize>) -> Vec<u32> {
+        self.kept((OF_PLAYER, p.map(f32::to_bits), prev), || self.search_player_rooms(map, p, prev))
+    }
+
+    /// The answer to `asked`, worked out by `answer` only the first time. The level never changes, so neither does it
+    fn kept(&self, asked: Asked, answer: impl FnOnce() -> Vec<u32>) -> Vec<u32> {
+        let lock = || self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = lock().get(&asked) {
+            return found.clone();
+        }
+        // (worked out with nothing held: one answer asks for another)
+        let found = answer();
+        let mut kept = lock();
+        if kept.len() >= MOST_KEPT {
+            kept.clear();
+        }
+        kept.insert(asked, found.clone());
+        found
+    }
+
+    /// `Rooms::locate` of the level these are the rooms of
+    pub fn locate(&self, map: &dyn Level, p: [f32; 3], prev: Option<usize>) -> Option<usize> {
+        let found = self.kept((LOCATED, p.map(f32::to_bits), prev), || map.rooms().locate(p, prev).map(|i| i as u32).into_iter().collect());
+        found.first().map(|&i| i as usize)
+    }
+
+    fn search_player_rooms(&self, map: &dyn Level, p: [f32; 3], prev: Option<usize>) -> Vec<u32> {
+        #[cfg(test)]
+        ROOM_SEARCHES.with(|n| n.set(n.get() + 1));
         let number = |i: usize| self.numbers[i];
         let deep = self.well_inside(map, p, 0.2, 100.0);
         let mut rooms: Vec<u32> = deep.iter().filter_map(|&i| number(i)).filter(|n| !self.outdoors.contains(n)).collect();
@@ -583,7 +636,7 @@ impl Visibility {
             }
         }
         if rooms.is_empty() {
-            rooms = map.rooms().locate(p, prev).and_then(number).into_iter().collect();
+            rooms = self.locate(map, p, prev).and_then(number).into_iter().collect();
         }
         rooms.sort();
         rooms
@@ -609,14 +662,25 @@ impl Visibility {
     /// that room's volume. One standing just through a doorway, his floor still the room before it,
     /// is in these too
     pub fn rooms_past(&self, map: &dyn Level, room: u32, p: [f32; 3], blocked: &[bool]) -> Vec<u32> {
+        self.past(map, room, p, blocked, false)
+    }
+
+    /// `rooms_past` for a view from `p`: also where neither room's volume holds `p`, as in the thickness of a door's
+    /// wall, which belongs to no room
+    pub fn rooms_seen_past(&self, map: &dyn Level, room: u32, p: [f32; 3]) -> Vec<u32> {
+        self.past(map, room, p, &[], true)
+    }
+
+    fn past(&self, map: &dyn Level, room: u32, p: [f32; 3], blocked: &[bool], between: bool) -> Vec<u32> {
         let holding: Vec<u32> = self.containing(map, p).into_iter().filter_map(|i| self.numbers[i]).collect();
+        let between = between && !holding.contains(&room);
         let mut out = Vec::new();
         for &i in self.by_room.get(&room).map(Vec::as_slice).unwrap_or_default() {
             if blocked.get(i).copied().unwrap_or(false) {
                 continue;
             }
             let Some(&(other, Some(there))) = self.sides[i].iter().find(|(r, _)| *r != room) else { continue };
-            if !holding.contains(&other) || out.contains(&other) {
+            if !(between || holding.contains(&other)) || out.contains(&other) {
                 continue;
             }
             let (Some(c), Some(n)) = (self.corners[i].first(), plane_normal(&self.corners[i])) else { continue };
@@ -633,6 +697,10 @@ impl Visibility {
     /// `player_rooms`, and every room whose volume holds `p`: one well inside rm16's grounds
     /// near the wall of a room of the house is in both, and is seen, and seen from, in either
     pub fn rooms_holding(&self, map: &dyn Level, p: [f32; 3], prev: Option<usize>) -> Vec<u32> {
+        self.kept((HOLDING, p.map(f32::to_bits), prev), || self.search_rooms_holding(map, p, prev))
+    }
+
+    fn search_rooms_holding(&self, map: &dyn Level, p: [f32; 3], prev: Option<usize>) -> Vec<u32> {
         let mut rooms = self.player_rooms(map, p, prev);
         for n in self.containing(map, p).into_iter().filter_map(|i| self.numbers[i]) {
             if !rooms.contains(&n) {
@@ -944,14 +1012,15 @@ impl Walk<'_> {
         }
     }
 
-    /// Whether the eye is on `room`'s side of portal `i` (on the plane within `FACING` counts)
+    /// Whether the eye is on `room`'s side of portal `i` (on the plane within `FACING` counts). The first of the portal's two
+    /// rooms lies where its corners' normal points: rooms overlap, and their volumes do not say it (ep03's room 100 stands
+    /// all round a patch of the outdoors)
     fn faces_eye(&self, i: usize, room: u32) -> bool {
         let corners = &self.vis.corners[i];
-        let (Some(n), Some(reference)) = (plane_normal(corners), self.vis.side_point(i, room)) else { return true };
+        let Some(n) = plane_normal(corners) else { return true };
         let c = corners[0];
-        let side = |p: [f32; 3]| (p[0] - c[0]) * n[0] + (p[1] - c[1]) * n[1] + (p[2] - c[2]) * n[2];
-        let (eye, room_side) = (side(self.eye), side(reference));
-        eye.abs() <= FACING || eye * room_side.signum() > 0.0
+        let eye = (self.eye[0] - c[0]) * n[0] + (self.eye[1] - c[1]) * n[1] + (self.eye[2] - c[2]) * n[2];
+        eye.abs() <= FACING || (eye > 0.0) == (self.vis.sides[i][0].0 == room)
     }
 
     /// The part of the viewport portal `i` shows, once for the frame (None: not seen)
@@ -1696,7 +1765,8 @@ mod tests {
     // (x, y within 2), portal 1 joins 2 and 3 at z = 20 (within 1); a room's side point is
     // 5 units to its side of the plane.
     fn chain() -> Visibility {
-        let door = |z: f32, h: f32| vec![[-h, -h, z], [h, -h, z], [h, h, z], [-h, h, z]];
+        // The corners go round as a level's do: their normal points into the portal's first room
+        let door = |z: f32, h: f32| vec![[-h, -h, z], [-h, h, z], [h, h, z], [h, -h, z]];
         let corners = vec![door(10.0, 2.0), door(20.0, 1.0)];
         let sides = vec![
             [(1, Some([0.0, 0.0, 5.0])), (2, Some([0.0, 0.0, 15.0]))],
@@ -1706,7 +1776,7 @@ mod tests {
         Visibility {
             by_room, outdoors: HashSet::new(), centers: HashMap::new(), numbers: Vec::new(), index: HashMap::new(),
             polygons: corners.clone(), corners, sides, footprints: HashMap::new(), objects: HashMap::new(),
-            unowned: Vec::new(), object_rooms: Vec::new(), heights: HashMap::new(), volumes: Vec::new(), every: Vec::new(),
+            unowned: Vec::new(), object_rooms: Vec::new(), heights: HashMap::new(), volumes: Vec::new(), every: Vec::new(), kept: Default::default(),
         }
     }
     // The boxes only spare work: what they let through is what every volume of the level, asked
@@ -1798,6 +1868,24 @@ mod tests {
     }
 
     #[test]
+    fn from_the_patch_of_the_outdoors_inside_ep03s_hut_the_hut_is_seen_through_the_doorway_ahead() {
+        // The owner's mark: the hut (100) stands round a patch of the outdoors (109), a doorway on each side of it; the view
+        // from the patch, along +x, showed the hut in a strip at its edge only
+        let path = std::path::Path::new("data/map/ep03/ep03.map");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let vis = Visibility::new(&crate::map::read(path).expect("ep03 loads"));
+        let eye = [30661.9f32, 32917.0, 31929.1];
+        // Twice as wide as it is high, looking along +x: the doorway ahead reaches past all four edges
+        let along_x = |p: [f32; 3]| [(p[2] - eye[2]) / 2.0, p[1] - eye[1], p[0] - eye[0], p[0] - eye[0]];
+        let rooms = vis.walk(&[109], eye, &along_x, VIEWPORT);
+        let hut = rooms.iter().find(|r| r.room == 100).expect("the hut is seen").rect;
+        assert!(hut[0] <= -0.99 && hut[1] <= -0.99 && hut[2] >= 0.99 && hut[3] >= 0.99, "{hut:?}");
+    }
+
+    #[test]
     fn a_portal_that_reaches_the_eye_shows_the_whole_viewport() {
         // A doorway in the plane x = 0 that the eye is in, from z = -5 to 5
         let mut vis = chain();
@@ -1810,7 +1898,7 @@ mod tests {
     fn a_room_reached_twice_is_drawn_in_the_box_of_both_with_its_first_depth() {
         // A second doorway into room 2, off to the left
         let mut vis = chain();
-        vis.corners.push(vec![[-8.0, -2.0, 10.0], [-6.0, -2.0, 10.0], [-6.0, 2.0, 10.0], [-8.0, 2.0, 10.0]]);
+        vis.corners.push(vec![[-8.0, -2.0, 10.0], [-8.0, 2.0, 10.0], [-6.0, 2.0, 10.0], [-6.0, -2.0, 10.0]]);
         vis.sides.push([(1, Some([-7.0, 0.0, 5.0])), (2, Some([-7.0, 0.0, 15.0]))]);
         vis.by_room.get_mut(&1).unwrap().push(2);
         vis.by_room.get_mut(&2).unwrap().push(2);

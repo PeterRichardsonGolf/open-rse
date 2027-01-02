@@ -187,7 +187,7 @@ impl Squad {
             let feet = p.player.pos;
             let stand = floor_of(sim, at).unwrap_or(at);
             let (yaw, pitch) = t.lob.map_or_else(|| (yaw_of(sub(spot, sim.eye(thrower))), 0.0), |l| (yaw_of(l.dir), crate::net::bot::pitch_of(l.dir)));
-            let mut script = Script { slot: thrower, yaw, pitch, grenade: false, fire: false, gun: false, use_key: false, back: false, ahead: false, as_he_is: false, lean: 0, keep_pace: false };
+            let mut script = Script { slot: thrower, yaw, pitch, grenade: false, fire: false, gun: false, use_key: false, back: false, ahead: false, as_he_is: false, lean: 0, keep_pace: false, reload: false };
             let press = now - r.pressed_at >= 0.3 && p.throw.is_none() && p.reload_until.is_none();
             match t.phase {
                 Phase::Walk => {

@@ -533,7 +533,7 @@ impl super::Launcher {
     }
 
     /// The size saved in the game's options (`video_resolution`), which its window opens at
-    fn rr_resolution(&self) -> Option<(f32, f32)> {
+    pub(super) fn rr_resolution(&self) -> Option<(f32, f32)> {
         let saved = crate::config::saved_value(&self.config, "video_resolution")?;
         let (w, h) = saved.split_once(['x', 'X', ','])?;
         let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);

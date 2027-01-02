@@ -111,9 +111,9 @@ impl Sim {
             if self.plate_unlocks_door(di) {
                 self.plate_presses_door(di, doornote::DoorBy::MissionPlate(i, by), by, ev);
             }
-        } else if let Some(oi) = self.gadgets.objects.iter().position(|o| o.name == name) {
+        } else if let Some(oi) = self.gadgets.objects.iter().position(|o| o.name == name && !o.wear.gone) {
             let o = &self.gadgets.objects[oi];
-            if o.active && !o.done {
+            if o.workable() {
                 self.finish_object_work(None, oi, ev);
             }
         } else if let Some(p) = self.plates.iter_mut().find(|p| p.def.name == name) {
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn a_plate_does_the_objective_object_it_names_with_no_man_working() {
         let switch = |name: &str, active| crate::gadget::MissionObject {
-            action: "Switch".into(), name: name.into(), model: "s.mso".into(), pos: [0.0, 100.0, 500.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec!["mine".into()], done: false, minimum: None, skill: None, active, done_sound: Some("done.wav".into()), destroyed: Default::default(), mso_type: None, body: None,
+            action: "Switch".into(), name: name.into(), model: "s.mso".into(), pos: [0.0, 100.0, 500.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec!["mine".into()], done: false, minimum: None, skill: None, active, done_sound: Some("done.wav".into()), destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None,
         };
         let mine = crate::gadget::MissionObject { active: false, linked: Vec::new(), ..switch("mine", false) };
         let mut sim = floor_with(vec![naming(&[], &["end_switch", "asleep_switch"])], Vec::new());

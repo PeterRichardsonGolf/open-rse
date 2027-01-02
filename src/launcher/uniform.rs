@@ -307,7 +307,7 @@ pub fn shots_current(dir: &std::path::Path, uniform: &str, stamp: &str) -> bool 
 
 /// Runs `cmd` to its end, or kills it after `limit`: Ok when it ended well
 pub fn run_bounded(cmd: &mut std::process::Command, limit: std::time::Duration) -> Result<(), String> {
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = crate::own_console::quiet(cmd).spawn().map_err(|e| e.to_string())?;
     let start = std::time::Instant::now();
     loop {
         match child.try_wait().map_err(|e| e.to_string())? {

@@ -63,7 +63,13 @@ fn a_round_through_a_face_into_the_engine_takes_its_points_and_nine_of_them_stop
         all.extend(side_round(&mut sim, 120.0, 240.0));
     }
     assert!(sim.cars[0].engine_dead());
-    assert_eq!(heard(&all, "l_mstm.wav"), 1);
+    // What the smoke is drawn from: the middle of the engine box as the car stands, and the way it faces
+    let car = &sim.cars[0];
+    let (a, b) = car.def.spec.engines[0];
+    let middle = car.pose.world(std::array::from_fn(|k| (a[k] + b[k]) * 0.5));
+    assert_eq!(sim.dead_engines(), [(0, middle, car.pose.turn([0.0, 0.0, 1.0]))]);
+    // Its hiss is the smoke's, which goes on for as long as the smoke
+    assert_eq!(heard(&all, "l_mstm.wav"), 0);
     let ev = run(&mut sim, 0.2);
     assert!(logged(&ev, "braking (engine_dead)"), "{:?}", sim.cars[0].state);
 }
@@ -148,6 +154,60 @@ fn a_round_on_the_fuel_destroys_it_and_it_explodes() {
     }) else { return };
     side_round(&mut sim, 40.0, -100.0);
     assert!(!sim.cars[0].destroyed);
+}
+
+/// A round on the fuel of a car whose first fuel group's box is `size` on each side
+fn burning(size: V3, rule: bool, ai: bool) -> Option<(Sim, Vec<Event>)> {
+    let mut sim = range({
+        let mut d = breakable(Vec::new(), &[], 1.0);
+        for f in &mut d.hull.faces {
+            f.explodes = true;
+        }
+        d.hull.fuel_box = Some(([0.0, 50.0, 100.0], [size[0], 50.0 + size[1], 100.0 + size[2]]));
+        d
+    })?;
+    sim.objective_objects = rule;
+    sim.players[0].ai_played = ai;
+    let ev = side_round(&mut sim, 40.0, -100.0);
+    Some((sim, ev))
+}
+
+fn pictured(ev: &[Event]) -> Vec<f32> {
+    ev.iter().filter_map(|e| match e { Event::Blast { scale, .. } => Some(*scale), _ => None }).collect()
+}
+
+#[test]
+fn the_fuels_explosion_goes_by_the_size_of_its_box() {
+    for (size, want) in [([80.0, 40.0, 80.0], 1.0), ([100.0, 100.0, 100.0], 1.0), ([100.0, 101.0, 100.0], 2.0)] {
+        for ai in [false, true] {
+            let Some((sim, ev)) = burning(size, true, ai) else { return };
+            assert!(sim.cars[0].destroyed);
+            assert_eq!(pictured(&ev), [want], "{size:?} ai {ai}");
+        }
+    }
+}
+
+#[test]
+fn its_pieces_have_no_model_and_start_about_the_middle_of_that_box() {
+    let Some((sim, _)) = burning([80.0, 40.0, 80.0], true, false) else { return };
+    assert_eq!(sim.debris.len(), usize::from(sim.debris_count));
+    let names: Vec<&str> = sim.debris.iter().map(|p| p.model.as_str()).collect();
+    let wanted: Vec<String> = (0..names.len()).map(|k| format!("wdoorchunk{}.sob", k % 4)).collect();
+    assert_eq!(names, wanted);
+    let middle = sim.cars[0].pose.world([40.0, 70.0, 140.0]);
+    for p in &sim.debris {
+        assert!(p.hidden && p.scale == 1.0, "{p:?}");
+        let off = [0, 1, 2].map(|k| p.pos[k] - middle[k]);
+        assert!(off[0].abs() <= 100.0 && (0.0..=200.0).contains(&off[1]) && off[2].abs() <= 100.0, "{off:?}");
+    }
+}
+
+#[test]
+fn by_an_older_recordings_rules_every_fuel_explodes_large_and_throws_nothing() {
+    let Some((sim, ev)) = burning([80.0, 40.0, 80.0], false, false) else { return };
+    assert!(sim.debris.is_empty());
+    let Some((_, small)) = burning([100.0, 101.0, 100.0], false, false) else { return };
+    assert_eq!(pictured(&ev), pictured(&small));
 }
 
 fn blow(sim: &mut Sim, at: V3, by: Occupant) -> Vec<Event> {
@@ -369,6 +429,8 @@ fn the_games_fuel_trucks_and_wheels_read() {
     let record = |file: &str| Vehicle { drive: Drive { car: true, file: file.into(), ..Drive::default() }, ..def(Vec::new(), &[]).record };
     let Ok(truck) = read_def(record("russianMilitaryTruck.vcl"), &textures) else { return };
     assert!(truck.hull.faces.iter().any(|f| f.explodes), "no fuel on the military truck");
+    let (lo, hi) = truck.hull.fuel_box.expect("the fuel's box");
+    assert_eq!([0, 1, 2].map(|k| (hi[k] - lo[k]).round()), [80.0, 40.0, 80.0]);
     assert_eq!(truck.wheels.len(), truck.spec.wheels.len());
     assert!(truck.wheels.iter().all(|w| w.max[1] > w.min[1]));
     // Damaged models the game has not got leave the whole ones drawn
@@ -391,7 +453,7 @@ fn struck_bus(by_ai: bool) -> Option<(Vec<i32>, Vec<bool>)> {
     // The same round in the player's hands, and in the AI man's
     let shooter = if by_ai { Shooter::Character(n) } else {
         let held = sim.characters.as_ref().unwrap().weapons[sim.npcs[n].weapon.unwrap()].1.clone();
-        sim.players[0].arms.held = vec![crate::sim::arms::Held { ammo: held.magazine, reserve: 0, mode: crate::weapon::Mode::Single, spare: 0, left: None, weapon: Rc::new(held) }];
+        sim.players[0].arms.held = vec![crate::sim::arms::Held { ammo: held.magazine, reserve: 0, mode: crate::weapon::Mode::Single, spare: 0, left: None, mags: Default::default(), weapon: Rc::new(held) }];
         Shooter::Player(0)
     };
     assert!(sim.gunfire.as_ref().unwrap().ammo(&ammo, false).is_some());

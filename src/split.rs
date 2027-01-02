@@ -15,12 +15,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use rogue_reborn::net::client::Client;
 use rogue_reborn::net::host::{AGAIN, HostedServer, STARTUP, gone_words};
-use rogue_reborn::net::proto::{LobbyCommand, RoundResults};
+use rogue_reborn::net::proto::LobbyCommand;
 use rogue_reborn::net::round::{Outcome, Pause, Phase, RoundState};
 use rogue_reborn::binds::Input;
 use rogue_reborn::pad::detect::PadId;
+use rogue_reborn::results_file::{self, Results};
 
 use crate::args::Args;
+
+mod cover;
 
 /// This PC, as the server and its windows meet: by number, since its name can lead to an address the game's sockets do not take
 const HERE: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
@@ -184,10 +187,32 @@ impl Marks {
     }
 }
 
+/// What the starter says to this window, and what the window has said of itself
+static TOLD: std::sync::Mutex<Option<(std::sync::mpsc::Receiver<String>, cover::Held)>> = std::sync::Mutex::new(None);
+
+/// Whether this window stays unseen until the starter, which has the loading screen up, says to be seen
+pub fn held() -> bool {
+    window().is_some() && std::env::var_os(cover::HOLD).is_some()
+}
+
+/// After each of a window's frames is put up: it says that it has drawn, and shows itself when told
+pub fn frame_up(window: &mut glfw::PWindow) {
+    let Some((_, folder)) = self::window() else { return };
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((words, held)) = told.as_mut() else { return };
+    let say = words.try_iter().any(|word| word == cover::SHOW);
+    if held.after_frame(folder, PLACE.get().copied().unwrap_or_default(), say) {
+        window.show();
+    }
+}
+
 /// Set up as one of a split screen's windows, before anything else: it ends with its starter
 pub fn set_up_window(args: &Args) {
     let Some(pad) = &args.couch_pad else { return };
-    let _ = rogue_reborn::net::host::end_with_parent();
+    let words = rogue_reborn::net::host::end_with_parent();
+    if std::env::var_os(cover::HOLD).is_some() {
+        *TOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some((words, cover::Held::default()));
+    }
     let claims = args.config.as_deref().and_then(Path::parent).map_or_else(std::env::temp_dir, Path::to_path_buf);
     let _ = WINDOW.set((pad.clone(), claims));
     let _ = PLACE.set(args.place as usize);
@@ -237,18 +262,8 @@ impl Told {
     }
 }
 
-/// What a controller's button asks for once the hunt is over
-pub fn after_hunt(round: &RoundState, input: Input) -> Option<LobbyCommand> {
-    match input {
-        _ if round.phase != Phase::Debrief => None,
-        Input::PadA => Some(LobbyCommand::Again),
-        Input::PadB => Some(LobbyCommand::EndHunt),
-        _ => None,
-    }
-}
-
-/// The lines over the view: who has paused the game, or how the hunt went. `again` and `end` are the buttons' names
-pub fn words(round: &RoundState, results: Option<&RoundResults>, me: usize, name: &dyn Fn(usize) -> String, [again, end]: [&str; 2]) -> Vec<String> {
+/// The lines over the view: who has paused the game, or how the hunt went
+pub fn words(round: &RoundState, me: usize, name: &dyn Fn(usize) -> String) -> Vec<String> {
     match round.paused {
         Some(Pause::Menu(p)) if p as usize != me => return vec![format!("{} paused the game", name(p as usize))],
         Some(Pause::Menu(_)) => return Vec::new(),
@@ -258,12 +273,7 @@ pub fn words(round: &RoundState, results: Option<&RoundResults>, me: usize, name
     if !matches!(round.phase, Phase::Results | Phase::Debrief) || !matches!(round.last, Some(Outcome::HuntWon | Outcome::HuntLost)) {
         return Vec::new();
     }
-    let mut lines = vec![if round.last == Some(Outcome::HuntWon) { "Hunt won" } else { "Hunt lost" }.to_string()];
-    if let Some(r) = results.filter(|_| round.phase == Phase::Debrief) {
-        lines.extend(r.rows.iter().map(|row| format!("{}: {} kills, {}% of shots hit", row.name, row.stats.kills, row.stats.hit_percent())));
-        lines.push(format!("{again}: play again   {end}: back to the launcher"));
-    }
-    lines
+    vec![if round.last == Some(Outcome::HuntWon) { "Hunt won" } else { "Hunt lost" }.to_string()]
 }
 
 /// The frame rate of one window, said every ten seconds
@@ -301,6 +311,15 @@ impl Windows {
     }
 }
 
+impl Windows {
+    /// A line to each, over its pipe. One that has ended hears nothing
+    fn tell(&mut self, word: &str) {
+        for pipe in self.0.iter_mut().filter_map(|c| c.stdin.as_mut()) {
+            let _ = writeln!(pipe, "{word}").and_then(|()| pipe.flush());
+        }
+    }
+}
+
 impl Drop for Windows {
     fn drop(&mut self) {
         for child in &mut self.0 {
@@ -313,13 +332,19 @@ impl Drop for Windows {
 /// How long the server has to end once every window has: it is what knows whether another hunt was asked for
 const LAST_WORD: Duration = Duration::from_secs(2);
 
+/// How often the starter looks at the programs, with the loading screen up (its logo turns) and without
+const LOOK_UP: Duration = Duration::from_millis(20);
+const LOOK: Duration = Duration::from_millis(100);
+
 /// Waits while the server runs and a window is open, and tells the server of a window that ends. Whether the server ended by
-/// itself, and with what
-fn play(server: &mut HostedServer, windows: &mut Windows) -> Result<Option<i32>> {
+/// itself, and with what. `waiting` is the loading screen, which goes as the windows come up; when the player closes it the
+/// wait ends
+fn play(server: &mut HostedServer, windows: &mut Windows, waiting: &mut Option<cover::Waiting>) -> Result<Option<i32>> {
     let mut gone = vec![false; windows.0.len()];
     let mut closed: Option<Instant> = None;
     loop {
         if !server.running() {
+            *waiting = None;
             if let Some(code @ (0 | AGAIN)) = server.code() {
                 return Ok(Some(code));
             }
@@ -333,10 +358,22 @@ fn play(server: &mut HostedServer, windows: &mut Windows) -> Result<Option<i32>>
                 server.tell(&gone_words(i));
             }
         }
+        if let Some(screen) = waiting.as_mut() {
+            let look = screen.look(windows.0.len(), gone.contains(&true));
+            if screen.stopped() {
+                return Ok(None);
+            }
+            if look.tell {
+                windows.tell(cover::SHOW);
+            }
+            if look.over {
+                *waiting = None;
+            }
+        }
         if windows.open() == 0 && closed.get_or_insert_with(Instant::now).elapsed() >= LAST_WORD {
             return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(if waiting.is_some() { LOOK_UP } else { LOOK });
     }
 }
 
@@ -390,15 +427,48 @@ fn log_file(data: Option<&Path>) -> Option<PathBuf> {
     old.sort();
     for p in old.iter().take((old.len() + 1).saturating_sub(LOGS)) {
         let _ = std::fs::remove_file(p);
+        // Its record of the round goes with it, every file of it
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            for e in std::fs::read_dir(&dir).ok()?.flatten() {
+                if e.file_name().to_str().and_then(|n| n.strip_prefix(stem)).is_some_and(|rest| rest.starts_with('.')) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     Some(dir.join(format!("split-{now}.log")))
 }
 
+/// The results the server left in `left`, with the mission and the plan they are of
+fn record(args: &Args, left: &Path) -> Option<Results> {
+    let mut r = Results::from_json(&std::fs::read_to_string(left).ok()?)?;
+    let file = args.hunt.as_deref().and_then(|n| rogue_reborn::mission::named(n, args.difficulty));
+    r.mission = file.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).or_else(|| args.hunt.clone()).unwrap_or_default();
+    r.level = file.as_deref().and_then(rogue_reborn::mission::map_of).and_then(|m| Some(m.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
+    r.kind = file.as_deref().and_then(|p| crate::quick_menu::type_of(p, &rogue_reborn::shell::content::mission_types()).map(|t| t.key.clone()));
+    r.difficulty = format!("{:?}", args.difficulty).to_ascii_lowercase();
+    r.plan = args.plan.as_ref().map(|p| p.display().to_string());
+    r.squad_plan = r.plan.clone();
+    // The extra stats go with their setting, as a mission's (par+: results_stats)
+    r.extra = r.extra.filter(|_| args.results_stats);
+    Some(r)
+}
+
+/// Leaves the hunt's results where the launcher that started this looks for them. False when there are none, or no
+/// launcher waits
+fn pass_on(args: &Args, left: &Path, seed: u64) -> Result<bool> {
+    let (Some(data), Some(attempt)) = (rogue_reborn::testrun::data_dir(), results_file::attempt_from_env()) else { return Ok(false) };
+    let Some(r) = record(args, left) else { return Ok(false) };
+    results_file::write_for(&data.join("sessions").join(format!("split-{seed}")), &data, &r, Some(&attempt))?;
+    Ok(true)
+}
+
 /// One hunt. Whether its players want another
 fn run_in(args: &Args, seed: Option<u64>, rules: Vec<String>, exe: &Path, server_exe: &Path, dir: &Path) -> Result<bool> {
     let own = args.config_path().ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
-    let at = areas(args.seats.len(), screen()?);
+    let whole = screen()?;
+    let at = areas(args.seats.len(), whole);
     let game_dir = rogue_reborn::gamedata::root();
     let seed = seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64));
     // A port that is free now
@@ -416,7 +486,13 @@ fn run_in(args: &Args, seed: Option<u64>, rules: Vec<String>, exe: &Path, server
     if let Some(d) = &game_dir {
         server.arg("--game-dir").arg(d);
     }
+    let left = dir.join(rogue_reborn::results_file::FILE);
+    let _ = std::fs::remove_file(&left);
+    server.arg("--results").arg(&left);
     let log = log_file(rogue_reborn::gamedata::our_sets_root().as_deref());
+    if let Some(log) = &log {
+        server.arg("--events").arg(log.with_extension("jsonl"));
+    }
     let note = |words: &str| {
         println!("split: {words}");
         if let Some(mut f) = log.as_ref().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
@@ -424,7 +500,19 @@ fn run_in(args: &Args, seed: Option<u64>, rules: Vec<String>, exe: &Path, server
         }
     };
     note(&format!("{} players, {} seed {seed}, build {}", args.seats.len(), args.hunt.as_deref().unwrap_or_default(), option_env!("GIT_HASH").unwrap_or("unknown")));
-    let mut server = HostedServer::run_logged(server, STARTUP, log.as_deref())?;
+    // The loading screen, up over the whole screen from here until every window is seen; without one they are seen at
+    // once. It is made at the first look, so that its art is read while the server loads
+    let mut screen = None;
+    let mut go_on = || !screen.get_or_insert_with(|| cover::Screen::up(args, whole)).as_mut().is_some_and(cover::Cover::asked);
+    let watched = HostedServer::run_watched(server, STARTUP, log.as_deref(), &mut go_on)?;
+    let Some(mut server) = watched else {
+        note("the loading screen was closed");
+        return Ok(false);
+    };
+    // Up even when the server listened before the first look
+    go_on();
+    let screen = screen.flatten();
+    cover::forget(dir, args.seats.len());
     // Extra words for a test's windows, {n} the player's number
     let extra: Vec<String> = std::env::var("RR_SPLIT_ARGS").unwrap_or_default().split_whitespace().map(str::to_string).collect();
     // Each window leaves the others' controllers alone
@@ -438,12 +526,28 @@ fn run_in(args: &Args, seed: Option<u64>, rules: Vec<String>, exe: &Path, server
         if let Some(d) = &game_dir {
             window.arg("--game-dir").arg(d);
         }
+        match screen {
+            Some(_) => window.env(cover::HOLD, "1"),
+            None => window.env_remove(cover::HOLD),
+        };
         window.args(extra.iter().map(|w| w.replace("{n}", &(i + 1).to_string()))).stdin(Stdio::piped()).env_remove("RR_FULLSCREEN");
         // Each its own, or the four write one another's live.json
         window.env("XDG_DATA_HOME", data_for(format!("data{}", i + 1))?);
         windows.0.push(window.spawn().context("could not start a window")?);
     }
-    let ended = play(&mut server, &mut windows).inspect_err(|e| note(&format!("{e:#}")))?;
+    let mut waiting = screen.map(|screen| cover::Waiting::new(Box::new(screen), dir));
+    let ended = play(&mut server, &mut windows, &mut waiting).inspect_err(|e| note(&format!("{e:#}")))?;
+    if ended.is_some_and(|code| code != AGAIN) {
+        match pass_on(args, &left, seed) {
+            Ok(true) => note("the results are the launcher's to show"),
+            Ok(false) => {}
+            Err(e) => note(&format!("could not pass on the results: {e:#}")),
+        }
+    }
+    if waiting.as_ref().is_some_and(cover::Waiting::stopped) {
+        note("the loading screen was closed");
+        return Ok(false);
+    }
     note(match ended {
         Some(AGAIN) => "another hunt",
         Some(_) => "the server ended",
@@ -471,6 +575,23 @@ mod tests {
             });
         }
         assert_eq!(said, [(LobbyCommand::Pause, false), (LobbyCommand::Pause, false), (LobbyCommand::Pause, true)]);
+    }
+
+    #[test]
+    fn a_log_that_makes_way_takes_its_record_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("split-logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        (10..10 + LOGS).for_each(|n| {
+            for ext in ["log", "jsonl", "1.jsonl"] {
+                std::fs::write(logs.join(format!("split-{n}.{ext}")), "old").unwrap();
+            }
+        });
+        log_file(Some(dir.path())).unwrap();
+        for ext in ["log", "jsonl", "1.jsonl"] {
+            assert!(!logs.join(format!("split-10.{ext}")).exists(), "{ext}");
+            assert!(logs.join(format!("split-11.{ext}")).exists(), "{ext}");
+        }
     }
 
     #[test]
@@ -546,18 +667,15 @@ mod tests {
     }
 
     #[test]
-    fn the_others_are_told_who_paused_and_the_buttons_wait_for_the_end() {
+    fn the_others_are_told_who_paused_and_all_how_it_ended() {
         let name = |s: usize| format!("PLAYER {}", s + 1);
-        let say = |paused, me| words(&RoundState { paused, ..RoundState::default() }, None, me, &name, ["A", "B"]);
+        let say = |paused, me| words(&RoundState { paused, ..RoundState::default() }, me, &name);
         assert_eq!(say(Some(Pause::Menu(1)), 0), ["PLAYER 2 paused the game"]);
         assert!(say(Some(Pause::Menu(1)), 1).is_empty(), "he has the menu before him");
         assert_eq!(say(Some(Pause::PadLost(1)), 1), ["Turn PLAYER 2's controller on again"]);
         assert!(say(None, 0).is_empty());
-        let over = RoundState { phase: Phase::Debrief, last: Some(Outcome::HuntWon), ..RoundState::default() };
-        assert_eq!(words(&over, None, 0, &name, ["A", "B"]), ["Hunt won"]);
-        assert_eq!(after_hunt(&over, Input::PadA), Some(LobbyCommand::Again));
-        assert_eq!(after_hunt(&over, Input::PadB), Some(LobbyCommand::EndHunt));
-        assert_eq!(after_hunt(&RoundState::default(), Input::PadA), None);
+        let over = RoundState { phase: Phase::Results, last: Some(Outcome::HuntWon), ..RoundState::default() };
+        assert_eq!(words(&over, 0, &name), ["Hunt won"]);
     }
 
     #[test]
@@ -595,6 +713,79 @@ mod tests {
         assert_eq!(server_args(&args, 4000, 9).join(" "), format!("--port 4000 --bind {HERE} --hunt 12 --mission rm05_tht --seats 2,0 --seed 9 --watch-parent --plan p.pln"));
     }
 
+    /// A loading screen that is only a note of what was asked of it
+    #[cfg(unix)]
+    struct Screen(std::rc::Rc<()>, bool);
+
+    #[cfg(unix)]
+    impl cover::Cover for Screen {
+        fn asked(&mut self) -> bool {
+            self.1
+        }
+    }
+
+    /// A window that says what it was told, after drawing nothing or (`drawn`) everything
+    #[cfg(unix)]
+    fn a_window(script: &str) -> Child {
+        Command::new("sh").args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_windows_are_told_to_show_when_all_have_drawn_and_the_screen_goes_when_all_are_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display();
+        let window = |i: usize, wait: &str| a_window(&format!("sleep {wait}; : > '{d}/drawn-{i}'; read word; [ \"$word\" = show ] && : > '{d}/shown-{i}'; exec sleep 30"));
+        let mut windows = Windows(vec![window(0, "0"), window(1, "0.6")]);
+        let up = std::rc::Rc::new(());
+        let mut waiting = Some(cover::Waiting::new(Box::new(Screen(up.clone(), false)), dir.path()));
+        let mut server = a_server("sleep 1.5");
+        assert_eq!(play(&mut server, &mut windows, &mut waiting).unwrap(), Some(0));
+        assert!(dir.path().join("shown-0").exists() && dir.path().join("shown-1").exists());
+        assert_eq!(std::rc::Rc::strong_count(&up), 1, "gone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_that_fails_takes_the_screen_with_it_and_the_others_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display();
+        let mut windows = Windows(vec![a_window(&format!("read word; echo \"$word\" > '{d}/heard'; exec sleep 30")), a_window("exit 1")]);
+        let up = std::rc::Rc::new(());
+        let mut waiting = Some(cover::Waiting::new(Box::new(Screen(up.clone(), false)), dir.path()));
+        assert_eq!(play(&mut a_server("sleep 0.8"), &mut windows, &mut waiting).unwrap(), Some(0));
+        assert_eq!(std::fs::read_to_string(dir.path().join("heard")).unwrap(), "show\n");
+        assert_eq!(std::rc::Rc::strong_count(&up), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_loading_screen_ends_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut windows = Windows(vec![a_window("exec sleep 30")]);
+        let mut waiting = Some(cover::Waiting::new(Box::new(Screen(Default::default(), true)), dir.path()));
+        assert_eq!(play(&mut a_server("exec sleep 30"), &mut windows, &mut waiting).unwrap(), None);
+        assert!(waiting.is_some_and(|w| w.stopped()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_start_is_left_when_asked_and_a_failed_one_says_why_as_before() {
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        let mut looks = 0;
+        let left = HostedServer::run_watched(sh("exec sleep 30"), STARTUP, None, &mut || {
+            looks += 1;
+            looks < 3
+        });
+        assert!(left.unwrap().is_none() && looks == 3);
+        let why = HostedServer::run_watched(sh("echo no such mission; exit 2"), STARTUP, None, &mut || true).err().unwrap().to_string();
+        assert!(why.contains("no such mission"), "{why}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_window_that_ends_leaves_the_others_playing() {
@@ -604,7 +795,7 @@ mod tests {
         let mut server = HostedServer::run(server, STARTUP).unwrap();
         let mut windows = Windows(vec![sleeps("0"), sleeps("1")]);
         let start = Instant::now();
-        assert_eq!(play(&mut server, &mut windows).unwrap(), None, "the server is still there");
+        assert_eq!(play(&mut server, &mut windows, &mut None).unwrap(), None, "the server is still there");
         assert!(start.elapsed() >= Duration::from_millis(900), "the second player played on");
     }
 
@@ -615,7 +806,7 @@ mod tests {
         server.args(["-c", "echo listening on port 1; exec sleep 0.3"]);
         let mut server = HostedServer::run(server, STARTUP).unwrap();
         let mut windows = Windows(vec![Command::new("sleep").arg("30").spawn().unwrap()]);
-        assert_eq!(play(&mut server, &mut windows).unwrap(), Some(0));
+        assert_eq!(play(&mut server, &mut windows, &mut None).unwrap(), Some(0));
         assert_eq!(windows.open(), 1);
         let left = windows.0[0].id();
         drop(windows);
@@ -638,14 +829,14 @@ mod tests {
     #[test]
     fn another_hunt_is_not_missed_when_the_windows_close_first() {
         let mut windows = Windows(vec![Command::new("true").spawn().unwrap()]);
-        assert_eq!(play(&mut a_server("sleep 0.7; exit 3"), &mut windows).unwrap(), Some(AGAIN));
+        assert_eq!(play(&mut a_server("sleep 0.7; exit 3"), &mut windows, &mut None).unwrap(), Some(AGAIN));
     }
 
     #[cfg(unix)]
     #[test]
     fn a_server_that_fails_is_no_end_of_a_hunt() {
         let mut windows = Windows(vec![Command::new("sleep").arg("30").spawn().unwrap()]);
-        let why = play(&mut a_server("echo it broke; exit 101"), &mut windows).unwrap_err().to_string();
+        let why = play(&mut a_server("echo it broke; exit 101"), &mut windows, &mut None).unwrap_err().to_string();
         assert!(why.contains("it broke"), "{why}");
     }
 
@@ -653,7 +844,7 @@ mod tests {
     #[test]
     fn the_server_hears_which_window_is_gone() {
         let mut windows = Windows(vec![Command::new("sleep").arg("30").spawn().unwrap(), Command::new("false").spawn().unwrap()]);
-        let why = play(&mut a_server("read line; echo heard $line; exit 9"), &mut windows).unwrap_err().to_string();
+        let why = play(&mut a_server("read line; echo heard $line; exit 9"), &mut windows, &mut None).unwrap_err().to_string();
         assert!(why.contains("heard gone 1"), "{why}");
         assert_eq!(rogue_reborn::net::host::gone_of(&gone_words(1)), Some(1));
     }

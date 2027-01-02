@@ -47,11 +47,13 @@ pub struct Options {
     pub clip: bool,
     /// The rule `body_clearance` on
     pub clearance: bool,
+    /// The parts of the Elite AI left out (`score::elite_switches`)
+    pub elite_off: String,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { teams: 4, size: 6, terrorists: 40, seconds: 900.0, events: None, flashbangs: false, clip: false, clearance: false }
+        Options { teams: 4, size: 6, terrorists: 40, seconds: 900.0, events: None, flashbangs: false, clip: false, clearance: false, elite_off: String::new() }
     }
 }
 
@@ -198,7 +200,7 @@ struct Watch {
 
 /// Plays the hunt `m` at `seed` with the elite teams, all searching from the first tick
 pub fn play(m: &Mission, seed: u64, o: &Options) -> Result<Run, String> {
-    let switches = score::elite_switches("", false)?;
+    let switches = score::elite_switches(&o.elite_off, false)?;
     let plan = |file: &std::path::Path, rule: StartRule| {
         let path = crate::mission::default_plan(file)?;
         let plan = crate::plan::read(&path).inspect_err(|e| eprintln!("{e:#}")).ok()?;

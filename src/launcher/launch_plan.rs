@@ -102,8 +102,8 @@ pub fn with_base_said(base: Plan, members: &[Member], size: usize, level: Option
     with_base_free(base, members, size, level, no_start, None)
 }
 
-/// A start for a team with men that the plan has none for, in the first of `zones` where no team starts (else the
-/// first zone); None when there is no zone. The point is the zone's centre at its floor, the heading 0, no route.
+/// A start for a team with men that the plan has none for, in the first of `zones` with the fewest teams; None
+/// when there is no zone. The point is on the zone's floor, its centre or beside the teams there, the heading 0, no route.
 /// The launcher's own feature (`launcher_free_start`), not a rule of the game
 pub fn free_start(base: &Plan, _team: usize, zones: &[crate::mission::Zone]) -> Option<([f32; 3], i32)> {
     crate::plan::maps::free_start(base, zones)
@@ -215,16 +215,20 @@ pub fn record_last_played(plan: &Plan, data: &std::path::Path) -> Result<(), Str
     })
 }
 
-/// A plan with nothing in it for an added hunt `file`
+/// A plan with nothing in it for the mission of `file` (an added hunt goes by its own name, its map is its Lone Wolf
+/// mission's)
 fn empty_plan(file: &std::path::Path) -> Option<Plan> {
-    let lone = crate::mission::extra_hunt_source(file)?;
-    let text = String::from_utf8_lossy(&std::fs::read(lone).ok()?).into_owned();
+    let (from, own) = match crate::mission::extra_hunt_source(file) {
+        Some(lone) => (lone, file.to_path_buf()),
+        None => crate::mission::definition(file).map(|d| (d.clone(), d))?,
+    };
+    let text = String::from_utf8_lossy(&std::fs::read(from).ok()?).into_owned();
     let (map, dir, _) = crate::shell::content::mission_header(&text)?;
-    Some(Plan { map, dir, mission: file.file_name()?.to_string_lossy().into_owned(), ..Plan::default() })
+    Some(Plan { map, dir, mission: own.file_name()?.to_string_lossy().into_owned(), ..Plan::default() })
 }
 
-/// The mission's own plan at `difficulty` (None when it names none), as `rr` would start it; an
-/// added hunt with none has an empty one, for its squad
+/// The mission's own plan at `difficulty`, as `rr` would start it. One that names none has an empty one for its squad,
+/// as the game's own planning opens it
 pub fn base_for(mission: &str, difficulty: crate::mission::Difficulty) -> Option<Plan> {
     crate::plan::planner::Planner::enter(mission, difficulty, None).map(|p| p.plan)
         .or_else(|| empty_plan(&crate::mission::named(mission, difficulty)?))
@@ -694,7 +698,20 @@ mod tests {
         let plan = empty_plan(&dir.path().join("a_lwf_tht.tht")).expect("a plan to put the squad in");
         assert_eq!((plan.map.as_str(), plan.dir.as_str(), plan.mission.as_str()), ("a.map", "A", "a_lwf_tht.tht"));
         assert!(plan.teams.is_empty() && plan.members.is_empty());
-        assert_eq!(empty_plan(&lone), None, "a mission of the game's with no plan stays refused");
+    }
+
+    #[test]
+    fn a_mission_that_names_no_plan_starts_the_squad_from_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let hunt = dir.path().join("mp_a_THT.tht");
+        std::fs::write(&hunt, "\"a.map\"\t// Map file name\n\"A\"\n\"NAME\"\n\"NONE\"\n").unwrap();
+        let plan = empty_plan(&hunt).expect("a plan to put the squad in");
+        assert_eq!((plan.map.as_str(), plan.dir.as_str(), plan.mission.as_str()), ("a.map", "A", "mp_a_THT.tht"));
+        let squad = [man("Chavez", 0, 0, "pw_m4.wpn"), man("Price", 2, 0, "pw_m4.wpn")];
+        let zone = crate::mission::Zone { min: [0.0, 0.0, 0.0], max: [10.0, 5.0, 10.0] };
+        let made = squad_for_free(None, || Some(plan), &squad, 8, None, &no_start, Some(&[zone])).expect("it starts").expect("with the squad");
+        assert_eq!(made.members.len(), 2);
+        assert!(can_start(&made, 0) && can_start(&made, 2));
     }
 
     #[test]
@@ -709,17 +726,18 @@ mod tests {
     }
 
     #[test]
-    fn with_every_zone_taken_it_starts_in_the_first_zone() {
+    fn with_every_zone_taken_it_starts_beside_the_team_in_the_first_zone() {
         let squad = [man("Chavez", 0, 0, "pw_m4.wpn"), man("Price", 2, 0, "pw_m4.wpn")];
         let one = [zones()[0]];
         let plan = with_base_free(base(), &squad, 4, None, &no_start, Some(&one)).unwrap();
-        assert_eq!(start_of(&plan, 2), Some(vec![([0.0, 0.0, 0.0], 0)]));
+        let beside = |plan: &Plan| start_of(plan, 2).is_some_and(|s| matches!(s[..], [(at, 0)] if zones()[0].contains(at) && at != [0.0, 0.0, 0.0]));
+        assert!(beside(&plan), "{:?}", start_of(&plan, 2));
         // Two new teams do not share a zone while another is free
         let squad = [man("A", 1, 0, "pw_m4.wpn"), man("B", 2, 0, "pw_m4.wpn")];
         let z = zones();
         let plan = with_base_free(base(), &squad, 4, None, &no_start, Some(&z)).unwrap();
         assert_eq!(start_of(&plan, 1), Some(vec![([1050.0, 40.0, 2100.0], 0)]));
-        assert_eq!(start_of(&plan, 2), Some(vec![([0.0, 0.0, 0.0], 0)]), "all zones taken: the first");
+        assert!(beside(&plan), "all zones taken: the first, {:?}", start_of(&plan, 2));
     }
 
     #[test]

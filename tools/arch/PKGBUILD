@@ -1,0 +1,32 @@
+# Made from the Linux archive of a release. tools/arch/make.sh fills in the repository, the tag and the checksum.
+pkgname=open-rse
+_tag=@TAG@
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc="The open classic tactical shooter engine: plays Rogue Spear and Black Ops from your own copy of the game"
+arch=(x86_64)
+url="https://github.com/@REPO@"
+license=(0BSD)
+depends=(glibc gcc-libs alsa-lib libglvnd libx11 libxcursor libxi libxkbcommon libxkbcommon-x11)
+options=(!strip !debug)
+source=("$url/releases/download/$_tag/open-rse-$_tag-linux-x64.tar.gz")
+sha256sums=(@SHA@)
+
+package() {
+  cd "open-rse-$_tag-linux-x64"
+  install -d "$pkgdir/opt/open-rse" "$pkgdir/usr/bin"
+  # Without portable.txt everything is written to the user's own folders
+  cp -r --no-preserve=ownership open-rse bin addons THIRD_PARTY_NOTICES LIBRARY_LICENSES.txt "$pkgdir/opt/open-rse/"
+  ln -s /opt/open-rse/open-rse "$pkgdir/usr/bin/open-rse"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/open-rse/LICENSE"
+  install -Dm644 addons/hud/stance/stand.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/open-rse.svg"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/open-rse.desktop" <<'D'
+[Desktop Entry]
+Type=Application
+Name=Open-RSE
+Comment=Classic tactical shooters from your own copy of the game
+Exec=open-rse
+Icon=open-rse
+Categories=Game;ActionGame;
+D
+}

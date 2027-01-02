@@ -18,6 +18,12 @@ pub fn light_level(tint: [f32; 3]) -> f32 {
     tint.iter().sum::<f32>() / tint.len() as f32
 }
 
+/// How bright the place a man stands in is: the light on him, or how bright his room is drawn when that is more. A
+/// hall whose walls the lamps light is no dark place, though no lamp reaches the man himself.
+pub fn place_level(man: f32, room: Option<f32>) -> f32 {
+    man.max(room.unwrap_or(0.0))
+}
+
 /// How dark a place must be for night vision, given the level's sky (`mission::sky`) and the
 /// setting `dark`. A level under a day sky (any sky model whose name does not say night) is lit by
 /// its sun, whatever the light on the man measures (the level's ambient light and its lamps do not
@@ -180,6 +186,34 @@ mod tests {
             assert_eq!(eyes.on(0), wants, "{level}");
         }
         assert_eq!(dark_limit(Some("Sky_NIGHT_clear.qob"), DEFAULT), DEFAULT, "the name's case does not matter");
+    }
+
+    #[test]
+    fn a_lit_hall_asks_for_none_though_no_lamp_reaches_the_man() {
+        assert_eq!(place_level(0.1, None), 0.1);
+        assert_eq!(place_level(0.5, Some(0.1)), 0.5);
+        if crate::test_data_missing() {
+            return;
+        }
+        // The light on a man in the middle of a room, and how bright the room is drawn
+        let measured = |file: &str, room: u32, chest: [f32; 3]| {
+            let path = std::path::Path::new(file);
+            let level = crate::map::read(path).unwrap();
+            let light = crate::lighting::of_level(path, crate::lighting::DEFAULT_GAMMA);
+            let drawn = light.bake(&level).room_levels(&level, &crate::visibility::Visibility::new(&level));
+            (light_level(light.character(Some(room), chest).tint), drawn.get(&room).copied())
+        };
+        // BT08's lit hall with the posters
+        let (man, room) = measured("data/map/bt08/bt08.map", 224, [37225.2, 33377.0, 34876.0]);
+        assert!(man < DEFAULT, "{man}");
+        assert!(place_level(man, room) >= DEFAULT, "{room:?}");
+        // CL02's night has no lit room to speak of: it stays dark
+        let path = std::path::Path::new("data/map/cl02/cl02.map");
+        let level = crate::map::read(path).unwrap();
+        let light = crate::lighting::of_level(path, crate::lighting::DEFAULT_GAMMA);
+        let drawn = light.bake(&level).room_levels(&level, &crate::visibility::Visibility::new(&level));
+        let dark = drawn.values().filter(|&&l| l < DEFAULT).count();
+        assert!(dark * 2 > drawn.len() && !drawn.is_empty(), "{dark} of {}", drawn.len());
     }
 
     #[test]

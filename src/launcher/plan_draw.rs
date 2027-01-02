@@ -14,7 +14,6 @@ use super::focus::Action as Act;
 use super::ops_gear::OpsGear;
 use super::ops_layout::R;
 use super::plan_3d::EYE;
-use super::pad::Device;
 use super::plan_3d::Built;
 use super::plan_gl::{Colours, Shot};
 use super::plan_mesh::CUT;
@@ -138,7 +137,7 @@ fn has_width(t: [Pos2; 3]) -> bool {
 
 /// The page under the header
 #[allow(clippy::too_many_arguments)]
-pub fn page(ui: &egui::Ui, ink: &Ink, g: &mut Glyphs, set: prompts::Set, p: &PlanPage, og: &mut OpsGear, art: &mut Art, l: &Layout, device: Device) {
+pub fn page(ui: &egui::Ui, ink: &Ink, g: &mut Glyphs, set: prompts::Set, p: &PlanPage, og: &mut OpsGear, art: &mut Art, l: &Layout) {
     let cx = ink.cx;
     let d = Draw { ink, cx, u: l.u };
     let map_rect = cx.rect(&l.map);
@@ -152,7 +151,7 @@ pub fn page(ui: &egui::Ui, ink: &Ink, g: &mut Glyphs, set: prompts::Set, p: &Pla
     floors(&d, p, og, l);
     let views = p.view_boxes(l);
     // The sign of the button that switches flat and 3D, left of the three
-    let act = if device == Device::Pad { Act::Auto } else { Act::Watch };
+    let act = if set == prompts::Set::Keys { Act::Watch } else { Act::Auto };
     let label = super::input::binding(act).label;
     let first = cx.rect(&views[0].0);
     let wide = prompts::width(ink, g, set, act, label);
@@ -173,7 +172,11 @@ pub fn page(ui: &egui::Ui, ink: &Ink, g: &mut Glyphs, set: prompts::Set, p: &Pla
     d.cx.p.rect_stroke(map_rect, 0.0, Stroke::new(d.u.max(1.0), colour(og, plan_map::PATH[0])), StrokeKind::Inside);
     board(&d, p, og, l);
     side(&d, p, og, l);
-    foot(&d, g, set, p, l, device);
+    foot(&d, g, set, p, l);
+    // Off the map the pad's cursor goes over the side column and the board
+    if p.mouse.is_none() && p.focus.is_none() && !p.modal() && p.off_map(l) {
+        cursor_cross(&d, &d.cx.p, p.cursor);
+    }
     overlays(&d, ui, p, l);
 }
 
@@ -290,11 +293,8 @@ fn map_art(d: &Draw, p: &PlanPage, og: &mut OpsGear, art: &mut Art, map: &PlanMa
         }
     }
     // The pad's cursor
-    if p.mouse.is_none() && p.focus.is_none() {
-        let c = d.at(p.cursor);
-        for (a, b) in [([-14.0, 0.0], [-4.0, 0.0]), ([4.0, 0.0], [14.0, 0.0]), ([0.0, -14.0], [0.0, -4.0]), ([0.0, 4.0], [0.0, 14.0])] {
-            clip.line_segment([c + Vec2::new(a[0], a[1]) * u, c + Vec2::new(b[0], b[1]) * u], Stroke::new((2.0 * u).max(1.5), TEXT));
-        }
+    if p.mouse.is_none() && p.focus.is_none() && v.rect.contains_point(p.cursor) {
+        cursor_cross(d, &clip, p.cursor);
     }
 }
 
@@ -436,6 +436,14 @@ fn look_cross(d: &Draw, p: &PlanPage, v: View, clip: &egui::Painter) {
         let tag = Rect::from_min_size(c + Vec2::new(34.0 * u, -size.y / 2.0), size);
         clip.rect_filled(tag, 3.0 * u, BG);
         clip.galley(tag.center() - galley.size() / 2.0, galley, ink);
+    }
+}
+
+/// The pad's cursor: a cross open in the middle
+fn cursor_cross(d: &Draw, painter: &egui::Painter, at: [f32; 2]) {
+    let (c, u) = (d.at(at), d.u);
+    for (a, b) in [([-14.0, 0.0], [-4.0, 0.0]), ([4.0, 0.0], [14.0, 0.0]), ([0.0, -14.0], [0.0, -4.0]), ([0.0, 4.0], [0.0, 14.0])] {
+        painter.line_segment([c + Vec2::new(a[0], a[1]) * u, c + Vec2::new(b[0], b[1]) * u], Stroke::new((2.0 * u).max(1.5), TEXT));
     }
 }
 
@@ -883,6 +891,21 @@ fn name_field(d: &Draw, p: &PlanPage, r: Rect, u: f32) {
     d.cx.p.line_segment([Pos2::new(at, top), Pos2::new(at, bottom)], Stroke::new(u.max(1.0), visuals.text_cursor.stroke.color));
 }
 
+/// Where each go code's words start, from left to right, and whether they are the short ones: `codes` holds each column's
+/// place and the widths of its whole and its short words. Whole words that would run into the next code's are cut short,
+/// and the last code's end where the board does (`right`)
+fn code_places(codes: &[(f32, [f32; 2])], right: f32, gap: f32) -> Vec<(f32, bool)> {
+    let mut end = right;
+    let mut places: Vec<(f32, bool)> = codes.iter().rev().enumerate().map(|(i, &(x, [whole, short]))| {
+        let cut = i > 0 && x + whole > end;
+        let at = x.min(end - if cut { short } else { whole });
+        end = at - gap;
+        (at, cut)
+    }).collect();
+    places.reverse();
+    places
+}
+
 fn board(d: &Draw, p: &PlanPage, og: &mut OpsGear, l: &Layout) {
     let u = l.u;
     let controls = p.controls(l);
@@ -898,6 +921,7 @@ fn board(d: &Draw, p: &PlanPage, og: &mut OpsGear, l: &Layout) {
     let x_of = |x: f32| d.at([route.x + x - scroll, 0.0]).x;
     d.line_in(SMALL, Rect::from_min_max(Pos2::new(x_of(0.0), head.top()), Pos2::new(x_of(0.0) + 80.0 * u, head.bottom())), Align::Min, "Points", BODY);
     let mut words_end = x_of(0.0);
+    let mut codes: Vec<(f32, [String; 2])> = Vec::new();
     for col in &lanes.columns {
         let x = x_of(col.x);
         if col.x < scroll || col.x - scroll > route.w {
@@ -907,12 +931,15 @@ fn board(d: &Draw, p: &PlanPage, og: &mut OpsGear, l: &Layout) {
         d.cx.p.line_segment([Pos2::new(x, head.bottom() - 6.0 * u), Pos2::new(x, bottom)], Stroke::new(1.0, LINE));
         if let Some(word) = col.code.map(|c| p.words.codes.get(c as usize).cloned().unwrap_or_else(|| format!("MEET {}", c - MEET_COLUMN))) {
             let waiting = col.teams.len();
-            let text = format!("{}  {waiting} {}", word, if waiting == 1 { "team waits" } else { "teams wait" });
-            // The last code's words end where the board ends
-            let at = x.min(head.right() - d.ink.text_w(SMALL, &text));
-            d.line_in(SMALL, Rect::from_min_max(Pos2::new(at, head.top()), Pos2::new(head.right(), head.bottom())), Align::Min, &text, TEXT);
-            words_end = words_end.max(at + 6.0 * u + d.ink.text_w(SMALL, &text));
+            let whole = format!("{}  {waiting} {}", word, if waiting == 1 { "team waits" } else { "teams wait" });
+            codes.push((x, [whole, format!("{word}  {waiting}")]));
         }
+    }
+    let widths: Vec<(f32, [f32; 2])> = codes.iter().map(|(x, t)| (*x, [d.ink.text_w(SMALL, &t[0]), d.ink.text_w(SMALL, &t[1])])).collect();
+    for ((_, texts), (at, short)) in codes.iter().zip(code_places(&widths, head.right(), 12.0 * u)) {
+        let text = &texts[usize::from(short)];
+        d.line_in(SMALL, Rect::from_min_max(Pos2::new(at, head.top()), Pos2::new(head.right(), head.bottom())), Align::Min, text, TEXT);
+        words_end = words_end.max(at + 6.0 * u + d.ink.text_w(SMALL, text));
     }
     let note = "In order, not to a time scale";
     if words_end + 24.0 * u < head.right() - d.ink.text_w(SMALL, note) {
@@ -1231,7 +1258,8 @@ fn side(d: &Draw, p: &PlanPage, og: &mut OpsGear, l: &Layout) {
 }
 
 /// The foot's prompts: what the buttons do now, and undo and redo at the right
-pub fn prompts_of(p: &PlanPage) -> Vec<(Act, &'static str)> {
+/// On a pad LT stands for both triggers, and Help is Y held
+pub fn prompts_of(p: &PlanPage, l: &Layout, pad: bool) -> Vec<(Act, &'static str)> {
     let a = Act::Confirm;
     let b = Act::Back;
     if p.asking {
@@ -1254,11 +1282,16 @@ pub fn prompts_of(p: &PlanPage) -> Vec<(Act, &'static str)> {
         if matches!(p.dialog, Some(super::plan_page::Dialog::Open { .. })) {
             return vec![(a, "Open"), (Act::X, "Delete"), (b, "Cancel")];
         }
+        let turn = if pad { (Act::LT, "Page") } else { (Act::Y, "Next page") };
         return match p.side {
-            Side::Team => vec![(a, "Open in GEAR"), (b, "Back to the map"), (Act::Y, "Next page")],
-            Side::Recon => vec![(a, "Go to it"), (Act::X, "Show or hide"), (b, "Back to the map")],
-            _ => vec![(a, "Choose"), (b, "Back to the map"), (Act::Y, "Next page")],
+            Side::Team => vec![(a, "Open in GEAR"), (b, "Back to the map"), turn],
+            Side::Recon => vec![(a, "Go to it"), (Act::X, "Show or hide"), (b, "Back to the map"), turn],
+            _ => vec![(a, "Choose"), (b, "Back to the map"), turn],
         };
+    }
+    if pad && p.off_map(l) {
+        let triggers = if super::plan_input::inside(l.side, p.cursor) { "Page" } else { "Team" };
+        return vec![(a, "Choose"), (Act::Y, "Orders"), (Act::LT, triggers), (Act::Help, "Controls")];
     }
     let word = match p.hover() {
         Some(super::plan_input::Under::Point(_)) => "Pick up",
@@ -1267,20 +1300,31 @@ pub fn prompts_of(p: &PlanPage) -> Vec<(Act, &'static str)> {
         _ => "Add",
     };
     let view = if p.solid.want { "Flat map, hold to tilt" } else { "3D view" };
-    vec![(a, word), (Act::X, "Delete"), (Act::Y, "Orders"), (Act::Auto, view)]
+    if !pad {
+        return vec![(a, word), (Act::X, "Delete"), (Act::Y, "Orders"), (Act::Auto, view), (Act::Help, "Controls")];
+    }
+    vec![
+        (a, word), (Act::Menu, "Menu"), (Act::X, "Delete"), (Act::Y, "Orders"), (Act::LT, "Team"), (Act::RT, "Draw (hold)"),
+        (Act::Move(super::focus::Dir::Up), "Floor, point"), (Act::Auto, view), (Act::Help, "Controls"),
+    ]
 }
 
-fn foot(d: &Draw, g: &mut Glyphs, set: prompts::Set, p: &PlanPage, l: &Layout, device: Device) {
+fn foot(d: &Draw, g: &mut Glyphs, set: prompts::Set, p: &PlanPage, l: &Layout) {
     let u = l.u;
     let foot = d.cx.rect(&l.foot);
     let top = foot.center().y - prompts::KEYCAP_H * u / 2.0;
     let mut x = foot.left();
-    for (act, words) in prompts_of(p) {
+    let pad = set != prompts::Set::Keys;
+    for (act, words) in prompts_of(p, l, pad) {
         // Flat or 3D is View on a pad and V on the keys
-        let act = if act == Act::Auto && device != Device::Pad { Act::Watch } else { act };
+        let act = if act == Act::Auto && !pad { Act::Watch } else { act };
+        let (act, words) = if act == Act::Help && pad { (Act::Y, format!("{words} {}", prompts::HOLD_NOTE)) } else { (act, prompts::held_words(set, act, words)) };
         let label = super::input::binding(act).label;
         x += prompts::draw(d.ink, g, set, Pos2::new(x, top), act, label, false) + 8.0 * u;
-        let galley = d.ink.body_galley(14.0, words, BODY, f32::INFINITY);
+        if act == Act::LT {
+            x += prompts::draw(d.ink, g, set, Pos2::new(x, top), Act::RT, super::input::binding(Act::RT).label, false) + 8.0 * u;
+        }
+        let galley = d.ink.body_galley(14.0, &words, BODY, f32::INFINITY);
         let w = galley.size().x;
         d.cx.p.galley(Pos2::new(x, foot.center().y - galley.size().y / 2.0), galley, BODY);
         x += w + 28.0 * u;
@@ -1290,7 +1334,7 @@ fn foot(d: &Draw, g: &mut Glyphs, set: prompts::Set, p: &PlanPage, l: &Layout, d
         let galley = d.ink.body_galley(14.0, words, BODY, f32::INFINITY);
         right -= galley.size().x;
         d.cx.p.galley(Pos2::new(right, foot.center().y - galley.size().y / 2.0), galley, BODY);
-        if device == Device::Pad {
+        if pad {
             right -= prompts::width(d.ink, g, set, act, super::input::binding(act).label) + 8.0 * u;
             prompts::draw(d.ink, g, set, Pos2::new(right, top), act, super::input::binding(act).label, false);
         } else {
@@ -1326,15 +1370,15 @@ pub fn ask_boxes(l: &Layout) -> [R; 2] {
 }
 
 /// The F1 card: every button and key of the page
-pub const HELP_ROWS: [(&str, &str, &str); 17] = [
+pub const HELP_ROWS: [(&str, &str, &str); 18] = [
     ("Add, insert, pick up, put down", "A", "Enter, click"),
     ("Point menu", "Hold A", "M, right click"),
-    ("Delete the point", "X", "R, Delete"),
+    ("Delete the point under the cursor", "X", "R, Delete"),
     ("Orders", "Y", "T"),
-    ("Previous or next team", "LT, RT", "1 to 4"),
+    ("Previous or next team, or side page there", "LT, RT", "1 to 4"),
     ("Previous or next point, hold to play", "D-pad left, right", "Arrows, Space"),
     ("Floor up or down", "D-pad up, down", "Arrows, Ctrl+wheel"),
-    ("Cursor and map", "Left stick", "W A S D, drag"),
+    ("Cursor, map, side column and teams", "Left stick", "W A S D, drag"),
     ("Zoom", "Right stick up, down", "Wheel, PgUp, PgDn"),
     ("Turn the map", "Right stick left, right", ", . Shift+drag"),
     ("Draw a route", "A, then hold RT and move", "Ctrl+drag, Shift+Enter"),
@@ -1344,6 +1388,7 @@ pub const HELP_ROWS: [(&str, &str, &str); 17] = [
     ("Flat map or 3D view", "View", "V"),
     ("Tilt the 3D view", "Hold View, right stick up, down", "[ ], middle or Shift+drag"),
     ("Look from the point", "Point menu", "L"),
+    ("This card", "Hold Y", "F1"),
 ];
 
 fn overlays(d: &Draw, _ui: &egui::Ui, p: &PlanPage, l: &Layout) {
@@ -1394,6 +1439,32 @@ fn overlays(d: &Draw, _ui: &egui::Ui, p: &PlanPage, l: &Layout) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_go_codes_words_never_run_into_the_next_ones() {
+        // Far apart: whole, at their columns
+        assert_eq!(code_places(&[(100.0, [80.0, 30.0]), (300.0, [80.0, 30.0])], 500.0, 10.0), [(100.0, false), (300.0, false)]);
+        // Close: the first is cut short; the last ends with the board
+        assert_eq!(code_places(&[(390.0, [80.0, 30.0]), (440.0, [80.0, 30.0])], 500.0, 10.0), [(380.0, true), (420.0, false)]);
+        assert!(code_places(&[], 500.0, 10.0).is_empty());
+    }
+
+    #[test]
+    fn the_foot_names_the_pads_triggers_directions_and_held_buttons() {
+        let mut p = super::super::plan_3d::tests::walled();
+        let l = super::super::plan_layout::layout(1920.0, 1080.0, 4, 0, 4);
+        p.view_over(&l);
+        let words = |p: &PlanPage, pad: bool| prompts_of(p, &l, pad).into_iter().map(|w| w.1).collect::<Vec<_>>();
+        p.cursor = [l.map.x + l.map.w / 2.0, l.map.y + l.map.h / 2.0];
+        for w in ["Menu", "Team", "Draw (hold)", "Floor, point", "Controls"] {
+            assert!(words(&p, true).contains(&w), "{w}");
+        }
+        assert!(!words(&p, false).contains(&"Team"));
+        p.cursor = [l.side.x + 5.0, l.side.y + 5.0];
+        assert!(words(&p, true).contains(&"Page"));
+        p.focus = Some(super::super::plan_page::Side::ALL.len());
+        assert!(words(&p, true).contains(&"Page"));
+    }
 
     #[test]
     fn a_signs_side_seen_edge_on_is_not_drawn() {

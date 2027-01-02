@@ -110,6 +110,7 @@ pub fn team(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, squad:
         let fatigued = sim.tired_men.iter().any(|a| a.eq_ignore_ascii_case(&look.actor));
         if let Some(p) = sim.players.get_mut(*slot) {
             p.fatigued = fatigued;
+            p.biosuit = is_biosuit(&look.uniform);
         }
     }
     // Who each one is, for the member page: their actor and the name of their kit. One taken from
@@ -127,6 +128,7 @@ pub fn team(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, squad:
                     p.grenades_skill = actor.grenades / 100.0;
                     p.demolitions = actor.demolitions;
                     p.stamina = actor.stamina.round() as i32;
+                    p.own_skill = Some([actor.assault, actor.sniper]);
                 }
                 // What shapes the elite team's operative, from the actor of his place in the plan
                 // (read only under elite)
@@ -149,6 +151,7 @@ pub fn team(sim: &mut Sim, mut assets: Option<&mut dyn Loads>, me: usize, squad:
             p.grenades_skill = actor.grenades / 100.0;
             p.demolitions = actor.demolitions;
             p.stamina = actor.stamina.round() as i32;
+            p.own_skill = Some([actor.assault, actor.sniper]);
             p.operative = Some(crate::sim::original_ai::Operative { stealth: st.stealth, self_control: st.self_control, team: plan.map_or(0, |s| s.team), alert: None, leadership: st.leadership });
         }
     }
@@ -196,5 +199,21 @@ mod tests {
         };
         player(&mut sim, None, me, Some(&start), None);
         assert_eq!(sim.players[me].arms.weapon().and_then(|w| w.chosen.as_deref()), Some("9mmP(JHP)"));
+    }
+}
+
+/// Whether a uniform of this folder is a sealed suit: any but the two the plain uniforms come from
+fn is_biosuit(uniform: &str) -> bool {
+    !uniform.is_empty() && !["team_hrt", "team_camo"].iter().any(|f| f.eq_ignore_ascii_case(uniform))
+}
+
+#[cfg(test)]
+mod suit_tests {
+    #[test]
+    fn a_biosuit_is_a_uniform_from_neither_plain_folder() {
+        assert!(super::is_biosuit("team"));
+        for plain in ["team_hrt", "Team_Camo", ""] {
+            assert!(!super::is_biosuit(plain), "{plain:?}");
+        }
     }
 }

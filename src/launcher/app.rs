@@ -48,6 +48,10 @@ mod options_page;
 mod mods_group;
 #[path = "game_groups.rs"]
 mod game_groups;
+#[path = "hud_page.rs"]
+mod hud_page;
+#[path = "find.rs"]
+mod find;
 #[path = "ratings_page.rs"]
 mod ratings_page;
 #[path = "replays_page.rs"]
@@ -163,6 +167,7 @@ pub struct Launcher {
     /// The OPTIONS page's own state (the ring's zone and row, where it drew its parts), CROSSHAIR's, and the game's
     /// window CROSSHAIR's stage draws for (pixels; the screen the launcher is on, made known at the first draw)
     opage: options_page::State,
+    hudg: hud_page::Hud,
     /// OPTIONS > MODS' and OPTIONS > LIBRARY's own state
     modsg: mods_group::ModsState,
     /// OPTIONS' game groups: the install's menus and rr's settings (`rr --cvar-table`), each read once
@@ -540,7 +545,7 @@ impl StartKind {
         match (&spec.connect, spec.host, spec.shell_return.as_deref()) {
             (Some(address), _, _) => StartKind::Join(address.clone()),
             (None, true, _) => StartKind::Host,
-            (None, false, Some("credits")) => StartKind::Credits,
+            (None, false, Some("credits" | "credits:final")) => StartKind::Credits,
             (None, false, Some(options_page::GAME_CONTROLS)) => StartKind::Controls,
             _ => StartKind::Mission,
         }
@@ -558,7 +563,7 @@ fn end_line(kind: &StartKind, outcome: &Outcome, why: Option<&str>) -> String {
         (_, Outcome::Finished { code: lan::EXIT_REFUSED | lan::EXIT_OTHER_MODS }) if network => format!("Could not join: {}", why.unwrap_or("the host refused the game.")),
         (_, Outcome::Finished { code: lan::EXIT_NO_SERVER }) if network => "The game could not be hosted. Another game may already be hosted on this machine.".to_string(),
         (StartKind::Couch, Outcome::Finished { code: lan::EXIT_NO_SERVER }) => "The split-screen game could not start, or stopped with an error.".to_string(),
-        (StartKind::Couch, Outcome::Finished { code: 0 }) => "The hunt ended. PLAY starts it again.".to_string(),
+        (StartKind::Couch, Outcome::Finished { code: 0 }) => "The hunt ended.".to_string(),
         (_, Outcome::FailedToStart(why)) => format!("Not started: {why}"),
         (StartKind::Mission, Outcome::Finished { code: 0 }) => "The mission ended.".to_string(),
         (StartKind::Planning, Outcome::Finished { code: 0 }) => "Planning closed.".to_string(),
@@ -813,6 +818,7 @@ impl Launcher {
             prompt_at: 0,
             quit: false,
             opage: options_page::State::default(),
+            hudg: Default::default(),
             modsg: mods_group::ModsState::default(),
             game_menus: None,
             game_menus_tried: false,
@@ -1678,6 +1684,11 @@ impl Launcher {
                 Screen::Training => Origin::Training,
                 // OPTIONS and MISSION RATINGS are trips out of the flow and back
                 Screen::Options(_) | Screen::Ratings => self.origin,
+                // A split screen's round is over: its players are still in, wherever RESULTS leads
+                Screen::Results if self.results.run == results_page::Run::Couch => {
+                    self.couch = true;
+                    Origin::Multiplayer
+                }
                 _ => Origin::Home,
             };
         }
@@ -2227,7 +2238,12 @@ impl Launcher {
 
     /// CREDITS: rr on the game's credits screen (its menus, opened there), with the launcher's start options
     fn play_credits(&mut self, ctx: &egui::Context) {
-        let spec = LaunchSpec { shell_return: Some("credits".to_string()), game_dir: self.game_dir.clone(), fullscreen: self.options.fullscreen, exit_after: self.options.return_to_launcher, results_stats: self.options.results_stats, ..Default::default() };
+        self.play_credits_of("credits", ctx)
+    }
+
+    /// The credits as the menus' `state` opens them
+    pub(super) fn play_credits_of(&mut self, state: &str, ctx: &egui::Context) {
+        let spec = LaunchSpec { shell_return: Some(state.to_string()), game_dir: self.game_dir.clone(), fullscreen: self.options.fullscreen, exit_after: self.options.return_to_launcher, results_stats: self.options.results_stats, ..Default::default() };
         self.launch(ctx, spec, None, None);
     }
 
@@ -2683,8 +2699,10 @@ impl Launcher {
     /// START plays it, from the squad's plan kept for it; a campaign mission from the same squad's plan, written again)
     fn retry_last(&mut self, ctx: &egui::Context) {
         match self.retry_start() {
-            Some((_, Some(r), _)) => {
+            Some((was, Some(r), _)) => {
                 let (spec, ask) = self.recent_spec(&r);
+                // The same players at one screen
+                let spec = LaunchSpec { couch: was.couch, backup: was.backup, ..spec };
                 match ask {
                     None => self.launch(ctx, spec, None, Some(r)),
                     Some(why) => self.last = Some(why),
@@ -2882,6 +2900,8 @@ impl Launcher {
         // The window stays, saying so, while the launch files are written and the game starts: it hides once the game runs
         // (`Launch::Started`), and comes back when the start fails
         self.running = Some(rx);
+        // A picture run is not left beside the game
+        (self.xframes, self.hudg.frames) = (None, None);
         // The game's windows take the controllers, and this window may draw no frame while it is hidden
         self.close_players_pads();
         self.hold_pictures();
@@ -3880,12 +3900,27 @@ fn mission_keys(ctx: &egui::Context, pad: &[super::focus::Action], typed_before:
     (has(Action::Confirm) || has(Action::Start), has(Action::Move(Dir::Up)), has(Action::Move(Dir::Down)), has(Action::Back))
 }
 
+/// The window's own scale, from its height in pixels and not from the system's setting: a 4K screen shows the page of a
+/// 1080 one twice as large, its lists, buttons and letters alike. It holds from the next frame on
+fn fit_scale(ctx: &egui::Context) {
+    let now = ctx.pixels_per_point();
+    let size = ctx.content_rect().size() * now;
+    let wanted = super::ops_layout::screen_scale([size.x, size.y]);
+    if (wanted - now).abs() > SCALE_STEP {
+        ctx.set_pixels_per_point(wanted);
+    }
+}
+
+/// A smaller change of the window's scale than this is not followed
+const SCALE_STEP: f32 = 0.005;
+
 impl eframe::App for Launcher {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
         self.pointer_events(input);
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        fit_scale(root.ctx());
         self.frame(root, None);
     }
 }
@@ -4057,7 +4092,7 @@ impl Launcher {
                     }
                     // A mission's results file newer than its start: the RESULTS page, CONTINUE going on to where the
                     // launcher would have been; none (a crash, a quit before the end), the line above says how it ended
-                    if self.start_kind == StartKind::Mission {
+                    if matches!(self.start_kind, StartKind::Mission | StartKind::Couch) {
                         let to = if campaign.is_some() { Screen::Campaign } else { back_to };
                         self.results_after_game(to);
                     }
@@ -4137,6 +4172,7 @@ impl Launcher {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         self.pad.set_split(self.screen == Screen::Flow(Page::Plan));
+        self.pad.set_list(self.plan_tab.page.as_ref().is_some_and(|p| p.on_list()));
         self.pointer_menu(ctx);
         let scripted = scripted_pad.is_some();
         // The headless picture of the pointer (`--proof pointer`): the right stick pushed a while from the ring
@@ -6900,6 +6936,53 @@ pub(crate) mod tests {
         assert_eq!(l.last_planned.as_ref().map(|p| &p.plan), Some(&plan), "from the same squad's plan");
     }
 
+    #[test]
+    fn a_split_screens_results_go_back_to_the_players_and_retry_has_them_all_again() {
+        use super::super::focus::Action;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut l, _last) = squad_launcher(dir.path());
+        let ctx = egui::Context::default();
+        step(&mut l, &ctx, vec![]);
+        let squad = dir.path().join("scratch/squad-m.pln");
+        std::fs::write(&squad, b"the squad").unwrap();
+        let couch = vec![(0, crate::pad::detect::PadId("one".into())), (2, crate::pad::detect::PadId("two".into()))];
+        let spec = LaunchSpec { couch: couch.clone(), backup: crate::net::seats::Backup::Partner, ..l.spec("M") };
+        assert_eq!(StartKind::of(&spec), StartKind::Couch);
+        l.last_launch = Some((spec, Some(Recent { mission: "M".into(), squad_plan: Some(squad), ..Default::default() })));
+        results_shown(&mut l, dir.path(), one_man(crate::results_file::Outcome::Complete));
+        assert_eq!(l.results.run, results_page::Run::Couch);
+        step_with(&mut l, &ctx, vec![], vec![Action::X]);
+        step_with(&mut l, &ctx, vec![], vec![Action::Confirm]);
+        let again = l.specs.last().unwrap();
+        assert_eq!((&again.couch, again.backup), (&couch, crate::net::seats::Backup::Partner));
+    }
+
+    #[test]
+    fn a_split_screens_results_lead_back_into_multiplayer_by_every_way() {
+        use super::super::focus::Action;
+        for way in ["continue", "retry plan", "back"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut l, _last) = squad_launcher(dir.path());
+            let ctx = egui::Context::default();
+            l.open_couch();
+            l.go(Screen::Flow(Page::Players));
+            step(&mut l, &ctx, vec![]);
+            let spec = LaunchSpec { couch: vec![(0, crate::pad::detect::PadId("one".into()))], ..l.spec("M") };
+            l.last_launch = Some((spec, Some(Recent { mission: "M".into(), ..Default::default() })));
+            results_shown(&mut l, dir.path(), one_man(crate::results_file::Outcome::Complete));
+            assert_eq!(l.screen, Screen::Results);
+            match way {
+                "continue" => step_with(&mut l, &ctx, vec![], vec![Action::Confirm]),
+                "retry plan" => l.retry_plan(&ctx),
+                _ => l.go(Screen::Flow(Page::Players)),
+            }
+            assert!(l.screen.in_flow(), "{way}: {:?}", l.screen);
+            assert_eq!((l.couch, l.origin), (true, Origin::Multiplayer), "{way}");
+            l.go(Screen::Home);
+            assert!(!l.couch, "{way}: HOME leaves it");
+        }
+    }
+
     // RETRY PLAN, as the game's: the mission's planning anew on BRIEFING (its first show: brief 1 and its voice), nothing
     // of the run carried: the roster empty, the PLAN row on the mission's own plan. The plan just played stays the one
     // last played
@@ -7033,6 +7116,24 @@ pub(crate) mod tests {
         step_with(&mut l, &ctx, vec![], vec![Action::Confirm]);
         let again = l.specs.last().cloned().unwrap();
         assert_eq!((again.mission.as_str(), again.shell_return), ("M", None), "the mission again, not the credits");
+    }
+
+    // CONTINUE after the campaign's last mission, won: the credits and the final movie after them
+    #[test]
+    fn the_campaigns_end_goes_to_the_credits_with_the_final_movie() {
+        use super::super::focus::Action;
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = launcher(dir.path());
+        let ctx = egui::Context::default();
+        step(&mut l, &ctx, vec![]);
+        let played = Recent { mission: "CL14".into(), difficulty: Difficulty::Medium, kind: "assault".into(), ..Default::default() };
+        let spec = LaunchSpec { shell_return: Some("campaign:play:Alpha:camp0000:CL14.mis".into()), ..l.spec("CL14") };
+        l.last_launch = Some((spec, Some(played)));
+        let mut won = one_man(crate::results_file::Outcome::Complete);
+        won.campaign = Some(crate::results_file::Campaign { pack: "Alpha".into(), folder: "camp0000".into(), mission: Some("CL14.mis".into()), next_mission: None, last: true, continued: false });
+        results_shown(&mut l, dir.path(), won);
+        step_with(&mut l, &ctx, vec![], vec![Action::Confirm]);
+        assert_eq!(l.specs.last().and_then(|s| s.shell_return.clone()).as_deref(), Some("credits:final"));
     }
 
     // The launcher takes its start's results whatever the clocks say (they are its attempt's own), and then removes

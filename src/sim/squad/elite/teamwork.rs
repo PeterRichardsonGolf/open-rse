@@ -44,7 +44,8 @@ fn reached(dist: f32, in_view: bool) -> bool {
 
 /// par+: rainbow_ai
 /// A man of ours was hit, or fell, by a terrorist's round this tick. Each member
-/// near him, or a little further off with him in view, looks a moment where it came from: toward
+/// near him, or a little further off with him in view (and with `rearwatch` whoever hears the
+/// shot, however far off), looks a moment where it came from: toward
 /// the shooter when the shot can be heard where the member stands, else the way the man was
 /// struck. It is a look only, and tells no one where the shooter is. The player's own man is
 /// never turned. The man who owns a room entry's opening is turned for no longer than one look:
@@ -69,8 +70,10 @@ pub(super) fn alert(sq: &mut Squad, sim: &Sim, human: usize, events: &[Event], s
     let shots = shots.get_or_init(|| super::sense::terrorist_shots(sim, events, &mut vec![false; events.len()]));
     let holder = sq.elite.as_ref().and_then(|st| st.team.entry.running.as_ref()).and_then(|e| e.cover);
     let observing = sq.observing;
+    let rear = sq.switches.rearwatch;
     let chest = sim.world.params().body_height(false) * crate::sim::tactical::rooms::CHEST;
     let Some(st) = sq.elite.as_mut() else { return };
+    let answers = &st.answers;
     for (victim, from, start) in hits {
         let Some(feet) = sim.players.get(victim).map(|p| p.player.pos) else { continue };
         let noise = shots.iter().find(|s| s.start == start).and_then(|s| s.noise);
@@ -80,14 +83,17 @@ pub(super) fn alert(sq: &mut Squad, sim: &Sim, human: usize, events: &[Event], s
             }
             let eye = sim.eye(m.slot);
             let dist = dist3(sim.players[m.slot].player.pos, feet);
-            if !reached(dist, dist > ALERT_NEAR && dist <= ALERT_SEEN && sim.sees_clear(eye, [feet[0], feet[1] + chest, feet[2]])) {
+            // The sound tells as much to one who hears the shot as the sight of the man struck does (`rearwatch`)
+            let heard = noise.is_some_and(|(reach, noise)| sim.hears(noise, start, reach, eye).is_some());
+            // Hearing alone turns no man from a doorway he has to see to
+            let by_ear = || rear && heard && super::shooter::turns(answers, m.slot, start) && !sq.team.covers_door(m.slot) && !st.team.entry.running.as_ref().is_some_and(|e| super::entry::has_part(e, m.slot));
+            if !(reached(dist, dist > ALERT_NEAR && dist <= ALERT_SEEN && sim.sees_clear(eye, [feet[0], feet[1] + chest, feet[2]])) || by_ear()) {
                 continue;
             }
             let Some(mind) = st.minds.get_mut(k) else { continue };
             if holder == Some(m.slot) && mind.sense.alert.is_some_and(|a| now < a.1 + ALERT_FOR) {
                 continue;
             }
-            let heard = noise.is_some_and(|(reach, noise)| sim.hears(noise, start, reach, eye).is_some());
             let to = sub(from, if heard { eye } else { feet });
             let flat = length([to[0], 0.0, to[2]]);
             if flat > 1.0 {

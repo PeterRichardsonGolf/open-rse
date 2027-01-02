@@ -494,6 +494,19 @@ pub fn blips(origin: V3, forward: [f32; 2], right: [f32; 2], targets: &[(V3, boo
 pub struct Destroyed {
     pub effect: String,
     pub sound: Option<String>,
+    /// The word for how tough it is: "light", "medium", "heavy", "extraheavy", any other never destroyed
+    pub category: String,
+    /// The sound a bullet striking it makes
+    pub hit_sound: Option<String>,
+}
+
+/// What play has done to an objective object
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Wear {
+    /// The damage taken off its destroy points
+    pub taken: u32,
+    /// Destroyed, and so out of the world
+    pub gone: bool,
 }
 
 /// An objective object of a mission (`.mdf`'s "Mission Objective Objects"), with the work done
@@ -523,6 +536,8 @@ pub struct MissionObject {
     pub done_sound: Option<String>,
     /// What destroying it does
     pub destroyed: Destroyed,
+    /// What play has done to it
+    pub wear: Wear,
     /// The kind its `.mso` names ("Deactivate Security"), which an order to work it asks for; none when the
     /// file is not there
     pub mso_type: Option<String>,
@@ -557,8 +572,8 @@ pub struct Body {
 pub enum Met {
     /// This far along
     At(f32),
-    /// Over a cylinder's end, which counts as this far along
-    End(f32),
+    /// Over a cylinder's end, which counts as this far along for the use key, and where the line truly meets that end
+    End(f32, f32),
 }
 
 /// The use key's line meets the top or the base of a cylinder this much nearer than that end's middle is to where it meets it
@@ -603,6 +618,11 @@ fn turned(q: [f32; 4], v: V3, back: bool) -> V3 {
 }
 
 impl MissionObject {
+    /// Whether it can be worked now: its turn has come, it is not done, and it is still there
+    pub fn workable(&self) -> bool {
+        self.active && !self.done && !self.wear.gone
+    }
+
     /// Where the use key's line is aimed: the middle of the model's box, else the object's place
     pub fn middle(&self) -> V3 {
         let Some(b) = &self.body else { return self.pos };
@@ -651,8 +671,9 @@ impl MissionObject {
                     return (gap(t) <= radius).then_some(Met::At(t));
                 }
                 let end = if y > height { height } else { 0.0 };
-                let gap = gap((end - from[1]) / dir[1]);
-                (gap <= radius).then_some(Met::End(gap - CYLINDER_END))
+                let along = (end - from[1]) / dir[1];
+                let gap = gap(along);
+                (gap <= radius).then_some(Met::End(gap - CYLINDER_END, along))
             }
         }
     }
@@ -754,7 +775,7 @@ pub fn parse_objects(text: &str) -> Vec<MissionObject> {
             };
             let obj_name = quoted(name);
             let active = !obj_name.contains("~Manipulate");
-            out.push(MissionObject { action: quoted(action), name: obj_name, model: quoted(model), pos: [x, y, z], turn, linked, done: false, minimum: None, skill: None, active, done_sound: None, destroyed: Default::default(), mso_type: None, body: None });
+            out.push(MissionObject { action: quoted(action), name: obj_name, model: quoted(model), pos: [x, y, z], turn, linked, done: false, minimum: None, skill: None, active, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None });
         }
         return out;
     }
@@ -773,7 +794,8 @@ pub fn read_objects(path: &std::path::Path) -> Vec<MissionObject> {
             if let Ok(file) = crate::mso::read(&text) {
                 let silent = ["none", "none.wav"].iter().any(|n| file.sound_destroyed.eq_ignore_ascii_case(n));
                 o.mso_type = Some(file.objective);
-                o.destroyed = Destroyed { effect: file.destroy_action, sound: (!silent && !file.sound_destroyed.is_empty()).then_some(file.sound_destroyed) };
+                let heard = (!file.sound_shot.is_empty() && !file.sound_shot.eq_ignore_ascii_case("none")).then_some(file.sound_shot);
+                o.destroyed = Destroyed { effect: file.destroy_action, sound: (!silent && !file.sound_destroyed.is_empty()).then_some(file.sound_destroyed), category: file.destroy_category, hit_sound: heard };
             }
             o.body = Body::read(&text, |file| crate::map::read_model(&crate::mission::beside(path, "model", file)?).ok());
             let text = String::from_utf8_lossy(&text).into_owned();
@@ -1110,6 +1132,18 @@ impl Gadgets {
 
     pub fn night(&self, slot: usize) -> bool {
         self.loadout_of(slot).is_some_and(|l| l.night)
+    }
+
+    /// Whether every object with this name has been destroyed, so that the name finds nothing
+    pub fn all_gone(&self, name: &str) -> bool {
+        let mut named = self.objects.iter().filter(|o| o.name.eq_ignore_ascii_case(name)).peekable();
+        named.peek().is_some() && named.all(|o| o.wear.gone)
+    }
+
+    /// Whether there are objects with this name and none of them can be worked
+    pub fn nothing_to_work(&self, name: &str) -> bool {
+        let mut named = self.objects.iter().filter(|o| o.name.eq_ignore_ascii_case(name)).peekable();
+        named.peek().is_some() && !named.any(|o| o.workable())
     }
 
     /// Whether every object with this name is done (for an objective that names it)

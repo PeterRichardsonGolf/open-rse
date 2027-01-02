@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rogue_reborn::binds::Input;
-use rogue_reborn::shell::debrief::{Debrief, Health, Operative, Outcome};
+use rogue_reborn::shell::debrief::{Debrief, Health, Objective, Operative, Outcome};
 use rogue_reborn::shell::{Cvar, Effect, Shell};
 
 use rogue_reborn::testrun_expect::MenuFacts;
@@ -16,6 +16,7 @@ use crate::args::Args;
 use crate::audio::Audio;
 use crate::input::{hand_off, Controls};
 use crate::overlay::Overlay;
+use crate::movie_player::MoviePlayer;
 use crate::shell_gl::{Fit, ShellGl};
 
 /// The game a frame's quick menu and results read: the sim, its teams, the player
@@ -37,6 +38,7 @@ pub const AFTER_LOSS: f32 = 6.0;
 /// in its scene, and its lines read the words it would have left with).
 pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args, overlay: &mut Overlay, audio: &mut Audio, c: &mut Controls, world: &World) {
     quick.from_campaign = campaign_start(args.from_shell.as_deref());
+    quick.from_shell = args.from_shell.clone();
     quick.course = args.course();
     // The man the player drives now, unless he is watching
     if !world.squad.is_some_and(|q| q.observing()) && !quick.played.contains(&world.me) {
@@ -72,7 +74,7 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
             continue;
         }
         // In a server's game and in a replay Esc quits as before; the pad's Menu does nothing there
-        if (alone || couch) && quick.open(crate::shell_run::cvars_of(c.console, c.toggles)) {
+        if (alone || couch) && quick.open(crate::shell_run::cvars_of(c.console, c.toggles), crate::shell_run::stock_of(c.console)) {
             c.toggles.menu_open = true;
             hand_off(overlay, c);
         } else if input == Input::Escape {
@@ -105,13 +107,19 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
                 // A replay wins no medal
                 let recorded = o == Outcome::Success && !replaying && !quick.cheated && !c.testrun.on() && record_custom_win(args);
                 open_results(quick, o, false, overlay, c, world, args, recorded);
-                leave_for_launcher(leaving, args, c);
+                quick.leave_due = true;
             }
         }
     }
-    let (ww, wh) = c.window.get_size();
-    let (fw, fh) = c.window.get_framebuffer_size();
+    if quick.leave_due && !quick.movie_due() {
+        quick.leave_due = false;
+        leave_for_launcher(quick, leaving, args, c);
+    }
+    let ((ww, wh), (fw, fh)) = (c.window.get_size(), c.window.get_framebuffer_size());
+    quick.sizes = [[ww, wh], [fw, fh]];
+    quick.play_movie(audio.sound.as_mut());
     quick.scaled = c.toggles.menu_scale == 1;
+    quick.set_pad(c.toggles.pad_active.then(|| overlay.pad.labels()));
     let mut preset = false;
     for e in quick.frame([ww, wh], [fw, fh], overlay.menu_pointer.take(), 1.0 / 60.0) {
         match e {
@@ -122,6 +130,7 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
                 }
             }
             // The options window's changes take at once, through the console
+            Effect::Chosen(names) => c.config.keep(&names),
             Effect::Cvar(line) => {
                 // DETAIL LEVEL writes its preset's rows right after it: they are the preset's
                 preset |= line.starts_with("detail_level ");
@@ -149,7 +158,7 @@ pub fn in_game(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args,
             Effect::Abort => {
                 quick.debriefed = true;
                 open_results(quick, Outcome::Aborted, false, overlay, c, world, args, false);
-                leave_for_launcher(leaving, args, c);
+                leave_for_launcher(quick, leaving, args, c);
             }
             Effect::MainMenu | Effect::Quit | Effect::Continue | Effect::Retry | Effect::RetryPlan => {
                 // A won campaign mission's CONTINUE saves the next mission's roster and goes to its planning
@@ -202,14 +211,23 @@ pub fn launcher_takes_results(exit_after: bool, attempt: Option<&str>, testrun: 
     exit_after && attempt.is_some() && !testrun
 }
 
-/// At a mission's end, once its results file is written: when the launcher takes the results, the game ends at once
-fn leave_for_launcher(leaving: &mut Option<Effect>, args: &Args, c: &mut Controls) {
+/// At a mission's end, once its results file is written: when the launcher takes the results, the game ends at once,
+/// or after the campaign's end movie
+fn leave_for_launcher(quick: &mut QuickMenu, leaving: &mut Option<Effect>, args: &Args, c: &mut Controls) {
     let attempt = rogue_reborn::results_file::attempt_from_env();
     if launcher_takes_results(args.exit_after, attempt.as_deref(), c.testrun.on()) {
         println!("results: the launcher shows them, leaving");
+        // The window may not have shown yet, and will not now
+        quick.log_results();
         *leaving = Some(Effect::Quit);
         c.window.set_should_close(true);
     }
+}
+
+/// Whether the campaign's end movie may stand before these results: the mission's own, whoever
+/// started the game, and not in a test run's scene or a picture or dump run
+fn end_movie_may_play(args: &Args, in_game: bool, testrun: bool) -> bool {
+    !in_game && !testrun && !args.dump && args.screenshot.is_none()
 }
 
 /// The name a mission won from the custom mission screen goes by in the wins file (its file's
@@ -245,7 +263,7 @@ pub fn win_key(args: &Args, attempt: Option<&str>, file: Option<&Path>, types: &
 }
 
 /// The custom mission type a mission's file (its difficulty file or its definition) is of
-fn type_of<'a>(file: &Path, types: &'a [rogue_reborn::exe_tables::MissionType]) -> Option<&'a rogue_reborn::exe_tables::MissionType> {
+pub fn type_of<'a>(file: &Path, types: &'a [rogue_reborn::exe_tables::MissionType]) -> Option<&'a rogue_reborn::exe_tables::MissionType> {
     let definition = rogue_reborn::mission::definition(file)?;
     let ext = definition.extension()?;
     types.iter().find(|t| ext.eq_ignore_ascii_case(t.ext.as_str()))
@@ -291,6 +309,11 @@ fn open_results(quick: &mut QuickMenu, outcome: Outcome, in_game: bool, overlay:
     let mut d = results_of(world, outcome, in_game, "", "");
     d.seed = c.session.seed;
     let made = d.clone();
+    quick.campaign_last = end_movie_may_play(args, in_game, c.testrun.on())
+        && args.from_shell.as_deref().is_some_and(|f| quick.ends_campaign(f));
+    // The original's own results file, for a solo game, whoever started it (none in a test run's scene)
+    let logs = (c.session.net.is_none() && !c.testrun.on()).then(rogue_reborn::testrun::data_dir).flatten();
+    quick.results_to(logs, args.difficulty);
     let opened = quick.open_results(d, &level, crate::shell_run::cvars_of(c.console, c.toggles));
     // Before anything can leave the game (RETRY, CONTINUE, MAIN MENU hand the process on): the file,
     // from the results as the window shows them. A test run's scenes write none.
@@ -403,7 +426,7 @@ pub fn results_record(quick: &QuickMenu, d: &Debrief, c: &Controls, world: &Worl
         },
         failure: status.as_ref().and_then(|s| s.failure.clone()),
         seconds: status.as_ref().map_or(sim.time.max(0.0) as u32, |s| s.secs),
-        terrorists: status.as_ref().map_or_else(Default::default, |s| rf::Terrorists { total: s.terrorists_total as u32, down: (s.terrorists_total - s.terrorists_left) as u32 }),
+        terrorists: status.as_ref().map_or_else(Default::default, |s| rf::Terrorists { total: s.terrorists_total as u32, down: (s.terrorists_total - s.terrorists_left) as u32, surrendered: sim.terrorists_surrendered() as u32 }),
         hostages: status.as_ref().map_or_else(Default::default, |s| rf::Hostages { total: s.hostages_total, out: s.hostages_out, dead: s.hostages_dead }),
         goals,
         medal,
@@ -451,8 +474,11 @@ pub fn continue_saved(next_state: Option<&str>) -> bool {
 type Listed = (String, bool, rogue_reborn::objectives::State, Option<String>);
 
 /// The goals rr's own results list: the listed ones, as the launcher's results file has them
-pub fn debrief_objectives(listed: &[Listed], in_game: bool, text: &dyn Fn(&str) -> String) -> Vec<(String, Option<bool>)> {
-    listed.iter().map(|(id, _, st, _)| (text(id), objective_state(st, in_game))).collect()
+pub fn debrief_objectives(listed: &[Listed], in_game: bool, text: &dyn Fn(&str) -> String) -> Vec<Objective> {
+    listed.iter().map(|(id, primary, st, failure)| {
+        let failed = matches!(st, rogue_reborn::objectives::State::Failed);
+        Objective { failed, reason: failure.as_deref().filter(|_| failed).map(text), additional: !primary, ..Objective::new(text(id), objective_state(st, in_game)) }
+    }).collect()
 }
 
 /// The goals the results file lists: the listed ones, a failed one with its failure's words as its reason
@@ -462,6 +488,7 @@ pub fn results_goals(listed: &[Listed], in_game: bool) -> Vec<rogue_reborn::resu
         key: key.clone(),
         kind: if *primary { rf::GoalKind::Primary } else { rf::GoalKind::Additional },
         reason: failure.clone().filter(|_| *state == rogue_reborn::objectives::State::Failed),
+        by_end: *state != rogue_reborn::objectives::State::Failed && objective_state(state, in_game) == Some(false),
         state: match objective_state(state, in_game) {
             Some(true) => rf::GoalState::Met,
             Some(false) => rf::GoalState::Failed,
@@ -524,15 +551,15 @@ pub fn results_of(world: &World, outcome: Outcome, in_game: bool, mission: &str,
         let p = &sim.players[slot];
         let st = sim.stats_of(slot);
         let (wounds, leg_wounds) = sim.wound_tally_of(slot);
-        // The game's wounds: whole, wounded, or down (a hit that incapacitates takes all of the
-        // health here, so an operative is never shown incapacitated)
-        let health = if p.respawn_at.is_some() || p.hp <= 0.0 {
-            Health::Dead
-        } else if p.hp < 100.0 {
-            Health::Wounded
-        } else {
-            Health::Whole
-        };
+        let mut health = Health::of(p.respawn_at.is_some(), p.incapacitated, p.hp);
+        // An exposed man is dead once the mission ends; his wounds are counted after that
+        if !in_game && p.contaminated {
+            health = match wounds {
+                w if w >= rogue_reborn::gfcm::MOST_WOUNDS => Health::Dead,
+                w if w >= sim.player_wound_limit(slot) => Health::Incapacitated,
+                _ => Health::Dead,
+            };
+        }
         Operative {
             name: world.squad.map_or_else(|| sim.name_of(sim.occupant(slot)), |q| q.name_of(slot)),
             health,
@@ -584,6 +611,9 @@ pub fn note(quick: &QuickMenu, testrun: &mut crate::testrun_client::TestRunClien
 
 #[derive(Default)]
 pub struct QuickMenu {
+    /// The window's size in its own units and its framebuffer's in pixels, asked for once a frame (`in_game`): each question
+    /// is a trip to the display server and back
+    pub sizes: [[i32; 2]; 2],
     shell: Option<Shell>,
     tried: bool,
     gl: Option<ShellGl>,
@@ -608,16 +638,23 @@ pub struct QuickMenu {
     pub chosen_mode: Option<[u32; 2]>,
     /// The game came from a campaign mission's planning (`Some(true)`) or a practice of one (`Some(false)`)
     pub from_campaign: Option<bool>,
+    /// The state of the menus the mission was started from
+    from_shell: Option<String>,
     /// The mission was entered as a training course
     pub course: bool,
     /// Where CONTINUE sends the shell after a won campaign mission: the next mission's planning, or the credits
     pub next_state: Option<String>,
+    /// This mission is the campaign's last: its won results have the end movie before them
+    pub campaign_last: bool,
+    /// The mission has ended: the game leaves for the launcher once no movie is up
+    leave_due: bool,
+    movies: MoviePlayer,
     /// The slots of the men the player has driven in this mission, for the results file (`was_player`)
     pub played: Vec<usize>,
 }
 
 /// The original's own video mode until its settings say another (its first-run default)
-pub const DEFAULT_MODE: [u32; 2] = [640, 480];
+pub const DEFAULT_MODE: [u32; 2] = rogue_reborn::strip::layout::FIRST_MODE;
 
 /// The shell's screens' mode, whatever the game's
 pub const SHELL_MODE: [u32; 2] = [640, 480];
@@ -671,12 +708,31 @@ impl QuickMenu {
             d.picture = list.debrief_picture(won, &rogue_reborn::splash::defaults_of(&s.assets.dp)).filter(|n| s.assets.bitmap_path(n).is_some());
         }
         s.results_campaign = self.from_campaign;
+        s.results_tired = self.from_shell.as_deref().map_or_else(Vec::new, |f| s.came_tired(f));
+        s.results_wounded = self.from_shell.as_deref().map_or_else(Vec::new, |f| s.came_wounded(f));
+        s.campaign_ends = std::mem::take(&mut self.campaign_last);
         s.results_plan_course = self.course && s.plan_course(&stem);
         let opened = s.open_debrief(d);
         if !opened {
             eprintln!("data/menus.toml has no results window: make it again with rr --make-menus");
         }
         opened
+    }
+
+    /// Where the next results file of a single mission goes (none for no file), and the mission's difficulty
+    pub fn results_to(&mut self, dir: Option<PathBuf>, difficulty: rogue_reborn::mission::Difficulty) {
+        self.load();
+        if let Some(s) = self.shell.as_mut() {
+            s.results_log = dir;
+            s.results_difficulty = difficulty as usize;
+        }
+    }
+
+    /// The results file now, if the window has not written it
+    pub fn log_results(&mut self) {
+        if let Some(s) = self.shell.as_mut() {
+            s.log_results();
+        }
     }
 
     /// The results the window shows, as it filled them in (each man's files and fatigue)
@@ -750,10 +806,12 @@ impl QuickMenu {
 
     /// Opens it with the game's settings for its options window; false without the menus (no
     /// data/menus.toml, or one made before the extractor read the quick menu)
-    pub fn open(&mut self, cvars: HashMap<String, Cvar>) -> bool {
+    pub fn open(&mut self, cvars: HashMap<String, Cvar>, stock: HashMap<String, String>) -> bool {
         self.load();
         let Some(s) = self.shell.as_mut() else { return false };
         s.set_cvars(cvars);
+        s.stock = stock;
+        s.in_mission = true;
         let opened = s.open_quick_menu();
         if !opened {
             eprintln!("data/menus.toml has no quick menu: make it again with rr --make-menus");
@@ -795,7 +853,10 @@ impl QuickMenu {
     /// moved, the time; what the menu asks of the game
     pub fn frame(&mut self, window: [i32; 2], framebuffer: [i32; 2], pointer: Option<(f64, f64)>, dt: f32) -> Vec<Effect> {
         let fit = self.fit(framebuffer);
+        let mode = self.mode_now();
         let Some(s) = self.shell.as_mut() else { return Vec::new() };
+        s.framebuffer = framebuffer;
+        s.strip_mode = mode;
         s.view = [-fit.offset[0] / fit.scale, -fit.offset[1] / fit.scale, framebuffer[0] as f32 / fit.scale, framebuffer[1] as f32 / fit.scale];
         if let Some((x, y)) = pointer.filter(|_| s.quick_menu_open()) {
             s.pointer_moved(fit.grid_point([x, y], window, framebuffer));
@@ -843,7 +904,29 @@ impl QuickMenu {
         Fit::panel(framebuffer, self.mode_now())
     }
 
-    /// Under the HUD, while it is open: the view all but blacked out, the haze over it
+    /// Whether the mission `from_shell` started is the last of its campaign
+    pub fn ends_campaign(&mut self, from_shell: &str) -> bool {
+        self.load();
+        let parts: Vec<&str> = from_shell.split(':').collect();
+        match parts[..] {
+            ["campaign", "at", pack, _, mission] => self.campaign_next_checked(pack, mission) == Some(None),
+            _ => false,
+        }
+    }
+
+    /// Whether a movie is up or waits to be shown
+    fn movie_due(&self) -> bool {
+        self.shell.as_ref().is_some_and(|s| s.movie().is_some())
+    }
+
+    /// The end movie's frame: moved on and heard, when the results ask for it
+    pub fn play_movie(&mut self, sound: Option<&mut rogue_reborn::sound::Sound>) {
+        if let Some(s) = self.shell.as_mut() {
+            self.movies.update(s, sound, None);
+        }
+    }
+
+    /// Over the view and the HUD, while it is open: its haze
     pub fn draw_backdrop(&mut self, framebuffer: [i32; 2]) {
         let fit = self.fit(framebuffer);
         let Some(s) = self.shell.as_ref().filter(|s| s.quick_menu_open()) else { return };
@@ -851,12 +934,34 @@ impl QuickMenu {
         gl.draw_over(s, &s.draw_backdrop(), framebuffer, fit);
     }
 
+    /// The pad in use, whose names the options' notes give its buttons
+    pub fn set_pad(&mut self, labels: Option<rogue_reborn::testrun_keys::PadLabels>) {
+        if let Some(s) = self.shell.as_mut() {
+            s.pad_labels = labels;
+        }
+    }
+
+    /// Whether the options show the game's frame in their box
+    pub fn preview_wanted(&self) -> bool {
+        self.shell.as_ref().is_some_and(|s| s.quick_menu_open() && s.preview_wanted())
+    }
+
+    /// Copies the frame drawn so far, HUD and all, for that box
+    pub fn copy_game(&mut self, framebuffer: [i32; 2]) {
+        if let Some(s) = self.shell.as_ref() {
+            self.gl.get_or_insert_with(|| ShellGl::new(s)).copy_game(framebuffer);
+        }
+    }
+
     /// Over the game's frame, while it is open
     pub fn draw(&mut self, framebuffer: [i32; 2]) {
         let fit = self.fit(framebuffer);
         let Some(s) = self.shell.as_ref().filter(|s| s.quick_menu_open()) else { return };
         let gl = self.gl.get_or_insert_with(|| ShellGl::new(s));
-        gl.draw_over(s, &s.draw(), framebuffer, fit);
+        match s.movie() {
+            Some(_) => gl.draw_movie(s, self.movies.shown(), framebuffer),
+            None => gl.draw_over(s, &s.draw(), framebuffer, fit),
+        }
     }
 
     /// What it shows, for a test run's lines: `quick_menu`, `prompt`, `options`, or `none`
@@ -887,6 +992,19 @@ mod tests {
     }
     use super::*;
     use rogue_reborn::winreg::RegValue;
+
+    // The won campaign's end movie: also with the launcher waiting for the game, not in a game, a test run's scene
+    // or a picture or dump run
+    #[test]
+    fn the_end_movie_is_due_whoever_started_the_game() {
+        let args = |words: &[&str]| crate::args::parse(words.iter().map(|w| w.to_string()));
+        assert!(end_movie_may_play(&args(&[]), false, false));
+        assert!(end_movie_may_play(&args(&["--exit-after"]), false, false));
+        assert!(!end_movie_may_play(&args(&[]), true, false));
+        assert!(!end_movie_may_play(&args(&[]), false, true));
+        assert!(!end_movie_may_play(&args(&["--screenshot", "s.png"]), false, false));
+        assert!(!end_movie_may_play(&args(&["--dump"]), false, false));
+    }
 
     // A mission won from the custom mission screen goes by its file's name in capitals, its
     // extension the type's; one started any other way wins no medal
@@ -1066,6 +1184,55 @@ mod tests {
         assert_eq!((of(0), of(1)), (vec![(0, 0)], vec![(2, 1)]));
     }
 
+    #[test]
+    fn a_failed_goals_reason_is_shown_in_words_and_an_open_one_is_not_a_failed_one() {
+        use rogue_reborn::objectives::State;
+        let goal = |key: &str, state, failure: Option<&str>| (key.to_string(), true, state, failure.map(str::to_string));
+        let listed = vec![goal("VC_A", State::Failed, Some("VC_WHY")), goal("VC_B", State::Pending, None)];
+        let words = |id: &str| format!("words of {id}");
+        let shown = debrief_objectives(&listed, false, &words);
+        assert_eq!(shown.iter().map(|o| (o.failed, o.reason.as_deref())).collect::<Vec<_>>(), [(true, Some("words of VC_WHY")), (false, None)]);
+        // The launcher's results file shows both as failed, and keeps which of them was only still open
+        let goals = results_goals(&listed, false);
+        assert_eq!(goals.iter().map(|g| g.by_end).collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn a_marked_man_is_dead_once_the_mission_ends_and_a_man_down_alive_is_incapacitated() {
+        use rogue_reborn::collision::{CollisionWorld, Params};
+        use rogue_reborn::gfcm::Effect;
+        use rogue_reborn::combat::BodyPart;
+        use rogue_reborn::sim::{Config, Sim};
+        use std::rc::Rc;
+        let level = Rc::new(rogue_reborn::demo::map());
+        let world = CollisionWorld::from_map(&level, Params::default());
+        let config = Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = Sim::new(level, world, config, None, Vec::new());
+        sim.add_player([0.0, 0.0, -350.0]).unwrap();
+        sim.count_alone();
+        let of = |sim: &Sim, outcome, in_game| results_of(&World { sim, squad: None, me: 0 }, outcome, in_game, "", "").team[0].health;
+        sim.players[0].contaminated = true;
+        for end in [Outcome::Success, Outcome::Failure, Outcome::Aborted] {
+            assert_eq!(of(&sim, end, false), Health::Dead, "{end:?}");
+        }
+        assert_eq!(of(&sim, Outcome::Aborted, true), Health::Whole, "STATUS DISPLAY shows how he is");
+        // The wound test comes after: his limit of wounds, then ten
+        for _ in 0..8 {
+            sim.tally_wound(0, Some(Effect::Wounded), BodyPart::Torso);
+        }
+        assert_eq!(of(&sim, Outcome::Success, false), Health::Incapacitated);
+        for _ in 0..2 {
+            sim.tally_wound(0, Some(Effect::Wounded), BodyPart::Torso);
+        }
+        assert_eq!(of(&sim, Outcome::Success, false), Health::Dead);
+        sim.players[0].contaminated = false;
+        sim.players[0].respawn_at = Some(1.0);
+        sim.players[0].incapacitated = true;
+        for in_game in [false, true] {
+            assert_eq!(of(&sim, Outcome::Failure, in_game), Health::Incapacitated);
+        }
+    }
+
     // Watching, the man watched is listed with his own team's number and his team follows him, as
     // when the player plays him
     #[test]
@@ -1121,7 +1288,7 @@ mod tests {
             ("VC_B".to_string(), false, State::Failed, Some("VC_B_FAILED".to_string())),
             ("VC_C".to_string(), false, State::Pending, Some("VC_C_FAILED".to_string())),
         ];
-        let shown: Vec<String> = debrief_objectives(&listed, false, &|k: &str| k.to_string()).into_iter().map(|(t, _)| t).collect();
+        let shown: Vec<String> = debrief_objectives(&listed, false, &|k: &str| k.to_string()).into_iter().map(|o| o.text).collect();
         let filed = results_goals(&listed, false);
         assert_eq!(shown, filed.iter().map(|g| g.key.clone()).collect::<Vec<_>>(), "the same goals, the additional ones too");
         assert_eq!(filed[1].kind, rogue_reborn::results_file::GoalKind::Additional);

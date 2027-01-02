@@ -11,7 +11,7 @@ use crate::action_bar::{ActionBar, ActionId};
 use crate::gadget::{self, Blip, GadgetEvent, Hold, Placed, Target};
 
 /// Eye-to-door-origin distance (units) that cancels a player's lockpick while moving
-const PICK_CANCEL_DIST: f32 = 350.0;
+pub(super) const PICK_CANCEL_DIST: f32 = 350.0;
 /// Flat look-angle offset (radians) that cancels a player's lockpick while standing still
 const PICK_CANCEL_ANGLE: f32 = 1.0;
 /// Maximum 3D eye-to-object distance (units) to work a mission objective object
@@ -65,9 +65,9 @@ impl Sim {
         self.gadgets.loadout(slot).select_next()
     }
 
-    /// Whether man `slot` is in a fall or landing from one, when he does nothing else
+    /// Whether man `slot` is in a fall or landing from one, or has his hand at a door, when he does nothing else
     fn in_a_fall(&self, slot: usize) -> bool {
-        self.players.get(slot).is_some_and(|p| p.plunge.holds(self.time))
+        self.players.get(slot).is_some_and(|p| p.plunge.holds(self.time)) || self.door_busy(slot)
     }
 
     /// The gun's or the grenade's key: the gadget goes away
@@ -237,9 +237,9 @@ impl Sim {
         }
         match (o.met_at(eye, dir), face) {
             (None, _) => false,
-            (Some(gadget::Met::At(n) | gadget::Met::End(n)), None) => n <= far,
+            (Some(gadget::Met::At(n) | gadget::Met::End(n, _)), None) => n <= far,
             (Some(gadget::Met::At(n)), Some(face)) => n < face.dist,
-            (Some(gadget::Met::End(n)), Some(face)) => n < face.dist && self.sht.as_ref().is_some_and(|sht| {
+            (Some(gadget::Met::End(n, _)), Some(face)) => n < face.dist && self.sht.as_ref().is_some_and(|sht| {
                 let room = sht.rooms.iter().find(|r| face.room.is_some() && crate::map::object_room(&r.name) == face.room);
                 room.and_then(|r| r.cell_from(eye, dir, o.pos)).is_some_and(|begins| begins <= face.dist)
             }),
@@ -252,7 +252,7 @@ impl Sim {
         let look_len = look[0].hypot(look[2]);
         let mut best: Option<(usize, f32)> = None;
         for (i, o) in self.gadgets.objects.iter().enumerate() {
-            if !o.active || o.done {
+            if !o.workable() {
                 continue;
             }
             let dist = dist3(eye, o.pos);
@@ -300,13 +300,13 @@ impl Sim {
 
     /// Begins working active mission objective object `oi` for `slot` (Switch finishes at once)
     pub(super) fn start_object_work(&mut self, slot: usize, oi: usize, from_use: bool, ev: &mut Vec<Event>) {
-        let Some(o) = self.gadgets.objects.get(oi).filter(|o| o.active && !o.done) else { return };
+        let Some(o) = self.gadgets.objects.get(oi).filter(|o| o.workable()) else { return };
         let (demo, elec) = self.players.get(slot).map_or((crate::actor::DEFAULT_SKILL, crate::actor::DEFAULT_SKILL), |p| (p.demolitions, p.electronics));
         let has_demo = self.gadgets.loadout_of(slot).is_some_and(|l| l.count(ItemKind::DemolitionsKit) > 0);
         let has_elec = self.gadgets.loadout_of(slot).is_some_and(|l| l.count(ItemKind::ElectronicsKit) > 0);
         let duration = o.work_seconds(demo, elec, has_demo, has_elec);
         if duration <= 0.0 {
-            self.finish_object_work(Some(slot), oi, ev);
+            self.finish_object_work(Some(SoundBy::Player(slot)), oi, ev);
             return;
         }
         self.gadgets.set_hold(slot, Some(Hold { target: Target::Object(oi), elapsed: -self.put_away_wait(slot), duration }));
@@ -385,14 +385,14 @@ impl Sim {
                 true
             }
             Some(Target::Object(oi)) => {
-                if !held || !self.gadgets.objects.get(oi).is_some_and(|o| o.active && !o.done) {
+                if !held || !self.gadgets.objects.get(oi).is_some_and(|o| o.workable()) {
                     self.gadgets.set_hold(slot, None);
                     return false;
                 }
                 let mut hold = self.gadgets.hold_of(slot).cloned().unwrap();
                 if hold.advance(dt) {
                     self.gadgets.set_hold(slot, None);
-                    self.finish_object_work(Some(slot), oi, ev);
+                    self.finish_object_work(Some(SoundBy::Player(slot)), oi, ev);
                     return false;
                 }
                 self.gadgets.set_hold(slot, Some(hold));
@@ -404,9 +404,14 @@ impl Sim {
 
     /// Completes working mission object `oi`: marks it done, activates linked objects (or schedules
     /// a 0..5 s detonation when a Switch links to an undone Disarm Bomb), plays completed sound,
-    /// and notifies victory conditions. `slot` is the man who worked it; none when a plate did
-    pub(super) fn finish_object_work(&mut self, slot: Option<usize>, oi: usize, ev: &mut Vec<Event>) {
+    /// and notifies victory conditions. With `Sim::object_links` a link that names a placed sound starts it, or stops it
+    /// if it plays. `by` is the man who worked it; none when a plate did
+    pub(super) fn finish_object_work(&mut self, by: Option<SoundBy>, oi: usize, ev: &mut Vec<Event>) {
         let now = self.time;
+        let slot = match by {
+            Some(SoundBy::Player(s)) => Some(s),
+            _ => None,
+        };
         let (object, action, text, linked, done_sound, pos) = {
             let o = &mut self.gadgets.objects[oi];
             o.done = true;
@@ -416,12 +421,17 @@ impl Sim {
         if let Some(slot) = slot {
             self.gadgets.bar_done = Some((slot, ActionId::of_object(&action), now));
         }
-        ev.push(Event::Log(format!("t={now:.2} {action}: {object} done by {}", slot.map_or_else(|| "a plate".to_string(), |s| format!("player {s}")))));
+        ev.push(Event::Log(format!("t={now:.2} {action}: {object} done by {}", match by {
+            Some(SoundBy::Player(s)) => format!("player {s}"),
+            Some(SoundBy::Npc(i)) => format!("character {i}"),
+            None => "a plate".to_string(),
+        })));
         self.objective_event(&object);
         for other in linked {
             let mut scheduled_bomb = false;
             let mut activated_obj = false;
-            for target in self.gadgets.objects.iter_mut().filter(|o| o.name.eq_ignore_ascii_case(&other)) {
+            let destroyed = self.gadgets.all_gone(&other);
+            for target in self.gadgets.objects.iter_mut().filter(|o| o.name.eq_ignore_ascii_case(&other) && !o.wear.gone) {
                 if is_switch && target.action.eq_ignore_ascii_case("disarm bomb") && !target.done {
                     let u = (next_rng(&mut self.rng) >> 40) as f32 / (1u32 << 24) as f32;
                     let due = now + u * SWITCH_BOMB_MAX;
@@ -432,12 +442,16 @@ impl Sim {
                     activated_obj = true;
                 }
             }
-            if !scheduled_bomb && !activated_obj {
-                self.objective_event(&other);
+            if !scheduled_bomb && !activated_obj && !destroyed {
+                if !self.object_links {
+                    self.objective_event(&other);
+                } else if let Some(k) = self.emitters.iter().position(|e| e.def.name == other) {
+                    self.toggle_sound(k, by, ev);
+                }
             }
         }
         if let Some(sound) = done_sound {
-            ev.push(Event::Sound { name: sound, at: Some(pos), gain: 1.0, by: slot.map(SoundBy::Player) });
+            ev.push(Event::Sound { name: sound, at: Some(pos), gain: 1.0, by });
         }
         if let Some(slot) = slot {
             self.gadgets.events.push(GadgetEvent::ObjectDone { object, action, by: slot });
@@ -463,6 +477,16 @@ impl Sim {
         for (name, pos) in due {
             // Only detonate if still not disarmed
             if self.gadgets.objects.iter().any(|o| o.name.eq_ignore_ascii_case(&name) && o.done) {
+                continue;
+            }
+            // The bomb is destroyed as by anything else, once and however tough
+            if self.objective_objects {
+                ev.push(Event::Log(format!("t={now:.2} bomb {name} set off by switch")));
+                for i in 0..self.gadgets.objects.len() {
+                    if self.gadgets.objects[i].name.eq_ignore_ascii_case(&name) {
+                        self.destroy_objective(i, Occupant { slot: usize::MAX, joined: 0 }, ev);
+                    }
+                }
                 continue;
             }
             let mut destroyed = crate::gadget::Destroyed::default();
@@ -622,6 +646,16 @@ impl Sim {
         self.players.get(slot).filter(|p| !p.equipped_grenade).and_then(|p| p.arms.weapon()).map(|w| w.scope_zooms()).unwrap_or_default()
     }
 
+    /// The gun in `slot`'s hands and the step its scope is at or moving to (0 for none); none with an item in hand or a gun
+    /// with no steps
+    pub fn scope_step(&self, slot: usize) -> Option<(&str, usize)> {
+        let gun = self.players.get(slot).filter(|p| !p.equipped_grenade).and_then(|p| p.arms.weapon()).filter(|w| !w.zooms.is_empty())?;
+        match self.gadgets.loadouts.get(slot) {
+            Some(l) => l.in_hand().is_none().then_some((gun.id.as_str(), l.zoom)),
+            None => Some((gun.id.as_str(), 0)),
+        }
+    }
+
     /// The zoom button: steps up and back down the scope's or binoculars' zooms (reversing if
     /// pressed while closing in), or uses the legacy wrap-around rule before version 73
     pub fn cycle_zoom(&mut self, slot: usize) {
@@ -657,6 +691,9 @@ impl Sim {
     /// The scope presses of `Input::zoom` (`ZOOM_*` bits) for `slot`'s man, in one order: the button's step, a step in, a step out,
     /// the first step of a held aim, the button let go
     pub fn apply_zoom_bits(&mut self, slot: usize, bits: u8) {
+        if self.door_busy(slot) {
+            return;
+        }
         if bits & super::ZOOM_STEP != 0 {
             self.cycle_zoom(slot);
         }
@@ -801,7 +838,7 @@ impl Sim {
                     (dx * dx + dz * dz).sqrt() <= gadget::OBJECT_REACH && (o.pos[1] - p.player.pos[1]).abs() <= 250.0
                 };
                 self.gadgets.objects.iter().enumerate()
-                    .filter(|(_, o)| !o.done && o.needs() == Some(kind) && near(o))
+                    .filter(|(_, o)| !o.done && !o.wear.gone && o.needs() == Some(kind) && near(o))
                     .min_by(|a, b| dist3(a.1.pos, p.player.pos).total_cmp(&dist3(b.1.pos, p.player.pos)))
                     .map(|(i, o)| (Target::Object(i), o.seconds()))
             }
@@ -959,9 +996,9 @@ impl Sim {
     }
 
     /// The player's own timed action for the action bar, the first of: a grenade wound up (its
-    /// fill is the throw's power), a gadget's hold (lock, charge, an objective object), a reload,
-    /// a climb over a ledge. None for a player who is out. Doors and ladders are not timed per
-    /// player in this sim, so they show no bar.
+    /// fill is the throw's power), a gadget's hold (lock, charge, an objective object), a door
+    /// under `operating_door`, a reload, a climb over a ledge. None for a player who is out.
+    /// Ladders are not timed per player in this sim, so they show no bar.
     pub fn action_bar(&self, slot: usize) -> Option<ActionBar> {
         let p = self.players.get(slot).filter(|p| p.active && p.respawn_at.is_none())?;
         if let Some(from) = p.charge_from.filter(|_| p.equipped_grenade) {
@@ -970,8 +1007,11 @@ impl Sim {
         if let Some(h) = self.gadgets.hold_of(slot).filter(|h| h.elapsed >= 0.0 && self.hold_in_hand(slot, h)) {
             return Some(ActionBar { id: self.hold_action(&h.target), fill: h.progress() });
         }
+        if let Some(u) = self.door_use(crate::sim::doornote::DoorBy::Slot(slot)) {
+            return Some(ActionBar { id: ActionId::Door, fill: ((self.time - u.began) / u.seconds).clamp(0.0, 1.0) });
+        }
         if let Some(until) = p.reload_until {
-            return Some(ActionBar { id: ActionId::Reload, fill: (1.0 - (until - self.time) / RELOAD_SECONDS).clamp(0.0, 1.0) });
+            return Some(ActionBar { id: ActionId::Reload, fill: (1.0 - (until - self.time) / p.reload_for).clamp(0.0, 1.0) });
         }
         if let Some(c) = p.climbing {
             let fill = match c.ledge {
@@ -990,6 +1030,8 @@ impl Sim {
             "grenade"
         } else if self.gadgets.hold_of(slot).is_some() {
             "hold"
+        } else if self.door_busy(slot) {
+            "door"
         } else if p.reload_until.is_some() {
             "reload"
         } else if p.climbing.is_some() {
@@ -1012,6 +1054,10 @@ impl Sim {
     /// is done too, and the objectives hear of each linked name.
     pub fn object_worked(&mut self, name: &str, ev: &mut Vec<Event>) {
         let now = self.time;
+        // A destroyed object is not found by its name
+        if self.gadgets.all_gone(name) {
+            return;
+        }
         let mut linked: Vec<String> = Vec::new();
         for o in self.gadgets.objects.iter_mut().filter(|o| o.name.eq_ignore_ascii_case(name)) {
             o.done = true;
@@ -1019,6 +1065,9 @@ impl Sim {
         }
         self.objective_event(name);
         for other in linked {
+            if self.gadgets.all_gone(&other) {
+                continue;
+            }
             for o in self.gadgets.objects.iter_mut().filter(|o| o.name.eq_ignore_ascii_case(&other)) {
                 o.done = true;
             }
@@ -1027,12 +1076,20 @@ impl Sim {
         }
     }
 
-    /// The objects the terrorists have worked since the last look: each one is worked as an operative's is
+    /// The objects the terrorists have worked since the last look. With `Sim::object_links` an object of the mission's is
+    /// finished as an operative's work finishes it, if it can still be worked; else it is worked by its name
     pub fn report_worked_objects(&mut self, ev: &mut Vec<Event>) {
         while self.tally.reported < self.tally.objects.len() {
-            let name = self.tally.objects[self.tally.reported].0.clone();
+            let (name, man) = (self.tally.objects[self.tally.reported].0.clone(), self.tally.objects[self.tally.reported].1);
             self.tally.reported += 1;
-            self.object_worked(&name, ev);
+            let named = |o: &gadget::MissionObject| o.name.eq_ignore_ascii_case(&name);
+            if self.object_links && self.gadgets.objects.iter().any(named) {
+                if let Some(oi) = self.gadgets.objects.iter().position(|o| named(o) && o.workable()) {
+                    self.finish_object_work(Some(SoundBy::Npc(man)), oi, ev);
+                }
+            } else {
+                self.object_worked(&name, ev);
+            }
         }
     }
 
@@ -1330,7 +1387,7 @@ mod tests {
     }
 
     fn bomb(at: V3) -> MissionObject {
-        MissionObject { action: "Disarm Bomb".into(), name: "bomb".into(), model: "b.mso".into(), pos: at, turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done: false, minimum: None, skill: Some(crate::mission::MsoSkill::Demolitions), active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None }
+        MissionObject { action: "Disarm Bomb".into(), name: "bomb".into(), model: "b.mso".into(), pos: at, turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done: false, minimum: None, skill: Some(crate::mission::MsoSkill::Demolitions), active: true, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None }
     }
 
     /// M51 with its gun to disarm, and the place of the gun; none without the game's files
@@ -1422,7 +1479,7 @@ mod tests {
         // Coming down it crosses the top, 2.5 from its middle, before it is nearest to the axis
         let d = [0.6, -0.8, 0.0];
         let end = object(gadget::Shape::Cylinder, upright).met_at([50.0, 100.0, 0.0], d);
-        assert!(matches!(end, Some(gadget::Met::End(n)) if (n + 2.5).abs() < 0.01), "{end:?}");
+        assert!(matches!(end, Some(gadget::Met::End(n, _)) if (n + 2.5).abs() < 0.01), "{end:?}");
         assert_eq!(object(gadget::Shape::Cylinder, upright).met_at([0.0, 80.0, 0.0], d), None, "it comes down before the object");
     }
 
@@ -1696,11 +1753,15 @@ mod tests {
         assert_eq!(sim.gadgets.loadout_of(0).unwrap().count(ItemKind::Charge(ChargeKind::Breaching)), 1);
         assert_eq!(sim.door_states[0].open, 0.0, "not yet");
         // The remote
+        let set = sim.gadgets.placed[0].clone();
         let mut ev = Vec::new();
         assert_eq!(sim.detonate(0, &mut ev), 1);
         // The breach look comes from the explosion's record in ecm.txt
         if std::path::Path::new("data/kit/ecm.txt").exists() {
             assert!(ev.iter().any(|e| matches!(e, Event::Blast { kind: crate::sim::BlastKind::Breach, .. })), "the breach explosion goes off, drawn as a breach");
+            // It is drawn at the charge, going through the door and not back at who set it
+            let (at, way) = ev.iter().find_map(|e| match e { Event::Blast { point, normal, .. } => Some((*point, *normal)), _ => None }).unwrap();
+            assert!(dist3(way, set.normal.map(|v| -v)) < 1e-3 && dist3(at, set.pos) < 1.0, "{at:?} {way:?} for {set:?}");
         } else {
             eprintln!("SKIPPED: no data/kit/ecm.txt, so the blast is not checked for its breach look");
         }
@@ -1899,9 +1960,10 @@ mod tests {
     }
 
     // A joined client's optic is one local timeline: the host works no scope edge a client sends, and the client's prediction (which a
-    // reconcile replays) does not apply one, so that nothing applies an edge twice. The host also takes no assist from a client.
+    // reconcile replays) does not apply one, so that nothing applies an edge twice. The host takes a client's assist only where no player
+    // fights another, and never more than the setting's highest.
     #[test]
-    fn a_joined_game_keeps_the_optic_local_and_the_host_takes_no_assist_or_scope_from_a_client_review() {
+    fn a_joined_game_keeps_the_optic_local_and_the_host_takes_no_scope_and_assist_only_in_a_hunt_from_a_client_review() {
         use crate::sim::{ZOOM_IN, ZOOM_STEP};
         let g = std::path::Path::new("data/kit/pw_aws.wpn");
         if !g.exists() {
@@ -1914,8 +1976,10 @@ mod tests {
         sim.predict(0, &Input { zoom: ZOOM_STEP | ZOOM_IN, ..Input::default() }, TICK);
         assert_eq!(sim.target_magnification(0), 1.0, "prediction applies no scope edge");
         let sent = Input { fire: true, assist: 143, zoom: ZOOM_STEP, forward: true, ..Input::default() };
-        let got = sent.from_client();
-        assert_eq!((got.assist, got.zoom, got.fire, got.forward), (0, 0, true, true), "only the assist and the scope are the host's to grant");
+        let got = sent.from_client(true);
+        assert_eq!((got.assist, got.zoom, got.fire, got.forward), (0, 0, true, true), "players against each other: no assist, no scope");
+        assert_eq!((sent.from_client(false).assist, sent.from_client(false).zoom), (143, 0), "a hunt together: his own assist");
+        assert_eq!(Input { assist: 255, ..sent }.from_client(false).assist, crate::sim::assist::most(), "never more than the highest level");
     }
 
     // A swap that happens starts the incoming gun's spread afresh; one that cannot happen (one gun, a throw under way) leaves the
@@ -2587,7 +2651,7 @@ mod tests {
             minimum: Some(4.0),
             skill: Some(MsoSkill::Electronics),
             active: true,
-            done_sound: Some("bomb.wav".into()), destroyed: Default::default(), mso_type: None, body: None };
+            done_sound: Some("bomb.wav".into()), destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None };
 
         // Skill + carried kit durations: Electronics 100 -> 5 s (2.5 with kit), Electronics 50 -> 6 s (3.0 with kit)
         let kb0 = make_kb([0.0, 160.0, -250.0]);
@@ -2671,7 +2735,7 @@ mod tests {
             action: "Switch".into(), name: "Sw".into(), model: "sw.mso".into(),
             pos: [0.0, ey, -280.0], turn: [0.0, 0.0, 0.0, 1.0],
             linked: vec!["Panel".into(), "LiveBomb".into()],
-            done: false, minimum: Some(2.0), skill: Some(MsoSkill::Electronics), active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None };
+            done: false, minimum: Some(2.0), skill: Some(MsoSkill::Electronics), active: true, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None };
         sw.gadgets.objects = vec![inactive, b, switch];
         // Press use: nearest is Sw (70 away) -> Switch takes 0 s, activates Panel and queues LiveBomb in 0..5 s
         sw.tick(&[Input { use_key: true, ..Input::default() }], TICK);
@@ -2695,7 +2759,7 @@ mod tests {
             let mut sim = room(&[]);
             sim.objects_break = rule;
             let mut b = bomb([0.0, 0.0, -100.0]);
-            b.destroyed = crate::gadget::Destroyed { effect: effect.into(), sound: Some("crash.wav".into()) };
+            b.destroyed = crate::gadget::Destroyed { effect: effect.into(), sound: Some("crash.wav".into()), ..Default::default() };
             sim.gadgets.objects = vec![b];
             sim.pending_bombs = vec![("bomb".into(), [0.0, 0.0, -100.0], 0.0)];
             let mut ev = Vec::new();

@@ -1,5 +1,5 @@
-//! The spark sprays and smoke columns of broken objects, and the maps' steam vents and smoke stacks: drawing and
-//! sound only, with a generator of their own.
+//! The spark sprays and smoke columns of broken objects, the maps' steam vents and smoke stacks, and the smoke of
+//! dead engines: drawing and sound only, with a generator of their own.
 
 use crate::debris::between;
 use crate::impact::ROOM_DRIFT;
@@ -45,6 +45,19 @@ const PUFF_MOST: f32 = 24.0;
 const PUFF_FROM: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
 const PUFF_TO: [f32; 4] = [0.5, 0.5, 0.5, 0.05];
 const UP: V3 = [0.0, 1.0, 0.0];
+/// A dead engine's smoke: how long it lasts and its puffs live, the half angle of their spread, their speed, their
+/// size at the start (half the side), what it gains a second and the most of it, their colour at the start and at the
+/// end of their life, and its sound
+const ENGINE_LASTS: f32 = 60.0;
+const ENGINE_LIFE: f32 = 1.0;
+const ENGINE_CONE: f32 = 0.448799;
+const ENGINE_SPEED: f32 = 200.0;
+const ENGINE_HALF: f32 = 20.0;
+const ENGINE_GROWTH: f32 = 90.0;
+const ENGINE_MOST: f32 = 110.0;
+const ENGINE_FROM: [f32; 4] = [1.0, 1.0, 1.0, 0.3];
+const ENGINE_TO: [f32; 4] = [0.8, 0.8, 0.8, 0.0];
+const ENGINE_SOUND: &str = "l_mstm.wav";
 /// How long the jet and the sparks a bullet's hit starts last
 const JET_LASTS: f32 = 120.0;
 const HIT_SPARKS_LASTS: f32 = 10.0;
@@ -124,6 +137,26 @@ const STEAM_KEYS: usize = 1 << 40;
 /// And those of the jets bullets have started here
 const HIT_KEYS: usize = 1 << 41;
 
+/// And those of dead engines' smoke here
+const ENGINE_KEYS: usize = 1 << 42;
+
+/// One puff of a dead engine's smoke: its age, and where and how fast it set off, once it has
+struct EnginePuff {
+    age: f32,
+    set: Option<(V3, V3)>,
+}
+
+/// The smoke of the vehicle numbered `car`, whose engine died `age` seconds ago: where it comes from now, and the way
+/// the vehicle faced and the room's drift as the engine died
+struct EngineSmoke {
+    car: usize,
+    at: V3,
+    way: V3,
+    drift: V3,
+    age: f32,
+    puffs: Vec<EnginePuff>,
+}
+
 /// A spray of sparks as it starts: its first burst at once, its own wait's most drawn once
 fn sparks_kind(rng: &mut u64) -> Kind {
     Kind::Sparks { since: 0.0, wait: 0.0, own_most: between(rng, OWN_MOST.0, OWN_MOST.1), bursts: 0, sparks: Vec::new() }
@@ -193,6 +226,8 @@ pub struct Sprays {
     /// The steam jets bullets' hits have started: each one's number, itself and its age
     jets: Vec<(usize, Stack, f32)>,
     jets_made: usize,
+    /// The smoke of the vehicles whose engines are dead, each kept until its engine runs again
+    engines: Vec<EngineSmoke>,
     /// The map's steam vents and smoke stacks
     stacks: Vec<Stack>,
     /// The game's time and the rooms drawn, as the frame has them
@@ -203,7 +238,7 @@ pub struct Sprays {
 
 impl Default for Sprays {
     fn default() -> Self {
-        Sprays { emitters: Vec::new(), jets: Vec::new(), jets_made: 0, rng: 1, stacks: Vec::new(), time: 0.0, rooms: Vec::new(), seen: false }
+        Sprays { emitters: Vec::new(), jets: Vec::new(), jets_made: 0, engines: Vec::new(), rng: 1, stacks: Vec::new(), time: 0.0, rooms: Vec::new(), seen: false }
     }
 }
 
@@ -330,6 +365,16 @@ impl Sprays {
         parts.extend(self.stacks.iter().enumerate().filter(|(_, s)| drawn(s)).map(|(i, s)| (far(s.at), s.squares(i, self.time).collect())));
         // A jet whose room was not found is drawn wherever one looks
         parts.extend(self.jets.iter().filter(|j| j.1.room.is_none() || drawn(&j.1)).map(|(n, jet, age)| (far(jet.at), jet.squares(HIT_KEYS + n, *age).collect())));
+        parts.extend(self.engines.iter().map(|smoke| (far(smoke.at), smoke.puffs.iter().filter(|p| p.age < ENGINE_LIFE).filter_map(|p| {
+            let (from, going) = p.set?;
+            let along = p.age / ENGINE_LIFE;
+            Some(Square {
+                at: std::array::from_fn(|k| from[k] + going[k] * p.age),
+                half: (ENGINE_HALF + ENGINE_GROWTH * p.age).min(ENGINE_MOST),
+                colour: std::array::from_fn(|k| ENGINE_FROM[k] + (ENGINE_TO[k] - ENGINE_FROM[k]) * along),
+                smoke: true,
+            })
+        }).collect())));
         parts.sort_by(|a, b| b.0.total_cmp(&a.0));
         parts.into_iter().flat_map(|p| p.1).collect()
     }
@@ -352,19 +397,49 @@ impl Sprays {
         }
     }
 
+    /// `dt` seconds on for the smoke of dead engines. `dead` says of each vehicle whose engine is dead its number,
+    /// where its engine is and the way it faces; `drift` what the room's air there adds. A new smoke has `count` puffs.
+    pub fn engine_smoke(&mut self, dt: f32, count: u32, dead: &[(usize, V3, V3)], drift: impl Fn(V3) -> V3) {
+        self.engines.retain(|s| dead.iter().any(|d| d.0 == s.car));
+        for &(car, at, way) in dead {
+            if !self.engines.iter().any(|s| s.car == car) {
+                // A count-th of a life apart, so that the first is due at once and the stream fills up
+                let puffs = (0..count).map(|i| EnginePuff { age: ENGINE_LIFE * (1.0 - i as f32 / count as f32), set: None }).collect();
+                self.engines.push(EngineSmoke { car, at, way, drift: drift(at), age: 0.0, puffs });
+            }
+            let Some(smoke) = self.engines.iter_mut().find(|s| s.car == car) else { continue };
+            smoke.at = at;
+            smoke.age += dt;
+            if smoke.age >= ENGINE_LASTS {
+                smoke.puffs.clear();
+            }
+            for p in &mut smoke.puffs {
+                p.age += dt;
+                if p.age >= ENGINE_LIFE && smoke.age < ENGINE_LASTS - ENGINE_LIFE {
+                    p.age %= ENGINE_LIFE;
+                    let way = scattered(&mut self.rng, smoke.way, (0.0, ENGINE_CONE));
+                    let speed = ENGINE_SPEED * between(&mut self.rng, SPREAD.0, SPREAD.1);
+                    p.set = Some((at, std::array::from_fn(|k| way[k] * speed + smoke.drift[k])));
+                }
+            }
+        }
+    }
+
     /// A new round: what the last round's hits left running is gone
     pub fn new_round(&mut self) {
         self.jets.clear();
+        self.engines.clear();
         self.emitters.retain(|e| e.object.is_some());
     }
 
-    /// The looped sounds, each with its key, its file and its place: the smoke columns of broken objects and the
-    /// map's steam
+    /// The looped sounds, each with its key, its file and its place: the smoke columns of broken objects, the
+    /// map's steam and the dead engines' smoke
     pub fn loops(&self) -> Vec<(usize, &'static str, V3)> {
         let columns = self.emitters.iter().filter(|e| matches!(e.kind, Kind::Smoke(_))).map(|e| (e.object.unwrap_or(0) << 8 | e.entry, "A_spray.wav", e.at));
         let steam = self.stacks.iter().enumerate().filter_map(|(i, s)| Some((STEAM_KEYS + i, s.kind.sound?, s.at)));
         let jets = self.jets.iter().filter_map(|(n, jet, _)| Some((HIT_KEYS + n, jet.kind.sound?, jet.at)));
-        columns.chain(steam).chain(jets).collect()
+        let engines = self.engines.iter().filter(|s| s.age < ENGINE_LASTS).map(|s| (ENGINE_KEYS + s.car, ENGINE_SOUND, s.at));
+        columns.chain(steam).chain(jets).chain(engines).collect()
     }
 }
 
@@ -625,6 +700,90 @@ mod tests {
         assert_eq!(loops.iter().map(|l| (l.1, l.2)).collect::<Vec<_>>(), [("l_mstm.wav", AT)]);
         fresh.see(1.0, &[1]);
         assert_eq!(fresh.squares([0.0; 3]).len(), 22);
+    }
+
+    /// A dead engine of car 3 whose box is at `at` of a car facing `way`, `steps` of `dt` on
+    fn smoked(count: u32, steps: u32, dt: f32, way: V3, drift: V3) -> Sprays {
+        let mut sprays = Sprays::default();
+        for _ in 0..steps {
+            sprays.engine_smoke(dt, count, &[(3, AT, way)], |_| drift);
+        }
+        sprays
+    }
+
+    #[test]
+    fn a_dead_engines_stream_fills_up_over_its_first_second() {
+        for count in [2, 4, 6] {
+            assert_eq!(smoked(count, 1, 0.01, UPWARD, [0.0; 3]).squares([0.0; 3]).len(), 1, "{count}: the first puff is due at once");
+            assert_eq!(smoked(count, 100, 0.01, UPWARD, [0.0; 3]).squares([0.0; 3]).len(), count as usize);
+        }
+        assert_eq!(smoked(4, 30, 0.01, UPWARD, [0.0; 3]).squares([0.0; 3]).len(), 2);
+    }
+
+    #[test]
+    fn a_smoke_puff_flies_forward_in_its_cone_growing_and_fading() {
+        let drift = [15.0, 40.0, 25.0];
+        for steps in [101, 257, 1000] {
+            let squares = smoked(6, steps, 0.01, [1.0, 0.0, 0.0], drift).squares([0.0; 3]);
+            assert_eq!(squares.len(), 6);
+            for s in squares {
+                let age = (s.half - 20.0) / 90.0;
+                assert!((0.0..1.0).contains(&age) && s.smoke && s.half <= 110.0, "{age}");
+                let along = age;
+                let colour = [1.0 - 0.2 * along, 1.0 - 0.2 * along, 1.0 - 0.2 * along, 0.3 - 0.3 * along];
+                assert!(s.colour.iter().zip(colour).all(|(a, b)| (a - b).abs() < 1e-3), "{:?}", s.colour);
+                let own: V3 = std::array::from_fn(|k| s.at[k] - AT[k] - drift[k] * age);
+                let far = dist(own, [0.0; 3]);
+                assert!((160.0 * age - 0.1..=240.0 * age + 0.1).contains(&far), "{far} {age}");
+                if age > 0.02 {
+                    assert!((own[0] / far).acos() <= 0.448799 + 1e-3, "{own:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_smoke_keeps_its_way_and_drift_and_its_puffs_fly_free_of_the_car() {
+        let mut sprays = smoked(2, 10, 0.01, [1.0, 0.0, 0.0], [0.0; 3]);
+        let before = sprays.squares([0.0; 3]);
+        assert_eq!(before.len(), 1);
+        // The car drives off and turns: the puff in the air goes on as before
+        let moved = [5000.0, 200.0, 300.0];
+        sprays.engine_smoke(0.0, 2, &[(3, moved, UPWARD)], |_| [0.0, 900.0, 0.0]);
+        assert_eq!(sprays.squares([0.0; 3]).iter().map(|s| s.at).collect::<Vec<_>>(), before.iter().map(|s| s.at).collect::<Vec<_>>());
+        // The next starts where the box is then, the way it was at the death, with no new drift
+        for _ in 0..145 {
+            sprays.engine_smoke(0.01, 2, &[(3, moved, UPWARD)], |_| [0.0, 900.0, 0.0]);
+        }
+        assert_eq!(sprays.squares([0.0; 3]).len(), 2);
+        for s in sprays.squares([0.0; 3]) {
+            assert!(s.at[0] > moved[0] && (s.at[1] - moved[1]).abs() <= 120.0, "{:?}", s.at);
+        }
+    }
+
+    #[test]
+    fn the_smoke_and_its_sound_end_after_a_minute_and_do_not_start_again() {
+        let mut sprays = smoked(2, 590, 0.1, UPWARD, [0.0; 3]);
+        assert_eq!(sprays.loops().iter().map(|l| (l.1, l.2)).collect::<Vec<_>>(), [("l_mstm.wav", AT)]);
+        assert_eq!(sprays.squares([0.0; 3]).len(), 2);
+        for _ in 0..11 {
+            sprays.engine_smoke(0.1, 2, &[(3, AT, UPWARD)], |_| [0.0; 3]);
+        }
+        assert!(sprays.squares([0.0; 3]).is_empty() && sprays.loops().is_empty());
+        sprays.engine_smoke(0.1, 2, &[(3, AT, UPWARD)], |_| [0.0; 3]);
+        assert!(sprays.squares([0.0; 3]).is_empty() && sprays.loops().is_empty());
+        // A new round's engine runs, and may die again
+        sprays.engine_smoke(0.1, 2, &[], |_| [0.0; 3]);
+        sprays.engine_smoke(0.1, 2, &[(3, AT, UPWARD)], |_| [0.0; 3]);
+        assert_eq!(sprays.loops().len(), 1);
+    }
+
+    #[test]
+    fn a_new_round_and_a_level_started_over_have_no_engine_smoke() {
+        let mut sprays = smoked(4, 100, 0.01, UPWARD, [0.0; 3]);
+        assert!(sprays.restart().squares([0.0; 3]).is_empty());
+        sprays.new_round();
+        assert!(sprays.squares([0.0; 3]).is_empty() && sprays.loops().is_empty());
     }
 
     #[test]

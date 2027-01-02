@@ -112,13 +112,13 @@ pub fn level_texels(tex: &rsb::Rsb, key: Option<[u8; 3]>) -> Vec<u8> {
     }
 }
 
-pub fn frame_name(props: &cxp::TextureProperties, material: &str, time: f32) -> String {
+pub fn frame_name<'a>(props: &'a cxp::TextureProperties, material: &'a str, time: f32) -> &'a str {
     match props.get(material).and_then(|p| p.animated.as_ref()) {
         Some(a) => match a.frame_at(time) {
-            0 => material.to_string(),
-            k => a.frames[k - 1].clone(),
+            0 => material,
+            k => &a.frames[k - 1],
         },
-        None => material.to_string(),
+        None => material,
     }
 }
 

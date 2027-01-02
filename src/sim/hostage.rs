@@ -10,16 +10,23 @@ use crate::sim::rules::Care;
 use crate::sim::terrorist::CoverRun;
 
 /// Every motion the hostage's walk, its arms, its getting up and its startles play, to load
-pub const MOTIONS: [&str; 24] = [
-    "rmu_wk3", "rmu_wk2", "rmu_wk1", "rmu_wrn", "rmu_wwk2", "rmu_wwk1",
+pub const MOTIONS: [&str; 27] = [
+    "rmu_wk3", "rmu_wk2", "rmu_wk1", "rmu_wrn", "rmu_wwk2", "rmu_wwk1", "rmc_rn", "rmc_fd", "rmc_wrn",
     "rmr_up", "rmr_cr", "rmr_s1", "rmr_st", "hmr_up",
     "hmt_knup", "cr_up", "tmt_snup",
     "hrk_3", "hrk_4", "hrk_5", "hrc_3", "hrc_4", "hrc_5", "hru_2", "hru_1", "hru_4", "rr_6",
 ];
 
-/// The motion a standing hostage's legs play walking at `gait`: the terrorists' column, the
-/// wounded set once a leg has been hit (`leg_wounds`)
-pub fn legs(gait: Gait, leg_wounds: u8) -> &'static str {
+/// The motion a hostage's legs play walking at `gait`: standing, the terrorists' column, the
+/// wounded set once a leg has been hit (`leg_wounds`); `crouched`, the crouched walks
+pub fn legs(gait: Gait, leg_wounds: u8, crouched: bool) -> &'static str {
+    if crouched {
+        return match (gait, leg_wounds > 0) {
+            (Gait::Run, true) => "rmc_wrn",
+            (Gait::Run, false) => "rmc_rn",
+            _ => "rmc_fd",
+        };
+    }
     match (gait, leg_wounds > 0) {
         (Gait::Run, true) => "rmu_wrn",
         (Gait::Walk, true) => "rmu_wwk2",
@@ -46,6 +53,9 @@ pub fn stand_up(stance: Stance) -> Option<&'static str> {
 pub fn voice_letter(female: bool) -> char {
     if female { 'f' } else { 'm' }
 }
+
+/// The speed of a hostage's crouched walk: the travel of `rmc_fd`
+pub const CROUCH_WALK: f32 = 68.0;
 
 /// How long after a line a hostage's next may start: the line's length and this many seconds
 pub const LINE_GAP: f32 = 2.0;
@@ -186,8 +196,10 @@ mod tests {
 
     #[test]
     fn a_hostage_walks_the_terrorist_column_or_the_wounded_set() {
-        assert_eq!([Gait::Run, Gait::Walk, Gait::Creep].map(|g| legs(g, 0)), ["rmu_wk3", "rmu_wk2", "rmu_wk1"]);
-        assert_eq!([Gait::Run, Gait::Walk, Gait::Creep].map(|g| legs(g, 1)), ["rmu_wrn", "rmu_wwk2", "rmu_wwk1"]);
+        assert_eq!([Gait::Run, Gait::Walk, Gait::Creep].map(|g| legs(g, 0, false)), ["rmu_wk3", "rmu_wk2", "rmu_wk1"]);
+        assert_eq!([Gait::Run, Gait::Walk, Gait::Creep].map(|g| legs(g, 1, false)), ["rmu_wrn", "rmu_wwk2", "rmu_wwk1"]);
+        assert_eq!([Gait::Run, Gait::Walk].map(|g| legs(g, 0, true)), ["rmc_rn", "rmc_fd"]);
+        assert_eq!([Gait::Run, Gait::Walk].map(|g| legs(g, 1, true)), ["rmc_wrn", "rmc_fd"]);
     }
 
     #[test]

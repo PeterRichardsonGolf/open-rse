@@ -342,12 +342,10 @@ fn options_open_page_by_page_and_set_the_wired_settings() {
     s.focus = Some(music);
     s.confirm();
     assert!(s.take_effects().contains(&Effect::Cvar("music 0".into())));
-    s.tab(1);
-    assert_eq!(s.options.as_ref().unwrap().page, "view");
-    s.tab(1);
-    assert_eq!(s.options.as_ref().unwrap().page, "gameplay");
-    s.tab(1);
-    assert_eq!(s.options.as_ref().unwrap().page, "effects");
+    for (page, _, _) in pages::PAGES {
+        s.tab(1);
+        assert_eq!(s.options.as_ref().unwrap().page, page);
+    }
     s.tab(1);
     assert_eq!(s.options.as_ref().unwrap().page, "game");
     s.back();
@@ -358,16 +356,15 @@ fn options_open_page_by_page_and_set_the_wired_settings() {
 fn our_tabs_follow_the_originals_with_its_rows() {
     let mut s = shell();
     s.set_cvars(HashMap::from([("fov".to_string(), Cvar::Float { value: 90.0, min: 30.0, max: 150.0, default: 90.0 }), ("lean_move".to_string(), Cvar::Bool(true))]));
-    let tabs: Vec<&Widget> = s.options_widgets.iter().filter(|w| w.id >= EXTRA_ID && w.page.as_deref() == Some("all")).collect();
+    let tabs: Vec<&Widget> = s.options_widgets.iter().filter(|w| w.rule.as_deref().is_some_and(|r| r.starts_with("slot") && !r.starts_with("slots"))).collect();
     // Three of ours do not fit the column's step of 32 above MAIN MENU at 429: they close up
     // evenly below REMAP KEYS (320, 24 high) and stop 3 clear of it
     assert_eq!(tabs.iter().map(|t| t.y).collect::<Vec<_>>(), [347, 374, 401]);
     assert!(tabs.iter().all(|t| t.y + t.h + TAB_CLEARANCE <= 429) && tabs.windows(2).all(|p| p[0].y + p[0].h <= p[1].y));
     s.open_options();
-    s.tab(-2);
-    assert_eq!(s.options.as_ref().unwrap().page, "gameplay");
+    s.show_page("aim");
     let lean = s.options_widgets.iter().position(|w| w.text_key.as_deref() == Some("@WALK WHILE LEANING")).unwrap();
-    assert_eq!((s.options_widgets[lean].x, s.options_widgets[lean].y), (181, 66 + 20));
+    assert_eq!((s.options_widgets[lean].x, s.options_widgets[lean].y), (181, 66 + 20 * 9));
     s.focus = Some(lean);
     s.confirm();
     assert!(s.take_effects().contains(&Effect::Cvar("lean_move 0".into())));
@@ -639,10 +636,10 @@ fn the_options_we_do_not_have_show_what_the_original_stores_dimmed() {
     let slider = s.sliders()[0].clone();
     assert_eq!(s.level(&slider), 10);
     assert!(s.disabled(&s.options_widgets[slider.left].clone()) && s.disabled(&s.options_widgets[slider.right].clone()));
-    // The tabs still work, REMAP KEYS does not
+    // The tabs and REMAP KEYS work
     let remap = s.options_widgets.iter().find(|w| w.id == 91).unwrap().clone();
     let game = s.options_widgets.iter().find(|w| w.id == 83).unwrap().clone();
-    assert!(s.disabled(&remap) && !s.disabled(&game));
+    assert!(!s.disabled(&remap) && !s.disabled(&game));
     let d = s.draw();
     assert!(d.iter().any(|x| matches!(x, Draw::Bitmap { frame: 1, alpha, .. } if *alpha < 1.0)), "a dimmed, checked box");
 }
@@ -654,7 +651,7 @@ fn the_aim_zoom_slider_fills_toward_the_right_as_the_zoom_grows() {
     cvars.insert("aim_fov_scale".to_string(), Cvar::Float { value: 1.0, min: 0.25, max: 1.0, default: 0.8 });
     s.set_cvars(cvars);
     s.open_options();
-    s.show_page("view");
+    s.show_page("aim");
     let slider = s.sliders().into_iter().find(|sl| s.options_widgets[sl.left].cvar.as_deref() == Some("aim_fov_scale")).expect("the aim zoom slider");
     let scale = |s: &Shell| match s.cvars.get("aim_fov_scale") { Some(Cvar::Float { value, .. }) => *value, _ => panic!() };
     let set = |s: &mut Shell, v: f32| { if let Some(Cvar::Float { value, .. }) = s.cvars.get_mut("aim_fov_scale") { *value = v; } };
@@ -859,15 +856,14 @@ fn the_pointer_shows_the_arrow_once_it_moves() {
 }
 
 #[test]
-fn in_a_game_the_backdrop_goes_apart_and_blacks_out_the_view() {
+fn in_a_game_the_backdrop_goes_apart_and_is_the_haze_alone() {
     let mut s = shell();
     s.backdrop_apart = true;
     s.view = [-640.0, -300.0, 1920.0, 1080.0];
     s.open_quick_menu();
     assert!(!s.draw().iter().any(|d| matches!(d, Draw::Bitmap { name, .. } if name == "haze")));
     let b = s.draw_backdrop();
-    assert_eq!(b.first(), Some(&Draw::Shade { rect: [-640.0, -300.0, 1920.0, 1080.0], alpha: UNDER_MENU_SHADE }));
-    assert!(b.iter().any(|d| matches!(d, Draw::Bitmap { name, .. } if name == "haze")));
+    assert!(!b.is_empty() && b.iter().all(|d| matches!(d, Draw::Bitmap { name, .. } if name == "haze")), "nothing darkens the view but its dots");
 }
 
 #[test]
@@ -975,15 +971,15 @@ fn the_never_show_box_asks_that_the_prompt_not_show_again() {
     assert_eq!(effects_of(&mut s), vec![Effect::StartMission { prompt_again: false }]);
 }
 
-/// The way to turn it back on: GAMEPLAY+ has a check box for it, as the original's settings tool has
+/// The way to turn it back on: MISSION has a check box for it, as the original's settings tool has
 /// its Prompt for Game Start
 #[test]
-fn gameplay_plus_turns_the_start_prompt_back_on() {
+fn the_mission_page_turns_the_start_prompt_back_on() {
     let mut s = shell();
     let mut cvars = our_cvars();
     cvars.insert("start_prompt".to_string(), Cvar::Bool(false));
     s.set_cvars(cvars);
-    let row = s.options_widgets.iter().find(|w| w.page.as_deref() == Some("gameplay") && w.cvar.as_deref() == Some("start_prompt")).cloned().expect("a row for it");
+    let row = s.options_widgets.iter().find(|w| w.page.as_deref() == Some("mission") && w.cvar.as_deref() == Some("start_prompt")).cloned().expect("a row for it");
     assert_eq!(row.text_key.as_deref(), Some("@PROMPT FOR GAME START"));
     assert!(row.kind.is_button() && row.button_type == 1 && !s.toggled(&row));
 }
@@ -1041,7 +1037,7 @@ fn debrief(outcome: debrief::Outcome, in_game: bool) -> debrief::Debrief {
     debrief::Debrief {
         outcome,
         picture: Some("cl01_dbwin".into()),
-        objectives: vec![("Rescue all hostages".into(), Some(true)), ("Neutralize all terrorists".into(), None)],
+        objectives: vec![debrief::Objective::new("Rescue all hostages", Some(true)), debrief::Objective::new("Neutralize all terrorists", None)],
         mission: "Steel Wind".into(),
         location: "cl01".into(),
         date: String::new(),
@@ -1075,7 +1071,8 @@ fn a_won_mission_shows_its_picture_then_the_results() {
     assert!(s.results_shown());
     let all = texts_of(&s);
     for want in ["EGSW_SUCCESS", "EGSW_TITLE", "EGSW_LABEL_1", "Steel Wind", "0:01:56", "Chavez", "EGSW_TEAM_STATS", "OPS_HEALTH_READY", "Rescue all hostages : EGSW_OBJ_SUCCESS", "Neutralize all terrorists : EGSW_OBJ_UNKNOWN"] {
-        assert!(all.contains(want), "{want} in {all}");
+        // An objective's line wraps in its narrow place
+        assert!(all.contains(want) || all.replace(" | ", " ").contains(want), "{want} in {all}");
     }
     // The team's totals: 4 kills, the mean of the men's own hit percentages (41.9 and 10) truncated, 41 rounds, 2 taken
     assert!(all.contains("EGSW_TEAM_STATS | 4 | 25 | 41 | 2"), "{all}");
@@ -1136,12 +1133,9 @@ fn the_results_buttons_retry_continue_and_select() {
     assert_eq!(s.active(), "prompt");
     s.enter();
     assert_eq!(effects_of(&mut s), vec![Effect::MainMenu]);
-    // CONTINUE goes on; Escape too
+    // CONTINUE goes on
     s.open_debrief(debrief(debrief::Outcome::Failure, false));
     s.results_action(1);
-    assert_eq!(effects_of(&mut s), vec![Effect::Continue]);
-    s.open_debrief(debrief(debrief::Outcome::Failure, false));
-    s.back();
     assert_eq!(effects_of(&mut s), vec![Effect::Continue]);
     // VIEW REPLAY after a won mission: the window that says it cannot, with one OK
     s.open_debrief(debrief(debrief::Outcome::Success, false));
@@ -1317,8 +1311,8 @@ fn an_operative_without_an_actor_file_is_never_fatigued() {
 /// the music, the HUD, the fall speed, the handling and the hunt's safe distance
 fn our_cvars() -> HashMap<String, Cvar> {
     let mut cvars = HashMap::new();
-    for (_, _, rows) in EXTRA_TABS {
-        for (cvar, _) in rows.iter().filter(|(c, _)| !c.is_empty()) {
+    for (_, _, rows) in pages::PAGES {
+        for (cvar, _) in rows {
             cvars.insert(cvar.to_string(), Cvar::Bool(false));
         }
     }
@@ -1334,18 +1328,16 @@ fn our_cvars() -> HashMap<String, Cvar> {
 }
 
 #[test]
-fn the_fire_teams_setting_is_on_the_gameplay_page_in_plain_words() {
-    let rows = EXTRA_TABS.iter().flat_map(|(_, _, rows)| rows.iter()).collect::<Vec<_>>();
+fn the_fire_teams_setting_is_on_the_terrorists_page_in_plain_words() {
+    let rows = pages::PAGES[4].2;
     let at = rows.iter().position(|(c, _)| *c == "hunt_teams").expect("a hunt_teams row");
     assert_eq!(rows[at].1, "TERRORISTS START IN FIRE TEAMS");
     assert_eq!(rows[at - 1].0, "hunt_uncapped");
     assert!(crate::shell::tooltip::OURS.iter().any(|(c, _)| *c == "hunt_teams"));
 }
 
-/// Two halves: the rows and what is built for them end inside the panel's frames, and each
-/// dropdown opens three rows. A 20-row GAMEPLAY+ (its list before the split) passes the first
-/// half (twenty frames hold twenty rows exactly) and fails the second: LANGUAGE in row 18 opens
-/// only one row above the open lists' limit.
+/// Two halves: what is built for each page ends inside the panel's frames, and each dropdown opens
+/// three rows
 #[test]
 fn every_row_of_our_tabs_ends_inside_the_panel_and_a_dropdown_opens_three_rows() {
     let mut s = shell();
@@ -1353,48 +1345,16 @@ fn every_row_of_our_tabs_ends_inside_the_panel_and_a_dropdown_opens_three_rows()
     let frames: Vec<&Widget> = s.options_widgets.iter().filter(|w| w.kind == Kind::Frame).collect();
     let top = frames.iter().map(|f| f.y).min().unwrap();
     let bottom = frames.iter().map(|f| f.y + f.h).max().unwrap();
-    for (page, _, rows) in EXTRA_TABS {
-        // The rows by the step and the frames: the last row's own frame ends inside the panel
-        let last = rows.iter().rposition(|(c, _)| !c.is_empty()).unwrap() as i32;
-        assert!(top + ROW_PITCH * (last + 1) <= bottom, "{page}: row {last} ends at {}, past the panel's {bottom}", top + ROW_PITCH * (last + 1));
-        // And what is built for them
+    for (page, _, _) in pages::PAGES {
         for w in s.options_widgets.iter().filter(|w| w.page.as_deref() == Some(page)) {
             let r = rect_of(w, &s.assets, &s.tables);
-            assert!(r[1] + r[3] <= bottom as f32, "{page}: {:?} ends at {}, past the panel's {bottom}", w.text_key, r[1] + r[3]);
+            assert!(w.y >= top && r[1] + r[3] <= bottom as f32, "{page}: {:?} ends at {}, past the panel's {bottom}", w.text_key, r[1] + r[3]);
         }
         for d in (0..s.options_widgets.len()).filter(|&d| s.options_widgets[d].page.as_deref() == Some(page) && s.options_widgets[d].kind == Kind::Dropdown) {
             let shown = s.dropdown_rows(d);
             assert!(shown >= 3.min(s.options_widgets[d].item_keys.len()), "{page}: {:?} opens {shown} rows", s.options_widgets[d].cvar);
         }
     }
-}
-
-#[test]
-fn the_pad_reaches_the_effects_tab_by_bumper_and_d_pad() {
-    let mut s = shell();
-    s.set_cvars(our_cvars());
-    s.open_options();
-    s.tab(-1);
-    assert_eq!(s.options.as_ref().unwrap().page, "effects");
-    assert_eq!(s.focus_name().as_deref(), Some("EFFECTS+"));
-    s.tab(-1);
-    assert_eq!(s.focus_name().as_deref(), Some("GAMEPLAY+"));
-    s.nav(Dir::Down);
-    assert_eq!(s.focus_name().as_deref(), Some("EFFECTS+"));
-    s.nav(Dir::Up);
-    assert_eq!(s.focus_name().as_deref(), Some("GAMEPLAY+"));
-    // The original's buttons either side of ours are their neighbours: EXIT below, and above
-    // the first that takes the focus (REMAP KEYS opens a window this engine does not have, so it
-    // is disabled and skipped, and the d-pad goes on to JOYSTICK)
-    s.nav(Dir::Down);
-    s.nav(Dir::Down);
-    assert_eq!(s.focus_name().as_deref(), Some("OMW_EXIT"));
-    s.tab(-1);
-    assert_eq!(s.focus_name().as_deref(), Some("VIEW"));
-    let remap = s.options_widgets.iter().find(|w| w.text_key.as_deref() == Some("OMW_REMAP_CONTROLS")).unwrap().clone();
-    assert!(s.disabled(&remap));
-    s.nav(Dir::Up);
-    assert_eq!(s.focus_name().as_deref(), Some("OMW_JOYSTICK"));
 }
 
 #[test]
@@ -1410,14 +1370,13 @@ fn our_tabs_never_overlap_each_other_or_the_originals_buttons() {
         rs.sort_by(|a, b| a[1].total_cmp(&b[1]));
         rs
     };
-    assert_eq!(column.len(), 10 + EXTRA_TABS.len(), "the original's nine tabs and its exit, and ours");
+    assert_eq!(column.len(), 10 + 3, "the original's nine tabs and its exit, and ours");
     for p in column.windows(2) {
         assert!(p[0][1] + p[0][3] <= p[1][1], "a tab at {} runs into the button at {}", p[0][1], p[1][1]);
     }
-    // The shipped count fits; a fourth of ours would need a second column or scrolling, and fails
-    // here until the column has one
+    // Three buttons fit; the seven pages scroll through them
     let (after, pitch, h, limit) = (320, 32, 24, 429 - TAB_CLEARANCE);
-    assert!(our_tab_step(after, pitch, h, limit, EXTRA_TABS.len() as i32).is_ok());
+    assert!(our_tab_step(after, pitch, h, limit, 3).is_ok());
     assert_eq!(our_tab_step(after, pitch, h, limit, 4), Err(20));
     assert_eq!(our_tab_step(after, pitch, h, limit, 2), Ok(32), "two keep the column's own step");
 }
@@ -1430,7 +1389,7 @@ fn the_fall_speed_row_shows_its_speeds_and_a_pick_sets_one_by_its_name() {
     let shown: Vec<String> = ["1x", "1.5x", "2x", "3x"].iter().map(|n| n.to_string()).collect();
     cvars.insert("death_fall_speed".to_string(), Cvar::Name { value: 0, choices: shown, names });
     s.set_cvars(cvars);
-    let on_gameplay = |w: &&Widget| w.page.as_deref() == Some("gameplay");
+    let on_gameplay = |w: &&Widget| w.page.as_deref() == Some("terrorists");
     assert!(s.options_widgets.iter().filter(on_gameplay).any(|w| w.text_key.as_deref() == Some("@FASTER TERRORIST FALLS")));
     let d = s.options_widgets.iter().position(|w| w.kind == Kind::Dropdown && w.cvar.as_deref() == Some("death_fall_speed")).expect("a dropdown for the fall speed");
     assert_eq!(s.options_widgets[d].item_keys, ["@1X", "@1.5X", "@2X", "@3X"]);
@@ -1450,7 +1409,7 @@ fn the_handling_row_shows_original_and_modern_and_a_pick_sets_one_by_its_name() 
     let names: Vec<String> = ["original", "modern"].iter().map(|n| n.to_string()).collect();
     cvars.insert("handling".to_string(), Cvar::Name { value: 0, choices: names.clone(), names });
     s.set_cvars(cvars);
-    let on_gameplay = |w: &&Widget| w.page.as_deref() == Some("gameplay");
+    let on_gameplay = |w: &&Widget| w.page.as_deref() == Some("aim");
     assert!(s.options_widgets.iter().filter(on_gameplay).any(|w| w.text_key.as_deref() == Some("@GUN HANDLING")));
     let d = s.options_widgets.iter().position(|w| w.kind == Kind::Dropdown && w.cvar.as_deref() == Some("handling")).expect("a dropdown for the handling");
     assert_eq!(s.options_widgets[d].item_keys, ["@ORIGINAL", "@MODERN"]);
@@ -1468,7 +1427,7 @@ fn the_options_tab_lists_team_ai() {
     let names: Vec<String> = ["original", "elite"].iter().map(|n| n.to_string()).collect();
     cvars.insert("rainbow_ai".to_string(), Cvar::Name { value: 0, choices: names.clone(), names });
     s.set_cvars(cvars);
-    let on_gameplay = |w: &&Widget| w.page.as_deref() == Some("gameplay");
+    let on_gameplay = |w: &&Widget| w.page.as_deref() == Some("team");
     assert!(s.options_widgets.iter().filter(on_gameplay).any(|w| w.text_key.as_deref() == Some("@TEAM AI")));
     let d = s.options_widgets.iter().position(|w| w.kind == Kind::Dropdown && w.cvar.as_deref() == Some("rainbow_ai")).expect("a dropdown for the team AI");
     assert_eq!(s.options_widgets[d].item_keys, ["@ORIGINAL", "@ELITE"]);
@@ -1584,8 +1543,8 @@ fn the_pad_shows_the_focused_controls_tip_below_it_after_the_same_delay() {
 
 #[test]
 fn every_row_of_our_tabs_has_its_tip_on_each_part() {
-    for (page, _, rows) in EXTRA_TABS {
-        for (cvar, line) in rows.iter().filter(|(c, _)| !c.is_empty()) {
+    for (page, _, rows) in pages::PAGES {
+        for (cvar, line) in rows {
             assert!(tooltip::ours(cvar).is_some(), "{page}: {line} ({cvar}) has no tip in tooltip::OURS");
         }
     }
@@ -1596,7 +1555,7 @@ fn every_row_of_our_tabs_has_its_tip_on_each_part() {
     let mut cvars = our_cvars();
     cvars.insert("fov".to_string(), Cvar::Float { value: 90.0, min: 50.0, max: 130.0, default: 90.0 });
     s.set_cvars(cvars);
-    let ours: Vec<&Widget> = s.options_widgets.iter().filter(|w| w.id >= EXTRA_ID && w.page.as_deref() != Some("all")).collect();
+    let ours: Vec<&Widget> = s.options_widgets.iter().filter(|w| w.id >= EXTRA_ID && w.page.as_deref() != Some("all") && w.rule.as_deref() != Some("back") && w.text_key.as_deref() != Some("@SET THIS PAGE BACK")).collect();
     assert!(!ours.is_empty());
     for w in &ours {
         let cvar = w.cvar.clone().or_else(|| ours.iter().find(|c| c.cvar.is_some() && c.y.abs_diff(w.y) <= 1 && c.page == w.page).and_then(|c| c.cvar.clone())).expect("a part of a row");
@@ -1611,18 +1570,17 @@ fn our_rows_tip_shows_for_the_pad_and_never_over_its_row_or_its_open_list() {
     let mut s = shell();
     s.set_cvars(our_cvars());
     s.open_options();
-    s.tab(-2);
-    assert_eq!(s.options.as_ref().unwrap().page, "gameplay");
-    // LANGUAGE's dropdown, reached with the d-pad from the row below it
-    let d = s.options_widgets.iter().position(|w| w.kind == Kind::Dropdown && w.cvar.as_deref() == Some("language")).unwrap();
+    s.show_page("aim");
+    // RETICLES's dropdown, reached with the d-pad and back from the row below it
+    let d = s.options_widgets.iter().position(|w| w.kind == Kind::Dropdown && w.cvar.as_deref() == Some("reticle_set")).unwrap();
     s.focus = Some(d);
     s.nav(Dir::Down);
-    assert_eq!(s.focus_name().as_deref(), Some("reticle_set"));
+    assert_eq!(s.focus_name().as_deref(), Some("handling"));
     s.nav(Dir::Up);
-    assert_eq!(s.focus_name().as_deref(), Some("language"));
+    assert_eq!(s.focus_name().as_deref(), Some("reticle_set"));
     tick_for(&mut s, 0.6);
     let (text, at) = s.tooltip().expect("its tip");
-    assert_eq!(text, tooltip::ours("language").unwrap());
+    assert_eq!(text, tooltip::ours("reticle_set").unwrap());
     let r = rect_of(&s.options_widgets[d], &s.assets, &s.tables);
     let size = s.tip_size(&text);
     assert!(at[1] >= r[1] + r[3] || at[1] + size[1] <= r[1], "{at:?} covers the row at {r:?}");
@@ -1652,7 +1610,8 @@ fn a_pad_tip_on_our_tabs_hides_no_row() {
     s.set_cvars(cvars);
     s.open_options();
     let longest = tooltip::OURS.iter().map(|(_, t)| *t).max_by_key(|t| t.len()).unwrap();
-    for (page, _, _) in EXTRA_TABS {
+    // The HUD page writes its tips in its notes
+    for (page, _, _) in pages::PAGES.into_iter().skip(1) {
         s.show_page(page);
         let taken = s.taken();
         for (i, r) in s.focusable().into_iter().filter(|(i, _)| s.options_widgets[*i].page.as_deref() == Some(page)) {
@@ -6433,6 +6392,89 @@ fn ten_wounds_kill_and_a_name_is_matched_exactly_and_the_first_entry_takes_it() 
     assert_eq!((next.roster[0].health, next.roster[0].wound), (3, 10), "the other case matched nothing");
 }
 
+/// A roster as the game's files make it: the actor files name a man first name first (the plan writes him
+/// the other way round), one with an accent, and a reserve
+fn real_roster_files(root: &std::path::Path) {
+    camp_roster_files(root);
+    let actor = root.join("mods/Alpha/actor");
+    std::fs::write(actor.join("a.act"), "\"Domingo Chavez\"\t// actor name\n85\t// stamina\n").unwrap();
+    std::fs::write(actor.join("b.act"), b"\"Andr\xe9 No\xeb\"\t// actor name\n100\n0\n0\n0\n0\n85\t// stamina\n").unwrap();
+    std::fs::write(actor.join("r.rsv"), "\"Reserve\"\t// actor name\n0\t// health\n0\n0\n0\n0\n0\t// stamina\n").unwrap();
+}
+
+#[test]
+fn a_mans_wound_death_and_fatigue_reach_the_roster_by_the_name_the_results_give_him() {
+    use crate::sim::squad::caption_name;
+    let (mut s, root, _u) = camp_shell();
+    real_roster_files(root.path());
+    let mut roster = vec![camp_entry("a.act", 0, 0, true), camp_entry("b.act", 0, 0, true)];
+    roster.extend((0..roster_page::RESERVE_COPIES).map(|_| camp_entry("r.rsv", 0, 0, true)));
+    roster.iter_mut().for_each(|e| e.fatigued = false);
+    let c = camp_with_roster(&s, 1, &roster);
+    // The names as the results have them: what `name_of` makes of the plan's
+    let (chavez, noel, reserve) = (caption_name("Chavez, Domingo"), caption_name("No\u{eb}, Andr\u{e9}"), caption_name("ASSAULT2, RESERVE"));
+    won_team(&mut s, &[(&chavez, debrief::Health::Wounded), (&noel, debrief::Health::Dead), (&reserve, debrief::Health::Wounded)]);
+    for m in &mut s.debrief.as_mut().unwrap().team {
+        (m.wounds, m.fatigued) = (1, true);
+    }
+    s.campaign_continue("campaign:at:Alpha:camp0000:a01.mis").unwrap();
+    let next = crate::campaign_save::read_sav(&camp_roots(&s), &c, "a02.mis").unwrap();
+    let got = |k: usize| { let e = &next.roster[k]; (e.health, e.wound, e.fatigued, e.went_last) };
+    assert_eq!((got(0), got(1), got(3)), ((1, 1, true, true), (3, 1, true, true), (1, 1, true, true)));
+    assert_eq!(got(2), (0, 0, false, false), "the first copy stayed behind");
+}
+
+#[test]
+fn a_reserve_is_rolled_for_fatigue_by_his_own_file_and_keeps_the_flag_he_came_with() {
+    let (mut s, root, _u) = camp_shell();
+    real_roster_files(root.path());
+    s.assets = assets::Assets::new(DataPath::made_for(root.path(), crate::gamedata::Play::Campaign("Alpha")));
+    let man = |name: &str| debrief::Operative { name: name.into(), ..Default::default() };
+    let mut d = debrief(debrief::Outcome::Aborted, false);
+    // Half a stamina of 0 is below every roll
+    d.team = vec![man("RESERVE ASSAULT1"), man("Andre Noe"), man("Nobody Here")];
+    s.open_debrief(d.clone());
+    let team = |s: &Shell| s.debrief.as_ref().unwrap().team.clone();
+    assert_eq!((team(&s)[0].stamina, team(&s)[0].fatigued), (Some(0), true));
+    assert_eq!(team(&s)[1].stamina, Some(85), "an accent does not hide his file");
+    // As the roster's names come from the campaign's save
+    d.in_game = true;
+    s.results_tired = vec!["ASSAULT1, RESERVE".into(), "No\u{eb}, Andr\u{e9}".into()];
+    s.open_debrief(d);
+    assert_eq!(team(&s).iter().map(|m| m.fatigued).collect::<Vec<_>>(), [true, true, false]);
+}
+
+#[test]
+fn view_results_of_a_lost_record_goes_back_to_the_campaign_page_by_escape() {
+    let (mut s, root, _u) = camp_shell();
+    camp_roster_files(root.path());
+    let c = camp_with_roster(&s, 1, &[camp_entry("a.act", 0, 0, true)]);
+    let lost = crate::campaign_save::Results { won: false, aborted: false, elapsed: 5.0, word_8: 0, members: Vec::new(), objectives: Vec::new() };
+    let mut file = crate::campaign_save::read_sav(&camp_roots(&s), &c, "a01.mis").unwrap();
+    file.results = Some(lost.to_bytes());
+    crate::campaign_save::write_sav(&camp_roots(&s), &c, "a01.mis", &file).unwrap();
+    s.goto("campaign");
+    let row = s.camp.as_ref().unwrap().rows.iter().position(|(_, at)| *at == 0).unwrap();
+    s.camp_pick_row(18, row);
+    camp_button(&mut s, 5);
+    assert_eq!(s.active(), "results");
+    s.back();
+    assert_eq!(s.active(), "campaign", "CONTINUE is dark: Escape and B close the window");
+}
+
+#[test]
+fn a_man_dead_in_a_saved_campaign_stays_dead_through_the_next_mission() {
+    let (mut s, root, _u) = camp_shell();
+    camp_roster_files(root.path());
+    let mut dead = camp_entry("a.act", 0, 0, true);
+    dead.health = 3;
+    let c = camp_with_roster(&s, 1, &[dead, camp_entry("b.act", 0, 0, true)]);
+    won_team(&mut s, &[("Bee, Bo", debrief::Health::Incapacitated)]);
+    s.campaign_continue("campaign:at:Alpha:camp0000:a01.mis").unwrap();
+    let next = crate::campaign_save::read_sav(&camp_roots(&s), &c, "a02.mis").unwrap();
+    assert_eq!((next.roster[0].health, next.roster[0].went_last, next.roster[1].health), (3, false, 2));
+}
+
 #[test]
 fn each_copy_of_a_reserve_takes_the_results_under_its_own_name() {
     let (mut s, root, _u) = camp_shell();
@@ -6458,7 +6500,7 @@ fn continue_goes_nowhere_after_a_loss_or_a_practice_and_the_last_mission_goes_to
     let c = camp_with_roster(&s, 3, &[camp_entry("a.act", 0, 0, true)]);
     won_team(&mut s, &[]);
     assert_eq!(s.campaign_continue("campaign:at:Alpha:camp0000"), None, "a practice");
-    assert_eq!(s.campaign_continue("campaign:at:Alpha:camp0000:a03.mis").as_deref(), Some("credits"));
+    assert_eq!(s.campaign_continue("campaign:at:Alpha:camp0000:a03.mis").as_deref(), Some("credits:final"));
     s.debrief.as_mut().unwrap().outcome = debrief::Outcome::Failure;
     assert_eq!(s.campaign_continue("campaign:at:Alpha:camp0000:a01.mis"), None);
     let _ = c;
@@ -6495,9 +6537,15 @@ fn view_results_shows_the_saved_results_with_retry_dark_and_continue_closing_the
     s.debrief = None;
     s.goto("campaign");
     s.camp_pick_row(18, 0);
+    let saved_to = tempfile::tempdir().unwrap();
+    s.results_log = Some(saved_to.path().to_path_buf());
     camp_button(&mut s, 5);
     assert_eq!(s.screen, "results");
     assert_eq!(s.results_view, Some(true));
+    // VIEW RESULTS opens the same window, so it writes one more, at the campaign's difficulty (its record's 1)
+    let logged = std::fs::read_to_string(saved_to.path().join("BOResults0.log")).unwrap();
+    assert!(logged.contains("'DIFFICULTY' 'MEDIUM'") && logged.contains("'PLAYER NAME' 'Bee, Bo'"), "{logged}");
+    assert_eq!(std::fs::read_dir(saved_to.path()).unwrap().count(), 1);
     assert!(s.debrief.as_ref().is_some_and(|d| d.shown && d.team.len() == 1 && d.team[0].name == "Bee, Bo" && d.team[0].health == debrief::Health::Wounded));
     let dark = |s: &Shell, id: i64| s.placed.iter().find(|w| w.kind.is_button() && w.id == id).map(|w| s.disabled(w)).unwrap();
     assert!(dark(&s, 0) && dark(&s, 5) && dark(&s, 6), "RETRY, VIEW REPLAY and SAVE REPLAY");
@@ -6955,6 +7003,18 @@ fn a_pan_does_not_end_the_centring_glide() {
     // The glide still travels its whole distance (600 - 50) with the pan added to it
     let pan = pan_only(5) - 50.0;
     assert!((with_glide - (600.0 + pan)).abs() < 0.5, "glide {with_glide}, pan {pan}");
+}
+
+#[test]
+fn the_planning_map_moves_by_the_keys_the_player_chose() {
+    use crate::binds::Input;
+    let mut s = blink_shell();
+    let mut keys = remap::Keys::default();
+    keys.plan.retain(|(k, _)| *k != Input::W);
+    keys.plan.push((Input::I, 2));
+    s.set_bindings(keys);
+    assert!(s.plan_map_key(Input::I, true) && s.plan_map_key(Input::I, false));
+    assert!(!s.plan_map_key(Input::W, true), "the old key is the map's no more");
 }
 
 #[test]
@@ -8399,19 +8459,12 @@ fn the_rosters_frames_are_over_the_pictures() {
     assert_eq!(rects, [[184.0, 42.0, 147.0, 217.0], [184.0, 268.0, 147.0, 27.0], [184.0, 304.0, 147.0, 90.0]]);
 }
 
-// par+: elite_balance. A player finds it beside the team AI it goes with, with a line of help; the row it took the place of
-// moved beside the other call for a fallen man
+// par+: elite_balance, man_down. A player finds the first on the terrorists' page, and one row for a man going down
 #[test]
-fn the_terrorists_by_difficulty_have_a_row_beside_the_team_ai() {
-    let row = |tab: &str, cvar: &str| {
-        let (_, _, rows) = EXTRA_TABS.iter().find(|t| t.0 == tab).unwrap();
-        rows.iter().position(|r| r.0 == cvar)
-    };
-    assert_eq!(row("gameplay", "elite_balance"), row("gameplay", "rainbow_ai").map(|i| i + 1));
-    // par+: man_down. One row for a man going down
-    assert_eq!(row("gameplay", "man_down"), None);
-    assert!(row("effects", "man_down").is_some());
-    assert_eq!((row("effects", "sp_feed"), row("effects", "man_down_call")), (None, None));
+fn the_terrorists_by_difficulty_lead_the_terrorists_page() {
+    assert_eq!(pages::PAGES[4].2[0].0, "elite_balance");
+    let team: Vec<&str> = pages::PAGES[3].2.iter().map(|r| r.0).collect();
+    assert!(team.contains(&"man_down") && !team.contains(&"man_down_call") && !team.contains(&"sp_feed"));
 }
 
 // TRAINING's two headers are lettered differently: SKILL SETS in the titles' font, COURSES in the lists'
@@ -9762,4 +9815,1291 @@ fn the_pointer_held_at_a_texts_edge_scrolls_it() {
     s.pointer_scroll(0, -0.11);
     assert_eq!(s.brief.text_top, 1);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ------------------------------------------------------------------ movies
+
+mod movies {
+    use super::*;
+
+    /// A shell over a data folder of its own with these movie files in it, after `mods`' folders
+    fn movie_shell(name: &str, files: &[&str], modded: &[&str]) -> Shell {
+        let dir = std::env::temp_dir().join(format!("rr-movie-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (root, files) in [("data/video", files), ("mods/a/video", modded)] {
+            std::fs::create_dir_all(dir.join(root)).unwrap();
+            for f in files {
+                std::fs::write(dir.join(root).join(f), b"x").unwrap();
+            }
+        }
+        let mut s = shell();
+        s.assets.dp = DataPath::from_parts(vec![dir.join("mods/a"), dir.join("data")], vec!["a".to_string()], dir.clone());
+        s
+    }
+
+    const ALL: [&str; 4] = ["splash.mpg", "BOintro.mpg", "BOendgame.mpg", "BOfinal.mpg"];
+
+    fn playing(s: &Shell) -> Option<String> {
+        s.movie().map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_lowercase())
+    }
+
+    fn tap(s: &mut Shell, input: Input) {
+        s.movie_input(input, true);
+        s.movie_input(input, false);
+    }
+
+    #[test]
+    fn a_start_plays_the_splash_then_the_intro_then_the_main_menu_with_its_music() {
+        let mut s = movie_shell("start", &ALL, &[]);
+        s.play_start_movies();
+        assert_eq!(playing(&s).as_deref(), Some("splash.mpg"));
+        assert!(!s.take_effects().iter().any(|e| matches!(e, Effect::Music { .. })), "no menu music under a movie");
+        assert!(s.draw().is_empty());
+        s.movie_over();
+        assert_eq!(playing(&s).as_deref(), Some("bointro.mpg"));
+        s.movie_over();
+        assert_eq!(playing(&s), None);
+        assert!(s.take_effects().contains(&Effect::Music { track: 2, looped: true }));
+        assert!(!s.draw().is_empty());
+    }
+
+    #[test]
+    fn show_movies_off_keeps_the_two_of_a_start_away_and_only_those() {
+        let mut s = movie_shell("off", &ALL, &[]);
+        s.registry.insert("PlayIntroMovie".to_string(), crate::winreg::RegValue::Str("FALSE".to_string()));
+        s.play_start_movies();
+        assert_eq!(playing(&s), None);
+        s.restore("credits:final");
+        s.tick(1.1);
+        s.tick(1.1);
+        assert_eq!(playing(&s).as_deref(), Some("bofinal.mpg"));
+    }
+
+    #[test]
+    fn letting_go_skips_one_movie_and_pressing_does_nothing() {
+        let mut s = movie_shell("skip", &ALL, &[]);
+        s.play_start_movies();
+        // The release of something that went down before the movie
+        s.movie_input(Input::Enter, false);
+        s.movie_input(Input::Enter, true);
+        s.confirm();
+        assert_eq!(playing(&s).as_deref(), Some("splash.mpg"));
+        s.movie_input(Input::Enter, false);
+        assert_eq!(playing(&s).as_deref(), Some("bointro.mpg"));
+        tap(&mut s, Input::PadB);
+        assert_eq!(playing(&s), None);
+        assert!(!s.movie_input(Input::PadB, true), "no movie, nothing taken");
+    }
+
+    #[test]
+    fn a_wheel_step_skips_and_the_pointer_and_the_sticks_do_not() {
+        let mut s = movie_shell("wheel", &ALL, &[]);
+        s.play_start_movies();
+        s.pointer_moved([10.0, 10.0]);
+        tap(&mut s, Input::PadLUp);
+        assert_eq!(playing(&s).as_deref(), Some("splash.mpg"));
+        s.wheel(1.0);
+        assert_eq!(playing(&s).as_deref(), Some("bointro.mpg"));
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_movie_goes_to_the_main_menu_at_once() {
+        let mut s = movie_shell("missing", &["BOintro.mpg"], &[]);
+        s.play_start_movies();
+        assert_eq!(playing(&s), None, "the first of the two is missing");
+        assert!(s.take_effects().contains(&Effect::Music { track: 2, looped: true }));
+        let mut s = movie_shell("broken", &ALL, &[]);
+        s.play_start_movies();
+        s.movie_failed("not a movie");
+        assert_eq!(playing(&s), None);
+    }
+
+    #[test]
+    fn a_mods_movie_comes_before_the_datas() {
+        let mut s = movie_shell("mod", &ALL, &["splash.mpg"]);
+        s.play_start_movies();
+        assert!(s.movie().unwrap().0.components().any(|c| c.as_os_str() == "mods"));
+        s.movie_over();
+        assert!(!s.movie().unwrap().0.components().any(|c| c.as_os_str() == "mods"));
+    }
+
+    #[test]
+    fn the_final_movie_follows_the_campaigns_credits_and_no_others() {
+        let mut s = movie_shell("final", &ALL, &[]);
+        s.goto("credits");
+        s.tick(1.1);
+        s.tick(1.1);
+        assert_eq!((s.screen.as_str(), playing(&s)), ("main_menu", None));
+        s.restore("credits:final");
+        assert_eq!(s.screen, "credits");
+        s.take_effects();
+        s.tick(1.1);
+        s.tick(1.1);
+        assert_eq!((s.screen.as_str(), playing(&s).as_deref()), ("main_menu", Some("bofinal.mpg")));
+        assert!(!s.take_effects().iter().any(|e| matches!(e, Effect::Music { .. })));
+        s.movie_over();
+        assert!(s.take_effects().contains(&Effect::Music { track: 2, looped: true }));
+        // Credits left early play nothing, and the next credits are not the campaign's
+        s.restore("credits:final");
+        s.goto("main_menu");
+        assert_eq!(playing(&s), None);
+        s.goto("credits");
+        s.tick(1.1);
+        s.tick(1.1);
+        assert_eq!(playing(&s), None);
+    }
+
+    #[test]
+    fn credits_that_end_the_program_play_the_campaigns_final_movie_first() {
+        let mut s = movie_shell("final-quits", &ALL, &[]);
+        s.credits_end_quits = true;
+        s.restore("credits:final");
+        s.take_effects();
+        s.tick(1.1);
+        s.tick(1.1);
+        assert_eq!(playing(&s).as_deref(), Some("bofinal.mpg"));
+        s.tick(1.1);
+        assert!(!s.take_effects().contains(&Effect::Quit), "not before the movie is over");
+        s.movie_over();
+        assert!(s.take_effects().contains(&Effect::Quit));
+        // Without the movie the program ends at once
+        let mut s = movie_shell("final-missing", &["BOintro.mpg"], &[]);
+        s.credits_end_quits = true;
+        s.restore("credits:final");
+        s.take_effects();
+        s.tick(1.1);
+        s.tick(1.1);
+        assert!(s.take_effects().contains(&Effect::Quit));
+    }
+
+    #[test]
+    fn the_pointer_is_followed_under_a_movie() {
+        let mut s = movie_shell("pointer", &ALL, &[]);
+        s.play_start_movies();
+        s.pointer_moved([123.0, 45.0]);
+        s.movie_over();
+        s.movie_over();
+        assert_eq!((playing(&s), s.pointer), (None, [123.0, 45.0]));
+        assert!(s.pointer_seen);
+    }
+
+    #[test]
+    fn a_picture_or_dump_run_plays_no_movie() {
+        let mut s = movie_shell("hidden", &ALL, &[]);
+        s.movies_off = true;
+        s.play_start_movies();
+        assert_eq!(playing(&s), None);
+        s.campaign_ends = true;
+        s.open_debrief(debrief(debrief::Outcome::Success, false));
+        assert_eq!(playing(&s), None);
+    }
+
+    #[test]
+    fn the_end_movie_stands_before_the_results_of_the_won_last_mission() {
+        let mut s = movie_shell("end", &ALL, &[]);
+        s.campaign_ends = true;
+        assert!(s.open_debrief(debrief(debrief::Outcome::Success, false)));
+        assert_eq!(playing(&s).as_deref(), Some("boendgame.mpg"));
+        s.tick(20.0);
+        assert!(!s.results_shown(), "the picture's time starts after the movie");
+        // Only the left button, or the pad's A, going down
+        tap(&mut s, Input::Escape);
+        s.movie_input(Input::Mouse1, false);
+        s.wheel(1.0);
+        assert!(playing(&s).is_some());
+        s.movie_input(Input::Mouse1, true);
+        assert_eq!(playing(&s), None);
+        assert_eq!(s.screen, "results");
+        // A lost one, and STATUS DISPLAY, show none
+        for (outcome, in_game) in [(debrief::Outcome::Failure, false), (debrief::Outcome::Success, true)] {
+            let mut s = movie_shell("lost", &ALL, &[]);
+            s.campaign_ends = true;
+            s.open_debrief(debrief(outcome, in_game));
+            assert_eq!(playing(&s), None);
+        }
+    }
+
+    #[test]
+    fn a_movie_is_its_own_size_in_the_middle_until_asked_to_be_larger() {
+        let mut s = shell();
+        assert_eq!(s.movie_rect((640, 480), [1920, 1080]), [640.0, 300.0, 640.0, 480.0]);
+        assert_eq!(s.movie_rect((640, 272), [1920, 1080]), [640.0, 404.0, 640.0, 272.0]);
+        s.set_cvars(HashMap::from([("movie_fit".to_string(), Cvar::Bool(true))]));
+        assert_eq!(s.movie_rect((640, 480), [1920, 1080]), [240.0, 0.0, 1440.0, 1080.0]);
+        assert_eq!(s.movie_rect((640, 272), [1920, 1080]), [0.0, 132.0, 1920.0, 816.0]);
+    }
+
+    #[test]
+    fn the_movies_clock_is_the_sounds_and_the_real_one_without_it() {
+        use crate::shell::movie::Clock;
+        // Sound taken in pieces of 2048 samples at 44.1 kHz by a device a little slow
+        let mut c = Clock::default();
+        let piece = 2048.0 / 44_100.0;
+        for frame in 0..5400 {
+            let real = frame as f64 / 60.0;
+            let sound = (real * 0.999 / piece).floor() * piece;
+            let t = c.read(real, Some(sound));
+            assert!((t - sound) <= 0.11 && t >= sound, "{t} against {sound} at {real}");
+        }
+        let mut c = Clock::default();
+        assert_eq!((c.read(0.0, None), c.read(2.5, None)), (0.0, 2.5));
+        // The sound ends, or the device stops taking it: the movie goes on
+        let mut c = Clock::default();
+        c.read(1.0, Some(1.0));
+        assert_eq!(c.read(1.05, Some(1.0)), 1.05);
+        assert_eq!(c.read(3.0, Some(1.0)), 3.0);
+        let mut c = Clock::default();
+        c.read(1.0, Some(1.0));
+        assert_eq!(c.read(1.2, None), 1.2);
+    }
+
+    #[test]
+    fn a_movies_picture_turns_into_colours_of_studio_range() {
+        // ITU-R BT.601: black is 16, white 235, and a chroma of 128 is grey
+        let p = crate::video::Picture { y: vec![16, 235, 81], cb: vec![128, 90], cr: vec![128, 240], time: 0.0 };
+        let c = p.rgba(3, 1);
+        assert_eq!(&c[..8], [0, 0, 0, 255, 255, 255, 255, 255]);
+        assert!(c[8] >= 254 && c[9] <= 1 && c[10] <= 1, "red: {:?}", &c[8..12]);
+    }
+}
+
+#[test]
+fn a_click_on_another_types_row_speaks_as_the_pads_pick_does() {
+    let mut s = shell();
+    s.goto("custom_mission");
+    s.take_effects();
+    // The types' list starts at (25, 61); its first row is inside the first pixels under its top
+    click(&mut s, [30.0, 63.0]);
+    assert_eq!((s.cm_type, type_voices(&mut s)), (0, vec!["english/na_aslt.wav".to_string()]));
+    click(&mut s, [30.0, 63.0]);
+    assert_eq!(type_voices(&mut s), Vec::<String>::new());
+}
+
+/// Reads the game's data named by RR_DATA; passes without
+#[test]
+fn every_types_voice_is_among_the_games_sounds() {
+    let Some(data) = std::env::var_os("RR_DATA") else { return };
+    let root = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(data, root.path().join("data")).unwrap();
+    let dp = DataPath::plain(root.path());
+    for (_, file) in custom_page::TYPE_VOICES {
+        assert!(crate::langpath::find_with(&format!("sound/english/{file}.wav"), |r| dp.find(r)).is_some(), "{file}");
+    }
+}
+
+/// A finished mission's table of four men, its colours told apart
+fn table_shell() -> Shell {
+    use debrief::{Health, Operative};
+    let mut s = shell();
+    s.tables.colours.insert("RSC_SS_TEXT_BRIGHT".into(), [1, 1, 1]);
+    s.tables.colours.insert("RSC_SS_TEXT_DARK".into(), [2, 2, 2]);
+    let man = |name: &str, team: u32, health: Health, [kills, hit_percent, fired, taken]: [u32; 4]| Operative { name: name.into(), team, health, kills, hit_percent, fired, taken, ..Default::default() };
+    let mut d = debrief(debrief::Outcome::Aborted, false);
+    d.team = vec![
+        man("delta", 0, Health::Wounded, [1, 50, 10, 2]),
+        man("Alpha", 1, Health::Dead, [3, 20, 30, 0]),
+        man("charlie", 2, Health::Whole, [1, 90, 20, 1]),
+        man("Bravo", 1, Health::Incapacitated, [0, 70, 40, 3]),
+    ];
+    s.open_debrief(d);
+    s
+}
+
+const NAMES: [&str; 4] = ["delta", "Alpha", "charlie", "Bravo"];
+/// The headings' middles, left to right: team, health, name, kills, hit percentage, fired, taken
+const HEADS: [[f32; 2]; 7] = [[33.0, 50.0], [51.0, 50.0], [128.0, 50.0], [209.0, 50.0], [235.0, 50.0], [261.0, 50.0], [287.0, 50.0]];
+const HEAD_ART: [&str; 7] = ["ss_sortping", "ss_sorthealth", "ss_sortname", "ss_sortkills", "ss_sorthitpercentage", "ss_sortroundsfired", "ss_sortroundstaken"];
+
+/// A man's row's middle, by its place in the table
+fn row(n: usize) -> [f32; 2] {
+    [128.0, 68.0 + 19.0 * n as f32]
+}
+
+#[test]
+fn the_results_of_four_teams_of_six_stay_in_the_window_and_scroll_to_the_last_man() {
+    let mut s = table_shell();
+    let mut d = s.debrief.clone().unwrap();
+    let one = d.team[0].clone();
+    d.team = (0..24).map(|n| debrief::Operative { name: format!("man{n:02}"), ..one.clone() }).collect();
+    s.open_debrief(d);
+    let shown = |s: &Shell| -> Vec<(String, f32)> {
+        s.draw().into_iter().filter_map(|d| match d { Draw::Text { text, x, y, .. } if x < 200.0 && text.starts_with("man") => Some((text, y)), _ => None }).collect()
+    };
+    let first = shown(&s);
+    assert_eq!((first.len(), first[0].0.as_str()), (17, "man00"));
+    // The totals' row under the last of them ends over the window's foot
+    assert!(first[16].1 + 19.0 + 18.0 < 407.0, "{first:?}");
+    for _ in 0..30 {
+        s.wheel(-1.0);
+    }
+    let last = shown(&s);
+    assert_eq!((last[0].0.as_str(), last[16].0.as_str()), ("man07", "man23"));
+    assert_eq!(last[0].1, first[0].1, "in the same places");
+    // A click takes the man whose row is there now
+    s.pointer = row(0);
+    assert_eq!(s.table_cell_at(s.pointer), Some(debrief::Cell::Row(7, Some(2))));
+    for _ in 0..30 {
+        s.wheel(1.0);
+    }
+    // The pad's focus takes the rows with it
+    s.table.focus = Some(debrief::Cell::Row(16, None));
+    assert!(s.table_nav(Dir::Down));
+    assert_eq!(shown(&s)[0].0, "man01");
+}
+
+/// The men's names in the order their rows stand
+fn rows_shown(s: &Shell) -> Vec<String> {
+    let mut at: Vec<(f32, String)> = s.draw().into_iter().filter_map(|d| match d { Draw::Text { text, x, y, .. } if x < 200.0 && NAMES.contains(&text.as_str()) => Some((y, text)), _ => None }).collect();
+    at.sort_by(|a, b| a.0.total_cmp(&b.0));
+    at.into_iter().map(|(_, n)| n).collect()
+}
+
+fn lit_headings(s: &Shell) -> Vec<usize> {
+    s.draw().into_iter().filter_map(|d| match d { Draw::Bitmap { name, frame: 1, .. } => HEAD_ART.iter().position(|h| *h == name), _ => None }).collect()
+}
+
+/// The places of the rows drawn with the picked art
+fn picked_rows(s: &Shell) -> Vec<usize> {
+    s.draw().into_iter().filter_map(|d| match d { Draw::Bitmap { name, frame: 1, y, .. } if name.starts_with("ss_name_") => Some(((y - 59.0) / 19.0) as usize), _ => None }).collect()
+}
+
+#[test]
+fn the_results_open_in_the_given_order_with_the_name_lit_and_the_first_man_picked() {
+    let s = table_shell();
+    assert_eq!(rows_shown(&s), NAMES);
+    assert_eq!(lit_headings(&s), [2]);
+    assert_eq!(picked_rows(&s), [0]);
+    let colour = |want: &str| s.draw().into_iter().find_map(|d| match d { Draw::Text { text, colour, .. } if text == want => Some(colour), _ => None }).unwrap();
+    // The lit column's cells are bright, the others dark: delta's name and his 50 percent
+    assert_eq!((colour("delta"), colour("50")), ([1, 1, 1], [2, 2, 2]));
+}
+
+#[test]
+fn a_click_on_a_heading_sorts_by_it_in_its_own_direction_and_a_second_changes_nothing() {
+    let wanted: [[&str; 4]; 7] = [
+        ["charlie", "Alpha", "Bravo", "delta"],
+        ["charlie", "delta", "Bravo", "Alpha"],
+        ["Alpha", "Bravo", "charlie", "delta"],
+        ["Alpha", "delta", "charlie", "Bravo"],
+        ["charlie", "Bravo", "delta", "Alpha"],
+        ["Bravo", "Alpha", "charlie", "delta"],
+        ["Bravo", "delta", "charlie", "Alpha"],
+    ];
+    for (column, want) in wanted.iter().enumerate() {
+        let mut s = table_shell();
+        click(&mut s, HEADS[column]);
+        assert_eq!((rows_shown(&s), lit_headings(&s)), (want.map(str::to_string).to_vec(), vec![column]), "column {column}");
+        click(&mut s, HEADS[column]);
+        assert_eq!(rows_shown(&s), want, "column {column}, again");
+    }
+}
+
+#[test]
+fn equal_values_keep_their_order() {
+    let mut s = table_shell();
+    click(&mut s, HEADS[2]);
+    // Each sort starts from the order the rows opened in: by kills delta and charlie have one each
+    // and stand as they did at first, not as the names left them
+    click(&mut s, HEADS[3]);
+    assert_eq!(rows_shown(&s), ["Alpha", "delta", "charlie", "Bravo"]);
+}
+
+#[test]
+fn a_picked_man_stays_picked_through_a_sort_and_a_click_on_him_takes_the_card_away() {
+    let mut s = table_shell();
+    let card = |s: &Shell| s.draw().iter().any(|d| matches!(d, Draw::Bitmap { name, .. } if name.starts_with("ss_selected_")));
+    click(&mut s, row(1));
+    assert_eq!(picked_rows(&s), [1]);
+    click(&mut s, HEADS[3]);
+    assert_eq!((rows_shown(&s)[0].as_str(), picked_rows(&s)), ("Alpha", vec![0]));
+    assert!(card(&s));
+    click(&mut s, row(0));
+    assert!(picked_rows(&s).is_empty() && !card(&s));
+    click(&mut s, row(2));
+    assert!(card(&s) && picked_rows(&s) == [2]);
+    // Opened again, the first row is picked once more
+    let d = s.debrief.clone().unwrap();
+    s.open_debrief(d);
+    assert_eq!(picked_rows(&s), [0]);
+}
+
+#[test]
+fn the_headings_and_every_cell_of_a_column_have_its_help_line() {
+    let mut s = table_shell();
+    let help = |s: &Shell| texts_of(s).split(" | ").filter(|t| t.starts_with("SPSSW_")).map(str::to_string).collect::<Vec<_>>();
+    assert!(help(&s).is_empty());
+    let keys = ["SPSSW_PING", "SPSSW_HEALTH", "SPSSW_NAME", "SPSSW_KILLS", "SPSSW_HIT_PERCENTAGE", "SPSSW_ROUNDS_FIRED", "SPSSW_ROUNDS_TAKEN"];
+    for (column, key) in keys.iter().enumerate() {
+        // The heading, the second man's cell and the totals' (the row under the four men)
+        for y in [50.0, row(1)[1], row(4)[1]] {
+            s.pointer_moved([HEADS[column][0], y]);
+            assert_eq!(help(&s), [*key], "column {column} at {y}");
+        }
+    }
+    s.pointer_moved([600.0, 300.0]);
+    assert!(help(&s).is_empty());
+}
+
+#[test]
+fn a_pad_reaches_every_heading_and_every_man_and_confirms_them() {
+    let mut s = table_shell();
+    // From the buttons up into the table, then to its top
+    for _ in 0..12 {
+        s.nav(Dir::Up);
+    }
+    // At the top: a heading. To the leftmost, then across them all, sorting by each
+    for _ in 0..7 {
+        s.nav(Dir::Left);
+    }
+    for column in 0..7 {
+        s.confirm();
+        assert_eq!(lit_headings(&s), [column]);
+        s.nav(Dir::Right);
+    }
+    // Down to each man in turn: confirm picks him
+    for n in 0..4 {
+        s.nav(Dir::Down);
+        s.confirm();
+        // A confirm on the man already picked takes the pick away; the next puts it back
+        if picked_rows(&s).is_empty() {
+            s.confirm();
+        }
+        assert_eq!(picked_rows(&s), [n], "row {n}");
+    }
+    // Left and right do nothing on a man; down from the last one leaves the table for the buttons
+    s.nav(Dir::Left);
+    s.confirm();
+    assert!(picked_rows(&s).is_empty(), "still on the last man: {:?}", picked_rows(&s));
+    s.nav(Dir::Down);
+    let on = s.focus.map(|f| s.placed[f].kind);
+    assert_eq!(on, Some(Kind::Button));
+}
+
+#[test]
+fn escape_over_a_debriefing_opens_the_selection_menu_and_the_pads_first_press_is_continue() {
+    for outcome in [debrief::Outcome::Success, debrief::Outcome::Failure] {
+        let mut s = shell();
+        s.open_debrief(debrief(outcome, false));
+        s.tick(16.0);
+        s.take_effects();
+        s.back();
+        assert_eq!(s.active(), "select", "{outcome:?}: Escape and the pad's back open SELECTION");
+        s.back();
+        assert_eq!(s.active(), "results", "there it is CANCEL");
+        s.take_effects();
+        s.open_debrief(debrief(outcome, false));
+        s.tick(16.0);
+        s.take_effects();
+        s.confirm();
+        assert_eq!(effects_of(&mut s), vec![Effect::Continue], "{outcome:?}");
+    }
+}
+
+/// The objectives' lines as drawn in their place, top first
+fn objective_lines(s: &Shell) -> Vec<(f32, String)> {
+    s.draw().into_iter().filter_map(|d| match d { Draw::Text { text, x, y, .. } if x == 41.0 && y >= 246.0 => Some((y, text)), _ => None }).collect()
+}
+
+#[test]
+fn a_long_objective_wraps_in_its_place_and_the_bar_counts_its_rows() {
+    let mut s = shell();
+    let long = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll";
+    let mut d = debrief(debrief::Outcome::Aborted, false);
+    d.objectives = vec![debrief::Objective::new(long, Some(true)), debrief::Objective::new("short", Some(true))];
+    s.open_debrief(d);
+    let lines = objective_lines(&s);
+    assert!(lines.len() > 2, "{lines:?}");
+    let pitch = s.assets.text_height("OCRB10") + 3.0;
+    for (n, (y, line)) in lines.iter().enumerate() {
+        assert_eq!(*y, 246.0 + pitch * n as f32);
+        assert!(s.assets.text_width("OCRB10", None, line) <= 257.0, "{line:?}");
+    }
+    let shown = lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(shown.starts_with(&format!("{long} : EGSW_OBJ_SUCCESS")), "{shown}");
+    // More objectives than the place holds: the bar's rows are the lines, not the objectives
+    let mut d = debrief(debrief::Outcome::Aborted, false);
+    d.objectives = vec![debrief::Objective::new(long, Some(true)); 9];
+    s.open_debrief(d);
+    let list = s.placed.iter().position(|w| w.id == 14).unwrap();
+    let widget = s.placed[list].clone();
+    let (_, total, visible, _) = s.list_extent(list, &widget).unwrap();
+    assert_eq!(visible, (68.0 / pitch).floor() as usize);
+    // Every objective is there, each on as many rows as the first of them takes
+    let each = lines.len() - 1;
+    assert_eq!(total, 9 * each);
+}
+
+#[test]
+fn only_a_failed_objective_with_a_reason_gives_it_after_its_word() {
+    let mut s = shell();
+    let with = |text: &str, met: Option<bool>, failed: bool| debrief::Objective { failed, reason: Some("why".into()), ..debrief::Objective::new(text, met) };
+    let mut d = debrief(debrief::Outcome::Failure, false);
+    d.objectives = vec![with("a", Some(false), true), with("b", Some(false), false), with("c", Some(true), false)];
+    s.open_debrief(d);
+    let shown: Vec<String> = objective_lines(&s).into_iter().map(|l| l.1).collect();
+    assert_eq!(shown, ["a : EGSW_OBJ_FAILURE / why", "b : EGSW_OBJ_FAILURE", "c : EGSW_OBJ_SUCCESS"]);
+}
+
+#[test]
+fn a_saved_win_keeps_every_objective_with_its_state_and_reason_and_view_results_shows_it() {
+    let (mut s, root, _u) = camp_shell();
+    camp_roster_files(root.path());
+    let c = camp_with_roster(&s, 1, &[camp_entry("a.act", 0, 0, true)]);
+    let mut d = debrief(debrief::Outcome::Success, false);
+    d.team.truncate(1);
+    d.objectives = vec![
+        debrief::Objective::new("Primary", Some(true)),
+        debrief::Objective { additional: true, failed: true, reason: Some("why".into()), ..debrief::Objective::new("Extra", Some(false)) },
+        debrief::Objective { additional: true, ..debrief::Objective::new("Missed", Some(false)) },
+    ];
+    s.results_campaign = Some(true);
+    s.open_debrief(d.clone());
+    s.tick(16.0);
+    s.results_action(1);
+    s.campaign_continue("campaign:at:Alpha:camp0000:a01.mis").unwrap();
+    let own = crate::campaign_save::read_sav(&camp_roots(&s), &c, "a01.mis").unwrap();
+    let kept = crate::campaign_save::Results::parse(own.results.as_ref().unwrap()).unwrap().objectives;
+    let got: Vec<(&str, u32, u32, &str)> = kept.iter().map(|o| (o.text.as_str(), o.kind, o.state, o.reason.as_str())).collect();
+    assert_eq!(got, [("Primary", 1, 1, ""), ("Extra", 2, 2, "why"), ("Missed", 2, 0, "")]);
+    // Read back: the same words on the window
+    s.goto("main_menu");
+    s.goto("campaign");
+    let row = s.camp.as_ref().unwrap().rows.iter().position(|(_, at)| *at == 0).unwrap();
+    s.camp_pick_row(18, row);
+    camp_button(&mut s, 5);
+    let seen = s.debrief.as_ref().expect("VIEW RESULTS").objectives.clone();
+    assert_eq!(seen, d.objectives);
+}
+
+#[test]
+fn the_results_window_counts_a_carried_wound_in_the_wound_test_as_the_roster_does() {
+    use debrief::{Health, Operative};
+    let mut s = shell();
+    // Stamina 85 puts a man down at five wounds
+    let man = |name: &str, health: Health, wounds: u32| Operative { name: name.into(), health, wounds, stamina: Some(85), ..Default::default() };
+    let mut d = debrief(debrief::Outcome::Success, false);
+    d.team = vec![man("Carried", Health::Wounded, 4), man("Marked", Health::Dead, 4), man("Sound", Health::Wounded, 4), man("Ten", Health::Wounded, 9)];
+    s.results_wounded = vec!["Carried".into(), "Marked".into(), "Ten".into()];
+    s.open_debrief(d.clone());
+    let health = |s: &Shell| s.debrief.as_ref().unwrap().team.iter().map(|o| o.health).collect::<Vec<_>>();
+    assert_eq!(health(&s), [Health::Incapacitated, Health::Incapacitated, Health::Wounded, Health::Dead]);
+    d.in_game = true;
+    s.open_debrief(d);
+    assert_eq!(health(&s), [Health::Wounded, Health::Dead, Health::Wounded, Health::Wounded], "STATUS DISPLAY shows how they are");
+}
+
+#[test]
+fn a_wounded_man_can_come_out_fatigued_and_one_who_came_fatigued_stays_so() {
+    use debrief::{Health, Operative};
+    let mut s = shell();
+    let man = |name: &str, health: Health, stamina: u32| Operative { name: name.into(), health, stamina: Some(stamina), ..Default::default() };
+    // Half a stamina of 0 is below every roll; of 200, below none
+    let mut d = debrief(debrief::Outcome::Aborted, false);
+    d.team = vec![man("Wounded", Health::Wounded, 0), man("Down", Health::Dead, 0), man("Fresh", Health::Whole, 200), man("Came", Health::Whole, 200), man("CameHurt", Health::Wounded, 200)];
+    s.results_tired = vec!["Came".into(), "CameHurt".into()];
+    for seed in 0..50 {
+        d.seed = seed;
+        s.open_debrief(d.clone());
+        let tired: Vec<bool> = s.debrief.as_ref().unwrap().team.iter().map(|o| o.fatigued).collect();
+        assert_eq!(tired, [true, true, false, true, true], "seed {seed}");
+    }
+    // STATUS DISPLAY: only the flag each came with
+    d.in_game = true;
+    s.open_debrief(d);
+    let tired: Vec<bool> = s.debrief.as_ref().unwrap().team.iter().map(|o| o.fatigued).collect();
+    assert_eq!(tired, [false, false, false, true, true]);
+}
+
+#[test]
+fn the_men_who_came_fatigued_are_read_from_the_missions_saved_roster() {
+    let (s, root, _u) = camp_shell();
+    camp_roster_files(root.path());
+    let mut fresh = camp_entry("b.act", 0, 0, true);
+    fresh.fatigued = false;
+    camp_with_roster(&s, 1, &[camp_entry("a.act", 1, 1, true), fresh]);
+    assert_eq!(s.came_tired("campaign:at:Alpha:camp0000:a01.mis"), ["Ace, Al"]);
+    // A practice, a custom mission and a mission without a save have none
+    for from in ["campaign:at:Alpha:camp0000", "custom_mission:0:0:0:20", "campaign:at:Alpha:camp0000:a03.mis"] {
+        assert!(s.came_tired(from).is_empty(), "{from}");
+    }
+}
+
+fn remap_texts(s: &Shell) -> Vec<(String, f32, f32)> {
+    s.draw().into_iter().filter_map(|d| match d {
+        Draw::Text { text, x, y, .. } => Some((text, x, y)),
+        _ => None,
+    }).collect()
+}
+
+/// The key and the action's name on each row of the REMAP KEYS window, top to bottom
+fn remap_rows(s: &Shell) -> Vec<(String, String)> {
+    let t = remap_texts(s);
+    t.iter().filter(|(text, ..)| text.starts_with("RC_KEY_") && !text.starts_with("RC_KEY_TEXT")).map(|(name, _, y)| {
+        let key = t.iter().find(|(_, x, ky)| ky == y && *x < 265.0).map_or(String::new(), |(k, ..)| k.clone());
+        (key, name.clone())
+    }).collect()
+}
+
+fn open_remap() -> Shell {
+    let mut s = shell();
+    s.open_options();
+    let at = s.options_widgets.iter().position(|w| w.id == 91).unwrap();
+    s.focus = Some(at);
+    s.confirm();
+    s
+}
+
+#[test]
+fn remap_keys_opens_over_the_options_with_the_movement_keys() {
+    let mut s = open_remap();
+    assert_eq!(s.active(), "remap");
+    let rows = remap_rows(&s);
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0], ("W".to_string(), "RC_KEY_1".to_string()));
+    // Turn left has no key here; Run is on the left Shift
+    assert_eq!(rows[4].0, "--------");
+    assert_eq!(rows[9], ("RC_KEY_TEXT_2".to_string(), "RC_KEY_10".to_string()));
+    let t = remap_texts(&s);
+    assert!(t.iter().any(|(k, x, y)| k == "RC_TITLE" && (*x, *y) == (27.0, 20.0)));
+    assert!(t.iter().any(|(k, x, y)| k == "RC_BUTTON_1" && (*x, *y) == (307.0, 20.0)));
+    // Back leaves it for the options window
+    s.back();
+    assert_eq!(s.active(), "options");
+}
+
+#[test]
+fn the_bumpers_step_through_the_groups_of_keys() {
+    let mut s = open_remap();
+    let mut counts = vec![remap_rows(&s).len()];
+    for _ in 0..7 {
+        s.tab(1);
+        counts.push(remap_rows(&s).len());
+    }
+    assert_eq!(counts, [12, 9, 19, 12, 3, 4, 14, 10]);
+    let rows = remap_rows(&s);
+    assert_eq!(rows[9], ("9".to_string(), "RC_KEY_83".to_string()));
+    s.tab(1);
+    assert_eq!(remap_rows(&s)[0].1, "RC_KEY_1");
+    s.tab(-1);
+    assert_eq!(remap_rows(&s)[0].1, "RC_KEY_74");
+}
+
+#[test]
+fn a_key_shows_by_its_own_name() {
+    use crate::binds::Input;
+    let s = shell();
+    let name = |k| remap::key_name(k, &s.tables);
+    assert_eq!(name(None), "--------");
+    assert_eq!(name(Some(Input::Mouse4)), "-----");
+    assert_eq!(name(Some(Input::A)), "A");
+    assert_eq!(name(Some(Input::Num7)), "7");
+    assert_eq!(name(Some(Input::Escape)), "RC_KEY_TEXT_1");
+    assert_eq!(name(Some(Input::Mouse1)), "RC_KEY_TEXT_67");
+    assert_eq!(name(Some(Input::Apostrophe)), "RC_KEY_TEXT_66");
+    assert_eq!(name(Some(Input::WheelUp)), "RC_KEY_TEXT_230");
+}
+
+/// A key or pad button pressed and let go, as the game sends it to the menus
+fn tap_key(s: &mut Shell, input: crate::binds::Input) {
+    use crate::binds::Input;
+    for down in [true, false] {
+        if s.remap_key(input, down) {
+            continue;
+        }
+        match (input, down) {
+            (Input::Enter, true) => s.enter(),
+            (Input::PadA, true) => s.confirm(),
+            (Input::PadB | Input::Backspace | Input::Escape, true) => s.back(),
+            (_, false) => s.key_up(input),
+            _ => {}
+        }
+    }
+}
+
+/// The focus put on the window's button with this id, and confirmed
+fn press_remap(s: &mut Shell, id: i64) {
+    s.focus = Some(s.remap.as_ref().unwrap().widgets.iter().position(|w| w.id == id).unwrap());
+    s.confirm();
+}
+
+const ACCEPT_ID: i64 = 8;
+const CANCEL_ID: i64 = 9;
+const DEFAULT_ID: i64 = 10;
+const ROW_ID: i64 = 100;
+
+fn cvar_lines(s: &mut Shell) -> Vec<String> {
+    s.take_effects().into_iter().filter_map(|e| match e {
+        Effect::Cvar(l) => Some(l),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn a_new_key_for_a_row_swaps_with_the_old_one() {
+    use crate::binds::Input;
+    let mut s = open_remap();
+    press_remap(&mut s, ROW_ID);
+    assert!(s.draw().iter().any(|d| matches!(d, Draw::Bitmap { name, x, y, .. } if name == "keymappings_selection" && (*x, *y) == (174.0, 64.0))), "the row waits");
+    tap_key(&mut s, Input::S);
+    let rows = remap_rows(&s);
+    assert_eq!((rows[0].0.as_str(), rows[1].0.as_str()), ("S", "W"));
+    assert!(cvar_lines(&mut s).is_empty(), "nothing is bound before ACCEPT");
+    press_remap(&mut s, ACCEPT_ID);
+    assert_eq!(s.active(), "options");
+    let mut lines = cvar_lines(&mut s);
+    lines.sort();
+    assert_eq!(lines, ["bind S \"+forward\"", "bind W \"+back\""]);
+    // The shell's own keys are the new ones when the window opens again
+    press_remap_button(&mut s);
+    assert_eq!(remap_rows(&s)[0].0, "S");
+}
+
+#[test]
+fn the_turn_and_look_rows_take_a_key() {
+    use crate::binds::Input;
+    let mut s = open_remap();
+    for (row, key) in [(4, Input::LeftArrow), (5, Input::RightArrow), (6, Input::UpArrow), (7, Input::DownArrow)] {
+        press_remap(&mut s, ROW_ID + row);
+        tap_key(&mut s, key);
+    }
+    press_remap(&mut s, ACCEPT_ID);
+    let lines = cvar_lines(&mut s);
+    for (key, act) in [(Input::LeftArrow, "+turnleft"), (Input::RightArrow, "+turnright"), (Input::UpArrow, "+lookup"), (Input::DownArrow, "+lookdown")] {
+        let line = format!("bind {} \"{act}\"", key.name());
+        assert!(lines.contains(&line), "{line} in {lines:?}");
+    }
+}
+
+/// REMAP KEYS of the options window, pressed again
+fn press_remap_button(s: &mut Shell) {
+    s.focus = s.options_widgets.iter().position(|w| w.id == 91);
+    s.confirm();
+}
+
+#[test]
+fn the_planning_keys_and_the_games_keys_are_two_tables() {
+    use crate::binds::Input;
+    let mut s = open_remap();
+    press_remap(&mut s, 6);
+    // Forward on the map takes Q from turning left on the map, and no key of the game
+    press_remap(&mut s, ROW_ID + 2);
+    tap_key(&mut s, Input::Q);
+    let rows = remap_rows(&s);
+    assert_eq!((rows[0].0.as_str(), rows[2].0.as_str()), ("W", "Q"));
+    press_remap(&mut s, ACCEPT_ID);
+    let mut lines = cvar_lines(&mut s);
+    lines.sort();
+    assert_eq!(lines, ["planbind Q forward", "planbind W turnleft"]);
+}
+
+#[test]
+fn escape_and_the_pads_back_end_the_waiting_and_bind_nothing() {
+    use crate::binds::Input;
+    let mut s = open_remap();
+    let before = remap_rows(&s);
+    press_remap(&mut s, ROW_ID);
+    tap_key(&mut s, Input::Escape);
+    tap_key(&mut s, Input::K);
+    assert_eq!(remap_rows(&s), before);
+    // With no row waiting Escape does nothing
+    tap_key(&mut s, Input::Escape);
+    assert_eq!(s.active(), "remap");
+    press_remap(&mut s, ROW_ID);
+    // A pad cannot give a keyboard key: its other buttons wait on, its back ends it
+    tap_key(&mut s, Input::PadX);
+    tap_key(&mut s, Input::PadB);
+    assert_eq!((s.active(), remap_rows(&s)), ("remap", before.clone()));
+    tap_key(&mut s, Input::PadB);
+    assert_eq!(s.active(), "options");
+}
+
+#[test]
+fn a_row_takes_the_left_button_but_the_map_takes_no_mouse_button() {
+    use crate::binds::Input;
+    let mut s = open_remap();
+    s.pointer_moved([400.0, 70.0]);
+    press_remap(&mut s, ROW_ID);
+    tap_key(&mut s, Input::Mouse1);
+    assert_eq!(remap_rows(&s)[0].0, "RC_KEY_TEXT_67");
+    press_remap(&mut s, 6);
+    let before = remap_rows(&s);
+    press_remap(&mut s, ROW_ID);
+    for key in [Input::Mouse1, Input::Mouse2, Input::WheelUp, Input::PadY] {
+        tap_key(&mut s, key);
+        assert_eq!(remap_rows(&s), before);
+    }
+    tap_key(&mut s, Input::I);
+    assert_eq!(remap_rows(&s)[0].0, "I");
+}
+
+#[test]
+fn default_gives_the_originals_keys_and_cancel_still_brings_back_the_players() {
+    use crate::binds::Input;
+    let mut s = open_remap();
+    press_remap(&mut s, ROW_ID);
+    tap_key(&mut s, Input::K);
+    press_remap(&mut s, ACCEPT_ID);
+    cvar_lines(&mut s);
+    press_remap_button(&mut s);
+    press_remap(&mut s, DEFAULT_ID);
+    let rows = remap_rows(&s);
+    assert_eq!((rows[0].0.as_str(), rows[9].0.as_str()), ("W", "RC_KEY_TEXT_68"));
+    press_remap(&mut s, CANCEL_ID);
+    assert!(cvar_lines(&mut s).is_empty());
+    press_remap_button(&mut s);
+    assert_eq!(remap_rows(&s)[0].0, "K");
+    // DEFAULT then ACCEPT keeps them
+    press_remap(&mut s, DEFAULT_ID);
+    press_remap(&mut s, ACCEPT_ID);
+    let lines = cvar_lines(&mut s);
+    for line in ["bind W \"+forward\"", "bind K \"gocode b\"", "bind MOUSE2 \"+speed\"", "bind LEFTSHIFT \"+walk\""] {
+        assert!(lines.iter().any(|l| l == line), "{line} in {lines:?}");
+    }
+}
+
+#[test]
+fn the_pad_reaches_every_live_button_and_row_of_the_window() {
+    let mut s = open_remap();
+    for group in 0..8 {
+        press_remap(&mut s, group);
+        let live: std::collections::BTreeSet<usize> = s.focusable().into_iter().map(|(i, _)| i).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut todo = vec![s.focus.unwrap()];
+        while let Some(at) = todo.pop() {
+            if seen.insert(at) {
+                for dir in [Dir::Up, Dir::Down, Dir::Left, Dir::Right] {
+                    s.focus = Some(at);
+                    s.nav(dir);
+                    todo.extend(s.focus);
+                }
+            }
+        }
+        assert_eq!(seen, live, "group {group}");
+    }
+}
+
+#[test]
+fn in_a_mission_remap_keys_stays_dark() {
+    let mut s = shell();
+    s.open_options();
+    let remap = s.options_widgets.iter().find(|w| w.id == 91).unwrap().clone();
+    s.game_options = true;
+    assert!(s.disabled(&remap));
+}
+
+#[test]
+fn a_debriefing_writes_one_results_file_when_its_window_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = || std::fs::read_dir(dir.path()).unwrap().count();
+    let mut s = shell();
+    s.results_log = Some(dir.path().to_path_buf());
+    s.results_difficulty = 1;
+    s.open_debrief(debrief(debrief::Outcome::Success, false));
+    assert_eq!(files(), 0, "the picture alone writes nothing");
+    s.confirm();
+    assert_eq!(files(), 1);
+    s.log_results();
+    s.confirm();
+    assert_eq!(files(), 1, "once for each debriefing");
+    let text = std::fs::read_to_string(dir.path().join("BOResults0.log")).unwrap();
+    // The title and the four labels are the window's own words from the string table
+    assert!(text.starts_with("'TYPE' 'EGSW_TITLE'\r\n\r\n'DIFFICULTY' 'MEDIUM'\r\n\r\n'EGSW_LABEL_1' 'Steel Wind'\r\n'EGSW_LABEL_2' 'cl01'\r\n"), "{text}");
+    s.open_debrief(debrief(debrief::Outcome::Failure, false));
+    assert_eq!(files(), 2, "a lost mission's window shows at once");
+    s.open_debrief(debrief(debrief::Outcome::Failure, true));
+    s.log_results();
+    assert_eq!(files(), 2, "STATUS DISPLAY writes nothing");
+    // Left for the launcher before the window showed
+    s.open_debrief(debrief(debrief::Outcome::Success, false));
+    s.log_results();
+    assert_eq!(files(), 3);
+}
+
+// ---------------------------------------------------------------- our seven pages
+
+
+const LOOK_STOCK: [(&str, &str); 13] = [("hud_style", "original"), ("hud_strip", "overlay"), ("hud_strip_scale", "1"), ("hud_strip_opacity", "1"), ("hud_scale", "1"), ("hud_panels", "0"), ("hud_classic_waypoints", "0"), ("hud_waypoints", "0"), ("hud_waypoint_action", "0"), ("hud_context_icon", "0"), ("sensor_panel", "off"), ("hud_dev", "off"), ("fov", "90")];
+
+/// A shell with the HUD's settings as the game gives them, on the modern HUD
+fn hud_shell() -> Shell {
+    let mut s = shell();
+    let mut cvars = our_cvars();
+    let float = |value, min, max, default| Cvar::Float { value, min, max, default };
+    let int = |value, choices: &[&str]| Cvar::Int { value, choices: choices.iter().map(|c| c.to_string()).collect() };
+    let name = |value, names: &[&str]| Cvar::Name { value, choices: names.iter().map(|c| c.to_string()).collect(), names: names.iter().map(|c| c.to_string()).collect() };
+    cvars.insert("hud_style".to_string(), int(0, &["modern", "original"]));
+    cvars.insert("hud_strip".to_string(), name(0, &["overlay", "split", "compact"]));
+    cvars.insert("hud_strip_scale".to_string(), float(1.0, 0.5, 2.5, 1.0));
+    cvars.insert("hud_strip_opacity".to_string(), float(1.0, 0.3, 1.0, 1.0));
+    cvars.insert("hud_scale".to_string(), float(1.0, 0.75, 1.75, 1.0));
+    cvars.insert("sensor_panel".to_string(), int(0, &["auto", "on", "off"]));
+    cvars.insert("fov".to_string(), float(100.0, 60.0, 120.0, 90.0));
+    cvars.insert("menu_scale".to_string(), int(0, &["original", "large"]));
+    cvars.insert("hud_look".to_string(), name(0, &["auto", "modern", "original", "large"]));
+    for n in ["hud_panels", "hud_waypoints", "hud_waypoint_action", "hud_context_icon"] {
+        cvars.insert(n.to_string(), Cvar::Bool(true));
+    }
+    s.set_cvars(cvars);
+    s.stock = LOOK_STOCK.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+    s.framebuffer = [3840, 2160];
+    s
+}
+
+fn page_of(s: &Shell) -> String {
+    s.options.as_ref().unwrap().page.clone()
+}
+
+/// Opens the options and goes by the bumpers to `page`
+fn open_at(s: &mut Shell, page: &str) {
+    s.open_options();
+    for _ in 0..12 {
+        if page_of(s) == page {
+            return;
+        }
+        s.tab(1);
+    }
+    panic!("no page {page}");
+}
+
+fn lines(s: &mut Shell) -> Vec<String> {
+    s.take_effects().into_iter().filter_map(|e| match e { Effect::Cvar(l) => Some(l), _ => None }).collect()
+}
+
+fn word(s: &Shell, name: &str) -> String {
+    s.word_of(name).unwrap()
+}
+
+/// The settings (or "look", "back") the focus stops at, going down the page from its first row
+fn stops_down(s: &mut Shell) -> Vec<String> {
+    let mut seen = vec![s.focus_row().unwrap()];
+    for _ in 0..30 {
+        s.nav(Dir::Down);
+        let at = s.focus_row().expect("the focus stays on a row");
+        if seen.last() == Some(&at) {
+            break;
+        }
+        seen.push(at);
+    }
+    seen
+}
+
+#[test]
+fn opening_one_of_our_pages_focuses_its_first_row_and_each_row_is_one_stop() {
+    let mut s = hud_shell();
+    open_at(&mut s, "hud");
+    assert_eq!(s.focus_row().as_deref(), Some("look"));
+    assert_eq!(stops_down(&mut s), ["look", "hud_scale", "menu_scale", "hud_panels", "hud_waypoints", "hud_waypoint_action", "hud_context_icon", "hud_max_aspect", "hud_map", "sensor_panel", "hud_dev", "back"]);
+    // No wrap at either end
+    s.nav(Dir::Down);
+    assert_eq!(s.focus_row().as_deref(), Some("back"));
+    for _ in 0..20 {
+        s.nav(Dir::Up);
+    }
+    assert_eq!(s.focus_row().as_deref(), Some("look"));
+}
+
+#[test]
+fn left_and_right_change_the_rows_value() {
+    let mut s = hud_shell();
+    open_at(&mut s, "hud");
+    s.nav(Dir::Down); // HUD SIZE
+    s.take_effects();
+    let was: f32 = word(&s, "hud_scale").parse().unwrap();
+    s.nav(Dir::Right);
+    assert!(word(&s, "hud_scale").parse::<f32>().unwrap() > was);
+    s.nav(Dir::Left);
+    assert!((word(&s, "hud_scale").parse::<f32>().unwrap() - was).abs() < 0.06);
+    // A confirm on a slider's row steps nothing
+    s.take_effects();
+    s.confirm();
+    assert!(lines(&mut s).is_empty());
+    s.nav(Dir::Down); // IN-GAME MENU SIZE
+    s.nav(Dir::Down); // HUD PANELS: a check box
+    s.nav(Dir::Left);
+    assert_eq!(word(&s, "hud_panels"), "0");
+    s.nav(Dir::Left);
+    assert_eq!(word(&s, "hud_panels"), "0", "left is off, and stays off");
+    s.nav(Dir::Right);
+    assert_eq!(word(&s, "hud_panels"), "1");
+    assert_eq!(s.focus_row().as_deref(), Some("hud_panels"), "the focus does not leave the row");
+}
+
+#[test]
+fn y_sets_the_row_back_to_stock() {
+    let mut s = hud_shell();
+    open_at(&mut s, "view");
+    assert_eq!(s.focus_row().as_deref(), Some("fov"));
+    s.take_effects();
+    assert!(s.options_key(Input::PadY, true));
+    assert_eq!(lines(&mut s), ["fov 90"]);
+    assert_eq!(word(&s, "fov"), "90");
+}
+
+/// One press picks a look; it writes exactly its column of the table, and the rows follow it
+#[test]
+fn hud_look_writes_its_column_and_the_rows_follow() {
+    let mut s = hud_shell();
+    open_at(&mut s, "hud");
+    s.take_effects();
+    s.nav(Dir::Right);
+    assert_eq!(lines(&mut s), ["hud_style original", "hud_strip overlay", "hud_strip_scale 0.6", "hud_strip_opacity 0.72", "hud_classic_waypoints 1", "hud_waypoint_action 1", "hud_scale 0.9", "sensor_panel auto", "menu_scale original", "hud_look original"]);
+    assert_eq!(s.focus_row().as_deref(), Some("look"), "the focus stays on HUD LOOK");
+    assert_eq!(stops_down(&mut s), ["look", "hud_strip", "hud_strip_scale", "hud_strip_opacity", "action_display", "hud_scale", "menu_scale", "hud_classic_waypoints", "hud_waypoint_action", "sensor_panel", "hud_dev", "back"]);
+    for _ in 0..20 {
+        s.nav(Dir::Up);
+    }
+    s.nav(Dir::Right);
+    assert_eq!((word(&s, "hud_strip_scale"), word(&s, "hud_strip_opacity"), word(&s, "hud_scale")), ("1".to_string(), "1".to_string(), "1".to_string()));
+    s.nav(Dir::Right);
+    assert_eq!(word(&s, "hud_strip_scale"), "1", "no look past ORIGINAL LARGE");
+    // The list by A: MODERN
+    s.confirm();
+    s.nav(Dir::Up);
+    s.nav(Dir::Up);
+    s.confirm();
+    assert_eq!(word(&s, "hud_style"), "modern");
+}
+
+#[test]
+fn each_look_keeps_the_players_tuned_values_also_past_the_options_closing() {
+    let mut s = hud_shell();
+    open_at(&mut s, "hud");
+    s.nav(Dir::Right); // ORIGINAL
+    s.nav(Dir::Down);
+    s.nav(Dir::Down);
+    s.nav(Dir::Right); // STRIP SIZE a step up
+    let tuned = word(&s, "hud_strip_scale");
+    assert_ne!(tuned, "0.6");
+    for _ in 0..20 {
+        s.nav(Dir::Up);
+    }
+    assert!(s.look_changed());
+    s.nav(Dir::Left); // MODERN
+    assert!(!s.look_changed());
+    s.nav(Dir::Right); // ORIGINAL again
+    assert_eq!(word(&s, "hud_strip_scale"), tuned);
+    // Y on HUD LOOK: the look's own values
+    assert!(s.options_key(Input::PadY, true));
+    assert_eq!(word(&s, "hud_strip_scale"), "0.6");
+    // Closing the options keeps what the other looks held
+    s.nav(Dir::Down);
+    s.nav(Dir::Down);
+    s.nav(Dir::Right);
+    let tuned = word(&s, "hud_strip_scale");
+    for _ in 0..20 {
+        s.nav(Dir::Up);
+    }
+    s.nav(Dir::Left);
+    s.back();
+    open_at(&mut s, "hud");
+    s.nav(Dir::Right);
+    assert_eq!(word(&s, "hud_strip_scale"), tuned);
+}
+
+#[test]
+fn set_this_page_back_needs_two_presses_and_leaving_the_row_cancels() {
+    let mut s = hud_shell();
+    open_at(&mut s, "view");
+    for _ in 0..20 {
+        s.nav(Dir::Down);
+    }
+    assert_eq!(s.focus_row().as_deref(), Some("back"));
+    assert_eq!(s.back_words(), "TO STOCK");
+    s.take_effects();
+    s.confirm();
+    assert_eq!(s.back_words(), "PRESS AGAIN");
+    assert!(lines(&mut s).is_empty());
+    s.nav(Dir::Up);
+    s.nav(Dir::Down);
+    assert_eq!(s.back_words(), "TO STOCK", "leaving the row cancels");
+    s.confirm();
+    s.confirm();
+    assert!(lines(&mut s).contains(&"fov 90".to_string()));
+    assert_eq!(s.focus_row().as_deref(), Some("back"));
+    // On HUD it goes to the look in use
+    s.tab(-1);
+    for _ in 0..20 {
+        s.nav(Dir::Down);
+    }
+    assert_eq!(s.back_words(), "TO MODERN");
+}
+
+/// Three slots for seven pages, with arrows only where there are pages that way
+#[test]
+fn the_three_page_buttons_keep_the_open_page_in_view() {
+    let mut s = hud_shell();
+    open_at(&mut s, "hud");
+    assert_eq!(s.slot_names(), ["HUD", "VIEW", "AIM AND MOVE"]);
+    assert_eq!(s.arrows(), (false, true));
+    for _ in 0..3 {
+        s.tab(1);
+    }
+    assert_eq!((page_of(&s).as_str(), s.slot_names()), ("team", ["VIEW", "AIM AND MOVE", "TEAM"]));
+    assert_eq!(s.arrows(), (true, true));
+    for _ in 0..3 {
+        s.tab(1);
+    }
+    assert_eq!((s.slot_names(), s.arrows()), (["TERRORISTS", "MISSION", "EFFECTS"], (true, false)));
+    // The wheel over the slots scrolls them
+    s.pointer_moved([50.0, 360.0]);
+    s.wheel(1.0);
+    assert_eq!(s.slot_names(), ["TEAM", "TERRORISTS", "MISSION"]);
+    assert_eq!(page_of(&s), "effects", "scrolling opens no page");
+}
+
+/// From the pause menu OPTIONS opens on HUD the first time, then on the page last used; from the
+/// main menu it opens on GAME as before
+#[test]
+fn options_from_the_pause_menu_open_on_hud_then_on_the_page_last_used() {
+    let mut s = hud_shell();
+    s.open_options();
+    assert_eq!(page_of(&s), "game");
+    s.back();
+    s.goto(IN_GAME);
+    assert!(s.open_quick_menu());
+    s.quick_action(1);
+    assert_eq!((page_of(&s).as_str(), s.focus_row().as_deref()), ("hud", Some("look")));
+    s.tab(1);
+    s.back();
+    assert!(s.open_quick_menu());
+    s.quick_action(1);
+    assert_eq!(page_of(&s), "view");
+}
+
+/// Presses from the pause menu to a decent classic HUD: OPTIONS (1 down, 1 confirm), one Right
+#[test]
+fn the_classic_look_is_three_presses_from_the_pause_menu() {
+    let mut s = hud_shell();
+    s.goto(IN_GAME);
+    assert!(s.open_quick_menu());
+    let mut presses = 0;
+    while s.focus_name().as_deref() != Some("QMW_OPTIONS") {
+        s.nav(Dir::Down);
+        presses += 1;
+    }
+    s.confirm();
+    s.nav(Dir::Right);
+    presses += 2;
+    assert_eq!((word(&s, "hud_style").as_str(), word(&s, "hud_strip_scale").as_str()), ("original", "0.6"));
+    assert_eq!(presses, 4);
+}
+
+#[test]
+fn the_hud_page_shows_the_game_frame_and_its_notes() {
+    let mut s = hud_shell();
+    open_at(&mut s, "hud");
+    let texts = |s: &Shell| s.draw().into_iter().filter_map(|d| match d { Draw::Text { text, .. } => Some(text), _ => None }).collect::<Vec<_>>().join(" ");
+    let frame = |s: &Shell| s.draw().iter().any(|d| matches!(d, Draw::Game { .. }));
+    // No mission: a line, no frame, nothing to hold
+    assert!(!s.preview_wanted() && !frame(&s));
+    assert!(texts(&s).contains("Start a mission to see"), "{}", texts(&s));
+    assert!(!texts(&s).contains("HOLD"));
+    s.in_mission = true;
+    assert!(s.preview_wanted() && frame(&s));
+    assert!(texts(&s).contains("HOLD V") && texts(&s).contains("PRESS DELETE"), "{}", texts(&s));
+    s.pad_labels = Some(crate::testrun_keys::PadLabels::PlayStation);
+    assert!(texts(&s).contains("HOLD Square") && texts(&s).contains("PRESS Triangle"), "{}", texts(&s));
+    assert!(texts(&s).contains("A ready-made HUD"));
+    assert!(!texts(&s).contains("CHANGED BY YOU"));
+    s.nav(Dir::Right);
+    s.nav(Dir::Down);
+    s.nav(Dir::Right);
+    for _ in 0..20 {
+        s.nav(Dir::Up);
+    }
+    assert!(texts(&s).contains("CHANGED BY YOU"));
+    // Held: the window is not drawn
+    assert!(s.options_key(Input::PadX, true));
+    assert!(s.draw().is_empty() && !s.preview_wanted());
+    assert!(s.options_key(Input::PadX, false));
+    assert!(frame(&s));
+    // Another page has no frame
+    s.tab(1);
+    assert!(!frame(&s) && !s.preview_wanted());
+}
+
+// par+: hud_style. ORIGINAL's strip size comes from the video mode the game draws the strip in, not from the size the
+// RESOLUTION list shows when none is saved (the window's own)
+#[test]
+fn original_sizes_the_strip_by_the_mode_the_game_draws_in() {
+    let listed = Cvar::Name { value: 0, choices: vec!["3840x2160".into()], names: vec!["3840x2160".into()] };
+    for (mode, want) in [([640, 480], "0.6"), ([1920, 1080], "1.4")] {
+        let mut s = hud_shell();
+        s.cvars.insert("video_resolution".to_string(), listed.clone());
+        s.strip_mode = mode;
+        open_at(&mut s, "hud");
+        s.nav(Dir::Right);
+        assert_eq!(word(&s, "hud_strip_scale"), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn picking_a_look_marks_every_value_of_it_as_chosen() {
+    let mut s = hud_shell();
+    open_at(&mut s, "hud");
+    s.take_effects();
+    // The look in use picked again: its values are the ones to save, changed here or not
+    s.apply_look(0);
+    let chosen: Vec<&str> = s.take_effects().into_iter().flat_map(|e| match e { Effect::Chosen(n) => n, _ => Vec::new() }).collect();
+    for n in ["hud_style", "hud_panels", "hud_waypoints", "hud_scale", "sensor_panel", "hud_look"] {
+        assert!(chosen.contains(&n), "{n} not in {chosen:?}");
+    }
+}
+
+#[test]
+fn the_look_picked_is_remembered_whatever_the_strips_size_comes_to() {
+    let mut s = hud_shell();
+    (s.framebuffer, s.strip_mode) = ([1024, 768], [1024, 768]);
+    open_at(&mut s, "hud");
+    s.nav(Dir::Right); // ORIGINAL
+    assert!(word(&s, "hud_strip_scale").parse::<f32>().unwrap() >= 0.8, "a size ORIGINAL LARGE would be taken for");
+    assert_eq!(word(&s, "hud_look"), "original");
+    s.close_options();
+    open_at(&mut s, "hud");
+    assert_eq!(s.look_now(), super::pages::HudLook::Original);
+}
+
+#[test]
+fn the_values_of_a_look_left_outlive_the_options_window() {
+    let mut s = hud_shell();
+    open_at(&mut s, "hud");
+    s.nav(Dir::Down); // HUD SIZE
+    s.nav(Dir::Right);
+    let tuned = word(&s, "hud_scale");
+    assert_ne!(tuned, "1");
+    s.nav(Dir::Up);
+    s.nav(Dir::Right); // ORIGINAL
+    s.close_options();
+    open_at(&mut s, "hud");
+    s.nav(Dir::Left); // MODERN
+    assert_eq!(word(&s, "hud_scale"), tuned);
+}
+
+#[test]
+fn letting_go_of_x_ends_the_full_preview_under_an_open_list_too() {
+    let mut s = hud_shell();
+    s.in_mission = true;
+    open_at(&mut s, "hud");
+    assert!(s.options_key(Input::PadX, true));
+    s.confirm(); // HUD LOOK's list
+    assert!(s.peeking());
+    s.options_key(Input::PadX, false);
+    assert!(!s.peeking());
+}
+
+// The classic looks bring the menus over a game back to the original's size; MODERN gives the player's back
+#[test]
+fn a_classic_look_sets_the_in_game_menu_size_to_the_originals() {
+    let mut s = hud_shell();
+    let names: Vec<String> = ["original", "large"].iter().map(|n| n.to_string()).collect();
+    s.cvars.insert("menu_scale".to_string(), Cvar::Int { value: 1, choices: names });
+    open_at(&mut s, "hud");
+    s.nav(Dir::Right); // ORIGINAL
+    assert!(lines(&mut s).contains(&"menu_scale original".to_string()));
+    assert!(!s.look_changed());
+    s.nav(Dir::Right); // ORIGINAL LARGE
+    assert_eq!(word(&s, "menu_scale"), "original");
+    s.nav(Dir::Left);
+    s.nav(Dir::Left); // MODERN
+    assert_eq!(word(&s, "menu_scale"), "large");
 }

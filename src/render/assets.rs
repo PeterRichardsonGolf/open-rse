@@ -61,6 +61,8 @@ pub struct Assets {
     /// The pictures of an object's sparks and of its smoke, each with whether the game's texture properties blend it
     pub spray_tex: [Option<(u32, bool)>; 2],
     pub light_tex: Option<u32>,
+    // The flare picture of the glows at the lamps
+    pub halo_tex: Option<u32>,
     /// The afterimage of a flashbang: blind_spot_03
     pub blind_spot_tex: Option<u32>,
     pub weapon_attach: Option<(usize, skeleton::Transform)>,
@@ -109,6 +111,7 @@ impl ReticleArt {
             marker_color: rgb(self.def.marker_color),
             center_color: rgb(self.def.center_color),
             text,
+            blinks: reticle::blinks(self.def.style, rogue_reborn::gamedata::reticle_set_is_ours()),
         }
     }
 }
@@ -211,7 +214,7 @@ fn load_model_draw(file: &str, muzzle: [f32; 3], flash_scale: f32) -> Option<Wea
     }
     let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
     let length = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f32::max).max(1.0);
-    Some(WeaponDraw { verts, uvs, texture, muzzle, center, length, flash_scale, others: Vec::new() })
+    Some(WeaponDraw { verts, uvs, texture, muzzle, center, length, flash_scale, others: Vec::new(), colors: Vec::new() })
 }
 
 /// A grenade's model drawn with each of its materials' own textures, as the original draws a model:
@@ -220,25 +223,15 @@ fn load_model_draw(file: &str, muzzle: [f32; 3], flash_scale: f32) -> Option<Wea
 fn load_grenade_draw(file: &str) -> Option<WeaponDraw> {
     let mut draw = load_model_draw(file, [0.0; 3], 0.0)?;
     let model = map::read_model(&Path::new("data/model").join(file)).ok()?;
-    let mut by_material: std::collections::BTreeMap<u32, (Vec<[f32; 3]>, Vec<[f32; 2]>)> = std::collections::BTreeMap::new();
+    let mut by_material: std::collections::BTreeMap<u32, (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 3]>)> = std::collections::BTreeMap::new();
     for object in &model.geometries.objects {
         for od in &object.object_datas {
-            let (verts, uvs) = by_material.entry(od.material).or_default();
-            let n = od.faces.face_indices.len().min(od.faces.texture_indices.len());
-            for k in 0..n {
-                let (i0, i1, i2) = od.faces.face_indices[k];
-                let (t0, t1, t2) = od.faces.texture_indices[k];
-                for (i, t) in [(i0, t0), (i1, t1), (i2, t2)] {
-                    let v = &object.vertices[i as usize];
-                    verts.push([v.x, v.y, v.z]);
-                    let uv = &od.texture_vertices.uv_coords[t as usize];
-                    uvs.push([uv.u, uv.v]);
-                }
-            }
+            let (verts, uvs, colors) = by_material.entry(od.material).or_default();
+            push_corners(&object.vertices, od, verts, uvs, colors);
         }
     }
-    let main = by_material.iter().max_by_key(|(m, (v, _))| (v.len(), std::cmp::Reverse(**m))).map(|(m, _)| *m)?;
-    for (m, (verts, uvs)) in by_material {
+    let main = by_material.iter().max_by_key(|(m, (v, ..))| (v.len(), std::cmp::Reverse(**m))).map(|(m, _)| *m)?;
+    for (m, (verts, uvs, colors)) in by_material {
         let texture = model.materials.materials.get(m as usize).and_then(|mat| {
             let stem = Path::new(&mat.filename).file_stem()?.to_string_lossy().to_string();
             find_file(Path::new("data/texture"), &stem, "rsb").and_then(|p| rsb::read(&p).ok()).and_then(|t| upload_world_rsb_to_gl(&t))
@@ -247,8 +240,10 @@ fn load_grenade_draw(file: &str) -> Option<WeaponDraw> {
             draw.verts = verts;
             draw.uvs = uvs;
             draw.texture = texture;
+            draw.colors.insert(0, colors);
         } else {
             draw.others.push((texture, verts, uvs));
+            draw.colors.push(colors);
         }
     }
     Some(draw)
@@ -264,6 +259,23 @@ fn load_effect_model(name: &str) -> Option<FlashDraw> {
     effect_from_model(name, &model)
 }
 
+/// Appends the triangle corners of one material's faces: each corner's place, its texture place and
+/// the colour the model's file gives it
+pub fn push_corners(vertices: &[map::Vertex], od: &map::ObjectData, verts: &mut Vec<[f32; 3]>, uvs: &mut Vec<[f32; 2]>, colors: &mut Vec<[f32; 3]>) {
+    let n = od.faces.face_indices.len().min(od.faces.texture_indices.len());
+    for k in 0..n {
+        let (i0, i1, i2) = od.faces.face_indices[k];
+        let (t0, t1, t2) = od.faces.texture_indices[k];
+        for (i, t) in [(i0, t0), (i1, t1), (i2, t2)] {
+            let v = &vertices[i as usize];
+            verts.push([v.x, v.y, v.z]);
+            let uv = &od.texture_vertices.uv_coords[t as usize];
+            uvs.push([uv.u, uv.v]);
+            colors.push(od.texture_vertices.face_colors.get(t as usize).map_or([1.0; 3], |c| [c.r, c.g, c.b]));
+        }
+    }
+}
+
 /// The parts of an effect model already read, every one with its own texture
 pub fn effect_from_model(name: &str, model: &map::Model) -> Option<FlashDraw> {
     let mut parts = Vec::new();
@@ -276,19 +288,9 @@ pub fn effect_from_model(name: &str, model: &map::Model) -> Option<FlashDraw> {
                 .or_else(|| find_file(Path::new("data/texture"), &format!("TGA{stem}"), "rsb"))
                 .and_then(|p| rsb::read(&p).ok())
                 .and_then(|t| upload_world_rsb_to_gl(&t))?;
-            let (mut verts, mut uvs) = (Vec::new(), Vec::new());
-            let n = od.faces.face_indices.len().min(od.faces.texture_indices.len());
-            for k in 0..n {
-                let (i0, i1, i2) = od.faces.face_indices[k];
-                let (t0, t1, t2) = od.faces.texture_indices[k];
-                for (i, t) in [(i0, t0), (i1, t1), (i2, t2)] {
-                    let v = &object.vertices[i as usize];
-                    verts.push([v.x, v.y, v.z]);
-                    let uv = &od.texture_vertices.uv_coords[t as usize];
-                    uvs.push([uv.u, uv.v]);
-                }
-            }
-            parts.push(FlashPart { verts, uvs, texture });
+            let (mut verts, mut uvs, mut colors) = (Vec::new(), Vec::new(), Vec::new());
+            push_corners(&object.vertices, od, &mut verts, &mut uvs, &mut colors);
+            parts.push(FlashPart { verts, uvs, colors, texture });
         }
     }
     println!("loaded {name} ({} triangles)", parts.iter().map(|p| p.verts.len() / 3).sum::<usize>());
@@ -413,7 +415,19 @@ impl Assets {
             println!("no model {} (or a texture of it): a breaching charge's blast shows no model", impact::BREACH_MODEL);
         }
         // The pool of blood under a corpse
+        let halo_tex = sprite("TGA01_light_flare_streetlight_1");
+        if halo_tex.is_none() {
+            println!("no picture 01_light_flare_streetlight_1: the lamps have no glows");
+        }
         let pool_tex = sprite("TGAblood_pool_1");
+        // Its pieces reach past the picture while it grows: nothing shows there
+        if let Some(id) = pool_tex {
+            unsafe {
+                glBindTexture(GL_TEXTURE_2D, id);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER as i32);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER as i32);
+            }
+        }
         let droplet_tex = sprite("TGAblood_droplet_1");
         if droplet_tex.is_none() {
             println!("no picture TGAblood_droplet_1: a hit on a body sheds no drops of blood");
@@ -535,7 +549,7 @@ impl Assets {
 
         Assets {
             player_motions, weapon_def, weapon_draw, grenade_draw, grenade_models: HashMap::new(), flash_draw, casing_draw, breach_draw, cigarette_draw, flask_draw, hole_tex, pool_tex, droplet_tex, wound_tex,
-            puff_tex, spray_tex, light_tex, blind_spot_tex, weapon_attach, part_textures, character_arrays,
+            puff_tex, spray_tex, light_tex, halo_tex, blind_spot_tex, weapon_attach, part_textures, character_arrays,
             side_dress, actors, face_textures, player_looks: HashMap::new(),
             body_draws: Vec::new(), held_draws: Vec::new(), held_ejectors: Vec::new(), carried: HashMap::new(), reticles: load_reticles(), reticles_read: rogue_reborn::gamedata::changes(),
         }
@@ -659,6 +673,37 @@ impl Assets {
 
 #[cfg(test)]
 mod tests {
+    /// Every corner's colour of the model `name`, none where the game's data is not there
+    fn corner_colors(name: &str) -> Option<Vec<[f32; 3]>> {
+        let path = rogue_reborn::util::find_named(std::path::Path::new("data/model"), name)?;
+        let model = rogue_reborn::map::read_model(&path).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let mut colors = Vec::new();
+        for object in &model.geometries.objects {
+            for od in &object.object_datas {
+                super::push_corners(&object.vertices, od, &mut Vec::new(), &mut Vec::new(), &mut colors);
+            }
+        }
+        assert!(!colors.is_empty(), "{name} has corners");
+        Some(colors)
+    }
+
+    #[test]
+    fn a_small_models_corners_have_its_files_colour() {
+        let near = |a: [f32; 3], b: [f32; 3], by: f32| (0..3).all(|k| (a[k] - b[k]).abs() <= by);
+        for name in ["shell.qob", "claymore.qob", "proximity_mine.qob", "landmine.rob", "c4.rob", "breach_charge.qob", "breachBlast2.qob", "rainsplash.qob", "footp_snoL.qob", "footp_snoR.qob"] {
+            let Some(colors) = corner_colors(name) else { continue };
+            assert!(colors.iter().all(|&c| near(c, [0.5; 3], 0.01)), "{name} is half grey: {:?}", colors[0]);
+        }
+        if let Some(colors) = corner_colors("grenade.qob") {
+            // The frag's file has two: a yellow and a red
+            let (yellow, red) = ([1.0, 0.88, 0.2], [0.78, 0.13, 0.0]);
+            assert!(colors.iter().any(|&c| near(c, yellow, 0.01)) && colors.iter().any(|&c| near(c, red, 0.01)), "{colors:?}");
+        }
+        if let Some(colors) = corner_colors("flashbang.qob") {
+            assert!(colors.iter().any(|&c| near(c, [1.0, 0.99, 0.99], 0.01)), "the flashbang has its nearly white: {:?}", colors[0]);
+        }
+    }
+
     use super::*;
 
     fn sight(name: &str) -> ReticleArt {

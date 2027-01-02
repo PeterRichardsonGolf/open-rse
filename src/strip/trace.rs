@@ -165,11 +165,18 @@ impl HeartTrace {
     /// from the oldest to the head, in the colour of its place on the trail, one pixel down and
     /// right of its own place in the picture
     pub fn draws(&self, now_ms: u32, at: [f32; 2]) -> Vec<Draw> {
+        self.draws_as_high(now_ms, at, SIZE[1])
+    }
+
+    /// The same in a box `high` tall, for a page with more rows than four: the border keeps its
+    /// line and the trace is pressed together inside it
+    pub fn draws_as_high(&self, now_ms: u32, at: [f32; 2], high: f32) -> Vec<Draw> {
+        let down = |y: f32| if y < 1.0 { y } else { 1.0 + (y - 1.0) * (high - 2.0) / (SIZE[1] - 2.0) };
         let blinking = self.blinking(now_ms);
         let bg = background(blinking);
         let mut out = vec![
-            Draw::Fill { rect: [at[0], at[1], SIZE[0], SIZE[1]], colour: border_colour(self.state) },
-            Draw::Fill { rect: [at[0] + 1.0, at[1] + 1.0, SIZE[0] - 2.0, SIZE[1] - 2.0], colour: bg },
+            Draw::Fill { rect: [at[0], at[1], SIZE[0], high], colour: border_colour(self.state) },
+            Draw::Fill { rect: [at[0] + 1.0, at[1] + 1.0, SIZE[0] - 2.0, high - 2.0], colour: bg },
         ];
         let behind = COLUMNS - 1 - TRAIL;
         for k in 0..COLUMNS {
@@ -186,7 +193,7 @@ impl HeartTrace {
             if k < behind && y0 > 0 {
                 continue;
             }
-            out.push(Draw::Fill { rect: [at[0] + col as f32 + 1.0, at[1] + y0.max(0) as f32, 1.0, (y1 - y0.max(0) + 1) as f32], colour });
+            out.push(Draw::Fill { rect: [at[0] + col as f32 + 1.0, at[1] + down(y0.max(0) as f32), 1.0, down((y1 + 1) as f32) - down(y0.max(0) as f32)], colour });
         }
         out
     }

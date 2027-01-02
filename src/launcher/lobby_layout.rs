@@ -12,7 +12,7 @@ const DESIGN: [f32; 2] = [1920.0, 1080.0];
 const SLOTS: [[f32; 2]; 5] = [[200.0, 254.0], [466.0, 204.0], [682.0, 204.0], [898.0, 204.0], [1114.0, 202.0]];
 
 /// The font size and the whole-pixel scale of a text listed at `listed`: as on every page, but in a small window the size
-/// below, so the rows do not crowd
+/// below, so the rows do not crowd. `u` here and below is the unit in the screen's pixels
 pub fn text(listed: u32, u: f32) -> (u32, u32) {
     if u >= 1.0 {
         return scale_for(listed, u);
@@ -82,8 +82,8 @@ pub struct Foot {
     pub backup: Option<R>,
     pub free: Option<R>,
     pub play: R,
-    /// Where the note beside PLAY ends
-    pub note_right: f32,
+    /// The note beside PLAY: from the last button's words to PLAY
+    pub note: R,
 }
 
 /// The page in a window. Its columns take more width than the launcher's other pages, so the unit is this page's own:
@@ -130,7 +130,8 @@ impl Lobby {
         let free = w.free.map(|word| button(backup.unwrap_or(back).right() + 32.0 * u, w.prompts[2], word));
         let play_w = (24.0 + 16.0 + 24.0) * u + w.prompts[3] + w.play;
         let play = R::new(row.right() - play_w, row.y, play_w, row.h);
-        Foot { chip, back, backup, free, play, note_right: play.x - 32.0 * u }
+        let left = free.or(backup).unwrap_or(back).right() + 32.0 * u;
+        Foot { chip, back, backup, free, play, note: R::new(left, row.y, (play.x - 32.0 * u - left).max(0.0), row.h) }
     }
 }
 
@@ -160,7 +161,7 @@ mod tests {
         assert_eq!(l.heads(2)[1], R::new(1664.0, 848.0, 224.0, 78.0));
         let f = l.foot(WORDS);
         assert_eq!((f.play, f.chip), (R::new(1692.0, 984.0, 196.0, 64.0), R::new(32.0, 996.0, 118.0, 40.0)));
-        assert_eq!((f.back.x, f.note_right), (174.0, 1660.0));
+        assert_eq!((f.back.x, f.note), (174.0, R::new(878.0, 984.0, 782.0, 64.0)));
         assert_eq!(lobby([3840.0, 2160.0]).places[1].bar, R::new(496.0, 740.0, 1472.0, 120.0));
     }
 
@@ -171,7 +172,7 @@ mod tests {
             let f = l.foot(scaled(WORDS, l.u));
             let window = R::new(0.0, 0.0, size[0], size[1]);
             let header = super::super::ops_layout::page_grid(size).header;
-            let mut top = vec![("header", header), ("this PC", l.pc), ("picture", l.picture), ("words", l.words), ("play", f.play), ("chip", f.chip), ("back", f.back)];
+            let mut top = vec![("header", header), ("this PC", l.pc), ("picture", l.picture), ("words", l.words), ("play", f.play), ("chip", f.chip), ("back", f.back), ("note", f.note)];
             top.push(("free", f.free.expect("asked for")));
             top.push(("backup", f.backup.expect("asked for")));
             top.extend(l.heads(4).into_iter().map(|h| ("head", h)));

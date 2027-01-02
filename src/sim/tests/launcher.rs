@@ -67,7 +67,7 @@ fn the_trigger_launches_a_round_in_place_of_the_bullet_from_the_eye_at_the_files
         let eye = sim.eye(0);
         let ev = sim.tick(&[Input { fire: true, ..Input::default() }], TICK);
         assert_eq!(sim.players[0].ammo, 0, "ai {ai}: the round left the magazine");
-        assert!(ev.iter().any(|e| matches!(e, Event::Shot { player: 0, start, end, hit_character: false } if dist3(*start, *end) < 2.0)), "ai {ai}: {ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Shot { player: 0, start, end, hit_character: false, .. } if dist3(*start, *end) < 2.0)), "ai {ai}: {ev:?}");
         assert!(!ev.iter().any(|e| matches!(e, Event::BulletHit { .. })), "ai {ai}: a bullet: {ev:?}");
         let [t] = &sim.thrown[..] else { panic!("ai {ai}: {} rounds", sim.thrown.len()) };
         assert_eq!((t.owner, t.by), (0, sim.occupant(0)));
@@ -309,8 +309,11 @@ fn taped(rules: crate::recording::Rules) -> (crate::recording::Recording, (usize
 #[test]
 fn a_recorded_throw_and_shot_play_back_by_the_rules_of_their_version() {
     use crate::recording::{LiveSettings, Recording, Rules};
-    let on = Rules::live(&LiveSettings::default(), false, &[]);
-    let off = Rules { blast_rules: false, launched_rounds: false, stock_ai_rest: false, ..on };
+    // (the frag is wound up at once: a grenade taken out by its motions is another rule's; and the trigger's rules,
+    // which a file of the older version does not have, would part the two shots; nor has it those of the peek, whose state
+    // the sums hold under them)
+    let on = Rules { gesture_arms: false, rail_gaps: false, peek_rules: false, reload_rules: false, hands_busy: false, pace_rules: false, throw_motion: false, trigger_rules: false, ..Rules::live(&LiveSettings::default(), false, &[]) };
+    let off = Rules { blast_rules: false, blast_senses: false, launched_rounds: false, stock_ai_rest: false, ..on };
     let play = |bytes: &[u8]| {
         let rec = Recording::from_bytes(bytes).unwrap();
         let mut sim = man(800.0, 0.2);

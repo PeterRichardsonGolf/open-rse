@@ -47,7 +47,7 @@ pub const CLEAR_SECONDS: f32 = 3.5;
 pub const CHARGE_REACH: f32 = 65.0;
 pub const CHARGE_BACK: f32 = 200.0;
 /// ShotgunBreach: the shooter fires from within 65 of the point (4225 = 65^2), here
-/// standing this far out from the door on the team's side, and with a teammate in its line it
+/// standing this far out from the door on the team's side where the point will not do, and with a person in its line it
 /// waits, signalling every 4.4 s
 pub const SHOOT_REACH: f32 = 65.0;
 pub const SHOOT_STAND: f32 = 50.0;

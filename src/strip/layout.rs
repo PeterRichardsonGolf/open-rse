@@ -5,19 +5,26 @@
 
 use super::{part_rect, Part, PageMode};
 
-/// Where the strip stands: along the bottom under a smaller view, or over the whole view in one
-/// of three layouts
+/// Where the strip stands over the view, which always has the whole window
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StripLayout {
     #[default]
-    Original,
     Overlay,
     Split,
     Compact,
 }
 
-/// The layouts' words, by the setting's number
-pub const LAYOUT_NAMES: [&str; 4] = ["original", "overlay", "split", "compact"];
+/// The layouts' words
+pub const LAYOUT_NAMES: [&str; 3] = ["overlay", "split", "compact"];
+
+/// What older configs saved: the layouts' numbers, and the smaller view that is no longer offered
+pub const LAYOUT_ALIASES: [(&str, &str); 5] = [("original", "overlay"), ("0", "overlay"), ("1", "overlay"), ("2", "split"), ("3", "compact")];
+
+/// The word the layout saved as `word` has now
+pub fn current_name(word: &str) -> &str {
+    let word = word.trim();
+    LAYOUT_ALIASES.iter().find(|(old, _)| old.eq_ignore_ascii_case(word)).map_or(word, |(_, now)| now)
+}
 
 /// The sizes `hud_strip_scale` takes, 1 being one mode unit a panel unit
 pub const SCALE_RANGE: (f32, f32) = (0.5, 2.5);
@@ -26,8 +33,12 @@ pub const SCALE_RANGE: (f32, f32) = (0.5, 2.5);
 pub const OPACITY_RANGE: (f32, f32) = (0.3, 1.0);
 
 impl StripLayout {
-    pub fn from_index(index: usize) -> StripLayout {
-        [StripLayout::Original, StripLayout::Overlay, StripLayout::Split, StripLayout::Compact].get(index).copied().unwrap_or_default()
+    pub fn from_name(name: &str) -> StripLayout {
+        match current_name(name).to_ascii_lowercase().as_str() {
+            "split" => StripLayout::Split,
+            "compact" => StripLayout::Compact,
+            _ => StripLayout::Overlay,
+        }
     }
 }
 
@@ -36,6 +47,11 @@ impl StripLayout {
 pub fn mode_unit(framebuffer: [i32; 2], mode: [u32; 2]) -> f32 {
     (framebuffer[0] as f32 / mode[0].max(1) as f32).min(framebuffer[1] as f32 / mode[1].max(1) as f32).max(1e-3)
 }
+
+/// The strip's panel in its units: as wide as the grid, and this tall
+pub const PANEL_UNITS: [f32; 2] = [640.0, 122.0];
+/// The video mode a unit of the game's windows comes from until its settings say another
+pub const FIRST_MODE: [u32; 2] = [640, 480];
 
 /// One piece of the strip on the screen: the columns of the panel it shows, from `from` for
 /// `width` of its units (the panel's whole height), and where they go (x, y, w, h; pixels, y down)
@@ -46,12 +62,9 @@ pub struct Piece {
     pub to: [i32; 4],
 }
 
-/// The pieces of the strip over the view, none for `StripLayout::Original`. A unit is `mode_unit`
+/// The pieces of the strip over the view. A unit is `mode_unit`
 /// times `scale` pixels, less where the whole strip would not fit the window.
 pub fn pieces(panel: [f32; 2], layout: StripLayout, framebuffer: [i32; 2], mode: [u32; 2], scale: f32, page: PageMode) -> Vec<Piece> {
-    if layout == StripLayout::Original {
-        return Vec::new();
-    }
     let [panel_w, panel_h] = panel.map(|v| v as u32);
     // The panel's columns: each ends where the next part begins
     let [map_end, inventory_end, page_end] = [Part::Inventory, Part::Page, Part::Teams].map(|part| part_rect(part)[0] as u32);
@@ -68,12 +81,11 @@ pub fn pieces(panel: [f32; 2], layout: StripLayout, framebuffer: [i32; 2], mode:
     let centred = |width: i32| (framebuffer[0] - width) / 2;
     let whole = || vec![piece(0, panel_w, centred(edge(panel_w)))];
     match layout {
-        StripLayout::Original => Vec::new(),
         StripLayout::Overlay => whole(),
         StripLayout::Split => {
             let right = framebuffer[0] - wide(page_end, panel_w);
             // The maps page's four maps stand where the map, the window and the page are
-            let (left_end, middle) = if page == PageMode::Maps { (page_end, None) } else { (map_end, Some((map_end, page_end))) };
+            let (left_end, middle) = if page != PageMode::Member { (page_end, None) } else { (map_end, Some((map_end, page_end))) };
             let mut out = vec![piece(0, left_end, 0)];
             if let Some((from, to)) = middle {
                 // In the middle of the screen, or as near to it as the map and the teams leave
@@ -83,7 +95,7 @@ pub fn pieces(panel: [f32; 2], layout: StripLayout, framebuffer: [i32; 2], mode:
             out.push(piece(page_end, panel_w, right));
             out
         }
-        StripLayout::Compact if page == PageMode::Maps => whole(),
+        StripLayout::Compact if page != PageMode::Member => whole(),
         StripLayout::Compact => {
             let columns = [(0, map_end), (map_end, inventory_end), (page_end, panel_w)];
             let mut x = centred(columns.iter().map(|&(from, to)| wide(from, to)).sum());
@@ -110,7 +122,7 @@ pub fn top(pieces: &[Piece]) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use StripLayout::{Compact, Original, Overlay, Split};
+    use StripLayout::{Compact, Overlay, Split};
 
     const FULL_HD: [i32; 2] = [1920, 1080];
     const PANEL: [f32; 2] = [640.0, 122.0];
@@ -124,11 +136,20 @@ mod tests {
     }
 
     #[test]
-    fn the_originals_layout_has_no_pieces() {
-        for page in [PageMode::Member, PageMode::Maps] {
-            assert!(pieces(PANEL, Original, FULL_HD, [1920, 1080], 0.6, page).is_empty());
+    fn the_orders_page_stays_in_one_piece_with_the_left_of_the_panel() {
+        for layout in [Split, Compact] {
+            assert_eq!(pieces(PANEL, layout, FULL_HD, [1920, 1080], 1.0, PageMode::Orders), pieces(PANEL, layout, FULL_HD, [1920, 1080], 1.0, PageMode::Maps));
         }
-        assert_eq!([0, 1, 2, 3, 9].map(StripLayout::from_index), [Original, Overlay, Split, Compact, Original]);
+    }
+
+    #[test]
+    fn every_layout_stands_over_the_view_and_has_its_word() {
+        for layout in [Overlay, Split, Compact] {
+            for page in [PageMode::Member, PageMode::Maps] {
+                assert!(!pieces(PANEL, layout, FULL_HD, [1920, 1080], 0.6, page).is_empty(), "{layout:?}");
+            }
+        }
+        assert_eq!(LAYOUT_NAMES.map(StripLayout::from_name), [Overlay, Split, Compact]);
     }
 
     #[test]

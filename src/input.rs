@@ -140,20 +140,25 @@ impl Controls<'_> {
         if self.console.bindings().get(input) == Some(Target::Hold(rogue_reborn::binds::Action::Attack)) {
             self.toggles.attack_input(input, down);
         }
-        // A split screen's hunt is over: play again, or no more
-        if down && crate::split::window().is_some()
-            && let Some((client, _)) = self.session.net.as_mut()
-            && let Some(command) = crate::split::after_hunt(&client.round, input)
-        {
-            client.ask_once(command);
-            return;
-        }
         if for_menu(input, down, self.toggles.menu_open) {
             if down {
                 self.order_dropped(input, "the quick menu is open");
             }
             self.toggles.dump_requested |= is_dump_press(self.console.bindings().get(input), down);
             self.pressed.menu_keys.push((input, down));
+            return;
+        }
+        // The orders page takes the pointer and the pad, and no key walks the man or works him
+        let bound = self.console.bindings().get(input);
+        if self.toggles.orders.input.take(input, down, bound.clone()) {
+            if down {
+                self.order_dropped(input, "the orders page has it");
+            }
+            return;
+        }
+        // Its own key does nothing in a replay or under the modern HUD
+        let original = rogue_reborn::hud_modern::HudStyle::from_index(self.toggles.hud_style) == rogue_reborn::hud_modern::HudStyle::Original;
+        if down && matches!(bound, Some(Target::ActionBar(page)) if !page.allowed(original, self.session.playback.is_some())) {
             return;
         }
         // A 3D view size step does nothing under the open full-screen map; every other key goes on
@@ -179,8 +184,11 @@ impl Controls<'_> {
                 self.pressed.zoom_down.take().map(|at| at.elapsed().as_secs_f32())
             };
             let (step, release, first) = aim_zoom(self.toggles.zoom_hold, down, held, std::mem::take(&mut self.pressed.zoom_stepped), self.toggles.modern_view);
-            use rogue_reborn::sim::{ZOOM_FIRST, ZOOM_RELEASE, ZOOM_STEP};
-            for (on, bit) in [(step, ZOOM_STEP), (first, ZOOM_FIRST), (release, ZOOM_RELEASE)] {
+            use rogue_reborn::sim::{ZOOM_RELEASE, ZOOM_STEP};
+            if first {
+                self.toggles.aim_steps.press().into_iter().for_each(|bit| self.pressed.zoom_edge(bit));
+            }
+            for (on, bit) in [(step, ZOOM_STEP), (release, ZOOM_RELEASE)] {
                 if on {
                     self.pressed.zoom_edge(bit);
                 }
@@ -213,6 +221,10 @@ impl Controls<'_> {
             } else {
                 self.pressed.use_held.retain(|&i| i != input);
             }
+        }
+        // RB pressed with LB: LB's press is no gesture any more
+        if down && input == Input::PadLbRb && let Some((gesture, aim)) = self.toggles.gestures.taken(Source::PadLb) {
+            self.fire_gesture(Source::PadLb, gesture, aim);
         }
         // LB and the forward side button also carry the gestures: a tap, a double tap and a hold
         if let Some(source) = Source::of(input) {
@@ -353,6 +365,11 @@ impl Controls<'_> {
                 pressed.zoom_edge(rogue_reborn::sim::ZOOM_OUT);
             }
             ClientCommand::Detonate => pressed.detonate = true,
+            ClientCommand::Primary => pressed.select = crate::sim::SELECT_PRIMARY,
+            ClientCommand::Secondary => pressed.select = crate::sim::SELECT_SECONDARY,
+            ClientCommand::Item1 => pressed.select = crate::sim::SELECT_ITEM_1,
+            ClientCommand::Item2 => pressed.select = crate::sim::SELECT_ITEM_2,
+            ClientCommand::NextItem => pressed.select = crate::sim::SELECT_NEXT,
             ClientCommand::LockDoor => pressed.lock_door = true,
             ClientCommand::Puck => pressed.puck = true,
             ClientCommand::QuietRoom => pressed.quiet_room = true,
@@ -494,7 +511,7 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
             WindowEvent::Key(..) | WindowEvent::MouseButton(..) | WindowEvent::Char(_) | WindowEvent::Scroll(..) if first => {}
             WindowEvent::Focus(_) => hand_off(overlay, c),
             // The pointer coming over the window grabs it afresh (see grab_cursor)
-            WindowEvent::CursorEnter(true) if !(overlay.gate.showing() || c.prompt.is_open() || c.toggles.menu_open) => {
+            WindowEvent::CursorEnter(true) if !(overlay.gate.showing() || c.prompt.is_open() || c.toggles.menu_open || c.toggles.orders.input.active) => {
                 grab_cursor(c.window, true);
                 overlay.last_cursor_pos = None;
             }
@@ -533,6 +550,9 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
                 overlay.menu_pointer = Some((x, y));
             }
             WindowEvent::CursorPos(..) if overlay.gate.showing() || c.prompt.is_open() => {}
+            // Nor does it turn the view under the orders page, whose pointer it is; where it was is
+            // forgotten, so that the first movement after the page does not turn the view
+            WindowEvent::CursorPos(..) if c.toggles.orders.input.active => overlay.last_cursor_pos = None,
             WindowEvent::CursorPos(xpos, ypos) => {
                 // A scripted run (--walk) or a replay is not steered by a real mouse
                 if let (Some((last_x, last_y)), None, false) = (overlay.last_cursor_pos, args.walk, c.session.playback.is_some()) {
@@ -564,7 +584,7 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
     // Running stands the player up straight: a lean the pad toggled is dropped (a held Q or E is the player's own)
     let aiming = c.console.down(Action::Walk);
     overlay.pad.set_aim_ease(c.toggles.modern_view.then_some(c.pview.aim));
-    let elsewhere = c.toggles.menu_open || c.prompt.is_open() || overlay.gate.showing() || c.testrun.note_open();
+    let elsewhere = c.toggles.menu_open || c.prompt.is_open() || overlay.gate.showing() || c.testrun.note_open() || c.toggles.orders.input.active;
     overlay.pad.set_door(c.pressed.door.at.pad.filter(|_| !c.pressed.door.zoomed && !elsewhere));
     let mut outs = overlay.pad.poll(aiming);
     // A pad button already down at the first frame is the menus': it counts after it is let go
@@ -575,7 +595,8 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
     if !aiming && (c.console.down(Action::Speed) || c.toggles.run_latch) {
         outs.extend(overlay.pad.drop_lean());
     }
-    c.toggles.pad_push = overlay.pad.walk_push();
+    c.toggles.stick_pitch = overlay.pad.turns_pitch();
+    c.toggles.pad_push = if c.toggles.orders.input.active { 0 } else { overlay.pad.walk_push() };
     for out in outs {
         c.toggles.pad_active = true;
         match out {
@@ -583,7 +604,7 @@ pub fn poll_window(pass: InputPass, glfw: &mut glfw::Glfw, events: &glfw::GlfwRe
                 let action = if down { glfw::Action::Press } else { glfw::Action::Release };
                 route(Event::Key(input, action), base_speed, overlay, c);
             }
-            PadOut::Look(dx, dy) if steered && !overlay.gate.showing() && !c.prompt.is_open() && !c.testrun.note_open() && !c.toggles.menu_open => {
+            PadOut::Look(dx, dy) if steered && !overlay.gate.showing() && !c.prompt.is_open() && !c.testrun.note_open() && !c.toggles.menu_open && !c.toggles.orders.input.active => {
                 turn_view(c, dx, dy);
             }
             PadOut::Look(..) => {}
@@ -605,8 +626,15 @@ fn turn_view(c: &mut Controls, dx: f32, dy: f32) {
         c.toggles.orbit.0 -= dx * sensitivity;
         c.toggles.orbit.1 = (c.toggles.orbit.1 - dy * sensitivity).clamp(-60.0, 60.0);
     } else {
-        look(&mut c.pview.camera, dx, dy, sensitivity);
+        look(&mut c.pview.camera, dx, dy, sensitivity, c.pview.look_limit.unwrap_or(rogue_reborn::sim::FREE_LOOK_LIMIT));
     }
+}
+
+/// The turn and look keys held for a frame: `held` is left, right, up, down, and `by` the degrees one turns the view
+pub(crate) fn turn_keys(camera: &mut Camera, held: [bool; 4], by: f32, limit: f32) {
+    let [left, right, up, down] = held.map(|k| if k { by } else { 0.0 });
+    camera.yaw += left - right;
+    camera.pitch = (camera.pitch + up - down).clamp(-limit, limit);
 }
 
 /// How far the mouse's move `by` turns the view: not at all without MOUSE LOOK, and up and down
@@ -618,9 +646,13 @@ fn mouse_turn(by: [f32; 2], look: bool, invert: bool) -> [f32; 2] {
     [by[0], if invert { -by[1] } else { by[1] }]
 }
 
-pub(crate) fn look(camera: &mut Camera, dx: f32, dy: f32, sensitivity: f32) {
+/// Degrees a second a turn or look key turns the view
+pub(crate) const KEY_TURN: f32 = 180.0;
+
+/// The mouse's or the stick's turn of the view, `limit` degrees up and down at most (`Sim::look_limit`)
+pub(crate) fn look(camera: &mut Camera, dx: f32, dy: f32, sensitivity: f32, limit: f32) {
     camera.yaw -= dx * sensitivity;
-    camera.pitch = (camera.pitch - dy * sensitivity).clamp(-89.0, 89.0);
+    camera.pitch = (camera.pitch - dy * sensitivity).clamp(-limit, limit);
 }
 
 // Sends an event to whatever owns the keys. The console key and Escape are handled first. An
@@ -927,6 +959,33 @@ mod tests {
         assert_eq!(aim_zoom(true, false, Some(0.05), false, true), (false, true, false));
     }
 
+    // A gun with one scope step went to it at every hold of the trigger, though the player had stepped it out with the d-pad
+    #[test]
+    fn a_held_aim_goes_back_to_the_step_the_player_left_the_gun_at() {
+        use rogue_reborn::sim::{ZOOM_FIRST, ZOOM_IN};
+        let mut steps = crate::state::AimSteps::default();
+        steps.see(Some(("rifle", 0)), false);
+        assert_eq!(steps.press(), [ZOOM_FIRST], "a gun never stepped: its first step");
+        // Stepped out while held: the next holds only aim
+        steps.see(Some(("rifle", 0)), true);
+        steps.see(Some(("rifle", 0)), false);
+        assert!(steps.press().is_empty());
+        // Another gun keeps its own
+        steps.see(Some(("sniper", 2)), true);
+        assert_eq!(steps.press(), [ZOOM_FIRST, ZOOM_IN]);
+        // Letting go puts the scope at none, which is no choice of his
+        steps.see(Some(("sniper", 0)), false);
+        assert_eq!(steps.press(), [ZOOM_FIRST, ZOOM_IN]);
+        steps.see(Some(("rifle", 0)), false);
+        assert!(steps.press().is_empty());
+        // Stepped in again: back to the scope
+        steps.see(Some(("rifle", 1)), true);
+        assert_eq!(steps.press(), [ZOOM_FIRST]);
+        // The binoculars or a grenade in hand: as before
+        steps.see(None, true);
+        assert_eq!(steps.press(), [ZOOM_FIRST]);
+    }
+
     // The first-step hold and the tap that follows a scope step are modern handling's: with it off (a Legacy game, an older scene) the
     // aim button is the gesture it was, the hold's press steps the cycle and a tap after a step steps again
     #[test]
@@ -1003,7 +1062,7 @@ mod tests {
         let turned = |invert: bool| {
             let mut camera = Camera::new();
             let [dx, dy] = mouse_turn([30.0, -20.0], true, invert);
-            look(&mut camera, dx, dy, 0.1);
+            look(&mut camera, dx, dy, 0.1, 89.0);
             (camera.yaw, camera.pitch)
         };
         assert_eq!(turned(false), (-3.0, 2.0));
@@ -1020,12 +1079,44 @@ mod tests {
     #[test]
     fn twice_the_sensitivity_turns_twice_as_far() {
         let (mut slow, mut fast) = (Camera::new(), Camera::new());
-        look(&mut slow, 30.0, -20.0, 0.1);
-        look(&mut fast, 30.0, -20.0, 0.2);
+        look(&mut slow, 30.0, -20.0, 0.1, 89.0);
+        look(&mut fast, 30.0, -20.0, 0.2, 89.0);
         assert_eq!((slow.yaw, slow.pitch), (-3.0, 2.0));
         assert_eq!((fast.yaw, fast.pitch), (-6.0, 4.0));
-        look(&mut fast, 0.0, -1000.0, 0.2);
+        look(&mut fast, 0.0, -1000.0, 0.2, 89.0);
         assert_eq!(fast.pitch, 89.0);
+    }
+
+    #[test]
+    fn the_mouse_and_stick_stop_at_the_look_limit() {
+        for limit in [rogue_reborn::sim::LOOK_LIMIT, rogue_reborn::sim::FREE_LOOK_LIMIT] {
+            let mut camera = Camera::new();
+            for (dy, want) in [(-1000.0, limit), (2000.0, -limit)] {
+                look(&mut camera, 0.0, dy, 0.2, limit);
+                assert_eq!(camera.pitch, want);
+            }
+        }
+    }
+
+    // Half a circle a second, and through a scope that halves the field of view a quarter
+    #[test]
+    fn a_turn_key_held_a_second_turns_half_a_circle_and_less_through_a_scope() {
+        for (zoom, want) in [(1.0, 180.0), (2.0, 90.0)] {
+            let mut toggles = crate::state::Toggles::new(&crate::args::Args::default(), 0);
+            (toggles.zoom_factor, toggles.modern_view) = (zoom, false);
+            let mut camera = Camera::new();
+            for (held, pick) in [([true, false, false, false], 1.0), ([false, true, false, false], -1.0)] {
+                camera.yaw = 0.0;
+                for _ in 0..60 {
+                    turn_keys(&mut camera, held, KEY_TURN / 60.0 * toggles.view_ratio(0.0), 60.0);
+                }
+                assert!((camera.yaw - pick * want).abs() < 0.01, "zoom {zoom}: {}", camera.yaw);
+            }
+            turn_keys(&mut camera, [false, false, true, false], 100.0, 60.0);
+            assert_eq!(camera.pitch, 60.0);
+            turn_keys(&mut camera, [false, false, false, true], 200.0, 60.0);
+            assert_eq!(camera.pitch, -60.0);
+        }
     }
 
     #[test]

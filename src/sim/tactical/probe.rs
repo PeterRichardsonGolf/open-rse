@@ -780,7 +780,9 @@ mod tests {
             let slot = sim.add_player(sample.first().map_or([0.0; 3], |s| s.0)).expect("a player");
             let walk = |sim: &mut crate::sim::Sim, a: V3, b: V3| -> (bool, V3) {
                 sim.players[slot].player = Player::new(a);
-                sim.players[slot].peek = None;
+                sim.players[slot].drop_peek();
+                // He did not walk here: no way up of the last walk slows him
+                sim.players[slot].climb = Default::default();
                 for _ in 0..(4.0 / crate::sim::TICK) as usize {
                     let at = sim.players[slot].player.pos;
                     if flat(at, b) <= 15.0 && (at[1] - b[1]).abs() <= STEP {

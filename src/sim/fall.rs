@@ -262,7 +262,7 @@ impl Sim {
                 met(if self.gadgets.placed[i].kind == ChargeKind::Breaching { faces_met(&m, &model.faces, foot, DOWN) } else { box_met(&m, model.bounds, foot, DOWN) });
             }
         }
-        for o in &self.gadgets.objects {
+        for o in self.gadgets.objects.iter().filter(|o| !o.wear.gone) {
             let Some(body) = &o.body else { continue };
             let m = turned_matrix(o.pos, o.turn);
             for face in &body.faces {

@@ -7,7 +7,7 @@ use anyhow::{Result, bail, ensure};
 use crate::bytes::{Reader, Writer};
 use crate::hud_modern::{order_text, own_code, state_word};
 use crate::plan::{RoeMode, RoeSpeed};
-use crate::sim::{MAX_PLAYERS, Sim, squad::Squad};
+use crate::sim::{MOST_MEN, Sim, squad::Squad};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TeamView {
@@ -17,7 +17,7 @@ pub struct TeamView {
     pub operator: Option<String>,
     pub mode: Option<RoeMode>,
     pub speed: Option<RoeSpeed>,
-    /// The word of the last order for a while, then the go code waited for, then the standing order
+    /// The word of the last order for a while, then that they search, then the go code waited for, then the standing order
     pub order: String,
     /// The word of the last order, while it is shown
     pub caption: Option<String>,
@@ -51,7 +51,7 @@ impl TeamView {
             operator: Some(squad.name_of(me)).filter(|n| !n.starts_with("Member ")),
             mode: Some(view.mode()),
             speed: Some(view.speed()),
-            order: caption.clone().or_else(|| own_code(&lines)).unwrap_or_else(|| order_text(view.order()).to_string()),
+            order: caption.clone().or_else(|| lines.iter().find(|l| l.player && l.step == "search").map(|l| l.action.clone())).or_else(|| own_code(&lines)).unwrap_or_else(|| order_text(view.order()).to_string()),
             caption,
             snipers_hold: !squad.sniper_control(),
             men: squad.team_slots(me),
@@ -94,7 +94,7 @@ impl TeamView {
             men: read_men(r)?,
             others: {
                 let n = r.u8()? as usize;
-                ensure!(n <= MAX_PLAYERS, "too many teams");
+                ensure!(n <= MOST_MEN, "too many teams");
                 (0..n).map(|_| Ok(OtherTeam { number: r.varint()?, state: r.string()?, men: read_men(r)? })).collect::<Result<_>>()?
             },
             left_out: r.bool()?,
@@ -123,9 +123,9 @@ fn men(w: &mut Writer, slots: &[usize]) {
 
 fn read_men(r: &mut Reader) -> Result<Vec<usize>> {
     let n = r.u8()? as usize;
-    ensure!(n <= MAX_PLAYERS, "too many men");
+    ensure!(n <= MOST_MEN, "too many men");
     let slots: Vec<usize> = (0..n).map(|_| Ok(r.u8()? as usize)).collect::<Result<_>>()?;
-    ensure!(slots.iter().all(|&s| s < MAX_PLAYERS), "no such man");
+    ensure!(slots.iter().all(|&s| s < MOST_MEN), "no such man");
     Ok(slots)
 }
 
@@ -143,7 +143,7 @@ mod tests {
         for v in [full.clone(), TeamView::default()] {
             assert_eq!(TeamView::read(&mut Reader::new(&bytes(&v))).unwrap(), v);
         }
-        let wrong = TeamView { men: vec![MAX_PLAYERS], ..full };
+        let wrong = TeamView { men: vec![MOST_MEN], ..full };
         assert!(TeamView::read(&mut Reader::new(&bytes(&wrong))).is_err());
     }
 }

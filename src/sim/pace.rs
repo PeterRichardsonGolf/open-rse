@@ -123,9 +123,12 @@ impl Sim {
             return (None, false);
         }
         if input.forward != input.back {
-            let way = movement::movement_from_keys(input.forward, input.back, false, false, input.run);
+            let run = self.plays_run(slot, input.forward, input.back, input.run);
+            let way = movement::movement_from_keys(input.forward, input.back, false, false, run);
             let load = self.paced_load(Actor::Player(slot));
-            (Some(movement::loaded_pace(way, input.crouch, load, p.wounds, p.leg_wounds, self.tired(slot)) * crate::motion::scale(self.motion_clock)), input.run)
+            let fatigued = self.tired(slot);
+            let up = movement::slowdown_sloped(load, p.wounds, fatigued, p.climb.factor()) / movement::slowdown_tired(load, p.wounds, fatigued);
+            (Some(movement::loaded_pace(way, input.crouch, load, p.wounds, p.leg_wounds, fatigued) * up * crate::motion::scale(self.motion_clock)), run)
         } else if self.pace_played.contains(&slot) && input.left != input.right {
             (Some(p.moved_speed / self.speed_scale.max(f32::MIN_POSITIVE)), input.run)
         } else {

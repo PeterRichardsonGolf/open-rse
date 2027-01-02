@@ -290,6 +290,28 @@ pub struct ReticleDraw {
     pub center_color: [f32; 3],
     /// A range finder's text, where it starts (pixels right and up from the middle) and its colour
     pub text: Option<(String, [f32; 2], [f32; 3])>,
+    /// Whether it blinks as the spread closes (`reticle::blinks`)
+    pub blinks: bool,
+}
+
+impl ReticleDraw {
+    /// As one picture of its blink shows it (`Blink::step` with the view's own `blink`): none while it is hidden. One
+    /// that does not blink is left as it is, and so is the blink
+    pub fn blink(mut self, blink: &std::cell::Cell<rogue_reborn::reticle::Blink>, left: f32, dt: f32) -> Option<ReticleDraw> {
+        use rogue_reborn::reticle::Flicker;
+        if !self.blinks {
+            return Some(self);
+        }
+        let mut state = blink.get();
+        let look = state.step(left, dt);
+        blink.set(state);
+        match look {
+            Flicker::Hidden => return None,
+            Flicker::Bright => [self.marker_color, self.center_color] = [self.marker_color, self.center_color].map(rogue_reborn::reticle::bright),
+            Flicker::Plain => {}
+        }
+        Some(self)
+    }
 }
 
 /// A rectangle `[left, bottom, right, top]` in pixels from the point (`cx`, `cy`), with the
@@ -696,5 +718,45 @@ mod tests {
         let (big, _) = observer_places([0, 0, 3840, 1910]);
         assert_eq!(big[0], [740.0, 350.0]);
         assert_eq!(big[2][0] - big[0][0], 1180.0 * 2.0 - OBSERVER_CORNER);
+    }
+}
+
+#[cfg(test)]
+mod blink_tests {
+    use super::ReticleDraw;
+    use rogue_reborn::reticle::{Blink, Layout};
+    use std::cell::Cell;
+
+    fn cross(blinks: bool) -> ReticleDraw {
+        let red = |v: f32| [v / 255.0, 0.0, 0.0];
+        ReticleDraw { layout: Layout { center: None, pieces: Vec::new(), arms: [[0.0; 4]; 4], rims: None }, marker_tex: None, center_tex: None, piece_tex: Vec::new(), marker_color: red(153.0), center_color: red(73.0), text: None, blinks }
+    }
+
+    #[test]
+    fn a_blinking_crosshair_is_gone_or_twice_as_bright() {
+        let blink = Cell::new(Blink::default());
+        let red = |r: &ReticleDraw| [r.marker_color[0], r.center_color[0]].map(|v| (v * 255.0).round() as u8);
+        let seen: Vec<Option<[u8; 2]>> = (0..14).map(|_| cross(true).blink(&blink, 0.0, 0.1).map(|r| red(&r))).collect();
+        assert_eq!(seen[..4], [Some([153, 73]), None, Some([255, 146]), None]);
+        assert_eq!(seen[12..], [Some([153, 73]); 2]);
+    }
+
+    #[test]
+    fn one_that_does_not_blink_is_not_stepped() {
+        let blink = Cell::new(Blink::default());
+        for _ in 0..3 {
+            assert_eq!(cross(false).blink(&blink, 0.0, 0.1).unwrap().marker_color[0], 153.0 / 255.0);
+        }
+        assert_eq!(blink.get(), Blink::default());
+    }
+
+    // The blink's colours go in before the blocked crosshair's, which stays as it is, and only a crosshair that is
+    // drawn steps it
+    #[test]
+    fn the_frame_blinks_the_crosshair_it_draws() {
+        let frame = include_str!("overlay.rs");
+        let at = |what: &str| frame.find(what).unwrap_or_else(|| panic!("{what}"));
+        let (made, blink, blocked) = (at("assets.reticle_draw("), at(".and_then(|r| r.blink(&pview.blink, rogue_reborn::reticle::left_seen(sim.spread_left(me), sim.spread_closing(me),"), at("r.marker_color = BLOCKED_RETICLE"));
+        assert!(made < blink && blink < blocked);
     }
 }

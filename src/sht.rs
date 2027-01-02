@@ -51,6 +51,17 @@ pub struct Area {
     pub chains: Vec<Chain>,
 }
 
+impl Area {
+    /// The floor triangles of the area that may be over or under (x, z), in the file's order: all that
+    /// hold it are among them
+    fn floors_near(&self, x: f32, z: f32) -> &[u16] {
+        match self.grid.cell(x, z) {
+            Some((i, j)) => self.grid.floors.get(i * self.grid.cells[1] + j).unwrap_or(&self.floor_tris),
+            None => &self.floor_tris,
+        }
+    }
+}
+
 /// A way through an area between two of its links
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chain {
@@ -84,6 +95,9 @@ impl CoverPoint {
 /// `min` and `max` (x, z), with the area's cover points in each cell, x-major: the cell (i, j) is
 /// `cover[i * cells[1] + j]`; and the same way the room's wall strips near each cell (indexes into
 /// `Room::walls`), which the walk sweep tests (`sim::sweep`). An area with no floor has no cells.
+/// `floors` is not in the file: the room's floor triangles that may lie over each cell, worked out
+/// from them once (`Room::list_floors`), so that a floor is found without a look at every triangle
+/// of a great yard. Empty where it was not worked out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Grid {
     pub min: [f32; 2],
@@ -91,6 +105,7 @@ pub struct Grid {
     pub cells: [usize; 2],
     pub cover: Vec<Vec<u16>>,
     pub walls: Vec<Vec<u16>>,
+    pub floors: Vec<Vec<u16>>,
 }
 
 impl Grid {
@@ -135,6 +150,27 @@ pub struct FloorTri {
 }
 
 impl FloorTri {
+    /// A box across the floor (lowest x, z, highest x, z) with every point the triangle `holds` in
+    /// it; none when its edges are too near one line to tell
+    fn reach(&self) -> Option<[f32; 4]> {
+        let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            let ([a1, b1, c1], [a2, b2, c2]) = (self.edges[i].map(f64::from), self.edges[j].map(f64::from));
+            let det = a1 * b2 - a2 * b1;
+            // The sine of the angle between the two edges: the sharper the corner, the further out rounding may put it
+            let sharp = det.abs() / (a1.hypot(b1) * a2.hypot(b2));
+            if !(sharp > REACH_SHARPEST) {
+                return None;
+            }
+            let (at, out) = ([(b1 * c2 - b2 * c1) / det, (c1 * a2 - c2 * a1) / det], REACH_MARGIN / sharp);
+            for k in 0..2 {
+                b[k] = b[k].min(at[k] - out);
+                b[k + 2] = b[k + 2].max(at[k] + out);
+            }
+        }
+        Some(b.map(|v| v as f32))
+    }
+
     fn read(rec: &[u8]) -> FloorTri {
         let f = |at: usize| f32::from_le_bytes(rec[at..at + 4].try_into().unwrap());
         let edge = |k: usize| [f(14 + 12 * k), f(18 + 12 * k), f(22 + 12 * k)];
@@ -220,6 +256,13 @@ impl Wall {
     }
 }
 
+/// How far out of its corners a floor triangle is listed (`FloorTri::reach`), over the sine of the corner: far more than
+/// the rounding of the edges' f32 at the ends of a level
+const REACH_MARGIN: f64 = 0.5;
+
+/// The sharpest corner (its sine) whose place is trusted: a triangle with a sharper one is listed in every cell
+const REACH_SHARPEST: f64 = 1e-3;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Room {
     pub name: String,
@@ -234,6 +277,31 @@ pub struct Room {
     pub bounds: [f32; 6],
     /// The cells of that grid along x, y and z
     pub cells: [usize; 3],
+}
+
+impl Room {
+    /// Lists each area's floor triangles by the cells of its grid (`Grid::floors`). The cells are found as a point's is,
+    /// kept inside the grid, so a triangle past the grid's edge is found from the edge's cells
+    pub fn list_floors(&mut self) {
+        for area in &mut self.areas {
+            let [a, b] = area.grid.cells;
+            let mut floors = vec![Vec::new(); a * b];
+            for &k in &area.floor_tris {
+                let Some(tri) = self.floor_tris.get(k as usize) else { continue };
+                let (low, high) = match tri.reach() {
+                    Some([x0, z0, x1, z1]) => (area.grid.cell(x0, z0), area.grid.cell(x1, z1)),
+                    None => (Some((0, 0)), Some((a.saturating_sub(1), b.saturating_sub(1)))),
+                };
+                let (Some((i0, j0)), Some((i1, j1))) = (low, high) else { continue };
+                for i in i0..=i1 {
+                    for cell in &mut floors[i * b + j0..=i * b + j1] {
+                        cell.push(k);
+                    }
+                }
+            }
+            area.grid.floors = floors;
+        }
+    }
 }
 
 /// A way between two areas: the area at each end (room and area index) and its node there (none
@@ -415,7 +483,7 @@ fn area(r: &mut Reader) -> Result<(Area, String)> {
         cover.push((0..k).map(|_| r.u16()).collect::<Result<Vec<_>>>()?);
         r.skip(16)?;
     }
-    let grid = Grid { min, max, cells: [a, b], cover, walls };
+    let grid = Grid { min, max, cells: [a, b], cover, walls, floors: Vec::new() };
     let n = r.count(16)?;
     let mut nodes = Vec::with_capacity(n);
     for _ in 0..n {
@@ -492,7 +560,9 @@ pub fn parse(bytes: &[u8], portals: usize) -> Result<Sht> {
             }
         }
         r.u8()?;
-        rooms.push(Room { name, floor_tris, walls, areas, floors, bounds, cells: [a, b, c] });
+        let mut room = Room { name, floor_tris, walls, areas, floors, bounds, cells: [a, b, c] };
+        room.list_floors();
+        rooms.push(room);
     }
     r.lists(portals * 2, 12)?;
     let find = |rooms: &[Room], room: &str, area: &str| -> Result<(usize, usize)> {
@@ -638,7 +708,7 @@ impl Sht {
             for (a, area) in room.areas.iter().enumerate() {
                 // (height above, floor height, top)
                 let mut under: Option<(f32, f32, f32)> = None;
-                for tri in area.floor_tris.iter().filter_map(|&k| room.floor_tris.get(k as usize)) {
+                for tri in area.floors_near(p[0], p[2]).iter().filter_map(|&k| room.floor_tris.get(k as usize)) {
                     if !tri.holds(p[0], p[2]) {
                         continue;
                     }
@@ -680,7 +750,7 @@ impl Sht {
     fn area_floor(&self, at: (usize, usize), p: V3) -> Option<f32> {
         let room = self.rooms.get(at.0)?;
         let area = room.areas.get(at.1)?;
-        area.floor_tris.iter().filter_map(|&k| room.floor_tris.get(k as usize))
+        area.floors_near(p[0], p[2]).iter().filter_map(|&k| room.floor_tris.get(k as usize))
             .filter(|t| t.holds(p[0], p[2])).filter_map(|t| t.height_at(p[0], p[2]))
             .filter(|y| p[1] - y >= -5.0).max_by(f32::total_cmp)
     }
@@ -704,7 +774,7 @@ impl Sht {
         const PROBE: f32 = 175.0;
         let probe = to[1] + PROBE;
         fn under<'a>(room: &'a Room, area: &'a Area, x: f32, z: f32) -> impl Iterator<Item = f32> + 'a {
-            area.floor_tris.iter().filter_map(|&k| room.floor_tris.get(k as usize)).filter(move |t| t.holds(x, z)).filter_map(move |t| t.height_at(x, z))
+            area.floors_near(x, z).iter().filter_map(|&k| room.floor_tris.get(k as usize)).filter(move |t| t.holds(x, z)).filter_map(move |t| t.height_at(x, z))
         }
         // A link is crossed as seen from above only: with no floor in its other area at or under the probe, the area is kept
         let stepped = self.step_area(at, from, to);
@@ -818,7 +888,7 @@ pub(crate) mod tests {
     pub(crate) fn flat_level(size: f32, cover: Vec<CoverPoint>, second: Vec<CoverPoint>) -> Sht {
         let n = (2.0 * size / 100.0).ceil() as usize;
         let area = |points: Vec<CoverPoint>, floor: bool| {
-            let mut grid = Grid { min: [-size, -size], max: [size, size], cells: [n, n], cover: vec![Vec::new(); n * n], walls: vec![Vec::new(); n * n] };
+            let mut grid = Grid { min: [-size, -size], max: [size, size], cells: [n, n], cover: vec![Vec::new(); n * n], walls: vec![Vec::new(); n * n], floors: vec![] };
             for (k, p) in points.iter().enumerate() {
                 let (i, j) = grid.cell(p.at[0], p.at[2]).unwrap();
                 grid.cover[i * n + j].push(k as u16);
@@ -1101,7 +1171,7 @@ pub(crate) mod tests {
             links,
             floor_tris,
             cover,
-            grid: Grid { min: [0.0, 0.0], max: [200.0, 100.0], cells: if cells.is_empty() { [0, 0] } else { [2, 2] }, walls: if cells.is_empty() { vec![] } else { vec![vec![0], vec![], vec![], vec![0]] }, cover: cells },
+            grid: Grid { min: [0.0, 0.0], max: [200.0, 100.0], cells: if cells.is_empty() { [0, 0] } else { [2, 2] }, walls: if cells.is_empty() { vec![] } else { vec![vec![0], vec![], vec![], vec![0]] }, cover: cells, floors: vec![] },
             chains: vec![],
         };
         Sht {
@@ -1129,7 +1199,8 @@ pub(crate) mod tests {
         let level = cover_level();
         let bytes = write(&level, 2);
         let sht = parse(&bytes, 2).unwrap();
-        assert_eq!(sht, level);
+        // The lists of floors by cell are not the file's
+        assert_eq!(unlisted(&sht), level);
         let area = &sht.rooms[0].areas[0];
         assert_eq!(area.cover[1], CoverPoint { at: [150.0, 0.0, 80.0], d1: [-1.0, 1.0], d2: [1.0, 1.0], crouch: true });
         assert_eq!(area.grid.cover_in(1, 1), &[1]);
@@ -1146,7 +1217,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_cell_is_the_whole_cells_from_the_grids_low_corner_kept_inside_it() {
-        let grid = Grid { min: [100.0, -50.0], max: [400.0, 50.0], cells: [3, 4], cover: vec![], walls: vec![] };
+        let grid = Grid { min: [100.0, -50.0], max: [400.0, 50.0], cells: [3, 4], cover: vec![], walls: vec![], floors: vec![] };
         // 100 a cell along x, 25 along z
         assert_eq!(grid.cell(100.0, -50.0), Some((0, 0)));
         assert_eq!(grid.cell(199.9, -25.1), Some((0, 0)));
@@ -1449,8 +1520,98 @@ pub(crate) mod tests {
 
     // Every shipped level reads with its cover points, each in the cell of its area's grid that
     // holds it, and every floor triangle finds its plane in the level's map
+    /// The same level with no triangle listed by its cells: every floor is looked for among all of an area's
+    fn unlisted(sht: &Sht) -> Sht {
+        let mut s = sht.clone();
+        s.rooms.iter_mut().flat_map(|r| &mut r.areas).for_each(|a| a.grid.floors.clear());
+        s
+    }
+
+    /// Asserts that `sht` finds the floors at `p` that it finds with every triangle looked at
+    fn finds_as_unlisted(sht: &Sht, full: &Sht, at: (usize, usize), p: V3) {
+        assert_eq!(sht.floor_of(p), full.floor_of(p), "the floor at {p:?}");
+        assert_eq!(sht.area_floor(at, p), full.area_floor(at, p), "the floor of area {at:?} at {p:?}");
+        assert_eq!(sht.mover_floor_own(at, p, p, true), full.mover_floor_own(at, p, p, true), "a body's floor from {at:?} at {p:?}");
+    }
+
+    /// The triangle of the corners `c` across the floor, at height `y`
+    fn tri_of(c: [[f32; 2]; 3], y: f32) -> FloorTri {
+        let mut t = FloorTri { top: y, bottom: y, plane: Some([0.0, 0.0, y]), ..Default::default() };
+        for k in 0..3 {
+            let (p, q, r) = (c[k], c[(k + 1) % 3], c[(k + 2) % 3]);
+            let (a, b) = (q[1] - p[1], p[0] - q[0]);
+            let long = a.hypot(b).max(f32::MIN_POSITIVE);
+            let e = [a / long, b / long, -(a * p[0] + b * p[1]) / long];
+            t.edges[k] = e;
+            t.sides[k] = e[0] * r[0] + e[1] * r[1] + e[2] >= 0.0;
+        }
+        t
+    }
+
     #[test]
-    fn every_shipped_sht_reads_with_its_cover_points() {
+    fn a_floor_listed_by_its_cell_is_found_as_among_all_of_them() {
+        // A yard of 400 triangles, some past its grid's edge and some nearly a line, at a level's far end
+        let mut n = 7u32;
+        let mut next = |low: f32, high: f32| {
+            n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            low + (n >> 8) as f32 / (1 << 24) as f32 * (high - low)
+        };
+        let o = 30000.0;
+        let mut corners: Vec<[[f32; 2]; 3]> = (0..400).map(|_| {
+            let (x, z) = (next(o - 200.0, o + 1200.0), next(o - 200.0, o + 1200.0));
+            [[x, z], [x + next(-150.0, 150.0), z + next(-150.0, 150.0)], [x + next(-150.0, 150.0), z + next(-150.0, 150.0)]]
+        }).collect();
+        corners.extend((0..20).map(|k| [[o, o + 50.0 * k as f32], [o + 1000.0, o + 50.0 * k as f32], [o + 500.0, o + 50.0 * k as f32 + 0.01]]));
+        let tris: Vec<_> = corners.iter().enumerate().map(|(k, &c)| tri_of(c, k as f32)).collect();
+        let grid = Grid { min: [o, o], max: [o + 1000.0, o + 1000.0], cells: [20, 25], ..Default::default() };
+        let area = Area { floor_tris: (0..tris.len() as u16).collect(), grid, ..Default::default() };
+        let mut room = Room { floor_tris: tris, areas: vec![area], bounds: [o - 500.0, -100.0, o - 500.0, o + 1500.0, 1000.0, o + 1500.0], ..Default::default() };
+        room.list_floors();
+        let s = Sht { rooms: vec![room], links: Vec::new() };
+        let full = unlisted(&s);
+        let longest = s.rooms[0].areas[0].grid.floors.iter().map(Vec::len).max().unwrap();
+        assert!(longest < 100, "a cell lists {longest} of the 420");
+        let mut found = 0;
+        for c in &corners {
+            for k in 0..3 {
+                let mid = [(c[k][0] + c[(k + 1) % 3][0]) / 2.0, (c[k][1] + c[(k + 1) % 3][1]) / 2.0];
+                for [x, z] in [c[k], mid, [next(o - 300.0, o + 1300.0), next(o - 300.0, o + 1300.0)]] {
+                    let p = [x, next(0.0, 500.0), z];
+                    finds_as_unlisted(&s, &full, (0, 0), p);
+                    found += full.floor_of(p).is_some() as usize;
+                }
+            }
+        }
+        assert!(found > 1000, "only {found} points over a floor");
+    }
+
+    #[test]
+    fn every_shipped_levels_floors_are_found_by_their_cells_as_among_all_of_them() {
+        let (mut points, mut listed) = (0, 0);
+        for map in shipped_maps() {
+            let Ok(level) = crate::map::read(&map) else { continue };
+            let Ok(sht) = read_with_planes(&map, &level) else { continue };
+            let full = unlisted(&sht);
+            for (r, room) in sht.rooms.iter().enumerate() {
+                for (a, area) in room.areas.iter().enumerate() {
+                    listed += area.grid.floors.iter().map(Vec::len).sum::<usize>();
+                    // Some of each area's triangles: on their corners and just by them, where rounding tells
+                    for t in area.floor_tris.iter().step_by(area.floor_tris.len() / 8 + 1).filter_map(|&k| room.floor_tris.get(k as usize)) {
+                        for [x, z] in corners(t) {
+                            for d in [-0.05, 0.0, 0.05] {
+                                finds_as_unlisted(&sht, &full, (r, a), [x + d, t.top + 1.0, z - d]);
+                                points += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{points} points, {listed} triangles listed");
+    }
+
+    /// Every level of the install with a `.sht` beside it
+    fn shipped_maps() -> Vec<PathBuf> {
         let folders = std::fs::read_dir("data/map").map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
         let mut maps: Vec<PathBuf> = folders.iter()
             .flat_map(|f| std::fs::read_dir(f).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default())
@@ -1459,6 +1620,12 @@ pub(crate) mod tests {
             .collect();
         maps.sort();
         maps.dedup_by_key(|p| p.to_string_lossy().to_lowercase());
+        maps
+    }
+
+    #[test]
+    fn every_shipped_sht_reads_with_its_cover_points() {
+        let maps = shipped_maps();
         if maps.is_empty() {
             eprintln!("no data: skipped");
             return;

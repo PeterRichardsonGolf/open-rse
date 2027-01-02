@@ -18,6 +18,7 @@ mod later_walk;
 mod loading_gl;
 mod map_window;
 mod opengl;
+mod orders_page;
 mod overlay;
 mod pad_input;
 mod player;
@@ -27,6 +28,7 @@ mod scene;
 mod session;
 mod split;
 mod settinglog;
+mod movie_player;
 mod shell_gl;
 mod shell_run;
 mod strip_gl;
@@ -49,7 +51,7 @@ use rogue_reborn::net::client::Status;
 use rogue_reborn::sim::movement::{Movement, animation_pace, hip_turn, movement_from_keys};
 use crate::args::parse_args;
 use crate::render::characters::{CharacterPass, FrameOutput, draw_characters};
-use crate::render::effects::{CasingPass, GlassPass, OutlinePass, draw_blast_lights, draw_casings, draw_flashes, draw_hit_bits, draw_marks, draw_outlines, draw_panes};
+use crate::render::effects::{CasingPass, GlassPass, HaloView, OutlinePass, draw_blast_lights, draw_casings, draw_door_lights, draw_flashes, draw_halos, draw_hit_bits, draw_marks, draw_outlines, draw_panes};
 #[cfg(feature = "viewmodel")]
 use crate::render::view_model::{ViewModelPass, draw_view_model};
 use crate::render::level::LevelDraw;
@@ -266,6 +268,9 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     let mut work_arms = rogue_reborn::work_anim::WorkArms::default();
     // The elite operatives' own night vision (par+): view only, never the sim's
     let mut elite_eyes = rogue_reborn::elite_night::EliteEyes::default();
+    // How bright each room is drawn, which the elite men's night vision goes by besides the light on them
+    let mut room_levels = session.baked.as_ref().map(|b| b.room_levels(level.as_ref(), &sim.visibility)).unwrap_or_default();
+    let mut gamma_rest = rogue_reborn::lighting::Rested::default();
     // The level's sky says whether it is night; under a day sky no place asks for night vision (see `dark_limit`)
     let level_sky = rogue_reborn::mission::sky(&session.map_path);
     input::grab_cursor(&mut window, true);
@@ -417,6 +422,13 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         script_presses(&args, &timing, base_speed, &mut overlay, &mut controls);
         script_keys(&args, &sim, me, &timing, &overlay, &mut controls);
         crate::testrun_client::drive(&mut controls, &mut sim, me, &mut squad, &mut npc_actor, timing.frames_drawn, timing.start_time.elapsed().as_secs_f32());
+        // The strip's orders page: its pointer and pad, and the orders its buttons give
+        let playing = squad.is_some() && quick.debrief_outcome().is_none() && !overlay.gate.showing();
+        if orders_page::step(&mut controls, &sim, orders_page::Around { mode: quick.video_mode(), playing })
+            && let (Some(snd), Some(path)) = (audio.sound.as_mut(), quick.sound_path(orders_page::PRESS_SOUND))
+        {
+            snd.from("menu").play_path(&path, 1.0);
+        }
         if let Some(word) = controls.testrun.restart.take() {
             resume = Some(word);
             controls.toggles.reload = true;
@@ -432,6 +444,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             sim.respawn = start_respawn;
             npc_actor.truncate(sim.npcs.len());
             controls.pview.follow(&sim, me);
+            controls.pview.leave_scene();
             bodies_down = 0;
             quick.restage();
             bodies.clear();
@@ -677,6 +690,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             if client.round.number != session.round_seen {
                 session.round_seen = client.round.number;
                 crate::events::leave_round(&mut scene, &mut events);
+                pview.leave_scene();
                 overlay.feed.clear();
             }
         }
@@ -686,6 +700,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         // Under modern handling the shoulder, the view's narrowing and the look's slowing are one transition, pinned to the optic's move under
         // way (`fov::AimMotion`); the look follows the view as shown (`Toggles::look_sensitivity`)
         toggles.modern_view = sim.modern_handling;
+        toggles.aim_steps.see(sim.scope_step(me), pressed.zoom_down.is_some() && pressed.zoom_stepped && pressed.zoom_log.is_empty());
         pview.aim = if sim.modern_handling {
             pview.aim_motion.blend = pview.aim;
             pview.aim_motion.step(step_dt, aiming, toggles.aim_time, sim.optic_seconds(me))
@@ -727,7 +742,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             }
         }
 
-        pview.viewed = me;
+        pview.view_on(me, watched_body);
         pview.fade_blast(&mut audio, step_dt);
 
         // What happened in the ticks: sounds to play, effects to draw, lines for the log
@@ -735,8 +750,10 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         let team_now: Vec<usize> = squad.as_ref().map(|squad| squad.team_slots(me)).or_else(|| told.map(|t| t.men.clone())).unwrap_or_default();
         let others_now: Vec<(u32, Vec<usize>)> = squad.as_ref().map(|squad| squad.other_team_slots(me))
             .or_else(|| told.map(|t| t.others.iter().map(|o| (o.number, o.men.clone())).collect())).unwrap_or_default();
-        let sex_now = |slot: usize| squad.as_ref().map_or(rogue_reborn::actor::Sex::Male, |squad| squad.sex_of(slot));
-        let pitch_now = |slot: usize| squad.as_ref().and_then(|squad| squad.pitch_of(slot));
+        // (a joined game has no squad here: the server's list of men says who each one is)
+        let seated: Vec<Option<(rogue_reborn::actor::Sex, Option<f32>)>> = if squad.is_some() { Vec::new() } else { sim.seats.iter().map(|s| s.actor.as_ref().map(|a| (a.sex, a.radio_pitch))).collect() };
+        let sex_now = |slot: usize| squad.as_ref().map_or_else(|| seated.get(slot).copied().flatten().map_or(rogue_reborn::actor::Sex::Male, |(sex, _)| sex), |squad| squad.sex_of(slot));
+        let pitch_now = |slot: usize| squad.as_ref().map_or_else(|| seated.get(slot).copied().flatten().and_then(|(_, pitch)| pitch), |squad| squad.pitch_of(slot));
         let pass = EventPass { args: &args, assets: &assets, me, team: &team_now, others: &others_now, sex_of: &sex_now, pitch_of: &pitch_now, game_time, watch_pose, player_ejector: player_ejector.as_ref(), blood: toggles.blood_on(), projected: toggles.projected_textures, fx_extras: toggles.fx_extras, blast_whiteout: toggles.blast_whiteout, near_miss_whiz: toggles.near_miss_whiz, corpse_wounds: toggles.corpse_wounds,
             says_falls: toggles.says_falls(session.net.is_some()), man_down_call: toggles.calls_man_down(), alone: session.net.is_none() };
         // The wounds stay on the bodies they were laid on, for as long as those are the same ones
@@ -747,11 +764,8 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         hitches.skip();
         handle_events(events, pass, &mut sim, &mut audio, &mut pview, &mut overlay, &mut scene);
         hitches.lap(Phase::Events);
-        // Nothing of a flash stays on a man who is down, nor on the view of one dead and watching a round
-        pview.sights.retain(|&slot, _| sim.players.get(slot).is_some_and(|p| p.respawn_at.is_none()));
-        if watch_pose.is_some() {
-            pview.sights.clear();
-        }
+        // Nothing of a flash stays on a man who is down
+        pview.keep_sights(&|slot| sim.players.get(slot).is_some_and(|p| p.respawn_at.is_none()));
         // The pool under each body that has finished falling: drawn only, from the bodies' own state
         if let Some(chars) = sim.characters.as_ref() {
             let anchor = |npc: &sim::characters::Npc, t: f32, names: &[&str]| {
@@ -769,11 +783,16 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
                     chars.placement(npc).to_world(m)
                 })
             };
-            scene.pools.update(&sim.npcs, game_time, toggles.blood_pools(), sim.fall_clock(), &|m| chars.frames_of(m), &anchor);
+            // Cut onto the floors of the room the bone point is in, and of those through its doorways
+            let cut = |at: [f32; 3], radius: f32| {
+                let room = crate::render::characters::room_at(&level, &sim.visibility, at).or_else(|| sim.world.floor_rooms(at).first().copied());
+                room.map_or_else(Vec::new, |n| rogue_reborn::blood::lay(at, radius, n, level.portals(), &|r| sim.world.room_floors(r, at, radius)))
+            };
+            scene.pools.update(&sim.npcs, game_time, toggles.blood_pools(), sim.fall_clock(), &|m| chars.frames_of(m), &anchor, &cut);
             // The same under each player's own body once it has fallen, by slot, with the body as it is drawn.
             // The fall speed is 1: `death_fall_speed` applies to terrorists only, operatives always fall at 1.
             let fallen = scene.player_falls(sim.players.len(), |slot| crate::render::characters::fallen_body(&sim, &assets, slot), |slot| chars.worn.get(&slot).copied());
-            scene.player_pools.update(&fallen, game_time, toggles.blood_pools(), 1.0, &|m| chars.frames_of(m), &anchor);
+            scene.player_pools.update(&fallen, game_time, toggles.blood_pools(), 1.0, &|m| chars.frames_of(m), &anchor, &cut);
         }
 
         if toggles.first_person {
@@ -788,17 +807,18 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             if !observing {
                 scene.remote_anim.forget(me);
             }
-            let wanted = if observing { Movement::Idle } else { movement_from_keys(shown.forward, shown.back, shown.left, shown.right, shown.run) };
+            let wanted = if observing { Movement::Idle } else { movement_from_keys(shown.forward, shown.back, shown.left, shown.right, sim.plays_run(me, shown.forward, shown.back, shown.run)) };
             // A wall stops the walking animation; standing still can fire or reload
             let walking = match watched_motion {
                 Some((m, ..)) => crate::view::walks(m),
                 None => wanted != Movement::Idle && moved >= 5.0,
             };
+            let thrown = sim.throw_shown(me, game_time);
             let now = if let Some((m, ..)) = watched_motion {
                 m
             } else if walking {
                 wanted
-            } else if sim.players[me].throw.is_some() {
+            } else if thrown.is_some() {
                 Movement::Throw
             } else if sim.players[me].reload_until.is_some() {
                 Movement::Reload
@@ -823,8 +843,8 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             // A reload's frame follows its progress, and is picked where the body is drawn
             pview.player_frame = if let Some((_, frame, _)) = watched_motion {
                 frame
-            } else if let (Movement::Throw, Some(th)) = (pview.movement, sim.players[me].throw) {
-                ((game_time - th.start) / sim::THROW_SECONDS).clamp(0.0, 1.0) * (frames - 1.0)
+            } else if let (Movement::Throw, Some(shown)) = (pview.movement, thrown) {
+                shown.frame.unwrap_or(shown.share * (frames - 1.0))
             } else {
                 (pview.player_frame + rate * rogue_reborn::motion::rate(sim.motion_clock) * dt) % frames
             };
@@ -887,17 +907,15 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             toggles.last_rooms = current_rooms.iter().map(|s| s.to_string()).collect();
         }
 
-        // Compute dynamic aspect and clip planes
-        let (w, h) = window.get_size();
-        // The 3D view: the size level's rectangle above the panel, or the whole window (the modern HUD's)
-        let (fw, fh) = window.get_framebuffer_size();
+        // Compute dynamic aspect and clip planes. The window's sizes are those the quick menu asked for this frame
+        let [[w, h], [fw, fh]] = quick.sizes;
+        // The 3D view has the whole window, whichever HUD is drawn over it
         quick.load_menus();
         let panel = quick.panel_fit([fw, fh]);
         // The strip's unit in the window's own coordinates, where the bar is placed: the framebuffer
         // may have more pixels than the window has points
         let unit = rogue_reborn::action_bar::window_unit(panel.scale, w, fw);
-        let panel_h = ((fh as f32 - panel.offset[1]) * h as f32 / fh.max(1) as f32).round() as i32;
-        let view = toggles.view_rect([w, h], panel_h);
+        let view = toggles.view_rect([w, h]);
         let (half_tan, aspect) = rogue_reborn::viewport::projection(view, toggles.world_fov(pview.aim));
         // A flashbang just seen goes where it was on the screen, as the view looks now
         pview.place_flash(half_tan, aspect, &|slot| {
@@ -921,6 +939,14 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         let player_flash: Vec<bool> = sim.players.iter().enumerate().map(|(slot, p)| scene.player_flashes.shows(slot, shot_at(p.flash_until), game_time) && !p.equipped_grenade).collect();
         let npc_flash: Vec<bool> = sim.npcs.iter().enumerate().map(|(i, n)| scene.npc_flashes.shows(i, n.last_shot, game_time)).collect();
 
+        // A change of ACTION GAMMA or its switch lights the level again
+        let gamma = rogue_reborn::lighting::gamma_in_force(args.gamma, toggles.use_action_gamma, toggles.gamma);
+        if let Some(gamma) = gamma_rest.take(gamma, raw_dt, timing.frames_drawn > 0)
+            && session.relight(gamma)
+        {
+            room_levels = session.baked.as_ref().map(|b| b.room_levels(level.as_ref(), &sim.visibility)).unwrap_or_default();
+        }
+
         // The characters' lights change over a quarter second, a frame at a time
         if let Some(l) = session.lighting.as_ref() {
             l.begin_frame(step_dt, toggles.dynamic_lighting);
@@ -934,7 +960,10 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         elite_eyes.keep_only(&men);
         if let Some(l) = session.lighting.as_ref() {
             for &slot in &men {
-                let level_here = rogue_reborn::elite_night::light_level(crate::render::characters::standing_light(l, &level, &sim.visibility, sim.players[slot].player.pos).tint);
+                let feet = sim.players[slot].player.pos;
+                let on_him = rogue_reborn::elite_night::light_level(crate::render::characters::standing_light(l, &level, &sim.visibility, feet).tint);
+                let room = sim.room_number([feet[0], feet[1] + 10.0, feet[2]]).and_then(|r| room_levels.get(&r).copied());
+                let level_here = rogue_reborn::elite_night::place_level(on_him, room);
                 let dark = rogue_reborn::elite_night::dark_limit(level_sky.as_deref(), toggles.elite_night_dark);
                 elite_eyes.step(slot, level_here, dark, toggles.elite_night_hold, step_dt);
             }
@@ -948,12 +977,23 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             pview.sight_mut(slot).set_night(on);
         }
         // A wound's red, or the darkening over a fallen man, comes before night vision and the flash's fade
-        let hurt = view_filter(&sim, me, game_time);
-        let night_seen = toggles.first_person && own_items && watch_pose.is_none() && hurt.is_none();
-        pview.night_fade = pview.sight().filter(|s| night_seen && !s.white()).map_or(0.0, |s| s.green());
-        toggles.night = pview.night_fade > 0.0;
+        let own_view = toggles.first_person && own_items && watch_pose.is_none();
+        let night = pview.sight().filter(|s| !s.white()).map_or(0.0, |s| s.green());
+        let view_now = view_of(&sim, me, game_time, own_view, night);
+        pview.night_fade = view_now.night_fade;
+        // Unlit: in night vision, and for the moment of a wound's red
+        toggles.night = view_now.unlit;
         let world = WorldPass { args: &args, level: &level, sim: &sim, session: &session, level_draw: &level_draw, me, game_time, step_dt, aspect, z_near, z_far, watch_pose, camera_feet, current_rooms: &current_rooms };
-        crate::render::window::set_view(&window, view);
+        crate::render::window::set_view([w, h], [fw, fh], view);
+        // A wound reddens the view for a moment. After a flash, when night vision goes off and once a fallen operative's
+        // body is down, the level and the models are drawn dark (see death_view.rs and render/dark.rs).
+        // Watching, the red and the dark of the player's own wounds are not shown; a flash's dark is the watched man's
+        let fallen = own_view.then(|| rogue_reborn::death_view::fallen_dim(game_time, crate::frame::fallen_at(&sim, me))).flatten();
+        let sight = pview.sight();
+        let shade = rogue_reborn::flash::shade(fallen, view_now.filter, sight.is_some_and(|s| s.night()), sight.and_then(|s| s.light()));
+        // With no texture unit to spare the whole picture is multiplied instead, sparks and all
+        let filter = if crate::render::dark::frame(shade.dark) { shade.red } else { Some([shade.dark; 3]) };
+        crate::render::dark::pass("draw_world");
         let drawn = draw_world(world, &toggles, &mut pview, &mut textures);
         // The view of a man who is down goes into the run's log as his fall begins and as it ends
         if let (Some((_, lies)), Some(hit)) = (pview.fallen_head, sim.players[me].hit) {
@@ -964,6 +1004,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             }
         }
         let characters = CharacterPass { args: &args, assets: &assets, level: &level, sim: &sim, session: &session, toggles: &toggles, timing: &timing, drawn: &drawn, frame: frame.as_ref(), me, game_time, step_dt, npc_actor: &npc_actor, player_flash: &player_flash, npc_flash: &npc_flash, watched_body, draw_feet, player_ejector: player_ejector.as_ref(), work: &work_arms };
+        crate::render::dark::pass("draw_characters");
         draw_characters(&characters, &pview, &mut scene, &mut out);
         crate::render::footprints::track(&mut scene.prints, &mut out.feet, &sim, &level, &mut audio.footsteps, step_dt);
         for at in out.breaths.drain(..) {
@@ -982,12 +1023,22 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         // Additive light sprites are drawn unfogged
         crate::render::world::set_fog(&level_draw, &toggles, false);
         // The original's light patches always; our lights only with their setting
+        crate::render::dark::pass("draw_blast_lights");
         draw_blast_lights(&mut scene.spotlights, &assets, textured, step_dt);
         if toggles.dynamic_blast_light {
             draw_blast_lights(&mut scene.blast_lights, &assets, textured, step_dt);
         } else {
             scene.blast_lights.clear();
         }
+        // A lit doorway is a surface of the room beyond: drawn and fogged with it
+        crate::render::dark::pass("draw_door_lights");
+        draw_door_lights(&mut scene.door_lights, crate::camera::listener_of(pview.ears()).pos, step_dt, &|room| {
+            let shows = drawn.shows_in(&[room]);
+            if shows {
+                crate::render::world::set_fog(&level_draw, &toggles, drawn.fog.is_some() && (drawn.eye_fogged || drawn.fog_rooms.contains(&room)));
+            }
+            shows
+        });
         crate::render::world::set_fog(&level_draw, &toggles, false);
         // What was on a destroyed leaf went with it
         scene.decals.retain(|d| !d.door().is_some_and(|i| sim.door_gone(i)));
@@ -1006,46 +1057,83 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             crate::render::effects::step_smoke(&mut scene, &sim, level.as_ref(), step_dt);
         }
         let bursts = scene.sprays.update(step_dt, &sim.objects, |k| (sim.object_stage(k), sim.object_fallen(k)));
+        // 2, 4 or 6 puffs by the DETAIL LEVEL
+        let puffs = 2 * (toggles.detail_level.min(2) as u32 + 1);
+        scene.sprays.engine_smoke(step_dt, puffs, &sim.dead_engines(), |at| {
+            if sim.room_number(at).is_some_and(|r| scene.drift_rooms.contains(&r)) { rogue_reborn::impact::ROOM_DRIFT } else { [0.0; 3] }
+        });
         audio.sprays(&bursts, &scene.sprays.loops(), pview.ears());
         scene.sprays.see(game_time, &drawn.visible_rooms);
         draw_marks(&mut scene, &assets, textured, &pview.camera, step_dt, game_time, toggles.blood_on(), &level_draw.see_through, &paper_front);
         let glass = GlassPass { sim: &sim, level: &level, session: &session, drawn: &drawn, textured, step_dt };
+        crate::render::dark::pass("draw_panes");
         draw_panes(glass, &mut scene.fractures, &scene.cracks, &mut textures);
+        crate::render::dark::pass("draw_hit_bits");
         draw_hit_bits(&scene, &assets, level.as_ref(), &session.map_num, &mut textures, textured, &pview.camera);
         let casings = CasingPass { sim: &sim, assets: &assets, level: &level, session: &session, toggles: &toggles, drawn: &drawn, camera: pview.ears(), view_to_map: drawn.view_to_map, me, game_time, step_dt, gate_showing: overlay.gate.showing() };
+        crate::render::dark::pass("draw_casings");
         draw_casings(casings, &mut scene, &mut out);
         if textured && !scene.prints.is_empty() {
             let art = scene.footprint_art.get_or_insert_with(crate::render::footprints::FootprintArt::load);
-            crate::render::footprints::draw(&scene.prints, art);
+            // Fogged with the floor each lies on
+            // One colour for every print, from the level's ambient; the picture alone in night vision
+            let color = if toggles.night { [1.0; 3] } else { rogue_reborn::lighting::print_color(session.lighting.as_ref()) };
+            crate::render::dark::pass("footprints");
+            crate::render::footprints::draw(&scene.prints, art, color, &|at| {
+                let room = crate::render::characters::room_at(&level, &sim.visibility, at);
+                crate::render::world::set_fog(&level_draw, &toggles, drawn.fog.is_some() && (drawn.eye_fogged || room.is_some_and(|r| drawn.fog_rooms.contains(&r))));
+            });
+            crate::render::world::set_fog(&level_draw, &toggles, false);
         }
         let weather = crate::render::weather::WeatherPass { args: &args, sim: &sim, level: &level, session: &session, toggles: &toggles, drawn: &drawn, camera: &pview.camera, view_to_map: drawn.view_to_map, step_dt };
         crate::render::weather::draw_weather(weather, &mut scene);
         crate::render::world::set_fog(&level_draw, &toggles, false);
+        crate::render::dark::pass("draw_flashes");
         draw_flashes(&assets, textured, &mut out, &|s| !flash_in_front(s));
         let tactical = squad.as_ref().and_then(|s| s.tactical());
         let sightings = squad.as_ref().map_or_else(Vec::new, |s| s.team_sightings().map(|(_, store)| store).collect());
+        crate::render::dark::pass("draw_outlines");
         draw_outlines(OutlinePass { level: &level, sim: &sim, frame: frame.as_ref(), me, draw_feet, tactical, sightings }, &toggles);
-        let lit = |at: [f32; 3]| session.lighting.as_ref().map_or([1.0; 3], |l| crate::render::characters::standing_light(l, &level, &sim.visibility, at).tint);
-        // Charges and objects are lit corner by corner, by the ambient and their own room's lights
-        let baked = |at: [f32; 3], corners: &[([f32; 3], [f32; 3])]| session.lighting.as_ref().map_or_else(|| vec![[1.0; 3]; corners.len()], |l| {
-            l.object_colors(crate::render::characters::room_at(&level, &sim.visibility, at), corners)
-        });
+        let lit = |at: [f32; 3]| session.lighting.as_ref().filter(|_| !toggles.night).map_or([1.0; 3], |l| crate::render::characters::standing_light(l, &level, &sim.visibility, at).tint);
+        // Vehicles, remote devices and mission objects are lit; charges, mines and door pieces show their
+        // files' colours; in night vision all show their textures alone
+        let room_of = |at: [f32; 3]| crate::render::characters::room_at(&level, &sim.visibility, at);
+        crate::render::dark::pass("draw_vehicles");
         crate::render::gadgets::draw_vehicles(&sim, &session.map_num, textured, &lit);
-        crate::render::gadgets::draw_world(&sim, &session.map_num, textured, &baked);
-        crate::render::gadgets::draw_debris(&sim, &session.map_num, textured, toggles.detail_level, &lit);
+        crate::render::dark::pass("draw_gadgets");
+        crate::render::gadgets::draw_world(&sim, &session.map_num, textured, session.lighting.as_ref(), toggles.night, &room_of);
+        crate::render::dark::pass("draw_debris");
+        crate::render::gadgets::draw_debris(&sim, &session.map_num, textured, toggles.detail_level, session.lighting.as_ref(), toggles.night);
         // The doors seen through (BT02's paper doors) over everything behind them: the rooms, the
         // characters, the marks, panes, casings, flashes and objects; then the holes in them, and
         // the dust, sparks and flashes in front of them
         crate::render::world::set_fog(&level_draw, &toggles, false);
+        crate::render::dark::pass("draw_see_through_leaves");
         crate::render::world::draw_see_through_leaves(&level, &sim, &session, &level_draw, &toggles, &drawn, &mut textures);
         crate::render::effects::draw_door_holes(&scene, &assets, textured, &level_draw.see_through, toggles.blood_on());
         crate::render::effects::draw_front_effects(&scene, &assets, &pview.camera, toggles.blood_on(), &paper_front);
+        // The glows at the lamps, over the level and the men: the view's own man hides none from his eyes
+        let own = match watch_pose {
+            Some(_) => watched_body,
+            None => (toggles.first_person && !toggles.behind()).then_some(me),
+        };
+        let glows = HaloView { level: level.as_ref(), sim: &sim, drawn: &drawn, detail: toggles.detail_level, own };
+        crate::render::dark::pass("draw_halos");
+        draw_halos(&mut scene.halos, &assets, glows, &|room| {
+            crate::render::world::set_fog(&level_draw, &toggles, drawn.fog.is_some() && (drawn.eye_fogged || drawn.fog_rooms.contains(&room)));
+            true
+        });
         crate::render::world::set_fog(&level_draw, &toggles, false);
+        crate::render::dark::pass("draw_flashes");
         draw_flashes(&assets, textured, &mut out, &|_| true);
         #[cfg(feature = "viewmodel")]
         let view_model = ViewModelPass { args: &args, assets: &assets, level: &level, sim: &sim, session: &session, toggles: &toggles, me, game_time, aspect, player_flash: &player_flash, player_ejector: player_ejector.as_ref(), view_to_map: drawn.view_to_map, gate_showing: overlay.gate.showing(), aim: pview.aim };
         #[cfg(feature = "viewmodel")]
+        crate::render::dark::pass("draw_view_model");
+        #[cfg(feature = "viewmodel")]
         draw_view_model(view_model, &mut scene, &mut out);
+        // What follows goes with the HUD and keeps its own brightness
+        crate::render::dark::end();
 
         // The gadgets' effects go under the HUD: night vision, the scope, the sensor, a timed action's bar
         // (what is in hand is looked at once a frame, for the HUD's reticle too)
@@ -1058,15 +1146,9 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             let scope_sight = sim.players[me].arms.weapon().is_some_and(|w| rogue_reborn::reticle::is_scope(&w.reticle));
             crate::render::gadgets::draw_screen(view[2], view[3], &gadgets, game_time, modern, panel, scope_sight, !toggles.behind());
         }
-        // A wound reddens the view for a moment; once a fallen operative's body is down the view
-        // darkens. The HUD is drawn over it as it is. (See death_view.rs.)
-        // After a flash, and when night vision goes off, the picture comes back from black
-        if watch_pose.is_none() {
-            let hurt = view_filter(&sim, me, game_time).filter(|_| own_items && toggles.first_person);
-            let light = pview.sight().and_then(|s| s.light());
-            if let Some(filter) = rogue_reborn::flash::scene_filter(hurt, light) {
-                crate::render::gadgets::draw_filter(view[2], view[3], filter);
-            }
+        // A wound's red over the whole picture; the HUD is drawn over it as it is
+        if let Some(filter) = filter {
+            crate::render::gadgets::draw_filter(view[2], view[3], filter);
         }
 
         // Casings are owed only for this frame: a gun not drawn by now throws none later
@@ -1074,7 +1156,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
 
         // The 2D passes that follow are the window's
         hitches.lap(Phase::World);
-        crate::render::window::set_window(&window);
+        crate::render::window::set_window([fw, fh]);
 
         // A reticle set chosen in the options shows from the next frame, and so does a language
         // in the lobby's and the console's fonts
@@ -1084,12 +1166,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         // Debug text and the HUD
         let team: Vec<usize> = squad.as_ref().map(|squad| squad.team_slots(me)).or_else(|| session.told_of_teams().map(|t| t.men.clone())).unwrap_or_else(|| vec![me]);
         let selected: Vec<(usize, String)> = squad.as_ref().map_or_else(Vec::new, |squad| squad.tags(&sim));
-        let hud = HudPass { args: &args, assets: &assets, level: &level, sim: &sim, me, team: &team, squad: squad.as_ref(), style: rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style), selected: &selected, game_time, w, h, fps, perf: perf.sample(), render_time, watch_pose, current_rooms: &current_rooms, drawn_rooms: &drawn.drawn_rooms, view, unit, framebuffer: window.get_framebuffer_size().into(), mode: if rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style) == rogue_reborn::hud_modern::HudStyle::Original { quick.video_mode() } else { [0, 0] }, in_hand: &gadgets };
-        // Under the quick menu the view goes dark and its haze covers it; the HUD stays clear on top
-        {
-            let (fw, fh) = window.get_framebuffer_size();
-            quick.draw_backdrop([fw, fh]);
-        }
+        let hud = HudPass { args: &args, assets: &assets, level: &level, sim: &sim, me, team: &team, squad: squad.as_ref(), style: rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style), selected: &selected, game_time, step_dt, w, h, fps, perf: perf.sample(), render_time, watch_pose, current_rooms: &current_rooms, drawn_rooms: &drawn.drawn_rooms, view, unit, framebuffer: [fw, fh], mode: if rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style) == rogue_reborn::hud_modern::HudStyle::Original { quick.video_mode() } else { [0, 0] }, in_hand: &gadgets };
         // A picture asked for without the HUD (the launcher's mission pictures) shows the view alone
         let render_ms = if args.no_hud { 0.0 } else { overlay.draw_hud_and_debug(hud, &toggles, &timing, &pview, &session) };
         // The readout's windows run while it is on screen, in either HUD: any choice of `hud_dev` but off
@@ -1105,19 +1182,22 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             let up = sim.npcs.iter().filter(|n| n.terrorist && n.health.hp > 0.0).count();
             // In a split screen the HUD's own box counts them, and only the end is said here
             if up == 0 || split::window().is_none() {
-                let (fw, fh) = window.get_framebuffer_size();
                 hud::draw_count(fw, fh, up);
             }
         }
 
         // The lobby, the results and the chat, over the game, and the console over all
         overlay.draw_lobby(&mut session, &sim, me, game_time, &window, prompt.is_open());
+        // The options' picture of the game is copied before the menu is drawn; the quick menu's haze lies over the view and
+        // the HUD alike
+        if quick.preview_wanted() {
+            quick.copy_game([fw, fh]);
+        }
         {
-            let (fw, fh) = window.get_framebuffer_size();
+            quick.draw_backdrop([fw, fh]);
             quick.draw([fw, fh]);
         }
         if prompt.is_open() {
-            let (fw, fh) = window.get_framebuffer_size();
             draw_console(&prompt, &overlay.ui, &overlay.ui_gl, [fw, fh]);
         }
 
@@ -1142,7 +1222,6 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         // In the modern style the card stands inside its margins and clear of its blocks: the other
         // teams' stack, the readout when it is on, the mission lines and the weapon's picture
         let card_clear = (rogue_reborn::hud_modern::HudStyle::from_index(toggles.hud_style) == rogue_reborn::hud_modern::HudStyle::Modern).then(|| {
-            let (fw, fh) = window.get_framebuffer_size();
             let modern = rogue_reborn::hud_modern::ModernLayout::new(fw as f32, fh as f32, toggles.hud_scale, toggles.hud_max_aspect);
             let others = squad.as_ref().map_or(0, |s| s.team_lines(&sim, me).iter().filter(|l| !l.player).count().min(3));
             crate::testrun_card::Clear { clearance: modern.card_clearance(others, overlay.readout_bottom.get(), 4), modern_scale: modern.scale }
@@ -1156,6 +1235,10 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
             testrun.heard(sim.time, snd.take_notes());
         }
         // The roster and the round's kills go in a dump, which is rare: they are made only for one
+        // One player's mark in a split screen is every window's
+        if toggles.dump_requested && !args.dump && let Some((_, folder)) = split::window() {
+            split::Marks::ask(folder);
+        }
         toggles.dump_requested |= split_marks.as_mut().is_some_and(split::Marks::asked);
         let dumping = toggles.dump_requested || toggles.mark.is_some();
         let sound_lines = if dumping { audio.sound.as_ref().map_or_else(Vec::new, |s| s.dump_lines()) } else { Vec::new() };
@@ -1190,6 +1273,7 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
         hitches.skip();
         window.swap_buffers();
         if split::window().is_some() {
+            split::frame_up(&mut window);
             split_rate.frame();
         }
         hitches.lap(Phase::Swap);
@@ -1253,12 +1337,9 @@ fn game() -> Option<(Vec<std::ffi::OsString>, String)> {
     None
 }
 
-// The colour the player's own 3D view is multiplied by now, if any: once the body of their fallen
-// operative is down, its darkening; before that, a wound's red for a moment (see death_view.rs)
-fn view_filter(sim: &sim::Sim, me: usize, now: f32) -> Option<[f32; 3]> {
-    use rogue_reborn::death_view::{brightness, hit_tint};
-    match crate::frame::fallen_at(sim, me).filter(|&fallen| now >= fallen) {
-        Some(fallen) => Some([brightness(now, fallen); 3]),
-        None => hit_tint(now, sim.players.get(me)?.hit.map(|h| h.start)),
-    }
+// How the view of player `me` is drawn now: night vision, a wound's red or the darkening over a
+// fallen man (see death_view.rs). `own` says the view is out of his own eyes
+fn view_of(sim: &sim::Sim, me: usize, now: f32, own: bool, night: f32) -> rogue_reborn::death_view::ViewState {
+    let hit = sim.players.get(me).and_then(|p| p.hit.map(|h| h.start));
+    rogue_reborn::death_view::view_state(now, hit, crate::frame::fallen_at(sim, me), own, night)
 }

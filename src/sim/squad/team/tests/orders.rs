@@ -53,6 +53,8 @@ struct Came {
     in_at_end: (usize, usize),
     /// Where each grenade was last seen, past the step's doorway (positive) or short of it, and above it
     bursts: Vec<(f32, f32)>,
+    /// The men alive that a frag could hurt where it burst, the player's man and the thrower among them
+    endangered: Vec<usize>,
     places: Vec<String>,
 }
 
@@ -131,7 +133,7 @@ fn give_with(c: &Logged, mut each: impl FnMut(&mut Sim, &[usize], &Came)) -> Opt
         Command::TeamFrag
     };
     let answer = squad.command_aimed(&mut sim, HUMAN, command, Some(aim), None);
-    let mut came = Came { thrown: false, said: vec![answer.to_string()], most_in: 0, in_at_end: (0, slots.len()), bursts: Vec::new(), places: Vec::new() };
+    let mut came = Came { thrown: false, said: vec![answer.to_string()], most_in: 0, in_at_end: (0, slots.len()), bursts: Vec::new(), endangered: Vec::new(), places: Vec::new() };
     let (mut doorway, mut air) = (way.as_ref().map(|w| w.0), None::<V3>);
     let mut seen = 0;
     for _ in 0..(40.0 / TICK) as usize {
@@ -141,7 +143,12 @@ fn give_with(c: &Logged, mut each: impl FnMut(&mut Sim, &[usize], &Came)) -> Opt
         doorway = doorway.or_else(|| squad.team.room.as_ref().map(|r| r.0));
         match (sim.thrown.first().map(|t| t.grenade.pos), air.take()) {
             (Some(at), _) => air = Some(at),
-            (None, Some(at)) => came.bursts.extend(doorway.map(|d| (d.depth(at), at[1] - d.centre[1]))),
+            (None, Some(at)) => {
+                came.bursts.extend(doorway.map(|d| (d.depth(at), at[1] - d.centre[1])));
+                if c.kind == Grenade::FragGrenade {
+                    came.endangered.extend(frag_hurt_at(&sim, slots[0], &[at], sim.players[slots[0]].player.pos).map(|hurt| hurt.0));
+                }
+            }
             _ => {}
         }
         if let Some(d) = &doorway {
@@ -175,8 +182,12 @@ fn give_with(c: &Logged, mut each: impl FnMut(&mut Sim, &[usize], &Came)) -> Opt
 }
 
 /// The logged orders that end in no throw: in each a man would be in the frag's reach on some way it may fly, from every
-/// place the thrower could take
-const HELD: [&str; 2] = ["frag 259.6", "frag 275.6"];
+/// place the thrower could take. At the door of a hallway the last four are for, the team's look at the frag as it leaves the
+/// hand turns down throw after throw too, and how he leans as he throws decides whether one passes before the step is given
+/// up: with the original's peek (`Sim::peek_rules`) one does, from the fifth place he tries, and hurts nobody
+/// With bodies clear of the walls (`Sim::body_clearance`) the one thrower of the third order stands a little farther out: each
+/// throw he tries would hurt him, and the team goes in without one
+const HELD: [&str; 3] = ["frag 259.6", "frag 275.6", "frag 325.7"];
 
 #[test]
 fn the_logged_grenade_orders_end_in_a_throw_or_say_why_not() {
@@ -201,6 +212,7 @@ fn the_logged_grenade_orders_end_in_a_throw_or_say_why_not() {
             let went = if c.kind == Grenade::Flashbang { "a flashbang went in" } else { "a frag grenade went in" };
             assert!(came.said.iter().any(|l| l.ends_with(went)), "{}: {:?}", c.name, came.said);
             assert!(came.bursts.iter().any(|b| b.0 > 0.0), "{}: burst past the doorway: {:?}", c.name, came.bursts);
+            assert!(came.endangered.is_empty(), "{}: a frag burst in reach of slots {:?}", c.name, came.endangered);
         }
     }
     println!("thrown in {} of {}", LOGGED.len() - without.len(), LOGGED.len());
@@ -365,7 +377,9 @@ fn a_frag_called_off_for_a_man_near_says_it_cannot_once() {
         // The player stands in the room, where it would land
         let (mut sim, mut squad, mate) = ordered(ai, Grenade::FragGrenade, AT_DOOR, 3, [0.0, 0.0, 350.0]);
         sim.god = false;
-        // A small room behind the door: every throw through it ends near him
+        // A small room behind the door: every throw through it ends near him (the floor map's wall is what a stock
+        // team's test knows of it)
+        sim.sht = Some(strips(vec![strip_at(430.0, -1.0)]));
         sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([-900.0, 0.0, 95.0], [-45.0, 400.0, 105.0]), ([45.0, 0.0, 95.0], [900.0, 400.0, 105.0]), ([-900.0, 0.0, 420.0], [900.0, 400.0, 440.0])]);
         let who = cants(&mut sim, &mut squad, 25.0, |_| {});
         let skipped = detail_of(&squad, "skipped");

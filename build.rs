@@ -8,13 +8,18 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // The build's ID, which results, debug dumps and live.json record: see src/buildid.rs
     println!("cargo:rerun-if-env-changed=RR_BUILD_ID");
-    // HEAD itself only changes on a checkout; each commit appends to its log
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/logs/HEAD");
     // Without RR_BUILD_ID the ID hashes the tree's changes, so it follows the source
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     let git = |args: &[&str]| Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    // HEAD itself only changes on a checkout; each commit appends to its log. A worktree keeps both elsewhere, and a file
+    // that is not there counts as changed at every build, which then compiles everything again
+    for file in ["HEAD", "logs/HEAD"] {
+        let Some(path) = git(&["rev-parse", "--git-path", file]).map(|o| String::from_utf8_lossy(&o).trim().to_string()) else { continue };
+        if std::path::Path::new(&path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
     let head = git(&["rev-parse", "--short", "HEAD"]).map(|o| String::from_utf8_lossy(&o).trim().to_string());
     let mut changes = git(&["diff", "HEAD"]).unwrap_or_default();
     // New source files count, whether or not they were added with intent. Only those: a clone may hold a folder of game

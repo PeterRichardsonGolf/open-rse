@@ -15,7 +15,7 @@ use crate::sim::tactical::cache::{self, Fnv};
 pub const FILE_VERSION: u32 = 1;
 /// The rules the grid is built by, counted by hand: raised when the same level gives another
 /// grid. The test `the_grids_are_as_the_table_has_them` says when.
-pub const GRID_RULES: u32 = 2;
+pub const GRID_RULES: u32 = 3;
 
 const MAGIC: [u8; 4] = *b"RRGD";
 /// The magic, `FILE_VERSION`, `GRID_RULES`, the key, the body's length and its FNV-1a

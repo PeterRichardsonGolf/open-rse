@@ -7,7 +7,7 @@ use crate::gadget::Fall;
 use crate::mapobject::{placed, toughness_class, MapObject, Matrix, Shape, UNBREAKABLE};
 
 /// The points an object of each toughness class starts with: those left till it is destroyed, and till it breaks
-const POINTS: [(i32, i32); 5] = [(4, 2), (45, 30), (70, 60), (150, 100), (150, 100)];
+pub(super) const POINTS: [(i32, i32); 5] = [(4, 2), (45, 30), (70, 60), (150, 100), (150, 100)];
 /// The explosion an object's effect word sets off: the word, its `ecm.txt` record and the size it is drawn at
 const EXPLOSIONS: [(&str, &str, f32); 3] = [("small explosion", "Small Spherical", 1.0), ("medium explosion", "Medium Spherical", 1.5), ("large explosion", "Large Spherical", 2.0)];
 /// How far over an object's place its explosion goes off

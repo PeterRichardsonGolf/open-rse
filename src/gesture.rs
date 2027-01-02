@@ -57,6 +57,11 @@ impl Tapper {
         self.state = State::Idle;
     }
 
+    /// The press is taken for something else, a second button with it: no gesture comes of it. Whether it had become a hold
+    pub fn taken(&mut self) -> bool {
+        matches!(std::mem::take(&mut self.state), State::Down { held: true, .. })
+    }
+
     /// The button went down or up at `t`
     pub fn edge(&mut self, down: bool, t: f64) -> Vec<Gesture> {
         let mut out = Vec::new();
@@ -186,6 +191,12 @@ impl Gestures {
         self.tappers[k].edge(down, now).into_iter().map(|g| (g, aim)).collect()
     }
 
+    /// The source's press is taken for something else (see `Tapper::taken`). What ends with it
+    pub fn taken(&mut self, source: Source) -> Option<(Gesture, (f32, f32))> {
+        let k = source.index();
+        self.tappers[k].taken().then_some((Gesture::HoldEnd, self.aim[k]))
+    }
+
     /// What has come due, with the view as it was at the press that began it
     pub fn tick(&mut self) -> Vec<(Source, Gesture, (f32, f32))> {
         let now = self.clock;
@@ -222,6 +233,19 @@ mod tests {
         assert_eq!(k.tick(0.36), [Tap]);
         assert!(k.tick(0.5).is_empty());
         assert!(k.idle());
+    }
+
+    #[test]
+    fn a_press_taken_with_another_button_is_no_gesture() {
+        let mut k = t();
+        k.edge(true, 0.0);
+        assert!(!k.taken());
+        assert!(k.edge(false, 0.1).is_empty() && k.tick(1.0).is_empty());
+        // One that was a hold by then ends as one
+        k.edge(true, 2.0);
+        assert_eq!(k.tick(2.3), [HoldStart]);
+        assert!(k.taken());
+        assert!(k.edge(false, 2.4).is_empty() && k.tick(3.0).is_empty());
     }
 
     #[test]

@@ -20,7 +20,10 @@ pub use planning_load::LoadScreen;
 pub mod debrief;
 pub mod kit_page;
 pub mod layout;
+pub mod movie;
 pub mod mods_page;
+pub mod pages;
+mod our_pages;
 pub mod nav;
 pub mod plan_map;
 pub mod plan_map_ui;
@@ -31,6 +34,7 @@ pub mod plan_roster;
 pub mod plan_route;
 pub mod plan_stairs;
 pub mod plan_pages;
+pub mod remap;
 pub mod rewards;
 pub mod roster_page;
 pub mod roster_ui;
@@ -92,6 +96,8 @@ pub enum Draw {
     Clip(Option<[f32; 4]>),
     /// Every later draw is this opaque (its own alpha times this) until the next opacity
     Opacity(f32),
+    /// The game's frame as it was before the menus, whole, its shape kept, centred in the rectangle
+    Game { rect: [f32; 4] },
 }
 
 /// Where the F2 dump's line sits on the 640x480 grid: its top left, inside the screen's edge
@@ -103,10 +109,6 @@ pub const CURSOR: (&str, u32) = ("animatedarrow", 8);
 
 /// The arrow's frames a second: its eight go round once a second
 pub const CURSOR_FPS: f32 = CURSOR.1 as f32;
-
-/// How much of the game shows through under the quick menu: the original's view behind it is all
-/// but black in the retail shot, its haze's dots over that (measured from the shot)
-pub const UNDER_MENU_SHADE: f32 = 0.85;
 
 /// What the shell asks of the game around it
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +128,8 @@ pub enum Effect {
     Start(Vec<String>),
     /// Set a console setting: the line as the console takes it
     Cvar(String),
+    /// Settings the player chose as they now stand: the config save writes each, changed or not
+    Chosen(Vec<&'static str>),
     Quit,
     /// The quick menu closed: the mission goes on (RETURN TO MISSION, Escape, the prompt's NO,
     /// or the options window opened from it closing)
@@ -431,78 +435,6 @@ fn reversed(cvar: &str) -> bool {
     cvar == "aim_fov_scale"
 }
 
-/// Our own settings on tabs of their own in the options window, after the original's (added
-/// 2026-12-07): each tab's text and its rows (the cvar and its line). A blank row is a gap.
-pub const EXTRA_TABS: [(&str, &str, &[(&str, &str)]); 3] = [
-    ("view", "VIEW", &[
-        ("fov", "FIELD OF VIEW"),
-        #[cfg(feature = "viewmodel")]
-        ("viewmodel_fov", "WEAPON FIELD OF VIEW"),
-        ("aim_fov_scale", "AIM ZOOM"),
-        ("aim_time", "AIM TIME"),
-        ("pad_dpad_zoom", "D-PAD ZOOM WHILE AIMING"),
-        ("hud_style", "HUD"),
-        ("sensor_panel", "SENSOR SCREEN"),
-        ("hud_scale", "HUD SIZE"),
-        ("hud_strip", "ORIGINAL HUD STRIP"),
-        ("hud_strip_scale", "STRIP SIZE"),
-        ("hud_strip_opacity", "STRIP OPACITY"),
-        ("hud_panels", "HUD PANELS"),
-        ("hud_waypoints", "PLAN WAYPOINTS"),
-        ("hud_waypoint_action", "WAYPOINT ACTIONS"),
-        ("hud_context_icon", "USE KEY ICON"),
-        ("hud_max_aspect", "HUD WIDTH"),
-        ("menu_scale", "IN-GAME MENU SIZE"),
-        ("quick_restart", "RESTART IN PAUSE MENU"),
-        ("require_insertion_point", "START IN INSERTION ZONE"),
-        ("hud_dev", "FRAME RATE"),
-    ]),
-    ("gameplay", "GAMEPLAY+", &[
-        ("aim_assist", "PAD AIM ASSIST"),
-        ("lean_move", "WALK WHILE LEANING"),
-        ("death_fall_speed", "FASTER TERRORIST FALLS"),
-        ("handling", "GUN HANDLING"),
-        ("rainbow_ai", "TEAM AI"),
-        // par+: elite_balance
-        ("elite_balance", "TERRORISTS BY DIFFICULTY"),
-        ("map_plans", "SAME-MAP PLANS"),
-        ("hunt_safe_distance", "HUNT SAFE DISTANCE"),
-        ("language", "LANGUAGE"),
-        ("reticle_set", "RETICLES"),
-        ("zoom_hold", "HOLD TO ZOOM"),
-        ("smoke_cloud", "SMOKE BLOCKS SIGHT"),
-        ("doors_stop_blasts", "SHUT DOORS STOP BLASTS"),
-        ("fluid_doors", "FLUID DOOR OPENING"),
-        ("effective_flashes", "EFFECTIVE FLASHES"),
-        ("footsteps_heard", "TERRORISTS HEAR FOOTSTEPS"),
-        ("friendly_fire", "FRIENDLY FIRE"),
-        ("hunt_uncapped", "MORE HUNT TERRORISTS (UP TO 120)"),
-        ("hunt_teams", "TERRORISTS START IN FIRE TEAMS"),
-        ("start_prompt", "PROMPT FOR GAME START"),
-    ]),
-    ("effects", "EFFECTS+", &[
-        ("dynamic_blast_light", "BLASTS LIGHT THE WORLD"),
-        ("flash_wash", "FLASHBANG DARK AND WASH"),
-        ("blast_whiteout", "BLAST WHITE-OUT AND RINGING"),
-        ("fx_extras", "EXTRA BLAST AND IMPACT DEBRIS"),
-        ("man_down", "WHEN OPERATIVES FALL"),
-        ("casings", "SPENT CASINGS"),
-        ("near_miss_whiz", "BULLET WHIZ"),
-        ("corpse_wounds", "WOUNDS ON THE DEAD"),
-        ("fog_distance", "FOG DISTANCE"),
-        ("plan_3d_routes", "3D PLAN VIEW SHOWS ALL ROUTES"),
-        ("leaf_concealment", "SHOOT THROUGH LEAVES"),
-        ("body_clearance", "KEEP MEN OUT OF WALLS"),
-        ("camera_follow", "THIRD-PERSON CAMERA"),
-        // Here for room: GAMEPLAY+ holds no more rows than it has frames
-        ("team_room_entry", "TEAM CLEARS THE ROOM AFTER A BANG"),
-        // Here for room too: the strip's three rows took their places on VIEW
-        ("prompt_execute", "ASK BEFORE ACTION PHASE"),
-        ("prompt_default_plan", "ASK ABOUT HQ'S PLAN"),
-        ("plan_names", "PLAN NAMES AND BACKUPS"),
-    ]),
-];
-
 /// The additions on the SOUND and JOYSTICK pages, in their empty rows (par+: rate_of_fire, sound, pad_pointer): the page, the
 /// row (counted from its first, MASTER SOUND), the cvar and its line. A row without a line is a
 /// control set into one of the original's rows: the menu music volume's slider beside MENU MUSIC.
@@ -579,6 +511,7 @@ pub struct Options {
     open_top: usize,
     /// The screen's widget that had the focus when the window opened, which has it again after
     return_focus: Option<usize>,
+    ours: our_pages::OurState,
 }
 
 /// A slider: the bitmap of its levels and its two arrows
@@ -765,6 +698,10 @@ pub struct Shell {
     /// On a page with tabbed panels (the planning page), the open tab
     pub panel: String,
     pub options: Option<Options>,
+    /// The REMAP KEYS window, over the options window
+    pub remap: Option<remap::Remap>,
+    /// The keys as they are bound
+    pub keys: remap::Keys,
     /// The MODS page's lists
     pub mods: mods_page::ModsPage,
     /// The campaign whose set of mods the engine searches, from its screen to the main menu
@@ -800,6 +737,12 @@ pub struct Shell {
     /// The results window shown over the campaign screen by VIEW RESULTS, and whether the record says it was won
     pub results_view: Option<bool>,
     pub results_row: Option<usize>,
+    /// Where the results file of a single mission goes; none where none is written
+    pub results_log: Option<std::path::PathBuf>,
+    /// The difficulty of the results shown: 0 easy, 1 medium, 2 hard
+    pub results_difficulty: usize,
+    /// This debriefing's results file has been written
+    results_logged: bool,
     /// How many times the game's files were read again (a mod switched, a campaign picked): what
     /// draws the shell's art makes it again when this changes
     pub reloaded: u32,
@@ -868,17 +811,49 @@ pub struct Shell {
     pub prompt: Option<Prompt>,
     /// The options window was opened from the quick menu: closing it goes back to the mission
     game_options: bool,
+    /// The options page the player left the pause menu's window on
+    last_page: Option<String>,
+    /// Each setting's Stock, as the console takes it
+    pub stock: HashMap<String, String>,
+    /// The display's size in pixels
+    pub framebuffer: [i32; 2],
+    /// The video mode the game draws the strip in, which the host says
+    pub strip_mode: [u32; 2],
+    /// The values left in each HUD LOOK, kept while the game runs
+    looks: std::sync::Arc<std::sync::Mutex<our_pages::KeptLooks>>,
+    /// A mission runs under the menus, so that the options can show its frame
+    pub in_mission: bool,
+    /// The pad in use, whose names the notes give its buttons (None: the keyboard's keys)
+    pub pad_labels: Option<crate::testrun_keys::PadLabels>,
     /// Draw the pointer's arrow (the original draws its own; the system's is hidden), once the
     /// pointer has moved over the window
     pub cursor: bool,
     pointer_seen: bool,
-    /// In a game the quick menu's backdrop is drawn apart, under the HUD (`draw_backdrop`)
+    /// In a game the quick menu's backdrop is drawn apart, over the HUD (`draw_backdrop`)
     pub backdrop_apart: bool,
     /// The mission's results, while they show (the debriefing, or STATUS DISPLAY in a game)
     pub debrief: Option<debrief::Debrief>,
+    /// The men of the campaign's roster who came into the mission fatigued, by name
+    pub results_tired: Vec<String>,
+    /// The men of the campaign's roster who came into the mission with a wound, by name
+    pub results_wounded: Vec<String>,
+    /// How the results' table stands
+    table: debrief::Table,
     /// The results CONTINUE closed on its way out of the game: leaving the quick menu clears `debrief`, and the
     /// campaign's save after a won mission is made from these
     pub continued: Option<debrief::Debrief>,
+    /// The movie playing over the screen, and how many have been started
+    movies: Option<movie::Movies>,
+    pub movies_off: bool,
+    /// The program ends when the movies do
+    quit_after_movies: bool,
+    /// The pointer moved while a movie played
+    moved_under_movie: bool,
+    movie_serial: u32,
+    /// The mission the results are of was the campaign's last: a win shows the end movie
+    pub campaign_ends: bool,
+    /// The credits showing follow the campaign's end: the final movie follows them
+    final_movie_due: bool,
     /// The selection window open over the results, its widgets placed, and its choices
     pub choice: Option<debrief::Choice>,
     /// The custom mission's wins by mission and difficulty, whose medals its level list shows
@@ -932,7 +907,9 @@ impl Shell {
         if menus.screen("options").is_some_and(|o| o.pages.is_empty()) {
             eprintln!("data/menus.toml has no options pages: it is an older one, so the options window shows every page at once; make it again with rr --make-menus");
         }
-        Ok(Shell::new(menus, dp))
+        let mut shell = Shell::new(menus, dp);
+        shell.looks = our_pages::kept_in_this_run();
+        Ok(shell)
     }
 
     pub fn new(mut menus: Menus, dp: DataPath) -> Shell {
@@ -1013,6 +990,8 @@ impl Shell {
             plan_focus: None,
             panel: String::new(),
             options: None,
+            remap: None,
+            keys: remap::Keys::default(),
             message: None,
             debug_notice: None,
             focus: None,
@@ -1060,6 +1039,9 @@ impl Shell {
             results_plan_course: false,
             results_view: None,
             results_row: None,
+            results_log: None,
+            results_difficulty: 0,
+            results_logged: false,
             reloaded: 0,
             data_epoch: crate::gamedata::changes(),
             options_widgets: Vec::new(),
@@ -1069,11 +1051,28 @@ impl Shell {
             origin: [0, 0],
             prompt: None,
             game_options: false,
+            last_page: None,
+            stock: HashMap::new(),
+            framebuffer: [640, 480],
+            strip_mode: [640, 480],
+            looks: Default::default(),
+            in_mission: false,
+            pad_labels: None,
             cursor: false,
             pointer_seen: false,
             backdrop_apart: false,
             debrief: None,
+            results_tired: Vec::new(),
+            results_wounded: Vec::new(),
+            table: debrief::Table::default(),
             continued: None,
+            movies: None,
+            movies_off: false,
+            quit_after_movies: false,
+            moved_under_movie: false,
+            movie_serial: 0,
+            campaign_ends: false,
+            final_movie_due: false,
             choice: None,
             rewards: rewards::Rewards::default(),
             tip_by: None,
@@ -1115,6 +1114,8 @@ impl Shell {
             self.switch_play(crate::gamedata::Play::Menus);
         }
         let from = std::mem::replace(&mut self.screen, screen.to_string());
+        // Credits left early, or left and opened again, have no movie after them
+        self.final_movie_due = false;
         // The map keys held when the PLAN page loses the page are let go: the original kept such a
         // pan held (a defect of it, fixed here) and the map moved again when the page came back
         if from == "planning_plan" && screen != from {
@@ -1372,6 +1373,11 @@ impl Shell {
                     self.start_chosen();
                 }
             }
+            // The campaign's credits
+            Some("credits") if parts.get(1) == Some(&"final") => {
+                self.goto("credits");
+                self.final_movie_due = true;
+            }
             // `campaign` (the screen as it opens), `campaign:new` or `campaign:new:NAME` (name entry, the name typed), `campaign:branch[:NAME]` (a branch's)
             Some(campaign_ui::SCREEN) => {
                 // `campaign:at:PACK:FOLDER[:MISSION]` is the screen on that campaign, `campaign:plan:PACK:FOLDER:MISSION`
@@ -1498,7 +1504,7 @@ impl Shell {
                 self.goto("main_menu");
                 self.open_options();
                 let page = parts.get(1).copied().unwrap_or("");
-                let known = self.menus.screen("options").is_some_and(|o| o.pages.iter().any(|p| p.name == page)) || EXTRA_TABS.iter().any(|(n, _, _)| *n == page);
+                let known = self.menus.screen("options").is_some_and(|o| o.pages.iter().any(|p| p.name == page)) || pages::PAGES.iter().any(|p| p.0 == page);
                 if known {
                     self.show_page(page);
                 }
@@ -1527,8 +1533,13 @@ impl Shell {
     }
 
     pub fn open_options(&mut self) {
-        let page = self.menus.screen("options").and_then(|o| o.pages.first()).map_or("game".to_string(), |p| p.name.clone());
-        self.options = Some(Options { page, toggles: HashMap::new(), levels: HashMap::new(), picks: HashMap::new(), open: None, open_top: 0, return_focus: self.focus });
+        let mut page = self.menus.screen("options").and_then(|o| o.pages.first()).map_or("game".to_string(), |p| p.name.clone());
+        // From the pause menu: HUD the first time, then the page it was left on
+        if self.game_options {
+            page = self.last_page.clone().unwrap_or_else(|| "hud".to_string());
+        }
+        self.options = Some(Options { page: page.clone(), toggles: HashMap::new(), levels: HashMap::new(), picks: HashMap::new(), open: None, open_top: 0, return_focus: self.focus, ours: Default::default() });
+        self.show_slot(&page);
         self.focus = None;
         self.focus = self.default_focus();
         if self.mods_open() {
@@ -1537,6 +1548,10 @@ impl Shell {
     }
 
     pub fn close_options(&mut self) {
+        self.remap = None;
+        if self.game_options {
+            self.last_page = self.options.as_ref().map(|o| o.page.clone());
+        }
         let back = self.options.take().and_then(|o| o.return_focus);
         // Opened from the quick menu, which hid itself first: the game screen goes on with the
         // mission when it has the keys again (its event 0 resumes the game)
@@ -1549,7 +1564,9 @@ impl Shell {
     /// The name of what has the keys: the options window over the screen, the quick menu's
     /// prompt, or the screen (`game` in a game with no menu open)
     pub fn active(&self) -> &str {
-        if self.options.is_some() {
+        if self.remap.is_some() {
+            "remap"
+        } else if self.options.is_some() {
             "options"
         } else if self.prompt.is_some() {
             "prompt"
@@ -1563,6 +1580,8 @@ impl Shell {
     fn widgets(&self) -> &[Widget] {
         if let Some(p) = self.prompt.as_ref().filter(|_| self.helping()) {
             &p.widgets
+        } else if let Some(r) = &self.remap {
+            &r.widgets
         } else if self.options.is_some() {
             &self.options_widgets
         } else if let Some(p) = &self.prompt {
@@ -1685,8 +1704,8 @@ impl Shell {
             ["resume"] => self.close_quick_menu(),
             ["options"] => {
                 // The quick menu hides, and the game screen opens the options window (result 1)
-                self.open_options();
                 self.game_options = true;
+                self.open_options();
             }
             [then] if matches!(*then, "main_menu" | "abort" | "quit") => self.answer(then),
             // STATUS DISPLAY: the results window, which the game fills
@@ -1877,6 +1896,7 @@ impl Shell {
     fn build_options_widgets(&self) -> Vec<Widget> {
         let Some(o) = self.menus.screen("options") else { return Vec::new() };
         let mut ws = o.widgets.clone();
+        pages::trim_game_page(&mut ws);
         // VIDEO RESOLUTION lists the display's sizes, which the menu's own table has no words for
         if let (Some(w), Some(Cvar::Name { choices, .. })) = (ws.iter_mut().find(|w| w.id == 98 && w.page.as_deref() == Some("graphics")), self.cvars.get("video_resolution")) {
             w.item_keys = choices.iter().map(|c| format!("@{c}")).collect();
@@ -1904,12 +1924,12 @@ impl Shell {
             .filter(|r| r[0] < col[0] + col[2] && col[0] < r[0] + r[2]).map(|r| r[1] as i32 - TAB_CLEARANCE).min()
             .unwrap_or(GRID[1] as i32);
         let tab_h = rect_of(&last, &self.assets, &self.tables)[3].ceil() as i32;
-        let tab_step = match our_tab_step(after, pitch, tab_h, limit, EXTRA_TABS.len() as i32) {
+        let tab_step = match our_tab_step(after, pitch, tab_h, limit, our_pages::SLOTS as i32) {
             Ok(step) => step,
             // They do not fit: kept apart from each other at least, and said, until the column has
             // a second row or scrolls
             Err(step) => {
-                eprintln!("options: our {} tabs do not fit the tab column (a step of {step} for tabs {tab_h} high)", EXTRA_TABS.len());
+                eprintln!("options: our {} tabs do not fit the tab column (a step of {step} for tabs {tab_h} high)", our_pages::SLOTS);
                 tab_h
             }
         };
@@ -1929,15 +1949,34 @@ impl Shell {
             ws.push(w);
             id - 1
         };
-        // Every row of ours: our tabs' (each tab first) and those set into the original's pages
-        let mut rows: Vec<(&str, i32, &str, &str)> = Vec::new();
-        for (k, (page, text, tab_rows)) in EXTRA_TABS.iter().enumerate() {
+        // The three buttons of our pages, and the arrows that scroll them
+        for k in 0..our_pages::SLOTS {
             let mut tab = last.clone();
-            tab.text_key = Some(format!("@{text}"));
+            tab.text_key = None;
             tab.tooltip_key = None;
             tab.page = Some("all".to_string());
+            tab.rule = Some(format!("slot{k}"));
             next(&mut ws, tab, "all", after + tab_step * (k as i32 + 1));
-            rows.extend(tab_rows.iter().enumerate().filter(|(_, (c, _))| !c.is_empty()).map(|(r, (c, l))| (*page, r as i32, *c, *l)));
+        }
+        for (rule, art, y) in [("slots_up", "brief_text_uparrow", after + tab_step), ("slots_down", "brief_text_downarrow", after + tab_step * our_pages::SLOTS as i32 + 13)] {
+            let arrow = Widget { x: 160, w: 11, h: 9, bitmap: Some(art.to_string()), frames: 4, text_key: None, tooltip_key: None, rule: Some(rule.to_string()), ..last.clone() };
+            next(&mut ws, arrow, "all", y);
+        }
+        // Every added row: the seven pages' (the HUD page's by which HUD is on) and those added to the other pages
+        let original_hud = matches!(self.cvars.get("hud_style"), Some(Cvar::Int { value: 1, .. }));
+        let mut rows: Vec<(&str, i32, &str, &str)> = Vec::new();
+        for (page, _, page_rows) in pages::PAGES {
+            let shown = page_rows.iter().filter(|(c, _)| page != "hud" || pages::row_shown(c, original_hud));
+            rows.extend(shown.enumerate().map(|(r, (c, l))| (page, r as i32, *c, *l)));
+            // SET THIS PAGE BACK, the row after the last
+            if let (Some(mut l), Some(d)) = (label.clone(), dropdown.clone()) {
+                let y = row_top + row_pitch * rows.iter().filter(|r| r.0 == page).count() as i32 + 2;
+                l.text_key = Some("@SET THIS PAGE BACK".to_string());
+                l.tooltip_key = None;
+                next(&mut ws, l, page, y);
+                let button = Widget { kind: Kind::TextButton, w: 142, h: 15, item_keys: Vec::new(), arrow_bitmap: None, bitmap: None, text_key: None, tooltip_key: None, rule: Some("back".to_string()), ..d };
+                next(&mut ws, button, page, y);
+            }
         }
         rows.extend(PAGE_EXTRAS.iter().copied());
         {
@@ -1951,6 +1990,17 @@ impl Shell {
                     w.cvar = control.then(|| cvar.to_string());
                     w
                 };
+                // HUD LOOK is no setting of its own: it picks a look for the others
+                if cvar == "hud_style" {
+                    if let (Some(mut l), Some(mut d)) = (label.clone(), dropdown.clone()) {
+                        l.text_key = Some(format!("@{line}"));
+                        next(&mut ws, ours(l, false), page, y + 2);
+                        d.item_keys = pages::LOOK_NAMES.iter().map(|c| format!("@{c}")).collect();
+                        d.rule = Some("look".to_string());
+                        next(&mut ws, ours(d, true), page, y + 2);
+                    }
+                    continue;
+                }
                 match kind {
                     Some(Cvar::Bool(_)) | None => {
                         if let Some(mut t) = toggle.clone() {
@@ -1974,7 +2024,8 @@ impl Shell {
                         if let (Some(mut l), Some(mut d)) = (label.clone(), dropdown.clone()) {
                             l.text_key = Some(format!("@{line}"));
                             next(&mut ws, ours(l, false), page, y + 2);
-                            d.item_keys = choices.iter().map(|c| format!("@{}", c.to_uppercase())).collect();
+                            // The strip in one piece stands over the view as the others do, so its word says its shape
+                            d.item_keys = choices.iter().enumerate().map(|(k, c)| format!("@{}", if let Some(words) = pages::choice_words(cvar) { words.get(k).copied().unwrap_or(c).to_string() } else if cvar == "hud_strip" && c == "overlay" { "ONE PIECE".to_string() } else { c.to_uppercase() })).collect();
                             next(&mut ws, ours(d, true), page, y + 2);
                         }
                     }
@@ -2050,6 +2101,15 @@ impl Shell {
         // tool places empty: the bar's own dark squares show, nothing lights under the pointer
         if planning_page(&self.screen).is_some() && w.bitmap.as_deref() == Some("pmw_default_btn") {
             return false;
+        }
+        if self.options.is_some() && w.page.as_deref() == Some("all") {
+            match w.rule.as_deref() {
+                Some("slots_up") if !self.arrows().0 => return false,
+                Some("slots_down") if !self.arrows().1 => return false,
+                // The HUD page has its own lower half in place of the rows' frames
+                _ if w.kind == Kind::Frame && w.x >= 174 && w.y >= 304 && self.open_our_page() == Some("hud") => return false,
+                _ => {}
+            }
         }
         // Placed from the roster; recon icon vs legend icon swap when the legend row is active
         match w.rule.as_deref() {
@@ -2143,6 +2203,10 @@ impl Shell {
     }
 
     fn pick_of(&self, w: &Widget) -> usize {
+        if w.rule.as_deref() == Some("look") {
+            let now = self.look_now();
+            return pages::LOOKS.iter().position(|l| *l == now).unwrap_or(0);
+        }
         if let Some(Cvar::Int { value, .. } | Cvar::Name { value, .. }) = self.cvar_of(w).or_else(|| self.stored_cvar_of(w)).and_then(|c| self.cvars.get(&c)) {
             return *value;
         }
@@ -2158,13 +2222,13 @@ impl Shell {
 
     /// An option of the original's that sets nothing in this engine: drawn in its disabled look
     /// with what the original stores, and it takes no focus or click. The tabs and the window's
-    /// last button work; REMAP KEYS (91) opens a window this engine does not have.
+    /// last button work; REMAP KEYS (91) is not for a mission's options.
     fn inert(&self, w: &Widget) -> bool {
         if self.options.is_none() || w.id < 0 || w.id >= EXTRA_ID {
             return false;
         }
         if w.page.as_deref() == Some("all") {
-            return w.id == 91;
+            return w.id == 91 && self.game_options;
         }
         // The MODS page works
         if w.page.as_deref() == Some("mods") {
@@ -2201,7 +2265,7 @@ impl Shell {
             let tab = self.menus.screen("options")?.pages.iter().find(|p| p.name == o.page)?.tab?;
             ws.iter().position(|w| w.id == tab)
         });
-        first_tab.or_else(|| f.iter().find(|(i, _)| ws[*i].kind == Kind::List).map(|(i, _)| *i)).or_else(|| f.first().map(|(i, _)| *i))
+        self.first_row().or(first_tab).or_else(|| f.iter().find(|(i, _)| ws[*i].kind == Kind::List).map(|(i, _)| *i)).or_else(|| f.first().map(|(i, _)| *i))
     }
 
     pub(super) fn cm_takes_terrorists(&self) -> bool {
@@ -2211,6 +2275,9 @@ impl Shell {
     fn disabled(&self, w: &Widget) -> bool {
         if self.help_widget(w) {
             return false;
+        }
+        if self.remap.is_some() {
+            return self.remap_disabled(w);
         }
         // The terrorists' stepper works for the types that take a number of terrorists
         (self.screen == "custom_mission" && self.options.is_none() && (3..=6).contains(&w.id) && w.kind.is_button() && !self.cm_takes_terrorists())
@@ -2248,6 +2315,9 @@ impl Shell {
             self.open_dropdown(d, at);
             return;
         }
+        if self.our_nav(dir) {
+            return;
+        }
         if self.plan_win_open() {
             return self.plan_win_nav(dir);
         }
@@ -2263,6 +2333,9 @@ impl Shell {
         if self.plan_page_active() {
             return self.plan_nav(dir);
         }
+        if self.table_nav(dir) {
+            return;
+        }
         if let Some(f) = self.focus {
             let w = self.widgets()[f].clone();
             if w.kind == Kind::List && matches!(dir, Dir::Up | Dir::Down) && self.move_in_list(f, if dir == Dir::Up { -1 } else { 1 }) {
@@ -2274,6 +2347,7 @@ impl Shell {
             Widget(usize),
             Map,
             RosterRow(usize),
+            Table(debrief::Cell),
         }
         let mut spots: Vec<(Stop, [f32; 4])> = self.focusable().into_iter().map(|(i, r)| (Stop::Widget(i), r)).collect();
         // The plan page's map and active ROSTER tab rows are stops of the focus too
@@ -2285,13 +2359,14 @@ impl Shell {
         for &(k, r) in &roster_rows {
             spots.push((Stop::RosterRow(k), r));
         }
+        spots.extend(self.table_stops().into_iter().map(|(c, r)| (Stop::Table(c), r)));
         let list: Vec<Spot> = spots.iter().map(|(_, r)| Spot { x: r[0], y: r[1], w: r[2], h: r[3] }).collect();
         let at = if self.plan_map_focus && map_stop {
             Some(Stop::Map)
         } else if let Some(k) = self.plan_roster_focus.filter(|k| roster_rows.iter().any(|(r, _)| r == k)) {
             Some(Stop::RosterRow(k))
         } else {
-            self.focus.map(Stop::Widget)
+            self.table.focus.filter(|_| self.table_open()).map(Stop::Table).or(self.focus.map(Stop::Widget))
         };
         let from = at.and_then(|f| spots.iter().position(|(i, _)| *i == f));
         let to = match from {
@@ -2311,7 +2386,12 @@ impl Shell {
             if let Stop::RosterRow(k) = t {
                 self.plan_roster_pick_row(k);
             }
+            self.table.focus = match t {
+                Stop::Table(c) => Some(c),
+                _ => None,
+            };
         }
+        self.disarm();
     }
 
     /// Moves a list's choice; false at its end
@@ -2515,7 +2595,10 @@ impl Shell {
         if self.plan_page_active() && self.plan_confirm() {
             return;
         }
-        if let Some(f) = self.focus {
+        if let Some(cell) = self.table.focus.filter(|_| self.table_open()) {
+            return self.table_act(cell);
+        }
+        if let Some(f) = self.focus.filter(|_| !self.on_our_slider()) {
             self.activate(f);
         }
     }
@@ -2527,6 +2610,10 @@ impl Shell {
         }
         if self.helping() {
             return self.help_exit();
+        }
+        if self.remap.is_some() {
+            self.effects.push(Effect::Sound("I_Select.wav".to_string()));
+            return self.remap_back();
         }
         if let Some(o) = self.options.as_mut() {
             if o.open.take().is_none() {
@@ -2599,6 +2686,9 @@ impl Shell {
         if self.plan_win_open() || self.choice.is_some() {
             return;
         }
+        if self.remap.is_some() {
+            return self.remap_tab(by);
+        }
         // On a planning page the bumpers are the bottom bar's arrows, with no window or question over it
         if let Some(at) = planning_page(&self.screen).filter(|_| self.options.is_none()) {
             if self.prompt.is_none() && self.message.is_none() {
@@ -2610,7 +2700,7 @@ impl Shell {
         let Some(o) = self.options.as_ref() else { return };
         self.tip_by = Some(TipBy::Focus);
         let mut names: Vec<String> = self.menus.screen("options").map(|s| s.pages.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
-        names.extend(EXTRA_TABS.iter().map(|(n, _, _)| n.to_string()));
+        names.extend(pages::PAGES.iter().map(|p| p.0.to_string()));
         let at = names.iter().position(|n| *n == o.page).unwrap_or(0) as i32;
         let next = (at + by).rem_euclid(names.len().max(1) as i32) as usize;
         if let Some(name) = names.get(next).cloned() {
@@ -2627,17 +2717,22 @@ impl Shell {
         if name == "mods" {
             self.mods_show();
         }
-        // The focus goes to the page's tab
-        let tab = self.tab_index(name);
-        self.focus = tab.or_else(|| self.default_focus());
+        // On one of the seven pages the focus goes to its first row, else to the page's tab
+        if self.open_our_page().is_some() {
+            self.show_slot(name);
+            self.focus = self.default_focus();
+        } else {
+            let tab = self.tab_index(name);
+            self.focus = tab.or_else(|| self.default_focus());
+        }
+        self.disarm();
     }
 
     fn tab_index(&self, page: &str) -> Option<usize> {
         if let Some(t) = self.menus.screen("options").and_then(|s| s.pages.iter().find(|p| p.name == page)).and_then(|p| p.tab) {
             return self.options_widgets.iter().position(|w| w.id == t);
         }
-        let k = EXTRA_TABS.iter().position(|(n, _, _)| *n == page)?;
-        self.options_widgets.iter().filter(|w| w.id >= EXTRA_ID && w.page.as_deref() == Some("all")).nth(k).and_then(|t| self.options_widgets.iter().position(|w| w.id == t.id))
+        self.slot_of(page)
     }
 
     fn activate(&mut self, i: usize) {
@@ -2650,6 +2745,9 @@ impl Shell {
             self.effects.push(Effect::Sound(s.clone()));
         } else if w.kind.is_button() {
             self.effects.push(Effect::Sound("I_Select.wav".to_string()));
+        }
+        if self.remap.is_some() && !self.helping() {
+            return self.remap_press(w.id);
         }
         if self.options.is_some() && !self.helping() {
             return self.activate_option(i, &w);
@@ -2762,9 +2860,17 @@ impl Shell {
         if let Some(p) = self.menus.screen("options").and_then(|s| s.pages.iter().find(|p| p.tab == Some(w.id))).map(|p| p.name.clone()) {
             return self.show_page(&p);
         }
-        if w.id >= EXTRA_ID && w.page.as_deref() == Some("all") {
-            let k = self.options_widgets.iter().filter(|x| x.id >= EXTRA_ID && x.page.as_deref() == Some("all")).position(|x| x.id == w.id).unwrap_or(0);
-            return self.show_page(EXTRA_TABS[k].0);
+        if let Some(k) = self.slot_page(w) {
+            return self.show_page(pages::PAGES[k].0);
+        }
+        match w.rule.as_deref() {
+            Some("slots_up") => return self.scroll_slots(-1),
+            Some("slots_down") => return self.scroll_slots(1),
+            Some("back") => return self.press_back(i),
+            _ => {}
+        }
+        if w.id == 91 && w.page.as_deref() == Some("all") {
+            return self.open_remap();
         }
         if w.text_key.as_deref() == Some("OMW_EXIT") {
             return self.close_options();
@@ -2864,6 +2970,13 @@ impl Shell {
 
     fn pick_dropdown(&mut self, d: usize, at: usize) {
         let w = self.options_widgets[d].clone();
+        if w.rule.as_deref() == Some("look") {
+            if let Some(o) = self.options.as_mut() {
+                o.open = None;
+            }
+            self.effects.push(Effect::Sound("I_Select.wav".to_string()));
+            return self.apply_look(at);
+        }
         match self.cvar_of(&w) {
             Some(c) => {
                 let line = match self.cvars.get_mut(&c) {
@@ -3197,8 +3310,13 @@ impl Shell {
 
     pub fn pointer_moved(&mut self, at: [f32; 2]) {
         self.pointer = at;
-        self.steered = false;
         self.pointer_seen = true;
+        // Under a movie the pointer is only followed; what it points at is found when that is over
+        if self.movies.is_some() {
+            self.moved_under_movie = true;
+            return;
+        }
+        self.steered = false;
         if self.bar_drag() {
             return;
         }
@@ -3220,8 +3338,15 @@ impl Shell {
             self.plan_map_focus = false;
             self.plan_roster_focus = None;
             self.focus = Some(i);
+            self.table.focus = None;
             self.kit_focus = None;
             self.plan_focus = None;
+        } else if self.screen == "results" {
+            // Over the table a cell takes the focus from the buttons, for its column's help line
+            self.table.focus = self.table_cell_at(at);
+            if self.table.focus.is_some() {
+                self.focus = None;
+            }
         } else if self.plan_page_active() {
             self.plan_hover(at);
         } else if self.execute_active() {
@@ -3236,6 +3361,9 @@ impl Shell {
     }
 
     pub fn press(&mut self) {
+        if self.movies.is_some() {
+            return;
+        }
         self.mouse_down = true;
         if self.message.is_some() || self.reveal_results() {
             return;
@@ -3265,6 +3393,9 @@ impl Shell {
             return;
         }
         let hit = self.focusable().into_iter().rev().find(|(_, r)| contains(*r, self.pointer));
+        if hit.is_none() && let Some(cell) = self.table_cell_at(self.pointer) {
+            return self.table_act(cell);
+        }
         // The roster page's tiles, the team page's rows and members: a click selects him
         if hit.is_none() && self.plan_page_active() && self.plan_click() {
             return;
@@ -3305,6 +3436,9 @@ impl Shell {
     }
 
     pub fn release(&mut self) {
+        if self.movies.is_some() {
+            return;
+        }
         let was_down = std::mem::replace(&mut self.mouse_down, false);
         self.kit_held = None;
         // The mouse's release ends a held map button, whatever is on top of the page now
@@ -3343,6 +3477,9 @@ impl Shell {
     }
 
     pub fn wheel(&mut self, by: f32) {
+        if self.movie_wheel() {
+            return;
+        }
         // One step a whole notch, as the arrows and the pad move one: small turns add up first
         if by * self.wheel_rest < 0.0 {
             self.wheel_rest = 0.0;
@@ -3353,6 +3490,9 @@ impl Shell {
         }
         let by = self.wheel_rest.signum();
         self.wheel_rest = 0.0;
+        if self.over_slots() {
+            return self.scroll_slots(-by as i32);
+        }
         if self.plan_win_open() {
             return self.plan_win_wheel(by);
         }
@@ -3369,6 +3509,9 @@ impl Shell {
             return;
         }
         if self.roster_active() && self.roster_wheel(by) {
+            return;
+        }
+        if self.table_wheel(by) {
             return;
         }
         if let Some((d, at)) = self.options.as_ref().and_then(|o| o.open) {
@@ -3393,6 +3536,10 @@ impl Shell {
 
     pub fn tick(&mut self, dt: f32) {
         self.time += dt;
+        // The screen under a movie waits for it
+        if self.movies.is_some() {
+            return;
+        }
         self.screen_time += dt;
         self.bar_tick();
         // A won mission's picture gives way to the results after a while, as it does to a click
@@ -3424,7 +3571,22 @@ impl Shell {
         self.slide_time = 0.0;
         self.slide += 1;
         if self.slide >= self.credit_slides().len() {
+            // The campaign's credits are followed by the final movie
+            let movie = std::mem::take(&mut self.final_movie_due);
+            // Credits that end the program do so after the movie
+            if self.credits_end_quits {
+                self.quit_after_movies = true;
+                if movie {
+                    self.play_movies(&[movie::FINAL_MOVIE], movie::Skip::Release);
+                } else {
+                    self.effects.push(Effect::Quit);
+                }
+                return;
+            }
             self.goto("main_menu");
+            if movie {
+                self.play_movies(&[movie::FINAL_MOVIE], movie::Skip::Release);
+            }
         }
     }
 
@@ -3470,6 +3632,9 @@ impl Shell {
     /// with a tip (the topmost), or the one with the focus. None while a note or an open dropdown
     /// list is up, or with tips off.
     fn tip_widget(&self) -> Option<usize> {
+        if self.open_our_page() == Some("hud") {
+            return None;
+        }
         if !self.tips_on() || self.message.is_some() || self.options.as_ref().is_some_and(|o| o.open.is_some()) {
             return None;
         }
@@ -3563,6 +3728,12 @@ impl Shell {
     }
 
     fn text_of(&self, w: &Widget) -> String {
+        if let Some(k) = self.slot_page(w) {
+            return pages::PAGES[k].1.to_string();
+        }
+        if w.rule.as_deref() == Some("back") {
+            return self.back_words();
+        }
         if w.text_key.is_none() && w.text.is_none() {
             if let Some(t) = self.plan_text(w).or_else(|| self.brief_text(w)) {
                 return t;
@@ -3583,7 +3754,7 @@ impl Shell {
             Look::Normal
         } else if self.pressed == Some(i) && contains(rect_of(w, &self.assets, &self.tables), self.pointer) {
             Look::Pressed
-        } else if self.focus == Some(i) {
+        } else if self.focus == Some(i) || self.slot_page(w).is_some_and(|k| self.open_our_page() == Some(pages::PAGES[k].0)) {
             Look::Highlighted
         } else {
             Look::Normal
@@ -3623,6 +3794,10 @@ impl Shell {
     /// Everything to draw this frame, on the grid, back to front
     pub fn draw(&self) -> Vec<Draw> {
         let mut out = Vec::new();
+        // A movie has the whole display
+        if self.movies.is_some() || self.peeking() {
+            return out;
+        }
         if self.screen == "credits" {
             if let Some(s) = self.credit_slides().get(self.slide) {
                 self.bitmap(&mut out, &s.bitmap, 0, 1, 0.0, 0.0);
@@ -3701,11 +3876,14 @@ impl Shell {
             }
             self.draw_widgets(&mut out, &p.widgets, false, true);
         }
-        if self.options.is_some() {
+        if self.remap.is_some() {
+            self.draw_remap(&mut out);
+        } else if self.options.is_some() {
             // The window covers the screen: black, in its border (RSC_OW_RECT_FILL, _BORDER)
             out.push(Draw::Fill { rect: [0.0, 0.0, GRID[0], GRID[1]], colour: self.tables.colour(Some("RSC_OW_RECT_FILL")) });
             out.push(Draw::Outline { rect: [0.0, 0.0, GRID[0], GRID[1]], colour: self.tables.colour(Some("RSC_OW_RECT_BORDER")) });
             self.draw_widgets(&mut out, &self.options_widgets, true, true);
+            self.draw_hud_page(&mut out);
             self.draw_dropdown_open(&mut out);
         }
         self.draw_help(&mut out);
@@ -3729,12 +3907,18 @@ impl Shell {
         out
     }
 
-    /// In a game, what goes under the HUD while the quick menu is up: the view all but blacked out
-    /// and the menu's haze tiled over the whole display
+    /// In a game, what goes over the view and the HUD while the quick menu is up: the menu's haze tiled over the whole
+    /// display
     pub fn draw_backdrop(&self) -> Vec<Draw> {
         let mut out = Vec::new();
+        // A movie has the whole display
+        if self.movies.is_some() {
+            return out;
+        }
         let Some(s) = self.menus.screen(&self.screen).filter(|s| s.centred && !self.game_options) else { return out };
-        out.push(Draw::Shade { rect: self.view, alpha: UNDER_MENU_SHADE });
+        if self.peeking() {
+            return out;
+        }
         self.draw_tiles(&mut out, s);
         out
     }
@@ -3862,6 +4046,9 @@ impl Shell {
         }
         for s in &sliders {
             self.draw_hole_count(out, &widgets[s.left]);
+            if options {
+                self.draw_number(out, &widgets[s.left]);
+            }
         }
     }
 
@@ -3943,6 +4130,9 @@ impl Shell {
             }
             y += ((w.h as f32 - self.assets.text_height(font)) / 2.0).round();
         }
+        if self.options.is_some() {
+            colour = self.row_colour(w).unwrap_or(colour);
+        }
         if w.style & 2 != 0 {
             self.text(out, font, w.char_gap, &text, x + 1.0, y + 1.0, self.tables.colour(w.colour2.as_deref()));
         }
@@ -3953,12 +4143,15 @@ impl Shell {
         if let Some(k) = self.menus.screen("options").and_then(|s| s.pages.iter().find(|p| p.name == page)).and_then(|p| p.title_key.clone()) {
             return self.tables.text(&k);
         }
-        EXTRA_TABS.iter().find(|(n, _, _)| *n == page).map(|(_, t, _)| t.to_string()).unwrap_or_default()
+        pages::PAGES.iter().find(|p| p.0 == page).map(|p| p.1.to_string()).unwrap_or_default()
     }
 
     fn draw_button(&self, out: &mut Vec<Draw>, i: usize, w: &Widget, active: bool) {
         if self.camp_radio(w) {
             return self.draw_camp_radio(out, i, w, active);
+        }
+        if w.rule.as_deref() == Some("back") {
+            return self.draw_back(out, w);
         }
         let fixed = self.orders_widget(w).or_else(|| self.recon_widget(w));
         let w = fixed.as_ref().unwrap_or(w);

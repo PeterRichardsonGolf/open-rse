@@ -28,6 +28,12 @@ pub struct Tactical {
     pub cached: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has built a level's tactical maps
+    pub static MAPS_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl Tactical {
     /// The mesh over `grid` with the probed links of the level `sim` holds, from the user's
     /// cache (`cache::dir`) when it is there, else built and kept there; then its rooms
@@ -37,6 +43,8 @@ impl Tactical {
 
     /// As `build`, with the cache's folder `dir`, or none to build without one
     pub fn build_in(sim: &Sim, grid: &Grid, dir: Option<&std::path::Path>) -> Tactical {
+        #[cfg(test)]
+        MAPS_MADE.with(|n| n.set(n.get() + 1));
         let began = std::time::Instant::now();
         let (mesh, cached) = cache::mesh_in(sim, grid, dir);
         let rooms = rooms::Rooms::build(sim, &mesh);

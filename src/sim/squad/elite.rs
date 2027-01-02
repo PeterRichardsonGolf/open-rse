@@ -24,6 +24,15 @@ mod entry;
 mod moving;
 mod pinned;
 mod muzzle;
+
+/// Whether a round `slot` fires with the keys `input` could go into a friend or a hostage, as the elite members' last look
+/// before a round has it
+pub(super) fn lock_round_endangers(sim: &crate::sim::Sim, slot: usize, input: &crate::sim::Input) -> bool {
+    muzzle::round_endangers(sim, slot, input)
+}
+
+/// How near a man's eye a friend or a hostage is pressed against him, units (`muzzle::CROWD_REACH`)
+pub(super) const LOCK_CROWD: f32 = muzzle::CROWD_REACH;
 mod react;
 mod sense;
 mod shooter;
@@ -193,6 +202,18 @@ pub struct Switches {
     /// A searching team goes through a doorway by the same entry as a team on its plan: the search
     /// hands it the doorway and waits for it to end
     pub searchentry: bool,
+    /// par+: rainbow_ai
+    /// While the team stands its last man watches the way it came by, and a hit turns the man
+    /// struck and those who hear the shot, as well as those near him
+    pub rearwatch: bool,
+    /// par+: rainbow_ai
+    /// No shot from the team before a player has moved or fired, unless it is shot at or a man is
+    /// hit (`Squad::hold_for_players`)
+    pub holdstart: bool,
+    /// par+: rainbow_ai
+    /// With few terrorists left, searching teams a player ordered take separate rooms while there
+    /// are others to search (`search::rooms_of_others`)
+    pub splitsearch: bool,
     /// Whether what the player sees and hears goes into the team's record, as a teammate's call
     /// (the `elite_player_senses` setting). It is a setting, not a part to measure, so `parse`
     /// leaves it alone.
@@ -203,14 +224,14 @@ impl Switches {
     /// Every part on
     pub const ALL: Switches = Switches {
         sight: true, hearing: true, targets: true, fire: true, watch: true, react: true, cover: true, reload: true, mate: true, lanes: true, roles: true,
-        entries: true, shooter: true, stun: true, friends: true, push: true, handling: true, clearwait: true, reach: true, farstop: true, doorguard: true, alert: true, coverlead: true, routeentry: true, searchentry: true, player_senses: true,
+        entries: true, shooter: true, stun: true, friends: true, push: true, handling: true, clearwait: true, reach: true, farstop: true, doorguard: true, alert: true, coverlead: true, routeentry: true, searchentry: true, rearwatch: true, holdstart: true, splitsearch: true, player_senses: true,
     };
 
     /// The parts as a game starts: every one on but `routeentry`, which is asked for as `+routeentry`
     pub const STARTING: Switches = Switches { routeentry: false, ..Switches::ALL };
 
     /// The parts' names, as `parse` takes them
-    pub const NAMES: [&'static str; 25] = ["sight", "hearing", "targets", "fire", "watch", "react", "cover", "reload", "mate", "lanes", "roles", "entries", "shooter", "stun", "friends", "push", "handling", "clearwait", "reach", "farstop", "doorguard", "alert", "coverlead", "routeentry", "searchentry"];
+    pub const NAMES: [&'static str; 28] = ["sight", "hearing", "targets", "fire", "watch", "react", "cover", "reload", "mate", "lanes", "roles", "entries", "shooter", "stun", "friends", "push", "handling", "clearwait", "reach", "farstop", "doorguard", "alert", "coverlead", "routeentry", "searchentry", "rearwatch", "holdstart", "splitsearch"];
 
     /// The starting parts but those named in `list` (separated by commas or spaces), which are off;
     /// a name with `+` before it is on. `player_senses` is as `ALL` has it.
@@ -244,6 +265,9 @@ impl Switches {
                 "coverlead" => &mut s.coverlead,
                 "routeentry" => &mut s.routeentry,
                 "searchentry" => &mut s.searchentry,
+                "rearwatch" => &mut s.rearwatch,
+                "holdstart" => &mut s.holdstart,
+                "splitsearch" => &mut s.splitsearch,
                 _ => return Err(format!("no elite part is called {name:?}; the parts are {}", Switches::NAMES.join(", "))),
             };
             *part = on;
@@ -371,6 +395,16 @@ pub struct TeamMind {
     moving: moving::TeamMoves,
 }
 
+impl EliteState {
+    /// par+: rainbow_ai
+    /// No man has a way he came by any more: a new round
+    pub(super) fn forget_ways(&mut self) {
+        for m in &mut self.minds {
+            m.moving.forget_way();
+        }
+    }
+}
+
 /// The elite brain's state for one team, built when the team turns elite
 pub struct EliteState {
     /// One for each member, in the squad's order
@@ -383,6 +417,13 @@ pub struct EliteState {
     human: usize,
     /// The team's hold on its plan's leg under fire (`pinned`)
     pin: pinned::TeamPin,
+    /// par+: rainbow_ai
+    /// This tick's terrorist shots and whom each may turn (`shooter::who_answers`)
+    answers: Vec<shooter::Answer>,
+    /// par+: rainbow_ai
+    /// The places, as the team's record has them, of shots only heard: no man's sector is turned
+    /// to one (`shooter::heard_only`)
+    heard_only: Vec<[f32; 3]>,
     /// Members to be put somewhere else, and doors aimed, this tick
     moves: Vec<(usize, V3)>,
     door_aims: Vec<(usize, usize, f32)>,
@@ -392,7 +433,7 @@ pub struct EliteState {
 
 impl EliteState {
     fn new(built_at: u64) -> EliteState {
-        EliteState { minds: Vec::new(), team: TeamMind::default(), built_at, human: usize::MAX, moves: Vec::new(), door_aims: Vec::new(), marks: Default::default(), pin: Default::default() }
+        EliteState { minds: Vec::new(), team: TeamMind::default(), built_at, human: usize::MAX, moves: Vec::new(), door_aims: Vec::new(), marks: Default::default(), pin: Default::default(), answers: Vec::new(), heard_only: Vec::new() }
     }
 
     /// Each gunner takes the kick the sim gave its man's look (`Bot::take_kick`)
@@ -410,7 +451,7 @@ impl EliteState {
     /// Whether a living member answers a shooter he does not see (`shooter`): he keeps where the
     /// shots come from
     pub(in crate::sim::squad) fn answering_unseen(&self, sim: &Sim) -> bool {
-        self.minds.iter().any(|m| super::alive(sim, m.slot) && m.shooter.origin().is_some())
+        self.minds.iter().any(|m| super::alive(sim, m.slot) && m.shooter.answering())
     }
 
     /// The squad's tick the state was built at
@@ -668,6 +709,7 @@ impl Squad {
         if self.switches.entries {
             entry::apply(self, sim, &mut decisions);
         }
+        moving::rear_watch(self, sim, human, &mut decisions);
         let far = far::offer(self, sim, &mut seen, &decisions);
         engage::engage(self, sim, &seen, &far, &mut decisions);
         if self.switches.cover || self.switches.reload {
@@ -680,7 +722,7 @@ impl Squad {
             entry::door_work(self, sim, &mut decisions);
         }
         if self.switches.shooter {
-            shooter::apply(self, sim, &mut decisions);
+            shooter::apply(self, sim, human, &mut decisions);
         }
         pinned::apply(self, sim, &mut decisions);
         if self.switches.lanes {
@@ -715,13 +757,25 @@ impl Squad {
     /// After the game's tick: what the members heard of this tick's shots and sounds, and where the
     /// shots of a shooter they may not see came from
     pub(super) fn elite_after_tick(&mut self, sim: &Sim, human: usize, events: &[Event], shots: &std::cell::OnceCell<Vec<sense::TerroristShot>>) {
+        // Who each shot may turn, before anyone is turned
+        let answers = if self.switches.shooter {
+            let shots = shots.get_or_init(|| sense::terrorist_shots(sim, events, &mut vec![false; events.len()]));
+            shooter::who_answers(self, sim, human, events, shots)
+        } else {
+            Vec::new()
+        };
+        if let Some(st) = self.elite.as_mut() {
+            shooter::heard_only(&mut st.heard_only, sim, &answers);
+            st.answers = answers;
+        }
         sense::hear(self, sim, human, events);
         if self.switches.alert {
             teamwork::alert(self, sim, human, events, shots);
         }
         farstop::note_shots(self, sim, events);
         if self.switches.shooter {
-            shooter::note(self, sim, events);
+            let shots = shots.get_or_init(|| sense::terrorist_shots(sim, events, &mut vec![false; events.len()]));
+            shooter::note(self, sim, events, shots);
         }
     }
 

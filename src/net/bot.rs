@@ -329,13 +329,16 @@ impl Bot {
         self.skill = skill;
     }
 
-    /// Turn its gun toward `aim` for one tick, at most `rate` degrees a second, with no drift or
-    /// kick of its own. Whether it points right at it now: within `AIMED_ON`.
-    pub fn aim_straight(&mut self, eye: V3, aim: V3, rate: f32) -> bool {
+    /// Turn its gun toward `aim` for one tick, at most `rate` degrees a second and `limit` degrees up or
+    /// down (`Sim::look_limit`), with no drift or kick of its own. Whether it points right at it now: within `AIMED_ON`.
+    pub fn aim_straight(&mut self, eye: V3, aim: V3, rate: f32, limit: f32) -> bool {
         let d = sub(aim, eye);
-        let (yaw, pitch) = (yaw_of(d), pitch_of(d).clamp(-80.0, 80.0));
+        let most = limit.min(80.0);
+        let (yaw, pitch) = (yaw_of(d), pitch_of(d).clamp(-most, most));
         self.turn_toward(yaw, pitch, rate);
-        angle_between(self.yaw, yaw).abs().max((self.pitch - pitch).abs()).to_radians() <= AIMED_ON
+        // Past the look limit he is never on his man; the free limit is only the camera's
+        let beyond = limit < crate::sim::FREE_LOOK_LIMIT && pitch_of(d).abs() > limit;
+        !beyond && angle_between(self.yaw, yaw).abs().max((self.pitch - pitch).abs()).to_radians() <= AIMED_ON
     }
 
     /// Whether it looks at `aim` from `eye` as closely as it needs to before it starts firing
@@ -781,8 +784,18 @@ impl Bot {
             input.gun = p.equipped_grenade;
             if !p.equipped_grenade { self.throwing = None; }
         } else {
+            // His arm is not wound up while the grenade is still coming out (`Sim::reload_rules`): the hold counts
+            // from when it is out
+            if sim.changing(me) {
+                t.from = self.time;
+            }
             input.fire = self.time - t.from < CHARGE;
         }
+    }
+
+    /// The reload key he pressed never reached the game: a script held his keys. He may press it again
+    pub fn reload_dropped(&mut self) {
+        self.reloading = false;
     }
 
     /// Reload when empty, or when there is time and the magazine is low
@@ -875,7 +888,7 @@ mod tests {
         bot.yaw = yaw_of(sub(aim, eye));
         baseline.yaw = bot.yaw;
         let view = Frame { players: vec![Seen { slot: 1, feet: to, look: (0, 0), dead: None,
-            crouched: false, peek: None, joined: sim.players[1].joined }], ..Frame::default() };
+            crouched: false, peek: None, peek_state: Default::default(), joined: sim.players[1].joined }], ..Frame::default() };
         baseline.think(&sim, None, 0, &view, RoundState::default());
         assert_eq!(baseline.target(), None);
         let mut shattered = false;
@@ -1069,7 +1082,7 @@ mod tests {
             }
             let view = if lost && tick < 300 { Frame::default() } else {
                 Frame { players: vec![Seen { slot: 1, feet: sim.players[1].player.pos, look: (0, 0),
-                    dead: None, crouched: false, peek: None, joined: sim.players[1].joined }], ..Frame::default() }
+                    dead: None, crouched: false, peek: None, peek_state: Default::default(), joined: sim.players[1].joined }], ..Frame::default() }
             };
             let mut input = bot.think(&sim, None, 0, &view, RoundState::default());
             assert!(!(input.gun && own.charge_from.is_some() && own.throw.is_none()), "gun canceled the release");
@@ -1139,7 +1152,7 @@ mod tests {
             sim.tick(&[Input::default(); 2], TICK);
         }
         let seen = |sim: &Sim, feet| Frame { players: vec![Seen { slot: 1, feet, look: (0, 0),
-            dead: None, crouched: false, peek: None, joined: sim.players[1].joined }], ..Frame::default() };
+            dead: None, crouched: false, peek: None, peek_state: Default::default(), joined: sim.players[1].joined }], ..Frame::default() };
         let va = seen(&a, [0.0, 0.0, -300.0]);
         let vb = seen(&b, [100.0, 0.0, -300.0]);
         b.players[1].player.pos = [9999.0, 400.0, 9999.0];
@@ -1167,7 +1180,7 @@ mod tests {
         sim.add_player([0.0, 0.0, 300.0]);
         for dead in [Some(1.0), None] {
             let shown = Seen { slot: 1, feet: [0.0, 0.0, 300.0], look: (0, 0), dead,
-                crouched: false, peek: None, joined: sim.players[1].joined + u32::from(dead.is_none()) };
+                crouched: false, peek: None, peek_state: Default::default(), joined: sim.players[1].joined + u32::from(dead.is_none()) };
             let view = Frame { players: vec![shown], ..Frame::default() };
             let mut current = Bot::new(Skill::normal(), 73);
             let mut historical = Bot::fairness_baseline(Skill::normal(), 73);
@@ -1223,6 +1236,18 @@ mod tests {
             for k in 0..3 {
                 assert!((shot[k] - d[k] / n).abs() < 1e-3, "{d:?}: {shot:?}");
             }
+        }
+    }
+
+    // A gun cannot be turned past the look limit: a man 75 degrees up is not aimed at, and is with the free limit
+    #[test]
+    fn a_gun_is_not_on_a_man_past_the_look_limit() {
+        let (eye, up) = ([0.0; 3], [0.0, 373.2, 100.0]);
+        for (limit, on, pitch) in [(crate::sim::LOOK_LIMIT, false, crate::sim::LOOK_LIMIT), (crate::sim::FREE_LOOK_LIMIT, true, 75.0)] {
+            let mut gun = Bot::new(Skill::normal(), 1);
+            let got = (0..120).map(|_| gun.aim_straight(eye, up, 180.0, limit)).last().unwrap();
+            assert_eq!(got, on, "{limit}");
+            assert!((gun.pitch - pitch).abs() < 0.01, "{limit}: {}", gun.pitch);
         }
     }
 

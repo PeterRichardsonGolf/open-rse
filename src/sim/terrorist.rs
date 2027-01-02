@@ -71,7 +71,7 @@ pub(super) fn select_fire(mind: &mut Mind, weapon: Option<&crate::weapon::Weapon
     let now_in = mind.fire.unwrap_or_default();
     let wants = w.modes.brain_wants(false);
     // (the body takes no press while it switches guns or reloads)
-    let press = wants != now_in && !mind.fire_key && mind.reload_until.is_none() && (mind.ammo > 0 || mind.magazines > 0);
+    let press = wants != now_in && !mind.fire_key && mind.reload_until.is_none() && (mind.ammo > 0 || mind.magazines > 0 || mind.loose > 0);
     if press {
         mind.fire = Some(w.modes.cycle(now_in));
     }
@@ -114,12 +114,74 @@ pub const WALK_SPEED: f32 = 244.0;
 pub const RUN_SPEED: f32 = 466.0;
 pub const CREEP_SPEED: f32 = 166.0;
 
-/// The motion a Bored terrorist's legs play walking or creeping; an alerted one's are the walk's own and the creep's
-/// (hostage's list)
-pub const PACE_MOTIONS: [&str; 1] = ["rmu_wk0"];
-
 /// Every motion `Npc::legs` may name, in the order a snapshot numbers them
-pub const LEG_MOTIONS: [&str; 3] = ["rmu_wk0", "rmu_wk1", "rmu_wk2"];
+pub const LEG_MOTIONS: [&str; 24] = [
+    "rmu_wk0", "rmu_wk1", "rmu_wk2", "rmu_wk3", "rmu_bk1", "rmu_bk2", "rmu_wrn", "rmu_wwk1", "rmu_wwk2", "rmu_wbk1", "rmu_wbk2",
+    "hmu_rn", "hmu_wk1", "hmu_wk2", "hmu_bk1", "hmu_bk2", "tms_l1", "tms_l2", "tms_r1", "tms_r2", "tmu_wlf1", "tmu_wrt1",
+    "hmu_rna", "rmc_bk",
+];
+
+/// Which way a man walks as he faces: a side step is to his own left or right
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Ahead,
+    Back,
+    Left,
+    Right,
+}
+
+/// The motion a terrorist's legs play walking `way` at `gait`. Once a leg has been hit (`wounded`) it is the limping
+/// set. Else a side step is the same for every man; ahead, a Bored man walks and creeps at his own even as he panics;
+/// else a panicking man has the panic set.
+pub fn leg_motion(gait: Gait, way: Way, wounded: bool, bored: bool, panic: bool) -> &'static str {
+    use Gait::{Creep, Run, Walk};
+    let pick = |limping, panicking, own| if wounded { limping } else if panic { panicking } else { own };
+    match (way, gait) {
+        (Way::Ahead, Run) => pick("rmu_wrn", "hmu_rn", "rmu_wk3"),
+        (Way::Ahead, Walk) if bored && !wounded => "rmu_wk0",
+        (Way::Ahead, Creep) if bored && !wounded => "rmu_wk0",
+        (Way::Ahead, Walk) => pick("rmu_wwk2", "hmu_wk2", "rmu_wk2"),
+        (Way::Ahead, Creep) => pick("rmu_wwk1", "hmu_wk1", "rmu_wk1"),
+        (Way::Back, Run) => pick("rmu_wbk2", "hmu_bk2", "rmu_bk2"),
+        (Way::Back, Walk) => pick("rmu_wbk2", "hmu_bk2", "rmu_bk1"),
+        (Way::Back, Creep) => pick("rmu_wbk1", "hmu_bk1", "rmu_bk1"),
+        (Way::Left, _) if wounded => "tmu_wlf1",
+        (Way::Right, _) if wounded => "tmu_wrt1",
+        (Way::Left, Run) => "tms_l2",
+        (Way::Left, _) => "tms_l1",
+        (Way::Right, Run) => "tms_r2",
+        (Way::Right, _) => "tms_r1",
+    }
+}
+
+/// The ground speed of each of `LEG_MOTIONS`, by the root travel of the motion's own file
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LegPace([Option<f32>; LEG_MOTIONS.len()]);
+
+impl LegPace {
+    /// From how far each motion travels a frame at the base rate. A motion that is missing or has no usable travel has no
+    /// speed, and its man walks as with no table; None when not one has a speed
+    pub fn from_travel(travel: impl Fn(&str) -> Option<f32>) -> Option<LegPace> {
+        let speeds = LEG_MOTIONS.map(|name| travel(name).and_then(travel_speed));
+        speeds.iter().any(Option::is_some).then_some(LegPace(speeds))
+    }
+
+    /// The speeds of the motions in the game's files
+    pub fn load() -> Option<LegPace> {
+        // A side step's travel is across the man, the rest ahead or back
+        LegPace::from_travel(|name| super::characters::load_motion(name).map(|m| m.velocity[0].abs().max(m.velocity[2].abs())))
+    }
+
+    pub fn speed(&self, name: &str) -> Option<f32> {
+        LEG_MOTIONS.iter().position(|&m| m == name).and_then(|i| self.0[i])
+    }
+}
+
+/// The speed of a motion that travels `travel` units a frame at the base rate; None when that is not usable (zero,
+/// negative or not a number: a missing or malformed tail reads as zero)
+fn travel_speed(travel: f32) -> Option<f32> {
+    (travel.is_finite() && travel > 0.0).then(|| travel / MOTION_FRAME_TIME).filter(|s| s.is_finite() && s * crate::sim::TICK >= MIN_STEP)
+}
 
 /// How fast a terrorist walks by the motion he plays (`Sim::terrorist_pace`), as the root travel of the motion's own file:
 /// a Bored one walks and creeps at `bored`, an alerted one walks at `walk` and creeps at `creep`
@@ -141,8 +203,7 @@ impl WalkPace {
     /// The speeds of motions that travel `bored`, `walk` and `creep` units a frame at the base rate; None when one has no
     /// usable travel (zero, negative or not a number: a missing or malformed tail reads as zero)
     pub fn from_travel(bored: f32, walk: f32, creep: f32) -> Option<WalkPace> {
-        let speed = |travel: f32| (travel.is_finite() && travel > 0.0).then(|| travel / MOTION_FRAME_TIME).filter(|s| s.is_finite() && s * crate::sim::TICK >= MIN_STEP);
-        Some(WalkPace { bored: speed(bored)?, walk: speed(walk)?, creep: speed(creep)? })
+        Some(WalkPace { bored: travel_speed(bored)?, walk: travel_speed(walk)?, creep: travel_speed(creep)? })
     }
 
     /// The speeds of rmu_wk0, rmu_wk2 and rmu_wk1 in the game's files; None when one cannot be read or has no usable travel
@@ -504,6 +565,28 @@ pub fn footstep_reach(pace: Pace) -> f32 {
 const ASK_AGAIN: f32 = 1.0;
 const ASK_SAME: f32 = 5.0;
 const SAME_PLACE: f32 = 500.0;
+/// How near a man must stand to where a shot or a step was made to be named for it in the record (engine: a
+/// reading of the file, about what he moves in a tick and more)
+const MAKER_REACH: f32 = 60.0;
+
+/// The record's word for a sound, by its kind
+fn kind_word(h: &hearing::Heard) -> &'static str {
+    use hearing::Kind;
+    match Kind::first(h.kinds) {
+        Some(Kind::Gunfire) => "gunfire",
+        Some(Kind::Explosion) => "explosion",
+        Some(Kind::Footstep) => "footstep",
+        Some(Kind::Door) => "door",
+        Some(Kind::BulletHit) => "bullet_hit",
+        Some(Kind::Combat) => "combat",
+        Some(Kind::Speech) => "speech",
+        Some(Kind::Alarm) => "alarm",
+        Some(Kind::Landing) => "landing",
+        Some(Kind::Environment) => "environment",
+        None => "sound",
+    }
+}
+
 /// How many ways are looked for in a tick, among all of them: the rest wait their turn, so
 /// that a shot many hear does not hold up the game (five on rm16 set off within 0.15 seconds)
 const SEARCHES_PER_TICK: usize = 1;
@@ -612,6 +695,13 @@ pub struct Mind {
     /// The points they are walking to in turn, each with the doorway on the way there (see
     /// `nav::Grid::path`), and how
     pub path: Vec<(V3, Option<u32>)>,
+    /// The way a patrol had when it stopped at a new area (`Sim::lost_enemy_zones`), to go on by after
+    pub kept_way: Vec<(V3, Option<u32>)>,
+    /// The ledge it climbs (`Sim::terrorist_climb`)
+    pub climb: Option<crate::ledge::Ledge>,
+    /// The way it was turned back on a ladder, and since when it has had no room to get off (as a hostage's)
+    pub climb_turned: Option<i32>,
+    pub climb_no_room: Option<f32>,
     pub gait: Gait,
     /// Their team, its orders, which of its trigger plans it has turned to (the last of them
     /// leads) and which have gone off
@@ -658,6 +748,10 @@ pub struct Mind {
     pub ammo: u32,
     /// Full magazines left
     pub magazines: u32,
+    /// Shells out of the magazines of a shotgun that takes one at a time (`Sim::reload_rules`)
+    pub loose: u32,
+    /// His reload or change of guns under way, by its motions
+    pub hands: Option<super::reload::Running>,
     pub magazine: u32,
     /// When its reload ends, and how long it takes
     pub reload_until: Option<f32>,
@@ -802,9 +896,11 @@ pub struct Mind {
     /// The man it has whom its sighting list held last tick: only he has a tick past the break of the line
     pub(crate) in_list: Option<usize>,
     /// Where and when the fight he walks at his man in began
-    pub(crate) engaged_at: Option<(V3, f32)>,
+    pub(crate) engaged_at: Option<(V3, f32, bool)>,
     pub ran: bool,
     pub stride: super::fight::Stride,
+    /// Of a side step (`stride`), whether it is to his left
+    pub step_left: bool,
     pub cover_ends: f32,
 }
 
@@ -841,6 +937,8 @@ pub struct Lob {
     pub let_go: Option<f32>,
     /// The grenade has left the hand
     pub launched: bool,
+    /// The throw's motion and how far it is, from the letting go
+    pub swing: Option<crate::sim::Throw>,
 }
 
 /// The power at which a GrenadeLocation throw is let go
@@ -995,7 +1093,7 @@ pub enum HeardStep {
     /// Fighting from its cover point at the threat at `at`
     EngageFromCover { at: V3, peek: original_ai::Peek, since: f32 },
     /// Going after the threat at `at` in the open since `since`; when it gave its look
-    EngageEnemy { at: V3, since: f32, looked: Option<f32>, asked: bool },
+    EngageEnemy { at: V3, since: f32, looked: Option<f32>, asked: bool, way: bool },
     /// Going to see `at` (where player `who` is, when it was someone), when it last tested its
     /// line there; the type, level and age of the threat it set out for, as they were then (its
     /// copy does not age)
@@ -1126,17 +1224,17 @@ impl Mind {
     pub fn new(alertness: Alertness, skill: f32, self_control: f32, sight: f32, gun: Gun, magazine: u32, magazines: u32) -> Mind {
         Mind {
             top: Default::default(),
-            engaged: false, walks_in: false, held_over: None, in_list: None, engaged_at: None, ran: false, stride: Default::default(), cover_ends: f32::INFINITY,
+            engaged: false, walks_in: false, held_over: None, in_list: None, engaged_at: None, ran: false, stride: Default::default(), step_left: false, cover_ends: f32::INFINITY,
             alertness, skill, self_control, grenades: crate::actor::DEFAULT_SKILL / 100.0, sight, target: None, seen_at: 0.0, aim: Aim::default(), aim_dir: None, swing: 0.0, heard: None, asked: None, seek: None, seek_until: None, path: Vec::new(), gait: Gait::Walk,
             team: 0, orders: Rc::new(Orders::default()), active: None, fired: Vec::new(), trigger: Vec::new(), threat: Threat::None, known: Vec::new(), heard_gunfire: false,
             awareness: 0, aware_at: 0.0, start: alertness,
             step: 0, loop_at: None, tracks: false, extras: false, hunt_holds: false, target_actor: None, errand: None, stays: None, speed: None, zones: Vec::new(), pause_until: 0.0, gun,
-            ammo: magazine, magazines: magazines.saturating_sub(1), magazine, reload_until: None, reload_for: super::RELOAD_SECONDS, next_shot: 0.0, pulled: None, next_pull: 0.0, spread_stunned: false, spread_read: (0.0, false),
+            ammo: magazine, magazines: magazines.saturating_sub(1), loose: 0, hands: None, magazine, reload_until: None, reload_for: super::RELOAD_SECONDS, next_shot: 0.0, pulled: None, next_pull: 0.0, spread_stunned: false, spread_read: (0.0, false),
             fire: None, fire_key: false, sidearm: None, spent: None, blocked_since: None, member: 0, sniper_gun: false, sniper_skill: 0.0, posts_rule: false, post: None, hand: Vec::new(), reacted_at: f32::NEG_INFINITY, follow_after: f32::NEG_INFINITY, covering: false, engage_hostages: false, prey: None, gun_on: None, shotgun: false, hostage_licence: false, hunt_begun: None, stunned_until: 0.0, stun_stance: None, stun_level: 0, stun_ends: 0.0, stun_source: original_ai::StunSource::Blast, last_grenade: None, escape_until: 0.0, grenade_look: None, grenade_stance: None, grenades_seen: Vec::new(), grenades_called: Vec::new(),
             frags: 0, flashes: 0, radio: false, ready_step: None, tries: 0, doing: None, wait_since: None, sounds: 0, heard_kinds: 0, last_seen: None, on_target_since: 0.0, noticing: Default::default(), first_shot: None, clocked: None, aim_point: None, aim_dist: 0.0,
             fear: original_ai::Fear::default(),
             body_scan_at: 0.0,
-            heard_steps: Vec::new(), look_pause_until: 0.0, cover_history: [None; 3], cover_point: None,
+            heard_steps: Vec::new(), look_pause_until: 0.0, kept_way: Vec::new(), climb: None, climb_turned: None, climb_no_room: None, cover_history: [None; 3], cover_point: None,
             roe: crate::mission::TERRORIST_ROE, aggression: 50.0,
             fear_checked: false, panic: None, cover_run: None, near_miss: false, woke: Vec::new(), missed_alarm: false,
             patrol: Vec::new(),
@@ -1188,10 +1286,41 @@ impl Mind {
         self
     }
 
+    /// Starts his reload, or the change to his other gun, which ends as one: by its motion at `stretch` where there is
+    /// one, else after `old` seconds
+    pub(super) fn time_reload(&mut self, motion: Option<f32>, stretch: f32, now: f32, old: f32) {
+        self.hands = motion.map(|m| super::reload::Running::new(true, m, now, stretch));
+        self.reload_for = self.hands.map_or(old, |r| r.seconds());
+        self.reload_until = Some(self.hands.map_or(now + old, |r| r.until));
+    }
+
+    /// One tick of a reload timed by its motion: its end moves with the stretch of now
+    pub(super) fn step_reload(&mut self, now: f32, stretch: f32) {
+        let Some(mut run) = self.hands else { return };
+        if self.reload_until != Some(run.until) {
+            self.hands = None;
+            return;
+        }
+        run.advance(now, stretch);
+        (self.reload_until, self.reload_for, self.hands) = (Some(run.until), run.seconds(), Some(run));
+    }
+
+    /// One shell into a shotgun, from the magazine it is taking them out of, the next one opened as it runs out
+    pub(super) fn load_shell(&mut self) {
+        if self.loose == 0 && self.magazines > 0 {
+            self.magazines -= 1;
+            self.loose = self.magazine;
+        }
+        if self.loose > 0 && self.ammo < self.magazine {
+            self.loose -= 1;
+            self.ammo += 1;
+        }
+    }
+
     /// Whether nothing he has is left to use (`Sim::hostage_surrender`): no round for his gun (a shotgun: none
     /// outside what it holds), none for a second gun, and no grenade
     pub fn used_up(&self) -> bool {
-        self.magazines == 0 && (self.shotgun || self.ammo == 0) && self.sidearm.is_none_or(|s| s.3 == 0) && self.frags == 0 && self.flashes == 0
+        self.magazines == 0 && self.loose == 0 && (self.shotgun || self.ammo == 0) && self.sidearm.is_none_or(|s| s.3 == 0) && self.frags == 0 && self.flashes == 0
     }
 
     /// Whether it has given up (`Spent::Surrendered`)
@@ -1543,22 +1672,43 @@ impl Mind {
 
     /// The speed it walks its way at just now, `npc` being its body, `pace` as `paced` has it and `clock` the sim's
     /// `motion_clock`
-    pub fn walk_speed(&self, npc: &crate::sim::characters::Npc, pace: Option<WalkPace>, clock: bool) -> f32 {
+    pub fn walk_speed(&self, npc: &crate::sim::characters::Npc, pace: Option<WalkPace>, table: Option<LegPace>, clock: bool) -> f32 {
         let (gait, speed) = match (self.errand, self.gait) {
             (Some(e), _) if e != team::FOLLOWING => self.plan_gait(),
             (_, Gait::Creep) => (Gait::Creep, CREEP_SPEED),
             (_, Gait::Walk) => (Gait::Walk, WALK_SPEED),
             (_, Gait::Run) => (Gait::Run, RUN_SPEED),
         };
+        // On water he walks what he would run
+        let (gait, speed) = if npc.wading && gait == Gait::Run { (Gait::Walk, WALK_SPEED) } else { (gait, speed) };
         // The gait's own speed goes by the motion clock; one a step set is as given, and `pace` has its own frame time
         let set = self.errand.is_some_and(|e| e != team::FOLLOWING) && self.speed.is_some();
         let speed = if set { speed } else { speed * crate::motion::scale(clock) };
-        let speed = self.paced(gait, speed, pace, npc.is_paced());
+        // With the legs' table (`Sim::terrorist_legs`) he walks and runs at the pace of the motion his legs play
+        let own = table.filter(|_| !set && npc.has_terrorist_motions()).and_then(|t| t.speed(self.table_legs(gait, npc.health.leg_wounds > 0)));
+        let speed = own.unwrap_or_else(|| self.paced(gait, speed, pace, npc.is_paced()));
         // What he carries and his wounds slow him (`Sim::load_pace`)
-        match npc.carried {
-            Some(load) => speed * super::movement::slowdown(Some(load), npc.health.wounds),
-            None => speed,
-        }
+        let wounds = if npc.carried.is_some() { npc.health.wounds } else { 0 };
+        speed * super::movement::slowdown_sloped(npc.carried, wounds, false, npc.climb.factor())
+    }
+
+    /// Takes up how he walks as he faces `yaw` on a way of `way_yaw`
+    pub fn face_stride(&mut self, stride: super::fight::Stride, yaw: f32, way_yaw: f32) {
+        self.stride = stride;
+        // Turned a quarter to the right of his way (yaw grows), he steps to his left
+        self.step_left = (yaw - way_yaw).rem_euclid(360.0) < 180.0;
+    }
+
+    /// The motion its legs play at `gait` under `Sim::terrorist_legs` (`leg_motion`)
+    pub fn table_legs(&self, gait: Gait, wounded: bool) -> &'static str {
+        use super::fight::Stride;
+        let way = match self.stride {
+            Stride::Forward => Way::Ahead,
+            Stride::Back => Way::Back,
+            Stride::Side if self.step_left => Way::Left,
+            Stride::Side => Way::Right,
+        };
+        leg_motion(gait, way, wounded, self.alertness == Alertness::Bored, self.panic.is_some())
     }
 
     /// The motion its legs play at `gait` under `Sim::terrorist_pace`, when it walks its way (`on_path`, a terrorist with
@@ -1964,19 +2114,42 @@ impl super::Sim {
     }
 
     /// Where the terrorists' walk grid is made from: where they stand, where players come in,
-    /// and where they are
-    fn nav_seeds(&self) -> Vec<(V3, Vec<u32>)> {
+    /// and where they are. `seats_taken`: in a game with seats, one who is not yet at his as the mission loads counts at it
+    fn nav_seeds(&self, seats_taken: bool) -> Vec<(V3, Vec<u32>)> {
+        let seated = (0..self.players.len().max(if seats_taken { self.seats.len() } else { 0 })).filter_map(|i| {
+            let here = self.players.get(i).filter(|p| p.active).map(|p| p.player.pos);
+            here.or_else(|| self.seats.get(i).filter(|_| seats_taken).map(|s| s.at))
+        });
         let feet = self.npcs.iter().filter(|n| n.mind.is_some()).map(|n| [n.pos[0], n.floor, n.pos[2]])
             .chain(self.spawns.iter().copied())
-            .chain(self.players.iter().filter(|p| p.active).map(|p| p.player.pos));
+            .chain(seated);
         feet.map(|f| (f, self.rooms_at(f, None))).collect()
     }
 
     /// Makes the terrorists' walk grid while the mission loads, not in its first tick
     pub fn ready_nav(&mut self) {
         if self.nav.is_none() && self.npcs.iter().any(|n| n.mind.is_some()) {
-            let seeds = self.nav_seeds();
-            self.ready_nav = Some(((super::nav::seeded(&self.world, &seeds), self.world.walk_mark()), super::nav::Grid::new(&self.world, &self.level, &self.visibility, &seeds)));
+            // As the first tick will have the leaves, which says which of them are walls
+            self.world.open_leaves = self.open_leaves;
+            let seeds = self.nav_seeds(true);
+            self.ready_nav = Some(((super::nav::seeded(&self.world, &seeds), self.world.walk_mark(), self.terrorists_climb()), self.terrorist_grid(&seeds)));
+        }
+    }
+
+    /// Takes the grid `ready_nav` made as the one walked, whatever the first tick would have made one from: its men's
+    /// first steps move where it is grown from, which orders its places and no more
+    pub(crate) fn walk_the_ready_grid(&mut self) {
+        if let Some((_, grid)) = self.ready_nav.take() {
+            self.nav = Some(grid);
+        }
+    }
+
+    /// The grid terrorists walk: under `terrorist_climb` with every ladder of the level and its ledges
+    fn terrorist_grid(&self, seeds: &[(V3, Vec<u32>)]) -> super::nav::Grid {
+        if self.terrorists_climb() {
+            self.climbing_grid(seeds, &self.ladders)
+        } else {
+            super::nav::Grid::new(&self.world, &self.level, &self.visibility, seeds)
         }
     }
 
@@ -1990,13 +2163,15 @@ impl super::Sim {
         if self.cheats.is(crate::cheats::Code::NoBrainer) {
             return;
         }
+        // The most any of them looks up or down
+        let most_pitch = self.handling_look_limit();
         // Where they can walk, worked out the first time any of them is about
         if self.nav.is_none() && self.npcs.iter().any(|n| n.mind.is_some()) {
-            let seeds = self.nav_seeds();
+            let seeds = self.nav_seeds(false);
             // The one made with the mission, if it was made from what this one would be
             self.nav = Some(match self.ready_nav.take() {
-                Some((from, grid)) if from == (super::nav::seeded(&self.world, &seeds), self.world.walk_mark()) => grid,
-                _ => super::nav::Grid::new(&self.world, &self.level, &self.visibility, &seeds),
+                Some((from, grid)) if from == (super::nav::seeded(&self.world, &seeds), self.world.walk_mark(), self.terrorists_climb()) => grid,
+                _ => self.terrorist_grid(&seeds),
             });
         }
         let noise_rooms: Vec<Vec<u32>> = noises.iter().map(|&(at, _, _)| self.line_rooms(at, None)).collect();
@@ -2022,30 +2197,41 @@ impl super::Sim {
         let (stand_eye, eyes) = (params.eye_height, *params);
         let player_rooms: Vec<Vec<u32>> = self.players.iter().map(|p| self.line_rooms(p.player.pos, p.current_room)).collect();
         // What each team is sure of, and anyone, sets off their trigger plans. One that has given
-        // up is of no team.
+        // up is of no team; under `Sim::lost_enemy_zones` what he was sure of then still counts for his, though not what
+        // he heard
+        let own = self.lost_enemy_zones;
         let mut teams: std::collections::HashMap<usize, TeamState> = std::collections::HashMap::new();
-        for m in self.npcs.iter().filter(|n| n.in_play() && !n.health.is_dead()).filter_map(|n| n.mind.as_ref()).filter(|m| !m.surrendered()) {
+        for m in self.npcs.iter().filter(|n| n.in_play() && !n.health.is_dead()).filter_map(|n| n.mind.as_ref()).filter(|m| own || !m.surrendered()) {
             let t = teams.entry(m.team).or_default();
             t.threats[m.threat as usize] = true;
             t.awareness[m.awareness.min(2) as usize] = true;
-            let alarm_heard = self.tally.alarm && !m.missed_alarm;
-            t.sounds |= m.sounds | if alarm_heard { kind::ALARM } else { 0 };
-            t.heard |= m.heard_kinds | if alarm_heard { hearing::Kind::Alarm.bit() } else { 0 };
+            if !m.surrendered() {
+                let alarm_heard = self.tally.alarm && !m.missed_alarm;
+                t.sounds |= m.sounds | if alarm_heard { kind::ALARM } else { 0 };
+                t.heard |= m.heard_kinds | if alarm_heard { hearing::Kind::Alarm.bit() } else { 0 };
+            }
             t.by_kind = self.original_hearing;
             t.time = now;
         }
-        // Where threats are known to be: by the original's hearing, those heard or seen, not hints
-        let mut threat_rooms: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for m in self.npcs.iter().filter(|n| n.in_play() && !n.health.is_dead()).filter_map(|n| n.mind.as_ref()).filter(|m| !m.surrendered()) {
+        // Where threats are known to be: by the original's hearing, those heard or seen, not hints. Under
+        // `Sim::lost_enemy_zones` each team goes by what its own men know of, and a man who was seen counts where he is now
+        let mut threat_rooms: std::collections::HashMap<Option<usize>, std::collections::HashSet<u32>> = std::collections::HashMap::new();
+        for m in self.npcs.iter().filter(|n| n.in_play() && !n.health.is_dead()).filter_map(|n| n.mind.as_ref()).filter(|m| own || !m.surrendered()) {
+            let rooms = threat_rooms.entry(own.then_some(m.team)).or_default();
             for k in m.known.iter().filter(|k| !self.original_hearing || k.ty >= SlotType::Heard) {
-                threat_rooms.extend(self.visibility.player_rooms(&self.level, k.at, None));
+                if own {
+                    rooms.extend(self.threat_room(k));
+                } else {
+                    rooms.extend(self.visibility.player_rooms(&self.level, k.at, None));
+                }
             }
         }
         let original = self.original_terrorists;
         for (i, n) in self.npcs.iter_mut().enumerate().filter(|(_, n)| n.in_play() && !n.health.is_dead()) {
             let Some(m) = n.mind.as_mut().filter(|m| !m.surrendered()) else { continue };
             let zones = m.orders.clone();
-            let in_zone = |z: u32| zones.zones.get(&z).is_some_and(|rooms| rooms.iter().any(|r| threat_rooms.contains(r)));
+            let known = threat_rooms.get(&own.then_some(m.team));
+            let in_zone = |z: u32| zones.zones.get(&z).is_some_and(|rooms| rooms.iter().any(|r| known.is_some_and(|k| k.contains(r))));
             if let Some(k) = m.react(teams.get(&m.team).copied().unwrap_or_default(), in_zone, original) {
                 let r = &m.orders.reactions[k];
                 ev.push(super::Event::Log(format!("t={now:.2} character {i} turns to \"{}\": {:?} {:?}", r.name, r.plan.roe, r.plan.speed)));
@@ -2069,6 +2255,11 @@ impl super::Sim {
         if self.terrorist_barks {
             self.call_grenades(ev);
         }
+        // For the record: each noise that woke a man who had heard nothing, and him
+        let noting = self.trace_on;
+        let mut woke: Vec<(usize, usize)> = Vec::new();
+        // And each grenade thrown: by whom, of what kind, from where
+        let mut throws: Vec<(usize, String, V3)> = Vec::new();
         let mut searches = SEARCHES_PER_TICK;
         let files = if self.team_follow { self.terrorist_files() } else { Default::default() };
         // With the original's fear: how many players each sees or glimpses this tick
@@ -2106,6 +2297,8 @@ impl super::Sim {
         let mut claims: Option<std::collections::HashMap<usize, Vec<(usize, usize)>>> = None;
         let mut backing: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut shutting: Vec<(usize, usize)> = Vec::new();
+        // The openings that wait for a man's arm (`Sim::operating_door`)
+        let mut opening_hands: Vec<(usize, usize)> = Vec::new();
         for i in 0..self.npcs.len() {
             // What the man before did with his tick
             if let (Some(table), Some(p)) = (claims.as_mut(), i.checked_sub(1)) {
@@ -2165,6 +2358,14 @@ impl super::Sim {
             mind.near_miss = near_miss && self.reacts_as_original();
             if npc.health.is_dead() {
                 self.npcs[i].aiming = false;
+                // Killed on a ladder or half up a ledge, he drops to the floor under him
+                if self.terrorists_climb() {
+                    if mind.climb.take().is_some() {
+                        self.npcs[i].drop = Some(0.0);
+                        self.npcs[i].mind = Some(mind);
+                    }
+                    self.drop_off_ladder(i, dt);
+                }
                 continue;
             }
             // In a vehicle's seat: he neither thinks, walks, turns nor shoots
@@ -2182,9 +2383,17 @@ impl super::Sim {
             // Its stun runs down by the game clock (`Mind::stun`); with `stun_reaction` it is cowed only
             // with `effective_flashes`
             mind.stun_tick(now);
+            // On a ladder or a ledge he does nothing but climb
+            if self.terrorists_climb() && (npc.ladder.is_some() || mind.climb.is_some()) {
+                self.npcs[i].aiming = false;
+                self.climbs_on(i, &mut mind, dt, ev);
+                self.npcs[i].mind = Some(mind);
+                continue;
+            }
             // Stunned or dazed (`Sim::bullet_stun`), whatever stunned him: no shot, throw, door, object or
             // change of gun
-            let held = self.bullet_stun && mind.stun_level > 0;
+            // Nor with his hand at a door (`Sim::operating_door`), though he may walk on
+            let held = self.bullet_stun && mind.stun_level > 0 || self.door_use(super::doornote::DoorBy::Npc(i)).is_some();
             // Blinded and deafened by a flashbang: it sees and hears nothing, cannot aim or fire,
             // and crouches where it is until it recovers, then is wholly alert. (The original
             // only widens a stunned shooter's spread; the rest is ours.)
@@ -2203,6 +2412,10 @@ impl super::Sim {
                 npc.walking = false;
                 (mind.target, mind.aim_dir, mind.seek, mind.heard, mind.swing) = (None, None, None, None, 0.0);
                 mind.path.clear();
+                if !mind.kept_way.is_empty() {
+                    // He may be pushed off the place where he put it by
+                    patrol_lost_way(&mut mind);
+                }
                 if self.spread_by_gait {
                     let wounded = npc.health.hp < crate::combat::Health::new().hp;
                     mind.step_aim_by_gait(Pace::Stopped, kneels(npc.stance), wounded, false, npc.yaw, dt);
@@ -2258,7 +2471,7 @@ impl super::Sim {
                 // shot heard draws it to the shooter rather than to where the bullet struck.
                 let ear_room = self.sound_room([npc.pos[0], npc.floor, npc.pos[2]]);
                 let mut nearest: Option<(V3, (u8, SlotType), f32, bool)> = None;
-                for (h, room, sources) in &entries {
+                for (k, (h, room, sources)) in entries.iter().enumerate() {
                     if h.by == Some(i) {
                         continue;
                     }
@@ -2282,6 +2495,9 @@ impl super::Sim {
                     mind.heard_kinds |= h.kinds;
                     let enemy = h.side == hearing::Side::Operative;
                     let Some((alert, slot)) = hearing::heard(kind, hearing::Side::Terrorist, enemy, d2, other_room, faint) else { continue };
+                    if noting && mind.awareness == 0 && alert > 0 {
+                        woke.push((k, i));
+                    }
                     mind.aware(alert, now);
                     spread.push((mind.team, alert));
                     if let Some((ty, level)) = slot {
@@ -2302,6 +2518,11 @@ impl super::Sim {
                     Some((at, c.far, reach, noise, c.faint))
                 }).min_by(|a, b| a.1.total_cmp(&b.1));
                 hears.map(|(at, _, reach, noise, faint)| {
+                    if noting && mind.awareness == 0 {
+                        if let Some(k) = noises.iter().position(|n| n.0 == at && n.2 == noise) {
+                            woke.push((k, i));
+                        }
+                    }
                     let loud = reach >= LOUD;
                     // What it makes of it: footsteps, gunfire or a blast, or a
                     // quiet sound, as a door is
@@ -2357,13 +2578,17 @@ impl super::Sim {
 
             // Its own weapon empty: it draws its sidearm, or with none it gives up the fight
             let mut draw = None;
-            if mind.ammo == 0 && mind.magazines == 0 && mind.reload_until.is_none() && mind.spent.is_none() && !held {
+            if mind.ammo == 0 && mind.magazines == 0 && mind.loose == 0 && mind.reload_until.is_none() && mind.spent.is_none() && !held {
                 if let Some((weapon, gun, magazine, magazines)) = mind.sidearm.take() {
                     // Empty, so that drawing it ends with loading its first magazine
                     (mind.gun, mind.magazine, mind.magazines, mind.ammo) = (gun, magazine, magazines, 0);
                     mind.shotgun = false;
-                    mind.reload_until = Some(now + DRAW_SECONDS);
-                    mind.reload_for = DRAW_SECONDS;
+                    // Under `Sim::reload_rules` it lasts as the rifle put away and the pistol drawn do
+                    let n = &self.npcs[i];
+                    let at = super::arms::Stance { crouched: kneels(n.stance), terrorist: true };
+                    let stretch = super::reload::stretch(self.load_pace.then(|| n.load()), n.health.wounds, false, n.walking);
+                    let motion = (self.reload_rules && !self.modern_handling).then(|| super::reload::change_seconds(super::arms::Hand::Gun, super::arms::Hand::Gun, at)).flatten();
+                    mind.time_reload(motion, stretch, now, DRAW_SECONDS);
                     if self.spread_by_gait {
                         mind.aim.reopen();
                         mind.let_go(now);
@@ -2384,7 +2609,7 @@ impl super::Sim {
 
             // The players it sees: where it would aim at each, and how far that is. How it
             // stands and moves may change how far it sees (`sight_factor`).
-            let running = npc.walking && mind.gait == Gait::Run;
+            let running = npc.walking && mind.gait == Gait::Run && !npc.wading;
             let factor = if brain { sight_factor_original(npc.stance, running) } else { sight_factor(npc.stance, running) };
             let mut sees: Vec<(usize, V3, f32)> = Vec::new();
             // Whether he is in a fight already, when a new man takes him no time to notice (`Sim::elite_balance`)
@@ -2674,6 +2899,10 @@ impl super::Sim {
             // Not while terrorists never give up of their own accord (`Sim::no_surrender`)
             let done = if self.hostage_surrender { mind.used_up() } else { mind.spent == Some(Spent::Holding) };
             if original && !self.no_surrender && done && (seen.is_some() || picked.is_some()) {
+                if self.lost_enemy_zones {
+                    let feet = [npc.pos[0], npc.floor, npc.pos[2]];
+                    self.sensed_before_giving_up(&mut mind, feet, &sees, past, &mut spread);
+                }
                 self.give_up(i, &mut mind, ev);
                 self.npcs[i].mind = Some(mind);
                 continue;
@@ -2689,6 +2918,9 @@ impl super::Sim {
                     // Its fear would make it give up; while terrorists never give up of their own
                     // accord (`Sim::no_surrender`) its panic only ends
                     PanicTurn::GivesUp if !self.no_surrender => {
+                        if self.lost_enemy_zones {
+                            self.sensed_before_giving_up(&mut mind, feet, &sees, past, &mut spread);
+                        }
                         self.give_up(i, &mut mind, ev);
                         self.npcs[i].mind = Some(mind);
                         continue;
@@ -2829,8 +3061,8 @@ impl super::Sim {
                         }
                         // His man gone, the fight's step goes on under it, to where it began
                         let lost = std::mem::take(&mut mind.engaged);
-                        if let Some((at, since)) = mind.engaged_at.take().filter(|_| lost) {
-                            mind.heard_steps.insert(0, HeardStep::EngageEnemy { at, since, looked: None, asked: false });
+                        if let Some((at, since, way)) = mind.engaged_at.take().filter(|_| lost) {
+                            mind.heard_steps.insert(0, HeardStep::EngageEnemy { at, since, looked: None, asked: false, way });
                         }
                         None
                     }
@@ -3050,13 +3282,14 @@ impl super::Sim {
             }
             let post_yaw = self.post_yaw(&mind, [self.npcs[i].pos[0], self.npcs[i].floor, self.npcs[i].pos[2]]).filter(|_| mind.holds_post() && mind.heard_steps.is_empty());
             let rule = self.door_sounds;
-            let npc = &mut self.npcs[i];
+            let mut npc = &mut self.npcs[i];
             if let Some(weapon) = draw {
                 npc.weapon = Some(weapon);
                 // The sidearm in its hands is set by the option, as every gun built is
                 mind.fire = None;
             }
             npc.reload = mind.reload_until.map(|t| 1.0 - (t - now) / mind.reload_for.max(1e-3));
+            npc.reload_shell = mind.shotgun && self.hands_busy && self.reload_rules && !self.modern_handling;
             // Its weapon up for someone it sees, or toward what it heard; by the original's reaction,
             // while it reacts (ours: when the original raises it then is not known)
             let listening = mind.heard.filter(|&(_, t)| !react && now - t < HEARD_SECONDS && mind.spent.is_none() && mind.panic.is_none());
@@ -3229,10 +3462,28 @@ impl super::Sim {
                     }
                 }
             }
+            let shells = self.reload_rules && !self.modern_handling;
+            let stretch = super::reload::stretch(self.load_pace.then(|| npc.load()), npc.health.wounds, false, npc.walking);
+            mind.step_reload(now, stretch);
             if mind.reload_until.is_some_and(|t| now >= t) {
-                mind.ammo = mind.magazine;
-                mind.magazines -= 1;
-                mind.reload_until = None;
+                if shells && mind.shotgun {
+                    mind.load_shell();
+                } else {
+                    mind.ammo = mind.magazine;
+                    mind.magazines -= 1;
+                }
+                (mind.reload_until, mind.hands) = (None, None);
+            }
+            // Under `Sim::reload_rules` a shotgun takes one shell at a time, and he asks for the next while it is below
+            // full: with someone to fight only once it is empty
+            let mut next_shell = false;
+            if shells && mind.shotgun && mind.reload_until.is_none() && mind.ammo < mind.magazine && (mind.magazines > 0 || mind.loose > 0)
+                && (mind.ammo == 0 || mind.target.is_none()) && mind.spent.is_none() && !held
+            {
+                let weapon = npc.weapon.and_then(|w| self.characters.as_ref()?.weapons.get(w)).map(|(_, w)| w);
+                let motion = super::reload::seconds(weapon.map_or("shotgun", |w| w.reload_class.as_str()), kneels(npc.stance), mind.ammo == 0, true);
+                mind.time_reload(motion, stretch, now, super::RELOAD_SECONDS);
+                next_shell = true;
             }
             // A flinch stops it; under `Sim::fight_on_the_move` only one of a stunned or dazed man does
             if !matches!(npc.health.state, crate::combat::NpcState::Idle) && (!self.fight_on_the_move || mind.stun_level > 0) {
@@ -3263,6 +3514,12 @@ impl super::Sim {
             }
             // A man stepping aside runs only that: the step of his plan waits
             if (seen.is_none() || moving) && !mind.path.is_empty() && !stepping {
+                if self.terrorists_climb() && self.starts_to_climb(i, &mut mind, dt, ev) {
+                    self.npcs[i].aiming = false;
+                    self.npcs[i].mind = Some(mind);
+                    continue;
+                }
+                npc = &mut self.npcs[i];
                 let (next, doorway) = mind.path[0];
                 let (dx, dz) = (next[0] - npc.pos[0], next[2] - npc.pos[2]);
                 let left = (dx * dx + dz * dz).sqrt();
@@ -3392,6 +3649,10 @@ impl super::Sim {
                         if (self.locked_doors && self.gadgets.jammed.contains(&k)) || (self.auto_doors && self.doors[k].auto) {
                             continue;
                         }
+                        if self.operating_door {
+                            opening_hands.push((i, k));
+                            continue;
+                        }
                         let turned = if self.door_states[k].wants_opening() { super::door_use::leaves!(self).ai_open(k, Some(super::doornote::DoorBy::Npc(i))) } else { Vec::new() };
                         for (k, opening) in turned {
                             let sound = super::door_sound_name(&self.doors, rule, self.auto_doors, k, opening);
@@ -3427,10 +3688,10 @@ impl super::Sim {
                         .map(|to| (to[0] - npc.pos[0]).atan2(to[2] - npc.pos[2]).to_degrees())
                         .filter(|&to| facing(npc.yaw, to));
                     let (want, stride) = aimed_at.map_or((way_yaw, Default::default()), |to| super::fight::walk_facing(way_yaw, to));
-                    mind.stride = stride;
+                    mind.face_stride(stride, want, way_yaw);
                     npc.yaw = turn_toward(npc.yaw, want, turn * dt);
-                    let speed = mind.walk_speed(npc, if self.terrorist_pace { self.pace } else { None }, self.motion_clock);
-                    let speed = npc.pace.walk(speed, mind.gait == Gait::Run);
+                    let speed = mind.walk_speed(npc, if self.terrorist_pace { self.pace } else { None }, self.leg_pace.filter(|_| self.terrorist_pace && self.terrorist_legs), self.motion_clock);
+                    let speed = npc.pace.walk(speed, mind.gait == Gait::Run && !npc.wading);
                     let step = (speed * dt).min(left);
                     let (x, z) = (npc.pos[0] + dx / left * step, npc.pos[2] + dz / left * step);
                     // Walked as a player walks, its body kept out of the walls and the doors' leaves
@@ -3508,8 +3769,19 @@ impl super::Sim {
                 npc.yaw = turn_toward(npc.yaw, (watch[0] - at[0]).atan2(watch[2] - at[2]).to_degrees(), turn * dt);
             }
             npc.walking = stepping || ((seen.is_none() || moving) && !mind.path.is_empty() && !at_door);
-            npc.gait = mind.gait;
-            npc.legs = if self.terrorist_pace && self.pace.is_some() { mind.legs_at(mind.gait, npc.is_paced() && !stepping) } else { None };
+            // On water he walks what he would run
+            let gait = if npc.wading && mind.gait == Gait::Run { Gait::Walk } else { mind.gait };
+            npc.gait = gait;
+            // With `Sim::yield_legs` a man stepping aside keeps the backward legs of his step
+            let backing = (stepping && self.yield_legs).then_some(npc.legs);
+            npc.legs = if !self.terrorist_pace || self.pace.is_none() {
+                None
+            } else if self.terrorist_legs && self.leg_pace.is_some_and(|t| t.speed(mind.table_legs(gait, npc.health.leg_wounds > 0)).is_some()) {
+                (npc.has_terrorist_motions() && !stepping).then(|| mind.table_legs(gait, npc.health.leg_wounds > 0))
+            } else {
+                mind.legs_at(gait, npc.is_paced() && !stepping)
+            };
+            npc.legs = backing.unwrap_or(npc.legs);
             // What its step has it do at its post: throw a grenade, work an object, use its radio
             if !stepping && (mind.spent.is_none() || armed_throw) && mind.heard_steps.is_empty() && !mind.fear_busy() && mind.patrol.is_empty() && mind.path.is_empty() && mind.errand.is_none() && mind.more.answers.is_empty() {
                 let hand = [npc.pos[0], npc.floor + stand_eye - 15.0, npc.pos[2]];
@@ -3563,8 +3835,18 @@ impl super::Sim {
                                 _ => {}
                             }
                             if let (Some(power), Some(start)) = (l.power, l.let_go) {
-                                let progress = (now - start) / super::THROW_SECONDS;
-                                if !l.launched && progress >= super::THROW_RELEASE {
+                                let stretch = super::reload::stretch(self.load_pace.then(|| npc.load()), npc.health.wounds, false, npc.walking);
+                                let mut swing = l.swing.unwrap_or_else(|| {
+                                    if !self.throw_motion {
+                                        return super::Throw::new(start, power);
+                                    }
+                                    let motion = super::throwing::motion_of(power, kneels(npc.stance), None, npc.has_terrorist_motions());
+                                    super::Throw::by_motion(start, power, motion, stretch)
+                                });
+                                swing.retime(now, stretch);
+                                l.swing = Some(swing);
+                                let progress = swing.share(now);
+                                if !l.launched && progress >= swing.release() {
                                     l.launched = true;
                                     let (yaw, pitch) = (npc.yaw.to_radians(), l.pitch.to_radians());
                                     let dir = [yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()];
@@ -3577,6 +3859,7 @@ impl super::Sim {
                                     } else {
                                         crate::grenade::Grenade::thrown(eye, dir, power, [0.0; 3])
                                     };
+                                    throws.push((i, def.as_deref().map_or("FragGrenade", |d| d.class_name()).to_string(), eye));
                                     self.thrown.push(super::Thrown { grenade: thrown.with_fuse(fuse), owner: 0, by, side: None, def, room: None, flying: Default::default() });
                                     if grenade == Grenade::Flashbang { mind.flashes -= 1 } else { mind.frags -= 1 }
                                     self.tally.grenades += 1;
@@ -3584,7 +3867,7 @@ impl super::Sim {
                                         target[0], target[1], target[2], power * 100.0, eye[0], eye[1], eye[2], l.pitch)));
                                 }
                                 if progress >= 1.0 {
-                                    l.power = None;
+                                    (l.power, l.swing) = (None, None);
                                 }
                             }
                             l.held = fire;
@@ -3634,6 +3917,7 @@ impl super::Sim {
                                             } else {
                                                 crate::grenade::Grenade::thrown(l.from, l.dir, l.charge, [0.0; 3])
                                             };
+                                            throws.push((i, def.as_deref().map_or("FragGrenade", |d| d.class_name()).to_string(), eye));
                                             self.thrown.push(super::Thrown { grenade: thrown.with_fuse(fuse), owner: 0, by, side: None, def, room: None, flying: Default::default() });
                                             if grenade == Grenade::Flashbang { mind.flashes -= 1 } else { mind.frags -= 1 }
                                             self.tally.grenades += 1;
@@ -3648,6 +3932,10 @@ impl super::Sim {
                             _ => {}
                         }
                     }
+                    (Some(Step::Manipulate(name)), _) if self.gadgets.all_gone(&name) || (self.object_links && self.gadgets.nothing_to_work(&name)) => {
+                        mind.doing = None;
+                        mind.finish_step();
+                    }
                     (Some(Step::Manipulate(name)), doing) => {
                         let object = mind.orders.objects.get(&name.to_lowercase()).cloned();
                         if object.is_none() || mind.ready_step == Some(mind.step) {
@@ -3658,9 +3946,18 @@ impl super::Sim {
                                 // He leaves off, and starts the work again after
                                 _ if held => mind.doing = None,
                                 None => {
-                                    let seconds = object.as_ref().map_or(4.0, |o| o.seconds);
+                                    // With `Sim::object_links` his time is his own, as an operative's
+                                    let own = self.gadgets.objects.iter().filter(|_| self.object_links).find(|o| o.name.eq_ignore_ascii_case(&name) && o.workable())
+                                        .map(|o| o.work_seconds(npc.demolitions, npc.electronics, npc.demolitions_kit, npc.electronics_kit));
+                                    let seconds = own.unwrap_or_else(|| object.as_ref().map_or(4.0, |o| o.seconds));
                                     mind.doing = Some(Doing::Work { until: now + seconds });
                                     ev.push(super::Event::Log(format!("t={now:.2} character {i} works \"{name}\" for {seconds:.0}s")));
+                                    // Work that takes no time is done at once
+                                    if own.is_some_and(|s| s <= 0.0) {
+                                        self.tally.objects.push((name.clone(), i, now));
+                                        mind.doing = None;
+                                        mind.finish_step();
+                                    }
                                 }
                                 Some(Doing::Work { until }) if now >= until => {
                                     self.tally.objects.push((name.clone(), i, now));
@@ -3780,7 +4077,8 @@ impl super::Sim {
                 (mind.aim_point, mind.aim_dist) = (Some(to), dist);
                 let facing = [npc.yaw.to_radians().sin(), 0.0, npc.yaw.to_radians().cos()];
                 let d = super::dist3(eye, to).max(1e-3);
-                let on_target = mind.swing_aim(facing, [0, 1, 2].map(|k| (to[k] - eye[k]) / d), dt);
+                let (want, beyond) = held_aim([0, 1, 2].map(|k| (to[k] - eye[k]) / d), most_pitch);
+                let on_target = mind.swing_aim(facing, want, dt) && !beyond;
                 let ready = !held && raised && mind.ammo > 0 && mind.reload_until.is_none() && mind.fire != Some(crate::weapon::Mode::Safety);
                 // A trigger held down (`Sim::held_auto`): in full auto it stays down until the spread across at him is too
                 // wide, a burst goes on to its third round, and a new pull waits. A spread started afresh holds nothing, nor
@@ -3822,27 +4120,46 @@ impl super::Sim {
             }
             mind.step_spread(self.spread_by_gait, pace, kneel, wounded, fire.is_some(), npc.yaw, dt);
             // The magazine's sound of the gun it starts to reload this tick
-            let mut reloads = None;
+            let mut reloads = next_shell.then(|| npc.weapon.and_then(|w| self.characters.as_ref()?.weapons.get(w)).and_then(|(_, w)| w.mag_sound.clone()));
+            let reload_stretch = super::reload::stretch(self.load_pace.then(|| npc.load()), npc.health.wounds, false, npc.walking);
+            // With the original handling his single shots have no wait but the pull's, and a burst's rounds leave together
+            let ruled = self.trigger_rules && self.held_auto && !self.modern_handling;
+            let mut rounds = 1;
             let shot = fire.filter(|_| now >= mind.next_shot).map(|to| {
                 let weapon = npc.weapon.and_then(|w| self.characters.as_ref()?.weapons.get(w)).map(|(_, w)| w);
-                mind.ammo -= 1;
+                let held_mode = mind.pulled.map(|p| p.mode);
+                let whole = ruled && held_mode == Some(crate::weapon::Mode::Burst);
+                if whole {
+                    rounds = mind.ammo.min(u32::from(super::arms::BURST));
+                }
+                mind.ammo -= rounds;
                 // Held, the rounds go at the gun's own rate from the pull, whatever the ticks
                 // (under the held trigger by the gun file's rounds a minute; by the kind of weapon before)
                 let interval = weapon.map_or(0.1, |w| if self.held_auto { w.cycle() } else { w.interval() });
-                mind.next_shot = if mind.pulled.is_some_and(|p| p.rounds > 0) { mind.next_shot + interval } else { now + interval };
+                mind.next_shot = if whole || (ruled && held_mode == Some(crate::weapon::Mode::Single)) {
+                    now
+                } else if mind.pulled.is_some_and(|p| p.rounds > 0) {
+                    mind.next_shot + interval
+                } else {
+                    now + interval
+                };
                 if let Some(p) = mind.pulled.as_mut() {
-                    p.rounds += 1;
+                    p.rounds += rounds;
                     // A single shot or a burst lets go with its last round, and any gun with its magazine empty
                     if p.mode == crate::weapon::Mode::Single || (p.mode == crate::weapon::Mode::Burst && p.rounds >= u32::from(super::arms::BURST)) || mind.ammo == 0 {
                         mind.pulled = None;
-                        mind.next_pull = now + original_ai::pull_wait(mind.skill * 100.0);
+                        // (a whole burst counts as let go no sooner than its rounds take at the gun's rate)
+                        let burst = if whole { f32::from(super::arms::BURST) * interval } else { 0.0 };
+                        mind.next_pull = now + burst + original_ai::pull_wait(mind.skill * 100.0);
                     }
                 }
 
                 // As long as its weapon's reload motion, else as long as a player's reload
-                if mind.ammo == 0 && mind.magazines > 0 {
-                    mind.reload_for = self.characters.as_ref().and_then(|c| c.reload_seconds(npc.weapon, kneel)).unwrap_or(super::RELOAD_SECONDS);
-                    mind.reload_until = Some(now + mind.reload_for);
+                if mind.ammo == 0 && (mind.magazines > 0 || mind.loose > 0) && mind.reload_until.is_none() {
+                    let old = self.characters.as_ref().and_then(|c| c.reload_seconds(npc.weapon, kneel)).unwrap_or(super::RELOAD_SECONDS);
+                    let class = weapon.map_or("subgun", |w| w.reload_class.as_str());
+                    let motion = (self.reload_rules && !self.modern_handling).then(|| super::reload::seconds(class, kneel, true, true)).flatten();
+                    mind.time_reload(motion, reload_stretch, now, old);
                     reloads = Some(weapon.and_then(|w| w.mag_sound.clone()));
                 }
                 npc.last_shot = now;
@@ -3868,7 +4185,7 @@ impl super::Sim {
                 }
                 let angle = mind.aim.angle;
                 let (mut off, round) = mind.aim.throw(u);
-                mind.aim.fired();
+                let mut spreading = 1.0;
                 let mut first_round = None;
                 // The first shot at a new target goes wider, and so less over the time after it
                 if let Some(balance) = row {
@@ -3876,6 +4193,7 @@ impl super::Sim {
                     mind.first_shot = Some((since, first));
                     let factor = balance.spread_at(now - first);
                     off *= factor;
+                    spreading = factor;
                     if fired_at.is_none() {
                         first_round = Some((super::dist3(eye, to), angle, factor));
                     }
@@ -3884,6 +4202,19 @@ impl super::Sim {
                 let d = super::dist3(eye, to).max(1e-3);
                 let aimed = mind.aim_dir.unwrap_or([0, 1, 2].map(|k| (to[k] - eye[k]) / d));
                 let dir = super::deflect(aimed, off, round);
+                // The rest of a whole burst leave within the same spread, which then opens for each round
+                let mut ways = vec![dir];
+                for _ in 1..rounds {
+                    let mut u = [0.0; 3];
+                    for v in &mut u {
+                        *v = (super::next_rng(&mut self.rng) >> 40) as f32 / (1u64 << 24) as f32;
+                    }
+                    let (off, round) = mind.aim.throw(u);
+                    ways.push(super::deflect(aimed, off * spreading, round));
+                }
+                for _ in 0..rounds {
+                    mind.aim.fired();
+                }
                 if let Some(name) = sound {
                     // By the original's hearing: gunfire, the gun's sound's line or the gunshot's own range
                     let gun = self.range_or(&name, hearing::GUN_RANGE);
@@ -3902,8 +4233,10 @@ impl super::Sim {
                 if let Some((dist, angle, factor)) = first_round {
                     ev.push(super::Event::Log(format!("t={now:.2} character {i}'s first round at {at}: {dist:.0} units off, spread {angle:.4} x{factor:.2}")));
                 }
-                ev.push(super::Event::Log(format!("t={now:.2} character {i} fires at {at} from ({:.0}, {:.0}, {:.0}) along ({:.2}, {:.2}, {:.2})",
-                    eye[0], eye[1], eye[2], dir[0], dir[1], dir[2])));
+                for dir in &ways {
+                    ev.push(super::Event::Log(format!("t={now:.2} character {i} fires at {at} from ({:.0}, {:.0}, {:.0}) along ({:.2}, {:.2}, {:.2})",
+                        eye[0], eye[1], eye[2], dir[0], dir[1], dir[2])));
+                }
                 if self.keeping() {
                     // Its prey it fires on only as it sees them (`prey` above)
                     self.ai_sight = Some(match (prey_at, target_at) {
@@ -3913,18 +4246,20 @@ impl super::Sim {
                     });
                 }
                 self.npcs[i].mind = Some(mind);
-                // A shotgun fires its pellets round the shot
-                for k in 0..pellets {
-                    let way = if pellets > 1 {
-                        let mut u = [0.0; 2];
-                        for v in &mut u {
-                            *v = (super::next_rng(&mut self.rng) >> 40) as f32 / (1u64 << 24) as f32;
-                        }
-                        pellet(dir, k, spread, u)
-                    } else {
-                        dir
-                    };
-                    self.bullet(eye, way, super::Shooter::Character(i), ev);
+                for &dir in &ways {
+                    // A shotgun fires its pellets round the shot
+                    for k in 0..pellets {
+                        let way = if pellets > 1 {
+                            let mut u = [0.0; 2];
+                            for v in &mut u {
+                                *v = (super::next_rng(&mut self.rng) >> 40) as f32 / (1u64 << 24) as f32;
+                            }
+                            pellet(dir, k, spread, u)
+                        } else {
+                            dir
+                        };
+                        self.bullet(eye, way, super::Shooter::Character(i), ev);
+                    }
                 }
                 self.ai_sight = None;
             } else {
@@ -3949,6 +4284,20 @@ impl super::Sim {
                 other => self.more_act(other, ev),
             }
         }
+        // The noises that woke someone, each once, in the order they were made
+        woke.sort_unstable();
+        for heard in woke.chunk_by(|a, b| a.0 == b.0) {
+            let men: Vec<usize> = heard.iter().map(|w| w.1).collect();
+            let (by, kind, at) = match (entries.get(heard[0].0), noises.get(heard[0].0)) {
+                (Some((h, _, _)), _) => (self.maker_of(h), kind_word(h), h.at),
+                (None, Some(&(at, _, noise))) => (None, match noise { Noise::Footstep => "footstep", Noise::Sound => "sound", Noise::Door => "door", Noise::Blast => "explosion" }, at),
+                (None, None) => continue,
+            };
+            self.note(crate::eventlog::Trace::Noise { t: now, by, kind, at, woke: men });
+        }
+        for (i, kind, at) in throws {
+            self.note(crate::eventlog::Trace::Grenade { t: now, what: "thrown", by: Some(crate::eventlog::Actor::Npc(i)), kind, at });
+        }
         for (team, level) in spread {
             self.make_aware(team, level);
         }
@@ -3957,6 +4306,9 @@ impl super::Sim {
             for m in self.npcs.iter_mut().filter(|n| n.in_play() && !n.health.is_dead()).filter_map(|n| n.mind.as_mut()).filter(|m| !m.surrendered()) {
                 m.aware(2, now);
             }
+        }
+        for (i, k) in opening_hands {
+            self.npc_open(i, k, ev);
         }
         for (i, k) in shutting {
             self.shut_leaf(k, super::doornote::DoorBy::Npc(i), super::SoundBy::Npc(i));
@@ -3982,6 +4334,23 @@ impl super::Sim {
         if !self.human_collision {
             self.keep_apart(dt);
         }
+    }
+
+    /// Who made a noise, for the record: a terrorist's says so; of an operative's shot or step it is the man standing where it
+    /// was made. A blast or a door is not where its maker stands: its maker is left unsaid
+    fn maker_of(&self, h: &hearing::Heard) -> Option<crate::eventlog::Actor> {
+        use crate::eventlog::Actor;
+        if let Some(i) = h.by {
+            return Some(Actor::Npc(i));
+        }
+        let own = h.kinds & (hearing::Kind::Gunfire.bit() | hearing::Kind::Footstep.bit()) != 0;
+        let away = |slot: usize| {
+            let at = self.players[slot].player.pos;
+            (at[0] - h.at[0]).hypot(at[2] - h.at[2]) + (at[1] - h.at[1]).abs()
+        };
+        (own && h.side == hearing::Side::Operative).then(|| {
+            (0..self.players.len()).filter(|&s| self.players[s].active).min_by(|&a, &b| away(a).total_cmp(&away(b))).filter(|&s| away(s) < MAKER_REACH).map(Actor::Player)
+        })?
     }
 
     /// The terrorists' fear, `dt` on (`Sim::fear_and_stealth`): a hit frightens them, and so does
@@ -4039,6 +4408,26 @@ impl super::Sim {
         }
     }
 
+    /// The one room the threat of slot `k` is in: of a man seen, the room he, or his body, is in now, and none for a
+    /// player who has left the game; else the room of the place, as a sound there has it
+    fn threat_room(&self, k: &Known) -> Option<u32> {
+        let waist = |p: V3| [p[0], p[1] + 50.0, p[2]];
+        match k.who.filter(|_| k.ty == SlotType::Seen) {
+            Some(who) => match who.checked_sub(HOSTAGE_WHO) {
+                Some(v) => {
+                    let n = self.npcs.get(v)?;
+                    let feet = [n.pos[0], n.floor, n.pos[2]];
+                    self.man_room(feet, waist(feet), None)
+                }
+                None => {
+                    let p = self.players.get(who).filter(|p| p.active)?;
+                    self.man_room(p.player.pos, waist(p.player.pos), p.current_room)
+                }
+            },
+            None => self.sound_room(k.at),
+        }
+    }
+
     /// Where the man a slot knows as `who` now is, a player's slot or `HOSTAGE_WHO` and his character; `at`, where
     /// he was last known, for no one and for one who is down
     pub(crate) fn investigate_goal(&self, who: Option<usize>, at: V3) -> V3 {
@@ -4046,6 +4435,35 @@ impl super::Sim {
             Some(w) if w >= HOSTAGE_WHO => self.npcs.get(w - HOSTAGE_WHO).filter(|n| n.in_play() && !n.health.is_dead()).map_or(at, |n| [n.pos[0], n.floor, n.pos[2]]),
             _ => who.and_then(|w| self.players.get(w)).filter(|p| p.active && p.respawn_at.is_none()).map_or(at, |p| p.player.pos),
         }
+    }
+
+    /// What the man standing at `feet` has of this tick's sight before he gives up (`Sim::lost_enemy_zones`), the men
+    /// in `sees` seen in full: their slots, how sure of a threat he is, and his and his team's alert. His tick ends with
+    /// the giving up, so what follows later for the others is done here. `past`: the man he has only for the tick after the
+    /// line to him broke, whom he does not see now
+    fn sensed_before_giving_up(&self, mind: &mut Mind, feet: V3, sees: &[(usize, V3, f32)], past: Option<usize>, spread: &mut Vec<(usize, u8)>) {
+        let now = self.time;
+        let mut sure = false;
+        for &(slot, ..) in sees.iter().filter(|s| past != Some(s.0)) {
+            sure = true;
+            let pos = self.players[slot].player.pos;
+            if self.reacts_as_original() {
+                let area = self.sht.as_ref().and_then(|s| original_ai::area_of(s, pos));
+                let (ty, level) = Sign::Seen.slot();
+                remember_slot_by(self.shared_targets, &mut mind.known, Sign::Seen, ty, level, Some(slot), pos, area, now);
+            } else {
+                mind.note(Sign::Seen, Some(slot), pos, now, self.original_hearing);
+            }
+        }
+        if sure {
+            mind.aware(2, now);
+            spread.push((mind.team, 2));
+        }
+        let (players, npcs) = (&self.players, &self.npcs);
+        mind.keep_memory(now, feet, self.original_hearing, |p| match p.checked_sub(HOSTAGE_WHO) {
+            Some(v) => npcs.get(v).is_none_or(|n| n.health.is_dead()),
+            None => players.get(p).is_none_or(|p| !p.active || p.respawn_at.is_some()),
+        });
     }
 
     /// It gives up: it kneels with its hands up, shouts that it does, and leaves its team for good
@@ -4178,8 +4596,55 @@ impl super::Sim {
         super::nav::Grid::floor(&self.world, at, &there).unwrap_or(at)
     }
 
+    /// A tick of terrorist `i`'s ladder or ledge climb
+    fn climbs_on(&mut self, i: usize, mind: &mut Mind, dt: f32, ev: &mut Vec<super::Event>) {
+        if let Some(ledge) = mind.climb.take() {
+            mind.climb = self.hostage_climbs_on(i, ledge, dt);
+            return;
+        }
+        let head = mind.path.first().map(|p| p.0);
+        if self.walker_on_ladder(i, head, &mut mind.climb_turned, &mut mind.climb_no_room, &mut mind.path, dt, ev) == Some(true) && mind.climb_turned.take().is_some() {
+            // The end he gave up is on no way of his now
+            mind.path.clear();
+        }
+    }
+
+    /// Terrorist `i`'s way goes on over a ladder or up a ledge: whether he stands to it or has begun to climb, so takes no
+    /// step this tick. A point he walks to first is put at the head of his way
+    fn starts_to_climb(&mut self, i: usize, mind: &mut Mind, dt: f32, ev: &mut Vec<super::Event>) -> bool {
+        let (next, tag) = mind.path[0];
+        // A busy man takes no ladder and no ledge: he stands until he is free
+        let busy = self.character_at_work(Some(mind));
+        if let Some(ladder) = tag.and_then(super::nav::ladder_of) {
+            if busy {
+                self.npcs[i].walking = false;
+                return true;
+            }
+            return match self.walker_at_ladder(&mut mind.path, i, ladder, dt, ev) {
+                super::rules::AtLadder::Walk(to) => {
+                    mind.path.insert(0, (to, None));
+                    false
+                }
+                super::rules::AtLadder::Stays => {
+                    self.npcs[i].walking = false;
+                    true
+                }
+            };
+        }
+        mind.climb = self.walker_starts_climb(i, next, dt);
+        if busy && mind.climb.take().is_some() {
+            self.npcs[i].walking = false;
+            return true;
+        }
+        if mind.climb.is_some() {
+            self.npcs[i].walking = false;
+            self.npcs[i].stance = Some(Stance::Stand);
+        }
+        mind.climb.is_some()
+    }
+
     /// The way from `feet` in `rooms` to the floor under `to`, as a plan's walk finds it
-    fn way_to(&self, feet: V3, rooms: &[u32], to: V3) -> Option<Vec<(V3, Option<u32>)>> {
+    pub(super) fn way_to(&self, feet: V3, rooms: &[u32], to: V3) -> Option<Vec<(V3, Option<u32>)>> {
         let there = self.visibility.player_rooms(&self.level, to, None);
         let floor = super::nav::Grid::floor(&self.world, to, &there);
         let there = floor.map(|to| self.world.floor_rooms(to)).unwrap_or(there);
@@ -4549,8 +5014,8 @@ impl super::Sim {
             Some(HeardStep::Cover { .. }) => return Way::Walk,
             Some(HeardStep::Investigate { .. } | HeardStep::EngageEnemy { .. }) => {
                 mind.engaged_at = Some(match mind.heard_steps.pop() {
-                    Some(HeardStep::EngageEnemy { at, since, .. }) => (at, since),
-                    _ => (at, self.time),
+                    Some(HeardStep::EngageEnemy { at, since, way, .. }) => (at, since, way),
+                    _ => (at, self.time, false),
                 });
                 (mind.engaged, mind.ran) = (true, true);
                 return Way::At;
@@ -4565,11 +5030,16 @@ impl super::Sim {
             return if mind.covering && mind.path.is_empty() { Way::Stand } else { Way::Walk };
         }
         let step_left = if self.advance_retarget { mind.plan_holds_step(self.time) } else { mind.has_next_step() };
-        let does = super::fight::at_sight(mind.mode(), mind.roe.1, step_left, patrolling, self.in_team_zones(mind, at));
+        // Advancing with nothing left of the plan he goes for the enemy at every speed, Cautious too
+        let done_advancing = self.lost_enemy_zones && mind.mode() == original_ai::Mode::Advance && !patrolling && !step_left;
+        let pace = if done_advancing { original_ai::Pace::Normal } else { mind.roe.1 };
+        let does = super::fight::at_sight(mind.mode(), pace, step_left, patrolling, self.in_team_zones(mind, at));
         match does {
             AtSight::Engage => {
                 mind.heard_steps.clear();
-                (mind.engaged, mind.engaged_at) = (true, Some((at, self.time)));
+                // An escort with a hostage in the team only fires: when the man is gone there is no going after him
+                let escorts = self.lost_enemy_zones && mind.mode() == original_ai::Mode::TerroristEscort && self.holds_hostage(i, mind.team);
+                (mind.engaged, mind.engaged_at) = (true, (!escorts).then_some((at, self.time, false)));
                 Way::At
             }
             AtSight::KeepOn => Way::Walk,
@@ -4585,6 +5055,12 @@ impl super::Sim {
                 Way::Walk
             }
         }
+    }
+
+    /// Whether a living hostage is in terrorist `i`'s team `team`
+    fn holds_hostage(&self, i: usize, team: usize) -> bool {
+        let ours = |t: usize| t == i || self.npcs.get(t).and_then(|n| n.mind.as_ref()).is_some_and(|m| m.team == team);
+        self.rules.as_ref().is_some_and(|r| r.hostages.iter().any(|h| matches!(h.care, super::rules::Care::Taken(t) if ours(t)) && self.npcs.get(h.npc).is_some_and(|n| !n.health.is_dead())))
     }
 
     /// Whether what he remembers keeps a near miss off a calm man (`Sim::stock_ai_rest`): standing, any slot; on patrol
@@ -4905,12 +5381,42 @@ impl super::Sim {
                         }
                         mind.heard_steps.push(HeardStep::EngageFromCover { at, peek, since });
                     }
-                    _ => mind.heard_steps.push(HeardStep::EngageEnemy { at, since: now, looked: None, asked: false }),
+                    _ => mind.heard_steps.push(HeardStep::EngageEnemy { at, since: now, looked: None, asked: false, way: true }),
                 }
             }
-            // It runs at the threat while 200 or more from it with a step left of its plan, or for
+            // Under `Sim::lost_enemy_zones` the step has a way of its own or none: a way, to where it goes after a threat
+            // from its cover, it runs while 200 or more from there, and in the first 3 s when nearer too; with none it
+            // stands until those 3 s are over. It gives no look, and waits only for a look it is giving already, at
+            // most 15 s from its start
+            HeardStep::EngageEnemy { at, since, looked, asked, way } if self.lost_enemy_zones => {
+                let elapsed = now - since;
+                let (mut asked, mut way) = (asked, way);
+                let far = super::dist3(feet, at) >= original_ai::ENGAGE_NEAR;
+                let stays = elapsed <= original_ai::ENGAGE_RUN || way && far;
+                if stays && way {
+                    if !asked {
+                        // Not had in the first 3 s, the search is made all the same: others who ask every tick must
+                        // not keep him waiting for ever
+                        let mut own = 1;
+                        let budget = if elapsed > original_ai::ENGAGE_RUN { &mut own } else { &mut *searches };
+                        asked = self.reaction_way(mind, e, at, budget);
+                    }
+                    // The way is walked once
+                    way = !(asked && mind.path.is_empty());
+                }
+                if !(stays && way) {
+                    mind.path.clear();
+                }
+                let goes_on = elapsed <= original_ai::ENGAGE_RUN || way && far;
+                mind.heard_steps.pop();
+                let looking = self.gesturing(i, now) && self.npcs[i].gesture.is_some_and(|(m, _)| original_ai::is_look_around(m));
+                if goes_on || looking && elapsed <= original_ai::ENGAGE_MAX {
+                    mind.heard_steps.push(HeardStep::EngageEnemy { at, since, looked, asked, way });
+                }
+            }
+            // Before it: it runs at the threat while 200 or more from it with a step left of its plan, or for
             // its first 3 s; then gives a ready look, at most 15 s in all
-            HeardStep::EngageEnemy { at, since, looked, asked } => {
+            HeardStep::EngageEnemy { at, since, looked, asked, way } => {
                 let elapsed = now - since;
                 let far = super::dist3(feet, at) >= original_ai::ENGAGE_NEAR && mind.has_next_step();
                 let mut asked = asked;
@@ -4932,7 +5438,7 @@ impl super::Sim {
                 }
                 mind.heard_steps.pop();
                 if !done && elapsed <= original_ai::ENGAGE_MAX {
-                    mind.heard_steps.push(HeardStep::EngageEnemy { at, since, looked, asked });
+                    mind.heard_steps.push(HeardStep::EngageEnemy { at, since, looked, asked, way });
                 }
             }
             // It runs to see, testing its line there every second: there when in sight, within 200
@@ -4947,7 +5453,10 @@ impl super::Sim {
                         ev.push(super::Event::Log(format!("t={now:.2} character {i} goes to see ({:.0}, {:.0}, {:.0}) now, level {}", at[0], at[1], at[2], slot.1)));
                     }
                 }
-                let goal = self.investigate_goal(who, at);
+                // Under `Sim::lost_enemy_zones` he goes to the place he knows, and turns to the man where he now is only
+                // there; before, he went after him
+                let live = self.investigate_goal(who, at);
+                let goal = if self.lost_enemy_zones { at } else { live };
                 let near = super::dist3(feet, goal) < original_ai::INVESTIGATE_NEAR;
                 let mut in_sight = false;
                 if now - last_test > original_ai::INVESTIGATE_LINE_EVERY {
@@ -4973,7 +5482,7 @@ impl super::Sim {
                         }
                     }
                     let glance_at = now + self.reaction_between(original_ai::WAIT_GLANCE_FIRST);
-                    mind.heard_steps.push(HeardStep::Wait { until: now + original_ai::INVESTIGATE_WAIT, face: Some(goal), heading: None, glance_at });
+                    mind.heard_steps.push(HeardStep::Wait { until: now + original_ai::INVESTIGATE_WAIT, face: Some(live), heading: None, glance_at });
                     ev.push(super::Event::Log(format!("t={now:.2} character {i} is there to see ({:.0}, {:.0}, {:.0})", goal[0], goal[1], goal[2])));
                 } else {
                     mind.heard_steps.push(HeardStep::Investigate { at, who, last_test, asked, slot });
@@ -5017,9 +5526,10 @@ pub enum Patrol {
     /// Round the areas of a room (its place among the level's `.sht` rooms), its own area first
     Room { room: u32, started: bool },
     /// Visits to the path points of an area of a room: how many it has made, and its last three
-    Area { room: u32, area: u32, visits: u32, last: [Option<u32>; 3] },
-    /// Walking to `to`; whether it has its way there
-    MoveTo { to: V3, asked: bool },
+    /// `stood` is the area he stood in at this step's think before (at first: when the room's patrol began)
+    Area { room: u32, area: u32, visits: u32, last: [Option<u32>; 3], stood: Option<(u32, u32)> },
+    /// Walking to `to`; whether it has its way there, and whether that is a path found round what blocks the straight way
+    MoveTo { to: V3, asked: bool, found: bool },
     /// Standing until `until`, glancing round; when it next glances
     Wait { until: f32, glance_at: f32 },
 }
@@ -5028,9 +5538,11 @@ pub enum Patrol {
 /// plan a tick
 const PATROL_STEPS_PER_TICK: usize = 10;
 
-/// A terrorist's patrol walk set aside (something else took it over): it asks for it again
+/// A terrorist's patrol walk set aside (something else took it over): it asks for it again, also when it stands at a
+/// stop on the way
 fn patrol_lost_way(mind: &mut Mind) {
-    if let Some(Patrol::MoveTo { asked, .. }) = mind.patrol.last_mut() {
+    mind.kept_way.clear();
+    if let Some(Patrol::MoveTo { asked, .. }) = mind.patrol.iter_mut().rev().find(|p| !matches!(p, Patrol::Wait { .. })) {
         *asked = false;
     }
 }
@@ -5068,6 +5580,33 @@ impl super::Sim {
         !mind.path.is_empty()
     }
 
+    /// The area terrorist `i`, standing at `feet`, is in
+    fn area_under(&self, i: usize, feet: V3) -> Option<(u32, u32)> {
+        let followed = self.npcs[i].walk_rooms.area().map(|(r, a)| (r as u32, a as u32));
+        followed.or_else(|| self.sht.as_ref().and_then(|s| original_ai::area_of(s, feet)))
+    }
+
+    /// Terrorist `i`'s area patrol, each tick it runs (`Sim::lost_enemy_zones`): on his way to a point, unless by a found
+    /// path, or waiting on it, a man who is in another area than at the tick before stands 2.5 s, with a look round
+    fn stop_at_a_new_area(&mut self, i: usize, mind: &mut Mind, feet: V3, now: f32) {
+        if !matches!(mind.patrol.last(), Some(Patrol::MoveTo { .. } | Patrol::Wait { .. })) {
+            return;
+        }
+        let searches = matches!(mind.patrol.last(), Some(Patrol::MoveTo { asked: true, found: true, .. }));
+        let here = self.area_under(i, feet);
+        let Some(Patrol::Area { stood, .. }) = mind.patrol.iter_mut().rev().find(|p| matches!(p, Patrol::Area { .. })) else { return };
+        let moved = here.is_some() && *stood != here;
+        *stood = here.or(*stood);
+        if moved && !searches {
+            // He goes on by the way he had: a new one might lead back over the border he has just crossed
+            if !mind.path.is_empty() {
+                mind.kept_way = std::mem::take(&mut mind.path);
+            }
+            let glance_at = now + self.reaction_between(original_ai::WAIT_GLANCE_FIRST);
+            mind.patrol.push(Patrol::Wait { until: now + original_ai::PATROL_WAIT, glance_at });
+        }
+    }
+
     /// Terrorist `i`'s patrol, standing at `feet` in `rooms`, each tick it has one. When it has
     /// something else to do (`busy`) its walk is set aside, to be asked for again. Else the steps on
     /// top run, up to ten a tick, until one walks or waits:
@@ -5086,6 +5625,9 @@ impl super::Sim {
         if busy {
             patrol_lost_way(mind);
             return;
+        }
+        if self.lost_enemy_zones {
+            self.stop_at_a_new_area(i, mind, feet, now);
         }
         let mut refilled = false;
         for _ in 0..PATROL_STEPS_PER_TICK {
@@ -5121,12 +5663,13 @@ impl super::Sim {
                     let areas = self.sht.as_ref().and_then(|s| s.rooms.get(room as usize)).map_or(0, |r| r.areas.len());
                     let own = self.sht.as_ref().and_then(|s| original_ai::area_of(s, feet)).filter(|a| a.0 == room).map(|a| a.1 as usize);
                     let start = self.patrol_start(areas);
-                    mind.patrol.extend(original_ai::room_patrol_order(areas, start, own).into_iter().map(|a| Patrol::Area { room, area: a as u32, visits: 0, last: [None; 3] }));
+                    let stood = self.area_under(i, feet);
+                    mind.patrol.extend(original_ai::room_patrol_order(areas, start, own).into_iter().map(|a| Patrol::Area { room, area: a as u32, visits: 0, last: [None; 3], stood }));
                     if let Some(name) = self.sht.as_ref().and_then(|s| s.rooms.get(room as usize)).map(|r| r.name.clone()) {
                         ev.push(super::Event::Log(format!("t={now:.2} character {i} patrols room {name}")));
                     }
                 }
-                Patrol::Area { room, area, visits, last } => {
+                Patrol::Area { room, area, visits, last, stood } => {
                     let points: Vec<V3> = self.sht.as_ref().and_then(|s| s.rooms.get(room as usize)?.areas.get(area as usize))
                         .map_or(Vec::new(), |a| a.nodes.iter().map(|n| n.pos).collect());
                     if visits as usize >= original_ai::patrol_visits(points.len()) {
@@ -5138,9 +5681,9 @@ impl super::Sim {
                         mind.patrol.pop();
                         continue;
                     };
-                    *mind.patrol.last_mut().unwrap() = Patrol::Area { room, area, visits: visits + 1, last: [Some(k as u32), last[0], last[1]] };
+                    *mind.patrol.last_mut().unwrap() = Patrol::Area { room, area, visits: visits + 1, last: [Some(k as u32), last[0], last[1]], stood };
                     let to = points[k];
-                    mind.patrol.push(Patrol::MoveTo { to, asked: false });
+                    mind.patrol.push(Patrol::MoveTo { to, asked: false, found: false });
                     // Under the walk sweep's rule of version 102 it waits where the way there is blocked
                     // (a ledge on the way is no block), swept from its own area; before, where it was clear
                     let swept = self.walk_sweep(self.npcs[i].walk_rooms.area(), feet, to, super::sweep::RADIUS);
@@ -5150,19 +5693,25 @@ impl super::Sim {
                         mind.patrol.push(Patrol::Wait { until: now + original_ai::PATROL_WAIT, glance_at });
                     }
                 }
-                Patrol::MoveTo { to, asked: false } => {
+                Patrol::MoveTo { to, asked: false, .. } => {
+                    mind.kept_way.clear();
                     if *searches == 0 {
                         return;
                     }
                     *searches -= 1;
                     if self.patrol_way(mind, feet, rooms, to) {
-                        *mind.patrol.last_mut().unwrap() = Patrol::MoveTo { to, asked: true };
+                        // The straight way is tried a little narrower than the body, as a walk tries it
+                        let found = self.walk_sweep(self.npcs[i].walk_rooms.area(), feet, to, original_ai::PEEK_SWEEP * super::sweep::RADIUS) == Some(super::sweep::Sweep::Blocked);
+                        *mind.patrol.last_mut().unwrap() = Patrol::MoveTo { to, asked: true, found };
                         return;
                     }
                     // No way there: on to the next
                     mind.patrol.pop();
                 }
                 Patrol::MoveTo { asked: true, .. } => {
+                    if mind.path.is_empty() {
+                        mind.path = std::mem::take(&mut mind.kept_way);
+                    }
                     if !mind.path.is_empty() {
                         return;
                     }
@@ -5425,6 +5974,17 @@ pub fn facing(yaw: f32, want: f32) -> bool {
     ((want - yaw + 540.0).rem_euclid(360.0) - 180.0).abs() <= AIM_CONE
 }
 
+/// The unit aim `want` held to `limit` degrees up and down, and whether it had to be
+fn held_aim(want: V3, limit: f32) -> (V3, bool) {
+    let pitch = want[1].clamp(-1.0, 1.0).asin();
+    if limit >= super::FREE_LOOK_LIMIT || pitch.abs() <= limit.to_radians() {
+        return (want, false);
+    }
+    let (sin, cos) = limit.to_radians().copysign(pitch).sin_cos();
+    let flat = cos / want[0].hypot(want[2]).max(1e-6);
+    ([want[0] * flat, sin, want[2] * flat], true)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -5435,7 +5995,7 @@ pub(crate) mod tests {
         Mind { gait, ..mind(Alertness::Bored) }
     }
 
-    fn mind(alertness: Alertness) -> Mind {
+    pub(crate) fn mind(alertness: Alertness) -> Mind {
         Mind::new(alertness, 0.25, 0.3, 4000.0, MP5K, 30, 5)
     }
 
@@ -5702,6 +6262,29 @@ pub(crate) mod tests {
         assert_eq!((enemy.awareness, enemy.alertness), (2, Alertness::Alert));
         assert_eq!(enemy.known.iter().map(|k| (k.ty, k.level, k.at, k.who)).collect::<Vec<_>>(), [(SlotType::Heard, 3, shot, None)]);
         assert_eq!(enemy.heard.map(|h| h.0), Some(shot));
+    }
+
+    #[test]
+    fn a_noise_that_wakes_a_man_is_noted_once_with_its_maker() {
+        use crate::eventlog::{Actor, Trace};
+        use hearing::{Kind, Side};
+        let noted = |kinds: u16, side: Side, by: Option<usize>, record: bool| {
+            let mut sim = standoff([0.0, 0.0, 300.0], 0.0);
+            sim.original_hearing = true;
+            sim.trace_on = record;
+            let at = sim.players[0].player.pos;
+            for _ in 0..2 {
+                sim.heard.push(hearing::Heard { by, ..sound(at, kinds, side) });
+                sim.terrorists(crate::sim::TICK, &[], &mut Vec::new());
+            }
+            sim.trace.into_iter().filter_map(|t| match t { Trace::Noise { by, kind, woke, .. } => Some((by, kind, woke)), _ => None }).collect::<Vec<_>>()
+        };
+        // A man of ours is named by where he stands, as the one AI man or player alike
+        assert_eq!(noted(Kind::Gunfire.bit(), Side::Operative, None, true), [(Some(Actor::Player(0)), "gunfire", vec![0])]);
+        assert_eq!(noted(Kind::Gunfire.bit(), Side::Terrorist, Some(5), true), [(Some(Actor::Npc(5)), "gunfire", vec![0])]);
+        // A blast is not where its thrower stands: no name is guessed
+        assert_eq!(noted(Kind::Explosion.bit(), Side::Operative, None, true), [(None, "explosion", vec![0])]);
+        assert_eq!(noted(Kind::Gunfire.bit(), Side::Operative, None, false), []);
     }
 
     #[test]
@@ -6527,7 +7110,7 @@ pub(crate) mod tests {
         let mut mind = mind(Alertness::Alert);
         for gait in [Gait::Creep, Gait::Walk, Gait::Run] {
             mind.gait = gait;
-            let (old, new) = (mind.walk_speed(&npc, None, false), mind.walk_speed(&npc, None, true));
+            let (old, new) = (mind.walk_speed(&npc, None, None, false), mind.walk_speed(&npc, None, None, true));
             assert!((new / old - (100.0 / 3.0) / 32.55).abs() < 1e-4, "{gait:?} {old} {new}");
         }
     }
@@ -6614,6 +7197,144 @@ pub(crate) mod tests {
         let (sim, got) = paced_man(Alertness::Bored, true, TEST_PACE, |npc, _| npc.health.leg_wounds = 1);
         assert!((got - WALK_SPEED).abs() < 12.0, "{got}");
         assert_eq!(sim.npcs[0].legs, None);
+    }
+
+    /// Each motion of `LEG_MOTIONS` at its own speed: 50 units a second and 10 more for each in the list
+    fn test_legs() -> LegPace {
+        LegPace::from_travel(|name| LEG_MOTIONS.iter().position(|&m| m == name).map(|i| (50.0 + 10.0 * i as f32) * MOTION_FRAME_TIME)).unwrap()
+    }
+
+    /// `paced_man` with the legs' table on
+    fn table_man(alertness: Alertness, tweak: impl FnOnce(&mut crate::sim::characters::Npc, &mut Mind)) -> (crate::sim::Sim, f32) {
+        table_man_by(test_legs(), alertness, tweak)
+    }
+
+    /// `table_man` with the table `table`
+    fn table_man_by(table: LegPace, alertness: Alertness, tweak: impl FnOnce(&mut crate::sim::characters::Npc, &mut Mind)) -> (crate::sim::Sim, f32) {
+        let mut sim = crate::sim::two_rooms_fixture::sim([400.0, 0.0, -100.0, 500.0, 300.0, 150.0], 0.0);
+        (sim.terrorist_pace, sim.terrorist_legs) = (true, true);
+        (sim.pace, sim.leg_pace) = (Some(TEST_PACE), Some(table));
+        let plan = Plan { roe: Roe::Investigate, route: vec![Step::Move([0.0, 0.0, 300.0])], ..Plan::default() };
+        let mut npc = crate::sim::characters::Npc { pos: [0.0, 0.0, -50.0], floor: 0.0, yaw: 0.0, terrorist: true, class: crate::equipment::MotionClass::Terrorist, stance: Some(Stance::Stand), ..Default::default() };
+        let mut m = mind(alertness).with_orders(0, Rc::new(Orders { plan, ..Orders::default() }));
+        tweak(&mut npc, &mut m);
+        npc.mind = Some(m);
+        sim.npcs.push(npc);
+        sim.tick(&[crate::sim::Input::default()], crate::sim::TICK);
+        let start = sim.npcs[0].pos[2];
+        for _ in 0..(1.0 / crate::sim::TICK) as usize {
+            sim.tick(&[crate::sim::Input::default()], crate::sim::TICK);
+        }
+        let got = sim.npcs[0].pos[2] - start;
+        (sim, got)
+    }
+
+    #[test]
+    fn a_terrorists_legs_go_by_gait_wound_boredom_and_panic() {
+        use Gait::{Creep, Run, Walk};
+        use Way::{Ahead, Back, Left, Right};
+        // (gait, way, wounded, bored, panic)
+        for (gait, way, wounded, bored, panic, want) in [
+            (Run, Ahead, false, false, false, "rmu_wk3"), (Run, Ahead, false, true, false, "rmu_wk3"),
+            (Walk, Ahead, false, false, false, "rmu_wk2"), (Walk, Ahead, false, true, false, "rmu_wk0"),
+            (Creep, Ahead, false, false, false, "rmu_wk1"), (Creep, Ahead, false, true, false, "rmu_wk0"),
+            (Run, Ahead, true, false, false, "rmu_wrn"), (Walk, Ahead, true, false, false, "rmu_wwk2"),
+            (Creep, Ahead, true, false, false, "rmu_wwk1"), (Walk, Ahead, true, true, false, "rmu_wwk2"),
+            (Run, Ahead, false, false, true, "hmu_rn"), (Walk, Ahead, false, false, true, "hmu_wk2"),
+            (Creep, Ahead, false, false, true, "hmu_wk1"), (Walk, Ahead, true, false, true, "rmu_wwk2"),
+            // A Bored man who panics walks and creeps as a Bored one, and runs as a panicking one
+            (Walk, Ahead, false, true, true, "rmu_wk0"), (Creep, Ahead, false, true, true, "rmu_wk0"),
+            (Run, Ahead, false, true, true, "hmu_rn"),
+            (Walk, Back, false, false, false, "rmu_bk1"), (Creep, Back, false, true, false, "rmu_bk1"),
+            (Run, Back, false, false, false, "rmu_bk2"), (Walk, Back, true, false, false, "rmu_wbk2"),
+            (Run, Back, true, false, false, "rmu_wbk2"), (Creep, Back, true, false, false, "rmu_wbk1"),
+            (Walk, Back, false, true, true, "hmu_bk2"), (Run, Back, false, false, true, "hmu_bk2"),
+            (Creep, Back, false, false, true, "hmu_bk1"),
+            (Walk, Left, false, false, false, "tms_l1"), (Creep, Left, false, true, true, "tms_l1"),
+            (Run, Left, false, false, false, "tms_l2"), (Walk, Right, false, false, false, "tms_r1"),
+            (Run, Right, false, false, false, "tms_r2"), (Walk, Left, true, false, false, "tmu_wlf1"),
+            (Run, Right, true, false, false, "tmu_wrt1"),
+        ] {
+            assert_eq!(leg_motion(gait, way, wounded, bored, panic), want, "{gait:?} {way:?} wounded {wounded} bored {bored} panic {panic}");
+            assert!(LEG_MOTIONS.contains(&want), "{want} has no snapshot number");
+        }
+    }
+
+    #[test]
+    fn under_the_legs_table_a_wounded_terrorist_limps_at_the_wounded_motions_pace() {
+        for alertness in [Alertness::Bored, Alertness::Alert] {
+            let (sim, got) = table_man(alertness, |npc, _| npc.health.leg_wounds = 1);
+            assert_eq!(sim.npcs[0].legs, Some("rmu_wwk2"), "{alertness:?}");
+            let want = test_legs().speed("rmu_wwk2").unwrap();
+            assert!((got - want).abs() < 8.0, "{alertness:?} {got} not {want}");
+        }
+        let (sim, got) = table_man(Alertness::Alert, |_, _| {});
+        assert_eq!(sim.npcs[0].legs, Some("rmu_wk2"));
+        assert!((got - test_legs().speed("rmu_wk2").unwrap()).abs() < 8.0, "{got}");
+    }
+
+    #[test]
+    fn under_the_legs_table_a_run_plays_the_terrorists_own_run() {
+        for (leg_wounds, motion) in [(0, "rmu_wk3"), (1, "rmu_wrn")] {
+            let (mind, npc) = (mind(Alertness::Alert), crate::sim::characters::Npc { terrorist: true, class: crate::equipment::MotionClass::Terrorist, health: crate::combat::Health { leg_wounds, ..crate::combat::Health::new() }, ..Default::default() });
+            let mut mind = mind;
+            mind.gait = Gait::Run;
+            assert_eq!(mind.walk_speed(&npc, Some(TEST_PACE), Some(test_legs()), false), test_legs().speed(motion).unwrap(), "{motion}");
+            assert_eq!(mind.walk_speed(&npc, Some(TEST_PACE), None, false), RUN_SPEED, "without the table");
+        }
+    }
+
+    #[test]
+    fn under_the_legs_table_a_speed_a_step_set_is_kept_and_its_gaits_legs_still_play() {
+        let (sim, got) = table_man(Alertness::Bored, |npc, m| {
+            npc.health.leg_wounds = 1;
+            m.speed = Some(200.0);
+        });
+        assert_eq!(sim.npcs[0].legs, Some("rmu_wwk1"));
+        assert!((got - 200.0).abs() < 12.0, "{got}");
+    }
+
+    // Facing a quarter turn to the right of his way he steps to his left, and to the left of it to his right
+    #[test]
+    fn a_side_step_goes_left_or_right_by_which_way_he_faces() {
+        use super::super::fight::{Stride, walk_facing};
+        for (aim, want) in [(90.0, "tms_l1"), (-90.0, "tms_r1")] {
+            let mut m = mind(Alertness::Alert);
+            let (yaw, stride) = walk_facing(0.0, aim);
+            assert_eq!(stride, Stride::Side);
+            m.face_stride(stride, yaw, 0.0);
+            assert_eq!(m.table_legs(Gait::Walk, false), want, "aim {aim}");
+        }
+    }
+
+    #[test]
+    fn every_leg_motion_in_the_games_files_travels() {
+        if !std::path::Path::new("data/motion").is_dir() {
+            return;
+        }
+        let pace = LegPace::load().expect("a leg motion is missing or does not travel");
+        let walk = WalkPace::load().unwrap();
+        for (name, want) in [("rmu_wk0", walk.bored), ("rmu_wk2", walk.walk), ("rmu_wk1", walk.creep)] {
+            assert_eq!(pace.speed(name), Some(want), "{name}");
+        }
+    }
+
+    // A leg clip that is missing, or does not travel, takes only its own row out: the man who would play it walks
+    // as with no table, and every other row stands
+    #[test]
+    fn one_missing_leg_clip_takes_only_its_own_row_out_of_the_table() {
+        let speed = |name: &str| 50.0 + 10.0 * LEG_MOTIONS.iter().position(|&m| m == name).unwrap() as f32;
+        for bad in [None, Some(0.0)] {
+            let table = LegPace::from_travel(|name| if name == "rmu_wk2" { bad } else { Some(speed(name) * MOTION_FRAME_TIME) }).expect("the other rows stand");
+            assert_eq!(table.speed("rmu_wk2"), None, "{bad:?}");
+            assert!((table.speed("rmu_wk0").unwrap() - speed("rmu_wk0")).abs() < 0.1, "{bad:?}");
+            for (alertness, legs, want) in [(Alertness::Ready, "rmu_wk2", TEST_PACE.walk), (Alertness::Bored, "rmu_wk0", speed("rmu_wk0"))] {
+                let (sim, got) = table_man_by(table, alertness, |_, _| {});
+                assert_eq!(sim.npcs[0].legs, Some(legs), "{bad:?} {alertness:?}");
+                assert!((got - want).abs() < 8.0, "{bad:?} {alertness:?}: {got} for {want}");
+            }
+        }
+        assert_eq!(LegPace::from_travel(|_| None), None);
     }
 
     #[test]
@@ -7329,6 +8050,29 @@ pub(crate) mod tests {
                 assert!(g <= 0.1 + crate::sim::TICK + 1e-3, "within a burst: {times:?}");
             }
         }
+    }
+
+    // A terrorist's burst leaves in one tick, and his next pull waits 3 x 60 / rate from it (0.1 s a round with no gun
+    // file) and 0.35 - 0.0025 x skill seconds; with modern handling he keeps the spaced burst
+    #[test]
+    fn a_terrorists_burst_leaves_in_one_tick_with_the_original_handling_only() {
+        let times = |modern: bool| {
+            let mut sim = standoff([0.0, 0.0, -200.0], 180.0);
+            (sim.held_auto, sim.original_brain, sim.god, sim.trigger_rules, sim.modern_handling) = (true, true, true, true, modern);
+            let m = sim.npcs[0].mind.as_mut().unwrap();
+            (m.fire, m.skill) = (Some(crate::weapon::Mode::Burst), 0.4);
+            let mut times = Vec::new();
+            for _ in 0..(6.0 / crate::sim::TICK) as usize {
+                let ev = sim.tick(&[crate::sim::Input::default()], crate::sim::TICK);
+                times.extend(ev.iter().filter(|e| matches!(e, crate::sim::Event::Log(l) if l.contains("fires at player 0"))).map(|_| sim.time));
+            }
+            times
+        };
+        let ours = times(false);
+        assert!(ours.len() >= 6, "{ours:?}");
+        assert!(ours.chunks(3).all(|c| c.len() == 3 && c.iter().all(|&t| t == c[0])), "{ours:?}");
+        assert!(ours.chunks(3).map(|c| c[0]).collect::<Vec<_>>().windows(2).all(|w| w[1] - w[0] >= 0.55 - 1e-3), "{ours:?}");
+        assert!(gaps_of(&times(true)).iter().all(|&g| g > 1e-3), "modern handling");
     }
 
     /// The terrorist of `standoff` facing the player and holding fire, the spread's rule as given
@@ -8128,9 +8872,24 @@ pub(crate) mod tests {
         }
     }
 
+    // With the hand on the door (`Sim::operating_door`) he opens it once, the leaves turning together after his motion
+    #[test]
+    fn a_terrorist_gets_through_a_double_door_after_his_own_motion_and_opens_each_leaf_once() {
+        let Some(long) = crate::sim::characters::load_motion("tau_opn").map(|_| 50.0 / crate::motion::MOTION_FPS) else { return };
+        let Some((sim, waited)) = goes_through_a_double_door_by(true, 0.0, true) else { return };
+        assert!(waited > long && waited < long + 0.1, "he waited {waited} s, his motion is {long}");
+        let opened = sim.door_notes.list.iter().filter(|n| n.action == "open" && matches!(sim.doors[n.door].name.as_str(), "102_door02" | "102_door03")).count();
+        assert_eq!(opened, 2, "{:?}", sim.door_notes.list);
+    }
+
     fn goes_through_a_double_door(rule: bool, left_open: f32) {
+        goes_through_a_double_door_by(rule, left_open, false);
+    }
+
+    /// Runs him through; also the seconds from the start of his use of the door to the first leaf's turning
+    fn goes_through_a_double_door_by(rule: bool, left_open: f32, hand: bool) -> Option<(crate::sim::Sim, f32)> {
         use crate::collision::{CollisionWorld, Params, Player};
-        let Ok(map) = crate::map::read(std::path::Path::new("data/map/cl01/cl01.map")) else { return };
+        let Ok(map) = crate::map::read(std::path::Path::new("data/map/cl01/cl01.map")) else { return None };
         let level = Rc::new(map);
         let world = CollisionWorld::from_map(&level, Params::default());
         let (x, z) = (26920.0, 32780.0);
@@ -8145,6 +8904,8 @@ pub(crate) mod tests {
         let mut sim = crate::sim::Sim::new(level, world, config, None, vec![npc]);
         sim.add_player([23950.0, 32668.0, 33004.0]);
         (sim.double_doors, sim.animated_doors) = (rule, rule);
+        (sim.operating_door, sim.motion_clock) = (hand, hand);
+        sim.door_notes.on = hand;
         wait(&mut sim, 0.1);
         let pair: Vec<usize> = sim.doors.iter().enumerate().filter(|(_, d)| d.name == "102_door02" || d.name == "102_door03").map(|(i, _)| i).collect();
         assert_eq!(pair.len(), 2);
@@ -8161,8 +8922,15 @@ pub(crate) mod tests {
         sim.terrorists(0.1, &[([x, floor + 50.0, 33100.0], 10_000.0, Noise::Sound)], &mut ev);
         assert!(!sim.npcs[0].mind.as_ref().unwrap().path.is_empty(), "no way through the doorway");
         let (mut through, mut worst) = (false, f32::INFINITY);
+        let (mut began, mut turned) = (None, None);
         for _ in 0..(20.0 / crate::sim::TICK) as usize {
             wait(&mut sim, crate::sim::TICK);
+            if !sim.door_uses.is_empty() {
+                began.get_or_insert(sim.time);
+            }
+            if pair.iter().any(|&k| sim.door_states[k].open > 0.0) {
+                turned.get_or_insert(sim.time);
+            }
             let n = &sim.npcs[0];
             if (n.pos[2] - 32898.0).abs() < 40.0 {
                 assert!(pair.iter().all(|&k| sim.door_states[k].open >= 1.0), "in the doorway at {:?} with a leaf not open: {:?}",
@@ -8176,6 +8944,8 @@ pub(crate) mod tests {
         }
         assert!(through, "never went through: at {:?}", sim.npcs[0].pos);
         assert!(worst >= -1.0, "walking, its body went {:.0} into a wall or a leaf", -worst);
+        let waited = began.zip(turned).map_or(0.0, |(b, t)| t - b);
+        Some((sim, waited))
     }
 
     #[test]
@@ -9124,6 +9894,583 @@ pub(crate) mod tests {
         assert!(left - now > 150.0, "{left} {now}");
     }
 
+    // ---- What he does when his man is gone (`lost_enemy_zones`) ----
+
+    /// `fighter` on the move, with the rule `on`
+    fn chaser(z: f32, mode: TeamMode, pace: TeamPace, route: Vec<Step>, on: bool) -> crate::sim::Sim {
+        let mut sim = fighter(z, mode, pace, route, true);
+        sim.lost_enemy_zones = on;
+        sim
+    }
+
+    /// A game whose terrorist fights on the move, his man in sight from `lost_game`'s places
+    fn investigator(on: bool) -> crate::sim::Sim {
+        let mut sim = lost_game("Investigate", &[[0.0, 0.0, 300.0]], true);
+        (sim.fight_on_the_move, sim.shared_targets, sim.spread_by_gait, sim.held_auto, sim.advance_retarget) = (true, true, true, true, true);
+        sim.lost_enemy_zones = on;
+        zone_over_seen(&mut sim);
+        sim
+    }
+
+    /// How a lost fight went
+    #[derive(Debug)]
+    struct Lost {
+        /// When the fight began, and when its step was gone
+        began: f32,
+        ended: Option<f32>,
+        hidden: f32,
+        /// How far he went while the step lasted, from a few ticks after the line broke
+        moved: f32,
+        /// Whether he began a motion at the end of it
+        looked: bool,
+    }
+
+    /// The player stands where he is for `seen` seconds, then out of sight for `after`
+    fn lose(sim: &mut crate::sim::Sim, seen: f32, after: f32) -> Lost {
+        let mut began = None;
+        for _ in 0..(seen / crate::sim::TICK).round() as usize {
+            sim.tick(&[Default::default()], crate::sim::TICK);
+            began = began.or(sim.npcs[0].mind.as_ref().unwrap().engaged_at.map(|e| e.1));
+        }
+        let hidden = sim.time;
+        let to = HIDDEN;
+        let (mut from, mut ended, mut moved, mut looked) = (None, None, 0.0_f32, false);
+        for k in 0..(after / crate::sim::TICK).round() as usize {
+            stand_at(sim, to, crate::sim::TICK, |_| {});
+            let engaging = steps(sim, 0).iter().any(|s| matches!(s, HeardStep::EngageEnemy { .. }));
+            if k == 3 {
+                from = Some(at(sim));
+            }
+            if ended.is_none() {
+                if let Some(from) = from.filter(|_| engaging) {
+                    moved = moved.max(crate::sim::dist3(at(sim), from));
+                }
+                if !engaging && !sim.npcs[0].mind.as_ref().unwrap().engaged {
+                    ended = Some(sim.time);
+                    looked = sim.npcs[0].gesture.is_some_and(|(_, at)| at >= sim.time - 2.0 * crate::sim::TICK);
+                }
+            }
+        }
+        Lost { began: began.expect("he never fought"), ended, hidden, moved, looked }
+    }
+
+    // Within 3 s of the fight's start he stands till they are over; later the step ends at once. He never walks to where
+    // it began, and gives no look at its end
+    #[test]
+    fn a_lost_man_ends_the_chase_3_seconds_into_the_fight_or_at_once() {
+        for seen in [1.0, 5.0] {
+            let mut sim = chaser(400.0, TeamMode::Defend, TeamPace::Normal, vec![], true);
+            let lost = lose(&mut sim, seen, 6.0);
+            let want = (lost.began + 3.0).max(lost.hidden);
+            let ended = lost.ended.expect("the step never ended");
+            assert!((ended - want).abs() < 4.0 * crate::sim::TICK, "seen {seen}: {lost:?}, wanted {want}");
+            assert!(lost.moved < 5.0 && !lost.looked, "seen {seen}: {lost:?}");
+        }
+    }
+
+    // ... and then an Investigate man in his zones goes to where he last saw him, not to where the fight began
+    #[test]
+    fn an_investigator_goes_to_the_last_place_he_saw_the_lost_man() {
+        let last: V3 = [120.0, 0.0, -350.0];
+        for seen in [1.0, 5.0] {
+            let mut sim = investigator(true);
+            stand_at(&mut sim, SEEN, seen - 0.39, |_| {});
+            // (step by step, so it is one man he goes on seeing)
+            for x in [last[0] / 3.0, last[0] * 2.0 / 3.0, last[0]] {
+                stand_at(&mut sim, [x, 0.0, last[2]], 0.13, |_| {});
+            }
+            let hidden = sim.time;
+            let mut went = None;
+            for _ in 0..(6.0 / crate::sim::TICK) as usize {
+                sim.players[0].player.pos = HIDDEN;
+                for e in sim.tick(&[Default::default()], crate::sim::TICK) {
+                    if let crate::sim::Event::Log(l) = e {
+                        if went.is_none() && l.contains("reacts to") {
+                            went = Some((l, sim.time - hidden));
+                        }
+                    }
+                }
+            }
+            let (line, after) = went.expect("he never went to see");
+            assert!(line.contains("reacts to (120, 0, -350)") && line.ends_with("Investigate"), "seen {seen}: {line}");
+            assert!(after < (3.0 - seen).max(0.0) + 0.3, "seen {seen}: {after} after");
+        }
+    }
+
+    // The place he goes to see is where he knows the man was, not where the man is now: only there he turns to him
+    #[test]
+    fn a_man_who_goes_to_see_goes_to_the_place_he_knows() {
+        let (place, live): (V3, V3) = ([450.0, 0.0, 0.0], [0.0, 0.0, -450.0]);
+        for on in [true, false] {
+            let mut sim = investigator(on);
+            sim.players[0].player.pos = live;
+            sim.npcs[0].mind.as_mut().unwrap().heard_steps = vec![HeardStep::Investigate { at: place, who: Some(0), last_test: f32::NEG_INFINITY, asked: false, slot: (SlotType::Seen, 3, 0.0) }];
+            sim.players[0].player.pos = live;
+            let mut ev = Vec::new();
+            sim.time += crate::sim::TICK;
+            sim.npcs[0].mind.as_mut().unwrap().sight = 1.0;
+            sim.terrorists(crate::sim::TICK, &[], &mut ev);
+            let there = ev.iter().find_map(|e| match e {
+                crate::sim::Event::Log(l) if l.contains("is there to see") => Some(l.clone()),
+                _ => None,
+            });
+            let want = if on { "(450, 0, 0)" } else { "(0, 0, -450)" };
+            assert!(there.as_ref().is_some_and(|l| l.ends_with(want)), "rule {on}: {there:?}");
+            assert!(matches!(steps(&sim, 0).last(), Some(HeardStep::Wait { face: Some(f), .. }) if *f == live), "rule {on}: {:?}", steps(&sim, 0));
+        }
+    }
+
+    // ... a Defend team goes to cover
+    #[test]
+    fn a_defender_goes_to_cover_from_a_lost_man() {
+        for seen in [1.0, 5.0] {
+            let mut sim = chaser(400.0, TeamMode::Defend, TeamPace::Normal, vec![], true);
+            let lost = lose(&mut sim, seen, 6.0);
+            let ended = lost.ended.expect("the step never ended");
+            assert!(ended - lost.began < seen.max(3.0) + 0.3, "{lost:?}");
+            assert!(matches!(top(&sim, 0), Some("cover" | "hold")), "seen {seen}: {:?}", steps(&sim, 0));
+        }
+    }
+
+    // ... an Advance man goes on with his plan
+    #[test]
+    fn an_advancing_man_goes_on_with_his_plan_after_a_lost_man() {
+        for on in [true, false] {
+            let mut sim = chaser(400.0, TeamMode::Advance, TeamPace::Normal, vec![Step::Move([400.0, 0.0, 400.0])], on);
+            sim.players[0].active = false;
+            let since = sim.time;
+            sim.npcs[0].mind.as_mut().unwrap().heard_steps = vec![HeardStep::EngageEnemy { at: [-400.0, 0.0, 400.0], since, looked: None, asked: false, way: false }];
+            shots_over(&mut sim, 2.5, |_| {});
+            let during = at(&sim)[0];
+            shots_over(&mut sim, 4.0, |_| {});
+            if on {
+                assert!(during.abs() < 5.0 && at(&sim)[0] > 100.0, "{during} then {:?}", at(&sim));
+            } else {
+                assert!(during < -5.0, "with the rule off he runs for the place: {during}");
+            }
+        }
+    }
+
+    // Advancing at Cautious with nothing left of the plan he goes for the enemy, as at Normal and Blitz
+    #[test]
+    fn a_cautious_advance_with_no_plan_left_goes_for_the_enemy() {
+        for (on, route, engages) in [(true, vec![], true), (false, vec![], false), (true, vec![Step::Move([400.0, 0.0, 400.0])], false)] {
+            let left = !route.is_empty();
+            let mut sim = chaser(400.0, TeamMode::Advance, TeamPace::Cautious, route, on);
+            let mut fought = false;
+            shots_over(&mut sim, 1.0, |s| fought |= s.npcs[0].mind.as_ref().unwrap().engaged);
+            assert_eq!(fought, engages, "rule {on}, step left {left}");
+        }
+    }
+
+    /// A guard with no plan left, across the room from a place he goes after from his cover (further than 3 s of running),
+    /// no cover point to peek from
+    fn from_cover(on: bool) -> (crate::sim::Sim, V3) {
+        let man: V3 = [-450.0, 0.0, 450.0];
+        let to: V3 = [450.0, 0.0, -450.0];
+        let mut sim = reactors("Defend", &[man], true);
+        sim.lost_enemy_zones = on;
+        let now = sim.time;
+        sim.npcs[0].mind.as_mut().unwrap().heard_steps = vec![HeardStep::EngageFromCover { at: to, peek: original_ai::Peek::Start, since: now }];
+        (sim, to)
+    }
+
+    // Going after an enemy from his cover he runs until he is within 200 of the place, whatever is left of his plan
+    // and however long it has been
+    #[test]
+    fn a_man_who_goes_after_an_enemy_from_his_cover_arrives() {
+        // With no point to peek from the step he goes on with has a way of its own
+        let (mut sim, _) = from_cover(true);
+        react_for(&mut sim, crate::sim::TICK, crate::sim::TICK, |_| {});
+        assert!(matches!(steps(&sim, 0).last(), Some(HeardStep::EngageEnemy { way: true, .. })), "{:?}", steps(&sim, 0));
+        for on in [true, false] {
+            let (mut sim, to) = from_cover(on);
+            let since = sim.time - 10.0;
+            sim.npcs[0].mind.as_mut().unwrap().heard_steps = vec![HeardStep::EngageEnemy { at: to, since, looked: None, asked: false, way: true }];
+            react_for(&mut sim, 20.0, crate::sim::TICK, |_| {});
+            let left = crate::sim::dist3(at(&sim), to);
+            assert_eq!(left < original_ai::ENGAGE_NEAR, on, "rule {on}: {left} off");
+            assert!(steps(&sim, 0).iter().all(|s| !matches!(s, HeardStep::EngageEnemy { .. })), "{:?}", steps(&sim, 0));
+        }
+    }
+
+    // The way it has of its own stays with it through a fight
+    #[test]
+    fn a_fight_on_the_way_does_not_cost_him_the_way() {
+        let mut sim = chaser(400.0, TeamMode::Defend, TeamPace::Normal, vec![], true);
+        let since = sim.time;
+        let to: V3 = [-450.0, 0.0, 450.0];
+        sim.npcs[0].mind.as_mut().unwrap().heard_steps = vec![HeardStep::EngageEnemy { at: to, since, looked: None, asked: false, way: true }];
+        shots_over(&mut sim, 1.0, |_| {});
+        assert!(sim.npcs[0].mind.as_ref().unwrap().engaged);
+        let before = crate::sim::dist3(at(&sim), to);
+        stand_at(&mut sim, [0.0, 0.0, -100_000.0], 6.0, |_| {});
+        let now = crate::sim::dist3(at(&sim), to);
+        assert!(now < original_ai::ENGAGE_NEAR, "{before} off, then {now}");
+    }
+
+    // With the Elite balance's time to notice the 3 s still run from the start of the fight
+    #[test]
+    fn the_elite_balance_leaves_the_3_seconds_from_the_start_of_the_fight() {
+        use crate::sim::brain::balance::row;
+        for balance in [None, Some(row(crate::mission::Difficulty::Easy))] {
+            let mut sim = chaser(400.0, TeamMode::Defend, TeamPace::Normal, vec![], true);
+            sim.elite_balance = balance;
+            let lost = lose(&mut sim, 2.0, 5.0);
+            let ended = lost.ended.expect("the step never ended");
+            assert!((ended - lost.began - 3.0).abs() < 4.0 * crate::sim::TICK, "{balance:?}: {lost:?}");
+        }
+    }
+
+    // ---- A zone trigger goes by the team's own men (`lost_enemy_zones`) ----
+
+    /// The guards of `reactors` in the teams `teams`, each with a trigger plan `when`, the zone 9 being the room of `SEEN`;
+    /// none sees anyone
+    fn triggered(teams: &[usize], when: Condition, on: bool) -> crate::sim::Sim {
+        let places: Vec<V3> = (0..teams.len()).map(|k| [200.0 * k as f32, 0.0, 300.0]).collect();
+        let mut sim = reactors("Defend", &places, false);
+        sim.original_terrorists = true;
+        sim.lost_enemy_zones = on;
+        let room = sim.visibility.player_rooms(&sim.level, SEEN, None);
+        let reaction = Reaction { name: "turn".into(), priority: 0, only: false, when: vec![when], plan: Plan::default() };
+        let orders = Rc::new(Orders { reactions: vec![reaction], zones: [(9, room)].into_iter().collect(), ..Orders::default() });
+        for (n, &team) in sim.npcs.iter_mut().zip(teams) {
+            let mut mind = n.mind.take().unwrap().with_orders(team, orders.clone());
+            mind.sight = 1.0;
+            n.mind = Some(mind);
+        }
+        sim
+    }
+
+    fn turned_to(sim: &crate::sim::Sim) -> Vec<bool> {
+        sim.npcs.iter().map(|n| n.mind.as_ref().unwrap().active.is_some()).collect()
+    }
+
+    /// Guard `i` remembers a `sign` of `who` at `at`
+    fn knows(sim: &mut crate::sim::Sim, i: usize, sign: Sign, who: Option<usize>, at: V3) {
+        let now = sim.time;
+        sim.npcs[i].mind.as_mut().unwrap().known.push(Known::of(sign, who, at, now));
+    }
+
+    #[test]
+    fn a_threat_in_a_zone_is_one_that_a_man_of_the_plans_own_team_knows_of() {
+        for on in [true, false] {
+            let mut sim = triggered(&[0, 1], Condition::ThreatInZone(9), on);
+            knows(&mut sim, 0, Sign::Heard, None, SEEN);
+            react_for(&mut sim, 2.0 * crate::sim::TICK, crate::sim::TICK, |_| {});
+            assert_eq!(turned_to(&sim), vec![true, !on], "rule {on}");
+        }
+    }
+
+    // The man seen counts where he is now, not where he was seen
+    #[test]
+    fn a_man_who_was_seen_counts_in_the_zone_he_is_in_now() {
+        let outside: V3 = [0.0, 0.0, -100_000.0];
+        for on in [true, false] {
+            for (seen_at, now_at, goes) in [(outside, SEEN, on), (SEEN, outside, !on)] {
+                let mut sim = triggered(&[0], Condition::ThreatInZone(9), on);
+                sim.players[0].active = true;
+                sim.players[0].player.pos = now_at;
+                knows(&mut sim, 0, Sign::Seen, Some(0), seen_at);
+                react_for(&mut sim, 2.0 * crate::sim::TICK, crate::sim::TICK, |_| {});
+                assert_eq!(turned_to(&sim), vec![goes], "rule {on}, seen at {seen_at:?}");
+            }
+        }
+    }
+
+    // One who has given up goes on counting with what he was sure of, but not with what he heard just then
+    #[test]
+    fn what_a_man_who_gave_up_was_sure_of_counts_for_his_team() {
+        for on in [true, false] {
+            for when in [Condition::DeadlyThreat, Condition::GloballyAware, Condition::ThreatInZone(9)] {
+                let mut sim = triggered(&[0, 0], when.clone(), on);
+                knows(&mut sim, 0, Sign::Heard, None, SEEN);
+                let m = sim.npcs[0].mind.as_mut().unwrap();
+                (m.threat, m.awareness, m.spent) = (Threat::Deadly, 2, Some(Spent::Surrendered));
+                react_for(&mut sim, 2.0 * crate::sim::TICK, crate::sim::TICK, |_| {});
+                assert_eq!(turned_to(&sim), vec![false, on], "rule {on}, {when:?}");
+            }
+            let mut sim = triggered(&[0, 0], Condition::Sound("gunfire".into()), on);
+            let m = sim.npcs[0].mind.as_mut().unwrap();
+            (m.sounds, m.heard_kinds, m.spent) = (kind::named("gunfire"), hearing::Kind::named("gunfire"), Some(Spent::Surrendered));
+            react_for(&mut sim, 2.0 * crate::sim::TICK, crate::sim::TICK, |_| {});
+            assert_eq!(turned_to(&sim), vec![false, false], "rule {on}");
+        }
+    }
+
+    // ---- Found by the review of the rules above ----
+
+    // Another man who asks for a way every tick takes the one search there is; the man going after a threat from his
+    // cover still gets his way, and arrives
+    #[test]
+    fn a_way_after_a_threat_is_not_waited_for_for_ever() {
+        let (hog, man, to): (V3, V3, V3) = ([400.0, 0.0, 400.0], [-450.0, 0.0, 450.0], [450.0, 0.0, -450.0]);
+        let mut sim = reactors("Defend", &[hog, man], true);
+        sim.lost_enemy_zones = true;
+        let since = sim.time;
+        sim.npcs[1].mind.as_mut().unwrap().heard_steps = vec![HeardStep::EngageEnemy { at: to, since, looked: None, asked: false, way: true }];
+        while sim.time < since + 20.0 {
+            sim.npcs[0].mind.as_mut().unwrap().patrol = vec![Patrol::MoveTo { to: [0.0, 0.0, -100_000.0], asked: false, found: false }];
+            sim.time += crate::sim::TICK;
+            sim.terrorists(crate::sim::TICK, &[], &mut Vec::new());
+        }
+        let p = sim.npcs[1].pos;
+        let left = crate::sim::dist3([p[0], sim.npcs[1].floor, p[2]], to);
+        assert!(left < original_ai::ENGAGE_NEAR, "{left} off, {:?}", steps(&sim, 1));
+        assert!(steps(&sim, 1).is_empty(), "{:?}", steps(&sim, 1));
+    }
+
+    // Stopping at a new area he keeps the way he had, and goes on by it after: no new way is asked, which might lead
+    // back over the border he has just crossed
+    #[test]
+    fn a_patrol_keeps_its_way_over_the_stop_at_a_new_area() {
+        let mut sim = patroller(START, vec![Step::PatrolZones], &[], box_sht(&WEST, &EAST, Vec::new(), Vec::new()));
+        (sim.walk_sweep, sim.lost_enemy_zones) = (true, true);
+        let (mut held, mut kept, mut seen) = (None::<V3>, 0, 0);
+        patrol_for(&mut sim, 60.0, |s, _| {
+            let stack = patrol(s);
+            match (stack.last(), stack.len().checked_sub(2).map(|k| stack[k])) {
+                (Some(Patrol::Wait { .. }), Some(Patrol::MoveTo { to, asked, .. })) if held.is_none() && asked => {
+                    (held, seen) = (Some(to), seen + 1);
+                }
+                (Some(Patrol::Wait { .. }), Some(Patrol::MoveTo { asked: false, .. })) => {
+                    panic!("the way is dropped for the stop, at {}", s.time);
+                }
+                (Some(&Patrol::MoveTo { to, asked, .. }), _) if held == Some(to) => {
+                    assert!(asked, "asked again at {}", s.time);
+                    let way = &s.npcs[0].mind.as_ref().unwrap().path;
+                    assert!(!way.is_empty(), "no way at {}", s.time);
+                    (held, kept) = (None, kept + 1);
+                }
+                _ => {}
+            }
+        });
+        assert!(seen >= 1 && kept >= 1, "{seen} stops, {kept} gone on");
+    }
+
+    // A man with nothing left to fire who gives up at the first sight has seen the man all the same: he is sure of a
+    // deadly threat and alert, and so is his team
+    #[test]
+    fn a_man_who_gives_up_at_the_first_sight_has_still_seen_the_man() {
+        for on in [true, false] {
+            let mut sim = standoff([0.0, 0.0, 300.0], 180.0);
+            (sim.hostage_surrender, sim.original_brain, sim.original_terrorists) = (true, true, true);
+            (sim.original_hearing, sim.heard_reaction, sim.lost_enemy_zones) = (true, true, on);
+            let mut mate = sim.npcs[0].clone();
+            (mate.pos, mate.yaw) = ([400.0, 0.0, 450.0], 0.0);
+            mate.mind.as_mut().unwrap().member = 1;
+            sim.npcs.push(mate);
+            let m = sim.npcs[0].mind.as_mut().unwrap();
+            (m.ammo, m.magazines, m.frags, m.flashes) = (0, 0, 0, 0);
+            react_for(&mut sim, 1.0, crate::sim::TICK, |_| {});
+            assert!(sim.npcs[0].surrendered(), "rule {on}");
+            let (m, mate) = (sim.npcs[0].mind.as_ref().unwrap(), sim.npcs[1].mind.as_ref().unwrap());
+            assert_eq!(m.threat == Threat::Deadly, on, "rule {on}: {:?}", m.threat);
+            assert_eq!((m.awareness, mate.awareness) == (2, 2), on, "rule {on}: {} {}", m.awareness, mate.awareness);
+        }
+    }
+
+    // A man who gave up goes on counting a man he saw where his body lies, and not at all once that player has left
+    #[test]
+    fn a_dead_man_counts_where_his_body_lies_and_a_player_who_left_not_at_all() {
+        let outside: V3 = [0.0, 0.0, -100_000.0];
+        for (left, goes) in [(false, true), (true, false)] {
+            let mut sim = triggered(&[0, 0], Condition::ThreatInZone(9), true);
+            sim.npcs[1].mind.as_mut().unwrap().spent = Some(Spent::Surrendered);
+            knows(&mut sim, 1, Sign::Seen, Some(0), if left { SEEN } else { outside });
+            sim.players[0].active = !left;
+            sim.players[0].respawn_at = Some(1.0e9);
+            sim.players[0].player.pos = SEEN;
+            react_for(&mut sim, 2.0 * crate::sim::TICK, crate::sim::TICK, |_| {});
+            assert_eq!(turned_to(&sim)[0], goes, "left {left}");
+        }
+    }
+
+    // A player who takes a slot another had is a new man: nothing remembered of the last one is of him
+    #[test]
+    fn a_player_who_takes_a_used_slot_is_not_the_man_remembered() {
+        for (on, by_slot) in [(true, false), (true, true), (false, false)] {
+            let mut sim = reactors("Defend", &[[0.0, 0.0, 300.0]], true);
+            sim.lost_enemy_zones = on;
+            knows(&mut sim, 0, Sign::Seen, Some(0), SEEN);
+            knows(&mut sim, 0, Sign::Heard, None, SEEN);
+            let m = sim.npcs[0].mind.as_mut().unwrap();
+            (m.target, m.in_list, m.held_over) = (Some(0), Some(0), Some(0));
+            sim.players[0].active = false;
+            if by_slot {
+                sim.activate_slot(0, SEEN);
+            } else {
+                assert_eq!(sim.add_player(SEEN), Some(0));
+            }
+            let known: Vec<Option<usize>> = sim.npcs[0].mind.as_ref().unwrap().known.iter().map(|k| k.who).collect();
+            assert_eq!(known, if on { vec![None] } else { vec![Some(0), None] }, "rule {on}, by slot {by_slot}");
+            let m = sim.npcs[0].mind.as_ref().unwrap();
+            assert_eq!((m.target, m.in_list, m.held_over), if on { (None, None, None) } else { (Some(0), Some(0), Some(0)) }, "rule {on}, by slot {by_slot}");
+        }
+    }
+
+    // Something else that takes over a patrol during its stop at a new area, or a flash that blinds him there, drops the
+    // way put by: after it he asks for a way to the same point again, from where he then stands
+    #[test]
+    fn a_patrol_taken_over_at_its_stop_asks_for_its_way_again() {
+        let to: V3 = [300.0, 0.0, 300.0];
+        for flashed in [false, true] {
+            let mut sim = reactors("Defend", &[[0.0, 0.0, 300.0]], true);
+            (sim.lost_enemy_zones, sim.stun_reaction, sim.effective_flashes) = (true, true, true);
+            let m = sim.npcs[0].mind.as_mut().unwrap();
+            m.patrol = vec![Patrol::MoveTo { to, asked: true, found: false }, Patrol::Wait { until: 1.0e9, glance_at: 1.0e9 }];
+            m.kept_way = vec![(to, None)];
+            if flashed {
+                m.stunned_until = 1.0e9;
+                sim.terrorists(crate::sim::TICK, &[], &mut Vec::new());
+            } else {
+                patrol_lost_way(m);
+            }
+            let m = sim.npcs[0].mind.as_ref().unwrap();
+            assert!(m.kept_way.is_empty(), "flashed {flashed}");
+            assert!(matches!(m.patrol[0], Patrol::MoveTo { asked: false, .. }), "flashed {flashed}: {:?}", m.patrol);
+        }
+    }
+
+    // A man who gives up in the one tick he has past the break of the line has not seen the man anew: he remembers him
+    // where he last saw him
+    #[test]
+    fn a_man_who_gives_up_past_the_line_keeps_the_last_real_sight() {
+        let mut sim = fighter(150.0, TeamMode::Defend, TeamPace::Normal, vec![], true);
+        (sim.hostage_surrender, sim.original_terrorists, sim.lost_enemy_zones) = (true, true, true);
+        for _ in 0..30 {
+            sim.tick(&[Default::default()], crate::sim::TICK);
+        }
+        let away: V3 = [0.0, 0.0, -100_000.0];
+        sim.players[0].player.pos = away;
+        let m = sim.npcs[0].mind.as_mut().unwrap();
+        (m.ammo, m.magazines, m.frags, m.flashes) = (0, 0, 0, 0);
+        sim.tick(&[Default::default()], crate::sim::TICK);
+        assert!(sim.npcs[0].surrendered());
+        let known = &sim.npcs[0].mind.as_ref().unwrap().known;
+        assert!(known.iter().any(|k| k.who == Some(0)) && known.iter().all(|k| k.at[2] > -10_000.0), "{known:?}");
+    }
+
+    /// The demo room with two rooms more that overlap round (0, 150, 0), room 3 the smaller
+    fn overlapping_rooms() -> crate::sim::Sim {
+        let mut map = crate::demo::map();
+        for (id, volume) in [(2, [-500.0, 0.0, -400.0, 500.0, 300.0, 300.0]), (3, [-500.0, 0.0, -100.0, 500.0, 300.0, 150.0])] {
+            let mut room = map.rooms.rooms[0].clone();
+            (room.section_id, room.section_name) = (id, id.to_string());
+            for b in room.sherman_levels.iter_mut().flat_map(|l| &mut l.tm_with_aabb) {
+                b.aabb = volume;
+            }
+            map.rooms.rooms.push(room);
+        }
+        let level = Rc::new(map);
+        let world = crate::collision::CollisionWorld::from_map(&level, crate::collision::Params::default());
+        let config = crate::sim::Config { magazine: 30, ammo: 30, reserve: 90, grenades: 3, speed_scale: 1.0, seed: 7, culling: true };
+        let mut sim = crate::sim::Sim::new(level, world, config, None, Vec::new());
+        sim.add_player([0.0, 150.0, 0.0]);
+        sim
+    }
+
+    // A man is in one room, and so is a sound: where rooms overlap, only that one's zone counts
+    #[test]
+    fn a_threat_is_in_the_zone_of_one_room_where_rooms_overlap() {
+        let inside: V3 = [0.0, 150.0, 0.0];
+        for (sign, who, zone, on, goes) in [
+            (Sign::Seen, Some(0), 2, true, false), (Sign::Seen, Some(0), 3, true, true), (Sign::Seen, Some(0), 2, false, true),
+            (Sign::Heard, None, 2, true, false), (Sign::Heard, None, 3, true, true), (Sign::Heard, None, 2, false, true),
+        ] {
+            let mut sim = overlapping_rooms();
+            (sim.original_hearing, sim.heard_reaction, sim.original_terrorists, sim.lost_enemy_zones) = (true, true, true, on);
+            sim.players[0].player.pos = inside;
+            let reaction = Reaction { name: "turn".into(), priority: 0, only: false, when: vec![Condition::ThreatInZone(9)], plan: Plan::default() };
+            let orders = Rc::new(Orders { reactions: vec![reaction], zones: [(9, vec![zone])].into_iter().collect(), ..Orders::default() });
+            let mind = Mind::new(Alertness::Bored, 0.4, 0.3, 4000.0, MP5K, 30, 3).with_orders(0, orders);
+            sim.npcs.push(crate::sim::characters::Npc { pos: [0.0, 0.0, 120.0], floor: 0.0, yaw: 0.0, stance: Some(Stance::Stand), mind: Some(mind), ..Default::default() });
+            knows(&mut sim, 0, sign, who, inside);
+            sim.time += crate::sim::TICK;
+            sim.terrorists(crate::sim::TICK, &[], &mut Vec::new());
+            assert_eq!(turned_to(&sim), vec![goes], "{sign:?} zone {zone}, rule {on}");
+        }
+    }
+
+    // The lost-enemy step waits for a look he is giving, and for no other motion
+    #[test]
+    fn the_lost_enemy_step_waits_for_a_look_only() {
+        for (motion, waits) in [("tia_3", true), ("thwu_bf", false)] {
+            let mut sim = reactors("Defend", &[[0.0, 0.0, 300.0]], true);
+            sim.lost_enemy_zones = true;
+            let Some(chars) = crate::sim::characters::Characters::load(std::path::Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+            sim.characters = Some(chars);
+            sim.time = 10.0;
+            sim.npcs[0].mind.as_mut().unwrap().heard_steps = vec![HeardStep::EngageEnemy { at: SEEN, since: 6.0, looked: None, asked: false, way: false }];
+            sim.npcs[0].gesture = Some((motion, sim.time));
+            react_for(&mut sim, crate::sim::TICK, crate::sim::TICK, |_| {});
+            assert!(sim.gesturing(0, sim.time), "{motion} is playing");
+            let there = steps(&sim, 0).iter().any(|s| matches!(s, HeardStep::EngageEnemy { .. }));
+            assert_eq!(there, waits, "{motion}");
+        }
+    }
+
+    // With bit 80 off a lost fight and a patrol go as they did before it: he stays on his step and looks, and a patrol
+    // crosses into the next area without a stop
+    #[test]
+    fn with_the_rule_off_a_lost_fight_and_a_patrol_run_as_before() {
+        let mut sim = chaser(400.0, TeamMode::Defend, TeamPace::Normal, vec![], false);
+        let lost = lose(&mut sim, 1.0, 6.0);
+        let ended = lost.ended.expect("the step never ended");
+        assert!(lost.looked, "no look at its end: {lost:?}");
+        assert!(ended > lost.hidden && lost.moved > 100.0, "he runs to where the fight began: {lost:?}");
+        let (crossed, stopped) = crossings(false, Vec::new());
+        assert!(crossed >= 2 && stopped == 0, "{crossed} crossings, {stopped} stops");
+    }
+
+    // ---- An area patrol stops at a new area (`lost_enemy_zones`) ----
+
+    /// For 60 s: the times a patroller walked into the other half of the box room, and how many of those began a wait
+    fn crossings(on: bool, walls: Vec<crate::sht::Wall>) -> (usize, usize) {
+        let mut sim = patroller(START, vec![Step::PatrolZones], &[], box_sht(&WEST, &EAST, Vec::new(), walls));
+        (sim.walk_sweep, sim.lost_enemy_zones) = (true, on);
+        let (mut was, mut crossed, mut stopped) = (at(&sim)[0] > 0.0, 0, 0);
+        let mut pending = None;
+        patrol_for(&mut sim, 60.0, |s, _| {
+            let east = at(s)[0] > 0.0;
+            let wait = match patrol(s).last() {
+                Some(&Patrol::Wait { until, .. }) => Some(until),
+                _ => None,
+            };
+            if east != was {
+                was = east;
+                crossed += 1;
+                pending = Some(s.time);
+            }
+            if let (Some(t), Some(until)) = (pending, wait) {
+                if (until - t - 2.5).abs() < 3.0 * crate::sim::TICK {
+                    stopped += 1;
+                }
+                pending = None;
+            }
+            if pending.is_some_and(|t| s.time - t > 2.0 * crate::sim::TICK) {
+                pending = None;
+            }
+        });
+        (crossed, stopped)
+    }
+
+    #[test]
+    fn a_patrol_that_walks_straight_into_another_area_stops_there() {
+        let (crossed, stopped) = crossings(true, Vec::new());
+        assert!(crossed >= 2 && stopped == crossed, "{crossed} crossings, {stopped} stops");
+        let (crossed, stopped) = crossings(false, Vec::new());
+        assert!(crossed >= 2 && stopped == 0, "{crossed} crossings, {stopped} stops with the rule off");
+    }
+
+    // By a found path, the straight way being blocked, he does not
+    #[test]
+    fn a_patrol_on_a_found_path_does_not_stop_at_a_new_area() {
+        let wall = crate::sht::Wall { flags: 0, bottom: 0.0, top: 300.0, from: [-10.0, -500.0], to: [-10.0, 500.0], normal: [1.0, 0.0] };
+        let (crossed, stopped) = crossings(true, vec![wall]);
+        assert!(crossed >= 2 && stopped == 0, "{crossed} crossings, {stopped} stops");
+    }
+
     // With the other brain the gun still has to come up
     #[test]
     fn with_the_other_brain_a_leaning_man_still_raises_his_gun() {
@@ -9246,6 +10593,24 @@ pub(crate) mod tests {
         let mut sim = file_of(&[[100.0, 0.0, 300.0], [-200.0, 0.0, 300.0]], Vec::new(), true);
         away(&mut sim, 0.1);
         assert!(sim.npcs[1].walking && sim.npcs[1].gait == Gait::Walk, "{:?}", sim.npcs[1].gait);
+    }
+
+    // Behind a man who runs a terrorist runs however near, and without the rule by the distance alone; behind one who walks
+    // he walks
+    #[test]
+    fn a_terrorist_behind_a_running_man_runs_and_an_older_recording_does_not() {
+        for (rule, gait, runs) in [(true, Gait::Run, true), (false, Gait::Run, false), (true, Gait::Walk, false)] {
+            let mut sim = file_of(&[[100.0, 0.0, 300.0], [-200.0, 0.0, 300.0]], Vec::new(), true);
+            sim.followers_run = rule;
+            (sim.npcs[0].walking, sim.npcs[0].gait) = (true, gait);
+            let files = sim.terrorist_files();
+            let file = files.values().next().unwrap().clone();
+            let mut mind = sim.npcs[1].mind.take().unwrap();
+            (mind.following, mind.fol.following) = (Some(0), Some(0));
+            let rooms = sim.visibility.player_rooms(&sim.level, feet_of(&sim, 1), None);
+            sim.follow_tick(1, &mut mind, &file, &rooms, &mut 1);
+            assert_eq!(mind.gait, if runs { Gait::Run } else { Gait::Walk }, "rule {rule}, leader {gait:?}");
+        }
     }
 
     // A shipped mission with a team of two or more that walks a way: the leader walks it and his men walk behind him
@@ -9801,6 +11166,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_terrorists_throw_is_noted_as_his() {
+        use crate::eventlog::{Actor, Trace};
+        let mut sim = thrower(Grenade::FragGrenade);
+        sim.trace_on = true;
+        away(&mut sim, 7.0);
+        assert!(sim.trace.iter().any(|t| matches!(t, Trace::Grenade { what: "thrown", by: Some(Actor::Npc(0)), .. })), "{:?}", sim.trace);
+    }
+
+    #[test]
     fn a_thrower_that_knows_of_an_enemy_near_the_target_throws_at_once() {
         let mut sim = thrower(Grenade::FragGrenade);
         sim.npcs[0].mind.as_mut().unwrap().known.push(Known::of(Sign::Heard, None, [100.0, 0.0, -200.0], 0.0));
@@ -10179,6 +11553,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_low_terrorists_hard_lob_goes_by_his_own_motion() {
+        if crate::test_data_missing() {
+            return;
+        }
+        // (crouched, terrorist's motions, leaves after, over after)
+        for (crouched, terrorist, leaves, over) in [(true, true, 1.38, 2.58), (false, true, 0.57, 1.14), (true, false, 0.60, 1.47)] {
+            let mut sim = lobber(Grenade::FragGrenade);
+            sim.throw_motion = true;
+            if terrorist {
+                sim.npcs[0].class = crate::equipment::MotionClass::Terrorist;
+                sim.npcs[0].terrorist = true;
+            }
+            let (mut let_go, mut thrown, mut ended) = (None, None, None);
+            for _ in 0..(10.0 / crate::sim::TICK) as usize {
+                if crouched {
+                    sim.npcs[0].stance = Some(crate::mission::Stance::Kneel);
+                }
+                sim.tick(&[observing()], crate::sim::TICK);
+                let_go = let_go.or_else(|| lob_of(&sim).and_then(|l| l.let_go));
+                if thrown.is_none() && sim.tally.grenades == 1 {
+                    thrown = Some(sim.time);
+                }
+                if ended.is_none() && sim.npcs[0].mind.as_ref().unwrap().step == 1 {
+                    ended = Some(sim.time);
+                }
+            }
+            let from = let_go.expect("he let go");
+            let got = (thrown.expect("the grenade left") - from, ended.expect("the step ended") - from);
+            let on = |got: f32, want: f32| got > want - 0.5 * crate::sim::TICK && got < want + 2.5 * crate::sim::TICK;
+            assert!(on(got.0, leaves) && on(got.1, over), "crouched {crouched}: {got:?}, not {leaves} and {over}");
+        }
+    }
+
+    #[test]
     fn a_grenade_location_lets_go_at_its_power_after_a_held_tick_and_ends_when_the_throw_is_over() {
         let mut sim = lobber(Grenade::FragGrenade);
         let run = run_lob(&mut sim, 8.0, observing());
@@ -10283,14 +11691,81 @@ pub(crate) mod tests {
         assert!(at(&sim)[0] < -150.0, "on to its next step: {:?}", at(&sim));
     }
 
+    /// A guard sent to the object `sw`, as the mission's object list has it, its file's time 30
+    fn worker(action: &str, linked: Vec<String>) -> crate::sim::Sim {
+        let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::Manipulate("sw".into()), Step::Move([-200.0, 0.0, 300.0])], Roe::Defend, &[("sw", [200.0, 0.0, 300.0], 30.0)]);
+        sim.object_links = true;
+        sim.objective_objects = true;
+        sim.npcs[0].electronics = 50.0;
+        let object = |name: &str, action: &str, linked: Vec<String>| crate::gadget::MissionObject { action: action.into(), name: name.into(), model: "x.mso".into(), pos: [200.0, 0.0, 300.0], turn: [0.0, 0.0, 0.0, 1.0], linked, done: false, minimum: Some(2.0), skill: Some(crate::mission::MsoSkill::Electronics), active: true, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None };
+        sim.gadgets.objects = vec![object("sw", action, linked), object("bomb", "Disarm Bomb", vec![])];
+        sim
+    }
+
+    /// The seconds from his arrival till `sw` is done
+    fn work_time(sim: &mut crate::sim::Sim) -> f32 {
+        let mut began = None;
+        for _ in 0..(20.0 / crate::sim::TICK) as usize {
+            let log = away(sim, crate::sim::TICK);
+            if began.is_none() && log.iter().any(|l| l.contains("works \"sw\"") || l.contains("has worked")) {
+                began = Some(sim.time);
+            }
+            if sim.gadgets.objects[0].done {
+                return sim.time - began.expect("he began it");
+            }
+        }
+        panic!("never done");
+    }
+
+    #[test]
+    fn a_terrorists_work_takes_his_skills_time_half_of_it_with_the_kit() {
+        for (kit, want) in [(false, 4.0), (true, 2.0)] {
+            let mut sim = worker("Deactivate Security", vec![]);
+            sim.npcs[0].electronics_kit = kit;
+            let took = work_time(&mut sim);
+            assert!((took - want).abs() < 0.1, "kit {kit}: {took}");
+        }
+    }
+
+    #[test]
+    fn a_terrorists_switch_takes_no_time_and_lights_the_linked_bombs_fuse() {
+        let mut sim = worker("Switch", vec!["bomb".into()]);
+        let took = work_time(&mut sim);
+        assert!(took <= 2.0 * crate::sim::TICK, "{took}");
+        assert_eq!(sim.pending_bombs.len(), 1);
+        assert!(!sim.gadgets.objects[1].done);
+        let log = away(&mut sim, 5.1);
+        assert!(sim.pending_bombs.is_empty() && log.iter().any(|l| l.contains("set off")), "{log:?}");
+    }
+
+    #[test]
+    fn a_bomb_disarmed_before_the_switch_stays_whole() {
+        let mut sim = worker("Switch", vec!["bomb".into()]);
+        sim.gadgets.objects[1].done = true;
+        let log = away(&mut sim, 12.0);
+        assert!(sim.gadgets.objects[0].done && sim.pending_bombs.is_empty(), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("set off")), "{log:?}");
+    }
+
+    #[test]
+    fn an_object_done_or_not_active_ends_his_step_at_once() {
+        for done in [true, false] {
+            let mut sim = worker("Deactivate Security", vec![]);
+            (sim.gadgets.objects[0].done, sim.gadgets.objects[0].active) = (done, done);
+            let log = away(&mut sim, 6.0);
+            assert!(!log.iter().any(|l| l.contains("works \"sw\"")), "{log:?}");
+            assert!(sim.tally.objects.is_empty() && at(&sim)[0] < -100.0, "done {done}: {:?} {log:?}", at(&sim));
+        }
+    }
+
     #[test]
     fn cl10s_guard_working_the_switch_sets_off_the_linked_bomb_and_loses_the_mission() {
         use crate::objectives::{Outcome, VicCond};
         let Ok(text) = std::fs::read("data/mission/VicCond_CL10_HRC.txt") else { return };
         let mut sim = with_plan([0.0, 0.0, 300.0], vec![Step::Manipulate("switch".into())], Roe::Defend, &[("switch", [200.0, 0.0, 300.0], 2.0)]);
-        let mut switch = crate::gadget::MissionObject { action: "Switch".into(), name: "switch".into(), model: "rigswitch.mso".into(), pos: [200.0, 0.0, 300.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec!["bomb".into()], done: false, minimum: None, skill: None, active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None };
+        let mut switch = crate::gadget::MissionObject { action: "Switch".into(), name: "switch".into(), model: "rigswitch.mso".into(), pos: [200.0, 0.0, 300.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec!["bomb".into()], done: false, minimum: None, skill: None, active: true, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None };
         switch.linked = vec!["bomb".into()];
-        let bomb = crate::gadget::MissionObject { action: "[None]".into(), name: "bomb".into(), model: "50galdrum_bomb.mso".into(), pos: [260.0, 0.0, 300.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done: false, minimum: None, skill: None, active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None };
+        let bomb = crate::gadget::MissionObject { action: "[None]".into(), name: "bomb".into(), model: "50galdrum_bomb.mso".into(), pos: [260.0, 0.0, 300.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec![], done: false, minimum: None, skill: None, active: true, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None };
         sim.gadgets.objects = vec![switch, bomb];
         sim.start_rules(crate::sim::rules::MissionRules::new(crate::mission::Kind::HostageRescue, VicCond::parse(&String::from_utf8_lossy(&text)), vec![], None));
         away(&mut sim, 1.0);
@@ -11194,7 +12669,8 @@ pub(crate) mod tests {
         let (post, took_t) = took.unwrap_or_else(|| panic!("never took the grenade: {log:?}"));
         assert!(((post[0] - from[0]).powi(2) + (post[2] - from[2]).powi(2)).sqrt() <= 31.0, "took it at {post:?}, its post {from:?}");
         assert_eq!(sim.tally.grenades, 1, "{log:?}");
-        let most = LOB_POWER / crate::grenade::POWER_RATE + crate::sim::THROW_SECONDS * crate::sim::THROW_RELEASE + 4.0 * crate::sim::TICK;
+        // (the standing hard throw's 19 frames of 0.03 s, at the most a load stretches them)
+        let most = LOB_POWER / crate::grenade::POWER_RATE + 19.0 * 0.03 * 1.4 + 4.0 * crate::sim::TICK;
         assert!(sim.time - took_t <= most, "{} s at its post before it threw", sim.time - took_t);
         println!("{}", log.iter().filter(|l| l.contains("throws") || l.contains("takes")).cloned().collect::<Vec<_>>().join("\n"));
     }
@@ -13055,7 +14531,7 @@ pub(crate) mod tests {
         let nodes = |points: &[V3]| points.iter().map(|&pos| Node { pos, edges: Vec::new() }).collect();
         let cells = |x0: f32, cover: usize, walls: usize| Grid {
             min: [x0, -500.0], max: [x0 + 500.0, 500.0], cells: [1, 1],
-            cover: vec![(0..cover as u16).collect()], walls: vec![(0..walls as u16).collect()],
+            cover: vec![(0..cover as u16).collect()], walls: vec![(0..walls as u16).collect()], floors: vec![],
         };
         let west_area = Area { name: "shermanlevel1_0".into(), nodes: nodes(west), links: vec![0], floor_tris: vec![0, 1], grid: cells(-500.0, cover.len(), walls.len()), cover, ..Area::default() };
         let east_area = Area { name: "shermanlevel1_1".into(), nodes: nodes(east), links: vec![0], floor_tris: vec![2, 3], grid: cells(0.0, 0, 0), ..Area::default() };
@@ -14691,6 +16167,18 @@ pub(crate) mod tests {
             }
             let fire = sim.npcs[0].mind.as_ref().unwrap().fire;
             assert_eq!(fire, rule.then_some(crate::weapon::Mode::Auto), "rule {rule}");
+        }
+    }
+
+    // An aim is held to the look limit, and the man past it is not aimed at
+    #[test]
+    fn a_terrorists_aim_is_held_to_the_look_limit() {
+        for pitch in [75.0f32, -75.0] {
+            let want = [0.6 * pitch.to_radians().cos(), pitch.to_radians().sin(), 0.8 * pitch.to_radians().cos()];
+            let (held, beyond) = held_aim(want, crate::sim::LOOK_LIMIT);
+            assert!(beyond && (held[1].asin().to_degrees() - crate::sim::LOOK_LIMIT.copysign(pitch)).abs() < 0.01, "{held:?}");
+            assert!((held[0] * 0.8 - held[2] * 0.6).abs() < 1e-5, "the same bearing: {held:?}");
+            assert_eq!(held_aim(want, crate::sim::FREE_LOOK_LIMIT), (want, false));
         }
     }
 }

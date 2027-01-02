@@ -236,6 +236,9 @@ pub struct SweepMap {
     /// Which team holds each sector as the one it is going to, and until when (see `CLAIM_FOR`):
     /// no other team picks it meanwhile
     claim: Vec<Option<(u32, f32)>>,
+    /// par+: rainbow_ai
+    /// How far each team's leader stands from where it is bound (`yields_room`)
+    bound: std::collections::BTreeMap<u32, f32>,
     /// The sector a team stalled on, by sector: which team, and until when other teams leave it be
     stalled: Vec<Option<(u32, f32)>>,
     /// The doorways a team is going in by, as (team, portal): no other team begins an entry there
@@ -339,7 +342,7 @@ impl SweepMap {
             sectors.push(Sector { at: p.at, room: p.room, node: p.node, open: open_room(p.room) });
         }
         let n = sectors.len();
-        SweepMap { points: patches.iter().map(|p| p.at).collect(), owner, seen_pt: vec![false; patches.len()], members: groups.to_vec(), seen_n: vec![0; n], states: vec![SectorState::Unswept; n], corners: Vec::new(), given: Vec::new(), claim: vec![None; n], stalled: vec![None; n], doors: Vec::new(), ways: Vec::new(), in_sight: Vec::new(), known_at: Vec::new(), known_arrived: Vec::new(), walked_at: vec![f32::NEG_INFINITY; n], walked_pt: vec![f32::NEG_INFINITY; patches.len()], sightings: Vec::new(), danger: Default::default(), roads: Default::default(), heard: None, shots: Vec::new(), falls: Vec::new(), thrown_told: 0, fresh: false, sectors, cursor: 0, rays: RAYS_PER_TICK, walk_again: false, told: Vec::new(), house: Vec::new(), posts: Vec::new(), door_ways: Ways::default() }
+        SweepMap { points: patches.iter().map(|p| p.at).collect(), owner, seen_pt: vec![false; patches.len()], members: groups.to_vec(), seen_n: vec![0; n], states: vec![SectorState::Unswept; n], corners: Vec::new(), given: Vec::new(), claim: vec![None; n], bound: Default::default(), stalled: vec![None; n], doors: Vec::new(), ways: Vec::new(), in_sight: Vec::new(), known_at: Vec::new(), known_arrived: Vec::new(), walked_at: vec![f32::NEG_INFINITY; n], walked_pt: vec![f32::NEG_INFINITY; patches.len()], sightings: Vec::new(), danger: Default::default(), roads: Default::default(), heard: None, shots: Vec::new(), falls: Vec::new(), thrown_told: 0, fresh: false, sectors, cursor: 0, rays: RAYS_PER_TICK, walk_again: false, told: Vec::new(), house: Vec::new(), posts: Vec::new(), door_ways: Ways::default() }
     }
 
     /// Give each corner (`room_corners`) to the sector of the nearest point of its room on its
@@ -1303,6 +1306,51 @@ pub fn pick_from(map: &SweepMap, team: u32, from: Option<V3>, cost_at: impl Fn(u
         (None, None) if left => Pick::NoRoute,
         (None, None) => Pick::Swept,
     }
+}
+
+impl SweepMap {
+    /// par+: rainbow_ai
+    /// Team `team` is `far` from where it is bound, or is bound nowhere
+    pub fn set_bound(&mut self, team: u32, far: Option<f32>) {
+        match far {
+            Some(far) => self.bound.insert(team, far),
+            None => self.bound.remove(&team),
+        };
+    }
+}
+
+/// par+: rainbow_ai
+/// Whether team `team`, its leader at `feet` and bound for sector `t`, is to leave that room to
+/// another team bound for it: one nearer to its own sector there (the lower number when level),
+/// while some other room this team can get to is still to be searched
+pub fn yields_room(map: &SweepMap, team: u32, t: usize, feet: V3, run: &SearchRun, now: f32) -> bool {
+    if map.sectors[t].open {
+        return false;
+    }
+    let (room, own) = (map.sectors[t].room, flat(feet, map.goal(t, None)));
+    let nearer = map.claim.iter().zip(&map.sectors).any(|(held, sector)| {
+        !sector.open && sector.room == room && held.is_some_and(|(other, _)| other != team && map.bound.get(&other).is_some_and(|&far| (far, other) < (own, team)))
+    });
+    if !nearer {
+        return false;
+    }
+    let theirs = rooms_of_others(map, team, &(0..map.len()).collect::<Vec<_>>());
+    let open_to_it = |s: usize| !theirs.contains(&s) && run.reached.get(s) == Some(&true) && free_for(map, team, s, now, &run.cooled);
+    let unswept = |s: usize| !matches!(map.states[s], SectorState::Swept { .. });
+    if (0..map.len()).any(unswept) {
+        (0..map.len()).any(|s| unswept(s) && open_to_it(s))
+    } else {
+        run.revisit.as_ref().is_some_and(|(_, list)| list.iter().any(|&s| open_to_it(s)))
+    }
+}
+
+/// par+: rainbow_ai
+/// The sectors under a roof of the rooms that teams other than `team` are going to, for it to leave
+/// while a sector of `wanted` lies in another room: none when all of `wanted` is in theirs
+pub fn rooms_of_others(map: &SweepMap, team: u32, wanted: &[usize]) -> Vec<usize> {
+    let theirs: Vec<u32> = map.claim.iter().zip(&map.sectors).filter(|(held, sector)| !sector.open && held.is_some_and(|(t, _)| t != team)).map(|(_, sector)| sector.room).collect();
+    let out: Vec<usize> = (0..map.len()).filter(|&s| !map.sectors[s].open && theirs.contains(&map.sectors[s].room)).collect();
+    if wanted.iter().all(|s| out.contains(s)) { Vec::new() } else { out }
 }
 
 /// Whether team `team` may set out to sweep sector `s` at `now`: not swept, free for it, and a way
@@ -3162,6 +3210,43 @@ mod tests {
         map.hold(team, Some(s), 100.0);
         let house = map.house_of(s);
         map.post(team, house, men);
+    }
+
+    // The first revisit pass keeps off the room another team is going to, as a first pick does
+    #[test]
+    fn the_first_revisit_pass_leaves_another_teams_room() {
+        let pick = |splitsearch: bool| {
+            let (mut sim, _) = crate::sim::squad::tests::room(1);
+            sim.ordered_search = true;
+            let mut squad = crate::sim::squad::Squad::new(None);
+            squad.set_ai(crate::sim::squad::RainbowAi::Elite, 7);
+            squad.set_switches(crate::sim::squad::Switches { splitsearch, ..Default::default() });
+            squad.team.number = 2;
+            let mut map = village(APART);
+            going(&mut map, 1, 3, 0);
+            // Swept before: one more of that room, longest ago, and open ground
+            map.states[2] = SectorState::Swept { at: 1.0, by: 2 };
+            map.states[4] = SectorState::Swept { at: 5.0, by: 2 };
+            let mut run = SearchRun::new(false, RoeMode::Engage, RoeSpeed::Normal, [0.0; 3], 10.0);
+            squad.next_revisit(&sim, &mut run, &map, |_| 1.0, 3, 10.0, true).map(|p| p.0)
+        };
+        assert_eq!(pick(false), Some(2), "the scene does not test the part");
+        assert_eq!(pick(true), Some(4));
+    }
+
+    // Sectors 0 to 3 are one room, 4 and 5 open ground
+    #[test]
+    fn a_room_another_team_goes_to_is_left_while_another_room_is_wanted() {
+        let mut map = village(APART);
+        going(&mut map, 1, 6, 0);
+        assert_eq!(rooms_of_others(&map, 2, &[1, 4]), [0, 1, 2, 3]);
+        // Nothing else wanted: the room is not kept from it
+        assert_eq!(rooms_of_others(&map, 2, &[1, 2]), Vec::<usize>::new());
+        // A team's own room is its own
+        assert_eq!(rooms_of_others(&map, 1, &[1, 4]), Vec::<usize>::new());
+        // Open ground is no room
+        going(&mut map, 1, 6, 4);
+        assert_eq!(rooms_of_others(&map, 2, &[1, 5]), Vec::<usize>::new());
     }
 
     #[test]

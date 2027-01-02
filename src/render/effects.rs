@@ -1,6 +1,8 @@
 //! Drawing the light of blasts, bullet holes, debris, glass, casings, muzzle flashes and the
 //! debug outlines.
 
+use rogue_reborn::doorlight::{self, DoorLight};
+use rogue_reborn::halo::{self, Halo};
 use std::collections::HashMap;
 use rogue_reborn::{blastlight, casings, glass, impact, map, sim};
 use rogue_reborn::util::unit3;
@@ -22,9 +24,8 @@ pub const MOST_CASINGS_A_FRAME: u32 = 4;
 const EMBER_SIZE: f32 = 2.0;
 const ONE_PIXEL_PER_UNIT: f32 = 0.0012;
 /// The breaching charge's blast model where the charge went off, facing the way it faces,
-/// stretched along that way and fading as `impact::breach_model_look` says. Not settled: which of
-/// the model's axes the original turns to face out of the surface (here its z), and that the
-/// charge faces out of the surface at all.
+/// stretched along that way and fading as `impact::breach_model_look` says; the model's z is
+/// turned that way
 fn draw_breach_model(model: &FlashDraw, puff: &impact::Puff) {
     let (stretch, opacity) = impact::breach_model_look(puff.age);
     let out = puff.axis.map_or([0.0, 0.0, 1.0], unit3);
@@ -100,9 +101,104 @@ pub fn draw_blast_lights(lights: &mut Vec<blastlight::BlastLight>, assets: &Asse
     }
 }
 
+/// The doorways a flashbang has lit (`doorlight`): a flat sheet with no picture over each, seen from the room
+/// beyond and drawn with it. `shows` says whether a room is drawn, and sets its fog.
+pub fn draw_door_lights(lights: &mut Vec<DoorLight>, eye: [f32; 3], step_dt: f32, shows: &dyn Fn(u32) -> bool) {
+    if !lights.is_empty() {
+        unsafe {
+            set_clip_planes(&[]);
+            glDisable(GL_TEXTURE_2D);
+            glDisable(GL_BLEND);
+            glDisable(GL_CULL_FACE);
+            glColor3f(doorlight::COLOR[0], doorlight::COLOR[1], doorlight::COLOR[2]);
+            for l in lights.iter().filter(|l| l.seen_from(eye) && shows(l.room)) {
+                glBegin(GL_QUADS);
+                for c in &l.corners {
+                    glVertex3f(c[0], c[1], c[2]);
+                }
+                glEnd();
+            }
+            glColor4f(1.0, 1.0, 1.0, 1.0);
+        }
+    }
+    // Aged after it is drawn, so it is seen once whatever the frame's length
+    lights.retain_mut(|l| l.update(step_dt));
+}
+
+/// What the glows are looked at from
+pub struct HaloView<'a> {
+    pub level: &'a dyn rogue_reborn::level::Level,
+    pub sim: &'a sim::Sim,
+    pub drawn: &'a WorldDrawn,
+    /// DETAIL LEVEL: 0 low, 1 medium, 2 high
+    pub detail: usize,
+    /// The man whose eyes the view is, who hides no glow from it
+    pub own: Option<usize>,
+}
+
+/// The glows at the lamps (`halo`): squares turned to the eye with the flare picture, each drawn with its
+/// room. `shows` says whether a room is drawn, and sets its fog.
+pub fn draw_halos(halos: &mut Option<Vec<Halo>>, assets: &Assets, view: HaloView, shows: &dyn Fn(u32) -> bool) {
+    let HaloView { level, sim, drawn, detail, own } = view;
+    let (Some(tex), Some(m), true) = (assets.halo_tex, drawn.view_to_map, detail > 0) else { return };
+    let halos = halos.get_or_insert_with(|| level.halos());
+    if halos.is_empty() {
+        return;
+    }
+    let axis = |k: usize| [m[k * 4], m[k * 4 + 1], m[k * 4 + 2]];
+    let (right, up, back, eye) = (axis(0), axis(1), axis(2), axis(3));
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    unsafe {
+        let mut projection = [0f32; 16];
+        glGetFloatv(GL_PROJECTION_MATRIX, projection.as_mut_ptr());
+        // How wide and how high the view is for each unit ahead
+        let (wide, high) = (1.0 / projection[0], 1.0 / projection[5]);
+        set_clip_planes(&[]);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_CULL_FACE);
+        glDepthMask(0);
+        if detail > 1 {
+            glDisable(GL_DEPTH_TEST);
+        }
+        for halo in halos.iter() {
+            // One out of the picture needs no ray
+            let to = [halo.pos[0] - eye[0], halo.pos[1] - eye[1], halo.pos[2] - eye[2]];
+            let ahead = -dot(to, back);
+            if ahead <= 0.0 || dot(to, right).abs() > ahead * wide + halo.size || dot(to, up).abs() > ahead * high + halo.size {
+                continue;
+            }
+            if !drawn.visible_rooms.is_empty() && !drawn.visible_rooms.contains(&halo.room) {
+                continue;
+            }
+            let man = |way, distance| sim.man_before(eye, way, distance, own);
+            let Some(half) = halo::shows(halo, detail, eye, &drawn.eye_rooms, &sim.visibility, &sim.world, &man) else { continue };
+            shows(halo.room);
+            let [r, g, b, a] = halo.color;
+            glColor4f(r, g, b, a);
+            glBegin(GL_QUADS);
+            for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                let (x, y) = ((2.0 * u - 1.0) * half, (1.0 - 2.0 * v) * half);
+                glTexCoord2f(u, v);
+                glVertex3f(halo.pos[0] + right[0] * x + up[0] * y, halo.pos[1] + right[1] * x + up[1] * y, halo.pos[2] + right[2] * x + up[2] * y);
+            }
+            glEnd();
+        }
+        if detail > 1 {
+            glEnable(GL_DEPTH_TEST);
+        }
+        glDepthMask(1);
+        glDisable(GL_BLEND);
+        glColor4f(1.0, 1.0, 1.0, 1.0);
+    }
+}
+
 /// The bullet holes (and wound stains) for which `drawn` says yes of the door they are on (None for
 /// the level)
 fn draw_holes(scene: &Scene, assets: &Assets, blood: bool, drawn: impl Fn(Option<usize>) -> bool) {
+    crate::render::dark::pass("draw_holes");
     unsafe {
         if !scene.decals.is_empty() {
             glEnable(GL_TEXTURE_2D);
@@ -192,6 +288,7 @@ fn screen_up(camera: &Camera) -> [f32; 3] {
 /// The sparks and smoke of broken objects: squares upright on the screen, their pictures blended where the game's
 /// texture properties say so
 fn draw_sprays(scene: &Scene, assets: &Assets, camera: &Camera, keep: &dyn Fn([f32; 3]) -> bool) {
+    crate::render::dark::pass("draw_sprays");
     let squares = scene.sprays.squares(listener_of(camera).pos);
     if squares.is_empty() {
         return;
@@ -229,6 +326,7 @@ fn draw_sprays(scene: &Scene, assets: &Assets, camera: &Camera, keep: &dyn Fn([f
 const POOL_SHADE: f32 = 0.5;
 
 fn draw_pools(scene: &Scene, assets: &Assets, textured: bool, game_time: f32, blood: bool) {
+    crate::render::dark::pass("draw_pools");
     unsafe {
         // The pools of blood lie on the floor under the corpses, under the holes' blend
         if let (true, Some(tex), false) = (textured, assets.pool_tex, scene.pools.shown(blood).is_empty() && scene.player_pools.shown(blood).is_empty()) {
@@ -246,12 +344,15 @@ fn draw_pools(scene: &Scene, assets: &Assets, textured: bool, game_time: f32, bl
                 if pool.half_side(game_time) <= 0.0 {
                     continue;
                 }
-                glBegin(GL_QUADS);
-                for (c, uv) in rogue_reborn::blood::Pools::corners(pool, game_time, 0.4).iter().zip([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]) {
-                    glTexCoord2f(uv[0], uv[1]);
-                    glVertex3f(c[0], c[1], c[2]);
+                for piece in &pool.pieces {
+                    glBegin(GL_TRIANGLE_FAN);
+                    for c in piece {
+                        let uv = pool.uv(*c, game_time);
+                        glTexCoord2f(uv[0], uv[1]);
+                        glVertex3f(c[0], c[1] + 0.4, c[2]);
+                    }
+                    glEnd();
                 }
-                glEnd();
             }
             glDepthMask(1);
             glDisable(GL_POLYGON_OFFSET_FILL);
@@ -262,6 +363,7 @@ fn draw_pools(scene: &Scene, assets: &Assets, textured: bool, game_time: f32, bl
 
 /// The puffs and particles at the places `keep` says yes to
 fn draw_effects(scene: &Scene, assets: &Assets, camera: &Camera, blood: bool, keep: &dyn Fn([f32; 3]) -> bool) {
+    crate::render::dark::pass("draw_effects");
     unsafe {
         if !scene.effects.particles.is_empty() || !scene.effects.puffs.is_empty() || !scene.effects.hits.smoke.is_empty() {
             let right = listener_of(camera).right;
@@ -272,7 +374,9 @@ fn draw_effects(scene: &Scene, assets: &Assets, camera: &Camera, blood: bool, ke
             for puff in scene.effects.puffs.iter().chain(&scene.effects.hits.smoke).filter(|p| p.shown() && keep(p.pos)) {
                 if puff.kind == impact::PuffKind::BreachModel {
                     if let Some(model) = assets.breach_draw.as_ref() {
+                        crate::render::dark::pass("breach_model");
                         draw_breach_model(model, puff);
+                        crate::render::dark::pass("draw_effects");
                     }
                     continue;
                 }
@@ -557,15 +661,14 @@ pub fn draw_casings(pass: CasingPass, scene: &mut Scene, out: &mut FrameOutput) 
     // In first person our own casings are only heard, not seen
     let own_hidden = toggles.first_person && !toggles.behind();
     let shown = |pos: [f32; 3], owner: usize| drawn.shows(sim, level, pos) && !(own_hidden && owner == me);
-    // Lit by its room as a grenade in the air is (one color for the whole model, kept at least as bright so it can be followed)
-    let light = |pos: [f32; 3]| session.lighting.as_ref().filter(|_| !toggles.night).map_or([1.0; 3], |l| room_light(l, level, &sim.visibility, pos, pos).tint).map(|v| v.max(FLIGHT_LIGHT_MIN));
+    // A casing is white, with no light on it, in a dark room and a bright one
     if toggles.casings {
         for c in scene.casings.iter().filter(|c| shown(c.pos, c.owner)) {
-            draw_model_solid(model, &c.model_matrix(shape), light(c.pos));
+            draw_model_solid(model, &c.model_matrix(shape), [1.0; 3]);
         }
     } else {
         for s in scene.casings.shells().filter(|s| shown(s.pos, s.owner)) {
-            draw_model_solid(model, &s.model_matrix(), light(s.pos));
+            draw_model_solid(model, &s.model_matrix(), [1.0; 3]);
         }
     }
     unsafe { glColor4f(1.0, 1.0, 1.0, 1.0) };
@@ -673,7 +776,7 @@ pub fn draw_outlines(pass: OutlinePass, toggles: &Toggles) {
             };
             for (slot, feet) in standing {
                 let p = &sim.players[slot];
-                for part in sim.hit_parts(feet, p.player.crouched, sim.peek_offset(slot)) {
+                for part in sim.hit_parts(feet, p.player.crouched, sim.peek_lean(slot)) {
                     let b = part.bottom;
                     ring(b, b[1]);
                     ring(b, part.top);

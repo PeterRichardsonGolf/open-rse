@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     rogue_reborn::crashlog::install();
+    rogue_reborn::own_console::leave();
     let mut game_dir: Option<PathBuf> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut crosshair = false;

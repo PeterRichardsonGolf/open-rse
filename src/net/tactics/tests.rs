@@ -22,8 +22,8 @@ fn rm06_seed_99_does_not_repeat_the_intact_window_route() {
     let report = reports.iter().find(|r| r.behavior == crate::net::bot::Behavior::Navigate).unwrap();
     assert!(report.blocked < 8.0, "blocked={:.2}, patches={:.1}, rooms={:.1}", report.blocked, report.patches, report.rooms);
     // With the original's step-up of 61 (it was 45) the places link in fewer patches: 42 here
-    // (37.5 at the faster motion clock)
-    assert!(report.patches > 35.0, "patches={:.1}, rooms={:.1}", report.patches, report.rooms);
+    // (37.5 at the faster motion clock, 34.5 with the hand's work before each door)
+    assert!(report.patches > 34.0, "patches={:.1}, rooms={:.1}", report.patches, report.rooms);
 }
 
 #[test]
@@ -362,6 +362,8 @@ fn a_nearer_open_door_wins_a_press_aimed_at_a_farther_closed_door() {
     let mut sim = build_sim(&demo_setup()).unwrap();
     // The use key's old reach, which older recordings keep
     sim.charge_rules = false;
+    // Of which door the press takes: it turns at once here, with no wait for the hand
+    sim.operating_door = false;
     sim.add_player([0.0; 3]);
     sim.doors = vec![test_door([20.0, sim.eye(0)[1], 50.0]), test_door([0.0, sim.eye(0)[1], 135.0])];
     sim.door_states = vec![crate::door::DoorState { open: 1.0, opening: true, ..Default::default() }, crate::door::DoorState::default()];
@@ -751,7 +753,7 @@ fn a_teammate_in_sight_causes_only_a_brief_yield() {
     let mut nav = Navigator::new(&grid);
     assert!(nav.route(&grid, &sim, feet, [-20.0, 0.0, 300.0], 0.0));
     let view = Frame { players: vec![crate::net::client::Seen { slot: 0, feet: sim.players[0].player.pos,
-        look: (0, 0), dead: None, crouched: false, peek: None, joined: sim.players[0].joined }], ..Frame::default() };
+        look: (0, 0), dead: None, crouched: false, peek: None, peek_state: Default::default(), joined: sim.players[0].joined }], ..Frame::default() };
     let first = nav.steer(&grid, &sim, 1, &view, 0.0, 0, None).unwrap();
     assert_eq!(nav.reason, Reason::Yielding);
     assert!(first.toward.is_none());
@@ -773,7 +775,7 @@ fn a_teammate_behind_intact_glass_does_not_cause_a_yield() {
     let feet = sim.players[1].player.pos;
     let map = Navigation::for_map(&sim, path, None);
     let view = Frame { players: vec![crate::net::client::Seen { slot: 0, feet: sim.players[0].player.pos,
-        look: (0, 0), dead: None, crouched: false, peek: None, joined: sim.players[0].joined }], ..Frame::default() };
+        look: (0, 0), dead: None, crouched: false, peek: None, peek_state: Default::default(), joined: sim.players[0].joined }], ..Frame::default() };
     let pane = sim.panes.iter().position(|p| p.name == "15_glass02").unwrap();
     for broken in [false, true] {
         if broken {

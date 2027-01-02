@@ -13,7 +13,7 @@ pub enum Kind {
     Spot,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Light {
     /// The name of the room the light is in, as the rooms' objects are named
     pub room: String,

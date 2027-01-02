@@ -1274,6 +1274,9 @@ pub fn gore_disabled(path: &Path) -> bool {
     crate::gamedata::read(path).is_ok_and(|b| gore_disabled_of(&String::from_utf8_lossy(&b)))
 }
 
+/// The `RoomFlags` bit of an infected room
+pub const INFECTED_ROOM_FLAG: u32 = 16;
+
 /// The `RoomFlags` bit of a room the mission's fog is drawn in
 pub const FOG_ROOM_FLAG: u32 = 1;
 

@@ -92,6 +92,10 @@ pub fn key_alpha(rgba: &mut [u8], w: usize, h: usize) {
 /// (the index steps as `index = (index + 1) % count`).
 pub const BULLET_NUMBER: usize = 240;
 
+/// The most holes the BULLET HOLES slider gives, which a new player starts with (owner, 2027-01-01: a game this old starts at
+/// its best looks)
+pub const MOST_HOLES: f32 = 400.0;
+
 /// The ring's size for a `bullet_holes` setting (the original's BulletNumber, 0 to 400): the number
 /// itself, at least 1 (what the original does with a ring of 0 is not read)
 pub fn hole_ring_size(setting: f32) -> usize {
@@ -1174,8 +1178,7 @@ pub const FRAG_FIRST: f32 = 0.1;
 pub const FRAG_SECOND: f32 = 0.2;
 /// The fireball: a flip book of three pictures, shown this long each, of size 100 (half the side, as all the original's sprites') at scale 1 and
 /// growing 100 a second, drifting up off a surface at 200 a second (the original's numbers; the
-/// drift's direction is (-10..10, 30, -10..10), made one long, though that it is made one long is
-/// not settled)
+/// drift's direction is (-10..10, 30, -10..10), made one long)
 pub const FIREBALL_FRAMES: [f32; 3] = [0.1, 0.1, 1.5];
 pub const FIREBALL_SIZE: f32 = 100.0;
 pub const FIREBALL_GROW: f32 = 100.0;
@@ -1195,7 +1198,7 @@ pub const SMOKE_TRAIL_GRAVITY: f32 = -80.0;
 pub const SMOKE_TRAIL_LOOK: ([f32; 4], [f32; 4]) = ([1.0, 1.0, 1.0, 0.7], [1.0, 1.0, 1.0, 0.0]);
 /// The cloud the blast leaves (columns of sprites, by `BlastSizes`): of size 160 at scale 1, half that
 /// number up, drifting out at 15 a second that halves as it goes, growing 30 a second, for 12 s. The later
-/// sprites of a column are smaller and slower; by how much is not settled (here half).
+/// sprites of a column are smaller and slower: of two, the second by half.
 pub const FRAG_CLOUD_SIZE: f32 = 160.0;
 pub const FRAG_CLOUD_SPEED: f32 = 15.0;
 pub const FRAG_CLOUD_SECONDS: f32 = 12.0;
@@ -1203,11 +1206,12 @@ pub const FRAG_CLOUD_SECONDS: f32 = 12.0;
 /// clear light grey, never a solid ball
 pub const FRAG_CLOUD_LOOK: ([f32; 4], [f32; 4]) = ([1.0, 1.0, 1.0, 0.6], [0.8, 0.8, 0.8, 0.0]);
 /// The smoke rising off a surface (grey sprites, as many as `BlastSizes` says): of size 75, rising 150 a
-/// second and growing 30 a second, each for 3 s, one after another over those 3 s (how far apart they
-/// start is not settled: here evenly)
+/// second and growing 30 a second, each for 3 s, one after another over those 3 s, the gap
+/// between two starts `FRAG_RISING_JITTER` shorter or longer at most
 pub const FRAG_RISING_SIZE: f32 = 75.0;
 pub const FRAG_RISING_SPEED: f32 = 150.0;
 pub const FRAG_RISING_SECONDS: f32 = 3.0;
+pub const FRAG_RISING_JITTER: f32 = 0.1;
 /// The rising smoke's colour and opacity at the start and at the end of its 3 s: grey and whole, to
 /// a clear dark grey
 pub const FRAG_RISING_LOOK: ([f32; 4], [f32; 4]) = ([0.7, 0.7, 0.7, 1.0], [0.1, 0.1, 0.1, 0.0]);
@@ -1227,33 +1231,40 @@ pub const BITS_GRAVITY: f32 = 980.0;
 pub const FLASH_FIRST: f32 = 0.066;
 pub const FLASH_SECOND: f32 = 0.167;
 pub const FLASH_SMOKE_SECONDS: f32 = 1.0;
-/// The burst sprite: of size 250, 82.5 units out along the surface's normal
+/// How far above the point it went off at the whole effect is put
+pub const BURST_UP: f32 = 30.0;
+/// The burst sprite: of size 250, from there 82.5 units out along the surface's normal
 pub const BURST_SIZE: f32 = 250.0;
 pub const BURST_OUT: f32 = 250.0 * 0.33;
-/// The puffs round it: how big (48 to 160) and how far each strays: 5 to either side and 0 to 15 up
-pub const BURST_PUFF_SIZE: (f32, f32) = (48.0, 160.0);
+/// The puffs round it: the first of size 160, any other within three tenths of that. Each strays 5 to
+/// either side and 0 to 15 up
+pub const BURST_PUFF_SIZE: f32 = 160.0;
+pub const BURST_PUFF_SPREAD: f32 = 0.3;
 /// The flares a flashbang throws from 30 units above where it went off (directions of flares, by
-/// `BlastSizes`): within pi / 6 of the normal, at 1000 a second, of size 4, white, for 0.75 s (that they
-/// leave along the surface's normal is not settled)
+/// `BlastSizes`): within pi / 6 of the normal, at 1000 a second, of size 4, white, for 0.75 s
 pub const FLASH_BITS_CONE: f32 = std::f32::consts::PI / 6.0;
 
 /// The breaching charge's model, from data/model
 pub const BREACH_MODEL: &str = "breachBlast2.qob";
 /// The breaching charge's phases: the model and the light patch alone for 0.066 s; then the bits
 /// and the smoke start, and the model stretches and fades for 0.167 s. The model goes when that
-/// stretch ends: when the original takes it away is not settled.
+/// stretch ends.
 pub const BREACH_FIRST: f32 = 0.066;
 pub const BREACH_SECOND: f32 = 0.167;
 /// Its emitters, at these places in the charge's frame (across, up, out), the first ones as many as
 /// `BlastSizes` says, each throwing bits within 2 pi / 7 of the way the charge faces, of size 6; a coin
-/// picks black bits at 1000 a second for 0.7 s or flares at 1500 a second for 0.35 s. Which way the
-/// charge faces is not settled: here, out of the surface it was put on.
+/// picks black bits at 1000 a second for 0.7 s or flares at 1500 a second for 0.35 s. The charge's
+/// blast faces through the door it was put on, away from the man who set it.
 pub const BREACH_EMITTERS: [V3; 4] = [[0.0, 0.0, 0.0], [-50.0, 0.0, 0.0], [0.0, -100.0, 0.0], [50.0, 0.0, 0.0]];
 pub const BREACH_BITS_CONE: f32 = 2.0 * std::f32::consts::PI / 7.0;
 /// Its smoke: sprites (as many as `BlastSizes` says), of size 50 and growing 20 a second, thrown within
 /// pi / 8 of the way it faces at 280 to 380 a second, losing 1.2 of their speed a second and rising 20 a
 /// second, for 8 s
 pub const BREACH_SMOKE_SECONDS: f32 = 8.0;
+/// The smoke's colour and opacity at the start and at the end of its 8 s: a light grey to a clear darker one
+pub const BREACH_SMOKE_LOOK: ([f32; 4], [f32; 4]) = ([0.7, 0.7, 0.7, 0.7], [0.4, 0.4, 0.4, 0.0]);
+/// How long the model is at first, of its own length
+pub const BREACH_MODEL_LENGTH: f32 = 0.1;
 
 /// The light patch (the original's FX_spotlight picture) a blast lays on what is around it: its
 /// size, and how long it lies there. The size is the original's number; that it is half the
@@ -1318,27 +1329,28 @@ pub fn breach_effect(at: V3, dir: V3, seed: u64, sizes: BlastSizes) -> Vec<Puff>
     let across = norm(cross(up0, out_dir));
     let up = cross(out_dir, across);
     let place = |o: V3| add(at, add(add(mul(across, o[0]), mul(up, o[1])), mul(out_dir, o[2])));
-    // The model shows until its stretch ends (not settled, see `BREACH_SECOND`)
+    // The model shows until its stretch ends
     let mut puffs = vec![Puff { kind: PuffKind::BreachModel, pos: at, vel: [0.0; 3], age: 0.0, life: BREACH_FIRST + BREACH_SECOND, size: (1.0, 1.0), color: [1.0; 3], axis: Some(out_dir), rule: Some(Rule::default()) }];
     for offset in BREACH_EMITTERS.into_iter().take(sizes.breach_emitters) {
         let (kind, speed, life) = if rng.next() < 0.5 { (PuffKind::Black, 1000.0, 0.7) } else { (PuffKind::FlareBit, 1500.0, 0.35) };
         puffs.extend(emit(&mut rng, kind, place(offset), out_dir, (sizes.breach_bits, 1), BREACH_BITS_CONE, speed, 6.0, [0.0; 3], BREACH_FIRST, life));
     }
-    let rule = Rule { grow: 20.0, drag: 1.2, rise: 20.0, ..Rule::default() };
+    let [r, g, b, opacity] = BREACH_SMOKE_LOOK.0;
+    let rule = Rule { grow: 20.0, drag: 1.2, rise: 20.0, opacity, to: Some(BREACH_SMOKE_LOOK.1), ..Rule::default() };
     for _ in 0..sizes.breach_smoke {
         let d = in_cone(&mut rng, out_dir, 0.0, std::f32::consts::PI / 8.0);
         let v = mul(d, rng.range(280.0, 380.0));
-        puffs.push(Puff::original(PuffKind::Smoke, at, v, BREACH_FIRST, BREACH_SMOKE_SECONDS, 50.0, [1.0; 3], rule));
+        puffs.push(Puff::original(PuffKind::Smoke, at, v, BREACH_FIRST, BREACH_SMOKE_SECONDS, 50.0, [r, g, b], rule));
     }
     puffs
 }
 
 /// How far the breaching charge's model is through its stretch and fade at `age`: its length
-/// along the way it faces (growing 8 a second to 2) and its opacity (losing 2 a second). That it
-/// starts at a length and opacity of 1 is not settled.
+/// along the way it faces (a tenth at first, growing 8 a second, 2 at most) and its opacity
+/// (whole at first, losing 2 a second)
 pub fn breach_model_look(age: f32) -> (f32, f32) {
     let t = (age - BREACH_FIRST).clamp(0.0, BREACH_SECOND);
-    ((1.0 + 8.0 * t).min(2.0), (1.0 - 2.0 * t).max(0.0))
+    ((BREACH_MODEL_LENGTH + 8.0 * t).min(2.0), (1.0 - 2.0 * t).max(0.0))
 }
 
 /// How many burning fragments a grenade throws
@@ -1460,7 +1472,7 @@ impl Effects {
     pub fn explosion(&mut self, point: V3, normal: V3, seed: u64, on_surface: bool, extras: bool, scale: f32, reach: &dyn Fn(V3, V3, f32) -> Option<f32>) {
         let mut rng = Rng::new(seed);
         let n = norm(normal);
-        let p = add(point, mul(n, 6.0));
+        let p = point;
         let along = |rng: &mut Rng| {
             let r = norm([rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)]);
             r
@@ -1486,8 +1498,7 @@ impl Effects {
         }
         // The smoke trails, from the end of the first phase: each leaves the blast tilted off
         // straight up by 30 to 60 degrees (any way in mid-air), one trail to each quarter round,
-        // and its sprites run on along it to the trail's end. The 30 to 60 degrees are the
-        // original's numbers; that they tilt the trail off straight up is not settled.
+        // and its sprites run on along it to the trail's end.
         let (tu, tv) = tangents(up);
         for quarter in 0..self.sizes.trails {
             let (su, sv) = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)][quarter % 4];
@@ -1505,7 +1516,7 @@ impl Effects {
         }
         // The cloud it leaves, from the end of the first phase: two columns, each drifting out
         // one of eight ways across the ground, the later sprites of a column smaller and slower
-        // (by how much, and that the eight ways lie across the ground, are not settled)
+        // in even steps. The scale speeds up the later ones only, as in the original
         let cloud = Rule { grow: 30.0, drag: 0.5, opacity: FRAG_CLOUD_LOOK.0[3], to: Some(FRAG_CLOUD_LOOK.1), ..Rule::default() };
         let cloud_color = [FRAG_CLOUD_LOOK.0[0], FRAG_CLOUD_LOOK.0[1], FRAG_CLOUD_LOOK.0[2]];
         for _ in 0..self.sizes.cloud_columns {
@@ -1515,17 +1526,20 @@ impl Effects {
             for k in 0..self.sizes.cloud_per_column {
                 let f = 1.0 - k as f32 / self.sizes.cloud_per_column as f32;
                 let at = add(p, [0.0, FRAG_CLOUD_SIZE * 0.5 * scale, 0.0]);
-                self.puffs.push(Puff::original(PuffKind::Smoke, at, mul(d, FRAG_CLOUD_SPEED * f * scale), FRAG_FIRST, FRAG_CLOUD_SECONDS, FRAG_CLOUD_SIZE * f * scale, cloud_color, cloud));
+                let speed = if k == 0 { FRAG_CLOUD_SPEED } else { FRAG_CLOUD_SPEED * f * scale };
+                self.puffs.push(Puff::original(PuffKind::Smoke, at, mul(d, speed), FRAG_FIRST, FRAG_CLOUD_SECONDS, FRAG_CLOUD_SIZE * f * scale, cloud_color, cloud));
             }
         }
         // Grey smoke rising off the surface, from the end of the second phase, one sprite after
-        // another (their spacing is not settled, see `FRAG_RISING_SIZE`)
+        // another
         if on_surface {
             let rising = Rule { grow: 30.0, opacity: FRAG_RISING_LOOK.0[3], to: Some(FRAG_RISING_LOOK.1), ..Rule::default() };
             let [r, g, b, _] = FRAG_RISING_LOOK.0;
-            for k in 0..self.sizes.rising {
-                let delay = FRAG_FIRST + FRAG_SECOND + k as f32 * FRAG_RISING_SECONDS / self.sizes.rising as f32;
+            let gap = FRAG_RISING_SECONDS / self.sizes.rising as f32;
+            let mut delay = FRAG_FIRST + FRAG_SECOND;
+            for _ in 0..self.sizes.rising {
                 self.puffs.push(Puff::original(PuffKind::Smoke, p, mul(up, FRAG_RISING_SPEED), delay, FRAG_RISING_SECONDS, FRAG_RISING_SIZE * scale, [r, g, b], rising));
+                delay += rng.range(gap - FRAG_RISING_JITTER, gap + FRAG_RISING_JITTER);
             }
         }
         // The black bits, from the end of the first phase
@@ -1535,6 +1549,8 @@ impl Effects {
         if !extras {
             return;
         }
+        // A little off the surface, so that no ray ends where it starts
+        let p = add(point, mul(n, 6.0));
         // A wave of dust along the surface
         for _ in 0..if on_surface { 30 } else { 0 } {
             let d = along(&mut rng);
@@ -1638,26 +1654,26 @@ impl Effects {
     }
 
     /// A flashbang going off at `point` on a surface facing `normal`, as the original's effect
-    /// runs (see the constants above): the burst sprite (flashbang_01) 82.5 units off the surface;
+    /// runs (see the constants above): the burst sprite (flashbang_01) 30 units up and 82.5 off the surface;
     /// then three flashbang_02 puffs strewn about it that shrink, and then turn to grey smoke flying
     /// off; and the flares it throws
     pub fn flash_burst(&mut self, point: V3, normal: V3, seed: u64) {
-        // (The flares' direction along `normal` is not settled, see `FLASH_BITS_CONE`)
         let mut rng = Rng::new(seed);
         let n = norm(normal);
-        let at = add(point, mul(n, BURST_OUT));
+        let from = add(point, [0.0, BURST_UP, 0.0]);
+        let at = add(from, mul(n, BURST_OUT));
         self.puffs.push(Puff::original(PuffKind::Burst, at, [0.0; 3], 0.0, FLASH_FIRST, BURST_SIZE, [1.0; 3], Rule::default()));
-        for _ in 0..self.sizes.flash_puffs {
+        for k in 0..self.sizes.flash_puffs {
             let off = [rng.range(-5.0, 5.0), rng.range(0.0, 15.0), rng.range(-5.0, 5.0)];
             let pos = add(at, off);
-            let size = rng.range(BURST_PUFF_SIZE.0, BURST_PUFF_SIZE.1);
+            let spread = BURST_PUFF_SIZE * BURST_PUFF_SPREAD;
+            let size = if k == 0 { BURST_PUFF_SIZE } else { rng.range(BURST_PUFF_SIZE - spread, BURST_PUFF_SIZE + spread) };
             self.puffs.push(Puff::original(PuffKind::BurstCloud, pos, [0.0; 3], FLASH_FIRST, FLASH_SECOND, size, [1.0; 3], Rule { fade: true, grow: -100.0, ..Rule::default() }));
             // What is left of it turns to smoke, three quarters as big, flying off from the blast
             let left = (size - 100.0 * FLASH_SECOND).max(0.0) * 0.75;
-            let away = mul(norm(add(sub(pos, point), [0.0, 10.0, 0.0])), 300.0);
+            let away = mul(norm(add(sub(pos, from), [0.0, 10.0, 0.0])), 300.0);
             self.puffs.push(Puff::original(PuffKind::Smoke, pos, away, FLASH_FIRST + FLASH_SECOND, FLASH_SMOKE_SECONDS, left, [0.5; 3], Rule { opacity: 0.5, ..Rule::default() }));
         }
-        let from = add(point, [0.0, 30.0, 0.0]);
         self.puffs.extend(emit(&mut rng, PuffKind::FlareBit, from, n, self.sizes.flash_bits, FLASH_BITS_CONE, 1000.0, 4.0, [1.0; 3], FLASH_FIRST, 0.75));
     }
 
@@ -2133,6 +2149,19 @@ mod tests {
             assert!((dot(s.vel, dir) / speed).acos() <= std::f32::consts::PI / 8.0 + 1e-4);
         }
         assert_eq!(PuffKind::Smoke.texture(), "TGAgrenade_smoke_1");
+        // The smoke goes from a light grey at 0.7 to a clear darker one over its 8 s
+        let mut s = smoke[0].clone();
+        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+        s.age = 0.0;
+        assert!(close(s.rgba(), [0.7; 4]), "{:?}", s.rgba());
+        s.age = 4.0;
+        assert!(close(s.rgba(), [0.55, 0.55, 0.55, 0.35]), "{:?}", s.rgba());
+        // The model starts a tenth of its length and shoots out once the first phase is over,
+        // whole at first and losing a third of its opacity
+        assert_eq!(breach_model_look(0.0), (0.1, 1.0));
+        assert_eq!(breach_model_look(BREACH_FIRST), (0.1, 1.0));
+        let (long, opacity) = breach_model_look(BREACH_FIRST + BREACH_SECOND);
+        assert!((long - 1.436).abs() < 1e-3 && (opacity - 0.666).abs() < 1e-3, "{long} {opacity}");
         // Each emitter throws black bits or flares, never both
         let bits: Vec<&Puff> = puffs.iter().filter(|p| matches!(p.kind, PuffKind::Black | PuffKind::FlareBit)).collect();
         assert_eq!(bits.len(), 80);
@@ -2452,7 +2481,7 @@ mod tests {
         assert_eq!(trails.len(), 30);
         for trail in trails.chunks(10) {
             // From the blast, size 90, to size 60 half way along the trail's two seconds
-            assert!(norm_len(sub(trail[0].pos, [0.0, 6.0, 0.0])) < 1e-3);
+            assert!(norm_len(trail[0].pos) < 1e-3);
             assert!((trail[0].current_size() - 90.0).abs() < 1e-3 && (trail[5].current_size() - 60.0).abs() < 1e-3);
             // 30 to 60 degrees off straight up
             let out = sub(trail[1].pos, trail[0].pos);
@@ -2462,6 +2491,11 @@ mod tests {
         let cloud = e.puffs.iter().filter(|p| p.kind == PuffKind::Smoke && p.life == FRAG_CLOUD_SECONDS).count();
         let rising = e.puffs.iter().filter(|p| p.kind == PuffKind::Smoke && p.color == [0.7; 3]).count();
         assert_eq!((cloud, rising), (2, 10));
+        // The rising smoke starts at the second phase's end, each sprite 0.3 s give or take 0.1 after the last
+        let starts: Vec<f32> = e.puffs.iter().filter(|p| p.color == [0.7; 3]).map(|p| -p.age).collect();
+        assert!((starts[0] - 0.3).abs() < 1e-4, "{starts:?}");
+        let gaps: Vec<f32> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.iter().all(|g| (0.1999..=0.4001).contains(g)) && gaps.iter().any(|g| (g - 0.3).abs() > 0.01), "{gaps:?}");
         // Half a second on, the first trail sprite has run 0.4 s of its trail; at 2.1 s they are all gone
         let first = trails[0].clone();
         step(&mut e, 0.5);
@@ -2519,21 +2553,21 @@ mod tests {
         assert_eq!(at(&rising[3], -0.5)[3], 0.0);
     }
 
-    // The flashbang at Medium: flashbang_01 82.5 out along the normal for 0.066 s, a flashbang_02 puff
-    // that shrinks, then grey smoke, and forty flares
+    // The flashbang at Medium: flashbang_01 30 up and 82.5 out along the normal for 0.066 s, a flashbang_02
+    // puff of 160 that shrinks, then grey smoke, and forty flares
     #[test]
     fn a_flashbang_bursts_with_the_originals_two_sprites() {
         let mut e = Effects::default();
         e.flash_burst([10.0, 0.0, 0.0], [0.0, 1.0, 0.0], 3);
         let burst: Vec<&Puff> = e.puffs.iter().filter(|p| p.kind == PuffKind::Burst).collect();
         assert_eq!(burst.len(), 1);
-        assert!((burst[0].pos[1] - 82.5).abs() < 1e-3 && burst[0].pos[0] == 10.0 && burst[0].life == 0.066);
+        assert!((burst[0].pos[1] - 112.5).abs() < 1e-3 && burst[0].pos[0] == 10.0 && burst[0].life == 0.066);
         let clouds: Vec<&Puff> = e.puffs.iter().filter(|p| p.kind == PuffKind::BurstCloud).collect();
         assert_eq!(clouds.len(), 1);
         for c in &clouds {
             let off = sub(c.pos, burst[0].pos);
             assert!(off[0].abs() <= 5.0 && off[2].abs() <= 5.0 && (0.0..=15.0).contains(&off[1]), "{off:?}");
-            assert!((48.0..=160.0).contains(&c.size.0) && c.alpha() == 0.0);
+            assert!(c.size.0 == 160.0 && c.alpha() == 0.0);
         }
         // The puffs show whole and fade evenly to nothing over their 0.167 s, as the original
         // sets their opacity each frame
@@ -2547,10 +2581,22 @@ mod tests {
         let smoke: Vec<&Puff> = e.puffs.iter().filter(|p| p.kind == PuffKind::Smoke).collect();
         assert_eq!(smoke.len(), 1);
         assert!(smoke.iter().all(|s| (s.age + 0.233).abs() < 1e-4 && s.rule.unwrap().opacity == 0.5 && s.color == [0.5; 3]));
+        // It flies off from the point 30 up, 10 more to its height
+        let away = norm(sub(add(smoke[0].pos, [0.0, 10.0, 0.0]), [10.0, 30.0, 0.0]));
+        assert!((0..3).all(|k| (smoke[0].vel[k] - 300.0 * away[k]).abs() < 0.1), "{:?}", smoke[0].vel);
         assert_eq!(e.puffs.iter().filter(|p| p.kind == PuffKind::FlareBit).count(), 40);
         // All of it is gone by 1.25 s
         step(&mut e, 1.25);
         assert!(e.puffs.is_empty());
+    }
+
+    // Against a wall the burst stands out from it, and still 30 up
+    #[test]
+    fn a_flashbangs_burst_on_a_wall_is_out_from_it_and_up() {
+        let mut e = Effects::default();
+        e.flash_burst([0.0; 3], [1.0, 0.0, 0.0], 3);
+        let burst = e.puffs.iter().find(|p| p.kind == PuffKind::Burst).unwrap();
+        assert!((burst.pos[0] - 82.5).abs() < 1e-3 && (burst.pos[1] - 30.0).abs() < 1e-3, "{:?}", burst.pos);
     }
 
     /// The parts of `d` that are drawn, as the points of a fine grid over each

@@ -34,13 +34,44 @@ pub fn other_type(head: &(String, String, String), map: &str, dir: &str, line: &
     stem(&head.0) == stem(map) && base_name(&head.1).eq_ignore_ascii_case(base_name(dir)) && kind(&head.2) != kind(line)
 }
 
-/// A start for a team in the first of `zones` where no team of `plan` starts (else the first zone); None when there is
-/// no zone. The point is the zone's centre at its floor, the heading 0
+/// How far apart teams that share a zone start, as a part of its longer side (par+: launcher_free_start)
+const SHARE_STEP: f32 = 0.2;
+
+/// A start for a team in the first of `zones` with the fewest teams of `plan`; None when there is no zone. The point is
+/// the zone's centre at its floor, the heading 0. A team that shares the zone stands beside the others, to one side of
+/// the middle and the other in turn along the zone's longer side
 pub fn free_start(plan: &Plan, zones: &[Zone]) -> Option<([f32; 3], i32)> {
-    let taken = |z: &Zone| plan.teams.iter().any(|t| t.starts.iter().any(|(at, _)| z.contains(*at)));
-    let zone = zones.iter().find(|z| !taken(z)).or(zones.first())?;
+    let taken = |z: &Zone| plan.teams.iter().filter(|t| t.starts.iter().any(|(at, _)| z.contains(*at))).count();
+    let zone = zones.iter().min_by_key(|z| taken(z))?;
     let c = zone.center();
-    Some(([c[0], zone.min[1], c[2]], 0))
+    let n = taken(zone);
+    let side = if n % 2 == 1 { 1.0 } else { -1.0 };
+    let off = side * n.div_ceil(2) as f32 * SHARE_STEP;
+    let (wide, deep) = (zone.max[0] - zone.min[0], zone.max[2] - zone.min[2]);
+    let (x, z) = if wide >= deep { (off * wide, 0.0) } else { (0.0, off * deep) };
+    Some(([c[0] + x, zone.min[1], c[2] + z], 0))
+}
+
+/// par+: launcher_free_start
+/// The squad of `plan` on a map it was not made for: its men and their gear, every team without orders and starting in
+/// `zone` at the height `floor`
+pub fn squad_in(mut plan: Plan, zone: &Zone, floor: f32) -> Plan {
+    for team in &mut plan.teams {
+        team.starts.clear();
+        team.steps.clear();
+        team.orders.clear();
+    }
+    let mut zone = *zone;
+    zone.min[1] = floor;
+    zone.max[1] = zone.max[1].max(floor);
+    for i in 0..plan.teams.len() {
+        if !plan.members.iter().any(|m| m.team == plan.teams[i].number as i32) {
+            continue;
+        }
+        let start = free_start(&plan, std::slice::from_ref(&zone));
+        plan.teams[i].starts.extend(start);
+    }
+    plan
 }
 
 /// Keeps one man of the plan: its own (the avatar), else the first of its first team
@@ -90,6 +121,39 @@ mod tests {
 
     fn head(map: &str, dir: &str, line: &str) -> (String, String, String) {
         (map.into(), dir.into(), line.into())
+    }
+
+    #[test]
+    fn teams_that_share_the_one_zone_start_side_by_side_in_it() {
+        let zone = Zone { min: [29850.0, 32147.0, 31700.0], max: [30950.0, 32147.0, 32240.0] };
+        let mut plan = Plan::default();
+        for number in 0..4 {
+            let start = free_start(&plan, std::slice::from_ref(&zone)).unwrap();
+            plan.teams.push(crate::plan::Team { number, starts: vec![start], ..Default::default() });
+        }
+        let at: Vec<[f32; 3]> = plan.teams.iter().map(|t| t.starts[0].0).collect();
+        assert_eq!(at[0], [30400.0, 32147.0, 31970.0], "the first team has the middle");
+        for (i, a) in at.iter().enumerate() {
+            assert!(zone.contains(*a), "{a:?}");
+            // A team stands two metres wide
+            assert!(at[..i].iter().all(|b| (a[0] - b[0]).hypot(a[2] - b[2]) > 200.0), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_plans_squad_goes_to_another_map_with_its_gear_and_no_orders() {
+        let before = plan();
+        let zone = Zone::new([2000.0, 90.0, 2000.0], [3000.0, 400.0, 2400.0]);
+        let moved = squad_in(before.clone(), &zone, -50.0);
+        assert_eq!(moved.members, before.members);
+        for t in &moved.teams {
+            assert!(t.orders.is_empty() && t.steps.is_empty(), "team {}", t.number);
+            assert_eq!(t.starts.len(), 1, "team {}", t.number);
+            assert_eq!(t.starts[0].0[1], -50.0, "on the floor");
+        }
+        assert_ne!(moved.teams[0].starts[0].0, moved.teams[1].starts[0].0);
+        let start = moved.start(crate::plan::StartRule::live(1)).expect("a start");
+        assert_eq!(start.teams.len(), 2);
     }
 
     #[test]

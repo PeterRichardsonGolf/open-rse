@@ -34,7 +34,11 @@ pub struct PlayerMotions {
     /// Reloading with rounds left in the magazine, and once it is empty
     pub reload: Option<Motion>,
     pub reload_empty: Option<Motion>,
+    /// One shell into a shotgun, played on the arms alone
+    pub reload_shell: Option<Motion>,
     pub throw: Option<Motion>,
+    /// The motions of a throw by its motion and of its wind-up (`sim::throwing`), by name
+    pub throws: Vec<(&'static str, Motion)>,
     /// Crouched: kneeling with the gun up, and moving crouched
     pub crouch_idle: Option<Motion>,
     pub crouch_walk: Option<Motion>,
@@ -173,7 +177,9 @@ impl PlayerMotions {
             launcher_crouch_fire: planted("launcher_crouch_fire", "twrc_s9"),
             reload: planted("reload", RELOAD_MOTION),
             reload_empty: planted("reload_empty", EMPTY_RELOAD_MOTION),
+            reload_shell: pick("reload_shell", "twm_shu_loop"),
             throw: planted("throw", "gr_ov_up"),
+            throws: crate::sim::throwing::all_motions().filter_map(|name| Some((name, planted(name, name)?))).collect(),
             // Crouched, as the original's tables have them for a compact weapon
             crouch_idle: planted("crouch_idle", "crouch_arms_mp5k"),
             crouch_walk: pick("crouch_walk", "tmc_fd"),
@@ -231,6 +237,15 @@ pub fn play_arms(skel: &Skeleton, rotations: &mut [[f32; 4]], motion: &Motion, f
     }
 }
 
+/// Lays the arms of the pose `from` on another
+pub fn take_arms(skel: &Skeleton, rotations: &mut [[f32; 4]], from: &[[f32; 4]]) {
+    for b in skel.bones.iter().filter(|b| is_arm(&b.name)) {
+        if let (Some(r), Some(a)) = (rotations.get_mut(b.anim_index), from.get(b.anim_index)) {
+            *r = *a;
+        }
+    }
+}
+
 /// Lays `motion` at `frame` on the upper body of a pose, its last frame held
 pub fn play_upper(skel: &Skeleton, rotations: &mut [[f32; 4]], motion: &Motion, frame: f32) {
     let (_, played) = motion.sample(frame.min(motion.frames.saturating_sub(1) as f32));
@@ -265,6 +280,8 @@ pub struct Doing<'a> {
     pub clock: f32,
     /// The gun in the hands is a grenade launcher
     pub launcher: bool,
+    /// The motion a throw plays by its name (`Sim::throw_shown`), none for our one throw
+    pub throw: Option<&'static str>,
 }
 
 /// A posed body, before it is put in the level
@@ -302,9 +319,36 @@ pub fn idle_over<'a>(skel: &Skeleton, pose: &mut Pose, motion: impl Fn(&'static 
     pose.root[1] = root[1];
 }
 
+/// How many frames a shell's motion takes to come in over what the arms were doing
+const SHELL_BLEND: f32 = 5.0;
+
+/// One shell into a shotgun: `motion`, `progress` of the way through, on both arms from the collar bones out, coming
+/// in over its first `SHELL_BLEND` frames
+pub fn play_shell(skel: &Skeleton, rotations: &mut [[f32; 4]], motion: &Motion, progress: f32) {
+    let last = motion.frames.saturating_sub(1) as f32;
+    let frame = progress.clamp(0.0, 1.0) * last;
+    let (_, played) = motion.sample(frame);
+    let weight = (frame / SHELL_BLEND).min(1.0);
+    for b in skel.bones.iter().filter(|b| is_arm(&b.name)) {
+        if let (Some(r), Some(a)) = (rotations.get_mut(b.anim_index), played.get(b.anim_index)) {
+            *r = crate::motion::slerp(*r, *a, weight);
+        }
+    }
+}
+
 /// Pose a body for what it is doing. None without the motion for it.
 pub fn pose(motions: &PlayerMotions, skel: &Skeleton, d: &Doing) -> Option<Pose> {
-    let Doing { movement, frame, crouched, limp, reloading, firing, flinch, peek, hip_turn, changing, shuffle, clock, launcher } = *d;
+    // A shell leaves the legs, the chest and the head to the stance or the walk
+    if let Some((r, motion)) = d.reloading.filter(|r| r.shell).zip(motions.reload_shell.as_ref()) {
+        let movement = if d.movement == Movement::Reload { Movement::Idle } else { d.movement };
+        let mut posed = pose(motions, skel, &Doing { reloading: None, firing: false, movement, ..*d })?;
+        play_shell(skel, &mut posed.rotations, motion, r.progress);
+        return Some(posed);
+    }
+    let Doing { movement, frame, crouched, limp, reloading, firing, flinch, peek, hip_turn, changing, shuffle, clock, launcher, throw: named } = *d;
+    // A throw by its motion plays that one wherever our one throw would
+    let named = named.and_then(|n| motions.throws.iter().find(|m| m.0 == n)).map(|m| &m.1);
+    let of = |m: Movement, crouched: bool, limp: bool| named.filter(|_| m == Movement::Throw).or_else(|| motions.of(launcher, m, crouched, limp));
     let peeking = peek.filter(|_| flinch.is_none()).and_then(|k| motions.peek(k.right, k.crouched).map(|m| (m, k.frame, k.right)));
     let moving = motions.moving(movement);
     // A lean held while the body walks (`Sim::lean_move`) keeps the legs' cycle, with the lean on
@@ -323,7 +367,7 @@ pub fn pose(motions: &PlayerMotions, skel: &Skeleton, d: &Doing) -> Option<Pose>
     let (mot, at) = match (whole, changing, shuffle, movement, reload) {
         (Some(f), ..) => f,
         _ if peeking.is_some() && !lean_walk => peeking.map(|(m, f, _)| (m, f))?,
-        _ if layered.is_some() => (motions.of(launcher, movement, crouched, limp)?, frame),
+        _ if layered.is_some() => (of(movement, crouched, limp)?, frame),
         (None, Some(change), ..) => change,
         (None, None, Some(s), ..) => s,
         (None, None, None, Movement::Reload, Some(shown)) => shown,
@@ -331,7 +375,7 @@ pub fn pose(motions: &PlayerMotions, skel: &Skeleton, d: &Doing) -> Option<Pose>
             let knee = motions.of(launcher, Movement::Idle, true, false)?;
             (knee, looping(knee))
         }
-        _ => (motions.of(launcher, movement, crouched, limp)?, frame),
+        _ => (of(movement, crouched, limp)?, frame),
     };
     let (root, mut rots) = mot.sample(at.min(mot.frames.saturating_sub(1) as f32));
     // A reload keeps the arms busy, so they fire only outside one, and a flinch the same
@@ -340,7 +384,7 @@ pub fn pose(motions: &PlayerMotions, skel: &Skeleton, d: &Doing) -> Option<Pose>
     let shuffling = flinch.is_none() && peeking.is_none() && shuffle.is_some();
     if whole.is_none() && (peeking.is_none() || lean_walk) && (moving || arms_only || shuffling) {
         let fire = motions.of(launcher, Movement::Fire, crouched, false).filter(|_| aiming).map(|m| (m, looping(m)));
-        let throw = motions.of(launcher, Movement::Throw, crouched, false).filter(|_| (arms_only || shuffling) && movement == Movement::Throw).map(|m| (m, at));
+        let throw = of(Movement::Throw, crouched, false).filter(|_| (arms_only || shuffling) && movement == Movement::Throw).map(|m| (m, at));
         let flinched = layered.map(|(m, f)| (m, f.min(m.frames.saturating_sub(1) as f32)));
         let leaning = peeking.filter(|_| lean_walk).map(|(m, f, _)| (m, f));
         let upper = leaning.or(flinched).or(reload).or(fire).or(throw).or_else(|| motions.of(launcher, Movement::Idle, crouched, false).map(|hold| (hold, 0.0)));
@@ -368,7 +412,7 @@ pub fn pose(motions: &PlayerMotions, skel: &Skeleton, d: &Doing) -> Option<Pose>
     // original plays those on the arms
     if let (Some(_), None) = (peeking, flinch) {
         let fire = motions.of(launcher, Movement::Fire, crouched, false).filter(|_| aiming).map(|m| (m, looping(m)));
-        let throw = motions.of(launcher, Movement::Throw, crouched, false).filter(|_| movement == Movement::Throw).map(|m| (m, frame));
+        let throw = of(Movement::Throw, crouched, false).filter(|_| movement == Movement::Throw).map(|m| (m, frame));
         if let Some((arms, arms_at)) = reload.or(fire).or(throw) {
             let (_, arm_rots) = arms.sample(arms_at);
             for b in skel.bones.iter().filter(|b| is_arm(&b.name)) {
@@ -406,9 +450,10 @@ mod tests {
     use super::*;
     use crate::sim::characters::Characters;
     use std::path::Path;
+    use crate::sim::movement::Reloading;
 
     fn doing<'a>(movement: Movement, frame: f32, flinch: Option<(&'a Motion, f32)>) -> Doing<'a> {
-        Doing { movement, frame, crouched: false, limp: false, reloading: None, firing: false, flinch, peek: None, hip_turn: 0.0, changing: None, shuffle: None, clock: 0.0, launcher: false }
+        Doing { movement, frame, crouched: false, limp: false, reloading: None, firing: false, flinch, peek: None, hip_turn: 0.0, changing: None, shuffle: None, clock: 0.0, launcher: false, throw: None }
     }
 
     #[test]
@@ -553,5 +598,28 @@ mod tests {
                 assert!(same(pose.rotations[b.anim_index], want), "{carry_arms} {}", b.name);
             }
         }
+    }
+
+    #[test]
+    fn a_shell_is_loaded_by_both_arms_alone_standing_crouched_and_walking() {
+        let Some(chars) = Characters::load(Path::new("data/character/team_hrt/blue_M_a.CRP"), "up_none_cyc") else { return };
+        let (Some(rig), Some(shell)) = (chars.rig.as_ref(), chars.player.reload_shell.as_ref()) else { return };
+        let skel = &rig.skeleton;
+        let (_, played) = shell.sample(0.5 * (shell.frames - 1) as f32);
+        let half = Some(Reloading { progress: 0.5, empty: false, own_pace: true, shell: true });
+        for (movement, under, crouched) in [(Movement::Reload, Movement::Idle, false), (Movement::Reload, Movement::Idle, true), (Movement::Walk, Movement::Walk, false), (Movement::Walk, Movement::Walk, true)] {
+            let plain = super::pose(&chars.player, skel, &Doing { crouched, ..doing(under, 7.0, None) }).unwrap();
+            let loading = super::pose(&chars.player, skel, &Doing { crouched, reloading: half, ..doing(movement, 7.0, None) }).unwrap();
+            for b in &skel.bones {
+                let want = if is_arm(&b.name) { played[b.anim_index] } else { plain.rotations[b.anim_index] };
+                assert!(same(loading.rotations[b.anim_index], want), "{movement:?} crouched {crouched}: {}", b.name);
+            }
+            assert_eq!(loading.root, plain.root);
+        }
+        // It comes in over the first five frames
+        let first = Some(Reloading { progress: 0.0, empty: false, own_pace: true, shell: true });
+        let plain = super::pose(&chars.player, skel, &doing(Movement::Idle, 0.0, None)).unwrap();
+        let begun = super::pose(&chars.player, skel, &Doing { reloading: first, ..doing(Movement::Reload, 0.0, None) }).unwrap();
+        assert!(begun.rotations.iter().zip(&plain.rotations).all(|(a, b)| same(*a, *b)));
     }
 }

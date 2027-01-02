@@ -48,6 +48,13 @@ impl Ink<'_> {
         self.cx.p.layout(text.to_string(), self.body_font(size), colour, wrap)
     }
 
+    /// Body text wrapped to `wide` and cut at `rows` lines, laid out but not drawn
+    pub fn note_galley(&self, size: f32, text: &str, colour: Color32, wide: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+        let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(self.body_font(size), colour));
+        job.wrap = egui::text::TextWrapping { max_width: wide, max_rows: rows, break_anywhere: false, overflow_character: Some('\u{2026}') };
+        self.cx.p.layout_job(job)
+    }
+
     /// Body text in egui's own font, wrapped to `rect` and cut at `rows` lines
     pub fn body(&self, rect: Rect, size: f32, rows: usize, text: &str, colour: Color32) {
         let cx = self.cx;

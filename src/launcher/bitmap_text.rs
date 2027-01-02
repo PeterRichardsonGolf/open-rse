@@ -10,7 +10,7 @@ use crate::ui::font::Font;
 pub const SIZES: [u32; 6] = [10, 12, 16, 18, 22, 24];
 
 /// The font size and the whole-pixel scale to draw a label listed at `listed` when the unit is
-/// `u` (window height over 1080): under 1.25 the listed size at 1x, from 1.25 to 2 one size up at
+/// `u` **in the screen's pixels** (the window's height in pixels over 1080, `Typeface::pixels`): under 1.25 the listed size at 1x, from 1.25 to 2 one size up at
 /// 1x, from 2 the listed size at 2x
 pub fn scale_for(listed: u32, u: f32) -> (u32, u32) {
     let at = SIZES.iter().position(|s| *s >= listed).unwrap_or(SIZES.len() - 1);
@@ -173,9 +173,14 @@ mod paint {
             }
         }
 
+        /// The unit `u` of a page in the screen's pixels: a screen of two pixels a point shows a unit of one on two
+        pub fn pixels(ctx: &egui::Context, u: f32) -> f32 {
+            u * ctx.pixels_per_point()
+        }
+
         /// How wide `text` is when set at the listed size with unit `u`, in points
         pub fn width(&self, ctx: &egui::Context, listed: u32, u: f32, text: &str) -> f32 {
-            let (size, scale) = scale_for(listed, u);
+            let (size, scale) = scale_for(listed, Self::pixels(ctx, u));
             // With no such font, egui's own at the size `draw` sets it in, measured as it is drawn
             self.width_at(ctx, size, scale, text)
         }
@@ -184,13 +189,17 @@ mod paint {
         pub fn width_at(&self, ctx: &egui::Context, size: u32, scale: u32, text: &str) -> f32 {
             match self.get(ctx, size) {
                 Some(f) => width(&f.font, text, scale) / ctx.pixels_per_point(),
-                None => ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(size as f32 * scale as f32), Color32::WHITE).size().x),
+                None => {
+                    // Asked before: inside `fonts_mut` the context is held, and asking it again never returns
+                    let font = egui::FontId::proportional(size as f32 * scale as f32 / ctx.pixels_per_point());
+                    ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x)
+                }
             }
         }
 
         /// How tall a line is, in points
         pub fn height(&self, ctx: &egui::Context, listed: u32, u: f32) -> f32 {
-            let (size, scale) = scale_for(listed, u);
+            let (size, scale) = scale_for(listed, Self::pixels(ctx, u));
             match self.get(ctx, size) {
                 Some(f) => f.font.height() * scale as f32 / ctx.pixels_per_point(),
                 None => listed as f32 * u.max(0.6),
@@ -199,7 +208,7 @@ mod paint {
 
         /// Draws `text`: `at` is the left end, the middle or the right end of the line (by `align`) at its top
         pub fn draw(&self, ctx: &egui::Context, p: &egui::Painter, listed: u32, u: f32, at: Pos2, align: Align, text: &str, colour: Color32) {
-            let (size, scale) = scale_for(listed, u);
+            let (size, scale) = scale_for(listed, Self::pixels(ctx, u));
             self.draw_at(ctx, p, size, scale, at, align, text, colour);
         }
 
@@ -216,7 +225,7 @@ mod paint {
                     f.draw(p, ctx.pixels_per_point(), Pos2::new(x, at.y), text, scale, colour);
                 }
                 None => {
-                    p.text(Pos2::new(x, at.y), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(size as f32 * scale as f32), colour);
+                    p.text(Pos2::new(x, at.y), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(size as f32 * scale as f32 / ctx.pixels_per_point()), colour);
                 }
             }
         }
@@ -254,6 +263,24 @@ mod tests {
         assert_eq!(scale_for(14, 1.0), (16, 1));
         assert_eq!(scale_for(24, 1.5), (24, 1));
         assert_eq!(scale_for(10, 1.5), (12, 1));
+    }
+
+    #[cfg(feature = "launcher")]
+    #[test]
+    fn letters_take_the_same_part_of_the_window_at_any_system_scale() {
+        use eframe::egui;
+        let dir = tempfile::tempdir().unwrap();
+        let dp = crate::datapath::DataPath::plain(dir.path());
+        // A 3840x2160 screen at 100, 200 and 225 percent: the unit shrinks as the points grow, the letters' pixels stay
+        let pixels = [1.0f32, 2.0, 2.25].map(|ppp| {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() });
+            let mut wide = 0.0;
+            let _ = ctx.run_ui(input, |ui| wide = super::Typeface::new(dp.clone()).width(ui.ctx(), 16, 2.0 / ppp, "MISSION ROSTER") * ppp);
+            wide
+        });
+        assert!(pixels.iter().all(|w| (w - pixels[0]).abs() < 0.05 * pixels[0]), "{pixels:?}");
     }
 
     #[test]

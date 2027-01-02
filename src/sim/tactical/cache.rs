@@ -443,6 +443,13 @@ mod tests {
             let mut open = again();
             open.set_doors_open(1.0);
             assert_eq!(key(&grid, &open), k);
+            // A way that is another, as a walk where a climb was, is another mesh
+            let (changed, i) = (again(), 0);
+            let mut grid = crate::net::tactics::Navigation::for_squad(&changed, "data/map/cl04/cl04.map", None).grid;
+            let (j, cost) = grid.links_of(i).map(|(j, cost, _)| (j, cost)).next().expect("a way from the first place");
+            let k = key(&grid, &changed);
+            grid.set_cost(i, j, cost + 1.0);
+            assert_ne!(key(&grid, &changed), k);
         }
     }
 

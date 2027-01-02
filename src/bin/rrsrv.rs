@@ -26,7 +26,7 @@ use rogue_reborn::net::proto::{BasePairSetup, NpcSetup, Setup, UNIFORMS};
 use rogue_reborn::net::record::{Change, ClientRecording, ServerRecording};
 use rogue_reborn::net::server::{ROUND_TIME, Server};
 use rogue_reborn::net::lan::Kind;
-use rogue_reborn::net::setup::{build_sim, hunt_terrorists, hunt_word, portable_path};
+use rogue_reborn::net::setup::{build_sim, hunt_terrorists, hunt_word, hunt_word_in_teams, portable_path};
 use rogue_reborn::mission;
 use rogue_reborn::sim::characters::{Characters, place_npcs};
 use rogue_reborn::sim::{Event, MAX_PLAYERS};
@@ -73,6 +73,7 @@ struct Args {
     elite_balance: &'static str,
     leaf_concealment: bool,
     body_clearance: bool,
+    hunt_teams: bool,
     cam3p: bool,
     /// How many times as fast as its motion a terrorist's death fall plays, also ours: 1 unless
     /// asked for (one of `DEATH_FALL_SPEEDS`)
@@ -105,10 +106,14 @@ struct Args {
     seats: Vec<usize>,
     /// The men who come along with them (`seats::Backup`)
     backup: Backup,
+    /// Where a split screen's hunt leaves its results, for its starter
+    results: Option<PathBuf>,
     /// The commander's settings of his teams, by name
     team: Vec<(String, String)>,
     /// The address listened on
     bind: String,
+    /// Where the record of the round goes (`Server::log_to`), none for no record
+    events: Option<PathBuf>,
     /// End when the starter's pipe on stdin closes
     watch_parent: bool,
 }
@@ -118,8 +123,8 @@ fn parse_args() -> Args {
         port: 27960, demo: false, map: None, level: None, npcs: demo::MAX_NPCS, max_players: 4, seed: 0x5eed,
         model: PathBuf::from("data/character/team_hrt/blue_M_a.CRP"), no_models: false, grenades: 3, duration: None, quiet: false, no_pvp: false, no_lag_compensation: false,
         snapshot_rate: 60.0, sim_latency: 0.0, sim_jitter: 0.0, sim_loss: 0.0, record: None, check: None, game_dir: None, teams: false, base_pair: None, no_friendly_fire: false,
-        climb: false, lean_move: false, smoke_cloud: false, doors_stop_blasts: false, footsteps_heard: false, elite_balance: "off", leaf_concealment: false, body_clearance: false, fluid_doors: false, cam3p: false, death_fall_speed: 1.0, modern_handling: false, difficulty: mission::Difficulty::Medium,
-        rounds: false, round_time: Some(ROUND_TIME), hosted: false, host_wait: None, hunt: None, mission: None, plan: None, seats: Vec::new(), backup: Backup::None, team: Vec::new(), bind: "0.0.0.0".to_string(), watch_parent: false,
+        climb: false, lean_move: false, smoke_cloud: false, doors_stop_blasts: false, footsteps_heard: false, elite_balance: "off", leaf_concealment: false, body_clearance: false, hunt_teams: false, fluid_doors: false, cam3p: false, death_fall_speed: 1.0, modern_handling: false, difficulty: mission::Difficulty::Medium,
+        rounds: false, round_time: Some(ROUND_TIME), hosted: false, host_wait: None, hunt: None, mission: None, plan: None, seats: Vec::new(), backup: Backup::None, results: None, team: Vec::new(), bind: "0.0.0.0".to_string(), events: None, watch_parent: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -132,6 +137,7 @@ fn parse_args() -> Args {
             "--team-setting" => a.team.push(value("--team-setting").split_once('=').map(|(n, v)| (n.to_string(), v.to_string())).unwrap_or_else(|| usage("--team-setting expects NAME=VALUE"))),
             "--seats" => a.seats = value("--seats").split(',').map(|n| n.trim().parse().unwrap_or_else(|_| usage("--seats expects teams, as in 0,1,3"))).collect(),
             "--bind" => a.bind = value("--bind"),
+            "--events" => a.events = Some(PathBuf::from(value("--events"))),
             "--watch-parent" => a.watch_parent = true,
             "--game-dir" => a.game_dir = Some(PathBuf::from(value("--game-dir"))),
             "--map" => a.map = Some(PathBuf::from(value("--map"))),
@@ -162,6 +168,7 @@ fn parse_args() -> Args {
             "--footsteps-heard" => a.footsteps_heard = true,
             "--leaf-concealment" => a.leaf_concealment = true,
             "--body-clearance" => a.body_clearance = true,
+            "--hunt-teams" => a.hunt_teams = true,
             "--elite-balance" => a.elite_balance = "all",
             "--elite-balance-recruit" => a.elite_balance = "recruit",
             "--cam3p" => a.cam3p = true,
@@ -184,6 +191,7 @@ fn parse_args() -> Args {
                 (a.no_pvp, a.no_friendly_fire) = (true, true);
             }
             "--mission" => a.mission = Some(value("--mission")),
+            "--results" => a.results = Some(PathBuf::from(value("--results"))),
             "--check" => a.check = Some(PathBuf::from(value("--check"))),
             "--help" | "-h" => usage(""),
             other => usage(&format!("unknown option {other}")),
@@ -201,12 +209,13 @@ fn usage(problem: &str) -> ! {
     eprintln!("             [--sim-latency MS] [--sim-jitter MS] [--sim-loss PERCENT]   (to make the connection worse)");
     eprintln!("             [--teams [--base-pair N] [--no-friendly-fire]] [--rounds [--round-time SECONDS, 0 for none]] [--record FILE]");
     eprintln!("             [--hosted [--host-wait SECONDS]]   (with RR_HOST_KEY: end the game without the host)");
-    eprintln!("             [--difficulty easy|medium|hard] [--climb] [--lean-move] [--fluid-doors] [--smoke-cloud] [--doors-stop-blasts] [--footsteps-heard] [--leaf-concealment] [--cam3p] [--death-fall-speed 1|1.5|2|3] [--modern-handling]   (our additions to the original's rules, off without them)");
+    eprintln!("             [--difficulty easy|medium|hard] [--climb] [--lean-move] [--fluid-doors] [--smoke-cloud] [--doors-stop-blasts] [--footsteps-heard] [--leaf-concealment] [--hunt-teams] [--cam3p] [--death-fall-speed 1|1.5|2|3] [--modern-handling]   (our additions to the original's rules, off without them)");
     eprintln!("             [--elite-balance | --elite-balance-recruit]   (the terrorists by difficulty, on every difficulty or on Recruit alone; meant for a game under the elite AI; the server does not check it)");
     eprintln!("             [--hunt N --mission NAME]   (a terrorist hunt of N together on that mission; no friendly fire)");
     eprintln!("             [--backup none|partner|full] [--team-setting NAME=VALUE]   (with --seats: the plan's men who come along under the AI, and how they think)");
     eprintln!("             [--plan FILE --seats 0,1,3]   (the hunt's players lead these teams of the plan, with their kit; it starts when all are in and ends when it is won)");
     eprintln!("             [--bind ADDRESS] [--watch-parent]   (end when stdin closes)");
+    eprintln!("             [--events FILE]   (keep a record of the round there: every man once a second, shots, orders, noises)");
     eprintln!("       rrsrv --check FILE");
     std::process::exit(if problem.is_empty() { 0 } else { 2 });
 }
@@ -358,10 +367,12 @@ fn main() {
         if let Some(size) = args.team.iter().find(|(name, _)| name == "team_size") {
             rogue_reborn::plan::set_team_size(&size.1);
         }
-        mission::insertion_from(plan, rogue_reborn::plan::StartRule::live(args.seed)).unwrap_or_else(|| {
+        let mut start = mission::insertion_from(plan, rogue_reborn::plan::StartRule::live(args.seed)).unwrap_or_else(|| {
             eprintln!("rrsrv: the plan {} has nowhere for its teams to start", plan.display());
             std::process::exit(2);
-        })
+        });
+        rogue_reborn::plan::holds::apply(&mut start, plan);
+        start
     });
     let seats = start.as_ref().map(|start| {
         // The plan's teams are asked for by their numbers; a team no man is in is not among those that start
@@ -458,7 +469,7 @@ fn main() {
         base_pairs,
         doors_open: None,
         mission: match (&hunt_mission, args.hunt) {
-            (Some((name, _)), Some(count)) => Some(hunt_word(count, name)),
+            (Some((name, _)), Some(count)) => Some(if args.hunt_teams { hunt_word_in_teams(count, name) } else { hunt_word(count, name) }),
             _ => mission_file.map(|m| m.display().to_string()),
         },
         npcs: npcs.iter().zip(&faces).map(|(n, f)| NpcSetup {
@@ -484,6 +495,8 @@ fn main() {
         let mut squad = seats::raise(&mut sim, Some(nav), &setup.seats, args.seats.len(), &orders);
         let saved = |name: &str| args.team.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
         squad.take_settings(&rogue_reborn::sim::squad::TeamSettings::from_saved(saved), args.seed);
+        // The men behind each player stay with him, and the other teams where they are, until a player orders a search
+        squad.set_search_on_order(true);
         println!("{} men come along", setup.seats.len() - args.seats.len());
         squad
     });
@@ -527,6 +540,12 @@ fn main() {
     if args.record.is_some() {
         server.record();
     }
+    // A record that cannot be written is no reason not to play
+    if let Some(Err(e)) = args.events.as_ref().map(|path| server.log_to(path)) {
+        eprintln!("rrsrv: no record of the round: {e}");
+    }
+
+    server.make_ready();
 
     let mut link = Impaired::new(
         UdpLink::bind(&format!("{}:{}", args.bind, args.port)).unwrap_or_else(|e| {
@@ -590,6 +609,7 @@ fn main() {
 
     // How things stand, for whoever wants to check
     println!("server stopped at tick {}, checksum {:016x}", server.tick, server.sim.checksum());
+    server.flush_log();
     if let Some(path) = &args.record {
         write(server.recording(), path);
         println!("recorded the match to {}", path.display());
@@ -599,6 +619,12 @@ fn main() {
     }
     for (i, p) in server.sim.players.iter().enumerate().filter(|(_, p)| p.active) {
         println!("player {i} pos=({:.1}, {:.1}, {:.1}) ammo={} grenades={} kills={} deaths={} hp={:.0}", p.player.pos[0], p.player.pos[1], p.player.pos[2], p.ammo, p.grenades_left, p.kills, p.deaths, p.hp);
+    }
+    // A hunt to be played again leaves none: the next one's are the ones to show
+    if let Some((path, r)) = args.results.as_ref().filter(|_| !server.again()).zip(server.hunt_record())
+        && let Err(e) = std::fs::write(path, r.to_json())
+    {
+        eprintln!("rrsrv: could not write the results: {e}");
     }
     if server.again() {
         std::process::exit(rogue_reborn::net::host::AGAIN);
@@ -614,7 +640,7 @@ fn hunt_starts(args: &Args, mission_file: &Path, level_path: &Path, level: &dyn 
     let mut probe = Characters::load(&args.model, "up_none_cyc");
     let mut best: Option<(u64, Vec<[f32; 3]>, f32)> = None;
     for seed in (0..HUNT_SEEDS).map(|i| args.seed.wrapping_add(i)) {
-        let placed = probe.as_mut().zip(args.hunt).and_then(|(c, count)| hunt_terrorists(mission_file, level, world, c, seed, args.difficulty, count).ok());
+        let placed = probe.as_mut().zip(args.hunt).and_then(|(c, count)| hunt_terrorists(mission_file, level, world, c, seed, args.difficulty, count, args.hunt_teams, args.hunt_teams).ok());
         let at: Vec<[f32; 3]> = placed.unwrap_or_default().iter().map(|n| n.pos).collect();
         let Some((base, near)) = farthest_base(&pairs, args.max_players, &at) else { break };
         if best.as_ref().is_none_or(|b| near > b.2) {

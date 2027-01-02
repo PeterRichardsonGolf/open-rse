@@ -15,4 +15,5 @@ pub mod view_model;
 pub mod footprints;
 pub mod weather;
 pub mod window;
+pub mod dark;
 pub mod world;

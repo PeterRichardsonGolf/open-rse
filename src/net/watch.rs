@@ -217,7 +217,7 @@ impl Watch {
     pub fn camera(&mut self, cx: &WatchContext) -> Option<Pose> {
         self.started?;
         if let Some(s) = self.target().and_then(|slot| cx.seen(slot)) {
-            let eye = cx.sim.eye_at(s.feet, s.crouched, s.peek, s.look.0);
+            let eye = cx.sim.eye_seen(s.feet, s.crouched, s.peek, &s.peek_state, s.look.0);
             let (yaw, pitch) = Input { yaw: s.look.0, pitch: s.look.1, ..Input::default() }.look();
             self.last = Some((Pose { eye, yaw, pitch }, s.slot, s.feet));
         }
@@ -394,7 +394,7 @@ mod tests {
     /// The screen at `time`, showing everyone as they are
     fn frame(sim: &Sim, time: f32) -> Frame {
         let players = sim.players.iter().enumerate().filter(|(_, p)| p.active).map(|(slot, p)| Seen {
-            slot, feet: p.player.pos, look: p.look, dead: p.respawn_at, crouched: p.player.crouched, peek: p.peek, joined: p.joined,
+            slot, feet: p.player.pos, look: p.look, dead: p.respawn_at, crouched: p.player.crouched, peek: p.peek, peek_state: p.peek_state, joined: p.joined,
         }).collect();
         Frame { time, players, ..Frame::default() }
     }

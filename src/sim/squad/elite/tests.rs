@@ -600,8 +600,13 @@ fn cl08_by_the_hangar(walk: bool, seconds: f32) -> Option<(Option<f32>, Option<f
 #[test]
 fn on_cl08_a_member_who_sees_the_terrorist_shooting_the_player_fires_back() {
     for walk in [false, true] {
-        let Some((targeted, fired, _)) = cl08_by_the_hangar(walk, 8.0) else { return };
-        let t = targeted.expect("the member never had the terrorist as his target");
+        let Some((targeted, fired, legs)) = cl08_by_the_hangar(walk, 8.0) else { return };
+        // Behind a player who stands, he does not go out to find the shooter (`shooter`): from his
+        // place he has no view of him, and answers the shots' place
+        let Some(t) = targeted else {
+            assert!(!walk && legs.iter().any(|l| l.ends_with("shooter")), "walk {walk}: no target, legs {legs:?}");
+            continue;
+        };
         assert!(fired.is_some_and(|f| f - t <= 3.0), "walk {walk}: target from {t:.2} s, first shot {fired:?}");
     }
 }
@@ -665,4 +670,194 @@ fn a_servers_teams_think_as_the_commanders_saved_settings_say() {
     assert!(!elite.switches.push && elite.switches.searchentry && elite.wait_arcs && !elite.walk_through);
     // A value nobody can read is as if it were not saved
     assert_eq!(of(&[("rainbow_ai", "nobody"), ("elite_off", "nothing_like_it")]), of(&[]));
+}
+
+/// One elite man with a terrorist who cannot see him in front of him, the player beside, and the
+/// game begun as a live one is: the man, and his rounds at the start
+fn waiting_with_one_in_view(switches: Switches) -> (Sim, Squad, usize, u32) {
+    let (mut sim, mut squad) = room(1);
+    let slot = squad.members()[0].slot;
+    sim.players[slot].player = Player::new([0.0, 0.0, -300.0]);
+    sim.players[HUMAN].player = Player::new([-200.0, 0.0, -400.0]);
+    let mut npc = crate::sim::squad::tests::terrorist_at([0.0, 0.0, 200.0]);
+    npc.mind.as_mut().unwrap().fire = Some(crate::weapon::Mode::Safety);
+    npc.mind.as_mut().unwrap().sight = 1.0;
+    // He stands on however often he is hit, so that the man goes on firing
+    npc.health.hp = f32::MAX;
+    sim.npcs = vec![npc];
+    squad.set_ai(RainbowAi::Elite, 3);
+    squad.set_switches(switches);
+    squad.order = crate::sim::squad::Order::Hold;
+    squad.hold_for_players();
+    let rounds = sim.players[slot].ammo;
+    (sim, squad, slot, rounds)
+}
+
+fn fired_within(sim: &mut Sim, squad: &mut Squad, slot: usize, rounds: u32, seconds: f32, who: impl Fn(&Sim) -> Input) -> bool {
+    for _ in 0..(seconds / TICK) as usize {
+        let input = who(sim);
+        squad.tick(sim, HUMAN, input);
+        if sim.players[slot].ammo < rounds {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn an_elite_man_holds_his_fire_until_the_player_moves() {
+    let (mut sim, mut squad, slot, rounds) = waiting_with_one_in_view(Switches::default());
+    assert!(!fired_within(&mut sim, &mut squad, slot, rounds, 5.0, stand), "fired before the player was ready");
+    let step = |sim: &Sim| Input { back: true, ..stand(sim) };
+    assert!(fired_within(&mut sim, &mut squad, slot, rounds, 3.0, step), "still holding after the player moved");
+}
+
+#[test]
+fn an_elite_man_holds_no_fire_with_the_part_off() {
+    let (mut sim, mut squad, slot, rounds) = waiting_with_one_in_view(Switches { holdstart: false, ..Switches::default() });
+    assert!(fired_within(&mut sim, &mut squad, slot, rounds, 5.0, stand));
+}
+
+#[test]
+fn a_man_hit_ends_the_wait() {
+    let (mut sim, mut squad, slot, rounds) = waiting_with_one_in_view(Switches::default());
+    assert!(!fired_within(&mut sim, &mut squad, slot, rounds, 2.0, stand));
+    sim.god = false;
+    sim.players[slot].hp -= 1.0;
+    assert!(fired_within(&mut sim, &mut squad, slot, rounds, 3.0, stand), "a man was hit and the team still holds");
+}
+
+#[test]
+fn a_terrorist_who_fires_at_the_team_ends_the_wait() {
+    let (mut sim, mut squad, slot, rounds) = waiting_with_one_in_view(Switches::default());
+    assert!(!fired_within(&mut sim, &mut squad, slot, rounds, 2.0, stand));
+    let feet = sim.players[slot].player.pos;
+    let shot = [crate::sim::Event::CharacterShot { npc: 0, start: [0.0, 160.0, 200.0], end: [feet[0] + 40.0, 120.0, feet[2]] }];
+    squad.start_under_fire(&sim, HUMAN, &shot);
+    assert!(fired_within(&mut sim, &mut squad, slot, rounds, 3.0, stand), "shot at and still holding");
+}
+
+#[test]
+fn a_watched_game_with_no_player_does_not_wait() {
+    let (mut sim, mut squad, slot, rounds) = waiting_with_one_in_view(Switches::default());
+    assert!(squad.observe(&mut sim, HUMAN).is_some());
+    assert!(fired_within(&mut sim, &mut squad, slot, rounds, 5.0, stand));
+}
+
+#[test]
+fn in_split_screen_any_player_ends_the_wait() {
+    let (mut sim, mut squad) = room(0);
+    sim.respawn = false;
+    let spots = crate::demo::player_spawns(crate::sim::MAX_PLAYERS);
+    assert_eq!(sim.add_player(spots[7]), Some(1));
+    let nav = squad.nav.take();
+    let mut squad = Squad::for_players(None);
+    squad.nav = nav;
+    for (number, at) in [(1, [8, 9]), (2, [14, 15])] {
+        let mut t = squad.sibling();
+        assert_eq!(t.raise_team(&mut sim, &at.map(|k: usize| spots[k]), 0.0).len(), 2);
+        t.set_plan(number, &[], false);
+        squad.add_team(t);
+    }
+    assert!(squad.lead(&mut sim, 1, 0) && squad.lead(&mut sim, 2, 1));
+    squad.set_ai(RainbowAi::Elite, 3);
+    squad.hold_for_players();
+    squad.tick_led(&mut sim, &[]);
+    assert!(squad.holds_fire && squad.others.iter().all(|t| t.holds_fire));
+    let walk = Input { forward: true, ..Input::default() };
+    squad.tick_led(&mut sim, &[(1, walk)]);
+    assert!(!squad.holds_fire && squad.others.iter().all(|t| !t.holds_fire), "the second player moved");
+    squad.tick_led(&mut sim, &[]);
+    assert!(!squad.holds_fire, "once ready, ready");
+}
+
+/// A terrorist's round along `start` to `end`, told to the hold
+fn round_told(sim: &Sim, squad: &mut Squad, start: [f32; 3], end: [f32; 3]) {
+    squad.start_under_fire(sim, HUMAN, &[crate::sim::Event::CharacterShot { npc: 0, start, end }]);
+}
+
+#[test]
+fn a_round_past_the_player_far_from_the_team_ends_the_wait() {
+    let (mut sim, mut squad, ..) = waiting_with_one_in_view(Switches::default());
+    sim.players[HUMAN].player = Player::new([-450.0, 0.0, 450.0]);
+    round_told(&sim, &mut squad, [-450.0, 120.0, 0.0], [-450.0, 120.0, 2000.0]);
+    assert!(!squad.waits_for_players());
+}
+
+#[test]
+fn a_round_that_passes_a_man_and_ends_far_off_ends_the_wait() {
+    let (sim, mut squad, slot, _) = waiting_with_one_in_view(Switches::default());
+    let feet = sim.players[slot].player.pos;
+    let (start, end) = ([feet[0] + 40.0, 120.0, feet[2] + 500.0], [feet[0] + 40.0, 120.0, feet[2] - 2000.0]);
+    round_told(&sim, &mut squad, start, end);
+    assert!(!squad.waits_for_players());
+}
+
+#[test]
+fn with_no_living_player_the_wait_is_over() {
+    let (mut sim, mut squad, ..) = waiting_with_one_in_view(Switches::default());
+    squad.tick(&mut sim, HUMAN, Input::default());
+    assert!(squad.waits_for_players());
+    // Down with no hit to tell of it, as by a fall
+    sim.players[HUMAN].respawn_at = Some(sim.time + 100.0);
+    squad.tick(&mut sim, HUMAN, Input::default());
+    assert!(!squad.waits_for_players(), "no one is left to move or fire");
+}
+
+#[test]
+fn going_to_watch_ends_the_wait_for_good() {
+    let (mut sim, mut squad, ..) = waiting_with_one_in_view(Switches::default());
+    assert!(squad.observe(&mut sim, HUMAN).is_some());
+    assert!(!squad.waits_for_players());
+}
+
+#[test]
+fn an_order_of_a_players_ends_the_wait() {
+    for command in [Command::GoCode(0), Command::TeamsSearch(crate::sim::squad::SearchScope::All, false), Command::TeamSearch, Command::Regroup, Command::Hold, Command::Go] {
+        let (mut sim, mut squad, ..) = waiting_with_one_in_view(Switches::default());
+        squad.command(&mut sim, HUMAN, command);
+        assert!(!squad.waits_for_players(), "{command:?}");
+    }
+    let (mut sim, mut squad, ..) = waiting_with_one_in_view(Switches::default());
+    squad.command(&mut sim, HUMAN, Command::TeamStatus);
+    assert!(squad.waits_for_players(), "asking how they are is no order");
+}
+
+#[test]
+fn a_new_round_holds_the_fire_again() {
+    let (sim, mut squad, ..) = waiting_with_one_in_view(Switches::default());
+    round_told(&sim, &mut squad, [0.0, 120.0, 2000.0], [0.0, 120.0, -2000.0]);
+    // A man of the last round was hit
+    squad.team.hurt_at = 1.0;
+    squad.new_round();
+    assert!(squad.waits_for_players());
+    squad.start_under_fire(&sim, HUMAN, &[]);
+    assert!(squad.waits_for_players(), "the last round's hit ended the new one's wait");
+}
+
+/// The waiting team with the terrorist after `whom`, told to the hold with no shot of his: whether
+/// the wait is over. `seen`: whether the team's man has him in sight
+fn waits_over(whom: Option<usize>, seen: bool, slot_is_mate: bool) -> bool {
+    let (mut sim, mut squad, slot, rounds) = waiting_with_one_in_view(Switches::default());
+    if !seen {
+        sim.npcs[0].pos = [0.0, 0.0, 60000.0];
+    }
+    assert!(!fired_within(&mut sim, &mut squad, slot, rounds, 2.0, stand));
+    let whom = whom.map(|w| if slot_is_mate { slot } else { w });
+    sim.npcs[0].mind.as_mut().unwrap().target = whom;
+    squad.start_under_fire(&sim, HUMAN, &[]);
+    !squad.awaits_players
+}
+
+#[test]
+fn a_seen_terrorist_who_is_after_one_of_ours_ends_the_wait() {
+    // After a mate, and after the player
+    assert!(waits_over(Some(HUMAN), true, true), "after a mate");
+    assert!(waits_over(Some(HUMAN), true, false), "after the player");
+}
+
+#[test]
+fn a_terrorist_not_after_us_or_not_seen_leaves_the_wait() {
+    assert!(!waits_over(None, true, false), "one who has no target");
+    assert!(!waits_over(Some(HUMAN), false, true), "one nobody sees");
 }

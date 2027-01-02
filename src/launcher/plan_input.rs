@@ -291,6 +291,41 @@ impl PlanPage {
         self.dialog.is_some() || self.asking || self.menu.is_some() || self.help
     }
 
+    /// Whether the pad's directions move over rows, not the map: the side column, a menu, a dialog
+    pub fn on_list(&self) -> bool {
+        self.focus.is_some() || self.modal()
+    }
+
+    /// Whether the pad's cursor is off the map: on a control, or outside the map's box
+    pub(super) fn off_map(&self, l: &Layout) -> bool {
+        self.view.is_some() && (!inside(l.map, self.cursor) || self.controls(l).iter().any(|c| inside(c.r, self.cursor)))
+    }
+
+    /// Whether the pad is at the side column: the ring is in it, or the cursor over it
+    fn at_side(&self, l: &Layout) -> bool {
+        self.focus.is_some() || (self.view.is_some() && self.mouse.is_none() && inside(l.side, self.cursor))
+    }
+
+    /// The side column's page `by` on from the shown one; the ring stays in the column
+    fn side_step(&mut self, l: &Layout, by: usize) {
+        let n = Side::ALL.len();
+        let at = Side::ALL.iter().position(|s| *s == self.side).unwrap_or(0);
+        self.command(Cmd::Side(Side::ALL[(at + by) % n]));
+        if self.focus.is_some() {
+            self.focus = Some(n);
+            self.clamp_focus(l);
+        }
+    }
+
+    /// A trigger: the side column's page while the pad is there, else the team
+    fn trigger(&mut self, l: &Layout, back: bool) {
+        if self.at_side(l) {
+            self.side_step(l, if back { Side::ALL.len() - 1 } else { 1 });
+        } else {
+            self.team_step(if back { -1 } else { 1 });
+        }
+    }
+
     /// B and Esc: one level back
     fn back(&mut self) -> Out {
         if self.help {
@@ -327,7 +362,8 @@ impl PlanPage {
         }
     }
 
-    fn delete(&mut self, l: &Layout) -> Out {
+    /// X and Delete. The pad's takes the point under its cursor, else the chosen one
+    fn delete(&mut self, l: &Layout, pad: bool) -> Out {
         // Nothing is added, moved or taken away while looking
         if self.solid.look.is_some() && self.dialog.is_none() {
             return Out::Stay;
@@ -337,6 +373,18 @@ impl PlanPage {
         }
         match self.focused(l).map(|c| c.cmd) {
             Some(cmd @ Cmd::Group(_)) => self.command(cmd),
+            None if pad && self.off_map(l) => {
+                let under = self.controls(l).into_iter().find(|c| inside(c.r, self.cursor)).map(|c| c.cmd);
+                if let Some(cmd @ Cmd::Group(_)) = under {
+                    self.command(cmd);
+                }
+            }
+            None if pad => {
+                if let Some(Under::Point(k)) = self.hover() {
+                    self.ed.choose(k);
+                }
+                self.command(Cmd::Delete);
+            }
             _ => self.command(Cmd::Delete),
         }
         Out::Stay
@@ -404,10 +452,7 @@ impl PlanPage {
             self.aim();
             return;
         }
-        let at = Side::ALL.iter().position(|s| *s == self.side).unwrap_or(0);
-        self.command(Cmd::Side(Side::ALL[(at + 1) % Side::ALL.len()]));
-        self.focus = Some(Side::ALL.len());
-        self.clamp_focus(l);
+        self.side_step(l, 1);
     }
 
     fn clamp_focus(&mut self, l: &Layout) {
@@ -457,6 +502,10 @@ impl PlanPage {
             self.drop_carried(at);
         } else if let Some(c) = self.focused(l) {
             return self.activate(&c);
+        } else if self.mouse.is_none() && self.off_map(l) {
+            // The cursor is over a control, or over nothing
+            let at = self.cursor;
+            return self.click(l, at, Press { at, last: at, under: None, modifiers: Modifiers::NONE, moved: false, on_map: false });
         } else if self.dialog.is_some() || self.solid.look.is_some() {
         } else if self.view.is_some_and(|v| inside(v.rect, self.aimed())) {
             let at = self.aimed();
@@ -505,16 +554,22 @@ impl PlanPage {
         if self.modal() && !(deletes || matches!(a, Action::Confirm | Action::Back | Action::Move(_)) || (a == Action::Help && self.help)) {
             return Out::Stay;
         }
+        // A dialog the cursor or the mouse opened: the first press only brings the ring to it
+        if self.dialog.is_some() && !self.asking && self.focus.is_none() && matches!(a, Action::Confirm | Action::Move(_)) {
+            self.focus = Some(Side::ALL.len());
+            self.clamp_focus(l);
+            return Out::Stay;
+        }
         match a {
             Action::Confirm => return self.confirm(l),
             Action::Back => return self.back(),
-            Action::Menu if self.focus.is_none() => {
+            Action::Menu if self.focus.is_none() && !self.off_map(l) => {
                 let at = self.cursor;
                 self.open_menu(at);
             }
-            Action::X | Action::GiveAll => return self.delete(l),
+            Action::X | Action::GiveAll => return self.delete(l, true),
             Action::Y => self.orders(l),
-            Action::LT => self.team_step(-1),
+            Action::LT => self.trigger(l, true),
             Action::R3 => self.undo(),
             Action::L3 => self.redo(),
             Action::Help => self.help = !self.help,
@@ -572,7 +627,7 @@ impl PlanPage {
             }
             Key::Enter => return self.confirm(l),
             Key::Escape => return self.back(),
-            Key::R | Key::Delete | Key::Backspace => return self.delete(l),
+            Key::R | Key::Delete | Key::Backspace => return self.delete(l, false),
             Key::T => self.orders(l),
             Key::M if self.focus.is_none() => {
                 let at = self.aimed();
@@ -612,7 +667,7 @@ impl PlanPage {
     }
 
     /// The sticks, the triggers and the keys held
-    fn holds(&mut self, f: &Frame) {
+    fn holds(&mut self, l: &Layout, f: &Frame) {
         let pad = f.pad.clone().unwrap_or_default();
         let key = |k| f.down.contains(&k) && !f.modifiers.ctrl && !f.modifiers.command;
         let axis = |less, more| f32::from(u8::from(key(more))) - f32::from(u8::from(key(less)));
@@ -663,6 +718,8 @@ impl PlanPage {
         self.held.zoom = if zoom == 0.0 { 0.0 } else { self.held.zoom + f.dt };
         let (at, turn_held, zoom_held) = (self.aimed(), self.held.turn, self.held.zoom);
         let free = self.focus.is_none() && self.menu.is_none() && !self.asking;
+        let in_hand = self.carry.is_some() || self.stroke.is_some();
+        let off = self.mouse.is_none() && self.off_map(l);
         if self.solid.look.is_some() {
             // Sticks and keys look about; the triggers and the d-pad hold nothing here but the points
             let both = [if !view && pad.rx.abs() > dead { pad.rx } else { axis(Key::A, Key::D) }, if !view && pad.ry.abs() > dead { pad.ry } else { axis(Key::S, Key::W) }];
@@ -677,7 +734,10 @@ impl PlanPage {
         }
         if let Some(v) = &mut self.view {
             if free && stick != [0.0; 2] {
-                self.cursor = v.cursor_step(self.cursor, stick, f.dt);
+                let [x, y] = v.cursor_step(self.cursor, stick, f.dt);
+                // With something in hand it stays on the map, else it goes over the whole page
+                let (right, bottom) = if in_hand { (l.map.right(), l.map.bottom()) } else { (l.side.right(), l.board.bottom()) };
+                self.cursor = [x.clamp(l.map.x, right), y.clamp(l.map.y, bottom)];
             }
             if turn != 0.0 {
                 v.turn_step(turn_held, turn > 0.0, f.dt);
@@ -689,21 +749,24 @@ impl PlanPage {
         if zoom != 0.0 {
             self.zoom_is_his();
         }
-        // RT: a short press is the next team, a long one draws while the cursor moves
+        // RT: a press with nothing drawn is the next team, or the side column's next page; held, it draws while the
+        // cursor moves
         let rt = pad.rt >= 0.5 || pad.buttons & Btn::RTrigger.bit() != 0;
         match (self.held.rt, rt) {
             (None, true) => self.held.rt = Some(0.0),
             (Some(t), true) => {
                 self.held.rt = Some(t + f.dt);
-                if t + f.dt >= TAP && self.stroke.is_none() && free {
+                if t + f.dt >= TAP && self.stroke.is_none() && free && !off {
                     self.carry = None;
                     self.stroke = Some(Vec::new());
                 }
             }
             (Some(t), false) => {
                 self.held.rt = None;
-                if t < TAP {
-                    self.team_step(1);
+                let drew = self.stroke.as_ref().is_some_and(|s| s.len() > 1);
+                if t < TAP || !drew {
+                    self.stroke = None;
+                    self.trigger(l, false);
                 } else if !self.held.key_stroke {
                     self.end_stroke();
                 }
@@ -1009,7 +1072,7 @@ impl PlanPage {
             (self.held.rt, self.held.dpad, self.playing, self.stroke) = (None, 0.0, None, None);
             return out;
         }
-        self.holds(f);
+        self.holds(l, f);
         if self.stroke.is_some() && self.held.press.is_none_or(|p| p.moved) {
             self.draw_stroke();
         }
@@ -1093,7 +1156,7 @@ fn edit_name(name: &mut String, caret: &mut usize, all: &mut bool, e: &Event) {
     *name = c.into_iter().collect();
 }
 
-fn inside(r: R, p: P) -> bool {
+pub(super) fn inside(r: R, p: P) -> bool {
     p[0] >= r.x && p[0] < r.right() && p[1] >= r.y && p[1] < r.bottom()
 }
 
@@ -1162,13 +1225,126 @@ mod tests {
         p.input(&l(), &state(&[Btn::RTrigger], 0.0));
         p.input(&l(), &state(&[Btn::RTrigger], 0.5));
         p.input(&l(), &state(&[], 0.1));
-        assert_eq!(p.ed.team, 0, "a long press does not change the team");
+        assert_eq!(p.ed.team, 1, "a slow press with nothing drawn is the next team too");
         p.command(Cmd::Mode(2));
         let before = p.ed.doc.clone();
         p.input(&l(), &pad(Action::R3));
         assert_ne!(p.ed.doc, before);
         p.input(&l(), &pad(Action::L3));
         assert_eq!(p.ed.doc, before);
+    }
+
+    #[test]
+    fn x_deletes_the_point_under_the_pads_cursor() {
+        let mut p = tiered();
+        p.ed.choose(0);
+        let keep: Vec<_> = p.ed.placed(0).iter().map(|q| q.at).collect();
+        p.cursor = screen(&p, [keep[1][0], keep[1][2]]);
+        assert_eq!(p.hover(), Some(Under::Point(1)));
+        p.input(&l(), &pad(Action::X));
+        work(&mut p, |p| p.ed.waiting().is_none());
+        let left: Vec<_> = p.ed.placed(0).iter().map(|q| q.at).collect();
+        assert_eq!(left, [keep[0], keep[2]]);
+    }
+
+    fn stick(x: f32, y: f32, dt: f32) -> Frame {
+        Frame { pad: Some(PadState { lx: x, ly: y, ..PadState::default() }), dt, ..Frame::default() }
+    }
+
+    fn middle_of(p: &PlanPage, cmd: Cmd) -> P {
+        let r = p.controls(&l()).into_iter().find(|c| c.cmd == cmd).unwrap().r;
+        [r.x + r.w / 2.0, r.y + r.h / 2.0]
+    }
+
+    #[test]
+    fn the_pads_cursor_leaves_the_map_at_the_levels_edge_and_stays_on_the_page() {
+        let mut p = tiered();
+        p.view = None;
+        p.view_over(&l());
+        assert_eq!(p.view.unwrap().level, Some(([-500.0, -500.0], [2500.0, 500.0])));
+        for _ in 0..600 {
+            p.input(&l(), &stick(1.0, 0.0, 0.05));
+        }
+        assert_eq!(p.cursor[0], l().side.right());
+        for _ in 0..600 {
+            p.input(&l(), &stick(0.0, 1.0, 0.05));
+        }
+        assert_eq!(p.cursor[1], l().board.bottom());
+        // With a point in hand it stays on the map
+        p.cursor = [l().map.x + 10.0, l().map.y + 10.0];
+        p.carry = Some(Carry { k: 1, aim: false, kind: None });
+        for _ in 0..600 {
+            p.input(&l(), &stick(1.0, 0.0, 0.05));
+        }
+        assert!(p.cursor[0] <= l().map.right(), "{:?}", p.cursor);
+    }
+
+    #[test]
+    fn a_works_the_control_under_the_pads_cursor() {
+        let mut p = tiered();
+        let before = p.ed.doc.clone();
+        p.cursor = middle_of(&p, Cmd::Side(Side::Recon));
+        p.input(&l(), &pad(Action::Confirm));
+        assert_eq!((p.side, p.focus), (Side::Recon, None));
+        p.cursor = middle_of(&p, Cmd::Team(2));
+        p.input(&l(), &pad(Action::Confirm));
+        assert_eq!(p.ed.team, 2);
+        let (r, floor) = p.floor_boxes(&l()).into_iter().find(|b| b.1 != p.ed.floor).unwrap();
+        p.cursor = [r.x + r.w / 2.0, r.y + r.h / 2.0];
+        p.input(&l(), &pad(Action::Confirm));
+        assert_eq!(p.ed.floor, floor);
+        // Between the boxes neither A, X nor a held A does anything
+        p.ed.choose_team(0);
+        p.ed.choose(1);
+        p.cursor = [(l().map.right() + l().side.x) / 2.0, l().side.y + 10.0];
+        for a in [Action::Confirm, Action::X, Action::Menu] {
+            p.input(&l(), &pad(a));
+        }
+        assert!(p.menu.is_none() && p.ed.waiting().is_none());
+        assert_eq!(p.ed.doc, before);
+    }
+
+    #[test]
+    fn a_dialog_opened_from_the_cursor_takes_the_ring_at_the_first_press() {
+        let mut p = tiered();
+        p.dialog = Some(Dialog::Open { rows: Vec::new() });
+        p.focus = None;
+        let floor = p.ed.floor;
+        p.input(&l(), &pad(Action::Move(Dir::Up)));
+        assert!(p.focus.is_some());
+        assert_eq!(p.ed.floor, floor);
+    }
+
+    #[test]
+    fn the_triggers_turn_the_side_columns_pages_while_the_ring_or_the_cursor_is_there() {
+        let mut p = tiered();
+        p.input(&l(), &pad(Action::Y));
+        p.input(&l(), &pad(Action::LT));
+        assert_eq!((p.side, p.ed.team), (Side::Plan, 0));
+        p.input(&l(), &state(&[Btn::RTrigger], 0.1));
+        p.input(&l(), &state(&[], 0.1));
+        assert_eq!((p.side, p.ed.team), (Side::Point, 0));
+        assert!(p.focus.is_some());
+        p.focus = None;
+        p.cursor = middle_of(&p, Cmd::Side(Side::Recon));
+        p.input(&l(), &pad(Action::LT));
+        assert_eq!((p.side, p.ed.team), (Side::Plan, 0));
+        // A menu or a question open: nothing behind it turns
+        p.asking = true;
+        p.input(&l(), &pad(Action::LT));
+        assert_eq!((p.side, p.ed.team), (Side::Plan, 0));
+    }
+
+    #[test]
+    fn the_page_is_on_a_list_in_its_side_column_menus_and_questions() {
+        let mut p = page();
+        assert!(!p.on_list());
+        p.input(&l(), &pad(Action::Y));
+        assert!(p.on_list(), "the side column");
+        p.input(&l(), &pad(Action::Back));
+        assert!(!p.on_list());
+        p.menu = Some(([100.0, 200.0], 0));
+        assert!(p.on_list(), "a menu");
     }
 
     #[test]

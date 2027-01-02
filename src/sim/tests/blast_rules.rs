@@ -390,7 +390,7 @@ fn each_wound_of_a_blast_counts_for_a_player_as_for_any_man() {
         sim.ecm = certain("wounded", "no effect");
         frag_near(&mut sim);
         assert_eq!((sim.players[0].wounds, sim.players[0].leg_wounds), (3, 0), "ai {ai}");
-        assert!((sim.players[0].hp - (PLAYER_HP - 3.0 * player_wound())).abs() < 1e-3, "{}", sim.players[0].hp);
+        assert!((sim.players[0].hp - (PLAYER_HP - 3.0 * sim.player_wound(0))).abs() < 1e-3, "{}", sim.players[0].hp);
         // Under god mode nothing counts
         let mut sim = man();
         sim.god = true;

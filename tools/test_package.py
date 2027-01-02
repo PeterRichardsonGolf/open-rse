@@ -46,6 +46,13 @@ class Package(unittest.TestCase):
                 return [m.name for m in t.getmembers() if m.isfile()]
         self.check("linux", "", ".tar.gz", names)
 
+    def test_notices_name_the_art_built_into_the_programs(self):
+        # assets/hud's stance figures are compiled in: CC BY 3.0 asks for the credit to travel with the program
+        with tempfile.TemporaryDirectory() as t:
+            notices = (made(pathlib.Path(t), "linux", "") / "THIRD_PARTY_NOTICES").read_text()
+        for word in ("Delapouite", "https://game-icons.net", "CC BY 3.0"):
+            self.assertIn(word, notices)
+
     def test_windows(self):
         def names(path):
             with zipfile.ZipFile(path) as z:

@@ -145,7 +145,7 @@ fn the_look_ends_after_two_seconds() {
 fn a_man_far_off_is_not_turned() {
     let (mut sim, mut squad) = pair_at(true, [-450.0, 0.0, -450.0], [450.0, 0.0, 420.0]);
     let from = behind(&sim, &squad, 1);
-    faces_after(&mut sim, &mut squad, from, true, from, 0.1);
+    faces_after(&mut sim, &mut squad, from, false, from, 0.1);
     assert!(squad.elite.as_ref().unwrap().minds[1].sense.alert.is_none(), "turned from over 900 off");
 }
 
@@ -221,7 +221,7 @@ fn a_hit_by_one_of_ours_turns_no_one() {
     let (mut sim, mut squad) = pair(true, 200.0);
     let victim = squad.members()[0].slot;
     let from = behind(&sim, &squad, 1);
-    let events = vec![Event::OperativeHit { player: victim, zone: 1, from }, Event::Shot { player: HUMAN, start: from, end: from, hit_character: true }];
+    let events = vec![Event::OperativeHit { player: victim, zone: 1, from }, Event::Shot { player: HUMAN, start: from, end: from, hit_character: true, burst: 0 }];
     squad.elite_after_tick(&sim, HUMAN, &events, &Default::default());
     assert!(squad.elite.as_ref().unwrap().minds[1].sense.alert.is_none());
     tick(&mut sim, &mut squad);
@@ -301,4 +301,86 @@ fn the_shots_of_a_tick_are_matched_to_their_sounds_once_for_all_teams() {
     let shots = std::cell::OnceCell::new();
     crate::sim::squad::elite::teamwork::alert(&mut squad, &sim, HUMAN, &events, &shots);
     assert_eq!(shots.get().map(|s| s.len()), Some(1), "the match was not kept for the next team");
+}
+
+/// A terrorist standing at `from`, whose shot strikes the second man, far from the first
+fn shot_from(sim: &mut Sim, squad: &mut Squad, from: V3) {
+    (sim.npcs[0].pos, sim.npcs[0].floor) = ([from[0], 0.0, from[2]], 0.0);
+    // The demo room has no sound table: his gun carries across it
+    sim.reaches.insert("gun.wav".to_string(), 1500.0);
+    let victim = squad.members()[1].slot;
+    let events = struck(sim, victim, from, true);
+    squad.elite_after_tick(sim, HUMAN, &events, &Default::default());
+}
+
+#[test]
+fn a_mate_who_hears_the_shot_turns_however_far_the_man_hit() {
+    let turned = |rearwatch: bool| {
+        let (mut sim, mut squad) = pair_at(true, [450.0, 0.0, 420.0], [-450.0, 0.0, -450.0]);
+        squad.set_switches(Switches { rearwatch, ..Switches::default() });
+        shot_from(&mut sim, &mut squad, [0.0, 160.0, 0.0]);
+        squad.elite.as_ref().unwrap().minds[0].sense.alert.is_some()
+    };
+    assert!(turned(true));
+    assert!(!turned(false));
+}
+
+#[test]
+fn a_mate_on_his_way_fires_at_the_man_behind_him_once_he_sees_him() {
+    let fired = || {
+        let (mut sim, mut squad) = pair_at(true, [50.0, 0.0, 420.0], [-450.0, 0.0, -450.0]);
+        sim.god = true;
+        // The first man goes on across the room, the second comes after him
+        squad.send_to(&sim, HUMAN, [-480.0, 0.0, 420.0]);
+        for _ in 0..(0.2 / TICK) as usize {
+            tick(&mut sim, &mut squad);
+        }
+        let slot = squad.members()[0].slot;
+        let rounds = sim.players[slot].ammo;
+        shot_from(&mut sim, &mut squad, [450.0, 160.0, 420.0]);
+        for _ in 0..(1.0 / TICK) as usize {
+            tick(&mut sim, &mut squad);
+            if sim.players[slot].ammo < rounds {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(fired(), "never fired at the man behind him");
+}
+
+// A team with the original's AI plays tick for tick as it did, whatever the Elite's parts are set to
+#[test]
+fn a_team_with_the_originals_ai_is_as_it_was_with_the_new_parts_on_and_off() {
+    let played = |switches: Switches| {
+        let (mut sim, mut squad) = room(2);
+        let mut npc = terrorist_at([300.0, 0.0, 300.0]);
+        npc.mind.as_mut().unwrap().sight = 1.0;
+        sim.npcs = vec![npc];
+        squad.set_switches(switches);
+        squad.hold_for_players();
+        let mut sums = Vec::new();
+        for _ in 0..(5.0 / TICK) as usize {
+            tick(&mut sim, &mut squad);
+            sums.push(sim.checksum());
+        }
+        sums
+    };
+    assert_eq!(played(Switches::default()), played(Switches { rearwatch: false, holdstart: false, ..Switches::default() }));
+}
+
+// A man who holds a doorway keeps to it: a shot heard from far off does not turn him
+#[test]
+fn a_mate_who_holds_a_doorway_is_not_turned_by_a_shot_he_only_hears() {
+    let turned = |holds: bool| {
+        let (mut sim, mut squad) = pair_at(true, [450.0, 0.0, 420.0], [-450.0, 0.0, -450.0]);
+        if holds {
+            let slot = squad.members()[0].slot;
+            squad.team.hold_for_test(vec![crate::sim::squad::team::Spot { slot, at: [450.0, 0.0, 420.0], face: [450.0, 0.0, 600.0], pitch: false }]);
+        }
+        shot_from(&mut sim, &mut squad, [0.0, 160.0, 0.0]);
+        squad.elite.as_ref().unwrap().minds[0].sense.alert.is_some()
+    };
+    assert!(turned(false), "the scene does not test the part");
+    assert!(!turned(true));
 }

@@ -6,12 +6,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::net::roundlog::RoundLog;
 use crate::sim::squad::{Command, Squad};
 use crate::net::lan;
 use crate::net::link::{Addr, Link};
 use crate::net::proto::{LobbyCommand, PartyPlace, RoundResults, Session, Setup, Snapshot, ToClient, ToServer, chat_text, player_name, round_results, split};
 use crate::net::record::{Change, ServerRecorder, ServerRecording};
 use crate::net::round::{Outcome, Pause, Phase, RoundState, judge, teams};
+use crate::results_file::{AiEnd, Extra, Health, Man, Outcome as Ended, Results, Terrorists};
 use crate::sim::{Event, Input, Side, Sim, TICK};
 use crate::team_view::TeamView;
 
@@ -166,6 +168,16 @@ impl Remote {
         self.queue.values_mut().for_each(|q| *q = (still, 0));
     }
 
+    /// An input that has come, to wait for its tick
+    fn receive(&mut self, seq: u32, input: Input, view: u32) {
+        let next = *self.next_seq.get_or_insert(seq);
+        // Old news, or nonsense from far in the future
+        if seq.wrapping_sub(next) < 1 << 16 {
+            // One that is sent again leaves the one waiting as it is: it may carry the presses of one that was skipped
+            self.queue.entry(seq).or_insert((input, view));
+        }
+    }
+
     /// The input for this tick
     fn take(&mut self) -> (Input, u32) {
         let Some(mut next) = self.next_seq else { return (self.last_input.held(), 0) };
@@ -209,6 +221,10 @@ impl Remote {
                         input.firemode |= skipped.firemode;
                         input.item |= skipped.item;
                         input.detonate |= skipped.detonate;
+                        // The last press wins
+                        if input.select == 0 {
+                            input.select = skipped.select;
+                        }
                         input.toggle_culling |= skipped.toggle_culling;
                     }
                 }
@@ -312,10 +328,18 @@ pub struct Server {
     again: bool,
     /// Why the game ends at this tick's end
     ending: Option<&'static str>,
+    /// The hunt as it stood when it ended (`hunt_record`)
+    record: Option<Results>,
     /// The AI's men of a game with seats, each team led by its player, whose places are the first `players`
     /// (par+: splitscreen)
     squad: Option<Squad>,
     players: usize,
+    /// The men past those places a player went on as
+    went_on: Vec<usize>,
+    /// The players' places nobody came for: the AI had their men from the start
+    never_came: Vec<usize>,
+    /// The record of the game kept on disk, when one is asked for (`log_to`)
+    log: Option<Box<RoundLog>>,
 }
 
 impl Server {
@@ -329,7 +353,7 @@ impl Server {
             snapshot_every: SNAPSHOT_EVERY, lag_compensation: true, waits_for: 0, pauses: Vec::new(), listing: None, mods: Vec::new(), max_rewind: MAX_REWIND / TICK, snapshots_sent: 0, snapshot_bytes: 0, snapshots_split: 0, recorder: None,
             round: RoundState::default(), until: None, time_limit: Some(ROUND_TIME), auto_countdown: false, seats: Vec::new(), records: Vec::new(), news: Vec::new(), chat: Vec::new(),
             host_key: None, hosted: false, host_came: false, began: None, host_wait: HOST_WAIT, ended: None, generation: 0, base_pair, recorded: None,
-            results: None, couch: false, again: false, ending: None, squad: None, players: 0,
+            results: None, couch: false, again: false, ending: None, record: None, squad: None, players: 0, went_on: Vec::new(), never_came: Vec::new(), log: None,
         }
     }
 
@@ -339,12 +363,40 @@ impl Server {
         self.couch = true;
     }
 
+    /// Does while the game loads what the first tick would otherwise do
+    pub fn make_ready(&mut self) {
+        // (the terrorists' walk grid goes by where the players stand, which only a game with seats says this early)
+        // A match on tape is played back with no such call, by the grid its first tick makes: a recorded one makes it there
+        if !self.sim.seats.is_empty() && self.recorder.is_none() {
+            self.sim.ready_nav();
+            self.sim.walk_the_ready_grid();
+        }
+        if let Some(squad) = self.squad.as_mut() {
+            squad.ready_tactical(&self.sim);
+        }
+    }
+
     /// The AI plays the men of the seats past the first `players`, and `squad` has them in it already (`seats::raise`)
     pub fn set_squad(&mut self, squad: Squad, players: usize) {
         (self.squad, self.players) = (Some(squad), players);
     }
 
+    /// Keeps a record of the game in `path`, for reading afterwards (`roundlog`): it changes nothing in the game
+    pub fn log_to(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.log = Some(Box::new(RoundLog::create(path)?));
+        self.sim.trace_on = true;
+        Ok(())
+    }
+
+    /// Waits until the record is on disk
+    pub fn flush_log(&mut self) {
+        if let Some(log) = self.log.as_mut() {
+            log.flush();
+        }
+    }
+
     /// The men the AI plays, and who leads them
+
     pub fn squad(&self) -> Option<&Squad> {
         self.squad.as_ref()
     }
@@ -365,7 +417,8 @@ impl Server {
             LobbyCommand::PadBack => self.let_go(|p| p == Pause::PadLost(place)),
             // The first answer counts
             LobbyCommand::Again | LobbyCommand::EndHunt if self.ending.is_some() => return false,
-            LobbyCommand::Again => {
+            // Another go is asked for while the hunt is played; one that has been decided ends
+            LobbyCommand::Again if playing => {
                 self.again = true;
                 self.ending = Some("another hunt");
             }
@@ -727,13 +780,10 @@ impl Server {
                     let seq = first_seq.wrapping_add(i as u32);
                     // The view moved on a tick for each input
                     let view = if view == 0 { 0 } else { view.saturating_sub((count - 1 - i as u32) * 16) };
-                    let next = *r.next_seq.get_or_insert(seq);
-                    // Old news, or nonsense from far in the future
-                    if seq.wrapping_sub(next) < 1 << 16 {
-                        // What he did before he knew that he plays another man moves nobody
-                        let theirs = slot as usize == r.slot;
-                        r.queue.insert(seq, if theirs { (input.from_client(), view) } else { (r.last_input.let_go(), 0) });
-                    }
+                    // What he did before he knew that he plays another man moves nobody
+                    let theirs = slot as usize == r.slot;
+                    let (input, view) = if theirs { (input.from_client(self.sim.pvp), view) } else { (r.last_input.let_go(), 0) };
+                    r.receive(seq, input, view);
                 }
                 while r.in_flight.front().is_some_and(|&(tick, _)| tick <= ack_snapshot) {
                     let (_, last) = r.in_flight.pop_front().unwrap();
@@ -822,6 +872,8 @@ impl Server {
 
     /// The game is over: everyone is sent away, with why (`ended`)
     fn end(&mut self, why: &str, link: &mut impl Link) {
+        // While its players are still in it
+        self.record = self.record_hunt();
         for r in std::mem::take(&mut self.remotes) {
             link.send(r.addr, &ToClient::Goodbye { token: r.token, reason: why.to_string() }.encode().0);
             self.drop_player(r.slot, r.with.place);
@@ -915,7 +967,7 @@ impl Server {
     fn run_rounds(&mut self, link: &mut impl Link) {
         match self.round.phase {
             Phase::Open => {
-                let up = self.sim.npcs.iter().filter(|n| n.terrorist && n.health.hp > 0.0).count();
+                let up = self.sim.npcs.iter().filter(|n| n.still_up()).count();
                 if self.couch && self.waits_for == 0 && up == 0 {
                     self.end_round(Outcome::HuntWon, "no terrorist is left".to_string());
                 } else if self.squad.is_some() && self.sim.opened.is_some() && self.sim.players.iter().all(|p| !p.active || p.respawn_at.is_some()) {
@@ -976,11 +1028,14 @@ impl Server {
             }
             Phase::Results => {
                 if self.timed_out() {
-                    // The players of one screen say themselves when they have seen enough
-                    self.set_phase(Phase::Debrief, (!self.couch).then_some(DEBRIEF_WAIT));
+                    // A split screen's hunt is over: its results are the launcher's to show
+                    if self.couch {
+                        self.ending = Some("the hunt is over");
+                    } else {
+                        self.set_phase(Phase::Debrief, Some(DEBRIEF_WAIT));
+                    }
                 }
             }
-            Phase::Debrief if self.couch => {}
             Phase::Debrief => {
                 // Waiting for those who played the round and are still here
                 let waited = |r: &Remote| self.sim.round.iter().any(|p| !p.left && p.who.slot == r.slot && p.who.joined == r.joined);
@@ -994,10 +1049,13 @@ impl Server {
     }
 
     /// A new round: everyone back at the start, held until they have it
-    fn begin_round(&mut self) {
+    pub(super) fn begin_round(&mut self) {
         self.round.number += 1;
         let seed = self.setup.seed ^ (self.round.number as u64).wrapping_mul(0x9e3779b97f4a7c15);
         self.sim.new_round(seed);
+        if let Some(squad) = self.squad.as_mut() {
+            squad.new_round();
+        }
         // A client not yet told of the last round's cracks and broken panes must not lay them on this one's
         self.events.retain(|(.., e)| !matches!(e, Event::Glass { .. } | Event::Crack { .. }));
         if let Some(rec) = self.recorder.as_mut() {
@@ -1057,6 +1115,47 @@ impl Server {
         self.set_phase(Phase::Results, Some(RESULTS));
     }
 
+    /// A split screen's hunt as the launcher shows it: how it ended and every man of it, the players' and the AI's, in the
+    /// places' order. None before it is over, or when it never began. Which mission it was, its starter adds.
+    /// par+: splitscreen
+    pub fn hunt_record(&self) -> Option<&Results> {
+        self.record.as_ref()
+    }
+
+    fn record_hunt(&self) -> Option<Results> {
+        let begun = self.sim.opened.filter(|_| self.couch)?;
+        let played: Vec<usize> = (0..self.players).filter(|s| !self.never_came.contains(s)).chain(self.went_on.iter().copied()).chain(self.remotes.iter().map(|r| r.slot)).collect();
+        let slots: Vec<usize> = (0..self.setup.seats.len()).filter(|&s| self.sim.players.get(s).is_some_and(|p| p.active)).collect();
+        let mut men: Vec<Man> = Vec::new();
+        for &slot in &slots {
+            let (seat, p) = (&self.setup.seats[slot], &self.sim.players[slot]);
+            let man = Man::of_sim(&self.sim, slot, usize::MAX, false, &played);
+            men.push(Man {
+                actor: Some(seat.man.look.actor.clone()).filter(|a| !a.is_empty()),
+                name: seat.man.name.clone(),
+                team: seat.team,
+                place: men.iter().filter(|m| m.team == seat.team).count() as u32 + 1,
+                ai_end: if self.remotes.iter().any(|r| r.slot == slot) { AiEnd::Player } else { AiEnd::Squad },
+                health: Health::of(p.respawn_at.is_some(), p.incapacitated, p.hp),
+                ..man
+            });
+        }
+        let all = self.sim.npcs.iter().filter(|n| n.terrorist);
+        let total = all.clone().count() as u32;
+        Some(Results {
+            outcome: match self.round.last {
+                Some(Outcome::HuntWon) => Ended::Complete,
+                Some(_) => Ended::Failed,
+                None => Ended::Aborted,
+            },
+            seconds: (self.sim.time - begun).max(0.0) as u32,
+            terrorists: Terrorists { total, down: all.filter(|n| !n.still_up()).count() as u32, surrendered: self.sim.terrorists_surrendered() as u32 },
+            extra: Some(Extra::of_sim(&self.sim, &slots, &[])),
+            men,
+            ..Results::default()
+        })
+    }
+
     /// The last round's results, while there are any
     pub fn results(&self) -> Option<&RoundResults> {
         self.results.as_ref()
@@ -1079,6 +1178,7 @@ impl Server {
                 squad.lead(&mut self.sim, team, slot);
             } else if self.sim.seat_player(slot) {
                 squad.join_ahead(&self.sim, team, slot);
+                self.never_came.push(slot);
             }
         }
     }
@@ -1092,10 +1192,12 @@ impl Server {
             let Some(r) = self.remotes.iter_mut().find(|r| r.slot == slot) else { continue };
             if let Some(to) = squad.go_on(&mut self.sim, slot) {
                 r.go_on(to, &self.sim);
+                self.went_on.push(to);
                 self.sim.reset_zoom(to);
             }
         }
-        for (to, said) in squad.take_told(self.sim.time) {
+        let first = self.remotes.iter().min_by_key(|r| r.with.place).map(|r| r.slot);
+        for (to, said) in squad.take_told(self.sim.time, first) {
             events.push(Event::Radio { to, said, sex: squad.sex_of(said.speaker), pitch: squad.pitch_of(said.speaker) });
         }
         for r in &mut self.remotes {
@@ -1145,6 +1247,9 @@ impl Server {
         self.sim.rewind = rewind.clone();
         let fired_before = self.sim.fired.as_ref().map_or(0, Vec::len);
         let mut events = if still { Vec::new() } else { self.play(&inputs) };
+        if let Some(log) = self.log.as_mut().filter(|_| !still) {
+            log.tick(&mut self.sim, self.squad.as_mut(), 0);
+        }
         events.append(&mut self.chat);
         if let Some(fired) = self.sim.fired.as_mut() {
             for f in &mut fired[fired_before..] {
@@ -1274,6 +1379,64 @@ mod catch_up_tests {
         }).collect();
         assert_eq!(used, [(10, 10, false), (30, 0, true), (40, 0, false)]);
         assert_eq!(r.applied_seq, 4);
+    }
+
+    /// A packet sent again brings an input the server already has: what it did to it stands
+    #[test]
+    fn a_repeated_input_keeps_the_presses_carried_into_it() {
+        let quiet = Input::default();
+        let pressed = Input { select: crate::sim::SELECT_SECONDARY, reload: true, ..Input::default() };
+        // Input 1 moves a door, so 2 is the one skipped and 3 takes its presses
+        let mut r = ahead(&[Input { door: 10, ..quiet }, pressed, quiet, quiet]);
+        r.take();
+        for (seq, input) in [(2, pressed), (3, quiet), (4, quiet)] {
+            r.receive(seq, input, 0);
+        }
+        let (got, _) = r.take();
+        assert_eq!((got.select, got.reload), (pressed.select, true));
+    }
+
+    /// A server made ready has the terrorists' grid before its first update
+    #[test]
+    fn a_server_made_ready_makes_no_walk_grid_in_its_first_tick() {
+        let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        let mut server = Server::new(sim, crate::net::lab::demo_setup(), "test", vec![[0.0; 3]]);
+        let mind = crate::sim::terrorist::Mind::new(crate::mission::Alertness::Alert, 0.4, 0.3, 5000.0, crate::sim::aim::MP5K, 30, 3);
+        server.sim.npcs.push(crate::sim::characters::Npc { pos: [200.0, 90.0, -100.0], floor: 0.0, stance: Some(crate::mission::Stance::Stand), mind: Some(mind), ..Default::default() });
+        server.sim.seats = vec![std::rc::Rc::new(crate::sim::dealt::Seated { at: [0.0; 3], yaw: 0.0, team: 1, load: Default::default(), actor: None })];
+        let made = || crate::sim::nav::GRIDS_MADE.with(|n| n.get());
+        let before = made();
+        server.make_ready();
+        assert_eq!(made() - before, 1);
+        assert!(server.sim.seat_player(0));
+        // (a man's first step moves where the first tick would grow it from)
+        server.sim.npcs[0].pos[0] += 300.0;
+        server.play(&vec![Input::default(); server.sim.players.len()]);
+        assert_eq!(made() - before, 1);
+    }
+
+    /// A recorded match is played back by the grid its first tick makes, so the server leaves it to the first tick
+    #[test]
+    fn a_recorded_match_makes_its_walk_grid_in_its_first_tick() {
+        let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        let mut server = Server::new(sim, crate::net::lab::demo_setup(), "test", vec![[0.0; 3]]);
+        server.sim.seats = vec![std::rc::Rc::new(crate::sim::dealt::Seated { at: [0.0; 3], yaw: 0.0, team: 1, load: Default::default(), actor: None })];
+        let mind = crate::sim::terrorist::Mind::new(crate::mission::Alertness::Alert, 0.4, 0.3, 5000.0, crate::sim::aim::MP5K, 30, 3);
+        server.sim.npcs.push(crate::sim::characters::Npc { pos: [200.0, 90.0, -100.0], floor: 0.0, stance: Some(crate::mission::Stance::Stand), mind: Some(mind), ..Default::default() });
+        server.record();
+        let made = || crate::sim::nav::GRIDS_MADE.with(|n| n.get());
+        let before = made();
+        server.make_ready();
+        assert_eq!(made() - before, 0);
+    }
+
+    #[test]
+    fn a_new_round_holds_the_teams_fire_again() {
+        let sim = crate::net::setup::build_sim(&crate::net::lab::demo_setup()).unwrap();
+        let mut server = Server::new(sim, crate::net::lab::demo_setup(), "test", vec![[0.0; 3]]);
+        server.set_squad(Squad::for_players(None), 0);
+        server.begin_round();
+        assert!(server.squad().unwrap().waits_for_players());
     }
 
     #[test]

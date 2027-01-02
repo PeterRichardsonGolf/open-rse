@@ -6,7 +6,7 @@ use super::content::{mission_types, DIFFICULTIES};
 use super::{Cvar, Effect, Shell, TERRORISTS};
 
 /// The voice that names each mission type, by the type's file extension
-const TYPE_VOICES: [(&str, &str); 6] = [("asl", "na_aslt"), ("lwf", "na_lnwlf"), ("tht", "na_thunt"), ("hrc", "na_hstrc"), ("def", "na_dfnd"), ("rcn", "na_recon")];
+pub(super) const TYPE_VOICES: [(&str, &str); 6] = [("asl", "na_aslt"), ("lwf", "na_lnwlf"), ("tht", "na_thunt"), ("hrc", "na_hstrc"), ("def", "na_dfnd"), ("rcn", "na_recon")];
 
 const SCREEN: &str = "custom_mission";
 

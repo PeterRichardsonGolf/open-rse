@@ -82,7 +82,7 @@ pub fn live_fear_reactions(rules_off: &[String]) -> bool {
 }
 
 /// The version this build writes: the last byte of the magic
-pub const VERSION: u8 = 189;
+pub const VERSION: u8 = 215;
 /// The first version that can name a later game's level
 const LATER_LEVEL_FROM: u8 = 121;
 /// In the map's place: a later game's level follows, in a file of a version before `LATER_LEVEL_FROM`
@@ -157,9 +157,27 @@ const MAGIC_V5: &[u8; 8] = b"RRDEMO\0\x05";
 /// 183 (before the modern spread went by a man's speed, 184, and a mission's time limits were kept, 186). No file has 184 or 185,
 /// 186 (before a mission was won and lost by its conditions' results, 187),
 /// 187 (before the small sounds: a bounce by its face, a step onto water, a landing from high, 188),
-/// 188 (before only a sprint bloomed under the spread by speed, 189).
+/// 188 (before only a sprint bloomed under the spread by speed, 189),
+/// 189 (before a terrorist's legs went by his wounds and panic, 190),
+/// 190 (before a hostage went and climbed by the ledge strips, 191),
+/// 191 (before a blast stunned and blinded by the original's times, 192),
+/// 192 (before a lost enemy no longer drew a terrorist to where the fight began, and zone triggers went by the team, 193), 193 (before terrorists' ways went over ladders and up ledges, 194),
+/// 194 (before a follower of a running man ran too, 195), 195 (before a hostage followed as a teammate does, 196),
+/// 196 (before a door waited for the man's hand, 197),
+/// 197 (before a man went by his own actor file's Stamina, Assault and Sniper, 198),
+/// 198 (the original's trigger, 199), 199 (reloads and changes by their motions, 200).
+/// 200 (a throw by its motion, 201).
+/// 201 (a scope, water and a climb take the run or the speed away, 202),
+/// 202 (a round goes on through people, 203),
+/// 203 (a busy man takes no ladder, climb or door, and on them, in the air or at work begins no reload or change, 204),
+/// 204 (a man stepping aside backs on his backward legs, walkers who fire have their gait's own arms and a hostage his
+/// Bored, panic and backward walks, 206).
+/// 209 (before a mission object did the same whoever worked it, 211),
+/// 211 (before a man peeked by the original's keys, rate and way back, 213).
+/// 213 (before rounds and eyes went through the gaps of the railings and barbed wire the game's list forgets, 214).
+/// 214 (before a man who aims kept his gun up through a gesture, 215).
 /// No build wrote 9.
-const OLDER: [u8; 168] = [5, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, ADOORS_OPEN_FROM, GLASS_BOUNCE_FROM, THROWN_ONE_ROOM_FROM, PANE_BULLETS_FROM, PANE_BLASTS_FROM, DOOR_GLASS_FROM, EYE_ROOMS_FROM, LOCKED_DOORS_FROM, SHOT_ONE_ROOM_RESERVED, MISSION_OBJECTS_FROM, WEAPON_ZOOMS_FROM, SHOT_ONE_ROOM_FROM, ZOOM_STEPS_FROM, AUTO_DOORS_FROM, FLOOR_BOUND_FROM, HOSTAGE_LEAF_WAIT_FROM, 79, 80, 81, 82, 83, FLOOR_STAND_SAFE_FROM, HOSTAGE_FOLLOW_FROM, 86, 87, 88, 89, 91, TEAM_ZONES_FROM, NO_SURRENDER_FROM, BODY_ROOMS_FROM, CLOSED_HEAD_AIM_FROM, HUNT_ROE_FROM, HOSTAGE_ENEMY_FROM, HUNT_HOLDS_FROM, ADVANCE_RETARGET_FROM, RADIO_LINES_FROM, GRENADE_LOCATION_FROM, WALK_SWEEP_FROM, AREA_FLOORS_FROM, 104, BULLET_SIGHT_FROM, OPEN_LEAVES_FROM, DOOR_DESTROYED_FROM, BLAST_RULES_FROM, RAINBOW_DEATHS_FROM, LINK_FLOOR_FROM, HOSTAGE_LADDERS_FROM, VEHICLES_FROM, PLAY_ON_FROM, VEHICLE_DAMAGE_FROM, CLIMB_FIRST_FROM, 117, FOLLOW_FLOOR_FROM, LOAD_PACE_FROM, WIDE_FLAGS_FROM, CHOSEN_AMMO_FROM, FILE_STARTS_FROM, OBJECTS_FALL_FROM, HUNT_TEAMS_FROM, FOOTSTEPS_UNHEARD_FROM, 129, 130, 131, HOSTAGE_BACKS_OUT_FROM, CLIMB_FRONT_FROM, 137, 138, HOSTAGE_SURRENDER_FROM, 140, 141, SHARED_TARGETS_FROM, 143, 144, ELITE_BALANCE_FROM, HELD_AUTO_FROM, SPREAD_BY_GAIT_FROM, 148, 149, 150, 151, 152, 153, 154, 155, QUIET_RIFLES_FROM, 157, 158, TERRORIST_POSTS_FROM, HOSTAGE_RETURNS_FROM, TEAM_PACE_FROM, REAL_FRAGS_FROM, SQUEEZE_OUT_FROM, VIEWER_RAY_FROM, FALLS_KEEP_STOREY_FROM, BODY_CLEARANCE_FROM, 167, 168, 169, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 186, 187, 188];
+const OLDER: [u8; 190] = [5, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, ADOORS_OPEN_FROM, GLASS_BOUNCE_FROM, THROWN_ONE_ROOM_FROM, PANE_BULLETS_FROM, PANE_BLASTS_FROM, DOOR_GLASS_FROM, EYE_ROOMS_FROM, LOCKED_DOORS_FROM, SHOT_ONE_ROOM_RESERVED, MISSION_OBJECTS_FROM, WEAPON_ZOOMS_FROM, SHOT_ONE_ROOM_FROM, ZOOM_STEPS_FROM, AUTO_DOORS_FROM, FLOOR_BOUND_FROM, HOSTAGE_LEAF_WAIT_FROM, 79, 80, 81, 82, 83, FLOOR_STAND_SAFE_FROM, HOSTAGE_FOLLOW_FROM, 86, 87, 88, 89, 91, TEAM_ZONES_FROM, NO_SURRENDER_FROM, BODY_ROOMS_FROM, CLOSED_HEAD_AIM_FROM, HUNT_ROE_FROM, HOSTAGE_ENEMY_FROM, HUNT_HOLDS_FROM, ADVANCE_RETARGET_FROM, RADIO_LINES_FROM, GRENADE_LOCATION_FROM, WALK_SWEEP_FROM, AREA_FLOORS_FROM, 104, BULLET_SIGHT_FROM, OPEN_LEAVES_FROM, DOOR_DESTROYED_FROM, BLAST_RULES_FROM, RAINBOW_DEATHS_FROM, LINK_FLOOR_FROM, HOSTAGE_LADDERS_FROM, VEHICLES_FROM, PLAY_ON_FROM, VEHICLE_DAMAGE_FROM, CLIMB_FIRST_FROM, 117, FOLLOW_FLOOR_FROM, LOAD_PACE_FROM, WIDE_FLAGS_FROM, CHOSEN_AMMO_FROM, FILE_STARTS_FROM, OBJECTS_FALL_FROM, HUNT_TEAMS_FROM, FOOTSTEPS_UNHEARD_FROM, 129, 130, 131, HOSTAGE_BACKS_OUT_FROM, CLIMB_FRONT_FROM, 137, 138, HOSTAGE_SURRENDER_FROM, 140, 141, SHARED_TARGETS_FROM, 143, 144, ELITE_BALANCE_FROM, HELD_AUTO_FROM, SPREAD_BY_GAIT_FROM, 148, 149, 150, 151, 152, 153, 154, 155, QUIET_RIFLES_FROM, 157, 158, TERRORIST_POSTS_FROM, HOSTAGE_RETURNS_FROM, TEAM_PACE_FROM, REAL_FRAGS_FROM, SQUEEZE_OUT_FROM, VIEWER_RAY_FROM, FALLS_KEEP_STOREY_FROM, BODY_CLEARANCE_FROM, 167, 168, 169, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, YIELD_LEGS_FROM, OBJECTIVE_OBJECTS_FROM, OBJECT_LINKS_FROM, PEEK_RULES_FROM, RAIL_GAPS_FROM];
 
 /// The header's last byte, from version 27, holds the rules added after the byte before it was
 /// full, the first of them how the plan's teams run. Bit 0 is `Rules::plan_execution` (from version
@@ -982,6 +1000,50 @@ pub const MISSION_VERDICTS_FROM: u8 = 187;
 
 /// The first version whose files may hold the bit of the bloom of a sprint alone (`RuleFlags::BLOOM_ON_SPRINT`)
 pub const BLOOM_ON_SPRINT_FROM: u8 = 189;
+/// The first version whose files may hold the bit of a terrorist's legs' table (`RuleFlags::TERRORIST_LEGS`)
+pub const TERRORIST_LEGS_FROM: u8 = 190;
+/// The first version whose files may hold the bit of a hostage going by the ledge strips (`RuleFlags::HOSTAGE_STRIP_WAYS`)
+pub const HOSTAGE_STRIP_WAYS_FROM: u8 = 191;
+/// The first version whose files may hold the bit of what a blast does to a man's senses (`RuleFlags::BLAST_SENSES`)
+pub const BLAST_SENSES_FROM: u8 = 192;
+/// The first version whose files may hold the bit of a door waiting for the man's hand (`RuleFlags::OPERATING_DOOR`)
+pub const OPERATING_DOOR_FROM: u8 = 197;
+/// The first version whose files may hold the bit of the lost enemy and the zones (`RuleFlags::LOST_ENEMY_ZONES`)
+pub const LOST_ENEMY_ZONES_FROM: u8 = 193;
+/// The first version whose files may hold the bit of the terrorists' climbs (`RuleFlags::TERRORIST_CLIMB`)
+pub const TERRORIST_CLIMB_FROM: u8 = 194;
+/// The first version whose files may hold the bit of `RuleFlags::FOLLOWERS_RUN`
+pub const FOLLOWERS_RUN_FROM: u8 = 195;
+/// The first version whose files may hold the bit of `RuleFlags::OWN_STATS`
+pub const OWN_STATS_FROM: u8 = 198;
+/// The first version whose files may hold the bit of `RuleFlags::TRIGGER_RULES`
+pub const TRIGGER_RULES_FROM: u8 = 199;
+/// The first version whose files may hold the bit of `RuleFlags::THROW_MOTION`
+pub const THROW_MOTION_FROM: u8 = 201;
+/// The first version whose files may hold the bit of `RuleFlags::PACE_RULES`
+pub const PACE_RULES_FROM: u8 = 202;
+/// The first version whose files may hold the bit of `RuleFlags::THROUGH_PEOPLE`
+pub const THROUGH_PEOPLE_FROM: u8 = 203;
+/// The first version whose files may hold the bit of `RuleFlags::HANDS_BUSY`
+pub const HANDS_BUSY_FROM: u8 = 204;
+/// The first version whose files may hold the bit of `RuleFlags::YIELD_LEGS`
+pub const YIELD_LEGS_FROM: u8 = 206;
+/// The first version whose files may hold the bit of `RuleFlags::OBJECTIVE_OBJECTS`
+pub const OBJECTIVE_OBJECTS_FROM: u8 = 209;
+/// The first version whose files may hold the bit of `RuleFlags::OBJECT_LINKS`
+pub const OBJECT_LINKS_FROM: u8 = 211;
+/// The first version whose files may hold the bit of `RuleFlags::PEEK_RULES`
+pub const PEEK_RULES_FROM: u8 = 213;
+/// The first version whose files may hold the bit of `RuleFlags::RAIL_GAPS`
+pub const RAIL_GAPS_FROM: u8 = 214;
+/// The first version whose files may hold the bit of `RuleFlags::GESTURE_ARMS`
+pub const GESTURE_ARMS_FROM: u8 = 215;
+/// The first version whose files may hold the bit of `RuleFlags::RELOAD_RULES`
+pub const RELOAD_RULES_FROM: u8 = 200;
+/// The first version whose files may hold the bit of `RuleFlags::ESCORT_FOLLOW`
+pub const ESCORT_FOLLOW_FROM: u8 = 196;
+/// The first version whose files may hold the bit of `RuleFlags::HOSTAGES_HOLD_BACK`
+pub const HOSTAGES_HOLD_BACK_FROM: u8 = 196;
 /// The first version whose files may hold the bit of the small sounds (`RuleFlags::SMALL_SOUNDS`)
 pub const SMALL_SOUNDS_FROM: u8 = 188;
 
@@ -1162,6 +1224,53 @@ impl RuleFlags {
     pub const MISSION_VERDICTS: u128 = 1 << 74;
     /// Bit 76: under the spread by speed only a sprint blooms (`Rules::bloom_on_sprint`)
     pub const BLOOM_ON_SPRINT: u128 = 1 << 76;
+    /// Bit 77: a terrorist's legs and pace go by his gait, leg wounds and panic (`Rules::terrorist_legs`)
+    pub const TERRORIST_LEGS: u128 = 1 << 77;
+    /// Bit 78: a hostage goes and climbs by the level's ledge strips (`Rules::hostage_strip_ways`)
+    pub const HOSTAGE_STRIP_WAYS: u128 = 1 << 78;
+    /// Bit 79: what a blast does to a man's senses (`Rules::blast_senses`)
+    pub const BLAST_SENSES: u128 = 1 << 79;
+    /// Bit 80: what a terrorist does when his enemy is gone, his team's zone triggers and an area patrol's stops
+    /// (`Rules::lost_enemy_zones`). Bits 78 and 79 are not in this build.
+    pub const LOST_ENEMY_ZONES: u128 = 1 << 80;
+    /// (`Rules::terrorist_climb`)
+    pub const TERRORIST_CLIMB: u128 = 1 << 81;
+    /// Bit 82: a man behind a man who runs runs too (`Rules::followers_run`)
+    pub const FOLLOWERS_RUN: u128 = 1 << 82;
+    /// Bit 86: a man goes by his own actor file's numbers (`Rules::own_stats`)
+    pub const OWN_STATS: u128 = 1 << 86;
+    /// Bit 87: the trigger's pulls, bursts and single shots as the gun files are played (`Rules::trigger_rules`)
+    pub const TRIGGER_RULES: u128 = 1 << 87;
+    /// Bit 88: reloads and changes of what is held by their motions, single shells and magazines (`Rules::reload_rules`)
+    pub const RELOAD_RULES: u128 = 1 << 88;
+    /// Bit 92: a busy man takes no ladder, climb or door, and on them, in the air or at work begins no reload or change (`Rules::hands_busy`)
+    pub const HANDS_BUSY: u128 = 1 << 92;
+    /// Bit 94: the legs and the arms of a man stepping aside, of a walker who fires and of a walking hostage
+    /// (`Rules::yield_legs`)
+    pub const YIELD_LEGS: u128 = 1 << 94;
+    /// Bit 93: a mission object does the same whoever works it, and rings its linked sounds (`Rules::object_links`)
+    pub const OBJECT_LINKS: u128 = 1 << 93;
+    /// Bit 96: the objectives' objects are destroyed, and the fuel's explosion goes by the model
+    /// (`Rules::objective_objects`)
+    pub const OBJECTIVE_OBJECTS: u128 = 1 << 96;
+    /// Bit 97: a man peeks by the original's keys, rate and way back (`Rules::peek_rules`)
+    pub const PEEK_RULES: u128 = 1 << 97;
+    /// Bit 98: rounds and eyes go through the gaps of every railing and barbed wire (`Rules::rail_gaps`)
+    pub const RAIL_GAPS: u128 = 1 << 98;
+    /// Bit 99: a man who aims keeps his gun up through a gesture (`Rules::gesture_arms`)
+    pub const GESTURE_ARMS: u128 = 1 << 99;
+    /// Bit 90: a scope, water and a climb take the run or the speed away (`Rules::pace_rules`)
+    pub const PACE_RULES: u128 = 1 << 90;
+    /// Bit 91: a round goes on through a man, turns after what it goes through, and a man falling still stops it (`Rules::through_people`)
+    pub const THROUGH_PEOPLE: u128 = 1 << 91;
+    /// Bit 89: a throw lasts by its motion, and the grenade leaves at that motion's release frame (`Rules::throw_motion`)
+    pub const THROW_MOTION: u128 = 1 << 89;
+    /// Bit 83: a hostage follows the man in front by the follow step's own rules (`Rules::escort_follow`)
+    pub const ESCORT_FOLLOW: u128 = 1 << 83;
+    /// Bit 85: a hostage who has closed up stays until the man is 225 off, moving or not (`Rules::hostages_hold_back`)
+    pub const HOSTAGES_HOLD_BACK: u128 = 1 << 85;
+    /// Bit 84: a use of a door waits for the motion of the man's arm (`Rules::operating_door`).
+    pub const OPERATING_DOOR: u128 = 1 << 84;
     /// Bit 75: the small sounds (`Rules::small_sounds`)
     pub const SMALL_SOUNDS: u128 = 1 << 75;
     /// Bit 70: a round is stopped by the faces of the rooms it flies through alone (`Rules::round_rooms`)
@@ -1174,7 +1283,7 @@ impl RuleFlags {
     pub const TEAM_FOLLOW: u128 = 1 << 55;
     /// Bit 56: a terrorist's post (`Rules::terrorist_posts`)
     pub const TERRORIST_POSTS: u128 = 1 << 56;
-    const KNOWN: u128 = Self::BLOOM_ON_SPRINT | Self::MISSION_VERDICTS | Self::SMALL_SOUNDS | Self::TIMED_GOALS | Self::FRAG_FRAGMENTS | Self::FRAG_DOORS | Self::FALLS_HURT | Self::STOCK_AI_REST | Self::HUNT_HIDDEN | Self::ROUND_ROOMS | Self::BLOOM_BY_SPEED | Self::MOTION_CLOCK | Self::BODY_CLEARANCE | Self::LADDER_MOTIONS | Self::VIEWER_RAY | Self::SQUEEZE_OUT | Self::REAL_FRAGS | Self::TERRORIST_POSTS | Self::TEAM_FOLLOW | Self::TEAM_PACE | Self::HOSTAGE_RETURNS | Self::LEAF_CONCEALMENT | Self::IDLE_LIFE | Self::FIGHT_ON_THE_MOVE | Self::TERRORIST_CROSSFIRE | Self::QUIET_RIFLES | Self::SPREAD_BY_GAIT | Self::HELD_AUTO | Self::ELITE_BALANCE | Self::DOUBLE_DOORS | Self::SHARED_TARGETS | Self::HOSTAGE_SURRENDER | Self::SHOWN_PARTS | Self::CLIMB_FRONT | Self::HOSTAGE_BACKS_OUT | Self::BULLET_STUN | Self::HOSTAGE_FRIGHT | Self::TIRED | Self::STOCK_AI_LEFTOVERS | Self::FOOTSTEPS_UNHEARD | Self::HUNT_TEAMS | Self::OBJECTS_FALL | Self::FILE_STARTS | Self::CHOSEN_AMMO | Self::LOAD_PACE | Self::MAP_OBJECTS | Self::OBJECTS_BREAK | Self::FOLLOW_FLOOR | Self::CHARGE_RULES | Self::CLIMB_FIRST | Self::VEHICLE_DAMAGE | Self::PLAY_ON | Self::VEHICLES | Self::HOSTAGE_LADDERS | Self::LINK_FLOOR | Self::OBJECT_SHAPES | Self::HUMAN_COLLISION | Self::FIRE_SELECTION | Self::TERRORIST_PACE | Self::GUN_HANDLING | Self::TAP_GROWTH | Self::BULLET_SIGHT | Self::OPEN_LEAVES | Self::SWING_AXIS | Self::WALL_STRIPS | Self::EYE_HEIGHTS | Self::SOUND_LAYERS | Self::AIM_REOPENS | Self::SHOT_THROUGH_GLASS | Self::DOOR_DESTROYED | Self::DEBRIS_LOW | Self::DEBRIS_HIGH | Self::BLAST_RULES | Self::LAUNCHED_ROUNDS | Self::DOORS_STOP_BLASTS | Self::RAINBOW_DEATHS;
+    const KNOWN: u128 = Self::GESTURE_ARMS | Self::RAIL_GAPS | Self::PEEK_RULES | Self::OBJECT_LINKS | Self::OBJECTIVE_OBJECTS | Self::YIELD_LEGS | Self::HANDS_BUSY | Self::THROUGH_PEOPLE | Self::PACE_RULES | Self::THROW_MOTION | Self::RELOAD_RULES | Self::TRIGGER_RULES | Self::OWN_STATS | Self::HOSTAGES_HOLD_BACK | Self::ESCORT_FOLLOW | Self::FOLLOWERS_RUN | Self::TERRORIST_CLIMB | Self::OPERATING_DOOR | Self::LOST_ENEMY_ZONES | Self::TERRORIST_LEGS | Self::HOSTAGE_STRIP_WAYS | Self::BLAST_SENSES | Self::BLOOM_ON_SPRINT | Self::MISSION_VERDICTS | Self::SMALL_SOUNDS | Self::TIMED_GOALS | Self::FRAG_FRAGMENTS | Self::FRAG_DOORS | Self::FALLS_HURT | Self::STOCK_AI_REST | Self::HUNT_HIDDEN | Self::ROUND_ROOMS | Self::BLOOM_BY_SPEED | Self::MOTION_CLOCK | Self::BODY_CLEARANCE | Self::LADDER_MOTIONS | Self::VIEWER_RAY | Self::SQUEEZE_OUT | Self::REAL_FRAGS | Self::TERRORIST_POSTS | Self::TEAM_FOLLOW | Self::TEAM_PACE | Self::HOSTAGE_RETURNS | Self::LEAF_CONCEALMENT | Self::IDLE_LIFE | Self::FIGHT_ON_THE_MOVE | Self::TERRORIST_CROSSFIRE | Self::QUIET_RIFLES | Self::SPREAD_BY_GAIT | Self::HELD_AUTO | Self::ELITE_BALANCE | Self::DOUBLE_DOORS | Self::SHARED_TARGETS | Self::HOSTAGE_SURRENDER | Self::SHOWN_PARTS | Self::CLIMB_FRONT | Self::HOSTAGE_BACKS_OUT | Self::BULLET_STUN | Self::HOSTAGE_FRIGHT | Self::TIRED | Self::STOCK_AI_LEFTOVERS | Self::FOOTSTEPS_UNHEARD | Self::HUNT_TEAMS | Self::OBJECTS_FALL | Self::FILE_STARTS | Self::CHOSEN_AMMO | Self::LOAD_PACE | Self::MAP_OBJECTS | Self::OBJECTS_BREAK | Self::FOLLOW_FLOOR | Self::CHARGE_RULES | Self::CLIMB_FIRST | Self::VEHICLE_DAMAGE | Self::PLAY_ON | Self::VEHICLES | Self::HOSTAGE_LADDERS | Self::LINK_FLOOR | Self::OBJECT_SHAPES | Self::HUMAN_COLLISION | Self::FIRE_SELECTION | Self::TERRORIST_PACE | Self::GUN_HANDLING | Self::TAP_GROWTH | Self::BULLET_SIGHT | Self::OPEN_LEAVES | Self::SWING_AXIS | Self::WALL_STRIPS | Self::EYE_HEIGHTS | Self::SOUND_LAYERS | Self::AIM_REOPENS | Self::SHOT_THROUGH_GLASS | Self::DOOR_DESTROYED | Self::DEBRIS_LOW | Self::DEBRIS_HIGH | Self::BLAST_RULES | Self::LAUNCHED_ROUNDS | Self::DOORS_STOP_BLASTS | Self::RAINBOW_DEATHS;
 
     /// Writes the flags to a file in the `bytes` its format has for them: sixteen (two words of eight), eight, or the
     /// four of the oldest, which has no room for a bit above 31
@@ -1229,17 +1338,17 @@ impl RuleFlags {
 
     /// The flags of the rules a game is played by
     pub fn of(rules: &Rules) -> RuleFlags {
-        RuleFlags(if rules.bloom_on_sprint { Self::BLOOM_ON_SPRINT } else { 0 } | if rules.mission_verdicts { Self::MISSION_VERDICTS } else { 0 } | if rules.small_sounds { Self::SMALL_SOUNDS } else { 0 } | if rules.timed_goals { Self::TIMED_GOALS } else { 0 } | if rules.frag_fragments { Self::FRAG_FRAGMENTS } else { 0 } | if rules.frag_doors { Self::FRAG_DOORS } else { 0 } | if rules.falls_hurt { Self::FALLS_HURT } else { 0 } | if rules.stock_ai_rest { Self::STOCK_AI_REST } else { 0 } | if rules.round_rooms { Self::ROUND_ROOMS } else { 0 } | if rules.bloom_by_speed { Self::BLOOM_BY_SPEED } else { 0 } | if rules.motion_clock { Self::MOTION_CLOCK } else { 0 } | if rules.body_clearance { Self::BODY_CLEARANCE } else { 0 } | if rules.ladder_motions { Self::LADDER_MOTIONS } else { 0 } | if rules.viewer_ray { Self::VIEWER_RAY } else { 0 } | if rules.human_collision { Self::HUMAN_COLLISION } else { 0 } | if rules.fire_select { Self::FIRE_SELECTION } else { 0 } | if rules.gun_handling { Self::GUN_HANDLING } else { 0 } | if rules.terrorist_pace { Self::TERRORIST_PACE } else { 0 } | if rules.tap_growth { Self::TAP_GROWTH } else { 0 } | if rules.bullet_sight { Self::BULLET_SIGHT } else { 0 } | if rules.open_leaves { Self::OPEN_LEAVES } else { 0 } | if rules.swing_axis { Self::SWING_AXIS } else { 0 } | if rules.wall_strips { Self::WALL_STRIPS } else { 0 } | if rules.eye_heights { Self::EYE_HEIGHTS } else { 0 } | if rules.sound_layers { Self::SOUND_LAYERS } else { 0 } | if rules.aim_reopens { Self::AIM_REOPENS } else { 0 } | if rules.shot_through_glass { Self::SHOT_THROUGH_GLASS } else { 0 } | Self::doors(rules.door_destroyed, rules.debris_detail) | if rules.blast_rules { Self::BLAST_RULES } else { 0 } | if rules.launched_rounds { Self::LAUNCHED_ROUNDS } else { 0 } | if rules.doors_stop_blasts { Self::DOORS_STOP_BLASTS } else { 0 } | if rules.rainbow_deaths { Self::RAINBOW_DEATHS } else { 0 } | if rules.object_shapes { Self::OBJECT_SHAPES } else { 0 } | if rules.link_floor { Self::LINK_FLOOR } else { 0 } | if rules.hostage_ladders { Self::HOSTAGE_LADDERS } else { 0 } | if rules.play_on { Self::PLAY_ON } else { 0 } | if rules.vehicles { Self::VEHICLES } else { 0 } | if rules.vehicle_damage { Self::VEHICLE_DAMAGE } else { 0 } | if rules.climb_first { Self::CLIMB_FIRST } else { 0 } | if rules.charge_rules { Self::CHARGE_RULES } else { 0 } | if rules.follow_floor { Self::FOLLOW_FLOOR } else { 0 } | if rules.objects_break { Self::OBJECTS_BREAK } else { 0 } | if rules.map_objects { Self::MAP_OBJECTS } else { 0 } | if rules.load_pace { Self::LOAD_PACE } else { 0 } | if rules.chosen_ammo { Self::CHOSEN_AMMO } else { 0 } | if rules.file_starts { Self::FILE_STARTS } else { 0 } | if rules.objects_fall { Self::OBJECTS_FALL } else { 0 } | if rules.hunt_teams { Self::HUNT_TEAMS } else { 0 } | if rules.hunt_hidden { Self::HUNT_HIDDEN } else { 0 } | if rules.footsteps_heard { 0 } else { Self::FOOTSTEPS_UNHEARD } | if rules.stock_ai_leftovers { Self::STOCK_AI_LEFTOVERS } else { 0 } | if rules.tired { Self::TIRED } else { 0 } | if rules.hostage_fright { Self::HOSTAGE_FRIGHT } else { 0 } | if rules.bullet_stun { Self::BULLET_STUN } else { 0 } | if rules.hostage_backs_out { Self::HOSTAGE_BACKS_OUT } else { 0 } | if rules.climb_front { Self::CLIMB_FRONT } else { 0 } | if rules.shown_parts { Self::SHOWN_PARTS } else { 0 } | if rules.idle_life { Self::IDLE_LIFE } else { 0 } | if rules.hostage_surrender { Self::HOSTAGE_SURRENDER } else { 0 } | if rules.shared_targets { Self::SHARED_TARGETS } else { 0 } | if rules.double_doors { Self::DOUBLE_DOORS } else { 0 } | if rules.elite_balance.is_some() { Self::ELITE_BALANCE } else { 0 } | if rules.held_auto { Self::HELD_AUTO } else { 0 } | if rules.fight_on_the_move { Self::FIGHT_ON_THE_MOVE } else { 0 } | if rules.spread_by_gait { Self::SPREAD_BY_GAIT } else { 0 } | if rules.terrorist_crossfire { Self::TERRORIST_CROSSFIRE } else { 0 } | if rules.squeeze_out { Self::SQUEEZE_OUT } else { 0 } | if rules.real_frags { Self::REAL_FRAGS } else { 0 } | if rules.quiet_rifles { Self::QUIET_RIFLES } else { 0 } | if rules.terrorist_posts { Self::TERRORIST_POSTS } else { 0 } | if rules.team_follow { Self::TEAM_FOLLOW } else { 0 } | if rules.leaf_concealment { Self::LEAF_CONCEALMENT } else { 0 } | if rules.team_pace { Self::TEAM_PACE } else { 0 } | if rules.hostage_returns { Self::HOSTAGE_RETURNS } else { 0 })
+        RuleFlags(if rules.gesture_arms { Self::GESTURE_ARMS } else { 0 } | if rules.rail_gaps { Self::RAIL_GAPS } else { 0 } | if rules.peek_rules { Self::PEEK_RULES } else { 0 } | if rules.object_links { Self::OBJECT_LINKS } else { 0 } | if rules.objective_objects { Self::OBJECTIVE_OBJECTS } else { 0 } | if rules.yield_legs { Self::YIELD_LEGS } else { 0 } | if rules.throw_motion { Self::THROW_MOTION } else { 0 } | if rules.pace_rules { Self::PACE_RULES } else { 0 } | if rules.through_people { Self::THROUGH_PEOPLE } else { 0 } | if rules.hands_busy { Self::HANDS_BUSY } else { 0 } | if rules.reload_rules { Self::RELOAD_RULES } else { 0 } | if rules.trigger_rules { Self::TRIGGER_RULES } else { 0 } | if rules.own_stats { Self::OWN_STATS } else { 0 } | if rules.hostages_hold_back { Self::HOSTAGES_HOLD_BACK } else { 0 } | if rules.escort_follow { Self::ESCORT_FOLLOW } else { 0 } | if rules.followers_run { Self::FOLLOWERS_RUN } else { 0 } | if rules.terrorist_climb { Self::TERRORIST_CLIMB } else { 0 } | if rules.operating_door { Self::OPERATING_DOOR } else { 0 } | if rules.lost_enemy_zones { Self::LOST_ENEMY_ZONES } else { 0 } | if rules.terrorist_legs { Self::TERRORIST_LEGS } else { 0 } | if rules.hostage_strip_ways { Self::HOSTAGE_STRIP_WAYS } else { 0 } | if rules.blast_senses { Self::BLAST_SENSES } else { 0 } | if rules.bloom_on_sprint { Self::BLOOM_ON_SPRINT } else { 0 } | if rules.mission_verdicts { Self::MISSION_VERDICTS } else { 0 } | if rules.small_sounds { Self::SMALL_SOUNDS } else { 0 } | if rules.timed_goals { Self::TIMED_GOALS } else { 0 } | if rules.frag_fragments { Self::FRAG_FRAGMENTS } else { 0 } | if rules.frag_doors { Self::FRAG_DOORS } else { 0 } | if rules.falls_hurt { Self::FALLS_HURT } else { 0 } | if rules.stock_ai_rest { Self::STOCK_AI_REST } else { 0 } | if rules.round_rooms { Self::ROUND_ROOMS } else { 0 } | if rules.bloom_by_speed { Self::BLOOM_BY_SPEED } else { 0 } | if rules.motion_clock { Self::MOTION_CLOCK } else { 0 } | if rules.body_clearance { Self::BODY_CLEARANCE } else { 0 } | if rules.ladder_motions { Self::LADDER_MOTIONS } else { 0 } | if rules.viewer_ray { Self::VIEWER_RAY } else { 0 } | if rules.human_collision { Self::HUMAN_COLLISION } else { 0 } | if rules.fire_select { Self::FIRE_SELECTION } else { 0 } | if rules.gun_handling { Self::GUN_HANDLING } else { 0 } | if rules.terrorist_pace { Self::TERRORIST_PACE } else { 0 } | if rules.tap_growth { Self::TAP_GROWTH } else { 0 } | if rules.bullet_sight { Self::BULLET_SIGHT } else { 0 } | if rules.open_leaves { Self::OPEN_LEAVES } else { 0 } | if rules.swing_axis { Self::SWING_AXIS } else { 0 } | if rules.wall_strips { Self::WALL_STRIPS } else { 0 } | if rules.eye_heights { Self::EYE_HEIGHTS } else { 0 } | if rules.sound_layers { Self::SOUND_LAYERS } else { 0 } | if rules.aim_reopens { Self::AIM_REOPENS } else { 0 } | if rules.shot_through_glass { Self::SHOT_THROUGH_GLASS } else { 0 } | Self::doors(rules.door_destroyed, rules.debris_detail) | if rules.blast_rules { Self::BLAST_RULES } else { 0 } | if rules.launched_rounds { Self::LAUNCHED_ROUNDS } else { 0 } | if rules.doors_stop_blasts { Self::DOORS_STOP_BLASTS } else { 0 } | if rules.rainbow_deaths { Self::RAINBOW_DEATHS } else { 0 } | if rules.object_shapes { Self::OBJECT_SHAPES } else { 0 } | if rules.link_floor { Self::LINK_FLOOR } else { 0 } | if rules.hostage_ladders { Self::HOSTAGE_LADDERS } else { 0 } | if rules.play_on { Self::PLAY_ON } else { 0 } | if rules.vehicles { Self::VEHICLES } else { 0 } | if rules.vehicle_damage { Self::VEHICLE_DAMAGE } else { 0 } | if rules.climb_first { Self::CLIMB_FIRST } else { 0 } | if rules.charge_rules { Self::CHARGE_RULES } else { 0 } | if rules.follow_floor { Self::FOLLOW_FLOOR } else { 0 } | if rules.objects_break { Self::OBJECTS_BREAK } else { 0 } | if rules.map_objects { Self::MAP_OBJECTS } else { 0 } | if rules.load_pace { Self::LOAD_PACE } else { 0 } | if rules.chosen_ammo { Self::CHOSEN_AMMO } else { 0 } | if rules.file_starts { Self::FILE_STARTS } else { 0 } | if rules.objects_fall { Self::OBJECTS_FALL } else { 0 } | if rules.hunt_teams { Self::HUNT_TEAMS } else { 0 } | if rules.hunt_hidden { Self::HUNT_HIDDEN } else { 0 } | if rules.footsteps_heard { 0 } else { Self::FOOTSTEPS_UNHEARD } | if rules.stock_ai_leftovers { Self::STOCK_AI_LEFTOVERS } else { 0 } | if rules.tired { Self::TIRED } else { 0 } | if rules.hostage_fright { Self::HOSTAGE_FRIGHT } else { 0 } | if rules.bullet_stun { Self::BULLET_STUN } else { 0 } | if rules.hostage_backs_out { Self::HOSTAGE_BACKS_OUT } else { 0 } | if rules.climb_front { Self::CLIMB_FRONT } else { 0 } | if rules.shown_parts { Self::SHOWN_PARTS } else { 0 } | if rules.idle_life { Self::IDLE_LIFE } else { 0 } | if rules.hostage_surrender { Self::HOSTAGE_SURRENDER } else { 0 } | if rules.shared_targets { Self::SHARED_TARGETS } else { 0 } | if rules.double_doors { Self::DOUBLE_DOORS } else { 0 } | if rules.elite_balance.is_some() { Self::ELITE_BALANCE } else { 0 } | if rules.held_auto { Self::HELD_AUTO } else { 0 } | if rules.fight_on_the_move { Self::FIGHT_ON_THE_MOVE } else { 0 } | if rules.spread_by_gait { Self::SPREAD_BY_GAIT } else { 0 } | if rules.terrorist_crossfire { Self::TERRORIST_CROSSFIRE } else { 0 } | if rules.squeeze_out { Self::SQUEEZE_OUT } else { 0 } | if rules.real_frags { Self::REAL_FRAGS } else { 0 } | if rules.quiet_rifles { Self::QUIET_RIFLES } else { 0 } | if rules.terrorist_posts { Self::TERRORIST_POSTS } else { 0 } | if rules.team_follow { Self::TEAM_FOLLOW } else { 0 } | if rules.leaf_concealment { Self::LEAF_CONCEALMENT } else { 0 } | if rules.team_pace { Self::TEAM_PACE } else { 0 } | if rules.hostage_returns { Self::HOSTAGE_RETURNS } else { 0 })
     }
 
     /// The flags of a game whose sim is `sim`
     pub fn of_sim(sim: &crate::sim::Sim) -> RuleFlags {
-        RuleFlags(if sim.bloom_on_sprint { Self::BLOOM_ON_SPRINT } else { 0 } | if sim.mission_verdicts { Self::MISSION_VERDICTS } else { 0 } | if sim.small_sounds { Self::SMALL_SOUNDS } else { 0 } | if sim.timed_goals { Self::TIMED_GOALS } else { 0 } | if sim.frag_fragments { Self::FRAG_FRAGMENTS } else { 0 } | if sim.frag_doors { Self::FRAG_DOORS } else { 0 } | if sim.falls_hurt { Self::FALLS_HURT } else { 0 } | if sim.stock_ai_rest { Self::STOCK_AI_REST } else { 0 } | if sim.round_rooms { Self::ROUND_ROOMS } else { 0 } | if sim.bloom_by_speed { Self::BLOOM_BY_SPEED } else { 0 } | if sim.motion_clock { Self::MOTION_CLOCK } else { 0 } | if sim.body_clearance { Self::BODY_CLEARANCE } else { 0 } | if sim.ladder_motions { Self::LADDER_MOTIONS } else { 0 } | if sim.viewer_ray { Self::VIEWER_RAY } else { 0 } | if sim.human_collision { Self::HUMAN_COLLISION } else { 0 } | if sim.fire_select { Self::FIRE_SELECTION } else { 0 } | if sim.gun_handling { Self::GUN_HANDLING } else { 0 } | if sim.terrorist_pace { Self::TERRORIST_PACE } else { 0 } | if sim.tap_growth { Self::TAP_GROWTH } else { 0 } | if sim.bullet_sight { Self::BULLET_SIGHT } else { 0 } | if sim.open_leaves { Self::OPEN_LEAVES } else { 0 } | if sim.swing_axis() { Self::SWING_AXIS } else { 0 } | if sim.wall_strips { Self::WALL_STRIPS } else { 0 } | if sim.eye_heights() { Self::EYE_HEIGHTS } else { 0 } | if sim.sound_layers() { Self::SOUND_LAYERS } else { 0 } | if sim.aim_reopens { Self::AIM_REOPENS } else { 0 } | if sim.shot_through_glass { Self::SHOT_THROUGH_GLASS } else { 0 } | Self::doors(sim.door_destroyed, crate::debris::COUNTS.iter().position(|&c| c == sim.debris_count).map_or(1, |k| k as u8)) | if sim.blast_rules { Self::BLAST_RULES } else { 0 } | if sim.launched_rounds && sim.blast_rules { Self::LAUNCHED_ROUNDS } else { 0 } | if sim.doors_stop_blasts { Self::DOORS_STOP_BLASTS } else { 0 } | if sim.rainbow_deaths { Self::RAINBOW_DEATHS } else { 0 } | if sim.object_shapes { Self::OBJECT_SHAPES } else { 0 } | if sim.link_floor { Self::LINK_FLOOR } else { 0 } | if sim.hostage_ladders { Self::HOSTAGE_LADDERS } else { 0 } | if sim.play_on { Self::PLAY_ON } else { 0 } | if sim.vehicle_rule { Self::VEHICLES } else { 0 } | if sim.vehicle_damage_rule { Self::VEHICLE_DAMAGE } else { 0 } | if sim.climb_first { Self::CLIMB_FIRST } else { 0 } | if sim.charge_rules { Self::CHARGE_RULES } else { 0 } | if sim.follow_floor { Self::FOLLOW_FLOOR } else { 0 } | if sim.objects_break { Self::OBJECTS_BREAK } else { 0 } | if sim.map_objects { Self::MAP_OBJECTS } else { 0 } | if sim.load_pace { Self::LOAD_PACE } else { 0 } | if sim.chosen_ammo { Self::CHOSEN_AMMO } else { 0 } | if sim.file_starts { Self::FILE_STARTS } else { 0 } | if sim.objects_fall { Self::OBJECTS_FALL } else { 0 } | if sim.hunt_teams { Self::HUNT_TEAMS } else { 0 } | if sim.hunt_hidden { Self::HUNT_HIDDEN } else { 0 } | if sim.footsteps_heard { 0 } else { Self::FOOTSTEPS_UNHEARD } | if sim.stock_ai_leftovers { Self::STOCK_AI_LEFTOVERS } else { 0 } | if sim.hostage_fright { Self::HOSTAGE_FRIGHT } else { 0 } | if sim.bullet_stun { Self::BULLET_STUN } else { 0 } | if sim.hostage_backs_out { Self::HOSTAGE_BACKS_OUT } else { 0 } | if sim.climb_front { Self::CLIMB_FRONT } else { 0 } | if sim.shown_parts { Self::SHOWN_PARTS } else { 0 } | if sim.idle_life { Self::IDLE_LIFE } else { 0 } | if sim.hostage_surrender { Self::HOSTAGE_SURRENDER } else { 0 } | if sim.shared_targets { Self::SHARED_TARGETS } else { 0 } | if sim.double_doors { Self::DOUBLE_DOORS } else { 0 } | if sim.elite_balance.is_some() { Self::ELITE_BALANCE } else { 0 } | if sim.held_auto { Self::HELD_AUTO } else { 0 } | if sim.fight_on_the_move { Self::FIGHT_ON_THE_MOVE } else { 0 } | if sim.spread_by_gait { Self::SPREAD_BY_GAIT } else { 0 } | if sim.terrorist_crossfire { Self::TERRORIST_CROSSFIRE } else { 0 } | if sim.squeeze_out { Self::SQUEEZE_OUT } else { 0 } | if sim.real_frags { Self::REAL_FRAGS } else { 0 } | if sim.quiet_rifles { Self::QUIET_RIFLES } else { 0 } | if sim.terrorist_posts { Self::TERRORIST_POSTS } else { 0 } | if sim.team_follow { Self::TEAM_FOLLOW } else { 0 } | if sim.leaf_concealment() { Self::LEAF_CONCEALMENT } else { 0 } | if sim.team_pace { Self::TEAM_PACE } else { 0 } | if sim.hostage_returns { Self::HOSTAGE_RETURNS } else { 0 })
+        RuleFlags(if sim.gesture_arms { Self::GESTURE_ARMS } else { 0 } | if sim.world.rail_gaps { Self::RAIL_GAPS } else { 0 } | if sim.peek_rules { Self::PEEK_RULES } else { 0 } | if sim.object_links { Self::OBJECT_LINKS } else { 0 } | if sim.objective_objects { Self::OBJECTIVE_OBJECTS } else { 0 } | if sim.yield_legs { Self::YIELD_LEGS } else { 0 } | if sim.throw_motion { Self::THROW_MOTION } else { 0 } | if sim.pace_rules { Self::PACE_RULES } else { 0 } | if sim.through_people { Self::THROUGH_PEOPLE } else { 0 } | if sim.hands_busy { Self::HANDS_BUSY } else { 0 } | if sim.reload_rules { Self::RELOAD_RULES } else { 0 } | if sim.trigger_rules { Self::TRIGGER_RULES } else { 0 } | if sim.own_stats { Self::OWN_STATS } else { 0 } | if sim.hostages_hold_back { Self::HOSTAGES_HOLD_BACK } else { 0 } | if sim.escort_follow { Self::ESCORT_FOLLOW } else { 0 } | if sim.followers_run { Self::FOLLOWERS_RUN } else { 0 } | if sim.terrorist_climb { Self::TERRORIST_CLIMB } else { 0 } | if sim.operating_door { Self::OPERATING_DOOR } else { 0 } | if sim.lost_enemy_zones { Self::LOST_ENEMY_ZONES } else { 0 } | if sim.terrorist_legs { Self::TERRORIST_LEGS } else { 0 } | if sim.hostage_strip_ways { Self::HOSTAGE_STRIP_WAYS } else { 0 } | if sim.blast_senses { Self::BLAST_SENSES } else { 0 } | if sim.bloom_on_sprint { Self::BLOOM_ON_SPRINT } else { 0 } | if sim.mission_verdicts { Self::MISSION_VERDICTS } else { 0 } | if sim.small_sounds { Self::SMALL_SOUNDS } else { 0 } | if sim.timed_goals { Self::TIMED_GOALS } else { 0 } | if sim.frag_fragments { Self::FRAG_FRAGMENTS } else { 0 } | if sim.frag_doors { Self::FRAG_DOORS } else { 0 } | if sim.falls_hurt { Self::FALLS_HURT } else { 0 } | if sim.stock_ai_rest { Self::STOCK_AI_REST } else { 0 } | if sim.round_rooms { Self::ROUND_ROOMS } else { 0 } | if sim.bloom_by_speed { Self::BLOOM_BY_SPEED } else { 0 } | if sim.motion_clock { Self::MOTION_CLOCK } else { 0 } | if sim.body_clearance { Self::BODY_CLEARANCE } else { 0 } | if sim.ladder_motions { Self::LADDER_MOTIONS } else { 0 } | if sim.viewer_ray { Self::VIEWER_RAY } else { 0 } | if sim.human_collision { Self::HUMAN_COLLISION } else { 0 } | if sim.fire_select { Self::FIRE_SELECTION } else { 0 } | if sim.gun_handling { Self::GUN_HANDLING } else { 0 } | if sim.terrorist_pace { Self::TERRORIST_PACE } else { 0 } | if sim.tap_growth { Self::TAP_GROWTH } else { 0 } | if sim.bullet_sight { Self::BULLET_SIGHT } else { 0 } | if sim.open_leaves { Self::OPEN_LEAVES } else { 0 } | if sim.swing_axis() { Self::SWING_AXIS } else { 0 } | if sim.wall_strips { Self::WALL_STRIPS } else { 0 } | if sim.eye_heights() { Self::EYE_HEIGHTS } else { 0 } | if sim.sound_layers() { Self::SOUND_LAYERS } else { 0 } | if sim.aim_reopens { Self::AIM_REOPENS } else { 0 } | if sim.shot_through_glass { Self::SHOT_THROUGH_GLASS } else { 0 } | Self::doors(sim.door_destroyed, crate::debris::COUNTS.iter().position(|&c| c == sim.debris_count).map_or(1, |k| k as u8)) | if sim.blast_rules { Self::BLAST_RULES } else { 0 } | if sim.launched_rounds && sim.blast_rules { Self::LAUNCHED_ROUNDS } else { 0 } | if sim.doors_stop_blasts { Self::DOORS_STOP_BLASTS } else { 0 } | if sim.rainbow_deaths { Self::RAINBOW_DEATHS } else { 0 } | if sim.object_shapes { Self::OBJECT_SHAPES } else { 0 } | if sim.link_floor { Self::LINK_FLOOR } else { 0 } | if sim.hostage_ladders { Self::HOSTAGE_LADDERS } else { 0 } | if sim.play_on { Self::PLAY_ON } else { 0 } | if sim.vehicle_rule { Self::VEHICLES } else { 0 } | if sim.vehicle_damage_rule { Self::VEHICLE_DAMAGE } else { 0 } | if sim.climb_first { Self::CLIMB_FIRST } else { 0 } | if sim.charge_rules { Self::CHARGE_RULES } else { 0 } | if sim.follow_floor { Self::FOLLOW_FLOOR } else { 0 } | if sim.objects_break { Self::OBJECTS_BREAK } else { 0 } | if sim.map_objects { Self::MAP_OBJECTS } else { 0 } | if sim.load_pace { Self::LOAD_PACE } else { 0 } | if sim.chosen_ammo { Self::CHOSEN_AMMO } else { 0 } | if sim.file_starts { Self::FILE_STARTS } else { 0 } | if sim.objects_fall { Self::OBJECTS_FALL } else { 0 } | if sim.hunt_teams { Self::HUNT_TEAMS } else { 0 } | if sim.hunt_hidden { Self::HUNT_HIDDEN } else { 0 } | if sim.footsteps_heard { 0 } else { Self::FOOTSTEPS_UNHEARD } | if sim.stock_ai_leftovers { Self::STOCK_AI_LEFTOVERS } else { 0 } | if sim.hostage_fright { Self::HOSTAGE_FRIGHT } else { 0 } | if sim.bullet_stun { Self::BULLET_STUN } else { 0 } | if sim.hostage_backs_out { Self::HOSTAGE_BACKS_OUT } else { 0 } | if sim.climb_front { Self::CLIMB_FRONT } else { 0 } | if sim.shown_parts { Self::SHOWN_PARTS } else { 0 } | if sim.idle_life { Self::IDLE_LIFE } else { 0 } | if sim.hostage_surrender { Self::HOSTAGE_SURRENDER } else { 0 } | if sim.shared_targets { Self::SHARED_TARGETS } else { 0 } | if sim.double_doors { Self::DOUBLE_DOORS } else { 0 } | if sim.elite_balance.is_some() { Self::ELITE_BALANCE } else { 0 } | if sim.held_auto { Self::HELD_AUTO } else { 0 } | if sim.fight_on_the_move { Self::FIGHT_ON_THE_MOVE } else { 0 } | if sim.spread_by_gait { Self::SPREAD_BY_GAIT } else { 0 } | if sim.terrorist_crossfire { Self::TERRORIST_CROSSFIRE } else { 0 } | if sim.squeeze_out { Self::SQUEEZE_OUT } else { 0 } | if sim.real_frags { Self::REAL_FRAGS } else { 0 } | if sim.quiet_rifles { Self::QUIET_RIFLES } else { 0 } | if sim.terrorist_posts { Self::TERRORIST_POSTS } else { 0 } | if sim.team_follow { Self::TEAM_FOLLOW } else { 0 } | if sim.leaf_concealment() { Self::LEAF_CONCEALMENT } else { 0 } | if sim.team_pace { Self::TEAM_PACE } else { 0 } | if sim.hostage_returns { Self::HOSTAGE_RETURNS } else { 0 })
     }
 
     /// The flags of a live game with the rules `rules_off` turned off
     pub fn live(rules_off: &[String]) -> RuleFlags {
-        RuleFlags(if live_bloom_on_sprint(rules_off) { Self::BLOOM_ON_SPRINT } else { 0 } | if live_mission_verdicts(rules_off) { Self::MISSION_VERDICTS } else { 0 } | if live_small_sounds(rules_off) { Self::SMALL_SOUNDS } else { 0 } | if live_timed_goals(rules_off) { Self::TIMED_GOALS } else { 0 } | if live_frag_fragments(rules_off) { Self::FRAG_FRAGMENTS } else { 0 } | if live_frag_doors(rules_off) { Self::FRAG_DOORS } else { 0 } | if live_falls_hurt(rules_off) { Self::FALLS_HURT } else { 0 } | if live_stock_ai_rest(rules_off) { Self::STOCK_AI_REST } else { 0 } | if live_round_rooms(rules_off) { Self::ROUND_ROOMS } else { 0 } | if live_bloom_by_speed(rules_off) { Self::BLOOM_BY_SPEED } else { 0 } | if live_motion_clock(rules_off) { Self::MOTION_CLOCK } else { 0 } | if live_ladder_motions(rules_off) { Self::LADDER_MOTIONS } else { 0 } | if live_viewer_ray(rules_off) { Self::VIEWER_RAY } else { 0 } | if live_human_collision(rules_off) { Self::HUMAN_COLLISION } else { 0 } | if live_fire_select(rules_off) { Self::FIRE_SELECTION } else { 0 } | if live_gun_handling(rules_off) { Self::GUN_HANDLING } else { 0 } | if live_terrorist_pace(rules_off) { Self::TERRORIST_PACE } else { 0 } | if live_tap_growth(rules_off) { Self::TAP_GROWTH } else { 0 } | if live_bullet_sight(rules_off) { Self::BULLET_SIGHT } else { 0 } | if live_open_leaves(rules_off) { Self::OPEN_LEAVES } else { 0 } | if live_swing_axis(rules_off) { Self::SWING_AXIS } else { 0 } | if live_wall_strips(rules_off) { Self::WALL_STRIPS } else { 0 } | if live_eye_heights(rules_off) { Self::EYE_HEIGHTS } else { 0 } | if live_sound_layers(rules_off) { Self::SOUND_LAYERS } else { 0 } | if live_aim_reopens(rules_off) { Self::AIM_REOPENS } else { 0 } | if live_shot_through_glass(rules_off) { Self::SHOT_THROUGH_GLASS } else { 0 } | Self::doors(live_door_destroyed(rules_off), 1) | if live_blast_rules(rules_off) { Self::BLAST_RULES } else { 0 } | if live_launched_rounds(rules_off) { Self::LAUNCHED_ROUNDS } else { 0 } | if live_rainbow_deaths(rules_off) { Self::RAINBOW_DEATHS } else { 0 } | if live_object_shapes(rules_off) { Self::OBJECT_SHAPES } else { 0 } | if live_link_floor(rules_off) { Self::LINK_FLOOR } else { 0 } | if live_hostage_ladders(rules_off) { Self::HOSTAGE_LADDERS } else { 0 } | if live_vehicles(rules_off) { Self::VEHICLES } else { 0 } | if live_vehicle_damage(rules_off) { Self::VEHICLE_DAMAGE } else { 0 } | if live_climb_first(rules_off) { Self::CLIMB_FIRST } else { 0 } | if live_charge_rules(rules_off) { Self::CHARGE_RULES } else { 0 } | if live_follow_floor(rules_off) { Self::FOLLOW_FLOOR } else { 0 } | if live_objects_break(rules_off) { Self::OBJECTS_BREAK } else { 0 } | if live_map_objects(rules_off) { Self::MAP_OBJECTS } else { 0 } | if live_load_pace(rules_off) { Self::LOAD_PACE } else { 0 } | if live_chosen_ammo(rules_off) { Self::CHOSEN_AMMO } else { 0 } | if live_file_starts(rules_off) { Self::FILE_STARTS } else { 0 } | if live_objects_fall(rules_off) { Self::OBJECTS_FALL } else { 0 } | if live_stock_ai_leftovers(rules_off) { Self::STOCK_AI_LEFTOVERS } else { 0 } | if live_hostage_fright(rules_off) { Self::HOSTAGE_FRIGHT } else { 0 } | if live_bullet_stun(rules_off) { Self::BULLET_STUN } else { 0 } | if live_hostage_backs_out(rules_off) { Self::HOSTAGE_BACKS_OUT } else { 0 } | if live_climb_front(rules_off) { Self::CLIMB_FRONT } else { 0 } | if live_shown_parts(rules_off) { Self::SHOWN_PARTS } else { 0 } | if live_idle_life(rules_off) { Self::IDLE_LIFE } else { 0 } | if live_hostage_surrender(rules_off) { Self::HOSTAGE_SURRENDER } else { 0 } | if live_shared_targets(rules_off) { Self::SHARED_TARGETS } else { 0 } | if live_double_doors(rules_off) { Self::DOUBLE_DOORS } else { 0 } | if live_held_auto(rules_off) { Self::HELD_AUTO } else { 0 } | if live_fight_on_the_move(rules_off) { Self::FIGHT_ON_THE_MOVE } else { 0 } | if live_spread_by_gait(rules_off) { Self::SPREAD_BY_GAIT } else { 0 } | if live_terrorist_crossfire(rules_off) { Self::TERRORIST_CROSSFIRE } else { 0 } | if live_squeeze_out(rules_off) { Self::SQUEEZE_OUT } else { 0 } | if live_real_frags(rules_off) { Self::REAL_FRAGS } else { 0 } | if live_quiet_rifles(rules_off) { Self::QUIET_RIFLES } else { 0 } | if live_terrorist_posts(rules_off) { Self::TERRORIST_POSTS } else { 0 } | if live_team_follow(rules_off) { Self::TEAM_FOLLOW } else { 0 } | if live_hostage_returns(rules_off) { Self::HOSTAGE_RETURNS } else { 0 } | if live_team_pace(rules_off) { Self::TEAM_PACE } else { 0 })
+        RuleFlags(if live_gesture_arms(rules_off) { Self::GESTURE_ARMS } else { 0 } | if live_rail_gaps(rules_off) { Self::RAIL_GAPS } else { 0 } | if live_peek_rules(rules_off) { Self::PEEK_RULES } else { 0 } | if live_object_links(rules_off) { Self::OBJECT_LINKS } else { 0 } | if live_objective_objects(rules_off) { Self::OBJECTIVE_OBJECTS } else { 0 } | if live_yield_legs(rules_off) { Self::YIELD_LEGS } else { 0 } | if live_throw_motion(rules_off) { Self::THROW_MOTION } else { 0 } | if live_pace_rules(rules_off) { Self::PACE_RULES } else { 0 } | if live_through_people(rules_off) { Self::THROUGH_PEOPLE } else { 0 } | if live_hands_busy(rules_off) { Self::HANDS_BUSY } else { 0 } | if live_reload_rules(rules_off) { Self::RELOAD_RULES } else { 0 } | if live_trigger_rules(rules_off) { Self::TRIGGER_RULES } else { 0 } | if live_own_stats(rules_off) { Self::OWN_STATS } else { 0 } | if live_hostages_hold_back(rules_off) { Self::HOSTAGES_HOLD_BACK } else { 0 } | if live_escort_follow(rules_off) { Self::ESCORT_FOLLOW } else { 0 } | if live_followers_run(rules_off) { Self::FOLLOWERS_RUN } else { 0 } | if live_terrorist_climb(rules_off) { Self::TERRORIST_CLIMB } else { 0 } | if live_operating_door(rules_off) { Self::OPERATING_DOOR } else { 0 } | if live_lost_enemy_zones(rules_off) { Self::LOST_ENEMY_ZONES } else { 0 } | if live_terrorist_legs(rules_off) { Self::TERRORIST_LEGS } else { 0 } | if live_hostage_strip_ways(rules_off) { Self::HOSTAGE_STRIP_WAYS } else { 0 } | if live_blast_senses(rules_off) { Self::BLAST_SENSES } else { 0 } | if live_bloom_on_sprint(rules_off) { Self::BLOOM_ON_SPRINT } else { 0 } | if live_mission_verdicts(rules_off) { Self::MISSION_VERDICTS } else { 0 } | if live_small_sounds(rules_off) { Self::SMALL_SOUNDS } else { 0 } | if live_timed_goals(rules_off) { Self::TIMED_GOALS } else { 0 } | if live_frag_fragments(rules_off) { Self::FRAG_FRAGMENTS } else { 0 } | if live_frag_doors(rules_off) { Self::FRAG_DOORS } else { 0 } | if live_falls_hurt(rules_off) { Self::FALLS_HURT } else { 0 } | if live_stock_ai_rest(rules_off) { Self::STOCK_AI_REST } else { 0 } | if live_round_rooms(rules_off) { Self::ROUND_ROOMS } else { 0 } | if live_bloom_by_speed(rules_off) { Self::BLOOM_BY_SPEED } else { 0 } | if live_motion_clock(rules_off) { Self::MOTION_CLOCK } else { 0 } | if live_ladder_motions(rules_off) { Self::LADDER_MOTIONS } else { 0 } | if live_viewer_ray(rules_off) { Self::VIEWER_RAY } else { 0 } | if live_human_collision(rules_off) { Self::HUMAN_COLLISION } else { 0 } | if live_fire_select(rules_off) { Self::FIRE_SELECTION } else { 0 } | if live_gun_handling(rules_off) { Self::GUN_HANDLING } else { 0 } | if live_terrorist_pace(rules_off) { Self::TERRORIST_PACE } else { 0 } | if live_tap_growth(rules_off) { Self::TAP_GROWTH } else { 0 } | if live_bullet_sight(rules_off) { Self::BULLET_SIGHT } else { 0 } | if live_open_leaves(rules_off) { Self::OPEN_LEAVES } else { 0 } | if live_swing_axis(rules_off) { Self::SWING_AXIS } else { 0 } | if live_wall_strips(rules_off) { Self::WALL_STRIPS } else { 0 } | if live_eye_heights(rules_off) { Self::EYE_HEIGHTS } else { 0 } | if live_sound_layers(rules_off) { Self::SOUND_LAYERS } else { 0 } | if live_aim_reopens(rules_off) { Self::AIM_REOPENS } else { 0 } | if live_shot_through_glass(rules_off) { Self::SHOT_THROUGH_GLASS } else { 0 } | Self::doors(live_door_destroyed(rules_off), 1) | if live_blast_rules(rules_off) { Self::BLAST_RULES } else { 0 } | if live_launched_rounds(rules_off) { Self::LAUNCHED_ROUNDS } else { 0 } | if live_rainbow_deaths(rules_off) { Self::RAINBOW_DEATHS } else { 0 } | if live_object_shapes(rules_off) { Self::OBJECT_SHAPES } else { 0 } | if live_link_floor(rules_off) { Self::LINK_FLOOR } else { 0 } | if live_hostage_ladders(rules_off) { Self::HOSTAGE_LADDERS } else { 0 } | if live_vehicles(rules_off) { Self::VEHICLES } else { 0 } | if live_vehicle_damage(rules_off) { Self::VEHICLE_DAMAGE } else { 0 } | if live_climb_first(rules_off) { Self::CLIMB_FIRST } else { 0 } | if live_charge_rules(rules_off) { Self::CHARGE_RULES } else { 0 } | if live_follow_floor(rules_off) { Self::FOLLOW_FLOOR } else { 0 } | if live_objects_break(rules_off) { Self::OBJECTS_BREAK } else { 0 } | if live_map_objects(rules_off) { Self::MAP_OBJECTS } else { 0 } | if live_load_pace(rules_off) { Self::LOAD_PACE } else { 0 } | if live_chosen_ammo(rules_off) { Self::CHOSEN_AMMO } else { 0 } | if live_file_starts(rules_off) { Self::FILE_STARTS } else { 0 } | if live_objects_fall(rules_off) { Self::OBJECTS_FALL } else { 0 } | if live_stock_ai_leftovers(rules_off) { Self::STOCK_AI_LEFTOVERS } else { 0 } | if live_hostage_fright(rules_off) { Self::HOSTAGE_FRIGHT } else { 0 } | if live_bullet_stun(rules_off) { Self::BULLET_STUN } else { 0 } | if live_hostage_backs_out(rules_off) { Self::HOSTAGE_BACKS_OUT } else { 0 } | if live_climb_front(rules_off) { Self::CLIMB_FRONT } else { 0 } | if live_shown_parts(rules_off) { Self::SHOWN_PARTS } else { 0 } | if live_idle_life(rules_off) { Self::IDLE_LIFE } else { 0 } | if live_hostage_surrender(rules_off) { Self::HOSTAGE_SURRENDER } else { 0 } | if live_shared_targets(rules_off) { Self::SHARED_TARGETS } else { 0 } | if live_double_doors(rules_off) { Self::DOUBLE_DOORS } else { 0 } | if live_held_auto(rules_off) { Self::HELD_AUTO } else { 0 } | if live_fight_on_the_move(rules_off) { Self::FIGHT_ON_THE_MOVE } else { 0 } | if live_spread_by_gait(rules_off) { Self::SPREAD_BY_GAIT } else { 0 } | if live_terrorist_crossfire(rules_off) { Self::TERRORIST_CROSSFIRE } else { 0 } | if live_squeeze_out(rules_off) { Self::SQUEEZE_OUT } else { 0 } | if live_real_frags(rules_off) { Self::REAL_FRAGS } else { 0 } | if live_quiet_rifles(rules_off) { Self::QUIET_RIFLES } else { 0 } | if live_terrorist_posts(rules_off) { Self::TERRORIST_POSTS } else { 0 } | if live_team_follow(rules_off) { Self::TEAM_FOLLOW } else { 0 } | if live_hostage_returns(rules_off) { Self::HOSTAGE_RETURNS } else { 0 } | if live_team_pace(rules_off) { Self::TEAM_PACE } else { 0 })
     }
 }
 
@@ -1457,6 +1566,119 @@ pub fn live_round_rooms(rules_off: &[String]) -> bool {
 /// rule, as their bit is in the rule flags
 pub fn live_mission_verdicts(rules_off: &[String]) -> bool {
     live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "mission_verdicts")
+}
+
+/// Whether games made now have `Rules::throw_motion`: with the floors, unless ruled out
+pub fn live_throw_motion(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "throw_motion")
+}
+
+/// Whether games made now have `Rules::pace_rules`: with the floors, unless ruled out
+pub fn live_pace_rules(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "pace_rules")
+}
+
+/// Whether games made now have `Rules::through_people`: with the floors, unless ruled out
+pub fn live_through_people(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "through_people")
+}
+
+/// Whether games made now have `Rules::object_links`: with the floors, unless ruled out
+pub fn live_object_links(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "object_links")
+}
+
+/// Whether games made now have `Rules::peek_rules`: with the floors, unless ruled out
+pub fn live_peek_rules(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "peek_rules")
+}
+
+/// Whether games made now have `Rules::gesture_arms`: with the floors, unless ruled out
+pub fn live_gesture_arms(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "gesture_arms")
+}
+
+/// Whether games made now have `Rules::rail_gaps`: with the floors, unless ruled out
+pub fn live_rail_gaps(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "rail_gaps")
+}
+
+/// Whether games made now have `Rules::objective_objects`: with the devices that break, unless ruled out
+pub fn live_objective_objects(rules_off: &[String]) -> bool {
+    live_objects_break(rules_off) && !rules_off.iter().any(|r| r == "objective_objects")
+}
+
+/// Whether games made now have `Rules::yield_legs`: with the floors, unless ruled out
+pub fn live_yield_legs(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "yield_legs")
+}
+
+/// Whether games made now have `Rules::hands_busy`: with the floors, unless ruled out
+pub fn live_hands_busy(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "hands_busy")
+}
+
+/// Whether games made now have `Rules::reload_rules`: with the floors, unless ruled out
+pub fn live_reload_rules(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "reload_rules")
+}
+
+/// Whether games made now have `Rules::trigger_rules`: with the floors, unless ruled out
+pub fn live_trigger_rules(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "trigger_rules")
+}
+
+/// Whether games made now have `Rules::own_stats`: with the floors, unless ruled out
+pub fn live_own_stats(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "own_stats")
+}
+
+/// Whether games made now have `Rules::followers_run`: with the floors, unless ruled out
+pub fn live_followers_run(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "followers_run")
+}
+
+/// Whether games made now have `Rules::escort_follow`: with the floors, unless ruled out
+pub fn live_escort_follow(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "escort_follow")
+}
+
+/// Whether games made now have `Rules::hostages_hold_back`: with the floors, unless ruled out
+pub fn live_hostages_hold_back(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "hostages_hold_back")
+}
+
+/// Whether games made now have terrorists climb (`Rules::terrorist_climb`): with what a hostage's climb needs, unless
+/// ruled out
+pub fn live_terrorist_climb(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && live_wall_strips(rules_off) && !rules_off.iter().any(|r| r == "terrorist_climb")
+}
+
+/// Whether games made now have a door wait for the man's hand (`Rules::operating_door`): with the floors, unless
+/// ruled out
+pub fn live_operating_door(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "operating_door")
+}
+
+/// Whether games made now have the lost enemy and the zones (`Rules::lost_enemy_zones`): with the floors, unless ruled out
+pub fn live_lost_enemy_zones(rules_off: &[String]) -> bool {
+    live_area_floors(rules_off) && !rules_off.iter().any(|r| r == "lost_enemy_zones")
+}
+
+/// Whether games made now have a terrorist's legs by the table (`Rules::terrorist_legs`): with their pace, unless ruled out
+pub fn live_terrorist_legs(rules_off: &[String]) -> bool {
+    live_terrorist_pace(rules_off) && !rules_off.iter().any(|r| r == "terrorist_legs")
+}
+
+/// Whether games made now have a hostage go by the ledge strips (`Rules::hostage_strip_ways`)
+pub fn live_hostage_strip_ways(rules_off: &[String]) -> bool {
+    live_wall_strips(rules_off) && !rules_off.iter().any(|r| r == "hostage_strip_ways")
+}
+
+/// Whether games made now have a blast stun, blind and ring by its own rules (`Rules::blast_senses`), unless ruled out:
+/// with the blast rules and the stun it shares its levels with
+pub fn live_blast_senses(rules_off: &[String]) -> bool {
+    live_blast_rules(rules_off) && live_bullet_stun(rules_off) && !rules_off.iter().any(|r| r == "blast_senses" || r == "blast_rules")
 }
 
 /// Whether games made now have only a sprint bloom (`Rules::bloom_on_sprint`): with the spread by speed, unless ruled out
@@ -2373,6 +2595,9 @@ pub struct Rules {
     pub motion_clock: bool,
     /// A hostage with nobody left to follow going back to his own team and to cover (`Sim::hostage_returns`)
     pub hostage_returns: bool,
+    /// A hostage goes and climbs by the level's ledge strips (`Sim::hostage_strip_ways`). Bit 78 of the rule flags: off
+    /// before version 191. Part of `wall_strips`.
+    pub hostage_strip_ways: bool,
     /// A man between two walls closer together than his body walks out along them (`Sim::squeeze_out`)
     pub squeeze_out: bool,
     /// The idle life of the original's men: fidgets, the cigarette, the flask and talk
@@ -2430,6 +2655,62 @@ pub struct Rules {
     /// Under the spread by speed only a sprint blooms (`Sim::bloom_on_sprint`). Bit 76 of the rule flags: off before
     /// version 189.
     pub bloom_on_sprint: bool,
+    /// A terrorist's legs and pace go by his gait, leg wounds and panic (`Sim::terrorist_legs`). Bit 77 of the rule
+    /// flags: off before version 190.
+    pub terrorist_legs: bool,
+    /// What a blast does to a man's senses (`Sim::blast_senses`). Bit 79 of the rule flags: off before version 192
+    pub blast_senses: bool,
+    /// What a terrorist does when his enemy is gone, his team's zone triggers and an area patrol's stops
+    /// (`Sim::lost_enemy_zones`). Bit 80 of the rule flags: off before version 193.
+    pub lost_enemy_zones: bool,
+    /// (`Sim::terrorist_climb`). Bit 81 of the rule flags: off before version 194.
+    pub terrorist_climb: bool,
+    /// A man behind a man who runs runs too
+    /// (`Sim::followers_run`). Bit 82 of the rule flags: off before version 195.
+    pub followers_run: bool,
+    /// A man goes by the Stamina, Assault and Sniper of his own actor file (`Sim::own_stats`). Bit 86 of the rule
+    /// flags: off before version 198.
+    pub own_stats: bool,
+    /// The trigger goes by the pull, burst and single shots of `Sim::trigger_rules`. Bit 87 of the rule flags: off
+    /// before version 199.
+    pub trigger_rules: bool,
+    /// Reloads and changes of what is held last as their motions, and each magazine keeps its rounds (`Sim::
+    /// reload_rules`). Bit 88 of the rule flags: off before version 200.
+    pub reload_rules: bool,
+    /// A busy man takes no ladder, climb or door, and on them, in the air or at work begins no reload or change (`Sim::hands_busy`). Bit 92 of the rule flags: off before version 204.
+    pub hands_busy: bool,
+    /// A man stepping aside backs on his backward legs, walkers who fire have their gait's own arms and a hostage walks
+    /// Bored, panicking and backward on motions of his own (`Sim::yield_legs`). Bit 94 of the rule flags: off before
+    /// version 206.
+    pub yield_legs: bool,
+    /// An objective's object is destroyed by bullets and blasts, and a vehicle's fuel explodes by the size of its model
+    /// (`Sim::objective_objects`). Bit 96 of the rule flags: off before version 209.
+    pub objective_objects: bool,
+    /// (`Sim::object_links`). Bit 93 of the rule flags: off before version 211.
+    pub object_links: bool,
+    /// A man peeks by the original's keys, rate and way back (`Sim::peek_rules`). Bit 97 of the rule flags: off before version 213.
+    pub peek_rules: bool,
+    /// Rounds and eyes go through the gaps of the railings and barbed wire whose entry in the game's list forgets to say so
+    /// (`CollisionWorld::rail_gaps`). Bit 98 of the rule flags: off before version 214.
+    pub rail_gaps: bool,
+    /// A man with a target, or who has just fired, keeps his gun up through a gesture he plays where he stands
+    /// (`Sim::gesture_arms`). Bit 99 of the rule flags: off before version 215.
+    pub gesture_arms: bool,
+    /// A scope, water and a climb take the run or the speed away (`Sim::pace_rules`). Bit 90 of the rule flags: off before version 202.
+    pub pace_rules: bool,
+    /// A round goes on through a man and turns after what it goes through (`Sim::through_people`). Bit 91 of the rule flags: off before version 203.
+    pub through_people: bool,
+    /// A throw lasts by its motion, and the grenade leaves at that motion's release frame (`Sim::throw_motion`). Bit 89 of the rule flags: off before version 201.
+    pub throw_motion: bool,
+    /// A hostage follows the man in front by the follow step's own rules
+    /// (`Sim::escort_follow`). Bit 83 of the rule flags: off before version 196.
+    pub escort_follow: bool,
+    /// A hostage who has closed up stays until the man is 225 off, moving or not
+    /// (`Sim::hostages_hold_back`). Bit 85 of the rule flags: off before version 196.
+    pub hostages_hold_back: bool,
+    /// A use of a door waits for the motion of the man's arm before the leaf turns (`Sim::operating_door`). Bit 84
+    /// of the rule flags: off before version 197.
+    pub operating_door: bool,
     /// Under the modern handling, a gun's spread goes by how fast a man goes over the ground and moves smoothly to it.
     /// Bit 71 of the rule flags: off before version 184.
     pub bloom_by_speed: bool,
@@ -2443,7 +2724,7 @@ pub struct Rules {
 impl Default for Rules {
     /// As the settings start: every addition off, friendly fire on as in the original
     fn default() -> Rules {
-        Rules { climb: false, falls_hurt: false, stock_ai_rest: false, round_rooms: false, timed_goals: false, mission_verdicts: false, small_sounds: false, bloom_by_speed: false, bloom_on_sprint: false, body_clearance: false, motion_clock: false, ladder_motions: false, men_by_floor: false, viewer_ray: false, effective_flashes: false, lean_move: false, smoke_cloud: false, corpse_settle: false, friendly_fire: true, room_entry: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, player_bodies: false, ladder_run: false, start_modes: crate::sim::arms::StartModes::default(), free_doors: false, thrown_collision: false, rainbow_ai_elite: false, original_brain: false, analog_walk: false, smart_aim: false, terrorist_doors: false, fear_and_stealth: false, team_search: false, ladder_walls: false, plan_execution: false, aim_at_seen_part: false, difficulty_skills: false, armour_damage: false, heard_look: false, spaced_starts: false, scaled_starts: false, steady_follow: false, smooth_turns: false, insertion_facing: false, zone_box: false, rooms_fully_seen: false, walk_by_route: false, search_mend: false, ordered_search: false, safe_put_back: false, terrorist_barks: false, original_hearing: false, heard_reaction: false, original_terrorists: false, fear_reactions: false, hear_through_walls: false, walk_to_any_sound: false, room_centre_patrol: false, bored_body_notice: false, panic_to_cover: false, generated_cover: false, operative_sight: false, room_starts: false, node_height_starts: false, contact_return_fire: false, original_slopes: false, stair_floor_fix: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, squeeze_out: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, gun_handling: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, launched_rounds: false, doors_stop_blasts: false, debris_detail: 1, rainbow_deaths: false, object_shapes: false, fire_select: false, start_global: crate::sim::arms::StartPref::Inherit, hostage_flash: false, ledge_measure: false, link_floor: false, hostage_ladders: false, play_on: false, vehicles: false, vehicle_damage: false, climb_first: false, leaf_concealment: false, charge_rules: false, follow_floor: false, objects_break: false, map_objects: false, load_pace: false, chosen_ammo: false, file_starts: false, objects_fall: false, footsteps_heard: true, hunt_teams: false, hunt_hidden: false, stock_ai_leftovers: false, tired: false, hostage_fright: false, bullet_stun: false, hostage_backs_out: false, climb_front: false, shown_parts: false, elite_balance: None, hostage_surrender: false, shared_targets: false, double_doors: false, held_auto: false, fight_on_the_move: false, spread_by_gait: false, terrorist_crossfire: false, quiet_rifles: false, real_frags: false, frag_doors: false, frag_fragments: false, team_follow: false, terrorist_posts: false, idle_life: false, team_pace: false, hostage_returns: false }
+        Rules { gesture_arms: false, rail_gaps: false, peek_rules: false, hostages_hold_back: false, escort_follow: false, followers_run: false, operating_door: false, own_stats: false, trigger_rules: false, throw_motion: false, pace_rules: false, through_people: false, hands_busy: false, yield_legs: false, objective_objects: false, object_links: false, reload_rules: false, climb: false, falls_hurt: false, stock_ai_rest: false, round_rooms: false, timed_goals: false, mission_verdicts: false, small_sounds: false, bloom_by_speed: false, bloom_on_sprint: false, terrorist_legs: false, blast_senses: false, lost_enemy_zones: false, terrorist_climb: false, body_clearance: false, motion_clock: false, ladder_motions: false, men_by_floor: false, viewer_ray: false, effective_flashes: false, lean_move: false, smoke_cloud: false, corpse_settle: false, friendly_fire: true, room_entry: false, death_fall_speed: 1.0, modern_handling: false, corpse_clear: false, player_bodies: false, ladder_run: false, start_modes: crate::sim::arms::StartModes::default(), free_doors: false, thrown_collision: false, rainbow_ai_elite: false, original_brain: false, analog_walk: false, smart_aim: false, terrorist_doors: false, fear_and_stealth: false, team_search: false, ladder_walls: false, plan_execution: false, aim_at_seen_part: false, difficulty_skills: false, armour_damage: false, heard_look: false, spaced_starts: false, scaled_starts: false, steady_follow: false, smooth_turns: false, insertion_facing: false, zone_box: false, rooms_fully_seen: false, walk_by_route: false, search_mend: false, ordered_search: false, safe_put_back: false, terrorist_barks: false, original_hearing: false, heard_reaction: false, original_terrorists: false, fear_reactions: false, hear_through_walls: false, walk_to_any_sound: false, room_centre_patrol: false, bored_body_notice: false, panic_to_cover: false, generated_cover: false, operative_sight: false, room_starts: false, node_height_starts: false, contact_return_fire: false, original_slopes: false, stair_floor_fix: false, lost_target: false, ledge_climb: false, stun_reaction: false, leader_carries: false, original_flash: false, fall_floor_room: false, falls_keep_storey: false, mission_plates: false, plate_sets_off: false, mission_sounds: false, squeeze_out: false, fall_pace: false, portal_lines: false, door_sounds: false, adoors_open: false, glass_bounce: false, thrown_one_room: false, pane_bullets: false, pane_blasts: false, door_glass: false, eye_rooms: false, locked_doors: false, mission_objects: false, weapon_zooms: false, shot_one_room: false, zoom_steps: false, auto_doors: false, floor_bound: false, hostage_leaf_wait: false, floor_stand_safe: false, hostage_follow: false, animated_doors: false, track_loops: false, plan_steps: false, plan_steps_more: false, escort_sight: false, team_zones: false, no_surrender: false, body_rooms: false, closed_head_aim: false, hunt_roe: false, hostage_enemy: false, hunt_holds: false, advance_retarget: false, radio_lines: false, grenade_location: false, walk_sweep: false, area_floors: false, human_collision: false, gun_handling: false, terrorist_pace: false, tap_growth: false, bullet_sight: false, open_leaves: false, swing_axis: false, wall_strips: false, eye_heights: false, sound_layers: false, aim_reopens: false, shot_through_glass: false, door_destroyed: false, blast_rules: false, launched_rounds: false, doors_stop_blasts: false, debris_detail: 1, rainbow_deaths: false, object_shapes: false, fire_select: false, start_global: crate::sim::arms::StartPref::Inherit, hostage_flash: false, ledge_measure: false, link_floor: false, hostage_ladders: false, play_on: false, vehicles: false, vehicle_damage: false, climb_first: false, leaf_concealment: false, charge_rules: false, follow_floor: false, objects_break: false, map_objects: false, load_pace: false, chosen_ammo: false, file_starts: false, objects_fall: false, footsteps_heard: true, hunt_teams: false, hunt_hidden: false, stock_ai_leftovers: false, tired: false, hostage_fright: false, bullet_stun: false, hostage_backs_out: false, climb_front: false, shown_parts: false, elite_balance: None, hostage_surrender: false, shared_targets: false, double_doors: false, held_auto: false, fight_on_the_move: false, spread_by_gait: false, terrorist_crossfire: false, quiet_rifles: false, real_frags: false, frag_doors: false, frag_fragments: false, team_follow: false, terrorist_posts: false, idle_life: false, team_pace: false, hostage_returns: false, hostage_strip_ways: false }
     }
 }
 
@@ -2487,6 +2768,9 @@ pub struct LiveSettings {
     pub footsteps_heard: bool,
     /// The setting `hunt_teams`
     pub hunt_teams: bool,
+    /// The setting `hostages_hold_back`
+    /// par+: hostages_hold_back
+    pub hostages_hold_back: bool,
 }
 
 impl Default for LiveSettings {
@@ -2496,14 +2780,15 @@ impl Default for LiveSettings {
             lean_move: false, smoke_cloud: false, friendly_fire: true, room_entry: false, death_fall_speed: 1.0, modern_handling: false, analog_walk: false,
             hear_through_walls: false, walk_to_any_sound: false, room_centre_patrol: false, panic_to_cover: false, hostage_flash: false, effective_flashes: false,
             start_modes: crate::sim::arms::StartModes::default(), start_global: crate::sim::arms::StartPref::Inherit,
-            detail_level: 1,
+            detail_level: 2,
             doors_stop_blasts: false,
             fluid_doors: false,
             leaf_concealment: false,
-            body_clearance: false,
+            body_clearance: true,
             unlimited_practice: false,
             footsteps_heard: false,
             hunt_teams: false,
+            hostages_hold_back: true,
         }
     }
 }
@@ -2634,6 +2919,7 @@ impl Rules {
             ladder_motions: live_ladder_motions(rules_off),
             motion_clock: live_motion_clock(rules_off),
             hostage_returns: live_hostage_returns(rules_off),
+            hostage_strip_ways: live_hostage_strip_ways(rules_off),
             squeeze_out: live_squeeze_out(rules_off),
             idle_life: live_idle_life(rules_off),
             shown_parts: elite_team && live_shown_parts(rules_off),
@@ -2658,6 +2944,27 @@ impl Rules {
             mission_verdicts: live_mission_verdicts(rules_off),
             small_sounds: live_small_sounds(rules_off),
             bloom_on_sprint: live_bloom_on_sprint(rules_off),
+            terrorist_legs: live_terrorist_legs(rules_off),
+            blast_senses: live_blast_senses(rules_off),
+            lost_enemy_zones: live_lost_enemy_zones(rules_off),
+            terrorist_climb: live_terrorist_climb(rules_off),
+            followers_run: live_followers_run(rules_off),
+            own_stats: live_own_stats(rules_off),
+            trigger_rules: live_trigger_rules(rules_off),
+            reload_rules: live_reload_rules(rules_off),
+            hands_busy: live_hands_busy(rules_off),
+            yield_legs: live_yield_legs(rules_off),
+            objective_objects: live_objective_objects(rules_off),
+            object_links: live_object_links(rules_off),
+            peek_rules: live_peek_rules(rules_off),
+            gesture_arms: live_gesture_arms(rules_off),
+            rail_gaps: live_rail_gaps(rules_off),
+            pace_rules: live_pace_rules(rules_off),
+            through_people: live_through_people(rules_off),
+            throw_motion: live_throw_motion(rules_off),
+            escort_follow: live_escort_follow(rules_off),
+            hostages_hold_back: s.hostages_hold_back && live_hostages_hold_back(rules_off),
+            operating_door: live_operating_door(rules_off),
             bloom_by_speed: live_bloom_by_speed(rules_off),
             // A file without the area floors' rule has no flags to hold the setting
             footsteps_heard: s.footsteps_heard || !live_area_floors(rules_off),
@@ -2834,6 +3141,7 @@ impl Rules {
         sim.ladder_motions = self.ladder_motions;
         sim.motion_clock = self.motion_clock;
         sim.hostage_returns = self.hostage_returns;
+        sim.hostage_strip_ways = self.hostage_strip_ways;
         sim.squeeze_out = self.squeeze_out;
         sim.idle_life = self.idle_life;
         sim.shown_parts = self.shown_parts;
@@ -2857,6 +3165,27 @@ impl Rules {
         sim.mission_verdicts = self.mission_verdicts;
         sim.small_sounds = self.small_sounds;
         sim.bloom_on_sprint = self.bloom_on_sprint;
+        sim.terrorist_legs = self.terrorist_legs;
+        sim.blast_senses = self.blast_senses;
+        sim.lost_enemy_zones = self.lost_enemy_zones;
+        sim.terrorist_climb = self.terrorist_climb;
+        sim.followers_run = self.followers_run;
+        sim.own_stats = self.own_stats;
+        sim.trigger_rules = self.trigger_rules;
+        sim.reload_rules = self.reload_rules;
+        sim.hands_busy = self.hands_busy;
+        sim.yield_legs = self.yield_legs;
+        sim.objective_objects = self.objective_objects;
+        sim.object_links = self.object_links;
+        sim.peek_rules = self.peek_rules;
+        sim.gesture_arms = self.gesture_arms;
+        sim.world.rail_gaps = self.rail_gaps;
+        sim.pace_rules = self.pace_rules;
+        sim.through_people = self.through_people;
+        sim.throw_motion = self.throw_motion;
+        sim.escort_follow = self.escort_follow;
+        sim.hostages_hold_back = self.hostages_hold_back;
+        sim.operating_door = self.operating_door;
         sim.bloom_by_speed = self.bloom_by_speed;
         sim.debris_count = crate::debris::COUNTS[usize::from(self.debris_detail.min(2))];
         sim.rainbow_deaths = self.rainbow_deaths;
@@ -3002,6 +3331,11 @@ impl Rules {
             && !(self.mission_verdicts && !self.area_floors)
             && !(self.small_sounds && !self.area_floors)
             && !(self.bloom_on_sprint && !self.bloom_by_speed)
+            && !(self.terrorist_legs && !self.terrorist_pace)
+            && !(self.hostage_strip_ways && !self.wall_strips)
+            && !(self.blast_senses && !(self.blast_rules && self.bullet_stun))
+            && !(self.lost_enemy_zones && !self.area_floors)
+            && !(self.terrorist_climb && !(self.area_floors && self.wall_strips))
             && !(self.bloom_by_speed && !self.area_floors)
             && !(self.rainbow_deaths && !self.area_floors)
             && !(self.object_shapes && !self.area_floors)
@@ -3675,6 +4009,29 @@ impl Recording {
         // Before version 184 the modern spread went by the keys held
         rules.bloom_by_speed = !v5 && version >= BLOOM_BY_SPEED_FROM && flags.has(RuleFlags::BLOOM_BY_SPEED);
         rules.bloom_on_sprint = !v5 && version >= BLOOM_ON_SPRINT_FROM && flags.has(RuleFlags::BLOOM_ON_SPRINT) && rules.bloom_by_speed;
+        rules.operating_door = !v5 && version >= OPERATING_DOOR_FROM && flags.has(RuleFlags::OPERATING_DOOR);
+        rules.lost_enemy_zones = !v5 && version >= LOST_ENEMY_ZONES_FROM && flags.has(RuleFlags::LOST_ENEMY_ZONES) && rules.area_floors;
+        rules.terrorist_climb = !v5 && version >= TERRORIST_CLIMB_FROM && flags.has(RuleFlags::TERRORIST_CLIMB) && rules.area_floors && rules.wall_strips;
+        rules.followers_run = !v5 && version >= FOLLOWERS_RUN_FROM && flags.has(RuleFlags::FOLLOWERS_RUN);
+        rules.own_stats = !v5 && version >= OWN_STATS_FROM && flags.has(RuleFlags::OWN_STATS);
+        rules.trigger_rules = !v5 && version >= TRIGGER_RULES_FROM && flags.has(RuleFlags::TRIGGER_RULES);
+        rules.reload_rules = !v5 && version >= RELOAD_RULES_FROM && flags.has(RuleFlags::RELOAD_RULES);
+        rules.hands_busy = !v5 && version >= HANDS_BUSY_FROM && flags.has(RuleFlags::HANDS_BUSY);
+        rules.yield_legs = !v5 && version >= YIELD_LEGS_FROM && flags.has(RuleFlags::YIELD_LEGS);
+        rules.objective_objects = !v5 && version >= OBJECTIVE_OBJECTS_FROM && flags.has(RuleFlags::OBJECTIVE_OBJECTS);
+        rules.object_links = !v5 && version >= OBJECT_LINKS_FROM && flags.has(RuleFlags::OBJECT_LINKS);
+        rules.peek_rules = !v5 && version >= PEEK_RULES_FROM && flags.has(RuleFlags::PEEK_RULES);
+        rules.gesture_arms = !v5 && version >= GESTURE_ARMS_FROM && flags.has(RuleFlags::GESTURE_ARMS);
+        rules.rail_gaps = !v5 && version >= RAIL_GAPS_FROM && flags.has(RuleFlags::RAIL_GAPS);
+        rules.pace_rules = !v5 && version >= PACE_RULES_FROM && flags.has(RuleFlags::PACE_RULES);
+        rules.through_people = !v5 && version >= THROUGH_PEOPLE_FROM && flags.has(RuleFlags::THROUGH_PEOPLE);
+        rules.throw_motion = !v5 && version >= THROW_MOTION_FROM && flags.has(RuleFlags::THROW_MOTION);
+        rules.escort_follow = !v5 && version >= ESCORT_FOLLOW_FROM && flags.has(RuleFlags::ESCORT_FOLLOW);
+        rules.hostages_hold_back = !v5 && version >= HOSTAGES_HOLD_BACK_FROM && flags.has(RuleFlags::HOSTAGES_HOLD_BACK);
+        rules.terrorist_legs = !v5 && version >= TERRORIST_LEGS_FROM && flags.has(RuleFlags::TERRORIST_LEGS) && rules.terrorist_pace;
+        // Before version 191 a hostage's ways up took no account of the ledge strips
+        rules.hostage_strip_ways = !v5 && version >= HOSTAGE_STRIP_WAYS_FROM && flags.has(RuleFlags::HOSTAGE_STRIP_WAYS) && rules.wall_strips;
+        rules.blast_senses = !v5 && version >= BLAST_SENSES_FROM && flags.has(RuleFlags::BLAST_SENSES) && rules.blast_rules && rules.bullet_stun;
         // Before version 129 none of the small rules of the AI and the voices
         rules.stock_ai_leftovers = !v5 && version >= STOCK_AI_LEFTOVERS_FROM && flags.has(RuleFlags::STOCK_AI_LEFTOVERS);
         rules.tired = !v5 && version >= STOCK_AI_LEFTOVERS_FROM && flags.has(RuleFlags::TIRED);
@@ -4709,7 +5066,7 @@ pub(crate) mod tests {
         assert!(sim.free_doors);
         let rec = |rules| Recording { version: VERSION, header: Header { rules: Rules { free_doors: rules, ..header().rules }, ..header() }, inputs: vec![Input { door: 10, ..Input::default() }], checks: Vec::new(), radio: None };
         let back = Recording::from_bytes(&rec(true).to_bytes()).unwrap();
-        assert_eq!((VERSION, back.header.rules.free_doors, back.inputs[0].door), (189, true, 10));
+        assert_eq!((VERSION, back.header.rules.free_doors, back.inputs[0].door), (215, true, 10));
     }
 
     #[test]
@@ -7726,7 +8083,7 @@ pub(crate) mod tests {
         let old = Recording::from_bytes(&as_version(&plain, 103)).unwrap();
         assert!(!old.header.rules.human_collision && old.header.rules.area_floors);
         // Every bit up to the last rule's is a rule, and the top one the tired man
-        assert_eq!(RuleFlags::KNOWN, (1 << 43) - 1 | RuleFlags::MISSION_VERDICTS | RuleFlags::BLOOM_ON_SPRINT | RuleFlags::SMALL_SOUNDS | RuleFlags::TIMED_GOALS | RuleFlags::FRAG_FRAGMENTS | RuleFlags::FRAG_DOORS | RuleFlags::MOTION_CLOCK | RuleFlags::FALLS_HURT | RuleFlags::STOCK_AI_REST | RuleFlags::HUNT_HIDDEN | RuleFlags::ROUND_ROOMS | RuleFlags::BLOOM_BY_SPEED | RuleFlags::BODY_CLEARANCE | RuleFlags::LADDER_MOTIONS | RuleFlags::VIEWER_RAY | RuleFlags::REAL_FRAGS | RuleFlags::TERRORIST_POSTS | RuleFlags::TEAM_FOLLOW | RuleFlags::TEAM_PACE | RuleFlags::HOSTAGE_RETURNS | RuleFlags::LEAF_CONCEALMENT | RuleFlags::IDLE_LIFE | RuleFlags::FIGHT_ON_THE_MOVE | RuleFlags::TERRORIST_CROSSFIRE | RuleFlags::QUIET_RIFLES | RuleFlags::SPREAD_BY_GAIT | RuleFlags::HELD_AUTO | RuleFlags::SHARED_TARGETS | RuleFlags::HOSTAGE_SURRENDER | RuleFlags::CLIMB_FRONT | RuleFlags::SHOWN_PARTS | RuleFlags::ELITE_BALANCE | RuleFlags::TIRED);
+        assert_eq!(RuleFlags::KNOWN, (1 << 43) - 1 | RuleFlags::GESTURE_ARMS | RuleFlags::RAIL_GAPS | RuleFlags::PEEK_RULES | RuleFlags::OBJECT_LINKS | RuleFlags::OPERATING_DOOR | RuleFlags::THROW_MOTION | RuleFlags::PACE_RULES | RuleFlags::THROUGH_PEOPLE | RuleFlags::HANDS_BUSY | RuleFlags::YIELD_LEGS | RuleFlags::OBJECTIVE_OBJECTS | RuleFlags::RELOAD_RULES | RuleFlags::TRIGGER_RULES | RuleFlags::OWN_STATS | RuleFlags::HOSTAGES_HOLD_BACK | RuleFlags::ESCORT_FOLLOW | RuleFlags::FOLLOWERS_RUN | RuleFlags::BLAST_SENSES | RuleFlags::HOSTAGE_STRIP_WAYS | RuleFlags::MISSION_VERDICTS | RuleFlags::LOST_ENEMY_ZONES | RuleFlags::TERRORIST_CLIMB | RuleFlags::TERRORIST_LEGS | RuleFlags::BLOOM_ON_SPRINT | RuleFlags::SMALL_SOUNDS | RuleFlags::TIMED_GOALS | RuleFlags::FRAG_FRAGMENTS | RuleFlags::FRAG_DOORS | RuleFlags::MOTION_CLOCK | RuleFlags::FALLS_HURT | RuleFlags::STOCK_AI_REST | RuleFlags::HUNT_HIDDEN | RuleFlags::ROUND_ROOMS | RuleFlags::BLOOM_BY_SPEED | RuleFlags::BODY_CLEARANCE | RuleFlags::LADDER_MOTIONS | RuleFlags::VIEWER_RAY | RuleFlags::REAL_FRAGS | RuleFlags::TERRORIST_POSTS | RuleFlags::TEAM_FOLLOW | RuleFlags::TEAM_PACE | RuleFlags::HOSTAGE_RETURNS | RuleFlags::LEAF_CONCEALMENT | RuleFlags::IDLE_LIFE | RuleFlags::FIGHT_ON_THE_MOVE | RuleFlags::TERRORIST_CROSSFIRE | RuleFlags::QUIET_RIFLES | RuleFlags::SPREAD_BY_GAIT | RuleFlags::HELD_AUTO | RuleFlags::SHARED_TARGETS | RuleFlags::HOSTAGE_SURRENDER | RuleFlags::CLIMB_FRONT | RuleFlags::SHOWN_PARTS | RuleFlags::ELITE_BALANCE | RuleFlags::TIRED);
         // The rule without the area floors' rule has no version: it is refused
         let lone = Recording { header: Header { rules: Rules { area_floors: false, ..plain.header.rules }, ..plain.header.clone() }, ..plain.clone() };
         assert!(!lone.header.rules.storable() && lone.try_to_bytes().is_err());
@@ -8669,7 +9026,7 @@ pub(crate) mod tests {
     fn the_load_that_slows_is_bit_31_of_the_rule_flags_from_version_122_and_older_files_play_without_it() {
         assert!(live_load_pace(&[]) && !live_load_pace(&["load_pace".to_string()]));
         assert!(!Rules::default().load_pace);
-        assert_eq!((RuleFlags::LOAD_PACE, VERSION, LOAD_PACE_FROM), (1 << 31, 189, 122));
+        assert_eq!((RuleFlags::LOAD_PACE, VERSION, LOAD_PACE_FROM), (1 << 31, 215, 122));
         assert!(RuleFlags::live(&[]).has(RuleFlags::LOAD_PACE));
         let (played, _) = play();
         let plain = Recording { header: Header { rules: Rules { load_pace: true, ..played.header.rules }, ..played.header.clone() }, ..played };
@@ -8732,7 +9089,7 @@ pub(crate) mod tests {
     /// 127 and older, of whatever form, was recorded with them heard and plays so
     #[test]
     fn unheard_footsteps_are_bit_36_of_the_rule_flags_from_version_128_and_older_files_hear_them() {
-        assert_eq!((RuleFlags::FOOTSTEPS_UNHEARD, VERSION, FOOTSTEPS_UNHEARD_FROM), (1 << 36, 189, 128));
+        assert_eq!((RuleFlags::FOOTSTEPS_UNHEARD, VERSION, FOOTSTEPS_UNHEARD_FROM), (1 << 36, 215, 128));
         assert!(Rules::default().footsteps_heard, "as every older file");
         let live = |on, off: &[String]| Rules::live(&LiveSettings { footsteps_heard: on, ..LiveSettings::default() }, false, off);
         assert!(!LiveSettings::default().footsteps_heard && !live(false, &[]).footsteps_heard, "stock: not heard");
@@ -8791,7 +9148,7 @@ pub(crate) mod tests {
     fn the_stock_ai_leftovers_are_bit_37_of_the_rule_flags_from_version_129_and_older_files_play_without_them() {
         assert!(live_stock_ai_leftovers(&[]) && !live_stock_ai_leftovers(&["stock_ai_leftovers".to_string()]));
         assert!(!Rules::default().stock_ai_leftovers);
-        assert_eq!((RuleFlags::STOCK_AI_LEFTOVERS, STOCK_AI_LEFTOVERS_FROM, VERSION), (1 << 37, 129, 189));
+        assert_eq!((RuleFlags::STOCK_AI_LEFTOVERS, STOCK_AI_LEFTOVERS_FROM, VERSION), (1 << 37, 129, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::STOCK_AI_LEFTOVERS));
         let (played, _) = play();
         let plain = Recording { header: Header { rules: Rules { stock_ai_leftovers: true, ..played.header.rules }, ..played.header.clone() }, ..played };
@@ -8833,7 +9190,7 @@ pub(crate) mod tests {
     fn a_bullets_stun_is_bit_39_of_the_rule_flags_from_version_131_and_older_files_play_without_it() {
         assert!(live_bullet_stun(&[]) && !live_bullet_stun(&["bullet_stun".to_string()]));
         assert!(!Rules::default().bullet_stun);
-        assert_eq!((RuleFlags::BULLET_STUN, BULLET_STUN_FROM, VERSION), (1 << 39, 131, 189));
+        assert_eq!((RuleFlags::BULLET_STUN, BULLET_STUN_FROM, VERSION), (1 << 39, 131, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::BULLET_STUN));
         assert_eq!(OLDER.iter().filter(|&&v| v == 130).count(), 1, "130 is read, once");
         let (played, _) = play();
@@ -8877,7 +9234,7 @@ pub(crate) mod tests {
     fn a_hostage_that_backs_out_is_bit_40_of_the_rule_flags_from_version_132_and_older_files_play_without_it() {
         assert!(live_hostage_backs_out(&[]) && !live_hostage_backs_out(&["hostage_backs_out".to_string()]));
         assert!(!Rules::default().hostage_backs_out);
-        assert_eq!((RuleFlags::HOSTAGE_BACKS_OUT, HOSTAGE_BACKS_OUT_FROM, VERSION), (1 << 40, 132, 189));
+        assert_eq!((RuleFlags::HOSTAGE_BACKS_OUT, HOSTAGE_BACKS_OUT_FROM, VERSION), (1 << 40, 132, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::HOSTAGE_BACKS_OUT));
         assert_eq!(OLDER.iter().filter(|&&v| v == 131).count(), 1, "131 is read, once");
         let (played, _) = play();
@@ -8929,7 +9286,7 @@ pub(crate) mod tests {
     fn the_idle_life_is_bit_48_of_the_rule_flags_from_version_143_and_files_without_it_play_without_it() {
         assert!(live_idle_life(&[]) && !live_idle_life(&["idle_life".to_string()]));
         assert!(!Rules::default().idle_life);
-        assert_eq!((RuleFlags::IDLE_LIFE, IDLE_LIFE_FROM, VERSION), (1 << 48, 143, 189));
+        assert_eq!((RuleFlags::IDLE_LIFE, IDLE_LIFE_FROM, VERSION), (1 << 48, 143, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::IDLE_LIFE));
         let (played, _) = play();
         let with = |idle_life| {
@@ -8951,7 +9308,7 @@ pub(crate) mod tests {
     fn a_team_sharing_its_targets_is_bit_47_of_the_rule_flags_from_version_142_and_older_files_play_without_it() {
         assert!(live_shared_targets(&[]) && !live_shared_targets(&["shared_targets".to_string()]));
         assert!(!Rules::default().shared_targets);
-        assert_eq!((RuleFlags::SHARED_TARGETS, SHARED_TARGETS_FROM, VERSION), (1 << 47, 142, 189));
+        assert_eq!((RuleFlags::SHARED_TARGETS, SHARED_TARGETS_FROM, VERSION), (1 << 47, 142, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::SHARED_TARGETS));
         assert_eq!(OLDER.iter().filter(|&&v| v == 139).count(), 1, "139 is read, once");
         let (played, _) = play();
@@ -9073,7 +9430,7 @@ pub(crate) mod tests {
 
     #[test]
     fn leaves_as_concealment_are_bit_46_of_the_rule_flags_from_version_157_and_older_files_play_without_them() {
-        assert_eq!((RuleFlags::LEAF_CONCEALMENT, LEAF_CONCEALMENT_FROM, VERSION), (1 << 46, 157, 189));
+        assert_eq!((RuleFlags::LEAF_CONCEALMENT, LEAF_CONCEALMENT_FROM, VERSION), (1 << 46, 157, 215));
         let live = |on| Rules::live(&LiveSettings { leaf_concealment: on, ..LiveSettings::default() }, false, &[]);
         assert!(live(true).leaf_concealment && !live(false).leaf_concealment && !Rules::default().leaf_concealment);
         let (played, _) = play();
@@ -9117,7 +9474,7 @@ pub(crate) mod tests {
     fn terrorists_crossfire_is_bit_60_of_the_rule_flags_from_version_155_and_older_files_play_without_it() {
         assert!(live_terrorist_crossfire(&[]) && !live_terrorist_crossfire(&["terrorist_crossfire".to_string()]));
         assert!(!Rules::default().terrorist_crossfire);
-        assert_eq!((RuleFlags::TERRORIST_CROSSFIRE, TERRORIST_CROSSFIRE_FROM, VERSION), (1 << 60, 155, 189));
+        assert_eq!((RuleFlags::TERRORIST_CROSSFIRE, TERRORIST_CROSSFIRE_FROM, VERSION), (1 << 60, 155, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::TERRORIST_CROSSFIRE));
         let (played, _) = play();
         let rules = Rules { area_floors: true, walk_sweep: true, terrorist_crossfire: true, ..played.header.rules };
@@ -9197,7 +9554,7 @@ pub(crate) mod tests {
     fn real_frags_are_bit_58_of_the_rule_flags_from_version_162_and_older_files_play_without_them() {
         assert!(live_real_frags(&[]) && !live_real_frags(&["real_frags".to_string()]));
         assert!(!Rules::default().real_frags);
-        assert_eq!((RuleFlags::REAL_FRAGS, REAL_FRAGS_FROM, VERSION), (1 << 58, 162, 189));
+        assert_eq!((RuleFlags::REAL_FRAGS, REAL_FRAGS_FROM, VERSION), (1 << 58, 162, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::REAL_FRAGS));
         let (played, _) = play();
         let rules = Rules { area_floors: true, walk_sweep: true, real_frags: true, ..played.header.rules };
@@ -9217,7 +9574,7 @@ pub(crate) mod tests {
     fn quiet_rifles_are_bit_61_of_the_rule_flags_from_version_156_and_older_files_play_without_them() {
         assert!(live_quiet_rifles(&[]) && !live_quiet_rifles(&["quiet_rifles".to_string()]));
         assert!(!Rules::default().quiet_rifles);
-        assert_eq!((RuleFlags::QUIET_RIFLES, QUIET_RIFLES_FROM, VERSION), (1 << 61, 156, 189));
+        assert_eq!((RuleFlags::QUIET_RIFLES, QUIET_RIFLES_FROM, VERSION), (1 << 61, 156, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::QUIET_RIFLES));
         let (played, _) = play();
         let rules = Rules { area_floors: true, walk_sweep: true, quiet_rifles: true, ..played.header.rules };
@@ -9257,7 +9614,7 @@ pub(crate) mod tests {
     fn a_climb_stopped_from_the_front_alone_is_bit_44_of_the_rule_flags_from_version_136_and_older_files_play_without_it() {
         assert!(live_climb_front(&[]) && !live_climb_front(&["climb_front".to_string()]));
         assert!(!Rules::default().climb_front);
-        assert_eq!((RuleFlags::CLIMB_FRONT, CLIMB_FRONT_FROM, VERSION), (1 << 44, 136, 189));
+        assert_eq!((RuleFlags::CLIMB_FRONT, CLIMB_FRONT_FROM, VERSION), (1 << 44, 136, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::CLIMB_FRONT));
         assert_eq!(OLDER.iter().filter(|&&v| v == 132).count(), 1, "132 is read, once");
         let (played, _) = play();
@@ -9281,7 +9638,7 @@ pub(crate) mod tests {
         assert!(live_double_doors(&[]) && !live_double_doors(&["double_doors".to_string()]));
         assert!(!live_double_doors(&["hunt_roe".to_string()]), "off with the hunt's rule, as the rules after it");
         assert!(!Rules::default().double_doors);
-        assert_eq!((RuleFlags::DOUBLE_DOORS, DOUBLE_DOORS_FROM, VERSION), (1 << 41, 137, 189));
+        assert_eq!((RuleFlags::DOUBLE_DOORS, DOUBLE_DOORS_FROM, VERSION), (1 << 41, 137, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::DOUBLE_DOORS));
         assert_eq!(OLDER.iter().filter(|&&v| v == 178).count(), 1, "178 is read, once");
         let (played, _) = play();
@@ -9304,7 +9661,7 @@ pub(crate) mod tests {
     fn falls_that_hurt_are_bit_66_of_the_rule_flags_from_version_179_and_older_files_play_without_them() {
         assert!(live_falls_hurt(&[]) && !live_falls_hurt(&["falls_hurt".to_string()]));
         assert!(!Rules::default().falls_hurt);
-        assert_eq!((RuleFlags::FALLS_HURT, FALLS_HURT_FROM, VERSION), (1 << 66, 179, 189));
+        assert_eq!((RuleFlags::FALLS_HURT, FALLS_HURT_FROM, VERSION), (1 << 66, 179, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::FALLS_HURT));
         assert_eq!(OLDER.iter().filter(|&&v| v == 178).count(), 1, "178 is read, once");
         let (played, _) = play();
@@ -9327,7 +9684,7 @@ pub(crate) mod tests {
     fn the_spread_by_speed_is_bit_71_of_the_rule_flags_from_version_184_and_older_files_play_without_it() {
         assert!(live_bloom_by_speed(&[]) && !live_bloom_by_speed(&["bloom_by_speed".to_string()]));
         assert!(!Rules::default().bloom_by_speed);
-        assert_eq!((RuleFlags::BLOOM_BY_SPEED, BLOOM_BY_SPEED_FROM, VERSION), (1 << 71, 184, 189));
+        assert_eq!((RuleFlags::BLOOM_BY_SPEED, BLOOM_BY_SPEED_FROM, VERSION), (1 << 71, 184, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::BLOOM_BY_SPEED));
         assert_eq!(OLDER.iter().filter(|&&v| v == 183).count(), 1, "183 is read, once");
         let (played, _) = play();
@@ -9349,7 +9706,7 @@ pub(crate) mod tests {
     fn the_rooms_a_round_flies_through_are_bit_70_of_the_rule_flags_from_version_183_and_older_files_play_without_it() {
         assert!(live_round_rooms(&[]) && !live_round_rooms(&["round_rooms".to_string()]));
         assert!(!Rules::default().round_rooms);
-        assert_eq!((RuleFlags::ROUND_ROOMS, ROUND_ROOMS_FROM, VERSION), (1 << 70, 183, 189));
+        assert_eq!((RuleFlags::ROUND_ROOMS, ROUND_ROOMS_FROM, VERSION), (1 << 70, 183, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::ROUND_ROOMS));
         assert_eq!(OLDER.iter().filter(|&&v| v == 180).count(), 1, "180 is read, once");
         let (played, _) = play();
@@ -9371,7 +9728,7 @@ pub(crate) mod tests {
     fn a_missions_verdicts_are_bit_74_of_the_rule_flags_from_version_187_and_older_files_play_without_them() {
         assert!(live_mission_verdicts(&[]) && !live_mission_verdicts(&["mission_verdicts".to_string()]));
         assert!(!Rules::default().mission_verdicts);
-        assert_eq!((RuleFlags::MISSION_VERDICTS, MISSION_VERDICTS_FROM, VERSION), (1 << 74, 187, 189));
+        assert_eq!((RuleFlags::MISSION_VERDICTS, MISSION_VERDICTS_FROM, VERSION), (1 << 74, 187, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::MISSION_VERDICTS));
         assert_eq!(OLDER.iter().filter(|&&v| v == 186).count(), 1, "186 is read, once");
         let (played, _) = play();
@@ -9390,10 +9747,422 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_hand_on_the_door_is_bit_84_of_the_rule_flags_from_version_197_and_older_files_play_without_it() {
+        assert!(live_operating_door(&[]) && !live_operating_door(&["operating_door".to_string()]));
+        assert!(!Rules::default().operating_door);
+        assert_eq!((RuleFlags::OPERATING_DOOR, OPERATING_DOOR_FROM, VERSION), (1 << 84, 197, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::OPERATING_DOOR));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 193).count(), 1, "193 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { operating_door: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.operating_door && RuleFlags::of_sim(&sim).has(RuleFlags::OPERATING_DOOR));
+        for (what, file) in [("version 193", marked(&bytes, 193)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.operating_door, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.operating_door, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_lost_enemy_and_the_zones_are_bit_80_from_version_193_and_older_files_play_without_them() {
+        assert!(live_lost_enemy_zones(&[]) && !live_lost_enemy_zones(&["lost_enemy_zones".to_string()]));
+        assert!(!Rules::default().lost_enemy_zones);
+        assert_eq!((RuleFlags::LOST_ENEMY_ZONES, LOST_ENEMY_ZONES_FROM, VERSION), (1 << 80, 193, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::LOST_ENEMY_ZONES));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 190).count(), 1, "190 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, fight_on_the_move: true, lost_enemy_zones: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.lost_enemy_zones && RuleFlags::of_sim(&sim).has(RuleFlags::LOST_ENEMY_ZONES));
+        // The oldest with a fight on the move, the one before the rule, and one from before the flags
+        for (what, file) in [("version 148", marked(&bytes, FIGHT_ON_THE_MOVE_FROM)), ("version 190", marked(&bytes, 190)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.lost_enemy_zones, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.lost_enemy_zones, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_hostages_follow_rules_are_bits_83_and_85_from_version_196_and_older_files_play_without_them() {
+        assert!(live_escort_follow(&[]) && !live_escort_follow(&["escort_follow".to_string()]));
+        assert!(!Rules::default().escort_follow && !Rules::default().hostages_hold_back);
+        assert_eq!((RuleFlags::ESCORT_FOLLOW, RuleFlags::HOSTAGES_HOLD_BACK, ESCORT_FOLLOW_FROM, HOSTAGES_HOLD_BACK_FROM, VERSION), (1 << 83, 1 << 85, 196, 196, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::ESCORT_FOLLOW) && RuleFlags::live(&[]).has(RuleFlags::HOSTAGES_HOLD_BACK));
+        assert!(!Rules::live(&LiveSettings { hostages_hold_back: false, ..LiveSettings::default() }, false, &[]).hostages_hold_back);
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { escort_follow: true, hostages_hold_back: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.escort_follow && sim.hostages_hold_back);
+        for (what, file) in [("version 195", marked(&bytes, 195)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.escort_follow && !rules.hostages_hold_back, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_throws_motion_is_bit_89_from_version_201_and_older_files_play_without_it() {
+        assert!(live_throw_motion(&[]) && !live_throw_motion(&["throw_motion".to_string()]));
+        assert!(!Rules::default().throw_motion);
+        assert_eq!((RuleFlags::THROW_MOTION, THROW_MOTION_FROM), (1 << 89, 201));
+        assert!(VERSION >= THROW_MOTION_FROM);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::THROW_MOTION));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { throw_motion: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.throw_motion && RuleFlags::of_sim(&sim).has(RuleFlags::THROW_MOTION));
+        for (what, file) in [("version 200", marked(&bytes, 200)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.throw_motion, "{what}");
+        }
+    }
+
+    #[test]
+    fn rounds_through_people_are_bit_91_from_version_203_and_older_files_play_without_it() {
+        assert!(live_through_people(&[]) && !live_through_people(&["through_people".to_string()]));
+        assert!(!Rules::default().through_people);
+        assert_eq!((RuleFlags::THROUGH_PEOPLE, THROUGH_PEOPLE_FROM), (1 << 91, 203));
+        assert!(VERSION >= THROUGH_PEOPLE_FROM);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::THROUGH_PEOPLE));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { through_people: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.through_people && RuleFlags::of_sim(&sim).has(RuleFlags::THROUGH_PEOPLE));
+        for (what, file) in [("version 202", marked(&bytes, 202)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.through_people, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_scope_water_and_a_climb_are_bit_90_from_version_202_and_older_files_play_without_it() {
+        assert!(live_pace_rules(&[]) && !live_pace_rules(&["pace_rules".to_string()]));
+        assert!(!Rules::default().pace_rules);
+        assert_eq!((RuleFlags::PACE_RULES, PACE_RULES_FROM), (1 << 90, 202));
+        assert!(VERSION >= PACE_RULES_FROM);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::PACE_RULES));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { pace_rules: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.pace_rules && RuleFlags::of_sim(&sim).has(RuleFlags::PACE_RULES));
+        for (what, file) in [("version 201", marked(&bytes, 201)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.pace_rules, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_busy_mans_hands_are_bit_92_from_version_204_and_older_files_play_without_it() {
+        assert!(live_hands_busy(&[]) && !live_hands_busy(&["hands_busy".to_string()]));
+        assert!(!Rules::default().hands_busy);
+        assert_eq!((RuleFlags::HANDS_BUSY, HANDS_BUSY_FROM), (1 << 92, 204));
+        assert!(VERSION >= HANDS_BUSY_FROM);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::HANDS_BUSY));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { hands_busy: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.hands_busy && RuleFlags::of_sim(&sim).has(RuleFlags::HANDS_BUSY));
+        for (what, file) in [("version 202", marked(&bytes, 202)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.hands_busy, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_yield_legs_are_bit_94_from_version_206_and_older_files_play_without_them() {
+        assert!(live_yield_legs(&[]) && !live_yield_legs(&["yield_legs".to_string()]));
+        assert!(!Rules::default().yield_legs);
+        assert_eq!((RuleFlags::YIELD_LEGS, YIELD_LEGS_FROM), (1 << 94, 206));
+        assert!(VERSION >= YIELD_LEGS_FROM);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::YIELD_LEGS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { yield_legs: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.yield_legs && RuleFlags::of_sim(&sim).has(RuleFlags::YIELD_LEGS));
+        for (what, file) in [("version 204", marked(&bytes, 204)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.yield_legs, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_gesture_arms_are_bit_99_from_version_215_and_older_files_play_without_them() {
+        assert!(live_gesture_arms(&[]) && !live_gesture_arms(&["gesture_arms".to_string()]));
+        assert!(!Rules::default().gesture_arms);
+        assert_eq!((RuleFlags::GESTURE_ARMS, GESTURE_ARMS_FROM, VERSION), (1 << 99, 215, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::GESTURE_ARMS));
+        assert_eq!(OLDER.iter().filter(|&&o| o == RAIL_GAPS_FROM).count(), 1, "214 is read");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { gesture_arms: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.gesture_arms && RuleFlags::of_sim(&sim).has(RuleFlags::GESTURE_ARMS));
+        for (what, file) in [("version 214", marked(&bytes, 214)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.gesture_arms, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_rail_gaps_are_bit_98_from_version_214_and_older_files_play_without_them() {
+        assert!(live_rail_gaps(&[]) && !live_rail_gaps(&["rail_gaps".to_string()]));
+        assert!(!Rules::default().rail_gaps);
+        assert_eq!((RuleFlags::RAIL_GAPS, RAIL_GAPS_FROM, VERSION), (1 << 98, 214, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::RAIL_GAPS));
+        assert_eq!(OLDER.iter().filter(|&&o| o == PEEK_RULES_FROM).count(), 1, "213 is read");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { rail_gaps: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.world.rail_gaps && RuleFlags::of_sim(&sim).has(RuleFlags::RAIL_GAPS));
+        for (what, file) in [("version 213", marked(&bytes, 213)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.rail_gaps, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_peek_rules_are_bit_97_from_version_213_and_older_files_play_without_them() {
+        assert!(live_peek_rules(&[]) && !live_peek_rules(&["peek_rules".to_string()]));
+        assert!(!Rules::default().peek_rules);
+        assert_eq!((RuleFlags::PEEK_RULES, PEEK_RULES_FROM, VERSION), (1 << 97, 213, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::PEEK_RULES));
+        assert_eq!(OLDER.iter().filter(|&&o| o == OBJECT_LINKS_FROM).count(), 1, "211 is read");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { peek_rules: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.peek_rules && RuleFlags::of_sim(&sim).has(RuleFlags::PEEK_RULES));
+        for (what, file) in [("version 211", marked(&bytes, 211)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.peek_rules, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_object_links_are_bit_93_from_version_211_and_older_files_play_without_them() {
+        assert!(live_object_links(&[]) && !live_object_links(&["object_links".to_string()]));
+        assert!(!Rules::default().object_links);
+        assert_eq!((RuleFlags::OBJECT_LINKS, OBJECT_LINKS_FROM, VERSION), (1 << 93, 211, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::OBJECT_LINKS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { object_links: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.object_links && RuleFlags::of_sim(&sim).has(RuleFlags::OBJECT_LINKS));
+        for (what, file) in [("version 209", marked(&bytes, 209)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.object_links, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_objective_objects_are_bit_96_from_version_209_and_older_files_play_without_them() {
+        assert!(live_objective_objects(&[]) && !live_objective_objects(&["objective_objects".to_string()]) && !live_objective_objects(&["objects_break".to_string()]));
+        assert!(!Rules::default().objective_objects);
+        assert_eq!((RuleFlags::OBJECTIVE_OBJECTS, OBJECTIVE_OBJECTS_FROM, VERSION), (1 << 96, 209, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::OBJECTIVE_OBJECTS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { objective_objects: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.objective_objects && RuleFlags::of_sim(&sim).has(RuleFlags::OBJECTIVE_OBJECTS));
+        for (what, file) in [("version 206", marked(&bytes, 206)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.objective_objects, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_reload_rules_are_bit_88_from_version_200_and_older_files_play_without_them() {
+        assert!(live_reload_rules(&[]) && !live_reload_rules(&["reload_rules".to_string()]));
+        assert!(!Rules::default().reload_rules);
+        assert_eq!((RuleFlags::RELOAD_RULES, RELOAD_RULES_FROM), (1 << 88, 200));
+        assert!(VERSION >= RELOAD_RULES_FROM);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::RELOAD_RULES));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { reload_rules: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.reload_rules && RuleFlags::of_sim(&sim).has(RuleFlags::RELOAD_RULES));
+        for (what, file) in [("version 199", marked(&bytes, 199)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.reload_rules, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_originals_trigger_is_bit_87_from_version_199_and_older_files_play_without_it() {
+        assert!(live_trigger_rules(&[]) && !live_trigger_rules(&["trigger_rules".to_string()]));
+        assert!(!Rules::default().trigger_rules);
+        assert_eq!((RuleFlags::TRIGGER_RULES, TRIGGER_RULES_FROM), (1 << 87, 199));
+        assert!(VERSION >= TRIGGER_RULES_FROM);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::TRIGGER_RULES));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { trigger_rules: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.trigger_rules && RuleFlags::of_sim(&sim).has(RuleFlags::TRIGGER_RULES));
+        for (what, file) in [("version 198", marked(&bytes, 198)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.trigger_rules, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.trigger_rules, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_mans_own_stats_are_bit_86_from_version_198_and_older_files_play_without_them() {
+        assert!(live_own_stats(&[]) && !live_own_stats(&["own_stats".to_string()]));
+        assert!(!Rules::default().own_stats);
+        assert_eq!((RuleFlags::OWN_STATS, OWN_STATS_FROM), (1 << 86, 198));
+        assert!(VERSION >= OWN_STATS_FROM);
+        assert!(RuleFlags::live(&[]).has(RuleFlags::OWN_STATS));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { own_stats: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.own_stats && RuleFlags::of_sim(&sim).has(RuleFlags::OWN_STATS));
+        for (what, file) in [("version 197", marked(&bytes, 197)), ("version 196", marked(&bytes, 196)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.own_stats, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.own_stats, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_follower_of_a_running_man_is_bit_82_from_version_195_and_older_files_play_without_it() {
+        assert!(live_followers_run(&[]) && !live_followers_run(&["followers_run".to_string()]));
+        assert!(!Rules::default().followers_run);
+        assert_eq!((RuleFlags::FOLLOWERS_RUN, FOLLOWERS_RUN_FROM, VERSION), (1 << 82, 195, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::FOLLOWERS_RUN));
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { followers_run: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.followers_run && RuleFlags::of_sim(&sim).has(RuleFlags::FOLLOWERS_RUN));
+        for (what, file) in [("version 194", marked(&bytes, 194)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.followers_run, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.followers_run, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_terrorists_climbs_are_bit_81_from_version_194_and_older_files_play_without_them() {
+        assert!(live_terrorist_climb(&[]) && !live_terrorist_climb(&["terrorist_climb".to_string()]));
+        assert!(!Rules::default().terrorist_climb);
+        assert_eq!((RuleFlags::TERRORIST_CLIMB, TERRORIST_CLIMB_FROM, VERSION), (1 << 81, 194, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::TERRORIST_CLIMB));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 193).count(), 1, "193 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, wall_strips: true, terrorist_climb: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.terrorist_climb && RuleFlags::of_sim(&sim).has(RuleFlags::TERRORIST_CLIMB));
+        for (what, file) in [("version 193", marked(&bytes, 193)), ("version 190", marked(&bytes, 190)), ("version 19", as_version(&plain, 19))] {
+            let rules = Recording::from_bytes(&file).unwrap_or_else(|e| panic!("{what}: {e}")).header.rules;
+            assert!(!rules.terrorist_climb, "{what}");
+            let mut sim = demo_sim();
+            rules.apply(&mut sim);
+            assert!(!sim.terrorist_climb, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_terrorists_legs_table_is_bit_77_from_version_190_and_older_files_play_without_it() {
+        assert!(live_terrorist_legs(&[]) && !live_terrorist_legs(&["terrorist_legs".to_string()]));
+        assert!(!Rules::default().terrorist_legs);
+        assert_eq!((RuleFlags::TERRORIST_LEGS, TERRORIST_LEGS_FROM, VERSION), (1 << 77, 190, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::TERRORIST_LEGS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 189).count(), 1, "189 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, terrorist_pace: true, terrorist_legs: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.terrorist_legs && RuleFlags::of_sim(&sim).has(RuleFlags::TERRORIST_LEGS));
+        let rules = Recording::from_bytes(&marked(&bytes, 189)).expect("version 189").header.rules;
+        assert!(!rules.terrorist_legs && rules.terrorist_pace, "a file of 189 keeps the terrorists' pace as it was");
+    }
+
+    #[test]
+    fn a_hostages_strip_ways_are_bit_78_from_version_191_and_older_files_play_without_them() {
+        assert!(live_hostage_strip_ways(&[]) && !live_hostage_strip_ways(&["hostage_strip_ways".to_string()]));
+        assert!(!Rules::default().hostage_strip_ways);
+        assert_eq!((RuleFlags::HOSTAGE_STRIP_WAYS, HOSTAGE_STRIP_WAYS_FROM, VERSION), (1 << 78, 191, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::HOSTAGE_STRIP_WAYS));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 189).count(), 1, "189 is read, once");
+        let (played, _) = play();
+        let plain = Recording { header: Header { rules: Rules { area_floors: true, walk_sweep: true, wall_strips: true, hostage_strip_ways: true, ..played.header.rules }, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.hostage_strip_ways && RuleFlags::of_sim(&sim).has(RuleFlags::HOSTAGE_STRIP_WAYS));
+        for version in [190, 189] {
+            let rules = Recording::from_bytes(&marked(&bytes, version)).expect("an older version").header.rules;
+            assert!(!rules.hostage_strip_ways && rules.wall_strips, "a file of {version} keeps the hostages' ways as they were");
+        }
+    }
+
+    #[test]
+    fn what_a_blast_does_to_a_mans_senses_is_bit_79_from_version_192_and_older_files_play_without_it() {
+        assert!(live_blast_senses(&[]) && !["blast_senses", "blast_rules", "bullet_stun"].iter().any(|r| live_blast_senses(&[r.to_string()])));
+        assert!(!Rules::default().blast_senses);
+        assert_eq!((RuleFlags::BLAST_SENSES, BLAST_SENSES_FROM, VERSION), (1 << 79, 192, 215));
+        assert!(RuleFlags::live(&[]).has(RuleFlags::BLAST_SENSES));
+        assert_eq!(OLDER.iter().filter(|&&v| v == 189).count(), 1, "189 is read, once");
+        let (played, _) = play();
+        let rules = Rules { area_floors: true, walk_sweep: true, blast_rules: true, bullet_stun: true, blast_senses: true, ..played.header.rules };
+        let plain = Recording { header: Header { rules, ..played.header.clone() }, ..played };
+        let bytes = plain.to_bytes();
+        let mut sim = demo_sim();
+        Recording::from_bytes(&bytes).unwrap().header.rules.apply(&mut sim);
+        assert!(sim.blast_senses && RuleFlags::of_sim(&sim).has(RuleFlags::BLAST_SENSES));
+        let rules = Recording::from_bytes(&marked(&bytes, 189)).expect("version 189").header.rules;
+        assert!(!rules.blast_senses && rules.blast_rules, "a file of 189 plays without it");
+    }
+
+    #[test]
     fn the_bloom_of_a_sprint_alone_is_bit_76_from_version_189_and_older_files_play_without_it() {
         assert!(live_bloom_on_sprint(&[]) && !live_bloom_on_sprint(&["bloom_on_sprint".to_string()]) && !live_bloom_on_sprint(&["bloom_by_speed".to_string()]));
         assert!(!Rules::default().bloom_on_sprint);
-        assert_eq!((RuleFlags::BLOOM_ON_SPRINT, BLOOM_ON_SPRINT_FROM, VERSION), (1 << 76, 189, 189));
+        assert_eq!((RuleFlags::BLOOM_ON_SPRINT, BLOOM_ON_SPRINT_FROM, VERSION), (1 << 76, 189, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::BLOOM_ON_SPRINT));
         assert_eq!(OLDER.iter().filter(|&&v| v == 188).count(), 1, "188 is read, once");
         let (played, _) = play();
@@ -9410,7 +10179,7 @@ pub(crate) mod tests {
     fn the_small_sounds_are_bit_75_of_the_rule_flags_from_version_188_and_older_files_play_without_them() {
         assert!(live_small_sounds(&[]) && !live_small_sounds(&["small_sounds".to_string()]));
         assert!(!Rules::default().small_sounds);
-        assert_eq!((RuleFlags::SMALL_SOUNDS, SMALL_SOUNDS_FROM, VERSION), (1 << 75, 188, 189));
+        assert_eq!((RuleFlags::SMALL_SOUNDS, SMALL_SOUNDS_FROM, VERSION), (1 << 75, 188, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::SMALL_SOUNDS));
         assert_eq!(OLDER.iter().filter(|&&v| v == 186).count(), 1, "186 is read, once");
         assert_eq!(OLDER.iter().filter(|&&v| v == 187).count(), 1, "and so is 187");
@@ -9434,7 +10203,7 @@ pub(crate) mod tests {
     fn the_missions_time_limits_are_bit_73_of_the_rule_flags_from_version_186_and_older_files_play_without_them() {
         assert!(live_timed_goals(&[]) && !live_timed_goals(&["timed_goals".to_string()]));
         assert!(!Rules::default().timed_goals);
-        assert_eq!((RuleFlags::TIMED_GOALS, TIMED_GOALS_FROM, VERSION), (1 << 73, 186, 189));
+        assert_eq!((RuleFlags::TIMED_GOALS, TIMED_GOALS_FROM, VERSION), (1 << 73, 186, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::TIMED_GOALS));
         assert_eq!(OLDER.iter().filter(|&&v| v == 183).count(), 1, "183 is read, once");
         assert!(!OLDER.contains(&184) && !OLDER.contains(&185), "other branches' versions");
@@ -9457,7 +10226,7 @@ pub(crate) mod tests {
     fn the_last_stock_ai_rules_are_bit_67_of_the_rule_flags_from_version_180_and_older_files_play_without_them() {
         assert!(live_stock_ai_rest(&[]) && !live_stock_ai_rest(&["stock_ai_rest".to_string()]));
         assert!(!Rules::default().stock_ai_rest);
-        assert_eq!((RuleFlags::STOCK_AI_REST, STOCK_AI_REST_FROM, VERSION), (1 << 67, 180, 189));
+        assert_eq!((RuleFlags::STOCK_AI_REST, STOCK_AI_REST_FROM, VERSION), (1 << 67, 180, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::STOCK_AI_REST));
         assert_eq!(OLDER.iter().filter(|&&v| v == 179).count(), 1, "179 is read, once");
         let (played, _) = play();
@@ -9480,7 +10249,7 @@ pub(crate) mod tests {
     fn hidden_hunt_starts_are_bit_69_of_the_rule_flags_from_version_182_and_older_files_play_without_them() {
         assert!(live_hunt_hidden(&[]) && !live_hunt_hidden(&["hunt_hidden".to_string()]));
         assert!(!Rules::default().hunt_hidden);
-        assert_eq!((RuleFlags::HUNT_HIDDEN, HUNT_HIDDEN_FROM, VERSION), (1 << 69, 182, 189));
+        assert_eq!((RuleFlags::HUNT_HIDDEN, HUNT_HIDDEN_FROM, VERSION), (1 << 69, 182, 215));
         // It goes with the fire teams, which are the player's setting
         let live = |on, off: &[String]| Rules::live(&LiveSettings { hunt_teams: on, ..LiveSettings::default() }, false, off).hunt_hidden;
         assert_eq!((live(false, &[]), live(true, &[]), live(true, &["hunt_hidden".to_string()])), (false, true, false));
@@ -9522,7 +10291,7 @@ pub(crate) mod tests {
     fn hunt_fire_teams_are_bit_35_of_the_rule_flags_from_version_127_and_older_files_play_without_them() {
         assert!(live_hunt_teams(&[]) && !live_hunt_teams(&["hunt_teams".to_string()]));
         assert!(!Rules::default().hunt_teams);
-        assert_eq!((RuleFlags::HUNT_TEAMS, VERSION, HUNT_TEAMS_FROM), (1 << 35, 189, 127));
+        assert_eq!((RuleFlags::HUNT_TEAMS, VERSION, HUNT_TEAMS_FROM), (1 << 35, 215, 127));
         // The setting is the player's: off as it starts, on only where he has it on and the card does not turn it off
         let live = |on, off: &[String]| Rules::live(&LiveSettings { hunt_teams: on, ..LiveSettings::default() }, false, off).hunt_teams;
         assert_eq!((live(false, &[]), live(true, &[]), live(true, &["hunt_teams".to_string()])), (false, true, false));
@@ -9542,7 +10311,7 @@ pub(crate) mod tests {
     /// written again in four
     #[test]
     fn the_rule_word_is_eight_bytes_from_version_123_and_four_before() {
-        assert_eq!(VERSION, 189);
+        assert_eq!(VERSION, 215);
         let (played, _) = play();
         let plain = Recording { header: Header { rules: Rules { load_pace: true, ..played.header.rules }, ..played.header.clone() }, ..played };
         let bytes = plain.to_bytes();
@@ -9637,7 +10406,7 @@ pub(crate) mod tests {
     fn the_fragments_of_a_frag_are_bit_68_of_the_rule_flags_from_version_181_and_older_files_play_without_them() {
         assert!(live_frag_fragments(&[]) && !live_frag_fragments(&["frag_fragments".to_string()]) && !live_frag_fragments(&["real_frags".to_string()]));
         assert!(!Rules::default().frag_fragments);
-        assert_eq!((RuleFlags::FRAG_FRAGMENTS, FRAG_FRAGMENTS_FROM, VERSION), (1 << 68, 181, 189));
+        assert_eq!((RuleFlags::FRAG_FRAGMENTS, FRAG_FRAGMENTS_FROM, VERSION), (1 << 68, 181, 215));
         assert!(RuleFlags::live(&[]).has(RuleFlags::FRAG_FRAGMENTS));
         assert_eq!(OLDER.iter().filter(|&&v| v == 179).count(), 1, "179 is read, once");
         let (played, _) = play();
@@ -9753,7 +10522,7 @@ pub(crate) mod tests {
     fn the_motion_clock_is_bit_65_from_version_178_and_older_files_play_without_it() {
         assert!(live_motion_clock(&[]) && !live_motion_clock(&["motion_clock".to_string()]));
         assert!(!Rules::default().motion_clock);
-        assert_eq!((RuleFlags::MOTION_CLOCK, VERSION, MOTION_CLOCK_FROM), (1 << 65, 189, 178));
+        assert_eq!((RuleFlags::MOTION_CLOCK, VERSION, MOTION_CLOCK_FROM), (1 << 65, 215, 178));
         assert!(RuleFlags::live(&[]).has(RuleFlags::MOTION_CLOCK));
         let (played, _) = play();
         let plain = Recording { header: Header { rules: Rules { motion_clock: true, ..played.header.rules }, ..played.header.clone() }, ..played };
@@ -9813,7 +10582,7 @@ pub(crate) mod tests {
     fn a_followers_floor_rule_is_bit_29_of_the_rule_flags_from_version_119_and_older_files_play_without_it() {
         assert!(live_follow_floor(&[]) && !live_follow_floor(&["follow_floor".to_string()]));
         assert!(!Rules::default().follow_floor);
-        assert_eq!((RuleFlags::FOLLOW_FLOOR, VERSION, FOLLOW_FLOOR_FROM), (1 << 29, 189, 119));
+        assert_eq!((RuleFlags::FOLLOW_FLOOR, VERSION, FOLLOW_FLOOR_FROM), (1 << 29, 215, 119));
         assert!(RuleFlags::live(&[]).has(RuleFlags::FOLLOW_FLOOR));
         let (played, _) = play();
         let plain = Recording { header: Header { rules: Rules { follow_floor: true, ..played.header.rules }, ..played.header.clone() }, ..played };
@@ -9837,7 +10606,7 @@ pub(crate) mod tests {
     fn things_that_break_are_bit_28_of_the_rule_flags_from_version_120_and_older_files_play_without_them() {
         assert!(live_objects_break(&[]) && !live_objects_break(&["objects_break".to_string()]));
         assert!(!Rules::default().objects_break);
-        assert_eq!((RuleFlags::OBJECTS_BREAK, VERSION, OBJECTS_BREAK_FROM), (1 << 28, 189, 120));
+        assert_eq!((RuleFlags::OBJECTS_BREAK, VERSION, OBJECTS_BREAK_FROM), (1 << 28, 215, 120));
         assert!(RuleFlags::live(&[]).has(RuleFlags::OBJECTS_BREAK));
         let (played, _) = play();
         let plain = Recording { header: Header { rules: Rules { objects_break: true, ..played.header.rules }, ..played.header.clone() }, ..played };
@@ -9885,7 +10654,7 @@ pub(crate) mod tests {
     fn the_charges_as_the_originals_are_bit_27_of_the_rule_flags_from_version_117_and_older_files_play_without_them() {
         assert!(live_charge_rules(&[]) && !live_charge_rules(&["charge_rules".to_string()]));
         assert!(!Rules::default().charge_rules);
-        assert_eq!((RuleFlags::CHARGE_RULES, VERSION, CHARGE_RULES_FROM), (1 << 27, 189, 117));
+        assert_eq!((RuleFlags::CHARGE_RULES, VERSION, CHARGE_RULES_FROM), (1 << 27, 215, 117));
         assert!(RuleFlags::live(&[]).has(RuleFlags::CHARGE_RULES));
         let (played, _) = play();
         let plain = Recording { header: Header { rules: Rules { charge_rules: true, ..played.header.rules }, ..played.header.clone() }, ..played };
@@ -10067,7 +10836,7 @@ mod door_destroyed_rule {
         let bytes = header(on).to_bytes();
         let flags = RuleFlags::of(&on);
         assert!(flags.has(RuleFlags::DOOR_DESTROYED) && RuleFlags::from_bits(flags.bits()).is_ok());
-        let off = header(Rules { door_destroyed: false, blast_rules: false, launched_rounds: false, ..on });
+        let off = header(Rules { door_destroyed: false, blast_rules: false, blast_senses: false, launched_rounds: false, ..on });
         assert!(!Recording::from_bytes(&off.to_bytes()).unwrap().header.rules.door_destroyed);
         // The last older version keeps its flags and plays without the rule, even with the bit set
         let mut as_106 = bytes.clone();
@@ -10086,7 +10855,7 @@ mod door_destroyed_rule {
         on.apply(&mut sim);
         assert!(sim.door_destroyed && sim.debris_count == 5);
         assert!(RuleFlags::of_sim(&sim).has(RuleFlags::DOOR_DESTROYED | RuleFlags::DEBRIS_HIGH));
-        Rules { door_destroyed: false, blast_rules: false, launched_rounds: false, ..on }.apply(&mut sim);
+        Rules { door_destroyed: false, blast_rules: false, blast_senses: false, launched_rounds: false, ..on }.apply(&mut sim);
         assert!(!sim.door_destroyed && RuleFlags::of_sim(&sim).bits() & RuleFlags::DOOR_DESTROYED == 0);
     }
 }
@@ -10107,7 +10876,7 @@ mod blast_rules_rule {
         let header = |rules| Recording { version: VERSION, header: Header { rules, ..tests::header() }, inputs: Vec::new(), checks: Vec::new(), radio: None };
         let bytes = header(on).to_bytes();
         assert!(Recording::from_bytes(&bytes).unwrap().header.rules.blast_rules);
-        let off = header(Rules { blast_rules: false, launched_rounds: false, ..on });
+        let off = header(Rules { blast_rules: false, blast_senses: false, launched_rounds: false, ..on });
         assert!(!Recording::from_bytes(&off.to_bytes()).unwrap().header.rules.blast_rules);
         // Older versions keep their flags and play without the rule, even with the bit set
         for old in [104u8, 107] {
@@ -10189,7 +10958,7 @@ mod elite_balance_tests {
 
     #[test]
     fn a_recording_keeps_the_rows_numbers_in_bit_50_from_version_145_and_older_files_play_without_them() {
-        assert_eq!((RuleFlags::ELITE_BALANCE, ELITE_BALANCE_FROM, VERSION), (1 << 50, 145, 189));
+        assert_eq!((RuleFlags::ELITE_BALANCE, ELITE_BALANCE_FROM, VERSION), (1 << 50, 145, 215));
         assert!(!RuleFlags::live(&[]).has(RuleFlags::ELITE_BALANCE), "a setting, not a rule of every game");
         // Numbers no row has: the file's are kept, whatever the table says by then
         let numbers = Balance { notice: 0.7, reaction: 0.2, spread: 1.4, near: 900.0, settle: 0.8 };

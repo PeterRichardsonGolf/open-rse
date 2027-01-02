@@ -77,6 +77,9 @@ fn a_bullet_stopped_short_of_a_charge_leaves_it() {
 
 #[test]
 fn thirty_points_of_bullets_destroy_a_device_which_throws_its_pieces() {
+    if crate::test_data_missing() {
+        return;
+    }
     let mut sim = room();
     if sim.ecm.explosion("Grenade").is_none() {
         eprintln!("SKIPPED: no game data");
@@ -129,7 +132,7 @@ fn a_charge_set_off_sets_off_those_in_reach_once_each() {
 /// A shot as `shot`, with `energy` left in the bullet
 fn spent_shot(sim: &mut Sim, x: f32, energy: f32) -> Vec<Event> {
     let eye = [x, 3.0, -300.0];
-    let carry = Pierced { muzzle: eye, start: eye, flown: 0.0, energy, rooms: Vec::new(), seen: Vec::new(), doors: Vec::new(), cars: Vec::new(), devices: Vec::new() };
+    let carry = Pierced { muzzle: eye, start: eye, flown: 0.0, energy, rooms: Vec::new(), seen: Vec::new(), doors: Vec::new(), cars: Vec::new(), devices: Vec::new(), men: Vec::new(), aim: [0.0, 0.0, 1.0] };
     let mut ev = Vec::new();
     sim.bullet_on(eye, [0.0, 0.0, 1.0], Shooter::Player(0), &mut ev, Some(carry));
     sim.harm_struck_devices(&mut ev);

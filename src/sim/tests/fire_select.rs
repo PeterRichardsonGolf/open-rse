@@ -202,7 +202,7 @@ fn the_key_is_ignored_while_the_other_gun_is_being_drawn_and_the_modes_stay_on_t
 #[test]
 fn the_key_is_ignored_while_a_throw_is_charged_a_door_or_object_is_used_or_the_body_is_in_the_air_or_climbing() {
     let busy: [(&str, fn(&mut Sim) -> Input); 4] = [
-        ("a throw", |sim| { sim.players[0].throw = Some(Throw { start: 0.0, charge: 0.5, thrown: false }); holding() }),
+        ("a throw", |sim| { sim.players[0].throw = Some(Throw { start: 0.0, charge: 0.5, thrown: false, motion: 0, length: THROW_SECONDS }); holding() }),
         ("a use", |_| Input { use_key: true, ..holding() }),
         ("the air", |sim| { sim.players[0].player.on_ground = false; holding() }),
         ("a climb", |sim| { sim.players[0].climbing = Some(Climb { from: [0.0, 0.0, -350.0], to: [0.0, 50.0, -350.0], start: 0.0, ledge: None }); holding() }),

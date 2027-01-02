@@ -29,6 +29,8 @@ pub const BASE_ART: [u32; 2] = [640, 480];
 
 /// A logo pixel is the logo's own when any channel differs from the art under it by more than this
 const LOGO_DIFF: u8 = 40;
+/// A gap in the logo's letters is filled when its sides are this near, in the logo's pixels
+const LOGO_GAP: i32 = 2;
 
 /// Every rectangle of HOME, in points
 #[derive(Clone, Debug, PartialEq)]
@@ -60,7 +62,7 @@ const TOP_CROP: f32 = 22.0;
 /// On windows wider than the art, the part of its width that fades to black at its right edge
 const FADE: f32 = 0.15;
 /// The logo's letters: its pixels at this many u, this far from the box's right and down
-const LOGO_SCALE: f32 = 1.2;
+const LOGO_SCALE: f32 = 1.7;
 const LOGO_RIGHT: f32 = 48.0;
 const LOGO_DOWN: f32 = 24.0;
 /// The menu column: its left at this part of the box's width, the first entry this far down,
@@ -134,20 +136,35 @@ pub fn layout(size: [f32; 2], art_px: [u32; 2], logo_px: [u32; 2], continues: [b
 
 /// The logo's letters alone, as RGBA the logo's size: a pixel of `logo` (RGBA, the colour key's
 /// pixels already clear) is kept where any channel differs by more than `LOGO_DIFF` from the art
-/// `bg` (RGBA, `bg_w` wide)
-/// under it, the logo placed at `at`; everything else is clear.
+/// `bg` (RGBA, `bg_w` wide) under it, the logo placed at `at`, or where it is a thin gap among such
+/// pixels (a line of the art as bright as the letter over it); everything else is clear.
 pub fn logo_letters(logo: &[u8], bg: &[u8], bg_w: u32, at: [u32; 2], size: [u32; 2]) -> Vec<u8> {
     let [w, h] = size;
-    let mut out = vec![0u8; (w * h * 4) as usize];
+    let index = |x: u32, y: u32| (y * w + x) as usize;
+    let solid = |i: usize| logo.get(i * 4..i * 4 + 4).is_some_and(|p| p[3] != 0);
+    let mut kept = vec![false; (w * h) as usize];
     for y in 0..h {
         for x in 0..w {
-            let i = ((y * w + x) * 4) as usize;
-            let Some(p) = logo.get(i..i + 4) else { continue };
+            let i = index(x, y);
+            let Some(p) = logo.get(i * 4..i * 4 + 4) else { continue };
             let j = (((at[1] + y) * bg_w + at[0] + x) * 4) as usize;
             let under = if at[0] + x < bg_w { bg.get(j..j + 3) } else { None };
             let differs = under.is_none_or(|q| p.iter().zip(q).any(|(a, b)| a.abs_diff(*b) > LOGO_DIFF));
-            if p[3] != 0 && differs {
-                out[i..i + 4].copy_from_slice(p);
+            kept[i] = solid(i) && differs;
+        }
+    }
+    // A gap: kept pixels on both sides of it, across or up and down, each within `LOGO_GAP`
+    let near = |x: u32, y: u32, dx: i32, dy: i32| (1..=LOGO_GAP).any(|n| {
+        let (x, y) = (x as i32 + dx * n, y as i32 + dy * n);
+        x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h && kept[index(x as u32, y as u32)]
+    });
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = index(x, y);
+            let gap = || solid(i) && (near(x, y, -1, 0) && near(x, y, 1, 0) || near(x, y, 0, -1) && near(x, y, 0, 1));
+            if kept[i] || gap() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&logo[i * 4..i * 4 + 4]);
             }
         }
     }
@@ -293,7 +310,8 @@ const FOOT_RIGHT: f32 = 32.0;
 const PROMPT_GAP: f32 = 28.0;
 const KEY_GAP: f32 = 8.0;
 const TIP_GAP: f32 = 16.0;
-/// The foot strip's text, at its listed OCRB size; the prompts' labels in egui's font at this size, with a floor
+/// COMING's text, at its listed OCRB size; the foot strip's lines and its prompts' labels in egui's font at this size,
+/// with a floor
 const FOOT_TEXT: u32 = 12;
 const LABEL: f32 = 14.0;
 /// START after the custom mission's CONTINUE line, this far after it
@@ -475,8 +493,6 @@ impl Page {
         // The foot strip: the version line, the tooltip (or the launcher's word), the prompts
         let foot = r(&l.foot);
         p.rect_filled(foot, 0.0, Color32::BLACK.gamma_multiply(FOOT_ALPHA));
-        let text_h = face.height(ctx, FOOT_TEXT, u);
-        let text_y = foot.center().y - text_h / 2.0;
         let mut prompts: Vec<(Action, &str)> = vec![(Action::Confirm, "Open")];
         // Continue only beside its CONTINUE line (START with no line still says why it starts nothing)
         if c.can_start && c.lines[1].is_some() {
@@ -518,11 +534,12 @@ impl Page {
         // cut to fit: the tooltip first, the version line in what is left
         let (left, right) = (foot.left() + FOOT_LEFT * u, x + PROMPT_GAP * u - TIP_GAP * u);
         let room = (right - left).max(0.0);
-        let measure = |t: &str| c.ink.text_w(FOOT_TEXT, t);
+        let measure = |t: &str| p.layout_no_wrap(t.to_string(), label_font.clone(), TEXT).size().x;
         let tip = ellipsize(&c.foot, room, measure);
         let version = ellipsize(&c.version, (room - measure(&tip) - TIP_GAP * u).max(0.0), measure);
-        c.ink.say(FOOT_TEXT, Pos2::new(left, text_y), egui::Align::Min, &version, c.colours.version);
-        c.ink.say(FOOT_TEXT, Pos2::new(right, text_y), egui::Align::Max, &tip, TEXT);
+        let y = foot.center().y;
+        p.text(Pos2::new(left, y), egui::Align2::LEFT_CENTER, &version, label_font.clone(), c.colours.version);
+        p.text(Pos2::new(right, y), egui::Align2::RIGHT_CENTER, &tip, label_font.clone(), TEXT);
         out
     }
 }
@@ -602,7 +619,7 @@ mod tests {
         assert!((l.logo.right() - (b.right() - 48.0 * 1440.0 / 1080.0)).abs() < 0.01, "{:?}", l.logo);
         let l = layout([1920.0, 1080.0], ART, LOGO, [false, false], FACE, GLYPH, 1.0);
         assert!((l.entries[0].x - 0.615 * 1920.0).abs() < 0.01 && (l.entries[0].y - 400.0).abs() < 0.01);
-        assert!((l.logo.w - 411.0 * 1.2).abs() < 0.01 && (l.logo.y - 24.0).abs() < 0.01 && (l.logo.right() - (1920.0 - 48.0)).abs() < 0.01);
+        assert!((l.logo.w - 411.0 * 1.7).abs() < 0.01 && (l.logo.y - 24.0).abs() < 0.01 && (l.logo.right() - (1920.0 - 48.0)).abs() < 0.01);
         assert!((l.foot.h - 52.0).abs() < 0.01 && (l.foot.bottom() - 1080.0).abs() < 0.01);
     }
 
@@ -651,6 +668,28 @@ mod tests {
         assert_eq!(out.chunks(4).skip(1).map(|p| p[3]).collect::<Vec<_>>(), vec![0, 0, 0]);
     }
 
+    /// A line of the art as bright as the letter over it leaves no hole in the letter
+    #[test]
+    fn a_line_of_the_art_under_a_letter_leaves_no_hole_in_it() {
+        let (w, h) = (9u32, 9u32);
+        let white = [250u8, 250, 250, 255];
+        let at = |x: u32, y: u32| (1..8).contains(&x) && (1..8).contains(&y);
+        let mut logo = Vec::new();
+        let mut bg = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                // The art's bright line runs across the whole picture, over and beside the letter
+                let under = if y == 4 { white } else { [0, 0, 0, 255] };
+                logo.extend(if at(x, y) { white } else { under });
+                bg.extend(under);
+            }
+        }
+        let out = logo_letters(&logo, &bg, w, [0, 0], [w, h]);
+        let kept = |x: u32, y: u32| out[((y * w + x) * 4 + 3) as usize] != 0;
+        assert!((2..7).all(|x| kept(x, 4)), "the letter is whole");
+        assert!(!kept(0, 4) && !kept(8, 4) && !kept(0, 0), "the art beside it stays off");
+    }
+
     /// The install's own pictures give the measured mask: 23111 of the logo's pixels, in the box
     /// x 40..407, y 8..172 of the logo picture. Skipped without the game's data.
     #[test]
@@ -671,7 +710,17 @@ mod tests {
             .map(|(i, _)| (i as u32 % logo.width, i as u32 / logo.width))
             .collect();
         let bx = (kept.iter().map(|p| p.0).min(), kept.iter().map(|p| p.0).max(), kept.iter().map(|p| p.1).min(), kept.iter().map(|p| p.1).max());
-        assert_eq!((kept.len(), bx), (23111, (Some(40), Some(407), Some(8), Some(172))));
+        assert_eq!(bx, (Some(40), Some(407), Some(8), Some(172)));
+        // The measured mask is what differs from the art; the gaps filled in the letters come on top, and are few
+        let (lw, rgba, art) = (logo.width, logo.to_rgba8_keyed_solid(key), bg.to_rgba8_palette_solid());
+        let differs = |&(x, y): &(u32, u32)| {
+            let p = &rgba[((y * lw + x) * 4) as usize..][..4];
+            let q = &art[(((LOGO_AT[1] + y) * bg.width + LOGO_AT[0] + x) * 4) as usize..][..3];
+            p.iter().zip(q).any(|(a, b)| a.abs_diff(*b) > LOGO_DIFF)
+        };
+        let measured = kept.iter().filter(|p| differs(p)).count();
+        assert_eq!(measured, 23111);
+        assert!(kept.len() - measured < measured / 10, "{} filled", kept.len() - measured);
     }
 
     #[test]

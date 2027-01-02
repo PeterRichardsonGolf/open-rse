@@ -3748,12 +3748,14 @@ fn rm06_runs() -> Option<&'static [Searched; 4]> {
     static RUNS: std::sync::OnceLock<Option<[Searched; 4]>> = std::sync::OnceLock::new();
     RUNS.get_or_init(|| {
         let one = |ordered: bool| rm06_team([29756.0, 32747.0, 32530.0]).map(|(mut sim, mut squad)| {
-            // The case as it was set up: at the pace ours moved at before `Sim::motion_clock`
-            (sim.ordered_search, sim.motion_clock) = (ordered, false);
+            // The case as it was set up: at the pace ours moved at before `Sim::motion_clock`, and its doors turning at
+            // the press, and with no slowing on the way up, by whose timing the teams take their sectors
+            (sim.ordered_search, sim.motion_clock, sim.operating_door) = (ordered, false, false);
+            sim.pace_rules = false;
             record(sim, squad, SearchScope::Own, 900.0)
         });
         let three = |ordered: bool| rm06_teams(ordered).map(|(mut sim, mut squad)| {
-            sim.motion_clock = false;
+            (sim.motion_clock, sim.operating_door, sim.pace_rules) = (false, false, false);
             record(sim, squad, SearchScope::All, 900.0)
         });
         Some([one(false)?, one(true)?, three(false)?, three(true)?])
@@ -4411,6 +4413,8 @@ fn every_sector_swept_is_in_the_teams_log_with_how_and_from_where() {
 /// until it ends (at most 900 s)
 fn rm13_searched() -> Option<(Sim, Squad)> {
     let (mut sim, spawns) = level("rm13")?;
+    // The walk as it was set up: its doors turning at the press
+    sim.operating_door = false;
     sim.npcs.retain(|n| n.mind.is_none());
     sim.rules = None;
     sim.team_search = true;
@@ -5078,4 +5082,88 @@ fn a_man_at_the_lip_of_a_slit_in_the_floor_finds_a_way_off_it() {
         let stuck = squad.events.iter().filter(|e| matches!(e, AiEvent::MemberStuck { .. })).count();
         assert!(came && stuck == 0, "from {from:?}: ended at {:?}, {stuck} times stuck", pos(&sim, man));
     }
+}
+
+/// par+: rainbow_ai
+/// rm06's three elite teams searching on the player's order: the ticks, of the first `seconds`, on
+/// which two of them are going to one room under a roof; none without the data
+fn ticks_with_a_room_shared(splitsearch: bool, seconds: f32) -> Option<usize> {
+    let (mut sim, mut squad) = rm06_teams(true)?;
+    sim.search_mend = true;
+    squad.set_ai(RainbowAi::Elite, 7);
+    squad.set_switches(crate::sim::squad::Switches { splitsearch, ..Default::default() });
+    assert_eq!(squad.command(&mut sim, HUMAN, Command::TeamsSearch(SearchScope::All, false)), "Search");
+    let mut shared = 0;
+    for _ in 0..(seconds / TICK) as usize {
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        let sweep = squad.sweep.as_ref().unwrap();
+        let rooms: Vec<u32> = squad.teams().filter_map(|t| t.team.search.as_ref().and_then(|r| r.target)).filter(|&s| !sweep.sector(s).open).map(|s| sweep.sector(s).room).collect();
+        shared += usize::from(rooms.iter().enumerate().any(|(i, r)| rooms[..i].contains(r)));
+    }
+    Some(shared)
+}
+
+#[test]
+fn searching_teams_with_few_terrorists_left_take_separate_rooms() {
+    let (Some(with), Some(without)) = (ticks_with_a_room_shared(true, 900.0), ticks_with_a_room_shared(false, 900.0)) else { return };
+    println!("SPLITSEARCH shared-room ticks: {with} with, {without} without");
+    assert!(without > 0, "the scene does not test the part");
+    assert!(with * 4 < without, "{with} with against {without} without");
+}
+
+// The original's teams search tick for tick as they did, the part on or off
+#[test]
+fn the_originals_teams_search_the_same_with_the_split_part_on_and_off() {
+    let sums = |splitsearch: bool| {
+        let (mut sim, mut squad) = rm06_teams(true)?;
+        squad.set_switches(crate::sim::squad::Switches { splitsearch, ..Default::default() });
+        assert_eq!(squad.command(&mut sim, HUMAN, Command::TeamsSearch(SearchScope::All, false)), "Search");
+        let mut sums = Vec::new();
+        for _ in 0..(300.0 / TICK) as usize {
+            let input = stand(&sim);
+            squad.tick(&mut sim, HUMAN, input);
+            sums.push(sim.checksum());
+        }
+        Some(sums)
+    };
+    assert!(sums(true) == sums(false), "the original's search changed");
+}
+
+// The count falls to the few while two teams already go to one room: one of them picks again
+#[test]
+fn with_few_left_the_farther_of_two_teams_bound_for_one_room_picks_again() {
+    let Some((mut sim, mut squad)) = rm06_teams(true) else { return };
+    sim.search_mend = true;
+    squad.set_ai(RainbowAi::Elite, 7);
+    let off = crate::sim::squad::Switches { splitsearch: false, ..Default::default() };
+    squad.set_switches(off);
+    assert_eq!(squad.command(&mut sim, HUMAN, Command::TeamsSearch(SearchScope::All, false)), "Search");
+    let shared = |squad: &Squad| {
+        let sweep = squad.sweep.as_ref().unwrap();
+        let rooms: Vec<u32> = squad.teams().filter_map(|t| t.team.search.as_ref().and_then(|r| r.target)).filter(|&s| !sweep.sector(s).open).map(|s| sweep.sector(s).room).collect();
+        rooms.iter().enumerate().any(|(i, r)| rooms[..i].contains(r))
+    };
+    let tick = |sim: &mut Sim, squad: &mut Squad| {
+        let input = stand(sim);
+        squad.tick(sim, HUMAN, input);
+    };
+    let mut found = false;
+    for _ in 0..(900.0 / TICK) as usize {
+        tick(&mut sim, &mut squad);
+        if shared(&squad) {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "the scene does not test the part");
+    squad.set_switches(Default::default());
+    for _ in 0..3 {
+        tick(&mut sim, &mut squad);
+    }
+    assert!(!shared(&squad), "two teams still go to one room at once");
+    for _ in 0..(2.0 / TICK) as usize {
+        tick(&mut sim, &mut squad);
+    }
+    assert!(!shared(&squad), "two teams still go to one room");
 }

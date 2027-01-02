@@ -122,7 +122,7 @@ impl Shell {
 
     /// The rows a list or text box has, the rows it shows and where it is scrolled to, with the
     /// key of the thing that holds its first row
-    fn list_extent(&self, i: usize, w: &Widget) -> Option<(Key, usize, usize, usize)> {
+    pub(super) fn list_extent(&self, i: usize, w: &Widget) -> Option<(Key, usize, usize, usize)> {
         let kept = self.scroll.get(&(self.scroll_screen(), i)).copied().unwrap_or(0);
         if self.screen == "planning_kit" && matches!(w.id, 12 | 16) {
             let want = if self.kit_open.as_ref()?.slot.is_uniform() { 16 } else { 12 };
@@ -136,10 +136,8 @@ impl Shell {
             return Some((Key::Row(i), self.list_len(i), self.list_visible(w), kept));
         }
         if self.screen == "results" {
-            let d = self.debrief.as_ref()?;
-            let font = w.font.as_deref().unwrap_or("OCRB10");
-            let h = self.assets.text_height(font).max(1.0);
-            return Some((Key::Row(i), d.objectives.len(), (w.h.max(1) as f32 / h).floor() as usize, kept));
+            self.debrief.as_ref()?;
+            return Some((Key::Row(i), self.result_lines(w).len(), self.result_row(w).1, kept));
         }
         let (lines, visible) = self.text_list_extent(w)?;
         match self.prompt.as_ref().filter(|p| p.widgets.get(i).is_some_and(|pw| pw.id == w.id && pw.x == w.x && pw.y == w.y)) {

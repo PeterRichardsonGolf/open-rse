@@ -72,6 +72,12 @@ struct Edge {
 
 #[cfg(test)]
 thread_local! {
+    /// How many sorted lists of places to try this thread has made
+    pub static PLACES_SORTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// How many walk grids this thread has made
     pub static GRIDS_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -171,10 +177,15 @@ impl Grid {
     /// the floors at its two ends, as the hatch of cl10's hold: no team comes down there, and none out, without it. The original's
     /// planner takes no waypoint in the hold: its own bug, fixed by default.
     pub fn with_ladders(world: &CollisionWorld, map: &dyn Level, visibility: &Visibility, seeds: &[(V3, Vec<u32>)], ladders: &[Ladder], climb_ledges: bool, sht: Option<&crate::sht::Sht>) -> Grid {
-        Grid::grown(world, map, visibility, seeds, &[], ladders, climb_ledges, sht, false)
+        Grid::grown(world, map, visibility, seeds, &[], ladders, climb_ledges, sht, false, false)
     }
 
-    fn grown(world: &CollisionWorld, map: &dyn Level, visibility: &Visibility, seeds: &[(V3, Vec<u32>)], own: &[(V3, Vec<u32>)], ladders: &[Ladder], climb_ledges: bool, sht: Option<&crate::sht::Sht>, team: bool) -> Grid {
+    /// The hostages' grid with its ways up by the ledge strips, as the squad's has them (`Sim::hostage_strip_ways`)
+    pub(crate) fn with_ladders_by_strips(world: &CollisionWorld, map: &dyn Level, visibility: &Visibility, seeds: &[(V3, Vec<u32>)], ladders: &[Ladder], sht: Option<&crate::sht::Sht>) -> Grid {
+        Grid::grown(world, map, visibility, seeds, &[], ladders, true, sht, false, true)
+    }
+
+    fn grown(world: &CollisionWorld, map: &dyn Level, visibility: &Visibility, seeds: &[(V3, Vec<u32>)], own: &[(V3, Vec<u32>)], ladders: &[Ladder], climb_ledges: bool, sht: Option<&crate::sht::Sht>, team: bool, by_strip: bool) -> Grid {
         let mut ladders = ladders.to_vec();
         // The doorways opened for a far crossing, and the far links left out again (the squad's own grid)
         let mut opened: HashSet<usize> = HashSet::new();
@@ -191,7 +202,7 @@ impl Grid {
         // Each round links a strip, opens a doorway, bars a link, lets a step pass or tries new feet, none of which is undone,
         // so the rounds end
         loop {
-            let (grid, far, cut) = Grid::spread(world, map, visibility, seeds, &own, &ladders, climb_ledges, sht, team, strips.as_ref(), &opened, &barred, &passed);
+            let (grid, far, cut) = Grid::spread(world, map, visibility, seeds, &own, &ladders, climb_ledges, sht, team, by_strip, strips.as_ref(), &opened, &barred, &passed);
             if !climb_ledges {
                 return grid;
             }
@@ -605,7 +616,7 @@ impl Grid {
     /// and their order then come out the same wherever the teams start, so that the level has one
     /// prepared map (`tactical::cache`).
     pub fn for_squad_with(world: &CollisionWorld, map: &dyn Level, visibility: &Visibility, seeds: &[(V3, Vec<u32>)], own: &[(V3, Vec<u32>)], ladders: &[Ladder], sht: Option<&crate::sht::Sht>) -> Grid {
-        Grid::grown(world, map, visibility, seeds, own, ladders, true, sht, true)
+        Grid::grown(world, map, visibility, seeds, own, ladders, true, sht, true, true)
     }
 
     /// Whether the places stand at one end of `ladder` and no way of theirs leads to its other end
@@ -619,12 +630,13 @@ impl Grid {
         !(foot.is_empty() && land.is_empty()) && !foot.iter().any(|g| land.contains(g))
     }
 
-    fn spread(world: &CollisionWorld, map: &dyn Level, visibility: &Visibility, seeds: &[(V3, Vec<u32>)], own: &[(V3, Vec<u32>)], ladders: &[Ladder], climb_ledges: bool, sht: Option<&crate::sht::Sht>, team: bool, strips: Option<&std::sync::Arc<Strips>>, opened: &HashSet<usize>, barred: &HashSet<(Spot, Spot)>, passed: &HashSet<(Spot, Spot)>) -> (Grid, Vec<(u32, u32)>, Vec<(u32, u32)>) {
+    fn spread(world: &CollisionWorld, map: &dyn Level, visibility: &Visibility, seeds: &[(V3, Vec<u32>)], own: &[(V3, Vec<u32>)], ladders: &[Ladder], climb_ledges: bool, sht: Option<&crate::sht::Sht>, team: bool, by_strip: bool, strips: Option<&std::sync::Arc<Strips>>, opened: &HashSet<usize>, barred: &HashSet<(Spot, Spot)>, passed: &HashSet<(Spot, Spot)>) -> (Grid, Vec<(u32, u32)>, Vec<(u32, u32)>) {
         #[cfg(test)]
         GRIDS_MADE.with(|n| n.set(n.get() + 1));
         // The squad's grid (the one that climbs ledges) also keeps to floor a body can step on
         // (`floor_along`); the terrorists' grid is unchanged
         let squad = climb_ledges;
+        // By `by_strip` a way up more than a step is a climb only at a ledge's strip (`way_up`)
         let mut grid = Grid { places: Vec::new(), links: Vec::new(), edges: Vec::new(), room_sets: Vec::new(), columns: HashMap::new(), group: Vec::new(), pane_edges: HashMap::new(), floors: false, seams: false, strips: None };
         grid.floors = squad;
         // The steps left out for a wall strip across them
@@ -800,7 +812,7 @@ impl Grid {
                         let climbs = |grid: &Grid, j: u32| {
                             let to = grid.places[j as usize].at;
                             to[1] - at[1] > STEP && visibility.doorway(room, other, at, to) == Some(door) && !(wide && barred.contains(&(from, grid.key(j))))
-                                && grid.ledge_climbable(world, sht, i, j)
+                                && grid.way_up(world, sht, at, j, by_strip).is_some()
                         };
                         let Some(j) = place(&mut grid, other, (cx + dx, cz + dz), at[1] + STEP, at[1] + crate::ledge::MOST - crate::ledge::DROP, &climbs) else { continue };
                         next.push((j, Some(door as u32), Vec::new()));
@@ -841,14 +853,15 @@ impl Grid {
                 panes.sort_unstable();
                 panes.dedup();
                 if !panes.is_empty() { grid.pane_edges.insert((i, j), panes); }
-                let d = if by_ladder { (to[1] - at[1]).abs() * LADDER_COST + LADDER_MOUNT } else if squad && to[1] - at[1] > STEP { dist(at, to) + LEDGE_COST } else { dist(at, to) };
+                let climbed = squad && to[1] - at[1] > STEP && !(by_strip && grid.way_up(world, sht, at, j, by_strip) == Some(false));
+                let d = if by_ladder { (to[1] - at[1]).abs() * LADDER_COST + LADDER_MOUNT } else if climbed { dist(at, to) + LEDGE_COST } else { dist(at, to) };
                 grid.edges.push(Edge { node: j, cost: d, door: door.unwrap_or(u32::MAX) });
                 todo.push(j);
             }
             grid.links[i as usize] = (begin, grid.edges.len() as u32);
         }
         if climb_ledges {
-            grid.add_ledge_ways(world, &index, sht, &downs);
+            grid.add_ledge_ways(world, &index, sht, &downs, by_strip);
         }
         grid.join();
         grid.places.shrink_to_fit();
@@ -863,14 +876,12 @@ impl Grid {
     /// The ways over a ledge from a place to one of the places already there, beside it in its room
     /// and more than a step and no more than 175 higher or lower, where the walk sweep on the
     /// level's `.sht` (`sweep::sweep`) finds the way not blocked; up and down alike, as the sweep
-    /// has no direction. A way up is also one the body can climb: it walks at the ledge and works
-    /// it with the use key, as a player does, so the top is a ledge to climb by its height over the
-    /// feet and a body fits at the top and halfway to it (by the walls alone: no door changes the
-    /// grid). Without the `.sht` only those ways up are made, and none down. A way down is walked
+    /// has no direction. A way up is one the body can climb or walk (`way_up`; `by_strip` says which
+    /// rule tells them apart). Without the `.sht` only climbs are made, and none down. A way down is walked
     /// off, a step across a corner only where a body fits halfway, as on a walk. No place is made
     /// for a ledge's top or foot that nothing else reaches, so the places the grid holds, and what a
     /// search sweeps, are as without ledges.
-    fn add_ledge_ways(&mut self, world: &CollisionWorld, index: &HashMap<(u32, i32, i32, i32), u32>, sht: Option<&crate::sht::Sht>, downs: &[(u32, u32, u32)]) {
+    fn add_ledge_ways(&mut self, world: &CollisionWorld, index: &HashMap<(u32, i32, i32, i32), u32>, sht: Option<&crate::sht::Sht>, downs: &[(u32, u32, u32)], by_strip: bool) {
         use crate::sim::sweep;
         let mut more: Vec<Vec<Edge>> = (0..self.places.len()).map(|_| Vec::new()).collect();
         for (i, p) in self.places.iter().enumerate() {
@@ -889,11 +900,12 @@ impl Grid {
                     // way over a ledge
                     let passes = sht.map(|sht| sht.area_of(at).is_some_and(|area| sweep::sweep_from(sht, Some(area), at, to, sweep::RADIUS) != sweep::Sweep::Blocked));
                     if rise > 0.0 {
-                        if passes == Some(false) || y > at[1] + crate::ledge::MOST - crate::ledge::DROP {
+                        if y > at[1] + crate::ledge::MOST - crate::ledge::DROP {
                             continue;
                         }
-                        if self.ledge_reaches(world, at, j) {
-                            more[i].push(Edge { node: j, cost: dist(at, to) + LEDGE_COST, door: u32::MAX });
+                        if let Some(climb) = self.way_up(world, sht, at, j, by_strip) {
+                            let cost = dist(at, to) + if climb { LEDGE_COST } else { 0.0 };
+                            more[i].push(Edge { node: j, cost, door: u32::MAX });
                         }
                     } else if passes == Some(true) {
                         let half = Player::new([0, 1, 2].map(|k| (at[k] + to[k]) / 2.0));
@@ -929,13 +941,19 @@ impl Grid {
                 .all(|&r| world.structural_clearance_in(&halfway, r) >= 0.0 && world.structural_clearance_in(&Player::new(to), r) >= 0.0)
     }
 
-    /// As `ledge_reaches` from place `i`, with the walk sweep on the level's `.sht` not blocking
-    /// the way, as `add_ledge_ways` asks of a way up
-    fn ledge_climbable(&self, world: &CollisionWorld, sht: Option<&crate::sht::Sht>, i: u32, j: u32) -> bool {
-        use crate::sim::sweep;
-        let (at, to) = (self.places[i as usize].at, self.places[j as usize].at);
-        sht.is_none_or(|sht| sht.area_of(at).is_some_and(|area| sweep::sweep_from(sht, Some(area), at, to, sweep::RADIUS) != sweep::Sweep::Blocked))
-            && self.ledge_reaches(world, at, j)
+    /// The way up from a place at `at` to place `j`, more than a step higher: a climb (true), a walk (false) or none.
+    /// Where the walk sweep on the level's `.sht` is blocked there is none. By the strips' rule (`by_strip`) it is a climb
+    /// only where the sweep finds a ledge, as a man presses nowhere else; with nothing in the way a body walks up it, or
+    /// there is no way. A climb is to a ledge by its height over the feet, with room for a body (`ledge_reaches`)
+    fn way_up(&self, world: &CollisionWorld, sht: Option<&crate::sht::Sht>, at: V3, j: u32, by_strip: bool) -> Option<bool> {
+        use crate::sim::sweep::{self, Sweep};
+        let to = self.places[j as usize].at;
+        let swept = sht.map(|sht| sht.area_of(at).map_or(Sweep::Blocked, |area| sweep::sweep_from(sht, Some(area), at, to, sweep::RADIUS)));
+        match swept {
+            Some(Sweep::Blocked) => None,
+            Some(Sweep::Clear) if by_strip => arrives(world, sht, at, to).then_some(false),
+            _ => self.ledge_reaches(world, at, j).then_some(true),
+        }
     }
 
     fn portal_fit(&self, world: &CollisionWorld, map: &dyn Level, team: Option<&Visibility>, a: u32, b: u32) -> Option<Vec<u32>> {
@@ -1285,16 +1303,17 @@ impl Grid {
         self.places.iter().enumerate().map(|(i, p)| (i as u32, p.at, p.room))
     }
 
-    /// Whether a way up a climbable ledge (`add_ledge_ways`: higher than a step) leaves from a
+    /// Whether a climb up a ledge (`way_up`: higher than a step, at `LEDGE_COST`) leaves from a
     /// place at the feet: in their column or one beside it, at their height within a step. On
-    /// stairs or a ramp every way up is a walk.
+    /// stairs, a ramp or a bank every way up is a walk.
     pub fn ledge_way_near(&self, feet: V3) -> bool {
         let (cx, cz) = column(feet[0], feet[2]);
         (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (cx + dx, cz + dz)))
             .filter_map(|c| self.columns.get(&c))
             .flatten()
             .filter(|&&i| (self.places[i as usize].at[1] - feet[1]).abs() <= STEP)
-            .any(|&i| self.neighbors(i as usize).any(|(j, _, _)| self.places[j as usize].at[1] > self.places[i as usize].at[1] + STEP))
+            .any(|&i| self.neighbors(i as usize).any(|(j, cost, door)| cost >= LEDGE_COST && door.and_then(ladder_of).is_none()
+                && self.places[j as usize].at[1] > self.places[i as usize].at[1] + STEP))
     }
 
     pub fn transitions(&self) -> impl Iterator<Item = (V3, V3, Option<u32>)> + '_ {
@@ -1430,9 +1449,20 @@ impl Grid {
     }
 
     /// The place nearest the feet at `at`, among the rooms `rooms` if any of
-    /// them has one near, else in any
+    /// them has one near, else in any: the first of `candidates`, found without making the list
     fn nearest(&self, at: V3, rooms: &[u32]) -> Option<u32> {
-        self.nearest_where(at, rooms, |_| true)
+        self.about(at).map(|i| {
+            let p = &self.places[i as usize];
+            (!rooms.contains(&p.room), dist(p.at, at), i)
+        }).min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))).map(|p| p.2)
+    }
+
+    /// The places within a step's height near the feet at `at`, as the columns about have them
+    fn about(&self, at: V3) -> impl Iterator<Item = u32> + '_ {
+        let (cx, cz) = column(at[0], at[2]);
+        (-3..=3).flat_map(move |dx| (-3..=3).map(move |dz| (cx + dx, cz + dz)))
+            .flat_map(|c| self.columns.get(&c).map(Vec::as_slice).unwrap_or_default().iter().copied())
+            .filter(move |&i| (self.places[i as usize].at[1] - at[1]).abs() <= STEP)
     }
 
     fn nearest_where(&self, at: V3, rooms: &[u32], accept: impl Fn(u32) -> bool) -> Option<u32> {
@@ -1442,20 +1472,12 @@ impl Grid {
     /// The places within a step's height near the feet at `at` to try them on, nearest first:
     /// those of `rooms` before the others, `ATTACH_CANDIDATES` at most
     fn candidates(&self, at: V3, rooms: &[u32]) -> Vec<u32> {
-        let (cx, cz) = column(at[0], at[2]);
-        let mut candidates = Vec::new();
-        for dx in -3..=3 {
-            for dz in -3..=3 {
-                for &i in self.columns.get(&(cx + dx, cz + dz)).map(Vec::as_slice).unwrap_or_default() {
-                    let p = &self.places[i as usize];
-                    if (p.at[1] - at[1]).abs() > STEP {
-                        continue;
-                    }
-                    let (outside, d) = (!rooms.contains(&p.room), dist(p.at, at));
-                    candidates.push((outside, d, i));
-                }
-            }
-        }
+        #[cfg(test)]
+        PLACES_SORTED.with(|n| n.set(n.get() + 1));
+        let mut candidates: Vec<_> = self.about(at).map(|i| {
+            let p = &self.places[i as usize];
+            (!rooms.contains(&p.room), dist(p.at, at), i)
+        }).collect();
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         candidates.into_iter().take(ATTACH_CANDIDATES).map(|p| p.2).collect()
     }
@@ -1998,6 +2020,24 @@ mod tests {
     use crate::map::Map;
     use crate::collision::Params;
 
+    /// The nearest place is found without sorting every place about, and is the first of that sorted list
+    #[test]
+    fn the_nearest_place_is_found_without_a_sorted_list() {
+        let level = crate::demo::map();
+        let world = CollisionWorld::from_map(&level, crate::collision::Params::default());
+        let visibility = Visibility::new(&level);
+        let rooms = |p: V3| world.floor_rooms(p);
+        let grid = Grid::new(&world, &level, &visibility, &[([0.0, 0.0, 0.0], rooms([0.0, 0.0, 0.0]))]);
+        let sorted = || PLACES_SORTED.with(|n| n.get());
+        for k in 0..50 {
+            let at = [(k * 17 % 400) as f32 - 200.0, 0.0, (k * 29 % 400) as f32 - 200.0];
+            let first = grid.candidates(at, &rooms(at)).first().copied();
+            let before = sorted();
+            assert_eq!(grid.locate(at, &rooms(at)), first);
+            assert_eq!(sorted() - before, 0);
+        }
+    }
+
     // A body's clearance among a room's walls leaves out the faces that cannot be the nearest: the clearance is the
     // same number, at each place of a level's grid and about it, and fewer faces are measured
     #[test]
@@ -2182,15 +2222,23 @@ mod tests {
         }
     }
 
+    // Rm01 has ledge strips by the hundred: the squad's grid goes up them
     #[test]
-    fn a_squad_grid_has_ways_up_climbable_ledges_on_mint() {
-        let path = "data/map/CL09/CL09.map";
-        if !std::path::Path::new(path).exists() { return; }
+    fn a_squad_grid_has_ways_up_climbable_ledges_on_rm01() {
+        let path = "data/map/rm01/rm01.map";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("SKIPPED: no {path}");
+            return;
+        }
         let setup = crate::net::proto::Setup { map: path.to_string(), ..crate::net::lab::demo_setup() };
-        let sim = crate::net::setup::build_sim(&setup).unwrap();
-        let grid = crate::net::tactics::Navigation::for_squad(&sim, path, None);
-let ledges: Vec<_> = grid.grid.transitions().filter(|(from, to, _)| to[1] > from[1] + STEP).collect();
-        assert!(!ledges.is_empty(), "the squad route grid has no ways up a climbable ledge");
+        let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+        sim.use_live_ladders(&[]);
+        sim.set_original_slopes(crate::recording::live_original_slopes());
+        sim.set_stair_floor_fix(crate::recording::live_stair_floor_fix(&[]));
+        assert!(sim.sht.is_some(), "the level's strips");
+        let grid = crate::net::tactics::Navigation::for_squad(&sim, path, None).grid;
+        let climbed = grid.transitions().any(|(from, to, door)| to[1] - from[1] > STEP && door.and_then(ladder_of).is_none());
+        assert!(climbed, "the squad route grid has no ways up a climbable ledge");
     }
 
     #[test]
@@ -2488,6 +2536,64 @@ let ledges: Vec<_> = grid.grid.transitions().filter(|(from, to, _)| to[1] > from
         let up = grid.distances(&world, BELOW, &rooms, &[]);
         let on_top = grid.attach_place(&world, top, &rooms).unwrap();
         assert!(up[on_top as usize].is_finite() && up[on_top as usize] >= LEDGE_COST, "the way back up: {}", up[on_top as usize]);
+    }
+
+    /// `platform` with no strip in its `.sht`: the sweep finds nothing, and no body steps the jump
+    #[test]
+    fn the_squads_grid_has_no_way_up_a_jump_with_no_strip() {
+        let (world, map, vis, mut sht, top, rooms) = platform(96.0);
+        sht.rooms[0].walls.clear();
+        sht.rooms[0].areas[0].grid.walls = vec![Vec::new()];
+        let grid = Grid::for_squad(&world, &map, &vis, &[(top, rooms.clone()), (BELOW, rooms.clone())], &[], Some(&sht));
+        assert!(grid.path(&world, BELOW, &rooms, top, &rooms, &[]).is_none(), "a way up a jump of 96 nobody presses at");
+    }
+
+    // A way up more than a step that a body walks is no climb: no man is sent to press at it
+    #[test]
+    fn a_way_a_man_walks_up_is_no_ledge_way_however_far_it_rises() {
+        let world = CollisionWorld::from_map(&crate::demo::map(), Params::default());
+        let room = world.floor_rooms([20.0, 0.0, 20.0])[0];
+        let mut grid = Grid { places: vec![
+            Place { at: [20.0, 0.0, 20.0], room, walls: 0 },
+            Place { at: [60.0, 70.0, 20.0], room, walls: 0 }],
+            links: vec![(0, 1), (1, 1)], edges: vec![Edge { node: 1, cost: 81.0, door: u32::MAX }], room_sets: vec![vec![room]],
+            columns: HashMap::from([((0, 0), vec![0]), ((1, 0), vec![1])]), group: vec![], pane_edges: HashMap::new(), floors: false, seams: false, strips: None };
+        grid.join();
+        assert!(!grid.ledge_way_near([20.0, 0.0, 20.0]));
+    }
+
+    // Every way up more than a step on the squad's grid is one a man presses at or walks
+    #[test]
+    fn no_way_up_is_left_that_nobody_presses_at_or_walks() {
+        for name in ["sp02", "td07", "mint", "CL13"] {
+            let path = format!("data/map/{name}/{name}.map");
+            if !std::path::Path::new(&path).exists() {
+                eprintln!("SKIPPED: no {path}");
+                continue;
+            }
+            let setup = crate::net::proto::Setup { map: path.clone(), ..crate::net::lab::demo_setup() };
+            let mut sim = crate::net::setup::build_sim(&setup).unwrap();
+            sim.use_live_ladders(&[]);
+            sim.set_original_slopes(crate::recording::live_original_slopes());
+            sim.set_stair_floor_fix(crate::recording::live_stair_floor_fix(&[]));
+            let sht = sim.sht.as_ref().expect("the level's strips");
+            let grid = crate::net::tactics::Navigation::for_squad(&sim, &path, None).grid;
+            let left: Vec<(V3, V3)> = grid.transitions().filter(|&(at, to, door)| {
+                to[1] - at[1] > STEP && door.and_then(ladder_of).is_none()
+                    && sht.area_of(at).is_some_and(|area| crate::sim::sweep::sweep_from(sht, Some(area), at, to, crate::sim::sweep::RADIUS) == crate::sim::sweep::Sweep::Clear)
+                    && !arrives(&sim.world, Some(sht), at, to)
+            }).map(|(at, to, _)| (at, to)).collect();
+            assert!(left.is_empty(), "{name}: {} ways up nobody takes, as {:?}", left.len(), &left[..left.len().min(3)]);
+            // A way up the sweep finds a ledge on: the man's own look for the strip, from its foot and facing its top, finds it
+            let unseen: Vec<(V3, V3)> = grid.transitions().filter(|&(at, to, door)| {
+                let (dx, dz) = (to[0] - at[0], to[2] - at[2]);
+                let far = dx.hypot(dz);
+                to[1] - at[1] > STEP && door.and_then(ladder_of).is_none() && far > 0.0
+                    && sht.area_of(at).is_some_and(|area| crate::sim::sweep::sweep_from(sht, Some(area), at, to, crate::sim::sweep::RADIUS) == crate::sim::sweep::Sweep::Ledge)
+                    && !sim.ledge_strip_ahead(None, at, [dx / far, dz / far], at[1], 0.9 * crate::sim::sweep::RADIUS)
+            }).map(|(at, to, _)| (at, to)).collect();
+            assert!(unseen.is_empty(), "{name}: {} ledge ways nobody sees, as {:?}", unseen.len(), &unseen[..unseen.len().min(3)]);
+        }
     }
 
     // The floor below a ledge is on the squad's grid though every start is above it, as a flooded cave below a walkway,

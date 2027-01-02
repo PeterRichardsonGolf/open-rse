@@ -8,12 +8,13 @@
 //! size over radius / 4 seconds. A hit to the chest or the head lays a second pool, mirrored about
 //! the first's bone point.
 //!
-//! What this code does instead: a flat square at that point on the floor under the body,
-//! at the character's floor height (no projection onto stairs or slopes), the
+//! The square is cut once, when the pool is laid, onto the floors of the body's room and of the
+//! rooms behind the doorways it touches, so it follows steps and slopes and stops at a wall; the
 //! random offset taken from the dead body's own state so every machine lays it the same.
 //! A body with no zone (killed some other way than by a hit) gets no pool.
 
 use crate::combat::NpcState;
+use crate::map::Portal;
 use crate::sim::characters::Npc;
 
 type V3 = [f32; 3];
@@ -81,9 +82,9 @@ pub const FRAMES_BEFORE_END: f32 = 2.0;
 pub const POOL_GROWTH: f32 = 4.0;
 
 /// A pool of blood on the floor
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pool {
-    /// The centre, on the floor
+    /// The centre, at the height of the bone point it lies under
     pub pos: V3,
     /// The half side it grows to
     pub radius: f32,
@@ -91,6 +92,8 @@ pub struct Pool {
     pub born: f32,
     /// Which character bled
     pub npc: usize,
+    /// Where it lies: its square cut onto the floors once, when it was laid
+    pub pieces: Vec<Piece>,
 }
 
 impl Pool {
@@ -98,6 +101,91 @@ impl Pool {
     pub fn half_side(&self, now: f32) -> f32 {
         if now < self.born { 0.0 } else { self.radius.min((now - self.born) * POOL_GROWTH) }
     }
+
+    /// The place on the picture of the point `at` of a pool's piece at `now`
+    pub fn uv(&self, at: V3, now: f32) -> [f32; 2] {
+        let side = 2.0 * self.half_side(now);
+        [0.5 + (at[0] - self.pos[0]) / side, 0.5 + (at[2] - self.pos[2]) / side]
+    }
+}
+
+/// One flat part of a pool, its corners in order round it
+pub type Piece = Vec<V3>;
+
+/// How far over the bone point the square is cut from
+const CUT_ABOVE: f32 = 5.0;
+/// How far down the floor is looked for in the body's own room, and in a room behind a doorway
+const OWN_REACH: f32 = 30.0;
+const NEXT_REACH: f32 = 50.0;
+
+/// The pool of half side `radius` about `pos` cut onto the floors: `room` is the body's room,
+/// `portals` the level's doorways and `faces` a room's faces that face up. Empty with no floor in reach
+pub fn lay(pos: V3, radius: f32, room: u32, portals: &[Portal], faces: &dyn Fn(u32) -> Vec<[V3; 3]>) -> Vec<Piece> {
+    let at = [pos[0], pos[1] + CUT_ABOVE, pos[2]];
+    let mut rooms = vec![(room, OWN_REACH)];
+    for p in portals.iter().filter(|p| p.room == room || p.opposite_room == room) {
+        let other = if p.room == room { p.opposite_room } else { p.room };
+        let polygon: Vec<V3> = p.coordinates.iter().map(|c| [c.x, c.y, c.z]).collect();
+        if rooms.iter().all(|&(r, _)| r != other) && touches(at, radius, &polygon) {
+            rooms.push((other, NEXT_REACH));
+        }
+    }
+    let mut pieces = Vec::new();
+    for (room, reach) in rooms {
+        let (lo, hi) = ([at[0] - radius, at[1] - reach, at[2] - radius], [at[0] + radius, at[1], at[2] + radius]);
+        pieces.extend(faces(room).iter().filter_map(|face| clipped(face, lo, hi)));
+    }
+    pieces
+}
+
+/// The part of `face` inside the box from `lo` to `hi`, if it has any area seen from above
+fn clipped(face: &[V3; 3], lo: V3, hi: V3) -> Option<Piece> {
+    let mut out: Piece = face.to_vec();
+    for axis in 0..3 {
+        for (limit, sign) in [(lo[axis], 1.0), (hi[axis], -1.0)] {
+            // How far inside this side of the box a point is
+            let inside = |p: &V3| (p[axis] - limit) * sign;
+            let mut kept = Piece::new();
+            for (i, a) in out.iter().enumerate() {
+                let b = &out[(i + 1) % out.len()];
+                let (da, db) = (inside(a), inside(b));
+                if da >= 0.0 {
+                    kept.push(*a);
+                }
+                if (da >= 0.0) != (db >= 0.0) {
+                    let t = da / (da - db);
+                    kept.push(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t));
+                }
+            }
+            out = kept;
+        }
+    }
+    let area: f32 = (0..out.len()).map(|i| {
+        // From its first corner: far from the middle of the level the products are too big to tell a small part's area
+        let from = |p: V3| (p[0] - out[0][0], p[2] - out[0][2]);
+        let (a, b) = (from(out[i]), from(out[(i + 1) % out.len()]));
+        a.0 * b.1 - b.0 * a.1
+    }).sum();
+    (area != 0.0).then_some(out)
+}
+
+/// Whether the square of half side `radius` about `at` touches the opening: the point dropped onto
+/// its plane falls inside it, or an edge of it is nearer than `radius`
+fn touches(at: V3, radius: f32, polygon: &[V3]) -> bool {
+    let sub = |a: V3, b: V3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: V3, b: V3| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let [a, b, c, ..] = polygon else { return false };
+    let normal = cross(sub(*b, *a), sub(*c, *a));
+    let edges = || (0..polygon.len()).map(|i| (polygon[i], polygon[(i + 1) % polygon.len()]));
+    // Dropped along the normal, a point is on the same side of an edge as it was over it
+    let inside = dot(normal, normal) > 0.0 && edges().all(|(p, q)| dot(cross(sub(q, p), sub(at, p)), normal) >= 0.0);
+    inside || edges().any(|(p, q)| {
+        let along = sub(q, p);
+        let t = (dot(sub(at, p), along) / dot(along, along)).clamp(0.0, 1.0);
+        let off = sub(at, std::array::from_fn(|k| p[k] + along[k] * t));
+        dot(off, off) < radius * radius
+    })
 }
 
 /// The pools of a level and which bodies have been dealt with
@@ -128,7 +216,7 @@ impl Pools {
     /// A body already down when the level began (`start` far in the past) is not given one. A
     /// character that is alive again (a restart) or a different number of characters (a new level)
     /// start over, so nothing is kept from the last.
-    pub fn update(&mut self, npcs: &[Npc], now: f32, gore: bool, falls: impl Into<crate::sim::characters::FallClock> + Copy, frames: &dyn Fn(&str) -> Option<f32>, anchor: &dyn Fn(&Npc, f32, &[&str]) -> Option<V3>) {
+    pub fn update(&mut self, npcs: &[Npc], now: f32, gore: bool, falls: impl Into<crate::sim::characters::FallClock> + Copy, frames: &dyn Fn(&str) -> Option<f32>, anchor: &dyn Fn(&Npc, f32, &[&str]) -> Option<V3>, cut: &dyn Fn(V3, f32) -> Vec<Piece>) {
         if self.seen.len() != npcs.len() {
             self.pools.clear();
             self.seen = vec![false; npcs.len()];
@@ -156,23 +244,21 @@ impl Pools {
             if now >= at_end {
                 self.seen[i] = true;
                 if let (true, Some(spec)) = (gore, pool_for_zone(npc.health.zone)) {
-                    let at = anchor(npc, at_end, spec.bones).map_or([npc.pos[0], npc.pos[2]], |p| [p[0], p[2]]);
+                    let at = anchor(npc, at_end, spec.bones).unwrap_or([npc.pos[0], npc.floor, npc.pos[2]]);
                     let (jx, jz) = offsets(i, start, npc.health.zone, spec.jitter);
-                    self.pools.push(Pool { pos: [at[0] + jx, npc.floor, at[1] + jz], radius: spec.radius, born: at_end, npc: i });
-                    if spec.second {
-                        self.pools.push(Pool { pos: [at[0] - jx, npc.floor, at[1] - jz], radius: spec.radius, born: at_end, npc: i });
+                    for side in if spec.second { &[1.0, -1.0][..] } else { &[1.0] } {
+                        let pos = [at[0] + jx * side, at[1], at[2] + jz * side];
+                        let pieces = cut(pos, spec.radius);
+                        // No floor in reach, no pool
+                        if !pieces.is_empty() {
+                            self.pools.push(Pool { pos, radius: spec.radius, born: at_end, npc: i, pieces });
+                        }
                     }
                 }
             }
         }
     }
 
-    /// The corners of a pool's square lying on the floor, counter-clockwise from above, `lift` off it
-    pub fn corners(pool: &Pool, now: f32, lift: f32) -> [V3; 4] {
-        let r = pool.half_side(now);
-        let [x, y, z] = pool.pos;
-        [[x - r, y + lift, z + r], [x + r, y + lift, z + r], [x + r, y + lift, z - r], [x - r, y + lift, z - r]]
-    }
 }
 
 #[cfg(test)]
@@ -189,13 +275,17 @@ mod tests {
         n
     }
 
+    fn square(at: V3, r: f32) -> Vec<Piece> {
+        lay(at, r, 1, &[], &|_| flat(-5000.0, 5000.0, -5000.0, 5000.0, at[1]))
+    }
+
     fn at_100_200(_: &Npc, _: f32, _: &[&str]) -> Option<V3> {
         Some([100.0, 5.0, 200.0])
     }
 
     #[test]
     fn a_pool_grows_to_its_size_over_a_quarter_of_its_radius_in_seconds() {
-        let pool = Pool { pos: [0.0; 3], radius: 20.0, born: 10.0, npc: 0 };
+        let pool = Pool { pos: [0.0; 3], radius: 20.0, born: 10.0, npc: 0, pieces: Vec::new() };
         assert_eq!([pool.half_side(9.0), pool.half_side(10.0), pool.half_side(12.5), pool.half_side(15.0), pool.half_side(99.0)], [0.0, 0.0, 10.0, 20.0, 20.0]);
     }
 
@@ -204,10 +294,10 @@ mod tests {
         let mut p = Pools::default();
         let npcs = [dead(5.0)];
         // 62 frames: the pool starts at 5 + 60/30 = 7 s
-        p.update(&npcs, 6.9, true, 1.0, &|_| Some(62.0), &|_, _, _| None);
+        p.update(&npcs, 6.9, true, 1.0, &|_| Some(62.0), &|_, _, _| None, &square);
         assert!(p.pools.is_empty());
-        p.update(&npcs, 7.0, true, 1.0, &|_| Some(62.0), &|_, _, _| None);
-        p.update(&npcs, 9.0, true, 1.0, &|_| Some(62.0), &|_, _, _| None);
+        p.update(&npcs, 7.0, true, 1.0, &|_| Some(62.0), &|_, _, _| None, &square);
+        p.update(&npcs, 9.0, true, 1.0, &|_| Some(62.0), &|_, _, _| None, &square);
         assert_eq!(p.pools.len(), 1);
         // No anchor: the character's own place, moved by at most the pelvis's 5, on the floor
         assert!((p.pools[0].pos[0] - 10.0).abs() <= 5.0 && (p.pools[0].pos[2] - 20.0).abs() <= 5.0);
@@ -219,25 +309,25 @@ mod tests {
         // 62 frames at twice the pace: the pool starts at 5 + 60/60 = 6 s, and is born then
         let terrorist = Npc { terrorist: true, ..dead(5.0) };
         let mut p = Pools::default();
-        p.update(&[terrorist.clone()], 5.99, true, 2.0, &|_| Some(62.0), &|_, _, _| None);
+        p.update(&[terrorist.clone()], 5.99, true, 2.0, &|_| Some(62.0), &|_, _, _| None, &square);
         assert!(p.pools.is_empty());
-        p.update(&[terrorist], 6.0, true, 2.0, &|_| Some(62.0), &|_, _, _| None);
+        p.update(&[terrorist], 6.0, true, 2.0, &|_| Some(62.0), &|_, _, _| None, &square);
         assert_eq!(p.pools.len(), 1);
         assert_eq!(p.pools[0].born, 6.0);
         // A hostage falls at its motion's own pace: the pool starts at 7 s, as before
         let mut p = Pools::default();
-        p.update(&[dead(5.0)], 6.9, true, 2.0, &|_| Some(62.0), &|_, _, _| None);
+        p.update(&[dead(5.0)], 6.9, true, 2.0, &|_| Some(62.0), &|_, _, _| None, &square);
         assert!(p.pools.is_empty());
-        p.update(&[dead(5.0)], 7.0, true, 2.0, &|_| Some(62.0), &|_, _, _| None);
+        p.update(&[dead(5.0)], 7.0, true, 2.0, &|_| Some(62.0), &|_, _, _| None, &square);
         assert_eq!(p.pools.len(), 1);
     }
 
     #[test]
     fn no_gore_no_pool_and_bodies_down_before_play_stay_clean() {
         let mut p = Pools::default();
-        p.update(&[dead(0.0)], 50.0, false, 1.0, &|_| Some(10.0), &|_, _, _| None);
+        p.update(&[dead(0.0)], 50.0, false, 1.0, &|_| Some(10.0), &|_, _, _| None, &square);
         assert!(p.pools.is_empty());
-        p.update(&[dead(-1000.0)], 50.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None);
+        p.update(&[dead(-1000.0)], 50.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None, &square);
         assert!(p.pools.is_empty());
     }
 
@@ -245,8 +335,8 @@ mod tests {
     fn a_body_that_fell_with_gore_off_stays_clean_when_gore_comes_on() {
         let mut p = Pools::default();
         let npcs = [dead(1.0)];
-        p.update(&npcs, 20.0, false, 1.0, &|_| Some(10.0), &|_, _, _| None);
-        p.update(&npcs, 21.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None);
+        p.update(&npcs, 20.0, false, 1.0, &|_| Some(10.0), &|_, _, _| None, &square);
+        p.update(&npcs, 21.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None, &square);
         assert!(p.pools.is_empty());
     }
 
@@ -254,37 +344,34 @@ mod tests {
     fn an_unknown_motion_lays_no_pool_and_a_revived_body_starts_over() {
         let mut p = Pools::default();
         let mut npcs = [dead(1.0)];
-        p.update(&npcs, 20.0, true, 1.0, &|_| None, &|_, _, _| None);
+        p.update(&npcs, 20.0, true, 1.0, &|_| None, &|_, _, _| None, &square);
         assert!(p.pools.is_empty());
-        p.update(&npcs, 21.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None);
+        p.update(&npcs, 21.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None, &square);
         assert!(p.pools.is_empty(), "decided once");
         // A restart: alive again, then it falls once more
         npcs[0].health.state = NpcState::Idle;
-        p.update(&npcs, 22.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None);
+        p.update(&npcs, 22.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None, &square);
         npcs[0].health.state = NpcState::Dead { motion: "x", start: 23.0 };
-        p.update(&npcs, 30.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None);
+        p.update(&npcs, 30.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None, &square);
         assert_eq!(p.pools.len(), 1);
         // Another number of characters: nothing is kept
-        p.update(&[], 31.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None);
+        p.update(&[], 31.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None, &square);
         assert!(p.pools.is_empty());
     }
 
     #[test]
     fn pools_are_not_shown_with_gore_off() {
         let mut p = Pools::default();
-        p.update(&[dead(1.0)], 20.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None);
+        p.update(&[dead(1.0)], 20.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None, &square);
         assert_eq!(p.shown(true).len(), 1);
         assert!(p.shown(false).is_empty());
     }
 
     #[test]
-    fn a_grown_pool_lies_flat_at_its_full_size() {
-        let pool = Pool { pos: [0.0; 3], radius: 25.0, born: 10.0, npc: 0 };
+    fn a_pool_grows_from_nothing_to_its_full_size() {
+        let pool = Pool { pos: [0.0; 3], radius: 25.0, born: 10.0, npc: 0, pieces: Vec::new() };
         assert_eq!(pool.half_side(9.0), 0.0);
         assert_eq!(pool.half_side(100.0), 25.0);
-        let c = Pools::corners(&pool, 100.0, 0.5);
-        assert!(c.iter().all(|p| (p[1] - 0.5).abs() < 1e-6));
-        assert_eq!(c[0], [-25.0, 0.5, 25.0]);
     }
 
     #[test]
@@ -335,7 +422,7 @@ mod tests {
         let mut n = dead(1.0);
         n.health.zone = 2;
         let mut p = Pools::default();
-        p.update(&[n], 20.0, true, 1.0, &|_| Some(10.0), &at_100_200);
+        p.update(&[n], 20.0, true, 1.0, &|_| Some(10.0), &at_100_200, &square);
         assert_eq!(p.pools.len(), 2);
         let (a, b) = (p.pools[0].pos, p.pools[1].pos);
         assert!((a[0] + b[0] - 200.0).abs() < 1e-3 && (a[2] + b[2] - 400.0).abs() < 1e-3);
@@ -346,7 +433,7 @@ mod tests {
             let mut n = dead(1.0);
             n.health.zone = z;
             let mut p = Pools::default();
-            p.update(&[n], 20.0, true, 1.0, &|_| Some(10.0), &at_100_200);
+            p.update(&[n], 20.0, true, 1.0, &|_| Some(10.0), &at_100_200, &square);
             assert_eq!(p.pools.len(), count, "zone {z}");
         }
     }
@@ -356,7 +443,91 @@ mod tests {
         let mut n = dead(1.0);
         n.health.zone = 0;
         let mut p = Pools::default();
-        p.update(&[n], 20.0, true, 1.0, &|_| Some(10.0), &at_100_200);
+        p.update(&[n], 20.0, true, 1.0, &|_| Some(10.0), &at_100_200, &square);
         assert!(p.pools.is_empty());
+    }
+
+    fn flat(x0: f32, x1: f32, z0: f32, z1: f32, y: f32) -> Vec<[V3; 3]> {
+        vec![[[x0, y, z0], [x1, y, z1], [x1, y, z0]], [[x0, y, z0], [x0, y, z1], [x1, y, z1]]]
+    }
+
+    /// The box round every corner of the pieces
+    fn bounds(pieces: &[Piece]) -> (V3, V3) {
+        let all = || pieces.iter().flatten();
+        (std::array::from_fn(|k| all().map(|p| p[k]).fold(f32::MAX, f32::min)), std::array::from_fn(|k| all().map(|p| p[k]).fold(f32::MIN, f32::max)))
+    }
+
+    /// The pieces' area seen from above
+    fn area(pieces: &[Piece]) -> f32 {
+        pieces.iter().map(|p| (0..p.len()).map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            a[0] * b[2] - b[0] * a[2]
+        }).sum::<f32>().abs() / 2.0).sum()
+    }
+
+    fn doorway(room: u32, opposite_room: u32, x: f32) -> Portal {
+        let coordinates = [[x, 0.0, -50.0], [x, 100.0, -50.0], [x, 100.0, 50.0], [x, 0.0, 50.0]].map(|[x, y, z]| crate::map::Vertex { x, y, z }).to_vec();
+        Portal { id: 0, name: String::new(), coordinates, room, opposite_room }
+    }
+
+    #[test]
+    fn on_a_flat_floor_the_pool_is_its_square() {
+        let got = lay([10.0, 3.0, 20.0], 30.0, 1, &[], &|_| flat(-500.0, 500.0, -500.0, 500.0, 0.0));
+        assert_eq!(bounds(&got), ([-20.0, 0.0, -10.0], [40.0, 0.0, 50.0]));
+        assert!((area(&got) - 3600.0).abs() < 0.01, "{got:?}");
+    }
+
+    #[test]
+    fn a_small_part_of_a_floor_far_from_the_middle_is_kept() {
+        let at = 32768.0;
+        let face = [[at, 0.0, at], [at + 7.0, 0.0, at], [at, 0.0, at + 7.0]];
+        assert_eq!(lay([at, 3.0, at], 30.0, 1, &[], &|_| vec![face]).len(), 1);
+    }
+
+    #[test]
+    fn across_a_step_the_pool_lies_at_both_heights() {
+        let faces = |_| [flat(-500.0, 0.0, -500.0, 500.0, 0.0), flat(0.0, 500.0, -500.0, 500.0, -20.0)].concat();
+        let got = lay([0.0; 3], 30.0, 1, &[], &faces);
+        assert!((area(&got) - 3600.0).abs() < 0.01, "{got:?}");
+        for p in &got {
+            let right = p.iter().any(|c| c[0] > 0.01);
+            assert!(p.iter().all(|c| c[1] == if right { -20.0 } else { 0.0 }), "{p:?}");
+        }
+        assert!(got.iter().any(|p| p[0][1] == 0.0) && got.iter().any(|p| p[0][1] == -20.0), "{got:?}");
+    }
+
+    #[test]
+    fn nothing_hangs_over_a_ledge_and_with_no_floor_in_reach_there_is_no_pool() {
+        let faces = |_| [flat(-500.0, 0.0, -500.0, 500.0, 0.0), flat(0.0, 500.0, -500.0, 500.0, -100.0)].concat();
+        let got = lay([0.0; 3], 30.0, 1, &[], &faces);
+        assert!((area(&got) - 1800.0).abs() < 0.01 && bounds(&got).1[0] == 0.0, "{got:?}");
+        assert!(lay([0.0; 3], 30.0, 1, &[], &|_| flat(-500.0, 500.0, -500.0, 500.0, -100.0)).is_empty());
+        let mut p = Pools::default();
+        p.update(&[dead(1.0)], 20.0, true, 1.0, &|_| Some(10.0), &|_, _, _| None, &|_, _| Vec::new());
+        assert!(p.pools.is_empty());
+    }
+
+    #[test]
+    fn the_pool_goes_through_a_doorway_onto_the_next_rooms_floor_and_not_through_a_wall() {
+        // Room 2 lies past x = 0, 40 under: out of the own room's reach, within the next room's
+        let faces = |room: u32| if room == 1 { flat(-500.0, 0.0, -500.0, 500.0, 0.0) } else { flat(0.0, 500.0, -500.0, 500.0, -40.0) };
+        let through = lay([-10.0, 0.0, 0.0], 30.0, 1, &[doorway(2, 1, 0.0)], &faces);
+        assert!((area(&through) - 3600.0).abs() < 0.01 && bounds(&through).0[1] == -40.0, "{through:?}");
+        let walled = lay([-10.0, 0.0, 0.0], 30.0, 1, &[doorway(3, 4, 0.0)], &faces);
+        assert_eq!(bounds(&walled).1[0], 0.0, "{walled:?}");
+        // A doorway the square does not touch
+        let mut far = doorway(1, 2, 0.0);
+        far.coordinates.iter_mut().for_each(|c| c.z += 500.0);
+        assert_eq!(bounds(&lay([-10.0, 0.0, 0.0], 30.0, 1, &[far], &faces)).1[0], 0.0);
+    }
+
+    #[test]
+    fn half_grown_the_picture_covers_half_the_side_on_every_piece() {
+        let pool = Pool { pos: [0.0; 3], radius: 20.0, born: 10.0, npc: 0, pieces: Vec::new() };
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5;
+        // At 12.5 s the half side is 10
+        assert!(near(pool.uv([10.0, 0.0, 10.0], 12.5), [1.0, 1.0]) && near(pool.uv([-10.0, -20.0, -10.0], 12.5), [0.0, 0.0]));
+        assert!(near(pool.uv([20.0, 0.0, 0.0], 12.5), [1.5, 0.5]), "past the picture");
+        assert!(near(pool.uv([20.0, 0.0, 0.0], 99.0), [1.0, 0.5]), "full size");
     }
 }

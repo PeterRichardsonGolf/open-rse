@@ -203,7 +203,7 @@ fn corpse_struck(sim: &sim::Sim, start: [f32; 3], end: [f32; 3], now: f32) -> Op
     }
     let dir = [d[0] / len, d[1] / len, d[2] / len];
     sim.npcs.iter().enumerate()
-        .filter(|(_, npc)| npc.in_play() && npc.health.is_dead())
+        .filter(|(_, npc)| npc.in_play() && npc.health.is_dead() && !sim.still_falling(npc))
         .filter_map(|(i, npc)| chars.raycast(npc, now, sim.fall_clock(), start, dir).filter(|h| h.distance <= len).map(|h| (i, h)))
         .min_by(|a, b| a.1.distance.total_cmp(&b.1.distance))
         .map(|(i, h)| (i, h.zone, h.point))
@@ -294,12 +294,13 @@ fn lay_spotlight(scene: &mut Scene, sim: &sim::Sim, point: [f32; 3], normal: [f3
     let (half, seconds) = impact::spotlight(kind, scale);
     let n = unit3(normal);
     let at = [point[0] + n[0] * 6.0, point[1] + n[1] * 6.0, point[2] + n[2] * 6.0];
-    scene.blast_patch(blastlight::BlastLight::spotlight(at, &sim.world.solid_tris_near(at, half * 1.5), half, seconds), projected);
+    scene.blast_patch(sim.light_patch(at, half, seconds), projected);
 }
 
 /// A flashbang's own effect, its soot and (ours, the setting `dynamic_blast_light`) its light
 fn flash_effects(scene: &mut Scene, sim: &sim::Sim, point: [f32; 3], normal: [f32; 3], seed: u64, projected: bool) {
     scene.effects.flash_burst(point, normal, seed);
+    scene.door_lights.extend(sim.door_lights(point));
     // The light sits `FLASH_LIFT` along the direction of the blast, whatever is there
     let n = unit3(normal);
     let at = [point[0] + n[0] * blastlight::FLASH_LIFT, point[1] + n[1] * blastlight::FLASH_LIFT, point[2] + n[2] * blastlight::FLASH_LIFT];
@@ -412,10 +413,10 @@ pub fn feed_text(killer: Option<usize>, victim: usize, cause: sim::Cause, killer
     }
 }
 
-/// What a blast leaves the player with besides the shake and the knock of the head: a white veil
-/// over the view, a ring and a thump in the ears and dulled sound for a while. All of it is ours,
-/// the setting `blast_whiteout` (off by default): what the original does to the view and the ears
-/// of a player near a blast is not known, and these look and sound as a flashbang does.
+/// What a near blast leaves the player with besides the shake and the knock of the head: a white veil
+/// over the view, a ring and a thump in the ears and dulled sound for a while. All of it is added
+/// by the setting `blast_whiteout`, off by default, as the shake and the knock are. What the original does
+/// is the sim's (`Sim::blast_senses`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlastFeel {
     pub veil: f32,
@@ -441,14 +442,51 @@ pub fn blast_feel(on: bool, shake: f32, veil: f32) -> BlastFeel {
     BlastFeel { veil, ring: Some((3.5 * s + 1.0, 0.2 * s)), thump: Some(s), deaf: s, stunned: (shake * 2.0).min(1.0) }
 }
 
+/// A near blast's shake, squint and knock of the head, `on` with the setting `blast_whiteout`, and what else it
+/// leaves
+fn blast_knock(pview: &mut PlayerView, on: bool, shake: f32, veil: f32, seed: u64) -> BlastFeel {
+    let most = pview.pitch_limit();
+    let feel = blast_feel(on, shake, veil);
+    if on {
+        pview.shake = pview.shake.max(shake);
+        // The blast knocks the head: where the player points jumps, and drops
+        if let Some((turn, drop)) = pview.concussion.hit(shake, seed) {
+            pview.camera.yaw += turn;
+            pview.camera.pitch = (pview.camera.pitch - drop).clamp(-most, most);
+        }
+    }
+    feel
+}
+
+/// Turns the view by a stun's kick
+fn kick_view(pview: &mut PlayerView, kick: [f32; 2]) {
+    let most = pview.pitch_limit();
+    // A view that watches takes the man's own look, his kick with it
+    if pview.watching {
+        return;
+    }
+    pview.camera.yaw += kick[0];
+    pview.camera.pitch = (pview.camera.pitch + kick[1]).clamp(-most, most);
+}
+
+/// A bullet's stun as the setting `blast_whiteout` shows it: a shake, and what else it leaves
+fn stun_shake(pview: &mut PlayerView, on: bool, level: u8) -> BlastFeel {
+    let (shake, veil) = sim::stun_show(level);
+    if on {
+        pview.shake = pview.shake.max(shake);
+    }
+    blast_feel(on, shake, veil)
+}
+
 /// The view and the ears take what a blast or a stun leaves
 fn feel_blast(pview: &mut PlayerView, audio: &mut Audio, feel: BlastFeel) {
     pview.veil = pview.veil.max(feel.veil);
     pview.deaf = pview.deaf.max(feel.deaf);
+    // Heard at the frame's end, once (`PlayerView::due_ring`)
+    if let Some(ring) = feel.ring {
+        pview.ring_later(ring);
+    }
     if let Some(snd) = audio.sound.as_mut() {
-        if let Some((seconds, gain)) = feel.ring {
-            snd.ring(seconds, gain);
-        }
         if let Some(strength) = feel.thump {
             snd.thump(strength);
         }
@@ -621,6 +659,8 @@ pub(crate) fn drawn_event(scene: &mut Scene, sim: &sim::Sim, marks: &Marks, lay:
         // The shots' own events say where the bullet struck
         sim::Event::Shot { start, end, hit_character, .. } => {
             let hit = scene.wounding.take();
+            // A round that went through a man ends past him: no blood at its end
+            let passed = std::mem::take(&mut scene.round_passed);
             if let Some(w) = hit {
                 shot_of(scene, sim, marks, lay, w, end);
             }
@@ -632,7 +672,7 @@ pub(crate) fn drawn_event(scene: &mut Scene, sim: &sim::Sim, marks: &Marks, lay:
                 let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                 if len > 1e-3 {
                     let dir = [d[0] / len, d[1] / len, d[2] / len];
-                    if hit.is_none_or(|w| w.zone == NO_ZONE) {
+                    if !passed && hit.is_none_or(|w| w.zone == NO_ZONE) {
                         scene.effects.blood_spray(end, dir, 1, shot_seed(start, end));
                     }
                     if fx_extras {
@@ -642,6 +682,7 @@ pub(crate) fn drawn_event(scene: &mut Scene, sim: &sim::Sim, marks: &Marks, lay:
             }
         }
         sim::Event::CharacterShot { end, .. } => {
+            scene.round_passed = false;
             if let Some(w) = scene.wounding.take() {
                 shot_of(scene, sim, marks, lay, w, end);
             }
@@ -719,7 +760,12 @@ pub(crate) fn drawn_event(scene: &mut Scene, sim: &sim::Sim, marks: &Marks, lay:
 
 /// No shot followed the hit that waits for one: the zone's bone stands for its place
 fn no_shot_came(scene: &mut Scene, sim: &sim::Sim, marks: &Marks, lay: &mut Lay) {
-    let Some(w) = scene.wounding.take().filter(|w| !w.drawn && w.zone != NO_ZONE) else { return };
+    let Some(w) = scene.wounding.take().filter(|w| w.zone != NO_ZONE) else { return };
+    // The round went on past him
+    scene.round_passed = true;
+    if w.drawn {
+        return;
+    }
     if !lay(scene, sim, w.who, w.zone, w.from, None) {
         scene.effects.puffs.extend(part_puff(sim, w, marks.now));
     }
@@ -740,6 +786,7 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
     }
     let has_hole = |surface: Surface, variant: usize| assets.hole_tex.contains_key(&(surface, variant));
     let mut lay = |scene: &mut Scene, sim: &sim::Sim, who, zone, from, at| lay_wound(scene, sim, assets, who, zone, from, at, game_time);
+    // (a burst whose rounds left together sounds once)
     for (event, pellets) in events.into_iter().zip(pellets) {
         let marks = Marks { blood, fx_extras, realistic: args.realistic_decals, decal_surface: args.decal_surface, surfaces: audio.footsteps.surfaces(), has_hole: &has_hole, now: game_time };
         let sparked = drawn_event(scene, sim, &marks, &mut lay, &event, pellets);
@@ -813,7 +860,7 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
                 // The latest, for the debug dump
                 overlay.recent_log.push(line);
             }
-            sim::Event::Shot { player, start, end, hit_character } => {
+            sim::Event::Shot { player, start, end, hit_character, .. } => {
                 if corpse_wounds && blood {
                     if let Some((npc, zone, at)) = corpse_struck(sim, start, end, game_time) {
                         wound_character(scene, sim, npc, zone, start, Some(at), game_time);
@@ -918,33 +965,25 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
                 flash_effects(scene, sim, point, normal, seed, pass.projected);
             }
             // A flashbang before a man's eyes, whoever he is: his view and ears keep it, and the view
-            // shows it while it is on him (see flash.rs). Not while dead and watching a round.
-            sim::Event::PlayerFlash { player, seconds, whiteout, point } if watch_pose.is_none() => {
+            // shows it while it is on him (see flash.rs), and while he is watched through his eyes
+            sim::Event::PlayerFlash { player, seconds, whiteout, point } => {
                 let roll = flash_roll(point, game_time, player);
                 let ringing = rogue_reborn::flash::ringing_seconds(seconds >= grenade::BLIND_SECONDS, roll);
                 pview.flashed(player, seconds, whiteout, point, sim.flash_in_sight(player, point), ringing);
             }
-            sim::Event::PlayerFlash { .. } => {}
             // A bullet's stun kicks where he points, and shows and sounds as a blast's stun does
             sim::Event::Stunned { player, level, kick } if player == me && watch_pose.is_none() => {
-                pview.camera.yaw += kick[0];
-                pview.camera.pitch = (pview.camera.pitch + kick[1]).clamp(-89.0, 89.0);
+                kick_view(pview, kick);
                 if level > 0 {
-                    let (shake, veil) = sim::stun_show(level);
-                    pview.shake = pview.shake.max(shake);
-                    feel_blast(pview, audio, blast_feel(blast_whiteout, shake, veil));
+                    let feel = stun_shake(pview, blast_whiteout, level);
+                    feel_blast(pview, audio, feel);
                 }
             }
             sim::Event::Stunned { .. } => {}
             // Not while watching: the view and the ears are elsewhere
             sim::Event::PlayerBlast { player, shake: s, veil: v } if player == me && watch_pose.is_none() => {
-                pview.shake = pview.shake.max(s);
-                // The blast knocks the head: where the player points jumps, and drops
-                if let Some((turn, drop)) = pview.concussion.hit(s, (game_time * 1000.0) as u64) {
-                    pview.camera.yaw += turn;
-                    pview.camera.pitch = (pview.camera.pitch - drop).clamp(-89.0, 89.0);
-                }
-                feel_blast(pview, audio, blast_feel(blast_whiteout, s, v));
+                let feel = blast_knock(pview, blast_whiteout, s, v, (game_time * 1000.0) as u64);
+                feel_blast(pview, audio, feel);
             }
             // What happened to other players, or near the body of one watching, is not felt
             // here
@@ -1004,6 +1043,10 @@ pub fn handle_events(events: Vec<sim::Event>, pass: EventPass, sim: &mut sim::Si
             }
         }
     }
+    // One added ring for all of the frame's blasts
+    if let (Some((seconds, gain)), Some(snd)) = (pview.due_ring(), audio.sound.as_mut()) {
+        snd.ring(seconds, gain);
+    }
 }
 
 #[cfg(test)]
@@ -1020,7 +1063,7 @@ mod tests {
         let text = SHOTGUN;
         sim.arm(1, &[(std::rc::Rc::new(rogue_reborn::weapon::parse(text).unwrap()), 3)]);
         let hit = sim::Event::BulletHit { point: [0.0; 3], normal: [0.0, 1.0, 0.0], dir: [0.0, -1.0, 0.0], surface: Surface::Metal, material: String::new(), dist: 1.0, seed: 1, pane: false };
-        let shot = |player| sim::Event::Shot { player, start: [0.0; 3], end: [0.0; 3], hit_character: false };
+        let shot = |player| sim::Event::Shot { player, start: [0.0; 3], end: [0.0; 3], hit_character: false, burst: 0 };
         assert_eq!(pellets_of(&sim, &[hit.clone(), shot(1), hit.clone(), shot(0), hit.clone()]), [4, 4, 1, 1, 1]);
         // The shotgun smokes, the bare gun does not
         assert_eq!(smoke_owners(&sim, &[shot(1), shot(0)]), [1]);
@@ -1158,6 +1201,65 @@ mod tests {
         assert_eq!(blast_feel(true, 0.05, 0.2), BlastFeel { veil: 0.2, ring: None, thump: None, deaf: 0.0, stunned: 0.0 });
     }
 
+    fn pview() -> PlayerView {
+        PlayerView::new(crate::camera::Camera::new(), 170.0, [0.0; 3])
+    }
+
+    // By the original nothing shakes, squints or knocks the head at a near blast: all of that goes with the setting
+    #[test]
+    fn a_blast_shakes_squints_and_knocks_only_with_the_setting() {
+        for (on, shake) in [(false, 0.02), (false, 0.5), (false, 1.0), (true, 1.0)] {
+            let mut v = pview();
+            let feel = blast_knock(&mut v, on, shake, 0.6, 7);
+            let moved = v.camera.yaw != 0.0 || v.camera.pitch != 0.0;
+            assert_eq!((v.shake > 0.0, moved, v.concussion.daze() > 0.0, feel.ring.is_some()), (on, on, on, on), "{on} {shake}");
+            assert_eq!(stun_shake(&mut v, on, 2).veil > 0.0, on);
+        }
+        let mut v = pview();
+        stun_shake(&mut v, false, 2);
+        assert_eq!(v.shake, 0.0);
+    }
+
+    // With the setting on and a blast that dazes him both happen, and he hears one ring
+    #[test]
+    fn our_ring_is_left_out_when_the_originals_starts() {
+        let mut v = pview();
+        v.flashed(0, 2.0, 0.0, [0.0; 3], false, 20.0);
+        let feel = blast_knock(&mut v, true, 0.8, 0.6, 7);
+        assert!(feel.thump.is_some() && feel.veil > 0.0 && v.shake > 0.0, "{feel:?}");
+        v.ring_later(feel.ring.expect("the added ring"));
+        assert_eq!(v.due_ring(), None);
+        // A ring that has been going a while keeps no later blast's added one quiet
+        v.fade_flash(1.0);
+        v.ring_later(feel.ring.expect("the added ring"));
+        assert_eq!(v.due_ring(), feel.ring);
+    }
+
+    // Watching in a game of his own, the view takes the man's look, his kick with it: no second turn
+    #[test]
+    fn a_watching_view_is_not_kicked_a_second_time() {
+        let mut v = pview();
+        v.watching = true;
+        kick_view(&mut v, [5.0, 5.0]);
+        assert_eq!((v.camera.yaw, v.camera.pitch), (0.0, 0.0));
+        v.watching = false;
+        kick_view(&mut v, [5.0, 5.0]);
+        assert_eq!((v.camera.yaw, v.camera.pitch), (5.0, 5.0));
+    }
+
+    #[test]
+    fn two_blasts_at_once_ring_once_and_not_beside_the_originals() {
+        let mut v = pview();
+        v.ring_later((4.5, 0.2));
+        v.ring_later((2.0, 0.1));
+        assert_eq!(v.due_ring(), Some((4.5, 0.2)));
+        assert_eq!(v.due_ring(), None);
+        // A flash's own starts later in the same frame
+        v.ring_later((4.5, 0.2));
+        v.flashed(0, 2.0, 0.0, [0.0; 3], false, 20.0);
+        assert_eq!(v.due_ring(), None);
+    }
+
     // The sound follows the map's .stp code for the texture, not what its name looks like
     #[test]
     fn a_bullet_hit_sounds_as_the_stp_code_says_not_as_the_texture_is_named() {
@@ -1285,7 +1387,7 @@ mod tests {
     fn every_shot_of_a_shotgun_in_a_frame_owes_its_puff() {
         let mut sim = demo_sim();
         sim.arm(1, &[(std::rc::Rc::new(rogue_reborn::weapon::parse(SHOTGUN).unwrap()), 3)]);
-        let shot = |player| sim::Event::Shot { player, start: [0.0; 3], end: [0.0; 3], hit_character: false };
+        let shot = |player| sim::Event::Shot { player, start: [0.0; 3], end: [0.0; 3], hit_character: false, burst: 0 };
         let mut scene = Scene::default();
         owe_smoke(&mut scene, &sim, &[shot(1), shot(0), shot(1)]);
         assert_eq!(scene.muzzle_smoke.get(&1), Some(&2));
@@ -1320,6 +1422,9 @@ mod tests {
     // the puff starts that far out from the part's place, and flies that way
     #[test]
     fn a_mans_puff_starts_at_the_struck_part_and_goes_out_of_the_struck_side() {
+        if rogue_reborn::test_data_missing() {
+            return;
+        }
         let sim = man_sim();
         let (part, reach, f) = chest(&sim);
         assert!(reach > 1.0);
@@ -1339,6 +1444,9 @@ mod tests {
 
     #[test]
     fn with_blood_off_no_wound_is_laid_and_the_hit_puffs_at_once() {
+        if rogue_reborn::test_data_missing() {
+            return;
+        }
         let sim = man_sim();
         let (part, ..) = chest(&sim);
         let from = [part[0], part[1], part[2] + 500.0];
@@ -1352,6 +1460,9 @@ mod tests {
     // A packet may end between the body hit and its shot
     #[test]
     fn a_body_hit_at_the_end_of_a_batch_waits_for_its_shot() {
+        if rogue_reborn::test_data_missing() {
+            return;
+        }
         let sim = man_sim();
         let (part, ..) = chest(&sim);
         let from = [part[0], part[1], part[2] + 500.0];
@@ -1377,6 +1488,20 @@ mod tests {
             let [puff] = &scene.effects.puffs[..] else { panic!("{} puffs", scene.effects.puffs.len()) };
             assert_eq!(puff.pos, end);
         }
+    }
+
+    // A round that went on past a man ends elsewhere: no blood where it ends
+    #[test]
+    fn no_blood_at_the_end_of_a_round_that_went_past_a_man() {
+        let sim = demo_sim();
+        let shot = sim::Event::Shot { player: 0, start: [0.0; 3], end: [0.0, 100.0, 200.0], hit_character: true, burst: 0 };
+        let cry = sim::Event::Sound { name: "C_BHTHT.WAV".to_string(), at: None, gain: 1.0, by: None };
+        let mut scene = Scene::default();
+        drawn(&mut scene, &sim, true, false, &[cry.clone(), shot.clone()]);
+        assert!(!scene.effects.particles.is_empty(), "a hit with no man told sprays at its end");
+        let mut scene = Scene::default();
+        drawn(&mut scene, &sim, true, false, &[sim::Event::OperativeHit { player: 1, zone: 2, from: [0.0; 3] }, cry, shot]);
+        assert!(scene.effects.particles.is_empty());
     }
 
     // A crate's face has a texture, which its chips show

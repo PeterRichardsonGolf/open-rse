@@ -126,7 +126,7 @@ pub(super) fn stance_hides(sim: &Sim, slot: usize, crouch: bool, aim: Option<V3>
     let p = &sim.players[slot];
     // At the original's heights the eye sinks over a second: this tick's round leaves from where it is
     let Some(aim) = aim.filter(|_| crouch != p.player.crouched && !sim.eye_heights()) else { return false };
-    let eye = sim.eye_at(p.player.pos, crouch, p.peek, p.look.0);
+    let eye = sim.eye_posed(slot, crouch);
     !crate::sim::squad::can_hit(sim, slot, eye, aim, None)
 }
 
@@ -137,7 +137,7 @@ pub(super) fn stance_hides(sim: &Sim, slot: usize, crouch: bool, aim: Option<V3>
 pub(super) fn round_endangers(sim: &Sim, slot: usize, input: &Input) -> bool {
     // From the eye the keys' stance gives him, which is where the round leaves from
     let p = &sim.players[slot];
-    let eye = if input.crouch == p.player.crouched || sim.eye_heights() { sim.eye(slot) } else { sim.eye_at(p.player.pos, input.crouch, p.peek, p.look.0) };
+    let eye = if input.crouch == p.player.crouched || sim.eye_heights() { sim.eye(slot) } else { sim.eye_posed(slot, input.crouch) };
     let (yaw, pitch) = input.look();
     let f = movement::forward(yaw, pitch);
     let dir = [f[0], f[1], -f[2]];

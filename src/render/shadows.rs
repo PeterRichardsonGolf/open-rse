@@ -17,8 +17,8 @@ pub const FOOT_HALF: f32 = 15.0;
 pub const LIFT: f32 = 5.0;
 /// The shadow never fades below this
 pub const MIN_STRENGTH: f32 = 0.7;
-/// A shadow's length is kept to this much, where a light is low and the ray from it runs far
-pub const MAX_LENGTH: f32 = 300.0;
+/// A shadow's tip is never farther than this from its foot
+pub const MAX_LENGTH: f32 = 50.0;
 
 type V3 = [f32; 3];
 
@@ -36,34 +36,45 @@ pub struct Triangle {
     pub strength: f32,
 }
 
-/// Where the ray from the light through `upper` meets the floor at height `floor`, as a step from
-/// `from` (both on the floor). With no light, or a ray that does not come down, None.
-pub fn cast(lamp: Option<Lamp>, upper: V3, from: V3, floor: f32) -> Option<[f32; 2]> {
+fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn add(a: V3, b: V3) -> V3 { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+fn times(a: V3, k: f32) -> V3 { a.map(|c| c * k) }
+fn dot(a: V3, b: V3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn cross(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn length(a: V3) -> f32 { dot(a, a).sqrt() }
+
+/// The point of the floor's plane, through `on` with the unit normal `normal`, nearest to `p`
+pub fn on_plane(p: V3, on: V3, normal: V3) -> V3 {
+    sub(p, times(normal, dot(sub(p, on), normal)))
+}
+
+/// Where the ray from the light through `leg` meets the floor's plane (through `foot`, with the unit normal
+/// `normal`), as a step from `foot`, no longer than `MAX_LENGTH`. With no light, or one not above the leg, None.
+pub fn cast(lamp: Option<Lamp>, leg: V3, foot: V3, normal: V3) -> Option<V3> {
     let l = lamp?.position;
-    let drop = upper[1] - l[1];
-    if drop >= -1e-3 {
+    if l[1] <= leg[1] {
         return None;
     }
-    let t = (floor - l[1]) / drop;
+    let way = sub(leg, l);
+    let toward = dot(way, normal);
+    if toward >= -1e-3 {
+        return None;
+    }
+    let t = dot(sub(foot, l), normal) / toward;
     if t <= 0.0 {
         return None;
     }
-    let hit = [l[0] + t * (upper[0] - l[0]), l[2] + t * (upper[2] - l[2])];
-    let step = [hit[0] - from[0], hit[1] - from[2]];
-    let length = (step[0] * step[0] + step[1] * step[1]).sqrt();
-    Some(if length > MAX_LENGTH { step.map(|c| c * MAX_LENGTH / length) } else { step })
+    let step = sub(add(l, times(way, t)), foot);
+    let long = length(step);
+    Some(if long > MAX_LENGTH { times(step, MAX_LENGTH / long) } else { step })
 }
 
 /// The shadow's step moved toward `target`: all the way, or no further than `max(1, dt * 100)` a frame
-pub fn smooth(now: [f32; 2], target: [f32; 2], dt: f32) -> [f32; 2] {
+pub fn smooth(now: V3, target: V3, dt: f32) -> V3 {
     let reach = (dt * 100.0).max(1.0);
-    let d = [target[0] - now[0], target[1] - now[1]];
-    let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
-    if length <= reach {
-        target
-    } else {
-        [now[0] + d[0] * reach / length, now[1] + d[1] * reach / length]
-    }
+    let d = sub(target, now);
+    let long = length(d);
+    if long <= reach { target } else { add(now, times(d, reach / long)) }
 }
 
 /// How dark a triangle is whose tip is at `apex`: full by the light, and never below 0.7
@@ -77,43 +88,37 @@ pub fn strength(apex: V3, lamp: Option<Lamp>) -> f32 {
     (1.0 - (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / reach).clamp(MIN_STRENGTH, 1.0)
 }
 
-/// The triangle of a foot at `foot` (on the floor) reaching `step` along the floor: its base is the
-/// foot and fifteen units either side of it across the step, its tip the foot plus the step, all
-/// lifted off the floor.
-pub fn triangle(foot: V3, step: [f32; 2], lamp: Option<Lamp>) -> Triangle {
-    let length = (step[0] * step[0] + step[1] * step[1]).sqrt();
-    let dir = if length > 1e-4 { [step[0] / length, step[1] / length] } else { [1.0, 0.0] };
-    let across = [-dir[1], dir[0]];
-    let y = foot[1] + LIFT;
-    let a = [foot[0] + across[0] * FOOT_HALF, y, foot[2] + across[1] * FOOT_HALF];
-    let b = [foot[0] - across[0] * FOOT_HALF, y, foot[2] - across[1] * FOOT_HALF];
-    let apex = [foot[0] + step[0], y, foot[2] + step[1]];
-    Triangle { corners: [a, b, apex], strength: strength(apex, lamp) }
+/// The triangle of a foot at `foot` (on the floor, whose unit normal is `normal`) reaching `step` along it: its
+/// base is the foot and fifteen units either side of it across the step, its tip the foot plus the step, all
+/// lifted off the floor along the normal.
+pub fn triangle(foot: V3, normal: V3, step: V3, lamp: Option<Lamp>) -> Triangle {
+    let mut across = cross(normal, step);
+    if length(across) <= 1e-4 {
+        across = cross(normal, [1.0, 0.0, 0.0]);
+    }
+    let side = times(across, -FOOT_HALF / length(across));
+    let base = add(foot, times(normal, LIFT));
+    let apex = add(base, step);
+    Triangle { corners: [add(base, side), sub(base, side), apex], strength: strength(apex, lamp) }
 }
 
-/// The two triangles under a character with its feet at `feet` (on the floor), a bone above them at
-/// `upper`, and its first light. `step` is the smoothed step of the shadow from last frame, or None
-/// for a character not seen before. Returns the triangles and the step to keep.
-pub fn foot_triangles(feet: [V3; 2], upper: V3, lamp: Option<Lamp>, step: Option<[f32; 2]>, dt: f32) -> ([Triangle; 2], [f32; 2]) {
-    let mid = [(feet[0][0] + feet[1][0]) / 2.0, (feet[0][1] + feet[1][1]) / 2.0, (feet[0][2] + feet[1][2]) / 2.0];
-    match cast(lamp, upper, mid, mid[1]) {
-        Some(target) => {
-            let step = step.map_or(target, |s| smooth(s, target, dt));
-            ([triangle(feet[0], step, lamp), triangle(feet[1], step, lamp)], step)
-        }
+/// The two triangles under a character with its feet at `feet` (on the floor, whose unit normal is `normal`),
+/// each by the lower bone of its own leg in `legs`, and its first light. `steps` are the smoothed steps of the
+/// shadows from last frame, or None for a character not seen before. Returns the triangles and the steps to keep.
+pub fn foot_triangles(feet: [V3; 2], legs: [V3; 2], normal: V3, lamp: Option<Lamp>, steps: Option<[V3; 2]>, dt: f32) -> ([Triangle; 2], [V3; 2]) {
+    let step = [0, 1].map(|k| {
         // With no light the shadow is half the way to the other foot
-        None => {
-            let half = |from: V3, to: V3| [(to[0] - from[0]) / 2.0, (to[2] - from[2]) / 2.0];
-            ([triangle(feet[0], half(feet[0], feet[1]), lamp), triangle(feet[1], half(feet[1], feet[0]), lamp)], [0.0; 2])
-        }
-    }
+        let target = cast(lamp, legs[k], feet[k], normal).unwrap_or_else(|| times(sub(feet[1 - k], feet[k]), 0.5));
+        steps.map_or(target, |s| smooth(s[k], target, dt))
+    });
+    ([0, 1].map(|k| triangle(feet[k], normal, step[k], lamp)), step)
 }
 
 /// The shadows' picture, and each character's step from the last frame
 #[derive(Default)]
 pub struct Shadows {
     texture: RefCell<Option<Option<u32>>>,
-    steps: RefCell<HashMap<u32, ([f32; 2], u64)>>,
+    steps: RefCell<HashMap<u32, ([V3; 2], u64)>>,
     frame: std::cell::Cell<u64>,
 }
 
@@ -144,15 +149,15 @@ impl Shadows {
     }
 
     /// Draws the shadow of the character `key`, in the level's space: `feet` are its two feet on
-    /// the floor, `upper` a bone above them, `lamp` its first light
-    pub fn draw(&self, key: u32, feet: [V3; 2], upper: V3, lamp: Option<Lamp>, dt: f32) {
+    /// the floor, whose unit normal is `normal`, `legs` the lower bone of each leg, `lamp` its first light
+    pub fn draw(&self, key: u32, feet: [V3; 2], legs: [V3; 2], normal: V3, lamp: Option<Lamp>, dt: f32) {
         let Some(texture) = self.texture() else { return };
         let (last, again) = match self.steps.borrow().get(&key) {
             Some(&(step, frame)) => (Some(step), frame == self.frame.get()),
             None => (None, false),
         };
         // The same frame's second look keeps what the first made
-        let (triangles, step) = foot_triangles(feet, upper, lamp, last, if again { 0.0 } else { dt });
+        let (triangles, step) = foot_triangles(feet, legs, normal, lamp, last, if again { 0.0 } else { dt });
         self.steps.borrow_mut().insert(key, (step, self.frame.get()));
         unsafe {
             glEnable(GL_TEXTURE_2D);
@@ -195,7 +200,7 @@ impl Shadows {
     /// Remembers a step for character `key`, as a frame drawing it does
     #[cfg(test)]
     pub fn remember(&self, key: u32) {
-        self.steps.borrow_mut().insert(key, ([0.0; 2], self.frame.get()));
+        self.steps.borrow_mut().insert(key, ([[0.0; 3]; 2], self.frame.get()));
     }
 
     /// How many characters' steps are remembered
@@ -213,10 +218,6 @@ mod tests {
         Some(Lamp { position: at, range: 400.0 })
     }
 
-    fn length(v: [f32; 2]) -> f32 {
-        (v[0] * v[0] + v[1] * v[1]).sqrt()
-    }
-
     #[test]
     fn a_restarted_scene_keeps_the_picture_and_forgets_the_steps() {
         let shadows = Shadows::default();
@@ -227,42 +228,71 @@ mod tests {
         assert_eq!(shadows.remembered(), 0);
     }
 
+    const UP: V3 = [0.0, 1.0, 0.0];
+    const FEET: [V3; 2] = [[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    const LEGS: [V3; 2] = [[-10.0, 30.0, 0.0], [10.0, 30.0, 0.0]];
+
+    fn close(a: V3, b: V3) -> bool {
+        length(sub(a, b)) < 1e-2
+    }
+
     #[test]
-    fn a_light_straight_over_the_hips_leaves_no_shadow() {
-        let feet = [[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
-        let (tris, step) = foot_triangles(feet, [0.0, 100.0, 0.0], lamp([0.0, 300.0, 0.0]), None, 0.016);
-        assert!(length(step) < 1e-3, "{step:?}");
-        // The triangles collapse to their bases: the tip is the foot itself
-        for (t, foot) in tris.iter().zip(feet) {
-            assert!((t.corners[2][0] - foot[0]).abs() < 1e-3 && (t.corners[2][2] - foot[2]).abs() < 1e-3);
+    fn a_low_light_puts_the_tip_at_fifty_and_no_farther() {
+        let step = cast(lamp([-1000.0, 40.0, 0.0]), LEGS[0], FEET[0], UP).unwrap();
+        assert!((length(step) - 50.0).abs() < 1e-2 && step[0] > 49.0, "{step:?}");
+    }
+
+    #[test]
+    fn a_light_over_the_head_throws_a_short_shadow_by_the_leg() {
+        // Each light is 200 over the floor: the ray through a leg 30 up lands 30/170 of the way past it
+        let (_, steps) = foot_triangles(FEET, LEGS, UP, lamp([0.0, 200.0, 0.0]), None, 0.016);
+        for k in 0..2 {
+            assert!(close(steps[k], [LEGS[k][0] * 30.0 / 170.0, 0.0, 0.0]), "{steps:?}");
         }
     }
 
     #[test]
-    fn a_light_at_forty_five_degrees_throws_the_shadow_as_far_as_the_bone_is_high() {
-        // The light is 200 up and 100 along, and the hip 100 up over the middle: the ray comes down
-        // at 45 degrees, to the floor 100 further along
-        let step = cast(lamp([-100.0, 200.0, 0.0]), [0.0, 100.0, 0.0], [0.0; 3], 0.0).unwrap();
-        assert!((step[0] - 100.0).abs() < 1e-3 && step[1].abs() < 1e-3, "{step:?}");
+    fn a_leg_put_forward_throws_its_own_step() {
+        let legs = [[-10.0, 30.0, 20.0], [10.0, 30.0, 0.0]];
+        let (tris, steps) = foot_triangles(FEET, legs, UP, lamp([0.0, 200.0, -100.0]), None, 0.016);
+        assert!(steps[0][2] > steps[1][2] + 10.0, "{steps:?}");
+        for k in 0..2 {
+            assert!(close(tris[k].corners[2], add(FEET[k], add(steps[k], [0.0, LIFT, 0.0]))));
+        }
     }
 
     #[test]
-    fn no_light_or_a_light_below_the_bone_gives_half_the_way_to_the_other_foot() {
-        let feet = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]];
-        for l in [None, lamp([0.0, 50.0, 0.0])] {
-            let (tris, step) = foot_triangles(feet, [10.0, 100.0, 0.0], l, None, 0.016);
-            assert_eq!(step, [0.0; 2]);
-            assert!((tris[0].corners[2][0] - 10.0).abs() < 1e-4 && (tris[1].corners[2][0] - 10.0).abs() < 1e-4);
+    fn no_light_or_a_light_not_above_the_leg_gives_half_the_way_to_the_other_foot() {
+        for l in [None, lamp([0.0, 30.0, 500.0])] {
+            let (tris, steps) = foot_triangles(FEET, LEGS, UP, l, None, 0.016);
+            assert_eq!(steps, [[10.0, 0.0, 0.0], [-10.0, 0.0, 0.0]]);
+            assert!(close(tris[0].corners[2], [0.0, LIFT, 0.0]) && close(tris[1].corners[2], [0.0, LIFT, 0.0]));
         }
     }
 
     #[test]
     fn a_triangle_is_fifteen_either_side_of_the_foot_and_lifted_five() {
-        let t = triangle([100.0, 0.0, 50.0], [60.0, 0.0], None);
+        let t = triangle([100.0, 0.0, 50.0], UP, [40.0, 0.0, 0.0], None);
         // The step runs along x, so the base lies along z
-        assert_eq!(t.corners[0], [100.0, 5.0, 65.0]);
-        assert_eq!(t.corners[1], [100.0, 5.0, 35.0]);
-        assert_eq!(t.corners[2], [160.0, 5.0, 50.0]);
+        assert!(close(t.corners[0], [100.0, 5.0, 65.0]) && close(t.corners[1], [100.0, 5.0, 35.0]), "{t:?}");
+        assert!(close(t.corners[2], [140.0, 5.0, 50.0]));
+    }
+
+    #[test]
+    fn on_a_slope_the_base_the_tip_and_the_lift_lie_by_its_normal() {
+        let (s, c) = 20f32.to_radians().sin_cos();
+        let normal = [-s, c, 0.0];
+        let feet = [[0.0, 0.0, -10.0], [0.0, 0.0, 10.0]];
+        let legs = [[0.0, 30.0, -10.0], [0.0, 30.0, 10.0]];
+        let (tris, steps) = foot_triangles(feet, legs, normal, lamp([-200.0, 200.0, 0.0]), None, 0.016);
+        for k in 0..2 {
+            assert!(dot(steps[k], normal).abs() < 1e-3, "the step leaves the slope: {steps:?}");
+            assert!(length(steps[k]) > 1.0);
+            for corner in tris[k].corners {
+                assert!((dot(sub(corner, feet[k]), normal) - LIFT).abs() < 1e-3, "{corner:?}");
+            }
+        }
+        assert!(close(on_plane([3.0, 8.0, 1.0], [0.0; 3], normal), add([3.0, 8.0, 1.0], times(normal, 3.0 * s - 8.0 * c))));
     }
 
     #[test]
@@ -277,28 +307,17 @@ mod tests {
     }
 
     #[test]
-    fn the_step_moves_a_little_at_a_time() {
+    fn each_step_moves_a_little_at_a_time() {
         // At 60 frames a second a hundred a second is under two a frame
-        let s = smooth([0.0, 0.0], [100.0, 0.0], 1.0 / 60.0);
+        let s = smooth([0.0; 3], [100.0, 0.0, 0.0], 1.0 / 60.0);
         assert!((s[0] - 100.0 / 60.0).abs() < 1e-4);
         // A small change lands at once
-        assert_eq!(smooth([0.0, 0.0], [0.5, 0.0], 1.0 / 60.0), [0.5, 0.0]);
-        // A long frame reaches further
-        assert!((smooth([0.0, 0.0], [100.0, 0.0], 0.5)[0] - 50.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn a_new_character_takes_its_step_at_once() {
-        let feet = [[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
-        let (_, first) = foot_triangles(feet, [0.0, 100.0, 0.0], lamp([-100.0, 200.0, 0.0]), None, 0.016);
-        assert!(length(first) > 90.0);
-        let (_, held) = foot_triangles(feet, [0.0, 100.0, 0.0], lamp([-100.0, 200.0, 0.0]), Some([0.0; 2]), 0.016);
-        assert!(length(held) < 3.0);
-    }
-
-    #[test]
-    fn a_very_long_shadow_is_kept_short() {
-        let step = cast(lamp([0.0, 101.0, 0.0]), [0.0, 100.0, 500.0], [0.0; 3], 0.0).unwrap();
-        assert!(length(step) <= MAX_LENGTH + 1e-3);
+        assert_eq!(smooth([0.0; 3], [0.5, 0.0, 0.0], 1.0 / 60.0), [0.5, 0.0, 0.0]);
+        // A long frame reaches further, in any direction
+        assert!((smooth([0.0; 3], [0.0, 100.0, 0.0], 0.5)[1] - 50.0).abs() < 1e-3);
+        let (_, first) = foot_triangles(FEET, LEGS, UP, lamp([-1000.0, 40.0, 0.0]), None, 0.016);
+        assert!(length(first[0]) > 49.0, "a man not seen before takes his steps at once");
+        let (_, held) = foot_triangles(FEET, LEGS, UP, lamp([-1000.0, 40.0, 0.0]), Some([[0.0; 3]; 2]), 0.016);
+        assert!(length(held[0]) < 3.0 && length(held[1]) < 3.0);
     }
 }

@@ -332,6 +332,23 @@ fn region(part: BodyPart) -> usize {
     }
 }
 
+/// How much more of a round a person's part takes by the side it comes in from (front, left, behind, right), for
+/// each part of the body in the chart's order
+const SIDE_FACTOR: [[f32; 4]; 5] = [[1.0, 0.8, 1.0, 0.8], [1.0, 1.25, 1.0, 1.25], [1.0, 1.15, 1.0, 1.15], [1.0; 4], [1.0; 4]];
+
+/// How thick each part of the body is to a round, in light, standard and heavy armor, in the chart's order of parts
+const THICKNESS: [[f32; 3]; 5] = [[600.0, 650.0, 675.0], [650.0, 675.0, 700.0], [450.0, 600.0, 650.0], [400.0; 3], [350.0; 3]];
+
+/// The side's place in `SIDE_FACTOR`
+fn side(from: Facing) -> usize {
+    match from {
+        Facing::Front => 0,
+        Facing::Left => 1,
+        Facing::Back => 2,
+        Facing::Right => 3,
+    }
+}
+
 /// The roll out of 100 a shot to the `part` of someone, from the side `from`, goes on the chart
 /// with: twice the `roll` for one to the head from in front, unless the `armor` on the part
 /// struck is heavy, half as much again for one from either side to anything but the legs, never
@@ -393,6 +410,24 @@ impl Gunfire {
         }
         let e = Self::energy_from(ammo, start, meters);
         if e < lowest { lowest } else { e.min(start) }
+    }
+
+    /// What a bullet of `ammo` that set out with `start` has left after going through the `part` of a person it
+    /// strikes after `meters`, from the side `from`, wearing `armor` there: the energy it has at him (`held_energy`),
+    /// less the ammunition's door number times the side's factor times the part's thickness. None where that leaves
+    /// nothing: it stops in him.
+    pub fn past_person(&self, ammo: &Ammo, start: f32, meters: f32, part: BodyPart, from: Facing, armor: Armor) -> Option<f32> {
+        let taken = ammo.penetration * SIDE_FACTOR[region(part)][side(from)] * THICKNESS[region(part)][armor as usize];
+        let left = self.held_energy(ammo, start, meters) - taken;
+        (left > 0.0).then_some(left)
+    }
+
+    /// As `past_person`, for whichever part of the body takes the least
+    pub fn past_person_at_most(&self, ammo: &Ammo, start: f32, meters: f32, from: Facing, armor: BodyArmor) -> Option<f32> {
+        [BodyPart::Head, BodyPart::Torso, BodyPart::Abdomen, BodyPart::LeftLeg, BodyPart::LeftArm]
+            .into_iter()
+            .filter_map(|part| self.past_person(ammo, start, meters, part, from, armor.on(part)))
+            .reduce(f32::max)
     }
 
     /// What a bullet of `ammo` that set out with `start` does to a thing not a person (a pane of
@@ -660,6 +695,38 @@ mod tests {
         assert_eq!(g.effect(plain, BodyPart::Head, 100.5, 100), Effect::Nothing);
         // A part a row does not list takes nothing
         assert_eq!(g.effect(plain, BodyPart::Torso, 90.0, 100), Effect::Nothing);
+    }
+
+    // The chart's own numbers at 10 m: what a round has left past a person, by part, side and armor
+    #[test]
+    fn a_round_goes_past_a_person_with_what_is_left_of_its_energy() {
+        let Some(g) = game() else { return };
+        let ball = g.ammo("9mmP(FMJ)", false).unwrap();
+        let rifle = g.ammo("5.56x45mm(FMJ)", false).unwrap();
+        let hollow = g.ammo("9mmP(JHP)", false).unwrap();
+        let there = |a: &Ammo| g.held_energy(a, a.kill_energy, 10.0);
+        let past = |a: &Ammo, part, from, armor| g.past_person(a, a.kill_energy, 10.0, part, from, armor);
+        assert_eq!(past(ball, BodyPart::Torso, Facing::Front, Armor::Light), Some(there(ball) - ball.penetration * 650.0));
+        assert_eq!(past(rifle, BodyPart::Torso, Facing::Front, Armor::Light), None);
+        assert_eq!(past(rifle, BodyPart::Abdomen, Facing::Front, Armor::Light), Some(there(rifle) - rifle.penetration * 450.0));
+        // From the side in standard armor both grow, and the same ball that passes from in front stops
+        assert_eq!(past(ball, BodyPart::Torso, Facing::Left, Armor::Standard), None);
+        assert_eq!(past(ball, BodyPart::Abdomen, Facing::Left, Armor::Standard), Some(there(ball) - ball.penetration * 1.15 * 600.0));
+        assert_eq!(past(ball, BodyPart::Torso, Facing::Back, Armor::Heavy), Some(there(ball) - ball.penetration * 700.0));
+        assert_eq!(past(ball, BodyPart::Head, Facing::Right, Armor::Light), Some(there(ball) - ball.penetration * 0.8 * 600.0));
+        assert_eq!(past(ball, BodyPart::LeftLeg, Facing::Left, Armor::Heavy), Some(there(ball) - ball.penetration * 400.0));
+        assert_eq!(past(ball, BodyPart::RightArm, Facing::Left, Armor::Heavy), Some(there(ball) - ball.penetration * 350.0));
+        assert_eq!(past(hollow, BodyPart::Torso, Facing::Front, Armor::Light), None);
+    }
+
+    // With the part not known yet, the one that takes the least of it
+    #[test]
+    fn the_part_that_takes_the_least_leaves_the_most() {
+        let Some(g) = game() else { return };
+        let ball = g.ammo("9mmP(FMJ)", false).unwrap();
+        let there = g.held_energy(ball, ball.kill_energy, 10.0);
+        let light = BodyArmor::default();
+        assert_eq!(g.past_person_at_most(ball, ball.kill_energy, 10.0, Facing::Front, light), Some(there - ball.penetration * 350.0));
     }
 
     #[test]

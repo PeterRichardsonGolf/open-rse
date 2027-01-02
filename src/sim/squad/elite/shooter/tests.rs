@@ -44,6 +44,8 @@ fn scene(count: usize, switches: Switches) -> (Sim, Squad, Vec<usize>) {
     away.set_look(yaw_of([0.0, 0.0, -1.0]), 0.0);
     sim.players[HUMAN].look = (away.yaw, away.pitch);
     sim.npcs = vec![silent_at([0.0, 0.0, 6000.0])];
+    // The sound `fire_from` gives a shot, carried across the room and well past it
+    sim.reaches.insert("gun.wav".to_string(), 5000.0);
     squad.set_ai(RainbowAi::Elite, 3);
     squad.set_switches(switches);
     (sim, squad, slots)
@@ -52,12 +54,17 @@ fn scene(count: usize, switches: Switches) -> (Sim, Squad, Vec<usize>) {
 /// A shot of the unseen terrorist's from `ORIGIN` that passes the head of each of `at` and goes on
 /// past him, given to the squad as the game's tick would give it
 fn volley(sim: &Sim, squad: &mut Squad, at: &[usize]) {
+    volley_from(sim, squad, ORIGIN, at);
+}
+
+/// `volley` with the gun at `from`
+fn volley_from(sim: &Sim, squad: &mut Squad, from: V3, at: &[usize]) {
     let events: Vec<Event> = at
         .iter()
         .map(|&slot| {
             let eye = sim.eye(slot);
-            let on = unit3(sub(eye, ORIGIN));
-            Event::CharacterShot { npc: 0, start: ORIGIN, end: [eye[0] + on[0] * 300.0, eye[1] + on[1] * 300.0, eye[2] + on[2] * 300.0] }
+            let on = unit3(sub(eye, from));
+            Event::CharacterShot { npc: 0, start: from, end: [eye[0] + on[0] * 300.0, eye[1] + on[1] * 300.0, eye[2] + on[2] * 300.0] }
         })
         .collect();
     squad.elite_after_tick(sim, HUMAN, &events, &Default::default());
@@ -139,6 +146,8 @@ fn a_member_shot_at_by_one_he_cannot_see_keeps_looking_where_the_shots_come_from
 fn he_crouches_and_then_one_member_closes_to_see() {
     for switches in [on(), off_switch()] {
         let (mut sim, mut squad, slots) = scene(2, switches);
+        // A team under its own first man: behind a player on follow no one closes
+        sim.players[HUMAN].active = false;
         let before: Vec<f32> = slots.iter().map(|&s| flat(sim.players[s].player.pos, ORIGIN)).collect();
         let mut crouched_at = [None, None];
         play(&mut sim, &mut squad, 7.0, Some(1.0), &slots, |sim, _| {
@@ -878,4 +887,412 @@ fn keepup_far_behind_an_ai_leader_a_shot_only_heard_does_not_hold_his_man() {
     }
     let gap = crate::sim::squad::flat(sim.players[slots[0]].player.pos, sim.players[slots[1]].player.pos);
     assert!(gap < 500.0, "{gap}");
+}
+
+/// Where a far shot at nobody of the team leaves its gun: behind the members and to one side
+const FAR: V3 = [400.0, 150.0, -420.0];
+
+/// Puts a terrorist down, so that no one takes him for a shooter seen
+fn fall(n: &mut Npc) {
+    n.health.state = crate::combat::NpcState::Dead { motion: "x", start: 0.0 };
+}
+
+/// A shot of terrorist 0's from `from` to `end`, with its gun's sound, as the game gives them: heard
+/// by whoever it carries to. The terrorist stands under the muzzle, dead to the eye, so no one
+/// fights him. Given to the squad as the game's tick would give it
+fn fire_from(sim: &mut Sim, squad: &mut Squad, from: V3, end: V3) {
+    sim.npcs[0] = silent_at([from[0], 0.0, from[2]]);
+    fall(&mut sim.npcs[0]);
+    let events = vec![
+        Event::Sound { name: "gun.wav".to_string(), at: Some([from[0], 0.0, from[2]]), gain: 1.0, by: Some(crate::sim::SoundBy::Npc(0)) },
+        Event::CharacterShot { npc: 0, start: from, end },
+    ];
+    squad.elite_after_tick(sim, HUMAN, &events, &Default::default());
+}
+
+/// A shot from `FAR` that goes nowhere near any man of the room
+fn far_shot(sim: &mut Sim, squad: &mut Squad) {
+    fire_from(sim, squad, FAR, [420.0, 150.0, -200.0]);
+}
+
+/// The members answering a shot from `at`
+fn answering(squad: &Squad, at: V3) -> Vec<usize> {
+    let st = squad.elite.as_ref().expect("elite");
+    (0..squad.members().len()).filter(|&k| st.minds[k].shooter.origin() == Some(at)).collect()
+}
+
+/// The three-man scene, the looks taken by the rules of now, after a moment to settle
+fn three(watched: bool) -> (Sim, Squad, Vec<usize>) {
+    let (mut sim, mut squad, slots) = scene(3, on());
+    sim.heard_look = true;
+    if watched {
+        // No player at the head of the file: its first man leads
+        sim.players[HUMAN].active = false;
+    }
+    play(&mut sim, &mut squad, 0.5, None, &[], |_, _| {});
+    (sim, squad, slots)
+}
+
+/// `slot` with a grenade in the hand, or not
+fn grenade_up(sim: &mut Sim, slot: usize, up: bool) {
+    sim.players[slot].equipped_grenade = up;
+}
+
+#[test]
+fn cover_a_far_shot_only_heard_turns_one_man_and_the_rest_keep_their_look() {
+    let (mut sim, mut squad, _) = three(false);
+    let before: Vec<f32> = (0..3).map(|k| off(&sim, &squad, k, FAR)).collect();
+    far_shot(&mut sim, &mut squad);
+    let one = answering(&squad, FAR);
+    assert_eq!(one.len(), 1, "{one:?}");
+    // The one who has to turn least
+    let least = (0..3).min_by(|&a, &b| before[a].total_cmp(&before[b])).unwrap();
+    println!("off the far place before {before:?}, answering {one:?}");
+    assert!(before[one[0]] <= before[least] + 0.5, "{before:?} {one:?}");
+    // A second shot from about there is his too
+    play(&mut sim, &mut squad, 1.0, None, &[], |_, _| {});
+    far_shot(&mut sim, &mut squad);
+    assert_eq!(answering(&squad, FAR), one);
+    play(&mut sim, &mut squad, 1.0, None, &[], |_, _| {});
+    let after: Vec<f32> = (0..3).map(|k| off(&sim, &squad, k, FAR)).collect();
+    // The others look where they would with no shot at all
+    let quiet = quiet(2.0);
+    println!("after {after:?}, with no shot {quiet:?}");
+    assert!(after[one[0]] < 15.0, "{after:?}");
+    for k in (0..3).filter(|&k| k != one[0]) {
+        assert!((after[k] - quiet[k]).abs() < 5.0, "man {k} was turned: {quiet:?} with no shot, {after:?}");
+    }
+}
+
+/// How far off `FAR` each of the three looks after `seconds` more with no shot at all
+fn quiet(seconds: f32) -> Vec<f32> {
+    let (mut sim, mut squad, _) = three(false);
+    play(&mut sim, &mut squad, seconds, None, &[], |_, _| {});
+    (0..3).map(|k| off(&sim, &squad, k, FAR)).collect()
+}
+
+#[test]
+fn cover_with_the_leaders_grenade_up_nobody_answers_a_far_shot() {
+    // The player leading, and a team under its own first man
+    for watched in [false, true] {
+        let (mut sim, mut squad, slots) = three(watched);
+        let lead = if watched { slots[0] } else { HUMAN };
+        // One already answering when the grenade comes out gives it up
+        far_shot(&mut sim, &mut squad);
+        assert_eq!(answering(&squad, FAR).len(), 1);
+        grenade_up(&mut sim, lead, true);
+        play(&mut sim, &mut squad, 2.0 * crate::sim::TICK, None, &[], |_, _| {});
+        grenade_up(&mut sim, lead, true);
+        assert_eq!(answering(&squad, FAR), Vec::<usize>::new(), "watched {watched}");
+        far_shot(&mut sim, &mut squad);
+        assert_eq!(answering(&squad, FAR), Vec::<usize>::new(), "watched {watched}");
+        // Let go and gone from the hand: heard shots are answered again
+        sim.players[lead].throw = Some(crate::sim::Throw { start: sim.time, charge: 1.0, thrown: true, motion: 0, length: 1.0 });
+        far_shot(&mut sim, &mut squad);
+        assert_eq!(answering(&squad, FAR).len(), 1, "watched {watched}");
+    }
+}
+
+#[test]
+fn cover_a_shot_at_the_followed_player_takes_the_place_of_a_heard_one_for_all() {
+    let (mut sim, mut squad, _) = three(false);
+    far_shot(&mut sim, &mut squad);
+    play(&mut sim, &mut squad, 0.5, None, &[], |_, _| {});
+    // From 6 m, through the player's chest
+    let eye = sim.eye(HUMAN);
+    let from = [eye[0] + 600.0, eye[1], eye[2]];
+    fire_from(&mut sim, &mut squad, from, [eye[0], eye[1] - 40.0, eye[2]]);
+    assert_eq!(answering(&squad, from), vec![0, 1, 2]);
+}
+
+#[test]
+fn cover_a_shot_at_a_member_turns_all_who_hear_it() {
+    let (mut sim, mut squad, slots) = three(false);
+    let eye = sim.eye(slots[1]);
+    let from = [eye[0], eye[1], eye[2] + 700.0];
+    fire_from(&mut sim, &mut squad, from, [eye[0], eye[1] - 40.0, eye[2]]);
+    assert_eq!(answering(&squad, from), vec![0, 1, 2]);
+}
+
+#[test]
+fn cover_a_man_of_another_team_hit_far_off_turns_no_second_man() {
+    let (mut sim, mut squad, _) = three(false);
+    let other = sim.add_player([2500.0, 0.0, 2500.0]).expect("a slot");
+    let events = vec![
+        Event::Sound { name: "gun.wav".to_string(), at: Some([FAR[0], 0.0, FAR[2]]), gain: 1.0, by: Some(crate::sim::SoundBy::Npc(0)) },
+        Event::OperativeHit { player: other, zone: 1, from: FAR },
+        Event::CharacterShot { npc: 0, start: FAR, end: [2500.0, 100.0, 2500.0] },
+    ];
+    sim.npcs[0] = silent_at([FAR[0], 0.0, FAR[2]]);
+    fall(&mut sim.npcs[0]);
+    squad.elite_after_tick(&sim, HUMAN, &events, &Default::default());
+    let one = answering(&squad, FAR);
+    assert_eq!(one.len(), 1, "{one:?}");
+    play(&mut sim, &mut squad, 0.5, None, &[], |_, _| {});
+    let quiet = quiet(0.5);
+    for k in (0..3).filter(|&k| k != one[0]) {
+        let after = off(&sim, &squad, k, FAR);
+        assert!((after - quiet[k]).abs() < 5.0, "man {k} was turned: {} with no shot, {after}", quiet[k]);
+    }
+}
+
+/// Seven seconds on an open floor, two members 16 m from the unseen terrorist: how much nearer each
+/// came. `at_them`: his volleys pass their heads; else one goes by far from them each second.
+/// `player`: they follow the player, who stands behind them; else their first man leads
+fn came_nearer(player: bool, at_them: bool) -> Vec<f32> {
+    let (mut sim, mut squad, slots) = scene(2, on());
+    sim.heard_look = true;
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 6000.0, &[]);
+    squad.nav = None;
+    for (i, &slot) in slots.iter().enumerate() {
+        sim.players[slot].player = Player { on_ground: true, ..Player::new([200.0 * i as f32, 0.0, -2000.0]) };
+    }
+    sim.players[HUMAN].player = Player { on_ground: true, ..Player::new([-150.0, 0.0, -2100.0]) };
+    sim.players[HUMAN].active = player;
+    let from = [0.0, 150.0, 400.0];
+    let before: Vec<f32> = slots.iter().map(|&s| flat(sim.players[s].player.pos, from)).collect();
+    let mut nearest = before.clone();
+    let mut next = sim.time;
+    for _ in 0..(7.0 / crate::sim::TICK) as usize {
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        if sim.time >= next {
+            next += 1.0;
+            if at_them {
+                sim.npcs[0] = silent_at([from[0], 0.0, from[2]]);
+                fall(&mut sim.npcs[0]);
+                volley_from(&sim, &mut squad, from, &slots);
+            } else {
+                fire_from(&mut sim, &mut squad, from, [900.0, 150.0, 600.0]);
+            }
+        }
+        for (k, &s) in slots.iter().enumerate() {
+            nearest[k] = nearest[k].min(flat(sim.players[s].player.pos, from));
+        }
+    }
+    before.iter().zip(&nearest).map(|(b, n)| b - n).collect()
+}
+
+#[test]
+fn cover_behind_a_player_on_follow_nobody_closes_on_a_shooter() {
+    for at_them in [false, true] {
+        let came = came_nearer(true, at_them);
+        println!("behind the player, at them {at_them}: came nearer by {came:?}");
+        assert!(came.iter().all(|c| *c < 60.0), "at them {at_them}: {came:?}");
+    }
+}
+
+#[test]
+fn cover_a_team_under_its_own_man_closes_only_for_a_shot_at_it() {
+    let heard = came_nearer(false, false);
+    assert!(heard.iter().all(|c| *c < 60.0), "a shot only heard: {heard:?}");
+    let shot_at = came_nearer(false, true);
+    assert!(shot_at.iter().any(|c| *c > 150.0), "a shot at it: {shot_at:?}");
+}
+
+/// A team on BT09 following the player, who stands at `player` facing `face`, its men at `men`
+/// (where, facing). None without the game's data
+fn bt09(player: (V3, f32), men: &[(V3, f32)]) -> Option<(Sim, Squad, Vec<usize>, Input)> {
+    let (mut sim, _) = level("BT09")?;
+    sim.rules = None;
+    sim.reaches.insert("gun.wav".to_string(), 5000.0);
+    sim.npcs = vec![silent_at([0.0, 0.0, 0.0])];
+    fall(&mut sim.npcs[0]);
+    sim.players[HUMAN].player = Player { on_ground: true, ..Player::new(player.0) };
+    let mut input = Input::default();
+    input.set_look(player.1, 0.0);
+    sim.players[HUMAN].look = (input.yaw, input.pitch);
+    sim.arm(HUMAN, &[(gun(), 3)]);
+    let nav = crate::sim::squad::Navigation::for_squad_from(&sim, &crate::sim::squad::tests::map_file("BT09"), &[player.0]);
+    let mut squad = Squad::new(Some(nav));
+    let spots: Vec<V3> = men.iter().map(|m| m.0).collect();
+    let slots = squad.enlist_at(&mut sim, HUMAN, &spots, men.len());
+    assert_eq!(slots.len(), men.len());
+    for (&slot, &(at, face)) in slots.iter().zip(men) {
+        sim.arm(slot, &[(gun(), 3)]);
+        sim.players[slot].player = Player { on_ground: true, ..Player::new(at) };
+        let mut look = Input::default();
+        look.set_look(face, 0.0);
+        sim.players[slot].look = (look.yaw, look.pitch);
+    }
+    squad.set_ai(RainbowAi::Elite, 5);
+    sim.heard_look = true;
+    Some((sim, squad, slots, input))
+}
+
+// The owner's play (2026-12-31): a far shot at another team, and a terrorist walks in beside the
+// player while his followers look at the far one. With the file's own sectors as they fall here
+// none of the three has him in view before he fired, with or without the grenade, so only who
+// answers the far shot is asked; the run prints where each looks
+#[test]
+fn cover_bt09_the_far_shot_turns_one_man_or_with_the_grenade_up_none() {
+    let Some((one, _)) = walk_in(false) else { return };
+    assert_eq!(one.len(), 1, "{one:?}");
+    let (none, _) = walk_in(true).expect("the data was there");
+    assert_eq!(none.len(), 0, "{none:?}");
+}
+
+/// The walk in, the player with a grenade in his hand or not: who answered the far shot, and who
+/// saw the man first and when, if anyone. None without the game's data
+fn walk_in(grenade: bool) -> Option<(Vec<usize>, Option<(usize, f32)>)> {
+    let y = 32767.0;
+    let (mut sim, mut squad, slots, input) = bt09(([31551.0, y, 28458.0], 47.0), &[([31635.0, y, 28567.0], 106.0), ([31822.0, y, 28705.0], 68.0), ([31963.0, y, 28742.0], 227.0)])?;
+    let far = [32376.0, 32997.0, 31819.0];
+    let path: [(f32, [f32; 2]); 3] = [(0.0, [31109.0, 29426.0]), (1.02, [31103.0, 29028.0]), (2.03, [31101.0, 28930.0])];
+    sim.npcs.push(silent_at([path[0].1[0], y, path[0].1[1]]));
+    sim.npcs[1].health.hp = f32::MAX;
+    let start = sim.time;
+    let (mut shot, mut seen) = (None, None);
+    // To when he fired, 2.22 s on
+    while sim.time - start < 2.22 {
+        let t = sim.time - start;
+        let at = path.windows(2).find(|w| t <= w[1].0).map_or(path[2].1, |w| {
+            let a = (t - w[0].0) / (w[1].0 - w[0].0);
+            [0, 1].map(|i| w[0].1[i] + (w[1].1[i] - w[0].1[i]) * a)
+        });
+        sim.npcs[1].pos = [at[0], y, at[1]];
+        sim.npcs[1].floor = y;
+        sim.players[HUMAN].equipped_grenade = grenade;
+        squad.tick(&mut sim, HUMAN, input);
+        if shot.is_none() && t >= 0.62 {
+            fire_from(&mut sim, &mut squad, far, [31900.0, 32900.0, 31000.0]);
+            shot = Some(answering(&squad, far));
+        }
+        if seen.is_none() {
+            seen = squad.members().iter().position(|m| m.seen.contains(&1)).map(|k| (k, sim.time - start));
+        }
+    }
+    let n = sim.npcs[1].pos;
+    let offs: Vec<f32> = (0..slots.len()).map(|k| off(&sim, &squad, k, [n[0], sim.eye(slots[k])[1], n[2]])).collect();
+    let shot = shot.expect("the far shot was fired");
+    println!("grenade {grenade}: answering {shot:?}, seen {seen:?}, degrees off the man at the end {offs:?}");
+    Some((shot, seen))
+}
+
+// The owner's play (2026-12-31): a follower left the standing player and walked out in front of him
+#[test]
+fn cover_bt09_a_follower_does_not_walk_out_in_front_of_the_standing_player() {
+    let y = 32767.0;
+    let Some((mut sim, mut squad, slots, input)) = bt09(([31205.0, y, 28645.0], 6.0), &[([31278.0, y, 28656.0], 17.0)]) else { return };
+    for _ in 0..(0.5 / crate::sim::TICK) as usize {
+        squad.tick(&mut sim, HUMAN, input);
+    }
+    let from = sim.players[slots[0]].player.pos;
+    let far = [31234.0, 32997.0, 30934.0];
+    fire_from(&mut sim, &mut squad, far, [31561.0, 32967.0, 30253.0]);
+    let mut widest: (f32, V3) = (0.0, from);
+    for _ in 0..(6.0 / crate::sim::TICK) as usize {
+        squad.tick(&mut sim, HUMAN, input);
+        let at = sim.players[slots[0]].player.pos;
+        if flat(at, from) > widest.0 {
+            widest = (flat(at, from), at);
+        }
+    }
+    println!("from {from:?}, furthest {widest:?}, ended {:?}", sim.players[slots[0]].player.pos);
+    assert!(widest.0 < 150.0, "he left his place: {widest:?}");
+}
+
+/// The members' scene on an open floor with `walls`, the player behind them following nobody's
+/// orders but his own; no walk grid
+fn walled(count: usize, walls: &[(V3, V3)]) -> (Sim, Squad, Vec<usize>) {
+    let (mut sim, mut squad, slots) = scene(count, on());
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 6000.0, walls);
+    squad.nav = None;
+    for (i, &slot) in slots.iter().enumerate() {
+        sim.players[slot].player = Player { on_ground: true, ..Player::new([200.0 * i as f32, 0.0, -300.0]) };
+    }
+    // Off to one side, so that a shot at him passes no member
+    sim.players[HUMAN].player = Player { on_ground: true, ..Player::new([-250.0, 0.0, -400.0]) };
+    (sim, squad, slots)
+}
+
+/// A wall right across the room between the members and the far end
+const WALL: (V3, V3) = ([-3000.0, 0.0, -40.0], [3000.0, 400.0, 0.0]);
+
+/// Behind `WALL`, where the shots come from
+const HIDDEN: V3 = [0.0, 150.0, 600.0];
+
+/// Runs `seconds` with the player walking back from the shots, one shot from `HIDDEN` that passes
+/// nobody of the room's members each second, the first at the player when `at_player` (a later one
+/// would pass the member as he comes up to him). For each tick: how far
+/// the first member has come back with him, and whether he crouched
+fn walk_off(sim: &mut Sim, squad: &mut Squad, slot: usize, seconds: f32, at_player: bool) -> Vec<(f32, bool)> {
+    let start = sim.players[slot].player.pos;
+    let first = sim.time;
+    let mut next = first;
+    let mut out = Vec::new();
+    for _ in 0..(seconds / crate::sim::TICK) as usize {
+        let input = walk_to(sim, [-250.0, 0.0, -2500.0]);
+        squad.tick(sim, HUMAN, input);
+        if sim.time >= next {
+            let end = if at_player && next == first { sim.eye(HUMAN) } else { [900.0, 150.0, 700.0] };
+            next += 1.0;
+            fire_from(sim, squad, HIDDEN, end);
+        }
+        out.push((start[2] - sim.players[slot].player.pos[2], sim.players[slot].player.crouched));
+    }
+    out
+}
+
+#[test]
+fn unanswerable_a_man_with_no_line_looks_and_then_goes_on_with_what_he_did() {
+    // A shot only heard, and one at the player he follows
+    for at_player in [false, true] {
+        let (mut sim, mut squad, slots) = walled(1, &[WALL]);
+        let ran = walk_off(&mut sim, &mut squad, slots[0], 6.0, at_player);
+        let at = |s: f32| ran[(s / crate::sim::TICK) as usize];
+        // He holds the look first
+        assert!(at(1.0).0 < 100.0, "at player {at_player}: off at once: {:?}", at(1.0));
+        // and then goes with the player, the shots going on: new ones do not start the wait again
+        assert!(at(5.9).0 > 600.0, "at player {at_player}: he stood: {:?} {:?}", at(3.0), at(5.9));
+        let from = (ORIGIN_LOOK + 0.5) / crate::sim::TICK;
+        assert!(ran[from as usize..].iter().all(|r| !r.1), "at player {at_player}: he crouched again");
+        assert!(!squad.elite.as_ref().unwrap().answering_unseen(&sim), "the team still waits on his answer");
+        let last = squad.events.iter().rev().find_map(|e| match e {
+            AiEvent::Behaviour { slot, what, .. } if *slot == slots[0] => Some(*what),
+            _ => None,
+        });
+        assert_ne!(last, Some("shooter"), "the record has him on the shooter still");
+    }
+}
+
+#[test]
+fn unanswerable_a_man_shot_at_himself_keeps_low_with_no_line() {
+    let (mut sim, mut squad, slots) = walled(1, &[WALL]);
+    let mut next = sim.time;
+    let start = sim.players[slots[0]].player.pos;
+    let mut low = 0;
+    let ticks = (4.0 / crate::sim::TICK) as usize;
+    for _ in 0..ticks {
+        let input = stand(&sim);
+        squad.tick(&mut sim, HUMAN, input);
+        if sim.time >= next {
+            next += 1.0;
+            fall(&mut sim.npcs[0]);
+            volley_from(&sim, &mut squad, HIDDEN, &slots);
+        }
+        low += usize::from(sim.players[slots[0]].player.crouched);
+    }
+    assert!(low > ticks * 8 / 10, "{low} of {ticks}");
+    assert!(flat(sim.players[slots[0]].player.pos, start) < 60.0);
+}
+
+#[test]
+fn unanswerable_a_near_place_behind_something_is_stepped_round_not_at() {
+    let (mut sim, squad, slots) = scene(1, on());
+    let feet = [0.0, 0.0, -200.0];
+    let origin = [0.0, 150.0, 200.0];
+    sim.players[slots[0]].player = Player { on_ground: true, ..Player::new(feet) };
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([-80.0, 0.0, -20.0], [80.0, 300.0, 20.0])]);
+    let clear = |sim: &Sim, at: V3| {
+        let eye = sim.eye_at(at, false, None, 0);
+        crate::sim::squad::can_hit(sim, slots[0], eye, origin, None)
+    };
+    assert!(!clear(&sim, feet), "the scene has a line already");
+    let goal = close_goal(&squad, &sim, slots[0], feet, origin).expect("a place with a line");
+    assert!(clear(&sim, goal), "{goal:?} has no line");
+    assert!(flat(goal, feet) <= CLOSE_STEP && goal[0].abs() > 80.0, "{goal:?}");
+    // With the place shut in, no step has one
+    sim.world = crate::collision::CollisionWorld::floor_with_boxes(0.0, 3000.0, &[([-12.0, 0.0, 188.0], [12.0, 300.0, 212.0])]);
+    assert_eq!(close_goal(&squad, &sim, slots[0], feet, origin), None);
 }

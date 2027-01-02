@@ -137,6 +137,8 @@ pub enum Run {
     /// A custom mission
     #[default]
     Custom,
+    /// A split-screen hunt (par+: splitscreen)
+    Couch,
     /// A training course; `plan`: one played from its own plan file (a .pln course)
     Training { plan: bool },
     /// A campaign mission: its campaign and file, whether it was won, and the mission CONTINUE goes on to
@@ -231,6 +233,7 @@ pub fn launcher_saves(run: &Run) -> bool {
 pub fn onward(run: &Run) -> Option<Onward> {
     match run {
         Run::Custom => Some(Onward::To(Screen::Flow(super::super::ops_gear::Page::Mission))),
+        Run::Couch => Some(Onward::To(Screen::Flow(super::super::ops_gear::Page::Players))),
         Run::Training { .. } => Some(Onward::To(Screen::Training)),
         Run::Campaign { won: false, .. } | Run::Practice | Run::Replay => None,
         Run::Campaign { next: None, last: true, .. } => Some(Onward::Credits),
@@ -243,7 +246,7 @@ pub fn onward(run: &Run) -> Option<Onward> {
 /// Where RETRY PLAN goes (`mission` the mission or course played): the mission's planning anew
 pub fn replan(run: &Run, mission: &str) -> Replan {
     match run {
-        Run::Custom => Replan::Flow(mission.to_string()),
+        Run::Custom | Run::Couch => Replan::Flow(mission.to_string()),
         Run::Training { .. } => Replan::Course(mission.to_string()),
         Run::Campaign { pack, folder, mission, .. } => Replan::Campaign { pack: pack.clone(), folder: folder.clone(), mission: mission.clone() },
         Run::Practice | Run::Replay => Replan::Again,
@@ -554,11 +557,16 @@ pub fn debrief_of(r: &Results, word: &dyn Fn(&str) -> String) -> crate::shell::d
         actor: m.actor.clone(),
         ..Operative::default()
     }).collect();
-    let objectives = r.goals.iter().map(|g| (word(&g.key), match g.state {
-        GoalState::Met => Some(true),
-        GoalState::Failed => Some(false),
-        GoalState::Open => None,
-    })).collect();
+    let objectives = r.goals.iter().map(|g| crate::shell::debrief::Objective {
+        failed: g.state == GoalState::Failed && !g.by_end,
+        reason: g.reason.as_deref().map(word),
+        additional: g.kind == rf::GoalKind::Additional,
+        ..crate::shell::debrief::Objective::new(word(&g.key), match g.state {
+            GoalState::Met => Some(true),
+            GoalState::Failed => Some(false),
+            GoalState::Open => None,
+        })
+    }).collect();
     let outcome = match r.outcome {
         rf::Outcome::Complete => Outcome::Success,
         rf::Outcome::Failed => Outcome::Failure,
@@ -801,7 +809,7 @@ pub fn premultiplied(px: &mut [u8]) {
 /// The words sizes (the game's font): the title, the outcome (2x of its 24), a row, the heading's words, the mission
 /// box, the banner's lines, the big line's numbers
 const TAB_TEXT: u32 = 22;
-const OUTCOME_SCALE: u32 = 2;
+const OUTCOME_SCALE: f32 = 2.0;
 const ROW_TEXT: u32 = 16;
 const SMALL_TEXT: u32 = 10;
 const BOX_TEXT: u32 = 16;
@@ -836,6 +844,7 @@ impl super::Launcher {
         let Some(r) = read else { return false };
         // How the game was started decides CONTINUE, RETRY and the SELECT window
         let run = match self.last_launch.as_ref() {
+            Some((spec, _)) if !spec.couch.is_empty() => Run::Couch,
             Some((spec, recent)) => {
                 let training = recent.as_ref().filter(|r| super::super::recent::kind_mode(&r.kind) == Some(super::super::catalog::Mode::Training)).map(|r| self.catalog.plays_at_once(&r.mission));
                 run_of(spec.shell_return.as_deref(), spec.play.is_some(), training, &r)
@@ -911,7 +920,8 @@ impl super::Launcher {
         match onward(&self.results.run) {
             None => {}
             Some(Onward::To(s)) => self.go(s),
-            Some(Onward::Credits) => self.play_credits(ctx),
+            // The campaign's own credits, which its final movie follows
+            Some(Onward::Credits) => self.play_credits_of("credits:final", ctx),
             Some(Onward::NextMission { pack, folder, mission }) => {
                 // rr's own CONTINUE saves the next mission (the results say when it did); left some other way,
                 // the launcher saves it from the results, as that CONTINUE does
@@ -1104,7 +1114,9 @@ impl super::Launcher {
             }
         }
         let st_pick = self.results.pick;
-        let l = lay::layout(size, n, st_pick, r.goals.len(), extra, self.results.cols.len());
+        // With the extra stats, how the terrorists ended has the first line, over the objectives
+        let ended = terrorists_line(&r).filter(|_| extra);
+        let l = lay::layout(size, n, st_pick, r.goals.len() + ended.is_some() as usize, extra, self.results.cols.len());
         let u = l.u;
         let rect = |x: &R| cx.rect(x);
         // The header: HOME, the divider, RESULTS with its accent foot, the mission block's words at the right
@@ -1135,7 +1147,11 @@ impl super::Launcher {
             ink.say_in(ROW_TEXT, Rect::from_min_max(Pos2::new(c.left(), total.top()), Pos2::new(c.right(), total.bottom())), Align::Max, 12.0 * u, &v.to_string(), TEXT);
         }
         // The objectives: "<text> : Success" when met, else Failure (the mission is over)
-        for (k, rr) in l.objectives.iter().enumerate() {
+        if let (Some(line), Some(rr)) = (&ended, l.objectives.first()) {
+            let gl = ink.body_galley(LINE_TEXT, line, BODY, f32::INFINITY);
+            cx.p.galley(Pos2::new(rect(rr).left(), rect(rr).center().y - gl.size().y / 2.0), gl, BODY);
+        }
+        for (k, rr) in l.objectives.iter().skip(ended.is_some() as usize).enumerate() {
             let Some(goal) = r.goals.get(k) else { break };
             let state = self.word(if goal.state == GoalState::Met { "EGSW_OBJ_SUCCESS" } else { "EGSW_OBJ_FAILURE" });
             // A goal that failed adds its reason after the word
@@ -1477,10 +1493,11 @@ impl super::Launcher {
         };
         let words = self.word(key);
         let banner = rect(&l.banner);
-        let line_h = ink.face.named_height(&cx.ctx, OUTCOME_FONT).unwrap_or(24.0) * OUTCOME_SCALE as f32;
-        let w = ink.face.named_width(&cx.ctx, &cx.p, OUTCOME_FONT, OUTCOME_SCALE, 24.0, &words);
+        let scale = (OUTCOME_SCALE * u * cx.ctx.pixels_per_point()).max(OUTCOME_SCALE) as u32;
+        let line_h = ink.face.named_height(&cx.ctx, OUTCOME_FONT).unwrap_or(24.0) * scale as f32;
+        let w = ink.face.named_width(&cx.ctx, &cx.p, OUTCOME_FONT, scale, 24.0, &words);
         let at = Pos2::new(banner.center().x - w / 2.0, banner.center().y - line_h / 2.0);
-        ink.face.draw_named(&cx.ctx, &cx.p, OUTCOME_FONT, OUTCOME_SCALE, 24.0, at, &words, self.results_colour(colour));
+        ink.face.draw_named(&cx.ctx, &cx.p, OUTCOME_FONT, scale, 24.0, at, &words, self.results_colour(colour));
         // The medal line fades in
         let difficulty = Difficulty_word(self, &r.difficulty);
         if let Some(line) = first_win_line(r, &difficulty) {
@@ -1805,6 +1822,13 @@ fn Difficulty_word(l: &super::Launcher, word: &str) -> String {
     crate::mission::Difficulty::parse(word).map(|d| title_case(&l.difficulty_name(d))).unwrap_or_default()
 }
 
+/// How the terrorists ended: killed, given up and still up; none for a mission without any
+fn terrorists_line(r: &Results) -> Option<String> {
+    let t = r.terrorists;
+    let (killed, left) = (t.down.saturating_sub(t.surrendered), t.total.saturating_sub(t.down));
+    (t.total > 0).then(|| format!("Terrorists : {killed} killed, {} surrendered, {left} left", t.surrendered))
+}
+
 /// A word in title case ("SELECTION MENU" is "Selection menu")
 fn title_case(w: &str) -> String {
     let lower = w.to_lowercase();
@@ -1866,6 +1890,22 @@ mod tests {
     }
 
     // The player's team leads the table (owner 2026-12-20), each team's men in the record's order; the total sums every man
+    #[test]
+    fn the_terrorists_line_tells_the_killed_from_those_who_gave_up() {
+        let of = |total, down, surrendered| terrorists_line(&rf::Results { terrorists: rf::Terrorists { total, down, surrendered }, ..Default::default() });
+        assert_eq!(of(120, 118, 3).as_deref(), Some("Terrorists : 115 killed, 3 surrendered, 2 left"));
+        assert_eq!(of(0, 0, 0), None);
+    }
+
+    #[test]
+    fn a_goal_failed_only_by_the_end_is_not_saved_as_failed_and_a_reason_is_words() {
+        let goal = |key: &str, reason: Option<&str>, by_end| rf::Goal { key: key.into(), kind: rf::GoalKind::Primary, state: GoalState::Failed, reason: reason.map(str::to_string), by_end };
+        let r = rf::Results { goals: vec![goal("VC_A", Some("VC_WHY"), false), goal("VC_B", None, true)], ..Default::default() };
+        let d = debrief_of(&r, &|k: &str| format!("words of {k}"));
+        let got: Vec<_> = d.objectives.iter().map(|o| (o.met, o.failed, o.reason.as_deref())).collect();
+        assert_eq!(got, [(Some(false), true, Some("words of VC_WHY")), (Some(false), false, None)]);
+    }
+
     #[test]
     fn the_players_team_comes_first_and_the_total_counts_every_man() {
         let mut r = results(false);
@@ -2031,6 +2071,7 @@ mod tests {
     fn continue_routes_by_where_the_run_came_from() {
         use super::super::ops_gear::Page;
         assert_eq!(onward(&Run::Custom), Some(Onward::To(Screen::Flow(Page::Mission))));
+        assert_eq!(onward(&Run::Couch), Some(Onward::To(Screen::Flow(Page::Players))), "everyone is still in");
         assert_eq!(onward(&Run::Training { plan: false }), Some(Onward::To(Screen::Training)));
         assert_eq!(onward(&Run::Training { plan: true }), Some(Onward::To(Screen::Training)));
         assert_eq!(onward(&campaign(true, Some("CL03.mis"))), Some(Onward::NextMission { pack: "Alpha".into(), folder: "camp0000".into(), mission: "CL03.mis".into() }));
@@ -2101,11 +2142,11 @@ mod tests {
         let mut w = results(false);
         w.men[0].face = Some("chavezf_el".into());
         w.men[0].wounds = 2;
-        w.goals = vec![rf::Goal { key: "VC_A".into(), kind: rf::GoalKind::Primary, state: GoalState::Met, reason: None }];
+        w.goals = vec![rf::Goal { key: "VC_A".into(), kind: rf::GoalKind::Primary, state: GoalState::Met, reason: None, by_end: false }];
         let d = debrief_of(&w, &|k: &str| format!("<{k}>"));
         assert_eq!(d.outcome, crate::shell::debrief::Outcome::Success);
         assert_eq!((d.team[0].name.as_str(), d.team[0].wounds, d.team[0].face.as_deref()), ("Domingo Chavez", 2, Some("chavezf_el")));
-        assert_eq!(d.objectives, [("<VC_A>".to_string(), Some(true))]);
+        assert_eq!(d.objectives, [crate::shell::debrief::Objective::new("<VC_A>", Some(true))]);
         assert_eq!(d.elapsed, "0:14:32");
     }
 

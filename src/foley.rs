@@ -227,7 +227,7 @@ fn gun_loop_end(sim: &Sim, slot: usize) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::collision::{CollisionWorld, Params};
     use crate::sim::{Config, Event, Input, TICK};
@@ -445,7 +445,7 @@ mod tests {
     }
 
     // A rifle and a pistol in the hands of the man `slot`
-    fn two_guns(sim: &mut Sim, slot: usize) {
+    pub(crate) fn two_guns(sim: &mut Sim, slot: usize) {
         let pistol = {
             let mut w = (*wpn()).clone();
             (w.hold, w.class) = ("pistol".to_string(), "pistol".to_string());

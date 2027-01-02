@@ -18,6 +18,7 @@ enum About {
     Nothing,
     Setting(String),
     Bind(&'static str),
+    PlanBind(&'static str),
     Reset,
 }
 
@@ -35,6 +36,9 @@ fn about(line: &str, setting: &dyn Fn(&str) -> String) -> About {
     }
     if word.eq_ignore_ascii_case("unbind") {
         return if tokens.len() == 2 { key(&tokens[1]) } else { About::Nothing };
+    }
+    if word.eq_ignore_ascii_case("planbind") {
+        return if tokens.len() == 3 { Input::from_name(&tokens[1]).map_or(About::Nothing, |i| About::PlanBind(i.name())) } else { About::Nothing };
     }
     if word.eq_ignore_ascii_case("binddefaults") {
         return if tokens.len() == 1 { About::Reset } else { About::Nothing };
@@ -73,7 +77,7 @@ fn comment_of(line: &str) -> Option<&str> {
 /// has it, so a setting written meanwhile by another program is not lost to a save made from an
 /// older reading of the file. `theirs` is None for a file that has never been there: it gets
 /// `mine` whole. A file that is there but empty gets this program's changes only.
-fn merge_saved(base: &str, mine: &str, theirs: Option<&str>, setting: &dyn Fn(&str) -> String) -> String {
+fn merge_saved(base: &str, mine: &str, theirs: Option<&str>, setting: &dyn Fn(&str) -> String, chosen: &[String]) -> String {
     let Some(theirs) = theirs else { return mine.to_string() };
     let theirs = theirs.strip_prefix('\u{feff}').unwrap_or(theirs);
     let lines = |text: &str| -> Vec<(About, String)> { text.lines().map(|l| (about(l, setting), l.to_string())).collect() };
@@ -87,18 +91,20 @@ fn merge_saved(base: &str, mine: &str, theirs: Option<&str>, setting: &dyn Fn(&s
     };
     let last = |from: &[(About, String)], key: &About| from.iter().rev().find(|(a, _)| a == key).map(|(_, l)| l.clone());
     let mut seen: Vec<&About> = Vec::new();
-    for (key, _) in base.iter().chain(mine.iter()) {
+    // A chosen setting is put in as it stands, changed or not; one at its default has no line, and the file's goes
+    let picked: Vec<(About, String)> = chosen.iter().map(|n| (About::Setting(n.clone()), String::new())).collect();
+    for (key, _) in base.iter().chain(mine.iter()).chain(picked.iter()) {
         if matches!(key, About::Nothing | About::Reset) || seen.contains(&key) {
             continue;
         }
         seen.push(key);
         let (was, now) = (last(&base, key), last(&mine, key));
-        if was == now {
+        if was == now && !picked.iter().any(|(k, _)| k == key) {
             continue;
         }
         // A binding counts from the last reset on: what comes before it is undone by it
         let from = match key {
-            About::Bind(_) => out.iter().rposition(|(a, _)| *a == About::Reset).unwrap_or(0),
+            About::Bind(_) | About::PlanBind(_) => out.iter().rposition(|(a, _)| *a == About::Reset).unwrap_or(0),
             _ => 0,
         };
         let there: Vec<usize> = (from..out.len()).filter(|&i| out[i].0 == *key).collect();
@@ -301,6 +307,8 @@ pub struct ConfigFile {
     had_file: bool,
     /// The game install to read, kept as a game_dir line. It is read before the console exists.
     pub game_dir: Option<PathBuf>,
+    // Settings the player chose as they are: the next save writes them, changed here or not
+    chosen: Vec<String>,
 }
 
 /// The game_dir line of the config at this path, if it has one
@@ -326,7 +334,7 @@ fn take_game_dir(text: &str) -> (Option<PathBuf>, String) {
 
 impl ConfigFile {
     pub fn new(path: Result<PathBuf, String>) -> ConfigFile {
-        ConfigFile { path, saved: String::new(), autosave: true, had_file: false, game_dir: None }
+        ConfigFile { path, saved: String::new(), autosave: true, had_file: false, game_dir: None, chosen: Vec::new() }
     }
 
     // Runs the file's lines in the console. A missing file is no error. Changes made after
@@ -362,7 +370,17 @@ impl ConfigFile {
     // Returns whether to save on exit: something changed since the file was loaded or saved,
     // and the file could be read
     pub fn unsaved<T>(&self, console: &Console<T>, t: &mut T) -> bool {
-        self.autosave && self.text(console, t) != self.saved
+        self.autosave && (!self.chosen.is_empty() || self.text(console, t) != self.saved)
+    }
+
+    /// Settings the player chose together, as a HUD look: the next save writes each, also one that is as it was
+    /// loaded, over what another program saved meanwhile
+    pub fn keep(&mut self, names: &[&str]) {
+        for n in names {
+            if !self.chosen.iter().any(|c| c == n) {
+                self.chosen.push(n.to_string());
+            }
+        }
     }
 
     pub fn save<T>(&mut self, console: &Console<T>, t: &mut T, out: &mut Vec<String>) {
@@ -396,13 +414,14 @@ impl ConfigFile {
         };
         let cvars = console.cvars();
         let setting = |name: &str| cvars.find(name).map_or_else(|| name.to_ascii_lowercase(), |id| cvars.get(id).name.to_string());
-        let merged = merge_saved(&self.saved, &text, theirs.as_deref(), &setting);
+        let merged = merge_saved(&self.saved, &text, theirs.as_deref(), &setting, &self.chosen);
         match write_safely(path, &merged, |from, to| std::fs::rename(from, to)) {
             Ok(()) => {
                 out.push(format!("saved the config to {}", path.display()));
                 self.saved = text;
                 self.autosave = true;
                 self.had_file = true;
+                self.chosen.clear();
             }
             Err(e) => out.push(format!("could not save the config to {}: {e}", path.display())),
         }
@@ -591,6 +610,32 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_setting_is_written_though_it_is_as_it_was_loaded() {
+        let dir = scratch("chosen");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.cfg");
+        std::fs::write(&path, "fov 90\n").unwrap();
+        let (mut c, mut g) = console();
+        let mut out = Vec::new();
+        let mut file = ConfigFile::new(Ok(path.clone()));
+        file.load(&mut c, &mut g, &mut out);
+        // another window of the program writes meanwhile
+        std::fs::write(&path, "fov 100\n").unwrap();
+        file.keep(&["fov"]);
+        assert!(file.unsaved(&c, &mut g));
+        file.save(&c, &mut g, &mut out);
+        assert_eq!(saved_value(&Ok(path.clone()), "fov"), None, "at its default it has no line: {out:?}");
+        assert!(!file.unsaved(&c, &mut g));
+        // One that is not its default is written over the other's too
+        c.run(&mut g, "fov 95", &mut out);
+        file.save(&c, &mut g, &mut out);
+        std::fs::write(&path, "fov 100\n").unwrap();
+        file.keep(&["fov"]);
+        file.save(&c, &mut g, &mut out);
+        assert_eq!(saved_value(&Ok(path), "fov").as_deref(), Some("95"), "{out:?}");
+    }
+
+    #[test]
     fn a_save_loads_back_and_a_missing_file_is_no_error() {
         let dir = scratch("roundtrip");
         let path = dir.join("sub").join("config.cfg");
@@ -679,13 +724,13 @@ mod tests {
     #[test]
     fn merging_a_save_into_the_file_keeps_lines_this_program_did_not_change() {
         let plain = |n: &str| n.to_string();
-        let merged = merge_saved("a 1\nb 2\nbind K use\n", "a 1\nb 3\nbind K use\nc 4\n", Some("a 9\nb 2\nbind K use\nbind L fire\n"), &plain);
+        let merged = merge_saved("a 1\nb 2\nbind K use\n", "a 1\nb 3\nbind K use\nc 4\n", Some("a 9\nb 2\nbind K use\nbind L fire\n"), &plain, &[]);
         assert_eq!(merged, "a 9\nb 3\nbind K use\nbind L fire\nc 4\n");
         // A bind changed, one taken off, and a comment line that is the file's own
-        let merged = merge_saved("bind K use\nbind M map\n", "bind K fire\n", Some("// mine\nbind K use\nbind M map\nbind Q x\n"), &plain);
+        let merged = merge_saved("bind K use\nbind M map\n", "bind K fire\n", Some("// mine\nbind K use\nbind M map\nbind Q x\n"), &plain, &[]);
         assert_eq!(merged, "// mine\nbind K fire\nbind Q x\n");
         // No file yet: this program's text
-        assert_eq!(merge_saved("", "a 1\n", None, &plain), "a 1\n");
+        assert_eq!(merge_saved("", "a 1\n", None, &plain, &[]), "a 1\n");
     }
 
     // A config file with `initial` in it, loaded; then `theirs` written over it (another program),

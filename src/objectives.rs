@@ -493,6 +493,8 @@ pub struct Tracker {
     linked: Vec<bool>,
     /// Under `verdicts`, the objects worked since the last tick, in lowercase
     worked: Vec<String>,
+    /// The objects destroyed, for good
+    gone: Vec<String>,
     /// The goal to be won that came about this tick
     fresh: Option<usize>,
     /// Seconds into the mission each timed condition could first be met: its clock runs from then
@@ -512,7 +514,7 @@ impl Tracker {
             file.links.iter().any(|l| l.from == i) && !file.links.iter().any(|l| l.from == i && l.kind == LinkKind::Fails)
         };
         let keeps_win = (0..n).filter(|&i| matches!(file.conds[i].verdict, Verdict::PartialSuccess | Verdict::Success)).all(done_with);
-        Tracker { keeps_win, file, states: vec![State::Pending; n], outcome: Outcome::Going, met_at: vec![None; n], timed: false, verdicts: false, marked: vec![false; n], off: vec![false; n], acted: vec![false; n], woken: vec![false; n], triggered: vec![false; n], linked: vec![false; n], worked: Vec::new(), fresh: None, since: vec![None; n], now: 0.0, won: false, lost: None, notices: Vec::new(), told: false }
+        Tracker { keeps_win, file, states: vec![State::Pending; n], outcome: Outcome::Going, met_at: vec![None; n], timed: false, verdicts: false, marked: vec![false; n], off: vec![false; n], acted: vec![false; n], woken: vec![false; n], triggered: vec![false; n], linked: vec![false; n], worked: Vec::new(), gone: Vec::new(), fresh: None, since: vec![None; n], now: 0.0, won: false, lost: None, notices: Vec::new(), told: false }
     }
 
     fn predecessors_met(&self, i: usize) -> bool {
@@ -547,7 +549,10 @@ impl Tracker {
                 let height = if self.verdicts { p[1] - at[1] } else { 0.0 };
                 who.eq_ignore_ascii_case(name) && ((p[0] - at[0]).powi(2) + height.powi(2) + (p[2] - at[2]).powi(2)).sqrt() <= *within
             }),
-            Test::Object { name, .. } => self.verdicts && self.worked.iter().any(|w| w.eq_ignore_ascii_case(name)),
+            Test::Object { name, .. } => {
+                let named = |all: &[String]| all.iter().any(|w| w.eq_ignore_ascii_case(name));
+                named(&self.gone) || (self.verdicts && named(&self.worked))
+            }
             Test::Casualties { class, threshold, above, by } => {
                 // Older games give every terrorist down to the team (they were taken not to shoot each other)
                 let n = match (class, by) {
@@ -592,6 +597,18 @@ impl Tracker {
         }
         self.start_clocks();
         self.decide();
+    }
+
+    /// Whether work on the object of this name waits for the next tick
+    #[cfg(test)]
+    pub(crate) fn worked_has(&self, name: &str) -> bool {
+        self.worked.iter().any(|w| w.eq_ignore_ascii_case(name))
+    }
+
+    /// The mission's object of this name is destroyed: the conditions that look for it are met in the first tick they
+    /// are looked at
+    pub fn object_gone(&mut self, name: &str) {
+        self.gone.push(name.to_ascii_lowercase());
     }
 
     /// Looks at the level, and lets whatever has come about act

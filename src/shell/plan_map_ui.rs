@@ -263,22 +263,28 @@ fn step_back(records: &[([f32; 3], bool)], at: usize) -> Option<usize> {
 }
 
 /// The held flag of a key the map's controls use
-fn held_key(k: &mut Held, input: crate::binds::Input) -> Option<&mut bool> {
-    use crate::binds::Input as I;
-    match input {
-        I::Q => Some(&mut k.turn_left),
-        I::E => Some(&mut k.turn_right),
-        I::W => Some(&mut k.forward),
-        I::S => Some(&mut k.back),
-        I::A => Some(&mut k.left),
-        I::D => Some(&mut k.right),
-        I::RightBracket => Some(&mut k.zoom_in),
-        I::LeftBracket => Some(&mut k.zoom_out),
-        I::Equals => Some(&mut k.tilt_up),
-        I::Minus => Some(&mut k.tilt_down),
+/// The held part a planning key's row moves, by the row's place
+fn held_key(k: &mut Held, row: Option<u8>) -> Option<&mut bool> {
+    match row? {
+        0 => Some(&mut k.turn_left),
+        1 => Some(&mut k.turn_right),
+        2 => Some(&mut k.forward),
+        3 => Some(&mut k.back),
+        4 => Some(&mut k.left),
+        5 => Some(&mut k.right),
+        6 => Some(&mut k.zoom_in),
+        7 => Some(&mut k.zoom_out),
+        10 => Some(&mut k.tilt_up),
+        11 => Some(&mut k.tilt_down),
         _ => None,
     }
 }
+
+// The rows that act once
+const FLOOR_UP: u8 = 8;
+const FLOOR_DOWN: u8 = 9;
+const VIEW_3D: u8 = 12;
+const DELETE_POINT: u8 = 13;
 
 impl Shell {
     fn plan_map_screen(&self) -> bool {
@@ -554,20 +560,20 @@ impl Shell {
     /// while held; Up and Down change the floor when pressed; V switches the 3D view and Delete
     /// deletes the selected waypoint when let go. True when the key was the map's
     pub fn plan_map_key(&mut self, input: crate::binds::Input, down: bool) -> bool {
-        use crate::binds::Input as I;
+        let row = self.keys.plan.iter().find(|(k, _)| *k == input).map(|(_, n)| *n);
         if !self.plan_map_screen() || self.typing() || self.prompt.is_some() || self.choice.is_some() || self.plan_win.is_some() {
             // A key let go while another page or window has the keys is let go for the map too
             // (a fix of a defect of the original, which kept such a key held until it was pressed
             // and let go on the map again)
             if !down {
-                if let Some(h) = held_key(&mut self.plan_keys, input) {
+                if let Some(h) = held_key(&mut self.plan_keys, row) {
                     *h = false;
                 }
             }
             return false;
         }
         self.ensure_plan_map();
-        let held = held_key(&mut self.plan_keys, input);
+        let held = held_key(&mut self.plan_keys, row);
         if let Some(h) = held {
             *h = down;
             // The key going down or up stops play, as the setters of pan, zoom, rotate and tilt do
@@ -576,26 +582,26 @@ impl Shell {
             }
             return true;
         }
-        match (input, down) {
-            (I::UpArrow | I::DownArrow, true) => {
+        match (row, down) {
+            (Some(FLOOR_UP | FLOOR_DOWN), true) => {
                 if let Some(m) = self.plan_map.as_mut() {
                     m.playing = false;
-                    m.change_floor(input == I::UpArrow);
+                    m.change_floor(row == Some(FLOOR_UP));
                 }
             }
-            (I::V, false) => {
+            (Some(VIEW_3D), false) => {
                 if let Some(m) = self.plan_map.as_mut() {
                     let on = !m.camera.want_3d;
                     m.camera.set_3d(on);
                 }
             }
-            (I::Delete, false) => {
+            (Some(DELETE_POINT), false) => {
                 if let Some(m) = self.plan_map.as_mut() {
                     m.playing = false;
                 }
                 self.plan_map_delete()
             }
-            (I::UpArrow | I::DownArrow | I::V | I::Delete, _) => {}
+            (Some(FLOOR_UP | FLOOR_DOWN | VIEW_3D | DELETE_POINT), _) => {}
             _ => return false,
         }
         true

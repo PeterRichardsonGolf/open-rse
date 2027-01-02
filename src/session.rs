@@ -11,7 +11,7 @@ use rogue_reborn::lighting::Lighting;
 use rogue_reborn::net::client::{Client, Status};
 use rogue_reborn::net::host::{HostedServer, STARTUP, new_key};
 use rogue_reborn::net::lan;
-use rogue_reborn::net::setup::{hunt_of, hunt_terrorists, mission_file as setup_mission_file};
+use rogue_reborn::net::setup::{hunt_hidden_first, hunt_in_teams, hunt_of, hunt_terrorists, mission_file as setup_mission_file};
 use rogue_reborn::net::link::{Conditions, Impaired, UdpLink};
 use rogue_reborn::net::proto::Setup;
 use rogue_reborn::net::record::ClientRecorder;
@@ -139,6 +139,12 @@ pub struct Game {
     pub squad: Option<Squad>,
 }
 
+/// Whether the mission's objects are loaded: not in a joined game, and in a replay (`replayed`) when its recording's
+/// rules let them be destroyed
+fn has_mission_objects(joined: bool, replayed: Option<bool>) -> bool {
+    !joined && replayed.unwrap_or(true)
+}
+
 /// The terrorists a run goes with: those `placed`, none under `--no-terrorists`. A later game's hunt with nobody in it
 /// is refused, saying why
 fn kept_terrorists<T, U>(placed: (Vec<T>, Vec<U>), none: bool, later_hunt: bool, safe_metres: u32) -> Result<(Vec<T>, Vec<U>), String> {
@@ -160,6 +166,19 @@ impl Session {
     /// What the server says of the teams, in a game with men of the AI behind the players
     pub fn told_of_teams(&self) -> Option<&rogue_reborn::team_view::TeamView> {
         self.net.as_ref().and_then(|(client, _)| client.team.as_ref())
+    }
+
+    /// Lights the level again with `gamma`, as a fresh start with it would; whether anything changed. The
+    /// simulation's own lights (`Sim::lights`, what the AI sees in the dark by) stay as the mission loaded them
+    pub fn relight(&mut self, gamma: f32) -> bool {
+        let Some(lighting) = self.lighting.as_mut() else { return false };
+        if !lighting.set_gamma(gamma) {
+            return false;
+        }
+        let start = Instant::now();
+        self.baked = Some(lighting.bake(&self.level));
+        println!("lit the level again in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+        true
     }
 
     // Everything before the window: the replay, the server, the seed and the level. None when
@@ -374,6 +393,13 @@ impl Session {
             } else {
                 dmp::Dmp::none()
             }, rogue_reborn::lighting::gamma_table(gamma))
+        }).map(|mut lighting| {
+            let graph = level.graph().unwrap_or_else(|e| {
+                eprintln!("{e:#}");
+                None
+            });
+            lighting.load_cells(&level.source().map, graph.as_ref());
+            lighting
         });
         // The textures stay as they are: measured against the original's own pictures, the light
         // through the table (see Lighting) alone gives its brightness, and a table over the textures
@@ -412,6 +438,11 @@ impl Session {
         // floor or a walking grid is made
         let mut world = world;
         world.set_original_slopes(self.original_slopes());
+        // What rounds and eyes go through as well, before the covers are made
+        world.rail_gaps = match self.playback.as_ref() {
+            Some(p) => p.header().rules.rail_gaps,
+            None => recording::live_rail_gaps(&self.rules_off),
+        };
         // Eyes as well, which the start's camera is put at
         world.set_eye_heights(match self.playback.as_ref() {
             Some(p) => p.header().rules.eye_heights,
@@ -431,15 +462,15 @@ impl Session {
         let mut own_spawn = None;
         // Playing a mission alone, the player and their team start where its plan inserts them,
         // unless a point was asked for
-        let alone = self.joined.is_none() && self.playback.is_none() && !args.demo && self.later.is_none();
+        let alone = self.joined.is_none() && self.playback.is_none() && !args.demo;
         // The plan's start is read whenever the player is alone: its kits apply wherever they start
-        let plan_start = alone.then(|| self.plan_start(args)).flatten().map(|s| if args.scene_no_pouches { s.without_pouches() } else { s });
+        let plan_start = alone.then(|| self.plan_start(args, &world)).flatten().map(|s| if args.scene_no_pouches { s.without_pouches() } else { s });
         let level = self.level.clone();
         let room_of = |p: [f32; 3]| sim::room_with_floor(&level, &world, p);
         let insertion = Self::insertion_of(args, &world, room_of, plan_start.clone());
         let spawn = if args.pos.is_some() {
             None
-        } else if let Some(walk) = &self.later {
+        } else if let Some(walk) = self.later.as_ref().filter(|_| insertion.is_none()) {
             let spot = walk.start.as_ref().and_then(|zone| rogue_reborn::rse::level::stand_in(&world, zone));
             // Another map's place is no start on this one (a replay's is the one it records)
             if spot.is_none() && self.playback.is_none() {
@@ -549,7 +580,7 @@ impl Session {
             (Some(s), Some(c), false, Some(path)) if s.mission.as_deref().and_then(hunt_of).is_some() => {
                 let count = s.mission.as_deref().and_then(hunt_of).map_or(0, |(count, _)| count);
                 self.spawned_difficulty = s.difficulty;
-                match hunt_terrorists(path, self.level.as_ref(), &world, c, self.seed, s.difficulty, count) {
+                match hunt_terrorists(path, self.level.as_ref(), &world, c, self.seed, s.difficulty, count, s.mission.as_deref().is_some_and(hunt_in_teams), s.mission.as_deref().is_some_and(hunt_hidden_first)) {
                     Ok(npcs) => {
                         let n = npcs.len();
                         (npcs, vec![None; n])
@@ -762,11 +793,12 @@ impl Session {
             rogue_reborn::net::seats::dress(&mut sim, &s.seats, Some(&mut assets));
         }
         // The mission's objective objects, for the kits to work on
-        if let Some(path) = mission_file.as_deref().filter(|_| self.joined.is_none() && self.playback.is_none()) {
+        if let Some(path) = mission_file.as_deref().filter(|_| has_mission_objects(self.joined.is_some(), self.playback.as_ref().map(|pb| pb.header().rules.objective_objects))) {
             sim.gadgets.objects = rogue_reborn::gadget::read_objects(path);
             sim.gadgets.quiet_rooms = rogue_reborn::mission::quiet_rooms(path);
         }
         sim.cold_rooms = mission_file.as_deref().map(rogue_reborn::mission::cold_rooms).unwrap_or_default();
+        sim.set_infected_rooms(&mission_file.as_deref().map(rogue_reborn::mission::room_flags).unwrap_or_default());
         Self::apply_initial_rules(&mut sim, self.playback.as_ref(), self.joined.as_ref(), mission_file.as_deref(), &self.rules_off);
         // A recording plays back only with the data it was played with
         if let Some(Err(e)) = self.playback.as_ref().map(|pb| pb.check_data(&sim)) {
@@ -1011,9 +1043,97 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
         Some(pb) => pb.header().rules.bloom_by_speed,
         None => rogue_reborn::recording::live_bloom_by_speed(&[]),
     };
+    sim.operating_door = match playback {
+        Some(pb) => pb.header().rules.operating_door,
+        None => rogue_reborn::recording::live_operating_door(&[]),
+    };
+    sim.lost_enemy_zones = match playback {
+        Some(pb) => pb.header().rules.lost_enemy_zones,
+        None => rogue_reborn::recording::live_lost_enemy_zones(&[]),
+    };
+    sim.hostages_hold_back = match playback {
+        Some(pb) => pb.header().rules.hostages_hold_back,
+        None => rogue_reborn::recording::live_hostages_hold_back(&[]),
+    };
+    sim.escort_follow = match playback {
+        Some(pb) => pb.header().rules.escort_follow,
+        None => rogue_reborn::recording::live_escort_follow(&[]),
+    };
+    sim.throw_motion = match playback {
+        Some(pb) => pb.header().rules.throw_motion,
+        None => rogue_reborn::recording::live_throw_motion(&[]),
+    };
+    sim.pace_rules = match playback {
+        Some(pb) => pb.header().rules.pace_rules,
+        None => rogue_reborn::recording::live_pace_rules(&[]),
+    };
+    sim.through_people = match playback {
+        Some(pb) => pb.header().rules.through_people,
+        None => rogue_reborn::recording::live_through_people(&[]),
+    };
+    sim.hands_busy = match playback {
+        Some(pb) => pb.header().rules.hands_busy,
+        None => rogue_reborn::recording::live_hands_busy(&[]),
+    };
+    sim.objective_objects = match playback {
+        Some(pb) => pb.header().rules.objective_objects,
+        None => rogue_reborn::recording::live_objective_objects(&[]),
+    };
+    sim.object_links = match playback {
+        Some(pb) => pb.header().rules.object_links,
+        None => rogue_reborn::recording::live_object_links(&[]),
+    };
+    sim.peek_rules = match playback {
+        Some(pb) => pb.header().rules.peek_rules,
+        None => rogue_reborn::recording::live_peek_rules(&[]),
+    };
+    sim.gesture_arms = match playback {
+        Some(pb) => pb.header().rules.gesture_arms,
+        None => rogue_reborn::recording::live_gesture_arms(&[]),
+    };
+    sim.world.rail_gaps = match playback {
+        Some(pb) => pb.header().rules.rail_gaps,
+        None => rogue_reborn::recording::live_rail_gaps(&[]),
+    };
+    sim.yield_legs = match playback {
+        Some(pb) => pb.header().rules.yield_legs,
+        None => rogue_reborn::recording::live_yield_legs(&[]),
+    };
+    sim.reload_rules = match playback {
+        Some(pb) => pb.header().rules.reload_rules,
+        None => rogue_reborn::recording::live_reload_rules(&[]),
+    };
+    sim.trigger_rules = match playback {
+        Some(pb) => pb.header().rules.trigger_rules,
+        None => rogue_reborn::recording::live_trigger_rules(&[]),
+    };
+    sim.own_stats = match playback {
+        Some(pb) => pb.header().rules.own_stats,
+        None => rogue_reborn::recording::live_own_stats(&[]),
+    };
+    sim.followers_run = match playback {
+        Some(pb) => pb.header().rules.followers_run,
+        None => rogue_reborn::recording::live_followers_run(&[]),
+    };
+    sim.terrorist_climb = match playback {
+        Some(pb) => pb.header().rules.terrorist_climb,
+        None => rogue_reborn::recording::live_terrorist_climb(&[]),
+    };
+    sim.terrorist_legs = match playback {
+        Some(pb) => pb.header().rules.terrorist_legs,
+        None => rogue_reborn::recording::live_terrorist_legs(&[]),
+    };
+    sim.blast_senses = match playback {
+        Some(pb) => pb.header().rules.blast_senses,
+        None => rogue_reborn::recording::live_blast_senses(&[]),
+    };
     sim.bloom_on_sprint = match playback {
         Some(pb) => pb.header().rules.bloom_on_sprint,
         None => rogue_reborn::recording::live_bloom_on_sprint(&[]),
+    };
+    sim.hostage_strip_ways = match playback {
+        Some(pb) => pb.header().rules.hostage_strip_ways,
+        None => rogue_reborn::recording::live_hostage_strip_ways(&[]),
     };
     sim.round_rooms = match playback {
         Some(pb) => pb.header().rules.round_rooms,
@@ -1061,12 +1181,15 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
 }
 
 // The plan's start for a mission played alone (`None` when it has no plan)
-    fn plan_start(&self, args: &Args) -> Option<rogue_reborn::plan::Start> {
-        // A later game's level has no mission of the game played, and so no plan
-        if self.later.is_some() {
-            return None;
-        }
+    fn plan_start(&self, args: &Args, world: &CollisionWorld) -> Option<rogue_reborn::plan::Start> {
         let rule = self.start_rule();
+        // A later game's level has no mission of the game played: a plan named for it brings its squad and their gear
+        if let Some(walk) = &self.later {
+            let (zone, file) = (walk.start.as_ref()?, args.plan.as_deref()?);
+            let floor = rogue_reborn::rse::level::stand_in(world, zone)?[1];
+            let plan = rogue_reborn::plan::read(file).map_err(|e| eprintln!("{e:#}")).ok()?;
+            return rogue_reborn::plan::maps::squad_in(plan, zone, floor).start(rule);
+        }
         // Watched from the start, a mission whose shipped plan the AI does not win has orders of our own (`plan::watch`)
         if args.observe {
             let file = match &args.mission {
@@ -1152,7 +1275,7 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
         debug_assert!(self.net.is_none(), "a scene is restarted when playing alone");
         let spawns = if args.demo { demo::spawns(args.npcs.unwrap_or(demo::MAX_NPCS)) } else { find_mission_spawns(self.map_path.as_path()) };
         let alone = self.joined.is_none() && self.playback.is_none() && !args.demo;
-        let plan_start = alone.then(|| self.plan_start(args)).flatten().map(|s| if args.scene_no_pouches { s.without_pouches() } else { s });
+        let plan_start = alone.then(|| self.plan_start(args, &sim.world)).flatten().map(|s| if args.scene_no_pouches { s.without_pouches() } else { s });
         let insertion = Self::insertion_of(args, &sim.world, |p| sim.room_with_floor(p), plan_start.clone());
         let planned_kits = plan_start.as_ref().filter(|_| args.record.is_none());
         let scripted = |key| args.walk.is_some() && args.hold.as_deref().is_some_and(|h| h.to_ascii_uppercase().contains(key));
@@ -1205,7 +1328,7 @@ fn apply_initial_rules(sim: &mut sim::Sim, playback: Option<&Playback>, joined: 
         let feet = sim.players[me].player.pos;
         // The grid reaches every team's insertion point. `rrlab --tactical-bake` builds the same
         // grid, so the maps it keeps are the ones asked for here.
-        let mut squad = Squad::new(Some(Navigation::for_squad_alone(sim, &map, feet, teams)));
+        let mut squad = starting_squad(Some(Navigation::for_squad_alone(sim, &map, feet, teams)));
         match start {
             Some(start) => {
                 for note in &start.notes {
@@ -1339,8 +1462,9 @@ fn hosted_game(args: &Args, fresh: u64) -> Vec<String> {
 }
 
 fn host_additions(saved: impl Fn(&str) -> Option<String>, exec: &[String]) -> Vec<&'static str> {
-    let mut flags: Vec<&'static str> = [("lean_move", "--lean-move"), ("fluid_doors", "--fluid-doors"), ("smoke_cloud", "--smoke-cloud"), ("doors_stop_blasts", "--doors-stop-blasts"), ("footsteps_heard", "--footsteps-heard"), ("leaf_concealment", "--leaf-concealment"), ("body_clearance", "--body-clearance"), ("cam3p_modern", "--cam3p")].into_iter().filter(|(name, _)| {
-        host_value(name, &saved, exec).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    let mut flags: Vec<&'static str> = [("lean_move", "--lean-move"), ("fluid_doors", "--fluid-doors"), ("smoke_cloud", "--smoke-cloud"), ("doors_stop_blasts", "--doors-stop-blasts"), ("footsteps_heard", "--footsteps-heard"), ("leaf_concealment", "--leaf-concealment"), ("body_clearance", "--body-clearance"), ("hunt_teams", "--hunt-teams"), ("cam3p_modern", "--cam3p")].into_iter().filter(|(name, _)| {
+        // (nothing saved is the setting's own default: on for the men kept out of walls, off for the others)
+        host_value(name, &saved, exec).map_or(*name == "body_clearance", |v| v == "1" || v.eq_ignore_ascii_case("true"))
     }).map(|(_, flag)| flag).collect();
     // The terrorists by difficulty are read only under the elite team
     let elite = host_value("rainbow_ai", &saved, exec).is_some_and(|v| v == "elite");
@@ -1352,8 +1476,9 @@ fn host_additions(saved: impl Fn(&str) -> Option<String>, exec: &[String]) -> Ve
             _ => {}
         }
     }
-    // The handling is a name, not a switch: modern turns it on
-    if host_value("handling", &saved, exec).is_some_and(|v| v == "modern") {
+    // The handling is a name, not a switch: modern turns it on, and so does the elite team, as in a game played alone
+    let off = host_value("elite_off", &saved, exec).unwrap_or_default();
+    if crate::state::handles_modern(&host_value("handling", &saved, exec).unwrap_or_default(), if elite { "elite" } else { "" }, &off) {
         flags.push("--modern-handling");
     }
     flags
@@ -1673,6 +1798,15 @@ fn team_words(saved: impl Fn(&str) -> Option<String>, exec: &[String]) -> Vec<St
     names.filter_map(|name| Some((name, host_value(name, &saved, exec)?))).flat_map(|(name, v)| ["--team-setting".to_string(), format!("{name}={v}")]).collect()
 }
 
+/// par+: rainbow_ai
+/// The squad of a game played alone as it begins: its Elite teams wait for the player before they
+/// fire
+fn starting_squad(nav: Option<Navigation>) -> Squad {
+    let mut squad = Squad::new(nav);
+    squad.hold_for_players();
+    squad
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1692,6 +1826,15 @@ mod tests {
         assert_eq!(words.join(" "), "--team-setting rainbow_ai=elite --team-setting team_walk_through=0 --team-setting team_size=6");
         let args = crate::args::parse(["--couch", "--backup", "partner"].iter().map(|w| w.to_string()));
         assert_eq!(args.backup, rogue_reborn::net::seats::Backup::Partner);
+    }
+
+    // What a shot did to a mission's object is in the recording's checksum, so its replay has the objects too
+    #[test]
+    fn a_replay_has_the_missions_objects_when_its_recording_could_destroy_them() {
+        assert!(has_mission_objects(false, None), "played alone");
+        assert!(!has_mission_objects(true, None), "a joined game");
+        assert!(has_mission_objects(false, Some(true)));
+        assert!(!has_mission_objects(false, Some(false)), "an older recording plays as it always has");
     }
 
     #[test]
@@ -1793,6 +1936,11 @@ mod tests {
             let p = &sim.players[s];
             format!("{s}: {:?} ammo {} reserve {} grenades {} items {:?} name {:?} armor {:?}", p.arms.weapon().map(|w| w.model.clone()), p.ammo, p.reserve, p.grenades_left, sim.gadgets.loadout_of(s), squad.as_ref().map(|q| q.name_of(s)), p.armor)
         }).collect()
+    }
+
+    #[test]
+    fn a_game_played_alone_begins_with_the_team_waiting_for_the_player() {
+        assert!(starting_squad(None).waits_for_players());
     }
 
     #[test]
@@ -2046,6 +2194,10 @@ mod tests {
 
     #[test]
     fn a_hosted_game_has_the_hosts_additions_and_no_others() {
+        // (the men kept out of walls are on by default and have a test of their own)
+        fn host_additions(saved: impl Fn(&str) -> Option<String>, exec: &[String]) -> Vec<&'static str> {
+            super::host_additions(saved, exec).into_iter().filter(|f| *f != "--body-clearance" && *f != "--modern-handling").collect()
+        }
         let none = |_: &str| None;
         assert!(host_additions(none, &[]).is_empty());
         // Saved on, or turned on by an --exec line; a later line wins over the saved setting
@@ -2071,7 +2223,20 @@ mod tests {
     }
 
     #[test]
+    fn a_hosted_game_keeps_men_out_of_walls_unless_the_host_turned_it_off() {
+        let none = |_: &str| None;
+        assert_eq!(host_additions(none, &[]), ["--body-clearance"]);
+        assert_eq!(host_additions(|n: &str| (n == "body_clearance").then(|| "1".to_string()), &[]), ["--body-clearance"]);
+        assert!(host_additions(|n: &str| (n == "body_clearance").then(|| "0".to_string()), &[]).is_empty());
+        assert!(host_additions(none, &["body_clearance 0".to_string()]).is_empty());
+    }
+
+    #[test]
     fn a_hosted_game_has_the_hosts_handling() {
+        // (the men kept out of walls are on by default and have a test of their own)
+        fn host_additions(saved: impl Fn(&str) -> Option<String>, exec: &[String]) -> Vec<&'static str> {
+            super::host_additions(saved, exec).into_iter().filter(|f| *f != "--body-clearance").collect()
+        }
         let original = |n: &str| (n == "handling").then(|| "original".to_string());
         assert!(host_additions(original, &[]).is_empty());
         let modern = |n: &str| (n == "handling").then(|| "modern".to_string());
@@ -2079,6 +2244,9 @@ mod tests {
         // A later --exec line wins over the saved setting
         assert!(host_additions(modern, &["handling original".to_string()]).is_empty());
         assert_eq!(host_additions(original, &["handling \"modern\"".to_string()]), ["--modern-handling"]);
+        // The elite team brings its own, as in a game played alone, unless that part of it is off
+        assert!(host_additions(original, &["rainbow_ai elite".to_string()]).contains(&"--modern-handling"));
+        assert!(!host_additions(original, &["rainbow_ai elite".to_string(), "elite_off handling".to_string()]).contains(&"--modern-handling"));
     }
 
     #[test]
@@ -2577,6 +2745,39 @@ mod tests {
         Some((session, game, args))
     }
 
+    #[test]
+    fn a_change_of_gamma_relights_the_level_as_a_fresh_start_with_it_would() {
+        let Some((mut session, game, _)) = cl01_hunt(&[], |_| {}) else { return };
+        let Some((fresh, _, _)) = cl01_hunt(&["--gamma".to_string(), "1.8".to_string()], |_| {}) else { return };
+        let corners = |s: &Session| {
+            let b = s.baked.as_ref().expect("lit");
+            (b.colors.clone(), b.doors.clone(), b.objects.clone())
+        };
+        assert!(corners(&session) != corners(&fresh), "the two differ to begin with");
+        let seen = game.sim.lights.clone().map(|l| (l.ambient, l));
+        let start = std::time::Instant::now();
+        assert!(session.relight(1.8));
+        println!("relit in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+        assert!(corners(&session) == corners(&fresh), "every corner as a fresh start's");
+        let (now, then) = (session.lighting.as_ref().unwrap(), fresh.lighting.as_ref().unwrap());
+        assert_eq!(now.ambient, then.ambient);
+        for slot in game.sim.players.iter().filter(|p| p.active) {
+            let man = |l: &Lighting| crate::render::characters::man_light(l, &session.level, &game.sim, slot.player.pos);
+            assert_eq!(man(now), man(then), "a man's light follows");
+        }
+        // What the AI's eyes go by is the simulation's own, which stays as the mission loaded it
+        if let Some((ambient, lights)) = seen {
+            assert!(std::rc::Rc::ptr_eq(&lights, game.sim.lights.as_ref().unwrap()));
+            assert_eq!(lights.ambient, ambient);
+        }
+        assert!(session.relight(args_gamma_default()), "and back");
+        assert!(!session.relight(args_gamma_default()));
+    }
+
+    fn args_gamma_default() -> f32 {
+        rogue_reborn::lighting::DEFAULT_GAMMA
+    }
+
     fn modes(sim: &sim::Sim) -> Vec<sim::original_ai::Mode> {
         sim.npcs.iter().filter_map(|n| n.mind.as_ref()).map(|m| m.mode()).collect()
     }
@@ -2593,7 +2794,9 @@ mod tests {
     /// Defend terrorist ever went to see a sound, and whether any terrorist reacted to one; the replay's desync.
     fn play_hunt(session: &mut Session, game: &mut Game, args: &Args, seconds: f32) -> (bool, bool, Option<String>) {
         use rogue_reborn::sim::terrorist::HeardStep;
-        let toggles = crate::state::Toggles::new(args, session.level.planning_levels().levels.len());
+        let mut toggles = crate::state::Toggles::new(args, session.level.planning_levels().levels.len());
+        // A setting on by default that the older versions recorded here have no place for
+        toggles.body_clearance = false;
         let (mut defender_went, mut reacted) = (false, false);
         for k in 0..(seconds / sim::TICK) as usize {
             let rules = crate::frame::rules_for_tick(&toggles, None, session);

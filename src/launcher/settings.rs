@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use super::options::{self, Options};
+use crate::shell::pages::{short, unit, Unit};
 
 /// A setting's value: a switch, a word of a choice, a number
 #[derive(Clone, Debug)]
@@ -209,16 +210,20 @@ impl Row {
     }
 }
 
-/// The page's groups, in order (`flow::CROSSHAIR_GROUP` is the third)
-pub const GROUPS: [&str; 6] = ["PLAY", "DISPLAY", "CROSSHAIR", "CONTROLS", "MODS", "LIBRARY"];
-pub const PLAY: usize = 0;
-pub const DISPLAY: usize = 1;
-pub const CROSSHAIR: usize = 2;
-pub const CONTROLS: usize = 3;
-pub const MODS: usize = 4;
-pub const LIBRARY: usize = 5;
+/// The page's groups, in order: the seven pages of added settings (`shell::pages::PAGES`), then the launcher's own
+/// (`flow::CROSSHAIR_GROUP` is CROSSHAIR). The game's pages follow them
+pub const GROUPS: [&str; 12] = ["HUD", "VIEW", "AIM AND MOVE", "TEAM", "TERRORISTS", "MISSION", "EFFECTS", "START", "CROSSHAIR", "CONTROLS", "MODS", "LIBRARY"];
+/// The groups before this one are the pages of added settings
+pub const PAGE_GROUPS: usize = 7;
+pub const HUD: usize = 0;
+pub const VIEW: usize = 1;
+pub const START: usize = 7;
+pub const CROSSHAIR: usize = 8;
+pub const CONTROLS: usize = 9;
+pub const MODS: usize = 10;
+pub const LIBRARY: usize = 11;
 /// The line beside each group's name over its rows
-pub const GROUP_NOTES: [&str; 6] = ["How missions start from the launcher", "How the game fills the screen", "", "The keys the launcher shows are the keys that work", "", ""];
+pub const GROUP_NOTES: [&str; 12] = ["Pick a look. The rows below fine-tune it.", "", "", "", "", "", "", "How missions start from the launcher", "", "The keys the launcher shows are the keys that work", "", ""];
 
 /// The words of the difficulty a new pick takes: the last pick (stock), then the game's three
 pub fn difficulty_words() -> Vec<String> {
@@ -261,7 +266,7 @@ pub fn group_rows(group: usize, o: &Options, saved: &dyn Fn(&str) -> Option<Stri
     use crate::hud_modern as hud;
     let toggle = |key, title, help| launcher_row(o, key, title, help, Kind::Toggle);
     match group {
-        PLAY => vec![
+        START => vec![
             launcher_row(o, "difficulty_default", "Difficulty for a new pick", "The custom mission screen remembers your last pick, as the game does. This is the choice for a level you have not played; Stock keeps the last pick.", Kind::Choice(difficulty_words())),
             toggle("watch_default", "Watch mode ticked at the start", "The planning screen's WATCH MODE box is the game's own: with it ticked the AI plays every team on its plan while you watch, and you can still take over a man. This only picks whether the box starts ticked."),
             toggle("unlock_all_levels", "Unlock every level", "The game opens a level on the custom mission screen only once a campaign has reached it. On: every level is open from the start. Your campaign saves are not changed."),
@@ -270,21 +275,13 @@ pub fn group_rows(group: usize, o: &Options, saved: &dyn Fn(&str) -> Option<Stri
             toggle("auto_kit", "AUTO KIT on GEAR", "GEAR gets an AUTO KIT button that kits the whole squad in one go: the kits the mission's plan names, the default kit for each man's specialty, or one man's kit given to all. Off: GEAR as the game has it, one man at a time."),
             toggle("keep_ammo", "Keep ammunition type", "A man who changes to another weapon, or takes the one he has again, keeps the kind of ammunition he had when that weapon takes it. Off: as the game has it, the weapon's first kind."),
             toggle("launcher_free_start", "Start a team the plan has no start for", "When you play a mission with men on a team its plan has no start for (usually Green or Gold), that team starts in an insertion zone no other team uses, or in the first zone when all are used, and holds there until you order it. It has no route of its own. Off: the mission is refused."),
-            rr_on_toggle(saved, "map_plans", "Plans from the map's other mission types", "On: a mission's plan list also offers the plans made for this map's other mission types. Off: only the mission's own plans."),
             toggle("plan_all_routes", "All teams' routes", "Show every team's route on the 3D view, not only the chosen team's."),
             toggle("keep_sort", "Keep my sort", "The operators, weapons, uniforms and missions open in the order you last sorted them by, also after the launcher is closed. Off: each list starts in the game's own order every time the launcher opens."),
             toggle("hunt_extra_maps", "Terrorist Hunt on more maps", "Adds the maps that come with a Lone Wolf mission only to the Terrorist Hunt list. They have no Terrorist Hunt of their own, so one is set up from the Lone Wolf mission, with the terrorists of one of the game's hunts when it names none."),
-            rr_off_toggle(saved, "hunt_teams", "Terrorists start in fire teams", "On: a Terrorist Hunt's or Lone Wolf's terrorists start in teams of one to four (Lone Wolf: one or two) spread over the map, away from every insertion zone. Off: each starts where the game itself would put him. Turned on and off with More hunt terrorists."),
             toggle("walk_later_levels", "Walk later games' maps", "A map of Ghost Recon or The Sum of All Fears gets a Walk button, which puts your team on it. In progress: maps with doors cannot be walked yet, and there is no one to fight."),
             toggle("results_stats", "Extra results stats", "RESULTS shows more than the game's own four numbers: where each man's hits landed by body part, his first contact, how long he lived, the flashbangs he threw and the men they stunned, and the mission's timeline. Counts only for games started here; it never changes how the game plays."),
             toggle("return_to_launcher", "Return to the launcher", "When the mission ends, come back here and see it on RESULTS, which shows every team. Off: the game shows its own debriefing and then its main menu."),
-        ],
-        DISPLAY => vec![
             toggle("fullscreen", "Start the game fullscreen", "The game fills the screen. Off: it opens in a window."),
-            rr_row(saved, "fov", "Field of view", "Degrees across at 4:3. A wider screen sees more across, never stretched.", crate::fov::FOV_RANGE, 1.0, Origin::Original(Value::Num(crate::fov::DEFAULT_FOV))),
-            rr_row(saved, "hud_scale", "HUD size", "The HUD's size. 1 is Stock: the HUD as the game draws it at 640x480.", hud::HUD_SIZES, hud::HUD_SIZE_STEP, Origin::Original(Value::Num(1.0))),
-            // rr's hud_max_aspect cvar declares itself an enhancement, its stock and enhanced values both 16:9
-            rr_row(saved, "hud_max_aspect", "HUD width on wide screens", "How wide the HUD's side blocks may spread, as width over height. 1.78 keeps them in a 16:9 area, 2.4 suits a 21:9 screen, 6 puts them at the corners of any screen.", hud::MAX_ASPECT_RANGE, 0.1, Origin::Enhancement { original: Value::Num(hud::DEFAULT_MAX_ASPECT), enhanced: Value::Num(hud::DEFAULT_MAX_ASPECT) }),
             toggle("crosshair_frames", "Crosshair backgrounds", "The crosshair page shows your crosshair over three views of the game, taken once by the game itself. Off: it shows the missions' briefing pictures."),
         ],
         CONTROLS => vec![
@@ -299,6 +296,19 @@ pub fn group_rows(group: usize, o: &Options, saved: &dyn Fn(&str) -> Option<Stri
         MODS => crate::shell::mods_page::BOX_CVARS.iter().zip(BOX_KEYS).map(|(cvar, key)| rr_toggle(saved, cvar, key)).collect(),
         _ => Vec::new(),
     }
+}
+
+/// The rows of settings the pages hold that keep their own steps and Stock here, so their numbers step as they did
+fn moved_rows(saved: &dyn Fn(&str) -> Option<String>) -> Vec<Row> {
+    use crate::hud_modern as hud;
+    vec![
+        rr_row(saved, "fov", "Field of view", "Degrees across at 4:3. A wider screen sees more across, never stretched.", crate::fov::FOV_RANGE, 1.0, Origin::Original(Value::Num(crate::fov::DEFAULT_FOV))),
+        rr_row(saved, "hud_scale", "HUD size", "The HUD's size. 1 is Stock: the HUD as the game draws it at 640x480.", hud::HUD_SIZES, hud::HUD_SIZE_STEP, Origin::Original(Value::Num(1.0))),
+        // rr's hud_max_aspect cvar declares itself an enhancement, its stock and enhanced values both 16:9
+        rr_row(saved, "hud_max_aspect", "HUD width on wide screens", "How wide the HUD's side blocks may spread, as width over height. 1.78 keeps them in a 16:9 area, 2.4 suits a 21:9 screen, 6 puts them at the corners of any screen.", hud::MAX_ASPECT_RANGE, 0.1, Origin::Enhancement { original: Value::Num(hud::DEFAULT_MAX_ASPECT), enhanced: Value::Num(hud::DEFAULT_MAX_ASPECT) }),
+        rr_on_toggle(saved, "map_plans", "Plans from the map's other mission types", "On: a mission's plan list also offers the plans made for this map's other mission types. Off: only the mission's own plans."),
+        rr_off_toggle(saved, "hunt_teams", "Terrorists start in fire teams", "On: a Terrorist Hunt's or Lone Wolf's terrorists start in teams of one to four (Lone Wolf: one or two) spread over the map, away from every insertion zone. Off: each starts where the game itself would put him. Turned on and off with More hunt terrorists."),
+    ]
 }
 
 /// An on / off row of one of rr's own additions that starts on: rr keeps it as 1 or 0
@@ -376,11 +386,13 @@ fn intern(s: &str) -> &'static str {
 pub fn game_rows(menus: &crate::shell::layout::Menus, cvars: &crate::cvar::Table, words: &dyn Fn(&str) -> String, saved: &dyn Fn(&str) -> Option<String>) -> Vec<(String, Vec<Row>)> {
     use crate::shell::layout::Kind as W;
     let Some(screen) = menus.screen("options") else { return Vec::new() };
+    let mut widgets = screen.widgets.clone();
+    crate::shell::pages::trim_game_page(&mut widgets);
     let mut pages = screen.pages.clone();
     pages.sort_by_key(|p| p.number);
     let mut out = Vec::new();
     for page in pages.iter().filter(|p| p.name != "mods") {
-        let on: Vec<&crate::shell::layout::Widget> = screen.widgets.iter().filter(|w| w.page.as_deref() == Some(page.name.as_str())).collect();
+        let on: Vec<&crate::shell::layout::Widget> = widgets.iter().filter(|w| w.page.as_deref() == Some(page.name.as_str())).collect();
         let is_toggle = |w: &crate::shell::layout::Widget| w.kind.is_button() && w.button_type == 1;
         let is_slider = |w: &crate::shell::layout::Widget| w.kind.is_button() && w.bitmap.as_deref() == Some("opt_larrow");
         let mut controls: Vec<&crate::shell::layout::Widget> = on.iter().copied().filter(|w| is_toggle(w) || is_slider(w) || matches!(w.kind, W::Dropdown | W::EditBox)).collect();
@@ -440,97 +452,28 @@ pub fn game_rows(menus: &crate::shell::layout::Menus, cvars: &crate::cvar::Table
 /// BULLET HOLES' help (par+: launcher_options)
 pub const BULLET_HOLES_HELP: &str = "How many holes a level keeps before the oldest is replaced, up to 400.";
 
-/// The group of the added settings no menu has (par+: launcher_options)
-pub const MORE_GROUP: &str = "MORE EXTRAS";
-
-/// The added settings no menu has: the setting, its title and its help. One that only works with another setting on says so
-pub const MORE_EXTRAS: [(&str, &str, &str); 19] = [
-    ("hostage_flash", "Flashbangs stun hostages", "A flashbang also stuns a hostage who is up, when playing alone. Off: it leaves him be."),
-    ("hear_through_walls", "Terrorists hear through walls", "Gunfire, blasts and hits carry faintly through walls. Off: only along rooms and doorways."),
-    ("walk_to_any_sound", "Terrorists check every sound", "Terrorists go to see any sound they hear, and give up after 10 seconds. Off: as before."),
-    ("panic_to_cover", "Panic runs to cover", "A badly panicking terrorist runs to near cover. Off: to the level's one panic spot."),
-    ("room_centre_patrol", "Patrol from room to room", "Patrolling terrorists walk to one room's middle after another. Off: from spot to spot."),
-    ("snipe_anywhere", "Snipe here", "A Snipe order needs no target: the team covers the way you face. Off: it needs a target."),
-    ("team_wait_arcs", "Waiting teammates cover arcs", "A teammate with nothing to watch faces his place's arc. Off: he keeps the way he faces."),
-    ("team_search_help", "Search help", "Helps a searching team find the last terrorists. Off: it must look."),
-    ("team_walk_through", "Teammates pass through each other", "AI teammates walk through each other, so doors and halls do not jam. Off: they are solid."),
-    ("watch_late_finish", "Watched teams finish the mission", "In a mission you only watch, teams whose plans are done go on to finish it. Off: they stop."),
-    ("pad_analog_walk", "Stick sets walking speed", "With a pad, a light push of the left stick creeps and a full one walks. Off: one pace."),
-    ("hud_map", "Small map on the modern HUD", "Modern HUD only, playing alone: a small map with its zoom and full-map keys. Off: no map."),
-    ("lan_hunt", "Terrorists left in shared hunts", "A hunt played over a network shows the terrorists left, and says when it is won. Off: no words."),
-    ("fire_mode_announce", "Say the fire mode", "The fire mode key writes FIRE MODE and the mode on the screen. Off: no words."),
-    ("cam3p_modern", "Over-the-shoulder camera", "The third-person view sits over the man's shoulder and aims with him. Off: as the original."),
-    ("cam3p_back", "Shoulder camera: distance", "How far behind the head. Needs Over-the-shoulder camera on."),
-    ("cam3p_up", "Shoulder camera: height", "How far above the head. Needs Over-the-shoulder camera on."),
-    ("cam3p_side", "Shoulder camera: to the side", "How far to the side of the head. Needs Over-the-shoulder camera on."),
-    ("cam3p_left", "Shoulder camera: left shoulder", "Over the left shoulder instead of the right. Needs Over-the-shoulder camera on."),
-];
-
 /// The added settings the launcher leaves out on purpose: debug records, test tools and work not ready for players
-pub const LEFT_OUT: [&str; 9] = ["viewmodel_ads", "hitch_ms", "tactical_maps", "testrun_card_size", "elite_player_senses", "elite_night_dark", "elite_night_hold", "viewmodel_arms", "viewmodel_arms_fov"];
+pub const LEFT_OUT: [&str; 10] = ["hud_look", "viewmodel_ads", "hitch_ms", "tactical_maps", "testrun_card_size", "elite_player_senses", "elite_night_dark", "elite_night_hold", "viewmodel_arms", "viewmodel_arms_fov"];
 
-/// The name of the launcher's group for the in-game window's tab `text` (GAMEPLAY+ is GAMEPLAY EXTRAS)
-fn tab_group_name(text: &str) -> String {
-    text.strip_suffix('+').map_or_else(|| text.to_string(), |t| format!("{t} EXTRAS"))
-}
-
-/// The groups of the added settings, after the game's pages (par+: launcher_options): one for each of the in-game
-/// window's added tabs (`shell::EXTRA_TABS`: its rows, lines and tips), then `MORE_EXTRAS`. A setting one of the
-/// launcher's own groups has too keeps that row's steps and Stock, so both show one value
-pub fn extra_rows(cvars: &crate::cvar::Table, o: &Options, saved: &dyn Fn(&str) -> Option<String>) -> Vec<(String, Vec<Row>)> {
-    let own: Vec<Row> = [PLAY, DISPLAY].iter().flat_map(|g| group_rows(*g, o, saved)).filter(|r| matches!(r.store, Store::Rr(_))).collect();
+/// The groups of the added settings, after the game's pages (par+: launcher_options): one for each of our pages
+/// (`shell::pages::PAGES`: its rows, lines and tips). A few keep steps of their own (`moved_rows`)
+pub fn extra_rows(cvars: &crate::cvar::Table, saved: &dyn Fn(&str) -> Option<String>) -> Vec<(String, Vec<Row>)> {
+    let own = moved_rows(saved);
     let why = if cvars.entries.is_empty() { NO_TABLE } else { NOT_USED };
-    let row = |cvar: &'static str, title: &str, help: Option<&str>| {
+    let row = |cvar: &'static str, title: &str| {
         let entry = cvars.get(cvar);
-        let help = help.map(str::to_string).or_else(|| crate::shell::tooltip::ours(cvar).map(str::to_string)).or_else(|| entry.map(|e| e.description.clone())).unwrap_or_default();
+        let help = crate::shell::tooltip::ours(cvar).map(str::to_string).or_else(|| entry.map(|e| e.description.clone())).unwrap_or_default();
         if let Some(mut r) = own.iter().find(|r| r.key == cvar).cloned() {
             r.title_key_or_text = title.to_string();
             r.help = help;
             return r;
         }
-        entry.and_then(|e| cvar_row(e, cvar, title, &help, None, saved)).unwrap_or_else(|| greyed(cvar, title, why))
+        entry.and_then(|e| {
+            let labels = crate::shell::pages::choice_words(cvar).map(|words| words.iter().map(|w| w.to_string()).collect());
+            cvar_row(e, cvar, title, &help, labels, saved)
+        }).unwrap_or_else(|| greyed(cvar, title, why))
     };
-    let mut out: Vec<(String, Vec<Row>)> = crate::shell::EXTRA_TABS
-        .iter()
-        .map(|(_, text, lines)| (tab_group_name(text), lines.iter().filter(|(cvar, _)| !cvar.is_empty()).map(|(cvar, line)| row(cvar, line, None)).collect()))
-        .collect();
-    out.push((MORE_GROUP.to_string(), MORE_EXTRAS.iter().map(|(cvar, title, help)| row(cvar, title, Some(help))).collect()));
-    out
-}
-
-/// What a number row's value is, so that it is shown in a unit a player knows
-#[derive(Clone, Copy)]
-enum Unit {
-    Count,
-    /// A part of one, as a percentage
-    Percent,
-    /// Times the default
-    Times,
-    Degrees,
-    Seconds,
-    /// Map units, as metres
-    Metres,
-    /// No unit a player knows
-    None,
-}
-
-fn unit(key: &str) -> Unit {
-    match key {
-        "bullet_holes" => Unit::Count,
-        "aim_fov_scale" | "hud_scale" | "hud_strip_scale" | "hud_strip_opacity" => Unit::Percent,
-        k if k.ends_with("_volume") => Unit::Percent,
-        "sensitivity" => Unit::Times,
-        "fov" | "viewmodel_fov" | "hrtf_low_angle" => Unit::Degrees,
-        "aim_time" => Unit::Seconds,
-        "cam3p_back" | "cam3p_up" | "cam3p_side" => Unit::Metres,
-        _ => Unit::None,
-    }
-}
-
-/// A number to two places, without trailing zeros
-fn short(v: f32) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    crate::shell::pages::PAGES.iter().map(|(_, name, lines)| (name.to_string(), lines.iter().map(|(cvar, line)| row(cvar, line)).collect())).collect()
 }
 
 /// The setting's value at the slider level `n`: what rr's config holds when that is this level, else what the level
@@ -554,6 +497,8 @@ pub fn shown_number(row: &Row, n: f32) -> String {
         Unit::Degrees => format!("{v:.0}\u{b0}"),
         Unit::Seconds => format!("{} s", short(v)),
         Unit::Metres => format!("{} m", short(v / crate::waypoint::UNITS_PER_METRE)),
+        Unit::Aspect => crate::shell::pages::aspect_word(v),
+        Unit::Strength => crate::shell::pages::strength_word(v),
         Unit::None if row.slider.is_some() => format!("{n:.0} of {LEVELS:.0}"),
         Unit::None => match row.kind {
             Kind::Range { step, .. } if step >= 1.0 => format!("{n:.0}"),
@@ -566,13 +511,18 @@ pub fn shown_number(row: &Row, n: f32) -> String {
 /// None for text that holds no number
 pub fn typed_number(row: &Row, text: &str) -> Option<f32> {
     let number = text.split(" of ").next()?.trim().trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.').trim();
-    let n: f32 = number.parse().ok().filter(|n: &f32| n.is_finite())?;
+    // A shape typed as it is shown: 22:9
+    let n: f32 = match number.split_once(':').filter(|_| matches!(unit(row.key), Unit::Aspect)) {
+        Some((wide, high)) => wide.trim().parse::<f32>().ok()? / high.trim().parse::<f32>().ok()?,
+        None => number.parse().ok()?,
+    };
+    let n = Some(n).filter(|n| n.is_finite())?;
     let v = match unit(row.key) {
         Unit::Percent => n / 100.0,
         Unit::Times => n * row.slider.map_or(1.0, |(_, _, default)| default),
         Unit::Metres => n * crate::waypoint::UNITS_PER_METRE,
         Unit::None => return Some(n),
-        Unit::Count | Unit::Degrees | Unit::Seconds => n,
+        Unit::Count | Unit::Degrees | Unit::Seconds | Unit::Aspect | Unit::Strength => n,
     };
     Some(match row.slider {
         Some((min, max, default)) => crate::shell::slider_level(row.key, v, min, max, default) as f32,
@@ -639,8 +589,15 @@ fn cvar_row(e: &crate::cvar::TableEntry, key: &'static str, title: &str, help: &
             let pick = |w: &str| names.iter().find(|n| n.eq_ignore_ascii_case(w.trim())).cloned().map(Value::Word);
             let origin = pair(&pick).unwrap_or(Origin::Original(Value::Word(default.clone())));
             let shown = labels.filter(|l| l.len() == names.len()).unwrap_or_else(|| if choices.len() == names.len() { choices.clone() } else { Vec::new() });
-            // The table has no aliases: the readout's old on and off are read here as rr reads them
-            let old = |w: &str| crate::perf_panel::MODE_ALIASES.iter().find(|(old, _)| e.name == "hud_dev" && old.eq_ignore_ascii_case(w.trim())).and_then(|(_, now)| pick(now));
+            // The table has no aliases: older configs' words are read here as rr reads them
+            let old = |w: &str| {
+                let aliases: &[(&str, &str)] = match e.name.as_str() {
+                    "hud_dev" => &crate::perf_panel::MODE_ALIASES,
+                    "hud_strip" => &crate::strip::layout::LAYOUT_ALIASES,
+                    _ => &[],
+                };
+                aliases.iter().find(|(old, _)| old.eq_ignore_ascii_case(w.trim())).and_then(|(_, now)| pick(now))
+            };
             let value = now.as_deref().and_then(|w| pick(w).or_else(|| old(w))).or_else(|| Some(Value::Word(default.clone())));
             (Kind::Choice(names.clone()), origin, value, None, shown)
         }
@@ -745,6 +702,7 @@ pub(crate) mod tests {
             float("aim_fov_scale", 0.25, 1.0, 1.0, added("1")),
             float("aim_assist", 0.0, 3.0, 2.0, TableOrigin::Enhancement { original: "0".into(), enhanced: "2".into() }),
             float("cam3p_back", 30.0, 400.0, 125.0, added("125")),
+            float("hud_max_aspect", 16.0 / 9.0, 6.0, 16.0 / 9.0, added("1.7777778")),
         ] }
     }
 
@@ -771,13 +729,14 @@ pub(crate) mod tests {
         assert_eq!(shown("aim_time", None), "0.15 s");
         assert_eq!(shown("aim_fov_scale", Some("0.8125")), "81%");
         assert_eq!(shown("cam3p_back", None), "1.25 m");
-        // No unit a player knows: the notch of the twenty
-        assert_eq!(shown("aim_assist", None), "13 of 20");
+        // A strength by its name, a shape as so many to nine
+        assert_eq!(shown("aim_assist", None), "MEDIUM");
+        assert_eq!(shown("hud_max_aspect", Some("6")), "FULL");
     }
 
     #[test]
     fn a_number_typed_in_the_rows_unit_takes_the_nearest_notch() {
-        for (name, typed, level) in [("bullet_holes", "300", 15.0), ("master_sound_volume", "50%", 10.0), ("fov", "96", 11.0), ("aim_assist", "7", 7.0), ("aim_assist", "7 of 20", 7.0), ("cam3p_back", "4 m", 20.0)] {
+        for (name, typed, level) in [("bullet_holes", "300", 15.0), ("master_sound_volume", "50%", 10.0), ("fov", "96", 11.0), ("aim_assist", "2", 13.0), ("hud_max_aspect", "22:9", 3.0), ("cam3p_back", "4 m", 20.0)] {
             assert_eq!(typed_number(&slider(name, None), typed), Some(level), "{name} {typed}");
         }
         assert_eq!(typed_number(&slider("fov", None), "wide"), None);
@@ -818,8 +777,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_same_map_plans_row_is_rrs_setting_on_unless_the_config_says_off() {
-        let o = Options::default();
-        let row = |saved: Option<&'static str>| group_rows(PLAY, &o, &move |n| saved.filter(|_| n == "map_plans").map(str::to_string)).into_iter().find(|r| r.key == "map_plans").expect("a map_plans row");
+        let row = |saved: Option<&'static str>| moved_rows(&move |n| saved.filter(|_| n == "map_plans").map(str::to_string)).into_iter().find(|r| r.key == "map_plans").expect("a map_plans row");
         assert_eq!((row(None).value(), row(None).store), (Value::Bool(true), Store::Rr("map_plans")));
         assert_eq!(row(Some("0")).value(), Value::Bool(false));
         assert_eq!(row(Some("1")).value(), Value::Bool(true));
@@ -827,15 +785,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_fire_teams_row_stands_by_the_hunt_row_and_is_the_games_setting_off_at_first() {
-        let o = Options::default();
-        let row = |saved: Option<&'static str>| group_rows(PLAY, &o, &move |n| saved.filter(|_| n == "hunt_teams").map(str::to_string)).into_iter().find(|r| r.key == "hunt_teams").expect("a hunt_teams row");
+    fn the_fire_teams_row_is_the_games_setting_off_at_first() {
+        let row = |saved: Option<&'static str>| moved_rows(&move |n| saved.filter(|_| n == "hunt_teams").map(str::to_string)).into_iter().find(|r| r.key == "hunt_teams").expect("a hunt_teams row");
         assert_eq!((row(None).value(), row(None).store), (Value::Bool(false), Store::Rr("hunt_teams")));
         assert_eq!(row(Some("1")).value(), Value::Bool(true));
         assert!(row(None).help.contains("Off:"), "{}", row(None).help);
-        let keys: Vec<&str> = group_rows(PLAY, &o, &|_| None).iter().map(|r| r.key).collect();
-        let at = keys.iter().position(|k| *k == "hunt_extra_maps").unwrap();
-        assert_eq!(keys[at + 1], "hunt_teams");
     }
 
     #[test]
@@ -887,11 +841,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn display_has_the_rr_values_an_ultrawide_screen_needs() {
-        let o = Options::default();
-        let keys: Vec<(&str, Store)> = group_rows(DISPLAY, &o, &|_| None).into_iter().map(|r| (r.key, r.store)).collect();
+    fn the_moved_rows_have_the_rr_values_an_ultrawide_screen_needs() {
+        let keys: Vec<(&str, Store)> = moved_rows(&|_| None).into_iter().map(|r| (r.key, r.store)).collect();
         for cvar in ["fov", "hud_scale", "hud_max_aspect"] {
-            assert!(keys.contains(&(cvar, Store::Rr(cvar))), "DISPLAY has no {cvar}");
+            assert!(keys.contains(&(cvar, Store::Rr(cvar))), "no row of {cvar}");
         }
         // The owner's 3440x1440 set reads back from rr's config as changed
         let saved = |name: &str| match name {
@@ -899,7 +852,7 @@ pub(crate) mod tests {
             "hud_scale" => Some("0.8".to_string()),
             _ => None,
         };
-        let rows = group_rows(DISPLAY, &o, &saved);
+        let rows = moved_rows(&saved);
         let row = |k: &str| rows.iter().find(|r| r.key == k).unwrap();
         assert_eq!((row("hud_max_aspect").value(), row("hud_scale").value()), (Value::Num(2.4), Value::Num(0.8)));
         assert!(row("hud_max_aspect").changed() && row("hud_scale").changed() && !row("fov").changed());
@@ -909,8 +862,7 @@ pub(crate) mod tests {
     #[test]
     fn the_huds_width_stops_at_16_9_and_a_narrower_saved_one_reads_as_16_9() {
         let row = |saved: &'static str| {
-            let o = Options::default();
-            group_rows(DISPLAY, &o, &|n: &str| (n == "hud_max_aspect").then(|| saved.to_string())).into_iter().find(|r| r.key == "hud_max_aspect").unwrap()
+            moved_rows(&|n: &str| (n == "hud_max_aspect").then(|| saved.to_string())).into_iter().find(|r| r.key == "hud_max_aspect").unwrap()
         };
         let least = Value::Num(16.0 / 9.0);
         let mut r = row("2");
@@ -927,7 +879,7 @@ pub(crate) mod tests {
     #[test]
     fn a_launcher_row_writes_its_option_and_an_rr_row_writes_rr_config_keeping_the_rest() {
         let mut o = Options::default();
-        let mut rows = group_rows(PLAY, &o, &|_| None);
+        let mut rows = group_rows(START, &o, &|_| None);
         let r = rows.iter_mut().find(|r| r.key == "unlock_all_levels").unwrap();
         r.set(Value::Bool(true)).unwrap();
         assert!(apply_launcher(&mut o, r));
@@ -946,9 +898,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn display_has_the_crosshair_pages_backgrounds() {
+    fn start_has_the_crosshair_pages_backgrounds() {
         let o = Options::default();
-        let rows = group_rows(DISPLAY, &o, &|_| None);
+        let rows = group_rows(START, &o, &|_| None);
         let r = rows.iter().find(|r| r.key == "crosshair_frames").expect("the row");
         assert_eq!((r.kind.clone(), r.value()), (Kind::Toggle, Value::Bool(true)));
         let mut off = o;
@@ -1180,20 +1132,20 @@ page = "mp_server"
         let names: Vec<&str> = groups.iter().map(|(g, _)| g.as_str()).collect();
         assert_eq!(names, ["OMW_GAME", "OMW_SOUND", "OMW_GRAPHICS", "OMW_ADVANCED", "OMW_MP_SERVER"], "every page but MODS, in the window's order");
         let shown = |g: &str| rows_of(&groups, g).iter().map(|r| (r.key, r.inert)).collect::<Vec<_>>();
-        // RECORD MISSION has no setting in rr: greyed
-        assert_eq!(shown("OMW_GAME"), [("OMW_RECORD_MISSION", true), ("blood", false), ("sensitivity", false), ("rate_of_fire", false)]);
+        // RECORD MISSION does nothing here: not shown
+        assert_eq!(shown("OMW_GAME"), [("blood", false), ("sensitivity", false), ("rate_of_fire", false)]);
         // Each row of SOUND's, our own rows after them: 3D headphone sound
         assert_eq!(shown("OMW_SOUND"), [("master_sound", false), ("master_sound_volume", false), ("sound_hrtf", false), ("hrtf_low_angle", false)]);
         assert_eq!(shown("OMW_ADVANCED"), [("show_weatherfx", false), ("bullet_holes", false)]);
         assert_eq!(rows_of(&groups, "OMW_ADVANCED")[1].help, BULLET_HOLES_HELP);
         assert_eq!(shown("OMW_MP_SERVER"), [("OMW_SERVER_NAME", true)]);
         let game = rows_of(&groups, "OMW_GAME");
-        assert_eq!((game[1].title_key_or_text.as_str(), game[1].help.as_str()), ("OMW_BLOOD", "OMW_BLOOD_TT"), "the option's words and its tip");
-        assert_eq!(game[0].help, NOT_USED);
-        assert_eq!(game[2].title_key_or_text, "OMW_MOUSE_SENSITIVITY", "a slider is named by the label on its row");
-        assert_eq!(game[2].help, "", "the tip of a slider's left arrow is not the option's");
-        assert_eq!(game[3].kind, Kind::Choice(vec!["auto".into(), "burst".into(), "single".into(), "safety".into()]));
-        assert_eq!(game[3].labels, ["OMW_RATE_OF_FIRE_FULL_AUTO", "OMW_RATE_OF_FIRE_THREE_ROUND", "OMW_RATE_OF_FIRE_SINGLE_ROUND", "OMW_RATE_OF_FIRE_SAFTEY"]);
+        assert_eq!((game[0].title_key_or_text.as_str(), game[0].help.as_str()), ("OMW_BLOOD", "OMW_BLOOD_TT"), "the option's words and its tip");
+        assert_eq!(rows_of(&groups, "OMW_MP_SERVER")[0].help, NOT_USED);
+        assert_eq!(game[1].title_key_or_text, "OMW_MOUSE_SENSITIVITY", "a slider is named by the label on its row");
+        assert_eq!(game[1].help, "", "the tip of a slider's left arrow is not the option's");
+        assert_eq!(game[2].kind, Kind::Choice(vec!["auto".into(), "burst".into(), "single".into(), "safety".into()]));
+        assert_eq!(game[2].labels, ["OMW_RATE_OF_FIRE_FULL_AUTO", "OMW_RATE_OF_FIRE_THREE_ROUND", "OMW_RATE_OF_FIRE_SINGLE_ROUND", "OMW_RATE_OF_FIRE_SAFTEY"]);
         let sound = rows_of(&groups, "OMW_SOUND");
         assert_eq!(sound[2].title_key_or_text, HRTF_TITLE);
         assert_eq!((sound[1].kind.clone(), sound[1].value()), (Kind::Range { min: 0.0, max: 20.0, step: 1.0 }, Value::Num(20.0)), "a slider's row holds its level");
@@ -1223,13 +1175,13 @@ page = "mp_server"
     fn a_toggle_writes_its_cvar_and_rr_reads_it() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("rr.cfg");
-        let blood = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &|_| None), "OMW_GAME")[1].clone();
+        let blood = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &|_| None), "OMW_GAME")[0].clone();
         assert_eq!(blood.value(), Value::Bool(true));
         write_row(&cfg, &blood, &Value::Bool(false)).unwrap();
         // rr's config keeps a switch as 0 or 1, the words its console takes
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "blood 0\n");
         let saved = |n: &str| crate::config::saved_value(&Ok(cfg.clone()), n);
-        let again = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &saved), "OMW_GAME")[1].clone();
+        let again = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &saved), "OMW_GAME")[0].clone();
         assert_eq!(again.value(), Value::Bool(false));
         assert!(again.changed(), "off differs from the game's on");
     }
@@ -1239,7 +1191,7 @@ page = "mp_server"
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("rr.cfg");
         std::fs::write(&cfg, "fov \"90\"\n").unwrap();
-        let blood = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &|_| None), "OMW_GAME")[1].clone();
+        let blood = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &|_| None), "OMW_GAME")[0].clone();
         // rr wrote its config after the rows were read
         std::fs::write(&cfg, "fov \"100\"\nbind x jump\n").unwrap();
         write_row(&cfg, &blood, &Value::Bool(false)).unwrap();
@@ -1296,7 +1248,7 @@ page = "mp_server"
         assert!(!holes.changed());
         // A sensitivity at its open least is refused too
         let saved = |n: &str| (n == "sensitivity").then(|| "0".to_string());
-        let sens = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &saved), "OMW_GAME")[2].clone();
+        let sens = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &saved), "OMW_GAME")[1].clone();
         assert_eq!(sens.value(), sens.origin.stock().clone());
     }
 
@@ -1347,7 +1299,7 @@ page = "mp_server"
         std::fs::write(&cfg, "BLOOD 0\nfov 90\n").unwrap();
         let text = std::fs::read_to_string(&cfg).unwrap();
         let saved = |n: &str| crate::config::value_in(&text, n);
-        let blood = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &saved), "OMW_GAME")[1].clone();
+        let blood = rows_of(&game_rows(&menus(), &table(), &|k| k.to_string(), &saved), "OMW_GAME")[0].clone();
         assert_eq!(blood.value(), Value::Bool(false));
         write_rr(&cfg, "blood", &Value::Bool(true)).unwrap();
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "blood 1\nfov 90\n", "the line is replaced, not added to");

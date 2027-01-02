@@ -3,6 +3,7 @@
 //! its selection window. The same window shows in a game for the quick menu's STATUS DISPLAY.
 
 use super::*;
+use super::nav::Dir;
 
 /// How the mission ended
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,19 @@ pub enum Health {
     Wounded,
     Incapacitated,
     Dead,
+}
+
+impl Health {
+    /// The game's wounds: whole, wounded, or down, alive (incapacitated) or dead
+    pub fn of(down: bool, incapacitated: bool, hp: f32) -> Health {
+        if down || hp <= 0.0 {
+            if incapacitated { Health::Incapacitated } else { Health::Dead }
+        } else if hp < crate::sim::PLAYER_HP {
+            Health::Wounded
+        } else {
+            Health::Whole
+        }
+    }
 }
 
 /// One operative's numbers for the mission
@@ -52,14 +66,33 @@ pub struct Operative {
     pub actor: Option<String>,
 }
 
+/// An objective of the mission as the results list it
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Objective {
+    pub text: String,
+    /// Met, failed, or neither so far (none, in a game): how it reads
+    pub met: Option<bool>,
+    /// Lost for good in the mission, and not merely unmet at its end; `reason` says why
+    pub failed: bool,
+    pub reason: Option<String>,
+    /// An additional objective; else a primary one
+    pub additional: bool,
+}
+
+impl Objective {
+    pub fn new(text: impl Into<String>, met: Option<bool>) -> Objective {
+        Objective { text: text.into(), met, ..Objective::default() }
+    }
+}
+
 /// What the results show
 #[derive(Clone, Debug, PartialEq)]
 pub struct Debrief {
     pub outcome: Outcome,
     /// The debriefing's picture (the level's own, won or failed), when there is one
     pub picture: Option<String>,
-    /// Each objective and how it stands: met, failed, or not known yet
-    pub objectives: Vec<(String, Option<bool>)>,
+    /// Each objective and how it stands
+    pub objectives: Vec<Objective>,
     pub mission: String,
     pub location: String,
     pub date: String,
@@ -101,6 +134,11 @@ const COLUMNS: [(f32, &str); 7] = [(17.0, "ss_sortping"), (16.0, "ss_sorthealth"
 const HEAD_H: f32 = 16.0;
 const ROW_H: f32 = 18.0;
 const CELL_GAP: f32 = 1.0;
+/// The most men's rows the table shows at once, so that the totals stay over the window's foot; with more men it scrolls
+/// (par+: team_size)
+const MOST_ROWS: usize = 17;
+/// The mark at the table's left that shows which of the rows are in sight: its gap to the table and its width
+const SEEN_MARK: [f32; 2] = [4.0, 2.0];
 /// The table's art has four frames a cell: the first for a row, the second for the row picked
 const ROW_FRAME: u32 = 0;
 const PICKED_FRAME: u32 = 1;
@@ -109,8 +147,13 @@ const TABLE_FONT: &str = "OCRB10";
 /// original's screen)
 const ROW_TEXT_DY: f32 = 3.0;
 const TOTAL_TEXT_DY: f32 = 2.0;
-/// The row picked when the results come up: the first
-const PICKED: usize = 0;
+/// The column lit when the results come up: the name's
+const NAME_COLUMN: usize = 2;
+const OBJECTIVE_GAP: f32 = 3.0;
+/// The help line of each column: its heading's, and every cell's under it down to the totals'
+const COLUMN_HELP: [&str; 7] = ["SPSSW_PING", "SPSSW_HEALTH", "SPSSW_NAME", "SPSSW_KILLS", "SPSSW_HIT_PERCENTAGE", "SPSSW_ROUNDS_FIRED", "SPSSW_ROUNDS_TAKEN"];
+/// Where those help lines stand
+const COLUMN_HELP_RECT: [f32; 4] = [25.0, 400.0, 590.0, 15.0];
 
 /// The operative card as the original lays it out from its top left: the frame, the portrait and
 /// three lines (name, specialty, status), the flag at the corner
@@ -243,7 +286,181 @@ pub fn fatigue_roll(seed: u64, name: &str) -> u32 {
     ((x ^ (x >> 31)) % 100) as u32 + 1
 }
 
+/// A cell of the table: a column's heading, a man's row by its place (with the column under the
+/// pointer, none for the focus of a pad) or a column of the totals
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Head(usize),
+    Row(usize, Option<usize>),
+    Total(usize),
+}
+
+impl Cell {
+    fn column(self) -> Option<usize> {
+        match self {
+            Cell::Head(c) | Cell::Total(c) => Some(c),
+            Cell::Row(_, c) => c,
+        }
+    }
+}
+
+/// How the table stands: which men's rows are where, the column sorted by, the man picked and the
+/// cell the focus or the pointer is on. A man is his place in the results' team, whatever row he has
+#[derive(Clone, Debug, Default)]
+pub struct Table {
+    rows: Vec<usize>,
+    sort: Option<usize>,
+    picked: Option<usize>,
+    pub focus: Option<Cell>,
+    /// The first row in sight
+    top: usize,
+}
+
+impl Table {
+    /// As the window comes up: the rows in the results' own order, the first picked
+    fn new(men: usize) -> Table {
+        Table { rows: (0..men).collect(), sort: None, picked: (men > 0).then_some(0), focus: None, top: 0 }
+    }
+
+    /// Sorts by a column, in the column's own direction, each time from the order the rows opened
+    /// in: numbers the largest first (health the well first), the name A to Z without regard to case
+    fn sort_by(&mut self, column: usize, team: &[Operative]) {
+        self.sort = Some(column);
+        let mut rows: Vec<usize> = (0..team.len()).collect();
+        let number = |o: &Operative| match column {
+            0 => o.team,
+            1 => match o.health {
+                Health::Whole => 3,
+                Health::Wounded => 2,
+                Health::Incapacitated => 1,
+                Health::Dead => 0,
+            },
+            3 => o.kills,
+            4 => o.hit_percent,
+            5 => o.fired,
+            _ => o.taken,
+        };
+        if column == NAME_COLUMN {
+            rows.sort_by_key(|&m| team[m].name.to_ascii_lowercase());
+        } else {
+            rows.sort_by_key(|&m| std::cmp::Reverse(number(&team[m])));
+        }
+        self.rows = rows;
+    }
+
+    /// Moves the rows in sight by `by`, as far as they go
+    fn scroll(&mut self, by: i32) {
+        self.top = self.top.saturating_add_signed(by as isize).min(self.rows.len().saturating_sub(MOST_ROWS));
+    }
+
+    /// Scrolls no more than it takes to have row `n` in sight
+    fn show(&mut self, n: usize) {
+        self.top = self.top.clamp((n + 1).saturating_sub(MOST_ROWS), n);
+    }
+
+    /// The rows in sight
+    fn in_sight(&self) -> std::ops::Range<usize> {
+        self.top..(self.top + MOST_ROWS).min(self.rows.len())
+    }
+
+    fn pick(&mut self, row: usize) {
+        let man = self.rows.get(row).copied();
+        self.picked = man.filter(|m| self.picked != Some(*m));
+    }
+}
+
 impl Shell {
+    /// Where the table stands: its columns' left edges and its top
+    fn table_at(&self) -> ([f32; 7], f32) {
+        let at = self.menus.screen("results").and_then(|s| s.places.get("team_table")).map_or(TABLE_AT, |p| [p[0] as f32, p[1] as f32]);
+        let mut x = at[0];
+        (std::array::from_fn(|n| {
+            let left = x;
+            x += COLUMNS[n].0 + CELL_GAP;
+            left
+        }), at[1])
+    }
+
+    /// A cell's place; a row's is the whole row
+    fn cell_rect(&self, cell: Cell) -> [f32; 4] {
+        let (xs, top) = self.table_at();
+        let seen = self.table.in_sight();
+        let row_y = |n: usize| top + HEAD_H + CELL_GAP + (ROW_H + CELL_GAP) * n.saturating_sub(seen.start) as f32;
+        match cell {
+            Cell::Head(c) => [xs[c], top, COLUMNS[c].0, HEAD_H],
+            Cell::Row(n, None) => [xs[0], row_y(n), xs[6] + COLUMNS[6].0 - xs[0], ROW_H],
+            Cell::Row(n, Some(c)) => [xs[c], row_y(n), COLUMNS[c].0, ROW_H],
+            Cell::Total(c) => [xs[c], row_y(seen.end), COLUMNS[c].0, ROW_H],
+        }
+    }
+
+    /// The table takes the pointer and the pad: the results are up with nothing over them
+    pub(super) fn table_open(&self) -> bool {
+        self.screen == "results" && self.results_shown() && self.choice.is_none() && self.prompt.is_none() && self.options.is_none()
+    }
+
+    /// The cell under the pointer
+    pub(super) fn table_cell_at(&self, at: [f32; 2]) -> Option<Cell> {
+        if !self.table_open() {
+            return None;
+        }
+        self.debrief.as_ref()?;
+        (0..7).flat_map(|c| std::iter::once(Cell::Head(c)).chain(self.table.in_sight().map(move |n| Cell::Row(n, Some(c)))).chain(std::iter::once(Cell::Total(c))))
+            .find(|&cell| {
+                let [x, y, w, h] = self.cell_rect(cell);
+                at[0] >= x && at[0] < x + w && at[1] >= y && at[1] < y + h
+            })
+    }
+
+    /// The cells a pad's focus stops on, each with its place: the headings and the men's rows
+    pub(super) fn table_stops(&self) -> Vec<(Cell, [f32; 4])> {
+        if self.debrief.is_none() || !self.table_open() {
+            return Vec::new();
+        }
+        (0..7).map(Cell::Head).chain(self.table.in_sight().map(|n| Cell::Row(n, None))).map(|c| (c, self.cell_rect(c))).collect()
+    }
+
+    /// The wheel over the results: the men's rows, when there are more than the table shows
+    pub(super) fn table_wheel(&mut self, by: f32) -> bool {
+        let moves = self.table_open() && self.table.rows.len() > MOST_ROWS;
+        if moves {
+            self.table.scroll(-by as i32);
+        }
+        moves
+    }
+
+    /// A click or a confirm on a cell: a heading sorts, a row picks its man or takes the pick away
+    pub(super) fn table_act(&mut self, cell: Cell) {
+        let Some(d) = self.debrief.as_ref() else { return };
+        match cell {
+            Cell::Head(c) => self.table.sort_by(c, &d.team),
+            Cell::Row(n, _) => self.table.pick(n),
+            Cell::Total(_) => {}
+        }
+    }
+
+    /// The moves inside the table; false when the move leaves it to the screen's other stops
+    pub(super) fn table_nav(&mut self, dir: Dir) -> bool {
+        let Some(at) = self.table.focus.filter(|_| self.table_open()) else { return false };
+        let men = self.debrief.as_ref().map_or(0, |d| d.team.len());
+        let to = match (at, dir) {
+            (Cell::Head(c) | Cell::Total(c), Dir::Left) => Cell::Head(c.saturating_sub(1)),
+            (Cell::Head(c) | Cell::Total(c), Dir::Right) => Cell::Head((c + 1).min(6)),
+            (Cell::Row(..), Dir::Left | Dir::Right) => at,
+            (Cell::Head(_), Dir::Down) if men > 0 => Cell::Row(0, None),
+            (Cell::Row(0, _), Dir::Up) => Cell::Head(NAME_COLUMN),
+            (Cell::Row(n, _), Dir::Up) => Cell::Row(n - 1, None),
+            (Cell::Row(n, _), Dir::Down) if n + 1 < men => Cell::Row(n + 1, None),
+            (Cell::Head(_), Dir::Up) => at,
+            _ => return false,
+        };
+        if let Cell::Row(n, _) = to {
+            self.table.show(n);
+        }
+        self.table.focus = Some(to);
+        true
+    }
+
     /// A text of the results window by its name (`success`, `label_1`...): its string-table key
     fn results_text(&self, name: &str) -> Option<String> {
         self.menus.screen("results").and_then(|s| s.texts.get(name).cloned())
@@ -269,16 +486,59 @@ impl Shell {
         for o in &mut d.team {
             if let Some((face, flag, specialty, stamina, actor)) = self.operative_files(&o.name) {
                 (o.face, o.flag, o.specialty, o.stamina, o.actor) = (face, flag, specialty, stamina, Some(actor));
+            } else if let Some(stamina) = self.reserve_stamina(&o.name) {
+                o.stamina = Some(stamina);
             }
-            // The mission's end decides who is fatigued, among the operatives with actor files
-            // (in a game, STATUS DISPLAY shows them ready)
-            if !d.in_game && o.health == Health::Whole && self.results_view.is_none() {
-                o.fatigued = o.stamina.is_some_and(|st| fatigued_by(st, fatigue_roll(d.seed, &o.name)));
+            // A man who came into the mission fatigued stays so. The mission's end rolls every other
+            // one with an actor file, whatever his health; a game's STATUS DISPLAY rolls nobody. Saved
+            // results are shown as they were saved
+            if self.results_view.is_none() {
+                let rolled = !d.in_game && o.stamina.is_some_and(|st| fatigued_by(st, fatigue_roll(d.seed, &o.name)));
+                o.fatigued = self.results_tired.iter().any(|n| crate::sim::squad::same_man(n, &o.name)) || rolled;
+            }
+        }
+        // The wound test at the mission's end, as the roster makes it: a wound a man came in with counts. Saved
+        // results are shown as they were saved
+        if !d.in_game && self.results_view.is_none() {
+            for o in &mut d.team {
+                let carried = self.results_wounded.iter().any(|n| crate::sim::squad::same_man(n, &o.name));
+                let wounds = o.wounds + u32::from(carried);
+                if wounds >= crate::gfcm::MOST_WOUNDS {
+                    o.health = Health::Dead;
+                } else if o.stamina.is_some_and(|st| wounds >= crate::gfcm::wound_limit(st as i32, true)) {
+                    o.health = Health::Incapacitated;
+                }
             }
         }
         self.placed = self.results_widgets(&d);
+        self.table = Table::new(d.team.len());
+        // The end movie stands before the results of the campaign's last mission, won
+        if std::mem::take(&mut self.campaign_ends) && !d.in_game && d.outcome == Outcome::Success {
+            self.play_movies(&[super::movie::END_MOVIE], super::movie::Skip::LeftPress);
+        }
         self.debrief = Some(Debrief { shown, ..d });
+        self.results_logged = false;
+        if shown {
+            self.log_results();
+        }
+        // CONTINUE is where the focus starts, so that one press of a pad leaves
+        self.focus = self.placed.iter().position(|w| w.kind.is_button() && !self.results_disabled(w) && self.menus.screen("results").and_then(|s| s.flow.get(&w.id)).is_some_and(|f| f == "continue"));
         true
+    }
+
+    /// Writes the debriefing's results file, once for each debriefing: none for STATUS DISPLAY's window, nor
+    /// without a folder for it
+    pub fn log_results(&mut self) {
+        let Some(dir) = self.results_log.clone() else { return };
+        let Some(d) = self.debrief.as_ref().filter(|d| !d.in_game) else { return };
+        if std::mem::replace(&mut self.results_logged, true) {
+            return;
+        }
+        let word = |n: &str| self.results_text(n).map_or_else(String::new, |k| self.tables.text(&k));
+        let words = crate::bo_results::Words { title: word("title"), labels: ["label_1", "label_2", "label_3", "label_4"].map(word), difficulty: self.results_difficulty };
+        if let Err((path, e)) = crate::bo_results::write(&dir, d, &words) {
+            eprintln!("could not write the results file {}: {e}", path.display());
+        }
     }
 
     /// A mission's briefing header (`text/briefing/<mission>.brf`): its name, location and date with
@@ -297,8 +557,15 @@ impl Shell {
     /// portrait; the nationality flag, whose `_el` version is the card's flag; the stamina, its
     /// sixth number) and its profile (`text/profile/english/<actor>.prf`: the specialty is its
     /// third line)
+    /// The stamina of the reserve of this name: a reserve has no actor file, his roster file says it
+    fn reserve_stamina(&self, name: &str) -> Option<u32> {
+        use super::roster_page as rp;
+        let ops = rp::load(&self.assets.dp);
+        ops.iter().filter(|o| o.reserve).find(|o| (0..rp::RESERVE_COPIES).any(|copy| crate::sim::squad::same_man(&rp::reserve_name(o, copy), name)))?.stats[rp::STAMINA_AT]
+    }
+
     fn operative_files(&self, name: &str) -> Option<(Option<String>, Option<String>, String, Option<u32>, String)> {
-        let fold = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+        let fold = |s: &str| crate::sim::squad::caption_name(s).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
         let want = fold(name);
         // A mod's actors first, then data/'s
         let dirs: Vec<std::path::PathBuf> = self.assets.dp.roots.iter().filter_map(|r| crate::util::find_path(r, "actor")).filter(|p| p.is_dir()).collect();
@@ -309,7 +576,8 @@ impl Shell {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else { continue };
-            let text = String::from_utf8_lossy(&bytes).into_owned();
+            // The actor files are Latin-1
+            let text: String = bytes.iter().map(|&c| c as char).collect();
             let quoted: Vec<String> = text.lines().filter_map(|l| {
                 let a = l.find('"')?;
                 let b = l[a + 1..].find('"')?;
@@ -394,20 +662,27 @@ impl Shell {
         match self.debrief.as_mut() {
             Some(d) if !d.shown && self.screen == "results" => {
                 d.shown = true;
+                self.log_results();
                 true
             }
             _ => false,
         }
     }
 
-    /// Escape over the results: back to the game in a game, on otherwise (our choice: the
-    /// debriefing's own handling of it is not known)
+    /// Escape over the results: back to the game in a game, else the SELECTION menu, whose own Escape
+    /// is its CANCEL
     pub(super) fn results_back(&mut self) {
         if self.choice.take().is_some() {
             self.focus = None;
             return;
         }
-        self.results_action_named("continue");
+        let in_game = self.debrief.as_ref().is_some_and(|d| d.in_game);
+        // Over the campaign screen a lost record's CONTINUE is dark: back closes the window, as nothing else leads
+        // back to the screen
+        if self.results_view == Some(false) {
+            return self.camp_close_results();
+        }
+        self.results_action_named(if in_game { "continue" } else { "open selection" });
     }
 
     /// A button of the results, by its id
@@ -541,6 +816,26 @@ impl Shell {
         }
     }
 
+    /// The objectives' rows in the list `w`: each objective with its state's word, a failed one's reason after
+    /// it, wrapped to the place's width
+    pub(super) fn result_lines(&self, w: &Widget) -> Vec<String> {
+        let Some(d) = &self.debrief else { return Vec::new() };
+        let font = w.font.as_deref().unwrap_or("OCRB10");
+        let width = w.list_area.first().copied().unwrap_or(w.w as i64) as f32;
+        let word = |o: &Objective| self.results_text(match o.met { Some(true) => "obj_success", Some(false) => "obj_failure", None => "obj_unknown" }).map(|k| self.tables.text(&k)).unwrap_or_default();
+        d.objectives.iter().flat_map(|o| {
+            let reason = o.reason.as_deref().filter(|r| o.failed && !r.is_empty()).map(|r| format!(" / {r}")).unwrap_or_default();
+            self.list_lines(w, font, &format!("{} : {}{reason}", o.text, word(o)), width)
+        }).collect()
+    }
+
+    /// A row of that list, and how many its place holds
+    pub(super) fn result_row(&self, w: &Widget) -> (f32, usize) {
+        let pitch = self.assets.text_height(w.font.as_deref().unwrap_or("OCRB10")) + OBJECTIVE_GAP;
+        let area = w.list_area.get(1).copied().filter(|&v| v > 0).unwrap_or(w.h as i64) as f32;
+        (pitch, (area.max(1.0) / pitch).floor() as usize)
+    }
+
     /// The results over the debriefing's picture, or the picture alone
     pub(super) fn draw_results(&self, out: &mut Vec<Draw>) {
         let Some(d) = &self.debrief else { return };
@@ -579,22 +874,20 @@ impl Shell {
             }
             let colour = t.colour(Some(list.list_colours.first().map_or("RSC_EGSW_MISSION_OBJECTIVES", String::as_str)));
             let font = list.font.as_deref().unwrap_or("OCRB10");
-            let h = self.assets.text_height(font);
-            let state = |s: Option<bool>| self.results_text(match s { Some(true) => "obj_success", Some(false) => "obj_failure", None => "obj_unknown" }).map(|k| t.text(&k)).unwrap_or_default();
-            for (n, (text, s)) in d.objectives.iter().skip(top).enumerate().take((list.h.max(1) as f32 / h).floor() as usize) {
-                self.text(out, font, None, &format!("{text} : {}", state(*s)), list.x as f32, list.y as f32 + h * n as f32, colour);
+            let (pitch, visible) = self.result_row(list);
+            for (n, line) in self.result_lines(list).iter().skip(top).take(visible).enumerate() {
+                self.text(out, font, None, line, list.x as f32, list.y as f32 + pitch * n as f32, colour);
             }
         }
         self.draw_team(out, d);
         // The help line: what the button under the pointer or the focus does
-        let help = self.focus.filter(|_| active).and_then(|f| self.placed.get(f)).and_then(|w| w.help_key.clone().zip(Some(w.help_rect.clone())));
-        if let Some((key, rect)) = help {
+        let of_widget = self.focus.filter(|_| active).and_then(|f| self.placed.get(f)).and_then(|w| w.help_key.clone().zip(<[i64; 4]>::try_from(w.help_rect.as_slice()).ok().map(|r| r.map(|v| v as f32))));
+        let of_column = self.table.focus.filter(|_| active).and_then(Cell::column).map(|c| (COLUMN_HELP[c].to_string(), COLUMN_HELP_RECT));
+        if let Some((key, [x, y, w, h])) = of_column.or(of_widget) {
             let text = t.text(&key);
-            if let [x, y, w, h] = rect.as_slice() {
-                let tw = self.assets.text_width("OCRB10", None, &text);
-                let th = self.assets.text_height("OCRB10");
-                self.text(out, "OCRB10", None, &text, (*x as f32 + (*w as f32 - tw) / 2.0).round(), (*y as f32 + (*h as f32 - th) / 2.0).round(), t.colour(Some("RSC_EGSW_TEXT_NORMAL")));
-            }
+            let tw = self.assets.text_width("OCRB10", None, &text);
+            let th = self.assets.text_height("OCRB10");
+            self.text(out, "OCRB10", None, &text, (x + (w - tw) / 2.0).round(), (y + (h - th) / 2.0).round(), t.colour(Some("RSC_EGSW_TEXT_NORMAL")));
         }
     }
     /// The team's table (a row an operative, the team's totals under them) and the picked
@@ -603,34 +896,41 @@ impl Shell {
         let t = &self.tables;
         let white = t.colour(None);
         let place = |name: &str, or: [f32; 2]| self.menus.screen("results").and_then(|s| s.places.get(name)).map_or(or, |p| [p[0] as f32, p[1] as f32]);
-        let table_at = place("team_table", TABLE_AT);
-        let mut xs = [0.0f32; 7];
-        let mut x = table_at[0];
-        for (n, (w, head)) in COLUMNS.iter().enumerate() {
-            xs[n] = x;
-            self.bitmap(out, head, 0, 4, x, table_at[1]);
-            x += w + CELL_GAP;
+        let (xs, top) = self.table_at();
+        let lit = self.table.sort.unwrap_or(NAME_COLUMN);
+        for (n, (_, head)) in COLUMNS.iter().enumerate() {
+            self.bitmap(out, head, u32::from(n == lit), 4, xs[n], top);
         }
-        let cell = |out: &mut Vec<Draw>, n: usize, y: f32, text: &str| {
+        let write = |out: &mut Vec<Draw>, n: usize, y: f32, text: &str, colour| {
             let w = COLUMNS[n].0;
             let tw = self.assets.text_width(TABLE_FONT, None, text);
-            self.text(out, TABLE_FONT, None, text, (xs[n] + (w - tw) / 2.0).round(), y, white);
+            self.text(out, TABLE_FONT, None, text, (xs[n] + (w - tw) / 2.0).round(), y, colour);
         };
+        // The sorted column's cells are bright, the others dark
+        let shade = |n: usize| t.colour(Some(if n == lit { "RSC_SS_TEXT_BRIGHT" } else { "RSC_SS_TEXT_DARK" }));
         let numbers = |o: &Operative| [o.kills.to_string(), o.hit_percent.to_string(), o.fired.to_string(), o.taken.to_string()];
-        let mut y = table_at[1] + HEAD_H + CELL_GAP;
-        for (n, o) in d.team.iter().enumerate() {
-            let frame = if n == PICKED { PICKED_FRAME } else { ROW_FRAME };
+        let mut y = top + HEAD_H + CELL_GAP;
+        for &man in &self.table.rows[self.table.in_sight()] {
+            let Some(o) = d.team.get(man) else { continue };
+            let frame = if self.table.picked == Some(man) { PICKED_FRAME } else { ROW_FRAME };
             let l = team_letter(o.team);
             let stat = format!("ss_stat_{l}");
             let art = [format!("ss_ping_{l}"), health_light(o).to_string(), format!("ss_name_{l}"), stat.clone(), stat.clone(), stat.clone(), stat];
             for (c, a) in art.iter().enumerate() {
                 self.bitmap(out, a, frame, 4, xs[c], y);
             }
-            cell(out, 2, y + ROW_TEXT_DY, &o.name);
+            write(out, NAME_COLUMN, y + ROW_TEXT_DY, &o.name, shade(NAME_COLUMN));
             for (c, v) in numbers(o).iter().enumerate() {
-                cell(out, 3 + c, y + ROW_TEXT_DY, v);
+                write(out, 3 + c, y + ROW_TEXT_DY, v, shade(3 + c));
             }
             y += ROW_H + CELL_GAP;
+        }
+        let (seen, men) = (self.table.in_sight(), self.table.rows.len());
+        if seen.len() < men {
+            let (from, tall) = (top + HEAD_H + CELL_GAP, (ROW_H + CELL_GAP) * seen.len() as f32 - CELL_GAP);
+            let part = |n: usize| (tall * n as f32 / men as f32).round();
+            let rect = [xs[0] - SEEN_MARK[0], from + part(seen.start), SEEN_MARK[1], part(seen.end) - part(seen.start)];
+            out.push(Draw::Fill { rect, colour: white });
         }
         // The team's totals: its hit percentage is the mean of the men's own over those who fired, truncated, as the
         // original's totals row takes it
@@ -645,13 +945,17 @@ impl Shell {
         for (c, a) in ["ss_ping_team", "ss_health_team", "ss_name_team", "ss_stat_team", "ss_stat_team", "ss_stat_team", "ss_stat_team"].iter().enumerate() {
             self.bitmap(out, a, ROW_FRAME, 4, xs[c], y);
         }
-        cell(out, 2, y + TOTAL_TEXT_DY, &self.results_text("team_stats").map(|k| t.text(&k)).unwrap_or_default());
+        write(out, NAME_COLUMN, y + TOTAL_TEXT_DY, &self.results_text("team_stats").map(|k| t.text(&k)).unwrap_or_default(), white);
         for (c, v) in numbers(&total).iter().enumerate() {
-            cell(out, 3 + c, y + TOTAL_TEXT_DY, v);
+            write(out, 3 + c, y + TOTAL_TEXT_DY, v, white);
+        }
+        // Where a pad's focus stands in the table
+        if let Some(at @ (Cell::Head(_) | Cell::Row(_, None))) = self.table.focus.filter(|_| self.steered) {
+            out.push(Draw::Outline { rect: self.cell_rect(at), colour: white });
         }
         // The card: the flag waving behind, the frame, the portrait, and the name, specialty and
         // status on the frame's three lines
-        let Some(o) = d.team.get(PICKED) else { return };
+        let Some(o) = self.table.picked.and_then(|man| d.team.get(man)) else { return };
         let [cx, cy] = place("operative_card", CARD_AT);
         if let Some(flag) = &o.flag {
             out.push(Draw::Bitmap { name: flag.clone(), frame: 0, frames: 1, x: cx, y: cy, src: None, size: None, alpha: FLAG_ALPHA });

@@ -35,6 +35,10 @@ pub const HEIGHT: f32 = 180.0;
 const SAME: f32 = 0.0001;
 /// The most areas a line is followed through
 const MOST_AREAS: usize = 64;
+/// How near two stops of a wall line are for them to be at one place
+const TIE: f32 = 0.001;
+/// How far past a link's line a wall line looks for its next link from
+const PAST: f32 = 1.0;
 
 /// What the sweep found on the way
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -100,6 +104,75 @@ pub fn sweep_from(sht: &Sht, area: Option<(usize, usize)>, from: V3, to: V3, rad
         (at, came, t0) = (link.ends[1 - k], Some(l), t1);
     }
     Sweep::Blocked
+}
+
+/// Where a wall line is stopped: how far along it across the floor, the unit normal (x, z) of the strip that stops
+/// it, and the floor area it was found in
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineHit {
+    pub dist: f32,
+    pub normal: [f32; 2],
+    pub area: (usize, usize),
+}
+
+/// The line's test on the floor map's walls, seen from above, as the original has it for a frag: it starts in the
+/// floor area `start` and goes on from area to area by the links it crosses. In each it asks the strips of the cells
+/// of the area's grid along the line. A strip it crosses stops it when it is a ladder's, or starts no higher than
+/// `HEIGHT` over the line's start and stands `STEP` or more over it, the start's height in every area. Doors, men and
+/// objects are not asked. The nearest stop, none when the line is clear.
+pub fn wall_line(sht: &Sht, start: (usize, usize), from: V3, to: V3) -> Option<LineHit> {
+    let (a, b) = ([from[0], from[2]], [to[0], to[2]]);
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    if len <= SAME {
+        return None;
+    }
+    let way = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+    let (mut at, mut here, mut found) = (from, start, None::<LineHit>);
+    for _ in 0..MOST_AREAS {
+        let (room, area) = (sht.rooms.get(here.0)?, sht.rooms.get(here.0)?.areas.get(here.1)?);
+        cells_along(&area.grid, a, b, |i, j| {
+            for w in area.grid.walls_in(i, j).iter().filter_map(|&k| room.walls.get(k as usize)) {
+                let counts = w.flags & LADDER_FLAG != 0 || (w.bottom - from[1] <= HEIGHT && w.top - from[1] >= STEP);
+                let Some((t, _)) = crossing(a, b, w.from, w.to).filter(|_| counts) else { continue };
+                let dist = t * len;
+                // Of two strips at one place the ladder's is kept
+                if found.is_none_or(|h| dist < h.dist - TIE || (dist < h.dist + TIE && w.flags & LADDER_FLAG != 0)) {
+                    found = Some(LineHit { dist, normal: w.normal, area: here });
+                }
+            }
+        });
+        // On into the area at the other end of the first link crossed, from a unit past that link's line
+        let Some((link, next)) = area.links.iter().filter_map(|&l| sht.links.get(l)).find_map(|l| {
+            let k = (0..2).find(|&k| l.ends[k] == here)?;
+            crate::sht::link_crossed(l, at, to).then_some((l, l.ends[1 - k]))
+        }) else { break };
+        let off = ((at[0] - link.line[0][0]) * link.normal[0] + (at[2] - link.line[0][1]) * link.normal[1]).abs();
+        at = [at[0] + way[0] * (off + PAST), at[1], at[2] + way[1] * (off + PAST)];
+        here = next;
+    }
+    found
+}
+
+/// The cells of `grid` along the line from `a` to `b`, each end taken into the grid
+fn cells_along(grid: &crate::sht::Grid, a: [f32; 2], b: [f32; 2], mut ask: impl FnMut(usize, usize)) {
+    let (Some(first), Some(last)) = (grid.cell(a[0], a[1]), grid.cell(b[0], b[1])) else { return };
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let mut c = [first.0, first.1];
+    loop {
+        ask(c[0], c[1]);
+        if (c[0], c[1]) == last {
+            return;
+        }
+        // How far along the line it leaves this cell by x and by z
+        let leaves = |k: usize| {
+            let size = (grid.max[k] - grid.min[k]) / grid.cells[k] as f32;
+            let edge = grid.min[k] + size * (c[k] + usize::from(d[k] > 0.0)) as f32;
+            if d[k].abs() <= SAME { f32::MAX } else { (edge - a[k]) / d[k] }
+        };
+        let k = usize::from(leaves(1) <= leaves(0));
+        let Some(next) = c[k].checked_add_signed(if d[k] > 0.0 { 1 } else { -1 }).filter(|&n| n < grid.cells[k]) else { return };
+        c[k] = next;
+    }
 }
 
 /// Whether a strip of the area `at` that would stop a walking body (`push`: by its height over the feet, on the side it
@@ -436,7 +509,7 @@ pub(crate) mod tests {
                 name: format!("shermanlevel1_{k}"),
                 floor_tris: vec![2 * k as u16, 2 * k as u16 + 1],
                 links: vec![0],
-                grid: Grid { min: [x0, 0.0], max: [x0 + 1000.0, 1000.0], cells: [1, 1], cover: vec![vec![]], walls: vec![listed] },
+                grid: Grid { min: [x0, 0.0], max: [x0 + 1000.0, 1000.0], cells: [1, 1], cover: vec![vec![]], walls: vec![listed], floors: vec![] },
                 ..Area::default()
             }
         };
@@ -452,6 +525,61 @@ pub(crate) mod tests {
     /// A strip along z = 500 from x `x0` to `x1`, `top` high, facing +z
     fn across(x0: f32, x1: f32, top: f32) -> Wall {
         Wall { flags: 0, bottom: 0.0, top, from: [x0, 500.0], to: [x1, 500.0], normal: [0.0, 1.0] }
+    }
+
+    /// A strip along x = `x` from `bottom` to `top`, facing -x
+    fn upright(x: f32, bottom: f32, top: f32, flags: u16) -> Wall {
+        Wall { flags, bottom, top, from: [x, 300.0], to: [x, 700.0], normal: [-1.0, 0.0] }
+    }
+
+    const EASTWARD: (V3, V3) = ([200.0, 100.0, 500.0], [800.0, 100.0, 500.0]);
+
+    fn stops(wall: Wall) -> bool {
+        wall_line(&level(0.0, vec![(wall, vec![0])]), (0, 0), EASTWARD.0, EASTWARD.1).is_some()
+    }
+
+    #[test]
+    fn the_wall_line_is_stopped_by_a_wall_from_the_starts_height() {
+        assert!(stops(upright(500.0, 0.0, 400.0, 0)), "a full wall");
+        assert!(!stops(upright(500.0, 0.0, 160.0, 0)), "top under 61 over the start");
+        assert!(stops(upright(500.0, 0.0, 161.0, 0)), "top 61 over the start");
+        assert!(!stops(upright(500.0, 281.0, 500.0, 0)), "starts over 180 above the start");
+        assert!(stops(upright(500.0, 280.0, 500.0, 0)), "starts 180 above the start");
+        assert!(stops(upright(500.0, 0.0, 110.0, LADDER_FLAG)), "a strip with flag bit 0, whatever its height");
+        assert!(!stops(upright(900.0, 0.0, 400.0, 0)), "past the end");
+    }
+
+    #[test]
+    fn the_wall_line_tells_where_it_is_stopped_first() {
+        let sht = level(0.0, vec![(upright(700.0, 0.0, 400.0, 0), vec![0]), (upright(500.0, 0.0, 400.0, 0), vec![0])]);
+        let hit = wall_line(&sht, (0, 0), EASTWARD.0, EASTWARD.1).expect("stopped");
+        assert!((hit.dist - 300.0).abs() < 0.01 && hit.normal == [-1.0, 0.0] && hit.area == (0, 0), "{hit:?}");
+    }
+
+    #[test]
+    fn the_wall_line_goes_on_by_the_links_with_the_heights_still_from_its_start() {
+        let (from, to) = ([200.0, 100.0, 500.0], [1800.0, 100.0, 500.0]);
+        let beyond = |top: f32| level(0.0, vec![(upright(1500.0, 0.0, top, 0), vec![1])]);
+        let hit = wall_line(&beyond(400.0), (0, 0), from, to).expect("stopped in the second area");
+        assert!((hit.dist - 1300.0).abs() < 0.01 && hit.area == (0, 1), "{hit:?}");
+        assert_eq!(wall_line(&beyond(400.0), (0, 0), from, [900.0, 100.0, 500.0]), None, "a line that does not reach the link");
+        assert_eq!(wall_line(&beyond(160.0), (0, 0), from, to), None);
+        // At a slant, so that the step past the link takes more than one go
+        let sht = level(0.0, vec![(Wall { from: [1500.0, 0.0], to: [1500.0, 1000.0], ..upright(1500.0, 0.0, 400.0, 0) }, vec![1])]);
+        assert!(wall_line(&sht, (0, 0), [990.0, 100.0, 100.0], [1600.0, 100.0, 900.0]).is_some_and(|h| h.area == (0, 1)));
+    }
+
+    // Only the strips listed in the cells the line passes through are asked
+    #[test]
+    fn the_wall_line_asks_the_cells_along_it() {
+        let mut sht = level(0.0, vec![(upright(800.0, 0.0, 400.0, 0), vec![])]);
+        sht.rooms[0].areas[0].grid = Grid { min: [0.0, 0.0], max: [1000.0, 1000.0], cells: [4, 4], cover: vec![], walls: vec![vec![]; 16], floors: vec![] };
+        // Cell 3 along x, 2 along z
+        sht.rooms[0].areas[0].grid.walls[3 * 4 + 2] = vec![0];
+        assert!(wall_line(&sht, (0, 0), [100.0, 100.0, 600.0], [900.0, 100.0, 600.0]).is_some(), "forward");
+        assert!(wall_line(&sht, (0, 0), [900.0, 100.0, 600.0], [100.0, 100.0, 600.0]).is_some(), "back");
+        assert!(wall_line(&sht, (0, 0), [-300.0, 100.0, 600.0], [900.0, 100.0, 600.0]).is_some(), "from outside the grid");
+        assert_eq!(wall_line(&sht, (0, 0), [100.0, 100.0, 350.0], [900.0, 100.0, 350.0]), None, "by other cells");
     }
 
     /// The sweep by the rule before recording version 102
@@ -630,7 +758,7 @@ pub(crate) mod tests {
         let area = Area {
             name: "shermanlevel1_0".into(),
             floor_tris: (0..floor_tris.len() as u16).collect(),
-            grid: Grid { min: [x0, z0], max: [x1, z1], cells: [1, 1], cover: vec![vec![]], walls: vec![(0..walls.len() as u16).collect()] },
+            grid: Grid { min: [x0, z0], max: [x1, z1], cells: [1, 1], cover: vec![vec![]], walls: vec![(0..walls.len() as u16).collect()], floors: vec![] },
             ..Area::default()
         };
         let room = Room { cells: [1; 3], name: "1".into(), floor_tris, walls, areas: vec![area], floors: vec![], bounds: [x0, -1000.0, z0, x1, 1000.0, z1] };

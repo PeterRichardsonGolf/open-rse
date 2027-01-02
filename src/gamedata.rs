@@ -568,6 +568,11 @@ pub fn set_reticle_set(name: Option<&str>) {
     CHANGES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether the reticle set chosen is one the launcher made
+pub fn reticle_set_is_ours() -> bool {
+    overlay().ours
+}
+
 /// The file of what the chosen set adds to its list (`reticle::Extras`): only a set the launcher made has any, so
 /// Stock and the sets of an install are drawn from their lists alone
 pub fn reticle_extras_file() -> Option<PathBuf> {

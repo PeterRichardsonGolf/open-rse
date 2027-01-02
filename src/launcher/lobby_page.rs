@@ -52,6 +52,11 @@ pub struct Keys {
 /// A font size with its scale, as `lobby_layout` gives them
 type Size = (u32, u32);
 
+/// A unit in the screen's pixels, which the game's font is sized by
+fn px(ink: &Ink, u: f32) -> f32 {
+    super::bitmap_text::Typeface::pixels(&ink.cx.ctx, u)
+}
+
 fn width(ink: &Ink, (size, scale): Size, words: &str) -> f32 {
     ink.face.width_at(&ink.cx.ctx, size, scale, words)
 }
@@ -59,8 +64,8 @@ fn width(ink: &Ink, (size, scale): Size, words: &str) -> f32 {
 /// Words with the middle of their line at `at.y`; how wide they are
 fn say(ink: &Ink, (size, scale): Size, at: Pos2, align: Align, words: &str, colour: Color32) -> f32 {
     let cx = ink.cx;
-    // The font's height at a scale of one is what `height` gives below 1.25
-    let high = ink.face.height(&cx.ctx, size, 1.0) * scale as f32;
+    // The font's height at a scale of one is what `height` gives below 1.25 pixels a unit
+    let high = ink.face.height(&cx.ctx, size, 1.0 / cx.ctx.pixels_per_point()) * scale as f32;
     ink.face.draw_at(&cx.ctx, &cx.p, size, scale, Pos2::new(at.x, at.y - high / 2.0), align, words, colour);
     width(ink, (size, scale), words)
 }
@@ -99,8 +104,8 @@ impl OpsGear {
             ink.round(r, RADIUS, PANEL);
             cx.p.rect_stroke(r, RADIUS * u, Stroke::new((2.0 * u).max(1.0), EMPTY_EDGE), StrokeKind::Inside);
             let y = r.top() + 36.0 * u;
-            say(&ink, large(u), Pos2::new(r.left() + 24.0 * u, y), Align::Min, "THIS PC", TEXT);
-            say(&ink, large(u), Pos2::new(r.right() - 24.0 * u, y), Align::Max, &format!("{count} / {}", l.places.len()), TEXT);
+            say(&ink, large(px(&ink, u)), Pos2::new(r.left() + 24.0 * u, y), Align::Min, "THIS PC", TEXT);
+            say(&ink, large(px(&ink, u)), Pos2::new(r.right() - 24.0 * u, y), Align::Max, &format!("{count} / {}", l.places.len()), TEXT);
         }
         for (i, seat) in seats(&page.lobby).into_iter().enumerate() {
             match seat {
@@ -138,7 +143,7 @@ impl OpsGear {
         } else if page.lit == Some(i) {
             cx.p.rect_stroke(bar, RADIUS * u, Stroke::new((4.0 * u).max(1.0), TEXT), StrokeKind::Outside);
         }
-        let x = say(&self.ink(cx), large(u), Pos2::new(bar.left() + 20.0 * u, bar.center().y), Align::Min, &format!("PLAYER {}", i + 1), words);
+        let x = say(&self.ink(cx), large(px(&self.ink(cx), u)), Pos2::new(bar.left() + 20.0 * u, bar.center().y), Align::Min, &format!("PLAYER {}", i + 1), words);
         self.bar_words(cx, bar, bar.left() + 20.0 * u + x, man.as_ref(), player.team, [words; 2]);
         self.draw_kit(cx, p, man.as_ref(), strength, EMPTY_EDGE);
         // Beside the bar: what his buttons do
@@ -158,7 +163,7 @@ impl OpsGear {
             x += body(&ink, Pos2::new(x, y), Align::Min, if page.lobby.kind == Kind::Hunt { "Change team" } else { "Change side" }, BODY) + 24.0 * u;
         }
         if i == 0 {
-            say(&ink, text(22, u), Pos2::new(side.right(), y), Align::Max, "COMMANDER", BODY);
+            say(&ink, text(22, px(&ink, u)), Pos2::new(side.right(), y), Align::Max, "COMMANDER", BODY);
         } else {
             x += prompts::tall(&ink, g, set, Pos2::new(x, y), Action::Back, PROMPT, false, true) + 10.0 * u;
             body(&ink, Pos2::new(x, y), Align::Min, "Leave", BODY);
@@ -176,7 +181,7 @@ impl OpsGear {
         {
             let ink = self.ink(cx);
             x += prompts::tall(&ink, &mut self.glyphs.borrow_mut(), set, Pos2::new(x, bar.center().y), Action::Confirm, JOIN_PROMPT, false, true) + 16.0 * u;
-            x += say(&ink, large(u), Pos2::new(x, bar.center().y), Align::Min, "JOIN", TEXT);
+            x += say(&ink, large(px(&ink, u)), Pos2::new(x, bar.center().y), Align::Min, "JOIN", TEXT);
         }
         self.bar_words(cx, bar, x, man.as_ref(), team, [DIM, BODY]);
         self.draw_kit(cx, p, man.as_ref(), FAINT, LINE);
@@ -188,7 +193,7 @@ impl OpsGear {
         ink.fill(ground, BG);
         ink.outline(ground, 1.0, EMPTY_EDGE);
         let bar = cx.rect(&p.bar);
-        say(&ink, large(cx.u), Pos2::new(bar.left() + 20.0 * cx.u, bar.center().y), Align::Min, word, DIM);
+        say(&ink, large(px(&ink, cx.u)), Pos2::new(bar.left() + 20.0 * cx.u, bar.center().y), Align::Min, word, DIM);
         if let Some(why) = why {
             body(&ink, Pos2::new(bar.left() + 20.0 * cx.u, ground.top() + 104.0 * cx.u), Align::Min, why, DIM);
         }
@@ -209,14 +214,14 @@ impl OpsGear {
         let (ink, u, y) = (self.ink(cx), cx.u, bar.center().y);
         let word = self.team_word(team);
         let right = bar.right() - 20.0 * u;
-        let room = right - say(&ink, large(u), Pos2::new(right, y), Align::Max, &word, inks[1]) - 20.0 * u;
+        let room = right - say(&ink, large(px(&ink, u)), Pos2::new(right, y), Align::Max, &word, inks[1]) - 20.0 * u;
         let Some(man) = man else { return };
         let mut x = x + 32.0 * u;
-        let name = ol::fit(&Self::surname(&man.name), room - x, |t| width(&ink, text(24, u), t));
-        x += say(&ink, text(24, u), Pos2::new(x, y), Align::Min, &name, inks[0]) + 16.0 * u;
+        let name = ol::fit(&Self::surname(&man.name), room - x, |t| width(&ink, text(24, px(&ink, u)), t));
+        x += say(&ink, text(24, px(&ink, u)), Pos2::new(x, y), Align::Min, &name, inks[0]) + 16.0 * u;
         let specialty = rp::operative_of(&self.ops, man).and_then(|k| self.ops.get(k)).map(|o| o.specialty.to_ascii_uppercase()).unwrap_or_default();
-        if x + width(&ink, text(22, u), &specialty) <= room {
-            say(&ink, text(22, u), Pos2::new(x, y), Align::Min, &specialty, inks[0]);
+        if x + width(&ink, text(22, px(&ink, u)), &specialty) <= room {
+            say(&ink, text(22, px(&ink, u)), Pos2::new(x, y), Align::Min, &specialty, inks[0]);
         }
     }
 
@@ -251,10 +256,10 @@ impl OpsGear {
                 }
                 _ => spaced(&slots.items[i - 2].count),
             };
-            let name = ol::fit(&name, r.width(), |t| width(&ink, text(22, u), t));
-            say(&ink, text(22, u), Pos2::new(r.left(), r.top() + 68.0 * u), Align::Min, &name, names);
-            let line = ol::fit(&line, r.width(), |t| width(&ink, detail(u), t));
-            say(&ink, detail(u), Pos2::new(r.left(), r.top() + 88.0 * u), Align::Min, &line, lines);
+            let name = ol::fit(&name, r.width(), |t| width(&ink, text(22, px(&ink, u)), t));
+            say(&ink, text(22, px(&ink, u)), Pos2::new(r.left(), r.top() + 68.0 * u), Align::Min, &name, names);
+            let line = ol::fit(&line, r.width(), |t| width(&ink, detail(px(&ink, u)), t));
+            say(&ink, detail(px(&ink, u)), Pos2::new(r.left(), r.top() + 88.0 * u), Align::Min, &line, lines);
         }
     }
 
@@ -281,10 +286,10 @@ impl OpsGear {
         let x = r.left() + 96.0 * u;
         let weight = uniform::weight_word(&gear_model::file_of(man, 4));
         let name = uniform::beside_weight(name, weight.as_deref().unwrap_or_default());
-        let name = ol::fit(&name, r.right() - x, |t| width(&ink, text(22, u), t));
-        say(&ink, text(22, u), Pos2::new(x, r.top() + 34.0 * u), Align::Min, &name, colours[0]);
+        let name = ol::fit(&name, r.right() - x, |t| width(&ink, text(22, px(&ink, u)), t));
+        say(&ink, text(22, px(&ink, u)), Pos2::new(x, r.top() + 34.0 * u), Align::Min, &name, colours[0]);
         if let Some(weight) = weight {
-            say(&ink, text(22, u), Pos2::new(x, r.top() + 60.0 * u), Align::Min, &weight.to_ascii_uppercase(), colours[1]);
+            say(&ink, text(22, px(&ink, u)), Pos2::new(x, r.top() + 60.0 * u), Align::Min, &weight.to_ascii_uppercase(), colours[1]);
         }
     }
 
@@ -299,9 +304,9 @@ impl OpsGear {
         }
         let (x, wide) = (picture.left(), picture.width());
         let y = |units: f32| cx.origin.y + units * u;
-        let name = ol::fit(&shown.name, wide, |t| width(&ink, large(u), t));
-        say(&ink, large(u), Pos2::new(x, y(468.0)), Align::Min, &name, TEXT);
-        let level = (18, large(u).1);
+        let name = ol::fit(&shown.name, wide, |t| width(&ink, large(px(&ink, u)), t));
+        say(&ink, large(px(&ink, u)), Pos2::new(x, y(468.0)), Align::Min, &name, TEXT);
+        let level = (18, large(px(&ink, u)).1);
         let map = ol::fit(&self.header.mission, wide, |t| width(&ink, level, t));
         say(&ink, level, Pos2::new(x, y(522.0)), Align::Min, &map, BODY);
         let mut at = 590.0;
@@ -311,7 +316,7 @@ impl OpsGear {
             cx.p.image(t.id(), Rect::from_min_size(Pos2::new(x, y(at) - size.y / 2.0), size), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             dx = size.x + 12.0 * u;
         }
-        say(&ink, text(24, u), Pos2::new(x + dx, y(at)), Align::Min, &self.header.difficulty.to_ascii_uppercase(), TEXT);
+        say(&ink, text(24, px(&ink, u)), Pos2::new(x + dx, y(at)), Align::Min, &self.header.difficulty.to_ascii_uppercase(), TEXT);
         let along = page.along().map(|(n, full)| match n {
             0 => "NO AI TEAMMATES".to_string(),
             1 => "1 AI TEAMMATE".to_string(),
@@ -319,7 +324,7 @@ impl OpsGear {
         });
         for fact in shown.facts.iter().chain(&along) {
             at += 40.0;
-            say(&ink, text(24, u), Pos2::new(x, y(at)), Align::Min, fact, TEXT);
+            say(&ink, text(24, px(&ink, u)), Pos2::new(x, y(at)), Align::Min, fact, TEXT);
         }
         ink.body(Rect::from_min_size(Pos2::new(x, y(at + 28.0)), egui::vec2(wide, 160.0 * u)), 24.0, 5, &shown.wins, BODY);
         // Who has which team, or how many a side has
@@ -333,15 +338,15 @@ impl OpsGear {
             let (words, line, colour) = if hunt {
                 let who = lobby.places.iter().position(|p| p.as_ref().is_some_and(|p| p.team == t));
                 let line = who.map_or_else(|| if there { if page.backup == Backup::Full { "AI" } else { "FREE" }.to_string() } else { "NO MEN".to_string() }, |i| format!("PLAYER {}", i + 1));
-                (text(24, u), line, if who.is_some() { BODY } else { DIM })
+                (text(24, px(&ink, u)), line, if who.is_some() { BODY } else { DIM })
             } else {
                 let n = lobby.on_side(t);
-                (large(u), format!("{n} PLAYER{}", if n == 1 { "" } else { "S" }), if n > 0 { TEXT } else { DIM })
+                (large(px(&ink, u)), format!("{n} PLAYER{}", if n == 1 { "" } else { "S" }), if n > 0 { TEXT } else { DIM })
             };
             let middle = if hunt { 38.0 } else { 44.0 };
             let name = ol::fit(&self.team_word(t), r.width(), |w| width(&ink, words, w));
             say(&ink, words, Pos2::new(r.left(), r.top() + middle * u), Align::Min, &name, if there { TEXT } else { DIM });
-            say(&ink, text(22, u), Pos2::new(r.left(), r.top() + if hunt { 70.0 } else { 84.0 } * u), Align::Min, &line, colour);
+            say(&ink, text(22, px(&ink, u)), Pos2::new(r.left(), r.top() + if hunt { 70.0 } else { 84.0 } * u), Align::Min, &line, colour);
         }
     }
 
@@ -358,18 +363,18 @@ impl OpsGear {
         let longest = "AI backup: Partner";
         let measure = |w: &str| ink.body_galley(24.0, w, BODY, f32::INFINITY).size().x;
         let f = l.foot(FootWords {
-            chip: width(&ink, text(24, u), "PLAYER 1"),
+            chip: width(&ink, text(24, px(&ink, u)), "PLAYER 1"),
             prompts: [wide(Action::Back), wide(Action::X), wide(Action::Y), wide(Action::Start)],
             back: measure(back),
             backup: row.contains(&Foot::Backup).then(|| measure(&backup).max(measure(longest))),
             free: row.contains(&Foot::Free).then(|| measure("Free the place")),
-            play: width(&ink, large(u), "PLAY"),
+            play: width(&ink, large(px(&ink, u)), "PLAY"),
         });
         let chip = cx.rect(&f.chip);
         cx.p.hline(ui.max_rect().x_range(), cx.origin.y + (chip.top() - cx.origin.y) - 28.0 * u, Stroke::new(1.0, LINE));
         let team = page.lobby.places[0].as_ref().map_or(0, |p| p.team);
         ink.round(chip, RADIUS, self.team_colour(team));
-        say(&ink, text(24, u), chip.center(), Align::Center, "PLAYER 1", self.on_team(team));
+        say(&ink, text(24, px(&ink, u)), chip.center(), Align::Center, "PLAYER 1", self.on_team(team));
         let mut pressed = None;
         let mut button = |foot: Foot, r: Rect| {
             let resp = ui.interact(r, egui::Id::new(("players-foot", foot as u8)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
@@ -396,9 +401,13 @@ impl OpsGear {
         }
         let x = play.left() + 24.0 * u;
         let x = x + prompts::tall(&ink, g, set, Pos2::new(x, play.center().y), Action::Start, PROMPT, ready, true) + 16.0 * u;
-        say(&ink, large(u), Pos2::new(x, play.center().y), Align::Min, "PLAY", if ready { ON_ACCENT } else { DIM });
+        say(&ink, large(px(&ink, u)), Pos2::new(x, play.center().y), Align::Min, "PLAY", if ready { ON_ACCENT } else { DIM });
         let words = page.problem.clone().unwrap_or_else(|| note(hold));
-        body(&ink, Pos2::new(cx.origin.x + f.note_right, play.center().y), Align::Max, &words, if ready && page.problem.is_none() { BODY } else { TEXT });
+        // At PLAY's side of the room between the buttons and PLAY, on two lines at most: a long reason is cut, never drawn over them
+        let room = cx.rect(&f.note);
+        let colour = if ready && page.problem.is_none() { BODY } else { TEXT };
+        let galley = ink.note_galley(24.0, &words, colour, room.width(), 2);
+        cx.p.galley(Pos2::new(room.right() - galley.size().x, room.center().y - galley.size().y / 2.0), galley, colour);
         pressed
     }
 }
@@ -440,6 +449,30 @@ mod tests {
         page.lobby.lose(&pad(2));
         page.lobby.starting = true;
         assert_eq!(click(&mut og, &page, None), (Out::Stay, None), "a lost player and a start are drawn");
+    }
+
+    // "Not started: " and the program's path once ran over the AI backup's button
+    #[test]
+    fn a_long_reason_stays_beside_the_buttons() {
+        let (_d, mut og) = bare(&[("A", "ASSAULT")]);
+        let mut page = Players::new(Lobby::new(1, Kind::Hunt, None, [true; 4]));
+        page.lobby.join(PadId("pad1".into()));
+        let why = format!("Not started: {}rr.exe: The request is not supported. (os error 50)", "a folder with a long name\\".repeat(8));
+        page.problem = Some(why.clone());
+        let ctx = egui::Context::default();
+        let shown = Shown { name: "HUNT".into(), facts: Vec::new(), wins: String::new(), picture: None };
+        let keys = Keys { places: [Set::Xbox; 4], joiner: Set::Xbox };
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1920.0, 1080.0))), ..Default::default() };
+        let out = ctx.run_ui(input, |ui| {
+            og.draw_players(ui, &page, &shown, &keys, "Back to gear");
+        });
+        let boxes = |words: &str| out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with(words) => Some(t.visual_bounding_rect()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let (note, backup) = (boxes("Not started: "), boxes("AI backup: "));
+        assert_eq!((note.len(), backup.len()), (1, 1));
+        assert!(note[0].left() > backup[0].right() && note[0].height() <= 64.0, "{note:?} over {backup:?}");
     }
 
     #[test]

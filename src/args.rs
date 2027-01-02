@@ -115,6 +115,8 @@ pub struct Args {
     /// Draws the loading screen the mission would show, hidden, saves it as a picture and quits
     /// before anything is loaded (`--loading-screenshot`, with the mission's own flags)
     pub loading_screenshot: Option<PathBuf>,
+    /// A headless picture of the menus at a start, its movies played up to this many seconds into one
+    pub movie_at: Option<f64>,
     /// How far into its turning the logo is in that picture, in milliseconds (`--loading-at`)
     pub loading_at_ms: u64,
     /// The map's first making shown this far on that picture (`--loading-percent`)
@@ -633,6 +635,7 @@ pub fn parse(words: impl Iterator<Item = String>) -> Args {
             "--hunt-uncapped" => args.hunt_uncapped = Some(true),
             "--hunt-teams" => args.hunt_teams = Some(true),
             "--screenshot" => args.screenshot = it.next().map(PathBuf::from),
+            "--movie-at" => args.movie_at = it.next().and_then(|s| s.parse().ok()),
             "--loading-screenshot" => args.loading_screenshot = it.next().map(PathBuf::from),
             "--loading-at" => args.loading_at_ms = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--loading-percent" => args.loading_percent = it.next().and_then(|s| s.parse().ok()),
@@ -927,10 +930,10 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             Args { config: Some(file.clone()), ..Args::default() }.texture_options()
         };
-        assert_eq!(with(""), (1, false), "nothing saved: linear, whole");
+        assert_eq!(with(""), (5, false), "nothing saved: the best, whole");
         assert_eq!(with("texture_filtering 5\nmip_skip 1\n"), (5, true));
         assert_eq!(with("texture_filtering 0\nmip_skip 0\n"), (0, false));
-        assert_eq!(with("texture_filtering 77\n"), (1, false), "no such choice");
+        assert_eq!(with("texture_filtering 77\n"), (5, false), "no such choice");
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }

@@ -81,6 +81,11 @@ impl Animated {
     }
 }
 
+/// The see-through pictures whose entry in the game's own list forgets `gunpass`, though every railing, fence and grating
+/// beside them has it: rounds and eyes stopped in the air between the bars (the gallery's railing of CL09 and mint, barbed
+/// wire)
+pub const GUNPASS_FORGOTTEN: [&str; 2] = ["09_atrium_rail.tga", "barbs.bmp"];
+
 /// Every entry, looked up by texture file name in any case
 #[derive(Clone, Debug, Default)]
 pub struct TextureProperties {
@@ -177,7 +182,16 @@ impl TextureProperties {
     /// is ignored
     pub fn get(&self, texture: &str) -> Option<&Properties> {
         let name = texture.rsplit(['/', '\\']).next().unwrap_or(texture);
-        self.entries.get(&name.to_ascii_lowercase())
+        // Asked for every object drawn, every frame: a name of usual length is put in lower case without an allocation
+        let mut low = [0u8; 64];
+        match low.get_mut(..name.len()) {
+            Some(low) => {
+                low.copy_from_slice(name.as_bytes());
+                low.make_ascii_lowercase();
+                self.entries.get(std::str::from_utf8(low).ok()?)
+            }
+            None => self.entries.get(&name.to_ascii_lowercase()),
+        }
     }
 
     /// The properties of a map material: its texture's, or for a .bmp listed under no entry of
@@ -242,6 +256,19 @@ Surface  raindrop.tga \t\t\t\t\talphablend\t\t\t End
         assert_eq!(fence.color_key, Some([4, 5, 6]));
         assert_eq!(fence.scroll_rates(), Some([0.5, 0.0]));
         assert!(fence.gun_pass && fence.grenade_pass && fence.no_subsample);
+    }
+
+    #[test]
+    fn a_name_of_any_length_is_found_in_any_case() {
+        for n in [1, 63, 64, 65, 200] {
+            let stem = "aB".repeat(n)[..n].to_string();
+            let t = TextureProperties::parse(&format!("Material {stem}.bmp gunpass end\n"));
+            for asked in [format!("{}.BMP", stem.to_uppercase()), format!("art\\walls/{}.bmp", stem.to_lowercase())] {
+                assert!(t.get(&asked).is_some_and(|p| p.gun_pass), "{asked}");
+            }
+        }
+        // Not only letters of one byte
+        assert!(TextureProperties::parse("Material a.bmp end").get("é.bmp").is_none());
     }
 
     #[test]

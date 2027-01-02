@@ -798,7 +798,7 @@ fn search(args: &[String]) {
     use rogue_reborn::search_lab as lab;
     let fail = |problem: &str| -> ! {
         eprintln!("rrlab search: {problem}");
-        eprintln!("usage: rrlab search --mission FILE... [--game-dir DIR] [--teams N] [--size N] [--terrorists N] [--seeds N] [--first-seed N] [--seconds S] [--jobs N] [--events DIR] [--flashbangs] [--clip] [--clearance]");
+        eprintln!("usage: rrlab search --mission FILE... [--game-dir DIR] [--teams N] [--size N] [--terrorists N] [--seeds N] [--first-seed N] [--seconds S] [--jobs N] [--events DIR] [--elite-off LIST] [--flashbangs] [--clip] [--clearance]");
         std::process::exit(2);
     };
     let (mut missions, mut o, mut seeds, mut jobs) = (Vec::new(), lab::Options::default(), 1u64, 1usize);
@@ -829,6 +829,7 @@ fn search(args: &[String]) {
             "--seconds" => o.seconds = number() as f32,
             "--jobs" => jobs = number(),
             "--events" => o.events = Some(value.into()),
+            "--elite-off" => o.elite_off = value.clone(),
             // An installed game, its mods as the menus load them; else data/
             "--game-dir" => rogue_reborn::gamedata::set_root(std::path::absolute(value).unwrap_or_else(|_| value.into()), rogue_reborn::gamedata::Play::Menus),
             other => fail(&format!("unknown option {other}")),

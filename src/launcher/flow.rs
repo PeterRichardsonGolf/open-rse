@@ -46,10 +46,10 @@ impl Screen {
     }
 }
 
-/// OPTIONS' groups by place (PLAY, DISPLAY, CROSSHAIR, CONTROLS, MODS, LIBRARY): the first, which the OPTIONS prompt
+/// OPTIONS' groups by place (the seven pages, START, CROSSHAIR, CONTROLS, MODS, LIBRARY): the first, which the OPTIONS prompt
 /// opens, and CROSSHAIR
 pub const FIRST_GROUP: usize = 0;
-pub const CROSSHAIR_GROUP: usize = 2;
+pub const CROSSHAIR_GROUP: usize = 8;
 
 /// Where the mission flow was entered from: its MISSION page goes back there
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

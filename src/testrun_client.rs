@@ -1291,7 +1291,7 @@ fn do_step(step: &Step, c: &mut Controls, sim: &mut Sim, me: usize, squad: &mut 
                 return Err(format!("the spot {:.0},{:.0},{:.0} is inside a wall", at[0], at[1], at[2]));
             }
             sim.players[me].player = Player::new(feet);
-            sim.players[me].peek = None;
+            sim.players[me].drop_peek();
             c.pview.prev_feet = feet;
             c.pview.camera.yaw = *yaw;
             c.pview.camera.pitch = 0.0;

@@ -54,6 +54,77 @@ pub fn text_place(view: [f32; 2], offset: [f32; 2]) -> [f32; 2] {
     [offset[0] * view[0] / 640.0, offset[1] * view[1] / 480.0]
 }
 
+/// How a crosshair looks in one picture of its blink
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flicker {
+    Plain,
+    /// Its colours twice over (`bright`)
+    Bright,
+    /// No crosshair at all in this picture
+    Hidden,
+}
+
+/// The length of a step of the blink, in seconds
+const BLINK_STEP: f32 = 0.05;
+/// The blink ends with the step past this one; of those before it, each odd one hides the crosshair for a picture
+const BLINK_LAST: u8 = 10;
+
+/// The blink of a crosshair whose spread has closed, once for each closing
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Blink {
+    running: bool,
+    done: bool,
+    time: f32,
+    count: u8,
+}
+
+impl Blink {
+    /// One picture of the view: `left` of the spread's closing (`Sim::spread_left`, 0 closed), and the `dt` seconds the
+    /// world moved on by since the last picture
+    pub fn step(&mut self, left: f32, dt: f32) -> Flicker {
+        if left > 0.0 {
+            *self = Blink::default();
+            return Flicker::Plain;
+        }
+        if !self.running {
+            // Starts now, with this picture still plain
+            self.running = !self.done;
+            return Flicker::Plain;
+        }
+        let mut stepped = false;
+        self.time += dt;
+        // One step a picture however long the picture was; none in a picture the world stood still in
+        if dt > 0.0 && self.time > BLINK_STEP {
+            self.time -= BLINK_STEP;
+            self.count += 1;
+            stepped = true;
+            if self.count > BLINK_LAST {
+                (self.running, self.done) = (false, true);
+            }
+        }
+        if stepped && self.count % 2 == 1 && self.count < BLINK_LAST { Flicker::Hidden } else { Flicker::Bright }
+    }
+}
+
+/// What is left of the spread's closing as the eye can tell: `left` of it by the clock, and while the spread (radians,
+/// `Sim::spread_closing`) still draws a pixel or more off where it closes to, some, however little. The view is `view_h`
+/// pixels high and its half angle's tangent `half_tan`
+pub fn left_seen(left: f32, angles: [f32; 2], half_tan: f32, view_h: f32) -> f32 {
+    let [now, to] = angles.map(|a| a.tan() / half_tan * view_h / 2.0);
+    if left > 0.0 || (now - to).abs() < 1.0 { left } else { f32::MIN_POSITIVE }
+}
+
+/// A colour in the bright part of the blink
+pub fn bright(colour: [f32; 3]) -> [f32; 3] {
+    colour.map(|c| (c * 2.0).min(1.0))
+}
+
+/// Whether a crosshair blinks: not a range finder, and not with a set the launcher made (`own_design`: the one chosen with
+/// `reticle_set`)
+pub fn blinks(style: Style, own_design: bool) -> bool {
+    style == Style::Cross && !own_design
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     /// Arms round a picture
@@ -578,5 +649,88 @@ mod tests {
     fn a_short_file_is_an_error() {
         assert!(parse("2\n\"a\" \"b\"\n\"c\" \"d\"\n\"OriginalR6\"\n\"a\"\n1.0\n").is_err());
         assert!(parse("1\n\"a\" \"b\"\n\"Weird\"\n\"a\"\n").is_err());
+    }
+
+    /// The pictures of a blink that starts at the first picture, `dt` apart, with the spread closed all along
+    fn pictures(blink: &mut Blink, dt: f32, n: usize) -> Vec<Flicker> {
+        (0..n).map(|_| blink.step(0.0, dt)).collect()
+    }
+
+    fn hidden(p: &[Flicker]) -> Vec<usize> {
+        (0..p.len()).filter(|&i| p[i] == Flicker::Hidden).collect()
+    }
+
+    #[test]
+    fn a_closed_spread_blinks_once_with_five_single_pictures_missing() {
+        let dt = 1.0 / 60.0;
+        let mut blink = Blink::default();
+        let p = pictures(&mut blink, dt, 640);
+        assert_eq!(p[0], Flicker::Plain);
+        assert_eq!(p[1], Flicker::Bright);
+        let h = hidden(&p);
+        assert_eq!(h.len(), 5, "{h:?}");
+        assert!(h.windows(2).all(|w| w[1] > w[0] + 1), "{h:?}");
+        let end = p.iter().rposition(|&f| f != Flicker::Plain).unwrap();
+        assert!((32..=35).contains(&end), "0.55 s: {end}");
+        assert!(p[1..=end].iter().all(|&f| f != Flicker::Plain));
+    }
+
+    #[test]
+    fn at_144_pictures_a_second_still_five_are_missing() {
+        let p = pictures(&mut Blink::default(), 1.0 / 144.0, 300);
+        assert_eq!(hidden(&p).len(), 5);
+        let end = p.iter().rposition(|&f| f != Flicker::Plain).unwrap();
+        assert!((78..=82).contains(&end), "{end}");
+    }
+
+    #[test]
+    fn at_10_pictures_a_second_each_picture_is_a_step() {
+        let p = pictures(&mut Blink::default(), 0.1, 40);
+        assert_eq!(hidden(&p), [1, 3, 5, 7, 9]);
+        assert_eq!(p.iter().filter(|&&f| f != Flicker::Plain).count(), 11, "{p:?}");
+        assert_eq!(p[11], Flicker::Bright);
+        assert_eq!(p[12], Flicker::Plain);
+    }
+
+    #[test]
+    fn a_spread_opened_again_stops_the_blink_and_the_next_closing_has_a_whole_one() {
+        let mut blink = Blink::default();
+        pictures(&mut blink, 0.1, 4);
+        assert_eq!(blink.step(0.2, 0.1), Flicker::Plain);
+        let p = pictures(&mut blink, 0.1, 20);
+        assert_eq!(hidden(&p), [1, 3, 5, 7, 9]);
+        assert_eq!(p.iter().filter(|&&f| f != Flicker::Plain).count(), 11);
+    }
+
+    #[test]
+    fn a_blink_stands_still_while_the_world_does() {
+        let mut blink = Blink::default();
+        pictures(&mut blink, 0.1, 3);
+        assert_eq!(pictures(&mut blink, 0.0, 30), [Flicker::Bright; 30]);
+        assert_eq!(blink.step(0.0, 0.1), Flicker::Hidden);
+    }
+
+    #[test]
+    fn bright_is_twice_the_colour_cut_at_full() {
+        let of = |c: [u8; 3]| bright(c.map(|v| v as f32 / 255.0)).map(|v| (v * 255.0).round() as u8);
+        assert_eq!(of([153, 0, 0]), [255, 0, 0]);
+        assert_eq!(of([73, 0, 0]), [146, 0, 0]);
+    }
+
+    #[test]
+    fn the_spread_counts_as_closing_while_it_is_a_pixel_or_more_off() {
+        // 480 lines with a half tangent of 0.5: a radian is 480 pixels
+        let seen = |now: f32, to: f32| left_seen(0.0, [now, to], 0.5, 480.0);
+        assert_eq!(seen(0.02, 0.02), 0.0);
+        assert_eq!(seen(0.0209, 0.02), 0.0, "under a pixel");
+        assert!(seen(0.025, 0.02) > 0.0 && seen(0.015, 0.02) > 0.0, "closing and opening");
+        assert_eq!(left_seen(0.25, [0.02, 0.02], 0.5, 480.0), 0.25, "what is left by the clock stays");
+    }
+
+    #[test]
+    fn only_the_games_own_crosshairs_blink() {
+        assert!(blinks(Style::Cross, false));
+        assert!(!blinks(Style::RangeFinder, false), "the binoculars");
+        assert!(!blinks(Style::Cross, true), "a launcher set under `reticle_set`");
     }
 }

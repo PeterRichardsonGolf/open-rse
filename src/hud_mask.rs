@@ -12,6 +12,11 @@ const ROUND_W: usize = 52;
 const ROUND_PITCH: usize = 14;
 const ROUND_GAP: usize = 2;
 const STACK_ROWS: usize = 5;
+/// The safety's stroke: how far it falls over the canvas's width, half its thickness, and how much of the round's ink is left
+/// par+: hud_style
+const STROKE_FALL: f32 = 30.0;
+const STROKE_HALF: f32 = 2.5;
+const STRUCK_DIM: f32 = 0.5;
 
 /// A coverage bitmap, 0 to 255 a pixel, top row first
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -42,12 +47,13 @@ impl Mask {
     }
 
     /// The rounds that show a fire mode when there is no picture for it: one for a single shot, three for a burst and
-    /// a full stack for automatic, in the middle of one canvas; none for the safety
+    /// a full stack for automatic, in the middle of one canvas; the safety has one dim round struck through
     pub fn rounds_of(mode: &str) -> Option<Mask> {
         let rows = match mode {
             "SINGLE" => 1,
             "BURST" => 3,
             "AUTO" => STACK_ROWS,
+            "SAFETY" => return Mask::rounds_of("SINGLE").map(Mask::struck_through),
             _ => return None,
         };
         let mut out = Mask::new(ROUND_W, STACK_ROWS * ROUND_PITCH - ROUND_GAP);
@@ -66,6 +72,26 @@ impl Mask {
             }
         }
         Some(out)
+    }
+
+    /// This picture dimmed, with a stroke across its middle from the top left to the bottom right and a clear edge beside it
+    fn struck_through(mut self) -> Mask {
+        let (w, h) = (self.w as f32, self.h as f32);
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let middle = (h - STROKE_FALL) / 2.0 + STROKE_FALL * (x as f32 + 0.5) / w;
+                let off = (y as f32 + 0.5 - middle).abs();
+                let a = &mut self.a[y * self.w + x];
+                *a = if off <= STROKE_HALF {
+                    u8::MAX
+                } else if off <= STROKE_HALF + ROUND_GAP as f32 {
+                    0
+                } else {
+                    (f32::from(*a) * STRUCK_DIM) as u8
+                };
+            }
+        }
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -375,7 +401,21 @@ mod tests {
         let (single, burst, auto) = (rows("SINGLE"), rows("BURST"), rows("AUTO"));
         assert_eq!((single.1, burst.1, auto.1), (1, 3, 5));
         assert!(single.0 == burst.0 && burst.0 == auto.0, "one canvas, so the numbers beside it stay put");
-        assert_eq!(Mask::rounds_of("SAFETY"), None);
+    }
+
+    #[test]
+    fn the_safety_shows_one_dim_round_struck_through() {
+        let (safe, single) = (Mask::rounds_of("SAFETY").expect("a picture"), Mask::rounds_of("SINGLE").unwrap());
+        assert_eq!((safe.w, safe.h), (single.w, single.h), "one canvas, so the numbers beside it stay put");
+        let at = |m: &Mask, x: usize, y: usize| m.at(x as i64, y as i64);
+        let all = || (0..safe.h).flat_map(|y| (0..safe.w).map(move |x| (x, y)));
+        // The stroke goes from the top left to the bottom right and stands out past the round
+        let stroke: Vec<(usize, usize)> = all().filter(|&(x, y)| at(&safe, x, y) == u8::MAX).collect();
+        assert!(stroke.iter().any(|&(x, y)| x == 0 && y < safe.h / 2) && stroke.iter().any(|&(x, y)| x == safe.w - 1 && y > safe.h / 2));
+        assert!(stroke.iter().any(|&(x, y)| at(&single, x, y) == 0), "past the round");
+        // What is left of the round is dimmer, and no other round is there
+        let dim: Vec<(usize, usize)> = all().filter(|&(x, y)| (1..u8::MAX).contains(&at(&safe, x, y))).collect();
+        assert!(!dim.is_empty() && dim.iter().all(|&(x, y)| at(&single, x, y) > 0));
     }
 
     fn block(w: usize, h: usize) -> Mask {

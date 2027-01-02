@@ -10,6 +10,8 @@
 
 use super::super::{near_follow, Order, POINT_ARRIVE, PURSUIT_MOVED, Pace, RUN_BEYOND, STRAGGLER, Squad, WAIT_WITHIN, alive, arc_yaw, flat, team, wait_yaw};
 use super::{Decision, ELITE_SCAN_EVERY, known_threats};
+use crate::sim::tactical::sightings::Sense;
+use crate::sim::brain::utility::Behaviour;
 use crate::net::bot::{horizontal, sub, yaw_of};
 use crate::sim::brain::dominate::{halted_arcs, in_funnel};
 use crate::sim::brain::perceive::in_view;
@@ -130,6 +132,23 @@ pub(super) fn comes(sq: &Squad, sim: &Sim, k: usize) -> bool {
     })
 }
 
+/// par+: rainbow_ai
+/// Ours: a place of a man's way is kept each time he has gone this far (units)
+const CAME_STEP: f32 = 50.0;
+
+/// par+: rainbow_ai
+/// Ours: how many such places are kept: the last 8 m of his way
+const CAME_KEPT: usize = 16;
+
+/// par+: rainbow_ai
+/// Ours: the place of his way a rear man looks back at: this far off or further (units)
+const REAR_BACK: f32 = 300.0;
+
+/// par+: rainbow_ai
+/// Ours: a doorway of his way is looked back at instead when a place kept is this near its middle,
+/// and it is at least a body's length from him (units)
+const REAR_DOOR: f32 = 100.0;
+
 /// What a member's legs keep between ticks
 #[derive(Default)]
 pub(in crate::sim::squad) struct MoveState {
@@ -154,6 +173,90 @@ pub(in crate::sim::squad) struct MoveState {
     pub strafe: f32,
     /// Whether he is on such a step now (a new one starts on the other side)
     pub strafing: bool,
+    /// par+: rainbow_ai
+    /// The places of the way he came by, the oldest first (`rearwatch`)
+    came: std::collections::VecDeque<V3>,
+}
+
+/// par+: rainbow_ai
+impl MoveState {
+    /// A test's way he came by: the one place `at`
+    #[cfg(test)]
+    pub(super) fn came_from(&mut self, at: V3) {
+        self.came = [at].into();
+    }
+
+    /// The way he came by is no longer his: a new round
+    pub(super) fn forget_way(&mut self) {
+        self.came.clear();
+    }
+}
+
+/// The place back along the way `came` (oldest first) that a man at `feet` looks at: the nearest
+/// doorway of `doors` he came through, else the newest place `REAR_BACK` off or further, else the
+/// oldest; none when the way is too short to tell
+fn way_back(came: &std::collections::VecDeque<V3>, feet: V3, doors: &[V3]) -> Option<V3> {
+    for &at in came.iter().rev() {
+        if let Some(&door) = doors.iter().find(|&&d| flat(d, at) <= REAR_DOOR && (d[1] - at[1]).abs() <= REAR_DOOR && flat(d, feet) >= REAR_DOOR) {
+            return Some(door);
+        }
+        if flat(at, feet) >= REAR_BACK {
+            return Some(at);
+        }
+    }
+    came.front().copied().filter(|&at| flat(at, feet) >= REAR_DOOR)
+}
+
+/// par+: rainbow_ai
+/// While the team stands or stacks, its last man looks back the way he came (`rearwatch`), not at
+/// the backs of the men ahead. At a door it is the man farthest from it, until the team goes in
+/// (`entry::rear_of_stack`). One with a terrorist, a sound, a door or a step of the team's to see
+/// to looks at that
+pub(super) fn rear_watch(sq: &mut Squad, sim: &Sim, human: usize, decisions: &mut [Decision]) {
+    if !sq.switches.rearwatch {
+        return;
+    }
+    let up: Vec<usize> = (0..sq.members.len()).filter(|&k| alive(sim, sq.members[k].slot)).collect();
+    let Some(&last) = up.last() else { return };
+    let led = sq.order == Order::Follow && sim.players.get(human).is_some_and(|p| p.active && p.respawn_at.is_none());
+    let Some(st) = sq.elite.as_ref() else { return };
+    let k = match st.team.entry.running.as_ref() {
+        None => Some(last),
+        Some(e) => {
+            let slots: Vec<usize> = up.iter().map(|&k| sq.members[k].slot).collect();
+            super::entry::rear_of_stack(sim, e, &slots).and_then(|s| up.iter().copied().find(|&k| sq.members[k].slot == s))
+        }
+    };
+    let Some(k) = k else { return };
+    // Not in a stop of his own while others of the file walk on
+    let walking = up.iter().any(|&j| decisions.get(j).is_some_and(|d| !d.stop));
+    let Some(d) = decisions.get_mut(k) else { return };
+    let m = &sq.members[k];
+    let slot = m.slot;
+    let busy = walking
+        || d.legs != Behaviour::Follow
+        || d.door.is_some()
+        // A post's holder has the post's own looks
+        || sq.team.on_post_step()
+        || !m.seen.is_empty()
+        // A noise has his eyes
+        || m.look.is_some()
+        || m.listen.is_some_and(|l| l.1 > sim.time)
+        // A sector of a room to clear or hold is his
+        || sq.team.has_sector(slot)
+        || sq.scripts.iter().any(|s| s.slot == slot)
+        || sq.team.room_step().and_then(|r| r.thrower) == Some(slot);
+    if busy || (up.len() < 2 && !led) {
+        return;
+    }
+    let feet = sim.players[slot].player.pos;
+    // Never the doorway he is stacked at, which is where the team is going
+    let at_door = st.team.entry.running.as_ref().map(|e| e.frame.centre);
+    let doors: Vec<V3> = sq.tactical.as_ref().map_or_else(Vec::new, |t| t.maps.rooms.edges.iter().map(|e| e.frame.centre).filter(|&c| at_door.is_none_or(|a| flat(a, c) > REAR_DOOR)).collect());
+    if let Some(at) = st.minds.get(k).and_then(|mind| way_back(&mind.moving.came, feet, &doors)) {
+        let eye = sim.eye(slot);
+        d.look = Some([at[0], eye[1] + at[1] - feet[1], at[2]]);
+    }
 }
 
 /// The point `LOOK_REACH` ahead of `eye` along `yaw`
@@ -254,7 +357,10 @@ fn watch_pass(sq: &mut Squad, sim: &Sim, up: &[usize], decisions: &mut [Decision
     }
 
     // The places to watch: contacts first, then what the route holds
-    let known: Vec<(V3, f32)> = known_threats(sq, slot0, now).iter().map(|k| (k.at, k.age)).collect();
+    // par+: rainbow_ai
+    // A shot only heard is one man's to look at (`shooter`): no sector is turned to its place
+    let far = sq.elite.as_ref().map_or(&[][..], |st| &st.heard_only);
+    let known: Vec<(V3, f32)> = known_threats(sq, slot0, now).iter().filter(|k| !(k.how == Sense::Heard && far.contains(&k.at))).map(|k| (k.at, k.age)).collect();
     let mut points = watch::danger_points(&tm.points, &known, feet0, now);
     for p in &mut points {
         p.seen_at = tm.seen.iter().find(|s| s.0 == p.at).map_or(f32::NEG_INFINITY, |s| s.1);
@@ -480,6 +586,7 @@ pub(super) fn follow(sq: &mut Squad, sim: &Sim, human: usize, decisions: &mut [D
     let mut reached = false;
     // With the watches on, the looks are filled in after the loop, and the stops guarded
     let watching = sq.switches.watch;
+    let rear = sq.switches.rearwatch;
     let mut goal0 = None;
     let mut fill = vec![false; sq.members.len()];
     // The head of the file: the player while the team follows him, else its first man
@@ -541,6 +648,13 @@ pub(super) fn follow(sq: &mut Squad, sim: &Sim, human: usize, decisions: &mut [D
         // (a team sent somewhere by the player's order is not following him)
         let in_file = m.on_follow && (sq.order == Order::Follow || leader.is_none());
         let behind = head.filter(|_| in_file).map_or(0.0, |h| flat(feet, h));
+        // par+: rainbow_ai
+        if rear && mind.moving.came.back().is_none_or(|&b| flat(b, feet) >= CAME_STEP) {
+            mind.moving.came.push_back(feet);
+            if mind.moving.came.len() > CAME_KEPT {
+                mind.moving.came.pop_front();
+            }
+        }
         mind.moving.coming = behind > FAR_BEHIND || mind.moving.coming && behind > CAUGHT_UP;
         mind.moving.pace = pace;
         mind.moving.point = pace.is_none_or(|p| p.point);
@@ -619,6 +733,92 @@ mod tests {
     use crate::sim::squad::{Command, Navigation};
     use crate::sim::tactical::route::Work;
     use crate::sim::TICK;
+
+    /// Three elite members follow the player up the box room, who then stands and looks across it:
+    /// how far (degrees) the last man's gun is off the way back down the room
+    fn rear_off(switches: Switches) -> f32 {
+        let (mut sim, mut squad) = room(3);
+        sim.players[HUMAN].player = Player::new([0.0, 0.0, -250.0]);
+        for (k, at) in [[0.0, 0.0, -320.0], [0.0, 0.0, -390.0], [0.0, 0.0, -460.0]].into_iter().enumerate() {
+            let slot = squad.members()[k].slot;
+            sim.players[slot].player = Player::new(at);
+        }
+        squad.set_ai(RainbowAi::Elite, 5);
+        squad.set_switches(switches);
+        run(&mut sim, &mut squad, 10.0, |sim| if sim.players[HUMAN].player.pos[2] < 420.0 { crate::sim::squad::tests::walk_to(sim, [0.0, 0.0, 440.0]) } else { stand(sim) }, |_, _| {});
+        let across = |sim: &Sim| {
+            let mut input = stand(sim);
+            input.set_look(90.0, 0.0);
+            input
+        };
+        run(&mut sim, &mut squad, 3.0, across, |_, _| {});
+        let last = squad.elite_view().unwrap().minds()[2].facing().0;
+        crate::net::bot::angle_between(last, yaw_of([0.0, 0.0, -1.0])).abs()
+    }
+
+    /// Three men stopped in file with a way behind the last, as `rear_watch` is given them, each
+    /// looking nowhere: what it gives the last man to look at after `tweak`
+    fn rear_given(tweak: impl FnOnce(&mut Sim, &mut Squad, &mut [Decision])) -> Option<V3> {
+        let (mut sim, mut squad) = room(3);
+        squad.set_ai(RainbowAi::Elite, 5);
+        run(&mut sim, &mut squad, 1.0, stand, |_, _| {});
+        let feet = sim.players[squad.members()[2].slot].player.pos;
+        squad.elite.as_mut().unwrap().minds[2].moving.came = [[feet[0], feet[1], feet[2] - 400.0]].into();
+        let mut decisions = vec![Decision { legs: Behaviour::Follow, stop: true, ..Decision::default() }; 3];
+        tweak(&mut sim, &mut squad, &mut decisions);
+        rear_watch(&mut squad, &sim, HUMAN, &mut decisions);
+        decisions[2].look
+    }
+
+    #[test]
+    fn the_rear_man_looks_at_a_sound_he_heard_and_not_behind() {
+        assert!(rear_given(|_, _, _| {}).is_some(), "the scene does not test the part");
+        let heard = rear_given(|sim, squad, _| squad.members[2].look = Some(crate::sim::squad::heard_look_for_test([0.0, 100.0, 400.0], sim.time)));
+        assert_eq!(heard, None);
+    }
+
+    #[test]
+    fn the_rear_man_with_a_spot_in_a_room_to_clear_watches_his_sector() {
+        let held = rear_given(|_, squad, _| {
+            let slot = squad.members()[2].slot;
+            squad.team.hold_for_test(vec![crate::sim::squad::team::Spot { slot, at: [0.0; 3], face: [0.0; 3], pitch: false }]);
+        });
+        assert_eq!(held, None);
+    }
+
+    #[test]
+    fn the_rear_man_does_not_turn_back_while_others_of_the_file_still_walk() {
+        assert_eq!(rear_given(|_, _, decisions| decisions[1].stop = false), None);
+    }
+
+    #[test]
+    fn no_way_the_team_came_is_kept_with_the_rear_watch_off() {
+        let kept = |rearwatch: bool| {
+            let (mut sim, mut squad) = room(2);
+            squad.set_ai(RainbowAi::Elite, 5);
+            squad.set_switches(Switches { rearwatch, ..Switches::default() });
+            run(&mut sim, &mut squad, 4.0, |sim| crate::sim::squad::tests::walk_to(sim, [0.0, 0.0, 440.0]), |_, _| {});
+            squad.elite.as_ref().unwrap().minds.iter().map(|m| m.moving.came.len()).sum::<usize>()
+        };
+        assert!(kept(true) > 0);
+        assert_eq!(kept(false), 0);
+    }
+
+    #[test]
+    fn a_new_round_forgets_the_way_the_men_came() {
+        let (mut sim, mut squad) = room(2);
+        squad.set_ai(RainbowAi::Elite, 5);
+        run(&mut sim, &mut squad, 4.0, |sim| crate::sim::squad::tests::walk_to(sim, [0.0, 0.0, 440.0]), |_, _| {});
+        squad.new_round();
+        assert!(squad.elite.as_ref().unwrap().minds.iter().all(|m| m.moving.came.is_empty()));
+    }
+
+    #[test]
+    fn the_last_man_of_a_standing_team_watches_the_way_it_came() {
+        let (on, off) = (rear_off(Switches::default()), rear_off(Switches { rearwatch: false, ..Switches::default() }));
+        assert!(off > 45.0, "the scene does not test the part: {off}");
+        assert!(on < 30.0, "the last man looks {on} degrees off the way the team came");
+    }
 
     /// rm05 without its terrorists, three elite members following the player at its first spawn,
     /// the maps built; none if the data is not here

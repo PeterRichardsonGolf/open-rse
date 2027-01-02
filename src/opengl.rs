@@ -84,6 +84,11 @@ pub const GL_COMBINE_RGB: u32 = 0x8571;
 pub const GL_COMBINE_ALPHA: u32 = 0x8572;
 pub const GL_RGB_SCALE: u32 = 0x8573;
 pub const GL_PREVIOUS: u32 = 0x8578;
+pub const GL_CONSTANT: u32 = 0x8576;
+pub const GL_SOURCE0_RGB: u32 = 0x8580;
+pub const GL_SOURCE1_RGB: u32 = 0x8581;
+pub const GL_TEXTURE_ENV_COLOR: u32 = 0x2201;
+pub const GL_MAX_TEXTURE_UNITS: u32 = 0x84E2;
 pub const GL_SOURCE0_ALPHA: u32 = 0x8588;
 pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
@@ -97,6 +102,7 @@ pub const GL_NEAREST_MIPMAP_LINEAR: u32 = 0x2702;
 pub const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
 pub const GL_TEXTURE_MAX_LEVEL: u32 = 0x813D;
 pub const GL_CLAMP_TO_EDGE: u32 = 0x812F;
+pub const GL_CLAMP_TO_BORDER: u32 = 0x812D;
 pub const GL_REPEAT: u32 = 0x2901;
 pub const GL_RGB: u32 = 0x1907;
 pub const GL_RGBA: u32 = 0x1908;
@@ -141,6 +147,7 @@ unsafe extern "C" {
     pub fn glVertexPointer(size: i32, kind: u32, stride: i32, pointer: *const std::ffi::c_void);
     pub fn glTexCoordPointer(size: i32, kind: u32, stride: i32, pointer: *const std::ffi::c_void);
     pub fn glTexEnvi(target: u32, pname: u32, param: i32);
+    pub fn glTexEnvfv(target: u32, pname: u32, params: *const f32);
     pub fn glColorPointer(size: i32, kind: u32, stride: i32, pointer: *const std::ffi::c_void);
     pub fn glDrawArrays(mode: u32, first: i32, count: i32);
     pub fn glPointSize(size: f32);
@@ -160,6 +167,7 @@ unsafe extern "C" {
     pub fn glTexCoord2f(s: f32, t: f32);
     pub fn glTexParameteri(target: u32, pname: u32, param: i32);
     pub fn glGenTextures(n: i32, textures: *mut u32);
+    pub fn glCopyTexImage2D(target: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32, border: i32);
     pub fn glDeleteTextures(n: i32, textures: *const u32);
     pub fn glBindTexture(target: u32, texture: u32);
     pub fn glTexImage2D(

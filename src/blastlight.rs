@@ -35,14 +35,13 @@ pub fn reach(world: &crate::collision::CollisionWorld) -> impl Fn(V3, V3, f32) -
 pub const RADIUS: f32 = 1000.0;
 /// Seconds until it is out: about as long as the fragments are in flight
 pub const DURATION: f32 = 0.08;
-/// A flashbang's light stays on this long, seconds (how long the original's flash object lights
-/// its surroundings is not known, so this is set from a picture of a lit room seen from
-/// outside): a guess
+/// A flashbang's light stays on this long, seconds. The setting `dynamic_blast_light` (off by default)
+/// adds this light, as it does every blast's here
 pub const FLASH_DURATION: f32 = 1.0;
-/// How far a flashbang's light reaches, in map units (the original's value)
+/// How far a flashbang's light reaches, in map units
 pub const FLASH_RADIUS: f32 = 500.0;
 /// How far from where a flashbang went off, along the direction of the blast, its light sits
-/// (the original's: 250 times 0.33)
+/// (as far out as its burst sprite)
 pub const FLASH_LIFT: f32 = 82.5;
 /// How many lights are kept at once
 pub const MOST: usize = 4;

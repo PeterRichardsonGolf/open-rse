@@ -186,6 +186,16 @@ impl StripGl {
     }
 
     /// Draws the counter in the corner of a view that takes the whole window, at the panel's unit
+    /// The pointer's arrow, its tip at this framebuffer point, at `unit` pixels a unit
+    pub fn draw_pointer(&mut self, at: [f32; 2], seconds: f32, framebuffer: [i32; 2], unit: f32) {
+        use rogue_reborn::shell::{CURSOR, CURSOR_FPS};
+        self.refresh();
+        let l = self.loaded.get_or_insert_with(Loaded::open);
+        let frame = (seconds * CURSOR_FPS) as u32 % CURSOR.1;
+        let draws = [strip::frame_at(CURSOR.0, CURSOR.1, frame, (at[0] / unit).floor(), (at[1] / unit).floor())];
+        l.gl.draw_art(ArtSource { assets: &l.assets, tables: &l.tables }, &draws, framebuffer, Fit::at(unit, [0.0, 0.0], [0.0, 0.0]));
+    }
+
     pub fn draw_corner(&mut self, facts: &StripFacts, framebuffer: [i32; 2], mode: [u32; 2]) {
         self.refresh();
         let l = self.loaded.get_or_insert_with(Loaded::open);

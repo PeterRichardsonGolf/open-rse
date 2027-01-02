@@ -13,6 +13,11 @@ on:
   push:
     branches: [main, master, public-export]
   workflow_call:
+    inputs:
+      # A release's version, its tag: names the packages, and puts the add-on pictures in them
+      version:
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -142,14 +147,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "rr.exe --help exited with $LASTEXITCODE" }
       # The layout and the names are tools/package.py's: the launcher on top, the rest in bin/,
       # portable.txt beside the launcher, named with the commit, the OS and the architecture
+      - name: Name the package
+        shell: bash
+        env:
+          TAG: ${{ inputs.version }}
+        run: echo "VERSION=${TAG:-${GITHUB_SHA::7}}" >> "$GITHUB_ENV"
       - name: Package
         shell: msys2 {0}
         run: |
           built=target/x86_64-pc-windows-gnu/release
-          python -I tools/package.py lay windows "${GITHUB_SHA::7}" $built dist
-          out="dist/open-rse-${GITHUB_SHA::7}-windows-x64"
+          python -I tools/package.py lay windows "$VERSION" $built dist
+          out="dist/open-rse-$VERSION-windows-x64"
           echo "Imported DLLs:"
           objdump -p "$out"/open-rse.exe "$out"/bin/*.exe | sed -n 's/^.*DLL Name: //p' | sort -u | tee dlls.txt
+          # What the compiler's own libraries ask to be passed on
+          mkdir -p more/mingw-w64
+          for d in /mingw64/share/licenses/crt* /mingw64/share/licenses/*winpthread*; do
+            if [ -d "$d" ]; then cp -r "$d" more/mingw-w64/; fi
+          done
           # Any import that is not a Windows system DLL but sits in the MinGW folder ships with it,
           # beside the programs in both places
           while read -r dll; do
@@ -166,8 +181,20 @@ jobs:
               exit 1
             fi
           done
-          python -I tools/package.py archive "$out"
-          ls -lR dist
+      - name: Add-on pictures
+        if: inputs.version != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh tools/release-addons.sh "dist/open-rse-$VERSION-windows-x64"
+      - name: The libraries' licences
+        shell: bash
+        run: python -I tools/licences.py x86_64-pc-windows-gnu pad-static,launcher "dist/open-rse-$VERSION-windows-x64/LIBRARY_LICENSES.txt" more/mingw-w64
+      - name: Archive
+        shell: msys2 {0}
+        run: |
+          python -I tools/package.py archive "dist/open-rse-$VERSION-windows-x64"
+          ls -l dist
       - uses: actions/upload-artifact@v4
         with:
           name: rr-windows-x64
@@ -204,22 +231,39 @@ jobs:
       - name: Release build
         run: |
           export RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$GITHUB_WORKSPACE=."
+          # The C code of the libraries too: this system's compiler is old enough that SDL's
+          # checks name their source files by the whole path
+          export CFLAGS="-ffile-prefix-map=$HOME=~" CXXFLAGS="-ffile-prefix-map=$HOME=~"
           cargo build --release --no-default-features --features pad-static,launcher
           strip target/release/rr target/release/rrlab target/release/rrlaunch target/release/rrsrv
           target/release/rr --help
+      - name: Name the package
+        env:
+          TAG: ${{ inputs.version }}
+        run: echo "VERSION=${TAG:-${GITHUB_SHA::7}}" >> "$GITHUB_ENV"
       - name: Package
         run: |
-          python3 -I tools/package.py lay linux "${GITHUB_SHA::7}" target/release dist
-          name="open-rse-${GITHUB_SHA::7}-linux-x64"
+          python3 -I tools/package.py lay linux "$VERSION" target/release dist
+          name="open-rse-$VERSION-linux-x64"
           for needle in "$HOME/" "$GITHUB_WORKSPACE"; do
             if strings -a "dist/$name"/open-rse "dist/$name"/bin/* | grep -q -F "$needle"; then
               echo "a program carries the build path: $needle"
+              strings -a "dist/$name"/open-rse "dist/$name"/bin/* | grep -F "$needle" | cut -c1-200 | sort -u | head -20
               exit 1
             fi
           done
           ldd target/release/rr target/release/rrlaunch
-          python3 -I tools/package.py archive "dist/$name"
-          ls -lR dist
+      - name: Add-on pictures
+        if: inputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh tools/release-addons.sh "dist/open-rse-$VERSION-linux-x64"
+      - name: The libraries' licences
+        run: python3 -I tools/licences.py x86_64-unknown-linux-gnu pad-static,launcher "dist/open-rse-$VERSION-linux-x64/LIBRARY_LICENSES.txt"
+      - name: Archive
+        run: |
+          python3 -I tools/package.py archive "dist/open-rse-$VERSION-linux-x64"
+          ls -l dist
       - uses: actions/upload-artifact@v4
         with:
           name: rr-linux-x64

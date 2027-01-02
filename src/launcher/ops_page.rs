@@ -849,7 +849,8 @@ impl OpsGear {
         self.say(cx, 16, cx.rect(&d.first_name).left_top(), Align::Min, &first, DIM);
         // The surname at twice OCRB18's size would not fit a long one: it is cut to the column
         let sr = cx.rect(&d.surname);
-        let surname = lay::fit(&last, sr.width(), |t| self.face.width_at(&cx.ctx, super::bitmap_text::scale_for(18, u).0, super::bitmap_text::scale_for(18, u).1 * 2, t));
+        let (size, scale) = super::bitmap_text::scale_for(18, super::bitmap_text::Typeface::pixels(&cx.ctx, u));
+        let surname = lay::fit(&last, sr.width(), |t| self.face.width_at(&cx.ctx, size, scale * 2, t));
         self.say_double(cx, 18, sr.left_top(), &surname, TEXT);
         let flag = cx.rect(&d.flag);
         if let Some(t) = self.tex(&cx.ctx, &op.flag, false) {
@@ -956,7 +957,7 @@ impl OpsGear {
 
     /// A line at twice the font's size (a name in the dossier): the listed size drawn on pixels two across
     fn say_double(&self, cx: &Cx, listed: u32, at: Pos2, text: &str, colour: Color32) {
-        let (size, scale) = super::bitmap_text::scale_for(listed, cx.u);
+        let (size, scale) = super::bitmap_text::scale_for(listed, super::bitmap_text::Typeface::pixels(&cx.ctx, cx.u));
         self.face.draw_at(&cx.ctx, &cx.p, size, scale * 2, at, Align::Min, text, colour);
     }
 

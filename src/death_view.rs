@@ -49,6 +49,34 @@ pub fn hit_tint(now: f32, hit_start: Option<f32>) -> Option<[f32; 3]> {
     hit_start.filter(|&s| now >= s && now - s < HIT_TINT_SECONDS).map(|_| HIT_TINT)
 }
 
+/// How the player's view is drawn now
+#[derive(Debug, PartialEq)]
+pub struct ViewState {
+    /// How far night vision has come in, 0 when it is not seen
+    pub night_fade: f32,
+    /// Everything is drawn with no light on it, and the fog black
+    pub unlit: bool,
+    /// The colour the 3D view is multiplied by (the HUD is drawn over it as it is)
+    pub filter: Option<[f32; 3]>,
+}
+
+/// The view `now`, for a man last hit at `hit_start` whose body finished falling at `fallen`,
+/// whose night vision stands at `night`. `own` says the view is out of the player's own man's eyes.
+pub fn view_state(now: f32, hit_start: Option<f32>, fallen: Option<f32>, own: bool, night: f32) -> ViewState {
+    let dim = fallen_dim(now, fallen).map(|b| [b; 3]);
+    let hurt = dim.or_else(|| hit_tint(now, hit_start));
+    let night_fade = if own && hurt.is_none() { night } else { 0.0 };
+    // A wound's red is laid over the unlit picture, as night vision's green is; a fallen man's dark
+    // over the lit one
+    let red = own && dim.is_none() && hurt.is_some();
+    ViewState { night_fade, unlit: night_fade > 0.0 || red, filter: hurt.filter(|_| own) }
+}
+
+/// How bright the view of a man is whose body finished falling at `fallen`: none before that
+pub fn fallen_dim(now: f32, fallen: Option<f32>) -> Option<f32> {
+    fallen.filter(|&f| now >= f).map(|f| brightness(now, f))
+}
+
 /// When a fall that began at `start` with a death motion `frames` long (at 30 a second) counts as
 /// finished: 2 frames before its end, as a body's pool of blood starts (see blood.rs)
 pub fn fallen_at(start: f32, frames: f32) -> f32 {
@@ -142,6 +170,25 @@ const LOOK_VERTICAL: f32 = 1e-4;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wounds_red_draws_the_view_unlit_for_its_tenth_of_a_second() {
+        let state = |now: f32, night: f32| view_state(now, Some(10.0), None, true, night);
+        let red = ViewState { night_fade: 0.0, unlit: true, filter: Some(HIT_TINT) };
+        assert_eq!(state(10.05, 0.0), red, "by day");
+        assert_eq!(state(10.05, 1.0), red, "in night vision the wound's colour wins");
+        assert_eq!(state(10.15, 0.0), ViewState { night_fade: 0.0, unlit: false, filter: None });
+        assert_eq!(state(10.15, 1.0), ViewState { night_fade: 1.0, unlit: true, filter: None });
+    }
+
+    #[test]
+    fn the_dark_of_a_fallen_man_and_another_mans_view_stay_lit() {
+        let dim = view_state(14.0, Some(10.0), Some(11.0), true, 1.0);
+        assert!(!dim.unlit && dim.night_fade == 0.0 && dim.filter.is_some(), "{dim:?}");
+        let watching = view_state(10.05, Some(10.0), None, false, 0.0);
+        assert_eq!(watching, ViewState { night_fade: 0.0, unlit: false, filter: None });
+    }
+
     use crate::binds::Action;
 
     /// A turn of `deg` about `axis`

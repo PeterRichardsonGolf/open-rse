@@ -53,11 +53,19 @@ impl Waits {
 }
 
 impl TeamState {
+    /// `may_go` for a search's end, which also counts a code given since the team set out, however old
+    pub(super) fn search_may_go(&mut self, codes: &[f32; 4], code: i32, now: f32, since: f32, set_out: f32, original: bool) -> bool {
+        if Hold::of(code).is_none() {
+            return Squad::released(codes, code, now, self.code_since(since), set_out, original, true);
+        }
+        self.may_go(codes, code, now, since, set_out, original)
+    }
+
     /// Whether a step's go code, or the wait that stands in its place, lets it go on
     #[allow(clippy::too_many_arguments)]
     pub(super) fn may_go(&mut self, codes: &[f32; 4], code: i32, now: f32, since: f32, set_out: f32, original: bool) -> bool {
         if Hold::of(code).is_none() {
-            return Squad::released(codes, code, now, self.code_since(since), set_out, original);
+            return Squad::released(codes, code, now, self.code_since(since), set_out, original, self.early_codes);
         }
         self.waits.stand(code, now);
         self.waits.take(code)

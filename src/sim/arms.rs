@@ -227,6 +227,8 @@ pub struct Held {
     pub spare: u32,
     /// The mode the player left it in when he went to another man, for when he comes back to this one (see `Sim::make_own`)
     pub left: Option<Mode>,
+    /// Its magazines while it is put away (`Sim::reload_rules`); the one in the hand has them in `PlayerState::mags`
+    pub mags: super::reload::Mags,
 }
 
 /// What a player carries
@@ -287,6 +289,7 @@ impl PlayerState {
         let (ammo, reserve, at) = (self.ammo, self.reserve, self.arms.current);
         if let Some(h) = self.arms.held.get_mut(at) {
             (h.ammo, h.reserve) = (ammo, reserve);
+            h.mags = std::mem::take(&mut self.mags);
         }
     }
 
@@ -303,7 +306,9 @@ impl PlayerState {
         self.arms.current = (self.arms.current + 1) % self.arms.held.len();
         let h = &self.arms.held[self.arms.current];
         (self.ammo, self.reserve) = (h.ammo, h.reserve);
-        self.reload_until = None;
+        self.mags = h.mags.clone();
+        self.spare_mags = None;
+        (self.reload_until, self.hands) = (None, None);
         self.arms.burst = 0;
         self.next_shot = now + DRAW_SECONDS;
         self.arms.draw_until = now + DRAW_SECONDS;
@@ -334,13 +339,14 @@ impl PlayerState {
     /// loaded, each in the mode `starts` gives it. At most a primary and a secondary.
     pub fn arm(&mut self, kit: &[(Rc<Weapon>, u32)], starts: StartModes, select: bool, global: StartPref) {
         self.arms = Arms {
-            held: kit.iter().take(2).map(|(w, spare)| Held { weapon: w.clone(), ammo: w.magazine, reserve: spare.saturating_mul(w.magazine), mode: starts.of(w, select, global), spare: *spare, left: None }).collect(),
+            held: kit.iter().take(2).map(|(w, spare)| Held { weapon: w.clone(), ammo: w.magazine, reserve: spare.saturating_mul(w.magazine), mode: starts.of(w, select, global), spare: *spare, left: None, mags: Default::default() }).collect(),
             bare: if select { StartModes::of_bare(global) } else { Mode::Auto },
             ..Arms::default()
         };
         if let Some(h) = self.arms.held.first() {
             (self.ammo, self.reserve) = (h.ammo, h.reserve);
         }
+        (self.mags, self.spare_mags) = (Default::default(), None);
     }
 
     /// Sets each gun carried to the mode `starts` gives it
@@ -437,6 +443,7 @@ impl PlayerState {
         let current = self.arms.current;
         for (i, h) in self.arms.held.iter_mut().enumerate() {
             (h.ammo, h.reserve) = (h.weapon.magazine, h.spare * h.weapon.magazine);
+            h.mags = Default::default();
             if i == current {
                 (self.ammo, self.reserve) = (h.ammo, h.reserve);
             }
@@ -444,6 +451,7 @@ impl PlayerState {
         if self.arms.held.is_empty() {
             (self.ammo, self.reserve) = (loadout.0, loadout.1);
         }
+        (self.mags, self.spare_mags) = (Default::default(), None);
         for i in &mut self.gear.items {
             i.left = i.full;
         }
@@ -453,6 +461,15 @@ impl PlayerState {
     /// What `equip` was given, with the counts it started with
     pub fn grenade_kit(&self) -> Vec<(Rc<GrenadeDef>, u32)> {
         self.gear.items.iter().map(|i| (i.def.clone(), i.full)).collect()
+    }
+
+    /// Has the grenades of type `k` ready to be taken out
+    pub fn hold_grenade(&mut self, k: usize) {
+        self.stow_grenades();
+        if let Some(i) = self.gear.items.get(k) {
+            self.grenades_left = i.left;
+            self.gear.current = k;
+        }
     }
 
     /// The grenade the key takes out: with none out, the first type they have any of (or the
@@ -539,7 +556,18 @@ pub fn draw_seconds(hand: Hand, at: Stance, clock: bool) -> f32 {
     gun_motions(hand, at).map_or(0.0, |[_, draw]| motion_seconds(draw)) / crate::motion::scale(clock)
 }
 
-fn motion_seconds(name: &'static str) -> f32 {
+/// How long a man's hand is at a door before it moves, by the motion `name` he plays: the original uses the door at
+/// that motion's 17th, 24th or 50th frame, whatever the file's own length. No time with no such file
+pub fn door_seconds(name: &'static str, clock: bool) -> f32 {
+    let frames = match name {
+        "tau_opn" => 50.0,
+        "tac_dr" => 24.0,
+        _ => 17.0,
+    };
+    if motion_seconds(name) > 0.0 { frames / crate::motion::rate(clock) } else { 0.0 }
+}
+
+pub(super) fn motion_seconds(name: &'static str) -> f32 {
     static LENGTHS: OnceLock<Mutex<HashMap<&'static str, f32>>> = OnceLock::new();
     let mut lengths = LENGTHS.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
     *lengths.entry(name).or_insert_with(|| super::characters::load_motion(name).map_or(0.0, |m| m.frames as f32 / crate::motion::OLD_MOTION_FPS))

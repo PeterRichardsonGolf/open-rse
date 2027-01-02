@@ -164,6 +164,172 @@ impl Peek {
     }
 }
 
+/// A man's motions are set to a frame each this many seconds
+const FRAME_SECONDS: f32 = 0.03;
+/// The frames a blend from one pose into another takes
+const BLEND: f32 = 5.0;
+/// How much of the eye's share of the head goes in a second once the peek keys are up
+const SHARE_FALLS: f32 = 0.4;
+
+/// The keys of a tick that work a peek
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Keys {
+    pub peek_left: bool,
+    pub peek_right: bool,
+    pub left: bool,
+    pub right: bool,
+    pub forward: bool,
+    pub back: bool,
+}
+
+/// What a man's peek keeps besides the motion it plays (`Sim::peek_rules`). The default is a man whose peek is not
+/// stepped here, as a client has another man: all of his eye goes with the head
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct State {
+    /// How much of the eye goes with the head, 0 to 1; none is all of it
+    share: Option<f32>,
+    /// The motion stopped on the way out, at the hold or against a wall: it stays there until the keys are up
+    stopped: bool,
+    /// A blend under way: the head's place it started from, and the frames it has run
+    blend: Option<([f32; 2], f32)>,
+    /// The sidestep keys that count as peek keys, left and right, and how they were held the tick before
+    sides: [bool; 2],
+    side_keys_were: [bool; 2],
+}
+
+impl State {
+    pub fn share(&self) -> f32 {
+        self.share.unwrap_or(1.0)
+    }
+
+    /// All of it as bits, for the checksum and for a server to send: which parts there are and the switches, then the
+    /// share and the blend's three numbers, each 0 where there is none
+    pub fn words(&self) -> (u8, [u32; 4]) {
+        let switches = [self.share.is_some(), self.blend.is_some(), self.stopped, self.sides[0], self.sides[1], self.side_keys_were[0], self.side_keys_were[1]];
+        let which = switches.iter().enumerate().fold(0, |acc, (n, &on)| acc | u8::from(on) << n);
+        let (from, run) = self.blend.unwrap_or_default();
+        (which, [self.share.unwrap_or(0.0), from[0], from[1], run].map(f32::to_bits))
+    }
+
+    /// The state `words` gave
+    pub fn from_words(which: u8, words: [u32; 4]) -> State {
+        let on = |n: u8| which >> n & 1 != 0;
+        let [share, right, up, run] = words.map(f32::from_bits);
+        State { share: on(0).then_some(share), blend: on(1).then_some(([right, up], run)), stopped: on(2), sides: [on(3), on(4)], side_keys_were: [on(5), on(6)] }
+    }
+
+    /// How far the head has moved right and up: the motion's, blended from where it was for five frames after a
+    /// change, and into the standing pose over the motion's last five
+    pub fn head(&self, peek: Option<Peek>) -> [f32; 2] {
+        let clip = peek.map_or([0.0; 2], |p| {
+            let m = Motion::of(p.right, p.crouched);
+            let upright = if p.returning { ((m.frames - p.frame) / BLEND).clamp(0.0, 1.0) } else { 1.0 };
+            m.moved(p.frame).map(|v| v * upright)
+        });
+        match self.blend {
+            Some((from, run)) => [0, 1].map(|k| from[k] + (clip[k] - from[k]) * (run / BLEND).min(1.0)),
+            None => clip,
+        }
+    }
+
+    /// The peek one tick of `dt` seconds on. `pace` is what the man's load, wounds and fatigue leave of the speed of
+    /// his motions; `walks` lets him walk while leaning (`Sim::lean_move`); `clearance` as `Peek::step` has it.
+    ///
+    /// The keys are the original's: a sidestep key pressed while a peek key is down counts as its side's peek key; the
+    /// side is chosen as a lean starts, the left one when both are down, and kept until both are up
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, peek: Option<Peek>, keys: Keys, crouched: bool, dt: f32, pace: f32, walks: bool, clearance: impl Fn(f32) -> f32) -> Option<Peek> {
+        let frames = dt / FRAME_SECONDS * pace;
+        if let Some((_, run)) = self.blend.as_mut() {
+            *run += frames;
+        }
+        self.blend = self.blend.filter(|b| b.1 < BLEND);
+
+        let peeking = keys.peek_left || keys.peek_right || self.sides[0] || self.sides[1];
+        let side_keys = [keys.left, keys.right];
+        for k in 0..2 {
+            self.sides[k] = !walks && side_keys[k] && (self.sides[k] || (peeking && !self.side_keys_were[k]));
+        }
+        self.side_keys_were = side_keys;
+        let [left, right] = [keys.peek_left || self.sides[0], keys.peek_right || self.sides[1]];
+
+        if left || right {
+            let (mut p, new) = match peek {
+                None => (Peek { right: !left, crouched, frame: 0.0, returning: false }, true),
+                Some(mut p) if p.returning => {
+                    let m = Motion::of(p.right, p.crouched);
+                    // The same side's motion still plays: out again from its mirror point, with no blend. Over its
+                    // last frames the standing motion has taken its place
+                    if (if p.right { right } else { left }) && m.frames - p.frame >= BLEND {
+                        (p.frame, p.returning) = ((m.frames - p.frame).min(m.hold), false);
+                        (self.blend, self.stopped) = (None, false);
+                        (p, false)
+                    } else {
+                        (Peek { right: !left, crouched, frame: 0.0, returning: false }, true)
+                    }
+                }
+                Some(p) => (p, false),
+            };
+            if new {
+                // From what he was doing
+                self.blend = Some((self.head(peek), 0.0));
+                self.stopped = false;
+            }
+            let m = Motion::of(p.right, p.crouched);
+            if !new && !self.stopped {
+                let next = (p.frame + frames).min(m.hold);
+                let (now, then) = (clearance(m.moved(p.frame)[0]), clearance(m.moved(next)[0]));
+                if then >= 0.0 || then >= now {
+                    p.frame = next;
+                    self.stopped = next >= m.hold;
+                } else {
+                    // A man who may walk while leaning leans out again once he is past the wall
+                    self.stopped = !walks;
+                }
+            }
+            // Walking while leaning (our addition) brings the leaned head up to walls it was clear of
+            if walks {
+                let upright = clearance(0.0);
+                let into = |frame: f32| {
+                    let c = clearance(m.moved(frame)[0]);
+                    c < 0.0 && c < upright
+                };
+                while p.frame > 0.0 && into(p.frame) {
+                    p.frame = (p.frame - 1.0).max(0.0);
+                    self.stopped = false;
+                }
+            }
+            if !new {
+                self.share = Some((self.share.unwrap_or(0.0) + frames / m.hold).min(1.0));
+            } else {
+                self.share = Some(self.share.unwrap_or(0.0));
+            }
+            return Some(p);
+        }
+
+        self.share = Some((self.share.unwrap_or(0.0) - SHARE_FALLS * dt).max(0.0));
+        self.stopped = false;
+        let mut p = peek?;
+        // Walking off: the walk takes over at once, blended in over five frames
+        if keys.forward || keys.back || keys.left || keys.right {
+            self.blend = Some((self.head(peek), 0.0));
+            return None;
+        }
+        let m = Motion::of(p.right, p.crouched);
+        if !p.returning {
+            p.returning = true;
+            // Let go on the way out, the motion goes on from its mirror point, blended. (The original takes the frame
+            // of an earlier peek here when this one never stopped: its own bug, not copied)
+            if p.frame < m.hold {
+                self.blend = Some((self.head(peek), 0.0));
+                p.frame = m.frames - p.frame;
+            }
+        }
+        p.frame += frames;
+        (p.frame < m.frames).then_some(p)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +413,167 @@ mod tests {
         let switched = hold(Some(left), false, true, 0.1).expect("leaning back");
         assert!(!switched.right && switched.returning);
         assert_eq!(hold(None, true, true, 0.5), None, "both keys is neither");
+    }
+
+    const OPEN: fn(f32) -> f32 = |_| f32::INFINITY;
+
+    struct Man {
+        peek: Option<Peek>,
+        state: State,
+        pace: f32,
+    }
+
+    impl Man {
+        fn new() -> Man {
+            Man { peek: None, state: State::default(), pace: 1.0 }
+        }
+
+        fn run(&mut self, keys: Keys, seconds: f32, wall: fn(f32) -> f32) {
+            for _ in 0..(seconds / DT).round() as usize {
+                self.peek = self.state.step(self.peek, keys, false, DT, self.pace, false, wall);
+            }
+        }
+
+        fn eye(&self) -> f32 {
+            self.state.head(self.peek)[0] * self.state.share()
+        }
+
+        fn frame(&self) -> f32 {
+            self.peek.expect("peeking").frame
+        }
+    }
+
+    const Q: Keys = Keys { peek_left: true, peek_right: false, left: false, right: false, forward: false, back: false };
+    const E: Keys = Keys { peek_left: false, peek_right: true, ..Q };
+    const NONE: Keys = Keys { peek_left: false, ..Q };
+
+    // A frame each 0.03 s: 21 frames in 0.63 s, and longer by a burdened man's factor, at most 1.4
+    #[test]
+    fn a_lean_takes_a_frame_each_thirty_milliseconds_of_the_mans_motions() {
+        for (pace, seconds) in [(1.0, 0.63), (1.0 / 1.4, 0.882)] {
+            let mut man = Man { pace, ..Man::new() };
+            man.run(Q, seconds - 0.04, OPEN);
+            assert!(man.frame() < STANDING_LEFT.hold, "{pace}: {}", man.frame());
+            man.run(Q, 0.08, OPEN);
+            assert_eq!(man.frame(), STANDING_LEFT.hold, "{pace}");
+        }
+    }
+
+    // The eye's share of the head grows from none to all by the hold, and falls by 0.4 a second only once let go
+    #[test]
+    fn the_eye_follows_the_head_by_a_share() {
+        let mut man = Man::new();
+        man.run(Q, 0.315, OPEN);
+        assert!((man.state.share() - 0.5).abs() < 0.05, "{}", man.state.share());
+        man.run(Q, 1.0, OPEN);
+        assert_eq!(man.state.share(), 1.0);
+        man.run(NONE, 0.5, OPEN);
+        assert!((man.state.share() - 0.8).abs() < 0.01, "{}", man.state.share());
+    }
+
+    #[test]
+    fn from_the_hold_he_is_upright_twenty_frames_later() {
+        let mut man = Man::new();
+        man.run(Q, 1.0, OPEN);
+        man.run(NONE, 18.0 * 0.03, OPEN);
+        assert!(man.peek.is_some() && man.eye() != 0.0);
+        man.run(NONE, 3.0 * 0.03, OPEN);
+        assert_eq!((man.peek, man.eye()), (None, 0.0));
+    }
+
+    #[test]
+    fn stopped_by_a_wall_he_stays_there_though_the_wall_goes() {
+        let mut man = Man::new();
+        man.run(Q, 1.0, |side| 10.0 + side);
+        let at = man.frame();
+        assert!(at < STANDING_LEFT.hold);
+        man.run(Q, 1.0, OPEN);
+        assert_eq!(man.frame(), at);
+    }
+
+    #[test]
+    fn the_side_keeps_until_both_keys_are_up_and_both_together_are_the_left() {
+        let both = Keys { peek_right: true, ..Q };
+        let mut man = Man::new();
+        man.run(both, 0.3, OPEN);
+        assert!(!man.peek.unwrap().right);
+        man.run(Q, 1.0, OPEN);
+        man.run(both, 0.3, OPEN);
+        man.run(E, 0.3, OPEN);
+        let p = man.peek.unwrap();
+        assert!(!p.right && !p.returning && p.frame == STANDING_LEFT.hold);
+    }
+
+    // Let go on the way out the motion goes on from its mirror point, its frames less the one reached, blended over
+    // five frames
+    #[test]
+    fn let_go_before_the_hold_the_motion_goes_on_from_its_mirror_point() {
+        let mut man = Man::new();
+        man.run(Q, 0.3, OPEN);
+        let (frame, head) = (man.frame(), man.state.head(man.peek));
+        man.run(NONE, DT, OPEN);
+        assert!((man.frame() - (STANDING_LEFT.frames - frame + DT / 0.03)).abs() < 0.01, "{}", man.frame());
+        assert!((man.state.head(man.peek)[0] - head[0]).abs() < 0.01, "the blend starts where he was");
+        assert!(man.peek.unwrap().returning);
+    }
+
+    // The original's own bug is not copied: after a full peek a short tap leans only as far as it got
+    #[test]
+    fn a_short_tap_after_a_full_peek_leans_only_as_far_as_it_got() {
+        let mut man = Man::new();
+        man.run(Q, 1.0, OPEN);
+        man.run(NONE, 3.0, OPEN);
+        man.run(Q, 0.15, OPEN);
+        man.run(NONE, DT, OPEN);
+        assert!(man.frame() > STANDING_LEFT.frames - 7.0, "{}", man.frame());
+    }
+
+    #[test]
+    fn walking_off_the_lean_is_gone_at_once_and_the_eye_in_five_frames() {
+        let mut man = Man::new();
+        man.run(Q, 1.0, OPEN);
+        let walk = Keys { forward: true, ..NONE };
+        man.run(walk, DT, OPEN);
+        assert_eq!(man.peek, None);
+        assert!(man.eye() < -40.0, "{}", man.eye());
+        man.run(walk, 5.0 * 0.03, OPEN);
+        assert_eq!(man.eye(), 0.0);
+    }
+
+    #[test]
+    fn pressed_again_on_the_way_back_the_motion_goes_out_from_its_mirror_point() {
+        let mut man = Man::new();
+        man.run(Q, 1.0, OPEN);
+        man.run(NONE, 0.3, OPEN);
+        let (frame, head) = (man.frame(), man.state.head(man.peek));
+        man.run(Q, DT, OPEN);
+        let p = man.peek.unwrap();
+        assert!(!p.returning && (p.frame - (STANDING_LEFT.frames - frame + DT / 0.03)).abs() < 0.01, "{}", p.frame);
+        assert!((man.state.head(man.peek)[0] - head[0]).abs() < 8.0, "no blend: the clip's own pose");
+        // The other key on the way back is the other side's motion from its start, blended from where he is
+        man.run(NONE, 0.2, OPEN);
+        let head = man.state.head(man.peek);
+        man.run(E, DT, OPEN);
+        assert!(man.peek.unwrap().right && man.frame() < 1.0);
+        assert!((man.state.head(man.peek)[0] - head[0]).abs() < 0.01);
+    }
+
+    // A sidestep key pressed while a peek key is down counts as the peek key of its side; one already down does not
+    #[test]
+    fn a_sidestep_pressed_while_peeking_is_a_peek_key() {
+        let strafe = Keys { right: true, ..NONE };
+        let mut man = Man::new();
+        man.run(Q, 1.0, OPEN);
+        man.run(Keys { right: true, ..Q }, 0.1, OPEN);
+        man.run(strafe, 1.0, OPEN);
+        let p = man.peek.unwrap();
+        assert!(!p.right && !p.returning, "still leaning");
+        man.run(NONE, 1.0, OPEN);
+        assert_eq!(man.peek, None);
+        let mut man = Man::new();
+        man.run(strafe, 0.1, OPEN);
+        man.run(Keys { right: true, ..Q }, 0.5, OPEN);
+        man.run(strafe, DT, OPEN);
+        assert_eq!(man.peek, None, "walks off");
     }
 }

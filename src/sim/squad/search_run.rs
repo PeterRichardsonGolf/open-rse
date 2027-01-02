@@ -5,7 +5,7 @@
 
 use super::*;
 use super::houses;
-use super::search::{Gear, BUSY_CAP, CLAIM_FOR, COOL_FOR, CONTACT_BAND, CONTACT_REACH, ENTRY_CAP, ENTRY_TRIES, Entering, Entry, FLOOD_WORK, NO_ROUTE_WAIT, Pending, Pick, Progress, SearchRun, SmokeThrow, SweepMap, SectorState, cut_off_left, entry, FLASH_KEPT, first_of, LOOK_UP, WALKED_NEAR, floor_plan, given_up, given_up_left, Ground, choose, ground, lures, may_go, near_free, near_pick, may_turn, told_pick, Rethink, grow_rooms, next_stage, next_retry, passed_over, pick_from, reachable_left, record_stall, sector_tree, room_corners};
+use super::search::{Gear, BUSY_CAP, CLAIM_FOR, COOL_FOR, CONTACT_BAND, CONTACT_REACH, ENTRY_CAP, ENTRY_TRIES, Entering, Entry, FLOOD_WORK, NO_ROUTE_WAIT, Pending, Pick, Progress, SearchRun, SmokeThrow, SweepMap, SectorState, cut_off_left, entry, FLASH_KEPT, first_of, LOOK_UP, WALKED_NEAR, floor_plan, rooms_of_others, yields_room, given_up, given_up_left, Ground, choose, ground, lures, may_go, near_free, near_pick, may_turn, told_pick, Rethink, grow_rooms, next_stage, next_retry, passed_over, pick_from, reachable_left, record_stall, sector_tree, room_corners};
 use crate::sim::nav::{ladder_of, Blockers, Flood, CELL, STEP};
 use crate::sim::tactical::planner::ray_clear;
 use crate::sim::tactical::doorway::{portal_doorway, Doorway};
@@ -477,6 +477,22 @@ impl Squad {
         let said = self.cycle_speed(now, original);
         if let Some(run) = self.team.search.as_mut() {
             run.saved_speed = self.team.speed;
+        }
+        said
+    }
+
+    pub(super) fn set_mode_searching(&mut self, mode: crate::plan::RoeMode) -> String {
+        let said = self.set_mode(mode);
+        if let Some(run) = self.team.search.as_mut() {
+            run.saved_mode = mode;
+        }
+        said
+    }
+
+    pub(super) fn set_speed_searching(&mut self, speed: crate::plan::RoeSpeed) -> String {
+        let said = self.set_speed(speed);
+        if let Some(run) = self.team.search.as_mut() {
+            run.saved_speed = speed;
         }
         said
     }
@@ -1037,6 +1053,17 @@ impl Squad {
         if let Some(asked) = run.asked.as_mut() {
             asked.walk(feet);
         }
+        // par+: rainbow_ai
+        // The few left, and two teams bound for one room: the farther one picks again
+        if self.splits(sim, &run, up_n) && run.entry.is_none() && run.flood.is_none() && !busy
+            && let Some(t) = run.target.filter(|&t| yields_room(sweep, number, t, feet, &run, now))
+        {
+            self.search_says(sim, "repick", format!("sector={t} why=shared"));
+            run.target = None;
+            run.progress.hold(now);
+            run.next_look = now;
+            self.order = Order::Go { point: feet, reached: true };
+        }
         // With nowhere to go, the leader's place is priced to every sector
         if (run.target.is_none() || run.rethink) && run.flood.is_none() && !busy && now >= run.next_look {
             // Where the team stands: the leader's place, else another member's, else the nearest
@@ -1110,6 +1137,19 @@ impl Squad {
             let cannot: Vec<bool> = (0..sweep.len()).map(|s| given_up(&run.cooled, number, s) || !cost_at(sweep.sector(s).node).is_finite()).collect();
             let ways = (0..sweep.len()).map(|s| !matches!(sweep.state(s), SectorState::Swept { .. }) && !cannot[s]).collect();
             sweep.set_ways(number, ways);
+            // par+: rainbow_ai
+            // With few left, a room another team is going to is left to it while there are others
+            // to search (`splitsearch`): the unswept first, else what the revisit pass has still to do
+            let mut apart: Vec<(u32, usize, f32)> = Vec::new();
+            if self.splits(sim, &run, up_n) {
+                let mut wanted: Vec<usize> = (0..sweep.len()).filter(|&s| may_go(sweep, number, s, cost_at, now, &run.cooled)).collect();
+                if wanted.is_empty() {
+                    let left = run.revisit.as_ref().map(|r| r.1.as_slice()).unwrap_or_default();
+                    wanted = left.iter().copied().filter(|&s| first_of(sweep, &[s], number, cost_at, now, &run.cooled).is_some()).collect();
+                }
+                apart = rooms_of_others(sweep, number, &wanted).into_iter().map(|s| (number, s, now + NO_ROUTE_WAIT)).collect();
+                run.cooled.extend_from_slice(&apart);
+            }
             // With one terrorist left, where he was last known to be comes first
             let known = if up_n == 1 { Squad::known_sector(sim, &nav, sweep) } else { None };
             let first = known.and_then(|(s, t, how)| first_of(sweep, &[s], number, cost_at, now, &run.cooled).map(|(s, cost)| (s, cost, t, how)));
@@ -1254,6 +1294,8 @@ impl Squad {
                 }
             }
             ended = over;
+            // (the rooms left to the others were left for this pick only)
+            run.cooled.retain(|c| !apart.contains(c));
             // The doorway it means to go in by, for the other teams
             // (not for a flood that did not turn the team: its ways are from where the team no longer is)
             if let Some(t) = run.target.filter(|_| sim.ordered_search && !(asked.is_some() && run.target == was)) {
@@ -1269,6 +1311,7 @@ impl Squad {
         }
         // The map knows where it is going and which doorway it is going in by, for the other teams
         sweep.hold(number, run.target, run.claim_until);
+        sweep.set_bound(number, run.target.map(|t| flat(feet, sweep.goal(t, None))));
         sweep.enter(number, run.entry.as_ref().map(|e| e.portal));
         if sim.ordered_search {
             // The house it is going into, else the one it keeps to while something there is not swept
@@ -1524,7 +1567,7 @@ impl Squad {
     /// may go to, and its cost. When every one has been stood in the pass begins again (a terrorist is
     /// still up: a search does not end swept while any is), so none when no sector can be gone to
     #[allow(clippy::too_many_arguments)]
-    fn next_revisit(&mut self, sim: &Sim, run: &mut SearchRun, sweep: &SweepMap, cost_at: impl Fn(u32) -> f32 + Copy, men: usize, now: f32, mended: bool) -> Option<(usize, f32)> {
+    pub(super) fn next_revisit(&mut self, sim: &Sim, run: &mut SearchRun, sweep: &SweepMap, cost_at: impl Fn(u32) -> f32 + Copy, men: usize, now: f32, mended: bool) -> Option<(usize, f32)> {
         // (what a way no longer leads to is left out of it, and with the search mended what the team
         // has given up, which it would otherwise wait on for ever)
         let number = self.team.number;
@@ -1541,7 +1584,21 @@ impl Squad {
             run.revisit = Some((now, list));
         }
         let (_, list) = run.revisit.as_ref()?;
-        self.first_wanted(sim, run, sweep, list, cost_at, men, now)
+        if !self.splits(sim, run, Squad::terrorists_up(sim)) {
+            return self.first_wanted(sim, run, sweep, list, cost_at, men, now);
+        }
+        // par+: rainbow_ai. The pass leaves another team's room while it has others to walk
+        let may: Vec<usize> = list.iter().copied().filter(|&s| first_of(sweep, &[s], number, cost_at, now, &run.cooled).is_some()).collect();
+        let theirs = rooms_of_others(sweep, number, &may);
+        let list: Vec<usize> = may.into_iter().filter(|s| !theirs.contains(s)).collect();
+        self.first_wanted(sim, run, sweep, &list, cost_at, men, now)
+    }
+
+    /// par+: rainbow_ai
+    /// Whether the team keeps apart by rooms (`splitsearch`): an elite team searching on a
+    /// player's order with few terrorists left
+    fn splits(&self, sim: &Sim, run: &SearchRun, up_n: usize) -> bool {
+        self.ai == super::RainbowAi::Elite && self.switches.splitsearch && sim.ordered_search && run.until.is_none() && up_n <= HINT_AT_MOST
     }
 
     /// Of `list`, in the order it is wanted, the sector the team goes to, and its cost: the first it
@@ -1672,7 +1729,7 @@ impl Squad {
         }
         let p = &sim.players[throw.slot];
         let to = sub(throw.at, sim.eye(throw.slot));
-        let mut script = team::Script { slot: throw.slot, yaw: yaw_of(to), pitch: 0.0, grenade: false, fire: false, gun: false, use_key: false, back: false, ahead: false, as_he_is: false, lean: 0, keep_pace: false };
+        let mut script = team::Script { slot: throw.slot, yaw: yaw_of(to), pitch: 0.0, grenade: false, fire: false, gun: false, use_key: false, back: false, ahead: false, as_he_is: false, lean: 0, keep_pace: false, reload: false };
         let holding = p.equipped_grenade && throw.kind.map_or(p.gear.def().is_smoke(), |k| super::team::holding_kind(p, k));
         if p.throw.is_some_and(|t| t.thrown) {
             throw.released.get_or_insert(now);
@@ -1682,11 +1739,12 @@ impl Squad {
         } else if let Some(wound) = throw.wound {
             // Let go once wound up
             script.fire = now - wound < wind;
-        } else if holding && p.throw.is_none() {
+        } else if holding && p.throw.is_none() && !sim.changing(throw.slot) {
             throw.wound = Some(now);
             script.fire = true;
         } else {
-            script.grenade = p.throw.is_none() && now - throw.pressed >= 0.3;
+            // (with it coming out he waits: another press would take out the next kind)
+            script.grenade = !holding && p.throw.is_none() && now - throw.pressed >= 0.3;
         }
         // Called off if a man has come into its way
         if let Some(kind) = throw.kind.filter(|_| throw.released.is_none()) {

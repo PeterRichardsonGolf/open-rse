@@ -11,6 +11,7 @@
 
 pub mod iw;
 pub mod layout;
+pub mod orders;
 pub mod plate_text;
 pub mod page;
 pub mod tgw;
@@ -64,6 +65,7 @@ const MAPS_PAGE_SIZE: [f32; 2] = [127.0, 113.0];
 pub fn map_rects(mode: PageMode) -> Vec<[f32; 4]> {
     match mode {
         PageMode::Member => vec![part_rect(Part::Map)],
+        PageMode::Orders => Vec::new(),
         PageMode::Maps => MAPS_PAGE_X.iter().map(|&x| [x, part_rect(Part::Map)[1], MAPS_PAGE_SIZE[0], MAPS_PAGE_SIZE[1]]).collect(),
     }
 }
@@ -206,6 +208,8 @@ pub struct TeamFacts {
 /// What the strip shows
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct StripFacts {
+    /// The orders page, when the strip is on it
+    pub orders: Option<orders::OrdersFacts>,
     pub item: Option<ItemFacts>,
     pub slots: [Option<SlotFacts>; 4],
     /// By team number: blue, red, green, gold
@@ -435,7 +439,8 @@ impl StripFacts {
         }
         let page = squad.map(|squad| page_of(sim, me, squad)).unwrap_or_default();
         let (hold_all, sniper_control) = squad.map_or((false, false), |s| (s.hold_control(), s.sniper_control()));
-        StripFacts { item: Some(item), slots, teams, controlled, hold_all, sniper_control, page }
+        let orders = squad.map(|_| orders::OrdersFacts { team: page.team, mode: page.roe, speed: page.speed, objects: crate::sim::squad::object_types(sim), hover: None, down: None });
+        StripFacts { item: Some(item), slots, teams, controlled, hold_all, sniper_control, page, orders }
     }
 
     /// What the strip shows, as a line of a dump
@@ -446,7 +451,10 @@ impl StripFacts {
             Some(t) => format!("{c} {} {} [{}]", if t.flash { "flash" } else { "steady" }, t.action_key.as_deref().unwrap_or("-"), t.lights.iter().map(u8::to_string).collect::<Vec<_>>().join("")),
             None => format!("{c} none"),
         }).collect();
-        format!("strip: item {item}; slots {}; teams {}; controlled {}; page {}", slots.join(" "), teams.join(", "), self.controlled.map_or("none".to_string(), |n| n.to_string()), page::PAGE_NAMES[self.page.mode as usize])
+        // On the orders page: the button under the pointer, and the one held
+        let number = |b: Option<usize>| b.map_or("none".to_string(), |b| b.to_string());
+        let orders = self.orders.as_ref().filter(|_| self.page.mode == PageMode::Orders).map_or(String::new(), |o| format!(" (button {}, held {})", number(o.hover), number(o.down)));
+        format!("strip: item {item}; slots {}; teams {}; controlled {}; page {}{orders}", slots.join(" "), teams.join(", "), self.controlled.map_or("none".to_string(), |n| n.to_string()), page::PAGE_NAMES[self.page.mode as usize])
     }
 
     /// Fills in the picture files of the item in hand and of the slots, from `pictures` (the
@@ -463,9 +471,12 @@ impl StripFacts {
 
 /// The inventory window, the team column and the global buttons, in the panel's units
 pub fn panel_draws(f: &StripFacts, t: &Tables, m: &dyn Measure, now_ms: u32) -> Vec<Draw> {
-    // In the maps mode the maps take the place of the window and the page
-    let mut out = if f.page.mode == PageMode::Maps { Vec::new() } else { iw::iw_draws(f, t, m) };
+    // The maps and the orders take the place of the window and the page
+    let mut out = if f.page.mode == PageMode::Member { iw::iw_draws(f, t, m) } else { Vec::new() };
     out.extend(page::page_draws(&f.page, t, m, now_ms));
+    if let Some(page) = f.orders.as_ref().filter(|_| f.page.mode == PageMode::Orders) {
+        out.extend(orders::orders_draws(page, t, m));
+    }
     out.extend(tgw::tgw_draws(f, t, m));
     out.extend(tgw::button_draws(f.hold_all, f.sniper_control));
     out
@@ -619,11 +630,26 @@ mod tests {
     }
 
     #[test]
+    fn the_orders_page_takes_the_place_of_the_maps_the_window_and_the_members() {
+        let mut t = fakes::tables();
+        t.strings.insert("AW_ORDERS_2".into(), "GO-CODES".into());
+        let mut f = StripFacts::default();
+        f.page.mode = PageMode::Orders;
+        f.orders = Some(orders::OrdersFacts { team: 0, mode: crate::plan::steps::RoeMode::Engage, speed: crate::plan::steps::RoeSpeed::Normal, objects: [false; 7], hover: None, down: None });
+        let names: Vec<String> = panel_draws(&f, &t, &fakes::Fixed(4.0, 9.0), 0).iter().filter_map(|d| match d { Draw::Bitmap { name, .. } => Some(name.clone()), _ => None }).collect();
+        for kept in ["act_orders_b", "act_globalholdbtn", "blue_team"] {
+            assert!(names.iter().any(|n| n == kept), "{kept}: {names:?}");
+        }
+        assert!(!names.iter().any(|n| n.ends_with("_name") || n.starts_with("act_inv")), "{names:?}");
+    }
+
+    #[test]
     fn the_member_page_has_the_small_map_and_the_maps_page_a_window_for_each_team() {
         assert_eq!(map_rects(PageMode::Member), vec![[3.0, 4.0, 155.0, 113.0]]);
         let four = map_rects(PageMode::Maps);
         assert_eq!(four.iter().map(|r| r[0]).collect::<Vec<_>>(), vec![3.0, 132.0, 261.0, 390.0]);
         assert!(four.iter().all(|r| r[1..] == [4.0, 127.0, 113.0]), "{four:?}");
+        assert!(map_rects(PageMode::Orders).is_empty(), "no map beside the orders");
         // Clear of the team column
         assert!(four.iter().all(|r| r[0] + r[2] <= part_rect(Part::Teams)[0]));
     }

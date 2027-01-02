@@ -5,6 +5,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+#[cfg(feature = "get-size")]
+use get_size::GetSize;
+
 use crate::door::{Door, Touchplate};
 use crate::glass::Pane;
 use crate::ladder::Ladder;
@@ -97,7 +100,7 @@ pub struct DoorPlace<'a> {
 
 /// Where a level was read from
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "get-size", derive(get_size::GetSize))]
+#[cfg_attr(feature = "get-size", derive(GetSize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LevelSource {
     pub game: String,
@@ -128,6 +131,11 @@ impl std::fmt::Debug for dyn Level {
 }
 
 pub trait Level {
+    /// The glows at the lamps the level lists
+    fn halos(&self) -> Vec<crate::halo::Halo> {
+        Vec::new()
+    }
+
     /// Whether a man's room cannot be told on this level, so that every room is drawn and every room is solid
     fn every_room(&self) -> bool {
         false
@@ -345,6 +353,10 @@ fn map_faces(level: &Map) -> Vec<SolidFace> {
 }
 
 impl Level for Map {
+    fn halos(&self) -> Vec<crate::halo::Halo> {
+        crate::halo::read(&self.dynamic_objects.dynamic_objects)
+    }
+
     fn static_effects(&self) -> Vec<StaticEffect> {
         self.dynamic_objects.dynamic_objects.iter().filter_map(|d| match d.kind {
             // The record's name is its section's; it blows against its turn's third row

@@ -1929,6 +1929,15 @@ impl Sound {
         Some(player)
     }
 
+    /// Sound made as it plays, straight to the device at MASTER; None without a device
+    pub fn play_stream(&mut self, source: impl rodio::Source + Send + 'static) -> Option<Player> {
+        self.device.as_ref()?;
+        let player = Player::connect_new(self.direct());
+        player.set_volume(self.master.clamp(0.0, 1.0));
+        player.append(source);
+        Some(player)
+    }
+
     /// Whether the sound file `name` loads
     pub fn can_load(&mut self, name: &str) -> bool {
         self.load(name).is_some()

@@ -954,7 +954,7 @@ mod tests {
         sim.time += 0.5;
         sim.players[mate].player.pos = [base[0], base[1], base[2] + 100.0];
         let eye = sim.eye(me);
-        let shot = Event::Shot { player: me, start: eye, end: [eye[0], eye[1], eye[2] + 500.0], hit_character: false };
+        let shot = Event::Shot { player: me, start: eye, end: [eye[0], eye[1], eye[2] + 500.0], hit_character: false, burst: 0 };
         let next = watch.observe(&sim, &squad, me, &[shot]);
         assert!(next.contains(&AiEvent::PassedPoint { t: sim.time, point: me, who: mate, why: "shooting" }), "{next:?}");
         assert!(next.iter().any(|e| matches!(e, AiEvent::FireLine { shooter, blocker, .. } if *shooter == me && *blocker == mate)), "{next:?}");

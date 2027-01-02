@@ -23,6 +23,9 @@ pub struct Kit {
     /// The frag grenades (`"ex_frag.eq" 3`) and flashbangs (`"ex_flash.eq"`) they carry
     pub frags: u32,
     pub flashbangs: u32,
+    /// Whether it carries a demolitions kit, and an electronics kit
+    pub demolitions_kit: bool,
+    pub electronics_kit: bool,
     /// The body armor its armor file (`"tr_arm1.eq" 1`) puts on them: light all over without one
     pub armor: crate::gfcm::BodyArmor,
     /// What the armor, the items and the grenades it never throws weigh, and what one frag grenade and one
@@ -46,7 +49,10 @@ pub fn read(kit: &Path) -> Result<Kit> {
     let armor = crate::equipment::read_armor(dir, &equipment(&text)).unwrap_or_default();
     let motion = crate::equipment::read_motion_class(dir, &equipment(&text)).unwrap_or_default();
     let [weight, frag_weight, flash_weight] = crate::equipment::kit_weights(dir, &equipment(&text));
-    Ok(Kit { model, coarser, weapon, sidearm: sidearm(&text), rounds: rounds(&text), frags: gadget(&text, "ex_frag.eq"), flashbangs: gadget(&text, "ex_flash.eq"), armor, weight, frag_weight, flash_weight, motion })
+    let items = crate::equipment::read_items(dir, &equipment(&text));
+    let has = |kind| items.iter().any(|(def, _)| def.kind == kind);
+    let [demolitions_kit, electronics_kit] = [has(crate::equipment::ItemKind::DemolitionsKit), has(crate::equipment::ItemKind::ElectronicsKit)];
+    Ok(Kit { demolitions_kit, electronics_kit, model, coarser, weapon, sidearm: sidearm(&text), rounds: rounds(&text), frags: gadget(&text, "ex_frag.eq"), flashbangs: gadget(&text, "ex_flash.eq"), armor, weight, frag_weight, flash_weight, motion })
 }
 
 /// The kit's equipment files (`"tr_arm1.eq" 1`), each with its count, in the kit's order

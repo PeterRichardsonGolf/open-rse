@@ -119,7 +119,7 @@ pub fn men_coming(sizes: &[usize], teams: &[usize], backup: Backup) -> Vec<usize
         Backup::Partner => (2 * led(t)).min(size),
         Backup::Full => size,
     }).collect();
-    while coming.iter().sum::<usize>() > crate::sim::MAX_PLAYERS {
+    while coming.iter().sum::<usize>() > crate::sim::MOST_MEN {
         // Of teams as large, the last
         let Some(t) = (0..coming.len()).filter(|&t| coming[t] > led(t)).max_by_key(|&t| coming[t]) else { break };
         coming[t] -= 1;
@@ -148,6 +148,8 @@ pub fn seat_men(start: &Start, teams: &[usize], backup: Backup, room_of: impl Fn
 /// `orders`. Whose player leads a team is said once the players are there (`Squad::lead`).
 pub fn raise(sim: &mut Sim, nav: Option<crate::net::tactics::Navigation>, seats: &[SeatKit], players: usize, orders: &[(u32, Vec<crate::plan::Step>)]) -> Squad {
     let mut squad = Squad::for_players(nav);
+    // par+: rainbow_ai. The Elite teams wait for a player before they fire
+    squad.hold_for_players();
     let mut numbers: Vec<u32> = Vec::new();
     for s in seats {
         if !numbers.contains(&s.team) {
@@ -283,7 +285,7 @@ pub fn write_seats(w: &mut Writer, seats: &[SeatKit]) {
 
 pub fn read_seats(r: &mut Reader) -> Result<Vec<SeatKit>> {
     let n = r.u8()? as usize;
-    anyhow::ensure!(n <= crate::sim::MAX_PLAYERS, "{n} places in one game");
+    anyhow::ensure!(n <= crate::sim::MOST_MEN, "{n} places in one game");
     (0..n).map(|_| {
         let (team, at, yaw) = (r.u32()?, r.v3()?, r.f32()?);
         anyhow::ensure!(at.iter().all(|x| x.is_finite()) && yaw.is_finite(), "a place at {at:?} facing {yaw}");
@@ -412,12 +414,12 @@ mod tests {
             let all = men(&teams_of(sizes), teams, Backup::Full);
             (1..=sizes.len() as u32).map(|t| all.iter().filter(|m| m.0 == t).count()).collect::<Vec<_>>()
         };
-        assert_eq!(count(&[6, 6, 6, 6], &[0, 1, 2, 3]), [4, 4, 4, 4]);
-        assert_eq!(count(&[8, 6, 4, 2], &[3, 0]), [5, 5, 4, 2]);
+        assert_eq!(count(&[6, 6, 6, 6], &[0, 1, 2, 3]), [6, 6, 6, 6], "four full teams all come");
+        assert_eq!(count(&[12, 10, 4, 2], &[3, 0]), [9, 9, 4, 2]);
         // The first men of a team stay
         let all = men(&teams_of(&[8, 8, 8, 8]), &[0], Backup::Full);
-        assert!(["1a", "1b", "1c", "1d", "4d"].iter().all(|n| all.iter().any(|m| m.1 == *n)));
-        assert_eq!(all.len(), crate::sim::MAX_PLAYERS);
+        assert!(["1a", "1b", "1c", "1f", "4f"].iter().all(|n| all.iter().any(|m| m.1 == *n)));
+        assert_eq!(all.len(), crate::sim::MOST_MEN);
     }
 
     #[test]

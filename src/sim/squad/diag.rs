@@ -119,7 +119,7 @@ fn tick_with(squad: &mut Squad, sim: &mut Sim, human_input: Input, clear: bool, 
     let mut thought = squad.think(sim, HUMAN);
     for (slot, spot) in std::mem::take(&mut thought.moves) {
         sim.players[slot].player = Player::new(spot);
-        sim.players[slot].peek = None;
+        sim.players[slot].drop_peek();
     }
     if let Some(input) = thought.inputs.get_mut(HUMAN) {
         *input = human_input;
@@ -242,7 +242,7 @@ fn run(level: &str, spawn: usize, seed: u64, team: usize, secs: f32, skill: Skil
                         }
                     }
                 }
-                Event::Shot { player, start, end, hit_character } => {
+                Event::Shot { player, start, end, hit_character, .. } => {
                     let who = *player;
                     let sh = shots_by.entry(who).or_default();
                     sh.0 += 1;

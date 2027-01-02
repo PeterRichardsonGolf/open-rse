@@ -150,6 +150,11 @@ impl PadInput {
         self.state.as_ref()
     }
 
+    /// Whether a stick of a pad turns the view up and down
+    pub fn turns_pitch(&self) -> bool {
+        self.state.is_some() && self.mapper.cfg.look_per_sec > 0.0
+    }
+
     /// The pad tuning in use
     pub fn cfg(&self) -> &MapperCfg {
         &self.mapper.cfg
@@ -278,5 +283,16 @@ mod tests {
         pad.take_pointer();
         pad.mouse_moved();
         assert!(matches!(pad.take_pointer()[..], [Ev::Hide(_)]));
+    }
+
+    // A pad that is read has a stick that looks up and down, unless its look has no speed
+    #[test]
+    fn a_pad_that_is_read_turns_the_view_up_and_down() {
+        let mut pad = PadInput::default();
+        assert!(!pad.turns_pitch(), "no pad");
+        pad.frame(PadState::default(), 0.016, false);
+        assert!(pad.turns_pitch());
+        pad.mapper.cfg.look_per_sec = 0.0;
+        assert!(!pad.turns_pitch());
     }
 }

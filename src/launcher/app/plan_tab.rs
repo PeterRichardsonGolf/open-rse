@@ -223,6 +223,10 @@ impl Launcher {
         }
         let header = self.flow_prep();
         if !header.plan_tab {
+            // While the game's tables are still being read no mission is known yet: the tab waits for them
+            if self.tables_job.is_some() {
+                return;
+            }
             return self.go(super::super::flow::Screen::Flow(ops_gear::Page::Gear));
         }
         let Some(mission) = self.picked.clone() else { return };
@@ -257,7 +261,6 @@ impl Launcher {
         let face = self.face.take().unwrap_or_else(|| crate::launcher::bitmap_text::Typeface::new(self.dp.clone()));
         let rect = root.max_rect();
         let frame = self.plan_frame(ctx, rect.min.to_vec2(), pad);
-        let device = self.device;
         let all_routes = self.options.all_routes;
         let mut asked = Out::Stay;
         let mut head = ops_gear::Out::Stay;
@@ -283,7 +286,7 @@ impl Launcher {
                 // With no animation time (reduced motion) the view switches at once
                 p.solid_step(frame.dt, ctx.global_style().animation_time <= 0.0);
                 let l = plan_layout::layout(size[0], size[1], 4, p.ed.team, p.team_size);
-                plan_draw::page(ui, &ink, &mut glyphs, set, p, og, &mut tab_state.art, &l, device);
+                plan_draw::page(ui, &ink, &mut glyphs, set, p, og, &mut tab_state.art, &l);
             }
             head = og.draw_header(ui, &ink, &mut glyphs, set, ops_gear::Page::Plan);
             if modal {

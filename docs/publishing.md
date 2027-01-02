@@ -92,8 +92,13 @@ in the private repository and in the public fork.
   `rr --help`. Tests do not run there. The artifacts `rr-windows-x64` and `rr-linux-x64` hold
   `open-rse-<commit>-windows-x64.zip` and `open-rse-<commit>-linux-x64.tar.gz`, laid out by
   `tools/package.py` as above: the launcher, `bin/` with the game `rr`, `rrlab` and `rrsrv`,
-  `portable.txt`, the licence files and, on Windows, any DLL they import from the MinGW
-  folder. A release carries these two files. CI publishes no release: those go out only through the
-  owner-approved export.
+  `portable.txt`, the licence files (`LIBRARY_LICENSES.txt`, made by `tools/licences.py`, has those of every linked library) and, on Windows, any DLL they import from the MinGW
+  folder.
+- A release: `.github/workflows/release.yml` is started by its Run workflow button on `main` with a version such as
+  `v0.1.0-pre.1` (the tag is then made when the draft is published), or by a pushed tag `v<VERSION>`. Start it when
+  no other CI run on `main` is going: one cancels the other. It runs `ci.yml` with that version, adds the pictures (`tools/release-addons.sh`: a zip on the release `addons-1`, checked by
+  its checksum, as pictures never go into git), makes the Arch package (`tools/arch/make.sh`) and puts the
+  files, their `SHA256SUMS` and `docs/release-notes/<version>.md` on a draft release. CI never publishes it: the
+  owner looks at the draft and does.
 - Before any upload, download both and run `tools/check_public.sh --binary` on every program: the
   private denylist is not on CI, so the job only checks the binary for the runner's own paths.

@@ -53,7 +53,7 @@ pub fn door_motion(at: Stance) -> &'static str {
 /// done: a key of its own, the sound, the place and whether it plays
 pub fn object_loops(g: &crate::gadget::Gadgets, sound_of: &mut dyn FnMut(&str) -> Option<String>) -> Vec<(usize, String, [f32; 3], bool)> {
     // The keys count down from the top, clear of the level's own animated objects'
-    g.objects.iter().enumerate().filter_map(|(i, o)| Some((usize::MAX - i, sound_of(&o.model)?, o.pos, !o.done))).collect()
+    g.objects.iter().enumerate().filter_map(|(i, o)| Some((usize::MAX - i, sound_of(&o.model)?, o.pos, !o.done && !o.wear.gone))).collect()
 }
 
 /// Each man's arms, by a key of the caller's
@@ -93,11 +93,16 @@ impl WorkArms {
 
     /// He opens an unlocked door
     pub fn door(&mut self, key: u32, at: Stance, now: f32) {
+        self.door_by(key, door_motion(at), now);
+    }
+
+    /// He is at a door with `motion`, begun at `began`
+    fn door_by(&mut self, key: u32, motion: &'static str, began: f32) {
         // A lock just picked opens its door: the pick's own end plays, not this
         if matches!(self.men.get(&key), Some(Man::Working { .. })) {
             return;
         }
-        self.men.insert(key, Man::Door { began: now, motion: door_motion(at) });
+        self.men.insert(key, Man::Door { began, motion });
     }
 
     pub fn forget(&mut self, key: u32) {
@@ -129,7 +134,22 @@ impl WorkArms {
         let player_at = |slot: usize| Stance { crouched: sim.players[slot].player.crouched, terrorist: false };
         let npc_at = |i: usize| Stance { crouched: crate::sim::terrorist::kneels(sim.npcs[i].stance), terrorist: true };
         let read = self.doors_read;
-        for note in sim.door_notes.list.iter().filter(|n| n.t > read && n.action == "open" && n.before == "shut") {
+        // With `operating_door` the motion comes before the door moves, and is told by the use under way (opening or
+        // shutting); a use let go takes its motion with it
+        if sim.operating_door {
+            let key_of = |by: DoorBy| match by {
+                DoorBy::Slot(s) => Some(s as u32),
+                DoorBy::Npc(i) => Some(NPC_KEY + i as u32),
+                DoorBy::Blast(_) | DoorBy::Plate(..) | DoorBy::MissionPlate(..) => None,
+            };
+            self.men.retain(|&key, man| !matches!(man, Man::Door { .. }) || sim.door_uses.iter().any(|u| key_of(u.by) == Some(key)));
+            for u in &sim.door_uses {
+                if let Some(key) = key_of(u.by) {
+                    self.door_by(key, u.motion, u.began);
+                }
+            }
+        }
+        for note in sim.door_notes.list.iter().filter(|n| !sim.operating_door && n.t > read && n.action == "open" && n.before == "shut") {
             match note.by {
                 DoorBy::Slot(s) if s < sim.players.len() => self.door(s as u32, player_at(s), note.t),
                 DoorBy::Npc(i) if i < sim.npcs.len() => self.door(NPC_KEY + i as u32, npc_at(i), note.t),
@@ -291,7 +311,7 @@ mod tests {
     #[test]
     fn an_objects_work_sound_plays_until_it_is_done() {
         let mut g = crate::gadget::Gadgets::default();
-        let object = |model: &str, done| crate::gadget::MissionObject { action: "Download Files".into(), name: model.into(), model: model.into(), pos: [1.0, 2.0, 3.0], turn: [0.0, 0.0, 0.0, 1.0], linked: Vec::new(), done, minimum: None, skill: None, active: false, done_sound: None, destroyed: Default::default(), mso_type: None, body: None };
+        let object = |model: &str, done| crate::gadget::MissionObject { action: "Download Files".into(), name: model.into(), model: model.into(), pos: [1.0, 2.0, 3.0], turn: [0.0, 0.0, 0.0, 1.0], linked: Vec::new(), done, minimum: None, skill: None, active: false, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None };
         g.objects = vec![object("hum.mso", false), object("hum.mso", true), object("quiet.mso", false)];
         let loops = object_loops(&g, &mut |m| (m == "hum.mso").then(|| "L_mbeep.wav".to_string()));
         assert_eq!(loops.len(), 2);

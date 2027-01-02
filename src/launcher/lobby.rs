@@ -300,7 +300,9 @@ mod tests {
         assert_eq!((p.backup, p.along()), (Backup::None, Some((0, false))));
         p.press(Foot::Backup);
         p.men = [6; 4];
-        assert_eq!((p.backup, p.along()), (Backup::Full, Some((14, true))), "a game has sixteen places");
+        assert_eq!((p.backup, p.along()), (Backup::Full, Some((22, false))), "teams of six come whole");
+        p.men = [8; 4];
+        assert_eq!(p.along(), Some((22, true)), "no more than a game has places for");
         let mut sides = Page::new(Lobby::new(1, Kind::TeamSurvival, Some(pad(0)), [true; 4]));
         sides.act(None, Action::X);
         assert_eq!((sides.along(), sides.foot().contains(&Foot::Backup), sides.backup), (None, false, Backup::Full));

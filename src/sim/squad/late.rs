@@ -38,15 +38,17 @@ impl Squad {
         self.late_finish = on;
     }
 
-    /// What the teams do once all their plans are over, looked at now and then while the game is only watched
+    /// What the teams do once all their plans are over, looked at now and then while the game is only watched. In a game several
+    /// play, a team a player leads is his: it is neither sent nor waited for
     pub(super) fn finish_late(&mut self, sim: &mut Sim) {
-        if !self.late_finish || !self.observing {
+        // Where a player is to order the search, nobody goes before he has
+        if !self.late_finish || !self.observing || (self.search_on_order && !self.search_ordered) {
             self.late_next = None;
             self.late_on = false;
             return;
         }
         let now = sim.time;
-        if !self.late_on && !self.others.iter().all(|t| t.up(sim).is_empty() || t.team.plan_over()) {
+        if !self.late_on && !self.others.iter().all(|t| t.led.is_some() || t.up(sim).is_empty() || t.team.plan_over()) {
             self.late_next = None;
             return;
         }
@@ -58,6 +60,9 @@ impl Squad {
         self.late_given_up.retain(|g| now < g.1);
         let wants = self.late_wants(sim);
         for t in &mut self.others {
+            if t.led.is_some() {
+                t.late_errand = None;
+            }
             if let Some((what, until)) = t.late_errand.clone() {
                 // An errand that is done, or that has come to nothing, is let go: the next one is looked for
                 if now >= until {
@@ -69,11 +74,11 @@ impl Squad {
             }
         }
         // While terrorists are up one team at least looks for them, unless there is only one
-        let up = self.others.iter().filter(|t| !t.up(sim).is_empty()).count();
+        let up = self.others.iter().filter(|t| t.led.is_none() && !t.up(sim).is_empty()).count();
         let most = if Squad::terrorists_up(sim) > 0 { up.saturating_sub(1).max(1) } else { up };
         let mut begun = false;
         for k in 0..self.others.len() {
-            if self.others[k].up(sim).is_empty() {
+            if self.others[k].led.is_some() || self.others[k].up(sim).is_empty() {
                 continue;
             }
             let on_errands = self.others.iter().filter(|t| t.late_errand.is_some()).count();
@@ -329,7 +334,7 @@ mod tests {
         }
         sim.gadgets.objects.push(crate::gadget::MissionObject {
             action: "Download Files".into(), name: "Keyboard".into(), model: "keyboard.mso".into(), pos: [0.0, 100.0, 0.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec![],
-            done: false, minimum: Some(1.0), skill: Some(crate::mission::MsoSkill::Electronics), active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None });
+            done: false, minimum: Some(1.0), skill: Some(crate::mission::MsoSkill::Electronics), active: true, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None });
         spend(&mut sim, &mut squad, LATE_AFTER + 30.0);
         assert_eq!(outcome(&sim), crate::objectives::Outcome::Complete);
         assert_eq!(sim.rules.as_ref().unwrap().hostages[0].care, Care::Waiting);
@@ -350,7 +355,7 @@ mod tests {
             }
             sim.gadgets.objects.push(crate::gadget::MissionObject {
                 action: "Download Files".into(), name: "Keyboard".into(), model: "keyboard.mso".into(), pos: [0.0, 100.0, 0.0], turn: [0.0, 0.0, 0.0, 1.0], linked: vec![],
-                done: false, minimum: Some(1.0), skill: Some(crate::mission::MsoSkill::Electronics), active: true, done_sound: None, destroyed: Default::default(), mso_type: None, body: None });
+                done: false, minimum: Some(1.0), skill: Some(crate::mission::MsoSkill::Electronics), active: true, done_sound: None, destroyed: Default::default(), wear: Default::default(), mso_type: None, body: None });
             sim.objective_event("Painting");
             spend(&mut sim, &mut squad, LATE_AFTER + 30.0);
             assert_eq!(outcome(&sim), crate::objectives::Outcome::Complete, "{ai:?}");

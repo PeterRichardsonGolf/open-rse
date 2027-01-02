@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use crate::bytes::{Reader, Writer};
 use crate::equipment::{ChargeKind, DropKind, ItemKind};
 use crate::gadget::{Hold, Placed, Puck, Target};
-use crate::sim::{MAX_PLAYERS, Sim};
+use crate::sim::{MOST_MEN, Sim};
 use crate::weapon::Mode;
 
 type V3 = [f32; 3];
@@ -268,7 +268,7 @@ impl Devices {
     pub fn read(r: &mut Reader) -> Result<Devices> {
         let down = (0..r.u8()?).map(|_| {
             let (by, item, pos, normal, way, since) = (r.u8()?, r.u8()?, r.v3()?, r.v3()?, r.v3()?, r.f32()?);
-            ensure!((by as usize) < MAX_PLAYERS && [pos, normal, way].iter().flatten().all(|x| x.is_finite()), "a device of player {by} at {pos:?}");
+            ensure!((by as usize) < MOST_MEN && [pos, normal, way].iter().flatten().all(|x| x.is_finite()), "a device of player {by} at {pos:?}");
             Ok(Device { by, item, pos, normal, way, since, id: r.varint()?, door: Some(r.u16()?).filter(|&d| d != u16::MAX) })
         }).collect::<Result<Vec<_>>>()?;
         Ok(Devices { down, locked: (0..r.u16()?).map(|_| r.u16()).collect::<Result<Vec<_>>>()? })

@@ -317,6 +317,8 @@ pub struct ModernLayout {
     pub max_aspect: f32,
     /// The HUD's size setting it was made with (1: the design's size)
     pub size: f32,
+    /// No panel is narrower than this, in units (0: the design's width alone)
+    pub panel_least: f32,
 }
 
 /// How the text meets the point it is given
@@ -343,7 +345,35 @@ pub struct CardClearance {
 impl ModernLayout {
     pub fn new(window_w: f32, window_h: f32, hud_scale: f32, max_aspect: f32) -> ModernLayout {
         let (w, h) = (window_w.max(1.0), window_h.max(1.0));
-        ModernLayout { scale: h / VIRTUAL_HEIGHT * hud_scale, width: w, height: h, max_aspect, size: hud_scale }
+        ModernLayout { scale: h / VIRTUAL_HEIGHT * hud_scale, width: w, height: h, max_aspect, size: hud_scale, panel_least: 0.0 }
+    }
+
+    /// The layout of a view `w` by `h` pixels inside this layout's window, its units as large: what stands in the view (the
+    /// waypoint over the classic HUD's) is placed in it from the view's own top left and round its own middle
+    pub fn within(&self, w: f32, h: f32) -> ModernLayout {
+        let (w, h) = (w.max(1.0), h.max(1.0));
+        ModernLayout { width: w, height: h, size: VIRTUAL_HEIGHT * self.scale / h, ..*self }
+    }
+
+    /// All that is under the layout's bottom edge: what a marker's words keep out of in a view with something below it
+    pub fn under(&self) -> [f32; 4] {
+        [f32::MIN, self.bottom(), f32::MAX, f32::MAX]
+    }
+
+    /// The layout with every panel wide enough for any team's rules of engagement, so that the panels of a split screen's
+    /// views are all as wide whatever their teams do. `width` is a font's width of a text in its own pixels.
+    /// par+: splitscreen
+    pub fn with_room_for_any_roe(self, width: &dyn Fn(usize, &str) -> f32) -> ModernLayout {
+        let modes = [RoeMode::Engage, RoeMode::SilentEngage, RoeMode::Recon, RoeMode::Escort];
+        let speeds = [RoeSpeed::Blitz, RoeSpeed::Normal, RoeSpeed::Cautious];
+        let lines = modes.iter().flat_map(|&m| speeds.iter().map(move |&s| roe_line(roe_text(Some(m)), speed_text(Some(s)))));
+        let widest = lines.map(|t| text_width(&t, line_role(Line::Class), self.scale, width)).fold(0.0, f32::max);
+        ModernLayout { panel_least: DOT_IN + widest + PAD, ..self }
+    }
+
+    /// How wide the operator's box must hold his name line for the rules of engagement, `roe_w` units wide, to end inside it too
+    pub fn name_or_roe(name_w: f32, roe_w: f32) -> f32 {
+        name_w.max(roe_w + DOT_IN - NAME_IN)
     }
 
     /// The window's width in units
@@ -514,16 +544,11 @@ pub enum Health {
     Dead,
 }
 
-/// Below this much health a living operative is incapacitated
-pub const INCAPACITATED_HP: f32 = 25.0;
-
 impl Health {
-    /// From health, the wounds taken and whether they have fallen for good
-    pub fn of(hp: f32, wounds: u8, fallen: bool) -> Health {
-        if fallen || hp <= 0.0 {
-            Health::Dead
-        } else if hp < INCAPACITATED_HP {
-            Health::Incapacitated
+    /// From health, the wounds taken, whether they are down and, if so, alive
+    pub fn of(hp: f32, wounds: u8, down: bool, incapacitated: bool) -> Health {
+        if down || hp <= 0.0 {
+            if incapacitated { Health::Incapacitated } else { Health::Dead }
         } else if wounds > 0 || hp < PLAYER_HP {
             Health::Wounded
         } else {
@@ -532,7 +557,7 @@ impl Health {
     }
 
     pub fn of_player(p: &PlayerState) -> Health {
-        Health::of(p.hp, p.wounds, p.respawn_at.is_some())
+        Health::of(p.hp, p.wounds, p.respawn_at.is_some(), p.incapacitated)
     }
 
     /// The colour of its dot: the game's own four, from `team_healthlite.rsb`
@@ -567,6 +592,11 @@ pub fn roe_text(mode: Option<RoeMode>) -> &'static str {
         Some(RoeMode::Escort) => "ESCORT",
         Some(RoeMode::Engage) | None => "ASSAULT",
     }
+}
+
+/// The rules of engagement and the speed as one line
+fn roe_line(roe: &str, speed: &str) -> String {
+    if speed.is_empty() { roe.to_string() } else { format!("{roe} {speed}") }
 }
 
 /// The team's speed as the planner names it (blank for a view with no team)
@@ -783,7 +813,7 @@ fn grenade_of(p: &PlayerState) -> Option<Carried> {
 impl Facts {
     /// The rules of engagement and the speed, as the one line of the box that holds the ROE word
     pub fn roe_line(&self) -> String {
-        if self.speed.is_empty() { self.roe.to_string() } else { format!("{} {}", self.roe, self.speed) }
+        roe_line(self.roe, self.speed)
     }
 
     /// Whether the weapon box has its kit column: any slot holds something
@@ -814,7 +844,7 @@ impl Facts {
             let (name, icon, size) = gun.map_or((String::new(), None, 1), |w| (w.display_name(), Some(IconKey::Gun(w.file.clone())), w.magazine.max(1)));
             let reloading = p.reload_until.is_some();
             Carried {
-                name, icon, count: p.ammo.to_string(), mags: Some(format!("x {}", p.reserve.div_ceil(size))),
+                name, icon, count: p.ammo.to_string(), mags: Some(format!("x {}", p.spare_mags.unwrap_or_else(|| p.reserve.div_ceil(size)))),
                 mode: sim.gun_mode(me).map(|m| m.name()), reloading, low: !reloading && p.ammo < LOW_AMMO,
             }
         };
@@ -929,9 +959,9 @@ pub const TEAM_BOX_PITCH: f32 = 41.5;
 /// The gap between two stacked boxes (the other teams'), which the mission box keeps under the
 /// operator box
 pub const BOX_GAP: f32 = TEAM_BOX_PITCH - TEAM_H;
-/// The mission box at its tallest: TERRORISTS, HOSTAGES, TIME, KILLS and TARGET, and the objective
+/// The mission box at its tallest: TERRORISTS, SURRENDERED, HOSTAGES, TIME, KILLS and TARGET, and the objective
 /// on at most two lines
-pub const MISSION_ROWS: usize = 5;
+pub const MISSION_ROWS: usize = 6;
 pub const OBJECTIVE_LINES: usize = 2;
 /// Box edge to ink in the top and weapon boxes; in the other teams' boxes
 pub const PAD: f32 = 8.0;
@@ -1172,6 +1202,24 @@ pub fn fit_tracked(text: &str, s: f32, room: f32, width: &dyn Fn(usize, &str) ->
     (next, cut_to_words(text, &|t| tracked_width(next, t, s, width), room))
 }
 
+/// A name for a box that is not to grow: whole when `fits`, else with the first name's initial. None when that does not fit either
+/// par+: splitscreen
+pub fn name_in_box(name: &str, fits: &dyn Fn(&str) -> bool) -> Option<String> {
+    let short = || {
+        let (first, last) = name.trim().split_once(' ')?;
+        Some(format!("{}. {}", first.chars().next()?, last.trim_start()))
+    };
+    if fits(name) { Some(name.to_string()) } else { short().filter(|s| fits(s)) }
+}
+
+/// The operator's name for a box that keeps its width, `room` wide: whole or with the first name's initial, else a size down
+/// par+: splitscreen
+pub fn boxed_name(name: &str, s: f32, room: f32, width: &dyn Fn(usize, &str) -> f32) -> (FontPick, String) {
+    let first = pick_for(Role::P, s);
+    let kept = name_in_box(name, &|t| tracked_width(first, t, s, width) <= room);
+    fit_tracked(kept.as_deref().unwrap_or(name), s, room, width)
+}
+
 /// Where the team box's order word and its dots row stand, as baselines and middles in units from
 /// the box's top: with dots the row, a gap and the word are one block centred in the box, the dots
 /// above the word; without, the word's capitals are centred
@@ -1215,17 +1263,23 @@ impl PanelBoxes {
     }
 }
 
-/// How much of the order box's width the small map takes (the owner's ruling for `hud_map`)
+/// How wide, as a part of the order box, the strip map's own shape is at the small map's height (`hud_map`)
 pub const SMALL_MAP_SHARE: f32 = 2.0 / 3.0;
 
 impl ModernLayout {
-    /// The small map under the order box `team` (corners, units): two thirds of the box's width, its
-    /// right edge on the box's, the strip map's own shape, a box gap under it. Returns left, top,
-    /// width, height.
-    pub fn small_map(&self, team: [f32; 4]) -> [f32; 4] {
+    /// The small map over the gun box `gun` (corners, units): as wide as the gun box, a box gap over it, and as tall as
+    /// the strip map's own shape at two thirds of the order box's width `order_w`. It is lower where it would reach
+    /// `above`, the bottom of what stands over it (the mission box at its tallest). Returns left, top, width, height.
+    pub fn small_map(&self, gun: [f32; 4], order_w: f32, above: f32) -> [f32; 4] {
         let [_, _, mw, mh] = crate::strip::part_rect(crate::strip::Part::Map);
-        let w = (team[2] - team[0]) * SMALL_MAP_SHARE;
-        [team[2] - w, team[3] + BOX_GAP, w, w * mh / mw]
+        let foot = gun[1] - BOX_GAP;
+        let h = (order_w * SMALL_MAP_SHARE * mh / mw).min(foot - BOX_GAP - above).max(0.0);
+        [gun[0], foot - h, gun[2] - gun[0], h]
+    }
+
+    /// `small_map` among the panels' boxes
+    pub fn small_map_in(&self, b: &PanelBoxes) -> [f32; 4] {
+        self.small_map(b.weapon, b.team[2] - b.team[0], b.mission[3])
     }
 }
 
@@ -1242,7 +1296,7 @@ pub struct ReadoutBox {
 }
 
 impl ModernLayout {
-    /// The readout's place under `below` (the order box's, its SNIPERS row's or the small map's bottom) for a mode of
+    /// The readout's place under `below` (the order box's or its SNIPERS row's bottom) for a mode of
     /// `rows` rows, with `others` other teams' boxes at the bottom right
     pub fn readout_box(&self, mode: crate::perf_panel::Mode, rows: usize, panels: bool, below: f32, others: usize) -> ReadoutBox {
         use crate::perf_panel::Mode;
@@ -1309,12 +1363,12 @@ pub fn fire_bullets(c: &Carried) -> Option<&'static str> {
     c.mags.as_ref().and(c.mode)
 }
 
-/// The word beside the count row: LOW (and true) when the magazine is low, else the fire mode's name
-/// when the bullets' art is not there to show it; none while reloading
+/// The word beside the count row: SAFETY on the safety, LOW (and true) when the magazine is low, else the fire mode's
+/// name when the bullets' art is not there to show it; none while reloading
 pub fn mode_word(c: &Carried, has_bullets: bool) -> Option<(&'static str, bool)> {
     if c.reloading || c.mags.is_none() {
         None
-    } else if c.mode == Some("SAFETY") && !has_bullets {
+    } else if c.mode == Some("SAFETY") {
         // A gun on the safety says so before its magazine is called low: the trigger does nothing
         Some(("SAFETY", false))
     } else if c.low {
@@ -1482,13 +1536,18 @@ impl ModernLayout {
     /// window's shape up to 16:9
     pub fn panel_w(&self) -> f32 {
         let grown = PANEL_W43 * self.aspect().min(PANEL_W_MAX_ASPECT) / (4.0 / 3.0);
-        grown.min(PANEL_PX / self.scale).max(grown.min(PANEL_W43))
+        grown.min(PANEL_PX / self.scale).max(grown.min(PANEL_W43)).max(self.panel_least)
     }
 
     /// How wide the operator's name may be: the operator box widens for it, but not past the
     /// anchor area's centre line
     pub fn name_room(&self) -> f32 {
         self.centre() - self.name_x() - PAD
+    }
+
+    /// How wide the name may be in an operator box that keeps the panels' width
+    pub fn name_room_in_panel(&self) -> f32 {
+        self.left() + self.panel_w() - self.name_x() - PAD
     }
 
     /// Where the operator's name starts, in units from the window's left
@@ -1912,10 +1971,10 @@ mod tests {
         squad.enlist(&mut sim, 0, &[[0.0, 0.0, 0.0]], 1);
         let strip = |sq: &Squad, sim: &Sim| crate::strip::StripFacts::gather(sim, 0, &[0, 1], Some(sq), None).sniper_control;
         let line = |sq: &Squad, sim: &Sim| Facts::gather(sim, 0, &[0, 1], Some(sq), None).snipers_hold;
-        assert!(!line(&squad, &sim), "free fire, the default: no line");
+        assert!(line(&squad, &sim), "on hold at the mission's start: the line");
         assert_eq!(line(&squad, &sim), !strip(&squad, &sim));
         squad.command(&mut sim, 0, crate::sim::squad::Command::TeamSniperControl);
-        assert!(line(&squad, &sim), "snipers on hold: the line");
+        assert!(!line(&squad, &sim), "snipers cleared: no line");
         assert_eq!(line(&squad, &sim), !strip(&squad, &sim), "after the toggle");
         assert_eq!(squad.observe(&mut sim, 0), Some(0));
         assert_eq!(line(&squad, &sim), !strip(&squad, &sim), "observing");
@@ -1941,29 +2000,27 @@ mod tests {
     }
 
     #[test]
-    fn the_small_map_sits_under_the_order_box_right_aligned_and_clear_of_the_others() {
-        for (w, h) in WINDOWS {
-            for sniper in [false, true] {
-                let l = layout(w, h, DEFAULT_MAX_ASPECT);
-                let mut b = l.panel_boxes(100.0, 80.0, false, 3);
-                if sniper {
-                    b.add_sniper_row();
-                }
-                let m = l.small_map(b.team);
+    fn the_small_map_sits_on_the_gun_box_left_aligned_and_clear_of_the_others() {
+        for (w, h) in WINDOWS.into_iter().chain(SIZE_WINDOWS) {
+            for size in hud_sizes() {
+                let l = ModernLayout::new(w, h, size, DEFAULT_MAX_ASPECT);
+                let ctx = format!("{w}x{h} size {size}");
+                let b = l.panel_boxes(100.0, 80.0, false, 3);
+                let m = l.small_map_in(&b);
                 let corners = [m[0], m[1], m[0] + m[2], m[1] + m[3]];
-                assert!((corners[2] - b.team[2]).abs() < 1e-3, "{w}x{h}: right-aligned with the order box");
-                assert!((m[2] - (b.team[2] - b.team[0]) * 2.0 / 3.0).abs() < 1e-3, "{w}x{h}: two thirds of the box's width");
-                assert!((corners[1] - (b.team[3] + BOX_GAP)).abs() < 1e-4, "{w}x{h}: directly under it");
-                assert!((m[2] / m[3] - 155.0 / 113.0).abs() < 1e-3, "the strip map's own shape");
-                for (name, o) in [("operator", b.operator), ("mission", b.mission), ("weapon", b.weapon), ("context", b.context)] {
-                    assert!(!meet(corners, o), "{w}x{h}: map over {name}");
+                assert!((corners[0] - b.weapon[0]).abs() < 1e-3, "{ctx}: left-aligned with the gun box");
+                assert!((corners[3] - (b.weapon[1] - BOX_GAP)).abs() < 1e-3, "{ctx}: directly over it");
+                assert!((corners[2] - b.weapon[2]).abs() < 1e-3, "{ctx}: as wide as the gun box");
+                let full = (b.team[2] - b.team[0]) * 2.0 / 3.0 * 113.0 / 155.0;
+                assert!(m[3] <= full + 1e-3, "{ctx}");
+                if size == 1.0 {
+                    assert!((m[3] - full).abs() < 1e-3, "{ctx}: its full height");
                 }
-                for o in &b.others {
-                    assert!(!meet(corners, *o), "{w}x{h}: map over another team {o:?}");
+                assert!(m[3] > full / 2.0, "{ctx}: still a map, {}", m[3] / full);
+                let all = [("operator", b.operator), ("mission", b.mission), ("order", b.team), ("weapon", b.weapon), ("context", b.context)];
+                for (name, o) in all.into_iter().chain(b.others.iter().map(|o| ("another team", *o))) {
+                    assert!(!meet(corners, o), "{ctx}: map over {name}");
                 }
-                // The readout starts under the map, or under the grown box when there is no map
-                assert!(l.readout_box(crate::perf_panel::Mode::Compact, 2, true, corners[3], 0).boxed[1] >= corners[3], "{w}x{h}: readout under the map");
-                assert!(l.readout_box(crate::perf_panel::Mode::Compact, 2, true, b.team[3], 0).boxed[1] >= b.team[3], "{w}x{h}: readout under the box");
             }
         }
     }
@@ -2257,12 +2314,13 @@ mod tests {
 
     #[test]
     fn health_is_a_colour_by_how_the_operative_is() {
-        assert_eq!(Health::of(100.0, 0, false), Health::Healthy);
-        assert_eq!(Health::of(70.0, 1, false), Health::Wounded);
-        assert_eq!(Health::of(100.0, 1, false), Health::Wounded);
-        assert_eq!(Health::of(10.0, 3, false), Health::Incapacitated);
-        assert_eq!(Health::of(0.0, 3, false), Health::Dead);
-        assert_eq!(Health::of(100.0, 0, true), Health::Dead);
+        assert_eq!(Health::of(100.0, 0, false, false), Health::Healthy);
+        assert_eq!(Health::of(70.0, 1, false, false), Health::Wounded);
+        assert_eq!(Health::of(100.0, 1, false, false), Health::Wounded);
+        assert_eq!(Health::of(10.0, 3, false, false), Health::Wounded, "how low his health is does not matter");
+        assert_eq!(Health::of(0.0, 3, true, true), Health::Incapacitated);
+        assert_eq!(Health::of(0.0, 3, true, false), Health::Dead);
+        assert_eq!(Health::of(100.0, 0, true, false), Health::Dead);
         let rgb = |h: Health| h.color().map(|v| (v * 255.0).round() as u8);
         let [r, g, b] = rgb(Health::Healthy);
         assert!(g > r && g > b, "green-dominant");
@@ -2854,8 +2912,8 @@ mod tests {
         for (w, h) in WINDOWS {
             let l = layout(w, h, DEFAULT_MAX_ASPECT);
             let b = l.panel_boxes(l_name(&l, "Kazimiera Rakuzanka"), 60.0, true, 3);
-            // The tallest the box gets: five rows and a two-line objective; the default box is that one
-            let g = l.mission_grid(b.operator[2], 5, 2);
+            // The tallest the box gets: every row and a two-line objective; the default box is that one
+            let g = l.mission_grid(b.operator[2], MISSION_ROWS, OBJECTIVE_LINES);
             assert_eq!(b.mission, g.boxed);
             for (n, o) in [("team", b.team), ("weapon", b.weapon), ("context", b.context)].into_iter().chain(b.others.iter().map(|o| ("other", *o))) {
                 assert!(!meet(g.boxed, o), "the mission box meets {n} at {w}x{h}");
@@ -3107,6 +3165,26 @@ mod tests {
     }
 
     #[test]
+    fn a_waypoint_in_a_view_above_the_classic_strip_holds_to_the_views_own_middle() {
+        for size in [0.5, 0.85, 1.0, 1.5] {
+            let window = ModernLayout::new(1920.0, 1080.0, size, 1.78);
+            // The view of the classic HUD: the strip has the window's last 122 rows
+            let l = window.within(1920.0, 958.0);
+            assert_eq!(l.scale, window.scale, "words and marker as large as in the whole window");
+            // A point right on the crosshair is at the view's middle, not the window's
+            match l.waypoint_place(&wp([0.0, 0.0, 1000.0]), 30.0, &[], false) {
+                Place::Dot { x, y, .. } => assert!((x * l.scale - 960.0).abs() < 0.1 && (y * l.scale - 479.0).abs() < 0.1, "size {size}: at ({}, {})", x * l.scale, y * l.scale),
+                p => panic!("size {size}: {p:?}"),
+            }
+            // One behind and below: its arrow and words stay in the view
+            match l.waypoint_place(&wp([0.0, -900.0, -300.0]), 30.0, &[l.under()], false) {
+                Place::Arrow { x, y, .. } => assert!(l.marker_box(x, y, WP_ARROW_SIZE, 30.0, false)[3] * l.scale <= 958.0, "size {size}"),
+                p => panic!("size {size}: {p:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn the_waypoint_and_the_caption_hold_to_the_crosshair_at_every_hud_size() {
         for (w, h) in SIZE_WINDOWS {
             for size in hud_sizes() {
@@ -3158,7 +3236,7 @@ mod tests {
                 // The mission rows: label, a group, the value, inside the box's pads, and the first
                 // row's capitals under the box's top
                 let g = l.mission_grid(b.operator[2], MISSION_ROWS, OBJECTIVE_LINES);
-                for (k, v) in [("TERRORISTS", "37/40"), ("HOSTAGES", "2/3  LOST: 1"), ("TIME", "12:34"), ("KILLS", "40"), ("TARGET", "100")] {
+                for (k, v) in [("TERRORISTS", "100/120"), ("SURRENDERED", "120"), ("HOSTAGES", "2/3  LOST: 1"), ("TIME", "12:34"), ("KILLS", "40"), ("TARGET", "100")] {
                     assert!(tw(Role::L, k) + GROUP + tw(Role::L, v) <= g.right - g.left, "{k} {v} at {ctx}");
                 }
                 assert!(g.rows[0] - cap(Role::L) > g.boxed[1], "{ctx}");
@@ -3189,10 +3267,9 @@ mod tests {
                     let l = ModernLayout::new(w, h, size, aspect);
                     let ctx = format!("{w}x{h} size {size} aspect {aspect}");
                     let mut b = l.panel_boxes(0.0, 0.0, false, 0);
-                    let map = l.small_map(b.team);
                     let order = b.team[3];
                     b.add_sniper_row();
-                    for below in [order, b.team[3], map[1] + map[3]] {
+                    for below in [order, b.team[3]] {
                         let r = l.readout_box(Mode::Compact, 2, true, below, 0);
                         assert_eq!((r.boxed[0], r.boxed[2]), (b.team[0], b.team[2]), "{ctx}");
                         assert_eq!(r.boxed[1], below + BOX_GAP, "{ctx}");
@@ -3226,13 +3303,9 @@ mod tests {
                         let r = l.rect(Panel::Team);
                         b.team = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
                     }
-                    let map = l.small_map(b.team);
                     b.add_sniper_row();
                     let top = if panels { b.others[2][1] } else { l.other_team(2)[1] };
-                    let map_below = map[1] + map[3] + SNIPER_ROW;
-                    let compact = l.readout_box(Mode::Compact, 2, panels, map_below, 3);
-                    // On a window wider than the anchor area the order box, and so the small map, reach the window's
-                    // edge and are wider: at the largest sizes the box's foot may then pass the top box, the text not
+                    let compact = l.readout_box(Mode::Compact, 2, panels, b.team[3], 3);
                     if l.left() == 0.0 {
                         assert!(compact.boxed[3] <= top - BOX_GAP, "compact {panels} {ctx}");
                     }
@@ -3240,7 +3313,7 @@ mod tests {
                     let sniper = l.readout_box(Mode::Full, 11, panels, b.team[3], 3);
                     assert_eq!(sniper.bases.len(), 11, "all rows with the sniper row, {ctx}");
                     for rows in [9, 11] {
-                        let full = l.readout_box(Mode::Full, rows, panels, map_below, 3);
+                        let full = l.readout_box(Mode::Full, rows, panels, b.team[3], 3);
                         assert!(full.bases.len() >= 4, "{ctx}");
                         assert!(full.boxed[3] <= top - BOX_GAP || full.bases.len() == 4, "{ctx}");
                         // No more dropped than must be
@@ -3251,12 +3324,6 @@ mod tests {
                 }
             }
         }
-        // The case the design names: nine rows under the SNIPERS row and the small map at HUD size 1.6
-        let l = ModernLayout::new(1920.0, 1080.0, 1.6, DEFAULT_MAX_ASPECT);
-        let mut b = l.panel_boxes(0.0, 0.0, false, 0);
-        b.add_sniper_row();
-        let map = l.small_map(b.team);
-        assert!(l.readout_box(Mode::Full, 9, true, map[1] + map[3], 3).bases.len() < 9);
     }
 
     #[test]
@@ -3438,6 +3505,9 @@ mod tests {
         assert_eq!(mode_word(&safe(true, false), false), Some(("SAFETY", false)));
         assert_eq!(mode_word(&safe(false, false), false), Some(("SAFETY", false)));
         assert_eq!(mode_word(&safe(true, true), false), None);
+        // Beside its picture too
+        assert_eq!(mode_word(&safe(false, false), true), Some(("SAFETY", false)));
+        assert_eq!(mode_word(&safe(true, false), true), Some(("SAFETY", false)));
     }
 
     #[test]
@@ -3493,5 +3563,64 @@ mod tests {
         assert_eq!(look.art, KitArt::Empty);
         assert!(!look.in_hand);
         assert_eq!(EMPTY_SLOT_ICON, "act_inv_empty");
+    }
+
+    #[test]
+    fn a_name_too_long_for_a_box_that_keeps_its_width_gives_its_first_names_initial() {
+        let at_most = |n: usize| move |t: &str| t.chars().count() <= n;
+        assert_eq!(name_in_box("Ed Price", &at_most(14)).as_deref(), Some("Ed Price"));
+        assert_eq!(name_in_box("Santiago Arnavisca", &at_most(14)).as_deref(), Some("S. Arnavisca"));
+        assert_eq!(name_in_box("Santiago Arnavisca", &at_most(8)), None);
+        assert_eq!(name_in_box("Arnavisca", &at_most(4)), None);
+    }
+
+    // A name of one word has no initial to give: it goes a size down before it widens the box
+    #[test]
+    fn a_name_of_one_word_goes_a_size_down_in_a_box_that_keeps_its_width() {
+        let width = |_: usize, t: &str| t.chars().count() as f32 * 8.0;
+        for s in [1.0, 1.5, 2.0] {
+            let whole = tracked_width(pick_for(Role::P, s), "Arnavisca", s, &width);
+            let (pick, shown) = boxed_name("Arnavisca", s, whole - 1.0, &width);
+            assert_eq!((pick, shown.as_str()), (fit_tracked("Arnavisca", s, whole - 1.0, &width).0, "Arnavisca"), "{s}");
+            assert_eq!(boxed_name("Arnavisca", s, whole, &width), (pick_for(Role::P, s), "Arnavisca".to_string()), "{s}");
+        }
+        let short = tracked_width(pick_for(Role::P, 1.0), "S. Arnavisca", 1.0, &width);
+        assert_eq!(boxed_name("Santiago Arnavisca", 1.0, short, &width), (pick_for(Role::P, 1.0), "S. Arnavisca".to_string()));
+    }
+
+    #[test]
+    fn the_rules_of_engagement_end_inside_the_operator_box() {
+        let dir = std::path::Path::new("data/font");
+        if !dir.exists() {
+            return;
+        }
+        let fonts: Vec<crate::ui::font::Font> = FONTS.iter().map(|n| crate::ui::font::Font::read(dir, n).unwrap()).collect();
+        let width = |i: usize, t: &str| fonts[i].width(t);
+        let line = |l: &ModernLayout, t: &str| text_width(t, line_role(Line::Class), l.scale, &width);
+        // A split screen's views: no line is wider than the panels, which are all as wide
+        for (w, h, size) in [(3840, 1080, 1.5), (1920, 1080, 1.5), (1920, 540, 1.5), (3840, 2160, 1.1)] {
+            let l = ModernLayout::new(w as f32, h as f32, size, 6.0).with_room_for_any_roe(&width);
+            for t in ["INFILTRATE NORMAL", "INFILTRATE CAUTIOUS", "ASSAULT NORMAL"] {
+                assert!(l.left() + DOT_IN + line(&l, t) + PAD <= l.left() + l.panel_w() + 0.01, "{t} at {w}x{h}");
+            }
+            let b = l.panel_boxes(0.0, 0.0, false, 1);
+            assert!((b.team[2] - b.team[0] - (b.others[0][2] - b.others[0][0])).abs() < 0.01);
+            assert!((b.operator[2] - b.weapon[2]).abs() < 0.01, "{w}x{h}");
+        }
+        // One view alone: the box widens for the line in it, as it does for a long name
+        let l = ModernLayout::new(1280.0, 1024.0, 1.0, DEFAULT_MAX_ASPECT);
+        let roe = line(&l, "INFILTRATE CAUTIOUS");
+        let b = l.panel_boxes(ModernLayout::name_or_roe(10.0, roe), 0.0, false, 0);
+        assert!(b.operator[2] + 0.01 >= l.left() + DOT_IN + roe + PAD);
+        assert_eq!(ModernLayout::name_or_roe(500.0, roe), 500.0);
+    }
+
+    #[test]
+    fn a_name_in_the_panels_room_leaves_the_operator_box_as_wide_as_the_panels() {
+        for (w, h) in [(3840, 1080), (1920, 1080), (1920, 2160)] {
+            let l = ModernLayout::new(w as f32, h as f32, 1.0, 6.0);
+            let b = l.panel_boxes(l.name_room_in_panel(), 0.0, false, 0);
+            assert!((b.operator[2] - l.left() - l.panel_w()).abs() < 0.01, "{w}x{h}: {:?}", b.operator);
+        }
     }
 }

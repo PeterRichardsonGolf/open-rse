@@ -223,7 +223,8 @@ fn room(c: &mut Cursor, level: &Level4) -> Result<(Room, RoomRest)> {
                 .filter(|p| p[2] > LEAST_UP).map(|[a, b, up, d]| [-a / up, -b / up, -d / up * METRE]);
         }
     }
-    let room = Room { name, floor_tris, walls, areas, floors: floors_of_room, bounds: room_bounds, cells: [cells[0], cells[2], cells[1]].map(|n| n as usize) };
+    let mut room = Room { name, floor_tris, walls, areas, floors: floors_of_room, bounds: room_bounds, cells: [cells[0], cells[2], cells[1]].map(|n| n as usize) };
+    room.list_floors();
     Ok((room, RoomRest { floors, unknown_faces, walls: wall_rests, cover }))
 }
 

@@ -1,0 +1,119 @@
+# A release, started by the Run workflow button on main with a version, for example v0.1.0-pre.1, or by pushing
+# a tag of that name. ci.yml tests the commit and
+# builds the Windows and Linux packages, an Arch package is made from the Linux one, and all of them
+# with their checksums go on a DRAFT release. Nobody sees a draft: a person looks at it and publishes it.
+# The text is docs/release-notes/<version>.md, which must be there. From the button the tag is made when the draft is published.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, for example v0.1.0-pre.1"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  notes:
+    name: Release notes are there
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The version and its notes
+        id: version
+        env:
+          ASKED: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=$GITHUB_REF_NAME
+          else
+            version=$ASKED
+            if [ "$GITHUB_REF_NAME" != main ]; then echo "a release is built from main"; exit 1; fi
+          fi
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then echo "not a version"; exit 1; fi
+          test -s "docs/release-notes/$version.md"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A tag that is there already decides the release's source, whatever commit the programs were built from
+      - name: No other commit has the tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tagged=$(git ls-remote origin "refs/tags/$VERSION" "refs/tags/$VERSION^{}" | tail -1 | cut -f1)
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then echo "$VERSION is another commit's tag"; exit 1; fi
+
+  build:
+    needs: notes
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.notes.outputs.version }}
+
+  arch:
+    name: Arch package
+    needs: [notes, build]
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.notes.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rr-linux-x64
+          path: in
+      # makepkg does not run as root
+      - name: Make the package
+        run: |
+          useradd -m maker
+          chown -R maker .
+          su maker -c "GITHUB_REPOSITORY='$GITHUB_REPOSITORY' sh tools/arch/make.sh '$VERSION' 'in/open-rse-$VERSION-linux-x64.tar.gz' arch"
+      - name: It installs, and every library it names is there
+        run: |
+          pacman -Syu --noconfirm
+          pacman -U --noconfirm arch/open-rse-*.pkg.tar.zst
+          ldd /opt/open-rse/open-rse /opt/open-rse/bin/* | tee libs.txt
+          # (not `! grep`: a negated command never fails a `sh -e` step)
+          if grep -q 'not found' libs.txt; then exit 1; fi
+          /opt/open-rse/bin/rr --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: open-rse-arch
+          path: |
+            arch/*.pkg.tar.zst
+            arch/PKGBUILD
+          retention-days: 7
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
+    needs: [notes, build, arch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: in
+          pattern: "{rr-windows-x64,rr-linux-x64,open-rse-arch}"
+          merge-multiple: true
+      - name: Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.notes.outputs.version }}
+        run: |
+          cd in
+          sha256sum open-rse-* PKGBUILD | tee SHA256SUMS
+          case "$VERSION" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$VERSION" open-rse-* PKGBUILD SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft $pre --target "$GITHUB_SHA" \
+            --title "Open-RSE $VERSION" --notes-file "../docs/release-notes/$VERSION.md"

@@ -196,16 +196,16 @@ mod tests {
     #[test]
     fn a_click_with_rt_does_what_the_mouses_does() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut l, ctx, mut pad) = options(dir.path(), "fullscreen");
+        let (mut l, ctx, mut pad) = options(dir.path(), "watch_default");
         // The switch is at the row's right end: the row's own click only takes the ring
-        let was = l.options.fullscreen;
-        let parts = l.opage.controls[l.setting_rows(match l.screen { Screen::Options(g) => g, _ => 0 }).iter().position(|r| r.key == "fullscreen").unwrap()].clone();
+        let was = l.options.watch_default;
+        let parts = l.opage.controls[l.setting_rows(match l.screen { Screen::Options(g) => g, _ => 0 }).iter().position(|r| r.key == "watch_default").unwrap()].clone();
         let other = parts.iter().find(|p| p.1 == settings::Value::Bool(!was)).expect("the other value").0;
         l.pointer_from = Some(other.center());
         for s in [stick(0.16, 0.0), rest(), triggers(0.0, 1.0), rest(), rest(), rest()] {
             frame(&mut l, &ctx, Vec::new(), pad.read(s));
         }
-        assert_eq!(l.options.fullscreen, !was);
+        assert_eq!(l.options.watch_default, !was);
     }
 
     #[test]

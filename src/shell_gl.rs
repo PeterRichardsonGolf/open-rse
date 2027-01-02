@@ -15,6 +15,7 @@ use rogue_reborn::shell::tables::Tables;
 use rogue_reborn::shell::{Draw, GRID, Shell};
 use rogue_reborn::ui::font::Font;
 
+use crate::movie_player::Shown;
 use crate::opengl::*;
 
 /// Where the grid goes in a framebuffer: its scale and its top left
@@ -27,7 +28,7 @@ pub struct Fit {
 impl Fit {
     /// The original's panel along the bottom of the screen in a mission, in its units: as wide
     /// as the grid, and this tall
-    pub const PANEL_UNITS: [f32; 2] = [640.0, 122.0];
+    pub const PANEL_UNITS: [f32; 2] = rogue_reborn::strip::layout::PANEL_UNITS;
 
     /// The largest whole multiple of the grid that fits, or the largest fraction under 1
     pub fn of(framebuffer: [i32; 2]) -> Fit {
@@ -109,6 +110,8 @@ pub enum Quad {
     Tris { texture: String, tris: Vec<[[f32; 4]; 3]>, alpha: f32 },
     /// The PLAN map's 3D view (`Draw::Level3d`) in this GL viewport (x, y from the bottom edge, w, h)
     Level3d { viewport: [i32; 4], matrix: [f32; 16], rooms: Vec<String>, objects: Vec<rogue_reborn::shell::plan_map::PlanObject> },
+    /// The game's copied frame (`Draw::Game`) in this rectangle
+    Game { rect: [f32; 4] },
 }
 
 /// A texture a quad shows: a bitmap's or a font's, by name
@@ -339,6 +342,7 @@ pub fn quads(draws: &[Draw], fit: Fit, framebuffer: [i32; 2], art: &mut dyn Art)
             Draw::Clip(r) => out.push(Quad::Scissor(r.map(|r| scissor(fit, framebuffer, r)))),
             Draw::Level3d { rect, matrix, rooms, objects } => out.push(Quad::Level3d { viewport: scissor(fit, framebuffer, *rect), matrix: *matrix, rooms: rooms.clone(), objects: objects.clone() }),
             Draw::Opacity(a) => opacity = a.clamp(0.0, 1.0),
+            Draw::Game { rect } => out.push(Quad::Game { rect: fit.rect(*rect) }),
         }
     }
     out
@@ -366,13 +370,12 @@ struct ShellLevel {
 
 /// The 3D world gamma currently configured on the shell (`use_action_gamma` off gives identity 1.0)
 fn level_gamma(shell: &Shell) -> f32 {
-    if matches!(shell.cvars.get("use_action_gamma"), Some(rogue_reborn::shell::Cvar::Bool(false))) {
-        return 1.0;
-    }
-    match shell.cvars.get("gamma") {
-        Some(rogue_reborn::shell::Cvar::Float { value, .. }) if value.is_finite() && *value > 0.0 => *value,
+    let on = !matches!(shell.cvars.get("use_action_gamma"), Some(rogue_reborn::shell::Cvar::Bool(false)));
+    let set = match shell.cvars.get("gamma") {
+        Some(rogue_reborn::shell::Cvar::Float { value, .. }) => *value,
         _ => rogue_reborn::lighting::DEFAULT_GAMMA,
-    }
+    };
+    rogue_reborn::lighting::gamma_in_force(None, on, set)
 }
 
 pub struct ShellGl {
@@ -383,6 +386,10 @@ pub struct ShellGl {
     bitmaps: HashMap<String, Option<Texture>>,
     fonts: FontTextures<u32>,
     key: [u8; 3],
+    /// The movie's picture on the card, and which one it is
+    movie: Option<(u32, (u32, u64))>,
+    /// The game's frame as it was before the menus (`copy_game`), and its size
+    game: Option<(u32, [i32; 2])>,
 }
 
 /// The shell's fonts as textures, each kept with the very font it was made from. The shell lays
@@ -431,8 +438,52 @@ fn upload(w: u32, h: u32, rgba: &[u8]) -> Option<u32> {
 }
 
 impl ShellGl {
+    /// The movie's picture at its place (`Shell::movie_rect`), the rest of the display black
+    pub fn draw_movie(&mut self, shell: &Shell, frame: Option<Shown>, framebuffer: [i32; 2]) {
+        unsafe {
+            glViewport(0, 0, framebuffer[0], framebuffer[1]);
+            glDisable(GL_SCISSOR_TEST);
+            glClearColor(0.0, 0.0, 0.0, 1.0);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        }
+        let Some(frame) = frame else { return };
+        if self.movie.is_none_or(|(_, key)| key != frame.key) {
+            self.drop_movie();
+            let (w, h) = frame.size;
+            self.movie = upload_rgba_to_gl(w as u32, h as u32, frame.rgba).map(|id| (id, frame.key));
+        }
+        let Some((id, _)) = self.movie else { return };
+        unsafe {
+            glDisable(GL_FOG);
+            glDisable(GL_ALPHA_TEST);
+            glDisable(GL_BLEND);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glMatrixMode(GL_PROJECTION);
+            glLoadIdentity();
+            ortho_2d(0.0, framebuffer[0].max(1) as f32, framebuffer[1].max(1) as f32, 0.0);
+            glMatrixMode(GL_MODELVIEW);
+            glLoadIdentity();
+        }
+        quad(Some(id), shell.movie_rect(frame.size, framebuffer), [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+        unsafe {
+            glDisable(GL_TEXTURE_2D);
+        }
+    }
+
+    fn drop_movie(&mut self) {
+        if let Some((id, _)) = self.movie.take() {
+            unsafe { glDeleteTextures(1, &id) };
+        }
+    }
+
     /// Frees every texture this made: call before dropping it
     pub fn release(&mut self) {
+        self.drop_movie();
+        if let Some((id, _)) = self.game.take() {
+            unsafe { glDeleteTextures(1, &id) };
+        }
         self.clear_level_textures();
         for t in self.bitmaps.drain().filter_map(|(_, t)| t) {
             unsafe { glDeleteTextures(1, &t.id) };
@@ -442,6 +493,29 @@ impl ShellGl {
                 unsafe { glDeleteTextures(1, &id) };
             }
         }
+    }
+
+    /// Copies the frame drawn so far, for `Draw::Game`: a copy of it, not a second drawing
+    pub fn copy_game(&mut self, framebuffer: [i32; 2]) {
+        let [w, h] = framebuffer.map(|v| v.max(1));
+        let id = match self.game {
+            Some((id, _)) => id,
+            None => {
+                let mut id = 0;
+                unsafe {
+                    glGenTextures(1, &mut id);
+                    glBindTexture(GL_TEXTURE_2D, id);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+                }
+                id
+            }
+        };
+        unsafe {
+            glBindTexture(GL_TEXTURE_2D, id);
+            glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, w, h, 0);
+        }
+        self.game = Some((id, [w, h]));
     }
 
     fn clear_level_textures(&mut self) {
@@ -457,7 +531,7 @@ impl ShellGl {
     /// A renderer for the art these tables go with (their colour key makes the bitmaps' clear
     /// pixels), shell or none
     pub fn for_art(tables: &Tables) -> ShellGl {
-        ShellGl { level: None, level_textures: HashMap::new(), bitmaps: HashMap::new(), fonts: FontTextures::default(), key: tables.transparent() }
+        ShellGl { game: None, movie: None, level: None, level_textures: HashMap::new(), bitmaps: HashMap::new(), fonts: FontTextures::default(), key: tables.transparent() }
     }
 
     fn bitmap(&mut self, assets: &Assets, name: &str) -> Option<u32> {
@@ -855,6 +929,15 @@ impl ShellGl {
                     glScissor(*x, *y, *w, *h);
                 },
                 Quad::Scissor(None) => unsafe { glDisable(GL_SCISSOR_TEST) },
+                Quad::Game { rect } => {
+                    if let Some((id, [w, h])) = self.game {
+                        // The whole frame, its shape kept, in the middle; GL's rows run from the bottom
+                        let scale = (rect[2] / w as f32).min(rect[3] / h as f32);
+                        let (dw, dh) = (w as f32 * scale, h as f32 * scale);
+                        quad(Some(id), [rect[0] + (rect[2] - dw) / 2.0, rect[1] + (rect[3] - dh) / 2.0, dw, dh], [0.0, 1.0, 1.0, 0.0], [1.0; 4]);
+                        last = None;
+                    }
+                }
                 Quad::Level3d { viewport, matrix, rooms, objects } => {
                     self.draw_level(*viewport, matrix, rooms, objects);
                     unsafe {
@@ -1027,7 +1110,7 @@ mod tests {
         q.iter().filter_map(|q| match q {
             Quad::Rect { colour, .. } | Quad::Line { colour, .. } => Some(colour[3]),
             Quad::Tris { alpha, .. } => Some(*alpha),
-            Quad::Scissor(_) | Quad::Level3d { .. } => None,
+            Quad::Scissor(_) | Quad::Level3d { .. } | Quad::Game { .. } => None,
         }).collect()
     }
 

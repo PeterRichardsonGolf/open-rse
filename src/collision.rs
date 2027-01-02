@@ -463,6 +463,10 @@ pub struct CollisionWorld {
     /// What goes through the faces of each MAP material: `BULLETS` and `GRENADES`, from the
     /// game's texture properties (`gunpass` on a railing, `grenadepass` on a catwalk)
     passes: Vec<u8>,
+    /// Rounds, eyes and blasts go through `forgotten` too (`recording::Rules::rail_gaps`); on from the start in a level with any
+    pub rail_gaps: bool,
+    /// The MAP materials of `cxp::GUNPASS_FORGOTTEN`
+    forgotten: Vec<usize>,
     /// Leaves are concealment (`leaf_concealment`): a bullet goes by a leaf card, and a line of sight by its gaps
     pub leaves: bool,
     /// The faces of `tris` that are leaf cards
@@ -827,6 +831,9 @@ impl CollisionWorld {
         let passes = level.materials().iter().map(|m| {
             (if m.passes_shots { BULLETS } else { 0 }) | (if m.passes_grenades { GRENADES } else { 0 }) | (if m.passes_blasts { BLASTS } else { 0 })
         }).collect();
+        let forgotten: Vec<usize> = level.materials().iter().enumerate()
+            .filter(|(_, m)| crate::cxp::GUNPASS_FORGOTTEN.iter().any(|n| n.eq_ignore_ascii_case(m.picture)))
+            .map(|(i, _)| i).collect();
         for f in level.faces() {
             let [a, b, c] = f.corners;
             let passes = (if f.stops_shots { 0 } else { BULLETS }) | (if f.stops_grenades { 0 } else { GRENADES }) | (if f.stops_blasts { 0 } else { BLASTS });
@@ -928,6 +935,8 @@ impl CollisionWorld {
             any_slope,
             blast_kind,
             original_slopes: false,
+            rail_gaps: !forgotten.is_empty(),
+            forgotten,
             walkable: params.max_slope_deg.to_radians().cos(),
             sources,
             no_floor,
@@ -979,7 +988,7 @@ impl CollisionWorld {
             tri(corner(-half, -half), corner(half, half), corner(-half, half)),
         ];
         let cell = 2.0 * half;
-        let mut world = Self { blockers: Vec::new(), tris, leaves: false, leaf_cards: Default::default(), open_leaves: false, groups: Vec::new(), glass_tris: 0..0, pane_bounds: Vec::new(), pane_cells: std::collections::HashMap::new(), min_x: -half, min_z: -half, cell, cols: 1, rows: 1, cells: vec![vec![0, 1]], boxes: Vec::new(), params: Params::default(), doors: Vec::new(), passes: Vec::new(), carried: Vec::new(), door_tris: 0..0, any_slope: Vec::new(), blast_kind: Vec::new(), original_slopes: false, walkable: Params::default().max_slope_deg.to_radians().cos(), sources: Vec::new(), no_floor: Vec::new(), unlisted: Vec::new(), floor_list: false, edge_hold: false, solid: SolidState::default(), floors_follow_rooms: false, every_room: false, things: Vec::new(), way_only: Default::default(), one_sided: Default::default() };
+        let mut world = Self { blockers: Vec::new(), tris, leaves: false, leaf_cards: Default::default(), open_leaves: false, groups: Vec::new(), glass_tris: 0..0, pane_bounds: Vec::new(), pane_cells: std::collections::HashMap::new(), min_x: -half, min_z: -half, cell, cols: 1, rows: 1, cells: vec![vec![0, 1]], boxes: Vec::new(), params: Params::default(), doors: Vec::new(), passes: Vec::new(), rail_gaps: false, forgotten: Vec::new(), carried: Vec::new(), door_tris: 0..0, any_slope: Vec::new(), blast_kind: Vec::new(), original_slopes: false, walkable: Params::default().max_slope_deg.to_radians().cos(), sources: Vec::new(), no_floor: Vec::new(), unlisted: Vec::new(), floor_list: false, edge_hold: false, solid: SolidState::default(), floors_follow_rooms: false, every_room: false, things: Vec::new(), way_only: Default::default(), one_sided: Default::default() };
         world.cells[0] = vec![0, 1];
         world
     }
@@ -1120,7 +1129,7 @@ impl CollisionWorld {
                 face(put, t);
             }
         }
-        put(&self.passes);
+        put(&self.all_passes());
         // Only with the rule on, so a key made before it stays the same
         if self.original_slopes {
             put(b"original slopes");
@@ -1176,11 +1185,13 @@ impl CollisionWorld {
     /// Every field is named here, so that a new one has to be placed.
     pub fn grid_digest(&self, put: &mut dyn FnMut(&[u8])) {
         let CollisionWorld { blockers, tris, groups, glass_tris, pane_bounds, pane_cells, min_x, min_z, cell, cols, rows, cells,
-            params, doors, passes, open_leaves, door_tris, any_slope, blast_kind, original_slopes, walkable, sources, unlisted,
+            params, doors, passes: _, open_leaves, door_tris, any_slope, blast_kind, original_slopes, walkable, sources, unlisted,
             no_floor, floor_list, edge_hold,
             // What `set_solid_rooms` was last asked: what it did is each face's `hidden`
             solid: _,
             floors_follow_rooms, every_room, things, way_only, one_sided,
+            // (in `all_passes`)
+            rail_gaps: _, forgotten: _,
             // (leaves stop bodies either way, so they are nothing to a walk)
             leaves: _, leaf_cards: _,
             // (told from the faces)
@@ -1216,7 +1227,7 @@ impl CollisionWorld {
             &list[..list.iter().rposition(|v| *v != nothing).map_or(0, |i| i + 1)]
         }
         let by_face = (said(any_slope, false), said(blast_kind, LEVEL_FACE), said(unlisted, false), said(no_floor, false));
-        let text = format!("{:?}", (panes, passes, by_face, sources, sorted(way_only), sorted(one_sided)));
+        let text = format!("{:?}", (panes, self.all_passes(), by_face, sources, sorted(way_only), sorted(one_sided)));
         put(text.as_bytes());
         for list in cells {
             put(&(list.len() as u64).to_le_bytes());
@@ -1752,9 +1763,10 @@ impl CollisionWorld {
                 let faces = self.solid.by_room.get(&room).map(Vec::as_slice).unwrap_or_default();
                 // A room not there, or there whole, is told at once
                 if is.is_empty() || is.iter().any(|r| r.keep.is_empty() && r.cut.is_empty() && r.holes.is_empty()) {
+                    // (one answer for all its faces, as `hidden_in` gives it)
+                    let hidden = is.is_empty() && room != NO_ROOM;
                     for &ti in faces {
-                        let t = &mut self.tris[ti as usize];
-                        t.hidden = hidden_in(t, &is);
+                        self.tris[ti as usize].hidden = hidden;
                     }
                     continue;
                 }
@@ -1859,11 +1871,17 @@ impl CollisionWorld {
         // grid cells around it need inspection
         let origin = [feet[0], feet[1] + 60.0, feet[2]];
         let mut hits: Vec<(f32, usize, u32)> = Vec::new();
+        let boxed = self.boxes.len() == self.tris.len();
         for r in self.row(feet[2] - 1.0)..=self.row(feet[2] + 1.0) {
             for c in self.col(feet[0] - 1.0)..=self.col(feet[0] + 1.0) {
                 for &ti in &self.cells[r * self.cols + c] {
                     let ti = ti as usize;
                     let t = &self.tris[ti];
+                    // Nor is a face tried that does not lie over or under the point
+                    let b = if boxed { self.boxes[ti] } else { t.lies_in() };
+                    if b[0] > feet[0] + 1.0 || b[3] < feet[0] - 1.0 || b[2] > feet[2] + 1.0 || b[5] < feet[2] - 1.0 {
+                        continue;
+                    }
                     if t.off || t.n[1] <= 0.0 || !self.listed_floor(ti) {
                         continue;
                     }
@@ -2003,6 +2021,17 @@ impl CollisionWorld {
         (at, touched)
     }
 
+    /// What goes through the faces of a MAP material
+    fn material_passes(&self, material: usize) -> u8 {
+        let forgotten = if self.rail_gaps && self.forgotten.contains(&material) { BULLETS | BLASTS } else { 0 };
+        self.passes.get(material).copied().unwrap_or(0) | forgotten
+    }
+
+    /// `material_passes` of every material
+    fn all_passes(&self) -> Vec<u8> {
+        (0..self.passes.len()).map(|m| self.material_passes(m)).collect()
+    }
+
     /// Whether a face can currently stop a ray
     fn stops_rays(&self, t: &Tri) -> bool {
         t.ray && !t.off && !t.hidden
@@ -2067,7 +2096,7 @@ impl CollisionWorld {
                 if self.one_sided.contains(&i) && dot(t.n, dir) >= 0.0 {
                     continue;
                 }
-                let passes = if self.door_tris.contains(&i) { self.door_passes(i) } else { t.passes | self.passes.get(t.material).copied().unwrap_or(0) };
+                let passes = if self.door_tris.contains(&i) { self.door_passes(i) } else { t.passes | self.material_passes(t.material) };
                 let card = if self.leaves && through & (SHOT | LOOK) != 0 { self.leaf_cards.get(&i) } else { None };
                 let goes_by = match card {
                     Some(card) if through & LOOK != 0 => !card.solid_at([t.a, t.b, t.c], add(origin, scale(dir, d))),
@@ -2188,6 +2217,34 @@ impl CollisionWorld {
     /// are farther than that), each once
     pub fn solid_tris_near(&self, center: V3, radius: f32) -> Vec<[V3; 3]> {
         self.solid_near(center, radius).into_iter().map(|i| &self.tris[i]).map(|t| [t.a, t.b, t.c]).collect()
+    }
+
+    /// As `solid_tris_near`, of room number `room` only. A face of no room (a door's leaf, a pane) is among them
+    /// when nothing solid stands between it and `center`.
+    pub fn solid_tris_of_room(&self, room: u32, center: V3, radius: f32) -> Vec<[V3; 3]> {
+        let open = |t: &Tri| {
+            let middle = scale(add(add(t.a, t.b), t.c), 1.0 / 3.0);
+            let d = sub(middle, center);
+            let dist = dot(d, d).sqrt();
+            dist <= 4.0 || self.raycast(center, scale(d, 1.0 / dist), dist - 4.0).is_none()
+        };
+        self.solid_near(center, radius).into_iter().map(|i| &self.tris[i])
+            .filter(|t| t.room == room || (t.room == NO_ROOM && open(t)))
+            .map(|t| [t.a, t.b, t.c]).collect()
+    }
+
+    /// The drawn faces of room number `room` that face up, in the grid cells within `radius` of
+    /// `center`, whichever rooms are active
+    pub fn room_floors(&self, room: u32, center: V3, radius: f32) -> Vec<[V3; 3]> {
+        let mut near: Vec<usize> = Vec::new();
+        for r in self.row(center[2] - radius)..=self.row(center[2] + radius) {
+            for c in self.col(center[0] - radius)..=self.col(center[0] + radius) {
+                near.extend(self.cells[r * self.cols + c].iter().map(|&i| i as usize));
+            }
+        }
+        near.sort_unstable();
+        near.dedup();
+        near.into_iter().map(|i| &self.tris[i]).filter(|t| t.room == room && t.ray && !t.off && t.n[1] > 0.0).map(|t| [t.a, t.b, t.c]).collect()
     }
 
     /// `at` pushed out of the level's faces to `radius` from those it is in front of
@@ -2317,7 +2374,7 @@ impl CollisionWorld {
         let Some(door) = self.doors.iter().find(|d| d.range.contains(&i)) else { return 0 };
         let blast = if matches!(door.door.motion, crate::door::Motion::Swing { .. }) { BLASTS } else { 0 };
         let t = &self.tris[i];
-        let texture = if door.door.ray_body == crate::door::RayBody::Polygon { t.passes | self.passes.get(t.material).copied().unwrap_or(0) } else { 0 };
+        let texture = if door.door.ray_body == crate::door::RayBody::Polygon { t.passes | self.material_passes(t.material) } else { 0 };
         blast | texture
     }
 
@@ -2420,7 +2477,7 @@ impl CollisionWorld {
         let mut out: Vec<(f32, usize)> = self.tris_along(origin, dir, max_dist).into_iter()
             .map(|i| (i as usize, &self.tris[i as usize]))
             .filter(|(i, t)| t.ray && !t.off && !self.glass_tris.contains(i) && !self.door_tris.contains(i))
-            .filter(|(i, t)| (self.leaves && self.leaf_cards.contains_key(i)) || (t.passes | self.passes.get(t.material).copied().unwrap_or(0)) & BULLETS != 0)
+            .filter(|(i, t)| (self.leaves && self.leaf_cards.contains_key(i)) || (t.passes | self.material_passes(t.material)) & BULLETS != 0)
             .filter_map(|(_, t)| crate::combat::ray_triangle(origin, dir, t.a, t.b, t.c).filter(|&d| d <= max_dist).map(|d| (d, t.material)))
             .collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2453,7 +2510,7 @@ impl CollisionWorld {
 
     /// As `bullet_hit_in`, past unbroken glass, which a bullet breaks and goes on through
     pub fn bullet_hit_past_glass(&self, origin: V3, dir: V3, max_dist: f32, rooms: &[u32]) -> Option<RayHit> {
-        let counts = |i: usize, t: &Tri| !self.glass_tris.contains(&i) && t.ray && !t.off && (t.room == NO_ROOM || rooms.contains(&t.room));
+        let counts = |i: usize, t: &Tri| t.ray && !t.off && (t.room == NO_ROOM || rooms.contains(&t.room)) && !self.glass_tris.contains(&i);
         self.nearest_where(origin, dir, max_dist, BULLETS | SHOT, counts).map(|(dist, i)| self.ray_hit(dist, i, dir))
     }
 
@@ -3030,6 +3087,16 @@ impl CollisionWorld {
         self.add_room_floor(NO_ROOM, y, z0, z1);
         self.carried.resize(self.tris.len() - 2, false);
         self.carried.resize(self.tris.len(), true);
+    }
+
+    /// A floor that rises toward +z from the ground at `z0` to `height` at `z1`, over x from `-half` to `half`
+    #[cfg(test)]
+    pub(crate) fn add_ramp(&mut self, z0: f32, z1: f32, height: f32, half: f32) {
+        let l = height.hypot(z1 - z0);
+        let n = [0.0, (z1 - z0) / l, -height / l];
+        let tri = |a, b, c| Tri { a, b, c, n, off: false, ajar: false, hidden: false, material: usize::MAX, room: NO_ROOM, wall: true, ray: true, passes: 0 };
+        let (a, b, c, d) = ([-half, 0.0, z0], [half, 0.0, z0], [half, height, z1], [-half, height, z1]);
+        self.add_test_tris(vec![tri(a, c, b), tri(a, d, c)]);
     }
 
     /// A ledge: the wall of `add_wall` with a floor on top of it, `depth` units deep.
@@ -4148,6 +4215,22 @@ pub(crate) mod tests {
         Some(CollisionWorld::from_map(&level, Params::default()))
     }
 
+    /// The floor under a point is asked of the faces over and under it alone, not of every face of its cell
+    #[test]
+    fn a_floor_is_looked_for_only_among_the_faces_over_the_point() {
+        let mut world = CollisionWorld::flat_floor(0.0, 1000.0);
+        let floor = world.tris[0].clone();
+        for i in 0..20 {
+            let x = 300.0 + i as f32 * 20.0;
+            world.tris.push(Tri { a: [x, 50.0, 300.0], b: [x + 10.0, 50.0, 300.0], c: [x + 10.0, 50.0, 310.0], room: 7, ..floor.clone() });
+        }
+        world.cells[0] = (0..world.tris.len() as u32).collect();
+        let tests = || crate::combat::RAY_TESTS.with(|n| n.get());
+        let before = tests();
+        world.floor_rooms([-500.0, 0.0, -500.0]);
+        assert!(tests() - before <= 2, "{} faces tried", tests() - before);
+    }
+
     #[test]
     fn rays_through_the_grid_meet_what_rays_against_every_face_do() {
         for name in ["rm11", "rm16", "rm05"] {
@@ -4718,6 +4801,9 @@ pub(crate) mod tests {
     // An object that can be destroyed (a television) stops no blast, though a bullet strikes it
     #[test]
     fn a_destructible_object_of_the_map_stops_no_blast() {
+        if crate::test_data_missing() {
+            return;
+        }
         let mut checked = 0;
         for (_, _, name) in crate::levels::list_levels() {
             let Ok(level) = map::read(Path::new(&name)) else { continue };
@@ -5203,6 +5289,27 @@ pub(crate) mod tests {
         assert!(world.sight_hit_in(eye, n, 120.0, &d.rooms).is_none_or(|h| h.door != Some(i)));
         let feet = [c[0], c[1] - 60.0, c[2]];
         assert!(world.door_clearance(&Player::new(feet), i) < 0.0, "the leaf still stops the body");
+    }
+
+    /// Rounds, eyes and blasts go between the bars of the Mint's gallery railing, a grenade does not; a recording made
+    /// before the rule keeps it solid
+    #[test]
+    fn rounds_go_through_the_mints_railing() {
+        if crate::test_data_missing() {
+            return;
+        }
+        let Ok(level) = crate::map::read(std::path::Path::new("data/map/mint/mint.map")) else { return };
+        let mut world = CollisionWorld::from_map(&level, Params::default());
+        let (from, way) = ([30180.0, 32917.0, 31136.0], [0.779_f32, 0.342, -0.525]);
+        let dir = scale(way, 1.0 / dot(way, way).sqrt());
+        let railing = |w: &CollisionWorld, through: u8| {
+            w.nearest(from, dir, 3000.0, through, false).and_then(|(_, i)| level.materials.materials.get(w.tris[i].material))
+                .is_some_and(|m| m.filename.eq_ignore_ascii_case("09_atrium_rail.tga"))
+        };
+        assert!(world.rail_gaps, "on in a level that has one");
+        assert_eq!([BULLETS, BLASTS, GRENADES].map(|t| railing(&world, t)), [false, false, true]);
+        world.rail_gaps = false;
+        assert_eq!([BULLETS, BLASTS, GRENADES].map(|t| railing(&world, t)), [true, true, true]);
     }
 
     // BT02's paper doors are boxes to rays: their texture's gunpass plays no part

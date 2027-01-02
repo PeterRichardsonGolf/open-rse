@@ -276,6 +276,13 @@ pub struct Carry {
     pub kind: Option<u8>,
 }
 
+/// The least and greatest (x, z) of a level's floors; none without a floor
+fn level_box(scene: &crate::shell::plan_map::Scene) -> Option<(P, P)> {
+    let mut corners = scene.rooms.iter().flat_map(|r| &r.floors).flat_map(|f| &f.tris).flatten().map(|p| [p[0], p[2]]).peekable();
+    corners.peek()?;
+    Some(plan_view::bounds(corners))
+}
+
 pub struct PlanPage {
     /// The mission, difficulty and plan file the page is of
     pub key: String,
@@ -511,9 +518,13 @@ impl PlanPage {
         match &mut self.view {
             Some(v) => {
                 (v.rect, v.u) = (l.map, l.u);
+                if v.level.is_none() {
+                    v.level = level_box(&map.scene);
+                }
             }
             None => {
                 let mut v = View::new(l.map, l.u, [0.0; 2], map.camera.yaw);
+                v.level = level_box(&map.scene);
                 let placed = self.ed.placed(self.ed.team);
                 let plane = |p: &PlanPoint| [p.at[0], p.at[2]];
                 match self.ed.chosen() {

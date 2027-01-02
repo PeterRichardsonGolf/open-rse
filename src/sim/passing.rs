@@ -330,6 +330,10 @@ impl Sim {
     /// (from where the tick began, `from`), in place of his own move this tick
     pub(super) fn npc_yields(&mut self, from: &[V3], dt: f32) {
         for i in 0..self.npcs.len() {
+            // A hostage, or a man who has given up, keeps the legs of a step aside no longer than the step
+            if self.yield_legs && (self.is_hostage(i) || self.npcs[i].surrendered()) {
+                self.npcs[i].legs = None;
+            }
             if !self.npcs[i].people.steps_aside() || self.npc_falling(i) {
                 continue;
             }
@@ -367,7 +371,12 @@ impl Sim {
         };
         let start = from.get(i).copied().unwrap_or([self.npcs[i].pos[0], self.npcs[i].floor, self.npcs[i].pos[2]]);
         let crouched = super::terrorist::kneels(self.npcs[i].stance);
-        let step = super::movement::pace(super::movement::Movement::Back, crouched, 0, 0) * crate::motion::scale(self.motion_clock) * self.npc_slow(i) * dt;
+        // With `Sim::yield_legs` he backs on the motion of his own walking back, at its pace
+        let backing = if self.yield_legs { self.step_aside_legs(i) } else { None };
+        let step = backing.map_or_else(
+            || super::movement::pace(super::movement::Movement::Back, crouched, 0, 0) * crate::motion::scale(self.motion_clock) * self.npc_slow(i),
+            |(_, _, speed)| speed,
+        ) * dt;
         let to = [start[0] + e[0] * step, start[1], start[2] + e[1] * step];
         let n_start = [start[0], start[1], start[2]];
         // A step he cannot take ends the step aside
@@ -392,6 +401,12 @@ impl Sim {
         // Facing the point behind him
         n.yaw = (-e[0]).atan2(-e[1]).to_degrees();
         n.walking = true;
+        if self.yield_legs {
+            n.legs = backing.map(|b| b.0);
+            if let Some((_, gait, _)) = backing {
+                n.gait = gait;
+            }
+        }
         // This tick he runs only his step aside
         n.people.stepped = true;
         if last {
@@ -401,6 +416,41 @@ impl Sim {
         if self.body_rooms {
             Sim::advance_body(&self.visibility, &self.level, self.sht.as_ref(), &mut self.npcs[i].walk_rooms, n_start, [to[0], floor, to[2]]);
         }
+    }
+
+    /// The motion, the gait and the speed character `i` backs with as he steps aside: at a run when his plan has him
+    /// running, on the limping, crouched, panicking or own backward walk. None for one whose motions are not the
+    /// terrorists'
+    fn step_aside_legs(&mut self, i: usize) -> Option<(&'static str, super::characters::Gait, f32)> {
+        use super::characters::Gait;
+        let table = self.leg_pace?;
+        // A hit leg comes before the crouch
+        let crouched = (super::terrorist::kneels(self.npcs[i].stance) && self.npcs[i].health.leg_wounds == 0).then_some("rmc_bk");
+        let hostage = self.is_hostage(i);
+        let n = &self.npcs[i];
+        let wading = n.wading;
+        let on_dry = |gait| if wading && gait == Gait::Run { Gait::Walk } else { gait };
+        if hostage {
+            let gait = on_dry(n.gait);
+            let way = super::terrorist::Way::Back;
+            let hurry = gait == Gait::Run;
+            let clip = crouched.or_else(|| self.hostage_row(i, hurry, way))?;
+            return Some((clip, gait, table.speed(clip)? * self.npc_slow(i)));
+        }
+        if !(self.terrorist_legs && self.terrorist_pace && self.pace.is_some() && n.has_terrorist_motions()) {
+            return None;
+        }
+        let slow = self.npc_slow(i);
+        let mut mind = n.mind.clone()?;
+        mind.stride = super::fight::Stride::Back;
+        let gait = on_dry(mind.gait);
+        let clip = crouched.unwrap_or_else(|| mind.table_legs(gait, n.health.leg_wounds > 0));
+        // The motion's own pace: a speed his plan sets is for the way he was walking
+        let full = table.speed(clip)? * slow;
+        self.npcs[i].mind = Some(mind);
+        // Backing he keeps his team's pace too
+        let speed = self.npcs[i].pace.walk(full, gait == Gait::Run);
+        Some((clip, gait, speed))
     }
 
     /// par+: rainbow_ai

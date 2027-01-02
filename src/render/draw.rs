@@ -1,5 +1,6 @@
 //! Drawing the level, characters, glass and weapons.
 
+use rogue_reborn::lighting::Lighting;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use rogue_reborn::{map, crp, glass, visibility, wound};
@@ -22,23 +23,45 @@ pub struct WeaponDraw {
     /// The faces of the model's other materials, each with its own texture (a grenade's body, its top
     /// and its lever): `verts` and `texture` are the main material's alone then
     pub others: Vec<(Option<u32>, Vec<[f32; 3]>, Vec<[f32; 2]>)>,
+    /// The colours the model's file gives the corners, for the main material and then for each of
+    /// `others`: kept for a grenade, which shows them in the air
+    pub colors: Vec<Vec<[f32; 3]>>,
 }
 
 /// `light` is the color the level's light gives the gun
 pub fn draw_weapon(wd: &WeaponDraw, textured: bool, light: [f32; 3]) {
+    draw_weapon_colored(wd, textured, &|_| light);
+}
+
+/// A model that takes no light (a grenade in the air): each corner in its file's colour, as `shade` shows it
+pub fn draw_weapon_own(wd: &WeaponDraw, textured: bool, shade: &dyn Fn([f32; 3]) -> [f32; 3]) {
+    draw_weapon_colored(wd, textured, &|own| shade(own));
+}
+
+/// How a corner of a model that takes no light shows its file's colour: through the level's gamma table, and white
+/// (the texture alone) in night vision
+pub fn file_shade(lighting: Option<&Lighting>, night: bool) -> impl Fn([f32; 3]) -> [f32; 3] + '_ {
+    move |own| if night { [1.0; 3] } else { lighting.map_or(own, |l| l.through_table(own)) }
+}
+
+fn draw_weapon_colored(wd: &WeaponDraw, textured: bool, shade: &dyn Fn([f32; 3]) -> [f32; 3]) {
     let parts = std::iter::once((wd.texture, &wd.verts, &wd.uvs)).chain(wd.others.iter().map(|(t, v, u)| (*t, v, u)));
     unsafe {
-        for (texture, verts, uvs) in parts {
+        for (n, (texture, verts, uvs)) in parts.enumerate() {
+            let shown = matches!((textured, texture), (true, Some(_)));
             if let (true, Some(tex)) = (textured, texture) {
                 glEnable(GL_TEXTURE_2D);
                 glBindTexture(GL_TEXTURE_2D, tex);
-                glColor4f(light[0], light[1], light[2], 1.0);
             } else {
                 glDisable(GL_TEXTURE_2D);
                 glColor4f(0.7, 0.7, 0.75, 1.0);
             }
             glBegin(GL_TRIANGLES);
-            for (v, uv) in verts.iter().zip(uvs) {
+            for (k, (v, uv)) in verts.iter().zip(uvs).enumerate() {
+                if shown {
+                    let c = shade(wd.colors.get(n).and_then(|c| c.get(k)).copied().unwrap_or([1.0; 3]));
+                    glColor4f(c[0], c[1], c[2], 1.0);
+                }
                 glTexCoord2f(uv[0], uv[1]);
                 glVertex3f(v[0], v[1], v[2]);
             }
@@ -54,7 +77,16 @@ pub struct FlashDraw {
 pub struct FlashPart {
     pub verts: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    /// The colour the model's file gives each corner
+    pub colors: Vec<[f32; 3]>,
     pub texture: u32,
+}
+
+impl FlashPart {
+    /// The colour the file gives corner `k`
+    pub fn color(&self, k: usize) -> [f32; 3] {
+        self.colors.get(k).copied().unwrap_or([1.0; 3])
+    }
 }
 
 pub struct FlashSpot {
@@ -86,6 +118,12 @@ pub fn draw_flash(flash: &FlashDraw, spot: &FlashSpot) {
 
 // Needs the weapon's model-view matrix to be current
 pub fn draw_flash_here(flash: &FlashDraw, spot: &FlashSpot) {
+    draw_model_here(flash, spot, &|_| [1.0; 3]);
+}
+
+/// A model at `spot` of the current space, scaled as it says, blended by its textures' alpha and
+/// writing no depth. `shade` gives each corner's colour from its file's
+pub fn draw_model_here(flash: &FlashDraw, spot: &FlashSpot, shade: &dyn Fn([f32; 3]) -> [f32; 3]) {
     if spot.scale <= 0.0 {
         return;
     }
@@ -98,11 +136,12 @@ pub fn draw_flash_here(flash: &FlashDraw, spot: &FlashSpot) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(0);
-        glColor4f(1.0, 1.0, 1.0, 1.0);
         for part in &flash.parts {
             glBindTexture(GL_TEXTURE_2D, part.texture);
             glBegin(GL_TRIANGLES);
-            for (v, uv) in part.verts.iter().zip(&part.uvs) {
+            for (k, (v, uv)) in part.verts.iter().zip(&part.uvs).enumerate() {
+                let c = shade(part.color(k));
+                glColor4f(c[0], c[1], c[2], 1.0);
                 glTexCoord2f(uv[0], uv[1]);
                 glVertex3f(v[0], v[1], v[2]);
             }
@@ -217,6 +256,7 @@ pub fn draw_character(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]]
     positions.extend(arrays.corner_vertex.iter().flat_map(|&i| verts[i as usize]));
     let mut colors = arrays.colors.borrow_mut();
     let lit = textured && light.is_some();
+    crate::render::dark::lit(lit);
     if let (true, Some(light)) = (lit, light) {
         light.corner_colors(c, verts, turns, &mut colors);
     }
@@ -272,7 +312,9 @@ pub fn draw_character(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]]
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(-1.0, -1.0);
         glEnable(GL_TEXTURE_2D);
-        glColor4f(glow[0], glow[1], glow[2], 1.0);
+        // (a blast's light is a light too, dark with the rest)
+        let [red, green, blue] = glow.map(|c| c * light.filter(|_| lit).map_or(1.0, |l| l.dark));
+        glColor4f(red, green, blue, 1.0);
         for (pi, part) in c.parts.iter().enumerate() {
             if part.blend || is_tga(&part.material) { continue; }
             let is_face = face.is_some() && rogue_reborn::actor::face_slot(&part.material).is_some();
@@ -290,6 +332,7 @@ pub fn draw_character(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]]
     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
     glDisableClientState(GL_VERTEX_ARRAY);
     }
+    crate::render::dark::lit(false);
 }
 
 /// The gunshot wounds on a character just drawn by `draw_character` with the same `arrays` and
@@ -300,6 +343,7 @@ pub fn draw_wounds(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]], w
         return;
     }
     let colors = arrays.colors.borrow();
+    crate::render::dark::lit(lit);
     unsafe {
         glEnable(GL_TEXTURE_2D);
         glBindTexture(GL_TEXTURE_2D, tex);
@@ -330,6 +374,7 @@ pub fn draw_wounds(c: &crp::Crp, arrays: &CharacterArrays, verts: &[[f32; 3]], w
         glDisable(GL_BLEND);
         glColor4f(1.0, 1.0, 1.0, 1.0);
     }
+    crate::render::dark::lit(false);
 }
 
 // Draw blended glass triangles (world space corners and UVs) with a material's texture
@@ -628,5 +673,20 @@ mod tests {
         assert!(!f.shows(0, 2.0, 2.025));
         assert!(f.shows(0, 2.075, 2.08));
         assert!(f.shows(1, 2.075, 2.08));
+    }
+}
+
+#[cfg(test)]
+mod shade_tests {
+    use super::*;
+    use rogue_reborn::dmp::Dmp;
+    use rogue_reborn::lighting::{Lighting, gamma_table};
+
+    #[test]
+    fn a_files_colour_is_shown_through_the_table_and_as_white_in_night_vision() {
+        let lit = Lighting::new(Dmp::none(), gamma_table(0.9));
+        assert_eq!(file_shade(Some(&lit), false)([0.5; 3]), [118.0 / 255.0; 3]);
+        assert_eq!(file_shade(Some(&lit), true)([0.5; 3]), [1.0; 3]);
+        assert_eq!(file_shade(None, false)([0.5; 3]), [0.5; 3], "no lights, no table");
     }
 }

@@ -1,5 +1,6 @@
 use std::time::Instant;
-use rogue_reborn::strip::layout::{StripLayout, LAYOUT_NAMES, OPACITY_RANGE, SCALE_RANGE};
+use rogue_reborn::shell::pages::LOOK_WORDS;
+use rogue_reborn::strip::layout::{LAYOUT_ALIASES, LAYOUT_NAMES, OPACITY_RANGE, SCALE_RANGE};
 use rogue_reborn::console::Console;
 use rogue_reborn::cvar::Cvar;
 #[cfg(feature = "viewmodel")]
@@ -101,7 +102,9 @@ pub struct Toggles {
     pub hud_style: usize,
     // The classic HUD's strip (par+: hud_strip): under a smaller view (0) or over the whole view
     // (1 overlay, 2 split, 3 compact), and its size and how solid it is there
-    pub hud_strip: usize,
+    /// The HUD LOOK last picked on the settings pages (`shell::pages::LOOK_WORDS`)
+    pub hud_look: &'static str,
+    pub hud_strip: &'static str,
     pub hud_strip_scale: f32,
     pub hud_strip_opacity: f32,
     // Whether our round heartbeat-sensor screen is drawn: 0 auto (with the modern HUD), 1 on, 2 off
@@ -110,6 +113,8 @@ pub struct Toggles {
     pub view_level: usize,
     /// The strip's page: 0 the member page, 1 the teams' maps (not saved)
     pub action_page: usize,
+    /// The orders page as it stands: its input, its pointer and its buttons
+    pub orders: rogue_reborn::strip::orders::OrdersPage,
     // How large the menus over a game are drawn: 0 as the original at its own video mode; 1 as large
     // as the shell is drawn
     pub menu_scale: usize,
@@ -123,6 +128,8 @@ pub struct Toggles {
     // The next point of the team's plan, as a dot or an arrow, and the action word with it
     pub hud_waypoints: bool,
     pub hud_waypoint_action: bool,
+    // The same marker over the classic HUD's view
+    pub hud_classic_waypoints: bool,
     // The icon of what the use key would do, in the bottom middle box
     pub hud_context_icon: bool,
     // The strip's small map drawn with the modern HUD (and full map toggle / zoom keys)
@@ -175,6 +182,8 @@ pub struct Toggles {
     pub pad_analog_walk: bool,
     /// How far the left stick is pushed now, in the steps of `Input::stick` (0: no stick)
     pub pad_push: u8,
+    // A pad is read whose stick looks up and down (`PadInput::turns_pitch`)
+    pub stick_pitch: bool,
     // Whether your bullets and grenades, and your teammates', hurt teammates (the sim's `friendly_fire`)
     pub friendly_fire: bool,
     // The game stopped by the `pause` command, the `speed` it runs at (1: its own) and the reticle
@@ -192,6 +201,8 @@ pub struct Toggles {
     // loud it is (ours: the original has no slider for it, so full)
     pub menu_music: bool,
     pub menu_music_volume: f32,
+    /// The movies are drawn as large as the display takes them
+    pub movie_fit: bool,
     // The SOUND page's rows (MASTER, AMBIENT, GUNSHOT, FOOTSTEP, RADIO CHATTER, SHELL SOUND)
     pub sound_levels: rogue_reborn::sound::Levels,
     // Ours, off by default: how 3D sounds are heard beyond what the original does
@@ -231,8 +242,12 @@ pub struct Toggles {
     pub cam3p_active: bool,
     // Whether the aim button's zoom lasts only while it is held (input feel, client side only)
     pub zoom_hold: bool,
+    // Whether the first gun comes back by itself after a grenade is thrown (input feel, client side only)
+    pub throw_to_gun: bool,
     // With the aim input held, the pad's d-pad up and down step the zoom in and out (input feel, client side only)
     pub pad_dpad_zoom: bool,
+    // The scope steps the player left his guns at with the aim button down
+    pub aim_steps: AimSteps,
     // Whether the menus show a pop-up tip over a control (the original's ShowTooltips)
     pub show_tooltips: bool,
     // The MODS page's four boxes (the original's DisableDefault...Items): a kit list is read from
@@ -288,9 +303,12 @@ pub struct Toggles {
     pub unlimited_practice: bool,
     // Leaves hide a man but stop no bullet (`Sim::set_leaf_concealment`)
     pub leaf_concealment: bool,
+    // A hostage who has closed up stays till his man is well off (`Sim::hostages_hold_back`)
+    // par+: hostages_hold_back
+    pub hostages_hold_back: bool,
     // Living men stand clear of walls and are not hit past them (`Sim::body_clearance`)
     pub body_clearance: bool,
-    // The original's UseActionGamma: with it off the 3D world is lit with no gamma (read at start)
+    // The original's UseActionGamma: with it off the 3D world is lit with no gamma
     pub use_action_gamma: bool,
     // The original's ProjectedTextures: gates the pool of blood under a corpse
     pub projected_textures: bool,
@@ -404,8 +422,8 @@ pub struct Toggles {
     // of dust, fragments, embers, chips and glints of casing; a hit's splinters, chips, sparks and
     // dust (the setting `fx_extras`)
     pub fx_extras: bool,
-    // Our addition (the setting `blast_whiteout`): a blast near the player whites out the view and
-    // rings and thumps in the ears, as a flashbang does; what the original does is not known
+    // Our addition (the setting `blast_whiteout`): a near blast shakes, squints and whites out the
+    // view, knocks the head and rings and thumps in the ears, on top of the original's
     pub blast_whiteout: bool,
     // Our addition (the setting `near_miss_whiz`): a terrorist's bullet passing close by the
     // player, without a hit, whizzes
@@ -424,7 +442,7 @@ pub struct Toggles {
     // A frame longer than this many milliseconds is written to the events file as a `hitch` with where its
     // time went (the setting `hitch_ms`, an addition: 0 writes none)
     pub hitch_ms: f32,
-    // The original's ActionGammaValue, for the next start: the level and its textures are made with it
+    // ACTION GAMMA: the level is lit with it, and again when it changes
     pub gamma: f32,
     // The language (an index into gamedata::LANGUAGES) and the reticle set (its folder's name, or
     // "default" for the game's own; see gamedata::reticle_choices): Black Ops's language and
@@ -441,6 +459,13 @@ pub struct Toggles {
 pub const ARMS_FOV: f32 = 100.0;
 #[cfg(feature = "viewmodel")]
 pub const VIEWMODEL_OFFSET: Pose = Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 };
+
+/// par+: handling
+/// Whether the guns handle as ours, from the settings `handling`, `rainbow_ai` and `elite_off`: the setting is "modern", or the
+/// elite team is on with its own handling. A game played alone and the server of one played together both ask this
+pub fn handles_modern(handling: &str, rainbow_ai: &str, elite_off: &str) -> bool {
+    handling == "modern" || (rainbow_ai == "elite" && rogue_reborn::sim::squad::Switches::parse(elite_off).is_ok_and(|s| s.handling))
+}
 
 impl Toggles {
     // Whether the squad builds the tactical maps when the mission starts: the setting asks for
@@ -505,7 +530,7 @@ impl Toggles {
 
     // Whether the guns handle as ours (the sim's `modern_handling`): the setting is "modern"
     pub fn modern_handling(&self) -> bool {
-        self.handling == "modern" || (self.rainbow_ai == "elite" && rogue_reborn::sim::squad::Switches::parse(self.elite_off).is_ok_and(|s| s.handling))
+        handles_modern(self.handling, self.rainbow_ai, self.elite_off)
     }
 
     // The settings the rules of a game played alone read (`recording::Rules::live`)
@@ -518,6 +543,7 @@ impl Toggles {
             unlimited_practice: self.unlimited_practice,
             leaf_concealment: self.leaf_concealment,
             body_clearance: self.body_clearance,
+            hostages_hold_back: self.hostages_hold_back,
             hunt_teams: self.hunt_teams,
             friendly_fire: self.friendly_fire,
             room_entry: self.team_room_entry,
@@ -620,12 +646,17 @@ impl Toggles {
         self.third_person && self.zoom_factor <= 1.0
     }
 
+    /// The field of view now over the one set: a look turns that much less
+    pub fn view_ratio(&self, aim: f32) -> f32 {
+        if self.modern_view && self.fov > 0.0 {
+            return rogue_reborn::fov::view_gain(self.world_fov(aim), self.fov);
+        }
+        look_scale(self.aim_fov_scale, aim) / self.zoom_factor.max(1.0)
+    }
+
     // Mouse and pad look, in degrees per cursor unit: finer as the view narrows
     pub fn look_sensitivity(&self, aim: f32) -> f32 {
-        if self.modern_view && self.fov > 0.0 {
-            return self.sensitivity * rogue_reborn::fov::view_gain(self.world_fov(aim), self.fov);
-        }
-        self.sensitivity * look_scale(self.aim_fov_scale, aim) / self.zoom_factor.max(1.0)
+        self.sensitivity * self.view_ratio(aim)
     }
 
     // The `navgoal` command's point (None: `navgoal off`), in map units
@@ -635,16 +666,9 @@ impl Toggles {
 }
 
 impl Toggles {
-    /// The 3D view's rectangle in a window of `size` with a panel `panel_h` pixels tall: the size
-    /// level's in the original's HUD, and the whole window in the modern one, whatever the level
-    pub fn view_rect(&self, size: [i32; 2], panel_h: i32) -> [i32; 4] {
-        // The modern HUD, and the classic one's strip drawn over the view (hud_strip), leave the view the window
-        if rogue_reborn::hud_modern::HudStyle::from_index(self.hud_style) == rogue_reborn::hud_modern::HudStyle::Modern
-            || StripLayout::from_index(self.hud_strip) != StripLayout::Original
-        {
-            return [0, 0, size[0], size[1]];
-        }
-        rogue_reborn::viewport::view_rect(rogue_reborn::viewport::level_of_setting(self.view_level), size, panel_h)
+    /// The 3D view's rectangle in a window of `size`: the whole window, whichever HUD is drawn over it
+    pub fn view_rect(&self, size: [i32; 2]) -> [i32; 4] {
+        [0, 0, size[0], size[1]]
     }
 
     /// As a mission starts: the view takes the size of the action display chosen, unless another
@@ -708,12 +732,14 @@ impl Toggles {
             aim_time: 0.15,
             hud_scale: 1.0,
             hud_style: 0,
-            hud_strip: 0,
+            hud_look: "auto",
+            hud_strip: "overlay",
             hud_strip_scale: 1.0,
             hud_strip_opacity: 1.0,
             sensor_panel: 0,
             view_level: rogue_reborn::viewport::setting_of_level(rogue_reborn::viewport::DEFAULT_LEVEL),
             action_page: 0,
+            orders: Default::default(),
             menu_scale: 0,
             quick_restart: false,
             testrun_card_size: 0,
@@ -721,6 +747,7 @@ impl Toggles {
             hud_panels: true,
             hud_waypoints: true,
             hud_waypoint_action: true,
+            hud_classic_waypoints: false,
             hud_context_icon: true,
             hud_map: false,
             hud_stance: 0,
@@ -745,6 +772,7 @@ impl Toggles {
             lean_move: false,
             pad_analog_walk: false,
             pad_push: 0,
+            stick_pitch: false,
             friendly_fire: true,
             man_down: "off",
             stopped: false,
@@ -754,6 +782,7 @@ impl Toggles {
             music_volume: 1.0,
             menu_music: true,
             menu_music_volume: 1.0,
+            movie_fit: false,
             sound_levels: rogue_reborn::sound::Levels::default(),
             sound_extras: rogue_reborn::sound::Extras::default(),
             room_reverb: true,
@@ -773,7 +802,9 @@ impl Toggles {
             cam3p_left: false,
             cam3p_active: false,
             zoom_hold: false,
+            throw_to_gun: false,
             pad_dpad_zoom: false,
+            aim_steps: AimSteps::default(),
             show_tooltips: true,
             disable_default: [false; 4],
             death_fall_speed: "1",
@@ -782,8 +813,8 @@ impl Toggles {
             modern_view: false,
             fire_mode_announce: false,
             hunt_safe_distance: "0",
-            bullet_holes: rogue_reborn::impact::BULLET_NUMBER as f32,
-            detail_level: 1,
+            bullet_holes: rogue_reborn::impact::MOST_HOLES,
+            detail_level: 2,
             rate_of_fire: 0,
             always_run: false,
             auto_targeting: true,
@@ -794,7 +825,8 @@ impl Toggles {
             view_started: false,
             unlimited_practice: false,
             leaf_concealment: false,
-            body_clearance: false,
+            body_clearance: true,
+            hostages_hold_back: true,
             map_zoom: rogue_reborn::map_view::NORMAL_ZOOM,
             use_action_gamma: true,
             projected_textures: true,
@@ -803,9 +835,9 @@ impl Toggles {
             retain_gun_models: true,
             lod_skip: false,
             mip_skip: false,
-            texture_filtering: 1,
+            texture_filtering: rogue_reborn::texture_options::DEFAULT_FILTERING,
             video_resolution: "",
-            particle_fountains: 8,
+            particle_fountains: 12,
             darkmaps: false,
             antialiased_fonts: true,
             hunt_uncapped: false,
@@ -903,13 +935,12 @@ pub fn console(toggles: &mut Toggles) -> Console<Toggles> {
     c.add_cvar(Cvar::bool("flash_wash", "a flashbang not looked at that goes off in sight washes the view pale for a moment (an addition, off by default)", false, |t: &mut Toggles| &mut t.flash_wash).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("hostage_flash", "a flashbang also stuns a hostage who is up, as it does a terrorist (an addition, off by default: in the original a flash leaves a conscious hostage unaffected; a game played alone only)", false, |t: &mut Toggles| &mut t.hostage_flash).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("effective_flashes", "a terrorist a flashbang reaches can neither see, hear nor fire until it wears off, 3 to 5 seconds (an addition, off by default: in the original it goes on firing with a wider spread; a game played alone only)", false, |t: &mut Toggles| &mut t.effective_flashes).archived().enhancement("0", "1"));
-    c.add_cvar(Cvar::bool("blast_whiteout", "a blast near the player whites out the view, rings and thumps in the ears and dulls the sound for a while (an addition, off by default: what the original does to a player near a blast is not known; the shake and the knock of the head show either way)", false, |t: &mut Toggles| &mut t.blast_whiteout).archived().enhancement("0", "0"));
+    c.add_cvar(Cvar::bool("blast_whiteout", "a near blast shakes, dazzles and rings more than the original's: the view shakes, squints and whites out, the head is knocked, the ears ring and thump and the sound dulls (an addition, off by default)", false, |t: &mut Toggles| &mut t.blast_whiteout).archived().enhancement("0", "0"));
     c.add_cvar(Cvar::bool("near_miss_whiz", "a bullet from a terrorist that passes close by you without hitting you whizzes (an addition: the original plays no sound for a near miss; off by default)", false, |t: &mut Toggles| &mut t.near_miss_whiz).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("corpse_wounds", "a bullet that crosses a dead body leaves a wound on it where it went in (an addition, off by default)", false, |t: &mut Toggles| &mut t.corpse_wounds).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("dynamic_blast_light", "blasts and muzzle flashes light the world and the characters near them (an addition: the original relights nothing, its flashes are sprites)", false, |t: &mut Toggles| &mut t.dynamic_blast_light).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::float("hitch_ms", "Log frames longer than this many milliseconds, with where their time went. Set to 0 to turn off hitch events. Frame summaries continue.", rogue_reborn::hitch::DEFAULT_BUDGET_MS, (0.0, 10000.0), false, |t: &mut Toggles| &mut t.hitch_ms).archived().enhancement("0", "50"));
-    c.add_cvar(Cvar::float("gamma", "the original's ActionGammaValue for the 3D world: below 1 darkens, above 1 brightens; the level and its textures are made with it as they load, so it applies from the next start", rogue_reborn::lighting::DEFAULT_GAMMA, (0.1, 3.0), false, |t: &mut Toggles| &mut t.gamma).archived().original()
-        .on_change(|_| Some("gamma applies from the next start".to_string())));
+    c.add_cvar(Cvar::float("gamma", "ACTION GAMMA, how bright the 3D world is drawn: below 1 darkens, above 1 brightens", rogue_reborn::lighting::DEFAULT_GAMMA, (0.1, 3.0), false, |t: &mut Toggles| &mut t.gamma).archived().original());
     c.add_cvar(Cvar::int("language", "the language, as Black Ops's language tool sets it: the game reads that language's fonts (fontsXX.fdf; English the plain file, and English where a language has none)", 0, |_| rogue_reborn::gamedata::LANGUAGES.len(), |t: &mut Toggles| &mut t.language).choices(&rogue_reborn::gamedata::LANGUAGE_NAMES).archived().original()
         .on_change(|t| {
             rogue_reborn::gamedata::set_language(t.language);
@@ -959,20 +990,23 @@ pub fn console(toggles: &mut Toggles) -> Console<Toggles> {
     c.add_cvar(Cvar::float("aim_time", "seconds to bring the gun up to aim, and to lower it", 0.15, (0.0, 2.0), true, |t: &mut Toggles| &mut t.aim_time).archived().enhancement("0.15", "0.15"));
     c.add_cvar(Cvar::float("aim_assist", "aim assist on a pad: 0 off, 1 low, 2 medium, 3 high; a shot near a terrorist goes to his chest", 2.0, (0.0, 3.0), false, |t: &mut Toggles| &mut t.aim_assist).archived().enhancement("0", "2"));
     c.add_cvar(Cvar::float("hud_scale", "the HUD's size, 1 being the original's proportion at 640x480", 1.0, rogue_reborn::hud_modern::HUD_SIZES, false, |t: &mut Toggles| &mut t.hud_scale).archived().original());
+    c.add_cvar(Cvar::bool("movie_fit", "the movies are drawn as large as the display takes them, their shape kept (off: at their own size in the middle, as the original)", false, |t: &mut Toggles| &mut t.movie_fit).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::int("menu_scale", "how large the quick menu and the windows over a game are: 0 or original (as large as in the original at its VIDEO RESOLUTION, shown on this display), 1 or large (as large as the main menu is drawn)", 0, |_| MENU_SCALE_NAMES.len(), |t: &mut Toggles| &mut t.menu_scale).choices(&MENU_SCALE_NAMES).archived().enhancement("original", "large"));
     c.add_cvar(Cvar::bool("quick_restart", "the quick menu (Esc) gets a RESTART MISSION button below ABORT MISSION: after its confirm the mission starts again from its start with the same plan, team and kit, as the debriefing's RETRY ACTION does (an addition: the original's quick menu has no such button; off by default)", false, |t: &mut Toggles| &mut t.quick_restart).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::int("testrun_card_size", "how large the test run's card is drawn: 100%, 125% or 150% (by its number, 0 to 2, or its name)", 0, |_| crate::testrun_card::SIZES.len(), |t: &mut Toggles| &mut t.testrun_card_size).choices(&crate::testrun_card::SIZE_NAMES).archived().enhancement("100%", "100%"));
     c.add_cvar(Cvar::int("view_level", "the size of the 3D view, 0 to 8 for the original's levels 1 to 9 (8 is level 9, the whole window with the map and the ammo in its corners and no panel) and 9 for the whole window alone; the view starts at level 8, or where action_display puts it; viewsize steps it by levels; with the modern HUD the view is the whole window", rogue_reborn::viewport::setting_of_level(rogue_reborn::viewport::DEFAULT_LEVEL), |_| rogue_reborn::viewport::MAX_LEVEL as usize, |t: &mut Toggles| &mut t.view_level).original());
-    c.add_cvar(Cvar::int("action_page", "which page the original's strip shows: 0 or member (the small map, the inventory window and the member page), 1 or maps (the teams' maps in their place); the actionbar command flips it, and it starts on the member page each mission", 0, |_| rogue_reborn::strip::page::PAGE_NAMES.len(), |t: &mut Toggles| &mut t.action_page).choices(&rogue_reborn::strip::page::PAGE_NAMES).original());
+    c.add_cvar(Cvar::int("action_page", "which page the original's strip shows: 0 or member (the small map, the inventory window and the member page), 1 or maps (the teams' maps in their place), 2 or orders (the orders page's buttons in their place); the actionbar command flips it, and it starts on the member page each mission", 0, |_| rogue_reborn::strip::page::PAGE_NAMES.len(), |t: &mut Toggles| &mut t.action_page).choices(&rogue_reborn::strip::page::PAGE_NAMES).original());
     c.add_cvar(Cvar::pick("camera_follow", "how the third-person camera follows the man: classic (the slow glide, the same at any frame rate) or close (it keeps up with him)", "classic", || &["classic", "close"], |t: &mut Toggles| &mut t.camera_follow).archived().enhancement("classic", "close"));
     c.add_cvar(Cvar::int("hud_style", "which HUD is drawn: 0 or modern (corner panels, drawn at the screen's height), 1 or original (the original's text lines)", 0, |_| rogue_reborn::hud_modern::STYLE_NAMES.len(), |t: &mut Toggles| &mut t.hud_style).choices(&rogue_reborn::hud_modern::STYLE_NAMES).archived().enhancement("original", "modern"));
-    c.add_cvar(Cvar::int("hud_strip", "where the original HUD's strip stands: 0 or original (under a smaller view, as the original has it), 1 or overlay (in one piece over a full view), 2 or split (the map at the left, the teams at the right, the rest in the middle), 3 or compact (over a full view without the member page)", 0, |_| LAYOUT_NAMES.len(), |t: &mut Toggles| &mut t.hud_strip).choices(&LAYOUT_NAMES).archived().enhancement("original", "overlay"));
+    c.add_cvar(Cvar::pick("hud_look", "the HUD LOOK last picked on the settings pages: modern, original or large (auto: none picked, it is worked out from the HUD's settings)", "auto", || &LOOK_WORDS, |t: &mut Toggles| &mut t.hud_look).archived().enhancement("auto", "auto"));
+    c.add_cvar(Cvar::pick("hud_strip", "how the original HUD's strip stands over the view: overlay (in one piece), split (the map at the left, the teams at the right, the rest in the middle) or compact (without the member page)", "overlay", || &LAYOUT_NAMES, |t: &mut Toggles| &mut t.hud_strip).aliases(&LAYOUT_ALIASES).archived().enhancement("overlay", "overlay"));
     c.add_cvar(Cvar::float("hud_strip_scale", "the size of the strip over a full view (hud_strip overlay, split or compact), 1 being as large as the original's strip on this screen", 1.0, SCALE_RANGE, false, |t: &mut Toggles| &mut t.hud_strip_scale).archived().enhancement("1", "1"));
     c.add_cvar(Cvar::float("hud_strip_opacity", "how solid the strip over a full view is (hud_strip overlay, split or compact), 1 hiding the view behind it", 1.0, OPACITY_RANGE, false, |t: &mut Toggles| &mut t.hud_strip_opacity).archived().enhancement("1", "1"));
     c.add_cvar(Cvar::int("sensor_panel", "the round heartbeat-sensor screen (ours): auto shows it with the modern HUD only; the original shows the sensor's finds on its map", 0, |_| rogue_reborn::hud_modern::SENSOR_PANEL_NAMES.len(), |t: &mut Toggles| &mut t.sensor_panel).choices(&rogue_reborn::hud_modern::SENSOR_PANEL_NAMES).archived().enhancement("off", "auto"));
     c.add_cvar(Cvar::bool("hud_panels", "draw coloured team boxes behind the modern HUD's blocks (off: the bare text and pictures)", true, |t: &mut Toggles| &mut t.hud_panels).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("hud_waypoints", "show the next point of your team's plan on the modern HUD: a dot on the point, an arrow at the screen's edge when it is out of view", true, |t: &mut Toggles| &mut t.hud_waypoints).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("hud_waypoint_action", "say the point's action with its dot (WAIT ALPHA, BREACH; an addition: the stock game draws none)", true, |t: &mut Toggles| &mut t.hud_waypoint_action).archived().enhancement("0", "1"));
+    c.add_cvar(Cvar::bool("hud_classic_waypoints", "show the next point of your team's plan over the original HUD's view as well, as the modern HUD does (hud_waypoint_action says its action; an addition: the stock game draws none)", false, |t: &mut Toggles| &mut t.hud_classic_waypoints).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("hud_context_icon", "show what the use key would do (open a door, climb a ladder, take a hostage along) in the bottom middle box of the modern HUD", true, |t: &mut Toggles| &mut t.hud_context_icon).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("hud_map", "show the strip's small tactical map on the modern HUD, with its zoom and full-map keys (off by default)", false, |t: &mut Toggles| &mut t.hud_map).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::int("hud_stance", "the stance the modern HUD's figure shows: 0 or auto (yours), stand, crouch, prone (the game has no prone yet: this is how its figure is looked at)", 0, |_| 4, |t: &mut Toggles| &mut t.hud_stance).choices(&["auto", "stand", "crouch", "prone"]));
@@ -1005,8 +1039,10 @@ pub fn console(toggles: &mut Toggles) -> Console<Toggles> {
     c.add_cvar(Cvar::int("music_mission", "what plays in a mission: 0 or original (a short track now and then, a sting when your operative goes down), 1 or soundtrack (the CD as well, one track after another)", 0, |_| rogue_reborn::music::MISSION_MUSIC_NAMES.len(), |t: &mut Toggles| &mut t.music_mission).choices(&rogue_reborn::music::MISSION_MUSIC_NAMES).archived().enhancement("original", "soundtrack"));
     c.add_cvar(Cvar::bool("pad_analog_walk","how far the pad's left stick is pushed sets how fast you walk: a light push creeps, a full one walks, and run stays on its button (the original walks at one pace)", false, |t: &mut Toggles| &mut t.pad_analog_walk).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("lean_move","walk while leaning, as newer tactical shooters let you (the original stands you still)", false, |t: &mut Toggles| &mut t.lean_move).archived().enhancement("0", "1"));
+    // par+: hostages_hold_back
+    c.add_cvar(Cvar::bool("hostages_hold_back", "a hostage who has closed up on the man he follows stays where he is until that man is 225 units off; off, he follows again beyond 120 once the man stands (on by default)", true, |t: &mut Toggles| &mut t.hostages_hold_back).archived().enhancement("0", "1"));
     // par+: body_clearance
-    c.add_cvar(Cvar::bool("body_clearance", "living men stand clear of walls, and a bullet does not count on a limb or gun that a wall or a shut door cuts off from its man (an addition; off by default)", false, |t: &mut Toggles| &mut t.body_clearance).archived().enhancement("0", "1"));
+    c.add_cvar(Cvar::bool("body_clearance", "living men stand clear of walls, and a bullet does not count on a limb or gun that a wall or a shut door cuts off from its man (an addition; on by default)", true, |t: &mut Toggles| &mut t.body_clearance).archived().enhancement("0", "1"));
     // par+: leaf_concealment
     c.add_cvar(Cvar::bool("leaf_concealment", "bullets go through leaves and bushes, which still hide a man: both sides see through their gaps; trunks stop bullets as ever (an addition; off by default)", false, |t: &mut Toggles| &mut t.leaf_concealment).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("friendly_fire", "bullets and grenades hurt and kill your teammates, as in the original (off: they pass through)", true, |t: &mut Toggles| &mut t.friendly_fire).archived().original());
@@ -1060,6 +1096,7 @@ pub fn console(toggles: &mut Toggles) -> Console<Toggles> {
     c.add_cvar(Cvar::pick("death_fall_speed", "how many times as fast as its motion a terrorist's death fall plays: 1, 1.5, 2 or 3, so a body lies still sooner (an addition: the original plays it at 1; hostages and operatives always fall at 1; off by default; a hosted game follows the host's)", "1", || &DEATH_FALL_SPEEDS, |t: &mut Toggles| &mut t.death_fall_speed).choices(&DEATH_FALL_SPEED_NAMES).archived().enhancement("1", "2"));
     c.add_cvar(Cvar::pick("fog_distance", "how many times as far as the mission says its fog starts and ends: 1, 1.5, 2 or 3, so a foggy level is less thick (an addition: the original draws the mission's own distances; 1 by default)", "1", || &FOG_DISTANCES, |t: &mut Toggles| &mut t.fog_distance).choices(&FOG_DISTANCE_NAMES).archived().enhancement("1", "1"));
     c.add_cvar(Cvar::bool("pad_dpad_zoom", "with the pad's aim trigger held, the d-pad's up and down step the zoom in and out, in place of what they do alone (an addition: the original's pad has no such steps; off by default; only your own input)", false, |t: &mut Toggles| &mut t.pad_dpad_zoom).archived().enhancement("0", "1"));
+    c.add_cvar(Cvar::bool("throw_to_gun", "after you throw a grenade your primary weapon comes back by itself (an addition: in the original you stay on the grenades, and with none left your hands are empty until you pick something; off by default; only your own input)", false, |t: &mut Toggles| &mut t.throw_to_gun).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("zoom_hold", "the aim button's zoom lasts only while you hold it: pressing steps to the scope's first zoom and letting go returns to the normal view (only the first: a key bound to the zoom command steps on while the aim button is held; the binoculars keep their own zoom) (an addition: the original's button steps on a press and stays zoomed until pressed again; off by default; only your own input)", false, |t: &mut Toggles| &mut t.zoom_hold).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::pick("handling", "how your and your team's guns handle: original (as each gun's file has it) or modern (ours: the spread stays tight up to a walk and only a sprint blooms it, by speed over the ground; a shot opens it half as much and it closes in 0.6 of the time; a wound doubles it; quiet 5.56 and 7.62 rifles hit as the loud ones; frags reach as real ones; terrorists aim as the original; rainbow_ai elite is modern unless elite_off handling; a hosted game follows the host)", "original", || &HANDLINGS, |t: &mut Toggles| &mut t.handling).archived().enhancement("original", "modern"));
     c.add_cvar(Cvar::bool("start_prompt", "a new mission played alone, and a restart, waits, paused, behind the original's prompt \"Press OK to start the mission.\" until OK (as the original's Prompt for Game Start; its DISABLE THIS DIALOG box turns this off). Never in a network game; not in a replay either, where whether the original shows it is not known", true, |t: &mut Toggles| &mut t.start_prompt).archived().original());
@@ -1067,8 +1104,8 @@ pub fn console(toggles: &mut Toggles) -> Console<Toggles> {
     c.add_cvar(Cvar::bool("prompt_default_plan", "going on from the planning pages' INTEL page asks \"Would you like to use HQ's plan for this mission?\" first (the original's Prompt for Default Plan; the question's DISABLE THIS DIALOG box turns this off)", true, |t: &mut Toggles| &mut t.prompt_default_plan).archived().original());
     c.add_cvar(Cvar::bool("require_insertion_point", "on the planning map a team's first waypoint can only be placed inside an insertion zone, when the mission has any (the original's Require Insertion Point option; off: anywhere)", true, |t: &mut Toggles| &mut t.require_insertion_point).archived().original());
     c.add_cvar(Cvar::bool("plan_3d_routes", "the planning map's 3D view shows every team's route, the markers and the recon signs of the shown floor (an addition, off by default: the original's 3D view shows the selected waypoint alone)", false, |t: &mut Toggles| &mut t.plan_3d_routes).archived().enhancement("0", "1"));
-    c.add_cvar(Cvar::float("bullet_holes", "how many bullet holes a level keeps before the oldest is replaced (the original's BulletNumber: its BULLET HOLES slider steps it by 20, 0 to 400; 240 as shipped; read when a mission starts, not when it is changed)", rogue_reborn::impact::BULLET_NUMBER as f32, (0.0, 400.0), false, |t: &mut Toggles| &mut t.bullet_holes).archived().original());
-    c.add_cvar(Cvar::int("detail_level", "the original's DETAIL LEVEL: 0 or low, 1 or medium, 2 or high. The options window's list writes that level's preset into the ADVANCED rows when it is picked; the number also counts a destroyed door's pieces (2, 4 or 5) from the next mission start", 1, |_| DETAIL_LEVEL_NAMES.len(), |t: &mut Toggles| &mut t.detail_level).choices(&DETAIL_LEVEL_NAMES).archived().original());
+    c.add_cvar(Cvar::float("bullet_holes", "how many bullet holes a level keeps before the oldest is replaced (the original's BulletNumber: its BULLET HOLES slider steps it by 20, 0 to 400; 240 as shipped, here 400 to begin with; read when a mission starts, not when it is changed)", rogue_reborn::impact::MOST_HOLES, (0.0, rogue_reborn::impact::MOST_HOLES), false, |t: &mut Toggles| &mut t.bullet_holes).archived().original());
+    c.add_cvar(Cvar::int("detail_level", "the original's DETAIL LEVEL: 0 or low, 1 or medium, 2 or high. The options window's list writes that level's preset into the ADVANCED rows when it is picked; the number also counts a destroyed door's pieces (2, 4 or 5) from the next mission start", 2, |_| DETAIL_LEVEL_NAMES.len(), |t: &mut Toggles| &mut t.detail_level).choices(&DETAIL_LEVEL_NAMES).archived().original());
     c.add_cvar(Cvar::int("rate_of_fire", "the original's PREFERRED RATE OF FIRE: what every gun starts in when the mission begins, the player's, the teammates' and the terrorists': 0 or auto (full auto), 1 or burst (three round burst), 2 or single (single round), 3 or safety (the trigger does nothing until the fire mode key steps it); a gun without the chosen mode starts in the fastest it has, and a safety is set on any gun; the men the AI plays then press the key themselves until their gun is in auto, else burst, else single. The gun of a man you take over goes to it too (with auto it keeps the mode it has), or to the mode you left that gun in when you played him before (an addition: in the original it keeps the mode the man's own presses gave it)", 0, |_| RATE_OF_FIRE_NAMES.len(), |t: &mut Toggles| &mut t.rate_of_fire).choices(&RATE_OF_FIRE_NAMES).archived().enhancement("auto", "single"));
     c.add_cvar(Cvar::bool("fire_mode_announce", "say FIRE MODE: and the mode on the screen when the fire mode key steps a gun (an addition: the original says nothing, the strip's frame shows the mode; off by default)", false, |t: &mut Toggles| &mut t.fire_mode_announce).archived().enhancement("0", "1"));
     c.add_cvar(Cvar::bool("auto_targeting", "the original's AUTO-TARGETING: the nearest enemy in sight close to where you look is taken as your target, and the crosshair and your shots swing onto him; not on HARD, and not in a game online", true, |t: &mut Toggles| &mut t.auto_targeting).archived().original());
@@ -1078,19 +1115,18 @@ pub fn console(toggles: &mut Toggles) -> Console<Toggles> {
     c.add_cvar(Cvar::bool("unlimited_practice", "the original's UNLIMITED PRACTICE: alone in a game the mission goes on after it is won or lost, until you leave it or the whole team is down", false, |t: &mut Toggles| &mut t.unlimited_practice).archived().original());
     c.add_cvar(Cvar::bool("invert_mouse", "the original's INVERT MOUSE: moving the mouse forward looks down and back looks up (the pad's stick is not changed)", false, |t: &mut Toggles| &mut t.invert_mouse).archived().original());
     c.add_cvar(Cvar::int("map_zoom", "the original's PREFERRED MAP ZOOM: how close the small map starts each mission, 0 or max_in, 1 or in, 2 or normal, 3 or out, 4 or max_out (the zoom keys change it from there)", rogue_reborn::map_view::NORMAL_ZOOM, |_| MAP_ZOOM_NAMES.len(), |t: &mut Toggles| &mut t.map_zoom).choices(&MAP_ZOOM_NAMES).archived().original());
-    c.add_cvar(Cvar::bool("use_action_gamma", "the original's USE ACTION GAMMA: the 3D world is lit with the gamma setting; off, with no gamma at all (read as the level loads, so from the next start)", true, |t: &mut Toggles| &mut t.use_action_gamma).archived().original()
-        .on_change(|_| Some("use_action_gamma applies from the next start".to_string())));
+    c.add_cvar(Cvar::bool("use_action_gamma", "USE ACTION GAMMA: the 3D world is drawn with the ACTION GAMMA setting; off, with no gamma at all", true, |t: &mut Toggles| &mut t.use_action_gamma).archived().original());
     c.add_cvar(Cvar::bool("projected_textures", "the original's PROJECTED TEXTURES: off, no pool of blood under a corpse (which also needs blood) and no light patch or scorch mark from a blast", true, |t: &mut Toggles| &mut t.projected_textures).archived().original());
     c.add_cvar(Cvar::bool("show_weatherfx", "the original's SHOW WEATHER FX: rain and snow in the mission's weather rooms, and the rain rooms' loops (read as the mission starts)", true, |t: &mut Toggles| &mut t.show_weatherfx).archived().original());
     c.add_cvar(Cvar::bool("retain_gun_models", "the original's SHOW WEAPONS AFTER DEATH (RetainGunModels): off, the gun goes from the hand of a dead man when his fall is over (a mine, a door charge and the binoculars stay)", true, |t: &mut Toggles| &mut t.retain_gun_models).archived().original());
     c.add_cvar(Cvar::bool("lod_skip", "the original's LOD SKIP: the men are drawn with a model of less detail, and with a coarser one still farther off; off, the finest at any distance", false, |t: &mut Toggles| &mut t.lod_skip).archived().original());
     c.add_cvar(Cvar::bool("mip_skip", "the original's MIP SKIP: the textures of the level and its people are loaded at half size, but for those that forbid it (read as the level loads, so from the next start)", false, |t: &mut Toggles| &mut t.mip_skip).archived().original()
         .on_change(|_| Some("mip_skip applies from the next start".to_string())));
-    c.add_cvar(Cvar::int("texture_filtering", "the original's TEXTURE FILTERING: 0 nearest, 1 linear, 2 mip nearest, 3 mip linear, 4 linear mip nearest, 5 linear mip linear. The mip choices change the textures that have smaller levels; nearest changes all of them (read as the level loads, so from the next start)", 1, |_| TEXTURE_FILTERING_NAMES.len(), |t: &mut Toggles| &mut t.texture_filtering).choices(&TEXTURE_FILTERING_NAMES).archived().original()
+    c.add_cvar(Cvar::int("texture_filtering", "the original's TEXTURE FILTERING: 0 nearest, 1 linear, 2 mip nearest, 3 mip linear, 4 linear mip nearest, 5 linear mip linear. The mip choices change the textures that have smaller levels; nearest changes all of them (read as the level loads, so from the next start)", rogue_reborn::texture_options::DEFAULT_FILTERING, |_| TEXTURE_FILTERING_NAMES.len(), |t: &mut Toggles| &mut t.texture_filtering).choices(&TEXTURE_FILTERING_NAMES).archived().original()
         .on_change(|_| Some("texture_filtering applies from the next start".to_string())));
     c.add_cvar(Cvar::text("video_resolution", "the original's RESOLUTION: the size the window opens at, as 1920x1080; empty for the usual size (the monitor's own in fullscreen). --resolution goes before it (read as the window opens, so from the next start)", "", |v| if v.is_empty() || crate::args::size_of(v).is_some() { Ok(()) } else { Err("it is a size such as 1920x1080, or nothing".to_string()) }, |t: &mut Toggles| &mut t.video_resolution).archived().original()
         .on_change(|_| Some("video_resolution applies from the next start".to_string())));
-    c.add_cvar(Cvar::int("particle_fountains", "the original's ParticleFountains (4, 8 or 12 by its detail level, 0 to 12 kept): kept as the original keeps it; no row has it", 8, |_| 13, |t: &mut Toggles| &mut t.particle_fountains).archived().original());
+    c.add_cvar(Cvar::int("particle_fountains", "the original's ParticleFountains (4, 8 or 12 by its detail level, 0 to 12 kept): kept as the original keeps it; no row has it", 12, |_| 13, |t: &mut Toggles| &mut t.particle_fountains).archived().original());
     c.add_cvar(Cvar::bool("darkmaps", "the original's Darkmaps: kept as the original keeps it; no row has it", false, |t: &mut Toggles| &mut t.darkmaps).archived().original());
     c.add_cvar(Cvar::bool("antialiased_fonts", "the original's AntialiasedFonts: kept as the original keeps it; no row has it", true, |t: &mut Toggles| &mut t.antialiased_fonts).archived().original());
     c.add_cvar(Cvar::pick("hunt_safe_distance", "a Terrorist Hunt's or Lone Wolf's terrorists start at least this many metres (0, 10, 20 or 30; 0 is off) in a straight line from where your team starts: its insertion point and yours; when the level has too few points that far, fewer terrorists start, and the game says how many (an addition: the original's own rule near the team is not known in single player and is left as it is; off by default; from the next hunt started; a replay keeps the one it was played with; not in a server's game)", "0", || &rogue_reborn::mission::SAFE_DISTANCES, |t: &mut Toggles| &mut t.hunt_safe_distance).choices(&HUNT_SAFE_DISTANCE_NAMES).archived().enhancement("0", "20"));
@@ -1175,6 +1211,8 @@ pub struct Pressed {
     pub zoom_in: bool,
     pub zoom_out: bool,
     pub detonate: bool,
+    /// The last of the five keys for weapons and items, as `sim::Input::select` has it
+    pub select: u8,
     pub lock_door: bool,
     pub puck: bool,
     pub quiet_room: bool,
@@ -1311,6 +1349,35 @@ pub fn pad_zoom_step(enabled: bool, aim_held: bool, input: rogue_reborn::binds::
         Input::PadDUp | Input::PadDUpHold => Some(true),
         Input::PadDDown | Input::PadDDownHold => Some(false),
         _ => None,
+    }
+}
+
+/// With hold to zoom, the step each gun's scope was last put at while the aim button was down: holding aim goes back to it, no
+/// zoom included, so that a scope stepped out of stays out. A gun never stepped goes to its first step.
+#[derive(Default)]
+pub struct AimSteps {
+    guns: std::collections::HashMap<String, usize>,
+    /// The step kept for the gun in hand now
+    now: Option<usize>,
+}
+
+impl AimSteps {
+    /// Once a frame: the gun in hand and its scope's step (`Sim::scope_step`), and whether the player has stepped it in this hold of
+    /// the aim button, with every step taken
+    pub fn see(&mut self, gun: Option<(&str, usize)>, stepped: bool) {
+        if let Some((name, step)) = gun.filter(|_| stepped) {
+            self.guns.insert(name.to_string(), step);
+        }
+        self.now = gun.and_then(|(name, _)| self.guns.get(name).copied());
+    }
+
+    /// The scope presses of the aim button going down: to the step kept, by way of the first; none when he left the scope
+    pub fn press(&self) -> Vec<u8> {
+        use rogue_reborn::sim::{ZOOM_FIRST, ZOOM_IN};
+        match self.now.unwrap_or(1) {
+            0 => Vec::new(),
+            step => std::iter::once(ZOOM_FIRST).chain(std::iter::repeat_n(ZOOM_IN, step - 1)).collect(),
+        }
     }
 }
 
@@ -1572,6 +1639,18 @@ mod tests {
         c.run(&mut toggles, "zoom_hold 1", &mut out);
         assert!(out.is_empty(), "{out:?}");
         assert!(toggles.zoom_hold);
+    }
+
+    #[test]
+    fn back_to_the_gun_after_a_throw_is_off_by_default_and_saved() {
+        let mut toggles = Toggles::new(&Args::default(), 0);
+        assert!(!toggles.throw_to_gun);
+        let mut c = console(&mut toggles);
+        let id = c.cvars().find("throw_to_gun").expect("a throw_to_gun setting");
+        assert!(c.cvars().get(id).archived);
+        let mut out = Vec::new();
+        c.run(&mut toggles, "throw_to_gun 1", &mut out);
+        assert!(out.is_empty() && toggles.throw_to_gun, "{out:?}");
     }
 
     // A flashbang's dark and wash over the view are ours (the original's are not known): a
@@ -1867,48 +1946,59 @@ mod tests {
         ("viewmodel_arms_fov", "only matters with viewmodel_arms, which is off both ways"),
         ("aim_time", "only matters when aiming narrows the view or moves the gun, which the original does not"),
         ("hud_dev", "a developer's readout, off both ways"),
+        ("hud_look", "a record of the look picked: the HUD's own settings say what is drawn"),
+        ("hud_strip", "the original's smaller view with the strip under it is not offered: over the view both ways"),
         ("hud_strip_scale", "a size the player tunes to taste: the original's both ways"),
         ("hud_strip_opacity", "how solid the player likes it: solid both ways"),
         ("hud_max_aspect", "only shapes the modern HUD, which the original's settings do not draw"),
-        ("blast_whiteout", "an effect of ours that stays off both ways: what the original does to a player near a blast is not known"),
+        ("blast_whiteout", "an effect of ours that stays off both ways: more shake, dazzle and ring than the original's"),
         ("elite_player_senses", "only read under elite; the owner picks its default after testing both ways"),
         #[cfg(feature = "viewmodel")]
         ("viewmodel_ads", "waits with the first-person arms work; off both ways until that is ready"),
     ];
 
     /// The enhancements whose built-in default is the enhanced value, not the original's
-    const DEFAULT_NOT_THE_ORIGINALS: [&str; 18] = ["lan_hunt", "pad_pointer", "elite_balance", "map_plans", "hitch_ms", "hrtf_low_angle", "elite_night_dark", "aim_assist", "hud_style", "sensor_panel", "hud_panels", "hud_waypoints", "hud_waypoint_action", "hud_context_icon", "team_search_help", "team_walk_through", "watch_late_finish", "crosshair_bloom"];
+    const DEFAULT_NOT_THE_ORIGINALS: [&str; 20] = ["hostages_hold_back", "body_clearance", "lan_hunt", "pad_pointer", "elite_balance", "map_plans", "hitch_ms", "hrtf_low_angle", "elite_night_dark", "aim_assist", "hud_style", "sensor_panel", "hud_panels", "hud_waypoints", "hud_waypoint_action", "hud_context_icon", "team_search_help", "team_walk_through", "watch_late_finish", "crosshair_bloom"];
+
+    // Every slider of the seven pages writes its value in a unit a player knows, never as a notch of twenty
+    #[test]
+    fn every_slider_of_the_added_pages_has_a_unit() {
+        use rogue_reborn::shell::pages::{unit, Unit, PAGES};
+        let mut toggles = Toggles::new(&Args::default(), 0);
+        let c = console(&mut toggles);
+        let table = rogue_reborn::cvar::Table::of(c.cvars(), &mut toggles);
+        let bare: Vec<&str> = PAGES.iter().flat_map(|p| p.2.iter().map(|r| r.0))
+            .filter(|key| table.get(key).is_some_and(|e| matches!(e.kind, rogue_reborn::cvar::TableKind::Float { .. })) && matches!(unit(key), Unit::None))
+            .collect();
+        assert!(bare.is_empty(), "sliders shown as a notch of twenty: {bare:?}");
+    }
 
     // The launcher's OPTIONS has every added setting: the in-game tabs' rows by themselves, the rest in a list of their own
     #[cfg(feature = "launcher")]
     #[test]
     fn every_added_setting_is_in_the_launcher_or_left_out_on_purpose() {
-        use rogue_reborn::launcher::settings::{self, LEFT_OUT, MORE_EXTRAS, MORE_GROUP};
-        use rogue_reborn::shell::{EXTRA_TABS, PAGE_EXTRAS, WIRED};
+        use rogue_reborn::launcher::settings::{self, LEFT_OUT};
+        use rogue_reborn::shell::{pages::PAGES, PAGE_EXTRAS, WIRED};
         let mut toggles = Toggles::new(&Args::default(), 0);
         let c = console(&mut toggles);
         let table = rogue_reborn::cvar::Table::of(c.cvars(), &mut toggles);
         let o = rogue_reborn::launcher::options::Options::default();
-        let extras = settings::extra_rows(&table, &o, &|_| None);
+        let extras = settings::extra_rows(&table, &|_| None);
         let names: Vec<&str> = extras.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["VIEW", "GAMEPLAY EXTRAS", "EFFECTS EXTRAS", MORE_GROUP]);
-        for ((_, _, tab), (name, rows)) in EXTRA_TABS.iter().zip(&extras) {
-            let want: Vec<(&str, &str)> = tab.iter().copied().filter(|(cvar, _)| !cvar.is_empty()).collect();
-            assert_eq!(rows.iter().map(|r| (r.key, r.title_key_or_text.as_str())).collect::<Vec<_>>(), want, "{name}");
+        assert_eq!(names, PAGES.map(|p| p.1));
+        for ((_, _, page), (name, rows)) in PAGES.iter().zip(&extras) {
+            assert_eq!(rows.iter().map(|r| (r.key, r.title_key_or_text.as_str())).collect::<Vec<_>>(), page.to_vec(), "{name}");
             for r in rows {
                 assert!(!r.inert, "{name}: {} is greyed", r.key);
                 assert_eq!(Some(r.help.as_str()), rogue_reborn::shell::tooltip::ours(r.key), "{name}: {}", r.key);
             }
         }
-        let more = &extras[3].1;
-        assert_eq!(more.iter().map(|r| r.key).collect::<Vec<_>>(), MORE_EXTRAS.iter().map(|m| m.0).collect::<Vec<_>>());
-        assert!(more.iter().all(|r| !r.inert && !r.help.is_empty() && !r.title_key_or_text.is_empty()), "{:?}", more.iter().filter(|r| r.inert).map(|r| r.key).collect::<Vec<_>>());
-        let mut listed: Vec<&str> = EXTRA_TABS.iter().flat_map(|t| t.2.iter().map(|r| r.0)).collect();
+        let mut listed: Vec<&str> = PAGES.iter().flat_map(|t| t.2.iter().map(|r| r.0)).collect();
         listed.extend(PAGE_EXTRAS.iter().map(|p| p.2));
         listed.extend(WIRED.iter().map(|w| w.2));
         listed.extend((0..settings::GROUPS.len()).flat_map(|g| settings::group_rows(g, &o, &|_| None)).map(|r| r.key));
         listed.extend(["sound_hrtf", "hrtf_low_angle"]);
-        for name in MORE_EXTRAS.iter().map(|m| m.0).chain(LEFT_OUT) {
+        for name in LEFT_OUT {
             assert!(!listed.contains(&name), "{name} is listed twice");
             listed.push(name);
         }
@@ -1919,6 +2009,27 @@ mod tests {
             .filter(|n| !n.starts_with("crosshair") && *n != "team_size" && !listed.contains(n))
             .collect();
         assert!(missing.is_empty(), "added settings the launcher has no row for and does not leave out: {missing:?}");
+    }
+
+    #[test]
+    fn the_gamma_set_in_a_game_says_nothing_and_is_saved() {
+        use rogue_reborn::config::{value_in, ConfigFile};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.cfg");
+        let mut toggles = Toggles::new(&crate::args::Args::default(), 1);
+        let mut c = console(&mut toggles);
+        let mut file = ConfigFile::new(Ok(cfg.clone()));
+        let mut out = Vec::new();
+        file.load(&mut c, &mut toggles, &mut out);
+        for line in ["gamma 2.3", "use_action_gamma 0"] {
+            c.run(&mut toggles, line, &mut out);
+        }
+        assert!(out.iter().all(|l| !l.contains("next start")), "{out:?}");
+        assert!(file.unsaved(&c, &mut toggles));
+        file.save(&c, &mut toggles, &mut out);
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert_eq!(value_in(&text, "gamma").as_deref(), Some("2.3"), "{text}");
+        assert_eq!(value_in(&text, "use_action_gamma").as_deref(), Some("0"), "{text}");
     }
 
     #[test]
@@ -1964,9 +2075,9 @@ mod tests {
             let c = console(&mut toggles);
             let table = rogue_reborn::cvar::Table::of(c.cvars(), &mut toggles);
             let o = rogue_reborn::launcher::options::Options::default();
-            let rows = settings::extra_rows(&table, &o, &|n| value_in("team_search_hint 0\nteam_search_known 0\n", n));
+            let rows = settings::extra_rows(&table, &|n| value_in("team_search_hint 0\nteam_search_known 0\n", n));
             let row = rows.iter().flat_map(|g| &g.1).find(|r| r.key == "team_search_help").expect("a search help row");
-            assert_eq!((row.title_key_or_text.as_str(), row.value()), ("Search help", Value::Word("off".into())));
+            assert_eq!((row.title_key_or_text.as_str(), row.value()), ("SEARCH HELP", Value::Word("off".into())));
             assert_eq!(row.labels, ["Off", "Rough area", "Rough area, then exact spot"]);
         }
     }
@@ -2077,7 +2188,7 @@ mod tests {
             let c = console(&mut toggles);
             let table = rogue_reborn::cvar::Table::of(c.cvars(), &mut toggles);
             let o = rogue_reborn::launcher::options::Options::default();
-            let rows = settings::extra_rows(&table, &o, &|n| value_in("man_down_call 1\nsp_feed 0\n", n));
+            let rows = settings::extra_rows(&table, &|n| value_in("man_down_call 1\nsp_feed 0\n", n));
             let found: Vec<_> = rows.iter().flat_map(|g| &g.1).filter(|r| ["man_down", "man_down_call", "sp_feed"].contains(&r.key)).collect();
             assert_eq!(found.iter().map(|r| r.key).collect::<Vec<_>>(), ["man_down"]);
             assert_eq!(found[0].value(), Value::Word("voice".into()));
@@ -2129,9 +2240,12 @@ mod tests {
         assert_eq!(rogue_reborn::strip::PageMode::from_setting(toggles.action_page), rogue_reborn::strip::PageMode::Maps);
         tap(&mut c, &mut toggles, Input::G);
         assert_eq!(toggles.action_page, 0, "again, and the member page is back");
-        // The orders page shows nothing yet known: its key leaves the page as it is
-        tap(&mut c, &mut toggles, Input::U);
-        assert_eq!(toggles.action_page, 0);
+        // U turns the members or the maps to the orders, and the orders back to the members; G
+        // turns the orders to the maps
+        for (key, page) in [(Input::U, 2), (Input::U, 0), (Input::G, 1), (Input::U, 2), (Input::G, 1), (Input::G, 0)] {
+            assert_eq!(tap(&mut c, &mut toggles, key), None);
+            assert_eq!(toggles.action_page, page, "{key:?}");
+        }
         // The charges are set off from O; G no longer does
         assert_eq!(tap(&mut c, &mut toggles, Input::O), Some(ClientCommand::Detonate));
         assert_eq!(c.bindings().get(Input::G).map(|t| c.target_text(t)).as_deref(), Some("actionbar maps"));
@@ -2191,18 +2305,15 @@ mod tests {
     }
 
     #[test]
-    fn the_modern_hud_has_the_whole_window_for_a_view_whatever_the_level() {
+    fn either_hud_has_the_whole_window_for_a_view_whatever_the_level() {
         let mut toggles = Toggles::new(&Args::default(), 0);
-        for level in 0..9 {
-            toggles.view_level = level;
-            toggles.hud_style = 0;
-            assert_eq!(toggles.view_rect([1920, 1080], 122), [0, 0, 1920, 1080], "modern, level {}", level + 1);
+        for style in [0, 1] {
+            toggles.hud_style = style;
+            for level in 0..9 {
+                toggles.view_level = level;
+                assert_eq!(toggles.view_rect([1920, 1080]), [0, 0, 1920, 1080], "style {style}, level {}", level + 1);
+            }
         }
-        toggles.hud_style = 1;
-        toggles.view_level = 7;
-        assert_eq!(toggles.view_rect([1920, 1080], 122), [0, 0, 1920, 958]);
-        toggles.view_level = 8;
-        assert_eq!(toggles.view_rect([1920, 1080], 122), [0, 0, 1920, 1080]);
     }
 
     #[test]
@@ -2219,7 +2330,7 @@ mod tests {
             let default_is_original = c.cvars().parse(id, &toggles, original).ok() == Some(v.default());
             assert_eq!(!default_is_original, DEFAULT_NOT_THE_ORIGINALS.contains(&v.name), "{}: the built-in default against the original value {original:?}", v.name);
         }
-        let mut names = vec!["map_plans", "plan_names", "tactical_maps", "hunt_safe_distance", "hunt_uncapped", "hunt_teams", "man_down", "flash_wash", "hostage_flash", "effective_flashes", "smoke_cloud", "doors_stop_blasts", "body_clearance", "cam3p_modern", "cam3p_back", "cam3p_up", "cam3p_side", "cam3p_left", "death_fall_speed", "fog_distance", "zoom_hold", "pad_dpad_zoom", "handling", "lean_move", "pad_analog_walk", "team_room_entry", "hear_through_walls", "footsteps_heard", "walk_to_any_sound", "panic_to_cover", "room_centre_patrol", "team_wait_arcs", "snipe_anywhere", "casings", "fx_extras", "dynamic_blast_light", "music_mission", "menu_scale", "quick_restart", "aim_fov_scale", "aim_time", "aim_assist", "hud_style", "sensor_panel", "hud_panels", "hud_waypoints", "hud_waypoint_action", "hud_context_icon", "hud_map", "hud_dev", "hud_max_aspect", "hud_strip", "hud_strip_scale", "hud_strip_opacity", "blast_whiteout", "near_miss_whiz", "corpse_wounds", "sound_soft_edge", "sound_doppler", "hrtf_low_angle", "room_reverb_fade", "room_echo_level", "menu_music_volume", "rate_of_fire", "testrun_card_size", "rainbow_ai", "team_size", "elite_balance", "elite_player_senses", "elite_night_dark", "elite_night_hold", "results_stats", "fire_mode_announce", "crosshair_bloom", "leaf_concealment", "fluid_doors", "pad_pointer", "lan_hunt"];
+        let mut names = vec!["map_plans", "plan_names", "tactical_maps", "hunt_safe_distance", "hunt_uncapped", "hunt_teams", "man_down", "flash_wash", "hostage_flash", "hostages_hold_back", "effective_flashes", "smoke_cloud", "doors_stop_blasts", "body_clearance", "cam3p_modern", "cam3p_back", "cam3p_up", "cam3p_side", "cam3p_left", "death_fall_speed", "fog_distance", "zoom_hold", "throw_to_gun", "pad_dpad_zoom", "handling", "lean_move", "pad_analog_walk", "team_room_entry", "hear_through_walls", "footsteps_heard", "walk_to_any_sound", "panic_to_cover", "room_centre_patrol", "team_wait_arcs", "snipe_anywhere", "casings", "fx_extras", "dynamic_blast_light", "music_mission", "menu_scale", "quick_restart", "aim_fov_scale", "aim_time", "aim_assist", "hud_style", "sensor_panel", "hud_panels", "hud_waypoints", "hud_waypoint_action", "hud_classic_waypoints", "hud_context_icon", "hud_map", "hud_dev", "hud_max_aspect", "hud_look", "hud_strip", "hud_strip_scale", "hud_strip_opacity", "blast_whiteout", "near_miss_whiz", "corpse_wounds", "sound_soft_edge", "sound_doppler", "hrtf_low_angle", "room_reverb_fade", "room_echo_level", "menu_music_volume", "rate_of_fire", "testrun_card_size", "rainbow_ai", "team_size", "elite_balance", "elite_player_senses", "elite_night_dark", "elite_night_hold", "results_stats", "fire_mode_announce", "crosshair_bloom", "leaf_concealment", "fluid_doors", "pad_pointer", "lan_hunt", "movie_fit"];
         if cfg!(feature = "viewmodel") {
             names.extend(["viewmodel_ads", "viewmodel_arms", "viewmodel_arms_fov"]);
         }
@@ -2308,18 +2419,14 @@ mod tests {
     }
 
     #[test]
-    fn the_view_fills_the_window_unless_the_strips_layout_is_the_originals() {
+    fn a_strip_saved_by_an_older_version_stands_over_the_view() {
         let mut toggles = Toggles::new(&Args::default(), 0);
         let mut c = console(&mut toggles);
         let mut out = Vec::new();
-        c.run(&mut toggles, "hud_style original", &mut out);
-        assert_eq!(toggles.view_rect([1920, 1080], 122), [0, 0, 1920, 958], "the original's to begin with");
-        for layout in ["overlay", "split", "compact"] {
-            c.run(&mut toggles, &format!("hud_strip {layout}"), &mut out);
-            assert_eq!(toggles.view_rect([1920, 1080], 122), [0, 0, 1920, 1080], "{layout}: {out:?}");
+        for (saved, now) in [("original", "overlay"), ("2", "split"), ("0", "overlay"), ("3", "compact"), ("1", "overlay"), ("compact", "compact")] {
+            c.run(&mut toggles, &format!("hud_strip {saved}"), &mut out);
+            assert_eq!(toggles.hud_strip, now, "{saved}: {out:?}");
         }
-        c.run(&mut toggles, "hud_strip original", &mut out);
-        assert_eq!(toggles.view_rect([1920, 1080], 122), [0, 0, 1920, 958]);
     }
 
     #[test]
@@ -2327,12 +2434,12 @@ mod tests {
         use rogue_reborn::cvar::Origin;
         let mut toggles = Toggles::new(&Args::default(), 0);
         let mut c = console(&mut toggles);
-        for (name, original, enhanced) in [("hud_strip", "original", "overlay"), ("hud_strip_scale", "1", "1"), ("hud_strip_opacity", "1", "1")] {
+        for (name, original, enhanced) in [("hud_strip", "overlay", "overlay"), ("hud_strip_scale", "1", "1"), ("hud_strip_opacity", "1", "1")] {
             let id = c.cvars().find(name).unwrap_or_else(|| panic!("a {name} setting"));
             assert!(c.cvars().get(id).archived, "{name} is saved");
             assert!(matches!(c.cvars().get(id).origin(), Origin::Enhancement { original: o, enhanced: e } if o == original && e == enhanced), "{name}");
         }
-        assert_eq!((toggles.hud_strip, toggles.hud_strip_scale, toggles.hud_strip_opacity), (0, 1.0, 1.0));
+        assert_eq!((toggles.hud_strip, toggles.hud_strip_scale, toggles.hud_strip_opacity), ("overlay", 1.0, 1.0));
         // Any size between the ends, not steps
         c.run(&mut toggles, "hud_strip_scale 0.63", &mut Vec::new());
         assert_eq!(toggles.hud_strip_scale, 0.63);
@@ -2381,6 +2488,16 @@ mod tests {
         let c = console(&mut toggles);
         let id = c.cvars().find("sensor_panel").expect("a sensor_panel setting");
         assert_eq!(c.cvars().get(id).origin(), rogue_reborn::cvar::Origin::Enhancement { original: "off", enhanced: "auto" });
+    }
+
+    #[test]
+    fn the_original_huds_waypoint_is_off_to_begin_with_and_saved() {
+        let mut toggles = Toggles::new(&Args::default(), 0);
+        assert!(!toggles.hud_classic_waypoints);
+        let c = console(&mut toggles);
+        let cvar = c.cvars().get(c.cvars().find("hud_classic_waypoints").expect("the setting"));
+        assert!(cvar.archived);
+        assert_eq!(cvar.origin(), rogue_reborn::cvar::Origin::Enhancement { original: "0", enhanced: "1" });
     }
 
     #[test]
@@ -2705,6 +2822,8 @@ mod tests {
         let mut toggles = Toggles::new(&Args::default(), 0);
         let mut c = console(&mut toggles);
         let mut out = Vec::new();
+        assert_eq!(toggles.bullet_holes, 400.0, "the most, to begin with");
+        c.run(&mut toggles, "bullet_holes 240", &mut out);
         assert_eq!(toggles.bullet_holes, 240.0);
         c.run(&mut toggles, "bullet_holes 400", &mut out);
         assert_eq!(toggles.bullet_holes, 400.0);
@@ -2736,12 +2855,13 @@ mod tests {
     }
 
     #[test]
-    fn the_detail_level_and_the_settings_its_presets_keep_start_as_medium_and_are_saved() {
+    fn the_detail_level_and_the_settings_its_presets_keep_start_at_their_best_and_are_saved() {
         let mut toggles = Toggles::new(&Args::default(), 0);
         let c = console(&mut toggles);
-        assert_eq!(toggles.detail_level, 1);
-        // What the preset names is a setting, saved, and at medium's value to start with
-        for (name, value) in rogue_reborn::shell::detail_preset(1) {
+        assert_eq!(toggles.detail_level, 2);
+        assert_eq!(toggles.texture_filtering, TEXTURE_FILTERING_NAMES.len() - 1);
+        // What the preset names is a setting, saved, and at high's value to start with
+        for (name, value) in rogue_reborn::shell::detail_preset(2) {
             let id = c.cvars().find(name).unwrap_or_else(|| panic!("a {name} setting"));
             assert!(c.cvars().get(id).archived, "{name}");
             let now = match c.cvars().get(id).current(&mut toggles) {
@@ -2750,8 +2870,8 @@ mod tests {
                 rogue_reborn::cvar::Value::Float(f) => f,
                 other => panic!("{name}: {other:?}"),
             };
-            // The ring starts at the shipped 240 (medium's 100 is what a pick writes)
-            if name != "bullet_holes" {
+            // The ring and the filtering start at the most there is, past what a pick of high writes
+            if name != "bullet_holes" && name != "texture_filtering" {
                 assert_eq!(now, value, "{name}");
             }
         }

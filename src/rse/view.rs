@@ -1004,6 +1004,7 @@ pub fn run(args: &Args) -> Result<()> {
                             (x - last_x) as f32,
                             (y - last_y) as f32,
                             DEGREES_PER_PIXEL,
+                            rogue_reborn::sim::FREE_LOOK_LIMIT,
                         );
                     }
                 }
@@ -1020,7 +1021,7 @@ pub fn run(args: &Args) -> Result<()> {
             let turns = pad.poll(false);
             for turn in turns {
                 if let PadOut::Look(dx, dy) = turn {
-                    input::look(&mut camera, dx, dy, DEGREES_PER_PIXEL);
+                    input::look(&mut camera, dx, dy, DEGREES_PER_PIXEL, rogue_reborn::sim::FREE_LOOK_LIMIT);
                 }
             }
             if let Some(state) = pad.state() {
@@ -1036,7 +1037,7 @@ pub fn run(args: &Args) -> Result<()> {
         if width <= 0 || height <= 0 {
             continue;
         }
-        window::set_window(&window);
+        window::set_window([width, height]);
         let far = far_plane(env.as_ref());
         let fog = env.as_ref().map(Env::fog_or_default);
         let atmosphere = fog.as_ref().zip(sky.as_deref()).map(|(fog, sky)| (sky, Some(fog)));

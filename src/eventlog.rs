@@ -199,6 +199,9 @@ pub enum Trace {
     /// A blast or a flash of the record `kind` at `at`, whose (none for a terrorist's): the men it
     /// reached and left unhurt, and the stuns it gave
     Blast { t: f32, by: Option<Actor>, kind: String, at: V3, unhurt: Vec<Actor>, stunned: Vec<(Actor, &'static str)> },
+    /// A noise that woke terrorists: whose, when it is known, what kind of sound, where, and the
+    /// characters who had heard nothing before it
+    Noise { t: f32, by: Option<Actor>, kind: &'static str, at: V3, woke: Vec<usize> },
 }
 
 fn text(s: &str) -> String {
@@ -242,7 +245,7 @@ impl Target {
 impl Trace {
     pub fn time(&self) -> f32 {
         match self {
-            Trace::Shot { t, .. } | Trace::Hit { t, .. } | Trace::Kill { t, .. } | Trace::Round { t, .. } | Trace::Grenade { t, .. } | Trace::Stun { t, .. } | Trace::Blast { t, .. } => *t,
+            Trace::Shot { t, .. } | Trace::Hit { t, .. } | Trace::Kill { t, .. } | Trace::Round { t, .. } | Trace::Grenade { t, .. } | Trace::Stun { t, .. } | Trace::Blast { t, .. } | Trace::Noise { t, .. } => *t,
         }
     }
 
@@ -256,6 +259,7 @@ impl Trace {
             Trace::Grenade { .. } => "grenade",
             Trace::Stun { .. } => "stun",
             Trace::Blast { .. } => "blast",
+            Trace::Noise { .. } => "noise",
         }
     }
 
@@ -276,6 +280,8 @@ impl Trace {
             Trace::Blast { t, by, kind, at, unhurt, stunned } => format!("{{\"t\":{t:.2},\"event\":\"blast\",\"by\":{},\"kind\":{},\"at\":{},\"unhurt\":[{}],\"stunned\":[{}]}}",
                 by.map_or("null".to_string(), |b| text(&b.id())), text(kind), v3(*at), unhurt.iter().map(|a| text(&a.id())).collect::<Vec<_>>().join(","),
                 stunned.iter().map(|(a, s)| format!("{{\"id\":{},\"stun\":{}}}", text(&a.id()), text(s))).collect::<Vec<_>>().join(",")),
+            Trace::Noise { t, by, kind, at, woke } => format!("{{\"t\":{t:.2},\"event\":\"noise\",\"by\":{},\"kind\":{},\"at\":{},\"woke\":[{}]}}",
+                by.map_or("null".to_string(), |b| text(&b.id())), text(kind), v3(*at), woke.iter().map(|&i| text(&Actor::Npc(i).id())).collect::<Vec<_>>().join(",")),
             Trace::Stun { t, victim, stun, level, wound } => format!("{{\"t\":{t:.2},\"event\":\"stun\",\"victim\":{},\"stun\":{},\"level\":{level},\"wound\":{wound}}}", text(&victim.id()), text(stun)),
         }
     }
@@ -568,6 +574,14 @@ mod tests {
         assert!(line.contains("n2 (terrorist) killed p0 (Chavez) with mp5 at 700 units, Torso, no chart [Terrorist]"), "{line}");
         assert!(h.feed_line(&|_| String::new()).is_none());
         assert_eq!(Trace::Round { t: 0.0, what: "new" }.to_json(), "{\"t\":0.00,\"event\":\"round\",\"what\":\"new\"}");
+    }
+
+    #[test]
+    fn a_noise_says_who_made_it_what_it_was_where_and_whom_it_woke() {
+        let n = Trace::Noise { t: 0.32, by: Some(Actor::Player(3)), kind: "gunfire", at: [1.0, 2.0, 3.0], woke: vec![4, 17] };
+        assert_eq!(n.to_json(), "{\"t\":0.32,\"event\":\"noise\",\"by\":\"p3\",\"kind\":\"gunfire\",\"at\":[1,2,3],\"woke\":[\"n4\",\"n17\"]}");
+        let n = Trace::Noise { t: 2.0, by: None, kind: "door", at: [0.0; 3], woke: vec![0] };
+        assert!(n.to_json().contains("\"by\":null"));
     }
 
     #[test]

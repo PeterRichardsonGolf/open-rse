@@ -123,7 +123,13 @@ sync() {
     cd "$here"
     # New files must be in the patch too
     git ls-files --others --exclude-standard -z | xargs -0 -r git add -N
-    git diff --binary master | ssh "$host" "cd $dir && git checkout -- . && git clean -fdq src tools examples test-runs docs tests assets scripts screenshots .github LICENSE THIRD_PARTY_NOTICES && git apply${RR_DATA:+ && sh tools/data_overlay.sh $RR_DATA}"
+    # The same changes as last time are left alone: a file written again counts as changed, and all would be compiled again
+    patch=$(git diff --binary master | sha1sum | cut -c1-40)
+    same="s=\$(git rev-parse --git-path rr-synced) && [ \"\$(cat \"\$s\" 2>/dev/null)\" = \"$patch \$(git diff --binary HEAD | sha1sum | cut -c1-40)\" ]"
+    if ssh "$host" "cd $dir && $same${RR_DATA:+ && sh tools/data_overlay.sh $RR_DATA}" </dev/null; then
+        return 0
+    fi
+    git diff --binary master | ssh "$host" "cd $dir && rm -f \"\$(git rev-parse --git-path rr-synced)\" && git checkout -- . && git clean -fdq src tools examples test-runs docs tests assets scripts screenshots .github LICENSE THIRD_PARTY_NOTICES && git apply${RR_DATA:+ && sh tools/data_overlay.sh $RR_DATA} && echo \"$patch \$(git diff --binary HEAD | sha1sum | cut -c1-40)\" > \"\$(git rev-parse --git-path rr-synced)\""
 }
 
 case "${1:-}" in
@@ -134,7 +140,17 @@ case "${1:-}" in
         sync
         log=$(mktemp)
         # The scene tests must run, not skip: RR_REQUIRE_SCENES makes a skip a failure
-        run "env RR_REQUIRE_SCENES=1 cargo test --release -j $jobs $nodef --features $features --no-fail-fast ${2:-} -- --nocapture 2>&1" > "$log" || true
+        # With a filter only the parts that hold tests are built, not the example programs, and the compiler's work is kept
+        # for the next run. The whole suite builds everything, from nothing kept.
+        parts= keep=0
+        if [ -n "${2:-}" ]; then
+            keep=1
+            case " $2 " in
+                *" --lib "* | *" --bin "* | *" --bins "* | *" --test "* | *" --tests "* | *" --example "* | *" --examples "* | *" --all-targets "*) ;;
+                *) parts="--lib --bins --test '*'" ;;
+            esac
+        fi
+        run "env RR_REQUIRE_SCENES=1 CARGO_INCREMENTAL=$keep cargo test --release -j $jobs $nodef --features $features --no-fail-fast $parts ${2:-} -- --nocapture 2>&1" > "$log" || true
         check_log "$log" "${2:-}" || exit 1
         ;;
     build-id)

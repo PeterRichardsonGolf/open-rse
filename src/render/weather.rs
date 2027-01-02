@@ -8,8 +8,8 @@ use crate::args::Args;
 use crate::camera::{Camera, listener_of};
 use crate::opengl::*;
 use crate::render::assets::{effect_from_model, sprite};
-use crate::render::draw::{FlashDraw, FlashSpot, draw_flash_here};
-use crate::render::world::WorldDrawn;
+use crate::render::draw::{FlashDraw, FlashSpot, draw_model_here, file_shade};
+use crate::render::world::{WorldDrawn, fog_state};
 use crate::scene::Scene;
 use crate::session::Session;
 use crate::state::Toggles;
@@ -115,6 +115,7 @@ pub fn draw_weather(pass: WeatherPass, scene: &mut Scene) {
         glDisable(GL_FOG);
         glColor4f(1.0, 1.0, 1.0, 1.0);
     }
+    crate::render::dark::pass(if w.rain { "rain_drops" } else { "snow_flakes" });
     if w.rain {
         if let Some(tex) = art.rain {
             let dir = w.dir;
@@ -134,13 +135,18 @@ pub fn draw_weather(pass: WeatherPass, scene: &mut Scene) {
                 glEnd();
             }
         }
-        // Splashes are not drawn: the original draws its splash model with the model's own colours
-        // under the scene's lights, whose rule is still to be read; drawn plain white it glowed
-        if let Some(model) = art.splash.as_ref().filter(|_| false) {
+        // A splash is its model in the model's own colours, with no light on it
+        if let Some(model) = art.splash.as_ref() {
+            crate::render::dark::pass("rain_splashes");
+            let shade = file_shade(pass.session.lighting.as_ref(), pass.toggles.night);
+            // Fogged with the room it lands in, unlike the drops
             for s in w.splashes().filter(|s| shows(s.room)) {
+                let drawn = pass.drawn;
+                fog_state(drawn.fog.filter(|_| drawn.eye_fogged || drawn.fog_rooms.contains(&s.room)));
                 let spot = FlashSpot { matrix: [0.0; 16], muzzle: s.at, scale: s.scale };
-                draw_flash_here(model, &spot);
+                draw_model_here(model, &spot, &shade);
             }
+            fog_state(None);
         }
     } else if let (Some(tex), Some(to_map)) = (art.snow, pass.view_to_map.as_ref()) {
         // Flakes face the view

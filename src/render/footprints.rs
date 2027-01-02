@@ -45,24 +45,25 @@ pub fn track(prints: &mut Prints, feet: &mut Vec<FootSample>, sim: &sim::Sim, le
     }
 }
 
-/// How much of the snow's light a print takes away at full texture alpha and full print alpha. The
-/// original's print is the light picture lit as the floor is and blended over it; read off the
-/// owner's screenshot (footprints-snow.png), the snow in a print is 0.91 of the snow beside it, and
-/// the picture's alpha there is about a half.
-const DARKEN: f32 = 0.18;
+/// How a print is laid over the floor, as GL's source and destination factors: by its alpha
+const PRINT_BLEND: (u32, u32) = (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+/// The colour a corner of a print is drawn in: the print's colour (`lighting::print_color`), and the print's alpha,
+/// which GL multiplies with the picture's
+fn corner_color(corner: [f32; 3], alpha: f32) -> [f32; 4] {
+    [corner[0], corner[1], corner[2], alpha]
+}
 
 /// Draws the prints on the floor, over it and under what stands in front: tested against the level,
 /// never written, blended by their alpha
-pub fn draw(prints: &Prints, art: &FootprintArt) {
+pub fn draw(prints: &Prints, art: &FootprintArt, color: [f32; 3], fog: &dyn Fn([f32; 3])) {
     if prints.is_empty() {
         return;
     }
     unsafe {
         glEnable(GL_TEXTURE_2D);
         glEnable(GL_BLEND);
-        // A print darkens what is under it by its texture's alpha, as the lit snow around it goes
-        // (see DARKEN)
-        glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFunc(PRINT_BLEND.0, PRINT_BLEND.1);
         glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
@@ -74,14 +75,16 @@ pub fn draw(prints: &Prints, art: &FootprintArt) {
             Foot::Right => art.right.as_ref(),
         };
         let Some(model) = model else { continue };
+        fog(p.at);
         unsafe {
             glPushMatrix();
             glMultMatrixf(basis(p).as_ptr());
-            glColor4f(0.0, 0.0, 0.0, p.alpha * DARKEN);
             for part in &model.parts {
                 glBindTexture(GL_TEXTURE_2D, part.texture);
                 glBegin(GL_TRIANGLES);
                 for (v, uv) in part.verts.iter().zip(&part.uvs) {
+                    let [r, g, b, a] = corner_color(color, p.alpha);
+                    glColor4f(r, g, b, a);
                     glTexCoord2f(uv[0], uv[1]);
                     glVertex3f(v[0], v[1], v[2]);
                 }
@@ -110,4 +113,21 @@ fn basis(p: &Print) -> [f32; 16] {
     // right = up x fwd, so that a flat print turned yaw 0 has x as its right (as a character's model has)
     let right = [up[1] * fwd[2] - up[2] * fwd[1], up[2] * fwd[0] - up[0] * fwd[2], up[0] * fwd[1] - up[1] * fwd[0]];
     [right[0], right[1], right[2], 0.0, up[0], up[1], up[2], 0.0, fwd[0], fwd[1], fwd[2], 0.0, p.at[0], p.at[1], p.at[2], 1.0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_print_is_its_picture_in_the_prints_colour_laid_over_the_floor_by_both_alphas() {
+        // floor 0.9, picture 0.8 with alpha 0.6, a print half faded
+        let color = corner_color([0.2, 0.2, 0.3], 0.5);
+        assert_eq!(PRINT_BLEND, (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+        assert_eq!(color, [0.2, 0.2, 0.3, 0.5]);
+        let (floor, texture, texture_alpha) = (0.9f32, 0.8f32, 0.6f32);
+        let a = texture_alpha * color[3];
+        let got = texture * color[0] * a + floor * (1.0 - a);
+        assert!((got - (floor * 0.7 + texture * 0.2 * 0.3)).abs() < 1e-6, "{got}");
+    }
 }

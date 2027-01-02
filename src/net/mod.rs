@@ -14,6 +14,7 @@ pub mod party;
 pub mod proto;
 pub mod record;
 pub mod round;
+pub mod roundlog;
 pub mod seats;
 pub mod server;
 pub mod setup;

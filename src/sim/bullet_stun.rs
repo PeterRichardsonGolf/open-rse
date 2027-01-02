@@ -17,8 +17,6 @@ fn health(effect: Option<Effect>) -> Effect {
 const DAZED_KICK: (f32, f32) = (15.0, 20.0);
 /// And any other it kicks, who is wounded
 const WOUNDED_KICK: (f32, f32) = (20.0, 30.0);
-/// As far up or down as a look goes
-const MOST_PITCH: f32 = 89.0;
 
 /// A look angle's signed degrees: -180 up to 180
 pub(crate) fn signed_degrees(angle: u16) -> f32 {
@@ -112,7 +110,7 @@ impl Sim {
     /// The kick a hit gives `who`, turned on him at once: his degrees of yaw and pitch. Left and up for a hit from
     /// the front or the left, right and up from behind or the right, and down instead of up for one to the legs or
     /// the belly. It is scaled as any turn is by how far his view is magnified.
-    fn stun_kick(&mut self, who: Actor, level: u8, part: combat::BodyPart, from: combat::Facing) -> [f32; 2] {
+    pub(super) fn stun_kick(&mut self, who: Actor, level: u8, part: combat::BodyPart, from: combat::Facing) -> [f32; 2] {
         use combat::{BodyPart, Facing};
         let (least, most) = if level == 2 { DAZED_KICK } else { WOUNDED_KICK };
         let right = if matches!(from, Facing::Front | Facing::Left) { -1.0 } else { 1.0 };
@@ -120,6 +118,7 @@ impl Sim {
         let mut draw = || least + (most - least) * ((next_rng(&mut self.rng) >> 40) as f32 / (1u64 << 24) as f32);
         // Turn (to his right) and look (up), in degrees
         let (turn, look) = (right * draw(), up * draw());
+        let most_pitch = self.handling_look_limit();
         match who {
             Actor::Player(i) => {
                 let magnified = self.magnification(i).max(1.0);
@@ -127,7 +126,7 @@ impl Sim {
                 let p = &mut self.players[i];
                 // A player's yaw turns to the left as it grows
                 let yaw = dequantize(p.look.0) - turn;
-                let pitch = (signed_degrees(p.look.1) + look).clamp(-MOST_PITCH, MOST_PITCH);
+                let pitch = (signed_degrees(p.look.1) + look).clamp(-most_pitch, most_pitch);
                 let kick = [-turn, pitch - signed_degrees(p.look.1)];
                 p.look = (quantize(yaw), quantize(pitch));
                 // For a mind that steers by its own look (`net::bot::Bot::think`)
@@ -142,7 +141,7 @@ impl Sim {
                 n.yaw = (n.yaw + turn).rem_euclid(360.0);
                 if let Some(aim) = n.mind.as_mut().and_then(|m| m.aim_dir.as_mut()) {
                     let bearing = aim[0].atan2(aim[2]) + turn.to_radians();
-                    let pitch = (aim[1].clamp(-1.0, 1.0).asin().to_degrees() + look).clamp(-MOST_PITCH, MOST_PITCH).to_radians();
+                    let pitch = (aim[1].clamp(-1.0, 1.0).asin().to_degrees() + look).clamp(-most_pitch, most_pitch).to_radians();
                     *aim = [bearing.sin() * pitch.cos(), pitch.sin(), bearing.cos() * pitch.cos()];
                 }
                 [turn, look]
@@ -152,7 +151,7 @@ impl Sim {
 
     /// The flinch `who` plays for a hit to `part` from `from` as he stands: none in a chair, none part way
     /// through a throw
-    fn flinch_of(&self, who: Actor, part: combat::BodyPart, from: combat::Facing) -> Option<&'static str> {
+    pub(super) fn flinch_of(&self, who: Actor, part: combat::BodyPart, from: combat::Facing) -> Option<&'static str> {
         let (how, terrorist) = match who {
             Actor::Player(i) => {
                 let p = &self.players[i];

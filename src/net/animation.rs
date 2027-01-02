@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::sim::movement::{Movement, Reloading, forward, hip_turn, loaded_pace as ground_pace, animation_pace, right};
+use crate::sim::movement::{Movement, Reloading, forward, hip_turn, loaded_pace as ground_pace, animation_pace, right, slowdown_sloped, slowdown_tired};
 
 type V3 = [f32; 3];
 
@@ -47,6 +47,8 @@ pub struct Doing {
     pub load: Option<u32>,
     /// Tired by the campaign (`Sim::tired`)
     pub fatigued: bool,
+    /// How many times as long its motions take for the way up (`movement::Climb`)
+    pub slope: f32,
 }
 
 struct State {
@@ -104,7 +106,8 @@ impl Animators {
         s.last = Some(pos);
 
         let scale = crate::motion::scale(self.motion_clock);
-        let pace = |m: Movement| ground_pace(m, doing.crouched, doing.load, doing.wounds, doing.leg_wounds, doing.fatigued) * scale;
+        let up = slowdown_sloped(doing.load, doing.wounds, doing.fatigued, doing.slope) / slowdown_tired(doing.load, doing.wounds, doing.fatigued);
+        let pace = |m: Movement| ground_pace(m, doing.crouched, doing.load, doing.wounds, doing.leg_wounds, doing.fatigued) * up * scale;
         let still = if self.for_hits { STILL } else { still_below(doing.crouched, doing.load, doing.wounds, doing.leg_wounds, doing.fatigued) * scale };
         let walking = locomotion(s.velocity, yaw, speed_scale, still, pace);
         let now = match (walking, doing) {
@@ -245,7 +248,7 @@ mod tests {
         let mut a = Animators::default();
         let still = |a: &mut Animators, doing| a.update(1, [5.0, 0.0, 5.0], 0.0, DT, doing, |_| 30.0, 1.0, 1.5);
         assert_eq!(still(&mut a, Doing { firing: true, ..Doing::default() }).0, Movement::Fire);
-        let reloading = Some(Reloading { progress: 0.5, empty: false });
+        let reloading = Some(Reloading { progress: 0.5, empty: false, own_pace: false, shell: false });
         assert_eq!(still(&mut a, Doing { reloading, ..Doing::default() }).0, Movement::Reload);
         assert_eq!(still(&mut a, Doing { reloading, throwing: Some(1.0), firing: true, ..Doing::default() }).0, Movement::Throw);
         assert_eq!(still(&mut a, Doing::default()).0, Movement::Idle);
